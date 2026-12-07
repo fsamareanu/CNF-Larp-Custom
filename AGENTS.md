@@ -61,7 +61,7 @@ The additional XMA audio patch 0ccc025c653b756e30a310634de50d4598c8cbe5 is expli
 ## 6. Repository layout and archive maintenance
 
 - Store generated project source, patch files, scripts, manifests and migration documentation in migration/. Root AGENTS.md and Git metadata/configuration are intentional exceptions.
-- Archive each selected PR as migration/<number>.patch (e.g. migration/1413.patch), without a PR prefix.
+- Archive each selected PR as migration/<owner>-<repository>-PR<number>.patch, for example migration/larpcity-larp-PR1413.patch. Use the owner and repository in which the PR was opened, not the author of its branch. For standalone commits without a PR number, use <owner>-<repository>-commit-<full-sha>.patch. Never invent PR numbers.
 - Refresh these snapshots to the current reviewed PR heads when publishing an integration revision. Include exact head/merge-base provenance when possible. Check that the diff is complete, not an API-truncated excerpt. Never represent an outdated archive as current.
 - Archives are reference diffs; the existing updater integrates live PR heads through Git merges. Do not apply archive files a second time. Stacked PR diffs may overlap.
 - Preserve the two Rust precompile support modules and the RR patch alongside the canonical updater.
