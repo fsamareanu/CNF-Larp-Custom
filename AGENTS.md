@@ -133,3 +133,7 @@ Use the standard pull/rebuild commands rather than requiring manual file downloa
 
 - 2026-12-07: user-provided Windows PatchOnly log confirms all 26 integration items applied successfully on upstream `3a4c0c7829b8d07d7fb9cdcdf45763f685686468`, resulting in detached source commit `8b262325d85c6b1b62da95bbd8f3e7a80907452c`.
 - This checkpoint validates patch application only, not Windows compilation, regression tests, installation or gameplay. Continue fetching live main and PR heads; do not pin to the checkpoint.
+
+## Sample tuning checkpoint
+
+- 2026-12-07: user approved the sample launcher settings LARP_PIPELINE_WAIT_MS=16, LARP_PIPELINE_WAIT_MULTI_DROP=0, LARP_COLOUR_FIRST=1 and LARP_XMA_PRIORITY=0. Preserve HDR, Streamline, external MFG, 256 MB DirectStorage staging and F10 selection of DLSS/RR and frame generation. Do not automatically change installed options.ini, page file, NVIDIA profiles or launch.ps1. Sample updates explicitly requested by the user are permitted.

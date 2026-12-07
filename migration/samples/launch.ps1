@@ -1,5 +1,4 @@
-# SAMPLE: based on the user's latest launch(10).ps1. Copy into the installed bin folder only if desired.
-# Do not run from migration/samples; the updater never installs this file automatically.
+# Sample launcher: copy to the installed bin folder; never deployed automatically.
 # Starts the game with the program in this folder, in its window, and waits for it to end. Started by
 # series-x.cmd (the game sees an Xbox Series X) and series-s.cmd (which passes -SeriesS); both hand on
 # -Intro, which keeps the game's intro video.
@@ -48,11 +47,13 @@ $env:LARP_FSR_PATH = Join-Path $bin 'fsr'
 $env:LARP_DS_TRIGGERS = '1'
 $env:LARP_PROMPTS = 'auto'
 $env:LARP_TRAINER = '1'
+# Optional: uncomment to enable MFGUnlocker (DLSS FG on RTX 30-series) or HDR10 output:
+# $env:LARP_MFG_UNLOCKER = '1'
+# $env:LARP_HDR = '1'
 
 # Custom stuff
 #Streamline support
 $env:LARP_FG_BACKEND     = 'streamline'
-$env:LARP_STREAMLINE_DIR = Join-Path $bin 'streamline'
 #I don't think this is needed anymore
 $env:LARP_MEMORY_ORPHANS   = '1'
 #Because I'm too lazy to press alt+enter
@@ -68,26 +69,15 @@ $env:LARP_MFG_UNLOCKER = '1'
 $env:LARP_MFG_UNLOCKER_DLL = Join-Path $PSScriptRoot 'mfg\MFGUnlocker.dll'
 #We have a fast NVME drive, might just as well use it.
 $env:LARP_DSTORAGE_STAGING_MB = '256'
-#Let's give a shot to dlss-rr and see how it looks like
-$env:LARP_UPSCALER = 'dlss-rr'
+#Pipeline stuff
+$env:LARP_PIPELINE_WAIT_MS = '16'
+$env:LARP_PIPELINE_WAIT_MULTI_DROP = '0'
+$env:LARP_COLOUR_FIRST = '1'
+# Normal XMA audio decoder thread priority.
+$env:LARP_XMA_PRIORITY = '0'
 
-#Seem no longer needed
-##$env:LARP_PIPELINE_WAIT_MS = '8'
-##$env:LARP_PIPELINE_WAIT_MULTI_DROP = '1'
-# Optional new PR #108 (off by default; test separately):
-# $env:LARP_COLOUR_FIRST = '1'
-
-# Fail early if the explicitly selected external runtimes are missing.
-$required = @('sl.interposer.dll', 'sl.common.dll', 'sl.dlss_g.dll', 'sl.reflex.dll', 'sl.pcl.dll', 'nvngx_dlssg.dll')
-foreach ($dll in $required) {
-    $path = Join-Path $env:LARP_STREAMLINE_DIR $dll
-    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing Streamline runtime: $path (see migration/README.md)" }
-}
-if (-not (Test-Path -LiteralPath $env:LARP_MFG_UNLOCKER_DLL -PathType Leaf)) { throw "Missing external MFG runtime: $env:LARP_MFG_UNLOCKER_DLL" }
-foreach ($dll in @('nvngx_dlss.dll', 'nvngx_dlssd.dll')) {
-    $path = Join-Path $env:LARP_DLSS_PATH $dll
-    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing DLSS model: $path" }
-}
+#You can select dlss-rr in F10 menu
+##$env:LARP_UPSCALER = 'dlss-rr'
 
 $logs = Join-Path $here 'logs'
 New-Item -ItemType Directory -Force $env:LARP_CACHE_DIR, $env:LARP_DATA_DIR, $logs | Out-Null
