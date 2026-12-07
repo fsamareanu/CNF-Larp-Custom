@@ -6,7 +6,9 @@ param(
     [string]$GameRoot = 'D:\Games\Grand Theft Auto VI\CNF-Larp',
     [switch]$RunTests,
     [switch]$BuildOnly,
-    [switch]$PatchOnly
+    [switch]$PatchOnly,
+    [switch]$SkipPrecompile,
+    [ValidateRange(1,64)][int]$PrecompileJobs = 8
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
@@ -40,4 +42,6 @@ $opts = @{ SourceRoot = $SourceRoot; GameRoot = $GameRoot }
 if ($RunTests) { $opts.RunTests = $true }
 if ($BuildOnly) { $opts.BuildOnly = $true }
 if ($PatchOnly) { $opts.PatchOnly = $true }
+if ($SkipPrecompile) { $opts.SkipPrecompile = $true }
+$opts.PrecompileJobs = $PrecompileJobs
 & $script @opts

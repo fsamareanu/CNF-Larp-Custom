@@ -4,7 +4,7 @@ Upstream: https://github.com/larpcity/larp
 Custom repository: https://github.com/fsamareanu/CNF-Larp-Custom  
 Selected fork: https://github.com/RicerBoy/DropItLikeItsHot
 
-This directory contains the active updater, selected patch archives and adapted source ports. The current ordered stack contains **31 integration items**: 20 upstream PRs and 11 fork items (including three fork PRs). An archive is not evidence of successful patch application, compilation or gameplay.
+This directory contains the active updater, selected patch archives and adapted source ports. The current ordered stack contains **38 selected integration items**: 27 upstream PRs and 11 fork items (including three fork PRs). An archive is not evidence of successful patch application, compilation or gameplay.
 
 ## Integration classifications
 
@@ -202,3 +202,20 @@ The sample's approved pipeline/audio settings are applied after clearing inherit
 ### 2026-12-07 full-stack PatchOnly checkpoint
 
 All 31 integrations passed on upstream `eb85fe362f24b4c7379e20e68ad657e33910d0b6`, resulting in detached source `64672ffd7fa95666a86d70f1eddbadc8eebdd8e0`. Live heads #1552 `bf24f354dee7135c1698d995be6cb4b958b76cc3`, #1012 `1d00378bdd52c4912ba253f861ab3d50f5bfdb17`, #1013 `b656fad5d4b2406eebde7cd12a5259f985c0ebe3` merged cleanly. All eleven fork integrations passed, including the four newest ports. The 9621280 patch applied with reduced context on two fragments. Windows compilation, regression tests, installation and gameplay remain unverified for this checkpoint. This is not a pin.
+
+
+## Measured-performance batch (pending validation)
+
+After the original 31-item stack, fetch and merge live heads of #1964, #1965, #1966, #1926, #1874, #1983 and #1959 in that order (38 total). These are direct merge candidates, not yet validated; conflicts must stop the rebuild for review. #1964–1966 have measured GPU-pass improvements on RTX 5090/Proton; #1926 measured mapping-time reductions; #1874 measured translation and cold PSO gains on RTX 4090 (earlier revision; full shader cache impact); #1983 measured heavy-scene lows on hybrid Intel/AMD; #1959 measured submission/copy overlap on Windows RTX 3060 Laptop. The last two overlap existing host/placement/queue changes and require dedicated compatibility checks. No FPS gain is guaranteed. Preserve the 31-item checkpoint; never automatically skip a new PR on conflict. #1959 retains its source default-on behavior and independent runtime kill switches; use 0 for each switch in the installed launcher to isolate tests if desired.
+
+After successful deployment, detect the installed `precompile` command and run `precompile --if-needed --jobs 8` with discovered shaders.rpf paths and existing pipeline catalog. Logs: logs/precompile.log. No cache deletion, no title launch, no launcher modifications. `-SkipPrecompile` opts out; `-PrecompileJobs N` changes worker count (1–64). PatchOnly/BuildOnly do not touch installed caches. The existing per-title pipeline cache setting is respected; explicit shell LARP_PIPELINE_CACHE_DIR is forwarded. Offline compilation uses standard environment paths, not arbitrary installed launcher-specific translation switches. Incomplete or failed offline precompile is reported separately from successful deployment; do not discard the successful installation or claim all PSOs are compiled. This has not yet run on Windows.
+
+| Additional order | PR | Classification | Evidence |
+|---:|---|---|---|
+| 32 | [#1964](https://github.com/larpcity/larp/pull/1964) / [patch](larpcity-larp-PR1964.patch) | Direct merge candidate (pending) | Compute classification GPU time |
+| 33 | [#1965](https://github.com/larpcity/larp/pull/1965) / [patch](larpcity-larp-PR1965.patch) | Direct merge candidate (pending) | Radix sort GPU time |
+| 34 | [#1966](https://github.com/larpcity/larp/pull/1966) / [patch](larpcity-larp-PR1966.patch) | Direct merge candidate (pending) | Foliage/AO GPU time |
+| 35 | [#1926](https://github.com/larpcity/larp/pull/1926) / [patch](larpcity-larp-PR1926.patch) | Direct merge candidate (pending) | Mapping CPU time |
+| 36 | [#1874](https://github.com/larpcity/larp/pull/1874) / [patch](larpcity-larp-PR1874.patch) | Direct merge candidate (pending) | Shader translation and cold PSO time |
+| 37 | [#1983](https://github.com/larpcity/larp/pull/1983) / [patch](larpcity-larp-PR1983.patch) | Direct merge candidate (pending) | Hybrid CPU heavy-scene lows |
+| 38 | [#1959](https://github.com/larpcity/larp/pull/1959) / [patch](larpcity-larp-PR1959.patch) | Direct merge candidate (pending) | Asynchronous submission and copy overlap |

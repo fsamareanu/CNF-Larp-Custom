@@ -28,7 +28,9 @@ param(
     [string]$SourceRoot,
     [switch]$RunTests,
     [switch]$BuildOnly,
-    [switch]$PatchOnly
+    [switch]$PatchOnly,
+    [switch]$SkipPrecompile,
+    [ValidateRange(1,64)][int]$PrecompileJobs = 8
 )
 
 $ErrorActionPreference = 'Stop'
@@ -57,6 +59,9 @@ $prNumbers = @(
     432, 521                      # Tiled shadow translation, then replacement shader fixes
     # 1142, 1416, 1601, 1418      # Experimental HDR fixes, disabled after the visual regression
 )
+
+# Measured performance candidates, appended after the original stack.
+$performancePrs = @(1964, 1965, 1966, 1926, 1874, 1983, 1959)
 
 # Always fetch current upstream main and every selected PR head; no pinned PR fallback.
 
@@ -2478,6 +2483,63 @@ pub(super) fn precompile_flush(limit: Duration) -> bool {
     }
 }
 
+
+function Invoke-InstalledPrecompile {
+    param([string]$Exe, [string]$Root, [int]$Jobs)
+    $help = @(& $Exe --help)
+    if ($LASTEXITCODE -ne 0) { throw 'Could not inspect installed larp CLI.' }
+    if (-not ($help -match '^\s+precompile\s')) {
+        Write-Host 'Offline precompile command unavailable; skipping.'
+        return
+    }
+    if (Get-Process -Name 'larp' -ErrorAction SilentlyContinue) {
+        throw 'Close LARP before offline precompile.'
+    }
+    $gameFile = Join-Path $Root 'game-dir.txt'
+    if (-not (Test-Path -LiteralPath $gameFile -PathType Leaf)) { throw "Missing $gameFile" }
+    $titleDir = (Get-Content -LiteralPath $gameFile -Encoding UTF8 -TotalCount 1).Trim()
+    if (-not (Test-Path -LiteralPath (Join-Path $titleDir 'game_scarlett_master.exe') -PathType Leaf)) {
+        throw "Invalid game directory in $gameFile"
+    }
+    $archives = @(Get-ChildItem -LiteralPath $titleDir -Recurse -File -Filter 'shaders.rpf' -ErrorAction Stop)
+    if ($archives.Count -eq 0) { Write-Warning 'No shaders.rpf found; precompiling recorded pipelines only.' }
+    $saved = @{}
+    foreach ($entry in Get-ChildItem env:LARP_*) { $saved[$entry.Name] = $entry.Value }
+    Push-Location -LiteralPath $Root
+    try {
+        # Use the normal launcher cache/model paths without executing launch.ps1.
+        Get-ChildItem env:LARP_* | ForEach-Object { Remove-Item "env:$($_.Name)" }
+        $env:LARP_GAME_DIR = $titleDir
+        $env:LARP_CACHE_DIR = Join-Path $Root 'cache'
+        $env:LARP_DATA_DIR = Join-Path $Root 'data'
+        $env:LARP_DLSS_PATH = Join-Path (Split-Path -Parent $Exe) 'dlss'
+        $env:LARP_FSR_PATH = Join-Path (Split-Path -Parent $Exe) 'fsr'
+        if ($saved.ContainsKey('LARP_PIPELINE_CACHE_DIR')) {
+            $env:LARP_PIPELINE_CACHE_DIR = $saved['LARP_PIPELINE_CACHE_DIR']
+        }
+        $logDir = Join-Path $Root 'logs'
+        New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+        $log = Join-Path $logDir 'precompile.log'
+        $arguments = @('precompile', '--if-needed', '--jobs', "$Jobs")
+        $arguments += @($archives | ForEach-Object { $_.FullName })
+        Write-Host "Offline shader/pipeline precompile ($Jobs workers); log: $log"
+        $previous = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            & $Exe @arguments 2>&1 | ForEach-Object { "$_" } | Tee-Object -LiteralPath $log
+            $code = $LASTEXITCODE
+        } finally { $ErrorActionPreference = $previous }
+        if ($code -ne 0) { throw "Offline precompile exited $code. See $log" }
+        if (Select-String -LiteralPath $log -Pattern 'precompile: incomplete|precompile: no selected pipeline recipes' -Quiet) {
+            Write-Warning "Offline precompile incomplete or catalog empty. See $log; rerun after gameplay creates recipes."
+        } else { Write-Host 'Offline precompile finished. See summary for compiled/cached/failed counts.' }
+    } finally {
+        Get-ChildItem env:LARP_* | ForEach-Object { Remove-Item "env:$($_.Name)" }
+        foreach ($name in $saved.Keys) { [Environment]::SetEnvironmentVariable($name, $saved[$name], 'Process') }
+        Pop-Location
+    }
+}
+
 function Assert-StrippedWindowsExe {
     param([string]$Path, [switch]$RemoveCodeView)
 
@@ -2666,7 +2728,7 @@ try {
 
         # Fetch main and every PR together so a failed fetch cannot mix generations.
         $refspecs = @("+refs/heads/main:${mainRef}")
-        $refspecs += foreach ($prNumber in $prNumbers) {
+        $refspecs += foreach ($prNumber in ($prNumbers + $performancePrs)) {
             $remoteRef = "refs/pull/$prNumber/head"
             "+${remoteRef}:refs/remotes/origin/pr/$prNumber"
         }
@@ -2853,6 +2915,30 @@ try {
         . (Join-Path $PSScriptRoot 'Apply-SelectedForkPorts.ps1')
         Invoke-SelectedForkPorts -GitIdentity $gitIdentity -MigrationRoot $PSScriptRoot
 
+        foreach ($prNumber in $performancePrs) {
+            $prCommit = Invoke-Checked git @('rev-parse', "refs/remotes/origin/pr/$prNumber")
+            Write-Host "Applying PR #$prNumber at $prCommit"
+            $message = "Apply LARP PR #$prNumber"
+            try {
+                Invoke-Checked git ($gitIdentity + @('merge', '--no-edit', '--no-ff', '-m', $message, $prCommit))
+            } catch {
+                $mergeError = $_
+                $mergeHead = Invoke-Checked git @('rev-parse', '--git-path', 'MERGE_HEAD')
+                if (-not (Test-Path -LiteralPath $mergeHead)) { throw }
+                try {
+                    if (-not (Resolve-KnownPrMerge -PrNumber $prNumber)) { throw $mergeError }
+                    Invoke-Checked git ($gitIdentity + @('commit', '-m', $message))
+                } catch {
+                    $resolutionError = $_
+                    Write-Host "Unresolved PR #$prNumber; index stages and conflict diff follow:"
+                    & git ls-files -u
+                    & git diff --cc --no-ext-diff
+                    Invoke-Checked git @('merge', '--abort')
+                    throw "Could not apply PR #$prNumber to the custom stack. No build or install was attempted. $resolutionError"
+                }
+            }
+        }
+
         $commit = Invoke-Checked git @('rev-parse', 'HEAD')
         $shortCommit = $commit.Substring(0, 7)
         if ($PatchOnly) {
@@ -2978,6 +3064,10 @@ try {
     Write-Host "Installed $shortCommit to $bin"
     Write-Host "SHA-256 $hash"
     Write-Host "Rollback copy: $backup"
+    if (-not $SkipPrecompile) {
+        try { Invoke-InstalledPrecompile -Exe $installedExe -Root $GameRoot -Jobs $PrecompileJobs }
+        catch { Write-Warning "Build installed successfully, but offline precompile failed: $_. Existing rollback: $backup" }
+    } else { Write-Host 'Offline precompile skipped by request.' }
 } finally {
     $lock.Dispose()
 }
