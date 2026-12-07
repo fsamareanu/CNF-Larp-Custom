@@ -61,7 +61,7 @@ These instructions apply to the entire custom repository. Observe upstream AGENT
 
 - Act on instructions immediately; do not request routine confirmation to continue.
 - Retrieve and inspect current source, PR diffs and existing repository files yourself whenever tools permit. Do not ask the user to manually cherry-pick, reconstruct code or collect information already accessible through GitHub.
-- Use GitHub as the delivery mechanism. Commit and push project files to the custom repository; do not distribute replacement ZIPs or scripts unless explicitly requested.
+- Automatically commit validated Codex changes and push them to `origin/main` without asking for routine confirmation. Verify that every push succeeds, check the remote ref against the intended commit, and report the resulting GitHub commit SHA. Never force-push or commit unrelated user changes, credentials, game files, binaries or build output. Use GitHub as the delivery mechanism unless the user requests replacement ZIPs or scripts.
 - Do not claim an operation, test, clone, push or build succeeded unless it actually succeeded. Clearly report tool limitations, incomplete validation and relevant assumptions.
 - The user's Windows PC is currently the agreed environment for full patch-stack and compilation testing when local execution is unavailable. This is not permission to label untested candidates as validated.
 - Keep responses focused on the fix, commit, validation status and the next necessary command.
