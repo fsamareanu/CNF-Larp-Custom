@@ -1333,6 +1333,18 @@ try {
             $attempt = Save-LarpBuildAttempt -Path $attemptFile -MainCommit $mainCommit -PrNumbers ($prNumbers + $performancePrs) -DilihCommits $dilihCommits -Fork205Head $fork205Head -ExtraForkPrs $extraForkPrs -ExtraForkCommits $extraForkCommits
         }
         $audit = $null
+        . (Join-Path $PSScriptRoot 'resolver\BuildSummary.ps1')
+        $previous = Get-LarpPreviousValidatedManifest $SourceRoot
+        Write-Host "[LARP summary context] Previous upstream: $($previous.upstream.commit) | Current upstream: $mainCommit"
+        Write-Host "[LARP summary context] Custom updater: $(Invoke-Checked git @('-C',(Split-Path -Parent $PSScriptRoot),'rev-parse','HEAD'))"
+        $performanceRecord = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'performance-candidates.json') -Raw | ConvertFrom-Json
+        $discovery = $performanceRecord.latest_discovery
+        if ($discovery.summary) { Write-Host "[LARP summary context] Performance discovery: $($discovery.summary)" }
+        foreach ($candidate in $discovery.recommendations) {
+            $reviewed = ($performanceRecord.candidates | Where-Object url -ceq $candidate.url).revisions |
+                Where-Object sha -ceq $candidate.sha | Select-Object -First 1
+            Write-Host "[LARP summary context] Approval pending: $($candidate.url) at $($candidate.sha). $($reviewed.benefit) Evidence [$($reviewed.evidence.kind)]: $($reviewed.evidence.summary)"
+        }
         if ($attempt.audit_required -or $AuditOnly -or $AuditReview) {
             Enter-LarpBuildStage 'Audit selected integrations against pinned upstream'
             $auditDir = Join-Path $SourceRoot 'target\larp-integration-audits'
@@ -1347,7 +1359,7 @@ try {
             if ($AuditReview -or $audit.status -cne 'REVIEWED') {
                 Complete-LarpIntegrationAudit -Audit $audit -ReviewPath $AuditReview -OutputPath $auditPath
             }
-            foreach ($item in $audit.integrations) { Write-Host "Audit $($item.id): $($item.classification) [$($item.action)]" }
+            foreach ($item in $audit.integrations) { Write-Host "[LARP summary context] Audit $($item.id): $($item.classification) [$($item.action)] $($item.head)" }
         }
         Invoke-Checked git @('switch', '--detach', $mainCommit)
         Write-Host "Main commit: $mainCommit"
@@ -1600,6 +1612,17 @@ fn submit(queue: &GuestObject, list: &GuestObject) {
         Invoke-LarpMaintenanceSourceUpdates -GitIdentity $gitIdentity -MigrationRoot $PSScriptRoot
         $commit = Invoke-Checked git @('rev-parse', 'HEAD')
         $shortCommit = $commit.Substring(0, 7)
+        Write-Host "[LARP summary context] Source: $commit | Tree: $(Invoke-Checked git @('rev-parse','HEAD^{tree}'))"
+        Enter-LarpBuildStage 'Record runtime configuration audit evidence'
+        $sample = Join-Path $PSScriptRoot 'samples\launch.ps1'
+        $sampleTokens = $sampleErrors = $null
+        $null = [System.Management.Automation.Language.Parser]::ParseFile($sample,[ref]$sampleTokens,[ref]$sampleErrors)
+        if ($sampleErrors) { throw "Sample launcher syntax failed: $($sampleErrors -join ' | ')" }
+        $summaryEvidence = Get-LarpRuntimeConfigEvidence $SourceRoot $commit (Split-Path -Parent $PSScriptRoot) $previous
+        $summaryEvidence.recommendations = @(Get-LarpRuntimeRecommendations $PSScriptRoot)
+        foreach ($line in ($summaryEvidence.configuration + $summaryEvidence.samples + $summaryEvidence.recommendations)) {
+            Write-Host "[LARP summary context] $line"
+        }
         if ($PatchOnly) {
             Write-Host "Verified and applied the custom PRs, DLSS RR patch, and DropItLikeItsHot fixes at $commit"
             Write-Host "Source checkout: $SourceRoot"
@@ -1662,7 +1685,8 @@ fn submit(queue: &GuestObject, list: &GuestObject) {
             -UpstreamCommit $mainCommit -OriginalPrs $prNumbers -PerformancePrs $performancePrs `
             -DilihCommits $dilihCommits -Fork205Head $fork205Head -ExtraForkPrs $extraForkPrs `
             -ExtraForkCommits $extraForkCommits -Target $target -CargoArguments $releaseCargoArguments `
-            -BuiltExe $builtExe -BuiltShaders $builtShaders -AttemptId $attempt.id -Validation $validation -IntegrationAudit $audit
+            -BuiltExe $builtExe -BuiltShaders $builtShaders -AttemptId $attempt.id -Validation $validation -IntegrationAudit $audit `
+            -Previous $previous -SummaryEvidence $summaryEvidence
     } finally {
         Pop-Location
     }

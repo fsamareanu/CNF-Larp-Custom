@@ -78,6 +78,8 @@ gc D:\work\larp-updater-source-custom\build\logs\latest-build.log -Tail 50 -Wait
 
 Press Ctrl+C to stop monitoring without interrupting the build.
 
+Read `build-summary.txt` beside the manifest in the validated snapshot folder. Failed execution summaries stay beside their timestamped run logs. Use the runtime configuration audit to review default behavior and optional sample switches before changing any installed setting. [Build summaries](migration/README.md#build-summaries) · [Runtime configuration audit](migration/Runtime-Configuration.md)
+
 ## 6. Important project files
 
 | File | Purpose |

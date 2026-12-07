@@ -1,0 +1,34 @@
+# Runtime configuration audit
+
+Reviewed the integrated source `da077bd4f00dd57a4bb3f1d7a330690d910f05d1` against the preceding validated source `e3b07f832e8426133dc32516c90bb5a80467ba14`, the [sample launcher](samples/launch.ps1) and [sample options](samples/options.ini). The [custom environment appendix](Environment-Variables.md) is a separate input to historical source replay. This audit and the sample comments document newer behavior without changing the historical source trees.
+
+## Reference profile
+
+- RTX 4090 and i9-13900K: retain the approved HDR, Streamline, external MFG, DirectStorage staging, wait, lookahead, residency, audio and CPU settings from the sample. Keep the 30 FPS base cap and default streaming budget. The sample explicitly retains `LARP_BG_CORES=free`.
+- Leave `LARP_SHADER_OPT`, `LARP_ASYNC_SUBMIT`, `LARP_EARLY_COPY_FLUSH` and `LARP_SHADER_REPLACE` implicit. The default shader mask includes native FP16. The runtime handles GPU and CPU capability checks.
+- Leave quad prewarm, PIX and GPU timing unset for normal play. Change one diagnostic switch at a time. GPU timing and PIX forwarding can affect submission timing, so use ordinary settings for comparative gameplay benchmarks.
+
+## Integrated performance changes
+
+| Integration | Enablement and trade-off |
+| --- | --- |
+| #1025 | Always enabled. Resource refresh uses scoped eviction and fewer allocations. There is no launcher, CLI or F10 switch. Windows gameplay gains remain unmeasured. |
+| #759 | Enabled by default on hosts that report native SM 6.2 16-bit operations through D3D12 OPTIONS4, for eligible shader operations. Unsupported hardware and operations use the existing lowering path. `LARP_SHADER_OPT` accepts a trimmed unsigned decimal or `0x` hexadecimal mask. Unset or invalid input uses `1151` (`0x47f`). Bit `1024` enables native FP16. An explicit mask of `1024` alone disables the other default bits. For a controlled FP16 comparison, `127` preserves those other bits and clears FP16. Shader cache identity includes the mask and host capability, so a comparison can incur cold shader or PSO work. |
+| #2264 | Runtime detection selects AVX2 and FMA on supported x86-64 CPUs, including the i9-13900K. Otherwise the same DSP uses the scalar path. No switch is needed. The optimization affects active convolution, so its microbenchmark is not an FPS prediction. |
+
+## New and modified upstream controls
+
+| Control | Source-verified behavior |
+| --- | --- |
+| `LARP_QUAD_PREWARM` | Off by default. Only trimmed `1` enables it. Prewarms eligible depth-tested triangle quad variants in startup and world-load paths. More variants can increase compile work, RAM and Windows commit. Residency is subject to the existing headroom guard. It can reduce first-use fallback or draw-thread waits with `LARP_QUAD_VARIANT_WAIT=1`. |
+| `LARP_GPU_TIMING` | Off by default. On disables late submission even in release builds, which also bypasses the async worker. Diagnostics builds additionally time individual lists. Explicit off words now preserve late submission. Useful for isolating a queue fault. |
+| `LARP_PIX` | Off by default. On requests the installed Microsoft PIX capture DLLs before device creation. GPU capture uses a separate compiled PSO cache scope. Leave off for normal runs. |
+| `LARP_PIX_MARKERS` | Unset, empty or invalid input follows automatic mode. Auto forwards when PIX is attached. `1`, `on`, `true`, `yes` force forwarding. `log` logs names without forwarding, `all` logs and forwards, and `0`, `off`, `false`, `no` disable markers even when attached. Case and surrounding whitespace are ignored. Queue forwarding waits for earlier async operations before emitting a marker. |
+| `LARP_ASYNC_SUBMIT`, `LARP_EARLY_COPY_FLUSH` | Default on. Each independently accepts trimmed `0` or `off` to disable. The async FIFO worker additionally requires late submission. Early copy-fence signaling is a separate control. |
+| `LARP_SHADER_REPLACE` | Default uses the installed replacement folder. A trimmed nonempty path selects another folder. `0`, `off` or `none` disables replacements and uses translated shaders for diagnosis. A different folder or disabling replacements can change visuals and performance. |
+| `LARP_D3D12_DRED`, `LARP_NAME_OBJECTS`, `LARP_CAPTURE_WORLD`, `LARP_DUMP_TARGETS`, `LARP_RT_WHOLE` | These now honor explicit off words. DRED also enables object naming. Use `1` for DRED; the old `markers` value is now an unrecognized on value and warns. World captures require `LARP_CAPTURE`; render-target dumping additionally requires the diagnostics build and capture frame selection. Whole RT buffers are a capture workaround on tiled-resource hosts and can change memory use. |
+| `LARP_ALLOW_NO_RT` | Off by default. Hosts without DXR normally stop during device setup. `1` permits an unsupported diagnostic run without host ray tracing and can stall or crash in 3D scenes. DXR 1.0 is accepted with a warning and runs without host ray tracing. |
+| `LARP_BG_CORES` | Auto selects strictly lower-efficiency-class cores when the allowed topology has at least ten P-threads and two E-threads. `free`, `0` and `off` disable this isolation. The sample already sets `free`. This placement applies to selected background workers, including DirectStorage, and is separate from XMA priority. |
+| `nv-profile --remove` | Now rejects `--mb` and `--exe` in the same invocation. The launcher's `run`, `--execute`, `--console` and `--stream-budget` use is unchanged. The sample options remain `frame_rate = 30` and `stream_budget = default`. |
+
+For controls backed by the shared on/off parser, `1`, `on`, `true` and `yes` turn them on. Unset, empty, `0`, `off`, `false` and `no` turn them off. Other nonempty values warn and turn the control on. Use the table's specific value rules for controls with their own parsers.

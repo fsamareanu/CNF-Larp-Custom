@@ -93,6 +93,7 @@ $env:LARP_PSO_LOOKAHEAD = '1'          # Replay likely first-use graphics pipeli
 $env:LARP_KEEP_DRAWN_PIPELINES = '0'   # Disable default retention of previously drawn graphics pipelines.
 # $env:LARP_KEEP_GRAPHICS_PIPELINES = '1' # Retain all warmed graphics PSOs; 64 GB+ RAM and ample commit only.
 # $env:LARP_QUAD_VARIANT_WAIT = '1'      # Wait for quad-mask variant instead of drawing with base pipeline.
+# $env:LARP_QUAD_PREWARM = '1'           # Prewarm extra quad variants at startup and world load, using more RAM and commit.
 
 # Texture streaming / VRAM.
 # $env:LARP_KEPT_MIPS_MB = '512'         # Override unused texture mip cache ceiling in MiB; 0 disables cache.
@@ -105,7 +106,14 @@ $env:LARP_KEEP_DRAWN_PIPELINES = '0'   # Disable default retention of previously
 $env:LARP_REFLEX_SLEEP = '0'          # Skip pre-tick Reflex sleep; may increase input latency.
 
 # Diagnostics (leave commented for normal performance testing).
-# $env:LARP_D3D12_DRED = '1'             # Collect device-removal diagnostics; markers adds per-draw overhead.
+# $env:LARP_ASYNC_SUBMIT = '0'           # Use synchronous CPU submission for a queue comparison.
+# $env:LARP_EARLY_COPY_FLUSH = '0'       # Disable early copy-fence signals independently of async submission.
+# $env:LARP_GPU_TIMING = '1'             # Serialize GPU submissions to isolate late-submission issues.
+# $env:LARP_PIX = '1'                    # Load installed Microsoft PIX capture DLLs before device creation.
+# $env:LARP_PIX_MARKERS = 'log'          # Log decoded markers. Use all to also forward or 0 to disable.
+# $env:LARP_SHADER_REPLACE = '0'         # Use translated shaders to isolate a replacement-shader issue.
+# $env:LARP_SHADER_OPT = '127'           # Diagnose native FP16 by clearing bit 1024 and keeping the other default bits.
+# $env:LARP_D3D12_DRED = '1'             # Collect device-removal details and enable object naming.
 # $env:LARP_DLSS_LOG = '1'               # Include NVIDIA NGX messages in play.log.
 
 # Optional: force DLSS Ray Reconstruction instead of selecting it in F10.

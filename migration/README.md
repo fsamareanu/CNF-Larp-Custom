@@ -299,6 +299,12 @@ For every report row, inspect the actual upstream implementation and tests in th
 
 Resume with `Rebuild.ps1 -Resume -AuditReview <review.json> -PatchOnly`, then `Rebuild.ps1 -Resume -BuildOnly -RunTests`. The resumed build verifies the same inputs, applies the recorded actions and checks the required regression names against passing test output before publication. Preserve original patch archives and edit the documented inventory and reviewed resolver rules together with any retirement. Schema-2 manifests record effective decisions and their evidence. Historical pinned attempts without an audit remain reproducible and are identified as historical in the manifest.
 
+## Build summaries
+
+The updater writes `build/target/larp-snapshots/<snapshot-id>/build-summary.txt` in UTF-8 during artifact validation and stores the same bytes on the `snapshots/build/<snapshot-id>` branch alongside `build.lock.json`. It includes build and source identity, comparison with the previous locally validated snapshot, integration decisions, performance findings and pending approvals, conflicts and adaptations, source and sample configuration changes, hardware recommendations, compilation and regression results, warnings, artifact hashes and sizes, and remaining validation.
+
+Each logged run also gets `build/logs/runs/<run-id>-build-summary.txt` alongside its execution log. Failures retain their stage, available evidence, diagnostics and blocker. Audit and patch-only runs report completion separately from validation. Deployment and rollback keep their own receipt, operation summary and verification log against the original snapshot ID. Historical published branches stay immutable. [Backfilled summary for the deployed snapshot](summaries/20261207-113004-808-da077bd4f00d-build-summary.txt)
+
 ## Deployment, regression tests and runtime configuration
 
 The standalone deployer installed snapshot `20261207-113004-808-da077bd4f00d` on 2026-12-07. The executable SHA-256 was `36E4CFCEC46CA27AE87B6AD9E7911E0FD5EE62CBB9AE5EC38AC41BD499DBB0F6`. All 249 installed shader hashes matched the published manifest. The executable and shaders in `backups/20261207-153512-112-deploy-da077bd4f00d` matched the previous deployment manifest, and the backup contains the rollback receipt. The launcher and options retained their original checksums. Standalone deployment left caches alone, and the game was left closed.
@@ -308,6 +314,8 @@ The standalone deployer installed snapshot `20261207-113004-808-da077bd4f00d` on
 BuildOnly runs the locked workspace tests and 15 supplemental D3D12/DXC invocations, including the cross-queue regression with default and synchronous submission. They use isolated caches under `build/target/larp-validation` and their detailed logs remain there. The manifest records counts, warnings, exit codes and durations. A registered test failure or zero-test run blocks publication.
 
 The integrated environment reference includes the [custom environment-variable appendix](Environment-Variables.md). The two overlay test fixtures now use private Rust visibility to match their test-only callers.
+
+Every fresh build and integration change requires a source audit of launcher variables, CLI switches and runtime settings before the final compile. Compare the previous validated source and both samples, document semantic changes and keep default-enabled controls implicit. [Runtime configuration audit and RTX 4090/i9-13900K reference profile](Runtime-Configuration.md)
 
 ## Resolver maintainability
 

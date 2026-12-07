@@ -47,7 +47,7 @@ function Open-LarpLogDestination {
     param($Log, [string]$SourceRoot)
     # The generated logs must not appear as local source changes.
     $excludePath = Join-Path $SourceRoot '.git\info\exclude'
-    $rules = @('/logs/latest-build.log', '/logs/runs/*.log', '/logs/attempts/*.log')
+    $rules = @('/logs/latest-build.log', '/logs/runs/*.log', '/logs/runs/*-build-summary.txt', '/logs/attempts/*.log')
     $currentRules = if ([IO.File]::Exists($excludePath)) { [IO.File]::ReadAllLines($excludePath) } else { @() }
     $missing = @($rules | Where-Object { $_ -cnotin $currentRules })
     if ($missing.Count) {
@@ -87,6 +87,9 @@ function Set-LarpLogAttempt {
 
 function Invoke-LarpBuildLogging {
     param([string]$ScriptPath, [System.Collections.IDictionary]$Parameters, [string]$SourceRoot, [switch]$Resume)
+    $workerPath = $MyInvocation.MyCommand.ScriptBlock.File
+    . (Join-Path (Split-Path -Parent $workerPath) 'BuildSummary.ps1')
+    $started = [DateTime]::UtcNow
     if ([string]::IsNullOrWhiteSpace($SourceRoot)) { $SourceRoot = 'D:\work\larp-updater-source-custom\build' }
     $source = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($SourceRoot)
     $gitDir = Join-Path $source '.git'
@@ -104,10 +107,19 @@ function Invoke-LarpBuildLogging {
     try {
         $lock = [IO.FileStream]::new($lockPath, 'OpenOrCreate', 'ReadWrite', 'None', 4096, 'DeleteOnClose')
     } catch {
-        throw "Cannot acquire the build log lock for $source : $($_.Exception.Message)"
+        $reason = "Cannot acquire the build log lock for $source : $($_.Exception.Message)"
+        $runs = Join-Path $source 'logs\runs'
+        if (-not [IO.Directory]::Exists($runs)) { $runs = [IO.Path]::GetTempPath() }
+        $failureLog = Join-Path $runs "$run.log"
+        [IO.File]::WriteAllText($failureLog, "$($started.ToString('o')) [Workflow startup] [stderr] $reason", $utf8)
+        Write-LarpRunSummary -Path (Join-Path $runs "$run-build-summary.txt") -Detail $failureLog -Run $run -Started $started `
+            -Elapsed ([DateTime]::UtcNow - $started) -ExitCode 1 -Stage 'Workflow startup' -Script (Split-Path -Leaf $ScriptPath)
+        throw $reason
     }
 
     $process = $null
+    $attemptId = $snapshotSummary = ''
+    $summaryContext = [Collections.Generic.List[string]]::new()
     $timer = [Diagnostics.Stopwatch]::StartNew()
     $stageTimer = [Diagnostics.Stopwatch]::StartNew()
     $exitCode = 1
@@ -120,7 +132,7 @@ function Invoke-LarpBuildLogging {
                 if ([IO.File]::Exists($savedPath)) {
                     try { $saved = Get-Content -LiteralPath $savedPath -Raw | ConvertFrom-Json -ErrorAction Stop }
                     catch { $saved = $null }
-                    if ($saved) { Set-LarpLogAttempt $log $saved.id }
+                    if ($saved) { $attemptId = $saved.id; Set-LarpLogAttempt $log $attemptId }
                 }
             }
         } else {
@@ -147,7 +159,6 @@ function Invoke-LarpBuildLogging {
         $hostName = if ($PSVersionTable.PSEdition -eq 'Desktop') { 'powershell.exe' } else { 'pwsh.exe' }
         $start = [Diagnostics.ProcessStartInfo]::new((Join-Path $PSHOME $hostName))
         # Windows PowerShell serializes host messages to stderr with -EncodedCommand.
-        $workerPath = $MyInvocation.MyCommand.ScriptBlock.File
         $start.Arguments = '-NoProfile -NonInteractive -File "' + $workerPath + '" -WorkerRequest ' + $encodedRequest
         $start.WorkingDirectory = $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.Path
         $start.UseShellExecute = $false
@@ -156,6 +167,8 @@ function Invoke-LarpBuildLogging {
         $start.RedirectStandardError = $true
         $start.StandardOutputEncoding = $utf8
         $start.StandardErrorEncoding = $utf8
+        $start.EnvironmentVariables['LARP_RUN_STARTED_UTC'] = $started.ToString('o')
+        $start.EnvironmentVariables['LARP_RUN_LOG'] = Join-Path $source "logs\runs\$run.log"
         $process = [Diagnostics.Process]::Start($start)
         $readers = @{ stdout = $process.StandardOutput; stderr = $process.StandardError }
         $pending = @{ stdout = $readers.stdout.ReadLineAsync(); stderr = $readers.stderr.ReadLineAsync() }
@@ -182,7 +195,12 @@ function Invoke-LarpBuildLogging {
                 Write-LarpLogRecord $log 'stage begin' $next
             } else {
                 if ($stream -eq 'stdout' -and $line -match '^(?:Pinned build attempt|Resuming locked attempt) (\d{8}-\d{6}-\d{3})\b') {
-                    Set-LarpLogAttempt $log $Matches[1]
+                    $attemptId = $Matches[1]
+                    Set-LarpLogAttempt $log $attemptId
+                } elseif ($stream -eq 'stdout' -and $line.StartsWith('[LARP summary context] ')) {
+                    $summaryContext.Add($line.Substring('[LARP summary context] '.Length))
+                } elseif ($stream -eq 'stdout' -and $line.StartsWith('[LARP snapshot summary] ')) {
+                    $snapshotSummary = $line.Substring('[LARP snapshot summary] '.Length)
                 }
                 Write-LarpLogRecord $log $stream $line
             }
@@ -206,6 +224,14 @@ function Invoke-LarpBuildLogging {
             }
             Write-LarpLogRecord $log 'stage end' "duration=$($stageTimer.Elapsed) | exit=$exitCode"
             Write-LarpLogRecord $log 'run end' "run=$run | duration=$($timer.Elapsed) | exit=$exitCode"
+            $detail = if ($log.DetailPath) { $log.DetailPath } else { $log.BootstrapPath }
+            if ($detail) {
+                $summary = Join-Path (Split-Path -Parent $detail) ([IO.Path]::GetFileNameWithoutExtension($detail) + '-build-summary.txt')
+                Write-LarpRunSummary -Path $summary -Detail $detail -Run $run -Started $started -Elapsed $timer.Elapsed `
+                    -ExitCode $exitCode -Stage $log.Stage -AttemptId $attemptId -Script (Split-Path -Leaf $ScriptPath) `
+                    -SnapshotSummary $snapshotSummary -Context $summaryContext.ToArray()
+                Write-Host "Run summary: $summary"
+            }
         } finally {
             foreach ($writer in @($log.Archive, $log.Detail, $log.Latest)) {
                 if ($writer) { $writer.Dispose() }

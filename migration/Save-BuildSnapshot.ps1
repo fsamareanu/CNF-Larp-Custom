@@ -1,11 +1,13 @@
 #Requires -Version 5.1
+. (Join-Path $PSScriptRoot 'resolver\BuildSummary.ps1')
 function Save-LarpBuildSnapshot {
     param(
         [string]$MigrationRoot, [string]$SourceRoot, [string]$SourceCommit,
         [string]$UpstreamCommit, [int[]]$OriginalPrs, [int[]]$PerformancePrs,
         [string[]]$DilihCommits, [string]$Fork205Head, [hashtable]$ExtraForkPrs,
         [string[]]$ExtraForkCommits, [string]$Target, [string[]]$CargoArguments,
-        [string]$BuiltExe, [string]$BuiltShaders, [string]$AttemptId, $Validation, $IntegrationAudit
+        [string]$BuiltExe, [string]$BuiltShaders, [string]$AttemptId, $Validation, $IntegrationAudit,
+        $Previous, [hashtable]$SummaryEvidence = @{}
     )
     $remote = 'https://github.com/fsamareanu/CNF-Larp-Custom.git'
     $updaterRoot = Split-Path -Parent $MigrationRoot
@@ -68,6 +70,31 @@ function Save-LarpBuildSnapshot {
     Copy-Item -LiteralPath $BuiltShaders -Destination $retainedShaders -Recurse
     Assert-LarpArtifactInventory (Get-LarpArtifactInventory $retainedExe $retainedShaders) $outputs $artifacts
     $manifestPath = Join-Path $localDir 'build.lock.json'
+    $summaryPath = Join-Path $localDir 'build-summary.txt'
+    $SummaryEvidence.executable_size = (Get-Item -LiteralPath $retainedExe).Length
+    $SummaryEvidence.duration = if ($env:LARP_RUN_STARTED_UTC) {
+        "$([DateTimeOffset]::UtcNow - [DateTimeOffset]::Parse($env:LARP_RUN_STARTED_UTC)) through artifact validation"
+    } else { 'See compilation and test durations below.' }
+    $baseline = $UpstreamCommit
+    if ($Previous.source.commit) {
+        Invoke-LarpLoggedCommand git @('-C',$SourceRoot,'cat-file','-e',"$($Previous.source.commit)^{commit}")
+        if ($LASTEXITCODE -eq 0) { $baseline = $Previous.source.commit }
+    }
+    $base = "$baseline..$SourceCommit"
+    $SummaryEvidence.adaptations = @(Invoke-Checked git @('-C',$SourceRoot,'log','--first-parent','--format=%h %s',$base))
+    if ($Previous.updater.commit) {
+        Invoke-LarpLoggedCommand git @('-C',$updaterRoot,'cat-file','-e',"$($Previous.updater.commit)^{commit}")
+        if ($LASTEXITCODE -eq 0) {
+            $SummaryEvidence.adaptations += 'Updater and resolver changes:'
+            $SummaryEvidence.adaptations += @(Invoke-Checked git @('-C',$updaterRoot,'log','--format=%h %s',
+                "$($Previous.updater.commit)..$updaterCommit",'--','migration/resolver','migration/ports','migration/Update-Larp-Custom-DLSS-RR.ps1'))
+        }
+    }
+    $catalog = Get-Content -LiteralPath (Join-Path $MigrationRoot 'performance-candidates.json') -Raw | ConvertFrom-Json
+    $attemptLog = if ($AttemptId -match '^\d{8}-\d{6}-\d{3}$') { Join-Path $SourceRoot "logs\attempts\$AttemptId.log" }
+    $events = @(Get-LarpSummaryLines @($attemptLog,$env:LARP_RUN_LOG))
+    Write-LarpSnapshotSummary -Path $summaryPath -Manifest $manifest -Previous $Previous -Evidence $SummaryEvidence -Discovery $catalog -Events $events
+    $manifest.summary_sha256 = (Get-FileHash -LiteralPath $summaryPath -Algorithm SHA256).Hash
     [IO.File]::WriteAllText($manifestPath, ($manifest | ConvertTo-Json -Depth 24), [Text.UTF8Encoding]::new($false))
     # Separate index: never change the compiled source's index or tree.
     $identity = @('-c', 'user.name=LARP Custom Updater', '-c', 'user.email=larp-custom@localhost', '-c', 'commit.gpgsign=false')
@@ -78,6 +105,8 @@ function Save-LarpBuildSnapshot {
         $blob = (Invoke-Checked git @('-C', $SourceRoot, 'hash-object', '-w', '--', $manifestPath)).Trim()
         Invoke-Checked git @('-C', $SourceRoot, 'read-tree', '--empty') | Out-Host
         Invoke-Checked git @('-C', $SourceRoot, 'update-index', '--add', '--cacheinfo', "100644,$blob,build.lock.json") | Out-Host
+        $summaryBlob = (Invoke-Checked git @('-C', $SourceRoot, 'hash-object', '-w', '--', $summaryPath)).Trim()
+        Invoke-Checked git @('-C', $SourceRoot, 'update-index', '--add', '--cacheinfo', "100644,$summaryBlob,build-summary.txt") | Out-Host
         $metadataTree = (Invoke-Checked git @('-C', $SourceRoot, 'write-tree')).Trim()
         $metadataCommit = (Invoke-Checked git (@('-C', $SourceRoot) + $identity + @('commit-tree', $metadataTree, '-p', $SourceCommit, '-m', "Build snapshot $id"))).Trim()
     } finally {
@@ -97,6 +126,7 @@ function Save-LarpBuildSnapshot {
             throw 'Published snapshot refs did not match the verified commits.'
         }
         Write-Host "Snapshot published: $id"
+        Write-Host "[LARP snapshot summary] $summaryPath"
         Write-Host "https://github.com/fsamareanu/CNF-Larp-Custom/tree/snapshots/build/$id"
     } catch {
         Write-Warning "Compilation succeeded; snapshot publication failed. Local manifest: $manifestPath"

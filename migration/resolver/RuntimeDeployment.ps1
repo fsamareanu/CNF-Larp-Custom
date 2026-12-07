@@ -72,6 +72,7 @@ function Invoke-LarpRuntimeSwap {
         [string]$RestoredFrom = ''
     )
     Assert-LarpClosed
+    Write-Host "[LARP summary context] Operation: $Operation | Immutable build snapshot: $SnapshotId | Attempt: $AttemptId"
     Enter-LarpBuildStage "Verify inputs for $Operation"
     Assert-LarpArtifactInventory (Get-LarpArtifactInventory $Exe $Shaders) $Expected $Exe
     $bin = Join-Path $GameRoot 'bin'
@@ -132,4 +133,5 @@ function Invoke-LarpRuntimeSwap {
     Remove-Item -LiteralPath $pending -ErrorAction SilentlyContinue
     Write-Host "Verified installed executable SHA-256 $($installed.larp_exe_sha256) and $($installed.shaders.Count) shader files."
     Write-Host "Verified rollback backup: $backup"
+    Write-Host "[LARP summary context] Verified operation receipt: $(Join-Path $backup 'deployment.json')"
 }

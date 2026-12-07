@@ -133,6 +133,8 @@ Builds run workspace and supplemental D3D12/DXC regression tests in isolated cac
 
 Every validated compilation automatically publishes a pair of branches to this repository, including `-BuildOnly` and `-SkipPrecompile` runs. `-PatchOnly` and unsuccessful builds do not publish. Git for Windows must be authenticated with write access. Publication is an atomic push, before deployment; a failed push stops deployment and leaves local recovery information under `build/target/larp-snapshots/<id>/` (run the command in `publish-command.txt` to retry).
 
+New build snapshot branches publish `build-summary.txt` alongside `build.lock.json`. A timestamped summary stays next to each local execution log, including failed runs. Read the summary for the integration decisions, configuration changes, validation results and remaining risks. [Build summary locations and historical backfill](migration/README.md#build-summaries)
+
 - `snapshots/source/<id>`: exact merged source commit and reachable Git history.
 - `snapshots/build/<id>`: `build.lock.json` includes source, input revisions, updater and toolchain provenance, integration audit, test outcomes, warnings, durations, validation status and artifact checksums. Previously published schema-1 snapshots remain readable.
 
