@@ -157,6 +157,49 @@ function Resolve-KnownPrMerge {
     Resolve-LarpDocumentationConflicts -ReviewedPatch $docPatch
     if (@(Invoke-Checked git @('ls-files', '--unmerged')).Count -eq 0) { return $true }
 
+    # PR 1534: independent test modules appended at EOF. Preserve clean merges.
+    if ($PrNumber -eq 1534) {
+        $path1534 = 'crates/larp-gpu/src/cardzones.rs'
+        $entries1534 = @(Invoke-Checked git @('ls-files', '--unmerged'))
+        $expected1534 = @'
+100644 5cf3ff738b8ba79fef948e9273045c1faff9efc2 1	crates/larp-gpu/src/cardzones.rs
+100644 17742e7b2856027515975a4cc73981f7e3a363b0 2	crates/larp-gpu/src/cardzones.rs
+100644 f96bef0a9b0039316acfd3a4d1bf1b40ea4c8769 3	crates/larp-gpu/src/cardzones.rs
+'@
+        $expectedLines1534 = @(($expected1534 -replace "`r`n", "`n") -split "`n")
+        if (($entries1534 -join "`n") -ceq ($expectedLines1534 -join "`n") -or
+            (Test-LarpReviewedConflictBodies -Expected $expectedLines1534 -Actual $entries1534)) {
+            $full1534 = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($path1534)
+            $raw1534 = [IO.File]::ReadAllText($full1534)
+            $lf1534 = $raw1534.Replace("`r`n", "`n")
+            $blocks1534 = [regex]::Matches($lf1534, '(?ms)^<<<<<<<[^\n]*\n(.*?)^=======[^\n]*\n(.*?)^>>>>>>>[^\n]*(?:\n|$)')
+            if ($blocks1534.Count -ne 1) { throw 'Unexpected PR 1534 conflict count.' }
+            $m1534 = $blocks1534[0]
+            $ours1534 = $m1534.Groups[1].Value
+            $theirs1534 = $m1534.Groups[2].Value
+            if (-not ($ours1534.StartsWith("mod name_tests {`n") -and
+                $ours1534.Contains('mod owner_landed_tests {') -and
+                $ours1534.TrimEnd().EndsWith('assert!(summed(name).is_none(), "{name}");' + "`n        }") -and
+                $theirs1534.StartsWith("mod tests {`n") -and
+                $theirs1534.Contains('fn return_spare_caps_retained_layers_at_max()') -and
+                $theirs1534.Contains('fn return_spare_bounds_retained_bytes_under_high_water_frame()') -and
+                $theirs1534.TrimEnd().EndsWith('assert_eq!(spare.bytes, 0);'))) { throw 'Unexpected PR 1534 test conflict.' }
+            if ($lf1534.Substring($m1534.Index + $m1534.Length) -notmatch '^\s*}\s*}\s*$') { throw 'Unexpected PR 1534 shared closing braces.' }
+            $replacement1534 = $ours1534 + "    }`n}`n`n#[cfg(test)]`n" + $theirs1534
+            $fixed1534 = $lf1534.Remove($m1534.Index, $m1534.Length).Insert($m1534.Index, $replacement1534)
+            foreach ($required1534 in @('struct SpareLayers', 'fn return_spare(', 'MAX_SPARE_BYTES', 'fn clear_marks(', 'return_spare(layers);', 'return_spare(done);')) {
+                if (-not $fixed1534.Contains($required1534)) { throw "PR 1534 lost required code: $required1534" }
+            }
+            if ($fixed1534 -match '(?m)^<<<<<<<|^=======|^>>>>>>>') { throw 'Conflict markers remain in PR 1534.' }
+            if ($raw1534.Contains("`r`n")) { $fixed1534 = $fixed1534.Replace("`n", "`r`n") }
+            [IO.File]::WriteAllText($full1534, $fixed1534, [Text.UTF8Encoding]::new($false))
+            Invoke-Checked git @('add', '--', $path1534) | Out-Host
+            Assert-LarpMergeResolved
+            Write-Host 'Resolved PR #1534: preserve upstream GPU timing tests and incoming spare-layer memory tests.'
+            return $true
+        }
+    }
+
     # PR 1049: merge the speculative and world-load residency policies.
     # Match the complete reviewed conflict bodies rather than stage-2 hashes.
     # Keep Git's cleanly merged first-use tracking and retry logic intact.
