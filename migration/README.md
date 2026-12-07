@@ -31,7 +31,7 @@ Fresh rebuilds fetch all 27 selected upstream PR heads. The final seven are list
 | 10 | [#1450](https://github.com/larpcity/larp/pull/1450) / [patch](larpcity-larp-PR1450.patch) | GPU residency management | Direct merge | No manual resolution. |
 | 11 | [#1413](https://github.com/larpcity/larp/pull/1413) / [patch](larpcity-larp-PR1413.patch) | Nonblocking pipeline blob writer / warmup | Adapted merge | Preserves 64 MiB gameplay writer budget, lookahead retries, quad residency and telemetry. |
 | 12 | [#1313](https://github.com/larpcity/larp/pull/1313) / [patch](larpcity-larp-PR1313.patch) | Pipeline creation retry tracking | Direct merge | No manual resolution. |
-| 13 | [#1108](https://github.com/larpcity/larp/pull/1108) / [patch](larpcity-larp-PR1108.patch) | Shader translation pack | Adapted merge | Retains both pack and upstream sampler modules, plus existing prefetch shutdown. |
+| 13 | [#1108](https://github.com/larpcity/larp/pull/1108) / [patch](larpcity-larp-PR1108.patch) | Shader translation pack | Adapted merge | Retains both pack and upstream sampler modules, plus existing prefetch shutdown. The resolver verifies both declarations were independently added with `pub(crate)` visibility. |
 | 14 | [#763](https://github.com/larpcity/larp/pull/763) / [patch](larpcity-larp-PR763.patch) | Audio pools / denormal handling | Adapted merge | Combines incoming audio changes with upstream scratch buffers and decoder wakeup. |
 | 15 | [#1552](https://github.com/larpcity/larp/pull/1552) / [patch](larpcity-larp-PR1552.patch) | Pipeline wait telemetry | Direct merge | Pinned head merged automatically. The guarded resolver remains available for reviewed conflict shapes. |
 | 16 | [#1308](https://github.com/larpcity/larp/pull/1308) / [patch](larpcity-larp-PR1308.patch) | Bundled launcher scripts | Direct merge | No manual resolution; user's launch.ps1 not changed. |
@@ -277,6 +277,14 @@ Resume with `Rebuild.ps1 -Resume -AuditReview <review.json> -PatchOnly`, then `R
 BuildOnly runs the locked workspace tests and 15 supplemental D3D12/DXC invocations, including the cross-queue regression with default and synchronous submission. They use isolated caches under `build/target/larp-validation` and their detailed logs remain there. The manifest records counts, warnings, exit codes and durations. A registered test failure or zero-test run blocks publication.
 
 The integrated environment reference includes the [custom environment-variable appendix](Environment-Variables.md). The two overlay test fixtures now use private Rust visibility to match their test-only callers.
+
+## Resolver maintainability
+
+The updater runs `resolver/Test-ConflictHandlers.ps1` before integrating and records the results in the centralized build log. Reusable handlers validate conflict boundaries, reviewed stage-2 evolution, additive Rust module declarations and independent test boundaries. The module resolver compares the actual staged three-way conflict and requires a whitespace-only or empty base region before retaining both additions. It rejects changed visibility, shared attributes and duplicate declarations. The independent test handler preserves the merged context and requires each caller's reviewed bodies and behavioral guards. It is used by the #1534 and #1966 resolvers.
+
+Existing reviewed exact resolutions remain available. Context fallbacks verify base and incoming identities or compare reproduced conflict bodies, then check the requested transformation and staged result. Git rerere can cache textual resolutions, but an automatic replay cannot establish GPU or Rust semantics. The updater disables implicit rerere during integration and uses checked, versioned rules. API changes, partially upstreamed features and other patterns beyond the current handlers follow the maintainability review in [AGENTS.md](../AGENTS.md#upstream-resilient-integration-policy).
+
+Run the resolver-only fixtures with `powershell.exe -NoProfile -File migration/resolver/Test-ConflictHandlers.ps1`. After a handler change, replay a known pinned stack, compare the resulting source tree and run the normal build and regression gates before publishing.
 
 ### Maintenance workflow validation
 

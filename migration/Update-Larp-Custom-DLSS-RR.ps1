@@ -83,6 +83,7 @@ $performancePrs = @(1964, 1965, 1966, 1926, 1874, 1983, 1959)
 
 # Load reviewed conflict rules separately from the build orchestration.
 . (Join-Path $PSScriptRoot 'resolver\ReviewedRules.ps1')
+. (Join-Path $PSScriptRoot 'resolver\ConflictHandlers.ps1')
 . (Join-Path $PSScriptRoot 'resolver\BuildAttempt.ps1')
 if ($Resume -and $Latest) { throw 'Choose -Resume or -Latest, not both.' }
 
@@ -170,8 +171,8 @@ function Resolve-LarpDocumentationConflicts {
 function Resolve-KnownPrMerge {
     param([int]$PrNumber)
 
-    # Each resolution is tied to the exact three Git index stages reviewed for the conflict.
-    # Anything else must be reviewed again before the updater can build it.
+    # Reuse exact verified stages where available. Reviewed context and
+    # semantic handlers also accept compatible source movement.
     $resolutions = Get-LarpResolutionRules
     # Resolve documentation independently before strict source conflict checks.
     $docResolution = $resolutions[$PrNumber]
@@ -194,7 +195,7 @@ function Resolve-KnownPrMerge {
             $full1966 = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($path1966)
             $raw1966 = [IO.File]::ReadAllText($full1966)
             $lf1966 = $raw1966.Replace("`r`n", "`n")
-            $blocks1966 = [regex]::Matches($lf1966, '(?ms)^<<<<<<<[^\n]*\n(.*?)^=======[^\n]*\n(.*?)^>>>>>>>[^\n]*(?:\n|$)')
+            $blocks1966 = @(Get-LarpConflictBlocks $lf1966)
             if ($blocks1966.Count -ne 1) { throw 'Unexpected PR 1966 conflict count.' }
             $m1966 = $blocks1966[0]
             $ours1966 = $m1966.Groups[1].Value
@@ -202,12 +203,9 @@ function Resolve-KnownPrMerge {
             if (-not ($ours1966.StartsWith('    fn wave_reduction_guards_and_single_thread_tile_writes_stay_intact() {') -and
                 $ours1966.TrimEnd().EndsWith('assert!(s_1f1f.contains("sqrt(max(far2, 0.0f))"));') -and
                 $theirs1966.StartsWith('    fn voxel_foliage_policy_gates_to_discrete_nvidia_with_env_overrides() {') -and
-                $theirs1966.TrimEnd().EndsWith('assert_eq!(voxel_foliage_policy("07c93bfb77fecebb", "pixel", Some("0"), true), VoxelFoliagePolicy::Use);') -and
-                $lf1966.Substring(0,$m1966.Index).TrimEnd().EndsWith('#[test]') -and
-                $lf1966.Substring($m1966.Index + $m1966.Length) -cmatch '^    }\n}\n(?:\s*\z|\n#\[cfg\(test\)\]\nmod env_tests \{\n)')) { throw 'Unexpected PR 1966 test conflict.' }
-            $replacement1966 = $ours1966 + "    }`n`n    #[test]`n" + $theirs1966
-            $fixed1966 = $lf1966.Remove($m1966.Index,$m1966.Length).Insert($m1966.Index,$replacement1966)
-            if ($fixed1966 -match '(?m)^<<<<<<<|^=======|^>>>>>>>') { throw 'Conflict markers remain in PR 1966.' }
+                $theirs1966.TrimEnd().EndsWith('assert_eq!(voxel_foliage_policy("07c93bfb77fecebb", "pixel", Some("0"), true), VoxelFoliagePolicy::Use);'))) { throw 'Unexpected PR 1966 test conflict.' }
+            $fixed1966 = Join-LarpReviewedRustTests $lf1966 '#\[test\]\s*\z' '^    }\n}(?:\n|\z)' "    }`n`n    #[test]`n"
+            if (-not $fixed1966) { throw 'Unexpected PR 1966 shared test context.' }
             if ($raw1966.Contains("`r`n")) { $fixed1966 = $fixed1966.Replace("`n", "`r`n") }
             [IO.File]::WriteAllText($full1966,$fixed1966,[Text.UTF8Encoding]::new($false))
             Invoke-Checked git @('add','--',$path1966) | Out-Host
@@ -303,7 +301,7 @@ function Resolve-KnownPrMerge {
             $full1534 = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($path1534)
             $raw1534 = [IO.File]::ReadAllText($full1534)
             $lf1534 = $raw1534.Replace("`r`n", "`n")
-            $blocks1534 = [regex]::Matches($lf1534, '(?ms)^<<<<<<<[^\n]*\n(.*?)^=======[^\n]*\n(.*?)^>>>>>>>[^\n]*(?:\n|$)')
+            $blocks1534 = @(Get-LarpConflictBlocks $lf1534)
             if ($blocks1534.Count -ne 1) { throw 'Unexpected PR 1534 conflict count.' }
             $m1534 = $blocks1534[0]
             $ours1534 = $m1534.Groups[1].Value
@@ -315,9 +313,8 @@ function Resolve-KnownPrMerge {
                 $theirs1534.Contains('fn return_spare_caps_retained_layers_at_max()') -and
                 $theirs1534.Contains('fn return_spare_bounds_retained_bytes_under_high_water_frame()') -and
                 $theirs1534.TrimEnd().EndsWith('assert_eq!(spare.bytes, 0);'))) { throw 'Unexpected PR 1534 test conflict.' }
-            if ($lf1534.Substring($m1534.Index + $m1534.Length) -notmatch '^\s*}\s*}\s*$') { throw 'Unexpected PR 1534 shared closing braces.' }
-            $replacement1534 = $ours1534 + "    }`n}`n`n#[cfg(test)]`n" + $theirs1534
-            $fixed1534 = $lf1534.Remove($m1534.Index, $m1534.Length).Insert($m1534.Index, $replacement1534)
+            $fixed1534 = Join-LarpReviewedRustTests $lf1534 '#\[cfg\(test\)\]\s*\z' '^    }\n}(?:\n|\z)' "    }`n}`n`n#[cfg(test)]`n"
+            if (-not $fixed1534) { throw 'Unexpected PR 1534 shared test-module context.' }
             foreach ($required1534 in @('struct SpareLayers', 'fn return_spare(', 'MAX_SPARE_BYTES', 'fn clear_marks(', 'return_spare(layers);', 'return_spare(done);')) {
                 if (-not $fixed1534.Contains($required1534)) { throw "PR 1534 lost required code: $required1534" }
             }
@@ -631,16 +628,21 @@ function Resolve-KnownPrMerge {
         $paths1108 = @(Invoke-Checked git @('diff', '--name-only', '--diff-filter=U'))
         if ($paths1108.Count -eq 1 -and $paths1108[0] -ceq 'crates/larp-gpu/src/pipeline.rs') {
             $path1108 = $paths1108[0]
-            $raw1108 = [IO.File]::ReadAllText($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($path1108))
-            $lf1108 = $raw1108.Replace("`r`n", "`n")
-            $pattern1108 = '(?m)^<<<<<<<[^\n]*\n(?:pub\(crate\) mod samplers;\n)=======[^\n]*\n(?:pub\(crate\) mod pack;\n)>>>>>>>[^\n]*(?=\n|$)'
-            $matches1108 = [regex]::Matches($lf1108, $pattern1108)
-            if ($matches1108.Count -eq 1 -and ([regex]::Matches($lf1108, '(?m)^<<<<<<< ').Count -eq 1)) {
-                $fixed1108 = [regex]::Replace($lf1108, $pattern1108, "pub(crate) mod pack;`npub(crate) mod samplers;")
-                if ($raw1108.Contains("`r`n")) { $fixed1108 = $fixed1108.Replace("`n", "`r`n") }
-                [IO.File]::WriteAllText($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($path1108), $fixed1108, [Text.UTF8Encoding]::new($false))
+            $entries1108 = @(Invoke-Checked git @('ls-files', '--unmerged', '--', $path1108))
+            if ($entries1108.Count -ne 3 -or $entries1108[0] -cnotmatch '^100644 [a-f0-9]{40} 1\t') { return $false }
+            $full1108 = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($path1108)
+            $raw1108 = [IO.File]::ReadAllText($full1108)
+            $stages1108 = @(foreach ($stage in 1..3) {
+                (Invoke-Checked git @('show', ":$($stage):$path1108")) -join "`n"
+            })
+            $reference1108 = Get-LarpGitMergeFileReference -Stages $stages1108 -Diff3
+            if (-not $reference1108 -or -not (Test-LarpAdditiveConflictPreimage $raw1108 $reference1108)) { return $false }
+            $fixed1108 = Merge-LarpRustModuleAdditions -Text $raw1108 -Base $stages1108[0] -CurrentModule samplers -IncomingModule pack -AfterModule make
+            if ($fixed1108) {
+                [IO.File]::WriteAllText($full1108, $fixed1108, [Text.UTF8Encoding]::new($false))
                 Write-Host 'Resolving PR #1108: retain upstream samplers and incoming shader pack.'
                 Invoke-Checked git @('add', '--', $path1108) | Out-Host
+                Assert-LarpMergeResolved
                 return $true
             }
         }
@@ -1114,6 +1116,8 @@ if ($PatchOnly -and ($BuildOnly -or $RunTests)) {
     throw '-PatchOnly cannot be combined with -BuildOnly or -RunTests.'
 }
 if ($AuditOnly -and ($BuildOnly -or $RunTests -or $PatchOnly -or $AuditReview)) { throw 'Run -AuditOnly before selecting build or review options.' }
+Enter-LarpBuildStage 'Run resolver regression fixtures'
+& (Join-Path $PSScriptRoot 'resolver\Test-ConflictHandlers.ps1')
 $rrPatchPath = Join-Path $PSScriptRoot 'RicerBoy-DropItLikeItsHot-commit-5e7292bb73a159731933d811bf557787719bd534.patch'
 if (-not (Test-Path -LiteralPath $rrPatchPath -PathType Leaf)) {
     throw "Save RicerBoy-DropItLikeItsHot-commit-5e7292bb73a159731933d811bf557787719bd534.patch beside this updater. Expected it at $rrPatchPath."
@@ -1239,6 +1243,7 @@ try {
             '-c', 'user.email=larp-custom@localhost',
             '-c', 'commit.gpgsign=false'
         )
+        $mergeOptions = $gitIdentity + @('-c', 'rerere.enabled=false', '-c', 'rerere.autoupdate=false')
         foreach ($prNumber in $prNumbers) {
             Enter-LarpBuildStage "Integrate upstream PR #$prNumber"
             if (-not (Test-LarpRetainIntegration "upstream-pr-$prNumber" $audit $gitIdentity $PSScriptRoot)) { continue }
@@ -1246,7 +1251,7 @@ try {
             Write-Host "Applying PR #$prNumber at $prCommit"
             $message = "Apply LARP PR #$prNumber"
             try {
-                Invoke-Checked git ($gitIdentity + @('merge', '--no-edit', '--no-ff', '-m', $message, $prCommit))
+                Invoke-Checked git ($mergeOptions + @('merge', '--no-edit', '--no-ff', '-m', $message, $prCommit))
             } catch {
                 $mergeError = $_
                 $mergeHead = Invoke-Checked git @('rev-parse', '--git-path', 'MERGE_HEAD')
@@ -1319,7 +1324,7 @@ try {
         }
         if (Test-LarpRetainIntegration 'dlss-rr' $audit $gitIdentity $PSScriptRoot) { Invoke-LarpRayReconstructionPort }
 
-        $pickOptions = $gitIdentity + @('-c', 'core.editor=true', '-c', 'rerere.enabled=false')
+        $pickOptions = $mergeOptions + @('-c', 'core.editor=true')
         foreach ($dilihCommit in $dilihCommits) {
             Enter-LarpBuildStage "Integrate fork commit $($dilihCommit.Substring(0, 7))"
             if (-not (Test-LarpRetainIntegration "fork-$dilihCommit" $audit $gitIdentity $PSScriptRoot)) { continue }
@@ -1425,7 +1430,7 @@ try {
             Write-Host "Applying PR #$prNumber at $prCommit"
             $message = "Apply LARP PR #$prNumber"
             try {
-                Invoke-Checked git ($gitIdentity + @('merge', '--no-edit', '--no-ff', '-m', $message, $prCommit))
+                Invoke-Checked git ($mergeOptions + @('merge', '--no-edit', '--no-ff', '-m', $message, $prCommit))
             } catch {
                 $mergeError = $_
                 $mergeHead = Invoke-Checked git @('rev-parse', '--git-path', 'MERGE_HEAD')

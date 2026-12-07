@@ -2095,14 +2095,7 @@ function Test-LarpContextResolution {
     if ($PrNumber -notin @(1074, 1558, 1534, 1049, 1413, 763, 1552, 432) -or
         -not $Rule.Patch -or $Rule.UseIncoming -or $Expected.Count -ne $Actual.Count) { return $false }
     $paths = @()
-    for ($i = 0; $i -lt $Expected.Count; $i++) {
-        if ($Expected[$i] -cnotmatch '^100644 [0-9a-f]{40} [123]\t(.+)$' -or
-            $Actual[$i] -cnotmatch '^100644 [0-9a-f]{40} [123]\t(.+)$') { return $false }
-        if ($Expected[$i] -ceq $Actual[$i]) { continue }
-        if ($Expected[$i] -cnotmatch '^100644 [0-9a-f]{40} 2\t' -or
-            $Actual[$i] -cnotmatch '^100644 [0-9a-f]{40} 2\t' -or
-            ($Expected[$i] -split ' ', 3)[2] -cne ($Actual[$i] -split ' ', 3)[2]) { return $false }
-    }
+    if (-not (Test-LarpReviewedStage2Evolution -Expected $Expected -Actual $Actual)) { return $false }
     $paths = @($Actual | ForEach-Object { ($_ -split "`t", 2)[1] } | Select-Object -Unique)
     $patch = $Rule.Patch.Replace("`r`n", "`n") + "`n"
     $patchPaths = @([regex]::Matches($patch, '(?m)^diff --git a/(.+?) b/(.+?)$') | ForEach-Object { $_.Groups[2].Value } | Where-Object { -not (Test-LarpDocumentationPath $_) } | Sort-Object -Unique)
@@ -2153,44 +2146,27 @@ function Assert-LarpMergeResolved {
 # Never trust a cached resolution merely because Git found a similar conflict.
 function Test-LarpReviewedConflictBodies {
     param([string[]]$Expected, [string[]]$Actual)
-    if ($Expected.Count -ne $Actual.Count -or $Expected.Count -eq 0) { return $false }
-    for ($i = 0; $i -lt $Expected.Count; $i++) {
-        if ($Expected[$i] -ceq $Actual[$i]) { continue }
-        if ($Expected[$i] -cnotmatch '^100644 [0-9a-f]{40} 2\t' -or
-            $Actual[$i] -cnotmatch '^100644 [0-9a-f]{40} 2\t' -or
-            ($Expected[$i] -split ' ',3)[2] -cne ($Actual[$i] -split ' ',3)[2]) { return $false }
-    }
-    $pattern = '(?ms)^<<<<<<<[^\n]*\n(.*?)^=======[^\n]*\n(.*?)^>>>>>>>[^\n]*(?:\n|$)'
-    $tmp = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
-    New-Item -ItemType Directory -Path $tmp | Out-Null
-    try {
-        $paths = @($Actual | ForEach-Object { ($_ -split "`t",2)[1] } | Select-Object -Unique)
-        foreach ($path in $paths) {
-            $triplet = @($Expected | Where-Object { ($_ -split "`t",2)[1] -ceq $path })
-            if ($triplet.Count -ne 3) { return $false }
-            $blobs = @($triplet | ForEach-Object { ($_ -split ' ',3)[1] })
-            for ($i = 0; $i -lt 3; $i++) {
-                if (-not (Test-LarpGitApply -Arguments @('cat-file','-e',$blobs[$i]))) { return $false }
-                $blobText = ((Invoke-Checked git @('cat-file','blob',$blobs[$i])) -join "`n") + "`n"
-                [IO.File]::WriteAllText((Join-Path $tmp "$i.txt"),$blobText,[Text.UTF8Encoding]::new($false))
-            }
-            $previous = $ErrorActionPreference
-            try {
-                $ErrorActionPreference = 'Continue'
-                $reference = (Invoke-LarpLoggedCommand git @('-c', 'merge.conflictStyle=merge', 'merge-file', '--stdout',
-                    (Join-Path $tmp '1.txt'), (Join-Path $tmp '0.txt'), (Join-Path $tmp '2.txt')) -CaptureOutput) -join "`n"
-                $code = $LASTEXITCODE
-            } finally { $ErrorActionPreference = $previous }
-            if ($code -lt 1 -or $code -gt 127) { return $false }
-            $current = [IO.File]::ReadAllText($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($path)).Replace("`r`n","`n")
-            $oldBlocks = [regex]::Matches($reference,$pattern)
-            $newBlocks = [regex]::Matches($current,$pattern)
-            if ($oldBlocks.Count -ne $newBlocks.Count -or $oldBlocks.Count -eq 0) { return $false }
-            for ($i = 0; $i -lt $oldBlocks.Count; $i++) {
-                if ($oldBlocks[$i].Groups[1].Value -cne $newBlocks[$i].Groups[1].Value -or
-                    $oldBlocks[$i].Groups[2].Value -cne $newBlocks[$i].Groups[2].Value) { return $false }
-            }
+    if (-not (Test-LarpReviewedStage2Evolution -Expected $Expected -Actual $Actual)) { return $false }
+    $paths = @($Actual | ForEach-Object { ($_ -split "`t",2)[1] } | Select-Object -Unique)
+    foreach ($path in $paths) {
+        $triplet = @($Expected | Where-Object { ($_ -split "`t",2)[1] -ceq $path })
+        if ($triplet.Count -ne 3) { return $false }
+        $blobs = @($triplet | ForEach-Object { ($_ -split ' ',3)[1] })
+        $stages = @()
+        foreach ($blob in $blobs) {
+            if (-not (Test-LarpGitApply -Arguments @('cat-file','-e',$blob))) { return $false }
+            $stages += ((Invoke-Checked git @('cat-file','blob',$blob)) -join "`n")
         }
-        return $true
-    } finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+        $reference = Get-LarpGitMergeFileReference -Stages $stages
+        if (-not $reference) { return $false }
+        $current = [IO.File]::ReadAllText($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($path)).Replace("`r`n","`n")
+        $oldBlocks = @(Get-LarpConflictBlocks $reference)
+        $newBlocks = @(Get-LarpConflictBlocks $current)
+        if ($oldBlocks.Count -ne $newBlocks.Count -or $oldBlocks.Count -eq 0) { return $false }
+        for ($i = 0; $i -lt $oldBlocks.Count; $i++) {
+            if ($oldBlocks[$i].Groups[1].Value -cne $newBlocks[$i].Groups[1].Value -or
+                $oldBlocks[$i].Groups[2].Value -cne $newBlocks[$i].Groups[2].Value) { return $false }
+        }
+    }
+    return $true
 }

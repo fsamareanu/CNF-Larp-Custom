@@ -25,6 +25,7 @@ Execute these commands autonomously on Windows. They authorize the project chang
 - Start exactly one fresh attempt with `migration/Rebuild.ps1 -Latest -AuditOnly`. The mandatory audit pins main and all integration heads first, records PR status and merge commits, upstream ancestry, rebase and squash/patch-ID equivalence, changed paths, upstream path history and stacked dependencies. Git similarity and PR status are evidence for source review.
 - Audit every selected upstream PR and fork integration against the pinned main. Inspect the actual upstream implementation and tests, including independent upstream work and reverted changes. Record one decision per input as `ACTIVE`, `UPSTREAMED`, `PARTIALLY_UPSTREAMED`, `SUPERSEDED`, `REVERTED` or `REVIEW_REQUIRED`. Check runtime configuration, custom adaptations and dependent PRs. Retire only after complete functional parity; keep only the missing functionality for partial overlap. Preserve originals and historical snapshots. Record provenance, the exact upstream revision, source paths, regression tests and reviewed partial ports. Update the effective integration list, resolver policy, patch inventory and documentation. Compilation and the reviewed regressions must pass before publishing any retirement.
 - Complete the source review and resume the same attempt with `-Resume -AuditReview <review.json> -PatchOnly`. Resolve `REVERTED` and `REVIEW_REQUIRED` decisions before integrating. The 38-item baseline is an inventory for audit and historical replay. The reviewed actions determine the effective stack. Start a new attempt only when a reviewed input must change and record why.
+- Audit the existing resolvers and ports on every fresh build for unnecessary blob, version, line-number and layout assumptions. Record which guards still establish semantic compatibility, which reusable handler can replace a brittle rule, and which conflicts still require a specialized rule. Keep reliable implementations and migrate them incrementally.
 
 ### B. Integrate and repair autonomously
 From D:\work\larp-updater-source-custom, use the supported entry point:
@@ -132,7 +133,28 @@ Additional selected fork items (after PR #205): HDR10 PQ frame-generation/plane 
 
 Inspect the actual upstream revision and incoming PR, the merge-base, both index stages, and the existing custom implementation. Prefer narrow, reviewed changes that combine both sides. Never blanket-select ours or theirs to hide a conflict. Do not suppress errors, discard unrelated changes or skip patches to reach compilation.
 
-Keep existing tested conflict resolvers. For new conflicts, use exact index hashes or tightly scoped, unambiguous source anchors; validate the expected conflict shape before editing. Preserve automatically merged changes. Review the resulting staged diff and verify no unmerged entries or conflict markers remain. If the conflict cannot be safely resolved, abort/reset only the updater's own incomplete operation in the clean nested build checkout; never reset the user's outer repository or other local work.
+### Upstream-resilient integration policy
+
+Apply this policy to every build, conflict resolution and custom integration. Prefer small, composable ports on current upstream APIs. Change only the code required for the feature, keep functional edits separate from formatting and documentation, and reuse equivalent upstream functionality. Preserve automatically merged changes and independent upstream tests.
+
+Try resolution in this order:
+
+1. Native Git merge or cherry-pick.
+2. Exact previously validated resolution, after verifying its preimage and scope.
+3. Three-way patch application against the actual base, preserving nonconflicting edits.
+4. Previously reviewed context-based resolution.
+5. Reusable semantic transformation.
+6. Source-aware adaptation to the current implementation.
+
+Treat known blob identities as an optional fast path. Outside that fast path, identify functions, modules, types, signatures, unique anchors and behavioral invariants. Accept shifted lines and independent tests, comments or whitespace changes when the relevant source still has the reviewed meaning. Fail on ambiguous anchors, altered control flow, incompatible API or configuration changes, and unexpected conflict structure. Use PR-specific handlers only for distinct semantic conflicts.
+
+Consolidate repeated patterns into independently testable handlers as they are encountered. Cover independent Rust test functions and modules, additive imports and exports or module declarations, compatible fields and configuration switches, signature and API evolution, compatible conditions, documentation, relocated functions and partially upstreamed behavior. A structural match is evidence for review. Check visibility, conditional attributes, ownership, ordering, scope and dependencies before combining either side.
+
+Evaluate Git rerere or versioned reference resolutions for repeat conflicts. Native merge and cherry-pick disable implicit rerere and index autoupdate. Reuse only reviewed resolutions. Compare actual base, incoming and current conflict bodies and validate the resulting code before staging. A cached result must never overwrite a newer change silently.
+
+Define observable invariants for each integration in its inventory entry or a linked resolver contract. Cover GPU synchronization and fence order, ownership and retirement, pipeline compilation and caches, speculative lookahead and retries, memory budgets and residency, shader correctness, DLSS/RR/Streamline/HDR/frame generation, thread placement and concurrency, and runtime configuration where relevant.
+
+Add positive and negative fixtures for each reusable resolver. Run them before integrating, then run the Rust workspace and supplemental GPU regressions. Acceptance requires reproduction of the previously validated resolution, preservation of unrelated changes and behavior, tolerance of compatible evolution, rejection of incompatible or ambiguous changes, and clean compilation and regression results. Verify the staged diff, index and conflict markers. When a rule fails, fix the underlying mechanism where feasible, inspect the smallest required source adaptation, and retry the pinned attempt. If a conflict cannot be resolved safely, abort only the updater's own incomplete operation in the nested checkout. Keep every required feature and validation gate.
 
 In particular preserve:
 

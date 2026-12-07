@@ -89,6 +89,8 @@ After discovery, start a fresh attempt and collect its mandatory integration aud
 
 Review actual upstream implementation, configuration, tests and dependencies against the audit, then resume the pinned attempt with `-Resume -AuditReview <review.json> -PatchOnly`. [Audit review format and release checks](migration/README.md#upstream-integration-audit)
 
+Fresh builds also audit the maintainability of the existing resolvers and ports. The updater runs resolver fixtures before integration. Resolver changes must reproduce a validated pinned tree and pass the workspace and supplemental regressions. [Resolver maintainability policy](AGENTS.md#upstream-resilient-integration-policy)
+
 Build without modifying the live installation:
 
 ```powershell
