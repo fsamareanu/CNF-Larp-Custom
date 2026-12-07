@@ -124,7 +124,7 @@ $env:LARP_KEEP_DRAWN_PIPELINES = '0'   # Disable default retention of previously
 # Successful native NGX frame generation bypasses this wait.
 $env:LARP_PRESENT_WAIT = '1'
 # $env:LARP_DLSS_BIAS_MASK = '1'         # Feed title reactive mask to DLSS; may introduce shimmer.
-# $env:LARP_SLFG_CLIP_MATRICES = '1'     # Pass title camera matrices to Streamline FG instead of defaults.
+$env:LARP_SLFG_CLIP_MATRICES = '1'     # Streamline FG uses the title's camera transforms between frames.
 # $env:LARP_DLSS_RR_PRESET = 'default'   # Ray Reconstruction model: default, d, e or f.
 $env:LARP_REFLEX_SLEEP = '0'          # Skip pre-tick Reflex sleep; may increase input latency.
 

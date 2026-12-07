@@ -8,6 +8,7 @@ Reviewed the integrated source `da077bd4f00dd57a4bb3f1d7a330690d910f05d1` agains
 - Leave `LARP_SHADER_OPT`, `LARP_ASYNC_SUBMIT`, `LARP_EARLY_COPY_FLUSH` and `LARP_SHADER_REPLACE` implicit. The default shader mask includes native FP16. The runtime handles GPU and CPU capability checks.
 - Leave quad prewarm, PIX and GPU timing unset for normal play. Change one diagnostic switch at a time. GPU timing and PIX forwarding can affect submission timing, so use ordinary settings for comparative gameplay benchmarks.
 - Keep the sample's `LARP_TRANSLATION_CACHE_MB=0` for this 32 GB PC. Use `512` only for a controlled comparison and keep the other launch settings fixed.
+- Keep `LARP_SLFG_CLIP_MATRICES=1` for the sample's Streamline frame-generation profile. The enabled path passes the title's camera projection, position, axes and clip-space transforms between frames alongside motion vectors. The executable defaults to a projection with identity clip-history transforms and relies on the motion vectors for camera movement. The switch accepts `1`, `on` and `true`, ignoring case and surrounding whitespace. Set `0` and restart for a controlled comparison. Native NGX already uses the title's matrices independently of this setting.
 
 ## Integrated performance changes
 
