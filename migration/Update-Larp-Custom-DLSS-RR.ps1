@@ -205,6 +205,16 @@ function Resolve-KnownPrMerge {
             $ours, $incoming = $block.Groups[1].Value, $block.Groups[2].Value
             if ($path.EndsWith('/mod.rs')) {
                 $replacement = $ours.Replace('pub use lower::{', 'pub use lower::{host_native16, ').Replace('set_host_min_wave};', 'set_host_min_wave, set_host_native16};')
+            } elseif ($path.EndsWith('/lower.rs')) {
+                # Git factors out the final brace shared by the pin-test module
+                # and native16 test helper. Close the first item before joining.
+                $suffix = $source.Substring($block.Index + $block.Length)
+                if ($ours.TrimEnd() -cnotmatch 'assert!\(!waves_fixed_at\(32, 32, 0\)\);\r?\n    \}\z' -or
+                    $incoming.TrimEnd() -cnotmatch '    f\(\)\z' -or $suffix -cnotmatch '^\}\r?\n') {
+                    throw 'Unexpected shared closing brace in the FP16 lowering conflict.'
+                }
+                $newline = if ($source.Contains("`r`n")) { "`r`n" } else { "`n" }
+                $replacement = $ours + '}' + $newline + $newline + $incoming
             } else {
                 $replacement = $ours + $incoming
             }
