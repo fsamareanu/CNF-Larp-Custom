@@ -377,6 +377,7 @@ impl Pending {
     fn lasting(&self) -> bool {
         self.computes()
             || self.shaders.iter().any(|s| crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()))
+            || (self.base.is_none() && colour_first() && self.graphics.as_ref().is_some_and(|g| g.over_depth()))
     }
 
     /// Its shaders with the title's names for them, from their containers
@@ -3805,4 +3806,10 @@ mod leave_out_tests {
         assert_eq!(racing_compiles.load(Ordering::Relaxed), 1);
         assert!(!racing.warmed.load(Ordering::Relaxed));
     }
+}
+
+/// Opt-in: avoid budget-dropping a colour pass after its depth prepass.
+fn colour_first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_COLOUR_FIRST").is_ok_and(|v| v.trim() == "1"))
 }
