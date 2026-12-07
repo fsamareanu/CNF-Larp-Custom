@@ -977,6 +977,7 @@ pub(crate) use make::testing as make_testing;
 mod created;
 pub(crate) mod host;
 mod make;
+pub mod precompile;
 pub(crate) mod pack;
 mod manifest;
 pub(crate) mod samplers;
