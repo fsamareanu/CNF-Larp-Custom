@@ -85,6 +85,8 @@ Validate and assemble the complete patch stack without compiling or installing:
 .\migration\Rebuild.ps1 -PatchOnly
 ```
 
+To replay the last saved attempt with its exact upstream and PR revisions, run `.\migration\Rebuild.ps1 -Resume -PatchOnly`. Use `-Latest -PatchOnly` to fetch new revisions and start a fresh attempt. See the [migration validation record](migration/README.md#measured-performance-batch) for the latest verified replay.
+
 Build without modifying the live installation:
 
 ```powershell

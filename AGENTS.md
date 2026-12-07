@@ -33,7 +33,7 @@ These instructions apply to the entire custom repository. Observe upstream AGENT
 
 ## 4. Live upstream and PR policy
 
-For every rebuild, fetch refs/heads/main directly from https://github.com/larpcity/larp.git and the current refs/pull/<number>/head of every selected PR. Fetch atomically where practical and record the exact resolved SHAs. Do not pin or silently fall back to older upstream or PR revisions, even when newer revisions introduce conflicts. Stop safely on fetch failure.
+For every fresh rebuild, fetch refs/heads/main directly from https://github.com/larpcity/larp.git and the current refs/pull/<number>/head of every selected PR. Fetch atomically where practical and record the exact resolved SHAs. Stop safely on fetch failure. An explicit `-Resume` replays the saved attempt from its verified pinned refs and current updater code. Use `-Latest` to start a fresh attempt. Never silently fall back to an earlier attempt.
 
 Maintain this integration order unless explicitly instructed to change it:
 
@@ -98,8 +98,8 @@ Resolve PowerShell relative paths through the current PowerShell filesystem loca
 
 Before publishing a candidate, perform all feasible checks. Prefer an actual clean upstream checkout and the complete integration sequence rather than synthetic snippets alone.
 
-1. Fetch latest upstream main and all 20 live PR heads.
-2. Apply the complete ordered stack: 20 upstream PRs, RR port, five original fork changes, fork PR #205 and four additional targeted ports (31 integration items).
+1. Fetch latest upstream main and all 27 live PR heads for a fresh attempt, or verify the exact pinned refs for an explicit resume.
+2. Apply the complete ordered stack: 20 upstream PRs, RR port, five original fork changes, fork PR #205, four additional targeted ports and seven measured-performance PRs (38 integration items).
 3. Resolve failures and retest; check the Git index, git diff --check, source invariants and patch integrity.
 4. Check PowerShell syntax and run the patch-only path when execution is available.
 5. Compile and run relevant regression tests when the Windows toolchain is available. Report compilation separately from patch application.
@@ -152,8 +152,10 @@ Use the standard pull/rebuild commands rather than requiring manual file downloa
 All 31 integrations passed on upstream `eb85fe362f24b4c7379e20e68ad657e33910d0b6`, resulting in detached source `64672ffd7fa95666a86d70f1eddbadc8eebdd8e0`. Live heads #1552 `bf24f354dee7135c1698d995be6cb4b958b76cc3`, #1012 `1d00378bdd52c4912ba253f861ab3d50f5bfdb17`, #1013 `b656fad5d4b2406eebde7cd12a5259f985c0ebe3` merged cleanly. All eleven fork integrations passed, including the four newest ports. The 9621280 patch applied with reduced context on two fragments. Windows compilation, regression tests, installation and gameplay remain unverified for this checkpoint. This is not a pin.
 
 
-## Measured-performance batch (pending validation)
+## Measured-performance batch
 
-After the original 31-item stack, fetch and merge live heads of #1964, #1965, #1966, #1926, #1874, #1983 and #1959 in that order (38 total). These are direct merge candidates, not yet validated; conflicts must stop the rebuild for review. #1964–1966 have measured GPU-pass improvements on RTX 5090/Proton; #1926 measured mapping-time reductions; #1874 measured translation and cold PSO gains on RTX 4090 (earlier revision; full shader cache impact); #1983 measured heavy-scene lows on hybrid Intel/AMD; #1959 measured submission/copy overlap on Windows RTX 3060 Laptop. The last two overlap existing host/placement/queue changes and require dedicated compatibility checks. No FPS gain is guaranteed. Preserve the 31-item checkpoint; never automatically skip a new PR on conflict. #1959 retains its source default-on behavior and independent runtime kill switches; use 0 for each switch in the installed launcher to isolate tests if desired.
+After the original 31-item stack, merge #1964, #1965, #1966, #1926, #1874, #1983 and #1959 in that order (38 total). Keep the reviewed resolvers for #1966, #1983 and #1959 and stop on conflicts outside their reviewed shapes. #1964–1966 have measured GPU-pass improvements on RTX 5090/Proton; #1926 measured mapping-time reductions; #1874 measured translation and cold PSO gains on RTX 4090 (earlier revision; full shader cache impact); #1983 measured heavy-scene lows on hybrid Intel/AMD; #1959 measured submission/copy overlap on Windows RTX 3060 Laptop. Preserve #1959's default-on behavior and independent runtime kill switches. Preserve the 31-item checkpoint and all selected features.
+
+- 2026-12-07: Windows `Rebuild.ps1 -Resume -PatchOnly` passed all 38 items for attempt `20261207-081703-479`, on upstream `018661f509a2e36ab9c48fa058a5b6f511e5bbcd` with updater `34484cbea6173ee1729dfed74bae4db86facdd86`. Result `1488bf67c48d8c910addb992c5a4d9247f5a05f0`, tree `2d1df037d831e2828811b3e3d5c6e024559ae942`. Compilation, regression tests, deployment and gameplay are outstanding for this checkpoint.
 
 After successful deployment, detect the installed `precompile` command and run `precompile --if-needed --jobs 8` with discovered shaders.rpf paths and existing pipeline catalog. Logs: logs/precompile.log. No cache deletion, no title launch, no launcher modifications. `-SkipPrecompile` opts out; `-PrecompileJobs N` changes worker count (1–64). PatchOnly/BuildOnly do not touch installed caches. The existing per-title pipeline cache setting is respected; explicit shell LARP_PIPELINE_CACHE_DIR is forwarded. Offline compilation uses standard environment paths, not arbitrary installed launcher-specific translation switches. Incomplete or failed offline precompile is reported separately from successful deployment; do not discard the successful installation or claim all PSOs are compiled. This has not yet run on Windows.

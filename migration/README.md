@@ -11,11 +11,11 @@ This directory contains the active updater, selected patch archives and adapted 
 - **Direct merge / direct cherry-pick (unmodified integration):** no manual edits or conflict resolver was required in the latest validated run. Git can still combine surrounding upstream changes; this does not certify byte-for-byte identity of every final file or patch ID.
 - **Adapted merge / adapted port:** custom conflict resolution or source/API adjustments are used to retain the selected functionality alongside other changes.
 - **Partial:** only an identified subset is imported, or functionality already present upstream is reused instead of importing duplicate code. Omitted portions are listed explicitly.
-- Classification describes how the source is integrated, not whether it has passed tests. The upstream merge classifications below are based on the latest successful 27-item PatchOnly log, using upstream `16a6aa1ff575a852311550f4ecc712c8a19d0101`. Future heads may require different resolutions.
+- The classifications below reflect the 38-item pinned PatchOnly replay on upstream `018661f509a2e36ab9c48fa058a5b6f511e5bbcd`. Future heads may require different resolutions.
 
 ## 1. Upstream LARP pull requests (merge order)
 
-All 20 heads are fetched live each rebuild. Archive links identify the reference patch, not a second application step.
+Fresh rebuilds fetch all 27 selected upstream PR heads. The final seven are listed in the measured-performance batch. Archive links identify reference diffs.
 
 | Order | PR / archive | Purpose | Classification | Integration details |
 | ---: | --- | --- | --- | --- |
@@ -23,7 +23,7 @@ All 20 heads are fetched live each rebuild. Archive links identify the reference
 | 2 | [#1419](https://github.com/larpcity/larp/pull/1419) / [patch](larpcity-larp-PR1419.patch) | Descriptor read changes | Direct merge | No manual resolution in latest successful patch-only run. |
 | 3 | [#1161](https://github.com/larpcity/larp/pull/1161) / [patch](larpcity-larp-PR1161.patch) | Host submission changes | Direct merge | No manual resolution. |
 | 4 | [#1558](https://github.com/larpcity/larp/pull/1558) / [patch](larpcity-larp-PR1558.patch) | Streamline frame generation / DLSS integration | Adapted merge | Combines upstream GPU timing with incoming DLSS/Streamline behavior. |
-| 5 | [#1049](https://github.com/larpcity/larp/pull/1049) / [patch](larpcity-larp-PR1049.patch) | Speculative pipeline lookahead | Direct merge | Latest head merged cleanly; older guarded resolver exists for different revisions. |
+| 5 | [#1049](https://github.com/larpcity/larp/pull/1049) / [patch](larpcity-larp-PR1049.patch) | Speculative pipeline lookahead | Adapted merge | Preserves speculative lookahead and guarded world-load residency. |
 | 6 | [#666](https://github.com/larpcity/larp/pull/666) / [patch](larpcity-larp-PR666.patch) | BCPack strip decoder | Direct merge | Latest head merged cleanly; older guarded resolver exists. |
 | 7 | [#996](https://github.com/larpcity/larp/pull/996) / [patch](larpcity-larp-PR996.patch) | Pipeline/runtime and thread-priority changes | Direct merge | No manual resolution. |
 | 8 | [#1534](https://github.com/larpcity/larp/pull/1534) / [patch](larpcity-larp-PR1534.patch) | Retained RAM / scratch-buffer caps | Adapted merge | Resolves cardzones conflict; retains bounded texture scratch (2 MiB) when later texture port is applied. |
@@ -33,7 +33,7 @@ All 20 heads are fetched live each rebuild. Archive links identify the reference
 | 12 | [#1313](https://github.com/larpcity/larp/pull/1313) / [patch](larpcity-larp-PR1313.patch) | Pipeline creation retry tracking | Direct merge | No manual resolution. |
 | 13 | [#1108](https://github.com/larpcity/larp/pull/1108) / [patch](larpcity-larp-PR1108.patch) | Shader translation pack | Adapted merge | Retains both pack and upstream sampler modules, plus existing prefetch shutdown. |
 | 14 | [#763](https://github.com/larpcity/larp/pull/763) / [patch](larpcity-larp-PR763.patch) | Audio pools / denormal handling | Adapted merge | Combines incoming audio changes with upstream scratch buffers and decoder wakeup. |
-| 15 | [#1552](https://github.com/larpcity/larp/pull/1552) / [patch](larpcity-larp-PR1552.patch) | Pipeline wait telemetry | Adapted merge | Combines latest SinceReport/Waits, BLOCKED_US, in-play compilation accounting, pack and samplers. |
+| 15 | [#1552](https://github.com/larpcity/larp/pull/1552) / [patch](larpcity-larp-PR1552.patch) | Pipeline wait telemetry | Direct merge | Pinned head merged automatically. The guarded resolver remains available for reviewed conflict shapes. |
 | 16 | [#1308](https://github.com/larpcity/larp/pull/1308) / [patch](larpcity-larp-PR1308.patch) | Bundled launcher scripts | Direct merge | No manual resolution; user's launch.ps1 not changed. |
 | 17 | [#1012](https://github.com/larpcity/larp/pull/1012) / [patch](larpcity-larp-PR1012.patch) | Medium performance overlay | Direct merge | No manual resolution. |
 | 18 | [#1013](https://github.com/larpcity/larp/pull/1013) / [patch](larpcity-larp-PR1013.patch) | Large performance overlay | Direct merge | Stacked on #1012; archive overlaps #1012, do not apply twice. |
@@ -83,7 +83,7 @@ These are applied after upstream PR #521. Standalone commit SHAs are origin/prov
 | 27 items including PR #205 | `16a6aa1ff575a852311550f4ecc712c8a19d0101` | `c7be1c80fe9497c44214e1aaa490794536f6a335` | PatchOnly passed; compilation not confirmed by this log. |
 | Current 31 items | Live main at rebuild | Custom updater revision `638027f` | PatchOnly subsequently passed (see latest checkpoint below); Windows build and gameplay validation pending. |
 
-These are historical checkpoints, not pins. A successful patch-only result does not certify compilation or gameplay. No new build validation was performed during this README update.
+These historical checkpoints predate the 38-item replay below. PatchOnly validates source assembly.
 
 ## 5. Rebuild on Windows
 
@@ -96,9 +96,11 @@ In Developer PowerShell for VS 2022, with Rust and Git installed:
 
 Rebuild.ps1 clones the custom repository if absent, otherwise fast-forward pulls it, then invokes the updater. It refuses to overwrite tracked changes or a non-Git nonempty directory. The updater separately fetches upstream into D:\work\larp-updater-source-custom\build. Use -BuildOnly to compile without deploying, or -RunTests to run workspace tests. Existing launch.ps1 is preserved.
 
+`-Resume -PatchOnly` replays the active attempt recorded in the nested checkout using its verified pinned refs and the current updater code. `-Latest -PatchOnly` fetches fresh refs and records a new attempt.
+
 ## 6. Maintenance policy
 
-Refresh upstream and inspect the exact revision before editing. Keep owner/repository-qualified PR patch archives synchronized with reviewed PR revisions. Fetch refs/heads/main from https://github.com/larpcity/larp.git and every selected refs/pull/<number>/head on each rebuild; abort on fetch or unresolved merge failure. Log the exact revisions. Preserve all existing selected features unless explicitly instructed otherwise. Keep all custom project source and scripts under migration/ and commit changes to main in the custom repository. Never commit game data, binaries, local build output or diagnostics. The build folder is ignored.
+Refresh upstream and inspect the exact revision before editing. Keep owner/repository-qualified PR patch archives synchronized with reviewed PR revisions. Fetch refs/heads/main from https://github.com/larpcity/larp.git and every selected refs/pull/<number>/head for fresh attempts. Explicit resumes verify and replay the recorded inputs. Abort on fetch or unresolved merge failure. Log the exact revisions. Preserve all existing selected features unless explicitly instructed otherwise. Keep all custom project source and scripts under migration/ and commit changes to main in the custom repository. Never commit game data, binaries, local build output or diagnostics. The build folder is ignored.
 
 The archived PR diffs describe their respective merge-base-to-head changes; for stacked PRs they can overlap. A patch archive is not evidence of a successful source integration or Windows build.
 
@@ -204,18 +206,18 @@ The sample's approved pipeline/audio settings are applied after clearing inherit
 All 31 integrations passed on upstream `eb85fe362f24b4c7379e20e68ad657e33910d0b6`, resulting in detached source `64672ffd7fa95666a86d70f1eddbadc8eebdd8e0`. Live heads #1552 `bf24f354dee7135c1698d995be6cb4b958b76cc3`, #1012 `1d00378bdd52c4912ba253f861ab3d50f5bfdb17`, #1013 `b656fad5d4b2406eebde7cd12a5259f985c0ebe3` merged cleanly. All eleven fork integrations passed, including the four newest ports. The 9621280 patch applied with reduced context on two fragments. Windows compilation, regression tests, installation and gameplay remain unverified for this checkpoint. This is not a pin.
 
 
-## Measured-performance batch (pending validation)
+## Measured-performance batch
 
-After the original 31-item stack, fetch and merge live heads of #1964, #1965, #1966, #1926, #1874, #1983 and #1959 in that order (38 total). These are direct merge candidates, not yet validated; conflicts must stop the rebuild for review. #1964–1966 have measured GPU-pass improvements on RTX 5090/Proton; #1926 measured mapping-time reductions; #1874 measured translation and cold PSO gains on RTX 4090 (earlier revision; full shader cache impact); #1983 measured heavy-scene lows on hybrid Intel/AMD; #1959 measured submission/copy overlap on Windows RTX 3060 Laptop. The last two overlap existing host/placement/queue changes and require dedicated compatibility checks. No FPS gain is guaranteed. Preserve the 31-item checkpoint; never automatically skip a new PR on conflict. #1959 retains its source default-on behavior and independent runtime kill switches; use 0 for each switch in the installed launcher to isolate tests if desired.
+All 38 items passed Windows PatchOnly for attempt `20261207-081703-479`, upstream `018661f509a2e36ab9c48fa058a5b6f511e5bbcd`, and updater `34484cbea6173ee1729dfed74bae4db86facdd86`. The result was `1488bf67c48d8c910addb992c5a4d9247f5a05f0` with tree `2d1df037d831e2828811b3e3d5c6e024559ae942`. The full source diff passed `git diff --check`. Compilation, regression tests, deployment and gameplay remain outstanding for this checkpoint.
 
 After successful deployment, detect the installed `precompile` command and run `precompile --if-needed --jobs 8` with discovered shaders.rpf paths and existing pipeline catalog. Logs: logs/precompile.log. No cache deletion, no title launch, no launcher modifications. `-SkipPrecompile` opts out; `-PrecompileJobs N` changes worker count (1–64). PatchOnly/BuildOnly do not touch installed caches. The existing per-title pipeline cache setting is respected; explicit shell LARP_PIPELINE_CACHE_DIR is forwarded. Offline compilation uses standard environment paths, not arbitrary installed launcher-specific translation switches. Incomplete or failed offline precompile is reported separately from successful deployment; do not discard the successful installation or claim all PSOs are compiled. This has not yet run on Windows.
 
-| Additional order | PR | Classification | Evidence |
-|---:|---|---|---|
-| 32 | [#1964](https://github.com/larpcity/larp/pull/1964) / [patch](larpcity-larp-PR1964.patch) | Direct merge candidate (pending) | Compute classification GPU time |
-| 33 | [#1965](https://github.com/larpcity/larp/pull/1965) / [patch](larpcity-larp-PR1965.patch) | Direct merge candidate (pending) | Radix sort GPU time |
-| 34 | [#1966](https://github.com/larpcity/larp/pull/1966) / [patch](larpcity-larp-PR1966.patch) | Direct merge candidate (pending) | Foliage/AO GPU time |
-| 35 | [#1926](https://github.com/larpcity/larp/pull/1926) / [patch](larpcity-larp-PR1926.patch) | Direct merge candidate (pending) | Mapping CPU time |
-| 36 | [#1874](https://github.com/larpcity/larp/pull/1874) / [patch](larpcity-larp-PR1874.patch) | Direct merge candidate (pending) | Shader translation and cold PSO time |
-| 37 | [#1983](https://github.com/larpcity/larp/pull/1983) / [patch](larpcity-larp-PR1983.patch) | Direct merge candidate (pending) | Hybrid CPU heavy-scene lows |
-| 38 | [#1959](https://github.com/larpcity/larp/pull/1959) / [patch](larpcity-larp-PR1959.patch) | Direct merge candidate (pending) | Asynchronous submission and copy overlap |
+| Additional order | PR | Pinned head | Classification | Integration details |
+|---:|---|---|---|---|
+| 32 | [#1964](https://github.com/larpcity/larp/pull/1964) / [patch](larpcity-larp-PR1964.patch) | `b40778eb47208cf13e34db954d13c046f47c07a1` | Direct merge | Compute classification GPU time |
+| 33 | [#1965](https://github.com/larpcity/larp/pull/1965) / [patch](larpcity-larp-PR1965.patch) | `51206d09f08c8d6f540a9b164741e48359d75ead` | Direct merge | Radix sort GPU time |
+| 34 | [#1966](https://github.com/larpcity/larp/pull/1966) / [patch](larpcity-larp-PR1966.patch) | `7ed76cbe3955761b53d463d728d002736b1334b7` | Adapted merge | Retains wave-reduction guards and voxel-foliage policy tests. |
+| 35 | [#1926](https://github.com/larpcity/larp/pull/1926) / [patch](larpcity-larp-PR1926.patch) | `b1f80f49dd609f82b0c10d0067b49e5998ef75ea` | Direct merge | Mapping CPU time |
+| 36 | [#1874](https://github.com/larpcity/larp/pull/1874) / [patch](larpcity-larp-PR1874.patch) | `ab8f9167894e2227f104b4ac4b9219e912cdbc17` | Direct merge | Shader translation and cold PSO time |
+| 37 | [#1983](https://github.com/larpcity/larp/pull/1983) / [patch](larpcity-larp-PR1983.patch) | `1f13fcab6fe5484561bb92b1339a6176d44af0c5` | Adapted merge | Retains normalized placement parsing, hybrid CPU masks, locked descriptor retirement, both host exports and the budgeted background writer. |
+| 38 | [#1959](https://github.com/larpcity/larp/pull/1959) / [patch](larpcity-larp-PR1959.patch) | `8a3f40d385b77aa355bac3a64090aea998cb2e85` | Adapted merge | Retains indexed copy runs, early fence signaling, retirement buckets, the upstream suspend test, both incoming async tests and independent runtime kill switches. |
