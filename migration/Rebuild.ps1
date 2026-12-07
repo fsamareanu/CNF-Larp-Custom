@@ -5,6 +5,8 @@ param(
     [string]$SourceRoot = 'D:\work\larp-updater-source-custom\build',
     [string]$GameRoot = 'D:\Games\Grand Theft Auto VI\CNF-Larp',
     [switch]$RunTests,
+    [switch]$Resume,
+    [switch]$Latest,
     [switch]$BuildOnly,
     [switch]$PatchOnly,
     [switch]$SkipPrecompile,
@@ -18,6 +20,7 @@ function Run-Git {
     if ($LASTEXITCODE -ne 0) { throw "git failed (exit $LASTEXITCODE): $args" }
 }
 if (-not (Get-Command git -CommandType Application -ErrorAction SilentlyContinue)) { throw 'Git is required.' }
+if ($Resume -and $Latest) { throw 'Choose -Resume or -Latest, not both.' }
 if ($PatchOnly -and $BuildOnly) { throw 'Choose either -PatchOnly or -BuildOnly.' }
 if (-not (Test-Path -LiteralPath (Join-Path $RepoRoot '.git'))) {
     if ((Test-Path -LiteralPath $RepoRoot) -and @(Get-ChildItem -LiteralPath $RepoRoot -Force).Count -gt 0) {
@@ -40,6 +43,8 @@ $script = Join-Path $RepoRoot 'migration\Update-Larp-Custom-DLSS-RR.ps1'
 if (-not (Test-Path -LiteralPath $script -PathType Leaf)) { throw "Missing updater: $script" }
 $opts = @{ SourceRoot = $SourceRoot; GameRoot = $GameRoot }
 if ($RunTests) { $opts.RunTests = $true }
+if ($Resume) { $opts.Resume = $true }
+if ($Latest) { $opts.Latest = $true }
 if ($BuildOnly) { $opts.BuildOnly = $true }
 if ($PatchOnly) { $opts.PatchOnly = $true }
 if ($SkipPrecompile) { $opts.SkipPrecompile = $true }
