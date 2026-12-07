@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 # Reviewed resolutions: full stage triplets remain the strict fallback.
 function Get-LarpResolutionRules {
     $resolutions = @{
@@ -2120,6 +2120,20 @@ function Test-LarpContextResolution {
         $excludes = @([regex]::Matches($patch, '(?m)^diff --git a/(.+?) b/(.+?)$') | ForEach-Object { $_.Groups[2].Value } | Where-Object { Test-LarpDocumentationPath $_ } | ForEach-Object { "--exclude=$_" })
         if (-not (Test-LarpGitApply -Arguments (@('apply','--cached','--check','--whitespace=nowarn') + $excludes + @($patchFile)))) { return $false }
         Invoke-Checked git (@('apply','--cached','--whitespace=nowarn') + $excludes + @($patchFile)) | Out-Null
+        # Reject ambiguous preimages: each reviewed hunk must have a unique
+        # exact preimage in the original stage-2 source, not merely a fuzzy fit.
+        foreach ($section in @([regex]::Matches($patch, '(?ms)^diff --git a/(.+?) b/(.+?)\n.*?(?=^diff --git |\z)'))) {
+            $path = $section.Groups[2].Value
+            if (Test-LarpDocumentationPath $path) { continue }
+            $source = ((Invoke-Checked git @('show', "HEAD:$path")) -join "`n") + "`n"
+            foreach ($hunk in @([regex]::Matches($section.Value, '(?ms)^@@ [^\n]*\n(.*?)(?=^@@ |\z)'))) {
+                $preimage = (($hunk.Groups[1].Value -split "`n") | Where-Object { $_.StartsWith(' ') -or $_.StartsWith('-') } | ForEach-Object { $_.Substring(1) }) -join "`n"
+                if (-not $preimage) { return $false }
+                $preimage += "`n"
+                $at = $source.IndexOf($preimage, [StringComparison]::Ordinal)
+                if ($at -lt 0 -or $at -ne $source.LastIndexOf($preimage, [StringComparison]::Ordinal)) { return $false }
+            }
+        }
         # Verify no new conflict markers or whitespace errors in the candidate.
         Invoke-Checked git @('diff','--cached','--check') | Out-Null
         return $true
