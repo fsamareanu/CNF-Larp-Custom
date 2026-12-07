@@ -439,6 +439,9 @@ function Resolve-KnownPrMerge {
 100644 5d0faa6469d5ee8e74c50b0c6f38ea2a563e9cbc 1	crates/larp-gpu/src/pipeline/blobs.rs
 100644 37c6b0c4b06a6c58780366202a7d38db268ee58a 2	crates/larp-gpu/src/pipeline/blobs.rs
 100644 e57dda7a335562eb8c3ab7168867ec39d2207283 3	crates/larp-gpu/src/pipeline/blobs.rs
+100644 e05e530782bf034c62959a16de9ed2f3c3b2ffe8 1	crates/larp-hle/src/modules/placement.rs
+100644 ee90ca8ad3b7456e0ccff219a7a7eeba78ebb9d7 2	crates/larp-hle/src/modules/placement.rs
+100644 11e04a2aaf8353b8d2d9425dcb58d6af9ab85139 3	crates/larp-hle/src/modules/placement.rs
 '@
         $actual1983 = @(Invoke-Checked git @('ls-files', '--unmerged')) -join "`n"
         # Upstream can merge some of the previously conflicting files cleanly.
@@ -457,6 +460,32 @@ function Resolve-KnownPrMerge {
             $raw1983 = [IO.File]::ReadAllText($full1983)
             $lf1983 = $raw1983.Replace("`r`n", "`n")
             $blocks1983 = [regex]::Matches($lf1983, $pattern1983)
+            if ($path1983 -ceq 'crates/larp-hle/src/modules/placement.rs') {
+                if ($blocks1983.Count -ne 3) { throw 'Unexpected PR 1983 placement conflict count.' }
+                $fixedPlacement = $lf1983
+                for ($i = 2; $i -ge 0; $i--) {
+                    $m = $blocks1983[$i]
+                    $o = $m.Groups[1].Value
+                    $t = $m.Groups[2].Value
+                    if ($i -eq 0) {
+                        if (-not ($o.Contains('let mode = parse_mode(') -and $t.Contains('Mode::Fast { explicit: true }'))) { throw 'Unexpected placement mode conflict.' }
+                        $replacement = $o
+                    } elseif ($i -eq 1) {
+                        if (-not ($o.Contains('fn parse_mode(') -and $t.Contains('fn select_masks(') -and $t.Contains('fn bg_cores_free()'))) { throw 'Unexpected placement helper conflict.' }
+                        $replacement = $o.Replace('_ => Mode::Fast,', 'Some("fast") => Mode::Fast { explicit: true },__NEWLINE__        _ => Mode::Fast { explicit: false },').Replace('__NEWLINE__', "`n") + $t
+                    } else {
+                        if (-not ($o.Contains('fn cores_mode_reads_each_word_whatever_its_case()') -and $t.Contains('Masks, largest_cache_mask, select_masks'))) { throw 'Unexpected placement tests conflict.' }
+                        $replacement = $o.Replace('CONSOLE_PROCESSORS, Mode, largest_cache_mask, parse_mode','CONSOLE_PROCESSORS, Masks, Mode, largest_cache_mask, parse_mode, select_masks').Replace('mode("fast"), Mode::Fast)', 'mode("fast"), Mode::Fast { explicit: true })').Replace('Mode::Fast,', 'Mode::Fast { explicit: false },')
+                    }
+                    $fixedPlacement = $fixedPlacement.Remove($m.Index,$m.Length).Insert($m.Index,$replacement)
+                }
+                if ($fixedPlacement -match '(?m)^<<<<<<<|^=======|^>>>>>>>' -or $fixedPlacement -match 'Mode::Fast(?!\s*\{)(?![\w])(?=\s*[,);])') { throw 'Unresolved placement logic.' }
+                if ($raw1983.Contains("`r`n")) { $fixedPlacement = $fixedPlacement.Replace("`n", "`r`n") }
+                [IO.File]::WriteAllText($full1983,$fixedPlacement,[Text.UTF8Encoding]::new($false))
+                Invoke-Checked git @('add','--',$path1983) | Out-Host
+                Write-Host 'Resolved PR #1983 placement: preserve normalized parsing and hybrid CPU masks.'
+                continue
+            }
             if ($blocks1983.Count -ne 1) { throw "Unexpected PR 1983 conflict count in $path1983" }
             $m1983 = $blocks1983[0]
             $ours1983 = $m1983.Groups[1].Value
