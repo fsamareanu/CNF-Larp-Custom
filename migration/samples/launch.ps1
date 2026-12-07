@@ -47,9 +47,6 @@ $env:LARP_FSR_PATH = Join-Path $bin 'fsr'
 $env:LARP_DS_TRIGGERS = '1'
 $env:LARP_PROMPTS = 'auto'
 $env:LARP_TRAINER = '1'
-# Optional: uncomment to enable MFGUnlocker (DLSS FG on RTX 30-series) or HDR10 output:
-# $env:LARP_MFG_UNLOCKER = '1'
-# $env:LARP_HDR = '1'
 
 # Custom stuff
 #Streamline support
@@ -77,50 +74,33 @@ $env:LARP_COLOUR_FIRST = '1'
 $env:LARP_XMA_PRIORITY = '0'
 
 # Optional performance / troubleshooting switches.
-# Uncomment only the settings you want to override; test one change at a time.
-# Default-on switches below use 0 for an A/B test that disables the optimization.
-
-# CPU / GPU submission (default on, including the two new PR #1959 switches).
-# $env:LARP_FAST_HEAP_TABLES = '0'       # Disable fast heap-table lookup cache.
-# $env:LARP_OPT_COPY_BATCH = '0'         # Disable upload batching and coalescing.
-# $env:LARP_OPT_VIEW_MIRROR = '0'        # Disable descriptor mirror fast path.
-# $env:LARP_OPT_LIST_REUSE = '0'         # Disable command-list recycling fast path.
-# $env:LARP_OPT_RELEASE_HELD = '0'       # Disable nonblocking release and background COM reaper.
-# $env:LARP_EARLY_COPY_FLUSH = '0'       # Disable early copy-queue DMA and immediate fence signals.
-# $env:LARP_ASYNC_SUBMIT = '0'           # Disable asynchronous FIFO submission worker; use synchronous submission.
+# Recommended performance overrides are active; other optional settings remain commented.
+# Default-enabled optimizations are left implicit unless deliberately overridden.
 
 # CPU scheduling and storage.
-# $env:LARP_BG_CORES = 'free'            # Disable background E-core isolation (PR #1983).
+$env:LARP_BG_CORES = 'free'            # Disable background E-core isolation (PR #1983).
 # $env:LARP_TITLE_PRIORITIES = '1'       # Raise low-priority title threads; lower pipeline workers.
 # $env:LARP_PROCESS_PRIORITY = 'above_normal' # Raise the entire process priority.
 # $env:LARP_WAIT_SPIN_US = '50'          # Opt-in short polling before title waits; capped at 200 us.
-# $env:LARP_DENORMALS = 'keep'            # Disable default flush-to-zero for title threads.
 # $env:LARP_DSTORAGE_WORKERS = '12'      # Override memory-aware decompression worker count (1-64).
 
 # Pipeline cache / RAM.
 # $env:LARP_PRELOAD_THREADS = '12'       # Override shader compiler worker count (1-32; more workers use more RAM).
 # $env:LARP_PIPELINE_HOLD_PRIORITY = 'normal' # Raise compiler priority during initial menu hold.
-# $env:LARP_PSO_LOOKAHEAD = '1'          # Replay likely first-use graphics pipelines; may increase RAM use.
-# $env:LARP_KEEP_DRAWN_PIPELINES = '0'   # Disable default retention of previously drawn graphics pipelines.
+$env:LARP_PSO_LOOKAHEAD = '1'          # Replay likely first-use graphics pipelines; may increase RAM use.
+$env:LARP_KEEP_DRAWN_PIPELINES = '0'   # Disable default retention of previously drawn graphics pipelines.
 # $env:LARP_KEEP_GRAPHICS_PIPELINES = '1' # Retain all warmed graphics PSOs; 64 GB+ RAM and ample commit only.
-# $env:LARP_PIPELINE_BLOBS = '0'         # Disable compiled disk blobs; forces recompilation.
-# $env:LARP_SHADER_PACK = '0'            # Disable memory-mapped shader translation pack (PR #1108).
 # $env:LARP_QUAD_VARIANT_WAIT = '1'      # Wait for quad-mask variant instead of drawing with base pipeline.
 
 # Texture streaming / VRAM.
-# $env:LARP_RESIDENCY_PRIORITY = '0'     # Disable tiered WDDM residency priorities (PR #1450).
 # $env:LARP_KEPT_MIPS_MB = '512'         # Override unused texture mip cache ceiling in MiB; 0 disables cache.
-# $env:LARP_FILLED_LEVELS = '0'          # Disable protection against sampling mip levels without uploaded bytes.
-# $env:LARP_CULL_FIRST = '0'             # Disable forced waits for culling pipelines; may cause visual defects.
 # $env:LARP_TEXTURE_DETAIL = '1'         # Stream textures one mip level coarser (0 full, 2 two levels down).
 
 # DLSS / Streamline / HDR.
 # $env:LARP_DLSS_BIAS_MASK = '1'         # Feed title reactive mask to DLSS; may introduce shimmer.
 # $env:LARP_SLFG_CLIP_MATRICES = '1'     # Pass title camera matrices to Streamline FG instead of defaults.
 # $env:LARP_DLSS_RR_PRESET = 'default'   # Ray Reconstruction model: default, d, e or f.
-# $env:LARP_REFLEX_SLEEP = '0'          # Skip pre-tick Reflex sleep; may increase input latency.
-# $env:LARP_SL_BUFFERS = '4'             # Streamline swap-chain buffers (2-8).
-# $env:LARP_HDR_PAPER_WHITE = '150'      # HDR HUD/UI brightness in nits (80-500).
+$env:LARP_REFLEX_SLEEP = '0'          # Skip pre-tick Reflex sleep; may increase input latency.
 # $env:LARP_HDR_MAX_NITS = '1000'        # Override display peak luminance; otherwise use EDID.
 
 # Diagnostics (leave commented for normal performance testing).
