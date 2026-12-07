@@ -22,6 +22,8 @@ These instructions apply to the entire custom repository. Observe upstream AGENT
 
 ## 3. Operating expectations
 
+- Automatically update AGENTS.md whenever a user instruction, agreed workflow change, new durable constraint, or technical lesson materially changes repository operating expectations. Do this in the same logical update as the related code/documentation changes, without asking for confirmation. Do not rewrite the instructions for transient logs or one-off details; record validation checkpoints separately or in the baseline section. Resolve contradictions in favor of the latest explicit user instruction and keep migration/README.md consistent.
+
 - Act on instructions immediately; do not request routine confirmation to continue.
 - Retrieve and inspect current source, PR diffs and existing repository files yourself whenever tools permit. Do not ask the user to manually cherry-pick, reconstruct code or collect information already accessible through GitHub.
 - Use GitHub as the delivery mechanism. Commit and push project files to the custom repository; do not distribute replacement ZIPs or scripts unless explicitly requested.
@@ -119,3 +121,8 @@ Preserve the x86_64-pc-windows-msvc optimized release build, locked dependencies
 In each update report, state the actual upstream/PR revisions as relevant, what changed, what was preserved, which checks ran, which checks remain outstanding, and the GitHub commit link. Distinguish candidate source corrections from proven builds.
 
 Use the standard pull/rebuild commands rather than requiring manual file downloads. On failures, provide useful diagnostics automatically and preserve the previous working installation. Keep this file and migration/README.md consistent with the latest explicit user instructions; never silently weaken these expectations.
+
+## 11. Validation checkpoint
+
+- 2026-12-07: user-provided Windows PatchOnly log confirms all 26 integration items applied successfully on upstream `3a4c0c7829b8d07d7fb9cdcdf45763f685686468`, resulting in detached source commit `8b262325d85c6b1b62da95bbd8f3e7a80907452c`.
+- This checkpoint validates patch application only, not Windows compilation, regression tests, installation or gameplay. Continue fetching live main and PR heads; do not pin to the checkpoint.
