@@ -10,27 +10,41 @@ use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 pub enum Part {
     /// The frame time and the 1 % low after the rate (small).
     SmallDetail = 0,
+    /// The graph of the frame rate (medium).
+    FpsGraph = 1,
+    /// The graph of the frame times (medium).
+    FrameGraph = 2,
     /// The card, the processor and their memory (medium).
-    System = 1,
+    System = 3,
     /// The card's memory by the layer's pools (medium).
-    Pools = 2,
+    Pools = 4,
     /// The host pipelines made and being made (medium).
-    Pipelines = 3,
+    Pipelines = 5,
     /// The console the title sees and the PC's parts by name (medium).
-    Hardware = 4,
+    Hardware = 6,
     /// The picture: output and scene, upscaler, frame generation, Reflex, HDR (medium).
-    Picture = 5,
+    Picture = 7,
     /// The small graphs of the card's memory, the processor and the PC's memory (medium).
-    MiniGraphs = 6,
+    MiniGraphs = 8,
     /// How long the panel takes to paint (medium).
-    Cost = 7,
+    Cost = 9,
     /// The frame's time by what the submitting thread did (medium).
-    Submit = 8,
+    Submit = 10,
+    /// The large panel's top columns.
+    LargeFps = 11,
+    LargeTime = 12,
+    LargeInfo = 13,
+    LargePicture = 14,
+    LargeGpu = 15,
+    LargeCpu = 16,
+    LargeResponse = 17,
 }
 
 /// Each part's start variable and key in the menu's file.
-pub const PARTS: [(Part, &str); 9] = [
+pub const PARTS: [(Part, &str); 18] = [
     (Part::SmallDetail, "panel_small_detail"),
+    (Part::FpsGraph, "panel_fps_graph"),
+    (Part::FrameGraph, "panel_frame_graph"),
     (Part::System, "panel_system"),
     (Part::Pools, "panel_pools"),
     (Part::Pipelines, "panel_pipelines"),
@@ -39,6 +53,13 @@ pub const PARTS: [(Part, &str); 9] = [
     (Part::MiniGraphs, "panel_mini_graphs"),
     (Part::Cost, "panel_cost"),
     (Part::Submit, "panel_submit"),
+    (Part::LargeFps, "panel_large_fps"),
+    (Part::LargeTime, "panel_large_time"),
+    (Part::LargeInfo, "panel_large_info"),
+    (Part::LargePicture, "panel_large_picture"),
+    (Part::LargeGpu, "panel_large_gpu"),
+    (Part::LargeCpu, "panel_large_cpu"),
+    (Part::LargeResponse, "panel_large_response"),
 ];
 
 /// The parts hidden until the menu or the environment shows them.

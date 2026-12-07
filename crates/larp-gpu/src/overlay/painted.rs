@@ -256,20 +256,32 @@ pub(super) fn frame(presents: u64, busy: f32, size: Size) {
     // Only the counts and a copy of the record here; the percentiles, the sorts and the system's
     // queries are the painting thread's.
     let rates = r.rates(now, presents);
+    // The large panel with none of its parts shown: nothing to figure (no copy, no sort, no
+    // query), and its bars taken away (under the record's lock, as the painting thread does).
+    if size == Size::Large && !large_shows_any() {
+        super::show_on_edges(None, None);
+        return;
+    }
     let frozen = r.frozen();
     if let Some(to) = &r.to_paint {
         let _ = to.send((frozen, rates, now, busy, size));
     }
 }
 
-/// F9 or the menu changed the panel's size to `size`: the record goes when the panel is off.
+/// F9 or the menu changed the panel's size to `size`: the record goes when the panel is off, and
+/// the bars along the edges unless it is the large one.
 pub(super) fn sized(size: Size) {
-    // Under the record's lock, with the painting thread's showing the picture: what it paints for
-    // the size left is not shown after this.
+    // Under the record's lock, with the painting thread's showing a panel: what it paints for the
+    // size left is not shown after this.
     let mut held = RECORDER.lock().unwrap_or_else(|e| e.into_inner());
     if size == Size::Off {
         *held = None;
+    }
+    if matches!(size, Size::Off | Size::Large) {
         super::hide_corner();
+    }
+    if size != Size::Large {
+        super::hide_edges();
     }
 }
 
@@ -445,7 +457,18 @@ impl Recorder {
                 .copied()
                 .unwrap_or(0.0)
         };
+        // The mean of the slowest `share` of the minute's frames (the medium panel's 0.1 % low is
+        // that, and the large one's must be the same figure).
+        let mean_over = |share: f32| {
+            let k = ((minute.len() as f32 * share).ceil() as usize).max(1).min(minute.len());
+            if k == 0 { 0.0 } else { minute[minute.len() - k..].iter().sum::<f32>() / k as f32 }
+        };
         let minute_ms: f32 = minute.iter().sum();
+        let counted: Vec<f32> = self.frames.iter().filter(|f| f.3).map(|f| f.1).collect();
+        let mean = counted.iter().sum::<f32>() / counted.len().max(1) as f32;
+        let pacing = (counted.iter().map(|t| (t - mean) * (t - mean)).sum::<f32>()
+            / counted.len().max(1) as f32)
+            .sqrt();
         let (times, _, amd, streamline) = super::perf::generation();
         let upscaler = match crate::dlss::upscaler() {
             crate::dlss::DLSS => "DLSS".to_owned(),
@@ -460,6 +483,13 @@ impl Recorder {
         // (Read by the frames from now on; each one keeps the number it was noted with.)
         SHOWN.store(if times > 1 { times } else { 1 }, Ordering::Relaxed);
         OWN_PRESENTS.store(times > 1 && !streamline, Ordering::Relaxed);
+        let rate30 = paint::rates(
+            now,
+            usual,
+            self.frames
+                .iter()
+                .copied(),
+        );
         let (w, h) = output();
         let host = crate::host::host();
         let vram = groups.map(|g| (g[0][1], g[0][0]));
@@ -506,16 +536,26 @@ impl Recorder {
             } else {
                 0.0
             },
+            p95_ms: over(0.05),
+            p99_ms: p99,
+            p999_ms: mean_over(0.001),
             p9999_ms: self.session_over(0.0001),
             // (The graph's own rule, the frames it marks: more than twice the usual time and over
             // 25 ms, over the session, as the part's heading says.)
             stalls: self.stalls,
-            dlss: String::new(),
             upscaler,
             hw: sensors::Reading::default(),
+            hist30: self.frames.iter().map(|f| f.1).collect(),
+            hist30_red: self.frames.iter().map(|f| f.2).collect(),
+            hist30_at: self.frames.iter().map(|f| f.0).collect(),
+            graph_ms: now,
+            hist30_counted: self.frames.iter().map(|f| f.3).collect(),
+            rate30,
             counted: minute.len() >= LOWS_LEAST,
             on_target: share_of(self.time_ms[1], self.time_ms[0]),
             on_target60: share_of(self.time_ms[2], self.time_ms[0]),
+            pacing_ms: pacing,
+            worst_session: self.worst,
             session_s: (now / 1000.0) as u64,
         }
     }
@@ -561,14 +601,20 @@ fn paint_loop(from: Receiver<Ask>) {
         }
         // The card's memory asked once for the figures and the extras.
         // (None for the small panel, and for the medium one with the parts that show it hidden.)
-        let wants_memory = size == Size::Medium
-            && [
+        let wants_memory = match size {
+            Size::Small | Size::Off => false,
+            Size::Medium => [
                 super::panels::Part::System,
                 super::panels::Part::Pools,
                 super::panels::Part::MiniGraphs,
             ]
             .into_iter()
-            .any(super::panels::shows);
+            .any(super::panels::shows),
+            // (The card's column shows it, and the response's "limited by" can name it.)
+            Size::Large => [super::panels::Part::LargeGpu, super::panels::Part::LargeResponse]
+                .into_iter()
+                .any(super::panels::shows),
+        };
         let groups = if wants_memory { crate::host::host().and_then(|h| h.video_memory_groups()) } else { None };
         let mut s = if size == Size::Small {
             frozen.small_snapshot(&rates)
@@ -582,15 +628,20 @@ fn paint_loop(from: Receiver<Ask>) {
         }
         // The processor's and the memory's figures only where a part that shows them does (the
         // medium panel with those parts hidden asks for none); the others keep them.
-        let system = size != Size::Small
-            && (size != Size::Medium
-                || [
-                    super::panels::Part::System,
-                    super::panels::Part::Hardware,
-                    super::panels::Part::MiniGraphs,
-                ]
-                    .into_iter()
-                    .any(super::panels::shows));
+        let system = match size {
+            Size::Small | Size::Off => false,
+            Size::Medium => [
+                super::panels::Part::System,
+                super::panels::Part::Hardware,
+                super::panels::Part::MiniGraphs,
+            ]
+            .into_iter()
+            .any(super::panels::shows),
+            // (The large panel's sensors are those of its card and processor columns.)
+            Size::Large => [super::panels::Part::LargeGpu, super::panels::Part::LargeCpu]
+                .into_iter()
+                .any(super::panels::shows),
+        };
         if system {
             s.hw = sensors.read();
             meter.sample();
@@ -632,22 +683,37 @@ fn paint_loop(from: Receiver<Ask>) {
             histories.iter_mut().for_each(VecDeque::clear);
         }
         extra.paint_ms = LAST_PAINT_MS.load(Ordering::Relaxed) as f32 / 1000.0;
-        let mut canvas = if size == Size::Small {
-            small::paint(&s, s.height)
-        } else {
-            medium::paint(&s, &extra, s.height)
-        };
-        shade(&mut canvas.px, canvas.w, |_| 0.9 * super::panels::opacity());
-        let strip = Arc::new((canvas.w, canvas.h, Arc::new(straight(&canvas.px))));
-        LAST_PAINT_MS.store(started.elapsed().as_micros() as u64, Ordering::Relaxed);
-        // The painter made (and its picture squeezed) before the record's lock: each of the title's
-        // frames takes that lock, and would wait for the squeeze.
-        let painter = shows(strip);
-        // Under the record's lock, which a change of size takes: a picture made as the panel is
-        // hidden is not shown after.
-        let held = RECORDER.lock().unwrap_or_else(|e| e.into_inner());
-        if held.is_some() && super::perf::size() == size {
-            super::show_painted_in_corner(painter);
+        match size {
+            Size::Large => {
+                let Some((top, bottom)) = strips(&s, &extra) else {
+                    continue;
+                };
+                // The painters made (and their bars squeezed) before the record's lock: each of the
+                // title's frames takes that lock, and would wait for the squeeze.
+                let (top, bottom) = (top.map(shows), bottom.map(shows));
+                // Under the record's lock, which a change of size takes: a bar made as the panel
+                // is hidden is not shown after.
+                let held = RECORDER.lock().unwrap_or_else(|e| e.into_inner());
+                if held.is_some() && super::perf::size() == Size::Large {
+                    super::show_on_edges(top, bottom);
+                }
+            }
+            _ => {
+                let mut canvas = if size == Size::Small {
+                    small::paint(&s, s.height)
+                } else {
+                    medium::paint(&s, &extra, s.height)
+                };
+                shade(&mut canvas.px, canvas.w, |_| 0.9 * super::panels::opacity());
+                let strip = Arc::new((canvas.w, canvas.h, Arc::new(straight(&canvas.px))));
+                LAST_PAINT_MS.store(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+                // (As above: squeezed before the lock.)
+                let painter = shows(strip);
+                let held = RECORDER.lock().unwrap_or_else(|e| e.into_inner());
+                if held.is_some() && super::perf::size() == size {
+                    super::show_painted_in_corner(painter);
+                }
+            }
         }
     }
 }
@@ -694,6 +760,11 @@ fn shade(px: &mut [u8], w: u32, strength: impl Fn(usize) -> f32) {
     }
 }
 
+fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
 /// Premultiplied RGBA bytes as straight-alpha pixels.
 fn straight(px: &[u8]) -> Vec<[u8; 4]> {
     // (Without a division at each pixel: what 255 / a is, once for each alpha; an opaque pixel
@@ -714,6 +785,115 @@ fn straight(px: &[u8]) -> Vec<[u8; 4]> {
 }
 
 /// The two bars for `s`, split from the one canvas they are painted on.
+///
+/// None when the menu's scale changed while it was painted (the next painting is made at the new
+/// one).
+fn strips(s: &Snapshot, e: &medium::Extra) -> Option<(Option<Strip>, Option<Strip>)> {
+    use super::panels::Part;
+    // With none of the columns and neither graph shown there is nothing to paint (nor a canvas to
+    // make for it): no bar, and the last ones painted must not stay.
+    if !large_shows_any() {
+        return Some((None, None));
+    }
+    let mut canvas = paint::paint_overlay(s, e, s.width, s.height);
+    // One read of the scale for what follows, as the bars were painted at it.
+    let menu = super::panels::scale();
+    let (top_h, bot_h) = paint::overlay_heights_at(s.width, s.height, menu);
+    if top_h + bot_h != canvas.h {
+        return None;
+    }
+    // One graph alone takes the bottom bar's whole width: drawn wider and cut to its half; none,
+    // and there is no bottom bar.
+    let (fps, frames) = (
+        super::panels::shows(super::panels::Part::FpsGraph),
+        super::panels::shows(super::panels::Part::FrameGraph),
+    );
+    if !(fps && frames) {
+        let (_, k) = paint::panel_scale_at(s.width, s.height, menu);
+        let w = canvas.w;
+        for row in top_h..canvas.h {
+            let at = (row * w * 4) as usize;
+            canvas.px[at..at + (w * 4) as usize].fill(0);
+        }
+        if fps || frames {
+            let (from, to) = if fps {
+                (20.0f32, 776.0f32)
+            } else {
+                (805.0, 1664.0)
+            };
+            let kx = w as f32 / (to - from);
+            let full_w = (1672.0 * kx).ceil() as u32;
+            let mut bar = canvas::Canvas::new(full_w, bot_h);
+            bar.k = k;
+            paint::bottom_graphs(&mut bar, s, kx, k, -668.0 * k, true, 1.25);
+            let x0 = (from * kx) as u32;
+            let keep = if fps { (0.0, 770.0) } else { (765.0, 1672.0) };
+            let (l, r) = (
+                ((keep.0 * kx) as u32).saturating_sub(x0),
+                ((keep.1 * kx) as u32).saturating_sub(x0),
+            );
+            for row in 0..bot_h {
+                for col in l..r.min(w).min(full_w.saturating_sub(x0)) {
+                    let src = ((row * full_w + x0 + col) * 4) as usize;
+                    let dst = (((top_h + row) * w + col) * 4) as usize;
+                    canvas.px[dst..dst + 4].copy_from_slice(&bar.px[src..src + 4]);
+                }
+            }
+        } else {
+            canvas.h = top_h;
+            canvas.px.truncate((w * top_h * 4) as usize);
+        }
+    }
+    let w = canvas.w;
+    // As the author's shade: darkest at each bar's outer edge, never under half of that.
+    let strength = 0.9 * super::panels::opacity();
+    shade(&mut canvas.px, w, |y| {
+        let edge = if (y as u32) < top_h {
+            1.0 - y as f32 / top_h.max(1) as f32
+        } else {
+            (y as u32 - top_h) as f32 / bot_h.max(1) as f32
+        };
+        strength * (0.5 + 0.5 * smoothstep(0.0, 0.6, edge))
+    });
+    let mut straight = straight(&canvas.px);
+    let split = (w * top_h) as usize;
+    let bottom_h = canvas.h - top_h;
+    let bottom = Arc::new((w, bottom_h, Arc::new(straight.split_off(split))));
+    let top = Arc::new((w, top_h, Arc::new(straight)));
+    // (A bar of no height is a bar not shown: the last one painted must not stay.)
+    // (The same for the top bar with none of its columns shown.)
+    let columns = [
+        Part::LargeFps,
+        Part::LargeTime,
+        Part::LargeInfo,
+        Part::LargePicture,
+        Part::LargeGpu,
+        Part::LargeCpu,
+        Part::LargeResponse,
+    ]
+    .into_iter()
+    .any(super::panels::shows);
+    Some(((top_h > 0 && columns).then_some(top), (bottom_h > 0).then_some(bottom)))
+}
+
+/// Whether any part of the large panel shows (a column or a graph).
+fn large_shows_any() -> bool {
+    use super::panels::Part;
+    [
+        Part::LargeFps,
+        Part::LargeTime,
+        Part::LargeInfo,
+        Part::LargePicture,
+        Part::LargeGpu,
+        Part::LargeCpu,
+        Part::LargeResponse,
+        Part::FpsGraph,
+        Part::FrameGraph,
+    ]
+    .into_iter()
+    .any(super::panels::shows)
+}
+
 /// A painter for the overlay giving `strip`, if it was painted for that output.
 fn shows(strip: Strip) -> super::Painter {
     let painted_for = output();
@@ -794,7 +974,13 @@ pub(crate) mod tests {
         s.cores_pct = (0..16).map(|i| 20.0 + (i * 13 % 70) as f32).collect();
         s.sys_ram_used_gb = 14.2;
         s.sys_ram_total_gb = 32.0;
-        s.hw = sensors::Reading { cpu_ghz: Some(4.5) };
+        s.hw = sensors::Reading {
+            cpu_ghz: Some(4.5),
+            temperature: Some(64),
+            watts: Some(171),
+            mhz: Some(2730),
+            ..Default::default()
+        };
         s
     }
 
