@@ -2709,10 +2709,27 @@ try {
 
         Write-Host 'Checking the DropItLikeItsHot DLSS Ray Reconstruction patch.'
         try {
-            Invoke-Checked git @('apply', '--check', '--index', '--', $rrPatchPath)
-            Invoke-Checked git @('apply', '--index', '--', $rrPatchPath)
+            # The archived RR port includes full preimage blob IDs. Try an exact
+            # application first, then a real three-way merge with the current PR stack.
+            # Never accept a partial patch or overwrite a conflicting source file.
+            & git apply --check --index -- $rrPatchPath
+            if ($LASTEXITCODE -eq 0) {
+                Invoke-Checked git @('apply', '--index', '--', $rrPatchPath)
+            } else {
+                Write-Host 'DLSS RR: exact context changed; attempting a three-way application.'
+                Invoke-Checked git @('apply', '--3way', '--index', '--', $rrPatchPath)
+            }
+            if (@(Invoke-Checked git @('ls-files', '-u')).Count -ne 0) {
+                throw 'Unresolved DLSS RR index entries remain.'
+            }
+            Invoke-Checked git @('diff', '--cached', '--check') | Out-Host
         } catch {
-            throw "The DLSS Ray Reconstruction patch did not apply to the merged PR stack. Build and install were skipped. $_"
+            $rrError = $_
+            Write-Host 'Unresolved DLSS RR port; index stages and conflict diff follow:'
+            & git ls-files -u
+            & git diff --cc --no-ext-diff
+            Invoke-Checked git @('reset', '--hard', 'HEAD') | Out-Host
+            throw "The DLSS Ray Reconstruction patch did not apply to the merged PR stack. Build and install were skipped. $rrError"
         }
         Invoke-Checked git ($gitIdentity + @(
             'commit', '-m', 'Port DropItLikeItsHot DLSS Ray Reconstruction',
