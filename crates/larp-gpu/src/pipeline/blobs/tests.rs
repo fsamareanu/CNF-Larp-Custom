@@ -515,7 +515,7 @@ fn blobs_skip_persistence_without_blocking_when_budget_is_saturated() {
     assert_eq!(budget.used(), 1024);
 
     // Process-only stores without a disk scope still retain blobs in memory.
-    let mem_only = Store::new(&scratch.0, Scope::NativeWindows(None));
+    let mem_only = Store::new(&scratch.0, Scope::NativeWindows(None), CAP);
     assert!(keep_with_budget(&mem_only, &budget, PSO, blob, false));
     assert!(mem_only.pending.lock().unwrap_or_else(|e| e.into_inner()).contains_key(PSO));
     budget.release(1024);
@@ -636,7 +636,7 @@ fn dropped_counter_increments_on_saturation_and_appears_in_counts_log() {
     assert_eq!(COUNTS.dropped.load(Relaxed), before + 2);
 
     // Memory-only stores and non-budget send failures do not count as budget drops.
-    let mem_only = Store::new(&scratch.0, Scope::NativeWindows(None));
+    let mem_only = Store::new(&scratch.0, Scope::NativeWindows(None), CAP);
     assert!(keep_with_budget(&mem_only, &budget, PSO, blob.clone(), false));
     assert_eq!(COUNTS.dropped.load(Relaxed), before + 2);
 

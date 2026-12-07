@@ -946,7 +946,9 @@ fn keep_with_sender(
     replace: bool,
 ) -> bool {
     let Some(dir) = &store.entries else {
-        store.pending.lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_owned(), blob);
+        let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let mut retained = store.retained.lock().unwrap_or_else(|e| e.into_inner());
+        retain(&mut pending, &mut retained, name, blob, store.retained_cap);
         return true;
     };
     let Some(reservation) = budget.reserve(blob.len()) else {
@@ -957,12 +959,8 @@ fn keep_with_sender(
         drop(reservation);
         return false;
     };
+    // Reserve before locking pending: the offline writer releases budget as it drains.
     let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(dir) = &store.entries else {
-        let mut retained = store.retained.lock().unwrap_or_else(|e| e.into_inner());
-        retain(&mut pending, &mut retained, name, blob, store.retained_cap);
-        return;
-    };
     pending.insert(name.to_owned(), blob.clone());
     COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
     let sent = sender
