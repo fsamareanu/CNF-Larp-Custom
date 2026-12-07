@@ -2162,6 +2162,69 @@ index a907798..dfff76d 100644
             Reason = 'Keep #1142 color-space transport and linear compositing, and take the MVFG output alpha clamp.'
         }
     }
+    # PR 1983: keep the existing atomic descriptor return and budgeted writer.
+    if ($PrNumber -eq 1983) {
+        $expected1983 = @'
+100644 ff53cb9e549df159998ee8dc3caf460c15e8fd37 1	crates/larp-gpu/src/descriptor/host.rs
+100644 0ce8bc525319ff49506f42e38f4c53767873e731 2	crates/larp-gpu/src/descriptor/host.rs
+100644 5407734685f1d4f14d62bdd8f9a12e21e8af6622 3	crates/larp-gpu/src/descriptor/host.rs
+100644 c755eeef1bd22df85c36524c702987e35f5c949b 1	crates/larp-gpu/src/lib.rs
+100644 f2c9ec9e33902e9ac5c2145d52a3c649c707b69f 2	crates/larp-gpu/src/lib.rs
+100644 777b3aec092232fe27163ac1d09d313e1e0efb97 3	crates/larp-gpu/src/lib.rs
+100644 5d0faa6469d5ee8e74c50b0c6f38ea2a563e9cbc 1	crates/larp-gpu/src/pipeline/blobs.rs
+100644 37c6b0c4b06a6c58780366202a7d38db268ee58a 2	crates/larp-gpu/src/pipeline/blobs.rs
+100644 e57dda7a335562eb8c3ab7168867ec39d2207283 3	crates/larp-gpu/src/pipeline/blobs.rs
+'@
+        $actual1983 = @(Invoke-Checked git @('ls-files', '--unmerged')) -join "`n"
+        if ($actual1983 -cne ($expected1983 -replace "`r`n", "`n")) { return $false }
+        $pattern1983 = '(?ms)^<<<<<<<[^\n]*\n(.*?)^=======[^\n]*\n(.*?)^>>>>>>>[^\n]*(?:\n|$)'
+        $paths1983 = @('crates/larp-gpu/src/descriptor/host.rs', 'crates/larp-gpu/src/lib.rs', 'crates/larp-gpu/src/pipeline/blobs.rs')
+        foreach ($path1983 in $paths1983) {
+            $full1983 = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($path1983)
+            $raw1983 = [IO.File]::ReadAllText($full1983)
+            $lf1983 = $raw1983.Replace("`r`n", "`n")
+            $blocks1983 = [regex]::Matches($lf1983, $pattern1983)
+            if ($blocks1983.Count -ne 1) { throw "Unexpected PR 1983 conflict count in $path1983" }
+            $m1983 = $blocks1983[0]
+            $ours1983 = $m1983.Groups[1].Value
+            $theirs1983 = $m1983.Groups[2].Value
+            if ($path1983.EndsWith('/descriptor/host.rs')) {
+                if (-not ($ours1983.Contains('crate::host::retire(old);') -and $theirs1983.Contains('self.dynamic_kept.load'))) { throw 'Unexpected PR 1983 descriptor conflict' }
+                # Keep release and resource removal under the same allocation lock.
+                # Do not introduce the incoming unlocked retirement pass.
+                $replacement1983 = $ours1983
+            } elseif ($path1983.EndsWith('/lib.rs')) {
+                if (-not ($ours1983.Contains('on_alt_enter') -and $theirs1983.Contains('on_background_thread'))) { throw 'Unexpected PR 1983 export conflict' }
+                $replacement1983 = $ours1983.Replace('on_alt_enter,', 'on_alt_enter, on_background_thread,')
+            } else {
+                if (-not ($ours1983.Contains('writer().is_some_and') -and $theirs1983.Contains('crate::host::background_thread();'))) { throw 'Unexpected PR 1983 writer conflict' }
+                $replacement1983 = $ours1983
+            }
+            $fixed1983 = $lf1983.Remove($m1983.Index, $m1983.Length).Insert($m1983.Index, $replacement1983)
+            if ($path1983.EndsWith('/pipeline/blobs.rs')) {
+                $writerStart1983 = $fixed1983.IndexOf('fn writer()')
+                $sendStart1983 = $fixed1983.IndexOf('fn send(job: Job)', $writerStart1983)
+                if ($writerStart1983 -lt 0 -or $sendStart1983 -le $writerStart1983) { throw 'Unexpected PR 1983 writer layout' }
+                $writer1983 = $fixed1983.Substring($writerStart1983, $sendStart1983 - $writerStart1983)
+                if (-not $writer1983.Contains('crate::host::background_thread();')) {
+                    $spawn1983 = [regex]::Matches($writer1983, '(?m)\.spawn\(move \|\| \{[^\S\n]*\n([ \t]*)')
+                    if ($spawn1983.Count -ne 1) { throw 'Unexpected PR 1983 writer spawn' }
+                    $s1983 = $spawn1983[0]
+                    $indent1983 = $s1983.Groups[1].Value
+                    $fixed1983 = $fixed1983.Insert($writerStart1983 + $s1983.Index + $s1983.Length, "crate::host::background_thread();`n$indent1983")
+                }
+            }
+            if ($fixed1983 -match '(?m)^<<<<<<<|^=======|^>>>>>>>') { throw 'Conflict markers remain in PR 1983' }
+            if ($raw1983.Contains("`r`n")) { $fixed1983 = $fixed1983.Replace("`n", "`r`n") }
+            [IO.File]::WriteAllText($full1983, $fixed1983, [Text.UTF8Encoding]::new($false))
+            Invoke-Checked git @('add', '--', $path1983) | Out-Host
+        }
+        if (@(Invoke-Checked git @('ls-files', '-u')).Count -gt 0) { throw 'Unmerged PR 1983 entries remain' }
+        Invoke-Checked git @('diff', '--cached', '--check') | Out-Host
+        Write-Host 'Resolved PR #1983: preserve locked descriptor retirement, both host exports and budgeted background writer.'
+        return $true
+    }
+
     # Latest PR 1552: resolve only the reviewed index stages, preserving both sides' telemetry.
     if ($PrNumber -eq 1552) {
         $expected1552 = @'
