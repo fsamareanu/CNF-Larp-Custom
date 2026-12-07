@@ -162,3 +162,21 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
 | `LARP_TEXTURE_AT_CACHE` | `1`, `on`, `true`, `yes` to enable | `0` (off) | Opt-in bounded per-thread cache (up to 16,384 entries/thread) for canonicalized `(address, desc)` lookups in `resource::texture_at`, avoiding `PLACED_TEXTURES` mutex contention on repeated draws (`PLACED_TEXTURES` is append-only for process lifetime). Trades small per-thread RAM (~1 MiB worst case per recording thread) for lower lock contention; tested only on Linux (Proton / vkd3d-proton) with NVIDIA GeForce RTX 5090 (not yet measured in isolation on native Windows D3D12, AMD, or Intel). |
 | `LARP_COPY_MEMO` | `1`, `on`, `true`, `yes` to enable | `0` (off) | Opt-in per-list 64-slot thread-local weak memo (`Weak<Shadow>`) for repeated `shadow::find` lookups within a command list's `draw::State::bind` scope (invalidated on list close/reset, stage sequence, or frame change, without pinning idle streaming windows above `Arc::strong_count == 1`). Tested only on Linux (Proton / vkd3d-proton) with NVIDIA GeForce RTX 5090; native Windows D3D12, AMD, and Intel are not yet validated. |
 | `LARP_BG_CORES` | `free`, `0`, `off` to disable (restart required) | auto (on for hybrid CPUs with ≥10 P-threads and ≥2 lower-`EfficiencyClass` E-threads) | Controls whether non-blocking background workers (`larp-reaper`, `larp-pipeline-blobs`, `larp-watchdog-feed`, `larp-pipelines-progress`, `dstorage` workers and `dstorage store`) are isolated strictly to lower-`EfficiencyClass` E-cores with EcoQoS on hybrid CPUs. Set `free`/`0`/`off` to leave background workers unpinned across all process processors. |
+
+## Custom runtime environment variables
+
+The following behavior was checked against the integrated source for pinned attempt `20261207-081703-479`. Defaults apply when the variable is unset. The sample launcher may explicitly override them.
+
+| Variable | Default | Accepted values and behavior |
+| --- | --- | --- |
+| `LARP_PIPELINE_WAIT_MS` | Off | A positive integer enables a per-frame wait budget in milliseconds for eligible non-lasting graphics pipelines. Zero, absent, or invalid input keeps the default wait path. Critical culling and lasting pipelines retain their full waits. |
+| `LARP_PIPELINE_WAIT_MULTI_DROP` | Off | `1`, `true`, or `on` allows repeated budget drops across frames. By default the first drop is followed by a full wait if the pipeline is still needed. This switch requires a positive wait budget. |
+| `LARP_COLOUR_FIRST` | Off | Set `1` to give eligible unblended color passes over a depth prepass the lasting wait policy. Quad variants retain their existing policy. |
+| `LARP_ASYNC_SUBMIT` | On | `0` or `off` disables the asynchronous FIFO GPU submission worker. This worker requires late submission, so the GPU timing mode also bypasses it. |
+| `LARP_EARLY_COPY_FLUSH` | On | `0` or `off` disables immediate copy-queue fence signaling. This switch is independent of asynchronous submission. |
+| `LARP_XMA_PRIORITY` | `1` | Windows XMA decoder thread priority. Integers clamp to `-2..2`, `0` is normal, and absent or invalid input uses above-normal priority (`1`). |
+| `LARP_DLSS_RR_PRESET` | `default` | Selects the Ray Reconstruction model preset (`default`, `d`, `e`, or `f`). Choose Ray Reconstruction itself in F10. |
+| `LARP_HDR_PAPER_WHITE` | `150` | SDR UI paper white in nits for HDR10 output. The runtime clamps values to `80..500`. |
+| `LARP_REFUSE_PIPELINES` | Unset | Compute retry diagnostic. A comma-separated list of 16-digit shader hashes simulates normal-path pipeline refusal. Append `:all` to a hash to refuse the conservative retry as well. |
+
+The default-on performance switches accept trimmed `0` and case-insensitive `off`. They are read once per process.
