@@ -936,7 +936,7 @@ index 4bf6d3b..66cadbe 100644
         1413 = @{
             Index = @'
 100644 43be39c3c30635e86ae06f373f9a8ff6ab1aa348 1	crates/larp-gpu/src/pipeline/make.rs
-100644 bba89c89c8704a512c504886bdc9013f362a59bc 2	crates/larp-gpu/src/pipeline/make.rs
+100644 3a9ec55c4154c8632a29df1fc05ff99b7841a7bb 2	crates/larp-gpu/src/pipeline/make.rs
 100644 33064a4c82bf6e9d313a756f5c1d7da3d68053d8 3	crates/larp-gpu/src/pipeline/make.rs
 '@
             Reason = 'Keep the writer budget, lookahead retries, quad-mask residency and upstream telemetry.'

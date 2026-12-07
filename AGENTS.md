@@ -139,3 +139,5 @@ Use the standard pull/rebuild commands rather than requiring manual file downloa
 - 2026-12-07: user approved the sample launcher settings LARP_PIPELINE_WAIT_MS=16, LARP_PIPELINE_WAIT_MULTI_DROP=0, LARP_COLOUR_FIRST=1 and LARP_XMA_PRIORITY=0. Preserve HDR, Streamline, external MFG, 256 MB DirectStorage staging and F10 selection of DLSS/RR and frame generation. Do not automatically change installed options.ini, page file, NVIDIA profiles or launch.ps1. Sample updates explicitly requested by the user are permitted.
 
 - Maintain the user-approved migration/samples/options.ini alongside the sample launcher (30 FPS base, default stream budget). Preserve comments and never deploy it automatically; document that the installed file belongs in the package root, not bin/.
+
+- 2026-12-07: Windows PatchOnly on upstream eb85fe362f24b4c7379e20e68ad657e33910d0b6 confirms #1074 and #1558 conflict corrections and all first ten PRs through #1450. Refresh #1413's reviewed stage-2 identity to 3a9ec55c4154c8632a29df1fc05ff99b7841a7bb, preserving the existing targeted resolution and upstream leave-out tests. Full stack remains pending Windows validation.
