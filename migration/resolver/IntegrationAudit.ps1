@@ -125,10 +125,12 @@ function Complete-LarpIntegrationAudit {
                 Invoke-LarpLoggedCommand git @('cat-file','-e',"$($Audit.upstream):$path") | Out-Host
                 if ($LASTEXITCODE -ne 0) { throw "Reviewed upstream source path is missing for $($entry.id) : $path" }
             }
+            Add-Member -InputObject $entry -NotePropertyName upstream_paths -NotePropertyValue @($decision.upstream_paths) -Force
+        }
+        if ($decision.required_tests) {
             foreach ($test in $decision.required_tests) {
                 if ($test -cnotmatch '^[A-Za-z0-9_]+(?:::[A-Za-z0-9_]+)+$') { throw "Invalid exact regression name: $test" }
             }
-            Add-Member -InputObject $entry -NotePropertyName upstream_paths -NotePropertyValue @($decision.upstream_paths) -Force
             Add-Member -InputObject $entry -NotePropertyName required_tests -NotePropertyValue @($decision.required_tests) -Force
         }
         $entry.classification = $decision.classification
@@ -160,7 +162,6 @@ function Confirm-LarpAuditedRegressions {
     if ($Audit) {
         $passed = @($Validation.workspace.passed_tests) + @($Validation.supplemental.results | Where-Object status -eq 'PASSED' | ForEach-Object name)
         foreach ($entry in $Audit.integrations) {
-            if ($entry.action -notin @('retire','partial')) { continue }
             foreach ($test in $entry.required_tests) {
                 if ($test -cnotin $passed) { throw "Audit decision for $($entry.id) requires passing regression $test." }
             }

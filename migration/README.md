@@ -4,7 +4,7 @@ Upstream: https://github.com/larpcity/larp
 Custom repository: https://github.com/fsamareanu/CNF-Larp-Custom  
 Selected fork: https://github.com/RicerBoy/DropItLikeItsHot
 
-This directory contains the active updater, selected patch archives and adapted source ports. The current ordered stack contains **38 selected integration items**: 27 upstream PRs and 11 fork items (including three fork PRs). An archive is not evidence of successful patch application, compilation or gameplay.
+This directory contains the active updater, selected patch archives and adapted source ports. The fresh-build audit covers **41 selected integration items**, including 30 upstream PRs and 11 fork items. The reviewed audit determines which items need to be applied. Historical 38-item attempts retain their original inputs.
 
 ## Integration classifications
 
@@ -15,7 +15,7 @@ This directory contains the active updater, selected patch archives and adapted 
 
 ## 1. Upstream LARP pull requests (merge order)
 
-Fresh rebuilds fetch all 27 selected upstream PR heads. The final seven are listed in the measured-performance batch. Archive links identify reference diffs.
+Fresh rebuilds fetch all 30 selected upstream PR heads. The final ten are listed in the measured-performance batch. Archive links identify reference diffs.
 
 | Order | PR / archive | Purpose | Classification | Integration details |
 | ---: | --- | --- | --- | --- |
@@ -224,6 +224,9 @@ The combined rebuild entry point can run installed offline precompile after depl
 | 36 | [#1874](https://github.com/larpcity/larp/pull/1874) / [patch](larpcity-larp-PR1874.patch) | `ab8f9167894e2227f104b4ac4b9219e912cdbc17` | Direct merge | Shader translation and cold PSO time |
 | 37 | [#1983](https://github.com/larpcity/larp/pull/1983) / [patch](larpcity-larp-PR1983.patch) | `1f13fcab6fe5484561bb92b1339a6176d44af0c5` | Adapted merge | Retains normalized placement parsing, hybrid CPU masks, locked descriptor retirement, both host exports and the budgeted background writer. |
 | 38 | [#1959](https://github.com/larpcity/larp/pull/1959) / [patch](larpcity-larp-PR1959.patch) | `8a3f40d385b77aa355bac3a64090aea998cb2e85` | Adapted merge | Retains indexed copy runs, early fence signaling, retirement buckets, the upstream suspend test, both incoming async tests and independent runtime kill switches. The cross-queue regression waits for the CPU worker before checking fences while the GPU gate remains closed. |
+| 39 | [#1025](https://github.com/larpcity/larp/pull/1025) / [patch](larpcity-larp-PR1025.patch) | `d6310f965cffccce02ecef48c8fbff4ab0756242` | Approved | Scope resource refresh eviction and preserve range generations, retirement and published bounds. |
+| 40 | [#759](https://github.com/larpcity/larp/pull/759) / [patch](larpcity-larp-PR759.patch) | `f8fed2e5026b644e6c4d4eba08be85d24cf63c12` | Approved | Use native FP16 on capable adapters, preserve fallback and scope shader/PSO cache keys. |
+| 41 | [#2264](https://github.com/larpcity/larp/pull/2264) / [patch](larpcity-larp-PR2264.patch) | `e0fe9d2509c71917920ffc4b9735c015f037b310` | Approved | Add guarded AVX2/FMA convolution on top of upstream #1824 and retain scalar DSP. |
 
 ### 2026-12-07 pinned Windows build checkpoint
 

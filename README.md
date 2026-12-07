@@ -41,6 +41,7 @@ The authoritative list is in [Update-Larp-Custom-DLSS-RR.ps1](migration/Update-L
 | Performance overlay | [#1012](https://github.com/larpcity/larp/pull/1012), [#1013](https://github.com/larpcity/larp/pull/1013) |
 | Shadow translation and replacement shaders | [#432](https://github.com/larpcity/larp/pull/432), [#521](https://github.com/larpcity/larp/pull/521) |
 | Additional shader, memory and submission improvements | [#1964](https://github.com/larpcity/larp/pull/1964), [#1965](https://github.com/larpcity/larp/pull/1965), [#1966](https://github.com/larpcity/larp/pull/1966), [#1926](https://github.com/larpcity/larp/pull/1926), [#1874](https://github.com/larpcity/larp/pull/1874), [#1983](https://github.com/larpcity/larp/pull/1983), [#1959](https://github.com/larpcity/larp/pull/1959) |
+| Resource refresh, native FP16 and DSP convolution | [#1025](https://github.com/larpcity/larp/pull/1025), [#759](https://github.com/larpcity/larp/pull/759), [#2264](https://github.com/larpcity/larp/pull/2264) |
 
 PRs already integrated into upstream main do not need to be independently reapplied. Experimental HDR PRs #1142, #1416, #1601 and #1418 are currently disabled in the original PR list following a visual regression.
 

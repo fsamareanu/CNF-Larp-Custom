@@ -15,16 +15,18 @@ function Save-LarpBuildAttempt {
     foreach ($ref in $refs) { Invoke-Checked git @('update-ref',"refs/larp-updater/attempts/$id/$($ref.name)",$ref.commit) | Out-Null }
     $temp = "$Path.tmp"
     [IO.File]::WriteAllText($temp,($attempt | ConvertTo-Json -Depth 8),[Text.UTF8Encoding]::new($false))
-    if ([IO.File]::Exists($Path)) { [IO.File]::Replace($temp,$Path,$null) } else { [IO.File]::Move($temp,$Path) }
+    if ([IO.File]::Exists($Path)) { [IO.File]::Replace($temp,$Path,[NullString]::Value) } else { [IO.File]::Move($temp,$Path) }
     Write-Host "Pinned build attempt $id : $Path"
     return [pscustomobject]$attempt
 }
 function Read-LarpBuildAttempt {
-    param([string]$Path,[int[]]$PrNumbers,[string[]]$DilihCommits,[hashtable]$ExtraForkPrs,[string[]]$ExtraForkCommits)
+    param([string]$Path,[int[]]$PrNumbers,[string[]]$DilihCommits,[hashtable]$ExtraForkPrs,[string[]]$ExtraForkCommits,[int[]]$HistoricalPrNumbers)
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw 'No pinned attempt exists. Run a normal rebuild first.' }
     $a = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
+    $allowedStacks = @(($PrNumbers -join ','))
+    if ($HistoricalPrNumbers.Count) { $allowedStacks += ($HistoricalPrNumbers -join ',') }
     if ($a.schema -ne 1 -or $a.id -cnotmatch '^\d{8}-\d{6}-\d{3}$' -or
-        ($a.prs.number -join ',') -cne ($PrNumbers -join ',') -or
+        ($a.prs.number -join ',') -cnotin $allowedStacks -or
         ($a.dilih -join ',') -cne ($DilihCommits -join ',') -or
         ($a.extra -join ',') -cne ($ExtraForkCommits -join ',')) { throw 'Attempt schema or selected stack changed; start a new build with -Latest.' }
     foreach ($n in @(197,108)) {

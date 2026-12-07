@@ -643,10 +643,7 @@ index 43be39c..4bf6d3b 100644
  /// Opt-in per-frame wait budget (`LARP_PIPELINE_WAIT_MS=<ms>`) for
  /// non-lasting graphics pipelines. Unset or 0 keeps the default wait path.
  fn pipeline_wait_budget() -> Option<Duration> {
-@@ -1935,6 +1967,19 @@ mod tests {
-         assert_eq!(parse_wait_budget(Some(" 12 ")), Some(Duration::from_millis(12)));
-     }
- 
+@@ -1938,3 +1970,16 @@ mod tests {
 +    #[test]
 +    fn parse_multi_drop_handles_opt_in_and_default() {
 +        assert!(!parse_multi_drop(None, false));

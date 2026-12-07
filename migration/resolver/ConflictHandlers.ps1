@@ -107,3 +107,27 @@ function Join-LarpReviewedRustTests {
     if ($prefix -cnotmatch $PrefixPattern -or $suffix -cnotmatch $SuffixPattern) { return }
     return $prefix + $block.Groups[1].Value + $Separator + $block.Groups[2].Value + $suffix
 }
+
+function Invoke-LarpReviewedMergePort {
+    param([string[]]$Expected, [string]$PatchPath)
+    $actual = @(Invoke-Checked git @('ls-files', '--unmerged'))
+    if (($actual -join "`n") -cne ($Expected -join "`n")) { return $false }
+    $paths = @($Expected | ForEach-Object { ($_ -split "`t", 2)[1] } | Sort-Object -Unique)
+    $patchFile = [IO.Path]::GetTempFileName()
+    try {
+        $patch = [IO.File]::ReadAllText($PatchPath).Replace("`r`n", "`n")
+        [IO.File]::WriteAllText($patchFile, $patch, [Text.UTF8Encoding]::new($false))
+        $patchPaths = @(Invoke-Checked git @('apply', '--numstat', '--', $patchFile) |
+            ForEach-Object { ($_ -split "`t", 3)[2] } | Sort-Object -Unique)
+        if (($paths -join "`n") -cne ($patchPaths -join "`n")) { throw 'Reviewed merge port does not match the conflict paths.' }
+        # The port was generated against the reviewed stage-2 blobs and contains
+        # the reconciled content of each conflicted file, including its clean hunks.
+        Invoke-Checked git (@('restore', '--source=HEAD', '--staged', '--worktree', '--') + $paths) | Out-Host
+        Invoke-Checked git @('apply', '--check', '--index', '--', $patchFile) | Out-Host
+        Invoke-Checked git @('apply', '--index', '--', $patchFile) | Out-Host
+        Assert-LarpMergeResolved
+        return $true
+    } finally {
+        Remove-Item -LiteralPath $patchFile -Force
+    }
+}

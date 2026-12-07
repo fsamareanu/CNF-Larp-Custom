@@ -79,7 +79,9 @@ $prNumbers = @(
 )
 
 # Measured performance candidates, appended after the original stack.
-$performancePrs = @(1964, 1965, 1966, 1926, 1874, 1983, 1959)
+$historicalPerformancePrs = @(1964, 1965, 1966, 1926, 1874, 1983, 1959)
+$newPerformancePrs = @(1025, 759, 2264)
+$performancePrs = $historicalPerformancePrs + $newPerformancePrs
 
 # Load reviewed conflict rules separately from the build orchestration.
 . (Join-Path $PSScriptRoot 'resolver\ReviewedRules.ps1')
@@ -179,6 +181,56 @@ function Resolve-KnownPrMerge {
     $docPatch = if ($docResolution) { $docResolution.Patch } else { '' }
     Resolve-LarpDocumentationConflicts -ReviewedPatch $docPatch
     if (@(Invoke-Checked git @('ls-files', '--unmerged')).Count -eq 0) { return $true }
+
+    if ($PrNumber -eq 759) {
+        $halfEvidence = @'
+100644 97f99ca86f6a2f4b2fca0510134859e477df3f32 1	crates/larp-gpu/src/shader_cache.rs
+100644 c1dcd7a6140321882db70c3bf52f17ec9b8d2544 2	crates/larp-gpu/src/shader_cache.rs
+100644 616db427f5a04f103b0c727b0bdbb2d2bde3ad8b 3	crates/larp-gpu/src/shader_cache.rs
+100644 a593cfa293a4d1987808a863c844a11d5880cf5e 1	crates/larp-shader/src/emit/lower.rs
+100644 e08a306fb22a7249ffa27381b4c4f1000dd8238c 2	crates/larp-shader/src/emit/lower.rs
+100644 d28611bc04f67a03575e29a308ea3896cf3c123e 3	crates/larp-shader/src/emit/lower.rs
+100644 819215e10312d7f1c2a3da746ca9db3f6de9f826 1	crates/larp-shader/src/emit/mod.rs
+100644 e507761767bfa05135d5b14e33f3e3ecf208c73d 2	crates/larp-shader/src/emit/mod.rs
+100644 b8e8476ab7f991609efe36b8d89a8150ce7a9ca1 3	crates/larp-shader/src/emit/mod.rs
+'@
+        if ((@(Invoke-Checked git @('ls-files', '--unmerged')) -join "`n") -cne ($halfEvidence -replace "`r`n", "`n")) { return $false }
+        $paths = @($halfEvidence -split '\r?\n' | ForEach-Object { ($_ -split "`t", 2)[1] } | Select-Object -Unique)
+        foreach ($path in $paths) {
+            $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($path)
+            $source = [IO.File]::ReadAllText($full)
+            $blocks = @(Get-LarpConflictBlocks $source)
+            if ($blocks.Count -ne 1) { throw "Unexpected FP16 conflict boundaries in $path." }
+            $block = $blocks[0]
+            $ours, $incoming = $block.Groups[1].Value, $block.Groups[2].Value
+            if ($path.EndsWith('/mod.rs')) {
+                $replacement = $ours.Replace('pub use lower::{', 'pub use lower::{host_native16, ').Replace('set_host_min_wave};', 'set_host_min_wave, set_host_native16};')
+            } else {
+                $replacement = $ours + $incoming
+            }
+            if (-not ($replacement.Contains('host_native16') -and $replacement.Contains('pin_droppable'))) { throw "Missing FP16 or wave capability in $path." }
+            $resolved = $source.Remove($block.Index, $block.Length).Insert($block.Index, $replacement)
+            [IO.File]::WriteAllText($full, $resolved, [Text.UTF8Encoding]::new($false))
+            Invoke-Checked git @('add', '--', $path) | Out-Host
+        }
+        Assert-LarpMergeResolved
+        Write-Host 'Resolved #759: include native FP16 and fixed-wave capabilities in shader lowering and cache identity.'
+        return $true
+    }
+
+    if ($PrNumber -eq 1874) {
+        $shaderEvidence = @'
+100644 652f97e4a7d422b55425978aff7c879d8650527c 1	crates/larp-shader/src/emit/lower.rs
+100644 631321d1f048380aa550d1315f90d5e67e0f1180 2	crates/larp-shader/src/emit/lower.rs
+100644 6500abec40bbd3125a0f30b268c6b6506298456a 3	crates/larp-shader/src/emit/lower.rs
+100644 4ebb7d8653f2bafee50c816ed4ffe43a7c8bfa4b 1	crates/larp-shader/src/emit/mod.rs
+100644 1313e4a2c5842781e3bcd6bc0833b735bab3feaa 2	crates/larp-shader/src/emit/mod.rs
+100644 436e8ee50b995354032e5c2cc013b50a153cd769 3	crates/larp-shader/src/emit/mod.rs
+'@
+        Write-Host 'Review #1874 overlap with upstream #2233: preserve fixed lowering state, descriptor uniformity and seeded widening.'
+        return Invoke-LarpReviewedMergePort -Expected ($shaderEvidence -split '\r?\n') `
+            -PatchPath (Join-Path $PSScriptRoot 'ports\larpcity-larp-PR1874-upstream-2233.patch')
+    }
 
     # PR 1966: independent shader regression tests share an attribute and closing brace.
     if ($PrNumber -eq 1966) {
@@ -391,7 +443,9 @@ function Resolve-KnownPrMerge {
 100644 db8a14cafe7fc046f7c1078d46e1cf337d0ee788 3	crates/larp-gpu/src/queue.rs
 '@
         $expectedIndexed1959 = $expectedLatest1959.Replace("b142cdeaad8f6840ae26868ec495b1a4218637e5", "97002def413b4c195e678debce040c9377159e0b")
-        $indexed1959 = $actual1959 -ceq ($expectedIndexed1959 -replace "`r`n", "`n")
+        $expectedPix1959 = $expectedLatest1959.Replace('b142cdeaad8f6840ae26868ec495b1a4218637e5', '9598733a8ed913588a3e0b9069ea13a44d520fb0').Replace('70bf143c7916ba570caa5305e13eae3dd9e626dd', '10fe341fe3951a4367d68a002f3238b2ae02b165')
+        $pix1959 = $actual1959 -ceq ($expectedPix1959 -replace "`r`n", "`n")
+        $indexed1959 = $pix1959 -or $actual1959 -ceq ($expectedIndexed1959 -replace "`r`n", "`n")
         $hasQueue1959 = $indexed1959 -or $actual1959 -ceq ($expectedLatest1959 -replace "`r`n", "`n")
         if (-not $hasQueue1959 -and $actual1959 -cne ($expected1959 -replace "`r`n", "`n")) { return $false }
         $path1959 = 'crates/larp-gpu/src/host.rs'
@@ -443,19 +497,36 @@ function Resolve-KnownPrMerge {
             $queueRaw1959 = [IO.File]::ReadAllText($queueFull1959)
             $queueLf1959 = $queueRaw1959.Replace("`r`n", "`n")
             $queueBlocks1959 = [regex]::Matches($queueLf1959, $pattern1959)
-            if ($queueBlocks1959.Count -ne 1) { throw 'Unexpected PR 1959 queue conflict count' }
-            $qm1959 = $queueBlocks1959[0]
+            $queueCount1959 = if ($pix1959) { 2 } else { 1 }
+            if ($queueBlocks1959.Count -ne $queueCount1959) { throw 'Unexpected PR 1959 queue conflict count' }
+            $qm1959 = $queueBlocks1959[$queueCount1959 - 1]
             $qo1959 = $qm1959.Groups[1].Value
             $qt1959 = $qm1959.Groups[2].Value
-            if (-not ($qo1959.Contains('fn suspend_returns_once_the_flights_in_the_air_have_landed()') -and
+            $queueReplacement1959 = $qo1959 + "    }`n`n" + $qt1959
+            if ($pix1959) {
+                if (-not ($qo1959.Contains('fn old_and_newer_queue_marker_slots_match_title_layout()') -and
+                    $qo1959.Contains('fn suspend_returns_once_the_flights_in_the_air_have_landed()') -and
+                    $qt1959.Contains('fn copied_planes_preserve_base_selection_after_caller_stack_is_cleared()') -and
+                    $qt1959.Contains('fn com_hold_keeps_fence_alive_until_async_worker_finishes_signal_and_flush()'))) { throw 'Unexpected PIX and async test conflict.' }
+                $queueReplacement1959 = $qo1959 + $qt1959
+            } elseif (-not ($qo1959.Contains('fn suspend_returns_once_the_flights_in_the_air_have_landed()') -and
                 $qo1959.TrimEnd().EndsWith('assert!(asked.elapsed() < Duration::from_secs(2));') -and
                 $qt1959.Contains('fn copied_planes_preserve_base_selection_after_caller_stack_is_cleared()') -and
                 $qt1959.Contains('fn com_hold_keeps_fence_alive_until_async_worker_finishes_signal_and_flush()') -and
                 $qt1959.TrimEnd().EndsWith('assert_eq!(release_fn(fence_out), 0);'))) { throw 'Unexpected PR 1959 queue test conflict' }
-            # The shared closing brace closes the last incoming test.
-            # Close the upstream test explicitly before appending incoming tests.
-            $queueReplacement1959 = $qo1959 + "    }`n`n" + $qt1959
             $queueFixed1959 = $queueLf1959.Remove($qm1959.Index, $qm1959.Length).Insert($qm1959.Index, $queueReplacement1959)
+            if ($pix1959) {
+                $markerBlock1959 = $queueBlocks1959[0]
+                $pixBody1959 = $markerBlock1959.Groups[1].Value
+                $signal1959 = $pixBody1959.LastIndexOf('extern "system" fn signal(')
+                $inner1959 = 'fn signal_inner(this: This, fence: This, value: u64) -> HRESULT {'
+                if ($signal1959 -lt 0 -or -not $markerBlock1959.Groups[2].Value.Contains($inner1959)) { throw 'Unexpected PIX marker and signal conflict.' }
+                $pixAnchor1959 = '    apply_pix_marker_with(this, marker, crate::pix::forward_enabled(), emit_pix_op);'
+                $pixPrefix1959 = $pixBody1959.Substring(0, $signal1959)
+                if (-not $pixPrefix1959.Contains($pixAnchor1959)) { throw 'Missing PIX forwarding anchor.' }
+                $pixPrefix1959 = $pixPrefix1959.Replace($pixAnchor1959, "    let forward = crate::pix::forward_enabled();`n    if forward && !this.is_null() {`n        flush_async_if_external();`n    }`n    apply_pix_marker_with(this, marker, forward, emit_pix_op);")
+                $queueFixed1959 = $queueFixed1959.Remove($markerBlock1959.Index, $markerBlock1959.Length).Insert($markerBlock1959.Index, $pixPrefix1959 + $inner1959 + "`n")
+            }
             if ($queueFixed1959 -match '(?m)^<<<<<<<|^=======|^>>>>>>>') { throw 'Conflict markers remain in PR 1959 queue' }
             if ($queueRaw1959.Contains("`r`n")) { $queueFixed1959 = $queueFixed1959.Replace("`n", "`r`n") }
             [IO.File]::WriteAllText($queueFull1959, $queueFixed1959, [Text.UTF8Encoding]::new($false))
@@ -489,6 +560,14 @@ function Resolve-KnownPrMerge {
         # Accept only complete, exact reviewed stage triplets for remaining paths.
         $expectedLines1983 = @(($expected1983 -replace "`r`n", "`n") -split "`n")
         $actualLines1983 = @($actual1983 -split "`n")
+        $updatedWriter1983 = @'
+100644 5d0faa6469d5ee8e74c50b0c6f38ea2a563e9cbc 1	crates/larp-gpu/src/pipeline/blobs.rs
+100644 37c6b0c4b06a6c58780366202a7d38db268ee58a 2	crates/larp-gpu/src/pipeline/blobs.rs
+100644 e57dda7a335562eb8c3ab7168867ec39d2207283 3	crates/larp-gpu/src/pipeline/blobs.rs
+'@
+        if ($actual1983 -ceq ($updatedWriter1983 -replace "`r`n", "`n")) {
+            $expectedLines1983 = @($updatedWriter1983 -split '\r?\n')
+        }
         $paths1983 = @($actualLines1983 | ForEach-Object { ($_ -split "`t", 2)[1] } | Select-Object -Unique)
         foreach ($reviewPath1983 in $paths1983) {
             $expectedTriplet1983 = @($expectedLines1983 | Where-Object { ($_ -split "`t", 2)[1] -ceq $reviewPath1983 })
@@ -1183,7 +1262,8 @@ try {
         $extraForkPrs = @{}
         $extraForkCommits = @('c1b903f36dedec2bd14ef5f8d8454bbbc4148a52', '96212805248c2b83531fc4c0b1dab54c24e73082')
         if ($Resume) {
-            $attempt = Read-LarpBuildAttempt -Path $attemptFile -PrNumbers ($prNumbers + $performancePrs) -DilihCommits $dilihCommits -ExtraForkPrs $reviewedExtraForkPrs -ExtraForkCommits $extraForkCommits
+            $attempt = Read-LarpBuildAttempt -Path $attemptFile -PrNumbers ($prNumbers + $performancePrs) -HistoricalPrNumbers ($prNumbers + $historicalPerformancePrs) -DilihCommits $dilihCommits -ExtraForkPrs $reviewedExtraForkPrs -ExtraForkCommits $extraForkCommits
+            $performancePrs = @($attempt.prs.number | Where-Object { $_ -notin $prNumbers })
             foreach ($pr in $attempt.fork_prs) { $extraForkPrs[[int]$pr.number] = $pr.commit }
             $mainCommit = $attempt.main
             $fork205Head = $attempt.fork205
@@ -1196,6 +1276,15 @@ try {
                 "+${remoteRef}:refs/remotes/origin/pr/$prNumber"
             }
             Invoke-Checked git (@('fetch', '--atomic', $repository) + $refspecs)
+            $performanceInventory = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'performance-candidates.json') -Raw | ConvertFrom-Json
+            foreach ($number in $newPerformancePrs) {
+                $candidate = @($performanceInventory.candidates | Where-Object url -ceq "https://github.com/larpcity/larp/pull/$number")
+                if ($candidate.Count -ne 1) { throw "Missing reviewed performance candidate #$number." }
+                if (@($candidate[0].revisions | Where-Object status -ceq 'INTEGRATED').Count) { continue }
+                $liveHead = (Invoke-Checked git @('rev-parse', "refs/remotes/origin/pr/$number")).Trim()
+                $approved = @($candidate[0].revisions | Where-Object { $_.status -ceq 'APPROVED' -and $_.sha -ceq $liveHead })
+                if ($approved.Count -ne 1) { throw "First integration of #$number requires approval of live head $liveHead." }
+            }
             $dilihRefspecs = foreach ($dilihCommit in $dilihCommits) {
                 "+${dilihCommit}:refs/larp-updater/dilih/$dilihCommit"
             }
