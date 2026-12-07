@@ -1,0 +1,92 @@
+#Requires -Version 5.1
+function Save-LarpBuildSnapshot {
+    param(
+        [string]$MigrationRoot, [string]$SourceRoot, [string]$SourceCommit,
+        [string]$UpstreamCommit, [int[]]$OriginalPrs, [int[]]$PerformancePrs,
+        [string[]]$DilihCommits, [string]$Fork205Head, [hashtable]$ExtraForkPrs,
+        [string[]]$ExtraForkCommits, [string]$Target, [string[]]$CargoArguments,
+        [string]$BuiltExe, [string]$BuiltShaders, [bool]$TestsRan
+    )
+    $remote = 'https://github.com/fsamareanu/CNF-Larp-Custom.git'
+    $updaterRoot = Split-Path -Parent $MigrationRoot
+    $updaterCommit = (Invoke-Checked git @('-C', $updaterRoot, 'rev-parse', 'HEAD')).Trim()
+    $tree = (Invoke-Checked git @('-C', $SourceRoot, 'rev-parse', "$SourceCommit^{tree}")).Trim()
+    $id = [DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss-fff') + '-' + $SourceCommit.Substring(0, 12)
+    $sourceRef = "refs/heads/snapshots/source/$id"
+    $metadataRef = "refs/heads/snapshots/build/$id"
+    $prHeads = @(foreach ($number in ($OriginalPrs + $PerformancePrs)) {
+        [ordered]@{ number = $number; commit = (Invoke-Checked git @('-C', $SourceRoot, 'rev-parse', "refs/remotes/origin/pr/$number")).Trim(); phase = $(if ($number -in $OriginalPrs) { 'original' } else { 'performance' }) }
+    })
+    $forkPrHeads = @(
+        [ordered]@{ number = 205; commit = $Fork205Head }
+        foreach ($number in @(197, 108)) { [ordered]@{ number = $number; commit = $ExtraForkPrs[$number] } }
+    )
+    $inputs = @(foreach ($file in @(Get-ChildItem -LiteralPath $MigrationRoot -Recurse -File | Where-Object { $_.Extension -in '.ps1', '.patch', '.rs', '.ini' } | Sort-Object FullName)) {
+        [ordered]@{ path = $file.FullName.Substring($updaterRoot.Length + 1).Replace('\', '/'); sha256 = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash }
+    })
+    $shaders = @(foreach ($file in @(Get-ChildItem -LiteralPath $BuiltShaders -Recurse -File | Sort-Object FullName)) {
+        [ordered]@{ path = $file.FullName.Substring($BuiltShaders.Length + 1).Replace('\', '/'); sha256 = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash }
+    })
+    $manifest = [ordered]@{
+        schema_version = 1
+        snapshot_id = $id
+        created_utc = [DateTime]::UtcNow.ToString('o')
+        status = 'BUILT'
+        updater = [ordered]@{ repository = $remote; commit = $updaterCommit; inputs = $inputs }
+        upstream = [ordered]@{ repository = 'https://github.com/larpcity/larp.git'; commit = $UpstreamCommit }
+        pull_requests = $prHeads
+        fork = [ordered]@{
+            repository = 'https://github.com/RicerBoy/DropItLikeItsHot.git'
+            dlss_rr = '5e7292bb73a159731933d811bf557787719bd534'
+            commits = $DilihCommits
+            pull_requests = $forkPrHeads
+            extra_commits = $ExtraForkCommits
+            application_order = @('original PRs', 'DLSS RR', 'DILIH commits', 'DILIH PR205', 'HDR10 PQ', 'PR197', 'PR108', '9621280', 'performance PRs')
+        }
+        source = [ordered]@{ commit = $SourceCommit; tree = $tree; ref = $sourceRef }
+        build = [ordered]@{
+            target = $Target
+            cargo_arguments = $CargoArguments
+            tests_ran = $TestsRan
+            rustc = ((Invoke-Checked rustc @('-Vv')) -join [Environment]::NewLine)
+            cargo = ((Invoke-Checked cargo @('-V')) -join [Environment]::NewLine)
+            cargo_lock_sha256 = (Get-FileHash -LiteralPath (Join-Path $SourceRoot 'Cargo.lock') -Algorithm SHA256).Hash
+            windows_version = [Environment]::OSVersion.VersionString
+        }
+        outputs = [ordered]@{ larp_exe_sha256 = (Get-FileHash -LiteralPath $BuiltExe -Algorithm SHA256).Hash; shaders = $shaders }
+    }
+    $localDir = Join-Path $SourceRoot "target\larp-snapshots\$id"
+    New-Item -ItemType Directory -Path $localDir -Force | Out-Null
+    $manifestPath = Join-Path $localDir 'build.lock.json'
+    [IO.File]::WriteAllText($manifestPath, ($manifest | ConvertTo-Json -Depth 12), [Text.UTF8Encoding]::new($false))
+    # Separate index: never change the compiled source's index or tree.
+    $identity = @('-c', 'user.name=LARP Custom Updater', '-c', 'user.email=larp-custom@localhost', '-c', 'commit.gpgsign=false')
+    $indexPath = Join-Path $localDir 'metadata.index'
+    $savedIndex = $env:GIT_INDEX_FILE
+    try {
+        $env:GIT_INDEX_FILE = $indexPath
+        $blob = (Invoke-Checked git @('-C', $SourceRoot, 'hash-object', '-w', '--', $manifestPath)).Trim()
+        Invoke-Checked git @('-C', $SourceRoot, 'read-tree', '--empty') | Out-Host
+        Invoke-Checked git @('-C', $SourceRoot, 'update-index', '--add', '--cacheinfo', "100644,$blob,build.lock.json") | Out-Host
+        $metadataTree = (Invoke-Checked git @('-C', $SourceRoot, 'write-tree')).Trim()
+        $metadataCommit = (Invoke-Checked git (@('-C', $SourceRoot) + $identity + @('commit-tree', $metadataTree, '-p', $SourceCommit, '-m', "Build snapshot $id"))).Trim()
+    } finally {
+        if ($null -eq $savedIndex) { Remove-Item Env:GIT_INDEX_FILE -ErrorAction SilentlyContinue } else { $env:GIT_INDEX_FILE = $savedIndex }
+        Remove-Item -LiteralPath $indexPath -Force -ErrorAction SilentlyContinue
+    }
+    Invoke-Checked git @('-C', $SourceRoot, 'update-ref', $sourceRef, $SourceCommit) | Out-Host
+    Invoke-Checked git @('-C', $SourceRoot, 'update-ref', $metadataRef, $metadataCommit) | Out-Host
+    $sourceSpec = $sourceRef + ':' + $sourceRef
+    $metadataSpec = $metadataRef + ':' + $metadataRef
+    $retry = 'git -C "{0}" push --atomic {1} {2} {3}' -f $SourceRoot, $remote, $sourceSpec, $metadataSpec
+    [IO.File]::WriteAllText((Join-Path $localDir 'publish-command.txt'), $retry, [Text.UTF8Encoding]::new($false))
+    try {
+        Invoke-Checked git @('-C', $SourceRoot, 'push', '--atomic', $remote, $sourceSpec, $metadataSpec) | Out-Host
+        Write-Host "Snapshot published: $id"
+        Write-Host "https://github.com/fsamareanu/CNF-Larp-Custom/tree/snapshots/build/$id"
+    } catch {
+        Write-Warning "Compilation succeeded; snapshot publication failed. Local manifest: $manifestPath"
+        Write-Warning "Retry publication: $retry"
+        throw
+    }
+}
