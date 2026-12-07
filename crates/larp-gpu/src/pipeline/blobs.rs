@@ -825,6 +825,13 @@ enum Job {
 
 /// Publishes the blob for this process and, when scoped, for later runs.
 fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
+    if PRECOMPILE.load(Relaxed) {
+        if let Some(dir) = &store.entries {
+            let _guard = PRECOMPILE_WRITER.lock().unwrap_or_else(|e| e.into_inner());
+            write(dir, name, &blob, replace);
+            return;
+        }
+    }
     keep_with_sender(store, BudgetRef::Static(&WRITER_BUDGET), writer(), name, blob, replace);
 }
 
@@ -1066,4 +1073,23 @@ fn say(at: &str) {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report() {
     say("the diagnostics report");
+}
+
+static PRECOMPILE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PRECOMPILE_WRITER: Mutex<()> = Mutex::new(());
+
+pub(super) fn precompile_mode(on: bool) { PRECOMPILE.store(on, Relaxed); }
+
+pub(super) fn precompile_folder() -> Option<PathBuf> { store()?.entries.clone() }
+
+pub(super) fn precompile_failures() -> u64 {
+    COUNTS.write_failed.load(Relaxed) + COUNTS.blob_failed.load(Relaxed) + COUNTS.dropped.load(Relaxed)
+}
+
+pub(super) fn precompile_flush(limit: Duration) -> bool {
+    let began = Instant::now();
+    while COUNTS.queue.load(Relaxed) > 0 && began.elapsed() < limit {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    COUNTS.queue.load(Relaxed) == 0
 }
