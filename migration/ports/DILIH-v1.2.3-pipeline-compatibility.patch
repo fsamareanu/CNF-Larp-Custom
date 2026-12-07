@@ -1,0 +1,131 @@
+diff --git a/crates/larp-gpu/src/pipeline/blobs.rs b/crates/larp-gpu/src/pipeline/blobs.rs
+index 99da5204cacc7c71fa228cf79a42c297fb384e8f..fbd545f2f59d65cd2065991eaaeb5f5fab47f055 100644
+--- a/crates/larp-gpu/src/pipeline/blobs.rs
++++ b/crates/larp-gpu/src/pipeline/blobs.rs
+@@ -945,8 +945,10 @@ fn keep_with_sender(
+     blob: Arc<[u8]>,
+     replace: bool,
+ ) -> bool {
++    let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
+     let Some(dir) = &store.entries else {
+-        store.pending.lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_owned(), blob);
++        let mut retained = store.retained.lock().unwrap_or_else(|e| e.into_inner());
++        retain(&mut pending, &mut retained, name, blob, store.retained_cap);
+         return true;
+     };
+     let Some(reservation) = budget.reserve(blob.len()) else {
+@@ -957,12 +959,6 @@ fn keep_with_sender(
+         drop(reservation);
+         return false;
+     };
+-    let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
+-    let Some(dir) = &store.entries else {
+-        let mut retained = store.retained.lock().unwrap_or_else(|e| e.into_inner());
+-        retain(&mut pending, &mut retained, name, blob, store.retained_cap);
+-        return;
+-    };
+     pending.insert(name.to_owned(), blob.clone());
+     COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
+     let sent = sender
+diff --git a/crates/larp-gpu/src/pipeline/blobs/tests.rs b/crates/larp-gpu/src/pipeline/blobs/tests.rs
+index d5c3027f26242189d780c32da0e9dc35e942db54..832ab675200b33217b4931851035817b65f94612 100644
+--- a/crates/larp-gpu/src/pipeline/blobs/tests.rs
++++ b/crates/larp-gpu/src/pipeline/blobs/tests.rs
+@@ -515,7 +515,7 @@ fn blobs_skip_persistence_without_blocking_when_budget_is_saturated() {
+     assert_eq!(budget.used(), 1024);
+ 
+     // Process-only stores without a disk scope still retain blobs in memory.
+-    let mem_only = Store::new(&scratch.0, Scope::NativeWindows(None));
++    let mem_only = Store::new(&scratch.0, Scope::NativeWindows(None), CAP);
+     assert!(keep_with_budget(&mem_only, &budget, PSO, blob, false));
+     assert!(mem_only.pending.lock().unwrap_or_else(|e| e.into_inner()).contains_key(PSO));
+     budget.release(1024);
+@@ -636,7 +636,7 @@ fn dropped_counter_increments_on_saturation_and_appears_in_counts_log() {
+     assert_eq!(COUNTS.dropped.load(Relaxed), before + 2);
+ 
+     // Memory-only stores and non-budget send failures do not count as budget drops.
+-    let mem_only = Store::new(&scratch.0, Scope::NativeWindows(None));
++    let mem_only = Store::new(&scratch.0, Scope::NativeWindows(None), CAP);
+     assert!(keep_with_budget(&mem_only, &budget, PSO, blob.clone(), false));
+     assert_eq!(COUNTS.dropped.load(Relaxed), before + 2);
+ 
+diff --git a/crates/larp-gpu/src/pipeline/created.rs b/crates/larp-gpu/src/pipeline/created.rs
+index 9422909de0063155b49a24ee745b6a5bd8323665..7e7bb4bb3d59f9491bc6013ea9a0eeab548c7692 100644
+--- a/crates/larp-gpu/src/pipeline/created.rs
++++ b/crates/larp-gpu/src/pipeline/created.rs
+@@ -702,13 +702,13 @@ fn read_or_empty(path: &Path) -> io::Result<Vec<u8>> {
+ /// The stored containers: empty without a file; an error other than a
+ /// missing file is returned.
+ #[cfg(test)]
+-fn container_bytes_in(dir: &Path) -> io::Result<Vec<u8>> {
++pub(super) fn container_bytes_in(dir: &Path) -> io::Result<Vec<u8>> {
+     read_or_empty(&dir.join(SHADERS_FILE))
+ }
+ 
+ /// The list of saved creations: empty without a file; an error other than a
+ /// missing file is returned.
+-fn list_bytes_in(dir: &Path) -> io::Result<Vec<u8>> {
++pub(super) fn list_bytes_in(dir: &Path) -> io::Result<Vec<u8>> {
+     read_or_empty(&dir.join(FILE))
+ }
+ 
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+index 4d8b7e0049fa4e827a7a007ef8f3517053e237ab..f6b6408cfac07d4402530ccbbf44061f489f9f27 100644
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -2988,7 +2988,7 @@ mod tests {
+         assert_eq!(default_workers_for(4, Some(127)), 3);
+     }
+ 
+-    fn pending(stage: &'static str, name: &str) -> Arc<Pending> {
++    pub(super) fn pending(stage: &'static str, name: &str) -> Arc<Pending> {
+         let shader = Arc::new(Shader {
+             stage,
+             hash: name.to_owned(),
+@@ -3696,7 +3696,8 @@ mod tests {
+ 
+ #[cfg(test)]
+ mod leave_out_tests {
+-    use super::parse_leave_out;
++    use super::{MAKING, NOT_QUEUED, Queue, REQUESTED, parse_leave_out, tests::pending};
++    use std::sync::atomic::{AtomicUsize, Ordering};
+ 
+     #[test]
+     fn parses_prefixed_and_unprefixed_hashes_case_insensitively() {
+@@ -3740,7 +3741,7 @@ mod leave_out_tests {
+         warmup.asked.store(42, Ordering::Relaxed);
+         let mut queue = Queue::new();
+         assert_eq!(queue.push(&warmup, REQUESTED), Some(true));
+-        let popped = queue.pop().expect("draw-requested pipeline must be poppable");
++        let popped = queue.pop(0).expect("draw-requested pipeline must be poppable");
+         let built = popped.compile_or_skip_warmup(false, || false, || {
+             compiles.fetch_add(1, Ordering::Relaxed);
+             Some("compiled")
+diff --git a/crates/larp-gpu/src/pipeline/precompile.rs b/crates/larp-gpu/src/pipeline/precompile.rs
+index 3414fd260260847fb4a7a6a162744ac1e21b783c..f0e9122347a2f0449cec4fa1e27d7cc5aab35d63 100644
+--- a/crates/larp-gpu/src/pipeline/precompile.rs
++++ b/crates/larp-gpu/src/pipeline/precompile.rs
+@@ -59,7 +59,7 @@ pub fn pipelines(used_only: bool, if_needed: bool, jobs: usize, inputs: &str, fi
+     let used = created::drawn();
+     let quads = created::quads();
+     let mut todo = Vec::new();
+-    let list_bytes = created::list_bytes();
++    let list_bytes = created::list_bytes_in(dir).map_err(|e| format!("precompile: read pipeline recipes: {e}"))?;
+     let mut states = created::GraphicsStates::default();
+     let whole = created::visit_listed(&list_bytes, |listed| {
+         let compute = listed.shaders().iter().all(|(stage, _)| *stage == "compute");
+@@ -78,8 +78,12 @@ pub fn pipelines(used_only: bool, if_needed: bool, jobs: usize, inputs: &str, fi
+     }
+     todo.sort_by_key(|entry| entry.0);
+     if todo.is_empty() { eprintln!("precompile: no selected pipeline recipes; play must create the catalog first"); }
+-    let bytes = created::container_bytes();
+-    let stored = Mutex::new(created::ListedShaders::new(&bytes));
++    let bytes = created::container_bytes_in(dir).map_err(|e| format!("precompile: read shader containers: {e}"))?;
++    let (stored, whole) = created::ListedShaders::new(&bytes);
++    if whole != bytes.len() as u64 {
++        return Err("precompile: incomplete or unrecognized shader catalog".into());
++    }
++    let stored = Mutex::new(stored);
+     let next = AtomicUsize::new(0);
+     let completed = AtomicUsize::new(0);
+     let failed = AtomicUsize::new(shader_failed);

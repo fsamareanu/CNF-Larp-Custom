@@ -1733,6 +1733,7 @@ fn submit(queue: &GuestObject, list: &GuestObject) {
 
         Invoke-LarpMaintenanceSourceUpdates -GitIdentity $gitIdentity -MigrationRoot $PSScriptRoot
         Invoke-LarpDilih123Ports -Pinned $attempt.extra -Audit $audit -GitIdentity $gitIdentity -MigrationRoot $PSScriptRoot
+        Invoke-LarpPinnedPipelineCompatibility -GitIdentity $gitIdentity -MigrationRoot $PSScriptRoot
         $commit = Invoke-Checked git @('rev-parse', 'HEAD')
         $shortCommit = $commit.Substring(0, 7)
         Write-Host "[LARP summary context] Source: $commit | Tree: $(Invoke-Checked git @('rev-parse','HEAD^{tree}'))"

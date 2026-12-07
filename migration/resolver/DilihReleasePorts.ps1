@@ -67,3 +67,15 @@ function Invoke-LarpDilih123Ports {
         }
     }
 }
+
+function Invoke-LarpPinnedPipelineCompatibility {
+    param([string[]]$GitIdentity, [string]$MigrationRoot)
+    # Legacy pinned builds still use the older catalog helpers.
+    $catalog = [IO.File]::ReadAllText((Join-Path (Get-Location).Path 'crates/larp-gpu/src/pipeline/created.rs'))
+    if (-not $catalog.Contains('fn container_bytes_in(dir: &Path)')) { return }
+    Enter-LarpBuildStage 'Adapt offline catalog and pipeline tests'
+    $patch = Join-Path $MigrationRoot 'ports\DILIH-v1.2.3-pipeline-compatibility.patch'
+    Invoke-Checked git @('apply','--index','--',$patch) | Out-Host
+    Assert-LarpMergeResolved
+    Invoke-Checked git ($GitIdentity + @('commit','-m','Adapt offline catalog and regression helpers to pinned pipeline APIs')) | Out-Host
+}
