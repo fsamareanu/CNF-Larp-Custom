@@ -1,0 +1,605 @@
+diff --git a/crates/larp-gpu/src/cardzones.rs b/crates/larp-gpu/src/cardzones.rs
+index 5cf3ff738..f96bef0a9 100644
+--- a/crates/larp-gpu/src/cardzones.rs
++++ b/crates/larp-gpu/src/cardzones.rs
+@@ -207,15 +207,19 @@ impl OnList {
+         self.marks.lock().unwrap_or_else(|e| e.into_inner())
+     }
+ 
++    fn clear_marks(&self) {
++        self.key.store(0, Ordering::Relaxed);
++        let mut m = self.marks();
++        m.marks.clear();
++        (m.on, m.closed, m.probed) = (false, 0, false);
++    }
++
+     /// For a list taken into use again.
+     pub(crate) fn reset(&self) {
+         if !on() {
+             return;
+         }
+-        self.key.store(0, Ordering::Relaxed);
+-        let mut m = self.marks();
+-        m.marks.clear();
+-        (m.on, m.closed, m.probed) = (false, 0, false);
++        self.clear_marks();
+     }
+ }
+ 
+@@ -384,7 +388,78 @@ thread_local! {
+ 
+ /// Layers whose runs were read, or will not be: their timestamps are
+ /// used again by the next [`layer`].
+-static SPARE: Mutex<Vec<Layer>> = Mutex::new(Vec::new());
++static SPARE: Mutex<SpareLayers> = Mutex::new(SpareLayers::new());
++/// Maximum number of spare [`Layer`] objects retained for reuse.
++const MAX_SPARE_LAYERS: usize = 32;
++/// Maximum retained byte footprint across spare [`Layer`] entries in [`SPARE`].
++const MAX_SPARE_BYTES: usize = 16 * 1024 * 1024;
++
++#[derive(Default)]
++struct SpareLayers {
++    layers: Vec<Layer>,
++    bytes: usize,
++}
++
++fn layer_retained_bytes(layer: &Layer) -> usize {
++    let m = layer.zones.marks();
++    let marks_bytes = m.marks.capacity() * std::mem::size_of::<Mark>()
++        + m.marks
++            .iter()
++            .map(|mark| match &mark.name {
++                Cow::Owned(name) => name.capacity(),
++                Cow::Borrowed(_) => 0,
++            })
++            .sum::<usize>();
++    let stamps_bytes = m.stamps.as_ref().map_or(0, |s| {
++        (usize::try_from(s.count).unwrap_or(0) * std::mem::size_of::<u64>() * 2)
++            .next_multiple_of(64 << 10)
++    });
++    std::mem::size_of::<Layer>() + marks_bytes + stamps_bytes
++}
++
++impl SpareLayers {
++    const fn new() -> Self {
++        Self { layers: Vec::new(), bytes: 0 }
++    }
++
++    fn pop(&mut self) -> Option<Layer> {
++        let layer = self.layers.pop()?;
++        self.bytes = self.bytes.saturating_sub(layer_retained_bytes(&layer));
++        Some(layer)
++    }
++
++    fn extend(&mut self, incoming: Vec<Layer>) -> Vec<Layer> {
++        let mut excess = Vec::new();
++        for layer in incoming {
++            if self.layers.len() >= MAX_SPARE_LAYERS {
++                excess.push(layer);
++                continue;
++            }
++            let bytes = layer_retained_bytes(&layer);
++            if self.bytes.saturating_add(bytes) <= MAX_SPARE_BYTES {
++                self.bytes += bytes;
++                self.layers.push(layer);
++            } else {
++                excess.push(layer);
++            }
++        }
++        excess
++    }
++}
++
++fn return_spare(layers: Vec<Layer>) {
++    if layers.is_empty() {
++        return;
++    }
++    for layer in &layers {
++        layer.zones.clear_marks();
++    }
++    let excess = {
++        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
++        spare.extend(layers)
++    };
++    drop(excess);
++}
+ 
+ /// At the start of `list`, a list of the layer's own, open and recorded
+ /// while a submission is prepared on this thread (or, the present's copy,
+@@ -557,7 +632,7 @@ pub(crate) fn layers_unread() {
+     }
+     SENT.take();
+     let layers = LAYERS.with(|l| std::mem::take(&mut *l.borrow_mut()));
+-    SPARE.lock().unwrap_or_else(|e| e.into_inner()).extend(layers);
++    return_spare(layers);
+ }
+ 
+ /// As a flight lands, before its title list of place `run` in the order
+@@ -573,7 +648,7 @@ pub(crate) fn layers_landed(layers: &mut Vec<Layer>, run: usize, sent: Sending)
+     for layer in &done {
+         landed_on(layer.queue, &layer.zones, if layer.ahead { layer.sent } else { sent });
+     }
+-    SPARE.lock().unwrap_or_else(|e| e.into_inner()).extend(done);
++    return_spare(done);
+ }
+ 
+ /// A host queue's row in the profiler, and when the profiler was last told
+@@ -976,3 +1051,60 @@ pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
+         None => Cow::Owned(format!("{stage} {hash}")),
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn test_layer_with_marks_capacity(cap: usize) -> Layer {
++        let zones = OnList::default();
++        zones.marks().marks.reserve_exact(cap);
++        Layer { list: 0, zones, queue: 0, ahead: false, at: None, sent: Sending::default() }
++    }
++
++    #[test]
++    fn return_spare_caps_retained_layers_at_max() {
++        let mut spare = SpareLayers::new();
++        let incoming = (0..MAX_SPARE_LAYERS + 12).map(|_| test_layer_with_marks_capacity(0)).collect();
++        let excess = spare.extend(incoming);
++        assert_eq!(spare.layers.len(), MAX_SPARE_LAYERS);
++        assert_eq!(excess.len(), 12);
++        let more_excess = spare.extend(vec![
++            test_layer_with_marks_capacity(0),
++            test_layer_with_marks_capacity(0),
++        ]);
++        assert_eq!(spare.layers.len(), MAX_SPARE_LAYERS);
++        assert_eq!(more_excess.len(), 2);
++        while spare.pop().is_some() {}
++        assert_eq!(spare.bytes, 0);
++    }
++
++    #[test]
++    fn return_spare_bounds_retained_bytes_under_high_water_frame() {
++        let mut spare = SpareLayers::new();
++        let mark_size = std::mem::size_of::<Mark>();
++        let marks_per_layer = (1024 * 1024) / mark_size;
++        let high_water: Vec<Layer> =
++            (0..24).map(|_| test_layer_with_marks_capacity(marks_per_layer)).collect();
++
++        let excess = spare.extend(high_water);
++        assert!(!excess.is_empty());
++        assert!(spare.layers.len() < MAX_SPARE_LAYERS);
++        assert!(spare.bytes <= MAX_SPARE_BYTES);
++
++        let actual_marks_bytes: usize =
++            spare.layers.iter().map(|l| l.zones.marks().marks.capacity() * mark_size).sum();
++        assert!(actual_marks_bytes <= MAX_SPARE_BYTES);
++        assert_eq!(spare.bytes, spare.layers.iter().map(layer_retained_bytes).sum::<usize>());
++
++        let oversized = test_layer_with_marks_capacity((MAX_SPARE_BYTES / mark_size) + 1024);
++        let small = test_layer_with_marks_capacity(4);
++        let mixed_excess = spare.extend(vec![oversized, small]);
++        assert_eq!(mixed_excess.len(), 1);
++        assert!(spare.bytes <= MAX_SPARE_BYTES);
++
++        while spare.pop().is_some() {}
++        assert!(spare.layers.is_empty());
++        assert_eq!(spare.bytes, 0);
++    }
++}
+diff --git a/crates/larp-gpu/src/copyback/readbacks.rs b/crates/larp-gpu/src/copyback/readbacks.rs
+index 0ca109f7d..3671ea48d 100644
+--- a/crates/larp-gpu/src/copyback/readbacks.rs
++++ b/crates/larp-gpu/src/copyback/readbacks.rs
+@@ -473,6 +473,15 @@ pub(super) fn recorded(last: &HostList, copies: Vec<Copy>, frame: u64) {
+ }
+ 
+ /// The hash of the object's title memory now; `None` if not readable.
++const MAX_RETAINED_SCRATCH: usize = 1024 * 1024;
++
++fn shrink_scratch(buf: &mut Vec<u8>) {
++    if buf.capacity() > MAX_RETAINED_SCRATCH {
++        buf.clear();
++        buf.shrink_to(MAX_RETAINED_SCRATCH);
++    }
++}
++
+ fn title_hash(rb: &Readback) -> Option<[u8; 32]> {
+     thread_local! {
+         static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+@@ -480,7 +489,9 @@ fn title_hash(rb: &Readback) -> Option<[u8; 32]> {
+     SCRATCH.with(|s| {
+         let mut s = s.borrow_mut();
+         s.resize(rb.len, 0);
+-        crate::host::read_title(rb.start as *const u8, &mut s).then(|| *blake3::hash(&s).as_bytes())
++        let hash = crate::host::read_title(rb.start as *const u8, &mut s).then(|| *blake3::hash(&s).as_bytes());
++        shrink_scratch(&mut s);
++        hash
+     })
+ }
+ 
+@@ -844,3 +855,23 @@ pub(super) fn report(frames: f64) {
+         ever[VERIFY_DIFFERENT],
+     );
+ }
++
++#[cfg(test)]
++mod scratch_tests {
++    use super::*;
++
++    #[test]
++    fn shrink_scratch_drops_oversized_capacity_only() {
++        let mut small = Vec::with_capacity(64 * 1024);
++        small.resize(64 * 1024, 1);
++        shrink_scratch(&mut small);
++        assert!(small.capacity() <= MAX_RETAINED_SCRATCH);
++        assert_eq!(small.len(), 64 * 1024);
++
++        let mut big = Vec::with_capacity(MAX_RETAINED_SCRATCH + 4096);
++        big.resize(MAX_RETAINED_SCRATCH + 1, 1);
++        shrink_scratch(&mut big);
++        assert!(big.is_empty());
++        assert!(big.capacity() <= MAX_RETAINED_SCRATCH);
++    }
++}
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 2c4a920a5..a08a9f225 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -646,16 +646,22 @@ pub(crate) fn tick() {
+     COARSE_MS.fetch_max(now_ms(), Ordering::Relaxed);
+ }
+ 
++/// Coarse milliseconds since the first [`now_ms`] call (falls back to [`now_ms`]
++/// before [`tick`] first moves [`COARSE_MS`]).
++pub(crate) fn coarse_ms() -> u64 {
++    match COARSE_MS.load(Ordering::Relaxed) {
++        0 => now_ms(),
++        ms => ms,
++    }
++}
++
+ /// This moment, for telling later how long ago it was ([`long_ago`]): the
+ /// frames begun so far (high half, `crate::frame::current`) and tenths of a
+ /// second since the start, by [`COARSE_MS`] (the clock itself until that is
+ /// first moved). Host copies of title memory and host textures note when
+ /// they were last used with it.
+ pub(crate) fn moment() -> u64 {
+-    let ms = match COARSE_MS.load(Ordering::Relaxed) {
+-        0 => now_ms(),
+-        ms => ms,
+-    };
++    let ms = coarse_ms();
+     (crate::frame::current() << 32) | ((ms / 100) & 0xffff_ffff)
+ }
+ 
+@@ -820,6 +826,7 @@ fn sweep() {
+     let finished = finished();
+     crate::shadow::trim_uploads(finished, now);
+     crate::heapfeed::trim_uploads(finished, now);
++    trim_card_work(now);
+ }
+ 
+ /// The number of the last submission finished (waited for, or landed).
+@@ -3251,6 +3258,8 @@ struct CardWork {
+     differs: (ID3D12Resource, usize, u64),
+     /// Where the pieces that differ are fetched to: PC memory, mapped.
+     fetched: Option<(ID3D12Resource, usize, u64)>,
++    /// Last timestamp (ms) when `fetched` was allocated or used.
++    fetched_used_ms: u64,
+     /// The dwords of `differs` taken by plans whose results were not read
+     /// yet.
+     taken: u32,
+@@ -3292,6 +3301,42 @@ unsafe impl Send for CardWork {}
+ 
+ static CARD_WORK: Mutex<Option<CardWork>> = Mutex::new(None);
+ 
++fn card_work_fetched_idle(used_ms: u64, now: u64, idle_ms: u64) -> bool {
++    now.saturating_sub(used_ms) >= idle_ms
++}
++
++/// Drops `work.fetched` if it has been idle for several seconds, freeing the
++/// readback staging allocation between bursts.
++fn trim_card_work(now: u64) {
++    const FETCHED_IDLE_MS: u64 = 5_000;
++    let idle_ms = ram_idle_ms(available_physical_ram()).min(FETCHED_IDLE_MS);
++    let dropped = {
++        let mut guard = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
++        let Some(work) = guard.as_mut() else {
++            return;
++        };
++        if work.fetched.is_some() && card_work_fetched_idle(work.fetched_used_ms, now, idle_ms) {
++            work.fetched.take()
++        } else {
++            None
++        }
++    };
++    drop(dropped);
++}
++
++#[cfg(test)]
++mod card_work_tests {
++    use super::*;
++
++    #[test]
++    fn card_work_idle_check_respects_saturating_elapsed_window() {
++        assert!(!card_work_fetched_idle(1000, 1000, 5000));
++        assert!(!card_work_fetched_idle(1000, 5999, 5000));
++        assert!(card_work_fetched_idle(1000, 6000, 5000));
++        assert!(!card_work_fetched_idle(5000, 4000, 5000));
++    }
++}
++
+ pub(crate) fn root_param_constants(
+     shader_register: u32,
+     num_32bit_values: u32,
+@@ -7808,6 +7853,7 @@ impl Host {
+                 pso,
+                 differs: (differs, data as usize, RESULTS),
+                 fetched: None,
++                fetched_used_ms: 0,
+                 taken: 0,
+                 out: 0,
+                 inflight: if inflight_fetch() { self.make_card_inflight(RESULTS) } else { None },
+@@ -8950,6 +8996,7 @@ impl Host {
+                 work.fetched =
+                     self.shared_buffer(Pool::ReadBack, size).map(|(buffer, data)| (buffer, data as usize, size));
+             }
++            work.fetched_used_ms = coarse_ms();
+             let Some((fetched, data, _)) = &work.fetched else {
+                 fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes)"));
+             };
+diff --git a/crates/larp-gpu/src/texevents.rs b/crates/larp-gpu/src/texevents.rs
+index 81185525d..e4d102f8e 100644
+--- a/crates/larp-gpu/src/texevents.rs
++++ b/crates/larp-gpu/src/texevents.rs
+@@ -1120,6 +1120,11 @@ fn with_queue<R>(f: impl FnOnce(&mut Queue) -> R) -> R {
+ static EVENT: Mutex<()> = Mutex::new(());
+ 
+ thread_local! {
++    /// Per-thread scratch buffer used by [`with_runs`] to assemble title texture
++    /// bytes before detiling or hashing. Capped at [`MAX_RETAINED_READ`] (2 MiB)
++    /// per thread after each call, so aggregate retained scratch across worker
++    /// threads that call [`with_runs`] (`larp-textures` plus drain/command
++    /// recording threads) is bounded by `2 MiB * worker_count`.
+     static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+ }
+ 
+@@ -1137,6 +1142,18 @@ enum Reader {
+     Check,
+ }
+ 
++/// Per-thread retained capacity cap for [`READ`] (2 MiB; aggregate retained
++/// TLS scratch across worker threads calling [`with_runs`] is
++/// `MAX_RETAINED_READ * worker_count`).
++const MAX_RETAINED_READ: usize = 2 * 1024 * 1024;
++
++fn shrink_read_scratch(read: &mut Vec<u8>) {
++    if read.capacity() > MAX_RETAINED_READ {
++        read.clear();
++        read.shrink_to(MAX_RETAINED_READ);
++    }
++}
++
+ /// `f` with `size` bytes from `address` of which only the pieces `runs`
+ /// (offset, length) are read from title memory (pages not there read as
+ /// zeros; counted by `reader`); the bytes between them are whatever this
+@@ -1147,6 +1164,11 @@ fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], reader: Reader,
+     READ.with(|read| {
+         let mut read = read.borrow_mut();
+         if read.len() < size {
++            if size <= MAX_RETAINED_READ && read.capacity() < size {
++                let target = size.next_power_of_two().min(MAX_RETAINED_READ);
++                let extra = target - read.len();
++                read.reserve_exact(extra);
++            }
+             read.resize(size, 0);
+         }
+         let bytes = &mut read[..size];
+@@ -1168,7 +1190,9 @@ fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], reader: Reader,
+                 crate::host::copy_mapped(piece.as_mut_ptr(), from as *const u8, len, false);
+             }
+         }
+-        (f(bytes), missing)
++        let out = f(bytes);
++        shrink_read_scratch(&mut read);
++        (out, missing)
+     })
+ }
+ 
+@@ -2652,6 +2676,9 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
+             q.bytes = q.bytes.saturating_sub(freed);
+             q.unbind.extend(unbind);
+         });
++        if let Some(o) = OBJECTS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
++            o.forget_range(start, end);
++        }
+         gone.len() as u64
+     })
+ }
+@@ -2805,6 +2832,13 @@ impl Open {
+ /// write whose remaining open Maps are all older is then the event
+ /// although they stay open (counted).
+ const KEPT_OPEN: u64 = 2;
++const MAX_VIDEO_SETS: usize = 64;
++
++struct VideoSet {
++    set: Option<u32>,
++    frame: u64,
++    addresses: Vec<u64>,
++}
+ 
+ #[derive(Default)]
+ struct Objects {
+@@ -2813,13 +2847,53 @@ struct Objects {
+     fed: crate::host::FastMap<usize, Fed>,
+     /// By resource: Maps not yet closed by an Unmap.
+     open: crate::host::FastMap<usize, Open>,
+-    /// Each video player's set at its last write-back.
+-    last_set: crate::host::FastMap<usize, u32>,
++    /// Each video player's set and plane addresses at its last write-back.
++    last_set: crate::host::FastMap<usize, VideoSet>,
+     /// With diagnostics: what is known of each title texture, by resource.
+     #[cfg(feature = "diagnostics")]
+     seen: crate::host::FastMap<usize, Seen>,
+ }
+ 
++impl Objects {
++    /// Drops cached fill tracking and video player sets overlapping `[start, end)`.
++    fn forget_range(&mut self, start: u64, end: u64) {
++        let filled_addrs: Vec<u64> = self.filled.range(start..end).map(|(&a, _)| a).collect();
++        for a in filled_addrs {
++            self.filled.remove(&a);
++        }
++        self.last_set.retain(|_, v| !v.addresses.iter().any(|a| (start..end).contains(a)));
++    }
++
++    /// Updates a video player's tracked set and addresses, capping retained
++    /// players at [`MAX_VIDEO_SETS`] by evicting the oldest frame entry.
++    fn record_video_set(
++        &mut self,
++        player: usize,
++        set: u32,
++        frame: u64,
++        addresses: impl IntoIterator<Item = u64>,
++    ) -> bool {
++        let iter = addresses.into_iter();
++        let (lower, _) = iter.size_hint();
++        let entry = self.last_set.entry(player).or_insert_with(|| VideoSet {
++            set: None,
++            frame,
++            addresses: Vec::with_capacity(lower),
++        });
++        let same = entry.set == Some(set);
++        entry.set = Some(set);
++        entry.frame = frame;
++        entry.addresses.clear();
++        entry.addresses.extend(iter);
++        if self.last_set.len() > MAX_VIDEO_SETS
++            && let Some(oldest) = self.last_set.iter().min_by_key(|(_, v)| v.frame).map(|(&k, _)| k)
++        {
++            self.last_set.remove(&oldest);
++        }
++        same
++    }
++}
++
+ static OBJECTS: Mutex<Option<Objects>> = Mutex::new(None);
+ 
+ fn with_objects<R>(f: impl FnOnce(&mut Objects) -> R) -> R {
+@@ -3418,7 +3492,10 @@ pub fn video_written(windows: crate::streamed::Windows, player: usize, set: u32,
+     #[cfg(feature = "diagnostics")]
+     let began = std::time::Instant::now();
+     add(VIDEO_WRITEBACKS, 1);
+-    if with_objects(|o| o.last_set.insert(player, set)) == Some(set) {
++    let frame = crate::frame::current();
++    if with_objects(|o| {
++        o.record_video_set(player, set, frame, planes.iter().map(|&(_, at)| windows.bound(at) as u64))
++    }) {
+         add(VIDEO_SAME_SET, 1);
+     }
+     for &(plane, at) in planes {
+@@ -3468,6 +3545,105 @@ pub(crate) fn serves(resource: crate::object::This) -> bool {
+     true
+ }
+ 
++#[cfg(test)]
++mod scratch_cache_tests {
++    use super::*;
++
++    #[test]
++    fn read_scratch_shrinks_only_above_cap() {
++        let mut small = Vec::with_capacity(64 * 1024);
++        small.resize(64 * 1024, 0);
++        shrink_read_scratch(&mut small);
++        assert_eq!(small.len(), 64 * 1024);
++
++        let mut big = Vec::with_capacity(MAX_RETAINED_READ + 4096);
++        big.resize(MAX_RETAINED_READ + 1, 0);
++        shrink_read_scratch(&mut big);
++        assert!(big.is_empty());
++        assert!(big.capacity() <= MAX_RETAINED_READ);
++    }
++
++    #[test]
++    fn read_scratch_reuses_within_cap_and_shrinks_after_spike() {
++        READ.with(|r| *r.borrow_mut() = Vec::new());
++
++        let (ptr_512k, _) = with_runs(0, 512 * 1024, &[], Reader::Thread, |bytes| {
++            assert_eq!(bytes.len(), 512 * 1024);
++            bytes.as_ptr()
++        });
++        let cap_512k = READ.with(|r| r.borrow().capacity());
++        assert!(cap_512k >= 512 * 1024 && cap_512k <= MAX_RETAINED_READ);
++
++        for size in [64 * 1024, 256 * 1024, 512 * 1024] {
++            let (ptr, _) = with_runs(0, size, &[], Reader::Thread, |bytes| {
++                assert_eq!(bytes.len(), size);
++                bytes.as_ptr()
++            });
++            assert_eq!(ptr, ptr_512k);
++            assert_eq!(READ.with(|r| r.borrow().capacity()), cap_512k);
++        }
++
++        let (ptr_at_cap, _) = with_runs(0, MAX_RETAINED_READ, &[], Reader::Thread, |bytes| {
++            assert_eq!(bytes.len(), MAX_RETAINED_READ);
++            bytes.as_ptr()
++        });
++        let cap_at_cap = READ.with(|r| r.borrow().capacity());
++        assert_eq!(cap_at_cap, MAX_RETAINED_READ);
++
++        for size in [64 * 1024, 1024 * 1024, MAX_RETAINED_READ] {
++            let (ptr, _) = with_runs(0, size, &[], Reader::Thread, |bytes| {
++                assert_eq!(bytes.len(), size);
++                bytes.as_ptr()
++            });
++            assert_eq!(ptr, ptr_at_cap);
++            assert_eq!(READ.with(|r| r.borrow().capacity()), MAX_RETAINED_READ);
++        }
++
++        let spike = MAX_RETAINED_READ + 512 * 1024;
++        with_runs(0, spike, &[], Reader::Thread, |bytes| {
++            assert_eq!(bytes.len(), spike);
++        });
++        READ.with(|r| {
++            let r = r.borrow();
++            assert!(r.is_empty());
++            assert!(r.capacity() <= MAX_RETAINED_READ);
++        });
++
++        let (ptr_after_spike, _) = with_runs(0, 512 * 1024, &[], Reader::Thread, |bytes| {
++            assert_eq!(bytes.len(), 512 * 1024);
++            bytes.as_ptr()
++        });
++        let cap_after_spike = READ.with(|r| r.borrow().capacity());
++        assert!(cap_after_spike <= MAX_RETAINED_READ);
++        let (ptr_reused, _) = with_runs(0, 256 * 1024, &[], Reader::Thread, |bytes| {
++            assert_eq!(bytes.len(), 256 * 1024);
++            bytes.as_ptr()
++        });
++        assert_eq!(ptr_reused, ptr_after_spike);
++        assert_eq!(READ.with(|r| r.borrow().capacity()), cap_after_spike);
++
++        READ.with(|r| *r.borrow_mut() = Vec::new());
++    }
++
++    #[test]
++    fn objects_video_sets_are_capped_and_pruned_on_range_release() {
++        let mut objects = Objects::default();
++        for p in 0..=MAX_VIDEO_SETS {
++            assert!(!objects.record_video_set(p, 1, p as u64, [0x1000 + p as u64 * 0x100]));
++        }
++        assert_eq!(objects.last_set.len(), MAX_VIDEO_SETS);
++        assert!(!objects.last_set.contains_key(&0));
++        assert!(objects.record_video_set(1, 1, 100, [0x1100]));
++
++        objects.filled.insert(0x1100, Filled::default());
++        objects.filled.insert(0x9000, Filled::default());
++        objects.forget_range(0x1100, 0x1200);
++        assert!(!objects.filled.contains_key(&0x1100));
++        assert!(objects.filled.contains_key(&0x9000));
++        assert!(!objects.last_set.contains_key(&1));
++    }
++}
++
+ /// Fed textures found changed after their event at a use, since the start:
+ /// video planes, other texture objects.
+ #[cfg(feature = "diagnostics")]

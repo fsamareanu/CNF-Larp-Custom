@@ -1,0 +1,199 @@
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+index 5835dbdfe..903fca5b1 100644
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -1582,8 +1582,13 @@ fn workers() -> bool {
+                             // SAFETY: a plain call on our own thread.
+                             unsafe {
+                                 use windows::Win32::System::Threading::*;
+-                                let priority =
+-                                    if raise { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY_BELOW_NORMAL };
++                                let priority = if raise {
++                                    THREAD_PRIORITY_NORMAL
++                                } else if pipelines_lowest() {
++                                    THREAD_PRIORITY_LOWEST
++                                } else {
++                                    THREAD_PRIORITY_BELOW_NORMAL
++                                };
+                                 let _ = SetThreadPriority(GetCurrentThread(), priority);
+                             }
+                         }
+@@ -1626,6 +1631,20 @@ fn parse_raise_in_hold(value: Option<&str>) -> bool {
+ 
+ const RAISE_IN_HOLD_DEFAULT: bool = false;
+ 
++/// Whether the workers wait at lowest priority: with `LARP_TITLE_PRIORITIES=1`
++/// (opt-in), where the module `placement` raises the title's idle and lowest
++/// threads (the streaming pager among them) to below normal, the workers stay
++/// one level under them. Otherwise below normal, as before.
++fn pipelines_lowest() -> bool {
++    static LOWEST: OnceLock<bool> = OnceLock::new();
++    *LOWEST.get_or_init(|| title_priorities_on(std::env::var("LARP_TITLE_PRIORITIES").ok().as_deref()))
++}
++
++/// `LARP_TITLE_PRIORITIES` as given: on only for `1` or `on`.
++fn title_priorities_on(value: Option<&str>) -> bool {
++    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on"))
++}
++
+ /// Whether a worker runs at normal priority for the pipeline it makes next.
+ fn raised_now(holding: bool, raise_in_hold: bool) -> bool {
+     holding && raise_in_hold
+@@ -1851,6 +1870,16 @@ mod tests {
+         assert_eq!(parse_raise_in_hold(None), RAISE_IN_HOLD_DEFAULT);
+     }
+ 
++    #[test]
++    fn workers_go_lowest_only_with_title_priorities_asked() {
++        for on in ["1", "on", " 1 ", "ON"] {
++            assert!(title_priorities_on(Some(on)), "{on:?}");
++        }
++        for off in [None, Some(""), Some("0"), Some("off"), Some("2")] {
++            assert!(!title_priorities_on(off), "{off:?}");
++        }
++    }
++
+     #[test]
+     fn the_hold_has_a_worker_for_each_processor_within_the_memory_and_the_extra_leave_after() {
+         assert_eq!(hold_workers_for(12, Some(31)), 12);
+diff --git a/crates/larp-hle/src/modules/placement.rs b/crates/larp-hle/src/modules/placement.rs
+index e05e53078..5c2843f8d 100644
+--- a/crates/larp-hle/src/modules/placement.rs
++++ b/crates/larp-hle/src/modules/placement.rs
+@@ -418,6 +418,39 @@ pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -
+     }
+ }
+ 
++/// The title's thread priorities, but for the lowest two, which become
++/// "below normal". Six of the title's threads run at "idle", the streaming
++/// pager's among them; on the console they have what the rest of the title
++/// leaves of its cores. A PC's processors are also wanted by other programs
++/// and by the layer's own workers (up to 24 when pipelines are made): with
++/// every processor busy such a thread runs once in a few seconds, when the
++/// host's scheduler takes pity, and the loading that waits for it with it.
++/// Opt-in, `LARP_TITLE_PRIORITIES=1`; otherwise as the title sets them. In the
++/// normal priority class that is base 7: still behind other programs' normal
++/// threads (8), ahead of the pipeline workers, which go to lowest (6) with it.
++fn title_priority(asked: i32) -> i32 {
++    const IDLE: i32 = -15;
++    const LOWEST: i32 = -2;
++    const BELOW_NORMAL: i32 = -1;
++    match asked {
++        IDLE..=LOWEST => BELOW_NORMAL,
++        other => other,
++    }
++}
++
++/// [`title_priority`].
++pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
++    static AS_SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    let as_set = *AS_SET.get_or_init(|| !title_priorities_on(std::env::var("LARP_TITLE_PRIORITIES").ok().as_deref()));
++    let priority = if as_set { priority } else { title_priority(priority) };
++    host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32)(thread, priority)
++}
++
++/// `LARP_TITLE_PRIORITIES` as given: on only for `1` or `on`.
++fn title_priorities_on(value: Option<&str>) -> bool {
++    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on"))
++}
++
+ fn host_cores() -> Result<[u64; CONSOLE_PROCESSORS], NoCores> {
+     // (efficiency class, the core's processors)
+     let found = classed_cores()?;
+@@ -540,7 +573,34 @@ pub(crate) fn module() -> HleModule {
+             "api-ms-win-core-processtopology-*",
+             "api-ms-win-core-processthreads-*",
+         ],
+-        exports: vec![hle_export!(SetThreadGroupAffinity), hle_export!(SetThreadAffinityMask), hle_export!(CreateThread)],
++        exports: vec![
++            hle_export!(SetThreadGroupAffinity),
++            hle_export!(SetThreadAffinityMask),
++            hle_export!(SetThreadPriority),
++            hle_export!(CreateThread),
++        ],
++    }
++}
++
++#[cfg(test)]
++mod priority_tests {
++    use super::*;
++
++    /// The title's idle and lowest threads run below normal; the others as it sets them.
++    #[test]
++    fn no_title_thread_waits_for_idle_processors() {
++        let given: Vec<i32> = [-15, -2, -1, 0, 1, 2, 15].into_iter().map(title_priority).collect();
++        assert_eq!(given, [-1, -1, -1, 0, 1, 2, 15]);
++    }
++
++    /// Off unless asked; `cmd`'s `set X=1 && ...` leaves a trailing space.
++    #[test]
++    fn title_priorities_are_opt_in() {
++        assert!(title_priorities_on(Some("1 ")));
++        assert!(title_priorities_on(Some("On")));
++        for off in [None, Some(""), Some("0"), Some("off")] {
++            assert!(!title_priorities_on(off), "{off:?}");
++        }
+     }
+ }
+ 
+diff --git a/crates/larp-hle/src/runtime.rs b/crates/larp-hle/src/runtime.rs
+index cd953c172..431ea5e9d 100644
+--- a/crates/larp-hle/src/runtime.rs
++++ b/crates/larp-hle/src/runtime.rs
+@@ -209,4 +209,43 @@ pub fn use_console_timers() {
+         );
+         timeBeginPeriod(1);
+     }
++    ahead_of_other_programs();
++}
++
++/// The title's streaming thread runs below normal priority (on the console
++/// nobody else wants its core) and does all of the title's loading: a
++/// program that keeps the processors busy at normal priority (a build, a
++/// virus scan) starves it. Opt-in, `LARP_PROCESS_PRIORITY=above_normal`: the
++/// process runs above normal, as long as it runs. That lifts every thread of
++/// it by two levels, the pipeline workers too (lowest becomes 8, level with
++/// other programs' normal threads), so it is a choice for a PC that does
++/// little else while the title runs. Otherwise as it was started.
++#[cfg(windows)]
++fn ahead_of_other_programs() {
++    use windows_sys::Win32::System::Threading::{ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, SetPriorityClass};
++    if !above_normal_asked(std::env::var("LARP_PROCESS_PRIORITY").ok().as_deref()) {
++        return;
++    }
++    // SAFETY: a plain process setting.
++    let set = unsafe { SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS) } != 0;
++    tracing::info!(set, "the process runs above normal priority (LARP_PROCESS_PRIORITY=above_normal)");
++}
++
++/// `LARP_PROCESS_PRIORITY` as given: above normal only for `above_normal` or `1`.
++#[cfg(any(windows, test))]
++fn above_normal_asked(value: Option<&str>) -> bool {
++    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "above_normal" | "1"))
++}
++
++#[cfg(test)]
++mod priority_tests {
++    #[test]
++    fn above_normal_is_opt_in() {
++        assert!(super::above_normal_asked(Some("above_normal")));
++        assert!(super::above_normal_asked(Some("ABOVE_NORMAL ")));
++        assert!(super::above_normal_asked(Some("1")));
++        for off in [None, Some(""), Some("0"), Some("normal"), Some("high")] {
++            assert!(!super::above_normal_asked(off), "{off:?}");
++        }
++    }
+ }
+diff --git a/docs/environment-variables.md b/docs/environment-variables.md
+index c729a8ff0..a411a5cdb 100644
+--- a/docs/environment-variables.md
++++ b/docs/environment-variables.md
+@@ -83,6 +83,8 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
+ ### Mods, AMD Workarounds, Performance & Diagnostics
+ | Variable | Values | Default | Description |
+ |---|---|---|---|
++| `LARP_TITLE_PRIORITIES` | `1`/`on` to enable | off | Opt-in. The title's threads that run at idle or lowest priority (six of them, the streaming pager among them) run below normal (base 7 in the normal class), and the host pipeline workers go from below normal (7) to lowest (6), so they stay under the title's threads. Other programs' normal threads (8) stay ahead of both. With every processor busy an idle-priority thread ran once in a few seconds, and the loading that waits for it with it. Off: as the title sets them. |
++| `LARP_PROCESS_PRIORITY` | `above_normal`/`1` to enable | off (as started) | Opt-in. The process runs in the above-normal class, which lifts every one of its threads by two levels: the title's threads ahead of other programs, so that a program that keeps the processors busy (a build, a virus scan) does not starve the title's loading. The pipeline workers are lifted too (lowest becomes 8, level with other programs' normal threads), so this is for a PC that does little else while the title runs. |
+ | `LARP_GAME_DIR` | `<folder>` | unset | The user's dump of the title. An empty value is as unset. |
+ | `LARP_CACHE_DIR` | `<folder>` | unset (`%LOCALAPPDATA%\larp\cache`) | Root for all derived data (translated shaders, pipeline cache, images). An empty value is as unset; the launchers set it next to `larp.exe`. |
+ | `LARP_DATA_DIR` | `<folder>` | unset (`%LOCALAPPDATA%\larp\data`) | Root for persistent local storage — what titles write and must keep (saves, settings), kept separate from the cache, which may be deleted at any time. An empty value is as unset; the launchers set it next to `larp.exe`. |

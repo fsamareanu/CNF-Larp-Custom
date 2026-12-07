@@ -1,0 +1,43 @@
+#Requires -Version 5.1
+[CmdletBinding()]
+param(
+    [string]$RepoRoot = 'D:\work\larp-updater-source-custom',
+    [string]$SourceRoot = 'D:\work\larp-updater-source-custom\build',
+    [string]$GameRoot = 'D:\Games\Grand Theft Auto VI\CNF-Larp',
+    [switch]$RunTests,
+    [switch]$BuildOnly,
+    [switch]$PatchOnly
+)
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $false
+$repo = 'https://github.com/fsamareanu/CNF-Larp-Custom.git'
+function Run-Git {
+    & git @args
+    if ($LASTEXITCODE -ne 0) { throw "git failed (exit $LASTEXITCODE): $args" }
+}
+if (-not (Get-Command git -CommandType Application -ErrorAction SilentlyContinue)) { throw 'Git is required.' }
+if ($PatchOnly -and $BuildOnly) { throw 'Choose either -PatchOnly or -BuildOnly.' }
+if (-not (Test-Path -LiteralPath (Join-Path $RepoRoot '.git'))) {
+    if ((Test-Path -LiteralPath $RepoRoot) -and @(Get-ChildItem -LiteralPath $RepoRoot -Force).Count -gt 0) {
+        throw "Refusing to overwrite existing non-Git directory $RepoRoot."
+    }
+    Run-Git clone --branch main --single-branch $repo $RepoRoot
+} else {
+    $origin = Run-Git -C $RepoRoot remote get-url origin
+    if ($origin -notin @($repo, 'https://github.com/fsamareanu/CNF-Larp-Custom', 'git@github.com:fsamareanu/CNF-Larp-Custom.git')) {
+        throw "Unexpected origin in $RepoRoot : $origin"
+    }
+    if (Run-Git -C $RepoRoot status --porcelain --untracked-files=no) {
+        throw "Tracked local modifications exist in $RepoRoot. Refusing to overwrite them."
+    }
+    $branch = Run-Git -C $RepoRoot branch --show-current
+    if ($branch -ne 'main') { throw "Expected main branch in $RepoRoot; found $branch." }
+    Run-Git -C $RepoRoot pull --ff-only origin main
+}
+$script = Join-Path $RepoRoot 'migration\Update-Larp-Custom-DLSS-RR.ps1'
+if (-not (Test-Path -LiteralPath $script -PathType Leaf)) { throw "Missing updater: $script" }
+$opts = @{ SourceRoot = $SourceRoot; GameRoot = $GameRoot }
+if ($RunTests) { $opts.RunTests = $true }
+if ($BuildOnly) { $opts.BuildOnly = $true }
+if ($PatchOnly) { $opts.PatchOnly = $true }
+& $script @opts

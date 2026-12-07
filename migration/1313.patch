@@ -1,0 +1,203 @@
+diff --git a/crates/larp-gpu/src/pipeline/created.rs b/crates/larp-gpu/src/pipeline/created.rs
+index 9a4d98d81..6ec0e1558 100644
+--- a/crates/larp-gpu/src/pipeline/created.rs
++++ b/crates/larp-gpu/src/pipeline/created.rs
+@@ -237,6 +237,7 @@ struct Disk {
+     shaders_whole: u64,
+     quads: HashSet<String>,
+     drawn: HashSet<String>,
++    drawn_whole: u64,
+ }
+ 
+ static DISK: Mutex<Option<Disk>> = Mutex::new(None);
+@@ -256,9 +257,41 @@ impl Disk {
+             shaders,
+             shaders_whole,
+             quads: read_key_file(dir, QUADS_FILE),
+-            drawn: read_key_file(dir, DRAWN_FILE),
++            // Index drawn keys on their first save, independently of the shader catalog.
++            drawn: HashSet::new(),
++            drawn_whole: 0,
+         })
+     }
++
++    fn append_drawn(&mut self, path: &Path, pending: &mut Vec<String>) -> io::Result<()> {
++        let mut file = OpenOptions::new().create(true).append(true).open(path)?;
++        // A failed write can leave whole keys before a torn one. Re-index on the
++        // first nonempty file or a changed length. Normal saves reuse the index.
++        if file.metadata()?.len() != self.drawn_whole {
++            let bytes = std::fs::read(path)?;
++            let (keys, whole) = drawn_index(&bytes);
++            let mut end = whole as u64;
++            if whole != bytes.len() {
++                // Windows append handles cannot truncate. Refuse to trim a file
++                // that changed while we were reading it.
++                let repair = OpenOptions::new().write(true).open(path)?;
++                if repair.metadata()?.len() != bytes.len() as u64 {
++                    return Err(io::Error::other("drawn pipeline history changed during recovery"));
++                }
++                repair.set_len(end)?;
++            } else if !bytes.is_empty() && !bytes.ends_with(b"\n") {
++                file.write_all(b"\n")?;
++                end += 1;
++            }
++            self.drawn = keys;
++            self.drawn_whole = end;
++        }
++        pending.retain(|key| !self.drawn.contains(key));
++        let batch: String = pending.iter().map(|key| format!("{key}\n")).collect();
++        file.write_all(batch.as_bytes())?;
++        self.drawn_whole += batch.len() as u64;
++        Ok(())
++    }
+ }
+ 
+ fn open_at(path: &Path, whole: u64) -> io::Result<File> {
+@@ -364,7 +397,7 @@ fn save_to(
+     let new_shaders: Vec<_> = fresh_shaders.into_iter().filter(|s| !disk.shaders.contains(&s.hash)).collect();
+     let new: Vec<_> = fresh.into_iter().filter(|(key, _)| !disk.keys.contains(key)).collect();
+     let new_quads: Vec<_> = fresh_quads.into_iter().filter(|key| !disk.quads.contains(key)).collect();
+-    let new_drawn: Vec<_> = fresh_drawn.into_iter().filter(|key| !disk.drawn.contains(key)).collect();
++    let mut new_drawn = fresh_drawn;
+     if !new_shaders.is_empty() {
+         match append_shaders(&dir.join(SHADERS_FILE), disk.shaders_whole, &new_shaders) {
+             Ok(whole) => {
+@@ -400,17 +433,12 @@ fn save_to(
+             }
+         }
+     }
+-    if !new_drawn.is_empty() {
+-        let written = OpenOptions::new().create(true).append(true).open(dir.join(DRAWN_FILE)).and_then(|mut file| {
+-            file.write_all(new_drawn.iter().map(|key| format!("{key}\n")).collect::<String>().as_bytes())
+-        });
+-        match written {
+-            Ok(()) => disk.drawn.extend(new_drawn),
+-            Err(e) => {
+-                put_back(Vec::new(), Vec::new(), Vec::new(), new_drawn);
+-                return Some(Err(e));
+-            }
++    if new_drawn.iter().any(|key| !disk.drawn.contains(key)) {
++        if let Err(e) = disk.append_drawn(&dir.join(DRAWN_FILE), &mut new_drawn) {
++            put_back(Vec::new(), Vec::new(), Vec::new(), new_drawn);
++            return Some(Err(e));
+         }
++        disk.drawn.extend(new_drawn);
+     }
+     Some(Ok((count, disk.keys.len())))
+ }
+@@ -504,7 +532,26 @@ pub(crate) fn quads() -> HashSet<String> {
+ 
+ /// The keys of the graphics pipelines draws of earlier runs asked for.
+ pub(crate) fn drawn() -> HashSet<String> {
+-    super::blobs::dir().map_or_else(HashSet::new, |dir| read_key_file(dir, DRAWN_FILE))
++    super::blobs::dir()
++        .and_then(|dir| std::fs::read(dir.join(DRAWN_FILE)).ok())
++        .map_or_else(HashSet::new, |bytes| drawn_index(&bytes).0)
++}
++
++/// make::key_of emits 32 hex digits. Only a short hex suffix is a torn key.
++/// Preserve complete keys without LF and leave unfamiliar records intact.
++fn drawn_index(bytes: &[u8]) -> (HashSet<String>, usize) {
++    let start = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
++    let tail = &bytes[start..];
++    let partial = !tail.is_empty() && tail.len() < 32 && tail.iter().all(u8::is_ascii_hexdigit);
++    let whole = if partial { start } else { bytes.len() };
++    let keys = bytes[..whole]
++        .split(|&b| b == b'\n')
++        .filter_map(|line| std::str::from_utf8(line).ok())
++        .map(str::trim)
++        .filter(|line| !line.is_empty())
++        .map(str::to_owned)
++        .collect();
++    (keys, whole)
+ }
+ 
+ fn read_key_file(dir: &Path, file: &str) -> HashSet<String> {
+diff --git a/crates/larp-gpu/src/pipeline/created/retry_tests.rs b/crates/larp-gpu/src/pipeline/created/retry_tests.rs
+index c18f1000a..275bd9d57 100644
+--- a/crates/larp-gpu/src/pipeline/created/retry_tests.rs
++++ b/crates/larp-gpu/src/pipeline/created/retry_tests.rs
+@@ -139,3 +139,70 @@ fn retry_replaces_a_partial_shader_write_before_publishing_recipes() {
+         );
+     }
+ }
++
++fn save_draws(dir: &Path, disk: &mut Option<Disk>, keys: &[&str]) {
++    let noted = Mutex::new(Some(Noted {
++        fresh_drawn: keys.iter().map(|key| key.to_string()).collect(),
++        ..Noted::default()
++    }));
++    save_to(dir, disk, &noted, append_shaders).unwrap().unwrap();
++}
++
++#[test]
++fn drawn_retry_keeps_complete_lines_and_replaces_only_the_fragment() {
++    let scratch = TestDir::new();
++    let dir = &scratch.0;
++    let path = dir.join(DRAWN_FILE);
++    let mut disk = None;
++    let a = "a".repeat(32);
++    let b = "b".repeat(32);
++    let c = "c".repeat(32);
++    let d = "d".repeat(32);
++    save_draws(dir, &mut disk, &[&a]);
++
++    // One whole line and a prefix made it to disk before the batch failed.
++    let mut writer = FailAfter {
++        file: OpenOptions::new().append(true).open(&path).unwrap(),
++        remaining: 33 + 13,
++    };
++    assert!(writer.write_all(format!("{b}\n{c}\n").as_bytes()).is_err());
++    drop(writer);
++    assert_eq!(fs::metadata(&path).unwrap().len(), 33 + 33 + 13);
++
++    // A new draw can arrive before the failed batch is retried.
++    save_draws(dir, &mut disk, &[&d, &b, &c]);
++    assert_eq!(fs::read_to_string(&path).unwrap(), format!("{a}\n{b}\n{d}\n{c}\n"));
++}
++
++#[test]
++fn drawn_restart_keeps_a_full_key_without_a_newline_but_drops_a_short_tail() {
++    let scratch = TestDir::new();
++    let dir = &scratch.0;
++    let path = dir.join(DRAWN_FILE);
++    let a = "a".repeat(32);
++    let b = "b".repeat(32);
++    let c = "c".repeat(32);
++    for len in [0, 1, 13, 31, 32] {
++        fs::write(&path, format!("{a}\r\n{}", &b[..len])).unwrap();
++        save_draws(dir, &mut None, &[&c, &b]);
++        let expected = if len == 32 {
++            format!("{a}\r\n{b}\n{c}\n")
++        } else {
++            format!("{a}\r\n{c}\n{b}\n")
++        };
++        assert_eq!(fs::read_to_string(&path).unwrap(), expected, "tail of {len} bytes");
++    }
++}
++
++#[test]
++fn drawn_recovery_preserves_unfamiliar_unterminated_records() {
++    let scratch = TestDir::new();
++    let path = scratch.0.join(DRAWN_FILE);
++    let key = "a".repeat(32);
++    let next = "c".repeat(32);
++    for tail in ["legacy-key", &"b".repeat(33), &format!(" {key} ")] {
++        fs::write(&path, tail).unwrap();
++        save_draws(&scratch.0, &mut None, &[&next]);
++        assert_eq!(fs::read_to_string(&path).unwrap(), format!("{tail}\n{next}\n"));
++    }
++}
+diff --git a/crates/larp-gpu/src/pipeline/created/tests.rs b/crates/larp-gpu/src/pipeline/created/tests.rs
+index 5349c961c..37dfa3f10 100644
+--- a/crates/larp-gpu/src/pipeline/created/tests.rs
++++ b/crates/larp-gpu/src/pipeline/created/tests.rs
+@@ -28,7 +28,7 @@ impl TestDir {
+ 
+ impl Drop for TestDir {
+     fn drop(&mut self) {
+-        for file in [FILE, SHADERS_FILE, QUADS_FILE] {
++        for file in [FILE, SHADERS_FILE, QUADS_FILE, DRAWN_FILE] {
+             let _ = std::fs::remove_file(self.0.join(file));
+         }
+         let _ = std::fs::remove_dir(&self.0);

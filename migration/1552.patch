@@ -1,0 +1,119 @@
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -1707,6 +1707,22 @@ fn card_memory_line([own, shared]: [[u64; 4]; 2]) -> String {
+     )
+ }
+ 
++/// The line after the frame line, indented as its continuation, while
++/// there were any: the host pipelines made (loaded or compiled) since the
++/// last line, and the waits of title threads for one, their milliseconds
++/// and the longest (`crate::pipeline::since_report`). A long frame beside a
++/// wait says the pipeline is why; none beside it says it is not.
++fn pipelines_line([made, waits, waited_us, longest_us]: [u64; 4]) -> Option<String> {
++    (made != 0 || waits != 0).then(|| {
++        format!(
++            "  pipelines since the last line: {made} made, {waits} waits for one, {:.1} ms waited, \
++             the longest {:.1} ms",
++            waited_us as f64 / 1e3,
++            longest_us as f64 / 1e3,
++        )
++    })
++}
++
+ /// The frame line's words for the card's busy share ([`card_clock_line`]).
+ fn busy_text(busy: Option<f64>) -> String {
+     match busy {
+@@ -13437,6 +13453,9 @@ impl Meter {
+                 tracing::info!("{}", card_memory_line(groups));
+             }
+             crate::reflex::line();
++            if let Some(line) = pipelines_line(crate::pipeline::since_report()) {
++                tracing::info!("{line}");
++            }
+             crate::cardzones::report();
+             crate::shadow::memory_line();
+             if let Some(report) = ON_EVERY_REPORT.get() {
+@@ -13767,6 +13786,25 @@ mod meter_tests {
+         );
+     }
+ 
++    #[test]
++    fn the_pipelines_line_says_makes_and_waits_only_while_there_are_any() {
++        assert_eq!(pipelines_line([0; 4]), None);
++        assert_eq!(
++            pipelines_line([99, 107, 19_267_000, 2_437_000]).as_deref(),
++            Some(
++                "  pipelines since the last line: 99 made, 107 waits for one, 19267.0 ms waited, \
++                 the longest 2437.0 ms"
++            )
++        );
++        assert_eq!(
++            pipelines_line([3, 0, 0, 0]).as_deref(),
++            Some(
++                "  pipelines since the last line: 3 made, 0 waits for one, 0.0 ms waited, \
++                 the longest 0.0 ms"
++            )
++        );
++    }
++
+     #[test]
+     #[ignore = "requires a D3D12 adapter"]
+     fn the_card_memory_line_follows_the_frame_line_at_info() {
+diff --git a/crates/larp-gpu/src/pipeline.rs b/crates/larp-gpu/src/pipeline.rs
+--- a/crates/larp-gpu/src/pipeline.rs
++++ b/crates/larp-gpu/src/pipeline.rs
+@@ -598,6 +598,12 @@ pub(crate) fn making() -> u64 {
+     make::waiting()
+ }
+ 
++/// Pipelines made and the title's waits for them since the last call
++/// (`make::since_report`): `[made, waits, waited_us, longest_us]`.
++pub(crate) fn since_report() -> [u64; 4] {
++    make::since_report()
++}
++
+ /// Host pipelines, for the performance panel: made (compiled by the
+ /// driver) and loaded from the library since the start; being made now (our
+ /// translation and the driver's compile), and queued and not made yet.
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -651,6 +651,26 @@ fn made_so_far() -> u64 {
+ /// "host pipelines: all made" line).
+ static SHORT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+ 
++/// Since the last [`since_report`]: waits in [`wait_for`] ended, their
++/// microseconds, and the longest one's (each title thread's wait counts).
++static WAITED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
++/// Library loads and compiles at the last [`since_report`].
++static MADE_AT_REPORT: AtomicU64 = AtomicU64::new(0);
++
++/// Pipelines made (loaded or compiled) and the waits for them since the
++/// last call: `[made, waits, waited_us, longest_us]`. For the stats line
++/// every 5 s: a frame over 50 ms beside a wait says the pipeline is why.
++pub(crate) fn since_report() -> [u64; 4] {
++    let made = made_so_far();
++    let before = MADE_AT_REPORT.swap(made, Ordering::Relaxed);
++    [
++        made.saturating_sub(before),
++        WAITED[0].swap(0, Ordering::Relaxed),
++        WAITED[1].swap(0, Ordering::Relaxed),
++        WAITED[2].swap(0, Ordering::Relaxed),
++    ]
++}
++
+ /// Waits for `p` until it is made: on this thread if no worker has taken
+ /// it, else until the worker is done. The watchdog is fed meanwhile
+ /// ([`feeder`]).
+@@ -709,6 +729,10 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
+         }
+     }
+     let waited = started.elapsed();
++    let us = waited.as_micros() as u64;
++    WAITED[0].fetch_add(1, Ordering::Relaxed);
++    WAITED[1].fetch_add(us, Ordering::Relaxed);
++    WAITED[2].fetch_max(us, Ordering::Relaxed);
+     if long_in_play(waited, holding_input()) {
+         // Said for the first 16 and then at each power of two: which pipeline
+         // a frame of the world stood for, and whether this thread made it.
