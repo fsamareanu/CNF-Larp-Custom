@@ -2459,6 +2459,18 @@ index a907798..dfff76d 100644
     $expectedSourceIndex = @(($resolution.Index -replace "`r`n", "`n") -split "`n" | Where-Object {
         -not (Test-LarpDocumentationPath (($_ -split "`t", 2)[1]))
     })
+    # PR 1074: the reviewed 018661f5 baseline retains all patch contexts.
+    # Its additional leave-out regression tests must remain untouched.
+    if ($PrNumber -eq 1074) {
+        $latest1074 = @'
+100644 e3c41539638be6fff1b3b93eea8964aed24456a9 1	crates/larp-gpu/src/pipeline/make.rs
+100644 d6e4a39da2a74220fb09ab202271217e24032951 2	crates/larp-gpu/src/pipeline/make.rs
+100644 6c4bd21e9054c290d427f6d0d42baf04b190f9aa 3	crates/larp-gpu/src/pipeline/make.rs
+'@
+        if (($unmerged -join "`n") -ceq ($latest1074 -replace "`r`n", "`n")) {
+            $expectedSourceIndex = @(($latest1074 -replace "`r`n", "`n") -split "`n")
+        }
+    }
     if (($unmerged -join "`n") -cne ($expectedSourceIndex -join "`n")) {
         return $false
     }
