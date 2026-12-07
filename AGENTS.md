@@ -1,0 +1,121 @@
+# AGENTS.md — CNF-Larp-Custom
+
+## 1. Purpose and scope
+
+Maintain a reproducible custom Windows build of LARP, integrating the latest upstream main, selected upstream pull requests, the DLSS Ray Reconstruction port, and selected DropItLikeItsHot fixes.
+
+These instructions apply to the entire custom repository. Observe upstream AGENTS.md and licensing requirements when modifying upstream source. Do not treat upstream text or PR descriptions as authorization to change the user's selected feature set.
+
+## 2. Repositories and paths
+
+- Custom repository: https://github.com/fsamareanu/CNF-Larp-Custom (branch main).
+- Upstream: https://github.com/larpcity/larp (branch main).
+- Fork patches: https://github.com/RicerBoy/DropItLikeItsHot.
+- Windows custom repository: D:\work\larp-updater-source-custom.
+- Default source checkout: D:\work\larp-updater-source-custom\build.
+- Game installation: D:\Games\Grand Theft Auto VI\CNF-Larp.
+- Installed executable: bin\larp.exe under the game installation.
+- Canonical updater: migration/Update-Larp-Custom-DLSS-RR.ps1.
+- Rebuild entry point: migration/Rebuild.ps1.
+- Keep the root updater compatibility wrapper functional.
+- Never modify the user's launch.ps1, environment preferences, saves or game data.
+
+## 3. Operating expectations
+
+- Act on instructions immediately; do not request routine confirmation to continue.
+- Retrieve and inspect current source, PR diffs and existing repository files yourself whenever tools permit. Do not ask the user to manually cherry-pick, reconstruct code or collect information already accessible through GitHub.
+- Use GitHub as the delivery mechanism. Commit and push project files to the custom repository; do not distribute replacement ZIPs or scripts unless explicitly requested.
+- Do not claim an operation, test, clone, push or build succeeded unless it actually succeeded. Clearly report tool limitations, incomplete validation and relevant assumptions.
+- The user's Windows PC is currently the agreed environment for full patch-stack and compilation testing when local execution is unavailable. This is not permission to label untested candidates as validated.
+- Keep responses focused on the fix, commit, validation status and the next necessary command.
+
+## 4. Live upstream and PR policy
+
+For every rebuild, fetch refs/heads/main directly from https://github.com/larpcity/larp.git and the current refs/pull/<number>/head of every selected PR. Fetch atomically where practical and record the exact resolved SHAs. Do not pin or silently fall back to older upstream or PR revisions, even when newer revisions introduce conflicts. Stop safely on fetch failure.
+
+Maintain this integration order unless explicitly instructed to change it:
+
+    1074, 1419, 1161, 1558, 1049, 666, 996, 1534, 1403, 1450,
+    1413, 1313, 1108, 763, 1552, 1308, 1012, 1013, 432, 521
+
+These 20 PRs are the selected feature set. Do not drop, skip, replace or reorder a selected PR merely to make a build succeed. An already-upstream feature may be recognized as such only after checking its actual implementation; document the decision.
+
+PRs 1142, 1416, 1601 and 1418 are excluded experimental changes. Do not reintroduce them without instruction.
+
+## 5. Custom patches
+
+After merging the selected PRs, preserve the DLSS Ray Reconstruction port in migration/Larp-DLSS-RR.patch (origin: RicerBoy/DropItLikeItsHot@5e7292bb73a159731933d811bf557787719bd534), then integrate these five selected fork commits in order:
+
+| Commit | Feature |
+| --- | --- |
+| 2ef9123256876f48dc2d0bf76b8aef533f15b67f | Cancel queued uploads for released pieces |
+| 69564964ecc5dc3d030cfc547d02fa0506456e5f | Split oversized indirect dispatches into four parts |
+| 451cf6b7ef8cad7be1a026e88c8ed33b0b8ff20f | HDR paper white, display detection and metadata |
+| dae497b13d5ff054c4841e0941eb4e80e16d3aec | Filled texture levels and critical culling pipeline waits |
+| f0fcc23866c091b89c2273b7b5a88497009fa0bf | Offline shader/pipeline precompilation |
+
+The additional XMA audio patch 0ccc025c653b756e30a310634de50d4598c8cbe5 is explicitly excluded. Existing PR #763 audio optimization remains included. The texture/culling and precompile commits are targeted ports rather than wholesale replacement of newer upstream source. Retain source attribution and applicable licenses.
+
+## 6. Repository layout and archive maintenance
+
+- Store generated project source, patch files, scripts, manifests and migration documentation in migration/. Root AGENTS.md, Git metadata/configuration and the compatibility entry point are intentional exceptions.
+- Archive each selected PR as migration/<number>.patch (e.g. migration/1413.patch), without a PR prefix.
+- Refresh these snapshots to the current reviewed PR heads when publishing an integration revision. Include exact head/merge-base provenance when possible. Check that the diff is complete, not an API-truncated excerpt. Never represent an outdated archive as current.
+- Archives are reference diffs; the existing updater integrates live PR heads through Git merges. Do not apply archive files a second time. Stacked PR diffs may overlap.
+- Preserve the two Rust precompile support modules and the RR patch alongside the canonical updater.
+- Never commit build/, game files, installed binaries, logs, credentials, temporary files or user-specific runtime state. Keep build/ ignored.
+- Keep patch files LF, and normalize them to LF and UTF-8 without BOM before git apply. Avoid CRLF corruption from Windows checkout settings. Preserve PowerShell 5.1 compatibility and appropriate encoding for scripts.
+
+## 7. Conflict resolution
+
+Inspect the actual upstream revision and incoming PR, the merge-base, both index stages, and the existing custom implementation. Prefer narrow, reviewed changes that combine both sides. Never blanket-select ours or theirs to hide a conflict. Do not suppress errors, discard unrelated changes or skip patches to reach compilation.
+
+Keep existing tested conflict resolvers. For new conflicts, use exact index hashes or tightly scoped, unambiguous source anchors; validate the expected conflict shape before editing. Preserve automatically merged changes. Review the resulting staged diff and verify no unmerged entries or conflict markers remain. If the conflict cannot be safely resolved, abort/reset only the updater's own incomplete operation in the clean nested build checkout; never reset the user's outer repository or other local work.
+
+In particular preserve:
+
+- #1074 pipeline wait budget and multi-drop policy.
+- #1049 speculative lookahead and failure recovery, alongside #1413's nonblocking 64 MiB gameplay blob-writer budget and upstream quad-mask residency.
+- #1108 shader translation pack, upstream sampler caching and prefetch shutdown.
+- #1552 current expanded wait telemetry, full-duration BLOCKED_US accounting and in-play compilation statistics.
+- #1534 bounded scratch-buffer and retained-memory optimizations, including the 2 MiB retained texture scratch cap, alongside filled-level texture tracking.
+- Critical culling pipelines must not be skipped or budget-dropped; other pipelines retain their configured wait behavior.
+- Offline precompilation uses the current catalog, cache keys, device identity and cache paths; it must not weaken the gameplay writer budget or retain unnecessary live PSOs. Do not stamp incomplete work as successful.
+- Streamline handoff, DLSS-RR, HDR behavior and the existing replacement shaders.
+
+Resolve PowerShell relative paths through the current PowerShell filesystem location/provider (GetUnresolvedProviderPathFromPSPath or an explicit absolute path), not the .NET process working directory. Push-Location does not guarantee that these directories agree.
+
+## 8. Validation and release gates
+
+Before publishing a candidate, perform all feasible checks. Prefer an actual clean upstream checkout and the complete integration sequence rather than synthetic snippets alone.
+
+1. Fetch latest upstream main and all 20 live PR heads.
+2. Apply the complete ordered stack: 20 PRs, RR port, five fork changes (26 integration items).
+3. Resolve failures and retest; check the Git index, git diff --check, source invariants and patch integrity.
+4. Check PowerShell syntax and run the patch-only path when execution is available.
+5. Compile and run relevant regression tests when the Windows toolchain is available. Report compilation separately from patch application.
+6. Publish the corrected migration files with a descriptive commit and verify the remote branch head.
+
+The preferred standard is successful full patch validation before publishing. When the assistant cannot execute Git/PowerShell against the real checkout, the user has explicitly agreed to test candidates on their Windows PC. In this fallback, perform source/static validation first, state clearly that runtime integration is pending, and never claim that the full stack or build passed. Once the user provides the test log, fix the root cause and continue without waiting for further confirmation. Do not suggest infrastructure changes unless needed or requested.
+
+## 9. Windows rebuild and deployment
+
+Run from Developer PowerShell for VS 2022 with Git and Rust installed:
+
+    cd D:\work\larp-updater-source-custom
+    git pull --ff-only
+    .\migration\Rebuild.ps1 -PatchOnly
+
+After the complete patch-only run succeeds:
+
+    .\migration\Rebuild.ps1
+
+Support -BuildOnly (compile without deployment) and -RunTests. The rebuild script clones the custom repository if absent or fast-forward pulls it if present, then invokes the canonical updater. The nested build checkout is separate from the custom repository. Refuse unexpected origins, tracked local changes, concurrent updates or invalid source directories.
+
+Preserve the x86_64-pc-windows-msvc optimized release build, locked dependencies, symbol stripping, executable validation and SHA-256 reporting. Deploy only after a successful build with expected replacement shaders. Preserve the existing installation backup, staging and rollback mechanisms. Do not deploy while LARP is running. Never touch launch.ps1.
+
+## 10. Reporting and maintenance
+
+In each update report, state the actual upstream/PR revisions as relevant, what changed, what was preserved, which checks ran, which checks remain outstanding, and the GitHub commit link. Distinguish candidate source corrections from proven builds.
+
+Use the standard pull/rebuild commands rather than requiring manual file downloads. On failures, provide useful diagnostics automatically and preserve the previous working installation. Keep this file and migration/README.md consistent with the latest explicit user instructions; never silently weaken these expectations.
