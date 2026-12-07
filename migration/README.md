@@ -267,3 +267,9 @@ Resume with `Rebuild.ps1 -Resume -AuditReview <review.json> -PatchOnly`, then `R
 BuildOnly runs the locked workspace tests and 15 supplemental D3D12/DXC invocations, including the cross-queue regression with default and synchronous submission. They use isolated caches under `build/target/larp-validation` and their detailed logs remain there. The manifest records counts, warnings, exit codes and durations. A registered test failure or zero-test run blocks publication.
 
 The integrated environment reference includes the [custom environment-variable appendix](Environment-Variables.md). The two overlay test fixtures now use private Rust visibility to match their test-only callers.
+
+### Maintenance workflow validation
+
+- Reused attempt `20261207-081703-479` to build source `aa938bc3fb80f3c55ce791a1d2a90b31411c70e2` and tree `c3eaa8226e420e1d9d96744babb981805b69956b`. The 866 workspace tests passed in 253.605 seconds, 15 supplemental runs passed in 10.296 seconds, and release compilation took 61.420 seconds. Workspace and release warning counts were zero. The schema-2 manifest and all 249 retained shader files were verified. [Published manifest](https://github.com/fsamareanu/CNF-Larp-Custom/blob/snapshots/build/20261207-100628-494-aa938bc3fb80/build.lock.json)
+- Offline audit validation covered all 38 saved candidates, the stacked #1012/#1013 relationship and fork commits with disconnected history. Disposable Git fixtures verified retirement, partial ports and the required regression gate. The next fresh attempt will run the live PR and source audit. No integration was retired in this pinned replay.
+- Disposable runtime tests covered both manifest schemas, corrupt artifact rejection, normal rollback and recovery after an injected failure during the swap. The live installation still matched the earlier deployed manifest.
