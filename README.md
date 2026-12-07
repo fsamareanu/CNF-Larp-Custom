@@ -16,7 +16,7 @@ Performance improvements are candidates, not guaranteed gains. The sample config
 
 The selected DropItLikeItsHot 1.2.3 ports and their reproducible source revisions are documented in the [release integration review](migration/DILIH-v1.2.3.md).
 
-The 32 GB sample profile opts into a 512 MiB in-memory shader translation cache target for approved PR #2016. The [configuration reference](migration/Runtime-Configuration.md#integrated-performance-changes) explains what the budget counts and how to compare it with unlimited retention.
+The 32 GB sample profile sets `LARP_TRANSLATION_CACHE_MB=0`, which keeps normal shader translation retention unlimited. See the [configuration reference](migration/Runtime-Configuration.md#integrated-performance-changes) for the 512 MiB comparison and what the budget counts.
 
 ## How the source stack is assembled
 

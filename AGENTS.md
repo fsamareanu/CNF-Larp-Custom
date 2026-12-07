@@ -183,7 +183,7 @@ Resolve PowerShell relative paths through the current PowerShell filesystem loca
 
 ## 8. Approved settings and historical references
 
-- Keep the approved #2016 sample translation-cache target at 512 MiB for this 32 GB host pending a warmed-route memory and frame-time comparison. The runtime default remains unlimited.
+- Keep `LARP_TRANSLATION_CACHE_MB=0` in the approved #2016 sample launcher for this 32 GB host. A positive target is an opt-in comparison setting.
 - Preserve the approved sample launcher and options, including HDR, Streamline, external MFG, 256 MB DirectStorage staging, the 16 ms pipeline wait, multi-drop off, colour-first on, XMA priority 1, a 30 FPS base cap and default streaming budget. Preserve F10 selection of DLSS/RR and frame generation. Installed options belong in the package root. Never change installed settings, NVIDIA profiles or page-file configuration without explicit authorization.
 - For current order, effective integrations, provenance and verification see [migration/README.md](migration/README.md). Historical pinned attempts keep their exact inputs. See [maintenance history and Windows procedures](migration/Maintenance-History.md) for older validation checkpoints and prior operational details.
 - The combined rebuild entry point can run installed offline precompile. Use `-SkipPrecompile` to opt out and `-PrecompileJobs N` to set 1–64 workers. Standalone deployment and rollback leave caches alone. Keep `logs/precompile.log` and report offline precompile separately. Respect explicit `LARP_PIPELINE_CACHE_DIR` and the configured per-title cache.
