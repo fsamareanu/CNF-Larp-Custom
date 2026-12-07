@@ -976,6 +976,40 @@ fn b8f3f797_replace_policy(
     }
 }
 
+const VOXEL_FOLIAGE_PIXEL_HASHES: [&str; 2] = ["64ea0f3428db6a24", "6539386abadf88c7"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VoxelFoliagePolicy {
+    Use,
+    SkipByOverride,
+    SkipNonNvidia,
+}
+
+/// Selects whether the voxel-foliage pixel replacements (`64ea0f3428db6a24`,
+/// `6539386abadf88c7`) are applied:
+/// - Default (`auto` / unset): enabled only on discrete NVIDIA GPUs where they
+///   have been runtime-validated; non-NVIDIA adapters transparently fall back
+///   to the translated shader until AMD/Intel validation is complete.
+/// - `LARP_VOXEL_FOLIAGE_REPLACE` overrides: `1`/`on`/`true`/`yes` forces the
+///   replacement on (e.g. for AMD/Intel testing); `0`/`off`/`skip`/`false`/`no`
+///   skips the replacement and uses the translation.
+fn voxel_foliage_policy(
+    hash: &str,
+    stage: &str,
+    env_override: Option<&str>,
+    is_discrete_nvidia: bool,
+) -> VoxelFoliagePolicy {
+    if stage != "pixel" || !VOXEL_FOLIAGE_PIXEL_HASHES.contains(&hash) {
+        return VoxelFoliagePolicy::Use;
+    }
+    match env_override.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true" | "yes") => VoxelFoliagePolicy::Use,
+        Some("0" | "off" | "skip" | "false" | "no") => VoxelFoliagePolicy::SkipByOverride,
+        _ if is_discrete_nvidia => VoxelFoliagePolicy::Use,
+        _ => VoxelFoliagePolicy::SkipNonNvidia,
+    }
+}
+
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
@@ -1045,6 +1079,28 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
                     discrete_nv,
                     wave32,
                     "shader replacement skipped on unverified host wave/vendor (set LARP_B8F3F797_REPLACE=1 to opt in for validation)"
+                );
+                return None;
+            }
+        }
+    } else if stage == "pixel" && VOXEL_FOLIAGE_PIXEL_HASHES.contains(&hash) {
+        let voxel_env = std::env::var("LARP_VOXEL_FOLIAGE_REPLACE").ok();
+        let is_nvidia = crate::host::host().is_some_and(|h| h.is_discrete_nvidia());
+        match voxel_foliage_policy(hash, stage, voxel_env.as_deref(), is_nvidia) {
+            VoxelFoliagePolicy::Use => o3_variant?,
+            VoxelFoliagePolicy::SkipByOverride => {
+                tracing::warn!(
+                    hash,
+                    stage,
+                    "shader replacement skipped by LARP_VOXEL_FOLIAGE_REPLACE override"
+                );
+                return None;
+            }
+            VoxelFoliagePolicy::SkipNonNvidia => {
+                tracing::info!(
+                    hash,
+                    stage,
+                    "shader replacement skipped on non-NVIDIA adapter (set LARP_VOXEL_FOLIAGE_REPLACE=1 to force)"
                 );
                 return None;
             }
@@ -1289,7 +1345,7 @@ pub(crate) fn report() {
 
 #[cfg(test)]
 mod tests {
-    use super::{B8f3f797ReplacePolicy, NvidiaShadowPolicy, b8f3f797_replace_policy, nvidia_shadow_policy};
+    use super::{B8f3f797ReplacePolicy, NvidiaShadowPolicy, VoxelFoliagePolicy, b8f3f797_replace_policy, nvidia_shadow_policy, voxel_foliage_policy};
 
     #[test]
     fn replacement_folder_is_looked_for_beside_the_exe_then_in_both_build_tree_layouts() {
@@ -1466,6 +1522,33 @@ mod tests {
         // Non-matching shaders and stages are unaffected.
         assert_eq!(b8f3f797_replace_policy("07c93bfb77fecebb", "compute", None, false, false), B8f3f797ReplacePolicy::Use);
         assert_eq!(b8f3f797_replace_policy(H, "pixel", None, false, false), B8f3f797ReplacePolicy::Use);
+    }
+
+    #[test]
+    fn voxel_foliage_policy_gates_to_discrete_nvidia_with_env_overrides() {
+        for hash in ["64ea0f3428db6a24", "6539386abadf88c7"] {
+            // Default / auto / unrecognized values follow discrete NVIDIA detection.
+            for env in [None, Some(""), Some("auto"), Some(" AUTO "), Some("unknown")] {
+                assert_eq!(voxel_foliage_policy(hash, "pixel", env, true), VoxelFoliagePolicy::Use);
+                assert_eq!(voxel_foliage_policy(hash, "pixel", env, false), VoxelFoliagePolicy::SkipNonNvidia);
+            }
+            // Explicit enable overrides work on both NVIDIA and non-NVIDIA adapters.
+            for env in ["1", "on", "ON", " true ", "yes"] {
+                assert_eq!(voxel_foliage_policy(hash, "pixel", Some(env), false), VoxelFoliagePolicy::Use);
+                assert_eq!(voxel_foliage_policy(hash, "pixel", Some(env), true), VoxelFoliagePolicy::Use);
+            }
+            // Explicit disable overrides skip on both NVIDIA and non-NVIDIA adapters.
+            for env in ["0", "off", "SKIP", " false ", "no"] {
+                assert_eq!(voxel_foliage_policy(hash, "pixel", Some(env), true), VoxelFoliagePolicy::SkipByOverride);
+                assert_eq!(voxel_foliage_policy(hash, "pixel", Some(env), false), VoxelFoliagePolicy::SkipByOverride);
+            }
+            // Wrong stage is never gated by the voxel-foliage pixel policy.
+            assert_eq!(voxel_foliage_policy(hash, "compute", None, false), VoxelFoliagePolicy::Use);
+            assert_eq!(voxel_foliage_policy(hash, "compute", Some("0"), true), VoxelFoliagePolicy::Use);
+        }
+        // Unrelated pixel shaders are unaffected even when override is 0 and adapter is non-NVIDIA.
+        assert_eq!(voxel_foliage_policy("07c93bfb77fecebb", "pixel", None, false), VoxelFoliagePolicy::Use);
+        assert_eq!(voxel_foliage_policy("07c93bfb77fecebb", "pixel", Some("0"), true), VoxelFoliagePolicy::Use);
     }
 }
 
