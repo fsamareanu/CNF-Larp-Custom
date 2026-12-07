@@ -74,7 +74,7 @@ pub fn prepare(data_dir: Option<&Path>) -> String {
         (true, _) => "ready (official driver NGX Feature 18)".to_owned(),
         (false, Some(info)) if info.build == runtime::KnownBuild::Unknown && !cfg.allow_unverified => {
             format!(
-                "refused by default (unverified SHA-256 {}… at {}; set LARP_DLSS_NR_ALLOW_UNVERIFIED=1 or allow_unverified=on in dlss5.ini to allow)",
+                "refused by default (unverified SHA-256 {}… at {}; set allow_unverified=on in dlss5.ini to allow)",
                 &info.sha256[..12],
                 info.path.display()
             )

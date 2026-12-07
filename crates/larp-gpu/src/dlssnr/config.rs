@@ -7,7 +7,8 @@
 //! 2. `dlss5.ini` beside `settings.ini` (polled at most once per second via
 //!    file mtime, zero per-frame disk I/O).
 //! 3. `settings.ini` (`dlss_nr*` keys via `larp_hle::settings`).
-//! 4. Environment variables (`LARP_DLSS_NR*` from `play-larp.ps1`).
+//! 4. Environment variables: only `LARP_DLSS_NR` (on/off) and
+//!    `LARP_DLSS_NR_PATH` (DLL location); all tuning lives in `dlss5.ini` / `F10`.
 //! 5. Safe defaults (`enabled = false`, Preset B, Remix-recommended strengths).
 
 use std::path::{Path, PathBuf};
@@ -382,59 +383,8 @@ impl Config {
         if let Some(v) = get("LARP_DLSS_NR").and_then(|s| parse_bool(&s)) {
             self.enabled = v;
         }
-        if let Some(v) = get("LARP_DLSS_NR_BACKEND").and_then(|s| Backend::parse(&s)) {
-            self.backend = v;
-        }
         if let Some(v) = get("LARP_DLSS_NR_PATH").map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
             self.dll_path = Some(PathBuf::from(v));
-        }
-        if let Some(v) = get("LARP_DLSS_NR_ALLOW_UNVERIFIED").and_then(|s| parse_bool(&s)) {
-            self.allow_unverified = v;
-        }
-        if let Some(v) = get("LARP_DLSS_NR_PRESET").and_then(|s| Preset::parse(&s)) {
-            self.preset = v;
-        }
-        if let Some(v) = get("LARP_DLSS_NR_STYLE").and_then(|s| Style::parse(&s)) {
-            self.style = v;
-        }
-        if let Some(v) = get("LARP_DLSS_NR_INTENSITY").and_then(|s| parse_strength(&s)) {
-            self.intensity = v;
-        }
-        if let Some(v) = get("LARP_DLSS_NR_LOCAL_TONE").and_then(|s| parse_strength(&s)) {
-            self.local_tone = v;
-        }
-        if let Some(v) = get("LARP_DLSS_NR_LOCAL_STRUCTURE").and_then(|s| parse_strength(&s)) {
-            self.local_structure = v;
-        }
-        if let Some(v) = get("LARP_DLSS_NR_AUTO_MASK").and_then(|s| parse_bool(&s)) {
-            self.auto_mask = v;
-        }
-        if let Some(v) = get("LARP_DLSS_NR_SKIN_STRUCTURE").and_then(|s| parse_skin(&s)) {
-            self.skin_structure = v;
-        }
-        if let Some(v) = get("LARP_DLSS_NR_MASK_BLEND").and_then(|s| MaskBlend::parse(&s)) {
-            self.mask_blend = v;
-        }
-        if let Some(v) = get("LARP_DLSS_NR_PASSES").and_then(|s| s.trim().parse::<u32>().ok()) {
-            self.passes = v.clamp(1, 2);
-        }
-        if let Some(v) = get("LARP_DLSS_NR_FORMAT").and_then(|s| ColorFormat::parse(&s)) {
-            self.color_format = v;
-        }
-        if let Some(v) = get("LARP_DLSS_NR_BLEND").and_then(|s| BlendMode::parse(&s)) {
-            self.blend_mode = v;
-        }
-        if let Some(v) = get("LARP_DLSS_NR_MIX").and_then(|s| parse_unit(&s)) {
-            self.mix_amount = v;
-        }
-        if let Some(v) = get("LARP_DLSS_NR_DEPTH").and_then(|s| DepthMode::parse(&s)) {
-            self.depth_mode = v;
-        }
-        if let Some(v) = get("LARP_DLSS_NR_MVEC").and_then(|s| MvecMode::parse(&s)) {
-            self.mvec_mode = v;
-        }
-        if let Some(v) = get("LARP_DLSS_NR_SPLIT").and_then(|s| parse_unit(&s)) {
-            self.compare_split = v;
         }
     }
 
@@ -757,7 +707,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn env_and_ini_parsing_cover_all_tuning_knobs() {
+    fn env_sets_only_switch_and_path_and_ini_covers_all_tuning_knobs() {
         let mut cfg = Config::default();
         assert!(!cfg.enabled);
         assert_eq!(cfg.preset, Preset::B);
@@ -767,23 +717,21 @@ mod tests {
         assert!((cfg.mix_amount - 0.6).abs() < 1e-6);
         assert!((cfg.local_structure - 0.8).abs() < 1e-6);
 
+        // Only the switch and the DLL path come from the environment; tuning
+        // names are ignored so dlss5.ini / F10 stay the one place to tune.
         cfg.apply_env_with(|k| match k {
             "LARP_DLSS_NR" => Some("1".into()),
+            "LARP_DLSS_NR_PATH" => Some(r"C:\nr\nvngx_dlssnr.dll".into()),
             "LARP_DLSS_NR_PRESET" => Some("A".into()),
             "LARP_DLSS_NR_STYLE" => Some("cinematic".into()),
-            "LARP_DLSS_NR_INTENSITY" => Some("80%".into()),
-            "LARP_DLSS_NR_SKIN_STRUCTURE" => Some("follow".into()),
-            "LARP_DLSS_NR_PASSES" => Some("2".into()),
-            "LARP_DLSS_NR_SPLIT" => Some("0.5".into()),
+            "LARP_DLSS_NR_ALLOW_UNVERIFIED" => Some("1".into()),
             _ => None,
         });
         assert!(cfg.enabled);
-        assert_eq!(cfg.preset, Preset::A);
-        assert_eq!(cfg.style, Style::Cinematic);
-        assert!((cfg.intensity - 0.8).abs() < 1e-6);
-        assert!((cfg.skin_structure - (-1.0)).abs() < 1e-6);
-        assert_eq!(cfg.passes, 2);
-        assert!((cfg.compare_split - 0.5).abs() < 1e-6);
+        assert_eq!(cfg.dll_path, Some(PathBuf::from(r"C:\nr\nvngx_dlssnr.dll")));
+        assert_eq!(cfg.preset, Preset::B);
+        assert_eq!(cfg.style, Style::Natural);
+        assert!(!cfg.allow_unverified);
 
         let (rebuild, reset) = cfg.apply_ini_text(
             "

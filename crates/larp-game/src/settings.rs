@@ -437,7 +437,7 @@ pub const SETTINGS: &[Setting] = &[
         target: Target::DlssNrPreset,
         choices: &[c("B (fast)", 2.0), c("A (main)", 1.0), c("auto", 0.0)],
         when: When::Now,
-        env: Some("LARP_DLSS_NR_PRESET"),
+        env: None,
     },
     Setting {
         key: "dlss_nr_style",
@@ -447,7 +447,7 @@ pub const SETTINGS: &[Setting] = &[
         target: Target::DlssNrStyle,
         choices: &[c("standard", 0.0), c("natural", 1.0), c("cinematic", 2.0)],
         when: When::Now,
-        env: Some("LARP_DLSS_NR_STYLE"),
+        env: None,
     },
     Setting {
         key: "dlss_nr_intensity",
@@ -461,7 +461,7 @@ pub const SETTINGS: &[Setting] = &[
             c("1.25", 1.25), c("1.5", 1.5), c("2.0", 2.0),
         ],
         when: When::Now,
-        env: Some("LARP_DLSS_NR_INTENSITY"),
+        env: None,
     },
     Setting {
         key: "dlss_nr_local_tone",
@@ -474,7 +474,7 @@ pub const SETTINGS: &[Setting] = &[
             c("0.7", 0.7), c("0.8", 0.8), c("1.0", 1.0), c("1.25", 1.25), c("1.5", 1.5), c("2.0", 2.0),
         ],
         when: When::Now,
-        env: Some("LARP_DLSS_NR_LOCAL_TONE"),
+        env: None,
     },
     Setting {
         key: "dlss_nr_local_structure",
@@ -487,7 +487,7 @@ pub const SETTINGS: &[Setting] = &[
             c("0.7", 0.7), c("0.8", 0.8), c("1.0", 1.0), c("1.25", 1.25), c("1.5", 1.5), c("2.0", 2.0),
         ],
         when: When::Now,
-        env: Some("LARP_DLSS_NR_LOCAL_STRUCTURE"),
+        env: None,
     },
     Setting {
         key: "dlss_nr_auto_mask",
@@ -497,7 +497,7 @@ pub const SETTINGS: &[Setting] = &[
         target: Target::DlssNrAutoMask,
         choices: SWITCH,
         when: When::Now,
-        env: Some("LARP_DLSS_NR_AUTO_MASK"),
+        env: None,
     },
     Setting {
         key: "dlss_nr_skin_structure",
@@ -510,7 +510,7 @@ pub const SETTINGS: &[Setting] = &[
             c("0.4", 0.4), c("0.5", 0.5), c("0.6", 0.6), c("0.8", 0.8), c("1.0", 1.0),
         ],
         when: When::Now,
-        env: Some("LARP_DLSS_NR_SKIN_STRUCTURE"),
+        env: None,
     },
     Setting {
         key: "dlss_nr_mask_blend",
@@ -520,7 +520,7 @@ pub const SETTINGS: &[Setting] = &[
         target: Target::DlssNrMaskBlend,
         choices: &[c("min", 2.0), c("none", 0.0), c("mean", 1.0), c("max", 3.0)],
         when: When::Now,
-        env: Some("LARP_DLSS_NR_MASK_BLEND"),
+        env: None,
     },
     Setting {
         key: "dlss_nr_passes",
@@ -530,7 +530,7 @@ pub const SETTINGS: &[Setting] = &[
         target: Target::DlssNrPasses,
         choices: &[c("1x", 1.0), c("2x", 2.0)],
         when: When::Now,
-        env: Some("LARP_DLSS_NR_PASSES"),
+        env: None,
     },
     Setting {
         key: "dlss_nr_blend",
@@ -540,7 +540,7 @@ pub const SETTINGS: &[Setting] = &[
         target: Target::DlssNrBlend,
         choices: &[c("direct", 0.0), c("mix", 1.0), c("ratio", 2.0)],
         when: When::Now,
-        env: Some("LARP_DLSS_NR_BLEND"),
+        env: None,
     },
     Setting {
         key: "dlss_nr_depth",
@@ -550,7 +550,7 @@ pub const SETTINGS: &[Setting] = &[
         target: Target::DlssNrDepth,
         choices: &[c("engine", 0.0), c("inverted", 1.0), c("normal", 2.0), c("off", 3.0)],
         when: When::Now,
-        env: Some("LARP_DLSS_NR_DEPTH"),
+        env: None,
     },
     Setting {
         key: "dlss_nr_mvec",
@@ -563,7 +563,7 @@ pub const SETTINGS: &[Setting] = &[
             c("invert_y", 3.0), c("zero", 4.0), c("off", 5.0),
         ],
         when: When::Now,
-        env: Some("LARP_DLSS_NR_MVEC"),
+        env: None,
     },
     Setting {
         key: "dlss_nr_split",
@@ -573,7 +573,7 @@ pub const SETTINGS: &[Setting] = &[
         target: Target::DlssNrSplit,
         choices: &[c("off", 0.0), c("25%", 0.25), c("50%", 0.5), c("75%", 0.75)],
         when: When::Now,
-        env: Some("LARP_DLSS_NR_SPLIT"),
+        env: None,
     },
     Setting {
         key: "hud_placement",

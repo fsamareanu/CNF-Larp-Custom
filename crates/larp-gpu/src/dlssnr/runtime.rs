@@ -117,11 +117,11 @@ pub(crate) fn inspect_dll(path: &Path) -> Result<DiscoveredDll, String> {
 
 /// Enforces the project-pinned SHA-256 allowlist before any `LoadLibraryExW`
 /// call. Unknown/custom builds are refused unless the user explicitly opts in
-/// via `LARP_DLSS_NR_ALLOW_UNVERIFIED=1` or `allow_unverified = on`.
+/// via `allow_unverified = on` in `dlss5.ini`.
 pub(crate) fn verify_dll_trust(info: &DiscoveredDll, allow_unverified: bool) -> Result<(), String> {
     if info.build == KnownBuild::Unknown && !allow_unverified {
         return Err(format!(
-            "refusing unverified nvngx_dlssnr.dll (SHA-256 {} not in project-pinned allowlist; set LARP_DLSS_NR_ALLOW_UNVERIFIED=1 or allow_unverified=on in dlss5.ini to override)",
+            "refusing unverified nvngx_dlssnr.dll (SHA-256 {} not in project-pinned allowlist; set allow_unverified=on in dlss5.ini to override)",
             info.sha256
         ));
     }
