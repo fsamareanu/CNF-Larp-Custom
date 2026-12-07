@@ -2163,14 +2163,14 @@ index a907798..dfff76d 100644
         $paths1108 = @(Invoke-Checked git @('diff', '--name-only', '--diff-filter=U'))
         if ($paths1108.Count -eq 1 -and $paths1108[0] -ceq 'crates/larp-gpu/src/pipeline.rs') {
             $path1108 = $paths1108[0]
-            $raw1108 = [IO.File]::ReadAllText([IO.Path]::GetFullPath($path1108))
+            $raw1108 = [IO.File]::ReadAllText($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($path1108))
             $lf1108 = $raw1108.Replace("`r`n", "`n")
             $pattern1108 = '(?m)^<<<<<<<[^\n]*\n(?:pub\(crate\) mod samplers;\n)=======[^\n]*\n(?:pub\(crate\) mod pack;\n)>>>>>>>[^\n]*(?=\n|$)'
             $matches1108 = [regex]::Matches($lf1108, $pattern1108)
             if ($matches1108.Count -eq 1 -and ([regex]::Matches($lf1108, '(?m)^<<<<<<< ').Count -eq 1)) {
                 $fixed1108 = [regex]::Replace($lf1108, $pattern1108, "pub(crate) mod pack;`npub(crate) mod samplers;")
                 if ($raw1108.Contains("`r`n")) { $fixed1108 = $fixed1108.Replace("`n", "`r`n") }
-                [IO.File]::WriteAllText([IO.Path]::GetFullPath($path1108), $fixed1108, [Text.UTF8Encoding]::new($false))
+                [IO.File]::WriteAllText($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($path1108), $fixed1108, [Text.UTF8Encoding]::new($false))
                 Write-Host 'Resolving PR #1108: retain upstream samplers and incoming shader pack.'
                 Invoke-Checked git @('add', '--', $path1108) | Out-Host
                 return $true
@@ -2208,7 +2208,7 @@ index a907798..dfff76d 100644
 # Targeted ports of the two DILIH commits. Never replace the existing PR-modified files wholesale.
 function Edit-LarpSource {
     param([string]$Path, [string]$Old, [string]$New)
-    $full = [IO.Path]::GetFullPath($Path)
+    $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
     $original = [IO.File]::ReadAllText($full)
     $lf = $original.Replace("`r`n", "`n")
     $oldLf = $Old.Replace("`r`n", "`n")
@@ -2225,7 +2225,7 @@ function Edit-LarpSource {
 
 function Add-LarpSource {
     param([string]$Path, [string]$Text)
-    $full = [IO.Path]::GetFullPath($Path)
+    $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
     $original = [IO.File]::ReadAllText($full)
     $lf = $original.Replace("`r`n", "`n").TrimEnd("`n") + "`n`n" + $Text.Replace("`r`n", "`n").TrimEnd("`n") + "`n"
     if ($original.Contains("`r`n")) { $lf = $lf.Replace("`n", "`r`n") }
@@ -2325,7 +2325,7 @@ function Apply-LarpTexturePort {
 '@
     Edit-LarpSource 'crates/larp-gpu/src/pipeline/make.rs' $old $new
     # The PR #1534 retained-scratch cap must still be present after the port.
-    $texText = [IO.File]::ReadAllText([IO.Path]::GetFullPath($tex))
+    $texText = [IO.File]::ReadAllText($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($tex))
     foreach ($marker in @('MAX_RETAINED_READ', 'shrink_read_scratch(&mut read)', 'filled_watch()', 'q.remakes')) {
         if (-not $texText.Contains($marker)) { throw "Missing texture invariant: $marker" }
     }
