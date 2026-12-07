@@ -57,6 +57,8 @@ $env:LARP_MEMORY_ORPHANS   = '1'
 $env:LARP_DISPLAY_MODE     = 'borderless'
 #And I reaaaaly like HDR
 $env:LARP_HDR              = '1'
+$env:LARP_HDR_PAPER_WHITE  = '200'     # SDR HUD/UI paper white in HDR10 (nits).
+$env:LARP_HDR_MAX_NITS     = '1200'    # XG27AQDMG peak luminance reported to the title (nits).
 
 # Here be dragons
 
@@ -101,7 +103,6 @@ $env:LARP_KEEP_DRAWN_PIPELINES = '0'   # Disable default retention of previously
 # $env:LARP_SLFG_CLIP_MATRICES = '1'     # Pass title camera matrices to Streamline FG instead of defaults.
 # $env:LARP_DLSS_RR_PRESET = 'default'   # Ray Reconstruction model: default, d, e or f.
 $env:LARP_REFLEX_SLEEP = '0'          # Skip pre-tick Reflex sleep; may increase input latency.
-# $env:LARP_HDR_MAX_NITS = '1000'        # Override display peak luminance; otherwise use EDID.
 
 # Diagnostics (leave commented for normal performance testing).
 # $env:LARP_D3D12_DRED = '1'             # Collect device-removal diagnostics; markers adds per-draw overhead.
