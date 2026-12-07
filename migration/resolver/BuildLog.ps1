@@ -131,7 +131,7 @@ function Invoke-LarpBuildLogging {
             Write-Host "Build log until source checkout exists: $($log.BootstrapPath)"
         }
         Write-LarpLogRecord $log 'stage begin' $log.Stage
-        $options = @('Latest', 'Resume', 'AuditOnly', 'PatchOnly', 'BuildOnly', 'RunTests', 'Rollback', 'SkipPrecompile') |
+        $options = @('Latest', 'Resume', 'AuditOnly', 'PerformanceDiscoveryOnly', 'PatchOnly', 'BuildOnly', 'RunTests', 'Rollback', 'SkipPrecompile') |
             Where-Object { $Parameters[$_] }
         Write-LarpLogRecord $log 'run begin' "run=$run | script=$(Split-Path -Leaf $ScriptPath) | options=$($options -join ',')"
 

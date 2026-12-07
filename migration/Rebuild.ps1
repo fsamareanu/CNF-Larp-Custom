@@ -8,6 +8,7 @@ param(
     [switch]$Resume,
     [switch]$Latest,
     [switch]$AuditOnly,
+    [switch]$PerformanceDiscoveryOnly,
     [string]$AuditReview,
     [switch]$BuildOnly,
     [switch]$PatchOnly,
@@ -19,6 +20,14 @@ $PSNativeCommandUseErrorActionPreference = $false
 . (Join-Path $PSScriptRoot 'resolver\BuildLog.ps1')
 if (-not $LarpBuildLogWorker) {
     Invoke-LarpBuildLogging -ScriptPath $PSCommandPath -Parameters $PSBoundParameters -SourceRoot $SourceRoot -Resume:$Resume
+    return
+}
+if ($PerformanceDiscoveryOnly) {
+    if ($Resume -or $Latest -or $AuditOnly -or $AuditReview -or $PatchOnly -or $BuildOnly -or $RunTests) {
+        throw 'Use -PerformanceDiscoveryOnly separately from rebuild options.'
+    }
+    . (Join-Path $PSScriptRoot 'resolver\PerformanceDiscovery.ps1')
+    Write-LarpPerformanceDiscovery (Join-Path $PSScriptRoot 'performance-candidates.json')
     return
 }
 Enter-LarpBuildStage 'Update custom repository'

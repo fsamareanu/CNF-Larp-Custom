@@ -79,7 +79,9 @@ git clone https://github.com/fsamareanu/CNF-Larp-Custom.git D:\work\larp-updater
 cd D:\work\larp-updater-source-custom
 ```
 
-Start a fresh attempt and collect its mandatory integration audit:
+The **Build the latest source** and **Build and deploy the latest source** commands start with performance discovery in both upstream repositories. Codex records the review, presents new candidates for approval, and continues with the approved stack. Use **Check for performance improvements** for discovery and inventory maintenance alone. [Discovery workflow and inventory](migration/README.md#performance-discovery)
+
+After discovery, start a fresh attempt and collect its mandatory integration audit:
 
 ```powershell
 .\migration\Rebuild.ps1 -Latest -AuditOnly

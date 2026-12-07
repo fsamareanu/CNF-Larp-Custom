@@ -48,6 +48,10 @@ if ($AuditReview) { $AuditReview = $ExecutionContext.SessionState.Path.GetUnreso
 . (Join-Path $PSScriptRoot 'resolver\RuntimeDeployment.ps1')
 . (Join-Path $PSScriptRoot 'resolver\BuildValidation.ps1')
 . (Join-Path $PSScriptRoot 'resolver\IntegrationAudit.ps1')
+if (-not $Resume) {
+    . (Join-Path $PSScriptRoot 'resolver\PerformanceDiscovery.ps1')
+    Write-LarpPerformanceDiscovery (Join-Path $PSScriptRoot 'performance-candidates.json')
+}
 Enter-LarpBuildStage 'Validate updater inputs'
 $legacyRepository = 'https://github.com/gamingwithhomie/larp.git'
 $repository = 'https://github.com/larpcity/larp.git'
