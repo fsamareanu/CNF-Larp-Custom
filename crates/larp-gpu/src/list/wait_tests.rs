@@ -92,6 +92,8 @@ fn submit(queue: &GuestObject, list: &GuestObject) {
     assert_eq!(close(list.0), S_OK);
     let execute: extern "system" fn(This, u32, *const This) = unsafe { transmute(queue.slot(10)) };
     execute(queue.0, 1, &list.0);
+    // Observe submission on the CPU without waiting for the gated GPU work.
+    crate::queue::flush_async_if_external();
 }
 
 struct GuestWords {
