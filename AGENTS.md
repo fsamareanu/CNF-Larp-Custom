@@ -1,5 +1,40 @@
 # AGENTS.md — CNF-Larp-Custom
 
+## 0. Autonomous latest-build command (mandatory for local Codex)
+
+When the user says **"build the latest source"**, "build latest", or equivalent, this is an instruction to execute the entire workflow below, not to explain it or return commands for the user to run. Work autonomously on the Windows machine using the local terminal and repository. The user authorizes routine Git fetches, source inspection, updater edits, patch integration, compilation, tests, and pushing validated project fixes/snapshots to the existing custom repository. Do not request confirmation for routine troubleshooting. This command does **not** authorize installation or gameplay, unless the user explicitly requests deployment/launch.
+
+### A. Prepare and fetch fresh inputs
+- Read this file, migration/README.md, README.md and relevant nested upstream AGENTS.md. Confirm the canonical custom repository, branch main, clean tracked working trees, toolchain (Windows PowerShell 5.1, Git, native Rust/Cargo MSVC, linker and shader compiler), disk space and GitHub authentication. Preserve user changes; do not reset/clean the outer repository or delete caches. If a required permission/tool is unavailable, diagnose and report the actual blocker.
+- Fast-forward pull the custom repository main before editing. Inspect the current canonical updater and selected stack, not merely historical checkpoints.
+- Fetch the latest larpcity/larp main and every selected PR head (all 27 at present); fetch DropItLikeItsHot main, relevant release/feature refs and live heads of selected fork PRs #205, #197 and #108. Inspect new commits since the last reviewed provenance for fixes to already-selected features, including RR, HDR, upload cancellation, indirect dispatch, texture/culling, precompile and targeted ports. Refresh changed selected fork ports and complete reference archives with recorded source provenance; use isolated reviewed changes, not whole fork ancestry. Record applicable updates and reasons for declining unrelated or already-upstream changes. Do not add arbitrary new PRs or drop existing functionality. The original pinned standalone fork commits remain provenance anchors unless an equivalent or superseding selected-feature port is reviewed and documented.
+- Start exactly one fresh attempt with the latest reviewed inputs. Record exact resolved SHAs, ordered integrations and the attempt ID before merging. If fetches fail or a selected live fork head requires adaptation, resolve the cause before starting the attempt; never silently reuse stale refs. If an attempt has already been pinned and a required input must change, explicitly record why and start a new attempt, not an unnoticed refresh.
+
+### B. Integrate and repair autonomously
+From D:\work\larp-updater-source-custom, use the supported entry point:
+
+    .\migration\Rebuild.ps1 -Latest -PatchOnly
+
+On a failure, inspect the entire actual log, index stages, merge base, incoming diff and relevant source. Implement durable, narrowly scoped fixes in migration scripts, resolver rules or tracked ports; prefer semantic/context-based handling that retains both sides and automatically merged changes. Verify uniqueness of anchors, incoming semantics, and source invariants. Do not treat arbitrary rerere matches, blanket ours/theirs, or patch application alone as proof of correctness. Preserve all existing regression tests, selected features and order. Validate all changed PowerShell scripts with the Windows PowerShell parser (zero errors) and check staged diffs. Retry the *same* locked input set:
+
+    .\migration\Rebuild.ps1 -Resume -PatchOnly
+
+Repeat this diagnose/fix/validate/retry loop until the complete stack succeeds. Do not stop just because a conflict was found, hand off routine commands to the user, or fetch changing upstream heads on every retry. Never mark a failed integration as passed. Keep a clean recoverable source checkout; abort only the updater's own incomplete operation. Retain all durable fixes in the custom repo and validate before pushing; when the wrapper's clean-tree requirement prevents testing uncommitted edits, use a local commit or invoke the canonical updater directly with the identical pinned inputs. Do not push speculative fixes merely to satisfy the wrapper.
+
+### C. Compile AND test (mandatory)
+After patch-only succeeds, record final source commit/tree, ensure all selected PR parents and custom integrations are accounted for, check clean status and git diff --check (including integration diffs), and run:
+
+    .\migration\Rebuild.ps1 -Resume -BuildOnly -RunTests
+
+Use the same pinned inputs, verify the reconstructed tree matches the patch-only tree unless a documented fix changed it, and retain the normal locked MSVC release configuration. The -RunTests switch must run the workspace tests, not just compile them. Inspect actual Cargo test counts and results, and run relevant targeted regression tests for changed/conflicting code; include hardware-dependent ignored tests only when their documented prerequisites are safely available, otherwise record them as not run with reasons. Do not silently ignore failures, remove/disable tests, skip tests, weaken assertions or change build features to hide errors. Diagnose compile, link, shader generation and test failures, implement justified fixes and retry with -Resume (repeat PatchOnly first for integration changes). Address newly introduced warnings where feasible; report remaining warnings separately. An unrelated upstream failing test is still a failure, not a pass. If a real unresolved blocker persists after reasonable attempts, preserve the working installation and report the precise error and attempted remedies.
+
+### D. Verify, publish and report
+- Require successful release compilation, zero build errors, passing feasible required regression tests, expected nonempty executable and replacement shader output, existing Windows x64/debug-symbol validation and SHA-256 verification. Record exact test commands, counts, failures, ignored/not-run cases and durations. Do not claim gameplay validation.
+- Publish validated updater/port fixes and documentation to custom main using the established project identity; verify the remote commit. Keep AGENTS.md and migration/README.md accurate and update the patch inventory/provenance. If no code change was needed, do not invent one.
+- Ensure the successful build snapshot is published by the canonical updater: verify both source and build metadata branches exist remotely, source tree matches, and build.lock.json captures pinned refs, source/tree, updater revision, build arguments/toolchain and artifact hashes. If updater fixes were committed after snapshot capture, rebuild/re-publish as necessary so the manifest references the exact validated committed updater. Do not overwrite previous snapshots or label a failed candidate golden.
+- Report the attempt ID, latest upstream SHA, all resolved input SHAs (manifest link acceptable), integration count and adaptations, final source/tree, updater commit, compile duration, test summary, executable path/hash, shader count, snapshot URLs, and outstanding issues. Distinguish tested vs untested features. Only call the requested workflow successful after all mandatory gates pass. Stop with a concrete blocker if execution is genuinely impossible.
+- BuildOnly is the safe default: do not install, run the game, change launch.ps1/options.ini, delete caches, change NVIDIA settings or modify game data. Explicit deployment requests use existing backup/rollback safeguards and must not bypass validation. A fresh build is not a golden gameplay baseline.
+
 ## 1. Purpose and scope
 
 Maintain a reproducible custom Windows build of LARP, integrating the latest upstream main, selected upstream pull requests, the DLSS Ray Reconstruction port, and selected DropItLikeItsHot fixes.
@@ -40,7 +75,7 @@ Maintain this integration order unless explicitly instructed to change it:
     1074, 1419, 1161, 1558, 1049, 666, 996, 1534, 1403, 1450,
     1413, 1313, 1108, 763, 1552, 1308, 1012, 1013, 432, 521
 
-These 20 PRs are the selected feature set. Do not drop, skip, replace or reorder a selected PR merely to make a build succeed. An already-upstream feature may be recognized as such only after checking its actual implementation; document the decision.
+These 20 PRs are the original selected feature set; the seven measured-performance PRs in the final section are also mandatory. Do not drop, skip, replace or reorder a selected PR merely to make a build succeed. An already-upstream feature may be recognized as such only after checking its actual implementation; document the decision.
 
 PRs 1142, 1416, 1601 and 1418 are excluded experimental changes. Do not reintroduce them without instruction.
 
@@ -113,11 +148,11 @@ Run from Developer PowerShell for VS 2022 with Git and Rust installed:
 
     cd D:\work\larp-updater-source-custom
     git pull --ff-only
-    .\migration\Rebuild.ps1 -PatchOnly
+    .\migration\Rebuild.ps1 -Latest -PatchOnly
 
-After the complete patch-only run succeeds:
+After the complete patch-only run succeeds (default autonomous workflow):
 
-    .\migration\Rebuild.ps1
+    .\migration\Rebuild.ps1 -Resume -BuildOnly -RunTests
 
 Support -BuildOnly (compile without deployment) and -RunTests. The rebuild script clones the custom repository if absent or fast-forward pulls it if present, then invokes the canonical updater. The nested build checkout is separate from the custom repository. Refuse unexpected origins, tracked local changes, concurrent updates or invalid source directories.
 
@@ -154,7 +189,7 @@ All 31 integrations passed on upstream `eb85fe362f24b4c7379e20e68ad657e33910d0b6
 
 ## Measured-performance batch
 
-After the original 31-item stack, merge #1964, #1965, #1966, #1926, #1874, #1983 and #1959 in that order (38 total). Keep the reviewed resolvers for #1966, #1983 and #1959 and stop on conflicts outside their reviewed shapes. #1964–1966 have measured GPU-pass improvements on RTX 5090/Proton; #1926 measured mapping-time reductions; #1874 measured translation and cold PSO gains on RTX 4090 (earlier revision; full shader cache impact); #1983 measured heavy-scene lows on hybrid Intel/AMD; #1959 measured submission/copy overlap on Windows RTX 3060 Laptop. Preserve #1959's default-on behavior and independent runtime kill switches. Preserve the 31-item checkpoint and all selected features.
+After the original 31-item stack, merge #1964, #1965, #1966, #1926, #1874, #1983 and #1959 in that order (38 total). Keep the reviewed resolvers for #1966, #1983 and #1959; on conflicts outside their reviewed shapes, inspect, adapt and retry according to section 0. #1964–1966 have measured GPU-pass improvements on RTX 5090/Proton; #1926 measured mapping-time reductions; #1874 measured translation and cold PSO gains on RTX 4090 (earlier revision; full shader cache impact); #1983 measured heavy-scene lows on hybrid Intel/AMD; #1959 measured submission/copy overlap on Windows RTX 3060 Laptop. Preserve #1959's default-on behavior and independent runtime kill switches. Preserve the 31-item checkpoint and all selected features.
 
 - 2026-12-07: Windows `Rebuild.ps1 -Resume -PatchOnly` passed all 38 items for attempt `20261207-081703-479`, on upstream `018661f509a2e36ab9c48fa058a5b6f511e5bbcd` with updater `34484cbea6173ee1729dfed74bae4db86facdd86`. Result `1488bf67c48d8c910addb992c5a4d9247f5a05f0`, tree `2d1df037d831e2828811b3e3d5c6e024559ae942`. Compilation, regression tests, deployment and gameplay are outstanding for this checkpoint.
 
