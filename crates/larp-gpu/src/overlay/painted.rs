@@ -472,6 +472,7 @@ impl Recorder {
         let (times, _, amd, streamline) = super::perf::generation();
         let upscaler = match crate::dlss::upscaler() {
             crate::dlss::DLSS => "DLSS".to_owned(),
+            crate::dlss::DLSS_RR => "DLSS RR".to_owned(),
             crate::dlss::FSR => "FSR".to_owned(),
             crate::dlss::DITTO => "DittoSR".to_owned(),
             _ => larp_core::i18n::text("panel.native").to_owned(),

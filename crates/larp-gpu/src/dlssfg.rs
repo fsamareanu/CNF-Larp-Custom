@@ -1010,6 +1010,17 @@ fn a_discarded_recording_has_no_inputs_when_its_list_is_reused() {
     assert_eq!(take_pending(&mut pending, 2), Some("another list"));
 }
 
+/// The title's camera as DLSS Ray Reconstruction takes it (`crate::dlss`),
+/// read now, on the thread that records the upscaler dispatch: world to view
+/// and view to clip (unjittered), row-major, row vectors (NVIDIA's DLSS-RR
+/// guide: "row major order and use left multiplication"). `None` without a
+/// camera hook or a camera that fits the dispatch's planes and field of view.
+pub(crate) fn camera_matrices(planes: [f32; 2], fov: f32, depth_inverted: bool) -> Option<[[[f32; 4]; 4]; 2]> {
+    let camera = CAMERA_SOURCE.get().and_then(|read| read())?;
+    let view = View::of(&camera, planes, fov, depth_inverted)?;
+    Some([single(&view.from_world), single(&view.to_clip)])
+}
+
 type M4 = [[f64; 4]; 4];
 
 fn mul(a: &M4, b: &M4) -> M4 {
@@ -1047,7 +1058,7 @@ impl View {
     /// From the title's camera, if it is one: finite, its axes of length
     /// one and at right angles, and its projection the one the dispatch
     /// names.
-    fn of(camera: &Camera, inputs: &Inputs) -> Option<View> {
+    fn of(camera: &Camera, planes: [f32; 2], fov_given: f32, depth_inverted: bool) -> Option<View> {
         let m = camera.matrix;
         let axis = |i: usize| [f64::from(m[i][0]), f64::from(m[i][1]), f64::from(m[i][2])];
         let (right, up, back, at) = (axis(0), axis(1), axis(2), axis(3));
@@ -1070,9 +1081,9 @@ impl View {
             return None;
         }
         // The dispatch's planes and field of view come from this record.
-        let (least, most) = (f64::from(inputs.planes[0].min(inputs.planes[1])), f64::from(inputs.planes[0].max(inputs.planes[1])));
+        let (least, most) = (f64::from(planes[0].min(planes[1])), f64::from(planes[0].max(planes[1])));
         let close = |a: f64, b: f64| (a - b).abs() <= 1e-3 * a.abs().max(b.abs());
-        if !(close(near, least) && close(far, most) && close(fov, f64::from(inputs.fov))) {
+        if !(close(near, least) && close(far, most) && close(fov, f64::from(fov_given))) {
             return None;
         }
         let to_world = [
@@ -1091,7 +1102,7 @@ impl View {
         // The camera looks down its negative third axis; depth runs from 0
         // at the near plane to 1 at the far one, or the other way round.
         let (sx, sy) = (1.0 / ((fov / 2.0).tan() * aspect), 1.0 / (fov / 2.0).tan());
-        let (a, b) = if inputs.depth_inverted {
+        let (a, b) = if depth_inverted {
             (near / (far - near), near * far / (far - near))
         } else {
             (far / (near - far), near * far / (near - far))
@@ -2064,7 +2075,7 @@ pub(crate) fn present(
         return aside(p, &STEPPED_ASIDE);
     }
     let Some(inputs) = inputs else { return aside(p, &NO_INPUTS) };
-    let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
+    let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, inputs.planes, inputs.fov, inputs.depth_inverted)) else {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
             tracing::warn!(
@@ -2610,7 +2621,7 @@ pub(crate) fn seed_inputs_for_test() -> TestInputsGuard {
         vectors_at_output: false,
         camera: None,
     };
-    *held(&COPIES) = Some(copies);
+    *held(&COPIES) = Some(copies.clone());
     {
         let mut pending = held(&PENDING);
         pending.clear();
@@ -2692,7 +2703,7 @@ pub(crate) fn for_streamline() -> Option<ForStreamline> {
         *held(&SL_EARLIER) = None;
         return None;
     };
-    let recorded = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs));
+    let recorded = inputs.camera.as_ref().and_then(|camera| View::of(camera, inputs.planes, inputs.fov, inputs.depth_inverted));
     let camera = recorded.is_some();
     let Some(view) = recorded.or_else(|| View::projection_only(&inputs)) else {
         NO_CAMERA.fetch_add(1, Relaxed);
