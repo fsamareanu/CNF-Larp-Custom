@@ -35,7 +35,7 @@ For controls backed by the shared on/off parser, `1`, `on`, `true` and `yes` tur
 
 ## Issue #433 present wait
 
-`LARP_PRESENT_WAI`ACK is off when unset. Only the trimmed value `1` turns it on, and it is read once per process. It waits for the completion of a nonzero ahead-present submission. This can reduce overlap and throughput. Start comparisons with frame generation off because the published workaround has limited evidence with FG enabled. Keep the switch commented for ordinary launches.
+`LARP_PRESENT_WAI`ACK is off when unset. Only the trimmed value `1` turns it on, and it is read once per process. It waits for the completion of a nonzero ahead-present submission. This can reduce overlap and throughput. Start comparisons with frame generation off because the published workaround has limited evidence with FG enabled. The sample launcher explicitly enables this workaround. Comment out the assignment to compare with the executable default.
 
 ## Selected DILIH 1.2.3 controls
 

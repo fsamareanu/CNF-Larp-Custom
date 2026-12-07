@@ -124,7 +124,7 @@ On every maintenance run review the fork's current main, release and relevant fe
 
 The additional XMA audio patch 0ccc025c653b756e30a310634de50d4598c8cbe5 is explicitly excluded. Existing PR #763 audio optimization remains included. The texture/culling and precompile commits are targeted ports rather than wholesale replacement of newer upstream source. Retain source attribution and applicable licenses.
 
-Pin and audit Lynat1k/larp@3b4136473fefc56d970925933cd05fd0143bcad8 as a separate opt-in #433 integration. Historical attempts without that pin retain their original stack.
+Pin and audit Lynat1k/larp@3b4136473fefc56d970925933cd05fd0143bcad8 as a separate opt-in #433 integration. The approved sample sets LARP_PRESENT_WAIT=1. Historical attempts without that pin retain their original stack.
 
 Replay the six [DILIH 1.2.3 groups](migration/DILIH-v1.2.3.md) from exact archived revisions. Keep each independently reversible, preserve the complete slab refill policy, and keep experimental buffer-ahead opt-in.
 
