@@ -519,6 +519,9 @@ function Resolve-KnownPrMerge {
                     $qo1959.TrimEnd().EndsWith('assert!(asked.elapsed() < Duration::from_secs(2));') -and
                     $qt1959.StartsWith('    fn copied_planes_preserve_base_selection_after_caller_stack_is_cleared()') -and
                     $qt1959.Contains('fn com_hold_keeps_fence_alive_until_async_worker_finishes_signal_and_flush()'))) { throw 'Unexpected PIX and async test conflict.' }
+                $lastSignal1959 = '        assert_eq!(signal(q, progress, 20), S_OK);'
+                if (-not $qo1959.Contains($lastSignal1959)) { throw 'Missing terminal PIX test signal.' }
+                $qo1959 = $qo1959.Replace($lastSignal1959, $lastSignal1959 + "`n        flush_async_if_external();")
                 $queueReplacement1959 = $qo1959 + "    }`n`n    #[test]`n" + $qt1959
             } elseif (-not ($qo1959.Contains('fn suspend_returns_once_the_flights_in_the_air_have_landed()') -and
                 $qo1959.TrimEnd().EndsWith('assert!(asked.elapsed() < Duration::from_secs(2));') -and
@@ -532,10 +535,10 @@ function Resolve-KnownPrMerge {
                 $signal1959 = $pixBody1959.LastIndexOf('extern "system" fn signal(')
                 $inner1959 = 'fn signal_inner(this: This, fence: This, value: u64) -> HRESULT {'
                 if ($signal1959 -lt 0 -or -not $markerBlock1959.Groups[2].Value.Contains($inner1959)) { throw 'Unexpected PIX marker and signal conflict.' }
-                $pixAnchor1959 = '    apply_pix_marker_with(this, marker, crate::pix::forward_enabled(), emit_pix_op);'
+                $pixAnchor1959 = "    let q = queue(this);`n    let op = pix_op_from(marker);"
                 $pixPrefix1959 = $pixBody1959.Substring(0, $signal1959)
                 if (-not $pixPrefix1959.Contains($pixAnchor1959)) { throw 'Missing PIX forwarding anchor.' }
-                $pixPrefix1959 = $pixPrefix1959.Replace($pixAnchor1959, "    let forward = crate::pix::forward_enabled();`n    if forward && !this.is_null() {`n        flush_async_if_external();`n    }`n    apply_pix_marker_with(this, marker, forward, emit_pix_op);")
+                $pixPrefix1959 = $pixPrefix1959.Replace($pixAnchor1959, "    // Order marker submission after prior async waits and signals.`n    flush_async_if_external();`n" + $pixAnchor1959)
                 $queueFixed1959 = $queueFixed1959.Remove($markerBlock1959.Index, $markerBlock1959.Length).Insert($markerBlock1959.Index, $pixPrefix1959 + $inner1959 + "`n")
             }
             if ($queueFixed1959 -match '(?m)^<<<<<<<|^=======|^>>>>>>>') { throw 'Conflict markers remain in PR 1959 queue' }
