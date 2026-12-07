@@ -936,13 +936,12 @@ index 4bf6d3b..66cadbe 100644
         1413 = @{
             Index = @'
 100644 43be39c3c30635e86ae06f373f9a8ff6ab1aa348 1	crates/larp-gpu/src/pipeline/make.rs
-100644 e673ac62f8e11aaf398e636ce9ab47c90ee9a5a2 2	crates/larp-gpu/src/pipeline/make.rs
+100644 bba89c89c8704a512c504886bdc9013f362a59bc 2	crates/larp-gpu/src/pipeline/make.rs
 100644 33064a4c82bf6e9d313a756f5c1d7da3d68053d8 3	crates/larp-gpu/src/pipeline/make.rs
 '@
             Reason = 'Keep the writer budget, lookahead retries, quad-mask residency and upstream telemetry.'
             Patch = @'
 diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
-index e673ac6..5283790 100644
 --- a/crates/larp-gpu/src/pipeline/make.rs
 +++ b/crates/larp-gpu/src/pipeline/make.rs
 @@ -158,10 +158,12 @@ impl Pending {
@@ -965,7 +964,7 @@ index e673ac6..5283790 100644
 @@ -177,17 +179,16 @@ impl Pending {
          // shows (dithered clouds flickering).
          let keep_quad = !compute && keeps_quad_variant(self.base.is_some(), DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
-         let keep_resident = compute || keep_quad || speculative || keep_graphics_pipelines() || keep_drawn;
+         let keep_resident = compute || speculative || keep_quad || keep_graphics_pipelines() || keep_drawn;
 -        let warming = self.needs_blob_only(keep_resident);
 -        let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
 -        if passed {
