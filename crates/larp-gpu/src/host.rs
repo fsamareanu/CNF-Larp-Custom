@@ -3170,6 +3170,7 @@ fn create() -> windows::core::Result<Host> {
             .is_ok()
         {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host device: wave lanes");
+            larp_shader::emit::set_host_min_wave(o1.WaveLaneCountMin);
             larp_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
         }
         let messages = debug
