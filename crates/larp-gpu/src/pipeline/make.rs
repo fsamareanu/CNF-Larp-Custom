@@ -2988,7 +2988,7 @@ mod tests {
         assert_eq!(default_workers_for(4, Some(127)), 3);
     }
 
-    fn pending(stage: &'static str, name: &str) -> Arc<Pending> {
+    pub(super) fn pending(stage: &'static str, name: &str) -> Arc<Pending> {
         let shader = Arc::new(Shader {
             stage,
             hash: name.to_owned(),
@@ -3696,7 +3696,8 @@ mod tests {
 
 #[cfg(test)]
 mod leave_out_tests {
-    use super::parse_leave_out;
+    use super::{MAKING, NOT_QUEUED, Queue, REQUESTED, parse_leave_out, tests::pending};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn parses_prefixed_and_unprefixed_hashes_case_insensitively() {
@@ -3740,7 +3741,7 @@ mod leave_out_tests {
         warmup.asked.store(42, Ordering::Relaxed);
         let mut queue = Queue::new();
         assert_eq!(queue.push(&warmup, REQUESTED), Some(true));
-        let popped = queue.pop().expect("draw-requested pipeline must be poppable");
+        let popped = queue.pop(0).expect("draw-requested pipeline must be poppable");
         let built = popped.compile_or_skip_warmup(false, || false, || {
             compiles.fetch_add(1, Ordering::Relaxed);
             Some("compiled")
