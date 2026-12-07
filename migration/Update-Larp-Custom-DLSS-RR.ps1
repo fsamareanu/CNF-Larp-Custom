@@ -371,7 +371,9 @@ function Resolve-KnownPrMerge {
 100644 70bf143c7916ba570caa5305e13eae3dd9e626dd 2	crates/larp-gpu/src/queue.rs
 100644 db8a14cafe7fc046f7c1078d46e1cf337d0ee788 3	crates/larp-gpu/src/queue.rs
 '@
-        $hasQueue1959 = $actual1959 -ceq ($expectedLatest1959 -replace "`r`n", "`n")
+        $expectedIndexed1959 = $expectedLatest1959.Replace("b142cdeaad8f6840ae26868ec495b1a4218637e5", "97002def413b4c195e678debce040c9377159e0b")
+        $indexed1959 = $actual1959 -ceq ($expectedIndexed1959 -replace "`r`n", "`n")
+        $hasQueue1959 = $indexed1959 -or $actual1959 -ceq ($expectedLatest1959 -replace "`r`n", "`n")
         if (-not $hasQueue1959 -and $actual1959 -cne ($expected1959 -replace "`r`n", "`n")) { return $false }
         $path1959 = 'crates/larp-gpu/src/host.rs'
         $full1959 = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($path1959)
@@ -379,11 +381,18 @@ function Resolve-KnownPrMerge {
         $fixed1959 = $raw1959.Replace("`r`n", "`n")
         $pattern1959 = '(?ms)^<<<<<<<[^\n]*\n(.*?)^=======[^\n]*\n(.*?)^>>>>>>>[^\n]*(?:\n|$)'
         $blocks1959 = [regex]::Matches($fixed1959, $pattern1959)
-        if ($blocks1959.Count -ne 2) { throw 'Unexpected PR 1959 conflict count' }
+        $count1959 = if ($indexed1959) { 3 } else { 2 }
+        if ($blocks1959.Count -ne $count1959) { throw 'Unexpected PR 1959 conflict count' }
         for ($i1959 = $blocks1959.Count - 1; $i1959 -ge 0; $i1959--) {
             $m1959 = $blocks1959[$i1959]
             $ours1959 = $m1959.Groups[1].Value
             $theirs1959 = $m1959.Groups[2].Value
+            if ($i1959 -eq 2 -and $indexed1959) {
+                if ($ours1959.Trim() -cne 'for r_idx in 0..count {' -or $theirs1959.Trim() -cne "let early_signal = crate::perf_flags::opt_early_copy_flush();`n        for run in &mut runs {") { throw 'Unexpected PR 1959 indexed copy loop' }
+                $replacement1959 = "        let early_signal = crate::perf_flags::opt_early_copy_flush();`n" + $ours1959
+                $fixed1959 = $fixed1959.Remove($m1959.Index, $m1959.Length).Insert($m1959.Index, $replacement1959)
+                continue
+            }
             if ($i1959 -eq 0) {
                 if (-not ($ours1959.Contains('.entry(started)') -and $ours1959.Contains('.push(Retired(Box::new(object)));') -and $theirs1959.Contains('.push((target, Retired(Box::new(object))));'))) { throw 'Unexpected PR 1959 retire conflict' }
             } else {
@@ -391,6 +400,19 @@ function Resolve-KnownPrMerge {
             }
             $replacement1959 = $ours1959.Replace('.entry(started)', '.entry(target)')
             $fixed1959 = $fixed1959.Remove($m1959.Index, $m1959.Length).Insert($m1959.Index, $replacement1959)
+        }
+        if ($indexed1959) {
+            $startCopy1959 = $fixed1959.IndexOf('pub(crate) fn copy_send_refs(')
+            $endCopy1959 = $fixed1959.IndexOf('fn behind_copies(', $startCopy1959)
+            if ($startCopy1959 -lt 0 -or $endCopy1959 -le $startCopy1959) { throw 'Unexpected copy submission layout.' }
+            $copy1959 = $fixed1959.Substring($startCopy1959, $endCopy1959 - $startCopy1959)
+            $newCopy1959 = $copy1959.Replace('if early_signal && !runs.is_empty() {', 'if early_signal && count != 0 {')
+            foreach ($required in @('copy_stream::prepare(', 'for r_idx in 0..count {', 'emit_run(&list, r_idx, &mut local);', 'if !early_signal {', 'if early_signal && count != 0 {', 'self.signal_copy_queue_now();')) {
+                if (-not $newCopy1959.Contains($required)) { throw "PR 1959 lost required copy logic: $required" }
+            }
+            if ($newCopy1959.Contains('emit_run(&list, run,') -or $newCopy1959.Contains('runs.is_empty()') -or $newCopy1959.Contains('for run in &mut runs')) { throw 'Obsolete copy-run API remains.' }
+            $fixed1959 = $fixed1959.Remove($startCopy1959,$copy1959.Length).Insert($startCopy1959,$newCopy1959)
+            Write-Host 'Resolved PR #1959 indexed copy runs with early fence signaling.'
         }
         if ($fixed1959 -match '(?m)^<<<<<<<|^=======|^>>>>>>>') { throw 'Conflict markers remain in PR 1959' }
         if ($raw1959.Contains("`r`n")) { $fixed1959 = $fixed1959.Replace("`n", "`r`n") }
