@@ -1,0 +1,686 @@
+diff --git a/crates/larp-shader/src/emit/alike.rs b/crates/larp-shader/src/emit/alike.rs
+index 701396a3dc550fac5082fe91c82b34d1232f36fa..48cb09e973a2571a3258e4f3b400956f08d747dd 100644
+--- a/crates/larp-shader/src/emit/alike.rs
++++ b/crates/larp-shader/src/emit/alike.rs
+@@ -61,6 +61,8 @@ pub(super) struct Alike {
+     regions: Vec<(usize, Vec<bool>)>,
+     /// Per block: every lane of the console wave that has not ended runs it together.
+     pub all: Vec<bool>,
++    /// The `v_readfirstlane` results that are the lane's own value (`find`'s `own_reads`).
++    own: Vec<Value>,
+ }
+ 
+ impl Alike {
+@@ -78,25 +80,178 @@ impl Alike {
+         }
+     }
+ 
+-    /// The branches (by block) at which lanes may part whose regions hold a block of `needs`,
+-    /// or `None` if one of them is not a branch on a lane mask (the wave's decision is then
+-    /// not one the halves can vote on).
+-    pub(super) fn branches_around(&self, st: &Structured, needs: &[usize]) -> Option<Vec<usize>> {
++    /// The branches on lane masks (by block) to take by the whole wave next: those at which
++    /// lanes may part whose regions hold a block of `needs`, and those whose regions hold a
++    /// place where a scalar that such a region's branch goes by is made ([`Alike::makers`]).
++    ///
++    /// A branch on a scalar the lanes do not hold alike is not one the halves can vote on. It
++    /// may only be so because the wave does not stand together where the scalar is made (a
++    /// first-lane read behind a branch on a lane mask, a wave OR that steers the loop the
++    /// branch closes): the branches on lane masks around those places are taken by the wave
++    /// first, and the branch is looked at again.
++    pub(super) fn branches_around(
++        &self,
++        p: &Program,
++        st: &Structured,
++        needs: &[usize],
++    ) -> Option<Vec<usize>> {
++        let wave_any = |d: usize| st.wave_any.get(d).copied().flatten().is_some();
+         let mut out = Vec::new();
++        let mut made = vec![false; p.blocks.len()];
++        let mut seen = HashSet::new();
+         for (d, region) in &self.regions {
+-            if !self.together[*d] && needs.iter().any(|&b| region.get(b).copied().unwrap_or(false)) {
+-                // A branch on a scalar the lanes do not hold alike is not one the halves can
+-                // vote on. It may only be so because the wave does not stand together where
+-                // the scalar is made (a wave OR that steers the loop the branch closes): the
+-                // branches on lane masks are taken by the wave first, and it is looked at
+-                // again.
+-                if st.wave_any.get(*d).copied().flatten().is_some() {
+-                    out.push(*d);
++            if self.together[*d]
++                || !needs
++                    .iter()
++                    .any(|&b| region.get(b).copied().unwrap_or(false))
++            {
++                continue;
++            }
++            if wave_any(*d) {
++                out.push(*d);
++            } else if let LaneExit::Branch { when, .. } = st.exits[*d] {
++                for atom in st.bools.support(when) {
++                    if let Atom::Uniform(v) | Atom::Lane(v) = atom
++                        && !self.holds(v, *d)
++                    {
++                        self.makers(p, st, v, &mut made, &mut seen);
++                    }
+                 }
+             }
+         }
++        for (d, region) in &self.regions {
++            if !self.together[*d]
++                && wave_any(*d)
++                && !out.contains(d)
++                && region.iter().zip(&made).any(|(&inside, &m)| inside && m)
++            {
++                out.push(*d);
++            }
++        }
+         Some(out)
+     }
++
++    /// Marks in `made` the blocks not every lane runs where the wave would have to stand
++    /// together for `v` to be alike, by the rules [`find`] judges values with: a value a
++    /// whole-wave section leaves by its shape (a reduction over the wave: the section's
++    /// block), any other by [`rule`]: a first-lane or lane read (the halves give it where both
++    /// stand), a mask operation whose SCC or number is read as data, the writer of a lane mask
++    /// a ballot reads, and the blocks a join is reached from. Through the values not alike that
++    /// `v` is made of: operands, not EXEC (it only masks); for a lane mask as an operand, the
++    /// lane bits it stands for. What `rule` takes as alike nowhere ([`alike_nowhere`], and a
++    /// lane's own first-lane read: a waterfall loop's) marks nothing and is not followed.
++    fn makers(
++        &self,
++        p: &Program,
++        st: &Structured,
++        v: Value,
++        made: &mut [bool],
++        seen: &mut HashSet<Value>,
++    ) {
++        let is_mask = |x: Value| st.masks.contains_key(&x) || st.highs.contains_key(&x);
++        let exec = |r: Reg| matches!(r, Reg::S(c) if c == EXEC || c == EXEC + 1);
++        let mut mark = |b: usize| {
++            if !self.all[b] {
++                made[b] = true;
++            }
++        };
++        let mut sections: HashMap<usize, HashMap<usize, wave::Section>> = HashMap::new();
++        let mut work = vec![v];
++        while let Some(v) = work.pop() {
++            // (a value once: SSA values have one writer, and a loop's joins lead back to
++            // values already followed)
++            if !seen.insert(v) {
++                continue;
++            }
++            let Some(&d) = self.def.get(&v) else { continue };
++            let block = &p.blocks[d];
++            if let Some(phi) = block.phis.iter().find(|ph| ph.value == v) {
++                for (&q, &arg) in block.preds.iter().zip(&phi.args) {
++                    mark(q);
++                    if !self.holds(arg, q) {
++                        work.push(arg);
++                    }
++                }
++                continue;
++            }
++            let Some(i) = block
++                .insts
++                .iter()
++                .position(|i| i.writes.iter().any(|w| w.1 == v))
++            else {
++                continue;
++            };
++            let inst = &block.insts[i];
++            let mut from = Vec::new();
++            // inside a whole-wave section: by what the simulation found the value to be, as
++            // `find` judges it (before any rule)
++            let in_block = sections.entry(d).or_insert_with(|| wave::sections(p, d));
++            if let Some((_, sec)) = in_block.iter().find(|(s, sec)| i > **s && i < sec.end) {
++                match sec.shapes.get(&v) {
++                    Some(&Shape::Value(x)) => from.push(x),
++                    // a reduction over the wave: the halves exchange it where both stand
++                    Some(Shape::Active(..) | Shape::ActiveF64(..)) => mark(d),
++                    // a constant is alike, any other shape alike nowhere
++                    _ => {}
++                }
++                work.extend(from.into_iter().filter(|&x| !self.holds(x, d)));
++                continue;
++            }
++            if alike_nowhere(inst) {
++                continue;
++            }
++            match (&inst.fields, inst.name()) {
++                (Fields::Valu(_), "v_readfirstlane_b32") => {
++                    if !self.own.contains(&v) {
++                        mark(d);
++                    }
++                    continue;
++                }
++                (Fields::Valu(_), "v_readlane_b32") => {
++                    mark(d);
++                    continue;
++                }
++                (Fields::Sop { .. }, _)
++                    if inst
++                        .writes
++                        .iter()
++                        .any(|&(r, w)| matches!(r, Reg::S(_)) && (is_mask(w) || exec(r))) =>
++                {
++                    mark(d);
++                    continue;
++                }
++                (Fields::Sop { .. }, _) if super::lower::reads_mask_as_data(st, inst) => {
++                    for &(r, x) in &inst.reads {
++                        if exec(r) || is_mask(x) {
++                            let lo = st.highs.get(&x).copied().unwrap_or(x);
++                            if let Some(&w) = self.def.get(&lo) {
++                                mark(w);
++                            }
++                        } else {
++                            from.push(x);
++                        }
++                    }
++                }
++                _ => {
++                    for &(r, x) in inst.reads.iter().filter(|r| !exec(r.0)) {
++                        let lo = st.highs.get(&x).copied().unwrap_or(x);
++                        match st.masks.get(&lo) {
++                            Some(&m) if matches!(r, Reg::S(_)) && is_mask(x) => {
++                                from.extend(st.bools.support(m).into_iter().filter_map(
++                                    |a| match a {
++                                        Atom::Uniform(u) | Atom::Lane(u) => Some(u),
++                                        _ => None,
++                                    },
++                                ));
++                            }
++                            _ => from.push(x),
++                        }
++                    }
++                }
++            }
++            work.extend(from.into_iter().filter(|&x| !self.holds(x, d)));
++        }
++    }
+ }
+ 
+ /// The analysis of `p` as `st` structures it. `own_reads`: `v_readfirstlane` results that are
+@@ -221,6 +376,7 @@ pub(super) fn find(p: &Program, st: &Structured, own_reads: &[Value]) -> Option<
+         together: vec![true; n],
+         regions,
+         all: vec![true; n],
++        own: own_reads.to_vec(),
+     };
+     loop {
+         // the branches the whole wave takes one way, and where it stands together
+@@ -396,28 +552,271 @@ fn rule(
+                 "v_readlane_b32" => return (a.all[b], false),
+                 _ => {}
+             }
+-            if v.dpp.is_some()
+-                || v.sdwa.is_some()
+-                || name.starts_with("v_mbcnt")
+-                || name.starts_with("v_cmpx")
+-                || name.contains("lane")
+-            {
+-                return (false, false);
+-            }
+-            // (EXEC named as a source is a lane mask read lane by lane)
+-            if v.src.iter().any(|o| matches!(*o, Operand::Scalar { code, .. } if code == EXEC || code == EXEC + 1)) {
++            if alike_nowhere(inst) {
+                 return (false, false);
+             }
+             let ops = operands();
+             (ops && guard(), ops)
+         }
+         // a load at an address alike in every lane reads one value
+-        Fields::Buffer { .. } if name.starts_with("buffer_load_") => (operands() && guard(), false),
+-        Fields::Image { .. }
+-            if name.starts_with("image_load") || name.starts_with("image_sample") || name.starts_with("image_gather") =>
+-        {
++        Fields::Buffer { .. } | Fields::Image { .. } if !alike_nowhere(inst) => {
+             (operands() && guard(), false)
+         }
+         _ => (false, false),
+     }
+ }
++
++/// Whether [`rule`] takes what `inst` writes as alike nowhere, whatever else is alike and
++/// wherever the wave stands: the DPP and SDWA forms, `v_mbcnt`, `v_cmpx`, the lane operations
++/// but the first-lane and lane reads, a VALU that names EXEC as a source (a lane mask read lane
++/// by lane), and the memory instructions but buffer and image loads (LDS loads, stores and
++/// atomics). [`Alike::makers`] neither marks nor follows such a value.
++fn alike_nowhere(inst: &Inst) -> bool {
++    let name = inst.name();
++    match &inst.fields {
++        Fields::Sop { .. } | Fields::Smem { .. } => false,
++        Fields::Valu(v) => {
++            let reads_exec = v.src.iter().any(
++                |o| matches!(*o, Operand::Scalar { code, .. } if code == EXEC || code == EXEC + 1),
++            );
++            !matches!(name, "v_readfirstlane_b32" | "v_readlane_b32")
++                && (v.dpp.is_some()
++                    || v.sdwa.is_some()
++                    || name.starts_with("v_mbcnt")
++                    || name.starts_with("v_cmpx")
++                    || name.contains("lane")
++                    || reads_exec)
++        }
++        Fields::Buffer { .. } => !name.starts_with("buffer_load_"),
++        Fields::Image { .. } => !["image_load", "image_sample", "image_gather"]
++            .iter()
++            .any(|k| name.starts_with(k)),
++        _ => true,
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::structure;
++
++    // Synthetic GFX10 words (SOP1, SOP2, SOPC, SOPP, VOP1, VOPC). Scalar operand codes: s0-s105,
++    // vcc 106, exec 126, the integers 0-64 from 128; a VGPR as a VALU source from 256.
++    const fn sop1(op: u32, sdst: u32, ssrc0: u32) -> u32 {
++        0xBE80_0000 | sdst << 16 | op << 8 | ssrc0
++    }
++    const fn sop2(op: u32, sdst: u32, ssrc0: u32, ssrc1: u32) -> u32 {
++        0x8000_0000 | op << 23 | sdst << 16 | ssrc1 << 8 | ssrc0
++    }
++    const fn sopc(op: u32, ssrc0: u32, ssrc1: u32) -> u32 {
++        0xBF00_0000 | op << 16 | ssrc1 << 8 | ssrc0
++    }
++    /// A branch from `at` to `to` (byte offsets).
++    const fn sopp_branch(op: u32, at: u32, to: u32) -> u32 {
++        0xBF80_0000 | op << 16 | ((to - at - 4) / 4)
++    }
++    const fn vop1(op: u32, vdst: u32, src0: u32) -> u32 {
++        0x7E00_0000 | vdst << 17 | op << 9 | src0
++    }
++    const fn vopc(op: u32, src0: u32, vsrc1: u32) -> u32 {
++        0x7C00_0000 | op << 17 | vsrc1 << 9 | src0
++    }
++    const VCC: u32 = 106;
++    const EXEC_LO: u32 = 126;
++    /// src0 of a VOP1 word followed by a DPP word.
++    const DPP: u32 = 0xFA;
++    const fn int(n: u32) -> u32 {
++        128 + n
++    }
++    const fn v(n: u32) -> u32 {
++        256 + n
++    }
++    const S_MOV_B32: u32 = 0x03;
++    const S_BCNT1_I32_B64: u32 = 0x10;
++    const S_AND_SAVEEXEC_B64: u32 = 0x24;
++    const S_AND_B64: u32 = 0x0f;
++    const S_OR_B64: u32 = 0x11;
++    const S_CMP_EQ_U32: u32 = 0x06;
++    const S_ENDPGM: u32 = 0xBF81_0000;
++    const S_CBRANCH_SCC1: u32 = 0x05;
++    const S_CBRANCH_EXECZ: u32 = 0x08;
++    const V_MOV_B32: u32 = 0x01;
++    const V_READFIRSTLANE_B32: u32 = 0x02;
++    const V_CMP_EQ_U32: u32 = 0xc2;
++    const V_CMP_GT_U32: u32 = 0xc4;
++
++    /// `words` (checked to decode as `listing`) as a wave64 program, structured and analysed.
++    fn analysed(
++        words: &[u32],
++        listing: &[&str],
++        own: impl Fn(&Program) -> Vec<Value>,
++    ) -> (Program, Structured, Alike) {
++        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
++        let text: Vec<String> = crate::gfx10::decode(&code)
++            .unwrap()
++            .iter()
++            .map(|i| i.text(true))
++            .collect();
++        assert_eq!(text, listing);
++        let p = crate::ir::build(&code, true, 8).unwrap();
++        let st = structure::structure(&p).unwrap();
++        let a = find(&p, &st, &own(&p)).unwrap();
++        (p, st, a)
++    }
++
++    fn block_at(p: &Program, offset: usize) -> usize {
++        p.blocks.iter().position(|b| b.offset == offset).unwrap()
++    }
++
++    /// The value the instruction at `offset` writes to `reg`.
++    fn written(p: &Program, offset: usize, reg: Reg) -> Value {
++        p.blocks
++            .iter()
++            .flat_map(|b| &b.insts)
++            .find(|i| i.machine.offset == offset)
++            .and_then(|i| i.write(reg))
++            .unwrap()
++    }
++
++    /// A first-lane read behind a branch on a lane mask makes the scalar that a later branch
++    /// (around a block where the halves must meet) goes by: the halves cannot vote on that
++    /// scalar branch, so the lane-mask branch around the read is the one to take by the whole
++    /// wave. Where every lane runs the read, the scalar branch is the wave's already.
++    #[test]
++    fn branches_around_widen_the_lane_branch_around_a_scalar_branch_maker() {
++        let behind = [
++            sop1(S_MOV_B32, 4, int(0)),
++            vopc(V_CMP_GT_U32, int(4), 0),
++            sop1(S_AND_SAVEEXEC_B64, 0, VCC),
++            sopp_branch(S_CBRANCH_EXECZ, 0x0c, 0x14),
++            vop1(V_READFIRSTLANE_B32, 4, v(0)),
++            sop2(S_OR_B64, EXEC_LO, EXEC_LO, 0),
++            sopc(S_CMP_EQ_U32, 4, int(0)),
++            sopp_branch(S_CBRANCH_SCC1, 0x1c, 0x24),
++            vop1(V_MOV_B32, 1, int(0)),
++            S_ENDPGM,
++        ];
++        let (p, st, a) = analysed(
++            &behind,
++            &[
++                "s_mov_b32 s4, 0",
++                "v_cmp_gt_u32 vcc, 4, v0",
++                "s_and_saveexec_b64 s[0:1], vcc",
++                "s_cbranch_execz label_0014",
++                "v_readfirstlane_b32 s4, v0",
++                "s_or_b64 exec, exec, s[0:1]",
++                "s_cmp_eq_u32 s4, 0",
++                "s_cbranch_scc1 label_0024",
++                "v_mov_b32 v1, 0",
++                "s_endpgm",
++            ],
++            |_| Vec::new(),
++        );
++        let (lanes, read, scalar, need) = (
++            block_at(&p, 0),
++            block_at(&p, 0x10),
++            block_at(&p, 0x14),
++            block_at(&p, 0x20),
++        );
++        // (the shape the test is about: a lane-mask branch around the read, and a branch on a
++        // scalar the lanes do not hold alike around the block of `needs`)
++        assert!(st.wave_any[lanes].is_some() && !a.together[lanes] && !a.all[read]);
++        assert!(st.wave_any[scalar].is_none() && !a.together[scalar]);
++        assert!(!a.holds(written(&p, 0x10, Reg::S(4)), read));
++        assert_eq!(a.branches_around(&p, &st, &[need]), Some(vec![lanes]));
++
++        let together = [
++            vop1(V_READFIRSTLANE_B32, 4, v(0)),
++            vopc(V_CMP_GT_U32, int(4), 0),
++            sop1(S_AND_SAVEEXEC_B64, 0, VCC),
++            sopp_branch(S_CBRANCH_EXECZ, 0x0c, 0x14),
++            vop1(V_MOV_B32, 2, int(1)),
++            sop2(S_OR_B64, EXEC_LO, EXEC_LO, 0),
++            sopc(S_CMP_EQ_U32, 4, int(0)),
++            sopp_branch(S_CBRANCH_SCC1, 0x1c, 0x24),
++            vop1(V_MOV_B32, 1, int(0)),
++            S_ENDPGM,
++        ];
++        let (p, st, a) = analysed(
++            &together,
++            &[
++                "v_readfirstlane_b32 s4, v0",
++                "v_cmp_gt_u32 vcc, 4, v0",
++                "s_and_saveexec_b64 s[0:1], vcc",
++                "s_cbranch_execz label_0014",
++                "v_mov_b32 v2, 1",
++                "s_or_b64 exec, exec, s[0:1]",
++                "s_cmp_eq_u32 s4, 0",
++                "s_cbranch_scc1 label_0024",
++                "v_mov_b32 v1, 0",
++                "s_endpgm",
++            ],
++            |_| Vec::new(),
++        );
++        assert!(a.together[block_at(&p, 0x14)]);
++        assert_eq!(
++            a.branches_around(&p, &st, &[block_at(&p, 0x20)]),
++            Some(vec![])
++        );
++    }
++
++    /// The other values [`rule`] takes as alike only where every lane stands: a ballot (at the
++    /// writer of the mask it counts) and the SCC of a mask operation; a first-lane read
++    /// followed through a plain VALU operation of it, but not through a DPP one, which (as a
++    /// lane's own first-lane read) is alike nowhere and marks nothing.
++    #[test]
++    fn makers_are_where_rule_needs_the_wave_together() {
++        let words = [
++            vopc(V_CMP_GT_U32, int(4), 0),
++            sop1(S_AND_SAVEEXEC_B64, 0, VCC),
++            sopp_branch(S_CBRANCH_EXECZ, 0x08, 0x28),
++            vopc(V_CMP_EQ_U32, int(0), 1),
++            sop1(S_BCNT1_I32_B64, 4, VCC),
++            sop2(S_AND_B64, 6, VCC, EXEC_LO),
++            vop1(V_READFIRSTLANE_B32, 5, v(0)),
++            vop1(V_MOV_B32, 3, 5),
++            // (DPP: row_shr:1 of v3, every row and bank)
++            vop1(V_MOV_B32, 2, DPP),
++            0xFF01_1103,
++            sop2(S_OR_B64, EXEC_LO, EXEC_LO, 0),
++            S_ENDPGM,
++        ];
++        let listing = [
++            "v_cmp_gt_u32 vcc, 4, v0",
++            "s_and_saveexec_b64 s[0:1], vcc",
++            "s_cbranch_execz label_0028",
++            "v_cmp_eq_u32 vcc, 0, v1",
++            "s_bcnt1_i32_b64 s4, vcc",
++            "s_and_b64 s[6:7], vcc, exec",
++            "v_readfirstlane_b32 s5, v0",
++            "v_mov_b32 v3, s5",
++            "v_mov_b32 v2, v3 row_shr:1",
++            "s_or_b64 exec, exec, s[0:1]",
++            "s_endpgm",
++        ];
++        let makers = |p: &Program, st: &Structured, a: &Alike, v: Value| -> Vec<usize> {
++            let mut made = vec![false; p.blocks.len()];
++            a.makers(p, st, v, &mut made, &mut HashSet::new());
++            (0..made.len()).filter(|&b| made[b]).collect()
++        };
++        let (p, st, a) = analysed(&words, &listing, |_| Vec::new());
++        let inside = block_at(&p, 0x0c);
++        assert!(!a.all[inside]);
++        let count = written(&p, 0x10, Reg::S(4));
++        let scc = written(&p, 0x14, Reg::Scc);
++        let first = written(&p, 0x18, Reg::S(5));
++        let copy = written(&p, 0x1c, Reg::V(3));
++        for v in [count, scc, first, copy] {
++            assert!(!a.holds(v, inside));
++            assert_eq!(makers(&p, &st, &a, v), vec![inside]);
++        }
++        let shifted = written(&p, 0x20, Reg::V(2));
++        assert!(!a.holds(shifted, inside));
++        assert_eq!(makers(&p, &st, &a, shifted), Vec::<usize>::new());
++        let (p, st, a) = analysed(&words, &listing, |p| vec![written(p, 0x18, Reg::S(5))]);
++        assert_eq!(
++            makers(&p, &st, &a, written(&p, 0x18, Reg::S(5))),
++            Vec::<usize>::new()
++        );
++    }
++}
+diff --git a/crates/larp-shader/src/emit/by_hash.rs b/crates/larp-shader/src/emit/by_hash.rs
+index 73bde39f3d7ca4dac8cdc0a0f19ae8d83b46bf8e..36b66bb3043671bfe244f885397ffa6f493609fa 100644
+--- a/crates/larp-shader/src/emit/by_hash.rs
++++ b/crates/larp-shader/src/emit/by_hash.rs
+@@ -731,4 +731,36 @@ mod tests {
+         assert_eq!(texts(&ghosts, None)[0], "s_buffer_load_dwordx2 s[48:49], s[36:39], 0x0004a8");
+         assert_eq!(texts(&ghosts, Some(&NO_LENS_FLARE[0]))[0], "s_mov_b64 s[48:49], 0");
+     }
++
++    /// Each program once per table: of a hash [`TABLE`], [`WHOLE`] or [`OWN_BARRIERS`] names
++    /// twice only the first entry would be read, and a list that names one twice holds a copy
++    /// meant for another program. ([`CODE`] may hold several stretches of one program's code.)
++    /// The tables are grouped by program family, not sorted; lookups and [`rules_for`] do not
++    /// depend on the order.
++    #[test]
++    fn tables_name_each_program_once() {
++        let tables: [(&str, Vec<u64>); 12] = [
++            ("TABLE", TABLE.iter().map(|e| e.0).collect()),
++            ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
++            ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
++            ("IDLE_LDS_READS", IDLE_LDS_READS.to_vec()),
++            ("ALIKE", ALIKE.to_vec()),
++            ("HALF_WAVE_LDS", HALF_WAVE_LDS.to_vec()),
++            ("BATCHED_LANE_READS", BATCHED_LANE_READS.to_vec()),
++            ("COUNTED_VIEWS", COUNTED_VIEWS.to_vec()),
++            ("CHOSEN_SAMPLERS", CHOSEN_SAMPLERS.to_vec()),
++            ("ORDERED_VIEWS", ORDERED_VIEWS.to_vec()),
++            ("EXCHANGED_ADDS", EXCHANGED_ADDS.to_vec()),
++            ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
++        ];
++        for (name, table) in tables {
++            let mut seen = std::collections::HashSet::new();
++            let twice: Vec<String> = table
++                .iter()
++                .filter(|&&h| !seen.insert(h))
++                .map(|h| format!("{h:016x}"))
++                .collect();
++            assert!(twice.is_empty(), "{name} names {twice:?} more than once");
++        }
++    }
+ }
+diff --git a/crates/larp-shader/src/emit/by_hash/idle_lds_reads.rs b/crates/larp-shader/src/emit/by_hash/idle_lds_reads.rs
+index 3efb75d30d11f0444fa8221702934fcefa0f3849..85c6e58afc28369d007265fd902a65efeef7644d 100644
+--- a/crates/larp-shader/src/emit/by_hash/idle_lds_reads.rs
++++ b/crates/larp-shader/src/emit/by_hash/idle_lds_reads.rs
+@@ -10,7 +10,8 @@
+     // - CS_TemporalResolve2_Opaque_FrameStatistics: the lanes without work (s6 at 0x520) at the
+     //   reads of the 8 x 8 cache (0x67c-0xb5c), and every lane but thread 0 at 0x1fc0.
+     // - CS_GenerateShadowMasks_HairOnly: the read at 0x7ad8, which the wave-wide branches keep
+-    //   under EXEC as a guard.
++    //   under EXEC as a guard; CS_GenerateShadowMasks / _Raytraced: the same read at 0x7aa8 /
++    //   0x7a18.
+     // - CS_Tiling_Generate_Opaque: in the class loop the read of LDS[0] at 0x49c by the lanes
+     //   that are not in it (their address register holds a gathered value's bits), and every
+     //   lane but thread 0 at the read at 0x758 behind it.
+@@ -20,6 +21,8 @@
+     0xf0aa2b1e79275592, // CS_ScanMip3
+     0x71883e40620a567a, // CS_TemporalResolve2_Opaque_FrameStatistics
+     0x0a5ecfee6b79e13b, // CS_GenerateShadowMasks_HairOnly
++    0xbc76c37f9fa3672b, // CS_GenerateShadowMasks
++    0x12b0005a30bc18a9, // CS_GenerateShadowMasks_Raytraced
+     0x2cc4c197ee29e291, // CS_Tiling_Generate_Opaque
+     // - CS_DensityShadowMapMips: three reductions through LDS, each under an EXEC that a
+     //   `v_cmpx_eq_u32` on the lane's coordinate bits narrows in front of an `s_cbranch_execz`
+@@ -28,6 +31,13 @@
+     //   same mask, and a lane outside it holds a float's bits there: an NVIDIA card with its
+     //   shader error reporting on stops the program at such a read ("Out-Of-Range Address").
+     0x5b2ce592c3a5dd09, // CS_DensityShadowMapMips
++    // - CS_TV_Tiled and TV_Tiled_LocalLights: the read of the tile's max and min words (LDS[0]
++    //   and LDS[1], 0x4c4 / 0x4e4) by the lanes that `v_cmpx_eq_u32 exec, 0, v14` and the
++    //   `s_andn2_b64` after it (0x454-0x470 / 0x468-0x490) take out of EXEC: v22, the address
++    //   register, is set to 0 under that EXEC (0x4ac / 0x4d4), and a lane outside it still holds
++    //   a gathered texel's bits there (`image_gather4_lz v[20:23]`, 0xe8 / 0xf8).
++    0x5dc3b25986622949, // CS_TV_Tiled
++    0x6f225b641c5b0708, // TV_Tiled_LocalLights
+     // The other programs that read LDS in a form with skips or early-outs left out and have no
+     // replacement shader: the same holds for each (every `ds_read` behind a branch left out is
+     // reached by the lanes the console kept from it), the places not listed one by one.
+diff --git a/crates/larp-shader/src/emit/by_hash/whole.rs b/crates/larp-shader/src/emit/by_hash/whole.rs
+index 8c7efcafccc12841387802d6956d38fad6afdc5a..0b2bb8e2e5b717d5e9c7923924f01998404eafa4 100644
+--- a/crates/larp-shader/src/emit/by_hash/whole.rs
++++ b/crates/larp-shader/src/emit/by_hash/whole.rs
+@@ -18,6 +18,12 @@
+     // Each host wave on its own gives the upper four rows of the tile their own box, tested
+     // by lanes 32-63 against entries 32-63 only, and two paths through one tile.
+     (0x0a5ecfee6b79e13b, Rule::WaveWide),
++    // CS_GenerateShadowMasks and CS_GenerateShadowMasks_Raytraced: the wave-wide values of
++    // CS_GenerateShadowMasks_HairOnly (0a5ecfee6b79e13b) at other offsets (the list loop's step
++    // of 64 at 0x7598 / 0x7530, the first-lane atomics from 0x77fc / 0x776c, ends at 0x7c20 /
++    // 0x7b90).
++    (0xbc76_c37f_9fa3_672b, Rule::WaveWide),
++    (0x12b0_005a_30bc_18a9, Rule::WaveWide),
+     // CS_ProjDecalResolve_Vectorized (64 x 1 x 1: an 8 x 8 pixel tile). 0x398: s80 is the
+     // number of lanes inside the target (`s_bcnt1_i32_b64` of EXEC after the bounds test).
+     // Each round of the decal loop (0x1c30) takes the lowest decal of every lane's own mask
+@@ -83,6 +89,41 @@
+     // halves' words where every thread stands. The other first-lane reads in the loops are of
+     // values made of scalars (0x205c, 0x2078, 0x2114, 0x2154, 0x226c and the second copy's).
+     (0xb795_3a05_b189_dfc1, Rule::WaveWideMade),
++    // CS_DeferredFallback_Fallback (8 x 8 x 1: one console wave, one 8 x 8-pixel tile). As
++    // CS_DeferredFallbacksAlpha_SkyProbe: twice (word loop s67 = 0, 1, `s_cmp_eq_u32 s67, 2` at
++    // 0x313c; again at 0x3b30-0x3e5c, `s_cmp_eq_u32 s38, 2` at 0x3e5c) each lane loads its
++    // probe-cell word (`image_load` of a 3D mask, 0x2df8 / 0x3b30), the wave ORs them
++    // (0x2e08-0x2e50 / 0x3b40-0x3b88: `s_or_saveexec_b64 .., -1`, DPP `v_or_b32` rows,
++    // `v_permlanex16_b32`, `v_readlane_b32` of lanes 32 and 0) and walks the OR's bits
++    // (`s_ff1_i32_b32` 0x2e9c / 0x3bcc, `s_xor_b32` with the bit, until one is left: 0x3128 /
++    // 0x3e48) with every lane in EXEC blending each probe: no lane tests its own bit. A
++    // half-wave's OR blends the upper four rows of a tile with other probes than the lower four.
++    // The walks stand behind per-lane skips (0x2d64, 0x2d90; 0x3a9c, 0x3ac8). The other
++    // first-lane reads in the loops are of values made of scalars (0x2e74, 0x2f2c, 0x2f64). Its
++    // only end is at 0x59a0.
++    (0x40bc_5fd0_52ac_fdf4, Rule::WaveWideMade),
++    // CS_DeferredFallback_BVH and _Voxels: the same code at other offsets (BVH: ORs at 0x2e40 and
++    // 0x3b78, walks to 0x3160 / 0x3e80, word loops to 0x3174 / 0x3e94, end 0x59d8; Voxels: ORs at
++    // 0x2e48 and 0x3b80, walks to 0x3168 / 0x3e88, word loops to 0x317c / 0x3e9c, end 0x59e0).
++    (0xf8f7_1293_0c60_6707, Rule::WaveWideMade),
++    (0x294e_7cdd_91eb_d1f1, Rule::WaveWideMade),
++    // CS_Gather (8 x 8 x 1). The OR over the wave of the lanes' word masks (3D `image_load` 0x2530,
++    // OR 0x253c-0x2584) gives the words to visit (`s_ff1_i32_b32` 0x25ac to 31 - `s_flbit` 0x25a8;
++    // the word loop 0x25d0-0x2af8, `s_add_i32 s43, s43, 1`, at most 32 rounds); per word the OR of
++    // the lanes' cell words (0x25e0, 0x25ec-0x2634) is walked bit by bit (0x2658-0x2aec, until one
++    // bit is left: at most 32 rounds) with every lane in EXEC weighing each probe. The wave's
++    // minimum and maximum bin (0x4e70, 0x4ec4) bound a word loop over own bits (0x4f90-). Its only
++    // end is at 0x7380, after the last exchange (0x5068).
++    (0xb271_1644_ca55_66cc, Rule::WaveWide),
++    // CS_Gather_Reference: the same walks (word ORs at 0x23b4, cell ORs at 0x2464, bit walk to
++    // 0x2960, word loop to 0x2970); its only end is at 0x75c8.
++    (0x0903_8027_4598_5664, Rule::WaveWide),
++    // CS_ResolveVBuffer_Voxels (8 x 8 x 1). Two probe walks as CS_DeferredFallback_*: 3D cell words
++    // (0x41a0 / 0x4f18) ORed over the wave (0x41ac / 0x4f24), walked bit by bit (0x423c-0x44c8 /
++    // 0x4fbc-0x5238) with every lane in EXEC weighing each probe, in word loops of two rounds
++    // (`s_cmp_eq_u32 s51, 2` 0x44dc, `s41, 2` 0x524c). The light loop before them (OR 0x174c, eight
++    // rounds to 0x30ac) tests each lane's own bit (0x17dc-0x17e0). Its only end is at 0x655c.
++    (0xa893_b565_f109_94b2, Rule::WaveWide),
+     // CS_ClusterLightsWorldSpace (4 x 4 x 4). The wave is used as 64 workers: lane n tests
+     // light base + n against the bounds of the group's 4 x 4 x 4 block, built from the first
+     // lane's position (0x181c-0x1824, 0x237c-0x2384); the lanes' answers are read as one
+@@ -93,6 +134,9 @@
+     // holds it. The block's extents (0x100, 0x258, 0x3a8, 0x18a8, 0x2408) and each light's
+     // record (0x1af8-0x1f70, 0x2658-0x2ad0) are made of scalars.
+     (0xd3e5_b737_ea7c_c150, Rule::WaveWideMade),
++    // CS_ClusterLightsWorldSpaceIntensityBased: the code of CS_ClusterLightsWorldSpace
++    // (d3e5b737ea7cc150), instruction for instruction at the same offsets.
++    (0x55d2_bce9_1ec9_abcc, Rule::WaveWideMade),
+     // CS_IrradianceCache_Shade (64 x 1 x 1: one console wave per group, one lane per texel of
+     // a probe's 8 x 8 map). Offsets are this program's.
+     // - Volume loops (wave OR at 0xa668, 0xb410, 0xded8, 0xec08, 0x11b80, 0x12880; each inside
+@@ -109,10 +153,13 @@
+     //   0x92e4): each lane works only at its own bits (`v_and_b32 v66, s77, v65`,
+     //   `v_cmpx_ne_u32` 0x728c-0x7290), but they stand inside the regions above.
+     // On the console the wave stands at each OR as long as one lane is in it, so the OR has the
+-    // whole wave's bits. Here the 42 branches around these places (0x868 ... 0x147ac) are
++    // whole wave's bits. Here the 35 branches around these places (0x868 ... 0x12804) are
+     // taken by the whole console wave: both host waves vote, walk the region together (lanes
+     // outside EXEC under their guard, as on the console), and exchange the OR and the loop's
+-    // first-lane reads. Every loop with an exchange in it is bounded by
++    // first-lane reads. Among them the `s_cbranch_vccnz` at 0x9f4, around no OR: its region
++    // holds the first-lane read (`v_readfirstlane_b32 s18, v18`, 0xa24) of the scalar the
++    // branch at 0x5ff4 goes by (parked in v113 lane 11, back at 0x5fe4), whose region holds
++    // the branch at 0x713c. Every loop with an exchange in it is bounded by
+     // its code, whatever the data: 2 or 8 rounds outside, and inside, a walk over the bits of a
+     // 32-bit OR that stops when one bit is left (33 rounds at most, even for a zero). No lane
+     // ends before the last exchange (the program's only ends are at 0x14df0 and 0x14e60, after
+@@ -120,8 +167,9 @@
+     (0xa53a_7977_fe76_2268, Rule::WaveWide),
+     // CS_IrradianceCache_ShadeSecondary: the same code at other offsets (volume ORs at 0x8c20,
+     // 0x99b0, 0xc478, 0xd1a8, 0xffd8, 0x10cd8; light ORs at 0x5a34, 0xa94c, 0xe0f0; loops
+-    // bounded as in Shade: `s_cmp_eq_u32 ..., 2` and `..., 8`, bit walks of 32-bit ORs), 41
+-    // branches taken by the wave. Its only end is at 0x13164.
++    // bounded as in Shade: `s_cmp_eq_u32 ..., 2` and `..., 8`, bit walks of 32-bit ORs), 34
++    // branches taken by the wave (0x834 ... 0x10c5c): Shade's, but for the `s_cbranch_vccnz`
++    // at 0x9f4. Its only end is at 0x13164.
+     (0xbe14_e72d_8636_2031, Rule::WaveWide),
+     // CS_Tiling_Generate_Opaque (64 x 1 x 1: one 8 x 8 half-resolution tile per console wave).
+     // Wave-wide values:
+diff --git a/crates/larp-shader/src/emit/lower.rs b/crates/larp-shader/src/emit/lower.rs
+index 1020684294fd615ed4a6fc69ac73d2fe5c7fb382..c3fea10481c0db096389a29969a80e353f5ca060 100644
+--- a/crates/larp-shader/src/emit/lower.rs
++++ b/crates/larp-shader/src/emit/lower.rs
+@@ -951,7 +951,7 @@ pub(super) fn branches_around_of(
+     needs: &[usize],
+ ) -> Option<Vec<usize>> {
+     if super::by_hash::current_lowering().alike {
+-        return super::alike::find(p, st, &res.waterfall.reads)?.branches_around(st, needs);
++        return super::alike::find(p, st, &res.waterfall.reads)?.branches_around(p, st, needs);
+     }
+     branches_around(st, needs)
+ }

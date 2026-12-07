@@ -1,0 +1,99 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index a84ad3ec87c251e64a63fefca139010f2b73e67b..7e83818dc50f638865319167708c917a06102134 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -57,8 +57,7 @@ From larpcity/larp (the main larp project, GPL-3.0-or-later), its fixes after ga
+   either off.
+ - From the cnf-extras public package (GPL-3.0-or-later), **the rest off by default** (each `=1` to try, `report` to
+   count only): `LARP_HEAP_AHEAD` (the 128 MiB heaps larp places small buffers in made ahead on a worker thread
+-  instead of mid-frame; its gain on our 5-minute tests was inside run-to-run spread), `LARP_BUFFER_AHEAD` (buffer copies made ahead of the draw; no gain in long frames
+-  on our test), `LARP_CARD_WAIT` (card waits timed in 1 s slices, a removed card ends the run with a report),
++  instead of mid-frame; smoother on the 1.2.3 retest, but its memory grew 100-120 MB a minute), `LARP_CARD_WAIT` (card waits timed in 1 s slices, a removed card ends the run with a report),
+   `LARP_FEED_ON_STALL` (keeps the game's 30 s watchdog fed while one of larp's own waits is open),
+   `LARP_VIEW_FINISH_GUARD` (a bound on a game lookup that can spin forever) and `LARP_RECSET_GUARD` (a guard
+   on the game's 16-bit record-set overflow, from DILIH).
+@@ -66,11 +65,16 @@ From larpcity/larp (the main larp project, GPL-3.0-or-later), its fixes after ga
+   priority boost stays on and title threads flush denormal floats (GIMZZY's `LARP_RECORD_SIDE=1` priority part,
+   `LARP_PRIORITY_BOOST=keep`, `LARP_DENORMALS=flush`, now on by default). Two 5-minute pans each: frames over 50 ms
+   20.6 and 15.5 a minute before, 0.4 and 2.6 after; worst frame 222/131 ms before, 51/56 ms after. `=0` turns each off.
++- **Also on by default now** (owner: "set all our winners as default"; one 5-minute pan each, `0`/`off` turns each
++  off): `LARP_BUFFER_AHEAD` (cnf-extras; buffer copies made ahead of the draw: 6.0 long frames a minute and p99 41.2 ms
++  against 13.8 and 43.1 without, memory level) and GIMZZY's `LARP_WC_KEEP` (the title's write-combined heap keeps a
++  freed allocation's pages, up to 64 MB) with `LARP_MEMORY_SAVER` (idle copies in the PC's memory let go after 5 s
++  instead of 10): 33.0 fps and 4.2 long frames a minute against 31.4 and 15.5-20.6.
+ - **CPU, memory and audio switches ported from GIMZZY's larp fork v3.0.0** (README, "Threads and memory"); besides
+   the thread set above, each off unless set: `LARP_RECORD_SIDE_PARTS=reserve` (cores kept for the render side on
+   hybrid CPUs), `LARP_BULK_CORES` (pipeline and storage workers on E-cores), `LARP_FIRST_DRAW`
+-  (pipelines created in play made at once), `LARP_WC_KEEP` and `LARP_HEAPL_KEEP` (the title's heaps keep pages
+-  instead of committing and mapping them again every frame), `LARP_MEMORY_SAVER`, `LARP_AUDIO_DEVICE_MS`,
++  (pipelines created in play made at once), `LARP_HEAPL_KEEP` (the title's small-block heap keeps its pages),
++  `LARP_AUDIO_DEVICE_MS`,
+   `LARP_NVPROFILE=report|0`.
+ 
+ ## 1.2.2 (2026-12-06)
+diff --git a/crates/larp-gpu/src/bufahead.rs b/crates/larp-gpu/src/bufahead.rs
+index 926ffa828fd4d1e9ab50a032874106d8f46f31ca..d6dbc9fcbe32b7bcf13212d15dab0d843101f3b3 100644
+--- a/crates/larp-gpu/src/bufahead.rs
++++ b/crates/larp-gpu/src/bufahead.rs
+@@ -48,19 +48,20 @@ use std::time::{Duration, Instant};
+ 
+ use crate::shadow::Shadow;
+ 
+-/// 0 off, 1 report, 2 on (`1`) (read once).
++/// 0 off (`0`/`off`), 1 report, 2 on (`1`, and the default since 1.2.3: PERF-CX2-buf1 6.0 long frames a
++/// minute and p99 41.2 ms against base 13.8 and 43.1, memory level) (read once).
+ fn mode() -> u8 {
+     static M: OnceLock<u8> = OnceLock::new();
+     *M.get_or_init(|| {
+         let v = std::env::var("LARP_BUFFER_AHEAD").unwrap_or_default();
+         let m = match v.trim() {
+-            "" | "0" | "off" => 0,
++            "0" | "off" => 0,
+             "report" => 1,
+             // Flight F1-stall-bus-alias (cnf-extras):
+             // the 1 ms+ fetches are the copy's creation (99.3 % of their time,
+             // 91 % off the processor), and the lead from the view write to the
+             // draw is 5 ms+ for 98.9 % of them: made real.
+-            "1" | "on" => 2,
++            "" | "1" | "on" => 2,
+             other => {
+                 tracing::warn!(value = other, "LARP_BUFFER_AHEAD: report or 1; anything else is off");
+                 0
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 9769af662af80194a2aa806ef8a1ac2eb6c04e1d..55a8444f1c8609404b225d4f80ccfa97394088ec 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -699,7 +699,8 @@ fn idle_ms_for(avail_phys: Option<u64>, saver: bool) -> u64 {
+ /// `LARP_MEMORY_SAVER` (GIMZZY's larp fork v3.0.0, from StarRock; GPL-3.0):
+ /// loose shadows let go after 5 s idle instead of 10 (3 instead of 5 with
+ /// under 4 GB free). `on`/`1`: always; `auto`: with 32 GB of installed RAM
+-/// or less; unset, `off`, `0`: never (as before).
++/// or less; `off`, `0`: never; unset: on (the default since 1.2.3, with `LARP_WC_KEEP`: PERF-GC-memory 33.0 fps,
++/// 4.2 long frames a minute against base 31.4 and 15.5-20.6).
+ fn memory_saver() -> bool {
+     static ON: OnceLock<bool> = OnceLock::new();
+     *ON.get_or_init(|| {
+@@ -713,7 +714,8 @@ fn memory_saver() -> bool {
+                 } != 0;
+                 told && kib > 0 && kib <= 32 << 20
+             }
+-            _ => false,
++            Ok(_) => false,
++            Err(_) => true,
+         };
+         if on {
+             tracing::info!("memory saver (LARP_MEMORY_SAVER): idle copies in the PC's memory let go sooner");
+diff --git a/crates/larp-gpu/src/wcdemand.rs b/crates/larp-gpu/src/wcdemand.rs
+index d028b92c087d9aea92ca528367de753b6ddec41c..89efbc7ea59e5c738ebf42c37473faecec683692 100644
+--- a/crates/larp-gpu/src/wcdemand.rs
++++ b/crates/larp-gpu/src/wcdemand.rs
+@@ -192,7 +192,8 @@ pub(crate) fn figures() -> Option<([u64; 4], [f64; 4])> {
+ fn keep_on() -> bool {
+     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+     *ON.get_or_init(|| {
+-        let on = std::env::var("LARP_WC_KEEP").is_ok_and(|v| v.trim() == "1");
++        // On by default since 1.2.3 (PERF-GC-memory, with LARP_MEMORY_SAVER); `0`/`off` turns it off.
++        let on = !std::env::var("LARP_WC_KEEP").is_ok_and(|v| matches!(v.trim(), "0" | "off"));
+         if on {
+             tracing::info!(
+                 budget_mb = keep_budget() >> 20,

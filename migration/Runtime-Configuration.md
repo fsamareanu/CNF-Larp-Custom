@@ -13,7 +13,7 @@ Reviewed the integrated source `da077bd4f00dd57a4bb3f1d7a330690d910f05d1` agains
 | Integration | Enablement and trade-off |
 | --- | --- |
 | #1025 | Always enabled. Resource refresh uses scoped eviction and fewer allocations. There is no launcher, CLI or F10 switch. Windows gameplay gains remain unmeasured. |
-| #759 | Enabled by default on hosts that report native SM 6.2 16-bit operations through D3D12 OPTIONS4, for eligible shader operations. Unsupported hardware and operations use the existing lowering path. `LARP_SHADER_OPT` accepts a trimmed unsigned decimal or `0x` hexadecimal mask. Unset or invalid input uses `1151` (`0x47f`). Bit `1024` enables native FP16. An explicit mask of `1024` alone disables the other default bits. For a controlled FP16 comparison, `127` preserves those other bits and clears FP16. Shader cache identity includes the mask and host capability, so a comparison can incur cold shader or PSO work. |
+| #759 | Enabled by default on hosts that report native SM 6.2 16-bit operations through D3D12 OPTIONS4, for eligible shader operations. Unsupported hardware and operations use the existing lowering path. `LARP_SHADER_OPT` accepts a trimmed unsigned decimal or `0x` hexadecimal mask. Unset or invalid input uses `1151` (`0x47f`). Bit `1024` enables native FP16. An explicit mask of `1024` alone disables the other default bits. For a controlled FP16 comparison, `127` preserves those other bits and clears FP16. Shader cache identity includes the mask and host capability, so a comparison can incur cold shader or PSO work. The selected PR revision added LARP_HOST_NATIVE16. Leave it unset to follow a positive device probe, or use 0 to disable native FP16 at the device gate. An explicit 1 cannot override a negative device probe. Offline translation without a device probe requires explicit opt-in. |
 | #2264 | Runtime detection selects AVX2 and FMA on supported x86-64 CPUs, including the i9-13900K. Otherwise the same DSP uses the scalar path. No switch is needed. The optimization affects active convolution, so its microbenchmark is not an FPS prediction. |
 
 ## New and modified upstream controls
@@ -32,3 +32,17 @@ Reviewed the integrated source `da077bd4f00dd57a4bb3f1d7a330690d910f05d1` agains
 | `nv-profile --remove` | Now rejects `--mb` and `--exe` in the same invocation. The launcher's `run`, `--execute`, `--console` and `--stream-budget` use is unchanged. The sample options remain `frame_rate = 30` and `stream_budget = default`. |
 
 For controls backed by the shared on/off parser, `1`, `on`, `true` and `yes` turn them on. Unset, empty, `0`, `off`, `false` and `no` turn them off. Other nonempty values warn and turn the control on. Use the table's specific value rules for controls with their own parsers.
+
+## Selected DILIH 1.2.3 controls
+
+| Switch | Integrated policy |
+| --- | --- |
+| `LARP_SHADER_SAVE_ONLY` | Optional comma-separated 16-digit shader hashes. Trims entries and compares case-insensitively when `LARP_SHADER_SAVE` names a folder. The deferred-lighting mask applies to one shader only. Keep the normal optimization mask implicit. |
+| `LARP_RECORD_SIDE`, `LARP_RECORD_SIDE_PARTS` | Default `1` with `priority`. Adjusts recognized render and recording threads without changing their placement. Use `0` to isolate the policy. No reserve or bulk-worker placement is enabled by the port. |
+| `LARP_PRIORITY_BOOST` | Defaults to `keep`; retains Windows wake-up boosts for this process. `0` passes the title request through. |
+| `LARP_DENORMALS` | Defaults to `flush` for title/decoder code. `keep`, `0` or `off` retain the host FP mode. |
+| `LARP_COPY_SLABS` | Defaults to `1`. `0` or `off` bypasses slab allocation, `report` counts conventional creates, `verify` samples copy validation. Optional stock limits `LARP_COPY_SLABS_MB` (256 MiB) and `LARP_COPY_SLABS_CARD_MB` (1024 MiB) each clamp to 16–4096 MiB. Leave `LARP_COPY_SLABS_MEM` implicit for PC memory. |
+| `LARP_ONE_MAKER` | Defaults to `1` and independently supports `0`/`off` and `report`. In live mode duplicate requests wait up to 200 ms, then retry or use the fallback. |
+| `LARP_BUFFER_AHEAD` | Off by default. `report` observes view-to-draw lead time; `1`/ `on` schedules ahead. Defaults are 32 MiB and 32 requests per frame (`LARP_BUFFER_AHEAD_FRAME_MB` and `LARP_BUFFER_AHEAD_FRAME_N`), 128 MiB idle (`LARP_BUFFER_AHEAD_IDLE_MB`) and 5 ms report lead (`LARP_BUFFER_AHEAD_LEAD_MS`). Test independently. |
+| `LARP_WC_KEEP`, `LARP_WC_KEEP_MB` | WC reuse is default enabled at 64 MiB. The configured budget is capped at 64 MiB. `0`/ `off` or a zero budget disables reuse. |
+| `LARP_MEMORY_SAVER` | Defaults to `auto` on hosts with up to 32 GiB installed RAM. `on`/`1` always uses sooner idle-copy release; `off`/`0` uses stock timeouts. No change to the existing low-RAM floor. |

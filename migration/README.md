@@ -4,7 +4,9 @@ Upstream: https://github.com/larpcity/larp
 Custom repository: https://github.com/fsamareanu/CNF-Larp-Custom  
 Selected fork: https://github.com/RicerBoy/DropItLikeItsHot
 
-This directory contains the active updater, selected patch archives and adapted source ports. The fresh-build audit covers **41 selected integration items**, including 30 upstream PRs and 11 fork items. The reviewed audit determines which items need to be applied. Historical 38-item attempts retain their original inputs.
+This directory contains the active updater, selected patch archives and adapted source ports. The fresh-build audit covers **52 selected integration items**, including 30 upstream PRs and 22 fork items. The reviewed audit determines which items need to be applied. Historical 38-item attempts retain their original inputs.
+
+The six [DropItLikeItsHot 1.2.3 groups](DILIH-v1.2.3.md) are applied after the previously selected stack and retain separate source commits. The review records provenance, parity decisions, source evidence and the proposed regression and gameplay comparisons.
 
 ## Integration classifications
 

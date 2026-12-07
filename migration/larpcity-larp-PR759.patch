@@ -1,27 +1,367 @@
+diff --git a/apps/larp/src/translate.rs b/apps/larp/src/translate.rs
+index 95f7020420088779aa4c73a14a46adfd7438d209..67eabfcad20aebdd0949691739abd740f5a8145f 100644
+--- a/apps/larp/src/translate.rs
++++ b/apps/larp/src/translate.rs
+@@ -16,6 +16,7 @@ use larp_shader::{
+ use larp_shader::{io, resource};
+ 
+ use crate::shader::{MAX_FILE, Source, sources};
++use larp_hle::larp_gpu;
+ use larp_hle::modules::d3d12x::shader_replace;
+ 
+ #[derive(Default)]
+@@ -191,9 +192,16 @@ pub fn run(
+                 .map_or("dxil.dll".into(), |p| p.display().to_string())
+         );
+     }
++    let native16_override = larp_gpu::host::native16_env_override();
+     if pipelines {
+-        Host::new().map_err(anyhow::Error::msg)?;
++        let host = Host::new().map_err(anyhow::Error::msg)?;
++        let probed = larp_gpu::host::probe_device_native16(&host.device);
++        larp_gpu::host::apply_host_native16(Some(probed), native16_override);
+     }
++    // Native 16-bit shader lowering is opt-in via `LARP_HOST_NATIVE16=1` (off
++    // by default everywhere) and never overrides a negative `--pipelines` or
++    // runtime `OPTIONS4` host probe.
++    configure_native16(pipelines, native16_override);
+     let threads =
+         jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
+     let seen = Mutex::new(HashSet::new());
+@@ -817,6 +825,118 @@ fn tally_structured(program: &ir::Program, s: &structure::Structured, t: &mut Ta
+     }
+ }
+ 
++fn configure_native16(pipelines: bool, env_override: Option<bool>) {
++    if pipelines {
++        if env_override != Some(true) {
++            larp_shader::emit::set_host_native16(false);
++        } else if !larp_shader::emit::host_native16() {
++            eprintln!(
++                "warning: LARP_HOST_NATIVE16=1 ignored: host device does not support Native16BitShaderOpsSupported (--pipelines); keeping non-native fallback"
++            );
++        }
++        return;
++    }
++    larp_gpu::host::apply_host_native16(None, env_override);
++}
++
+ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+     m.lock().unwrap_or_else(|e| e.into_inner())
+ }
++
++#[cfg(test)]
++mod tests {
++    use std::ffi::OsString;
++    use std::sync::{Mutex, MutexGuard};
++
++    use super::{configure_native16, larp_gpu};
++
++    static ENV_LOCK: Mutex<()> = Mutex::new(());
++
++    struct Native16EnvGuard {
++        _lock: MutexGuard<'static, ()>,
++        prev_env: Option<OsString>,
++        prev_native16: bool,
++    }
++
++    impl Native16EnvGuard {
++        fn lock() -> Self {
++            let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
++            let prev_env = std::env::var_os("LARP_HOST_NATIVE16");
++            let prev_native16 = larp_shader::emit::host_native16();
++            Self {
++                _lock: lock,
++                prev_env,
++                prev_native16,
++            }
++        }
++    }
++
++    impl Drop for Native16EnvGuard {
++        fn drop(&mut self) {
++            match &self.prev_env {
++                // SAFETY: serialized by `ENV_LOCK` across env-mutating tests in this binary.
++                Some(val) => unsafe { std::env::set_var("LARP_HOST_NATIVE16", val) },
++                // SAFETY: serialized by `ENV_LOCK` across env-mutating tests in this binary.
++                None => unsafe { std::env::remove_var("LARP_HOST_NATIVE16") },
++            }
++            larp_shader::emit::set_host_native16(self.prev_native16);
++        }
++    }
++
++    #[test]
++    fn configure_native16_respects_pipelines_probe_and_offline_overrides() {
++        let _guard = Native16EnvGuard::lock();
++
++        // Unset (`None`) stays `false` for both `pipelines=true` (even on a
++        // probed-supported host) and `pipelines=false` offline.
++        // SAFETY: serialized by `ENV_LOCK`.
++        unsafe { std::env::remove_var("LARP_HOST_NATIVE16") };
++        let env = larp_gpu::host::native16_env_override();
++        assert_eq!(env, None);
++        larp_gpu::host::apply_host_native16(Some(true), env);
++        configure_native16(true, env);
++        assert!(!larp_shader::emit::host_native16());
++
++        larp_shader::emit::set_host_native16(true);
++        configure_native16(true, env);
++        assert!(!larp_shader::emit::host_native16());
++
++        larp_shader::emit::set_host_native16(true);
++        configure_native16(false, env);
++        assert!(!larp_shader::emit::host_native16());
++
++        // `=1` opts in on a probed-supported host (`pipelines=true`), is blocked
++        // on a probed-unsupported host, and opts in offline (`pipelines=false`).
++        // SAFETY: serialized by `ENV_LOCK`.
++        unsafe { std::env::set_var("LARP_HOST_NATIVE16", "1") };
++        let env = larp_gpu::host::native16_env_override();
++        assert_eq!(env, Some(true));
++        larp_gpu::host::apply_host_native16(Some(true), env);
++        configure_native16(true, env);
++        assert!(larp_shader::emit::host_native16());
++
++        larp_gpu::host::apply_host_native16(Some(false), env);
++        configure_native16(true, env);
++        assert!(!larp_shader::emit::host_native16());
++
++        configure_native16(false, env);
++        assert!(larp_shader::emit::host_native16());
++
++        // `=0` disables for both `pipelines=true` and `pipelines=false`.
++        // SAFETY: serialized by `ENV_LOCK`.
++        unsafe { std::env::set_var("LARP_HOST_NATIVE16", "0") };
++        let env = larp_gpu::host::native16_env_override();
++        assert_eq!(env, Some(false));
++        larp_gpu::host::apply_host_native16(Some(true), env);
++        configure_native16(true, env);
++        assert!(!larp_shader::emit::host_native16());
++
++        larp_shader::emit::set_host_native16(true);
++        configure_native16(true, env);
++        assert!(!larp_shader::emit::host_native16());
++
++        larp_shader::emit::set_host_native16(true);
++        configure_native16(false, env);
++        assert!(!larp_shader::emit::host_native16());
++    }
++}
 diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
-index 162c9f57d8949d7b18fb1a78c7c86c80cf850d5e..bc481f756a626bd814da84d065a025a5d8cd9d44 100644
+index 162c9f57d8949d7b18fb1a78c7c86c80cf850d5e..7cb3e34aec8831b7d37a34d8963ddc18aed5df59 100644
 --- a/crates/larp-gpu/src/host.rs
 +++ b/crates/larp-gpu/src/host.rs
-@@ -2369,6 +2369,19 @@ fn create() -> windows::core::Result<Host> {
-             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host device: wave lanes");
-             larp_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
-         }
-+        let mut o4 = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
-+        if device
+@@ -2272,6 +2272,62 @@ fn windows_pipeline_identity_uses_device_instance_across_luid_changes() {
+     assert!(adapter_identity(&desc, &[65, 0], 0, false).is_none());
+ }
+ 
++/// Reads `LARP_HOST_NATIVE16` from the environment (`None` when unset).
++pub fn native16_env_override() -> Option<bool> {
++    std::env::var_os("LARP_HOST_NATIVE16").map(|_| larp_core::switch::on("LARP_HOST_NATIVE16"))
++}
++
++/// Resolves whether SM 6.2 native 16-bit shader ops are enabled from an
++/// optional host `OPTIONS4` probe and optional `LARP_HOST_NATIVE16` override,
++/// returning `(enabled, ignored_force_on)`.
++///
++/// Native 16-bit shader ops are off (`false`) by default everywhere when
++/// `LARP_HOST_NATIVE16` is unset or `0`. `LARP_HOST_NATIVE16=1` opts in when a
++/// host device reports `Native16BitShaderOpsSupported = true` (or in offline
++/// translation where `probed == None`), and is rejected with
++/// `ignored_force_on = true` when a probed host reports `Some(false)`.
++pub fn resolve_host_native16(probed: Option<bool>, env_override: Option<bool>) -> (bool, bool) {
++    match (probed, env_override) {
++        (Some(true), Some(true)) => (true, false),
++        (Some(false), Some(true)) => (false, true),
++        (None, Some(true)) => (true, false),
++        _ => (false, false),
++    }
++}
++
++/// Resolves and records the opt-in host native 16-bit shader ops setting in
++/// `larp_shader::emit`, logging when `LARP_HOST_NATIVE16=1` enables SM 6.2
++/// native 16-bit ops on a supported host or is ignored on an unsupported host.
++pub fn apply_host_native16(probed: Option<bool>, env_override: Option<bool>) -> (bool, bool) {
++    let (enabled, ignored_force_on) = resolve_host_native16(probed, env_override);
++    if ignored_force_on {
++        tracing::warn!(
++            "LARP_HOST_NATIVE16=1 ignored: host device does not support Native16BitShaderOpsSupported; keeping non-native 16-bit fallback (force-on is offline translation only)"
++        );
++    } else if probed == Some(true) && enabled {
++        tracing::info!("LARP_HOST_NATIVE16=1: enabling opt-in SM 6.2 native 16-bit shader ops");
++    }
++    larp_shader::emit::set_host_native16(enabled);
++    (enabled, ignored_force_on)
++}
++
++/// Queries `D3D12_FEATURE_D3D12_OPTIONS4` on `device` for
++/// `Native16BitShaderOpsSupported`.
++pub fn probe_device_native16(device: &ID3D12Device) -> bool {
++    let mut o4 = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
++    // SAFETY: `o4` is a valid `OPTIONS4` output buffer of `size_of_val(&o4)` bytes.
++    unsafe {
++        device
 +            .CheckFeatureSupport(
 +                D3D12_FEATURE_D3D12_OPTIONS4,
 +                (&raw mut o4).cast(),
 +                size_of_val(&o4) as u32,
 +            )
 +            .is_ok()
-+        {
-+            let native_16bit = o4.Native16BitShaderOpsSupported.as_bool();
-+            tracing::info!(native_16bit, "host device: native 16-bit shader ops");
-+            larp_shader::emit::set_host_native16(native_16bit);
-+        }
++            && o4.Native16BitShaderOpsSupported.as_bool()
++    }
++}
++
+ fn create() -> windows::core::Result<Host> {
+     // Before the device: vkd3d-proton reads its options when it is made.
+     crate::pipeline::prepare_host();
+@@ -2369,6 +2425,13 @@ fn create() -> windows::core::Result<Host> {
+             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host device: wave lanes");
+             larp_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
+         }
++        let probed = probe_device_native16(&device);
++        let (native_16bit, _) = apply_host_native16(Some(probed), native16_env_override());
++        tracing::info!(
++            probed,
++            native_16bit,
++            "host device: native 16-bit shader ops (opt-in via LARP_HOST_NATIVE16=1)"
++        );
          let messages = debug
              .then(|| device.cast::<ID3D12InfoQueue>().ok())
              .flatten();
+@@ -16597,3 +16660,107 @@ pub(crate) mod pix_test_support {
+         );
+     }
+ }
++
++#[cfg(test)]
++mod native16_tests {
++    use std::ffi::OsString;
++    use std::sync::{Mutex, MutexGuard};
++
++    use super::{apply_host_native16, native16_env_override, resolve_host_native16};
++
++    static ENV_LOCK: Mutex<()> = Mutex::new(());
++
++    struct Native16EnvGuard {
++        _lock: MutexGuard<'static, ()>,
++        prev_env: Option<OsString>,
++        prev_native16: bool,
++    }
++
++    impl Native16EnvGuard {
++        fn lock() -> Self {
++            let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
++            let prev_env = std::env::var_os("LARP_HOST_NATIVE16");
++            let prev_native16 = larp_shader::emit::host_native16();
++            Self {
++                _lock: lock,
++                prev_env,
++                prev_native16,
++            }
++        }
++    }
++
++    impl Drop for Native16EnvGuard {
++        fn drop(&mut self) {
++            match &self.prev_env {
++                // SAFETY: serialized by `ENV_LOCK` across env-mutating tests in this binary.
++                Some(val) => unsafe { std::env::set_var("LARP_HOST_NATIVE16", val) },
++                // SAFETY: serialized by `ENV_LOCK` across env-mutating tests in this binary.
++                None => unsafe { std::env::remove_var("LARP_HOST_NATIVE16") },
++            }
++            larp_shader::emit::set_host_native16(self.prev_native16);
++        }
++    }
++
++    #[test]
++    fn resolve_host_native16_covers_all_arms() {
++        assert_eq!(resolve_host_native16(Some(true), None), (false, false));
++        assert_eq!(resolve_host_native16(Some(true), Some(false)), (false, false));
++        assert_eq!(resolve_host_native16(Some(true), Some(true)), (true, false));
++        assert_eq!(resolve_host_native16(Some(false), None), (false, false));
++        assert_eq!(resolve_host_native16(Some(false), Some(false)), (false, false));
++        assert_eq!(resolve_host_native16(Some(false), Some(true)), (false, true));
++        assert_eq!(resolve_host_native16(None, None), (false, false));
++        assert_eq!(resolve_host_native16(None, Some(false)), (false, false));
++        assert_eq!(resolve_host_native16(None, Some(true)), (true, false));
++    }
++
++    #[test]
++    fn apply_host_native16_is_opt_in_and_never_overrides_negative_probe() {
++        let _guard = Native16EnvGuard::lock();
++
++        // Unset on a probed-supported host stays off by default.
++        larp_shader::emit::set_host_native16(true);
++        // SAFETY: serialized by `ENV_LOCK`.
++        unsafe { std::env::remove_var("LARP_HOST_NATIVE16") };
++        assert_eq!(native16_env_override(), None);
++        assert_eq!(
++            apply_host_native16(Some(true), native16_env_override()),
++            (false, false)
++        );
++        assert!(!larp_shader::emit::host_native16());
++
++        // `=1` on a probed-supported host opts in.
++        // SAFETY: serialized by `ENV_LOCK`.
++        unsafe { std::env::set_var("LARP_HOST_NATIVE16", "1") };
++        assert_eq!(native16_env_override(), Some(true));
++        assert_eq!(
++            apply_host_native16(Some(true), native16_env_override()),
++            (true, false)
++        );
++        assert!(larp_shader::emit::host_native16());
++
++        // `=1` on a probed-unsupported host is rejected.
++        assert_eq!(
++            apply_host_native16(Some(false), native16_env_override()),
++            (false, true)
++        );
++        assert!(!larp_shader::emit::host_native16());
++
++        // Offline (`probed == None`) honors `=1`.
++        assert_eq!(
++            apply_host_native16(None, native16_env_override()),
++            (true, false)
++        );
++        assert!(larp_shader::emit::host_native16());
++
++        // `=0` on a probed-supported host keeps the non-native fallback.
++        // SAFETY: serialized by `ENV_LOCK`.
++        unsafe { std::env::set_var("LARP_HOST_NATIVE16", "0") };
++        assert_eq!(native16_env_override(), Some(false));
++        assert_eq!(
++            apply_host_native16(Some(true), native16_env_override()),
++            (false, false)
++        );
++        assert!(!larp_shader::emit::host_native16());
++    }
++}
+diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
+index 35bd6d0e2330145db257fc349f84cfef97ae5ec4..31b3d02640462b8546a71c48a5749e726d8b93cb 100644
+--- a/crates/larp-gpu/src/lib.rs
++++ b/crates/larp-gpu/src/lib.rs
+@@ -81,7 +81,7 @@ mod formatviews;
+ mod halves;
+ pub mod hdr;
+ pub(crate) mod hudless;
+-mod host;
++pub mod host;
+ pub mod nvapi;
+ mod indirect;
+ pub mod list;
+@@ -134,7 +134,11 @@ pub mod wcdemand;
+ #[cfg(feature = "diagnostics")]
+ mod writers;
+ 
+-pub use host::{alt_enter, on_alt_enter, on_every_report, on_failure, on_frame_thread, on_report, set_borderless};
++pub use host::{
++    alt_enter, apply_host_native16, native16_env_override, on_alt_enter, on_every_report,
++    on_failure, on_frame_thread, on_report, probe_device_native16, resolve_host_native16,
++    set_borderless,
++};
+ pub use output_mode::{set_default_present_cap, set_present_size};
+ pub use hostmem::title_wc_heap;
+ pub use titleviews::title_memory_view;
 diff --git a/crates/larp-gpu/src/shader_cache.rs b/crates/larp-gpu/src/shader_cache.rs
 index 97f99ca86f6a2f4b2fca0510134859e477df3f32..616db427f5a04f103b0c727b0bdbb2d2bde3ad8b 100644
 --- a/crates/larp-gpu/src/shader_cache.rs
@@ -35,6 +375,18 @@ index 97f99ca86f6a2f4b2fca0510134859e477df3f32..616db427f5a04f103b0c727b0bdbb2d2
          // So are the switches a translation reads: without them here a
          // run with a translator switch set is served the translations an
          // earlier run of the same executable cached with the switch unset.
+diff --git a/crates/larp-hle/src/lib.rs b/crates/larp-hle/src/lib.rs
+index a45db2df9489d4acc80a8b5fa8a5220af2fe05ed..d0d46f5e3a703e4dd203efdc80eaf9b7e7ccf8eb 100644
+--- a/crates/larp-hle/src/lib.rs
++++ b/crates/larp-hle/src/lib.rs
+@@ -41,6 +41,7 @@ pub mod vehicle;
+ 
+ pub use host::HostPolicy;
+ pub use registry::{HleExport, HleModule, registry};
++pub use larp_gpu;
+ pub use larp_gpu::bvh;
+ pub use larp_gpu::cardmem;
+ pub use larp_gpu::cardzones;
 diff --git a/crates/larp-shader/src/emit/bitcode.rs b/crates/larp-shader/src/emit/bitcode.rs
 index 4dbf2638d831c3e12d3c59efc5aa868e8b3f8ef2..b9236e7d1820013865b067c9f853524a89774652 100644
 --- a/crates/larp-shader/src/emit/bitcode.rs
@@ -340,7 +692,7 @@ index 2f77ec8abad04373dbe984711c76869d8ea61b76..199bb9779a28d54b53cbcabc5bf164bc
                  Ok(host) => host,
                  Err(e) => {
 diff --git a/crates/larp-shader/src/emit/lower.rs b/crates/larp-shader/src/emit/lower.rs
-index a593cfa293a4d1987808a863c844a11d5880cf5e..d28611bc04f67a03575e29a308ea3896cf3c123e 100644
+index a593cfa293a4d1987808a863c844a11d5880cf5e..cfe24a7bc9c0552fa918a4191449876e93e67cf7 100644
 --- a/crates/larp-shader/src/emit/lower.rs
 +++ b/crates/larp-shader/src/emit/lower.rs
 @@ -33,6 +33,8 @@ mod halves;
@@ -873,7 +1225,7 @@ index a593cfa293a4d1987808a863c844a11d5880cf5e..d28611bc04f67a03575e29a308ea3896
          let i32t = self.s.t.i32;
          let f32t = self.s.t.f32;
 +        let native = self.native_f16() && v.sdwa.is_none();
-+        let native_rne = native && !matches!(self.mode16, Round16::Explicit(1..=3));
++        let native_rne = native && matches!(self.mode16, Round16::Default | Round16::Explicit(0));
          if name == "v_cvt_f32_f16" {
 +            if native {
 +                let h = self.half_f16_src(inst, 0)?;
@@ -1017,7 +1369,7 @@ index a593cfa293a4d1987808a863c844a11d5880cf5e..d28611bc04f67a03575e29a308ea3896
          let f32t = self.s.t.f32;
 +        if float
 +            && self.native_f16()
-+            && !matches!(self.mode16, Round16::Explicit(1..=3))
++            && matches!(self.mode16, Round16::Default | Round16::Explicit(0))
 +            && v.sdwa.is_none()
 +        {
 +            return self.packed16_native(inst, op, guard, n);
@@ -1042,10 +1394,10 @@ index a593cfa293a4d1987808a863c844a11d5880cf5e..d28611bc04f67a03575e29a308ea3896
                  };
 diff --git a/crates/larp-shader/src/emit/lower/fp16.rs b/crates/larp-shader/src/emit/lower/fp16.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..93ca2948a250b2e4e62c6e86f3d0c798a5c937f7
+index 0000000000000000000000000000000000000000..3ab950d84f61256eec27634bdfdc68a951f8a5e8
 --- /dev/null
 +++ b/crates/larp-shader/src/emit/lower/fp16.rs
-@@ -0,0 +1,904 @@
+@@ -0,0 +1,1052 @@
 +//! Native SM 6.2 FP16 (`half` / `i16`) lowering helpers and verification
 +//! tests for hardware that supports native 16-bit shader ops.
 +
@@ -1495,7 +1847,7 @@ index 0000000000000000000000000000000000000000..93ca2948a250b2e4e62c6e86f3d0c798
 +        u64::from_le_bytes(sfi0.data.try_into().expect("SFI0 len"))
 +    }
 +
-+    fn device(warp: bool) -> Result<Host, String> {
++    fn device_sm66(warp: bool) -> Result<Host, String> {
 +        let err = |e: windows::core::Error| e.message().to_string();
 +        // SAFETY: plain D3D12/DXGI calls with valid out pointers.
 +        unsafe {
@@ -1530,8 +1882,17 @@ index 0000000000000000000000000000000000000000..93ca2948a250b2e4e62c6e86f3d0c798
 +            if sm.HighestShaderModel.0 < D3D_SHADER_MODEL_6_6.0 {
 +                return Err(format!("SM {:#x} only", sm.HighestShaderModel.0));
 +            }
++            Ok(Host { device })
++        }
++    }
++
++    fn device(warp: bool) -> Result<Host, String> {
++        let host = device_sm66(warp)?;
++        let err = |e: windows::core::Error| e.message().to_string();
++        // SAFETY: plain D3D12 call with valid out pointer.
++        unsafe {
 +            let mut o4 = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
-+            device
++            host.device
 +                .CheckFeatureSupport(
 +                    D3D12_FEATURE_D3D12_OPTIONS4,
 +                    (&raw mut o4).cast(),
@@ -1541,8 +1902,8 @@ index 0000000000000000000000000000000000000000..93ca2948a250b2e4e62c6e86f3d0c798
 +            if !o4.Native16BitShaderOpsSupported.as_bool() {
 +                return Err("Native16BitShaderOpsSupported is false".to_owned());
 +            }
-+            Ok(Host { device })
 +        }
++        Ok(host)
 +    }
 +
 +    fn buffer(
@@ -1773,15 +2134,95 @@ index 0000000000000000000000000000000000000000..93ca2948a250b2e4e62c6e86f3d0c798
 +            }
 +            ran += 1;
 +        }
-+        assert!(ran > 0, "no SM 6.6 + native16 device");
++        if ran == 0 {
++            eprintln!("no SM 6.6 + native16 device; skipped");
++        }
++    }
++
++    fn run_fallback_cases(
++        shader: &HostShader,
++        cases: &[[u32; 4]],
++        mut check: impl FnMut(&str, usize, u32),
++    ) {
++        let _one = super::super::super::host::GPU_TEST_LOCK
++            .lock()
++            .unwrap_or_else(|e| e.into_inner());
++        let mut ran = 0;
++        for (label, warp) in [("hardware", false), ("warp", true)] {
++            let host = match device_sm66(warp) {
++                Ok(host) => host,
++                Err(e) => {
++                    eprintln!("no SM 6.6 {label} device ({e}); skipped");
++                    continue;
++                }
++            };
++            let got = run(&host, shader, cases).unwrap_or_else(|e| panic!("{label}: {e}"));
++            for (idx, &val) in got.iter().enumerate() {
++                check(label, idx, val);
++            }
++            ran += 1;
++        }
++        if ran == 0 {
++            eprintln!("no SM 6.6 device; skipped");
++        }
++    }
++
++    fn scalar_math_words() -> Vec<u32> {
++        let mut words = vec![
++            vop2(0x32, 5, vgpr(1), 2), // v_add_f16 v5, v1, v2 (0x3c03 + 0x4000 = 0x4202 = 3.00390625)
++            vop2(0x35, 6, vgpr(5), 3), // v_mul_f16 v6, v5, v3 (* 0.5h = 1.501953125 = 0x3e01)
++        ];
++        words.extend_from_slice(&vop3(0x34b, 7, vgpr(6), vgpr(2), vgpr(3))); // v_fma_f16 (* 2.0h + 0.5h = 3.50390625 = 0x4301)
++        words.extend_from_slice(&vop3(0x139, 8, vgpr(7), vgpr(1), 0)); // v_max_f16(3.50390625, 1.0029296875) = 0x4301
++        words.extend_from_slice(&vop3(0x13a, 9, vgpr(8), vgpr(4), 0)); // v_min_f16(3.50390625, 4.0) = 0x4301
++        words.push(vop1(0x054, 10, vgpr(9))); // v_rcp_f16(0x4301)
++        words.push(vop1(0x055, 11, vgpr(10))); // v_sqrt_f16
++        words.push(vop1(0x00b, 0, vgpr(11))); // v_cvt_f32_f16 v0, v11
++        words
++    }
++
++    fn cvt_omod_clamp_words() -> Vec<u32> {
++        let mut words = vop3_mod(0x18a, 5, vgpr(1), 0, 0, 0, 0, 1, true).to_vec();
++        words.push(vop1(0x00b, 0, vgpr(5)));
++        words
++    }
++
++    fn packed_chain_words() -> Vec<u32> {
++        [
++            vop3(0x12f, 5, vgpr(1), vgpr(2), 0), // v_cvt_pkrtz_f16_f32 v5, v1, v2
++            vop3p(0x00e, 6, vgpr(5), vgpr(3), vgpr(4), 0, 7), // v_pk_fma_f16 v6, v5, v3, v4
++            vop3p(0x00f, 7, vgpr(6), vgpr(3), 0, 0, 3), // v_pk_add_f16 v7, v6, v3
++            vop3(0x311, 0, vgpr(7), vgpr(5), 0), // v_pack_b32_f16 v0, v7.lo, v5.lo
++        ]
++        .concat()
++    }
++
++    fn fma_mix_cmp_cndmask_words() -> Vec<u32> {
++        let mut words = Vec::new();
++        // v_fma_mixlo_f16 v5, v1(f16), v2(f16), v3(f32): opsel_hi = 0b011 = 3 -> v1.lo * v2.lo + v3(f32)
++        words.extend_from_slice(&vop3p(0x021, 5, vgpr(1), vgpr(2), vgpr(3), 0, 3));
++        // v_fma_mixhi_f16 v5, v1(f16.hi), v2(f16.hi), v3(f32): opsel = 0b011 = 3, opsel_hi = 3
++        words.extend_from_slice(&vop3p(0x022, 5, vgpr(1), vgpr(2), vgpr(3), 3, 3));
++        // v_mov_b32 v6, v5
++        words.push(vop1(0x001, 6, vgpr(5)));
++        // v_cmp_lt_f16 vcc, v6.lo, v6.hi (opsel = 0b010 = 2 for src1.hi)
++        words.extend_from_slice(&vop3p_cmp_lt_f16(0x6A, vgpr(6), vgpr(6), 2));
++        // v_cndmask_b32 v7, v5, v1, vcc
++        words.extend_from_slice(&vop3(0x101, 7, vgpr(5), vgpr(1), 0x6A));
++        // v_cmp_lg_f16 vcc, v7.lo, v7.lo (ordered != -> false)
++        words.extend_from_slice(&vop3(0x0cd, 0x6A, vgpr(7), vgpr(7), 0));
++        // v_cndmask_b32 v0, v7, v6, vcc (picks v7)
++        words.extend_from_slice(&vop3(0x101, 0, vgpr(7), vgpr(6), 0x6A));
++        words
 +    }
 +
 +    #[test]
 +    fn scalar_native_f16_ops_and_signed_zero_validate_and_run() {
 +        // 1) Scalar arithmetic chain: add -> mul -> fma -> max -> min -> rcp -> sqrt -> cvt_f16_f32 (omod=1, clamp) -> cvt_f32_f16.
-+        let mut words = Vec::new();
-+        words.push(vop2(0x32, 5, vgpr(1), 2)); // v_add_f16 v5, v1, v2
-+        words.push(vop2(0x35, 6, vgpr(5), 3)); // v_mul_f16 v6, v5, v3
++        let mut words = vec![
++            vop2(0x32, 5, vgpr(1), 2), // v_add_f16 v5, v1, v2
++            vop2(0x35, 6, vgpr(5), 3), // v_mul_f16 v6, v5, v3
++        ];
 +        words.extend_from_slice(&vop3(0x34b, 7, vgpr(6), vgpr(2), vgpr(3))); // v_fma_f16 v7, v6, v2, v3
 +        words.extend_from_slice(&vop3(0x139, 8, vgpr(7), vgpr(1), 0)); // v_max_f16 v8, v7, v1
 +        words.extend_from_slice(&vop3(0x13a, 9, vgpr(8), vgpr(4), 0)); // v_min_f16 v9, v8, v4
@@ -1794,15 +2235,7 @@ index 0000000000000000000000000000000000000000..93ca2948a250b2e4e62c6e86f3d0c798
 +        assert_ne!(sfi0_flags(&chain.dxil) & 0x4_0000, 0);
 +
 +        // Compute chain with non-zero inputs: separately verify v_cvt_f16_f32(omod=1, clamp) + v_cvt_f32_f16 and arithmetic chain.
-+        let mut math_words = Vec::new();
-+        math_words.push(vop2(0x32, 5, vgpr(1), 2)); // v_add_f16 v5, v1, v2 (0x3c03 + 0x4000 = 0x4202 = 3.00390625)
-+        math_words.push(vop2(0x35, 6, vgpr(5), 3)); // v_mul_f16 v6, v5, v3 (* 0.5h = 1.501953125 = 0x3e01)
-+        math_words.extend_from_slice(&vop3(0x34b, 7, vgpr(6), vgpr(2), vgpr(3))); // v_fma_f16 (* 2.0h + 0.5h = 3.50390625 = 0x4301)
-+        math_words.extend_from_slice(&vop3(0x139, 8, vgpr(7), vgpr(1), 0)); // v_max_f16(3.50390625, 1.0029296875) = 0x4301
-+        math_words.extend_from_slice(&vop3(0x13a, 9, vgpr(8), vgpr(4), 0)); // v_min_f16(3.50390625, 4.0) = 0x4301
-+        math_words.push(vop1(0x054, 10, vgpr(9))); // v_rcp_f16(0x4301)
-+        math_words.push(vop1(0x055, 11, vgpr(10))); // v_sqrt_f16
-+        math_words.push(vop1(0x00b, 0, vgpr(11))); // v_cvt_f32_f16 v0, v11
++        let math_words = scalar_math_words();
 +        let math = with_host_native16(true, || build_cs(&math_words));
 +        assert_ne!(sfi0_flags(&math.dxil) & 0x4_0000, 0);
 +        run_cases(
@@ -1816,9 +2249,7 @@ index 0000000000000000000000000000000000000000..93ca2948a250b2e4e62c6e86f3d0c798
 +        );
 +
 +        // v_cvt_f16_f32 with omod=*2 (1) and clamp -> v_cvt_f32_f16.
-+        let mut cvt_words = Vec::new();
-+        cvt_words.extend_from_slice(&vop3_mod(0x18a, 5, vgpr(1), 0, 0, 0, 0, 1, true));
-+        cvt_words.push(vop1(0x00b, 0, vgpr(5)));
++        let cvt_words = cvt_omod_clamp_words();
 +        let cvt = with_host_native16(true, || build_cs(&cvt_words));
 +        assert_ne!(sfi0_flags(&cvt.dxil) & 0x4_0000, 0);
 +        run_cases(
@@ -1837,6 +2268,8 @@ index 0000000000000000000000000000000000000000..93ca2948a250b2e4e62c6e86f3d0c798
 +        // Signed-zero ordering for v_max_f16 / v_min_f16.
 +        let max_z = with_host_native16(true, || build_cs(&vop3(0x139, 0, vgpr(1), vgpr(2), 0)));
 +        let min_z = with_host_native16(true, || build_cs(&vop3(0x13a, 0, vgpr(1), vgpr(2), 0)));
++        assert_ne!(sfi0_flags(&max_z.dxil) & 0x4_0000, 0);
++        assert_ne!(sfi0_flags(&min_z.dxil) & 0x4_0000, 0);
 +        run_cases(&max_z, &[[0x8000, 0x0000, 0, 0]], |label, _, got| {
 +            assert_eq!(got & 0xFFFF, 0x0000, "{label}: max(-0.0h, +0.0h) must be +0.0h");
 +        });
@@ -1847,12 +2280,7 @@ index 0000000000000000000000000000000000000000..93ca2948a250b2e4e62c6e86f3d0c798
 +
 +    #[test]
 +    fn packed_native_f16_chain_validates_and_runs() {
-+        let mut words = Vec::new();
-+        words.extend_from_slice(&vop3(0x12f, 5, vgpr(1), vgpr(2), 0)); // v_cvt_pkrtz_f16_f32 v5, v1, v2
-+        words.extend_from_slice(&vop3p(0x00e, 6, vgpr(5), vgpr(3), vgpr(4), 0, 7)); // v_pk_fma_f16 v6, v5, v3, v4
-+        words.extend_from_slice(&vop3p(0x00f, 7, vgpr(6), vgpr(3), 0, 0, 3)); // v_pk_add_f16 v7, v6, v3
-+        words.extend_from_slice(&vop3(0x311, 0, vgpr(7), vgpr(5), 0)); // v_pack_b32_f16 v0, v7.lo, v5.lo
-+
++        let words = packed_chain_words();
 +        let sh = with_host_native16(true, || build_cs(&words));
 +        assert_ne!(sfi0_flags(&sh.dxil) & 0x4_0000, 0);
 +        // v1=1.0, v2=2.0 -> v5=(1.0h, 2.0h)
@@ -1871,22 +2299,7 @@ index 0000000000000000000000000000000000000000..93ca2948a250b2e4e62c6e86f3d0c798
 +
 +    #[test]
 +    fn fma_mix_cmp_mov_and_cndmask_native_f16_validate_and_run() {
-+        let mut words = Vec::new();
-+        // v_fma_mixlo_f16 v5, v1(f16), v2(f16), v3(f32): opsel_hi = 0b011 = 3 -> v1.lo * v2.lo + v3(f32)
-+        words.extend_from_slice(&vop3p(0x021, 5, vgpr(1), vgpr(2), vgpr(3), 0, 3));
-+        // v_fma_mixhi_f16 v5, v1(f16.hi), v2(f16.hi), v3(f32): opsel = 0b011 = 3, opsel_hi = 3
-+        words.extend_from_slice(&vop3p(0x022, 5, vgpr(1), vgpr(2), vgpr(3), 3, 3));
-+        // v_mov_b32 v6, v5
-+        words.push(vop1(0x001, 6, vgpr(5)));
-+        // v_cmp_lt_f16 vcc, v6.lo, v6.hi (opsel = 0b010 = 2 for src1.hi)
-+        words.extend_from_slice(&vop3p_cmp_lt_f16(0x6A, vgpr(6), vgpr(6), 2));
-+        // v_cndmask_b32 v7, v5, v1, vcc
-+        words.extend_from_slice(&vop3(0x101, 7, vgpr(5), vgpr(1), 0x6A));
-+        // v_cmp_lg_f16 vcc, v7.lo, v7.lo (ordered != -> false)
-+        words.extend_from_slice(&vop3(0x0cd, 0x6A, vgpr(7), vgpr(7), 0));
-+        // v_cndmask_b32 v0, v7, v6, vcc (picks v7)
-+        words.extend_from_slice(&vop3(0x101, 0, vgpr(7), vgpr(6), 0x6A));
-+
++        let words = fma_mix_cmp_cndmask_words();
 +        let sh = with_host_native16(true, || build_cs(&words));
 +        assert_ne!(sfi0_flags(&sh.dxil) & 0x4_0000, 0);
 +        // v1 = (1.0h, 2.0h) = 0x4000_3c00, v2 = (2.0h, 3.0h) = 0x4200_4000, v3 = 0.5f32
@@ -1941,6 +2354,25 @@ index 0000000000000000000000000000000000000000..93ca2948a250b2e4e62c6e86f3d0c798
 +    }
 +
 +    #[test]
++    fn unknown_round16_join_falls_back_non_native() {
++        // Two-arm conditional join: taken arm stays Round16::Default, fallthrough arm sets
++        // MODE bits 3:2 to RTZ (3), so the join block enters with Round16::Unknown.
++        let pk_add = vop3p(0x00f, 0, vgpr(6), vgpr(3), 0, 0, 3);
++        let words = [
++            0xBF00_0000 | 0x06 << 16 | 128 << 8, // s_cmp_eq_u32 s0, 0
++            0xBF80_0000 | 4 << 16 | 2,           // s_cbranch_scc0 +2 (skip RTZ setreg)
++            S_SETREG_IMM32_MODE_R2,
++            3,
++            vop1(0x00a, 5, vgpr(1)),             // v_cvt_f16_f32 v5, v1
++            vop2(0x32, 6, vgpr(5), 2),           // v_add_f16 v6, v5, v2
++            pk_add[0],                           // v_pk_add_f16 v0, v6, v3
++            pk_add[1],
++        ];
++        let sh = with_host_native16(true, || build_cs(&words));
++        assert_eq!(sfi0_flags(&sh.dxil) & 0x4_0000, 0);
++    }
++
++    #[test]
 +    fn disabled_host_native16_emits_no_16bit_flag() {
 +        let words = [
 +            vop2(0x32, 5, vgpr(1), 2),
@@ -1948,6 +2380,74 @@ index 0000000000000000000000000000000000000000..93ca2948a250b2e4e62c6e86f3d0c798
 +        ];
 +        let sh = with_host_native16(false, || build_cs(&words));
 +        assert_eq!(sfi0_flags(&sh.dxil) & 0x4_0000, 0);
++    }
++
++    #[test]
++    fn disabled_host_native16_fallback_runs_and_matches_expected() {
++        let math_words = scalar_math_words();
++        let math = with_host_native16(false, || build_cs(&math_words));
++        assert_eq!(sfi0_flags(&math.dxil) & 0x4_0000, 0);
++        run_fallback_cases(
++            &math,
++            &[[0x3c03, 0x4000, 0x3800, 0x4400]],
++            |label, _, got| {
++                let f = f32::from_bits(got);
++                let want = (1.0f32 / (3.5f32 + 1.0f32 / 256.0f32)).sqrt();
++                assert!(
++                    (f - want).abs() < 2e-3,
++                    "{label}: fallback scalar math chain gave {f}, want {want}"
++                );
++            },
++        );
++
++        let cvt_words = cvt_omod_clamp_words();
++        let cvt = with_host_native16(false, || build_cs(&cvt_words));
++        assert_eq!(sfi0_flags(&cvt.dxil) & 0x4_0000, 0);
++        run_fallback_cases(
++            &cvt,
++            &[
++                [0.25f32.to_bits(), 0, 0, 0],
++                [0.75f32.to_bits(), 0, 0, 0],
++                [(-0.5f32).to_bits(), 0, 0, 0],
++            ],
++            |label, idx, got| {
++                let want = [0.5f32, 1.0f32, 0.0f32][idx].to_bits();
++                assert_eq!(got, want, "{label}: fallback v_cvt_f16_f32 omod+clamp case {idx}");
++            },
++        );
++
++        let max_z = with_host_native16(false, || build_cs(&vop3(0x139, 0, vgpr(1), vgpr(2), 0)));
++        let min_z = with_host_native16(false, || build_cs(&vop3(0x13a, 0, vgpr(1), vgpr(2), 0)));
++        assert_eq!(sfi0_flags(&max_z.dxil) & 0x4_0000, 0);
++        assert_eq!(sfi0_flags(&min_z.dxil) & 0x4_0000, 0);
++        run_fallback_cases(&max_z, &[[0x8000, 0x0000, 0, 0]], |label, _, got| {
++            assert_eq!(got & 0xFFFF, 0x0000, "{label}: fallback max(-0.0h, +0.0h) must be +0.0h");
++        });
++        run_fallback_cases(&min_z, &[[0x8000, 0x0000, 0, 0]], |label, _, got| {
++            assert_eq!(got & 0xFFFF, 0x8000, "{label}: fallback min(-0.0h, +0.0h) must be -0.0h");
++        });
++
++        let packed_words = packed_chain_words();
++        let packed = with_host_native16(false, || build_cs(&packed_words));
++        assert_eq!(sfi0_flags(&packed.dxil) & 0x4_0000, 0);
++        run_fallback_cases(
++            &packed,
++            &[[1.0f32.to_bits(), 2.0f32.to_bits(), 0x4200_4000, 0x3c00_3800]],
++            |label, _, got| {
++                assert_eq!(got, 0x3c00_4480, "{label}: fallback packed f16 chain");
++            },
++        );
++
++        let mix_words = fma_mix_cmp_cndmask_words();
++        let mix = with_host_native16(false, || build_cs(&mix_words));
++        assert_eq!(sfi0_flags(&mix.dxil) & 0x4_0000, 0);
++        run_fallback_cases(
++            &mix,
++            &[[0x4000_3c00, 0x4200_4000, 0.5f32.to_bits(), 0]],
++            |label, _, got| {
++                assert_eq!(got, 0x4000_3c00, "{label}: fallback mix + cmp + mov + cndmask");
++            },
++        );
 +    }
 +}
 diff --git a/crates/larp-shader/src/emit/mod.rs b/crates/larp-shader/src/emit/mod.rs

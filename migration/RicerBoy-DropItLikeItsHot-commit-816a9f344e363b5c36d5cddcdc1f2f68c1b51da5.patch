@@ -1,0 +1,1942 @@
+diff --git a/crates/larp-gpu/src/cpus.rs b/crates/larp-gpu/src/cpus.rs
+index 247632ba9c2623ceb9ab1c6ed13da789cbc12e64..94d085f9ef8bfed076539fff1b9cfb1c6fce1704 100644
+--- a/crates/larp-gpu/src/cpus.rs
++++ b/crates/larp-gpu/src/cpus.rs
+@@ -269,6 +269,114 @@ fn line() -> String {
+     )
+ }
+ 
++/// The slow cores of `cores` (every efficiency class but the fastest) within
++/// `allowed`; `None` where all are of one class or that leaves none or all.
++fn slow_of(cores: &[(u8, u64)], allowed: u64) -> Option<u64> {
++    let fastest = cores.iter().map(|c| c.0).max()?;
++    let slow = cores.iter().filter(|c| c.0 != fastest).fold(0u64, |all, c| all | c.1) & allowed;
++    (slow != 0 && slow != allowed).then_some(slow)
++}
++
++/// A hybrid PC's slow cores (E-cores) within the process's processors, as a
++/// mask; `None` on a PC whose cores are all of one class.
++pub fn slow_cores() -> Option<usize> {
++    static SLOW: OnceLock<Option<usize>> = OnceLock::new();
++    *SLOW.get_or_init(|| {
++        let allowed = process_mask().0 as u64;
++        slow_of(&system_cores()?, if allowed == 0 { u64::MAX } else { allowed }).map(|m| m as usize)
++    })
++}
++
++/// `LARP_BULK_CORES` (ported from GIMZZY's larp fork, off unless set): the
++/// layer's bulk workers (pipeline makers, the blob writer, storage decode)
++/// kept off a hybrid PC's fast cores. `report`: the mask is said, nothing
++/// bound; `1`: each worker binds itself to [`slow_cores`] as it starts;
++/// `after_warm`: as `1` once the pipeline warm at the menu is over
++/// ([`WARM_OVER`]). A PC whose cores are all alike binds nothing.
++#[derive(Clone, Copy, PartialEq, Debug)]
++pub enum BulkMode {
++    Off,
++    Report,
++    On,
++    AfterWarm,
++}
++
++pub fn bulk_mode() -> BulkMode {
++    static MODE: OnceLock<BulkMode> = OnceLock::new();
++    *MODE.get_or_init(|| match std::env::var("LARP_BULK_CORES").as_deref().map(str::trim) {
++        Err(_) | Ok("") | Ok("0") => BulkMode::Off,
++        Ok("report") => BulkMode::Report,
++        Ok("1") => BulkMode::On,
++        Ok("after_warm") => BulkMode::AfterWarm,
++        Ok(other) => {
++            tracing::warn!("bulk cores: LARP_BULK_CORES={other} is none of report, 1 and after_warm; off");
++            BulkMode::Off
++        }
++    })
++}
++
++/// The pipeline warm at the menu is over (set where the title gets its input).
++pub static WARM_OVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++/// Says a bulk pool's start once: its threads and the mask its workers bind to.
++pub fn bulk_pool(pool: &'static str, threads: usize) {
++    let mode = bulk_mode();
++    if mode == BulkMode::Off {
++        return;
++    }
++    match slow_cores() {
++        Some(mask) => tracing::info!(
++            pool,
++            threads,
++            mode = ?mode,
++            mask = format_args!("{mask:#x}"),
++            "bulk cores (LARP_BULK_CORES): this pool's workers {} to the slow cores",
++            if mode == BulkMode::Report { "would be bound (report: nothing bound)" } else { "are bound" }
++        ),
++        None => tracing::info!(
++            pool,
++            threads,
++            mode = ?mode,
++            "bulk cores (LARP_BULK_CORES): the PC has no slow cores apart from its fast ones (not hybrid); nothing is bound"
++        ),
++    }
++}
++
++/// Binds the calling bulk worker to [`slow_cores`] by [`bulk_mode`]: called
++/// as it starts and before each job (one thread-local load once settled), so
++/// `after_warm` binds it at its first job after the warm.
++pub fn bulk_thread(pool: &'static str) {
++    use std::sync::atomic::Ordering::Relaxed;
++    thread_local! {
++        static DONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++    }
++    if DONE.get() {
++        return;
++    }
++    let mode = bulk_mode();
++    let Some(mask) = slow_cores().filter(|_| matches!(mode, BulkMode::On | BulkMode::AfterWarm)) else {
++        DONE.set(true);
++        return;
++    };
++    if mode == BulkMode::AfterWarm && !WARM_OVER.load(Relaxed) {
++        return;
++    }
++    DONE.set(true);
++    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadAffinityMask};
++    // SAFETY: the calling thread's pseudo handle and a mask within the process's.
++    let before = unsafe { SetThreadAffinityMask(GetCurrentThread(), mask) };
++    static SAID: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
++    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
++    if !said.contains(&pool) {
++        said.push(pool);
++        if before == 0 {
++            tracing::warn!(pool, error = %std::io::Error::last_os_error(), "bulk cores: the host refused to bind a worker");
++        } else {
++            tracing::info!(pool, now = format_args!("{mask:#x}"), "bulk cores: this pool's workers are bound to the slow cores");
++        }
++    }
++}
++
+ /// Each core's efficiency class and processors (group 0), from
+ /// `GetLogicalProcessorInformationEx`; `None` where the system does not say
+ /// or has more than one processor group.
+@@ -337,6 +445,18 @@ fn parse_cores(buf: &[u8]) -> Option<Vec<(u8, u64)>> {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn slow_cores_are_the_slower_classes_within_the_mask() {
++        // 2 P-cores with SMT (class 1), 4 E-cores (class 0).
++        let hybrid = [(1, 0b11), (1, 0b1100), (0, 1 << 4), (0, 1 << 5), (0, 1 << 6), (0, 1 << 7)];
++        assert_eq!(slow_of(&hybrid, 0xff), Some(0xf0));
++        assert_eq!(slow_of(&hybrid, 0x3f), Some(0x30));
++        // All alike, or nothing slow left within the mask, or nothing fast.
++        assert_eq!(slow_of(&[(0, 0b11), (0, 0b1100)], 0xf), None);
++        assert_eq!(slow_of(&hybrid, 0x0f), None);
++        assert_eq!(slow_of(&hybrid, 0xf0), None);
++    }
++
+     #[test]
+     fn counts_the_mask() {
+         assert_eq!(in_mask(Some(0xffff), 16), 16);
+diff --git a/crates/larp-gpu/src/pipeline/blobs.rs b/crates/larp-gpu/src/pipeline/blobs.rs
+index 37d0bd6de9ce8695e9feb81dc16845ea7128da75..9faf40e9031e59886efa72620fd8b537f183e7cf 100644
+--- a/crates/larp-gpu/src/pipeline/blobs.rs
++++ b/crates/larp-gpu/src/pipeline/blobs.rs
+@@ -688,7 +688,10 @@ fn send(job: Job) -> bool {
+                 use windows::Win32::System::Threading::*;
+                 let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+             }
++            // `LARP_BULK_CORES`: off a hybrid PC's fast cores.
++            crate::cpus::bulk_pool("pipeline blob writer", 1);
+             for job in jobs {
++                crate::cpus::bulk_thread("pipeline blob writer");
+                 match job {
+                     Job::Entry { dir, pending, name, blob, replace } => {
+                         write(&dir, &name, &blob, replace);
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+index 2cfd00fd2d09b32bcdaeaae5224f23503cb44ab9..afe8ff6e8c4831a353db204946cf3790785ae048 100644
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -1136,6 +1136,7 @@ fn progress() {
+                 let since = *empty_since.get_or_insert_with(Instant::now);
+                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
+                     HOLD.store(false, Ordering::Relaxed);
++                    crate::cpus::WARM_OVER.store(true, Ordering::Relaxed);
+                     tracing::info!(made, "pipelines: every queued one is made, the title gets its input");
+                     if std::env::var_os("LARP_PRELOAD").is_some_and(|v| v != "0") {
+                         preload_done(made);
+@@ -1405,6 +1406,7 @@ fn workers() -> bool {
+     *RUNNING.get_or_init(|| {
+         let mut running = false;
+         let workers = worker_count();
++        crate::cpus::bulk_pool("pipeline makers", workers);
+         for i in 0..workers {
+             let mut builder = std::thread::Builder::new().name(format!("larp-pipelines-{i}"));
+             if let Some(stack) = worker_stack() {
+@@ -1417,9 +1419,12 @@ fn workers() -> bool {
+                         use windows::Win32::System::Threading::*;
+                         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                     }
++                    // `LARP_BULK_CORES`: off a hybrid PC's fast cores.
++                    crate::cpus::bulk_thread("pipeline makers");
+                     loop {
+                         let asked = Instant::now();
+                         let p = next();
++                        crate::cpus::bulk_thread("pipeline makers");
+                         let began = Instant::now();
+                         BUSY.fetch_add(1, Ordering::Relaxed);
+                         p.make();
+diff --git a/crates/larp-hle/src/modules/dstorage.rs b/crates/larp-hle/src/modules/dstorage.rs
+index 3464a9a0e3dd8ec881aaa5234abdd3f9f32798ce..6db6c9af26d9729dc135dc678d192dabb9316a64 100644
+--- a/crates/larp-hle/src/modules/dstorage.rs
++++ b/crates/larp-hle/src/modules/dstorage.rs
+@@ -463,6 +463,7 @@ fn scheduler() -> Option<&'static Scheduler> {
+             })
+             .count();
+         tracing::debug!(workers = started, "dstorage: workers");
++        larp_gpu::cpus::bulk_pool("dstorage", started); // `LARP_BULK_CORES`
+         #[cfg(feature = "diagnostics")]
+         larp_gpu::on_report(stats::report);
+     });
+@@ -496,6 +497,8 @@ fn depth_now() -> (usize, usize) {
+ 
+ /// A worker: runs the next read of the most deserving queue.
+ fn work(scheduler: &'static Scheduler) {
++    // `LARP_BULK_CORES`: off a hybrid PC's fast cores (`after_warm`: at the first job after the warm).
++    larp_gpu::cpus::bulk_thread("dstorage");
+     let mut lanes = scheduler.lock();
+     loop {
+         let Some(mut job) = lanes.start() else {
+@@ -503,6 +506,7 @@ fn work(scheduler: &'static Scheduler) {
+             continue;
+         };
+         drop(lanes);
++        larp_gpu::cpus::bulk_thread("dstorage");
+         stats::started(job.queued);
+         let result = execute(&job.request, job.into.as_ref());
+         // A read into a mip handle's transient buffer: its bytes are in
+diff --git a/crates/larp-hle/src/modules/placement.rs b/crates/larp-hle/src/modules/placement.rs
+index 76d6a1c2a7055a5cf44131ee09033e788119be49..8563925d747a8384050281e9b7ec6d4a81090d8c 100644
+--- a/crates/larp-hle/src/modules/placement.rs
++++ b/crates/larp-hle/src/modules/placement.rs
+@@ -50,6 +50,11 @@
+ //!   traces.) A host that cannot give each console processor
+ //!   a core of its own gets no placement.
+ //! - `free`: nothing is bound and no mask is passed on.
++//!
++//! From GIMZZY's larp fork v3.0.0 (GPL-3.0-or-later), each off unless set:
++//! `LARP_RECORD_SIDE` ([`recordside`]), `LARP_PRIORITY_BOOST`
++//! ([`SetProcessPriorityBoost`]), `LARP_DENORMALS` ([`console_float_mode`]);
++//! `LARP_BULK_CORES` is `larp_gpu::cpus::bulk_thread`.
+ #![allow(non_snake_case)]
+ // Title code calls this through its import table, passing pointers the real
+ // API would trust.
+@@ -63,6 +68,10 @@ use std::sync::{Mutex, OnceLock};
+ use crate::modules::files::host;
+ use crate::{HleModule, hle_export};
+ 
++// `LARP_RECORD_SIDE`: the recording side's priority and processors.
++#[path = "recordside.rs"]
++mod recordside;
++
+ /// `GROUP_AFFINITY`.
+ #[repr(C)]
+ #[derive(Clone, Copy)]
+@@ -233,7 +242,12 @@ pub fn start() {
+         larp_gpu::on_frame_thread(frame_thread);
+         #[cfg(feature = "diagnostics")]
+         larp_gpu::on_report(report);
++    } else if recordside::on() {
++        // (Sorted and counted; nothing is bound.)
++        larp_gpu::on_frame_thread(frame_thread);
+     }
++    recordside::start();
++    boost_start();
+ }
+ 
+ /// The processors the title's threads and the layer's frame threads are
+@@ -276,31 +290,53 @@ fn chosen() -> Option<usize> {
+     Some(wanted as usize)
+ }
+ 
+-/// Whose a bound thread is.
++/// Whose a bound thread is: the title's, the layer's frame threads, or (a
++/// third side) either's bound by class under `LARP_RECORD_SIDE=1`'s
++/// reserve ([`recordside`]).
+ #[derive(Clone, Copy)]
+ enum Side {
+     Title,
+     Layer,
++    Record,
+ }
+ 
+-/// Threads bound so far: the title's, the layer's frame threads; and binds
+-/// the host refused.
+-static BOUND_THREADS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
++/// Threads bound so far: the title's, the layer's frame threads, those
++/// bound by class (the record side's reserve); and binds the host refused.
++static BOUND_THREADS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+ 
+ /// Binds `thread` to [`bound_to`]'s processors, if any.
+ fn bind(thread: *mut c_void, side: Side) {
+     let Some(mask) = bound_to() else { return };
++    bind_mask(thread, side, mask);
++}
++
++/// Binds `thread` to `mask`; false where the host refused.
++fn bind_mask(thread: *mut c_void, side: Side, mask: usize) -> bool {
+     let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
+     if set(thread, mask) == 0 {
+-        if BOUND_THREADS[2].fetch_add(1, Relaxed) == 0 {
++        if BOUND_THREADS[3].fetch_add(1, Relaxed) == 0 {
+             tracing::warn!(
+                 error = %std::io::Error::last_os_error(),
+                 "thread placement: the host refused to bind a thread; it runs on all of the process's processors"
+             );
+         }
+-        return;
++        return false;
+     }
+     BOUND_THREADS[side as usize].fetch_add(1, Relaxed);
++    true
++}
++
++/// Binds `thread` of `class` where `LARP_RECORD_SIDE=1`'s reserve puts it,
++/// or, where that does not move it, as [`bind`] does for `side`.
++fn bind_class(thread: *mut c_void, side: Side, class: recordside::Class) {
++    match recordside::live_mask(class) {
++        Some(mask) => {
++            if !bind_mask(thread, Side::Record, mask) {
++                recordside::bind_refused();
++            }
++        }
++        None => bind(thread, side),
++    }
+ }
+ 
+ fn current_thread() -> *mut c_void {
+@@ -308,33 +344,120 @@ fn current_thread() -> *mut c_void {
+ }
+ 
+ /// Binds the calling thread, one that runs title code, where the title's
+-/// threads run (the module's text). Called first by such a thread.
++/// threads run (the module's text), and gives it the console's floating
++/// point mode ([`console_float_mode`]). Called first by such a thread.
+ pub fn title_thread() {
++    console_float_mode();
++    if recordside::on() {
++        // (The first is the title's main thread.)
++        recordside::register(current_thread(), recordside::title_thread_class(), 0, false);
++    }
+     bind(current_thread(), Side::Title);
+ }
+ 
++/// MXCSR's flush-to-zero (results) and denormals-are-zero (inputs) bits.
++const FTZ_DAZ: u32 = 0x8000 | 0x0040;
++
++/// Whether title threads get [`FTZ_DAZ`] (`LARP_DENORMALS`, ported from
++/// GIMZZY's fork, where it is on by default): `flush` (or `1`) turns it on;
++/// unset, `keep` or `0` leave the host's mode (off).
++fn flush_denormals() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        let flush = std::env::var("LARP_DENORMALS")
++            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "flush" | "1" | "on"));
++        if flush {
++            tracing::info!("title threads: denormal floats flushed to zero as on the console (LARP_DENORMALS=flush)");
++        }
++        flush
++    })
++}
++
++/// Sets flush-to-zero and denormals-are-zero on the calling thread, as the
++/// console runs title code. A Windows thread starts with both off, and the
++/// title's audio (reverb tails, filters and voices fading out) then decays
++/// into denormal floats, which the processor handles 10 to 100 times
++/// slower: the more tails a session has left decaying, the more CPU the
++/// mixer needs, until it misses its 5 ms blocks and the sound crackles
++/// (after 20 to 30 minutes of play, the CPU time rising all the while).
++pub fn console_float_mode() {
++    if flush_denormals() {
++        set_ftz_daz();
++    }
++}
++
++/// [`FTZ_DAZ`] on for the calling thread.
++fn set_ftz_daz() {
++    #[cfg(target_arch = "x86_64")]
++    {
++        let mut csr = 0u32;
++        // SAFETY: reads and writes this thread's SSE control word; only the
++        // two denormal bits change.
++        unsafe {
++            std::arch::asm!("stmxcsr [{}]", in(reg) &raw mut csr, options(nostack));
++            csr |= FTZ_DAZ;
++            std::arch::asm!("ldmxcsr [{}]", in(reg) &raw const csr, options(nostack));
++        }
++    }
++}
++
++/// A title thread's start routine and its parameter, for [`title_start`].
++struct Start {
++    start: extern "system" fn(*mut c_void) -> u32,
++    parameter: *mut c_void,
++}
++
++/// Where a title image's new thread starts: the console's floating point
++/// mode first, then the title's own start routine.
++extern "system" fn title_start(start: *mut c_void) -> u32 {
++    // SAFETY: made by `CreateThread` below with `Box::into_raw`, for this
++    // thread alone.
++    let Start { start, parameter } = *unsafe { Box::from_raw(start.cast::<Start>()) };
++    console_float_mode();
++    start(parameter)
++}
++
+ /// [`title_thread`] for a thread of the layer's that does a frame's work
+ /// (`larp_gpu::on_frame_thread`).
+ fn frame_thread() {
++    if recordside::on() {
++        let class = recordside::frame_thread_class();
++        recordside::register(current_thread(), class, 0, false);
++        bind_class(current_thread(), Side::Layer, class);
++        return;
++    }
+     bind(current_thread(), Side::Layer);
+ }
+ 
++/// The processors `LARP_RECORD_SIDE=1`'s reserve keeps for the record side,
++/// while it is live (the XMA decoder's line in `audio` says how often the
++/// decoder ran on them); `None` otherwise.
++pub fn record_reserve_mask() -> Option<usize> {
++    recordside::live_mask(recordside::Class::Render)
++}
++
++/// A hybrid host's slow cores within the process's processors
++/// (`larp_gpu::cpus::slow_cores`; `LARP_BULK_CORES` binds the bulk workers there).
++fn slow_cores() -> Option<usize> {
++    larp_gpu::cpus::slow_cores()
++}
++
+ /// The report's line, when threads were bound since the last one.
+ #[cfg(feature = "diagnostics")]
+ fn report() {
+-    static SAID: Mutex<[u64; 3]> = Mutex::new([0; 3]);
+-    let now: [u64; 3] = std::array::from_fn(|i| BOUND_THREADS[i].load(Relaxed));
++    static SAID: Mutex<[u64; 4]> = Mutex::new([0; 4]);
++    let now: [u64; 4] = std::array::from_fn(|i| BOUND_THREADS[i].load(Relaxed));
+     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+     if *said == now {
+         return;
+     }
+     *said = now;
+     tracing::debug!(
+-        "thread placement: bound to the better cores so far: {} title threads, {} of the layer's frame threads; \
+-         {} binds refused",
++        "thread placement: bound so far: {} title threads, {} frame threads, {} by class; {} binds refused",
+         now[0],
+         now[1],
+-        now[2]
++        now[2],
++        now[3]
+     );
+ }
+ 
+@@ -353,14 +476,43 @@ pub extern "system" fn CreateThread(
+     id: *mut u32,
+ ) -> *mut c_void {
+     let create = host!("kernel32.dll", "CreateThread": extern "system" fn(*const c_void, usize, *const c_void, *mut c_void, u32, *mut u32) -> *mut c_void);
+-    if bound_to().is_none() {
+-        return create(attributes, stack, start, parameter, flags, id);
++    let original = (start as usize, parameter as usize);
++    let sorted = recordside::on();
++    // The title's start routine behind ours, which sets the console's
++    // floating point mode first ([`title_start`]).
++    let (start, parameter, wrapped) = if !start.is_null() && flush_denormals() {
++        // SAFETY: the title passes a thread start routine.
++        let routine = unsafe { std::mem::transmute::<*const c_void, extern "system" fn(*mut c_void) -> u32>(start) };
++        let wrapped = Box::into_raw(Box::new(Start { start: routine, parameter }));
++        (title_start as *const c_void, wrapped.cast::<c_void>(), Some(wrapped))
++    } else {
++        (start, parameter, None)
++    };
++    let free_if_not_made = |thread: *mut c_void| {
++        if thread.is_null()
++            && let Some(wrapped) = wrapped
++        {
++            // SAFETY: no thread was made to take it.
++            drop(unsafe { Box::from_raw(wrapped) });
++        }
++        thread
++    };
++    if bound_to().is_none() && !sorted {
++        return free_if_not_made(create(attributes, stack, start, parameter, flags, id));
+     }
+-    let thread = create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, id);
++    let thread = free_if_not_made(create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, id));
+     if thread.is_null() {
+         return thread;
+     }
+-    bind(thread, Side::Title);
++    if sorted {
++        // (Before it runs: its priority under `1` too.)
++        let (class, detail) = recordside::title_class(original.0, original.1);
++        recordside::register(thread, class, detail, true);
++        recordside::created(thread, class);
++        bind_class(thread, Side::Title, class);
++    } else {
++        bind(thread, Side::Title);
++    }
+     if flags & CREATE_SUSPENDED == 0 {
+         host!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32)(thread);
+     }
+@@ -372,6 +524,9 @@ pub extern "system" fn CreateThread(
+ /// better cores); in the other modes the host's call as it is.
+ pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -> usize {
+     static SAID: std::sync::Once = std::sync::Once::new();
++    if recordside::on() {
++        recordside::title_affinity(thread);
++    }
+     match bound_to() {
+         Some(bound) => {
+             SAID.call_once(|| {
+@@ -471,6 +626,9 @@ pub extern "system" fn SetThreadGroupAffinity(
+     previous: *mut GroupAffinity,
+ ) -> i32 {
+     let set = host!("kernel32.dll", "SetThreadGroupAffinity": extern "system" fn(*mut c_void, *const GroupAffinity, *mut GroupAffinity) -> i32);
++    if recordside::on() {
++        recordside::title_affinity(thread);
++    }
+     if affinity.is_null() {
+         return set(thread, affinity, previous);
+     }
+@@ -499,6 +657,173 @@ pub extern "system" fn SetThreadGroupAffinity(
+     }
+ }
+ 
++/// A title image's priority for a thread: the host's call as it is, unless
++/// `LARP_RECORD_SIDE` is set, which counts it by the thread's class and,
++/// under `1`'s `priority`, holds the render and recording threads at their
++/// mapped level ([`recordside`]).
++pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
++    if !recordside::on() {
++        return host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32)(thread, priority);
++    }
++    recordside::title_priority(thread, priority)
++}
++
++/// What `LARP_PRIORITY_BOOST` asks for about the title's
++/// `SetProcessPriorityBoost` (the title turns the host's wake boost off for
++/// the whole process at its start, 0x1421b5cf7, so the layer's threads lose
++/// it too): unset/`0`, passed on as asked; `report`, counted and said, passed
++/// on as asked; `keep`, a call asking to turn the boost off is answered done
++/// and not passed on (counted), so the boost stays on as on any Windows
++/// process; a call asking it on is passed on.
++#[derive(Clone, Copy, PartialEq)]
++enum Boost {
++    Off,
++    Report,
++    Keep,
++}
++
++fn boost_mode() -> Boost {
++    static MODE: OnceLock<Boost> = OnceLock::new();
++    *MODE.get_or_init(|| match std::env::var("LARP_PRIORITY_BOOST").as_deref().map(str::trim) {
++        Err(_) | Ok("") | Ok("0") => Boost::Off,
++        Ok("report") => Boost::Report,
++        Ok("keep") => Boost::Keep,
++        Ok(other) => {
++            tracing::warn!("priority boost: LARP_PRIORITY_BOOST={other} is neither report nor keep; off");
++            Boost::Off
++        }
++    })
++}
++
++fn boost_text() -> &'static str {
++    match boost_mode() {
++        Boost::Off => "unset",
++        Boost::Report => "report",
++        Boost::Keep => "keep",
++    }
++}
++
++/// The title's `SetProcessPriorityBoost` calls: all, those asking the boost
++/// off, those not passed on.
++static BOOST_CALLS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
++/// What the title last asked: 0 nothing, 1 the boost on, 2 off.
++static BOOST_ASKED: AtomicU64 = AtomicU64::new(0);
++
++/// Whether the title's calls, as the layer passes them on, leave the
++/// process's boost off (the record-side cycle's arms other than boost
++/// restore this).
++fn boost_disabled_as_passed() -> bool {
++    BOOST_ASKED.load(Relaxed) == 2 && boost_mode() != Boost::Keep
++}
++
++/// Sets this process's wake boost off (`disable` 1) or on (0) with the host's
++/// call on the layer's own process handle; whether it was taken (read back).
++fn set_boost(disable: i32) -> bool {
++    let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
++    let set = host!("kernel32.dll", "SetProcessPriorityBoost": extern "system" fn(*mut c_void, i32) -> i32);
++    set(process, disable) != 0 && boost_now() == Some(disable != 0)
++}
++
++/// Whether this process's wake boost is off now (`None`: not told).
++fn boost_now() -> Option<bool> {
++    let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
++    let get = host!("kernel32.dll", "GetProcessPriorityBoost": extern "system" fn(*mut c_void, *mut i32) -> i32);
++    let mut disabled = 0i32;
++    (get(process, &mut disabled) != 0).then_some(disabled != 0)
++}
++
++fn boost_now_text() -> &'static str {
++    match boost_now() {
++        Some(true) => "off",
++        Some(false) => "on",
++        None => "not told",
++    }
++}
++
++/// The title's `SetProcessPriorityBoost` ([`Boost`]; under the record-side
++/// cycle's boost arm a call asking the boost off is held as under `keep`).
++pub extern "system" fn SetProcessPriorityBoost(process: *mut c_void, disable: i32) -> i32 {
++    let set = host!("kernel32.dll", "SetProcessPriorityBoost": extern "system" fn(*mut c_void, i32) -> i32);
++    let mode = boost_mode();
++    if mode == Boost::Off && !recordside::boost_cycle() {
++        return set(process, disable);
++    }
++    BOOST_CALLS[0].fetch_add(1, Relaxed);
++    if disable != 0 {
++        BOOST_CALLS[1].fetch_add(1, Relaxed);
++    }
++    BOOST_ASKED.store(if disable != 0 { 2 } else { 1 }, Relaxed);
++    let own = {
++        let id = host!("kernel32.dll", "GetProcessId": extern "system" fn(*mut c_void) -> u32)(process);
++        id != 0 && id == host!("kernel32.dll", "GetCurrentProcessId": extern "system" fn() -> u32)()
++    };
++    let arm = recordside::boost_arm_now();
++    if disable != 0 && (mode == Boost::Keep || arm) {
++        BOOST_CALLS[2].fetch_add(1, Relaxed);
++        if arm {
++            recordside::boost_call_held();
++        }
++        tracing::info!(
++            disable,
++            own_process = own,
++            calls = BOOST_CALLS[0].load(Relaxed),
++            boost_now = boost_now_text(),
++            "priority boost (LARP_PRIORITY_BOOST={}{}): the title's SetProcessPriorityBoost asks the wake boost off; \
++             answered done, not passed on",
++            boost_text(),
++            if arm { ", the record-side cycle's boost arm" } else { "" }
++        );
++        return 1;
++    }
++    let done = set(process, disable);
++    tracing::info!(
++        disable,
++        own_process = own,
++        done,
++        calls = BOOST_CALLS[0].load(Relaxed),
++        boost_now = boost_now_text(),
++        "priority boost (LARP_PRIORITY_BOOST={}): the title's SetProcessPriorityBoost, passed on as asked",
++        boost_text()
++    );
++    done
++}
++
++/// Says `LARP_PRIORITY_BOOST`'s mode and has its line said at exit.
++fn boost_start() {
++    if boost_mode() == Boost::Off {
++        return;
++    }
++    tracing::info!(
++        "priority boost (LARP_PRIORITY_BOOST={}): {}; the process's wake boost is {} now; a line at each of the title's \
++         calls and at exit",
++        boost_text(),
++        if boost_mode() == Boost::Keep {
++            "the title's calls asking the wake boost off are answered done and not passed on"
++        } else {
++            "the title's calls are counted and passed on as asked"
++        },
++        boost_now_text()
++    );
++    unsafe extern "C" {
++        fn atexit(f: extern "C" fn()) -> i32;
++    }
++    extern "C" fn at_crt_exit() {
++        let _ = std::panic::catch_unwind(|| {
++            tracing::info!(
++                "priority boost (LARP_PRIORITY_BOOST={}, at exit): the title's SetProcessPriorityBoost calls {}, asking \
++                 the boost off {}, not passed on {}; the process's wake boost is {} now",
++                boost_text(),
++                BOOST_CALLS[0].load(Relaxed),
++                BOOST_CALLS[1].load(Relaxed),
++                BOOST_CALLS[2].load(Relaxed),
++                boost_now_text()
++            )
++        });
++    }
++    // SAFETY: registers a function of ours with the C runtime.
++    unsafe { atexit(at_crt_exit) };
++}
++
+ pub(crate) fn module() -> HleModule {
+     HleModule {
+         name: "placement",
+@@ -508,6 +833,73 @@ pub(crate) fn module() -> HleModule {
+             "api-ms-win-core-processtopology-*",
+             "api-ms-win-core-processthreads-*",
+         ],
+-        exports: vec![hle_export!(SetThreadGroupAffinity), hle_export!(SetThreadAffinityMask), hle_export!(CreateThread)],
++        exports: vec![
++            hle_export!(SetThreadGroupAffinity),
++            hle_export!(SetThreadAffinityMask),
++            hle_export!(CreateThread),
++            hle_export!(SetThreadPriority),
++            hle_export!(SetProcessPriorityBoost),
++        ],
++    }
++}
++
++#[cfg(all(test, target_arch = "x86_64"))]
++mod tests {
++    use super::*;
++
++    fn mxcsr() -> u32 {
++        let mut csr = 0u32;
++        // SAFETY: reads this thread's SSE control word.
++        unsafe { std::arch::asm!("stmxcsr [{}]", in(reg) &raw mut csr, options(nostack)) };
++        csr
++    }
++
++    extern "system" fn report(out: *mut c_void) -> u32 {
++        // A denormal times one: kept with the bits off, zero with them on.
++        let tiny = std::hint::black_box(f32::from_bits(1));
++        // SAFETY: the test passes a `[u32; 2]` that outlives the thread.
++        unsafe { out.cast::<[u32; 2]>().write([mxcsr(), (tiny * std::hint::black_box(1.0f32)).to_bits()]) };
++        7
++    }
++
++    /// The float mode flushes denormals on the thread that sets it.
++    #[test]
++    fn ftz_daz_flushes_denormals() {
++        let seen = std::thread::spawn(|| {
++            set_ftz_daz();
++            let mut seen = [0u32; 2];
++            report((&raw mut seen).cast());
++            seen
++        })
++        .join()
++        .unwrap();
++        assert_eq!(seen[0] & FTZ_DAZ, FTZ_DAZ, "mxcsr {:#x}", seen[0]);
++        assert_eq!(seen[1], 0, "the denormal was kept");
++    }
++
++    /// A title thread's own routine gets its parameter and gives its exit
++    /// code (wrapped or not, by `LARP_DENORMALS`), flushed when the switch is on.
++    #[test]
++    fn title_threads_start_as_asked() {
++        let mut seen = [0u32; 2];
++        let thread = CreateThread(
++            std::ptr::null(),
++            0,
++            report as *const c_void,
++            (&raw mut seen).cast(),
++            0,
++            std::ptr::null_mut(),
++        );
++        assert!(!thread.is_null());
++        let wait = host!("kernel32.dll", "WaitForSingleObject": extern "system" fn(*mut c_void, u32) -> u32);
++        let code = host!("kernel32.dll", "GetExitCodeThread": extern "system" fn(*mut c_void, *mut u32) -> i32);
++        assert_eq!(wait(thread, 10_000), 0);
++        let mut exit = 0;
++        assert!(code(thread, &mut exit) != 0);
++        assert_eq!(exit, 7);
++        if flush_denormals() {
++            assert_eq!(seen[0] & FTZ_DAZ, FTZ_DAZ, "mxcsr {:#x}", seen[0]);
++        }
++        host!("kernel32.dll", "CloseHandle": extern "system" fn(*mut c_void) -> i32)(thread);
+     }
+ }
+diff --git a/crates/larp-hle/src/modules/recordside.rs b/crates/larp-hle/src/modules/recordside.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..40bf794e4bfb65cf249a6890ceb10536eea645e4
+--- /dev/null
++++ b/crates/larp-hle/src/modules/recordside.rs
+@@ -0,0 +1,1177 @@
++//! Ported from GIMZZY's larp fork v3.0.0 (GPL-3.0-or-later).
++//!
++//! `LARP_RECORD_SIDE`: the priority and the processors of the title's
++//! recording side (its render thread and recording threads, with the
++//! title's submitting thread and the layer's relay and lander), against its
++//! job pools and the layer's other frame helpers. A child of `placement`,
++//! which creates and binds the threads this sorts.
++//!
++//! What the layer does without it: the title's `SetThreadPriority` goes to
++//! the host as asked (the recording threads at normal, 8; the render thread
++//! above normal, 9; the job pools at highest, 10; main and submit time
++//! critical, 15); under `LARP_CORES=fast` every title thread and every frame
++//! thread of the layer is bound to the same fast processors and the title's
++//! masks are not passed on.
++//!
++//! Values (unset or `0`: nothing of this runs, no behaviour change):
++//! - `report`: once the world is up (a recording thread exists and 300
++//!   frames have begun), every 5 s after and at exit, one line: each class
++//!   of thread with its count, the base priority and the processors each has
++//!   now, and the `SetThreadPriority` / affinity calls the title made on it.
++//!   Changes nothing.
++//! - `verify`: the same, with what `1` would set for each class, and the
++//!   must-be-zero counts (unrecognised threads, classes with mixed
++//!   priorities). Changes nothing.
++//! - `1`: by `LARP_RECORD_SIDE_PARTS` (`priority,reserve`, the default
++//!   both): `priority` raises the render thread and the recording threads
++//!   to the job pools' level (highest), at their creation and at every
++//!   later call of the title on them (a call asking another value is
++//!   counted and not let through); `reserve` binds the record side to the
++//!   top `LARP_RECORD_SIDE_RESERVE` (10 to 12, default 10) of the fast
++//!   processors and the job pools and the layer's other frame helpers to
++//!   the fast processors left (pool 3 and the low pool to those and the slow
++//!   cores). `reserve` needs `LARP_CORES=fast` on a hybrid host.
++//!
++//! How a thread is told apart [the exe's code, notes 12 and the decompiles
++//! of 0x141ad0fd0, 0x142215ea0, 0x141ad0d60]: every title thread of the
++//! frame is made by one function that hands `CreateThread` the same start
++//! (a trampoline) and a block of {entry, argument, handle}; the entry names
++//! the thread (render, recording, submit, job worker), and a job worker's
++//! argument is its record, whose pool (+8) holds the pool's number (+0x10).
++//! The main thread is the first that `placement::title_thread` binds; the
++//! layer's frame threads are named.
++#![allow(clippy::not_unsafe_ptr_arg_deref)]
++
++use std::collections::{BTreeMap, HashMap};
++use std::ffi::c_void;
++use std::sync::atomic::Ordering::Relaxed;
++use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
++use std::sync::{Mutex, OnceLock};
++
++use crate::modules::files::host;
++
++/// What `LARP_RECORD_SIDE` asks for.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub(super) enum Mode {
++    Off,
++    Report,
++    Verify,
++    Live,
++}
++
++pub(super) fn mode() -> Mode {
++    static MODE: OnceLock<Mode> = OnceLock::new();
++    *MODE.get_or_init(|| match std::env::var("LARP_RECORD_SIDE").as_deref().map(str::trim) {
++        Err(_) | Ok("") | Ok("0") => Mode::Off,
++        Ok("report") => Mode::Report,
++        Ok("verify") => Mode::Verify,
++        Ok("1") => Mode::Live,
++        Ok(other) => {
++            tracing::warn!("record side: LARP_RECORD_SIDE={other} is none of report, verify and 1; off");
++            Mode::Off
++        }
++    })
++}
++
++/// Whether the switch is set at all.
++pub(super) fn on() -> bool {
++    mode() != Mode::Off
++}
++
++fn mode_text() -> &'static str {
++    match mode() {
++        Mode::Off => "unset",
++        Mode::Report => "report",
++        Mode::Verify => "verify",
++        Mode::Live => "1",
++    }
++}
++
++/// The halves of `1` (`LARP_RECORD_SIDE_PARTS`, default both).
++#[derive(Clone, Copy)]
++struct Parts {
++    priority: bool,
++    reserve: bool,
++}
++
++fn parts() -> Parts {
++    static PARTS: OnceLock<Parts> = OnceLock::new();
++    *PARTS.get_or_init(|| match std::env::var("LARP_RECORD_SIDE_PARTS") {
++        Err(_) => Parts { priority: true, reserve: true },
++        Ok(text) => {
++            let mut parts = Parts { priority: false, reserve: false };
++            for word in text.split([',', ' ', '+']).map(str::trim).filter(|w| !w.is_empty()) {
++                match word {
++                    "priority" => parts.priority = true,
++                    "reserve" => parts.reserve = true,
++                    other => tracing::warn!("record side: LARP_RECORD_SIDE_PARTS: {other} is neither priority nor reserve; left out"),
++                }
++            }
++            parts
++        }
++    })
++}
++
++fn parts_text() -> String {
++    let p = parts();
++    match (p.priority, p.reserve) {
++        (true, true) => "priority,reserve".into(),
++        (true, false) => "priority".into(),
++        (false, true) => "reserve".into(),
++        (false, false) => "none".into(),
++    }
++}
++
++/// Whether `1` sets priorities (under the cycle: the arm now has them).
++fn live_priority() -> bool {
++    match cycle() {
++        Some(_) => ARM.load(Relaxed) & ARM_PRIORITY != 0,
++        None => mode() == Mode::Live && parts().priority,
++    }
++}
++
++/// Whether `1` binds by class (under the cycle: the arm now has it).
++fn live_reserve() -> bool {
++    let wanted = match cycle() {
++        Some(_) => ARM.load(Relaxed) & ARM_RESERVE != 0,
++        None => mode() == Mode::Live && parts().reserve,
++    };
++    wanted && split().is_ok()
++}
++
++/// `LARP_RECORD_SIDE_CYCLE=<seconds>` with `LARP_RECORD_SIDE=1`: once the
++/// world is up, the arms in turn, each for that long (off, priority,
++/// reserve, both, again); before, the arm is off. `None`: no cycle.
++fn cycle() -> Option<u64> {
++    static CYCLE: OnceLock<Option<u64>> = OnceLock::new();
++    *CYCLE.get_or_init(|| {
++        let text = std::env::var("LARP_RECORD_SIDE_CYCLE").ok()?;
++        let text = text.trim();
++        if text.is_empty() || text == "0" {
++            return None;
++        }
++        match text.parse::<u64>() {
++            Ok(s) if mode() == Mode::Live && (5..=3600).contains(&s) => Some(s),
++            Ok(_) if mode() != Mode::Live => {
++                tracing::warn!("record side: LARP_RECORD_SIDE_CYCLE is only for LARP_RECORD_SIDE=1; no cycle");
++                None
++            }
++            _ => {
++                tracing::warn!("record side: LARP_RECORD_SIDE_CYCLE={text} is not 5 to 3600 seconds; no cycle");
++                None
++            }
++        }
++    })
++}
++
++/// The arm now, as bits: [`ARM_PRIORITY`], [`ARM_RESERVE`]. Without the
++/// cycle it is not read.
++static ARM: AtomicUsize = AtomicUsize::new(0);
++const ARM_PRIORITY: usize = 1;
++const ARM_RESERVE: usize = 2;
++/// With `reserve`: pools 0 and 1 on the slow processors too (`LARP_RECORD_SIDE_POOLS=wide`).
++const ARM_WIDE: usize = 4;
++/// The process's wake boost kept on, everything else as the off arm
++/// (`LARP_RECORD_SIDE_BOOST=cycle`).
++const ARM_BOOST: usize = 8;
++/// The arms' count (the bits' range), for the per-arm tables.
++const ARMS: usize = 16;
++
++/// The cycle's order: with `LARP_RECORD_SIDE_POOLS=wide` it has the two wide
++/// arms at its end, then with `LARP_RECORD_SIDE_BOOST=cycle` the boost arm.
++fn arm_order() -> &'static [usize] {
++    static ORDER: OnceLock<Vec<usize>> = OnceLock::new();
++    ORDER.get_or_init(|| {
++        let mut order = vec![0, ARM_PRIORITY, ARM_RESERVE, ARM_PRIORITY | ARM_RESERVE];
++        if pools_wide() {
++            order.extend([ARM_RESERVE | ARM_WIDE, ARM_PRIORITY | ARM_RESERVE | ARM_WIDE]);
++        }
++        if boost_cycle() {
++            order.push(ARM_BOOST);
++        }
++        order
++    })
++}
++
++/// `LARP_RECORD_SIDE_BOOST=cycle` with the cycle: the boost arm is in it, and
++/// at each switch the process's wake boost is set (on in the boost arm, as
++/// the title's calls left it in the others).
++pub(super) fn boost_cycle() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| match std::env::var("LARP_RECORD_SIDE_BOOST").as_deref().map(str::trim) {
++        Err(_) | Ok("") | Ok("0") => false,
++        Ok("cycle") => {
++            if cycle().is_none() {
++                tracing::warn!("record side: LARP_RECORD_SIDE_BOOST=cycle needs LARP_RECORD_SIDE=1 with LARP_RECORD_SIDE_CYCLE; no boost arm");
++            }
++            cycle().is_some()
++        }
++        Ok(other) => {
++            tracing::warn!("record side: LARP_RECORD_SIDE_BOOST={other} is not cycle; no boost arm");
++            false
++        }
++    })
++}
++
++/// The cycle's boost arm is the arm now: the title's disable is not passed on.
++pub(super) fn boost_arm_now() -> bool {
++    boost_cycle() && ARM.load(Relaxed) & ARM_BOOST != 0
++}
++
++/// A title call that would have turned the boost off in the boost arm.
++pub(super) fn boost_call_held() {
++    count(&WOULD_UNDO, &ARM_WOULD_UNDO);
++}
++
++/// Boost sets of the cycle the host refused or that did not take (read back).
++static REFUSED_BOOST: AtomicU64 = AtomicU64::new(0);
++static ARM_REFUSED_BOOST: [AtomicU64; ARMS] = [const { AtomicU64::new(0) }; ARMS];
++
++/// `LARP_RECORD_SIDE_POOLS=fast|wide` (default `fast`): where `reserve` binds
++/// job pools 0 and 1: the fast processors left (`fast`), or those and the
++/// slow processors (`wide`).
++fn pools_wide() -> bool {
++    static WIDE: OnceLock<bool> = OnceLock::new();
++    *WIDE.get_or_init(|| match std::env::var("LARP_RECORD_SIDE_POOLS").as_deref().map(str::trim) {
++        Err(_) | Ok("") | Ok("fast") => false,
++        Ok("wide") => true,
++        Ok(other) => {
++            tracing::warn!("record side: LARP_RECORD_SIDE_POOLS={other} is neither fast nor wide; fast");
++            false
++        }
++    })
++}
++
++fn pools_text() -> &'static str {
++    if pools_wide() { "wide" } else { "fast" }
++}
++
++/// Whether pools 0 and 1 are bound wide now (under the cycle: the arm now has it).
++fn wide_now() -> bool {
++    match cycle() {
++        Some(_) => ARM.load(Relaxed) & ARM_WIDE != 0,
++        None => pools_wide(),
++    }
++}
++
++fn arm_name(arm: usize) -> &'static str {
++    match arm {
++        0 => "off",
++        ARM_PRIORITY => "priority",
++        ARM_RESERVE => "reserve",
++        a if a == ARM_RESERVE | ARM_WIDE => "reserve-wide",
++        a if a == ARM_PRIORITY | ARM_RESERVE | ARM_WIDE => "both-wide",
++        ARM_BOOST => "boost",
++        _ => "both",
++    }
++}
++
++/// Per arm: ms spent in it (ended stretches), and its must-be-zero counts.
++static ARM_MS: [AtomicU64; ARMS] = [const { AtomicU64::new(0) }; ARMS];
++static ARM_REFUSED_BINDS: [AtomicU64; ARMS] = [const { AtomicU64::new(0) }; ARMS];
++static ARM_REFUSED_PRIORITIES: [AtomicU64; ARMS] = [const { AtomicU64::new(0) }; ARMS];
++static ARM_WOULD_UNDO: [AtomicU64; ARMS] = [const { AtomicU64::new(0) }; ARMS];
++/// Mixed-priority frame classes seen at the end of each of an arm's stretches.
++static ARM_MIXED: [AtomicU64; ARMS] = [const { AtomicU64::new(0) }; ARMS];
++/// When the arm now began (cycle running only).
++static ARM_SINCE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
++
++/// Adds one to a must-be-zero count, and to the arm's under the cycle.
++fn count(global: &AtomicU64, per_arm: &[AtomicU64; ARMS]) {
++    global.fetch_add(1, Relaxed);
++    if cycle().is_some() {
++        per_arm[ARM.load(Relaxed)].fetch_add(1, Relaxed);
++    }
++}
++
++/// Milliseconds since the Unix epoch: the clock of the `unix_ms` the frame
++/// CSV's log line names, from which its `elapsed_ms` counts.
++fn unix_ms() -> f64 {
++    std::time::SystemTime::now().duration_since(std::time::SystemTime::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64() * 1000.0)
++}
++
++/// The text of an arm's must-be-zero counts.
++fn arm_counts(arm: usize) -> String {
++    format!(
++        "refused binds {}, refused priority sets {}, title calls that would have undone {}, mixed classes at its ends {}{}",
++        ARM_REFUSED_BINDS[arm].load(Relaxed),
++        ARM_REFUSED_PRIORITIES[arm].load(Relaxed),
++        ARM_WOULD_UNDO[arm].load(Relaxed),
++        ARM_MIXED[arm].load(Relaxed),
++        if boost_cycle() { format!(", refused boost sets {}", ARM_REFUSED_BOOST[arm].load(Relaxed)) } else { String::new() }
++    )
++}
++
++/// Ends the arm now (its time and its mixed classes added) and says it.
++fn end_arm(label: &str) {
++    let arm = ARM.load(Relaxed);
++    let Some(since) = *ARM_SINCE.lock().unwrap_or_else(|e| e.into_inner()) else { return };
++    let ms = since.elapsed().as_millis() as u64;
++    ARM_MS[arm].fetch_add(ms, Relaxed);
++    let now = now();
++    let mixed = CLASSES.iter().filter(|c| c.frame() && now.get(c).is_some_and(|n| n.priorities.len() > 1)).count() as u64;
++    ARM_MIXED[arm].fetch_add(mixed, Relaxed);
++    tracing::info!(
++        "record side cycle: arm {} ended ({label}) after {:.1} s, frame {}, unix_ms {:.3}; in it, all its stretches: {:.1} s; \
++         must be zero: {}, unrecognised (whole run) {}",
++        arm_name(arm),
++        ms as f64 / 1000.0,
++        larp_gpu::frame::current(),
++        unix_ms(),
++        ARM_MS[arm].load(Relaxed) as f64 / 1000.0,
++        arm_counts(arm),
++        unrecognised_count()
++    );
++}
++
++/// Makes `arm` the arm now and applies it to every sorted live thread, and
++/// says it: the frame number (`larp_gpu::frame::current`, frames begun) and
++/// the `unix_ms` clock.
++fn begin_arm(arm: usize) {
++    ARM.store(arm, Relaxed);
++    *ARM_SINCE.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
++    apply_arm();
++    tracing::info!(
++        "record side cycle: arm {} begins at frame {}, unix_ms {:.3} (the frame CSV's elapsed_ms = unix_ms less the \
++         unix_ms of its log line)",
++        arm_name(arm),
++        larp_gpu::frame::current(),
++        unix_ms()
++    );
++}
++
++/// The arm now on the threads already sorted: the mapped classes' priority
++/// (or what the title last asked for each), and the moved classes' binding
++/// (or the plain fast set).
++fn apply_arm() {
++    let set = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32);
++    let exit_code = host!("kernel32.dll", "GetExitCodeThread": extern "system" fn(*mut c_void, *mut u32) -> i32);
++    let threads: Vec<(usize, Class, Option<i32>)> = THREADS
++        .lock()
++        .unwrap_or_else(|e| e.into_inner())
++        .iter()
++        .flat_map(|t| t.values())
++        .filter(|k| k.handle != 0)
++        .map(|k| (k.handle, k.class, k.asked))
++        .collect();
++    let (priority, reserve) = (live_priority(), live_reserve());
++    for (handle, class, asked) in threads {
++        let handle = handle as *mut c_void;
++        let mut code = 0u32;
++        if exit_code(handle, &mut code) == 0 || code != STILL_ACTIVE {
++            continue;
++        }
++        if let Some(mapped) = class.mapped_priority() {
++            let to = if priority { Some(mapped) } else { asked };
++            if to.is_some_and(|to| set(handle, to) == 0) {
++                count(&REFUSED_PRIORITIES, &ARM_REFUSED_PRIORITIES);
++            }
++        }
++        if let Some(mapped) = class.mapped_mask() {
++            let layer = matches!(class, Class::Relay | Class::Lander | Class::Helper);
++            let (side, mask) = if reserve {
++                (super::Side::Record, Some(mapped as usize))
++            } else {
++                (if layer { super::Side::Layer } else { super::Side::Title }, super::bound_to())
++            };
++            if mask.is_some_and(|mask| !super::bind_mask(handle, side, mask)) {
++                count(&REFUSED_BINDS, &ARM_REFUSED_BINDS);
++            }
++        }
++    }
++    if boost_cycle() {
++        // On in the boost arm; in the others as the title's calls left it
++        // (passed on as asked, or kept on under LARP_PRIORITY_BOOST=keep).
++        let disable = ARM.load(Relaxed) & ARM_BOOST == 0 && super::boost_disabled_as_passed();
++        if !super::set_boost(i32::from(disable)) {
++            count(&REFUSED_BOOST, &ARM_REFUSED_BOOST);
++        }
++    }
++}
++
++/// The per-arm lines at exit.
++fn cycle_exit() {
++    if cycle().is_none() {
++        return;
++    }
++    end_arm("at exit");
++    *ARM_SINCE.lock().unwrap_or_else(|e| e.into_inner()) = None;
++    for &arm in arm_order() {
++        tracing::info!(
++            "record side cycle at exit: arm {}: {:.1} s in all; must be zero: {}",
++            arm_name(arm),
++            ARM_MS[arm].load(Relaxed) as f64 / 1000.0,
++            arm_counts(arm)
++        );
++    }
++}
++
++/// The fast processors kept for the record side (`LARP_RECORD_SIDE_RESERVE`).
++fn reserve_count() -> u32 {
++    static N: OnceLock<u32> = OnceLock::new();
++    *N.get_or_init(|| match std::env::var("LARP_RECORD_SIDE_RESERVE").as_deref().map(str::trim) {
++        Err(_) | Ok("") => 10,
++        Ok(text) => match text.parse::<u32>() {
++            Ok(n) if (10..=12).contains(&n) => n,
++            _ => {
++                tracing::warn!("record side: LARP_RECORD_SIDE_RESERVE={text} is not 10 to 12; 10");
++                10
++            }
++        },
++    })
++}
++
++/// The sets `reserve` binds to: (record side, pools and helpers, pool 3 and
++/// the low pool), or why there are none.
++#[derive(Clone, Copy)]
++struct Sets {
++    record: u64,
++    rest: u64,
++    rest_slow: u64,
++}
++
++fn split() -> Result<Sets, &'static str> {
++    static SPLIT: OnceLock<Result<Sets, &'static str>> = OnceLock::new();
++    *SPLIT.get_or_init(|| {
++        let Some(fast) = super::bound_to() else {
++            return Err("nothing is bound: LARP_CORES is not fast, or the host is not hybrid");
++        };
++        let fast = fast as u64;
++        let n = reserve_count();
++        if fast.count_ones() < n + 2 {
++            return Err("fewer fast processors than the reserve and two");
++        }
++        // The highest-numbered fast processors: whole cores where a core's
++        // two processors are numbered next to each other (Windows) and the
++        // count is even.
++        let (mut record, mut left) = (0u64, n);
++        for bit in (0..64).rev() {
++            if left == 0 {
++                break;
++            }
++            if fast >> bit & 1 == 1 {
++                record |= 1 << bit;
++                left -= 1;
++            }
++        }
++        let rest = fast & !record;
++        let slow = super::slow_cores().map_or(0, |s| s as u64);
++        Ok(Sets { record, rest, rest_slow: rest | slow })
++    })
++}
++
++/// A thread's class.
++#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
++pub(super) enum Class {
++    Main,
++    Render,
++    Recorder,
++    Submit,
++    Pool0,
++    Pool1,
++    Pool3,
++    PoolLow,
++    Relay,
++    Lander,
++    Helper,
++    /// A title thread of the trampoline with a known entry that is no frame
++    /// thread (audio, watchdog, pollers, streaming, movies...).
++    OtherTitle,
++    /// A layer thread that runs title code (task queues, callbacks).
++    TitleTask,
++    /// A thread a title image creates with its own start (the crash
++    /// handler, the movie library's).
++    Direct,
++    /// A trampoline thread whose entry is in no table, or a job worker of a
++    /// pool number not known.
++    Unknown,
++    /// A layer frame thread with a name not known.
++    LayerUnknown,
++}
++
++const CLASSES: [Class; 16] = [
++    Class::Main,
++    Class::Render,
++    Class::Recorder,
++    Class::Submit,
++    Class::Pool0,
++    Class::Pool1,
++    Class::Pool3,
++    Class::PoolLow,
++    Class::Relay,
++    Class::Lander,
++    Class::Helper,
++    Class::OtherTitle,
++    Class::TitleTask,
++    Class::Direct,
++    Class::Unknown,
++    Class::LayerUnknown,
++];
++
++impl Class {
++    fn name(self) -> &'static str {
++        match self {
++            Class::Main => "main",
++            Class::Render => "render",
++            Class::Recorder => "recording",
++            Class::Submit => "submit",
++            Class::Pool0 => "pool0",
++            Class::Pool1 => "pool1",
++            Class::Pool3 => "pool3",
++            Class::PoolLow => "low pool",
++            Class::Relay => "relay",
++            Class::Lander => "lander",
++            Class::Helper => "layer helpers",
++            Class::OtherTitle => "other title",
++            Class::TitleTask => "layer-run title",
++            Class::Direct => "title direct",
++            Class::Unknown => "unrecognised title",
++            Class::LayerUnknown => "unrecognised layer",
++        }
++    }
++
++    /// The frame classes, always printed and checked for mixed priorities.
++    fn frame(self) -> bool {
++        (self as usize) <= Class::Helper as usize
++    }
++
++    fn unrecognised(self) -> bool {
++        matches!(self, Class::Unknown | Class::LayerUnknown)
++    }
++
++    /// What `1`'s `priority` sets (relative to the process's class): the
++    /// job pools' level, highest.
++    fn mapped_priority(self) -> Option<i32> {
++        matches!(self, Class::Render | Class::Recorder).then_some(THREAD_PRIORITY_HIGHEST)
++    }
++
++    /// What `1`'s `reserve` binds to; `None`: as without the switch.
++    fn mapped_mask(self) -> Option<u64> {
++        let sets = split().ok()?;
++        match self {
++            Class::Render | Class::Recorder | Class::Submit | Class::Relay | Class::Lander => Some(sets.record),
++            Class::Pool0 | Class::Pool1 if wide_now() => Some(sets.rest_slow),
++            Class::Pool0 | Class::Pool1 | Class::Helper => Some(sets.rest),
++            Class::Pool3 | Class::PoolLow => Some(sets.rest_slow),
++            _ => None,
++        }
++    }
++}
++
++const THREAD_PRIORITY_HIGHEST: i32 = 2;
++const THREAD_PRIORITY_ERROR_RETURN: i32 = 0x7fff_ffff;
++const STILL_ACTIVE: u32 = 259;
++const DUPLICATE_SAME_ACCESS: u32 = 2;
++
++// The title's addresses, as offsets from its image (Ghidra address less
++// 0x140000000); checked by the trampoline's first bytes.
++/// `Thread_Trampoline`: the start every thread of `Thread_CreateWithPriorityAffinity` gets.
++const TRAMPOLINE: usize = 0x2215ea0;
++/// Its first bytes: push rsi; sub rsp, 0x20; mov rdx, gs:[0x58]; mov rsi, rcx; mov rax, [rcx + 0x10].
++const TRAMPOLINE_BYTES: [u8; 21] = [
++    0x56, 0x48, 0x83, 0xec, 0x20, 0x65, 0x48, 0x8b, 0x14, 0x25, 0x58, 0x00, 0x00, 0x00, 0x48, 0x89, 0xce, 0x48, 0x8b, 0x41, 0x10,
++];
++const RENDER: usize = 0x23cefb0;
++const RECORDER: usize = 0x43c4140;
++const SUBMIT: usize = 0x2481e90;
++const JOB_WORKER: usize = 0x221c1f0;
++/// Entries of the title's other threads (note 12's table): watchdog, audio
++/// ×3, periodic, resource placement, navigation, movie helper, movie I/O ×2,
++/// pollers ×3, yield-retry, async requests, the service pair, and the
++/// misc and per-object threads.
++const OTHER_TITLE: [usize; 23] = [
++    0x2215a60, 0x5b94c00, 0x5c60800, 0x43adc30, 0x25a56f0, 0x2592c40, 0x25785c0, 0x442fa80, 0x3a1a180, 0x3a1a500,
++    0x43b1350, 0x41eb4f0, 0x41ec190, 0x5b6bf10, 0x28c70a0, 0x2a8b060, 0x2a8b700, 0x33a45c0, 0x3da3d60, 0x41ea2b0,
++    0x41f18b0, 0x2217090, 0x2218c60,
++];
++
++/// `n` bytes of this process at `at`, or `None` where they cannot be read.
++fn read<const N: usize>(at: usize) -> Option<[u8; N]> {
++    if at == 0 {
++        return None;
++    }
++    let rpm = host!("kernel32.dll", "ReadProcessMemory": extern "system" fn(*mut c_void, *const c_void, *mut c_void, usize, *mut usize) -> i32);
++    let mut buf = [0u8; N];
++    let mut got = 0usize;
++    (rpm(process(), at as *const c_void, buf.as_mut_ptr().cast(), N, &mut got) != 0 && got == N).then_some(buf)
++}
++
++fn read_usize(at: usize) -> Option<usize> {
++    read::<8>(at).map(usize::from_le_bytes)
++}
++
++fn read_u32(at: usize) -> Option<u32> {
++    read::<4>(at).map(u32::from_le_bytes)
++}
++
++fn process() -> *mut c_void {
++    host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)()
++}
++
++/// Whether the trampoline's bytes in the running image are the exe's: as
++/// on disk, or with its `mov rdx, gs:[0x58]` (bytes 5 to 13) rewritten by
++/// the loader's static-TLS redirection (`larp_loader` tls.rs: `call thunk;
++/// nop4`, `E8 rel32 0F 1F 40 00`), which every title image mapped as a DLL
++/// with a TLS index other than 0 gets. Said once; a third form is said
++/// with the bytes found, and threads are still sorted by their entry (the
++/// start is the trampoline's address and the entry must be one of the
++/// table's, so a wrong guess gives "unrecognised", never a wrong class).
++fn trampoline_checked(base: usize) {
++    static ONCE: std::sync::Once = std::sync::Once::new();
++    ONCE.call_once(|| {
++        let found = read::<21>(base + TRAMPOLINE);
++        let tls_patched = |b: &[u8; 21]| {
++            b[..5] == TRAMPOLINE_BYTES[..5] && b[5] == 0xE8 && b[10..14] == [0x0F, 0x1F, 0x40, 0x00] && b[14..] == TRAMPOLINE_BYTES[14..]
++        };
++        match found {
++            Some(b) if b == TRAMPOLINE_BYTES => tracing::info!("record side: the title's thread trampoline at title+{TRAMPOLINE:#x} is as in the exe"),
++            Some(b) if tls_patched(&b) => tracing::info!(
++                "record side: the title's thread trampoline at title+{TRAMPOLINE:#x} is as in the exe, its TLS load redirected by the loader"
++            ),
++            other => {
++                PROLOGUE_UNKNOWN.store(true, Relaxed);
++                tracing::warn!(
++                    found = other.map_or("unreadable".to_string(), |b| b.iter().map(|x| format!("{x:02x}")).collect::<Vec<_>>().join(" ")),
++                    expected = TRAMPOLINE_BYTES.iter().map(|x| format!("{x:02x}")).collect::<Vec<_>>().join(" "),
++                    "record side: the title's thread trampoline at title+{TRAMPOLINE:#x} has other bytes than the exe's; its threads \
++                     are still sorted by their entry (unknown entries count as unrecognised)"
++                );
++            }
++        }
++    });
++}
++
++/// The trampoline's bytes were neither form ([`trampoline_checked`]).
++static PROLOGUE_UNKNOWN: AtomicBool = AtomicBool::new(false);
++/// Lines (from the world up on) at which the render thread or the
++/// recording threads had not been sorted: must be zero.
++static NOT_CLASSIFIED: AtomicU64 = AtomicU64::new(0);
++
++/// The class of a thread a title image creates with `start` and
++/// `parameter`, and a detail (the entry's offset in the title, or the
++/// start).
++pub(super) fn title_class(start: usize, parameter: usize) -> (Class, usize) {
++    let Some(base) = crate::runtime::main_image() else { return (Class::Direct, start) };
++    if start != base + TRAMPOLINE {
++        return (Class::Direct, start.wrapping_sub(base));
++    }
++    trampoline_checked(base);
++    let Some(entry) = read_usize(parameter) else { return (Class::Unknown, 0) };
++    let rva = entry.wrapping_sub(base);
++    let class = match rva {
++        RENDER => Class::Render,
++        RECORDER => Class::Recorder,
++        SUBMIT => Class::Submit,
++        JOB_WORKER => {
++            let pool = read_usize(parameter + 8).and_then(|record| read_usize(record + 8)).and_then(|pool| read_u32(pool + 0x10));
++            match pool {
++                Some(0) => Class::Pool0,
++                Some(1) => Class::Pool1,
++                Some(2) => Class::PoolLow,
++                Some(3) => Class::Pool3,
++                _ => Class::Unknown,
++            }
++        }
++        rva if OTHER_TITLE.contains(&rva) => Class::OtherTitle,
++        _ => Class::Unknown,
++    };
++    (class, rva)
++}
++
++/// The class of a thread `placement::title_thread` binds: the first is the
++/// title's main thread.
++pub(super) fn title_thread_class() -> Class {
++    static FIRST: AtomicBool = AtomicBool::new(true);
++    if FIRST.swap(false, Relaxed) { Class::Main } else { Class::TitleTask }
++}
++
++/// The class of the calling layer frame thread, by its name.
++pub(super) fn frame_thread_class() -> Class {
++    let current = std::thread::current();
++    match current.name() {
++        Some("larp-relay") => Class::Relay,
++        Some("larp-land") => Class::Lander,
++        Some("larp-late-wait" | "larp-value-wait" | "larp-textures" | "larp-frame-pacer") => Class::Helper,
++        Some(name) if name.starts_with("larp-wide-") => Class::Helper,
++        // (`LARP_URGENT_THREADS=1`: the urgent pipeline threads bind as frame threads.)
++        Some(name) if name.starts_with("larp-pipelines-urgent-") => Class::Helper,
++        _ => Class::LayerUnknown,
++    }
++}
++
++/// A thread sorted.
++struct Known {
++    class: Class,
++    /// A handle of ours (duplicated), to read it at report time.
++    handle: usize,
++    /// The title's call at its creation (`Thread_CreateWithPriorityAffinity`
++    /// sets the priority right after `CreateThread`) is yet to come: it does
++    /// not count as undoing.
++    creation_call: bool,
++    /// What the title last asked for it (`SetThreadPriority`), which the
++    /// cycle's off arm restores.
++    asked: Option<i32>,
++}
++
++static THREADS: Mutex<Option<HashMap<u32, Known>>> = Mutex::new(None);
++
++/// Per class: threads seen, the title's priority calls, its affinity calls.
++static SEEN: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
++static PRIORITY_CALLS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
++static AFFINITY_CALLS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
++/// The title's calls on threads not sorted (made before the switch saw them).
++static UNSORTED_CALLS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
++/// Must be zero under `1`.
++static REFUSED_BINDS: AtomicU64 = AtomicU64::new(0);
++static REFUSED_PRIORITIES: AtomicU64 = AtomicU64::new(0);
++static WOULD_UNDO: AtomicU64 = AtomicU64::new(0);
++/// The first unrecognised threads, said in the line.
++static UNRECOGNISED: Mutex<Vec<String>> = Mutex::new(Vec::new());
++/// The first direct starts (information).
++static DIRECT: Mutex<Vec<usize>> = Mutex::new(Vec::new());
++
++fn thread_id(thread: *mut c_void) -> u32 {
++    host!("kernel32.dll", "GetThreadId": extern "system" fn(*mut c_void) -> u32)(thread)
++}
++
++/// Sorts `thread` (a handle, the pseudo-handle of the calling thread
++/// included) into `class`: a handle of ours kept to read it.
++pub(super) fn register(thread: *mut c_void, class: Class, detail: usize, creation_call: bool) {
++    let id = thread_id(thread);
++    if id == 0 {
++        return;
++    }
++    let duplicate = host!("kernel32.dll", "DuplicateHandle": extern "system" fn(*mut c_void, *mut c_void, *mut c_void, *mut *mut c_void, u32, i32, u32) -> i32);
++    let mut handle: *mut c_void = std::ptr::null_mut();
++    if duplicate(process(), thread, process(), &mut handle, 0, 0, DUPLICATE_SAME_ACCESS) == 0 {
++        handle = std::ptr::null_mut();
++    }
++    SEEN[class as usize].fetch_add(1, Relaxed);
++    if class.unrecognised() {
++        let mut list = UNRECOGNISED.lock().unwrap_or_else(|e| e.into_inner());
++        if list.len() < 8 {
++            list.push(match class {
++                Class::LayerUnknown => format!("layer '{}'", std::thread::current().name().unwrap_or("unnamed")),
++                _ => format!("title+{detail:#x}"),
++            });
++        }
++    }
++    if class == Class::Direct {
++        let mut list = DIRECT.lock().unwrap_or_else(|e| e.into_inner());
++        if list.len() < 8 && !list.contains(&detail) {
++            list.push(detail);
++        }
++    }
++    let mut threads = THREADS.lock().unwrap_or_else(|e| e.into_inner());
++    let old = threads.get_or_insert_with(HashMap::new).insert(id, Known { class, handle: handle as usize, creation_call, asked: None });
++    if let Some(old) = old.filter(|old| old.handle != 0) {
++        host!("kernel32.dll", "CloseHandle": extern "system" fn(*mut c_void) -> i32)(old.handle as *mut c_void);
++    }
++}
++
++/// The mask `1` binds a thread of `class` to, if `reserve` is live and
++/// moves it.
++pub(super) fn live_mask(class: Class) -> Option<usize> {
++    if !live_reserve() {
++        return None;
++    }
++    class.mapped_mask().map(|m| m as usize)
++}
++
++/// Counts a refused bind of `1`.
++pub(super) fn bind_refused() {
++    count(&REFUSED_BINDS, &ARM_REFUSED_BINDS);
++}
++
++/// Threads sorted as unrecognised so far.
++fn unrecognised_count() -> u64 {
++    CLASSES.iter().filter(|c| c.unrecognised()).map(|&c| SEEN[c as usize].load(Relaxed)).sum()
++}
++
++/// At a title thread's creation under `1`: its mapped priority, before it
++/// runs.
++pub(super) fn created(thread: *mut c_void, class: Class) {
++    if !live_priority() {
++        return;
++    }
++    if let Some(p) = class.mapped_priority() {
++        let set = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32);
++        if set(thread, p) == 0 {
++            count(&REFUSED_PRIORITIES, &ARM_REFUSED_PRIORITIES);
++        }
++    }
++}
++
++/// The class of the thread a handle names, and whether this is its
++/// creation call (cleared by a priority call, which `asked` is: kept as
++/// the title's last asked level).
++fn lookup(thread: *mut c_void, priority_call: bool, asked: Option<i32>) -> Option<(Class, bool)> {
++    let id = thread_id(thread);
++    let mut threads = THREADS.lock().unwrap_or_else(|e| e.into_inner());
++    let known = threads.as_mut()?.get_mut(&id)?;
++    let creation = known.creation_call;
++    if priority_call {
++        known.creation_call = false;
++        if asked.is_some() {
++            known.asked = asked;
++        }
++    }
++    Some((known.class, creation))
++}
++
++/// The title's `SetThreadPriority` (placement's export): counted by class;
++/// under `1`'s `priority`, a mapped class gets its mapped value whatever was
++/// asked.
++pub(super) fn title_priority(thread: *mut c_void, asked: i32) -> i32 {
++    let set = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32);
++    // (Background mode begin/end is no level: as asked, and not kept.)
++    let level = !matches!(asked, 0x10000 | 0x20000);
++    match lookup(thread, true, level.then_some(asked)) {
++        None => {
++            UNSORTED_CALLS[0].fetch_add(1, Relaxed);
++            set(thread, asked)
++        }
++        Some((class, creation)) => {
++            PRIORITY_CALLS[class as usize].fetch_add(1, Relaxed);
++            match class.mapped_priority().filter(|_| live_priority() && level) {
++                Some(p) => {
++                    if asked != p && !creation {
++                        count(&WOULD_UNDO, &ARM_WOULD_UNDO);
++                    }
++                    let done = set(thread, p);
++                    if done == 0 {
++                        count(&REFUSED_PRIORITIES, &ARM_REFUSED_PRIORITIES);
++                    }
++                    done
++                }
++                None => set(thread, asked),
++            }
++        }
++    }
++}
++
++/// The title's affinity calls (`SetThreadGroupAffinity`,
++/// `SetThreadAffinityMask`), counted by class.
++pub(super) fn title_affinity(thread: *mut c_void) {
++    match lookup(thread, false, None) {
++        Some((class, _)) => AFFINITY_CALLS[class as usize].fetch_add(1, Relaxed),
++        None => UNSORTED_CALLS[1].fetch_add(1, Relaxed),
++    };
++}
++
++/// The process's base priority (its class), and a thread's base priority
++/// from its relative one.
++fn class_base() -> i32 {
++    let get = host!("kernel32.dll", "GetPriorityClass": extern "system" fn(*mut c_void) -> u32);
++    match get(process()) {
++        0x40 => 4,
++        0x4000 => 6,
++        0x8000 => 10,
++        0x80 => 13,
++        0x100 => 24,
++        _ => 8,
++    }
++}
++
++fn base_priority(class_base: i32, relative: i32) -> i32 {
++    let realtime = class_base >= 16;
++    match relative {
++        15 => {
++            if realtime {
++                31
++            } else {
++                15
++            }
++        }
++        -15 => {
++            if realtime {
++                16
++            } else {
++                1
++            }
++        }
++        r => class_base + r,
++    }
++}
++
++/// A class's threads as they are now.
++#[derive(Default)]
++struct Now {
++    live: u32,
++    /// base priority -> threads
++    priorities: BTreeMap<i32, u32>,
++    /// processors -> threads
++    masks: BTreeMap<u64, u32>,
++}
++
++#[repr(C)]
++#[derive(Default)]
++struct GroupAffinity {
++    mask: usize,
++    group: u16,
++    reserved: [u16; 3],
++}
++
++fn now() -> BTreeMap<Class, Now> {
++    let exit_code = host!("kernel32.dll", "GetExitCodeThread": extern "system" fn(*mut c_void, *mut u32) -> i32);
++    let priority = host!("kernel32.dll", "GetThreadPriority": extern "system" fn(*mut c_void) -> i32);
++    let affinity = host!("kernel32.dll", "GetThreadGroupAffinity": extern "system" fn(*mut c_void, *mut GroupAffinity) -> i32);
++    let base = class_base();
++    let mut out: BTreeMap<Class, Now> = BTreeMap::new();
++    let threads = THREADS.lock().unwrap_or_else(|e| e.into_inner());
++    for known in threads.iter().flat_map(|t| t.values()) {
++        let handle = known.handle as *mut c_void;
++        if handle.is_null() {
++            continue;
++        }
++        let mut code = 0u32;
++        if exit_code(handle, &mut code) == 0 || code != STILL_ACTIVE {
++            continue;
++        }
++        let entry = out.entry(known.class).or_default();
++        entry.live += 1;
++        let p = priority(handle);
++        if p != THREAD_PRIORITY_ERROR_RETURN {
++            *entry.priorities.entry(base_priority(base, p)).or_default() += 1;
++        }
++        let mut ga = GroupAffinity::default();
++        if affinity(handle, &mut ga) != 0 {
++            *entry.masks.entry(ga.mask as u64).or_default() += 1;
++        }
++    }
++    out
++}
++
++fn counted<K: std::fmt::Display>(map: &BTreeMap<K, u32>) -> String {
++    if map.is_empty() {
++        return "-".into();
++    }
++    map.iter().map(|(k, n)| format!("{k}x{n}")).collect::<Vec<_>>().join(" ")
++}
++
++/// The line: `label` says when.
++fn line(label: &str) -> String {
++    let now = now();
++    let base = class_base();
++    let mut text = format!(
++        "record side (LARP_RECORD_SIDE={}, parts {}, pools {}, {label}): prio = base priority (process class base {base}), cpus = \
++         processors bound; calls = the title's SetThreadPriority/affinity calls on the class since start",
++        mode_text(),
++        match cycle() {
++            Some(s) => format!("cycle {s} s, arm now {}", arm_name(ARM.load(Relaxed))),
++            None => parts_text(),
++        },
++        pools_text()
++    );
++    let mut mixed: Vec<&str> = Vec::new();
++    for class in CLASSES {
++        let i = class as usize;
++        let seen = SEEN[i].load(Relaxed);
++        let (p, a) = (PRIORITY_CALLS[i].load(Relaxed), AFFINITY_CALLS[i].load(Relaxed));
++        if !class.frame() && seen == 0 && p == 0 && a == 0 {
++            continue;
++        }
++        let empty = Now::default();
++        let n = now.get(&class).unwrap_or(&empty);
++        if class.frame() && n.priorities.len() > 1 {
++            mixed.push(class.name());
++        }
++        let cpus: BTreeMap<String, u32> = n.masks.iter().map(|(m, c)| (super::listed(*m), *c)).collect();
++        let cpus = if cpus.is_empty() { "-".into() } else { cpus.iter().map(|(m, c)| format!("[{m}]x{c}")).collect::<Vec<_>>().join(" ") };
++        text.push_str(&format!("; {} {}/{seen}: prio {} cpus {} calls {p}/{a}", class.name(), n.live, counted(&n.priorities), cpus));
++        if matches!(mode(), Mode::Verify | Mode::Live) {
++            let verb = if mode() == Mode::Verify { "would set" } else { "set" };
++            let (with_priority, with_reserve) = match cycle() {
++                Some(_) => (live_priority(), live_reserve()),
++                None => (parts().priority, parts().reserve),
++            };
++            let prio = class.mapped_priority().filter(|_| with_priority).map(|r| base_priority(base, r).to_string());
++            let mask = class.mapped_mask().filter(|_| with_reserve).map(super::listed);
++            if prio.is_some() || mask.is_some() {
++                text.push_str(&format!(
++                    " ({verb} prio {} cpus {})",
++                    prio.as_deref().unwrap_or("as is"),
++                    mask.map_or("as is".into(), |m| format!("[{m}]"))
++                ));
++            }
++        }
++    }
++    let unsorted = [UNSORTED_CALLS[0].load(Relaxed), UNSORTED_CALLS[1].load(Relaxed)];
++    if unsorted != [0, 0] {
++        text.push_str(&format!("; calls on unsorted threads {}/{}", unsorted[0], unsorted[1]));
++    }
++    let direct = DIRECT.lock().unwrap_or_else(|e| e.into_inner()).clone();
++    if !direct.is_empty() {
++        text.push_str(&format!(
++            "; direct starts {}",
++            direct.iter().map(|d| format!("{d:#x}")).collect::<Vec<_>>().join(" ")
++        ));
++    }
++    if parts().reserve && mode() != Mode::Report {
++        match split() {
++            Ok(s) => text.push_str(&format!(
++                "; reserve {}, pools {}: record side [{}], pools and helpers [{}] (pools 0 and 1 now [{}]), pool 3 and low pool [{}]",
++                reserve_count(),
++                pools_text(),
++                super::listed(s.record),
++                super::listed(s.rest),
++                super::listed(if wide_now() { s.rest_slow } else { s.rest }),
++                super::listed(s.rest_slow)
++            )),
++            Err(why) => text.push_str(&format!("; reserve off ({why})")),
++        }
++    }
++    let unclassified = format!("{}", NOT_CLASSIFIED.load(Relaxed));
++    let unrecognised = unrecognised_count();
++    let names = UNRECOGNISED.lock().unwrap_or_else(|e| e.into_inner()).join(", ");
++    let unrecognised = if unrecognised == 0 { "0".into() } else { format!("{unrecognised} ({names})") };
++    let mixed = if mixed.is_empty() { "0".into() } else { format!("{} ({})", mixed.len(), mixed.join(", ")) };
++    match mode() {
++        Mode::Off => {}
++        Mode::Report => text.push_str(&format!("; unrecognised {unrecognised}, frame side not sorted {unclassified}")),
++        Mode::Verify => text.push_str(&format!(
++            "; must be zero: unrecognised {unrecognised}, frame side not sorted {unclassified}, mixed {mixed}"
++        )),
++        Mode::Live => text.push_str(&format!(
++            "; must be zero: unrecognised {unrecognised}, frame side not sorted {unclassified}, refused binds {}, refused \
++             priority sets {}, title calls that would have undone {}, mixed {mixed}",
++            REFUSED_BINDS.load(Relaxed),
++            REFUSED_PRIORITIES.load(Relaxed),
++            WOULD_UNDO.load(Relaxed)
++        )),
++    }
++    if boost_cycle() {
++        text.push_str(&format!(
++            ", refused boost sets {}; process wake boost now {}",
++            REFUSED_BOOST.load(Relaxed),
++            super::boost_now_text()
++        ));
++    }
++    text
++}
++
++/// At each line from the world up on: if the render thread or the
++/// recording threads were never sorted, one WARN and the must-be-zero count.
++fn unsorted_warning() {
++    let (render, recording) = (SEEN[Class::Render as usize].load(Relaxed), SEEN[Class::Recorder as usize].load(Relaxed));
++    if render > 0 && recording > 0 {
++        return;
++    }
++    NOT_CLASSIFIED.fetch_add(1, Relaxed);
++    tracing::warn!(
++        "record side: NOT WORKING: the title's frame side is not sorted (render threads {render}, recording threads \
++         {recording}; title direct {}, unrecognised {}{}): nothing of LARP_RECORD_SIDE={} applies to them",
++        SEEN[Class::Direct as usize].load(Relaxed),
++        unrecognised_count(),
++        if PROLOGUE_UNKNOWN.load(Relaxed) { "; the trampoline's bytes were not the exe's" } else { "" },
++        mode_text()
++    );
++}
++
++/// Says the mode and starts the lines. Called once from `placement::start`,
++/// before title code runs.
++pub(super) fn start() {
++    if !on() {
++        return;
++    }
++    let p = parts();
++    tracing::info!(
++        "record side (LARP_RECORD_SIDE={}, parts {}, pools {}): {}; a line once the world is up, every 5 s and at exit",
++        mode_text(),
++        parts_text(),
++        pools_text(),
++        match mode() {
++            Mode::Report => "the title's frame threads are sorted and counted; nothing is changed".to_string(),
++            Mode::Verify => "as report, with what 1 would set; nothing is changed".to_string(),
++            _ => format!(
++                "{}{}",
++                if p.priority { "render and recording threads at the job pools' level (highest), held there; " } else { "" },
++                if !p.reserve {
++                    "no reserve".to_string()
++                } else {
++                    match split() {
++                        Ok(s) => format!(
++                            "record side bound to [{}], job pools and layer helpers to [{}] (pools 0 and 1 to [{}] under pools {}), pool 3 and the low pool to [{}]",
++                            super::listed(s.record),
++                            super::listed(s.rest),
++                            super::listed(if pools_wide() { s.rest_slow } else { s.rest }),
++                            pools_text(),
++                            super::listed(s.rest_slow)
++                        ),
++                        Err(why) => format!("reserve off: {why}"),
++                    }
++                }
++            ),
++        }
++    );
++    if let (Mode::Live, true, Err(why)) = (mode(), p.reserve, split()) {
++        tracing::warn!("record side: LARP_RECORD_SIDE_PARTS has reserve, but {why}; the reserve is not live");
++    }
++    if let Some(seconds) = cycle() {
++        tracing::info!(
++            "record side cycle (LARP_RECORD_SIDE_CYCLE={seconds}): the arm is off until the world is up, then off, \
++             priority, reserve, both{}, {seconds} s each, again and again (LARP_RECORD_SIDE_PARTS is not read); a line at \
++             each switch with the frame begun (larp_gpu::frame::current) and unix_ms{}",
++            format!(
++                "{}{}",
++                if pools_wide() { ", reserve-wide, both-wide (LARP_RECORD_SIDE_POOLS=wide)" } else { "" },
++                if boost_cycle() {
++                    ", boost (LARP_RECORD_SIDE_BOOST=cycle: the process's wake boost on, else as off; set with \
++                     SetProcessPriorityBoost on the layer's own process at each switch)"
++                } else {
++                    ""
++                }
++            ),
++            if split().is_err() { "; the reserve cannot be live here, so reserve = off and both = priority" } else { "" }
++        );
++    }
++    let _ = std::thread::Builder::new().name("larp-record-side".into()).spawn(|| {
++        let mut said = false;
++        let mut last = std::time::Instant::now();
++        let (mut step, mut arm_began) = (0usize, std::time::Instant::now());
++        loop {
++            std::thread::sleep(std::time::Duration::from_secs(1));
++            if !said {
++                // (Or, with nothing sorted as recording, 900 frames: the
++                // lines then say loudly that the frame side is not sorted.)
++                let frames = larp_gpu::frame::current();
++                if (SEEN[Class::Recorder as usize].load(Relaxed) > 0 && frames >= 300) || frames >= 900 {
++                    said = true;
++                    last = std::time::Instant::now();
++                    unsorted_warning();
++                    tracing::info!("{}", line("world up"));
++                    if cycle().is_some() {
++                        step = 0;
++                        begin_arm(arm_order()[0]);
++                        arm_began = std::time::Instant::now();
++                    }
++                }
++                continue;
++            }
++            if let Some(seconds) = cycle()
++                && arm_began.elapsed() >= std::time::Duration::from_secs(seconds)
++            {
++                end_arm("its time is up");
++                step = (step + 1) % arm_order().len();
++                begin_arm(arm_order()[step]);
++                arm_began = std::time::Instant::now();
++            }
++            if last.elapsed() >= std::time::Duration::from_secs(5) {
++                last = std::time::Instant::now();
++                unsorted_warning();
++                tracing::info!("{}", line("5 s"));
++            }
++        }
++    });
++    unsafe extern "C" {
++        fn atexit(f: extern "C" fn()) -> i32;
++    }
++    extern "C" fn at_crt_exit() {
++        let _ = std::panic::catch_unwind(|| {
++            tracing::info!("{}", line("at exit"));
++            cycle_exit();
++        });
++    }
++    // SAFETY: registers a function of ours with the C runtime.
++    unsafe { atexit(at_crt_exit) };
++}

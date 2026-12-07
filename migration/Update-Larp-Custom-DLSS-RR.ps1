@@ -1,4 +1,4 @@
-﻿#Requires -Version 5.1
+#Requires -Version 5.1
 <#
 .SYNOPSIS
 Builds upstream LARP main with the custom PRs, the DLSS RR port, and five DropItLikeItsHot fixes.
@@ -87,6 +87,7 @@ $performancePrs = $historicalPerformancePrs + $newPerformancePrs
 . (Join-Path $PSScriptRoot 'resolver\ReviewedRules.ps1')
 . (Join-Path $PSScriptRoot 'resolver\ConflictHandlers.ps1')
 . (Join-Path $PSScriptRoot 'resolver\BuildAttempt.ps1')
+. (Join-Path $PSScriptRoot 'resolver\DilihReleasePorts.ps1')
 if ($Resume -and $Latest) { throw 'Choose -Resume or -Latest, not both.' }
 
 function Invoke-Checked {
@@ -182,6 +183,23 @@ function Resolve-KnownPrMerge {
     Resolve-LarpDocumentationConflicts -ReviewedPatch $docPatch
     if (@(Invoke-Checked git @('ls-files', '--unmerged')).Count -eq 0) { return $true }
 
+    if ($PrNumber -eq 996) {
+        $path = 'crates/larp-gpu/src/pipeline/make.rs'
+        $conflicts = @(Invoke-Checked git @('diff', '--name-only', '--diff-filter=U'))
+        if ($conflicts.Count -eq 1 -and $conflicts[0] -ceq $path) {
+            $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($path)
+            $source = [IO.File]::ReadAllText($full)
+            $merged = Merge-LarpWorkerPriorityConflict $source
+            if ($null -ne $merged) {
+                [IO.File]::WriteAllText($full, $merged, [Text.UTF8Encoding]::new($false))
+                Invoke-Checked git @('add','--',$path) | Out-Host
+                Assert-LarpMergeResolved
+                Write-Host 'Resolved #996: integrate the lowest idle priority through the upstream worker boost lifecycle.'
+                return $true
+            }
+        }
+    }
+
     if ($PrNumber -eq 759) {
         $halfEvidence = @'
 100644 97f99ca86f6a2f4b2fca0510134859e477df3f32 1	crates/larp-gpu/src/shader_cache.rs
@@ -194,8 +212,17 @@ function Resolve-KnownPrMerge {
 100644 e507761767bfa05135d5b14e33f3e3ecf208c73d 2	crates/larp-shader/src/emit/mod.rs
 100644 b8e8476ab7f991609efe36b8d89a8150ce7a9ca1 3	crates/larp-shader/src/emit/mod.rs
 '@
-        if ((@(Invoke-Checked git @('ls-files', '--unmerged')) -join "`n") -cne ($halfEvidence -replace "`r`n", "`n")) { return $false }
-        $paths = @($halfEvidence -split '\r?\n' | ForEach-Object { ($_ -split "`t", 2)[1] } | Select-Object -Unique)
+        $actual = @(Invoke-Checked git @('ls-files', '--unmerged'))
+        $legacy = $halfEvidence -replace "`r`n", "`n"
+        $updated = $legacy.Replace('e08a306fb22a7249ffa27381b4c4f1000dd8238c','f722a7e26e9cb45e696464d098abec57ebcbca11').Replace('d28611bc04f67a03575e29a308ea3896cf3c123e','cfe24a7bc9c0552fa918a4191449876e93e67cf7').Replace('e507761767bfa05135d5b14e33f3e3ecf208c73d','573f02133c73ed719ee871f96b169378f1a84314')
+        $exports = @(
+            "100644 35bd6d0e2330145db257fc349f84cfef97ae5ec4 1`tcrates/larp-gpu/src/lib.rs"
+            "100644 feba23b0713070b91c88346234ee2d42e6b9fb6b 2`tcrates/larp-gpu/src/lib.rs"
+            "100644 31b3d02640462b8546a71c48a5749e726d8b93cb 3`tcrates/larp-gpu/src/lib.rs"
+        )
+        $isUpdated = ($actual -join "`n") -ceq (($exports + $updated) -join "`n")
+        if (-not $isUpdated -and ($actual -join "`n") -cne $legacy) { return $false }
+        $paths = @($actual | ForEach-Object { ($_ -split "`t", 2)[1] } | Select-Object -Unique)
         foreach ($path in $paths) {
             $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($path)
             $source = [IO.File]::ReadAllText($full)
@@ -203,7 +230,9 @@ function Resolve-KnownPrMerge {
             if ($blocks.Count -ne 1) { throw "Unexpected FP16 conflict boundaries in $path." }
             $block = $blocks[0]
             $ours, $incoming = $block.Groups[1].Value, $block.Groups[2].Value
-            if ($path.EndsWith('/mod.rs')) {
+            if ($path.EndsWith('/lib.rs')) {
+                $replacement = $incoming.Replace('on_alt_enter, on_every_report', 'on_alt_enter, on_background_thread, on_every_report')
+            } elseif ($path.EndsWith('/mod.rs')) {
                 $replacement = $ours.Replace('pub use lower::{', 'pub use lower::{host_native16, ').Replace('set_host_min_wave};', 'set_host_min_wave, set_host_native16};')
             } elseif ($path.EndsWith('/lower.rs')) {
                 # Git factors out the final brace shared by the pin-test module
@@ -218,11 +247,12 @@ function Resolve-KnownPrMerge {
             } else {
                 $replacement = $ours + $incoming
             }
-            if (-not ($replacement.Contains('host_native16') -and $replacement.Contains('pin_droppable'))) { throw "Missing FP16 or wave capability in $path." }
+            if (-not ($replacement.Contains('host_native16') -and ($replacement.Contains('pin_droppable') -or ($path.EndsWith('/lib.rs') -and $replacement.Contains('on_background_thread'))))) { throw "Missing FP16 or wave capability in $path." }
             $resolved = $source.Remove($block.Index, $block.Length).Insert($block.Index, $replacement)
             [IO.File]::WriteAllText($full, $resolved, [Text.UTF8Encoding]::new($false))
             Invoke-Checked git @('add', '--', $path) | Out-Host
         }
+        if ($isUpdated) { Set-LarpNative16Default }
         Assert-LarpMergeResolved
         Write-Host 'Resolved #759: include native FP16 and fixed-wave capabilities in shader lowering and cache identity.'
         return $true
@@ -281,6 +311,18 @@ function Resolve-KnownPrMerge {
     # while using the incoming writer-budget-aware helper. Preserve clean merges.
     if ($PrNumber -eq 1413) {
         $path1413 = 'crates/larp-gpu/src/pipeline/make.rs'
+        $files = @(Invoke-Checked git @('diff','--name-only','--diff-filter=U'))
+        if ($files.Count -eq 1 -and $files[0] -ceq $path1413) {
+            $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($path1413)
+            $latestWarmManifest = Merge-LarpManifestAndWriterBudget ([IO.File]::ReadAllText($full))
+            if ($null -ne $latestWarmManifest) {
+                [IO.File]::WriteAllText($full,$latestWarmManifest,[Text.UTF8Encoding]::new($false))
+                Invoke-Checked git @('add','--',$path1413) | Out-Host
+                Assert-LarpMergeResolved
+                Write-Host 'Resolved #1413: preserve bounded blob warmup, manifest identity, speculative recovery and both regression sets.'
+                return $true
+            }
+        }
         $entries1413 = @(Invoke-Checked git @('ls-files', '--unmerged'))
         $expected1413 = @'
 100644 43be39c3c30635e86ae06f373f9a8ff6ab1aa348 1	crates/larp-gpu/src/pipeline/make.rs
@@ -454,7 +496,8 @@ function Resolve-KnownPrMerge {
 '@
         $expectedIndexed1959 = $expectedLatest1959.Replace("b142cdeaad8f6840ae26868ec495b1a4218637e5", "97002def413b4c195e678debce040c9377159e0b")
         $expectedPix1959 = $expectedLatest1959.Replace('b142cdeaad8f6840ae26868ec495b1a4218637e5', '9598733a8ed913588a3e0b9069ea13a44d520fb0').Replace('70bf143c7916ba570caa5305e13eae3dd9e626dd', '10fe341fe3951a4367d68a002f3238b2ae02b165')
-        $pix1959 = $actual1959 -ceq ($expectedPix1959 -replace "`r`n", "`n")
+        $registered1959 = Test-LarpReviewedStage2Evolution -Expected ($expectedPix1959 -split '\r?\n') -Actual ($actual1959 -split '\r?\n')
+        $pix1959 = $registered1959 -or $actual1959 -ceq ($expectedPix1959 -replace "`r`n", "`n")
         $indexed1959 = $pix1959 -or $actual1959 -ceq ($expectedIndexed1959 -replace "`r`n", "`n")
         $hasQueue1959 = $indexed1959 -or $actual1959 -ceq ($expectedLatest1959 -replace "`r`n", "`n")
         if (-not $hasQueue1959 -and $actual1959 -cne ($expected1959 -replace "`r`n", "`n")) { return $false }
@@ -464,13 +507,21 @@ function Resolve-KnownPrMerge {
         $fixed1959 = $raw1959.Replace("`r`n", "`n")
         $pattern1959 = '(?ms)^<<<<<<<[^\n]*\n(.*?)^=======[^\n]*\n(.*?)^>>>>>>>[^\n]*(?:\n|$)'
         $blocks1959 = [regex]::Matches($fixed1959, $pattern1959)
-        $count1959 = if ($indexed1959) { 3 } else { 2 }
+        $count1959 = if ($registered1959) { 5 } elseif ($indexed1959) { 3 } else { 2 }
         if ($blocks1959.Count -ne $count1959) { throw 'Unexpected PR 1959 conflict count' }
         for ($i1959 = $blocks1959.Count - 1; $i1959 -ge 0; $i1959--) {
             $m1959 = $blocks1959[$i1959]
             $ours1959 = $m1959.Groups[1].Value
             $theirs1959 = $m1959.Groups[2].Value
-            if ($i1959 -eq 2 -and $indexed1959) {
+            if ($registered1959 -and $i1959 -lt 4) {
+                if ($ours1959 -cnotmatch 'try_enter_idle_retire_gate\(\)|win\.retired_contiguous' -or
+                    $theirs1959 -cnotmatch 'crate::queue::has_pending_async_work\(\)|\.push\(\(target,') {
+                    throw 'Unexpected async retirement and registration overlap.'
+                }
+                $fixed1959 = $fixed1959.Remove($m1959.Index,$m1959.Length).Insert($m1959.Index,$ours1959)
+                continue
+            }
+            if ($i1959 -eq ($count1959 - 1) -and $indexed1959) {
                 if ($ours1959.Trim() -cne 'for r_idx in 0..count {' -or $theirs1959.Trim() -cne "let early_signal = crate::perf_flags::opt_early_copy_flush();`n        for run in &mut runs {") { throw 'Unexpected PR 1959 indexed copy loop' }
                 $replacement1959 = "        let early_signal = crate::perf_flags::opt_early_copy_flush();`n" + $ours1959
                 $fixed1959 = $fixed1959.Remove($m1959.Index, $m1959.Length).Insert($m1959.Index, $replacement1959)
@@ -496,6 +547,11 @@ function Resolve-KnownPrMerge {
             if ($newCopy1959.Contains('emit_run(&list, run,') -or $newCopy1959.Contains('runs.is_empty()') -or $newCopy1959.Contains('for run in &mut runs')) { throw 'Obsolete copy-run API remains.' }
             $fixed1959 = $fixed1959.Remove($startCopy1959,$copy1959.Length).Insert($startCopy1959,$newCopy1959)
             Write-Host 'Resolved PR #1959 indexed copy runs with early fence signaling.'
+        }
+        if ($registered1959) {
+            $fixed1959 = Set-LarpUniqueText $fixed1959 'struct ActiveGuard {' 'pub(crate) struct ActiveGuard {'
+            $fixed1959 = Set-LarpUniqueText $fixed1959 'fn enter_submit_guard() -> ActiveGuard {' 'pub(crate) fn enter_submit_guard() -> ActiveGuard {'
+            $fixed1959 = Set-LarpUniqueText $fixed1959 'pub(crate) fn safe_async_retire_target(' "#[cfg(test)]`npub(crate) fn safe_async_retire_target("
         }
         if ($fixed1959 -match '(?m)^<<<<<<<|^=======|^>>>>>>>') { throw 'Conflict markers remain in PR 1959' }
         if ($raw1959.Contains("`r`n")) { $fixed1959 = $fixed1959.Replace("`n", "`r`n") }
@@ -541,6 +597,9 @@ function Resolve-KnownPrMerge {
                 $pixPrefix1959 = $pixPrefix1959.Replace($pixAnchor1959, "    // Order marker submission after prior async waits and signals.`n    flush_async_if_external();`n" + $pixAnchor1959)
                 $queueFixed1959 = $queueFixed1959.Remove($markerBlock1959.Index, $markerBlock1959.Length).Insert($markerBlock1959.Index, $pixPrefix1959 + $inner1959 + "`n")
             }
+            if ($registered1959) {
+                $queueFixed1959 = Merge-LarpAsyncRegistration $queueFixed1959
+            }
             if ($queueFixed1959 -match '(?m)^<<<<<<<|^=======|^>>>>>>>') { throw 'Conflict markers remain in PR 1959 queue' }
             if ($queueRaw1959.Contains("`r`n")) { $queueFixed1959 = $queueFixed1959.Replace("`n", "`r`n") }
             [IO.File]::WriteAllText($queueFull1959, $queueFixed1959, [Text.UTF8Encoding]::new($false))
@@ -555,6 +614,37 @@ function Resolve-KnownPrMerge {
 
     # PR 1983: keep the existing atomic descriptor return and budgeted writer.
     if ($PrNumber -eq 1983) {
+        $files = @(Invoke-Checked git @('diff','--name-only','--diff-filter=U'))
+        if (($files -join '|') -ceq 'crates/larp-gpu/src/host.rs|crates/larp-gpu/src/pipeline/blobs.rs') {
+            $gpuHost,$blobs = $files
+            $hostPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($gpuHost)
+            $blobPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($blobs)
+            $source = (Invoke-Checked git @('show',":2:$gpuHost")) -join "`n"
+            $source += "`n"
+            $merged = Merge-LarpRetirementBuckets ([IO.File]::ReadAllText($hostPath)) $source
+            $blobSource = [IO.File]::ReadAllText($blobPath).Replace("`r`n","`n")
+            $conflict = @(Get-LarpConflictBlocks $blobSource)
+            if ($merged -and $conflict.Count -eq 1 -and $conflict[0].Groups[1].Value -cmatch '^\s*writer\(\)' -and
+                $conflict[0].Groups[2].Value.Contains('crate::host::background_thread();') -and
+                $blobSource.Contains('fn writer()') -and $blobSource.Contains('fn budget_has_room()')) {
+                $m = $conflict[0]
+                $blobSource = $blobSource.Remove($m.Index,$m.Length).Insert($m.Index,$m.Groups[1].Value)
+                $writer = [regex]::Matches($blobSource,'(?ms)^fn writer\(\).*?^\}')
+                if ($writer.Count -ne 1) { return $false }
+                if (!$writer[0].Value.Contains('crate::host::background_thread();')) {
+                    $spawn = [regex]::Matches($writer[0].Value,'(?m)\.spawn\(move \|\| \{[^\S\n]*\n([ \t]*)')
+                    if ($spawn.Count -ne 1) { return $false }
+                    $blobSource = $blobSource.Insert(($writer[0].Index + $spawn[0].Index + $spawn[0].Length),
+                        ("crate::host::background_thread();`n" + $spawn[0].Groups[1].Value))
+                }
+                [IO.File]::WriteAllText($hostPath,$merged,[Text.UTF8Encoding]::new($false))
+                [IO.File]::WriteAllText($blobPath,$blobSource,[Text.UTF8Encoding]::new($false))
+                Invoke-Checked git (@('add','--') + $files) | Out-Host
+                Assert-LarpMergeResolved
+                Write-Host 'Resolved #1983: preserve submission registration and add ordered retirement buckets and budgeted writer placement.'
+                return $true
+            }
+        }
         $expected1983 = @'
 100644 ff53cb9e549df159998ee8dc3caf460c15e8fd37 1	crates/larp-gpu/src/descriptor/host.rs
 100644 0ce8bc525319ff49506f42e38f4c53767873e731 2	crates/larp-gpu/src/descriptor/host.rs
@@ -663,6 +753,26 @@ function Resolve-KnownPrMerge {
 
     # Latest PR 1552: resolve only the reviewed index stages, preserving both sides' telemetry.
     if ($PrNumber -eq 1552) {
+        $meterPath = 'crates/larp-gpu/src/host.rs'
+        $meterConflicts = @(Invoke-Checked git @('diff','--name-only','--diff-filter=U'))
+        if ($meterConflicts.Count -eq 1 -and $meterConflicts[0] -ceq $meterPath) {
+            $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($meterPath)
+            $text = [IO.File]::ReadAllText($full)
+            $blocks = @(Get-LarpConflictBlocks $text)
+            if ($blocks.Count -eq 1 -and $blocks[0].Groups[1].Value -cnotmatch '(?m)^\s*[^\s/]' -and
+                $blocks[0].Groups[2].Value -cnotmatch '(?m)^\s*[^\s/]' -and
+                $blocks[0].Groups[1].Value.Contains('runs alone in a process of its own') -and
+                $blocks[0].Groups[2].Value.Contains('make_testing::counted_waits')) {
+                $block = $blocks[0]
+                $extra = "    /// Tests taking the pipeline wait counters also use the counted-waits lock.`n"
+                $merged = $text.Remove($block.Index,$block.Length).Insert($block.Index,$block.Groups[1].Value + $extra)
+                [IO.File]::WriteAllText($full,$merged,[Text.UTF8Encoding]::new($false))
+                Invoke-Checked git @('add','--',$meterPath) | Out-Host
+                Assert-LarpMergeResolved
+                Write-Host 'Resolved #1552: joined meter test comments while preserving isolated execution and wait-statistics code.'
+                return $true
+            }
+        }
         $expected1552 = @'
 100644 38a879db7d86f45ad6c617c3799bd04fc64f4555 1	crates/larp-gpu/src/pipeline.rs
 100644 31e7297b6bd467632b5575c145856e1bb9724642 2	crates/larp-gpu/src/pipeline.rs
@@ -715,6 +825,18 @@ function Resolve-KnownPrMerge {
         }
     }
 
+
+    if ($PrNumber -eq 763) {
+        $actualAudio = @(Invoke-Checked git @('ls-files','--unmerged'))
+        $priorAudio = @(($resolutions[763].Index -replace "`r`n","`n") -split "`n")
+        $audioPort = Join-Path $PSScriptRoot 'ports\larpcity-larp-PR763-bounded-audio-reuse.patch'
+        if (($actualAudio -join "`n") -cne ($priorAudio -join "`n") -and
+            (Test-LarpReviewedStage2Evolution -Expected $priorAudio -Actual $actualAudio)) {
+            Write-Host 'Resolve #763 using the reviewed three-way port of the audio pools on the current bounded carry and Opus code.'
+            return Invoke-LarpReviewedMergePort -Expected $actualAudio -PatchPath $audioPort
+        }
+    }
+
     # PR 1108 and upstream sampler cache both add a module at the same anchor.
     # Resolve only a declaration-only conflict; leave every other conflict untouched.
     if ($PrNumber -eq 1108) {
@@ -730,7 +852,7 @@ function Resolve-KnownPrMerge {
             })
             $reference1108 = Get-LarpGitMergeFileReference -Stages $stages1108 -Diff3
             if (-not $reference1108 -or -not (Test-LarpAdditiveConflictPreimage $raw1108 $reference1108)) { return $false }
-            $fixed1108 = Merge-LarpRustModuleAdditions -Text $raw1108 -Base $stages1108[0] -CurrentModule samplers -IncomingModule pack -AfterModule make
+            $fixed1108 = Merge-LarpRustModuleAdditions -Text $raw1108 -Base $stages1108[0] -CurrentModule samplers -IncomingModule pack -AfterModule make -AdditionalPrivateModule manifest
             if ($fixed1108) {
                 [IO.File]::WriteAllText($full1108, $fixed1108, [Text.UTF8Encoding]::new($false))
                 Write-Host 'Resolving PR #1108: retain upstream samplers and incoming shader pack.'
@@ -1285,9 +1407,11 @@ try {
         $attemptFile = Join-Path $SourceRoot '.git\larp-build-attempt.json'
         $reviewedExtraForkPrs = @{ 197 = 'f61a37457a3fa3777116da026d520c2f98a3f360'; 108 = 'd5c3a192b7ebe4310fbd692a92304dd2d1267daa' }
         $extraForkPrs = @{}
-        $extraForkCommits = @('c1b903f36dedec2bd14ef5f8d8454bbbc4148a52', '96212805248c2b83531fc4c0b1dab54c24e73082')
+        $historicalExtraForkCommits = @('c1b903f36dedec2bd14ef5f8d8454bbbc4148a52', '96212805248c2b83531fc4c0b1dab54c24e73082')
+        $extraForkCommits = $historicalExtraForkCommits + @($larpDilih123Groups | ForEach-Object commits)
         if ($Resume) {
-            $attempt = Read-LarpBuildAttempt -Path $attemptFile -PrNumbers ($prNumbers + $performancePrs) -HistoricalPrNumbers ($prNumbers + $historicalPerformancePrs) -DilihCommits $dilihCommits -ExtraForkPrs $reviewedExtraForkPrs -ExtraForkCommits $extraForkCommits
+            $attempt = Read-LarpBuildAttempt -Path $attemptFile -PrNumbers ($prNumbers + $performancePrs) -HistoricalPrNumbers ($prNumbers + $historicalPerformancePrs) -DilihCommits $dilihCommits -ExtraForkPrs $reviewedExtraForkPrs -ExtraForkCommits $extraForkCommits -HistoricalExtraForkCommits $historicalExtraForkCommits
+            $extraForkCommits = @($attempt.extra)
             $performancePrs = @($attempt.prs.number | Where-Object { $_ -notin $prNumbers })
             foreach ($pr in $attempt.fork_prs) { $extraForkPrs[[int]$pr.number] = $pr.commit }
             $mainCommit = $attempt.main
@@ -1325,10 +1449,8 @@ try {
                 Write-Host "DropItLikeItsHot PR #$number head: $liveHead"
                 $extraForkPrs[$number] = $liveHead
             }
-            $extraForkCommits = @('c1b903f36dedec2bd14ef5f8d8454bbbc4148a52', '96212805248c2b83531fc4c0b1dab54c24e73082')
-            foreach ($extraCommit in $extraForkCommits) {
-                Invoke-Checked git @('fetch', '--no-tags', $dilihRepository, "+${extraCommit}:refs/larp-updater/dilih/$extraCommit")
-            }
+            $extraRefspecs = @($extraForkCommits | ForEach-Object { "+${_}:refs/larp-updater/dilih/$_" })
+            Invoke-Checked git (@('fetch', '--atomic', '--no-tags', $dilihRepository) + $extraRefspecs)
             $mainCommit = Invoke-Checked git @('rev-parse', $mainRef)
             $attempt = Save-LarpBuildAttempt -Path $attemptFile -MainCommit $mainCommit -PrNumbers ($prNumbers + $performancePrs) -DilihCommits $dilihCommits -Fork205Head $fork205Head -ExtraForkPrs $extraForkPrs -ExtraForkCommits $extraForkCommits
         }
@@ -1610,6 +1732,7 @@ fn submit(queue: &GuestObject, list: &GuestObject) {
         }
 
         Invoke-LarpMaintenanceSourceUpdates -GitIdentity $gitIdentity -MigrationRoot $PSScriptRoot
+        Invoke-LarpDilih123Ports -Pinned $attempt.extra -Audit $audit -GitIdentity $gitIdentity -MigrationRoot $PSScriptRoot
         $commit = Invoke-Checked git @('rev-parse', 'HEAD')
         $shortCommit = $commit.Substring(0, 7)
         Write-Host "[LARP summary context] Source: $commit | Tree: $(Invoke-Checked git @('rev-parse','HEAD^{tree}'))"

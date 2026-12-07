@@ -28,6 +28,10 @@ function Save-LarpBuildSnapshot {
     })
     if ($Validation.status -cne 'PASSED') { throw 'A validated regression result is required before publishing.' }
     $outputs = Get-LarpArtifactInventory $BuiltExe $BuiltShaders
+    $applicationOrder = @('original PRs', 'DLSS RR', 'DILIH commits', 'DILIH PR205', 'HDR10 PQ', 'PR197', 'PR108', '9621280', 'performance PRs')
+    if ('bf0388970f091445d31107907a134f4e604d4e3f' -cin $ExtraForkCommits) {
+        $applicationOrder += 'approved DILIH 1.2.3 ports'
+    }
     $manifest = [ordered]@{
         schema_version = 2
         snapshot_id = $id
@@ -46,7 +50,7 @@ function Save-LarpBuildSnapshot {
             commits = $DilihCommits
             pull_requests = $forkPrHeads
             extra_commits = $ExtraForkCommits
-            application_order = @('original PRs', 'DLSS RR', 'DILIH commits', 'DILIH PR205', 'HDR10 PQ', 'PR197', 'PR108', '9621280', 'performance PRs')
+            application_order = $applicationOrder
         }
         source = [ordered]@{ commit = $SourceCommit; tree = $tree; ref = $sourceRef }
         build = [ordered]@{

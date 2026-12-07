@@ -20,15 +20,17 @@ function Save-LarpBuildAttempt {
     return [pscustomobject]$attempt
 }
 function Read-LarpBuildAttempt {
-    param([string]$Path,[int[]]$PrNumbers,[string[]]$DilihCommits,[hashtable]$ExtraForkPrs,[string[]]$ExtraForkCommits,[int[]]$HistoricalPrNumbers)
+    param([string]$Path,[int[]]$PrNumbers,[string[]]$DilihCommits,[hashtable]$ExtraForkPrs,[string[]]$ExtraForkCommits,[int[]]$HistoricalPrNumbers,[string[]]$HistoricalExtraForkCommits)
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw 'No pinned attempt exists. Run a normal rebuild first.' }
     $a = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
     $allowedStacks = @(($PrNumbers -join ','))
     if ($HistoricalPrNumbers.Count) { $allowedStacks += ($HistoricalPrNumbers -join ',') }
+    $allowedExtras = @(($ExtraForkCommits -join ','))
+    if ($HistoricalExtraForkCommits.Count) { $allowedExtras += ($HistoricalExtraForkCommits -join ',') }
     if ($a.schema -ne 1 -or $a.id -cnotmatch '^\d{8}-\d{6}-\d{3}$' -or
         ($a.prs.number -join ',') -cnotin $allowedStacks -or
         ($a.dilih -join ',') -cne ($DilihCommits -join ',') -or
-        ($a.extra -join ',') -cne ($ExtraForkCommits -join ',')) { throw 'Attempt schema or selected stack changed; start a new build with -Latest.' }
+        ($a.extra -join ',') -cnotin $allowedExtras) { throw 'Attempt schema or selected stack changed; start a new build with -Latest.' }
     foreach ($n in @(197,108)) {
         $p = @($a.fork_prs | Where-Object { $_.number -eq $n })
         if ($p.Count -ne 1 -or (-not $a.audit_required -and $p[0].commit -cne $ExtraForkPrs[$n])) {
@@ -38,7 +40,7 @@ function Read-LarpBuildAttempt {
     $refs = @([ordered]@{ name = 'main'; commit = $a.main; dest = 'refs/remotes/origin/main' },[ordered]@{ name = 'fork205'; commit = $a.fork205; dest = 'refs/larp-updater/dilih/pr/205' })
     $refs += @(foreach ($p in $a.prs) { [ordered]@{ name = "pr/$($p.number)"; commit = $p.commit; dest = "refs/remotes/origin/pr/$($p.number)" } })
     $refs += @(foreach ($p in $a.fork_prs) { [ordered]@{ name = "fork-pr/$($p.number)"; commit = $p.commit; dest = "refs/larp-updater/dilih/pr/$($p.number)" } })
-    $refs += @(foreach ($c in ($DilihCommits + $ExtraForkCommits)) { [ordered]@{ name = "fork/$c"; commit = $c; dest = "refs/larp-updater/dilih/$c" } })
+    $refs += @(foreach ($c in ($DilihCommits + @($a.extra))) { [ordered]@{ name = "fork/$c"; commit = $c; dest = "refs/larp-updater/dilih/$c" } })
     foreach ($r in $refs) {
         if ($r.commit -cnotmatch '^[0-9a-f]{40}$') { throw 'Invalid pinned commit.' }
         $actual = (Invoke-Checked git @('rev-parse',"refs/larp-updater/attempts/$($a.id)/$($r.name)")).Trim()

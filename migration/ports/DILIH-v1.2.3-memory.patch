@@ -1,0 +1,347 @@
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index e649215aa083e77e2b5d222a0d31ae7e04e06b3d..527ac35e2df95bca7e869a48874a769f2883ddc4 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -1108,22 +1108,53 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
+ /// shadows), scaled down
+ /// when free physical RAM is low. Never returns less than 2,000 ms.
+ pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
++    idle_ms_for(avail_phys, memory_saver())
++}
++
++fn idle_ms_for(avail_phys: Option<u64>, saver: bool) -> u64 {
+     const GIB: u64 = 1024 * 1024 * 1024;
+-    const NORMAL_MS: u64 = 10_000;
+-    const MODERATE_MS: u64 = 5_000;
++    // Memory Saver lets go sooner.
++    let normal_ms: u64 = if saver { 5_000 } else { 10_000 };
++    let moderate_ms: u64 = if saver { 3_000 } else { 5_000 };
+     const HIGH_MS: u64 = 2_000;
+     let Some(avail) = avail_phys else {
+-        return NORMAL_MS;
++        return normal_ms;
+     };
+     if avail < 2 * GIB {
+         HIGH_MS
+     } else if avail < 4 * GIB {
+-        MODERATE_MS
++        moderate_ms
+     } else {
+-        NORMAL_MS
++        normal_ms
+     }
+ }
+ 
++/// `LARP_MEMORY_SAVER` (GIMZZY's larp fork v3.0.0, from StarRock; GPL-3.0):
++/// loose shadows let go after 5 s idle instead of 10 (3 instead of 5 with
++/// under 4 GB free). `on`/`1`: always; `auto`: with 32 GB of installed RAM
++/// or less. Auto is the default; `off` or `0` leaves original timeouts.
++fn memory_saver() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = match std::env::var("LARP_MEMORY_SAVER").unwrap_or_else(|_| "auto".into()).trim().to_ascii_lowercase().as_str() {
++            "on" | "1" => true,
++            "auto" => {
++                let mut kib = 0u64;
++                // SAFETY: the call writes one u64 to our local.
++                let told = unsafe {
++                    windows_sys::Win32::System::SystemInformation::GetPhysicallyInstalledSystemMemory(&mut kib)
++                } != 0;
++                told && kib > 0 && kib <= 32 << 20
++            }
++            _ => false,
++        };
++        if on {
++            tracing::info!("memory saver (LARP_MEMORY_SAVER): idle copies in the PC's memory let go sooner");
++        }
++        on
++    })
++}
++
+ /// The least free physical RAM, in MiB, for making new host copies
+ /// (`LARP_HOST_RAM_FLOOR_MB`, default 768; `0` turns the gate off).
+ /// Ported from Kelvaroq's 0091 host RAM floor: a run there died
+@@ -19011,3 +19042,17 @@ mod native16_tests {
+         assert!(!larp_shader::emit::host_native16());
+     }
+ }
++
++#[cfg(test)]
++mod memory_saver_tests {
++    use super::idle_ms_for;
++
++    #[test]
++    fn the_saver_halves_the_idle_time_but_not_the_low_ram_floor() {
++        const GIB: u64 = 1 << 30;
++        assert_eq!([idle_ms_for(Some(16 * GIB), false), idle_ms_for(Some(16 * GIB), true)], [10_000, 5_000]);
++        assert_eq!([idle_ms_for(Some(3 * GIB), false), idle_ms_for(Some(3 * GIB), true)], [5_000, 3_000]);
++        assert_eq!([idle_ms_for(Some(GIB), false), idle_ms_for(Some(GIB), true)], [2_000, 2_000]);
++        assert_eq!(idle_ms_for(None, true), 5_000);
++    }
++}
+diff --git a/crates/larp-gpu/src/wcdemand.rs b/crates/larp-gpu/src/wcdemand.rs
+index 940ee698e7ab8383b5f4ddb2dd761f996d2ca132..93d680e845c6e51d87e5192c114394c6a32be9a6 100644
+--- a/crates/larp-gpu/src/wcdemand.rs
++++ b/crates/larp-gpu/src/wcdemand.rs
+@@ -99,6 +99,13 @@ pub fn allocated(allocator: usize, at: usize, len: usize) {
+     let (from, to) = (at & !(PAGE - 1), (at + len).next_multiple_of(PAGE));
+     let mut live = live();
+     live.insert(at, len);
++    // `LARP_WC_KEEP=1`: pages a free kept committed serve it with no host call.
++    let keep = keep_on();
++    if keep && kept_take(from, to) {
++        let now = COUNTS[0].fetch_add((to - from) as u64, Relaxed) + (to - from) as u64;
++        COUNTS[1].fetch_max(now, Relaxed);
++        return;
++    }
+     let started = std::time::Instant::now();
+     // SAFETY: pages of the heap's reservation; committing a committed page
+     // leaves it as it is.
+@@ -111,6 +118,9 @@ pub fn allocated(allocator: usize, at: usize, len: usize) {
+         tracing::error!(at = format_args!("{at:#x}"), len, %error, "write-combined heap: an allocation's pages could not be committed");
+         return;
+     }
++    if keep {
++        kept().mark(from, to, true);
++    }
+     let now = COUNTS[0].fetch_add((to - from) as u64, Relaxed) + (to - from) as u64;
+     COUNTS[1].fetch_max(now, Relaxed);
+ }
+@@ -134,6 +144,11 @@ pub fn freeing(allocator: usize, at: usize) {
+     // asked for, and a page two allocations share was counted by each.
+     COUNTS[0].fetch_sub(((at + len).next_multiple_of(PAGE) - (at & !(PAGE - 1))) as u64, Relaxed);
+     if from < to {
++        // `LARP_WC_KEEP=1`: the pages stay committed, up to the budget.
++        if keep_on() {
++            keep_range(&live, from, to);
++            return;
++        }
+         let started = std::time::Instant::now();
+         // SAFETY: whole pages of the heap's reservation that no live
+         // allocation reaches; the allocator has not freed the range yet,
+@@ -163,6 +178,196 @@ pub(crate) fn figures() -> Option<([u64; 4], [f64; 4])> {
+     Some((std::array::from_fn(|i| COUNTS[i].load(Relaxed)), per_frame))
+ }
+ 
++// ---- LARP_WC_KEEP (ported from GIMZZY's larp fork v3.0.0) -------------------
++//
++// `1` (default, budget at most 64 MiB): a free's pages stay committed (kept) up to
++// `LARP_WC_KEEP_MB` (64); an allocation whose pages are all committed (kept,
++// or a live neighbour's) takes them with no call of the host; past the
++// budget the oldest kept ranges are decommitted. Contents: a kept page shows
++// what its last allocation left (the module's premise: nothing of the
++// title's relies on cleared memory; on the console a freed range stays
++// readable). A line every 30 s while on. Must be zero: a kept range under a
++// live allocation at a trim, kept bytes over the budget after a trim.
++
++fn keep_on() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = keep_budget() != 0 && std::env::var("LARP_WC_KEEP").map_or(true, |v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("on"));
++        if on {
++            tracing::info!(
++                budget_mb = keep_budget() >> 20,
++                "write-combined keep (LARP_WC_KEEP=1): a free's pages stay committed up to LARP_WC_KEEP_MB, the oldest \
++                 decommitted past it; an allocation whose pages are all committed takes them with no host call"
++            );
++            let _ = std::thread::Builder::new().name("larp-wc-keep".into()).spawn(|| {
++                loop {
++                    std::thread::sleep(std::time::Duration::from_secs(30));
++                    tracing::info!(
++                        kept_mb = KEPT_NOW.load(Relaxed) >> 20,
++                        most_mb = KEPT_MAX.load(Relaxed) >> 20,
++                        served = SERVED.load(Relaxed),
++                        under_live_at_trim = MBZ[0].load(Relaxed),
++                        over_budget_after_trim = MBZ[1].load(Relaxed),
++                        "write-combined keep (LARP_WC_KEEP=1): allocations served from kept pages so far; the last two must be zero"
++                    );
++                }
++            });
++        }
++        on
++    })
++}
++
++fn keep_budget() -> usize {
++    static BUDGET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
++    *BUDGET.get_or_init(|| {
++        std::env::var("LARP_WC_KEEP_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(64).min(64) << 20
++    })
++}
++
++/// Must be zero: kept range under a live allocation at a trim, kept bytes
++/// over the budget after a trim.
++static MBZ: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
++/// Bytes kept now and at most; allocations served from kept so far.
++static KEPT_NOW: AtomicU64 = AtomicU64::new(0);
++static KEPT_MAX: AtomicU64 = AtomicU64::new(0);
++static SERVED: AtomicU64 = AtomicU64::new(0);
++
++/// The kept ranges, under the live allocations' lock always (that lock
++/// first, then this).
++struct Kept {
++    /// Pages of the reservation known committed, a bit each from its start.
++    bits: Vec<u64>,
++    /// Kept ranges by start: end and age.
++    ranges: BTreeMap<usize, (usize, u64)>,
++    /// The same by age: (age, start).
++    ages: std::collections::BTreeSet<(u64, usize)>,
++    bytes: usize,
++    next: u64,
++}
++
++static KEPT: Mutex<Kept> = Mutex::new(Kept::new());
++
++fn kept() -> std::sync::MutexGuard<'static, Kept> {
++    KEPT.lock().unwrap_or_else(|e| e.into_inner())
++}
++
++impl Kept {
++    const fn new() -> Kept {
++        Kept { bits: Vec::new(), ranges: BTreeMap::new(), ages: std::collections::BTreeSet::new(), bytes: 0, next: 0 }
++    }
++
++    /// Bit numbers of the pages of `[from, to)`, made room for.
++    fn pages(&mut self, from: usize, to: usize) -> std::ops::Range<usize> {
++        let base = RANGE[0].load(Relaxed);
++        if self.bits.is_empty() {
++            let n = (RANGE[1].load(Relaxed) - base) / PAGE;
++            self.bits = vec![0; n.div_ceil(64)];
++        }
++        let most = self.bits.len() * 64;
++        ((from - base) / PAGE).min(most)..((to - base) / PAGE).min(most)
++    }
++
++    fn mark(&mut self, from: usize, to: usize, on: bool) {
++        for i in self.pages(from, to) {
++            if on {
++                self.bits[i / 64] |= 1 << (i % 64);
++            } else {
++                self.bits[i / 64] &= !(1 << (i % 64));
++            }
++        }
++    }
++
++    fn all(&mut self, from: usize, to: usize) -> bool {
++        let pages = self.pages(from, to);
++        pages.len() == (to - from) / PAGE && pages.into_iter().all(|i| self.bits[i / 64] >> (i % 64) & 1 != 0)
++    }
++
++    fn insert(&mut self, start: usize, end: usize, age: u64) {
++        self.ranges.insert(start, (end, age));
++        self.ages.insert((age, start));
++        self.bytes += end - start;
++    }
++
++    /// Takes `[from, to)` out of the kept ranges (what is kept either side
++    /// stays, with its age).
++    fn take(&mut self, from: usize, to: usize) {
++        let mut hit: Vec<(usize, usize, u64)> = Vec::new();
++        if let Some((&s, &(e, age))) = self.ranges.range(..from).next_back()
++            && e > from
++        {
++            hit.push((s, e, age));
++        }
++        hit.extend(self.ranges.range(from..to).map(|(&s, &(e, age))| (s, e, age)));
++        for (s, e, age) in hit {
++            self.ranges.remove(&s);
++            self.ages.remove(&(age, s));
++            self.bytes -= e - s;
++            if s < from {
++                self.insert(s, from, age);
++            }
++            if e > to {
++                self.insert(to, e, age);
++            }
++        }
++    }
++
++    fn keep(&mut self, from: usize, to: usize) {
++        self.take(from, to);
++        let age = self.next;
++        self.next += 1;
++        self.insert(from, to, age);
++    }
++
++    fn oldest(&mut self) -> Option<(usize, usize)> {
++        let (_, start) = self.ages.pop_first()?;
++        let (end, _) = self.ranges.remove(&start)?;
++        self.bytes -= end - start;
++        Some((start, end))
++    }
++}
++
++/// `[from, to)` is handed out: out of the kept ranges; whether all its
++/// pages are committed already (then no host call is made).
++fn kept_take(from: usize, to: usize) -> bool {
++    let mut k = kept();
++    k.take(from, to);
++    KEPT_NOW.store(k.bytes as u64, Relaxed);
++    let all = k.all(from, to);
++    if all {
++        SERVED.fetch_add(1, Relaxed);
++    }
++    all
++}
++
++/// A free's pages `[from, to)` kept; past the budget the oldest kept are
++/// decommitted. `live` is the live allocations (their lock held).
++fn keep_range(live: &BTreeMap<usize, usize>, from: usize, to: usize) {
++    let budget = keep_budget();
++    let mut k = kept();
++    k.keep(from, to);
++    while k.bytes > budget {
++        let Some((s, e)) = k.oldest() else { break };
++        // A live allocation's pages are never kept (`kept_take` takes them
++        // out when it is handed out); one found here is left committed.
++        if live.range(..e).next_back().is_some_and(|(&a, &n)| (a + n).next_multiple_of(PAGE) > s) {
++            MBZ[0].fetch_add(1, Relaxed);
++            continue;
++        }
++        let started = std::time::Instant::now();
++        // SAFETY: whole pages of the heap's reservation that no live
++        // allocation reaches (checked above, under the live lock).
++        unsafe { VirtualFree(s as *mut _, e - s, MEM_DECOMMIT) };
++        COUNTS[DECOMMIT_NS].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
++        COUNTS[DECOMMITS].fetch_add(1, Relaxed);
++        k.mark(s, e, false);
++    }
++    if k.bytes > budget {
++        MBZ[1].fetch_add(1, Relaxed);
++    }
++    KEPT_NOW.store(k.bytes as u64, Relaxed);
++    KEPT_MAX.fetch_max(k.bytes as u64, Relaxed);
++}
++
+ /// Installs the handler for an access of the heap outside a live
+ /// allocation, once.
+ fn install() {
+@@ -204,3 +409,28 @@ fn install() {
+         AddVectoredExceptionHandler(1, Some(outside));
+     });
+ }
++
++#[cfg(test)]
++mod keep_tests {
++    use super::Kept;
++
++    #[test]
++    fn kept_ranges_split_and_age() {
++        let mut k = Kept::new();
++        k.keep(0x1000, 0x5000);
++        k.keep(0x8000, 0x9000);
++        assert_eq!(k.bytes, 0x5000);
++        // Taking the middle leaves both sides with the first one's age.
++        k.take(0x2000, 0x3000);
++        assert_eq!(k.bytes, 0x4000);
++        assert_eq!(k.oldest(), Some((0x1000, 0x2000)));
++        assert_eq!(k.oldest(), Some((0x3000, 0x5000)));
++        assert_eq!(k.oldest(), Some((0x8000, 0x9000)));
++        assert_eq!((k.oldest(), k.bytes), (None, 0));
++        // Keeping over a kept range replaces it.
++        k.keep(0x1000, 0x3000);
++        k.keep(0x2000, 0x4000);
++        assert_eq!(k.bytes, 0x3000);
++        assert_eq!(k.oldest(), Some((0x1000, 0x2000)));
++    }
++}

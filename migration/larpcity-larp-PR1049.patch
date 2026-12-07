@@ -1,8 +1,8 @@
 diff --git a/crates/larp-gpu/src/pipeline.rs b/crates/larp-gpu/src/pipeline.rs
-index db65fa065be5e977dc4befd64422133d9bc344c5..f94aa7402b6c719e8647d73ee6802a9fb016c2c9 100644
+index b29fb4ea6fc47cf1f2ef91963c506874740eaec1..911c36715f5447ab5d9a4229c8ea355d10a35923 100644
 --- a/crates/larp-gpu/src/pipeline.rs
 +++ b/crates/larp-gpu/src/pipeline.rs
-@@ -977,6 +977,7 @@ pub use make::configure_graphics_pipeline_residency;
+@@ -978,6 +978,7 @@ pub use make::configure_graphics_pipeline_residency;
  /// Keeps compiled host pipelines, and the list of the pipelines the title
  /// creates, in `dir` (a folder of the cache) across runs.
  pub fn use_pipeline_cache(dir: std::path::PathBuf) {
@@ -10,7 +10,7 @@ index db65fa065be5e977dc4befd64422133d9bc344c5..f94aa7402b6c719e8647d73ee6802a9f
      blobs::use_pipeline_cache(dir);
  }
  
-@@ -1013,6 +1014,7 @@ pub(crate) fn prepare_host() {
+@@ -1014,6 +1015,7 @@ pub(crate) fn prepare_host() {
  /// (`blobs::end`), and the title's creations the lists on disk lack
  /// (`created::save`).
  pub fn save_pipeline_cache() {
@@ -19,10 +19,10 @@ index db65fa065be5e977dc4befd64422133d9bc344c5..f94aa7402b6c719e8647d73ee6802a9f
      blobs::save_created();
  }
 diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
-index a9c5041e8c36f3a2fd84a1ca4382a9732a3d479f..48c3f2f565b7e456b1cd1e2eaf858e9ed6f8ae3b 100644
+index af5a584854b7489caad1a9f3c278be56033f31a5..c6318a189b621fe503ae47c709064d4b37de78cd 100644
 --- a/crates/larp-gpu/src/pipeline/make.rs
 +++ b/crates/larp-gpu/src/pipeline/make.rs
-@@ -35,6 +35,8 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+@@ -35,6 +35,8 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize,
  use std::sync::{Arc, Condvar, Mutex, OnceLock};
  use std::time::{Duration, Instant};
  
@@ -31,7 +31,7 @@ index a9c5041e8c36f3a2fd84a1ca4382a9732a3d479f..48c3f2f565b7e456b1cd1e2eaf858e9e
  use super::Shader;
  use super::host::{GraphicsState, HostPipeline};
  
-@@ -48,6 +50,7 @@ pub(crate) struct Pending {
+@@ -52,6 +54,7 @@ pub(crate) struct Pending {
      key: String,
      /// The frame a draw or dispatch first asked for it in ([`first_ask`]).
      asked: AtomicU64,
@@ -39,7 +39,7 @@ index a9c5041e8c36f3a2fd84a1ca4382a9732a3d479f..48c3f2f565b7e456b1cd1e2eaf858e9e
      /// It was made with nothing asking for it and released
      /// ([`Pending::make`]): the title's creation of it queues it no more
      /// ([`queue`]), the first draw or dispatch with it does.
-@@ -95,6 +98,7 @@ impl Pending {
+@@ -100,6 +103,7 @@ impl Pending {
              made: OnceLock::new(),
              key,
              asked: AtomicU64::new(u64::MAX),
@@ -47,7 +47,7 @@ index a9c5041e8c36f3a2fd84a1ca4382a9732a3d479f..48c3f2f565b7e456b1cd1e2eaf858e9e
              warmed: AtomicBool::new(false),
              world: AtomicBool::new(false),
              #[cfg(feature = "diagnostics")]
-@@ -115,6 +119,7 @@ impl Pending {
+@@ -121,6 +125,7 @@ impl Pending {
              made: OnceLock::new(),
              key: quad_key(&base.key),
              asked: AtomicU64::new(u64::MAX),
@@ -55,7 +55,7 @@ index a9c5041e8c36f3a2fd84a1ca4382a9732a3d479f..48c3f2f565b7e456b1cd1e2eaf858e9e
              warmed: AtomicBool::new(false),
              world: AtomicBool::new(false),
              #[cfg(feature = "diagnostics")]
-@@ -137,6 +142,12 @@ impl Pending {
+@@ -143,6 +148,12 @@ impl Pending {
      /// ([`start`]): an ask before the choice is seen by it, and one after
      /// finds the pipeline not queued.
      fn make(&self) {
@@ -68,31 +68,71 @@ index a9c5041e8c36f3a2fd84a1ca4382a9732a3d479f..48c3f2f565b7e456b1cd1e2eaf858e9e
          if self.made.get().is_some() {
              return;
          }
-@@ -185,7 +196,7 @@ impl Pending {
+@@ -191,7 +202,7 @@ impl Pending {
          // commit guard as the drawn ones and the quad mask variants.
          let world = !compute
              && kept_under_commit_guard(self.world.load(Ordering::Relaxed), DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
 -        let keep_resident = compute || keep_quad || keep_graphics_pipelines() || keep_drawn || world;
 +        let keep_resident = compute || speculative || keep_quad || keep_graphics_pipelines() || keep_drawn || world;
          let warming = self.needs_blob_only(keep_resident);
-         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
-         if passed {
-@@ -197,6 +208,14 @@ impl Pending {
-             }
-             made = host();
+         // A pipeline made only for its blob, whose blob the warm manifest
+         // names and is on disk, is passed over without being described
+@@ -204,6 +215,15 @@ impl Pending {
+             expected.as_deref().is_some_and(super::blobs::on_disk),
+         );
+         let skip = decision == super::manifest::Warm::Skip;
++        let make_requested = || {
++            forget_described();
++            let made = host();
++            if made.is_some() {
++                let name = super::blobs::take_last_name();
++                super::manifest::note(&self.key, name, super::samplers::take_run_own());
++            }
++            made
++        };
+         let warmed = warm_or_make(
+             skip,
+             || {
+@@ -224,15 +244,7 @@ impl Pending {
+                 (made, passed)
+             },
+             || self.release_if_unasked(keep_resident),
+-            || {
+-                forget_described();
+-                let made = host();
+-                if made.is_some() {
+-                    let name = super::blobs::take_last_name();
+-                    super::manifest::note(&self.key, name, super::samplers::take_run_own());
+-                }
+-                made
+-            },
++            make_requested,
+         );
+         // Passed over and released: only now is it not made.
+         let (passed_over, skipped) = passed_over_counted(skip, warmed.is_none());
+@@ -242,12 +254,20 @@ impl Pending {
+         if skipped {
+             super::manifest::SKIPPED.fetch_add(1, Ordering::Relaxed);
          }
+-        let Some(made) = warmed else {
++        let Some(mut made) = warmed else {
+             let (lock, done) = &DONE;
+             let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+             done.notify_all();
+             return;
+         };
 +        if speculative && made.is_none() {
 +            // A concurrent draw observed MAKING and will be waiting on DONE.
 +            // Retry its real request before publishing any failure.
 +            if prefetch::release_failed(self) {
 +                return;
 +            }
-+            made = host();
++            made = make_requested();
 +        }
          if made.is_none() || !self.release_if_unasked(keep_resident) {
              if world && made.is_some() {
                  WORLD_LOAD_KEPT.fetch_add(1, Ordering::Relaxed);
-@@ -206,7 +225,10 @@ impl Pending {
+@@ -257,7 +277,10 @@ impl Pending {
              if (keep_drawn || keep_quad || world) && made.is_some() && (prev + 1).is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
                  refresh_drawn_commit_guard();
              }
@@ -104,7 +144,7 @@ index a9c5041e8c36f3a2fd84a1ca4382a9732a3d479f..48c3f2f565b7e456b1cd1e2eaf858e9e
          } else {
              RELEASED.fetch_add(1, Ordering::Relaxed);
              drop(made);
-@@ -544,6 +566,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+@@ -638,6 +661,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
          if !p.computes() {
              // The next start keeps it resident once made ([`drawn_before`]).
              super::created::note_drawn(&p.key);
@@ -116,10 +156,10 @@ index a9c5041e8c36f3a2fd84a1ca4382a9732a3d479f..48c3f2f565b7e456b1cd1e2eaf858e9e
      if p.made.get().is_none() {
 diff --git a/crates/larp-gpu/src/pipeline/make/prefetch.rs b/crates/larp-gpu/src/pipeline/make/prefetch.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..620e32e5aa08af12b67ee5f863a5857ee679dc1f
+index 0000000000000000000000000000000000000000..bddff675e34ded3db678f63e84790504ea88c256
 --- /dev/null
 +++ b/crates/larp-gpu/src/pipeline/make/prefetch.rs
-@@ -0,0 +1,376 @@
+@@ -0,0 +1,388 @@
 +//! Opt-in replay of the graphics PSOs which cost the most on first use.
 +//! The sidecar only ranks logical keys. Driver blobs still go through Store.
 +mod plan;
@@ -141,14 +181,18 @@ index 0000000000000000000000000000000000000000..620e32e5aa08af12b67ee5f863a5857e
 +    TX.get().is_some() && !STOP.load(Relaxed)
 +}
 +
-+fn requested(value: Option<&str>, all_resident: bool) -> bool {
-+    !all_resident && value.map(str::trim) == Some("1")
++fn requested(value: Option<&str>, all_resident: bool, keep_drawn: bool) -> bool {
++    value.map(str::trim) == Some("1") && !all_resident && !keep_drawn
 +}
 +
 +pub(in crate::pipeline) fn start(dir: &Path) {
 +    let switch = std::env::var("LARP_PSO_LOOKAHEAD").ok();
-+    if !requested(switch.as_deref(), super::keep_graphics_pipelines())
-+        || super::preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref())
++    // The same first asks feed drawn retention. Skip sampling and replay when it is on.
++    if !requested(
++        switch.as_deref(),
++        super::keep_graphics_pipelines(),
++        super::keep_drawn_pipelines_enabled(),
++    ) || super::preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref())
 +    {
 +        return;
 +    }
@@ -399,13 +443,21 @@ index 0000000000000000000000000000000000000000..620e32e5aa08af12b67ee5f863a5857e
 +
 +    #[test]
 +    fn full_residency_does_not_start_a_redundant_worker() {
-+        assert!(!requested(Some("1"), true));
++        assert!(!requested(Some("1"), true, false));
++    }
++
++    #[test]
++    fn default_drawn_retention_skips_sampling_and_replay() {
++        let keep = super::super::parse_keep_drawn_pipelines;
++        assert!(!requested(Some("1"), false, keep(None)));
++        assert!(!requested(Some("1"), false, keep(Some("1"))));
++        assert!(requested(Some("1"), false, keep(Some("0"))));
 +    }
 +
 +    #[test]
 +    fn lookahead_trims_the_opt_in_switch() {
 +        for value in ["1", "1 ", " 1", "\t1\r\n"] {
-+            assert!(requested(Some(value), false));
++            assert!(requested(Some(value), false, false));
 +        }
 +        for value in [
 +            None,
@@ -416,7 +468,7 @@ index 0000000000000000000000000000000000000000..620e32e5aa08af12b67ee5f863a5857e
 +            Some("false"),
 +            Some("01"),
 +        ] {
-+            assert!(!requested(value, false));
++            assert!(!requested(value, false, false));
 +        }
 +    }
 +
@@ -617,14 +669,14 @@ index 0000000000000000000000000000000000000000..7ef443ced1e0b0d1665402237a7ed261
 +    }
 +}
 diff --git a/docs/environment-variables.md b/docs/environment-variables.md
-index 97f0252abe7f21ab88464c6a3060c5c822b79f1e..54cb6c7a31d6f586ae5788121d2c22f44062c10b 100644
+index 835376680428c42fbdf6b4e57284ff9212f7be62..325682cff90a53b1d3792b31821566af08c0d27b 100644
 --- a/docs/environment-variables.md
 +++ b/docs/environment-variables.md
-@@ -104,6 +104,7 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
+@@ -105,6 +105,7 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
  | `LARP_AMD_GLASS_PREPASS` | `0`, `1` | `0` | Keeps breakable-glass shader `cad3ecfdcdcf2a7d` on AMD GPUs when `1` (skipped by default on AMD to prevent `amdxc64` crash). |
  | `LARP_LEAVE_OUT` | `<hash1>,<hash2>` (optional `0x` prefix) | unset | Comma-separated 16-hex-char shader hashes whose pipelines should be skipped. Invalid non-empty entries are ignored and logged. |
  | `LARP_PRELOAD_THREADS` | `low`, `medium`/`med`, `high`, `max`/`full`, `<1..32>` | by processors and memory | Worker thread count for background shader/pipeline compilation. Unset: 75% of the logical processors (2 to 24), and one per logical processor (2 to 24) while the game is held at its menu for the first compilation; both capped by installed memory (4 workers up to 16 GB, 6 up to 24 GB, 12 up to 32 GB, 16 up to 64 GB, 24 above). The named modes scale with the logical processors: `low` ¼ (min 1), `medium` ½ (min 2), `high` ¾ (clamped 2–24), `max` all (clamped 2–32); a number is clamped 1–32. A value here sets one count for both phases and is **not** memory-capped. `LARP_PRELOAD_CPU` is read as a fallback when this is unset. Each worker adds about 0.5 GB to `larp.exe` while compiling. |
-+| `LARP_PSO_LOOKAHEAD` | `0`, `1` | `0` | Ranks first-draw to creation times (including completions after a draw times out) in `pso-first-use-v1.txt`. Later runs replay up to 1,536 warmed graphics pipelines on a low-priority worker after startup. Default `LARP_KEEP_DRAWN_PIPELINES` may already cover the entire list (`already_ready` high, `prefetched=0`). Replay can help only with uncovered entries, e.g. when drawn retention is off. Both stop adding objects at the same 4 GiB Windows commit guard. Extra objects cost memory and draws can wait on in-flight work. Disabled during preload or full graphics residency. |
++| `LARP_PSO_LOOKAHEAD` | `0`, `1` | `0` | Requires `LARP_KEEP_DRAWN_PIPELINES=0`. With default drawn retention, full graphics residency or preload, no worker starts and no ranking is read or written. Otherwise, ranks first-draw to creation times (including completions after a draw times out) in `pso-first-use-v1.txt`. Later runs replay up to 1,536 warmed graphics pipelines on a low-priority worker after startup. Replay pauses below 4 GiB of Windows commit headroom. Extra objects cost memory and draws can wait on in-flight work. |
  | `LARP_PIPELINE_HOLD_PRIORITY` | `below`, `normal` | `below` | Priority of the compilation workers while the game is held at its menu. `normal` competes with everything else running on the PC for the whole first compilation, for a gain of about 3% in the one measured pair of runs; after the hold the workers are always below normal. |
  | `LARP_PRELOAD` | `0`, `1` | `0` | Pipeline preload run: makes the pipelines earlier runs listed, saves the list and blobs, then exits before any input, so the next start's menu hold is short. `LARP_PRELOAD_FLUSH_S` (default `120`) is the longest wait for the blob writer before exiting; the run leaves as soon as every blob is written. |
  | `LARP_QUAD_PREWARM` | `0`, `1` | `0` | Also prewarms the quad sample mask variant (the dithered fade-in) of every pipeline that can take it, not only those an earlier run's draw asked a variant of; an unseen variant is otherwise not ready at its first fade-in draw, which is then drawn whole with its base pipeline until the workers have made it (by default) or waits for it to be compiled on the draw thread (0.3-1.8 s each, `LARP_QUAD_VARIANT_WAIT=1`). The prewarmed variants are kept resident like every quad mask variant made (paused below 4 GiB of Windows commit headroom), so they cost RAM. Opt-in because guessing variants caused real creations on warm starts (#109). |

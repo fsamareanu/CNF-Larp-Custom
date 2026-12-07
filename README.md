@@ -14,6 +14,8 @@ This is an independent integration project, not a separate emulator written from
 
 Performance improvements are candidates, not guaranteed gains. The sample configuration is oriented toward a Windows NVIDIA RTX 4090 system; other hardware may require different settings.
 
+The selected DropItLikeItsHot 1.2.3 ports and their reproducible source revisions are documented in the [release integration review](migration/DILIH-v1.2.3.md).
+
 ## How the source stack is assembled
 
 Each rebuild fetches the current upstream main and selected PR heads. The generated source checkout is separate from this repository and is reconstructed rather than maintained as a permanent divergent source branch.

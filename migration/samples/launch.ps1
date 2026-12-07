@@ -75,6 +75,24 @@ $env:LARP_COLOUR_FIRST = '1'
 # Above-normal XMA audio decoder thread priority to reduce scheduling-related underruns.
 $env:LARP_XMA_PRIORITY = '1'
 
+
+# DILIH 1.2.3 troubleshooting and A/B controls
+# $env:LARP_RECORD_SIDE = '1'             # Default. Use 0 to let the title manage recording priorities.
+# $env:LARP_RECORD_SIDE_PARTS = 'priority' # Default. Priority only, with no CPU reserve.
+# $env:LARP_PRIORITY_BOOST = 'keep'       # Default. Use 0 to pass the title's Windows boost request through.
+# $env:LARP_DENORMALS = 'flush'            # Default. Use keep to retain the host's denormal mode.
+# $env:LARP_COPY_SLABS = 'verify'          # Verify sample copies. Use report to count, or 0 to bypass.
+# $env:LARP_ONE_MAKER = 'report'           # Count duplicate makers. Use 0 to disable coordination.
+# $env:LARP_BUFFER_AHEAD = '1'            # Opt-in A/B. Off by default; report measures without preparing.
+# $env:LARP_BUFFER_AHEAD_FRAME_MB = '32'  # Default maximum MiB prepared per frame when enabled.
+# $env:LARP_BUFFER_AHEAD_FRAME_N = '32'   # Default maximum requests prepared per frame.
+# $env:LARP_BUFFER_AHEAD_IDLE_MB = '128'  # Default maximum MiB prepared and still idle.
+# $env:LARP_BUFFER_AHEAD_LEAD_MS = '5'    # Default lead used by buffer-ahead reporting.
+# $env:LARP_WC_KEEP = '0'                 # Bypass WC page reuse for comparison.
+# $env:LARP_WC_KEEP_MB = '64'             # Default retained WC budget and maximum accepted ceiling.
+# $env:LARP_MEMORY_SAVER = 'auto'         # Default. Earlier idle-copy release on hosts with up to 32 GiB RAM.
+# $env:LARP_SHADER_SAVE_ONLY = 'f0c91b4d2578f5bf,eb9a057a81d18c42' # Filter an existing LARP_SHADER_SAVE capture.
+
 # Optional performance / troubleshooting switches.
 # Recommended performance overrides are active; other optional settings remain commented.
 # Default-enabled optimizations are left implicit unless deliberately overridden.
@@ -93,6 +111,7 @@ $env:LARP_PSO_LOOKAHEAD = '1'          # Replay likely first-use graphics pipeli
 $env:LARP_KEEP_DRAWN_PIPELINES = '0'   # Disable default retention of previously drawn graphics pipelines.
 # $env:LARP_KEEP_GRAPHICS_PIPELINES = '1' # Retain all warmed graphics PSOs; 64 GB+ RAM and ample commit only.
 # $env:LARP_QUAD_VARIANT_WAIT = '1'      # Wait for quad-mask variant instead of drawing with base pipeline.
+# $env:LARP_HOST_NATIVE16 = '0'         # Diagnose native FP16 on a supported GPU while retaining the default shader mask.
 # $env:LARP_QUAD_PREWARM = '1'           # Prewarm extra quad variants at startup and world load, using more RAM and commit.
 
 # Texture streaming / VRAM.

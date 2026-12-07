@@ -18,11 +18,44 @@ function New-LarpIntegrationAudit {
     $rows = @(Get-LarpAuditInventory $Attempt)
     $headers = @{ Accept = 'application/vnd.github+json'; 'User-Agent' = 'CNF-Larp-Custom-Integration-Audit' }
     if ($env:GITHUB_TOKEN) { $headers.Authorization = "Bearer $env:GITHUB_TOKEN" }
+    # The pinned head is the identity of the upstream evidence. A recent audit
+    # from the same pinned main can supply GitHub metadata if REST throttles a
+    # retry. Ancestry, patch equivalence and source paths are recomputed below.
+    $priorMetadata = @{}
+    $cutoff = [DateTime]::UtcNow.AddMinutes(-30)
+    foreach ($file in (Get-ChildItem -LiteralPath (Split-Path -Parent $OutputPath) -Filter '*.json' -File |
+            Where-Object { $_.FullName -ne $OutputPath -and $_.LastWriteTimeUtc -ge $cutoff } |
+            Sort-Object LastWriteTimeUtc -Descending)) {
+        $prior = Get-Content -LiteralPath $file.FullName -Raw | ConvertFrom-Json
+        if ($prior.schema_version -ne 1 -or $prior.evidence_only -or $prior.upstream -cne $Attempt.main) { continue }
+        foreach ($old in $prior.integrations | Where-Object { $_.number -and $_.state -cin @('open', 'closed') }) {
+            $key = "$($old.repository)/$($old.number)@$($old.head)"
+            if (-not $priorMetadata.ContainsKey($key)) { $priorMetadata[$key] = $old }
+        }
+    }
+    $restThrottled = $false
     $entries = @(foreach ($row in $rows) {
         Write-Host "Inspecting integration $($row.id) at $($row.head) against $($Attempt.main)"
         $pr = $null
         if ($row.number -and -not $OfflineEvidence) {
-            $pr = Invoke-RestMethod -Headers $headers -Uri "https://api.github.com/repos/$($row.repository)/pulls/$($row.number)" -TimeoutSec 30
+            $key = "$($row.repository)/$($row.number)@$($row.head)"
+            if (-not $restThrottled) {
+                try {
+                    $pr = Invoke-RestMethod -Headers $headers -Uri "https://api.github.com/repos/$($row.repository)/pulls/$($row.number)" -TimeoutSec 30
+                } catch {
+                    $response = $_.Exception.Response
+                    if (-not $response -or [int]$response.StatusCode -notin @(403, 429) -or
+                        ([int]$response.StatusCode -eq 403 -and "$($_.ErrorDetails.Message)" -notmatch 'rate limit')) { throw }
+                    $restThrottled = $true
+                    Write-Host 'GitHub throttled PR metadata requests. Checking recent evidence for the same pinned inputs.'
+                }
+            }
+            if ($restThrottled) {
+                $old = $priorMetadata[$key]
+                if (-not $old) { throw "GitHub throttled $key and no recent audit covers this exact upstream and PR head." }
+                $pr = [pscustomobject]@{ head = @{ sha = $old.head }; state = $old.state; merged = $old.merged; merge_commit_sha = $old.merge_commit }
+                Write-Host "Reusing recent PR metadata for $key."
+            }
             if ($pr.head.sha -cne $row.head) { throw "PR $($row.id) moved after the attempt was pinned. Restart the fresh audit." }
             Write-Host "PR state=$($pr.state), merged=$($pr.merged), merge_commit=$($pr.merge_commit_sha)"
         }

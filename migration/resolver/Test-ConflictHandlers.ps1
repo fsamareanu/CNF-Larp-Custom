@@ -72,3 +72,29 @@ Assert-ResolverFixture (Test-LarpReviewedStage2Evolution -Expected $index -Actua
 Assert-ResolverFixture (-not (Test-LarpReviewedStage2Evolution -Expected $index -Actual @($changed[0],$changed[1],$changed[2].Replace('a','b')))) 'incoming change requires review'
 Assert-ResolverFixture (-not (Test-LarpReviewedStage2Evolution -Expected $index -Actual @($changed[0],$changed[1].Replace('file.rs','renamed.rs'),$changed[2]))) 'changed index path requires review'
 Assert-ResolverFixture (-not (Test-LarpReviewedStage2Evolution -Expected @('malformed') -Actual @('malformed'))) 'identical malformed index rows'
+
+$worker = @(
+    '// independently merged worker setup'
+    '<<<<<<< HEAD'
+    'raised = set_own_priority(lock, mark, raised, want, |normal| { set_own_thread_priority(normal); });'
+    '======='
+    '    } else if pipelines_lowest() {'
+    '        THREAD_PRIORITY_LOWEST'
+    '>>>>>>> incoming'
+    'raised = after_made(lock, mark, raised);'
+    'fn pipelines_lowest() -> bool { false }'
+    'fn set_own_thread_priority(normal: bool) -> bool {'
+    '    let priority = if normal { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY_BELOW_NORMAL };'
+    '    false'
+    '}'
+) -join "`n"
+$workerMerged = Merge-LarpWorkerPriorityConflict ($worker.Replace("`n", "`r`n"))
+Assert-ResolverFixture ($workerMerged -match 'set_own_priority' -and $workerMerged -match 'after_made' -and
+    $workerMerged -match 'else if pipelines_lowest\(\)' -and $workerMerged -notmatch '<<<<<<<') 'worker boost lifecycle and opt-in idle priority'
+Assert-ResolverFixture ($null -eq (Merge-LarpWorkerPriorityConflict ($worker.Replace('raised = after_made', 'removed = after_unrelated')))) 'reject unknown worker boost completion'
+Assert-ResolverFixture ($null -eq (Merge-LarpWorkerPriorityConflict ($worker.Replace('THREAD_PRIORITY_LOWEST', 'THREAD_PRIORITY_HIGHEST')))) 'reject unexpected worker priority'
+
+$manifestModules = $modules.Replace('pub(crate) mod samplers;', "mod manifest;`npub(crate) mod samplers;")
+$manifestExpected = $expected.Replace('pub(crate) mod samplers;', "mod manifest;`npub(crate) mod samplers;")
+Assert-ResolverFixture ((Merge-LarpRustModuleAdditions $manifestModules $base samplers pack make manifest) -ceq $manifestExpected) 'preserve independent private manifest'
+Assert-ResolverFixture ($null -eq (Merge-LarpRustModuleAdditions $manifestModules "mod make;`nmod manifest;" samplers pack make manifest)) 'reject existing private manifest'

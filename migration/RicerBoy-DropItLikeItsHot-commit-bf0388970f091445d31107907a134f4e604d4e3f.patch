@@ -1,0 +1,179 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index c0013a6dcb8c4f2e3e42b72715aec61776c548c7..0c93953b84c3cdbf81719315caae12c8ba4e1452 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -16,6 +16,11 @@ From larpcity/larp (the main larp project, GPL-3.0-or-later), its fixes after ga
+   RAM (Zeref a9a94f505), input statistics only gathered with debug logging (ExzoTikStyle ff772f36e, 297d8852c),
+   opt-in worker wait polling (vanya890 bc426bfc8); `LARP_CARD_TIMES` times the FSR upscale and logs the copy
+   queue (P2xe1 0b83a2186, 4e27c791e).
++- **Blocky lighting and lamp shadows on 32-lane cards (NVIDIA):** the deferred lighting pass and the 64-lane
++  ray-traced local shadows trace pass translate as whole console waves, which left flat 8 x 4-pixel blocks in the
++  lit picture and in lamp shadows (RT local shadows above Low). `LARP_SHADER_SAVE_ONLY=<hash>,...` limits
++  `LARP_SHADER_SAVE` to those shaders (community patch via nullpaste.org/rAgI_uV_eEkj). The shader cache is
++  translated again for those two programs.
+ 
+ ## 1.2.2 (2026-12-06)
+ - **Fixed: the game hung for several seconds about once a minute (1.2, 1.2.1).** Two once-a-minute jobs added
+diff --git a/CREDITS.md b/CREDITS.md
+index 9091783de81a6ccc499722e0e2614500d8015c39..8f9d572202a7e1dfa625bc771cbef639b7651b88 100644
+--- a/CREDITS.md
++++ b/CREDITS.md
+@@ -227,3 +227,8 @@ differs (noted in each commit): aptenstudio (3782be1c2, the exact wave32 rules f
+ reflection programs), hederbrian (d241fd198), smacket (658645a97), Pavan Rikhi (1e2ebf448, `larp-core`
+ `switch.rs`), eyyun (56e8ad001, 419f724ad), vanya890 (c8cbcec70, bc426bfc8), Zeref / ZerefDragnee1l (e108d2478,
+ a9a94f505), ExzoTikStyle (ff772f36e, 297d8852c), P2xe1 (0b83a2186, 4e27c791e).
++
++A community patch via nullpaste.org/rAgI_uV_eEkj (author not known; branch `fix/shadow-blocks`): the whole-wave
++rules for the deferred lighting pass and the ray-traced local shadows trace pass, `OPT_PASSES`,
++`LARP_SHADER_SAVE_ONLY`, and edits to six local replacement shaders (not in the repository). Its lane-pair rules
++for eleven tiled shadow programs are left out: larp-dilih translates those in the stripped form (ef6f8cf13).
+diff --git a/crates/larp-gpu/src/pipeline.rs b/crates/larp-gpu/src/pipeline.rs
+index da3e049eef407ca1ed198a7c23c98ce025b74de2..b333441efcaa16bf57c7ef7609afa5dba2768ddb 100644
+--- a/crates/larp-gpu/src/pipeline.rs
++++ b/crates/larp-gpu/src/pipeline.rs
+@@ -171,7 +171,11 @@ impl Shader {
+                 }
+                 // `LARP_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
+                 // translated (`.dxil`), by the hash crash reports name it with
+-                if let Some(dir) = std::env::var_os("LARP_SHADER_SAVE") {
++                // `LARP_SHADER_SAVE_ONLY=<hash>,<hash>`: only those shaders.
++                let save_this = std::env::var("LARP_SHADER_SAVE_ONLY").map_or(true, |only| {
++                    only.split(',').any(|h| h.trim().eq_ignore_ascii_case(&self.hash))
++                });
++                if let Some(dir) = std::env::var_os("LARP_SHADER_SAVE").filter(|_| save_this) {
+                     let dir = std::path::PathBuf::from(dir);
+                     let _ = std::fs::create_dir_all(&dir);
+                     let stem = format!("{}.{}", self.hash, self.stage);
+diff --git a/crates/larp-shader/src/emit/by_hash.rs b/crates/larp-shader/src/emit/by_hash.rs
+index 36b66bb3043671bfe244f885397ffa6f493609fa..a77608c5292e892075dcc6400a89095231e39bb3 100644
+--- a/crates/larp-shader/src/emit/by_hash.rs
++++ b/crates/larp-shader/src/emit/by_hash.rs
+@@ -466,6 +466,14 @@ pub(super) fn loops_open(c: &Container) -> bool {
+     LOOPS_OPEN.contains(&hash(c))
+ }
+ 
++/// Clean-up passes held to these bits for these programs (`by_hash/opt_passes.rs`).
++const OPT_PASSES: &[(u64, u32)] = include!("by_hash/opt_passes.rs");
++
++/// The clean-up passes [`OPT_PASSES`] holds the program with hash `h` to, if any.
++pub(super) fn opt_passes_of(h: u64) -> Option<u32> {
++    OPT_PASSES.iter().find(|e| e.0 == h).map(|e| e.1)
++}
++
+ /// Whether the program in `c` is one of [`STRIPPED_GONE`].
+ pub(super) fn stripped_gone(c: &Container) -> bool {
+     stripped_gone_of(hash(c))
+@@ -580,6 +588,12 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
+     }
+     // (tag 7)
+     any |= super::sites::feed(h, &mut f);
++    // [`OPT_PASSES`] (tag 9)
++    if let Some(passes) = opt_passes_of(h) {
++        f.u64(9);
++        f.u32(passes);
++        any = true;
++    }
+     // the PostFX words of the picture switches that are on (`super::postfx`)
+     if let Some(p) = program.as_ref().filter(|p| !p.postfx.is_empty()) {
+         f.u64(8);
+@@ -739,7 +753,7 @@ mod tests {
+     /// depend on the order.
+     #[test]
+     fn tables_name_each_program_once() {
+-        let tables: [(&str, Vec<u64>); 12] = [
++        let tables: [(&str, Vec<u64>); 13] = [
+             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
+             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
+             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
+@@ -752,6 +766,7 @@ mod tests {
+             ("ORDERED_VIEWS", ORDERED_VIEWS.to_vec()),
+             ("EXCHANGED_ADDS", EXCHANGED_ADDS.to_vec()),
+             ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
++            ("OPT_PASSES", OPT_PASSES.iter().map(|e| e.0).collect()),
+         ];
+         for (name, table) in tables {
+             let mut seen = std::collections::HashSet::new();
+@@ -763,4 +778,17 @@ mod tests {
+             assert!(twice.is_empty(), "{name} names {twice:?} more than once");
+         }
+     }
++
++    /// A [`WHOLE`] rule is tried before the stripped forms and wins where it translates: a
++    /// program [`STRIPPED_GONE`] names must not also have one (the tiled shadow programs left
++    /// lane pairs for the stripped form, which ended their dark blocks).
++    #[test]
++    fn stripped_gone_programs_have_no_whole_rule() {
++        let both: Vec<String> = WHOLE
++            .iter()
++            .filter(|e| STRIPPED_GONE.contains(&e.0))
++            .map(|e| format!("{:016x}", e.0))
++            .collect();
++        assert!(both.is_empty(), "WHOLE and STRIPPED_GONE both name {both:?}");
++    }
+ }
+diff --git a/crates/larp-shader/src/emit/by_hash/opt_passes.rs b/crates/larp-shader/src/emit/by_hash/opt_passes.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..0bd9567bf556730c4b26047c72cad80ca8afcaf9
+--- /dev/null
++++ b/crates/larp-shader/src/emit/by_hash/opt_passes.rs
+@@ -0,0 +1,13 @@
++// The entries of `by_hash::OPT_PASSES`: data only, read by the code there (which says what an
++// entry means); not part of the translator's identity (`crate::sources`): each program's cache
++// key takes what applies to it (`crate::emit::rules_for`).
++//
++// A program's clean-up passes (`emit::shader_opt`, the bits of `bitcode::opt`) held to the
++// entry's bits, with `LARP_SHADER_OPT` on top: for telling a translator fault from a clean-up
++// fault in one program without translating every other again. 0: none.
++&[
++    // The deferred lighting pass (`whole.rs`): flat 8 x 4-pixel blocks in its output, its console
++    // code per lane but for a lane count and a uniform first-lane read. Is it a clean-up pass?
++    // (community patch, nullpaste.org/rAgI_uV_eEkj)
++    (0xf0c91b4d2578f5bf, 0),
++]
+diff --git a/crates/larp-shader/src/emit/by_hash/whole.rs b/crates/larp-shader/src/emit/by_hash/whole.rs
+index 0b2bb8e2e5b717d5e9c7923924f01998404eafa4..7d773a3fdb441d22bb802d4d88fca55e86955da6 100644
+--- a/crates/larp-shader/src/emit/by_hash/whole.rs
++++ b/crates/larp-shader/src/emit/by_hash/whole.rs
+@@ -24,6 +24,24 @@
+     // 0x7b90).
+     (0xbc76_c37f_9fa3_672b, Rule::WaveWide),
+     (0x12b0_005a_30bc_18a9, Rule::WaveWide),
++    // The deferred lighting pass that writes the lit picture (1920 x 1088 RGBA16F, 240 x 136
++    // groups of 8 x 8: one console wave a tile). Found from a frame capture (community patch,
++    // nullpaste.org/rAgI_uV_eEkj): without a rule the picture had flat 8 x 4-pixel blocks (one
++    // host wave of 32 lanes, half the tile) left unlit in shadowed and lit places alike. Not read
++    // from its code: the rule is tried first, and the translation goes on as before if it does
++    // not take.
++    (0xf0c9_1b4d_2578_f5bf, Rule::WaveWide),
++    // The one 64-lane program among the ray-traced local shadows' trace passes (its siblings
++    // 07c93bfb77fecebb, 96ccb14ef981fd85, 0e64f14fae060d04, 002e93a6cc2aa355 and
++    // dbdbf36298727135 have replacements; e6ac855a4cddb16d is a 32-lane program). One console
++    // wave of 64 an 8 x 8 tile (64 x 1 x 1, indirect over a tile list): its lanes' ballots,
++    // reductions and first-lane reads decide for the tile, and it writes the tile's word of the
++    // per-light grid (11520 x 136, R32) the light passes read to take a flat value or an atlas
++    // slot. Without a rule it was taken last of all with each host wave on its own: each 8 x 4
++    // half decided for the tile, and the half that wrote last left the other half's pixels flat
++    // (8 x 4 blocks in local lights' shadows with ray-traced local shadows above Low). Same
++    // source.
++    (0xeb9a_057a_81d1_8c42, Rule::WaveWide),
+     // CS_ProjDecalResolve_Vectorized (64 x 1 x 1: an 8 x 8 pixel tile). 0x398: s80 is the
+     // number of lanes inside the target (`s_bcnt1_i32_b64` of EXEC after the bounds test).
+     // Each round of the decal loop (0x1c30) takes the lowest decal of every lane's own mask
+diff --git a/crates/larp-shader/src/emit/mod.rs b/crates/larp-shader/src/emit/mod.rs
+index a309a52dfffe7d7a0465f0f67031d0d6af229095..0f42e3666e78fa412e9c7973c17e4b5636694289 100644
+--- a/crates/larp-shader/src/emit/mod.rs
++++ b/crates/larp-shader/src/emit/mod.rs
+@@ -313,7 +313,12 @@ fn amd_switches_default_on_amd_windows_only() {
+ /// does).
+ pub fn shader_opt() -> u32 {
+     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+-    *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()))
++    let all = *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()));
++    // A program [`by_hash`]'s `OPT_PASSES` names: held to its entry's passes too.
++    match by_hash::opt_passes_of(by_hash::current_hash()) {
++        Some(passes) => all & passes,
++        None => all,
++    }
+ }
+ 
+ /// `LARP_SHADER_OPT`'s value; every pass when it is unset or

@@ -64,7 +64,7 @@ function Get-LarpGitMergeFileReference {
 }
 
 function Merge-LarpRustModuleAdditions {
-    param([string]$Text, [AllowEmptyString()][string]$Base, [string]$CurrentModule, [string]$IncomingModule, [string]$AfterModule)
+    param([string]$Text, [AllowEmptyString()][string]$Base, [string]$CurrentModule, [string]$IncomingModule, [string]$AfterModule, [string]$AdditionalPrivateModule)
     if ($CurrentModule -ceq $IncomingModule -or
         $CurrentModule -cnotmatch '^[A-Za-z_][A-Za-z0-9_]*$' -or
         $IncomingModule -cnotmatch '^[A-Za-z_][A-Za-z0-9_]*$') { return }
@@ -83,6 +83,14 @@ function Merge-LarpRustModuleAdditions {
         $declarations = @($body -split '\r?\n' | Where-Object {
             $_ -cnotmatch '^[ \t]*(?://(?![/!]).*)?$'
         })
+        if ($i -eq 1 -and $AdditionalPrivateModule -and $declarations.Count -eq 2) {
+            $privatePattern = '^[ 	]*mod[ 	]+' + [regex]::Escape($AdditionalPrivateModule) + '[ 	]*;[ 	]*(?://(?![/!]).*)?$'
+            $private = @($declarations | Where-Object { $_ -cmatch $privatePattern })
+            if ($private.Count -ne 1) { return }
+            $privateInBase = '(?m)^[ 	]*(?:pub(?:[ 	]*\([^\r\n)]*\))?[ 	]+)?mod[ 	]+' + [regex]::Escape($AdditionalPrivateModule) + '\b'
+            if ($Base -cmatch $privateInBase -or $Text.Remove($block.Index,$block.Length) -cmatch $privateInBase) { return }
+            $declarations = @($declarations | Where-Object { $_ -cnotmatch $privatePattern })
+        }
         if ($declarations.Count -ne 1 -or $declarations[0] -cnotmatch ('^' + $declaration + $name + '[ \t]*;[ \t]*(?://(?![/!]).*)?$')) {
             return
         }
@@ -129,5 +137,231 @@ function Invoke-LarpReviewedMergePort {
         return $true
     } finally {
         Remove-Item -LiteralPath $patchFile -Force
+    }
+}
+
+function Merge-LarpWorkerPriorityConflict {
+    param([string]$Source)
+    $source = $Source.Replace("`r`n", "`n")
+    $blocks = @(Get-LarpConflictBlocks $source)
+    if ($blocks.Count -ne 1) { return $null }
+    $block = $blocks[0]
+    $kept = $block.Groups[1].Value
+    $incoming = $block.Groups[2].Value
+    if ($kept -cnotmatch 'raised = set_own_priority\(lock, mark, raised, want' -or
+        $incoming -cnotmatch 'else if pipelines_lowest\(\) \{\s*THREAD_PRIORITY_LOWEST' -or
+        $source -cnotmatch 'raised = after_made\(lock, mark, raised\);' -or
+        $source -cnotmatch 'fn pipelines_lowest\(\) -> bool') { return $null }
+    $old = '    let priority = if normal { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY_BELOW_NORMAL };'
+    if ([regex]::Matches($source, [regex]::Escape($old)).Count -ne 1) { return $null }
+    $replacement = @'
+    let priority = if normal {
+        THREAD_PRIORITY_NORMAL
+    } else if pipelines_lowest() {
+        windows_sys::Win32::System::Threading::THREAD_PRIORITY_LOWEST
+    } else {
+        THREAD_PRIORITY_BELOW_NORMAL
+    };
+'@
+    $source.Remove($block.Index,$block.Length).Insert($block.Index,$kept).Replace($old,$replacement.Replace("`r`n","`n"))
+}
+
+function Merge-LarpManifestAndWriterBudget {
+    param([string]$Source)
+    $source = $Source.Replace("`r`n","`n")
+    $blocks = @(Get-LarpConflictBlocks $source)
+    if ($blocks.Count -ne 3) { return $null }
+    $manifest, $recover, $tests = $blocks
+    $kept = $manifest.Groups[1].Value
+    $intent = $manifest.Groups[2].Value
+    if ($kept -cnotmatch 'let warmed = warm_or_make\(' -or $kept -cnotmatch 'WORLD_LOAD|let world = !compute' -or
+        $kept -cnotmatch 'let Some\(mut made\) = warmed else \{\n\z' -or
+        $intent -cnotmatch 'self\.compile_or_skip_warmup\(\s*keep_resident,\s*super::blobs::budget_has_room,\s*host,' -or
+        $recover.Groups[1].Value -cnotmatch 'if prefetch::release_failed\(self\)' -or
+        $recover.Groups[2].Value.Trim().Length -ne 0) { return $null }
+    if ($tests.Groups[1].Value -cnotmatch '^    fn boost_targets_only_a_worker' -or
+        $tests.Groups[1].Value.TrimEnd() -cnotmatch 'assert_eq!\(parse_leave_out\(Some\(" , "\)\), \(Vec::new\(\), Vec::new\(\)\)\);\z' -or
+        $tests.Groups[2].Value -cnotmatch '^    fn saturated_blob_budget_skips_blob_only_warmup_without_blocking_draw_requests\(') {
+        return $null
+    }
+
+    $budgetPolicy = @'
+        let mut warming = self.needs_blob_only(keep_resident);
+        if warming && !budget_has_room() {
+            if self.release_if_unasked(keep_resident) {
+                return None;
+            }
+            warming = false;
+        }
+'@
+    $budgetPolicy = $budgetPolicy.Replace("`r`n","`n")
+    if ([regex]::Matches($source, [regex]::Escape($budgetPolicy)).Count -ne 1) { return $null }
+    $warming = '        let warming = self.needs_blob_only(keep_resident);'
+    if ([regex]::Matches($kept,[regex]::Escape($warming)).Count -ne 1 ) { return $null }
+    $gate = @'
+        let Some(warming) = self.warming_with_budget(keep_resident, super::blobs::budget_has_room) else {
+            let (lock, done) = &DONE;
+            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            done.notify_all();
+            return;
+        };
+'@
+    $retainedTests = $tests.Groups[1].Value + "    }`n`n    #[test]`n" + $tests.Groups[2].Value
+    $fixed = $source.Remove($tests.Index,$tests.Length).Insert($tests.Index,$retainedTests)
+    $fixed = $fixed.Remove($recover.Index,$recover.Length).Insert($recover.Index,$recover.Groups[1].Value)
+    $fixed = $fixed.Remove($manifest.Index,$manifest.Length).Insert($manifest.Index,$kept.Replace($warming,$gate.Replace("`r`n","`n")))
+
+    $fixed = $fixed.Replace($budgetPolicy,'        let warming = self.warming_with_budget(keep_resident, budget_has_room)?;')
+    $helper = @'
+    fn warming_with_budget(
+        &self,
+        keep_resident: bool,
+        budget_has_room: impl FnOnce() -> bool,
+    ) -> Option<bool> {
+PLACEHOLDER
+        Some(warming)
+    }
+
+    #[cfg(test)]
+    fn compile_or_skip_warmup<T>(
+'@
+    $helper = $helper.Replace("`r`n","`n").Replace('PLACEHOLDER',$budgetPolicy)
+    $declaration = '    fn compile_or_skip_warmup<T>('
+    if ([regex]::Matches($fixed,[regex]::Escape($declaration)).Count -ne 1) { return $null }
+    $fixed.Replace($declaration,$helper)
+}
+
+function Merge-LarpRetirementBuckets {
+    param([string]$Text, [string]$Current)
+    $Text = $Text.Replace("`r`n", "`n")
+    $Current = $Current.Replace("`r`n", "`n")
+    $blocks = @(Get-LarpConflictBlocks $Text)
+    if ($blocks.Count -ne 6 -or $Text -cnotmatch 'retired_contiguous' -or
+        $blocks[0].Groups[2].Value -cnotmatch 'BTreeMap<u64, Vec<Retired>>' -or
+        $blocks[1].Groups[2].Value -cnotmatch '\.entry\(started\)' -or
+        $blocks[2].Groups[2].Value -cnotmatch '\.entry\(started\)' -or
+        $blocks[3].Groups[2].Value -cnotmatch 'split_off\(&\(finished \+ 1\)\)' -or
+        $blocks[4].Groups[2].Value -cnotmatch 'split_off\(&\(finished \+ 1\)\)' -or
+        $blocks[5].Groups[2].Value -cnotmatch 'RETIRED_WAITING\.load') { return $null }
+    for ($i = $blocks.Count - 1; $i -ge 0; --$i) {
+        $block = $blocks[$i]
+        $Text = $Text.Remove($block.Index,$block.Length).Insert($block.Index,$block.Groups[1].Value)
+    }
+    $original = [regex]::Match($Current,'(?ms)^fn bury\(finished: u64\) \{.*?(?=^/// Immediately offloads)')
+    $bury = [regex]::Match($Text,'(?ms)^fn bury\(finished: u64\) \{.*?(?=^/// Immediately offloads)')
+    $reap = [regex]::Match($Current,'(?ms)^pub\(crate\) fn reap_now<.*?(?=^/// Objects )')
+    $seenReap = [regex]::Match($Text,'(?ms)^pub\(crate\) fn reap_now<.*?(?=^/// Objects )')
+    if (!$original.Success -or !$bury.Success -or !$reap.Success -or !$seenReap.Success) { return $null }
+    $tail = $original.Value.IndexOf('    if release_done.is_empty()')
+    if ($tail -lt 0) { return $null }
+    $newBury = @'
+fn take_retirement_buckets<T>(
+    retired: &mut std::collections::BTreeMap<u64, Vec<T>>,
+    finished: u64,
+) -> std::collections::BTreeMap<u64, Vec<T>> {
+    let kept = finished.checked_add(1).map_or_else(std::collections::BTreeMap::new, |next| retired.split_off(&next));
+    let done = std::mem::replace(retired, kept);
+    RETIRED_QUEUED.fetch_sub(done.values().map(Vec::len).sum(), Ordering::SeqCst);
+    done
+}
+
+fn bury(finished: u64) {
+    let done = {
+        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+        take_retirement_buckets(&mut retired, finished)
+    };
+    drop(done);
+    let release_done: Vec<ReleaseEntry> = {
+        let mut retired = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
+        take_retirement_buckets(&mut retired, finished).into_values().flatten().collect()
+    };
+'@
+    $Text = $Text.Replace($bury.Value,$newBury.Replace("`r`n","`n") + "`n" + $original.Value.Substring($tail)).Replace($seenReap.Value,$reap.Value)
+    $pairs = [ordered]@{
+        'static RETIRED: Mutex<Vec<(u64, Retired)>> = Mutex::new(Vec::new());' = 'static RETIRED: Mutex<std::collections::BTreeMap<u64, Vec<Retired>>> = Mutex::new(std::collections::BTreeMap::new());'
+        'retired.extend(ready_retired.into_iter().map(|obj| (stamp, obj)));' = 'retired.entry(stamp).or_default().extend(ready_retired);'
+        'retired.extend(ready_release.into_iter().map(|(_, bytes, obj)| (stamp, bytes, obj)));' = 'retired.entry(stamp).or_default().extend(ready_release.into_iter().map(|(_, bytes, obj)| (stamp, bytes, obj)));'
+        'retired.push((started, Retired(Box::new(object))));' = 'retired.entry(started).or_default().push(Retired(Box::new(object)));'
+        'retired.push((started, bytes, Box::new(object)));' = 'retired.entry(started).or_default().push((started, bytes, Box::new(object)));'
+        'RETIRED.lock().unwrap_or_else(|e| e.into_inner()).len();' = 'RETIRED.lock().unwrap_or_else(|e| e.into_inner()).values().map(Vec::len).sum::<usize>();'
+        'RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner()).len();' = 'RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner()).values().map(Vec::len).sum::<usize>();'
+    }
+    foreach ($key in $pairs.Keys) {
+        if ([regex]::Matches($Text,[regex]::Escape($key)).Count -ne 1) { return $null }
+        $Text = $Text.Replace($key,$pairs[$key])
+    }
+    $type = [regex]::Matches($Text,'(?ms)^type ReleaseEntry = [^\n]+\n(?:(?://[^\n]*|\n)\n)*static RETIRED_RELEASE: Mutex<[^\n]+\n(?:[ \t]+Mutex::new[^\n]+\n)?')
+    if ($type.Count -ne 1) { return $null }
+    $decl = @'
+type ReleaseEntry = (u64, usize, Box<dyn std::any::Any + Send>);
+static RETIRED_RELEASE: Mutex<std::collections::BTreeMap<u64, Vec<ReleaseEntry>>> =
+    Mutex::new(std::collections::BTreeMap::new());
+'@
+    $Text.Replace($type[0].Value,$decl.Replace("`r`n","`n")+"`n")
+}
+
+function Set-LarpUniqueText {
+    param([string]$Text, [string]$Before, [string]$After)
+    if ([regex]::Matches($Text,[regex]::Escape($Before)).Count -ne 1) {
+        throw "Expected exactly one source anchor: $Before"
+    }
+    $Text.Replace($Before,$After)
+}
+
+function Merge-LarpAsyncRegistration {
+    param([string]$Source)
+    # Register pending queue work before publication. The worker drops this
+    # token outside the queue lock only after Host submission (including its
+    # own STARTED publication) or an abort. Pending retirements then have
+    # the same synchronization contract as inline submitters.
+    $Source = Set-LarpUniqueText $Source 'VecDeque<(u64, bool, QueueOp)>' 'VecDeque<(u64, Option<crate::host::ActiveGuard>, QueueOp)>'
+    $Source = Set-LarpUniqueText $Source '    ensure_async_worker();' "    ensure_async_worker();`n    let registration = tracks_work.then(crate::host::enter_submit_guard);"
+    $Source = Set-LarpUniqueText $Source 'st.ops.push_back((seq, tracks_work, op));' 'st.ops.push_back((seq, registration, op));'
+    $Source = Set-LarpUniqueText $Source 'let (seq, tracks_work, op) =' 'let (seq, registration, op) ='
+    $drop = @'
+        if let Some(registration) = registration {
+            drop(registration);
+            ASYNC_PENDING_WORK.fetch_sub(1, Ordering::AcqRel);
+        }
+'@
+    $old = @'
+        if tracks_work {
+            ASYNC_PENDING_WORK.fetch_sub(1, Ordering::AcqRel);
+        }
+'@
+    Set-LarpUniqueText $Source $old.Replace("`r`n","`n") $drop.Replace("`r`n","`n")
+}
+
+function Set-LarpNative16Default {
+    # Preserve activation after a positive device probe and keep offline opt-in.
+    foreach ($path in @('crates/larp-gpu/src/host.rs', 'apps/larp/src/translate.rs')) {
+        $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($path)
+        $raw = [IO.File]::ReadAllText($full)
+        $source = $raw.Replace("`r`n", "`n")
+        if ($path.EndsWith('/host.rs')) {
+            $source = Set-LarpUniqueText $source '(Some(true), Some(true)) => (true, false),' '(Some(true), None | Some(true)) => (true, false),'
+            $source = Set-LarpUniqueText $source 'resolve_host_native16(Some(true), None), (false, false)' 'resolve_host_native16(Some(true), None), (true, false)'
+            $old = "            (false, false)`n        );`n        assert!(!larp_shader::emit::host_native16());`n`n        // " + '`=1`'
+            $new = "            (true, false)`n        );`n        assert!(larp_shader::emit::host_native16());`n`n        // " + '`=1`'
+            $source = Set-LarpUniqueText $source $old $new
+            $source = Set-LarpUniqueText $source 'Unset on a probed-supported host stays off by default.' 'Unset on a probed-supported host enables native FP16.'
+            $source = Set-LarpUniqueText $source 'apply_host_native16_is_opt_in_and_never_overrides_negative_probe' 'apply_host_native16_defaults_to_probe_and_never_overrides_negative_probe'
+            $old = '/// Native 16-bit shader ops are off (`false`) by default everywhere when' + "`n" + '/// `LARP_HOST_NATIVE16` is unset or `0`. `LARP_HOST_NATIVE16=1` opts in when a'
+            $source = Set-LarpUniqueText $source $old ('/// A positive device probe enables native 16-bit shader ops unless' + "`n" + '/// `LARP_HOST_NATIVE16=0`. `LARP_HOST_NATIVE16=1` also enables them when a')
+            $source = Set-LarpUniqueText $source 'host device: native 16-bit shader ops (opt-in via LARP_HOST_NATIVE16=1)' 'host device: native 16-bit shader ops'
+        } else {
+            $source = Set-LarpUniqueText $source 'if env_override != Some(true) {' 'if env_override == Some(false) {'
+            $source = Set-LarpUniqueText $source '} else if !larp_shader::emit::host_native16() {' '} else if env_override == Some(true) && !larp_shader::emit::host_native16() {'
+            $old = '    // Native 16-bit shader lowering is opt-in via `LARP_HOST_NATIVE16=1` (off' + "`n" + '    // by default everywhere) and never overrides a negative `--pipelines` or' + "`n" + '    // runtime `OPTIONS4` host probe.'
+            $source = Set-LarpUniqueText $source $old ('    // Preserve a positive device probe. Offline translation requires explicit opt-in.')
+            $old = '        // Unset (`None`) stays `false` for both `pipelines=true` (even on a' + "`n" + '        // probed-supported host) and `pipelines=false` offline.'
+            $source = Set-LarpUniqueText $source $old '        // An unset override keeps the positive host probe and disables offline FP16.'
+            $old = '        assert_eq!(env, None);' + "`n" + '        larp_gpu::host::apply_host_native16(Some(true), env);' + "`n" + '        configure_native16(true, env);' + "`n" + '        assert!(!larp_shader::emit::host_native16());' + "`n`n" + '        larp_shader::emit::set_host_native16(true);'
+            $new = $old.Replace('assert!(!larp_shader', 'assert!(larp_shader').Replace('larp_shader::emit::set_host_native16(true);', 'larp_gpu::host::apply_host_native16(Some(false), env);')
+            $source = Set-LarpUniqueText $source $old $new
+        }
+        if ($raw.Contains("`r`n")) { $source = $source.Replace("`n", "`r`n") }
+        [IO.File]::WriteAllText($full, $source, [Text.UTF8Encoding]::new($false))
+        Invoke-Checked git @('add', '--', $path) | Out-Host
     }
 }

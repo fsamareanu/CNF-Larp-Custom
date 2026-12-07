@@ -1,0 +1,628 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 033dda01f29dbd61a50e3fec4b574d8e6fccc636..d275620f96236ae6163c834866d6f5edf49d5808 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -1,6 +1,13 @@
+ # larp-dilih changelog
+ 
+ ## 1.2.3 (not released yet)
++- **Audio crackle fixes** (player report: crackling with gunfire and a yelling crowd, and after a crash's slow motion
++  until a restart): the XMA decoder no longer writes about 1 KiB past the title's small overlap buffers into the
++  title's own audio memory at every seam between a voice's buffers (only a 16-byte marker now; larpcity 29ba7abf8);
++  its writes to the context words the title also writes are atomic, so a title's "input valid" can no longer be
++  undone; and Opus voices decode on the title's audio thread without a 46 KB allocation per packet or a new decoder
++  per voice (the process heap's lock and fragmentation stalled the mixer). The "audio, last minute" line now also
++  gives the time spent on the title's audio threads (Opus packets, reverb blocks).
+ - **Blocky (8 x 4 / 16 x 16) and jagged shadows fixed** (community patch; larpcity/larp's exact wave32 rules):
+   the deferred lighting pass and the ray-traced lamp-shadow trace pass are translated exactly, and the lamp-shadow
+   replacement shaders no longer race on their tile word. Soft shadows High and lamp shadows Low now draw clean.
+diff --git a/crates/larp-hle/src/modules/apu.rs b/crates/larp-hle/src/modules/apu.rs
+index 4ec5fdc110a72c82797662bab50abd4cacc5ef1f..3eae87fd6ec002ee1da4ed94b6fc52cb5beed084 100644
+--- a/crates/larp-hle/src/modules/apu.rs
++++ b/crates/larp-hle/src/modules/apu.rs
+@@ -149,6 +149,15 @@ struct State {
+     results: VecDeque<ApuResult>,
+     commands: u32,
+     dequeued: u32,
++    /// The decoded frames of the packet at hand, kept between commands (larpcity 99dfaf281):
++    /// a packet decodes on the title's audio thread, which has a block to fill every few ms,
++    /// and a 46 KB allocation a packet goes through the process heap's lock, shared with every
++    /// thread and slower to get as a long session fragments the heap.
++    scratch: Vec<f32>,
++    /// Decoders of deactivated decode-only streams, reset, for the next activations (GIMZZY's
++    /// fork): a new one is a dozen allocations of up to 46 KB, and a crowd that starts to yell
++    /// activates many streams at once.
++    spare: Vec<OpusDecoder>,
+ }
+ 
+ fn lock(c: &Connection) -> std::sync::MutexGuard<'_, State> {
+@@ -224,6 +233,8 @@ pub extern "system" fn XApuConnect(
+             results: VecDeque::new(),
+             commands: 0,
+             dequeued: 0,
++            scratch: Vec::new(),
++            spare: Vec::new(),
+         }),
+     });
+     // SAFETY: checked non-null.
+@@ -283,6 +294,7 @@ pub extern "system" fn XApuEnqueueCommand(
+         input_length: 0,
+         input: std::ptr::null(),
+     };
++    let state = &mut *state;
+     let slot = &mut state.streams[stream];
+     match id.kind {
+         ACTIVATE => {
+@@ -290,8 +302,14 @@ pub extern "system" fn XApuEnqueueCommand(
+             let activate = unsafe { command.cast::<Activate>().read_unaligned() };
+             let (channels, start_pitch) = (activate.channels, activate.start_pitch);
+             tracing::debug!(stream, channels, process = connection.process, "audio stream activated");
++            let spare = state.spare.iter().position(|d| d.channels() == channels as usize);
+             result.error = if slot.is_some() {
+                 ALREADY_ACTIVE
++            } else if connection.process == DECODE_OPUS
++                && let Some(i) = spare
++            {
++                *slot = Some(Stream { decoder: Some(state.spare.swap_remove(i)), converter: None });
++                S_OK
+             } else {
+                 match Stream::new(connection.process, channels, start_pitch) {
+                     Some(s) => {
+@@ -306,7 +324,11 @@ pub extern "system" fn XApuEnqueueCommand(
+             };
+         }
+         DEACTIVATE => {
+-            *slot = None;
++            if let Some(Stream { decoder: Some(mut d), converter: None }) = slot.take()
++                && d.reset_state().is_ok()
++            {
++                state.spare.push(d);
++            }
+             #[cfg(feature = "diagnostics")]
+             opus_log(handle, stream, None);
+         }
+@@ -317,15 +339,17 @@ pub extern "system" fn XApuEnqueueCommand(
+         }
+         NOTIFY => {}
+         PROCESS => {
++            let at = std::time::Instant::now();
+             // SAFETY: a process command is this struct.
+             let command = unsafe { command.cast::<Process>().read_unaligned() };
+             match slot {
+                 Some(Stream { decoder: Some(d), converter: None, .. }) => {
+-                    process(d, connection.options, &command, &mut result);
++                    process(d, connection.options, &command, &mut state.scratch, &mut result);
+                 }
+                 Some(s) => s.convert(connection, &command, &mut result),
+                 None => result.error = INVALID_STREAM,
+             }
++            super::audio::count::OPUS.add(at);
+             #[cfg(feature = "diagnostics")]
+             opus_log(handle, stream, Some(result.frames));
+         }
+@@ -605,7 +629,7 @@ fn opus_log(connection: *const Connection, stream: usize, frames: Option<u32>) {
+ 
+ /// Decodes one packet into the command's output buffer, keeping the frames
+ /// from `first_frame` on, at most `frame_count` of them.
+-fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &mut ApuResult) {
++fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, pcm: &mut Vec<f32>, result: &mut ApuResult) {
+     let channels = decoder.channels();
+     let (input, input_length) = (command.input, command.input_length);
+     let (output, output_length) = (command.output, command.output_length);
+@@ -618,8 +642,8 @@ fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &
+     }
+     // SAFETY: the title's packet in its connection memory.
+     let packet = unsafe { std::slice::from_raw_parts(input, input_length as usize) };
+-    let mut pcm = vec![0f32; MAX_FRAMES * channels];
+-    let decoded = match decoder.decode(packet, MAX_FRAMES, &mut pcm) {
++    pcm.resize(pcm.len().max(MAX_FRAMES * channels), 0.0);
++    let decoded = match decoder.decode(packet, MAX_FRAMES, &mut pcm[..MAX_FRAMES * channels]) {
+         Ok(n) => n,
+         Err(_) => {
+             result.error = BAD_PACKET;
+@@ -970,6 +994,28 @@ mod tests {
+         // SAFETY: written above.
+         let error = unsafe { result.assume_init() }.error;
+         assert_eq!(error, INVALID_STREAM);
++
++        // A stream activated after another was deactivated takes its decoder, reset: the same
++        // packet decodes to the same samples as on the fresh one.
++        let first_pcm = pcm.to_vec();
++        let deactivate = id(DEACTIVATE, 3);
++        let mut again = activate;
++        again.id.stream = 5;
++        let mut reused = process;
++        reused.id.stream = 5;
++        reused.output = base.wrapping_add(0x18000);
++        for command in [(&raw const deactivate).cast(), (&raw const again).cast(), (&raw const reused).cast::<CommandId>()] {
++            assert_eq!(XApuEnqueueCommand(handle, command, &mut total), S_OK);
++            assert_eq!(XApuDequeueResult(handle, result.as_mut_ptr()), S_OK);
++            // SAFETY: written above.
++            let error = unsafe { result.assume_init() }.error;
++            assert_eq!(error, S_OK);
++        }
++        // SAFETY: the decoder wrote 960 stereo frames there.
++        let second = unsafe { std::slice::from_raw_parts(base.wrapping_add(0x18000).cast::<f32>(), 1920) };
++        assert_eq!(second, &first_pcm[..], "a reused decoder starts as a new one");
++        // SAFETY: a connection from `XApuConnect`.
++        assert!(lock(unsafe { &*handle }).spare.is_empty(), "taken");
+         assert_eq!(XApuDisconnect(handle), S_OK);
+     }
+ 
+diff --git a/crates/larp-hle/src/modules/audio.rs b/crates/larp-hle/src/modules/audio.rs
+index f4a18a0bbd2dd7bad3e9e844285ea654e128d172..b93144a599d72afe974a58a2486e13941611cc24 100644
+--- a/crates/larp-hle/src/modules/audio.rs
++++ b/crates/larp-hle/src/modules/audio.rs
+@@ -19,6 +19,7 @@
+ use std::alloc::Layout;
+ use std::collections::{BTreeMap, VecDeque};
+ use std::ffi::c_void;
++use std::sync::atomic::Ordering::SeqCst;
+ use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
+ use std::time::{Duration, Instant};
+ 
+@@ -396,6 +397,7 @@ pub extern "system" fn AcpHalReleaseShapeContexts() -> HRESULT {
+     match lock(&CONTEXTS).take() {
+         Some(arrays) => {
+             *XMA.write().unwrap_or_else(|e| e.into_inner()) = Xma::EMPTY;
++            lock(&CARRIES).kept.clear();
+             arrays.iter().for_each(|&p| heap_free(p as *mut u8));
+             S_OK
+         }
+@@ -490,11 +492,18 @@ pub extern "system" fn AcpHalReleaseShapeContexts() -> HRESULT {
+ //
+ // The overlap buffer (word 8) is how one voice's consecutive contexts go
+ // on from each other: the title copies it from one to the next. A context
+-// with one keeps what its decoder carries there when its input runs out
+-// (`Carry`, in a layout of ours: the title copies it as bytes), instead of
+-// flushing it into the output; a context enabled with one written so goes
+-// on from it, so the seam is not decoded from a cold state. Only inside
+-// the heap block holding the buffer.
++// with one keeps what its decoder carries when its input runs out, instead
++// of flushing it into the output; a context enabled with one written so
++// goes on from it, so the seam is not decoded from a cold state.
++//
++// The title sizes the buffer for the hardware's own state, which need not
++// hold our decoder's carry (half a frame per channel, about 1 KiB stereo):
++// writing it all ran past the buffer into the title's memory (a 1.2.2 bug,
++// larpcity 29ba7abf8), or did not fit the buffer's heap block and was lost.
++// So the carry itself stays with us, and the buffer holds only a small
++// marker naming it (`CARRY_MARK_BYTES`): whether the title passes the
++// buffer's address on or copies its bytes, the marker reaches the next
++// context.
+ // shortcut: a voice that ends on a context with an overlap buffer loses
+ // its last half frame (5 ms at 48 kHz), which the next context would have
+ // added to.
+@@ -634,56 +643,70 @@ const SAMPLES_PER_BLOCK: usize = BLOCK_BYTES / 2;
+ /// Error status: the input ran out.
+ const INPUT_INVALID: u32 = 4;
+ 
+-/// The overlap buffer's layout: a tag, the channel count, a byte unused,
+-/// each of two channels' last block length, then half a frame per channel,
+-/// interleaved.
+-const CARRY_TAG: [u8; 4] = *b"VXO1";
+-const CARRY_HEADER: usize = 10;
++/// The marker in an overlap buffer: a tag, the channel count, three bytes
++/// unused, then the key of the carry we keep for it (larpcity 29ba7abf8).
++const CARRY_TAG: [u8; 4] = *b"VXO2";
++const CARRY_MARK_BYTES: usize = 16;
++/// Carries kept at most; past this the oldest go (a voice that never went
++/// on from its buffer).
++const CARRIES_KEPT: usize = 1024;
+ 
+-fn carry_bytes(channels: usize) -> usize {
+-    CARRY_HEADER + xma::FRAME_SAMPLES / 2 * channels * 2
++/// The carries named by overlap-buffer markers, by key; keys only grow, so
++/// the first is the oldest.
++struct Carries {
++    next: u64,
++    kept: BTreeMap<u64, xma::Carry>,
+ }
+ 
+-/// Keeps what `decoder` carries in the context's overlap buffer: whether
+-/// it was kept (there is a buffer, and its heap block holds all of it).
++static CARRIES: Mutex<Carries> = Mutex::new(Carries { next: 1, kept: BTreeMap::new() });
++
++/// The key a marker names, if `bytes` hold one for `channels`.
++fn carry_mark(bytes: &[u8], channels: usize) -> Option<u64> {
++    (bytes[..4] == CARRY_TAG && usize::from(bytes[4]) == channels)
++        .then(|| u64::from_le_bytes(bytes[8..16].try_into().unwrap()))
++}
++
++/// Keeps what `decoder` carries for the context's overlap buffer: whether
++/// it was kept (there is a buffer, in the heap, with room for the marker).
+ fn save_carry(context: Context, decoder: &xma::Decoder) -> bool {
+     let address = context.get(8);
+     let channels = decoder.channels();
+     if address == 0 {
+         return false;
+     }
+-    let Some(out) = heap_bytes(address, carry_bytes(channels)) else {
++    let Some(out) = heap_bytes(address, CARRY_MARK_BYTES) else {
+         return false;
+     };
+-    let carry = decoder.carry();
++    let mut carries = lock(&CARRIES);
++    // A marker already there names a carry nobody went on from: replaced.
++    if let Some(old) = carry_mark(out, channels) {
++        carries.kept.remove(&old);
++    }
++    let key = carries.next;
++    carries.next += 1;
++    carries.kept.insert(key, decoder.carry());
++    while carries.kept.len() > CARRIES_KEPT {
++        carries.kept.pop_first();
++    }
+     out[..4].copy_from_slice(&CARRY_TAG);
+     out[4] = channels as u8;
+-    out[5] = 0;
+-    out[6..8].copy_from_slice(&carry.block_len[0].to_le_bytes());
+-    out[8..10].copy_from_slice(&carry.block_len[1].to_le_bytes());
+-    for (pair, s) in out[CARRY_HEADER..].as_chunks_mut::<2>().0.iter_mut().zip(&carry.samples) {
+-        pair.copy_from_slice(&s.to_le_bytes());
+-    }
++    out[5..8].fill(0);
++    out[8..16].copy_from_slice(&key.to_le_bytes());
+     true
+ }
+ 
+-/// A decoder that goes on from what the context's overlap buffer holds, if
+-/// a context of the same channels kept it there; the tag is cleared, so a
+-/// buffer is gone on from once.
++/// A decoder that goes on from the carry the context's overlap buffer
++/// names, if a context of the same channels kept one there; the marker is
++/// cleared and the carry dropped, so a buffer is gone on from once.
+ fn resume_carry(context: Context, channels: usize, rate: u32) -> Option<xma::Decoder> {
+     let address = context.get(8);
+     if address == 0 {
+         return None;
+     }
+-    let bytes = heap_bytes(address, carry_bytes(channels))?;
+-    if bytes[..4] != CARRY_TAG || usize::from(bytes[4]) != channels {
+-        return None;
+-    }
+-    let carry = xma::Carry {
+-        block_len: [u16::from_le_bytes([bytes[6], bytes[7]]), u16::from_le_bytes([bytes[8], bytes[9]])],
+-        samples: bytes[CARRY_HEADER..].as_chunks::<2>().0.iter().map(|p| i16::from_le_bytes(*p)).collect(),
+-    };
++    let bytes = heap_bytes(address, CARRY_MARK_BYTES)?;
++    let key = carry_mark(bytes, channels)?;
+     bytes[..4].fill(0);
++    let carry = lock(&CARRIES).kept.remove(&key)?;
+     let mut decoder = xma::Decoder::new(channels, rate);
+     decoder.resume(&carry).then_some(decoder)
+ }
+@@ -859,7 +882,7 @@ fn lock_for_command<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+ /// What could grow over a long session, for the once-a-minute line
+ /// ([`minute_line`]; players heard crackling begin after 30-40 minutes and
+ /// grow). Totals since the start, and per-minute counts the line resets.
+-mod count {
++pub(crate) mod count {
+     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+ 
+     /// Totals: enable and disable commands.
+@@ -906,6 +929,33 @@ mod count {
+     pub(super) fn total(n: &AtomicU64) -> u64 {
+         n.load(Relaxed)
+     }
++
++    /// Per minute: work our layer does on the title's own audio threads (on the console a
++    /// coprocessor's), which its mixer waits for: calls, their summed and longest time.
++    pub(crate) struct Timed([AtomicU64; 3]);
++
++    impl Timed {
++        pub(crate) const fn new() -> Timed {
++            Timed([AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)])
++        }
++
++        pub(crate) fn add(&self, since: std::time::Instant) {
++            let us = since.elapsed().as_micros() as u64;
++            self.0[0].fetch_add(1, Relaxed);
++            self.0[1].fetch_add(us, Relaxed);
++            self.0[2].fetch_max(us, Relaxed);
++        }
++
++        /// Calls, summed us, longest us; reset.
++        pub(super) fn take(&self) -> [u64; 3] {
++            self.0.each_ref().map(|n| n.swap(0, Relaxed))
++        }
++    }
++
++    /// Opus packets decoded (`apu.rs`) and DSP commands computed (`dsp.rs`), both where the
++    /// title queues them.
++    pub(crate) static OPUS: Timed = Timed::new();
++    pub(crate) static DSP: Timed = Timed::new();
+ }
+ 
+ /// The voices as the minute line sees them ([`Xma::census`]).
+@@ -937,6 +987,8 @@ fn minute_line() {
+     *last = Some(Instant::now());
+     drop(last);
+     let [reads, drained, waits, wait_us, passes, pass_sum, pass_us, padded] = count::take_minute();
++    let [opus, opus_sum, opus_us] = count::OPUS.take();
++    let [dsp, dsp_sum, dsp_us] = count::DSP.take();
+     if first {
+         return;
+     }
+@@ -952,7 +1004,7 @@ fn minute_line() {
+          {} ms and {} ms are decoded ahead per voice on average; {reads} read commands, {drained} left a ring \
+          empty with input left, {waits} waited over 1 ms (longest {wait_us} us); {passes} decoding passes, \
+          mean {} us, longest {pass_us} us; {padded} silence blocks after an end (LARP_XMA_PAD_END); APU heap \
+-         {blocks} blocks, {} MB",
++         {blocks} blocks, {} MB; on the title's audio threads: {opus} Opus packets, {} ms in all, longest          {opus_us} us; {dsp} DSP commands ({} reverb partitions active), {} ms in all, longest {dsp_us} us",
+         c.enabled,
+         c.ended,
+         c.stuck,
+@@ -963,6 +1015,9 @@ fn minute_line() {
+         c.ahead_ms / looked,
+         pass_sum / passes.max(1),
+         bytes >> 20,
++        opus_sum / 1000,
++        super::dsp::partitions(),
++        dsp_sum / 1000,
+     );
+ }
+ 
+@@ -984,6 +1039,7 @@ impl Context {
+         unsafe { self.0.add(word).read_volatile() }
+     }
+ 
++    #[cfg(test)]
+     fn set(self, word: usize, value: u32) {
+         // SAFETY: as above.
+         unsafe { self.0.add(word).write_volatile(value) }
+@@ -993,9 +1049,14 @@ impl Context {
+         (self.get(word) >> shift) & ((1 << bits) - 1)
+     }
+ 
++    /// Atomic: the title writes other fields of the same words (input sizes and valid bits in
++    /// word 0, input 1's size in word 1) while the context is enabled, and a plain read and
++    /// write back would undo a write of the title's that came in between.
+     fn set_field(self, word: usize, shift: u32, bits: u32, value: u32) {
+         let mask = ((1u32 << bits) - 1) << shift;
+-        self.set(word, (self.get(word) & !mask) | ((value << shift) & mask));
++        // SAFETY: as above; the context array's words are 4-byte aligned.
++        let w = unsafe { std::sync::atomic::AtomicU32::from_ptr(self.0.add(word)) };
++        let _ = w.fetch_update(SeqCst, SeqCst, |v| Some((v & !mask) | ((value << shift) & mask)));
+     }
+ 
+     fn channels(self) -> usize {
+@@ -1930,6 +1991,26 @@ pub(crate) fn module() -> HleModule {
+ mod tests {
+     use super::*;
+ 
++    /// Our field writes do not undo the title's writes to the same word in between: the title
++    /// flips a bit of word 0 (as it sets an input valid) while we move the write block.
++    #[test]
++    fn a_field_write_keeps_the_titles_bits() {
++        const N: u32 = 200_000;
++        let word = std::sync::atomic::AtomicU32::new(0);
++        let at = word.as_ptr() as usize;
++        std::thread::scope(|scope| {
++            scope.spawn(|| {
++                for i in 0..N {
++                    Context(at as *mut u32).set_field(0, 27, 5, i % 32);
++                }
++            });
++            for _ in 0..N + 1 {
++                word.fetch_xor(1 << 20, SeqCst);
++            }
++        });
++        assert_eq!(word.load(SeqCst) >> 20 & 1, 1, "a flip of the title's was lost");
++    }
++
+     #[test]
+     fn switch_values_parse_and_clamp() {
+         assert!(on_unless_0(None) && on_unless_0(Some("1")) && on_unless_0(Some("")));
+@@ -2920,8 +3001,12 @@ mod coprocessor_tests {
+         let stream = silent_stream();
+         // SAFETY: two packets were allocated.
+         unsafe { std::ptr::copy_nonoverlapping(stream.as_ptr(), input.cast(), stream.len()) };
++        // A small buffer in a block of its own, smaller than the whole carry: the carry used
++        // to be refused there, and in a bigger block written past the buffer (larpcity 29ba7abf8).
+         let (mut overlap, mut overlap_apu) = (std::ptr::null_mut(), 0);
+-        assert_eq!(ApuAlloc(&mut overlap, &mut overlap_apu, 0x800, 0x100, 1), S_OK);
++        assert_eq!(ApuAlloc(&mut overlap, &mut overlap_apu, 0x100, 0x80, 2), S_OK);
++        // SAFETY: the buffer just allocated.
++        unsafe { overlap.cast::<u8>().write_bytes(0x55, 0x100) };
+ 
+         let mut words = [0u32; 16];
+         let context = Context(words.as_mut_ptr());
+@@ -2962,8 +3047,9 @@ mod coprocessor_tests {
+         // Six frames, and no tail: it went to the buffer.
+         assert_eq!(voice.pcm.len(), 6 * xma::FRAME_SAMPLES);
+         // SAFETY: the buffer just allocated.
+-        let kept = unsafe { std::slice::from_raw_parts(overlap.cast::<u8>(), carry_bytes(1)) };
++        let kept = unsafe { std::slice::from_raw_parts(overlap.cast::<u8>(), 0x100) }.to_vec();
+         assert_eq!((&kept[..4], kept[4]), (&CARRY_TAG[..], 1));
++        assert!(kept[CARRY_MARK_BYTES..].iter().all(|&b| b == 0x55), "written past the marker");
+ 
+         // The next context, given the same buffer, goes on from it; once.
+         let mut next = [0u32; 16];
+@@ -2973,10 +3059,64 @@ mod coprocessor_tests {
+         assert!(resume_carry(following, 1, rate(following)).is_some());
+         assert!(resume_carry(following, 1, rate(following)).is_none(), "gone on from once");
+         // A context of other channels does not take it.
+-        save_carry(context, voice.decoder.as_ref().unwrap());
++        assert!(save_carry(context, voice.decoder.as_ref().unwrap()));
+         assert!(resume_carry(following, 2, 48_000).is_none());
++
++        // A title that copies the buffer's bytes to another buffer: the marker goes with them,
++        // and the carry with it.
++        let (mut copy, mut copy_apu) = (std::ptr::null_mut(), 0);
++        assert_eq!(ApuAlloc(&mut copy, &mut copy_apu, 0x100, 0x80, 2), S_OK);
++        // SAFETY: both buffers are 0x100 bytes.
++        unsafe { std::ptr::copy_nonoverlapping(overlap.cast::<u8>(), copy.cast::<u8>(), 0x100) };
++        following.set(8, copy_apu);
++        assert!(resume_carry(following, 1, rate(following)).is_some(), "went on from the copy");
+         ApuFree(input);
+         ApuFree(overlap);
++        ApuFree(copy);
++    }
++
++    /// Past `CARRIES_KEPT` carries the oldest is dropped: its marker then names nothing, so the
++    /// context starts afresh rather than going on from another voice's carry; releasing the
++    /// contexts drops every kept carry (larpcity 29ba7abf8).
++    #[test]
++    fn kept_carries_are_bounded_and_fail_closed() {
++        let _serial = lock(&CONTEXT_TESTS);
++        let decoder = xma::Decoder::new(1, 48_000);
++        let (mut a, mut a_apu) = (std::ptr::null_mut(), 0);
++        let (mut b, mut b_apu) = (std::ptr::null_mut(), 0);
++        assert_eq!(ApuAlloc(&mut a, &mut a_apu, 0x100, 0x80, 2), S_OK);
++        assert_eq!(ApuAlloc(&mut b, &mut b_apu, 0x100, 0x80, 2), S_OK);
++        lock(&CARRIES).kept.clear();
++        let (mut wa, mut wb) = ([0u32; 16], [0u32; 16]);
++        let (ca, cb) = (Context(wa.as_mut_ptr()), Context(wb.as_mut_ptr()));
++        ca.set(1, 3 << 27);
++        ca.set(8, a_apu);
++        cb.set(1, 3 << 27);
++        cb.set(8, b_apu);
++
++        assert!(save_carry(ca, &decoder));
++        // Each save into `b` over a cleared marker leaves the one before behind.
++        for _ in 0..CARRIES_KEPT {
++            // SAFETY: the buffer just allocated.
++            unsafe { b.cast::<u8>().write_bytes(0, CARRY_MARK_BYTES) };
++            assert!(save_carry(cb, &decoder));
++        }
++        assert_eq!(lock(&CARRIES).kept.len(), CARRIES_KEPT);
++        assert!(resume_carry(ca, 1, 48_000).is_none(), "dropped");
++        // SAFETY: the buffer just allocated.
++        assert_eq!(unsafe { std::slice::from_raw_parts(a.cast::<u8>(), 4) }, [0; 4], "stale marker cleared");
++        assert_eq!(lock(&CARRIES).kept.len(), CARRIES_KEPT, "no other carry taken");
++        assert!(resume_carry(cb, 1, 48_000).is_some());
++        assert!(resume_carry(cb, 1, 48_000).is_none());
++
++        let mut request = ShapeContexts { counts: [0, 0, 0, 0, 1, 0], arrays: [std::ptr::null_mut(); 6], apu: [0; 6] };
++        assert_eq!(AcpHalAllocateShapeContexts(&mut request), S_OK);
++        assert!(save_carry(cb, &decoder));
++        assert_eq!(AcpHalReleaseShapeContexts(), S_OK);
++        assert!(lock(&CARRIES).kept.is_empty());
++        assert!(resume_carry(cb, 1, 48_000).is_none());
++        ApuFree(a);
++        ApuFree(b);
+     }
+ 
+     /// A loop over the first two frames, which ends after the second
+diff --git a/crates/larp-hle/src/modules/dsp.rs b/crates/larp-hle/src/modules/dsp.rs
+index d8b126189fb92739027c8c11e8b237ead8072289..410212e2ad7d59d82e919cfc5ca7acfc9475192d 100644
+--- a/crates/larp-hle/src/modules/dsp.rs
++++ b/crates/larp-hle/src/modules/dsp.rs
+@@ -41,6 +41,14 @@ const CONVOLUTION: u32 = 1;
+ const STEREO_OPTIONS: u32 = 2 | 8;
+ const NOT_FOR_CONVOLUTION: u32 = 4;
+ 
++/// Impulse response partitions of the convolutions active now, for the audio minute line: each
++/// costs its share of every reverb block, computed on the title's mixer thread.
++static PARTITIONS: AtomicU32 = AtomicU32::new(0);
++
++pub(crate) fn partitions() -> u32 {
++    PARTITIONS.load(Ordering::Relaxed)
++}
++
+ pub struct Dsp {
+     max_streams: u32,
+     active: Mutex<u32>,
+@@ -192,6 +200,10 @@ pub mod conv {
+             })
+         }
+ 
++        pub fn partitions(&self) -> usize {
++            self.partitions
++        }
++
+         /// One block: `output` is the convolution's newest 1024 samples,
+         /// scaled by the gain ramping from `gains[0]` to `gains[1]`.
+         pub fn process(&mut self, input: &[f32; BLOCK], gains: [f32; 2], output: &mut [f32]) {
+@@ -351,6 +363,14 @@ pub extern "system" fn XDspActivate(
+     } else {
+         None
+     };
++    let partitions = conv.as_ref().map_or(0, |c| c.partitions() as u32);
++    PARTITIONS.fetch_add(partitions, Ordering::Relaxed);
++    {
++        static SAID: AtomicU32 = AtomicU32::new(0);
++        if SAID.fetch_add(1, Ordering::Relaxed) < 32 {
++            tracing::info!(kind, options, frames, channels, partitions, "audio DSP stream activated (the first 32 are logged)");
++        }
++    }
+     let new = Box::new(Stream {
+         dsp,
+         frames: desc.frames,
+@@ -381,6 +401,8 @@ pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
+     let stream = unsafe { Box::from_raw(stream) };
+     // SAFETY: the connection outlives its streams.
+     let dsp = unsafe { &*stream.dsp };
++    let partitions = stream.submit.lock().unwrap_or_else(|e| e.into_inner()).conv.as_ref().map_or(0, |c| c.partitions());
++    PARTITIONS.fetch_sub(partitions as u32, Ordering::Relaxed);
+     *dsp.active.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+     S_OK
+ }
+@@ -398,6 +420,7 @@ pub extern "system" fn XDspSubmitCommand(
+     // SAFETY: a stream from `XDspActivate`, the title's command; shared, as
+     // other threads poll its status.
+     let (stream, command) = unsafe { (&*stream, &*command) };
++    let at = std::time::Instant::now();
+     let mut submit = stream.submit.lock().unwrap_or_else(|e| e.into_inner());
+     let next = submit.last.wrapping_add(1);
+     submit.last = next;
+@@ -423,6 +446,7 @@ pub extern "system" fn XDspSubmitCommand(
+     // Release: the output and the result are seen before the ticket is.
+     stream.status.completed.store(next, Ordering::Release);
+     drop(submit);
++    super::audio::count::DSP.add(at);
+     if !ticket.is_null() {
+         // SAFETY: optional out parameter.
+         unsafe { ticket.write(next) };
+@@ -545,4 +569,50 @@ mod tests {
+         assert_eq!(XDspDeactivate(stream), S_OK);
+         assert_eq!(XDspDisconnect(dsp), S_OK);
+     }
++
++    /// Two partitions of complex response (delays, so the expected output is known): the
++    /// newest block delayed 3 samples within itself, plus the block before at half. The title's scale
++    /// (2/N on half a spectrum) puts it out at twice that.
++    #[test]
++    fn a_partitioned_response_delays_and_sums() {
++        let n = 2 * conv::BLOCK;
++        let delay = |at: usize, gain: f64| {
++            (0..conv::BLOCK).flat_map(move |k| {
++                let a = -2.0 * std::f64::consts::PI * (k * at) as f64 / n as f64;
++                [(a.cos() * gain) as f32, (a.sin() * gain) as f32]
++            })
++        };
++        let ir: Vec<f32> = delay(conv::BLOCK + 3, 1.0).chain(delay(conv::BLOCK, 0.5)).collect();
++        let mut c = conv::Convolver::new(&ir).unwrap();
++        let blocks: Vec<[f32; conv::BLOCK]> =
++            (0..3).map(|j| std::array::from_fn(|i| ((i + j * conv::BLOCK) as f32 * 0.003).sin())).collect();
++        let mut out = vec![0f32; conv::BLOCK];
++        for j in 0..3 {
++            c.process(&blocks[j], [1.0, 1.0], &mut out);
++            let x = |at: isize| -> f32 {
++                let g = at + (j * conv::BLOCK) as isize;
++                if g < 0 { 0.0 } else { blocks[g as usize / conv::BLOCK][g as usize % conv::BLOCK] }
++            };
++            for i in 0..conv::BLOCK {
++                let own = if i >= 3 { x(i as isize - 3) } else { 0.0 };
++                let want = 2.0 * (own + 0.5 * x(i as isize - conv::BLOCK as isize));
++                assert!((out[i] - want).abs() < 2e-3, "block {j} sample {i}: {} against {want}", out[i]);
++            }
++        }
++    }
++
++    /// Timing only (`--ignored --nocapture`, release): one block of a 100-partition response.
++    #[test]
++    #[ignore]
++    fn time_a_long_convolution() {
++        let ir: Vec<f32> = (0..100 * 2 * conv::BLOCK).map(|i| ((i * 7919) % 1000) as f32 / 1e4).collect();
++        let mut c = conv::Convolver::new(&ir).unwrap();
++        let input: [f32; conv::BLOCK] = std::array::from_fn(|i| (i as f32 * 0.01).sin());
++        let mut output = vec![0f32; conv::BLOCK];
++        let at = std::time::Instant::now();
++        for _ in 0..200 {
++            c.process(&input, [1.0, 1.0], &mut output);
++        }
++        println!("100 partitions: {} us a block", at.elapsed().as_micros() / 200);
++    }
+ }
