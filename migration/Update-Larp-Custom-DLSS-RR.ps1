@@ -630,13 +630,13 @@ diff --git a/crates/larp-gpu/src/cardzones.rs b/crates/larp-gpu/src/cardzones.rs
         1074 = @{
             Index = @'
 100644 e3c41539638be6fff1b3b93eea8964aed24456a9 1	crates/larp-gpu/src/pipeline/make.rs
-100644 43be39c3c30635e86ae06f373f9a8ff6ab1aa348 2	crates/larp-gpu/src/pipeline/make.rs
+100644 195bd6b7b495108b82c7484baec9b636639dd1bc 2	crates/larp-gpu/src/pipeline/make.rs
 100644 6c4bd21e9054c290d427f6d0d42baf04b190f9aa 3	crates/larp-gpu/src/pipeline/make.rs
 100644 c816aa3781f5fa4ed2a712e0690d6c08744e5f06 1	docs/environment-variables.md
-100644 f8103665620190da352ba6f1bb111e9d31a9f6c1 2	docs/environment-variables.md
+100644 bafbb1da4f01b6596654ef8bc7626befc160a722 2	docs/environment-variables.md
 100644 5d4ed5a2d5134e656daa08dd86bd39f1b4bb8293 3	docs/environment-variables.md
 100644 9c6e66f09b68896668b900d8eb8c42f75d15f15b 1	docs/faq.md
-100644 db6bf35f24c17351d05c7c2947754744d905c21a 2	docs/faq.md
+100644 1441392dc6e451807dbb42eb1dead192615a937a 2	docs/faq.md
 100644 4e5a19baf34356369b05e15fb8d4abfed553e338 3	docs/faq.md
 '@
             Reason = 'Keep upstream quad-mask behavior and the opt-in multi-drop policy and tests.'
