@@ -1,17 +1,19 @@
 #Requires -Version 5.1
 function Save-LarpBuildAttempt {
-    param([string]$Path,[string]$MainCommit,[int[]]$PrNumbers,[string[]]$DilihCommits,[string]$Fork205Head,[hashtable]$ExtraForkPrs,[string[]]$ExtraForkCommits)
+    param([string]$Path,[string]$MainCommit,[int[]]$PrNumbers,[string[]]$DilihCommits,[string]$Fork205Head,[hashtable]$ExtraForkPrs,[string[]]$ExtraForkCommits,[string]$PresentWait)
     $id = [DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss-fff')
     $prs = @(foreach ($n in $PrNumbers) {
         [ordered]@{ number = $n; commit = (Invoke-Checked git @('rev-parse',"refs/remotes/origin/pr/$n")).Trim() }
     })
     $forkPrs = @(foreach ($n in @(197,108)) { [ordered]@{ number = $n; commit = $ExtraForkPrs[$n] } })
     $attempt = [ordered]@{ schema = 1; id = $id; main = $MainCommit; prs = $prs; dilih = $DilihCommits; fork205 = $Fork205Head; fork_prs = $forkPrs; extra = $ExtraForkCommits; audit_required = $true }
+    if ($PresentWait) { $attempt.present_wait = $PresentWait }
     # Keep all input commits reachable independently of moving fetch refs.
     $refs = @([ordered]@{ name = 'main'; commit = $MainCommit },[ordered]@{ name = 'fork205'; commit = $Fork205Head })
     $refs += @(foreach ($p in $prs) { [ordered]@{ name = "pr/$($p.number)"; commit = $p.commit } })
     $refs += @(foreach ($p in $forkPrs) { [ordered]@{ name = "fork-pr/$($p.number)"; commit = $p.commit } })
     $refs += @(foreach ($c in ($DilihCommits + $ExtraForkCommits)) { [ordered]@{ name = "fork/$c"; commit = $c } })
+    if ($PresentWait) { $refs += @{ name = 'present-wait'; commit = $PresentWait } }
     foreach ($ref in $refs) { Invoke-Checked git @('update-ref',"refs/larp-updater/attempts/$id/$($ref.name)",$ref.commit) | Out-Null }
     $temp = "$Path.tmp"
     [IO.File]::WriteAllText($temp,($attempt | ConvertTo-Json -Depth 8),[Text.UTF8Encoding]::new($false))
@@ -20,7 +22,7 @@ function Save-LarpBuildAttempt {
     return [pscustomobject]$attempt
 }
 function Read-LarpBuildAttempt {
-    param([string]$Path,[int[]]$PrNumbers,[string[]]$DilihCommits,[hashtable]$ExtraForkPrs,[string[]]$ExtraForkCommits,[int[]]$HistoricalPrNumbers,[string[]]$HistoricalExtraForkCommits)
+    param([string]$Path,[int[]]$PrNumbers,[string[]]$DilihCommits,[hashtable]$ExtraForkPrs,[string[]]$ExtraForkCommits,[int[]]$HistoricalPrNumbers,[string[]]$HistoricalExtraForkCommits,[string]$ApprovedPresentWait)
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw 'No pinned attempt exists. Run a normal rebuild first.' }
     $a = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
     $allowedStacks = @(($PrNumbers -join ','))
@@ -41,6 +43,12 @@ function Read-LarpBuildAttempt {
     $refs += @(foreach ($p in $a.prs) { [ordered]@{ name = "pr/$($p.number)"; commit = $p.commit; dest = "refs/remotes/origin/pr/$($p.number)" } })
     $refs += @(foreach ($p in $a.fork_prs) { [ordered]@{ name = "fork-pr/$($p.number)"; commit = $p.commit; dest = "refs/larp-updater/dilih/pr/$($p.number)" } })
     $refs += @(foreach ($c in ($DilihCommits + @($a.extra))) { [ordered]@{ name = "fork/$c"; commit = $c; dest = "refs/larp-updater/dilih/$c" } })
+    if ($a.present_wait) {
+        if ($a.present_wait -cne $ApprovedPresentWait -or -not $a.audit_required) {
+            throw 'Unexpected pinned #433 present-wait integration.'
+        }
+        $refs += @{ name = 'present-wait'; commit = $a.present_wait; dest = 'refs/larp-updater/lynat1k/present-wait' }
+    }
     foreach ($r in $refs) {
         if ($r.commit -cnotmatch '^[0-9a-f]{40}$') { throw 'Invalid pinned commit.' }
         $actual = (Invoke-Checked git @('rev-parse',"refs/larp-updater/attempts/$($a.id)/$($r.name)")).Trim()

@@ -124,6 +124,8 @@ On every maintenance run review the fork's current main, release and relevant fe
 
 The additional XMA audio patch 0ccc025c653b756e30a310634de50d4598c8cbe5 is explicitly excluded. Existing PR #763 audio optimization remains included. The texture/culling and precompile commits are targeted ports rather than wholesale replacement of newer upstream source. Retain source attribution and applicable licenses.
 
+Pin and audit Lynat1k/larp@3b4136473fefc56d970925933cd05fd0143bcad8 as a separate opt-in #433 integration. Historical attempts without that pin retain their original stack.
+
 Replay the six [DILIH 1.2.3 groups](migration/DILIH-v1.2.3.md) from exact archived revisions. Keep each independently reversible, preserve the complete slab refill policy, and keep experimental buffer-ahead opt-in.
 
 Additional selected fork items (after PR #205): HDR10 PQ frame-generation/plane fix c1b903f36dedec2bd14ef5f8d8454bbbc4148a52; PR #197 (missing direct mip normalization only); PR #108 (opt-in LARP_COLOUR_FIRST, preserve current lasting/quad policies); 96212805248c2b83531fc4c0b1dab54c24e73082 (conservative compute translation/retry and refused-dispatch indirect guard). Fetch live heads of #197 and #108; stop if changed until their ports are reviewed. Keep original archive diffs distinct from adapted ports in migration/ports/. Do not add PRs #107, #110, #114 or #172 in this batch. The additional 9621280 CLI, DRED and host capability reporting are not included in this reliability-focused port; preserve current upstream host reporting.

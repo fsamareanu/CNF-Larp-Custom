@@ -32,6 +32,9 @@ function Save-LarpBuildSnapshot {
     if ('bf0388970f091445d31107907a134f4e604d4e3f' -cin $ExtraForkCommits) {
         $applicationOrder += 'approved DILIH 1.2.3 ports'
     }
+    if (@($IntegrationAudit.integrations | Where-Object { $_.id -ceq 'present-wait-433' -and $_.action -ne 'retire' }).Count) {
+        $applicationOrder += 'approved #433 present wait'
+    }
     $manifest = [ordered]@{
         schema_version = 2
         snapshot_id = $id

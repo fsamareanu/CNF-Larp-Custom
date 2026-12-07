@@ -1418,8 +1418,9 @@ try {
         $extraForkPrs = @{}
         $historicalExtraForkCommits = @('c1b903f36dedec2bd14ef5f8d8454bbbc4148a52', '96212805248c2b83531fc4c0b1dab54c24e73082')
         $extraForkCommits = $historicalExtraForkCommits + @($larpDilih123Groups | ForEach-Object commits)
+        $presentWait = '3b4136473fefc56d970925933cd05fd0143bcad8'
         if ($Resume) {
-            $attempt = Read-LarpBuildAttempt -Path $attemptFile -PrNumbers ($prNumbers + $performancePrs) -HistoricalPrNumbers ($prNumbers + $historicalPerformancePrs) -DilihCommits $dilihCommits -ExtraForkPrs $reviewedExtraForkPrs -ExtraForkCommits $extraForkCommits -HistoricalExtraForkCommits $historicalExtraForkCommits
+            $attempt = Read-LarpBuildAttempt -Path $attemptFile -PrNumbers ($prNumbers + $performancePrs) -HistoricalPrNumbers ($prNumbers + $historicalPerformancePrs) -DilihCommits $dilihCommits -ExtraForkPrs $reviewedExtraForkPrs -ExtraForkCommits $extraForkCommits -HistoricalExtraForkCommits $historicalExtraForkCommits -ApprovedPresentWait $presentWait
             $extraForkCommits = @($attempt.extra)
             $performancePrs = @($attempt.prs.number | Where-Object { $_ -notin $prNumbers })
             foreach ($pr in $attempt.fork_prs) { $extraForkPrs[[int]$pr.number] = $pr.commit }
@@ -1461,7 +1462,8 @@ try {
             $extraRefspecs = @($extraForkCommits | ForEach-Object { "+${_}:refs/larp-updater/dilih/$_" })
             Invoke-Checked git (@('fetch', '--atomic', '--no-tags', $dilihRepository) + $extraRefspecs)
             $mainCommit = Invoke-Checked git @('rev-parse', $mainRef)
-            $attempt = Save-LarpBuildAttempt -Path $attemptFile -MainCommit $mainCommit -PrNumbers ($prNumbers + $performancePrs) -DilihCommits $dilihCommits -Fork205Head $fork205Head -ExtraForkPrs $extraForkPrs -ExtraForkCommits $extraForkCommits
+            Invoke-Checked git @('fetch', '--no-tags', 'https://github.com/Lynat1k/larp.git', "$($presentWait):refs/larp-updater/lynat1k/present-wait")
+            $attempt = Save-LarpBuildAttempt -Path $attemptFile -MainCommit $mainCommit -PrNumbers ($prNumbers + $performancePrs) -DilihCommits $dilihCommits -Fork205Head $fork205Head -ExtraForkPrs $extraForkPrs -ExtraForkCommits $extraForkCommits -PresentWait $presentWait
         }
         $audit = $null
         . (Join-Path $PSScriptRoot 'resolver\BuildSummary.ps1')
@@ -1743,6 +1745,20 @@ fn submit(queue: &GuestObject, list: &GuestObject) {
         Invoke-LarpMaintenanceSourceUpdates -GitIdentity $gitIdentity -MigrationRoot $PSScriptRoot
         Invoke-LarpDilih123Ports -Pinned $attempt.extra -Audit $audit -GitIdentity $gitIdentity -MigrationRoot $PSScriptRoot
         Invoke-LarpPinnedPipelineCompatibility -GitIdentity $gitIdentity -MigrationRoot $PSScriptRoot
+        if ($attempt.present_wait) {
+            Enter-LarpBuildStage 'Integrate approved #433 present wait'
+            if (Test-LarpRetainIntegration 'present-wait-433' $audit $gitIdentity $PSScriptRoot) {
+                $patch = Join-Path $PSScriptRoot "Lynat1k-larp-commit-$($attempt.present_wait).patch"
+                $tmp = [IO.Path]::GetTempFileName()
+                try {
+                    [IO.File]::WriteAllText($tmp, [IO.File]::ReadAllText($patch).Replace("`r`n", "`n"), [Text.UTF8Encoding]::new($false))
+                    Invoke-Checked git @('apply','--check','--index','--',$tmp) | Out-Host
+                    Invoke-Checked git @('apply','--index','--',$tmp) | Out-Host
+                    Assert-LarpMergeResolved
+                    Invoke-Checked git ($gitIdentity + @('commit','-m','Port opt-in #433 present wait','-m',"Source: Lynat1k/larp@$($attempt.present_wait).")) | Out-Host
+                } finally { Remove-Item -LiteralPath $tmp -Force }
+            }
+        }
         $commit = Invoke-Checked git @('rev-parse', 'HEAD')
         $shortCommit = $commit.Substring(0, 7)
         Write-Host "[LARP summary context] Source: $commit | Tree: $(Invoke-Checked git @('rev-parse','HEAD^{tree}'))"

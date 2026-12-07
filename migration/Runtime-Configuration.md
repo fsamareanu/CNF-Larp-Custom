@@ -33,6 +33,10 @@ Reviewed the integrated source `da077bd4f00dd57a4bb3f1d7a330690d910f05d1` agains
 
 For controls backed by the shared on/off parser, `1`, `on`, `true` and `yes` turn them on. Unset, empty, `0`, `off`, `false` and `no` turn them off. Other nonempty values warn and turn the control on. Use the table's specific value rules for controls with their own parsers.
 
+## Issue #433 present wait
+
+`LARP_PRESENT_WAI`ACK is off when unset. Only the trimmed value `1` turns it on, and it is read once per process. It waits for the completion of a nonzero ahead-present submission. This can reduce overlap and throughput. Start comparisons with frame generation off because the published workaround has limited evidence with FG enabled. Keep the switch commented for ordinary launches.
+
 ## Selected DILIH 1.2.3 controls
 
 | Switch | Integrated policy |

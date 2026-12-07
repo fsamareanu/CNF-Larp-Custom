@@ -9,6 +9,7 @@ function Get-LarpAuditInventory {
     }
     [ordered]@{ id = 'fork-pr-205'; number = 205; repository = 'RicerBoy/DropItLikeItsHot'; head = $Attempt.fork205 }
     foreach ($pr in $Attempt.fork_prs) { [ordered]@{ id = "fork-pr-$($pr.number)"; number = $pr.number; repository = 'RicerBoy/DropItLikeItsHot'; head = $pr.commit } }
+    if ($Attempt.present_wait) { [ordered]@{ id = 'present-wait-433'; repository = 'Lynat1k/larp'; head = $Attempt.present_wait } }
 }
 
 function New-LarpIntegrationAudit {
