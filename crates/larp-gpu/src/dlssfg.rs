@@ -762,7 +762,11 @@ pub(crate) struct InputCopies {
     made_for: [(u64, u32, i32); 2],
 }
 
-/// A frame's inputs, from its dispatch to its present.
+/// A frame's inputs, from its dispatch to its present. Cloning one shares the
+/// depth and motion-vector textures (an `Arc`), so a peek for Neural Rendering
+/// ([`peek_submitted_inputs`]) and Streamline's take ([`for_streamline`]) read
+/// the same copies.
+#[derive(Clone)]
 pub(crate) struct Inputs {
     pub(crate) copies: Arc<InputCopies>,
     pub(crate) render: [u32; 2],
@@ -783,6 +787,15 @@ pub(crate) struct Inputs {
 /// when frame generation is off.
 pub(crate) fn take_submitted_inputs() -> Option<Inputs> {
     held(&SUBMITTED).take()
+}
+
+/// Reads a clone of the most recently submitted upscaler inputs without taking
+/// them, so standalone DLSS 5 Neural Rendering can guide itself from them while
+/// Streamline's frame generation ([`for_streamline`]) still takes them this
+/// present. The clone shares the depth and motion-vector textures, so both
+/// read the same copies.
+pub(crate) fn peek_submitted_inputs() -> Option<Inputs> {
+    held(&SUBMITTED).as_ref().cloned()
 }
 
 static COPIES: Mutex<Option<Arc<InputCopies>>> = Mutex::new(None);

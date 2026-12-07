@@ -14022,9 +14022,20 @@ impl Host {
             p.meter.frame(p.hwnd);
             return Some(false);
         }
-        // Standalone DLSS 5 Neural Rendering when frame generation is off.
-        let nr_wanted = !streamline && !read_now && crate::dlssnr::active();
-        let nr_inputs = if nr_wanted { crate::dlssfg::take_submitted_inputs() } else { None };
+        // DLSS 5 Neural Rendering applies to the frame's colour here whether or
+        // not frame generation is live: with it off larp presents the frame
+        // itself, with Streamline on the enhanced colour is the back buffer
+        // Streamline generates its frames from. Streamline takes the submitted
+        // inputs at `before_present`, so when it is live NR peeks them (a clone
+        // that shares the depth and motion-vector textures) instead of taking.
+        let nr_wanted = !read_now && crate::dlssnr::active();
+        let nr_inputs = if !nr_wanted {
+            None
+        } else if streamline {
+            crate::dlssfg::peek_submitted_inputs()
+        } else {
+            crate::dlssfg::take_submitted_inputs()
+        };
         // SAFETY: our swap chain, list and a live source texture.
         unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();
