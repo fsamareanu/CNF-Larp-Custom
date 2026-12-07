@@ -303,7 +303,11 @@ Resume with `Rebuild.ps1 -Resume -AuditReview <review.json> -PatchOnly`, then `R
 
 The updater writes `build/target/larp-snapshots/<snapshot-id>/build-summary.txt` in UTF-8 during artifact validation and stores the same bytes on the `snapshots/build/<snapshot-id>` branch alongside `build.lock.json`. It includes build and source identity, comparison with the previous locally validated snapshot, integration decisions, performance findings and pending approvals, conflicts and adaptations, source and sample configuration changes, hardware recommendations, compilation and regression results, warnings, artifact hashes and sizes, and remaining validation.
 
-Each logged run also gets `build/logs/runs/<run-id>-build-summary.txt` alongside its execution log. Failures retain their stage, available evidence, diagnostics and blocker. Audit and patch-only runs report completion separately from validation. Deployment and rollback keep their own receipt, operation summary and verification log against the original snapshot ID. Historical published branches stay immutable. [Backfilled summary for the deployed snapshot](summaries/20261207-113004-808-da077bd4f00d-build-summary.txt)
+Each logged run also gets `build/logs/runs/<run-id>-build-summary.txt` alongside its execution log. Failures retain their stage, available evidence, diagnostics and blocker. Audit and patch-only runs report completion separately from validation. Deployment and rollback keep their own receipt, operation summary and verification log against the original snapshot ID. Historical published branches stay immutable. Historical summaries are tracked on custom `main` under `migration/summaries/<snapshot-id>/build-summary.txt` and copied beside their local manifests.
+
+- [20261207-113004-808-da077bd4f00d](summaries/20261207-113004-808-da077bd4f00d/build-summary.txt)
+- [20261207-103345-809-e3b07f832e84](summaries/20261207-103345-809-e3b07f832e84/build-summary.txt)
+- [20261207-100628-494-aa938bc3fb80](summaries/20261207-100628-494-aa938bc3fb80/build-summary.txt)
 
 ## Deployment, regression tests and runtime configuration
 
