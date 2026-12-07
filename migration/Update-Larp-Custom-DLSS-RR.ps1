@@ -2708,16 +2708,21 @@ try {
         }
 
         Write-Host 'Checking the DropItLikeItsHot DLSS Ray Reconstruction patch.'
+        $rrTempPatch = [IO.Path]::GetTempFileName()
         try {
+            # Git for Windows may check out patch archives as CRLF. Git apply
+            # expects LF patch records, irrespective of the checkout settings.
+            $rrText = [IO.File]::ReadAllText($rrPatchPath).Replace("`r`n", "`n")
+            [IO.File]::WriteAllText($rrTempPatch, $rrText, [Text.UTF8Encoding]::new($false))
             # The archived RR port includes full preimage blob IDs. Try an exact
             # application first, then a real three-way merge with the current PR stack.
             # Never accept a partial patch or overwrite a conflicting source file.
-            & git apply --check --index -- $rrPatchPath
+            & git apply --check --index -- $rrTempPatch
             if ($LASTEXITCODE -eq 0) {
-                Invoke-Checked git @('apply', '--index', '--', $rrPatchPath)
+                Invoke-Checked git @('apply', '--index', '--', $rrTempPatch)
             } else {
                 Write-Host 'DLSS RR: exact context changed; attempting a three-way application.'
-                Invoke-Checked git @('apply', '--3way', '--index', '--', $rrPatchPath)
+                Invoke-Checked git @('apply', '--3way', '--index', '--', $rrTempPatch)
             }
             if (@(Invoke-Checked git @('ls-files', '-u')).Count -ne 0) {
                 throw 'Unresolved DLSS RR index entries remain.'
@@ -2730,6 +2735,8 @@ try {
             & git diff --cc --no-ext-diff
             Invoke-Checked git @('reset', '--hard', 'HEAD') | Out-Host
             throw "The DLSS Ray Reconstruction patch did not apply to the merged PR stack. Build and install were skipped. $rrError"
+        } finally {
+            Remove-Item -LiteralPath $rrTempPatch -Force -ErrorAction SilentlyContinue
         }
         Invoke-Checked git ($gitIdentity + @(
             'commit', '-m', 'Port DropItLikeItsHot DLSS Ray Reconstruction',
