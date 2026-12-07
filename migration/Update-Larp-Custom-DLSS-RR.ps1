@@ -157,6 +157,52 @@ function Resolve-KnownPrMerge {
     Resolve-LarpDocumentationConflicts -ReviewedPatch $docPatch
     if (@(Invoke-Checked git @('ls-files', '--unmerged')).Count -eq 0) { return $true }
 
+    # PR 1049: merge the speculative and world-load residency policies.
+    # Match the complete reviewed conflict bodies rather than stage-2 hashes.
+    # Keep Git's cleanly merged first-use tracking and retry logic intact.
+    if ($PrNumber -eq 1049) {
+        $path1049 = 'crates/larp-gpu/src/pipeline/make.rs'
+        $entries1049 = @(Invoke-Checked git @('ls-files', '--unmerged'))
+        $expected1049 = @'
+100644 43be39c3c30635e86ae06f373f9a8ff6ab1aa348 1	crates/larp-gpu/src/pipeline/make.rs
+100644 3bd566394636253c0ffffa3876d94f1db5b3bf3e 2	crates/larp-gpu/src/pipeline/make.rs
+100644 456cf065c4dc8c7b5446184df4c344f2eeebe554 3	crates/larp-gpu/src/pipeline/make.rs
+'@
+        $expectedLines1049 = @(($expected1049 -replace "`r`n", "`n") -split "`n")
+        if (($entries1049 -join "`n") -ceq ($expectedLines1049 -join "`n") -or
+            (Test-LarpReviewedConflictBodies -Expected $expectedLines1049 -Actual $entries1049)) {
+            $full1049 = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($path1049)
+            $raw1049 = [IO.File]::ReadAllText($full1049)
+            $lf1049 = $raw1049.Replace("`r`n", "`n")
+            $blocks1049 = [regex]::Matches($lf1049, '(?ms)^<<<<<<<[^\n]*\n(.*?)^=======[^\n]*\n(.*?)^>>>>>>>[^\n]*(?:\n|$)')
+            if ($blocks1049.Count -ne 1) { throw 'Unexpected PR 1049 conflict count.' }
+            $m1049 = $blocks1049[0]
+            $ours1049 = @'
+        // One the title created during its world's load (`LARP_KEEP_WORLD_LOAD`)
+        // is made and kept too, as if a draw had asked for it, under the same
+        // commit guard as the drawn ones and the quad mask variants.
+        let world = !compute
+            && kept_under_commit_guard(self.world.load(Ordering::Relaxed), DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
+        let keep_resident = compute || keep_quad || keep_graphics_pipelines() || keep_drawn || world;
+'@
+            $theirs1049 = '        let keep_resident = compute || speculative || keep_quad || keep_graphics_pipelines() || keep_drawn;'
+            if ($m1049.Groups[1].Value.TrimEnd("`n") -cne ($ours1049 -replace "`r`n", "`n") -or
+                $m1049.Groups[2].Value.TrimEnd("`n") -cne $theirs1049) { throw 'Unexpected PR 1049 residency conflict.' }
+            $replacement1049 = $m1049.Groups[1].Value.Replace('compute || keep_quad ||', 'compute || speculative || keep_quad ||')
+            $fixed1049 = $lf1049.Remove($m1049.Index, $m1049.Length).Insert($m1049.Index, $replacement1049)
+            foreach ($required1049 in @('first_use: prefetch::FirstUse::default()', 'if speculative && made.is_none()', 'prefetch::release_failed(self)', 'prefetch::completed(self)', 'WORLD_LOAD_KEPT.fetch_add', '(keep_drawn || keep_quad || world)')) {
+                if (-not $fixed1049.Contains($required1049)) { throw "PR 1049 lost required code: $required1049" }
+            }
+            if ($fixed1049 -match '(?m)^<<<<<<<|^=======|^>>>>>>>') { throw 'Conflict markers remain in PR 1049.' }
+            if ($raw1049.Contains("`r`n")) { $fixed1049 = $fixed1049.Replace("`n", "`r`n") }
+            [IO.File]::WriteAllText($full1049, $fixed1049, [Text.UTF8Encoding]::new($false))
+            Invoke-Checked git @('add', '--', $path1049) | Out-Host
+            Assert-LarpMergeResolved
+            Write-Host 'Resolved PR #1049: preserve speculative lookahead and guarded world-load residency.'
+            return $true
+        }
+    }
+
     # PR 1959: retain the PR 1983 retirement buckets and use the async-safe target.
     if ($PrNumber -eq 1959) {
         $expected1959 = @'
