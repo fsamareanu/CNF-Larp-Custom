@@ -182,7 +182,7 @@ function Resolve-KnownPrMerge {
                 $theirs1966.StartsWith('    fn voxel_foliage_policy_gates_to_discrete_nvidia_with_env_overrides() {') -and
                 $theirs1966.TrimEnd().EndsWith('assert_eq!(voxel_foliage_policy("07c93bfb77fecebb", "pixel", Some("0"), true), VoxelFoliagePolicy::Use);') -and
                 $lf1966.Substring(0,$m1966.Index).TrimEnd().EndsWith('#[test]') -and
-                $lf1966.Substring($m1966.Index + $m1966.Length) -match '^\s*}\s*}\s*$')) { throw 'Unexpected PR 1966 test conflict.' }
+                $lf1966.Substring($m1966.Index + $m1966.Length) -cmatch '^    }\n}\n(?:\s*\z|\n#\[cfg\(test\)\]\nmod env_tests \{\n)')) { throw 'Unexpected PR 1966 test conflict.' }
             $replacement1966 = $ours1966 + "    }`n`n    #[test]`n" + $theirs1966
             $fixed1966 = $lf1966.Remove($m1966.Index,$m1966.Length).Insert($m1966.Index,$replacement1966)
             if ($fixed1966 -match '(?m)^<<<<<<<|^=======|^>>>>>>>') { throw 'Conflict markers remain in PR 1966.' }
