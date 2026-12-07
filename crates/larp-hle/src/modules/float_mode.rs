@@ -11,7 +11,8 @@ pub(crate) const FTZ_DAZ: u32 = 0x8000 | 0x0040;
 pub(crate) fn flush_denormals() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let keep = std::env::var("LARP_DENORMALS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("keep"));
+        let keep = std::env::var("LARP_DENORMALS")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "keep" | "0" | "off"));
         tracing::info!(
             flush = !keep,
             "title threads: denormal floats flushed to zero as on the console (LARP_DENORMALS=keep turns it off)"
