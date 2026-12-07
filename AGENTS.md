@@ -18,7 +18,7 @@ These instructions apply to the entire custom repository. Observe upstream AGENT
 - Canonical updater: migration/Update-Larp-Custom-DLSS-RR.ps1.
 - Rebuild entry point: migration/Rebuild.ps1.
 - The root updater compatibility wrapper has been removed. Use migration/Rebuild.ps1 as the supported entry point; do not recreate the root wrapper.
-- Never modify the user's launch.ps1, environment preferences, saves or game data.
+- Never modify the user's installed launch.ps1, environment preferences, saves or game data. Maintain migration/samples/launch.ps1 as a separately reviewed example; never deploy it automatically. Keep the README's official runtime download sources, installation layout, signature/checksum checks and Streamline/MFG configuration in sync. Do not commit third-party DLLs.
 
 ## 3. Operating expectations
 
