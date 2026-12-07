@@ -79,27 +79,27 @@ git clone https://github.com/fsamareanu/CNF-Larp-Custom.git D:\work\larp-updater
 cd D:\work\larp-updater-source-custom
 ```
 
-Validate and assemble the complete patch stack without compiling or installing:
+Start a fresh attempt and collect its mandatory integration audit:
 
 ```powershell
-.\migration\Rebuild.ps1 -PatchOnly
+.\migration\Rebuild.ps1 -Latest -AuditOnly
 ```
 
-To replay the last saved attempt with its exact upstream and PR revisions, run `.\migration\Rebuild.ps1 -Resume -PatchOnly`. Use `-Latest -PatchOnly` to fetch new revisions and start a fresh attempt. See the [migration validation record](migration/README.md#measured-performance-batch) for the latest verified replay.
+Review actual upstream implementation, configuration, tests and dependencies against the audit, then resume the pinned attempt with `-Resume -AuditReview <review.json> -PatchOnly`. [Audit review format and release checks](migration/README.md#upstream-integration-audit)
 
 Build without modifying the live installation:
 
 ```powershell
-.\migration\Rebuild.ps1 -BuildOnly
+.\migration\Rebuild.ps1 -Resume -BuildOnly -RunTests
 ```
 
-Build and deploy the custom release:
+Deploy the latest published validated snapshot with matching local artifacts, or specify `-SnapshotId`:
 
 ```powershell
-.\migration\Rebuild.ps1
+.\migration\Deploy-ValidatedBuild.ps1
 ```
 
-Close LARP before deployment. The wrapper fast-forwards the automation repository before invoking the updater. Tracked local changes or an unexpected repository/branch can stop the update.
+Close LARP before deploying or running `Deploy-ValidatedBuild.ps1 -Rollback`. The deploy entry point verifies the published snapshot, staged artifacts, installed files and backup checksums. It uses existing artifacts and leaves offline precompile for a separate operation. The rebuild wrapper fast-forwards the automation repository before invoking the updater. Tracked local changes or an unexpected repository/branch can stop the update.
 
 ### Watch the live build log
 
@@ -122,14 +122,14 @@ The defaults reflect the maintainer's workstation. Override them for another ins
     -GameRoot 'D:\Games\Grand Theft Auto VI\CNF-Larp'
 ```
 
-Run upstream workspace tests before the release build with `-RunTests`. Use `-SkipPrecompile` to skip the post-install offline shader/pipeline precompile, or `-PrecompileJobs 8` to control its worker count (1–64).
+Builds run workspace and supplemental D3D12/DXC regression tests in isolated caches. `-RunTests` is accepted for compatibility. For the combined rebuild and deployment entry point, use `-SkipPrecompile` to skip post-install precompile or `-PrecompileJobs 8` to control its worker count (1–64).
 
 ## Reproducing a successful build
 
 Every validated compilation automatically publishes a pair of branches to this repository, including `-BuildOnly` and `-SkipPrecompile` runs. `-PatchOnly` and unsuccessful builds do not publish. Git for Windows must be authenticated with write access. Publication is an atomic push, before deployment; a failed push stops deployment and leaves local recovery information under `build/target/larp-snapshots/<id>/` (run the command in `publish-command.txt` to retry).
 
 - `snapshots/source/<id>`: exact merged source commit and reachable Git history.
-- `snapshots/build/<id>`: `build.lock.json`, including the source commit/tree, upstream and PR revisions, fork ports, updater revision, migration input hashes, Cargo arguments and compiler versions, dependency lockfile hash, and executable/shader checksums.
+- `snapshots/build/<id>`: `build.lock.json` includes source, input revisions, updater and toolchain provenance, integration audit, test outcomes, warnings, durations, validation status and artifact checksums. Previously published schema-1 snapshots remain readable.
 
 A snapshot records a successful compilation (`BUILT`), not validated gameplay. Branches should not be force-pushed or deleted. The snapshot contains no game files, saves, runtime caches or compiled executables.
 

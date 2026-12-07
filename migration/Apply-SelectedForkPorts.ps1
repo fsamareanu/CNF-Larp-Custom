@@ -14,9 +14,20 @@ function Apply-ReviewedForkPatch {
 }
 
 function Invoke-SelectedForkPorts {
-    param([string[]]$GitIdentity, [string]$MigrationRoot)
+    param([string[]]$GitIdentity, [string]$MigrationRoot, $Audit, [hashtable]$ForkHeads, [hashtable]$ReviewedHeads)
     $gpu = 'crates/larp-gpu/src'
+    $ids = @{
+        'HDR10 PQ' = 'fork-c1b903f36dedec2bd14ef5f8d8454bbbc4148a52'; PR197 = 'fork-pr-197'
+        PR108 = 'fork-pr-108'; '9621280' = 'fork-96212805248c2b83531fc4c0b1dab54c24e73082'
+    }
     foreach ($item in @('HDR10 PQ', 'PR197', 'PR108', '9621280')) {
+        if (-not (Test-LarpRetainIntegration $ids[$item] $Audit $GitIdentity $MigrationRoot)) { continue }
+        if ($item -match '^PR(197|108)$') {
+            $number = [int]$Matches[1]
+            if ($ForkHeads[$number] -cne $ReviewedHeads[$number]) {
+                throw "Fork PR #$number changed to $($ForkHeads[$number]); refresh its targeted port before building."
+            }
+        }
         Write-Host "Porting selected fork change: $item"
         try {
             switch ($item) {

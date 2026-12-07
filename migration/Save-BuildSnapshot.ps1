@@ -5,7 +5,7 @@ function Save-LarpBuildSnapshot {
         [string]$UpstreamCommit, [int[]]$OriginalPrs, [int[]]$PerformancePrs,
         [string[]]$DilihCommits, [string]$Fork205Head, [hashtable]$ExtraForkPrs,
         [string[]]$ExtraForkCommits, [string]$Target, [string[]]$CargoArguments,
-        [string]$BuiltExe, [string]$BuiltShaders, [bool]$TestsRan
+        [string]$BuiltExe, [string]$BuiltShaders, [string]$AttemptId, $Validation, $IntegrationAudit
     )
     $remote = 'https://github.com/fsamareanu/CNF-Larp-Custom.git'
     $updaterRoot = Split-Path -Parent $MigrationRoot
@@ -24,14 +24,17 @@ function Save-LarpBuildSnapshot {
     $inputs = @(foreach ($file in @(Get-ChildItem -LiteralPath $MigrationRoot -Recurse -File | Where-Object { $_.Extension -in '.ps1', '.patch', '.rs', '.ini' } | Sort-Object FullName)) {
         [ordered]@{ path = $file.FullName.Substring($updaterRoot.Length + 1).Replace('\', '/'); sha256 = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash }
     })
-    $shaders = @(foreach ($file in @(Get-ChildItem -LiteralPath $BuiltShaders -Recurse -File | Sort-Object FullName)) {
-        [ordered]@{ path = $file.FullName.Substring($BuiltShaders.Length + 1).Replace('\', '/'); sha256 = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash }
-    })
+    if ($Validation.status -cne 'PASSED') { throw 'A validated regression result is required before publishing.' }
+    $outputs = Get-LarpArtifactInventory $BuiltExe $BuiltShaders
     $manifest = [ordered]@{
-        schema_version = 1
+        schema_version = 2
         snapshot_id = $id
         created_utc = [DateTime]::UtcNow.ToString('o')
         status = 'BUILT'
+        attempt_id = $AttemptId
+        validation = $Validation
+        audit_status = if ($IntegrationAudit) { $IntegrationAudit.status } else { 'HISTORICAL_UNREVIEWED' }
+        integration_audit = $IntegrationAudit
         updater = [ordered]@{ repository = $remote; commit = $updaterCommit; inputs = $inputs }
         upstream = [ordered]@{ repository = 'https://github.com/larpcity/larp.git'; commit = $UpstreamCommit }
         pull_requests = $prHeads
@@ -47,18 +50,25 @@ function Save-LarpBuildSnapshot {
         build = [ordered]@{
             target = $Target
             cargo_arguments = $CargoArguments
-            tests_ran = $TestsRan
+            tests_ran = $true
             rustc = ((Invoke-Checked rustc @('-Vv')) -join [Environment]::NewLine)
             cargo = ((Invoke-Checked cargo @('-V')) -join [Environment]::NewLine)
             cargo_lock_sha256 = (Get-FileHash -LiteralPath (Join-Path $SourceRoot 'Cargo.lock') -Algorithm SHA256).Hash
             windows_version = [Environment]::OSVersion.VersionString
         }
-        outputs = [ordered]@{ larp_exe_sha256 = (Get-FileHash -LiteralPath $BuiltExe -Algorithm SHA256).Hash; shaders = $shaders }
+        outputs = $outputs
     }
     $localDir = Join-Path $SourceRoot "target\larp-snapshots\$id"
     New-Item -ItemType Directory -Path $localDir -Force | Out-Null
+    $artifacts = Join-Path $localDir 'artifacts'
+    New-Item -ItemType Directory -Path $artifacts | Out-Null
+    $retainedExe = Join-Path $artifacts 'larp.exe'
+    $retainedShaders = Join-Path $artifacts 'shader-replace'
+    Copy-Item -LiteralPath $BuiltExe -Destination $retainedExe
+    Copy-Item -LiteralPath $BuiltShaders -Destination $retainedShaders -Recurse
+    Assert-LarpArtifactInventory (Get-LarpArtifactInventory $retainedExe $retainedShaders) $outputs $artifacts
     $manifestPath = Join-Path $localDir 'build.lock.json'
-    [IO.File]::WriteAllText($manifestPath, ($manifest | ConvertTo-Json -Depth 12), [Text.UTF8Encoding]::new($false))
+    [IO.File]::WriteAllText($manifestPath, ($manifest | ConvertTo-Json -Depth 24), [Text.UTF8Encoding]::new($false))
     # Separate index: never change the compiled source's index or tree.
     $identity = @('-c', 'user.name=LARP Custom Updater', '-c', 'user.email=larp-custom@localhost', '-c', 'commit.gpgsign=false')
     $indexPath = Join-Path $localDir 'metadata.index'
@@ -82,6 +92,10 @@ function Save-LarpBuildSnapshot {
     [IO.File]::WriteAllText((Join-Path $localDir 'publish-command.txt'), $retry, [Text.UTF8Encoding]::new($false))
     try {
         Invoke-Checked git @('-C', $SourceRoot, 'push', '--atomic', $remote, $sourceSpec, $metadataSpec) | Out-Host
+        $published = @(Invoke-Checked git @('-C', $SourceRoot, 'ls-remote', '--exit-code', '--refs', $remote, $sourceRef, $metadataRef))
+        if ("$SourceCommit`t$sourceRef" -cnotin $published -or "$metadataCommit`t$metadataRef" -cnotin $published) {
+            throw 'Published snapshot refs did not match the verified commits.'
+        }
         Write-Host "Snapshot published: $id"
         Write-Host "https://github.com/fsamareanu/CNF-Larp-Custom/tree/snapshots/build/$id"
     } catch {
@@ -89,4 +103,5 @@ function Save-LarpBuildSnapshot {
         Write-Warning "Retry publication: $retry"
         throw
     }
+    return $manifest
 }

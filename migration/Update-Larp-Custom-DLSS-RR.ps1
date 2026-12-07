@@ -29,6 +29,8 @@ param(
     [switch]$RunTests,
     [switch]$Resume,
     [switch]$Latest,
+    [switch]$AuditOnly,
+    [string]$AuditReview,
     [switch]$BuildOnly,
     [switch]$PatchOnly,
     [switch]$SkipPrecompile,
@@ -42,6 +44,10 @@ if (-not $LarpBuildLogWorker) {
     Invoke-LarpBuildLogging -ScriptPath $PSCommandPath -Parameters $PSBoundParameters -SourceRoot $SourceRoot -Resume:$Resume
     return
 }
+if ($AuditReview) { $AuditReview = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($AuditReview) }
+. (Join-Path $PSScriptRoot 'resolver\RuntimeDeployment.ps1')
+. (Join-Path $PSScriptRoot 'resolver\BuildValidation.ps1')
+. (Join-Path $PSScriptRoot 'resolver\IntegrationAudit.ps1')
 Enter-LarpBuildStage 'Validate updater inputs'
 $legacyRepository = 'https://github.com/gamingwithhomie/larp.git'
 $repository = 'https://github.com/larpcity/larp.git'
@@ -715,6 +721,29 @@ function Add-LarpSource {
     Invoke-Checked git @('add', '--', $Path) | Out-Host
 }
 
+function Invoke-LarpMaintenanceSourceUpdates {
+    param([string[]]$GitIdentity, [string]$MigrationRoot)
+    Enter-LarpBuildStage 'Refresh runtime environment and overlay test helpers'
+    $source = 'crates/larp-gpu/src/overlay/painted.rs'
+    $tests = Get-Content -LiteralPath $source -Raw
+    foreach ($signature in @('fn sample(w: u32, h: u32) -> Snapshot {', 'fn sample_extra() -> medium::Extra {')) {
+        if ($tests.Contains("    pub(crate) $signature")) {
+            Edit-LarpSource $source "    pub(crate) $signature" "    $signature"
+        }
+    }
+    $doc = 'docs/environment-variables.md'
+    $heading = '## Custom runtime environment variables'
+    $reference = ([IO.File]::ReadAllText((Join-Path $MigrationRoot 'Environment-Variables.md')) -replace '\r\n', "`n").TrimEnd()
+    $appendix = $reference.Replace('# Custom runtime environment variables', $heading)
+    $current = (Get-Content -LiteralPath $doc -Raw).Replace("`r`n","`n")
+    if (-not $current.Contains($heading)) { Add-LarpSource $doc $appendix }
+    elseif (-not $current.Contains($appendix)) { throw 'Existing custom runtime environment appendix requires review.' }
+    if (Invoke-Checked git @('diff','--cached','--name-only')) {
+        Assert-LarpMergeResolved
+        Invoke-Checked git ($GitIdentity + @('commit','-m','Refresh custom environment documentation and test helper visibility')) | Out-Host
+    }
+}
+
 function Apply-LarpTexturePort {
     param([string]$Commit)
     # Use the exact pinned fork diff for the texture implementation, its tests, the host drain,
@@ -1080,6 +1109,7 @@ function Assert-StrippedWindowsExe {
 if ($PatchOnly -and ($BuildOnly -or $RunTests)) {
     throw '-PatchOnly cannot be combined with -BuildOnly or -RunTests.'
 }
+if ($AuditOnly -and ($BuildOnly -or $RunTests -or $PatchOnly -or $AuditReview)) { throw 'Run -AuditOnly before selecting build or review options.' }
 $rrPatchPath = Join-Path $PSScriptRoot 'RicerBoy-DropItLikeItsHot-commit-5e7292bb73a159731933d811bf557787719bd534.patch'
 if (-not (Test-Path -LiteralPath $rrPatchPath -PathType Leaf)) {
     throw "Save RicerBoy-DropItLikeItsHot-commit-5e7292bb73a159731933d811bf557787719bd534.patch beside this updater. Expected it at $rrPatchPath."
@@ -1092,7 +1122,7 @@ foreach ($supportFile in @('larp-precompile-app.rs', 'larp-precompile-gpu.rs')) 
 }
 
 $requiredCommands = @('git')
-if (-not $PatchOnly) { $requiredCommands += 'cargo' }
+if (-not ($PatchOnly -or $AuditOnly)) { $requiredCommands += 'cargo' }
 foreach ($command in $requiredCommands) {
     if (-not (Get-Command -Name $command -CommandType Application -ErrorAction SilentlyContinue)) {
         throw "Cannot find $command. Run from Developer PowerShell for VS 2022 with Git and Rust available."
@@ -1105,33 +1135,21 @@ if ([string]::IsNullOrWhiteSpace($GameRoot)) {
 if ([string]::IsNullOrWhiteSpace($SourceRoot)) {
     $SourceRoot = 'D:\work\larp-updater-source-custom\build'
 }
-if (-not (Test-Path -LiteralPath $GameRoot -PathType Container)) {
-    throw "Cannot find the LARP folder '$GameRoot'. Pass the folder that contains bin with -GameRoot."
-}
-$GameRoot = (Get-Item -LiteralPath $GameRoot).FullName
-Write-Host "LARP install: $GameRoot"
 Write-Host "Source checkout: $SourceRoot"
-$bin = Join-Path $GameRoot 'bin'
-$installedExe = Join-Path $bin 'larp.exe'
-$installedShaders = Join-Path $bin 'shader-replace'
-if (-not (Test-Path -LiteralPath $installedExe -PathType Leaf) -or
-    -not (Test-Path -LiteralPath $installedShaders -PathType Container)) {
-    throw "Expected an existing LARP runtime with bin\larp.exe and bin\shader-replace under $GameRoot."
+if (-not ($PatchOnly -or $BuildOnly -or $AuditOnly)) {
+    $GameRoot = (Resolve-Path -LiteralPath $GameRoot).ProviderPath
+    $installedExe = Join-Path $GameRoot 'bin\larp.exe'
+    if (-not (Test-Path -LiteralPath $installedExe -PathType Leaf) -or
+        -not (Test-Path -LiteralPath (Join-Path $GameRoot 'bin\shader-replace') -PathType Container)) {
+        throw "Expected an existing LARP runtime with bin\larp.exe and bin\shader-replace under $GameRoot."
+    }
 }
 
 $SourceRoot = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($SourceRoot)
-$lockPath = Join-Path $GameRoot '.larp-update.lock'
-try {
-    Enter-LarpBuildStage 'Prepare source checkout'
-    $lock = [System.IO.FileStream]::new(
-        $lockPath, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite,
-        [System.IO.FileShare]::None, 4096, [System.IO.FileOptions]::DeleteOnClose
-    )
-} catch {
-    throw "Could not lock the updater for $GameRoot. Check for another update or a permissions problem. $($_.Exception.Message)"
-}
+$lock = $null
 
 try {
+    Enter-LarpBuildStage 'Prepare source checkout'
     if (-not (Test-Path -LiteralPath $SourceRoot)) {
         New-Item -ItemType Directory -Path (Split-Path -Parent $SourceRoot) -Force | Out-Null
         Invoke-Checked git @('clone', '--branch', 'main', '--single-branch', $repository, $SourceRoot)
@@ -1153,10 +1171,12 @@ try {
 
         Enter-LarpBuildStage 'Resolve pinned input revisions'
         $attemptFile = Join-Path $SourceRoot '.git\larp-build-attempt.json'
-        $extraForkPrs = @{ 197 = 'f61a37457a3fa3777116da026d520c2f98a3f360'; 108 = 'd5c3a192b7ebe4310fbd692a92304dd2d1267daa' }
+        $reviewedExtraForkPrs = @{ 197 = 'f61a37457a3fa3777116da026d520c2f98a3f360'; 108 = 'd5c3a192b7ebe4310fbd692a92304dd2d1267daa' }
+        $extraForkPrs = @{}
         $extraForkCommits = @('c1b903f36dedec2bd14ef5f8d8454bbbc4148a52', '96212805248c2b83531fc4c0b1dab54c24e73082')
         if ($Resume) {
-            $attempt = Read-LarpBuildAttempt -Path $attemptFile -PrNumbers ($prNumbers + $performancePrs) -DilihCommits $dilihCommits -ExtraForkPrs $extraForkPrs -ExtraForkCommits $extraForkCommits
+            $attempt = Read-LarpBuildAttempt -Path $attemptFile -PrNumbers ($prNumbers + $performancePrs) -DilihCommits $dilihCommits -ExtraForkPrs $reviewedExtraForkPrs -ExtraForkCommits $extraForkCommits
+            foreach ($pr in $attempt.fork_prs) { $extraForkPrs[[int]$pr.number] = $pr.commit }
             $mainCommit = $attempt.main
             $fork205Head = $attempt.fork205
             Write-Host "Resuming locked attempt $($attempt.id) at $mainCommit"
@@ -1176,15 +1196,12 @@ try {
             Invoke-Checked git @('fetch', '--no-tags', $dilihRepository, "+refs/pull/205/head:${fork205Ref}")
             $fork205Head = Invoke-Checked git @('rev-parse', $fork205Ref)
             Write-Host "DropItLikeItsHot PR #205 head: $fork205Head"
-            $extraForkPrs = @{ 197 = 'f61a37457a3fa3777116da026d520c2f98a3f360'; 108 = 'd5c3a192b7ebe4310fbd692a92304dd2d1267daa' }
             foreach ($number in @(197, 108)) {
                 $localRef = "refs/larp-updater/dilih/pr/$number"
                 Invoke-Checked git @('fetch', '--no-tags', $dilihRepository, "+refs/pull/$number/head:${localRef}")
                 $liveHead = Invoke-Checked git @('rev-parse', $localRef)
                 Write-Host "DropItLikeItsHot PR #$number head: $liveHead"
-                if ($liveHead -ne $extraForkPrs[$number]) {
-                    throw "Fork PR #$number changed to $liveHead; refresh its reviewed targeted port."
-                }
+                $extraForkPrs[$number] = $liveHead
             }
             $extraForkCommits = @('c1b903f36dedec2bd14ef5f8d8454bbbc4148a52', '96212805248c2b83531fc4c0b1dab54c24e73082')
             foreach ($extraCommit in $extraForkCommits) {
@@ -1192,6 +1209,23 @@ try {
             }
             $mainCommit = Invoke-Checked git @('rev-parse', $mainRef)
             $attempt = Save-LarpBuildAttempt -Path $attemptFile -MainCommit $mainCommit -PrNumbers ($prNumbers + $performancePrs) -DilihCommits $dilihCommits -Fork205Head $fork205Head -ExtraForkPrs $extraForkPrs -ExtraForkCommits $extraForkCommits
+        }
+        $audit = $null
+        if ($attempt.audit_required -or $AuditOnly -or $AuditReview) {
+            Enter-LarpBuildStage 'Audit selected integrations against pinned upstream'
+            $auditDir = Join-Path $SourceRoot 'target\larp-integration-audits'
+            New-Item -ItemType Directory -Force -Path $auditDir | Out-Null
+            $auditPath = Join-Path $auditDir "$($attempt.id).json"
+            if (-not (Test-Path -LiteralPath $auditPath -PathType Leaf)) {
+                New-LarpIntegrationAudit -Attempt $attempt -OutputPath $auditPath | Out-Null
+            }
+            $audit = Get-Content -LiteralPath $auditPath -Raw | ConvertFrom-Json
+            Assert-LarpAuditInputs $audit $attempt
+            if ($AuditOnly) { Write-Host "Pinned integration audit: $auditPath"; return }
+            if ($AuditReview -or $audit.status -cne 'REVIEWED') {
+                Complete-LarpIntegrationAudit -Audit $audit -ReviewPath $AuditReview -OutputPath $auditPath
+            }
+            foreach ($item in $audit.integrations) { Write-Host "Audit $($item.id): $($item.classification) [$($item.action)]" }
         }
         Invoke-Checked git @('switch', '--detach', $mainCommit)
         Write-Host "Main commit: $mainCommit"
@@ -1203,6 +1237,7 @@ try {
         )
         foreach ($prNumber in $prNumbers) {
             Enter-LarpBuildStage "Integrate upstream PR #$prNumber"
+            if (-not (Test-LarpRetainIntegration "upstream-pr-$prNumber" $audit $gitIdentity $PSScriptRoot)) { continue }
             $prCommit = Invoke-Checked git @('rev-parse', "refs/remotes/origin/pr/$prNumber")
             Write-Host "Applying PR #$prNumber at $prCommit"
             $message = "Apply LARP PR #$prNumber"
@@ -1227,6 +1262,7 @@ try {
             }
         }
 
+        function Invoke-LarpRayReconstructionPort {
         Enter-LarpBuildStage 'Apply DLSS Ray Reconstruction port'
         Write-Host 'Checking the DropItLikeItsHot DLSS Ray Reconstruction patch.'
         $rrTempPatch = [IO.Path]::GetTempFileName()
@@ -1276,10 +1312,13 @@ try {
             'commit', '-m', 'Port DropItLikeItsHot DLSS Ray Reconstruction',
             '-m', 'Source: RicerBoy/DropItLikeItsHot@5e7292bb73a159731933d811bf557787719bd534'
         ))
+        }
+        if (Test-LarpRetainIntegration 'dlss-rr' $audit $gitIdentity $PSScriptRoot) { Invoke-LarpRayReconstructionPort }
 
         $pickOptions = $gitIdentity + @('-c', 'core.editor=true', '-c', 'rerere.enabled=false')
         foreach ($dilihCommit in $dilihCommits) {
             Enter-LarpBuildStage "Integrate fork commit $($dilihCommit.Substring(0, 7))"
+            if (-not (Test-LarpRetainIntegration "fork-$dilihCommit" $audit $gitIdentity $PSScriptRoot)) { continue }
             if ($dilihCommit -in @('dae497b13d5ff054c4841e0941eb4e80e16d3aec', 'f0fcc23866c091b89c2273b7b5a88497009fa0bf')) {
                 Write-Host "Porting DropItLikeItsHot $dilihCommit onto the current custom stack"
                 try {
@@ -1335,6 +1374,7 @@ try {
         # Apply the selected fork PR's actual change, not its unrelated branch ancestry.
         # Current PR 205 is a single-commit change. Future revisions with another
         # history need review rather than accidentally importing a fork release.
+        function Invoke-LarpFork205Port {
         Enter-LarpBuildStage 'Apply fork PR #205'
         $reviewed205 = '36a3a3d6cdbd75a8f420b7a9dd77eba830eba32a'
         if ($fork205Head -ne $reviewed205) {
@@ -1367,12 +1407,16 @@ try {
             Remove-Item -LiteralPath $tmp205 -Force -ErrorAction SilentlyContinue
         }
 
+        }
+        if (Test-LarpRetainIntegration 'fork-pr-205' $audit $gitIdentity $PSScriptRoot) { Invoke-LarpFork205Port }
         Enter-LarpBuildStage 'Apply additional fork ports'
         . (Join-Path $PSScriptRoot 'Apply-SelectedForkPorts.ps1')
-        Invoke-SelectedForkPorts -GitIdentity $gitIdentity -MigrationRoot $PSScriptRoot
+        Invoke-SelectedForkPorts -GitIdentity $gitIdentity -MigrationRoot $PSScriptRoot -Audit $audit `
+            -ForkHeads $extraForkPrs -ReviewedHeads $reviewedExtraForkPrs
 
         foreach ($prNumber in $performancePrs) {
             Enter-LarpBuildStage "Integrate performance PR #$prNumber"
+            if (-not (Test-LarpRetainIntegration "upstream-pr-$prNumber" $audit $gitIdentity $PSScriptRoot)) { continue }
             $prCommit = Invoke-Checked git @('rev-parse', "refs/remotes/origin/pr/$prNumber")
             Write-Host "Applying PR #$prNumber at $prCommit"
             $message = "Apply LARP PR #$prNumber"
@@ -1430,6 +1474,7 @@ fn submit(queue: &GuestObject, list: &GuestObject) {
             }
         }
 
+        Invoke-LarpMaintenanceSourceUpdates -GitIdentity $gitIdentity -MigrationRoot $PSScriptRoot
         $commit = Invoke-Checked git @('rev-parse', 'HEAD')
         $shortCommit = $commit.Substring(0, 7)
         if ($PatchOnly) {
@@ -1450,10 +1495,8 @@ fn submit(queue: &GuestObject, list: &GuestObject) {
             Remove-Item -LiteralPath $builtShaders -Recurse -Force
         }
 
-        if ($RunTests) {
-            Enter-LarpBuildStage 'Run workspace regression tests'
-            Invoke-Checked cargo @('test', '--locked', '--workspace', '--target', $target, '--target-dir', $targetDir)
-        }
+        $validation = Invoke-LarpBuildTests -SourceRoot $SourceRoot -Target $target -TargetDir $targetDir
+        Confirm-LarpAuditedRegressions $audit $validation
         # Upstream release emits line tables. Override it for the deployed executable.
         $releaseCargoArguments = @(
             'rustc', '--locked', '--release', '--no-default-features',
@@ -1465,7 +1508,9 @@ fn submit(queue: &GuestObject, list: &GuestObject) {
             '--', '-C', 'link-arg=/DEBUG:NONE'
         )
         Enter-LarpBuildStage 'Compile Windows release'
-        Invoke-Checked cargo $releaseCargoArguments
+        $releaseLog = Join-Path $targetDir "larp-validation\release-$($attempt.id)-$shortCommit.log"
+        $validation.release = Invoke-LarpValidationCommand cargo $releaseCargoArguments $releaseLog
+        if ($validation.release.exit_code -ne 0) { throw "Release compilation failed. See $releaseLog." }
 
         Enter-LarpBuildStage 'Validate executable and shaders'
         $builtExe = Join-Path $targetDir "$target\release\larp.exe"
@@ -1490,11 +1535,11 @@ fn submit(queue: &GuestObject, list: &GuestObject) {
         Enter-LarpBuildStage 'Publish reproducible build snapshots'
         Write-Host 'Collecting and publishing successful build snapshot (GitHub authentication may be required)...'
         . (Join-Path $PSScriptRoot 'Save-BuildSnapshot.ps1')
-        Save-LarpBuildSnapshot -MigrationRoot $PSScriptRoot -SourceRoot $SourceRoot -SourceCommit $commit `
+        $snapshot = Save-LarpBuildSnapshot -MigrationRoot $PSScriptRoot -SourceRoot $SourceRoot -SourceCommit $commit `
             -UpstreamCommit $mainCommit -OriginalPrs $prNumbers -PerformancePrs $performancePrs `
             -DilihCommits $dilihCommits -Fork205Head $fork205Head -ExtraForkPrs $extraForkPrs `
             -ExtraForkCommits $extraForkCommits -Target $target -CargoArguments $releaseCargoArguments `
-            -BuiltExe $builtExe -BuiltShaders $builtShaders -TestsRan ([bool]$RunTests)
+            -BuiltExe $builtExe -BuiltShaders $builtShaders -AttemptId $attempt.id -Validation $validation -IntegrationAudit $audit
     } finally {
         Pop-Location
     }
@@ -1506,73 +1551,14 @@ fn submit(queue: &GuestObject, list: &GuestObject) {
         return
     }
 
-    Enter-LarpBuildStage 'Deploy validated runtime'
-    if (Get-Process -Name 'larp' -ErrorAction SilentlyContinue) {
-        throw 'Close LARP before installing. The build succeeded and the live files were untouched.'
-    }
-
-    # Keep staging and backups on the same volume as the live runtime.
-    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
-    $backup = Join-Path $GameRoot "backups\$stamp-$shortCommit"
-    $stage = Join-Path $backup 'pending'
-    New-Item -ItemType Directory -Path $stage | Out-Null
-    Copy-Item -LiteralPath $builtExe -Destination $stage
-    Copy-Item -LiteralPath $builtShaders -Destination $stage -Recurse
-
-    $stagedExe = Join-Path $stage 'larp.exe'
-    $stagedShaders = Join-Path $stage 'shader-replace'
-    if ((Get-FileHash -LiteralPath $stagedExe -Algorithm SHA256).Hash -ne $hash -or
-        @(Get-ChildItem -LiteralPath $stagedShaders -Recurse -File -Filter '*.dxil').Count -ne $shaderCount) {
-        throw 'The staged copy did not match the build outputs. The live files were untouched.'
-    }
-
-    if (Get-Process -Name 'larp' -ErrorAction SilentlyContinue) {
-        throw 'LARP started while staging. Close it and rerun the updater.'
-    }
-
-    $savedExe = Join-Path $backup 'larp.exe'
-    $savedShaders = Join-Path $backup 'shader-replace'
-    try {
-        Move-Item -LiteralPath $installedExe -Destination $savedExe
-        Move-Item -LiteralPath $installedShaders -Destination $savedShaders
-        Move-Item -LiteralPath $stagedShaders -Destination $installedShaders
-        Move-Item -LiteralPath $stagedExe -Destination $installedExe
-        if ((Get-FileHash -LiteralPath $installedExe -Algorithm SHA256).Hash -ne $hash) {
-            throw 'The installed executable failed its SHA-256 check.'
-        }
-    } catch {
-        $deployError = $_
-        $restoreErrors = @()
-        foreach ($item in @(
-            @{ Saved = $savedExe; Live = $installedExe; Pending = $stagedExe }
-            @{ Saved = $savedShaders; Live = $installedShaders; Pending = $stagedShaders }
-        )) {
-            try {
-                if (Test-Path -LiteralPath $item.Saved) {
-                    if (Test-Path -LiteralPath $item.Live) {
-                        Move-Item -LiteralPath $item.Live -Destination $item.Pending
-                    }
-                    Move-Item -LiteralPath $item.Saved -Destination $item.Live
-                }
-            } catch {
-                $restoreErrors += $_.Exception.Message
-            }
-        }
-        if ($restoreErrors.Count) {
-            throw "Install failed: $deployError Automatic rollback was incomplete. Recover from $backup. $($restoreErrors -join ' | ')"
-        }
-        throw "Install failed and the previous installation was restored. $deployError"
-    }
-
-    Remove-Item -LiteralPath $stage -ErrorAction SilentlyContinue
-    Write-Host "Installed $shortCommit to $bin"
-    Write-Host "SHA-256 $hash"
-    Write-Host "Rollback copy: $backup"
+    $lock = Open-LarpDeploymentLock $GameRoot
+    Invoke-LarpRuntimeSwap -GameRoot $GameRoot -Exe $builtExe -Shaders $builtShaders -Expected $snapshot.outputs `
+        -SnapshotId $snapshot.snapshot_id -AttemptId $attempt.id
     if (-not $SkipPrecompile) {
         Enter-LarpBuildStage 'Run installed offline precompile'
         try { Invoke-InstalledPrecompile -Exe $installedExe -Root $GameRoot -Jobs $PrecompileJobs }
-        catch { Write-Warning "Build installed successfully, but offline precompile failed: $_. Existing rollback: $backup" }
+        catch { Write-Warning "Build installed successfully, but offline precompile failed: $_" }
     } else { Write-Host 'Offline precompile skipped by request.' }
 } finally {
-    $lock.Dispose()
+    if ($lock) { $lock.Dispose() }
 }

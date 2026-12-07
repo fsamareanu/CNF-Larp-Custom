@@ -6,7 +6,7 @@ function Save-LarpBuildAttempt {
         [ordered]@{ number = $n; commit = (Invoke-Checked git @('rev-parse',"refs/remotes/origin/pr/$n")).Trim() }
     })
     $forkPrs = @(foreach ($n in @(197,108)) { [ordered]@{ number = $n; commit = $ExtraForkPrs[$n] } })
-    $attempt = [ordered]@{ schema = 1; id = $id; main = $MainCommit; prs = $prs; dilih = $DilihCommits; fork205 = $Fork205Head; fork_prs = $forkPrs; extra = $ExtraForkCommits }
+    $attempt = [ordered]@{ schema = 1; id = $id; main = $MainCommit; prs = $prs; dilih = $DilihCommits; fork205 = $Fork205Head; fork_prs = $forkPrs; extra = $ExtraForkCommits; audit_required = $true }
     # Keep all input commits reachable independently of moving fetch refs.
     $refs = @([ordered]@{ name = 'main'; commit = $MainCommit },[ordered]@{ name = 'fork205'; commit = $Fork205Head })
     $refs += @(foreach ($p in $prs) { [ordered]@{ name = "pr/$($p.number)"; commit = $p.commit } })
@@ -29,7 +29,9 @@ function Read-LarpBuildAttempt {
         ($a.extra -join ',') -cne ($ExtraForkCommits -join ',')) { throw 'Attempt schema or selected stack changed; start a new build with -Latest.' }
     foreach ($n in @(197,108)) {
         $p = @($a.fork_prs | Where-Object { $_.number -eq $n })
-        if ($p.Count -ne 1 -or $p[0].commit -cne $ExtraForkPrs[$n]) { throw 'Reviewed fork port changed; start a new build with -Latest.' }
+        if ($p.Count -ne 1 -or (-not $a.audit_required -and $p[0].commit -cne $ExtraForkPrs[$n])) {
+            throw 'Missing fork input or a changed reviewed head for a historical attempt.'
+        }
     }
     $refs = @([ordered]@{ name = 'main'; commit = $a.main; dest = 'refs/remotes/origin/main' },[ordered]@{ name = 'fork205'; commit = $a.fork205; dest = 'refs/larp-updater/dilih/pr/205' })
     $refs += @(foreach ($p in $a.prs) { [ordered]@{ name = "pr/$($p.number)"; commit = $p.commit; dest = "refs/remotes/origin/pr/$($p.number)" } })

@@ -237,3 +237,32 @@ After successful deployment, detect the installed `precompile` command and run `
 - Windows PowerShell 5.1 ran `Rebuild.ps1 -Resume -BuildOnly -RunTests` for the same attempt with updater `dee810baca15669ba207b7513d9a78ca71bed575`. Source `7a177b126885242c6aec64a1ab48c74e36197b46` reproduced tree `2528aa3073313dd9c740b0f8d22c7e763e5612da`. The workspace suite finished in 3 minutes 49.15 seconds with 866 passed, zero failed and 41 ignored by default. The release command finished in 58.74 seconds.
 - Verified the live log during the build. The final per-run log matched the appended records in both the consolidated log and the pinned attempt archive. The records include plain-text stdout and stderr, stage boundaries, the Cargo test results, command durations and the successful atomic Git push. Earlier failure and retry records were retained.
 - Verified the stripped x64 executable SHA-256 `107BE1403831C11B470795742FBBDEF1FFFF11E7CB9B5BB4E27C718F9C7FA678`, all 180 DXIL files and 69 shader sidecars, and both remote refs. [Source snapshot](https://github.com/fsamareanu/CNF-Larp-Custom/tree/snapshots/source/20261207-092120-260-7a177b126885) · [Build manifest](https://github.com/fsamareanu/CNF-Larp-Custom/blob/snapshots/build/20261207-092120-260-7a177b126885/build.lock.json)
+
+### 2026-12-07 pinned deployment
+
+Snapshot `20261207-092120-260-7a177b126885` from attempt `20261207-081703-479` was deployed using the existing staging and rollback transaction. The installed executable SHA-256 matched the logged replay above and all 249 installed shader files were verified against the published manifest.
+
+The backup directory is `backups/20261207-132629-029-7a177b1` under the installation root. Its executable hash is `B98443E05806B1DCB615C6D806635156AC251225A13D093FD9CBC039FF774CF7`. The executable and all 249 backup shader files were verified against the [previous published manifest](https://github.com/fsamareanu/CNF-Larp-Custom/blob/snapshots/build/20261207-064739-771-f1ad99cc88c3/build.lock.json). The legacy rollback receipt and retained artifacts are in the local ignored build workspace. Deployment preserved the launcher, options, saves, game data and caches. Offline precompile and gameplay were left pending.
+
+## Upstream integration audit
+
+Run `Rebuild.ps1 -Latest -AuditOnly` for a fresh attempt. It pins upstream main and selected heads, records GitHub PR state and merge identifiers, checks ancestry, rebase and squash/patch-ID equivalence, and records changed paths, upstream path history and dependencies. The local report is `build/target/larp-integration-audits/<attempt-id>.json`. The historical 38-item inventory remains the provenance and review baseline.
+
+For every report row, inspect the actual upstream implementation and tests in the pinned tree. Include configuration defaults and switches, custom behavior, and dependencies. Check independently implemented features and look for reversions. Supply a JSON review containing `schema_version: 1`, the matching `attempt_id` and `upstream` SHA, and an `integrations` array. Each row supplies the audit's `id` and `head`, one `classification`, and an `evidence` object with `implementation`, `configuration`, `dependencies` and `regression_tests` strings citing the reviewed evidence.
+
+| Classification | Effective integration |
+| --- | --- |
+| `ACTIVE` | Apply the current reviewed PR or port. |
+| `UPSTREAMED`, `SUPERSEDED` | Retire only with complete parity. Supply `upstream_paths` from the pinned tree and `required_tests` with exact regression names. |
+| `PARTIALLY_UPSTREAMED` | Supply the same source and test evidence plus a checked-in `ports/*.patch` path and `port_sha256`. Apply only the missing behavior. |
+| `REVERTED`, `REVIEW_REQUIRED` | Stop until the missing behavior has a reviewed integration or complete parity is established. |
+
+Resume with `Rebuild.ps1 -Resume -AuditReview <review.json> -PatchOnly`, then `Rebuild.ps1 -Resume -BuildOnly -RunTests`. The resumed build verifies the same inputs, applies the recorded actions and checks the required regression names against passing test output before publication. Preserve original patch archives and edit the documented inventory and reviewed resolver rules together with any retirement. Schema-2 manifests record effective decisions and their evidence. Historical pinned attempts without an audit remain reproducible and are identified as historical in the manifest.
+
+## Deployment, regression tests and runtime configuration
+
+`Deploy-ValidatedBuild.ps1` selects the newest validated published manifest and verifies local artifacts against it. Use `-SnapshotId` for a particular build. Schema-1 manifests remain supported when workspace tests were recorded and the compiled artifacts still match. New snapshots retain a local artifact copy under `build/target/larp-snapshots/<snapshot-id>/artifacts`. The entry point reads published refs and never contacts upstream source repositories. It logs verification, deployment and rollback into the consolidated log and applicable attempt archive. `-Rollback` verifies and restores the previous runtime from the latest deployment receipt.
+
+BuildOnly runs the locked workspace tests and 15 supplemental D3D12/DXC invocations, including the cross-queue regression with default and synchronous submission. They use isolated caches under `build/target/larp-validation` and their detailed logs remain there. The manifest records counts, warnings, exit codes and durations. A registered test failure or zero-test run blocks publication.
+
+The integrated environment reference includes the [custom environment-variable appendix](Environment-Variables.md). The two overlay test fixtures now use private Rust visibility to match their test-only callers.

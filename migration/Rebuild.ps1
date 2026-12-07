@@ -7,6 +7,8 @@ param(
     [switch]$RunTests,
     [switch]$Resume,
     [switch]$Latest,
+    [switch]$AuditOnly,
+    [string]$AuditReview,
     [switch]$BuildOnly,
     [switch]$PatchOnly,
     [switch]$SkipPrecompile,
@@ -52,6 +54,8 @@ $opts = @{ SourceRoot = $SourceRoot; GameRoot = $GameRoot }
 if ($RunTests) { $opts.RunTests = $true }
 if ($Resume) { $opts.Resume = $true }
 if ($Latest) { $opts.Latest = $true }
+if ($AuditOnly) { $opts.AuditOnly = $true }
+if ($AuditReview) { $opts.AuditReview = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($AuditReview) }
 if ($BuildOnly) { $opts.BuildOnly = $true }
 if ($PatchOnly) { $opts.PatchOnly = $true }
 if ($SkipPrecompile) { $opts.SkipPrecompile = $true }
