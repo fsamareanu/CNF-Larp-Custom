@@ -16836,13 +16836,7 @@ impl Host {
         // inputs at `before_present`, so when it is live NR peeks them (a clone
         // that shares the depth and motion-vector textures) instead of taking.
         let nr_wanted = !read_now && crate::dlssnr::active();
-        let nr_inputs = if !nr_wanted {
-            None
-        } else if streamline {
-            crate::dlssfg::peek_submitted_inputs()
-        } else {
-            crate::dlssfg::take_submitted_inputs()
-        };
+        let nr_inputs = if nr_wanted { crate::dlssfg::submitted_inputs_for_nr(streamline) } else { None };
         // SAFETY: our swap chain, list and a live source texture.
         unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();

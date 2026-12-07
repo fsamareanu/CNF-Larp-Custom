@@ -287,17 +287,20 @@ impl Default for Config {
             dll_path: None,
             allow_unverified: false,
             preset: Preset::B,
-            style: Style::Default,
+            // Safe colour defaults: `natural`, no local tone mapping and a 60% mix
+            // keep the title's grade (the model's `default` style with local tone
+            // 0.5 shifted hues and crushed shadows in SDR on the 5090 runs).
+            style: Style::Natural,
             intensity: 1.0,
-            local_tone: 0.5,
+            local_tone: 0.0,
             local_structure: 0.8,
             auto_mask: true,
             skin_structure: 0.5,
             mask_blend: MaskBlend::Min,
             passes: 1,
             color_format: ColorFormat::Fp16,
-            blend_mode: BlendMode::Direct,
-            mix_amount: 1.0,
+            blend_mode: BlendMode::Mix,
+            mix_amount: 0.6,
             depth_mode: DepthMode::Engine,
             mvec_mode: MvecMode::Engine,
             mvec_scale_mul: [1.0, 1.0],
@@ -565,18 +568,18 @@ pub(crate) const INI_TEMPLATE: &str = "\
 # color_format = fp16        # fp16 | rgba8
 
 # Appearance (live per-frame; pulses 1-frame reset on change)
-# style = default            # default | natural | cinematic
+# style = natural            # default | natural | cinematic
 # intensity = 1.00           # 0.00..1.00
-# local_tone = 0.30          # 0.00..1.00
-# local_structure = 0.70     # 0.00..1.00
+# local_tone = 0.00          # 0.00..1.00
+# local_structure = 0.80     # 0.00..1.00
 # auto_mask = on             # on | off (built-in character/skin mask)
 # skin_structure = 0.50      # follow (-1) | 0.00..1.00
 # mask_blend = min           # min | none | mean | max
 # control_mask_rgb = off     # off | r,g,b (e.g. 1.0,1.0,1.0)
 
 # Composition & Guide Buffers (live testing switches)
-# blend_mode = direct        # direct | mix | ratio
-# mix_amount = 1.00          # 0.00..1.00 (used when blend_mode = mix or ratio)
+# blend_mode = mix           # direct | mix | ratio
+# mix_amount = 0.60          # 0.00..1.00 (used when blend_mode = mix or ratio)
 # depth_mode = engine        # engine | inverted | normal | off
 # mvec_mode = engine         # engine | invert | invert_x | invert_y | zero | off
 # mvec_scale_x = 1.0         # extra multiplier on engine MVecScaleX
@@ -758,7 +761,10 @@ mod tests {
         let mut cfg = Config::default();
         assert!(!cfg.enabled);
         assert_eq!(cfg.preset, Preset::B);
-        assert!((cfg.local_tone - 0.5).abs() < 1e-6);
+        assert_eq!(cfg.style, Style::Natural);
+        assert!(cfg.local_tone.abs() < 1e-6);
+        assert_eq!(cfg.blend_mode, BlendMode::Mix);
+        assert!((cfg.mix_amount - 0.6).abs() < 1e-6);
         assert!((cfg.local_structure - 0.8).abs() < 1e-6);
 
         cfg.apply_env_with(|k| match k {

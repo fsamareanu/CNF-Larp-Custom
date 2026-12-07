@@ -8,6 +8,8 @@ Native, opt-in **DLSS 5 Neural Rendering** (NGX Feature `18`) in `larp`, disable
 - **Dual backend (`LARP_DLSS_NR_BACKEND=auto`):**
   - **RTX 50 (official driver):** Uses `_nvngx.dll` directly when `DLSSNR.Available == 1`.
   - **RTX 40 / 30 / 20 (`openNR`):** Loads a user-supplied `nvngx_dlssnr.dll` (built locally from NVIDIA's RTX Remix 1.6.1 `310.9.16.0` DLL via [`clshortfuse/openNR`](https://github.com/clshortfuse/openNR)), verifies its SHA-256 against known golden digests, and patches only that loaded DLL's own `GetModuleFileNameW`/`A` IAT slots with a thread-scoped caller alias during NR calls (no extra forwarder DLL, no process-wide hook).
+- **Streamline frame generation:** with `LARP_FG_BACKEND=streamline` NR runs on the back buffer Streamline generates its frames from, and reads the frame's depth and motion vectors without taking them, so Streamline still gets them that present.
+- **Colour defaults:** `style = natural`, `local_tone = 0.0`, `blend_mode = mix` at `mix_amount = 0.6`, so the title's grade is kept; the model's `default` style with local tone `0.5` and a direct resolve is still one setting away (`F10 -> DLSS 5`, `dlss5.ini`).
 - **Safety:** 250 ms rebuild debounce for `310.9.16` create-time parameters, GPU-fence-safe retirement of all textures and NGX handles, and a 3-failure circuit breaker that cleanly disables NR without crashing the title.
 
 ## Setup & Trust Boundary (User-Supplied `nvngx_dlssnr.dll`)

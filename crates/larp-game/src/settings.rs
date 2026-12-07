@@ -466,7 +466,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "dlss_nr_local_tone",
         page: Page::Picture,
         label: "DLSS 5 local tone",
-        about: "Local tone mapping strength (0.0 to 2.0; default 0.5, 1.0 = full punchy local contrast).",
+        about: "Local tone mapping strength (0.0 to 2.0; default 0.0 keeps the title's grade, 1.0 = full punchy local contrast).",
         target: Target::DlssNrLocalTone,
         choices: &[
             c("0.0", 0.0), c("0.2", 0.2), c("0.3", 0.3), c("0.5", 0.5),

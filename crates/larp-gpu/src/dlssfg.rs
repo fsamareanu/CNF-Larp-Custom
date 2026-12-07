@@ -774,8 +774,8 @@ pub(crate) struct InputCopies {
 }
 
 /// A frame's inputs, from its dispatch to its present. Cloning one shares the
-/// depth and motion-vector textures (an `Arc`), so a peek for Neural Rendering
-/// ([`peek_submitted_inputs`]) and Streamline's take ([`for_streamline`]) read
+/// depth and motion-vector textures (an `Arc`), so Neural Rendering's read
+/// ([`submitted_inputs_for_nr`]) and Streamline's take ([`for_streamline`]) read
 /// the same copies.
 #[derive(Clone)]
 pub(crate) struct Inputs {
@@ -794,19 +794,32 @@ pub(crate) struct Inputs {
     camera: Option<Camera>,
 }
 
-/// Takes the most recently submitted upscaler inputs for standalone DLSS 5
-/// when frame generation is off.
-pub(crate) fn take_submitted_inputs() -> Option<Inputs> {
-    held(&SUBMITTED).take()
+/// The most recently submitted upscaler inputs, for DLSS 5 Neural Rendering
+/// at the present: with Streamline's frame generation live a clone, left for
+/// Streamline to take this present ([`for_streamline`]; the clone shares the
+/// depth and motion-vector textures, so both read the same copies), else
+/// taken.
+pub(crate) fn submitted_inputs_for_nr(streamline: bool) -> Option<Inputs> {
+    read_for_nr(&mut held(&SUBMITTED), streamline)
 }
 
-/// Reads a clone of the most recently submitted upscaler inputs without taking
-/// them, so standalone DLSS 5 Neural Rendering can guide itself from them while
-/// Streamline's frame generation ([`for_streamline`]) still takes them this
-/// present. The clone shares the depth and motion-vector textures, so both
-/// read the same copies.
-pub(crate) fn peek_submitted_inputs() -> Option<Inputs> {
-    held(&SUBMITTED).as_ref().cloned()
+/// [`submitted_inputs_for_nr`] on `slot`.
+fn read_for_nr<T: Clone>(slot: &mut Option<T>, streamline: bool) -> Option<T> {
+    if streamline { slot.clone() } else { slot.take() }
+}
+
+#[cfg(test)]
+#[test]
+fn neural_rendering_leaves_the_inputs_for_streamline() {
+    // Streamline live: NR reads them, and Streamline's take still finds them
+    // (taking them here left its frame generation without inputs).
+    let mut slot = Some("frame 1");
+    assert_eq!(read_for_nr(&mut slot, true), Some("frame 1"));
+    assert_eq!(slot.take(), Some("frame 1"));
+    // larp presents the frame itself: NR takes them, as before.
+    let mut slot = Some("frame 2");
+    assert_eq!(read_for_nr(&mut slot, false), Some("frame 2"));
+    assert_eq!(slot, None);
 }
 
 static COPIES: Mutex<Option<Arc<InputCopies>>> = Mutex::new(None);
