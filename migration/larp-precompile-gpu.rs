@@ -59,16 +59,23 @@ pub fn pipelines(used_only: bool, if_needed: bool, jobs: usize, inputs: &str, fi
     let used = created::drawn();
     let quads = created::quads();
     let mut todo = Vec::new();
-    created::visit_list(|listed| {
-        let compute = listed.shaders.iter().all(|(stage, _)| *stage == "compute");
-        let key = listed.key();
+    let list_bytes = created::list_bytes();
+    let mut states = created::GraphicsStates::default();
+    let whole = created::visit_listed(&list_bytes, |listed| {
+        let compute = listed.shaders().iter().all(|(stage, _)| *stage == "compute");
+        let key = listed.key_cached(&mut states);
         let drawn = used.contains(&key);
         let quad = !compute && quads.contains(&key);
         if !used_only || compute || drawn || quad {
             let rank = match (drawn || quad, compute) { (true,true)=>0, (true,false)=>1, (false,true)=>2, (false,false)=>3 };
-            todo.push((rank, quad, listed));
+            let (graphics, _) = listed.graphics_cached(&mut states);
+            todo.push((rank, quad, listed, graphics));
         }
     });
+    drop(states);
+    if whole != list_bytes.len() as u64 {
+        return Err("precompile: incomplete or unrecognized pipeline catalog".into());
+    }
     todo.sort_by_key(|entry| entry.0);
     if todo.is_empty() { eprintln!("precompile: no selected pipeline recipes; play must create the catalog first"); }
     let bytes = created::container_bytes();
@@ -85,16 +92,15 @@ pub fn pipelines(used_only: bool, if_needed: bool, jobs: usize, inputs: &str, fi
     std::thread::scope(|scope| {
         for _ in 0..jobs.max(1) {
             scope.spawn(|| {
-                while let Some((_, quad, listed)) = todo.get(next.fetch_add(1, Relaxed)) {
+                while let Some((_, quad, listed, graphics)) = todo.get(next.fetch_add(1, Relaxed)) {
                     let shaders: Option<Vec<Arc<Shader>>> = {
                         let mut index = stored.lock().unwrap_or_else(|e| e.into_inner());
-                        listed.shaders.iter().map(|(stage, hash)| index.resolve(stage, hash)).collect()
+                        listed.shaders().iter().map(|&(stage, hash)| index.resolve(stage, hash)).collect()
                     };
                     if let Some(shaders) = shaders {
                         if super::make::left_out(&shaders).is_some() {
                             excluded.fetch_add(1, Relaxed);
                         } else {
-                            let graphics = listed.graphics();
                             for variant in [false, true].into_iter().filter(|v| !*v || (*quad && graphics.is_some())) {
                                 // Cache-only: never retain live PSOs or enqueue lookahead work.
                                 let (made, passed) = blobs::unless_on_disk(true, || HostPipeline::new(&shaders, graphics.as_deref(), variant));
