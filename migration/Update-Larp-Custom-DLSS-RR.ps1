@@ -2342,7 +2342,847 @@ index a907798..dfff76d 100644
     if (-not $resolution) { return $false }
 
     $unmerged = @(Invoke-Checked git @('ls-files', '--unmerged'))
-    if (($unmerged -join "`n") -cne ($resolution.Index -replace "`r`n", "`n")) {
+    $actualIndex = $unmerged -join "`n"
+    $expectedIndex = $resolution.Index -replace "`r`n", "`n"
+    # PR 1074: unrelated edits to the upstream environment-variable documentation
+    # may change its stage-2 blob. Keep every other stage exact; the reviewed
+    # patch must still apply with full context to the current documentation.
+    if ($PrNumber -eq 1074) {
+        $docStage = '(?m)^100644 [0-9a-f]{40} 2\tdocs/environment-variables\.md
+        return $false
+    }
+    $paths = @($unmerged | ForEach-Object { ($_ -split "`t", 2)[1] } | Select-Object -Unique)
+    Write-Host "Resolving PR #$PrNumber. $($resolution.Reason)"
+    $side = '--ours'
+    if ($resolution.UseIncoming) { $side = '--theirs' }
+    Invoke-Checked git (@('checkout', $side, '--') + $paths) | Out-Host
+    Invoke-Checked git (@('add', '--') + $paths) | Out-Host
+    if (-not $resolution.Patch) { return $true }
+
+    $patchFile = [System.IO.Path]::GetTempFileName()
+    try {
+        $patch = ($resolution.Patch -replace "`r`n", "`n") + "`n"
+        [System.IO.File]::WriteAllText($patchFile, $patch, [System.Text.UTF8Encoding]::new($false))
+        Invoke-Checked git @('apply', '--cached', '--whitespace=nowarn', $patchFile) | Out-Host
+        Invoke-Checked git (@('restore', '--worktree', '--') + $paths) | Out-Host
+    } finally {
+        Remove-Item -LiteralPath $patchFile -ErrorAction SilentlyContinue
+    }
+    return $true
+}
+
+# Targeted ports of the two DILIH commits. Never replace the existing PR-modified files wholesale.
+function Edit-LarpSource {
+    param([string]$Path, [string]$Old, [string]$New)
+    $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+    $original = [IO.File]::ReadAllText($full)
+    $lf = $original.Replace("`r`n", "`n")
+    $oldLf = $Old.Replace("`r`n", "`n")
+    $newLf = $New.Replace("`r`n", "`n")
+    $at = $lf.IndexOf($oldLf, [StringComparison]::Ordinal)
+    if ($at -lt 0 -or $at -ne $lf.LastIndexOf($oldLf, [StringComparison]::Ordinal)) {
+        throw "Port anchor missing or ambiguous in $Path; refusing to overwrite unrelated changes. Anchor: $Old"
+    }
+    $lf = $lf.Substring(0, $at) + $newLf + $lf.Substring($at + $oldLf.Length)
+    if ($original.Contains("`r`n")) { $lf = $lf.Replace("`n", "`r`n") }
+    [IO.File]::WriteAllText($full, $lf, [Text.UTF8Encoding]::new($false))
+    Invoke-Checked git @('add', '--', $Path) | Out-Host
+}
+
+function Add-LarpSource {
+    param([string]$Path, [string]$Text)
+    $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+    $original = [IO.File]::ReadAllText($full)
+    $lf = $original.Replace("`r`n", "`n").TrimEnd("`n") + "`n`n" + $Text.Replace("`r`n", "`n").TrimEnd("`n") + "`n"
+    if ($original.Contains("`r`n")) { $lf = $lf.Replace("`n", "`r`n") }
+    [IO.File]::WriteAllText($full, $lf, [Text.UTF8Encoding]::new($false))
+    Invoke-Checked git @('add', '--', $Path) | Out-Host
+}
+
+function Apply-LarpTexturePort {
+    param([string]$Commit)
+    # Use the exact pinned fork diff for the texture implementation, its tests, the host drain,
+    # and the new cullfirst module. Exclude the one hunk touching #1534's scratch-buffer code.
+    $paths = @(
+        'crates/larp-gpu/src/cullfirst.rs',
+        'crates/larp-gpu/src/host.rs',
+        'crates/larp-gpu/src/lib.rs',
+        'crates/larp-gpu/src/texevents.rs',
+        'crates/larp-gpu/src/texlevels.rs',
+        'crates/larp-gpu/src/texture.rs'
+    )
+    $diff = (Invoke-Checked git (@('diff', '--no-ext-diff', '--no-color', '--full-index', '--binary', "${Commit}^", $Commit, '--') + $paths)) -join "`n"
+    $diff += "`n"
+    # Match a complete hunk, including its context. Keep all other hunks byte-for-byte.
+    $pattern = '(?ms)^@@ [^\n]*\n(?:(?!^@@ |^diff --git )[^\n]*\n)*'
+    $hunks = @([regex]::Matches($diff, $pattern) | Where-Object {
+        $_.Value.Contains('fn with_runs<R>') -and $_.Value.Contains('let mut missing = 0;')
+    })
+    if ($hunks.Count -ne 1) { throw 'Unexpected texture patch layout; expected exactly one with_runs hunk.' }
+    $diff = $diff.Remove($hunks[0].Index, $hunks[0].Length)
+    $tmp = [IO.Path]::GetTempFileName()
+    try {
+        [IO.File]::WriteAllText($tmp, $diff, [Text.UTF8Encoding]::new($false))
+        Invoke-Checked git @('apply', '--cached', '--check', '-C1', '--whitespace=nowarn', $tmp) | Out-Host
+        Invoke-Checked git @('apply', '--cached', '-C1', '--whitespace=nowarn', $tmp) | Out-Host
+        Invoke-Checked git (@('restore', '--worktree', '--') + $paths) | Out-Host
+    } finally { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+
+    $tex = 'crates/larp-gpu/src/texevents.rs'
+    # A separate comment hunk can already have been applied by git.
+    # The operational edits are independent of prose; restrict them to with_runs.
+    $texPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($tex)
+    $texRaw = [IO.File]::ReadAllText($texPath)
+    $texLf = $texRaw.Replace("`r`n", "`n")
+    $runPattern = '(?ms)^fn with_runs<R>\([^\n]*\n.*?^\}'
+    $runMatches = [regex]::Matches($texLf, $runPattern)
+    if ($runMatches.Count -ne 1) { throw 'Expected exactly one with_runs function' }
+    $run = $runMatches[0].Value
+    $updated = $run
+    $attribute = '        #[cfg_attr(not(feature = "diagnostics"), allow(unused_mut))]' + "`n"
+    if ($updated.Contains($attribute)) { $updated = $updated.Replace($attribute, '') }
+    $oldMissing = @'
+                #[cfg(feature = "diagnostics")]
+                {
+                    missing += (len as u64).saturating_sub(crate::texture::mapped_bytes(from as *const u8, len));
+                }
+'@
+    $newMissing = @'
+                if cfg!(feature = "diagnostics") || filled_on() {
+                    missing += (len as u64).saturating_sub(crate::texture::mapped_bytes(from as *const u8, len));
+                }
+'@
+    $oldMissing = $oldMissing.Replace("`r`n", "`n")
+    $newMissing = $newMissing.Replace("`r`n", "`n")
+    if ($updated.Contains($oldMissing)) { $updated = $updated.Replace($oldMissing, $newMissing) }
+    if (-not $updated.Contains($newMissing) -or -not $updated.Contains('let mut missing = 0;') -or
+        -not $updated.Contains('shrink_read_scratch(&mut read)') -or -not $updated.Contains('MAX_RETAINED_READ')) {
+        throw 'The filled-level read accounting or PR 1534 scratch-buffer invariant is missing'
+    }
+    if ($updated -cne $run) { Edit-LarpSource $tex $run $updated }
+    # Use existing containers rather than add fields to every Shader constructor (#1108).
+    $old = @'
+    if hashes.is_empty() {
+        return None;
+    }
+    shaders
+'@
+    $new = @'
+    if hashes.is_empty() {
+        return None;
+    }
+    if crate::cullfirst::on() && shaders.iter().any(|s| crate::cullfirst::of_container(s.stage, &s.container)) {
+        return None;
+    }
+    shaders
+'@
+    Edit-LarpSource 'crates/larp-gpu/src/pipeline.rs' $old $new
+    # Critical culling chains bypass the budget entirely. Keep all existing branches for other pipelines.
+    $old = @'
+        start(p, REQUESTED);
+        match budgeted_wait(
+'@
+    $new = @'
+        start(p, REQUESTED);
+        if crate::cullfirst::on() && p.shaders.iter().any(|s| crate::cullfirst::of_container(s.stage, &s.container)) {
+            wait_for(p, frame);
+            return p.made.get()?.as_ref();
+        }
+        match budgeted_wait(
+'@
+    Edit-LarpSource 'crates/larp-gpu/src/pipeline/make.rs' $old $new
+    # The PR #1534 retained-scratch cap must still be present after the port.
+    $texText = [IO.File]::ReadAllText($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($tex))
+    foreach ($marker in @('MAX_RETAINED_READ', 'shrink_read_scratch(&mut read)', 'filled_watch()', 'q.remakes')) {
+        if (-not $texText.Contains($marker)) { throw "Missing texture invariant: $marker" }
+    }
+}
+
+function Apply-LarpPrecompilePort {
+    $app = 'apps/larp/src/main.rs'
+    Edit-LarpSource $app "mod pieces;`nmod run;" "mod pieces;`nmod precompile;`nmod run;"
+    $old = @'
+    /// Show the paths the environment gives (`LARP_GAME_DIR`,
+'@
+    $new = @'
+    /// Compile the shaders and recorded pipelines into the game caches before play.
+    Precompile {
+        /// Files or folders containing shader containers; omit for recorded pipelines only.
+        paths: Vec<PathBuf>,
+        /// Only previously drawn graphics, their recorded quad variants, and compute pipelines.
+        #[arg(long)]
+        used_only: bool,
+        /// Return immediately when the completion stamp matches.
+        #[arg(long)]
+        if_needed: bool,
+        /// Number of workers (1-64).
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..=64))]
+        jobs: Option<u16>,
+    },
+    /// Show the paths the environment gives (`LARP_GAME_DIR`,
+'@
+    Edit-LarpSource $app $old $new
+    Edit-LarpSource $app '        Command::Config => show_config(),' @'
+        Command::Precompile { paths, used_only, if_needed, jobs } => {
+            precompile::run(paths, used_only, if_needed, jobs.map(usize::from))
+        }
+        Command::Config => show_config(),
+'@
+    Edit-LarpSource 'apps/larp/src/run.rs' 'fn pipelines_dir(cfg: &larp_core::Config, settings: &Path)' 'pub(crate) fn pipelines_dir(cfg: &larp_core::Config, settings: &Path)'
+    Edit-LarpSource 'crates/larp-gpu/src/pipeline.rs' 'mod make;' "mod make;`npub mod precompile;"
+    Edit-LarpSource 'crates/larp-hle/src/modules/d3d12x.rs' 'pub use larp_gpu::shader_replace;' "pub use larp_gpu::shader_replace;`npub use larp_gpu::pipeline::precompile;"
+    Edit-LarpSource 'crates/larp-gpu/src/pipeline/make.rs' 'fn left_out(shaders: &[Arc<Shader>])' 'pub(super) fn left_out(shaders: &[Arc<Shader>])'
+    Add-LarpSource 'crates/larp-gpu/src/shader_cache.rs' @'
+/// Translation cache identity for the offline precompiler.
+pub(crate) fn key_hex() -> String {
+    build().iter().map(|b| format!("{b:02x}")).collect()
+}
+'@
+    # Offline workers synchronously persist their blobs, serialized at the file writer.
+    # Do NOT weaken the gameplay writer's 64 MiB budget or its nonblocking behavior.
+    $blobs = 'crates/larp-gpu/src/pipeline/blobs.rs'
+    $old = @'
+fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
+    keep_with_sender(store, BudgetRef::Static(&WRITER_BUDGET), writer(), name, blob, replace);
+}
+'@
+    $new = @'
+fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
+    if PRECOMPILE.load(Relaxed) {
+        if let Some(dir) = &store.entries {
+            let _guard = PRECOMPILE_WRITER.lock().unwrap_or_else(|e| e.into_inner());
+            write(dir, name, &blob, replace);
+            return;
+        }
+    }
+    keep_with_sender(store, BudgetRef::Static(&WRITER_BUDGET), writer(), name, blob, replace);
+}
+'@
+    Edit-LarpSource $blobs $old $new
+    Add-LarpSource $blobs @'
+static PRECOMPILE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PRECOMPILE_WRITER: Mutex<()> = Mutex::new(());
+
+pub(super) fn precompile_mode(on: bool) { PRECOMPILE.store(on, Relaxed); }
+
+pub(super) fn precompile_folder() -> Option<PathBuf> { store()?.entries.clone() }
+
+pub(super) fn precompile_failures() -> u64 {
+    COUNTS.write_failed.load(Relaxed) + COUNTS.blob_failed.load(Relaxed) + COUNTS.dropped.load(Relaxed)
+}
+
+pub(super) fn precompile_flush(limit: Duration) -> bool {
+    let began = Instant::now();
+    while COUNTS.queue.load(Relaxed) > 0 && began.elapsed() < limit {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    COUNTS.queue.load(Relaxed) == 0
+}
+'@
+    $modules = @{
+        'apps/larp/src/precompile.rs' = 'larp-precompile-app.rs'
+        'crates/larp-gpu/src/pipeline/precompile.rs' = 'larp-precompile-gpu.rs'
+    }
+    foreach ($path in $modules.Keys) {
+        if (Test-Path -LiteralPath $path) { throw "Unexpected existing module: $path" }
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot $modules[$path]) -Destination $path
+        Invoke-Checked git @('add', '--', $path) | Out-Host
+    }
+}
+
+
+function Invoke-InstalledPrecompile {
+    param([string]$Exe, [string]$Root, [int]$Jobs)
+    $help = @(& $Exe --help)
+    if ($LASTEXITCODE -ne 0) { throw 'Could not inspect installed larp CLI.' }
+    if (-not ($help -match '^\s+precompile\s')) {
+        Write-Host 'Offline precompile command unavailable; skipping.'
+        return
+    }
+    if (Get-Process -Name 'larp' -ErrorAction SilentlyContinue) {
+        throw 'Close LARP before offline precompile.'
+    }
+    $gameFile = Join-Path $Root 'game-dir.txt'
+    if (-not (Test-Path -LiteralPath $gameFile -PathType Leaf)) { throw "Missing $gameFile" }
+    $titleDir = (Get-Content -LiteralPath $gameFile -Encoding UTF8 -TotalCount 1).Trim()
+    if (-not (Test-Path -LiteralPath (Join-Path $titleDir 'game_scarlett_master.exe') -PathType Leaf)) {
+        throw "Invalid game directory in $gameFile"
+    }
+    $archives = @(Get-ChildItem -LiteralPath $titleDir -Recurse -File -Filter 'shaders.rpf' -ErrorAction Stop)
+    if ($archives.Count -eq 0) { Write-Warning 'No shaders.rpf found; precompiling recorded pipelines only.' }
+    $saved = @{}
+    foreach ($entry in Get-ChildItem env:LARP_*) { $saved[$entry.Name] = $entry.Value }
+    Push-Location -LiteralPath $Root
+    try {
+        # Use the normal launcher cache/model paths without executing launch.ps1.
+        Get-ChildItem env:LARP_* | ForEach-Object { Remove-Item "env:$($_.Name)" }
+        $env:LARP_GAME_DIR = $titleDir
+        $env:LARP_CACHE_DIR = Join-Path $Root 'cache'
+        $env:LARP_DATA_DIR = Join-Path $Root 'data'
+        $env:LARP_DLSS_PATH = Join-Path (Split-Path -Parent $Exe) 'dlss'
+        $env:LARP_FSR_PATH = Join-Path (Split-Path -Parent $Exe) 'fsr'
+        if ($saved.ContainsKey('LARP_PIPELINE_CACHE_DIR')) {
+            $env:LARP_PIPELINE_CACHE_DIR = $saved['LARP_PIPELINE_CACHE_DIR']
+        }
+        $logDir = Join-Path $Root 'logs'
+        New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+        $log = Join-Path $logDir 'precompile.log'
+        $arguments = @('precompile', '--if-needed', '--jobs', "$Jobs")
+        $arguments += @($archives | ForEach-Object { $_.FullName })
+        Write-Host "Offline shader/pipeline precompile ($Jobs workers); log: $log"
+        $previous = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            & $Exe @arguments 2>&1 | ForEach-Object { "$_" } | Tee-Object -LiteralPath $log
+            $code = $LASTEXITCODE
+        } finally { $ErrorActionPreference = $previous }
+        if ($code -ne 0) { throw "Offline precompile exited $code. See $log" }
+        if (Select-String -LiteralPath $log -Pattern 'precompile: incomplete|precompile: no selected pipeline recipes' -Quiet) {
+            Write-Warning "Offline precompile incomplete or catalog empty. See $log; rerun after gameplay creates recipes."
+        } else { Write-Host 'Offline precompile finished. See summary for compiled/cached/failed counts.' }
+    } finally {
+        Get-ChildItem env:LARP_* | ForEach-Object { Remove-Item "env:$($_.Name)" }
+        foreach ($name in $saved.Keys) { [Environment]::SetEnvironmentVariable($name, $saved[$name], 'Process') }
+        Pop-Location
+    }
+}
+
+function Assert-StrippedWindowsExe {
+    param([string]$Path, [switch]$RemoveCodeView)
+
+    $access = [System.IO.FileAccess]::Read
+    if ($RemoveCodeView) { $access = [System.IO.FileAccess]::ReadWrite }
+    $stream = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, $access, [System.IO.FileShare]::Read)
+    $reader = [System.IO.BinaryReader]::new($stream)
+    try {
+        $file = $reader.BaseStream
+        if ($reader.ReadUInt16() -ne 0x5A4D) { throw "Missing DOS header in $Path." }
+        $file.Position = 0x3c
+        $peOffset = $reader.ReadUInt32()
+        $file.Position = $peOffset
+        if ($reader.ReadUInt32() -ne 0x4550 -or $reader.ReadUInt16() -ne 0x8664) {
+            throw "Expected a Windows x64 PE executable at $Path."
+        }
+        $sectionCount = $reader.ReadUInt16()
+        $file.Position = $peOffset + 12
+        if ($reader.ReadUInt32() -ne 0 -or $reader.ReadUInt32() -ne 0) {
+            throw "The executable contains a COFF symbol table: $Path."
+        }
+        $optionalHeaderSize = $reader.ReadUInt16()
+        $optionalHeader = $peOffset + 24
+        $file.Position = $optionalHeader
+        if ($optionalHeaderSize -lt 112 -or $reader.ReadUInt16() -ne 0x20b) {
+            throw "Invalid PE32+ optional header in $Path."
+        }
+
+        $file.Position = $optionalHeader + 108
+        if ($reader.ReadUInt32() -le 6) { return }
+        if ($optionalHeaderSize -lt 168) { throw "Truncated PE debug directory entry in $Path." }
+        $file.Position = $optionalHeader + 160
+        $debugRva = $reader.ReadUInt32()
+        $debugSize = $reader.ReadUInt32()
+        if ($debugRva -eq 0 -and $debugSize -eq 0) { return }
+        if ($debugRva -eq 0 -or $debugSize -eq 0 -or ($debugSize % 28) -ne 0) {
+            throw "Invalid PE debug directory in $Path."
+        }
+
+        $sections = @(
+            for ($i = 0; $i -lt $sectionCount; $i++) {
+                $file.Position = $optionalHeader + $optionalHeaderSize + (40 * $i) + 12
+                [pscustomobject]@{
+                    Rva = [long]$reader.ReadUInt32()
+                    Size = [long]$reader.ReadUInt32()
+                    Offset = [long]$reader.ReadUInt32()
+                }
+            }
+        )
+        $debugSection = $sections | Where-Object {
+            $debugRva -ge $_.Rva -and ($debugRva + [long]$debugSize) -le ($_.Rva + $_.Size)
+        } | Select-Object -First 1
+        if (-not $debugSection) { throw "Could not map the PE debug directory in $Path." }
+        $debugOffset = $debugSection.Offset + ($debugRva - $debugSection.Rva)
+        $debugEnd = $debugOffset + $debugSize
+        if ($debugEnd -gt $file.Length) { throw "Truncated PE debug directory in $Path." }
+
+        $codeViewRecords = @(
+            for ($entry = $debugOffset; $entry -lt $debugEnd; $entry += 28) {
+                $file.Position = $entry + 12
+                $kind = $reader.ReadUInt32()
+                # These entries are empty or carry linker metadata.
+                if ($kind -in 0, 12, 13, 14, 16, 20) { continue }
+                if ($kind -ne 2 -or -not $RemoveCodeView) {
+                    throw "The executable contains PE debug data (type $kind): $Path."
+                }
+
+                $size = [long]$reader.ReadUInt32()
+                $rva = [long]$reader.ReadUInt32()
+                $offset = [long]$reader.ReadUInt32()
+                $end = $offset + $size
+                $section = $sections | Where-Object {
+                    $offset -ge $_.Offset -and $end -le ($_.Offset + $_.Size) -and
+                        $rva -eq ($_.Rva + $offset - $_.Offset)
+                } | Select-Object -First 1
+                if (-not $section -or $size -lt 16 -or $end -gt $file.Length -or
+                    ($offset -lt $debugEnd -and $end -gt $debugOffset)) {
+                    throw "Invalid CodeView record in $Path."
+                }
+                $file.Position = $offset
+                $signature = $reader.ReadUInt32()
+                # MSVC CodeView records store a PDB reference (RSDS or NB10).
+                if ($signature -notin 0x53445352, 0x3031424e) {
+                    throw "Unrecognized CodeView record in $Path."
+                }
+                [pscustomobject]@{ Entry = $entry; Offset = $offset; Size = $size }
+            }
+        )
+        if ($codeViewRecords.Count -eq 0) { return }
+
+        # The certificate table uses a file offset. Never rewrite a signed image.
+        $file.Position = $optionalHeader + 144
+        if ($reader.ReadUInt32() -ne 0 -or $reader.ReadUInt32() -ne 0) {
+            throw "Cannot remove CodeView records from a signed executable: $Path."
+        }
+        $zeros = [byte[]]::new(4096)
+        foreach ($record in $codeViewRecords) {
+            $file.Position = $record.Entry
+            $file.Write($zeros, 0, 28)
+            $file.Position = $record.Offset
+            for ($remaining = $record.Size; $remaining -gt 0; $remaining -= $length) {
+                $length = [int][Math]::Min($remaining, $zeros.Length)
+                $file.Write($zeros, 0, $length)
+            }
+        }
+        # Clear the obsolete checksum. It is optional for this unsigned user-mode executable.
+        $file.Position = $optionalHeader + 64
+        $file.Write($zeros, 0, 4)
+        Write-Host "Removed $($codeViewRecords.Count) residual CodeView PDB reference(s) from the release copy."
+    } finally {
+        $reader.Dispose()
+    }
+}
+
+if ($PatchOnly -and ($BuildOnly -or $RunTests)) {
+    throw '-PatchOnly cannot be combined with -BuildOnly or -RunTests.'
+}
+$rrPatchPath = Join-Path $PSScriptRoot 'RicerBoy-DropItLikeItsHot-commit-5e7292bb73a159731933d811bf557787719bd534.patch'
+if (-not (Test-Path -LiteralPath $rrPatchPath -PathType Leaf)) {
+    throw "Save RicerBoy-DropItLikeItsHot-commit-5e7292bb73a159731933d811bf557787719bd534.patch beside this updater. Expected it at $rrPatchPath."
+}
+
+foreach ($supportFile in @('larp-precompile-app.rs', 'larp-precompile-gpu.rs')) {
+    if (-not (Test-Path -LiteralPath (Join-Path $PSScriptRoot $supportFile) -PathType Leaf)) {
+        throw "Missing port module: $supportFile. Extract the complete updater package."
+    }
+}
+
+$requiredCommands = @('git')
+if (-not $PatchOnly) { $requiredCommands += 'cargo' }
+foreach ($command in $requiredCommands) {
+    if (-not (Get-Command -Name $command -CommandType Application -ErrorAction SilentlyContinue)) {
+        throw "Cannot find $command. Run from Developer PowerShell for VS 2022 with Git and Rust available."
+    }
+}
+
+if ([string]::IsNullOrWhiteSpace($GameRoot)) {
+    $GameRoot = 'D:\Games\Grand Theft Auto VI\CNF-Larp'
+}
+if ([string]::IsNullOrWhiteSpace($SourceRoot)) {
+    $SourceRoot = 'D:\work\larp-updater-source-custom\build'
+}
+if (-not (Test-Path -LiteralPath $GameRoot -PathType Container)) {
+    throw "Cannot find the LARP folder '$GameRoot'. Pass the folder that contains bin with -GameRoot."
+}
+$GameRoot = (Get-Item -LiteralPath $GameRoot).FullName
+Write-Host "LARP install: $GameRoot"
+Write-Host "Source checkout: $SourceRoot"
+$bin = Join-Path $GameRoot 'bin'
+$installedExe = Join-Path $bin 'larp.exe'
+$installedShaders = Join-Path $bin 'shader-replace'
+if (-not (Test-Path -LiteralPath $installedExe -PathType Leaf) -or
+    -not (Test-Path -LiteralPath $installedShaders -PathType Container)) {
+    throw "Expected an existing LARP runtime with bin\larp.exe and bin\shader-replace under $GameRoot."
+}
+
+$SourceRoot = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($SourceRoot)
+$lockPath = Join-Path $GameRoot '.larp-update.lock'
+try {
+    $lock = [System.IO.FileStream]::new(
+        $lockPath, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite,
+        [System.IO.FileShare]::None, 4096, [System.IO.FileOptions]::DeleteOnClose
+    )
+} catch {
+    throw "Could not lock the updater for $GameRoot. Check for another update or a permissions problem. $($_.Exception.Message)"
+}
+
+try {
+    if (-not (Test-Path -LiteralPath $SourceRoot)) {
+        New-Item -ItemType Directory -Path (Split-Path -Parent $SourceRoot) -Force | Out-Null
+        Invoke-Checked git @('clone', '--branch', 'main', '--single-branch', $repository, $SourceRoot)
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $SourceRoot '.git'))) {
+        throw "The source path already exists and is not a Git checkout. Choose a fresh -SourceRoot."
+    }
+
+    Push-Location -LiteralPath $SourceRoot
+    try {
+        $origin = Invoke-Checked git @('remote', 'get-url', 'origin')
+        if ($origin -notin @($repository, $legacyRepository)) {
+            throw "Unexpected Git origin in $SourceRoot ($origin). Choose a fresh -SourceRoot."
+        }
+        if (Invoke-Checked git @('status', '--porcelain')) {
+            throw "There are local changes in $SourceRoot. Use a clean checkout or a fresh -SourceRoot."
+        }
+
+        # Fetch main and every PR together so a failed fetch cannot mix generations.
+        $refspecs = @("+refs/heads/main:${mainRef}")
+        $refspecs += foreach ($prNumber in ($prNumbers + $performancePrs)) {
+            $remoteRef = "refs/pull/$prNumber/head"
+            "+${remoteRef}:refs/remotes/origin/pr/$prNumber"
+        }
+        Invoke-Checked git (@('fetch', '--atomic', $repository) + $refspecs)
+        $dilihRefspecs = foreach ($dilihCommit in $dilihCommits) {
+            "+${dilihCommit}:refs/larp-updater/dilih/$dilihCommit"
+        }
+        Invoke-Checked git (@('fetch', '--atomic', '--no-tags', $dilihRepository) + $dilihRefspecs)
+        $fork205Ref = 'refs/larp-updater/dilih/pr/205'
+        Invoke-Checked git @('fetch', '--no-tags', $dilihRepository, "+refs/pull/205/head:${fork205Ref}")
+        $fork205Head = Invoke-Checked git @('rev-parse', $fork205Ref)
+        Write-Host "DropItLikeItsHot PR #205 head: $fork205Head"
+        $extraForkPrs = @{ 197 = 'f61a37457a3fa3777116da026d520c2f98a3f360'; 108 = 'd5c3a192b7ebe4310fbd692a92304dd2d1267daa' }
+        foreach ($number in @(197, 108)) {
+            $localRef = "refs/larp-updater/dilih/pr/$number"
+            Invoke-Checked git @('fetch', '--no-tags', $dilihRepository, "+refs/pull/$number/head:${localRef}")
+            $liveHead = Invoke-Checked git @('rev-parse', $localRef)
+            Write-Host "DropItLikeItsHot PR #$number head: $liveHead"
+            if ($liveHead -ne $extraForkPrs[$number]) {
+                throw "Fork PR #$number changed to $liveHead; refresh its reviewed targeted port."
+            }
+        }
+        $extraForkCommits = @('c1b903f36dedec2bd14ef5f8d8454bbbc4148a52', '96212805248c2b83531fc4c0b1dab54c24e73082')
+        foreach ($extraCommit in $extraForkCommits) {
+            Invoke-Checked git @('fetch', '--no-tags', $dilihRepository, "+${extraCommit}:refs/larp-updater/dilih/$extraCommit")
+        }
+        $mainCommit = Invoke-Checked git @('rev-parse', $mainRef)
+        Invoke-Checked git @('switch', '--detach', $mainCommit)
+        Write-Host "Main commit: $mainCommit"
+
+        $gitIdentity = @(
+            '-c', 'user.name=LARP Custom Updater',
+            '-c', 'user.email=larp-custom@localhost',
+            '-c', 'commit.gpgsign=false'
+        )
+        foreach ($prNumber in $prNumbers) {
+            $prCommit = Invoke-Checked git @('rev-parse', "refs/remotes/origin/pr/$prNumber")
+            Write-Host "Applying PR #$prNumber at $prCommit"
+            $message = "Apply LARP PR #$prNumber"
+            try {
+                Invoke-Checked git ($gitIdentity + @('merge', '--no-edit', '--no-ff', '-m', $message, $prCommit))
+            } catch {
+                $mergeError = $_
+                $mergeHead = Invoke-Checked git @('rev-parse', '--git-path', 'MERGE_HEAD')
+                if (-not (Test-Path -LiteralPath $mergeHead)) { throw }
+                try {
+                    if (-not (Resolve-KnownPrMerge -PrNumber $prNumber)) { throw $mergeError }
+                    Invoke-Checked git ($gitIdentity + @('commit', '-m', $message))
+                } catch {
+                    $resolutionError = $_
+                    Write-Host "Unresolved PR #$prNumber; index stages and conflict diff follow:"
+                    & git ls-files -u
+                    & git diff --cc --no-ext-diff
+                    Invoke-Checked git @('merge', '--abort')
+                    throw "Could not apply PR #$prNumber to the custom stack. No build or install was attempted. $resolutionError"
+                }
+            }
+        }
+
+        Write-Host 'Checking the DropItLikeItsHot DLSS Ray Reconstruction patch.'
+        $rrTempPatch = [IO.Path]::GetTempFileName()
+        try {
+            # Git for Windows may check out patch archives as CRLF. Git apply
+            # expects LF patch records, irrespective of the checkout settings.
+            $rrText = [IO.File]::ReadAllText($rrPatchPath).Replace("`r`n", "`n")
+            [IO.File]::WriteAllText($rrTempPatch, $rrText, [Text.UTF8Encoding]::new($false))
+            # The archived RR port includes full preimage blob IDs. Try an exact
+            # application first, then a real three-way merge with the current PR stack.
+            # Never accept a partial patch or overwrite a conflicting source file.
+            & git apply --check --index -- $rrTempPatch
+            if ($LASTEXITCODE -eq 0) {
+                Invoke-Checked git @('apply', '--index', '--', $rrTempPatch)
+            } else {
+                Write-Host 'DLSS RR: exact context changed; attempting a three-way application.'
+                Invoke-Checked git @('apply', '--3way', '--index', '--', $rrTempPatch)
+            }
+            if (@(Invoke-Checked git @('ls-files', '-u')).Count -ne 0) {
+                throw 'Unresolved DLSS RR index entries remain.'
+            }
+            Invoke-Checked git @('diff', '--cached', '--check') | Out-Host
+        } catch {
+            $rrError = $_
+            Write-Host 'Unresolved DLSS RR port; index stages and conflict diff follow:'
+            & git ls-files -u
+            & git diff --cc --no-ext-diff
+            Invoke-Checked git @('reset', '--hard', 'HEAD') | Out-Host
+            throw "The DLSS Ray Reconstruction patch did not apply to the merged PR stack. Build and install were skipped. $rrError"
+        } finally {
+            Remove-Item -LiteralPath $rrTempPatch -Force -ErrorAction SilentlyContinue
+        }
+        Invoke-Checked git ($gitIdentity + @(
+            'commit', '-m', 'Port DropItLikeItsHot DLSS Ray Reconstruction',
+            '-m', 'Source: RicerBoy/DropItLikeItsHot@5e7292bb73a159731933d811bf557787719bd534'
+        ))
+
+        $pickOptions = $gitIdentity + @('-c', 'core.editor=true', '-c', 'rerere.enabled=false')
+        foreach ($dilihCommit in $dilihCommits) {
+            if ($dilihCommit -in @('dae497b13d5ff054c4841e0941eb4e80e16d3aec', 'f0fcc23866c091b89c2273b7b5a88497009fa0bf')) {
+                Write-Host "Porting DropItLikeItsHot $dilihCommit onto the current custom stack"
+                try {
+                    if ($dilihCommit.StartsWith('dae497b1')) {
+                        Apply-LarpTexturePort -Commit $dilihCommit
+                        $message = 'Port DILIH filled texture levels and culling waits'
+                    } else {
+                        Apply-LarpPrecompilePort
+                        $message = 'Port DILIH offline pipeline precompile to current catalog and cache APIs'
+                    }
+                    Invoke-Checked git @('diff', '--cached', '--check') | Out-Host
+                    Invoke-Checked git ($gitIdentity + @('commit', '-m', $message, '-m', "Adapted from RicerBoy/DropItLikeItsHot@$dilihCommit (GPL-3.0-or-later).")) | Out-Host
+                } catch {
+                    $portError = $_
+                    Invoke-Checked git @('reset', '--hard', 'HEAD') | Out-Host
+                    throw "Could not port $dilihCommit. No build or install was attempted. $portError"
+                }
+                continue
+            }
+            Write-Host "Cherry-picking DropItLikeItsHot $dilihCommit"
+            try {
+                Invoke-Checked git ($pickOptions + @('cherry-pick', '-x', $dilihCommit))
+            } catch {
+                $pickError = $_
+                $pickHead = Invoke-Checked git @('rev-parse', '--git-path', 'CHERRY_PICK_HEAD')
+                if (-not (Test-Path -LiteralPath $pickHead)) { throw }
+                try {
+                    $unmerged = @(Invoke-Checked git @('diff', '--name-only', '--diff-filter=U'))
+                    $forkDocs = @('CHANGELOG.md', 'CREDITS.md', 'README.md')
+                    if ($dilihCommit -eq $dilihHdrCommit -and
+                        ($unmerged -join "`n") -ceq ($forkDocs -join "`n")) {
+                        Write-Host 'Resolving the HDR cherry-pick. Keep the LARP README and the incoming HDR code.'
+                        Invoke-Checked git @('rm', '--', 'CHANGELOG.md', 'CREDITS.md')
+                        Invoke-Checked git @('restore', '--source=HEAD', '--staged', '--worktree', '--', 'README.md')
+                    } else {
+                        throw $pickError
+                    }
+                    if (@(Invoke-Checked git @('ls-files', '-u')).Count -gt 0) {
+                        throw 'Unmerged index entries remain.'
+                    }
+                    Invoke-Checked git ($pickOptions + @('cherry-pick', '--continue'))
+                } catch {
+                    $resolutionError = $_
+                    Write-Host "Unresolved cherry-pick $dilihCommit; index stages and conflict diff follow:"
+                    & git ls-files -u
+                    & git diff --cc --no-ext-diff
+                    Invoke-Checked git ($pickOptions + @('cherry-pick', '--abort'))
+                    throw "Could not apply DropItLikeItsHot $dilihCommit. No build or install was attempted. $resolutionError"
+                }
+            }
+        }
+
+        # Apply the selected fork PR's actual change, not its unrelated branch ancestry.
+        # Current PR 205 is a single-commit change. Future revisions with another
+        # history need review rather than accidentally importing a fork release.
+        $reviewed205 = '36a3a3d6cdbd75a8f420b7a9dd77eba830eba32a'
+        if ($fork205Head -ne $reviewed205) {
+            throw "DropItLikeItsHot PR #205 has changed to $fork205Head; refresh its targeted port before building."
+        }
+        $patch205 = Join-Path $PSScriptRoot 'RicerBoy-DropItLikeItsHot-PR205.patch'
+        $tmp205 = [IO.Path]::GetTempFileName()
+        try {
+            # Apply the three functional hunks; append the regression test at
+            # file scope because upstream has additional overlay tests.
+            $text205 = [IO.File]::ReadAllText($patch205).Replace("`r`n", "`n")
+            $testPattern205 = '(?ms)^@@ [^\n]*\n(?:(?!^@@ |^diff --git )[^\n]*\n)*'
+            $tests205 = @([regex]::Matches($text205, $testPattern205) | Where-Object { $_.Value.Contains('+mod hdr_encode_tests {') })
+            if ($tests205.Count -ne 1) { throw 'Unexpected PR 205 test hunk' }
+            $test205 = (($tests205[0].Value -split "`n") | Where-Object { $_.StartsWith('+') } | ForEach-Object { $_.Substring(1) }) -join "`n"
+            $test205 = $test205.Replace('Picture { width, height, pixels }', 'Picture { width, height, pixels, rgba: None }')
+            $code205 = $text205.Remove($tests205[0].Index, $tests205[0].Length)
+            [IO.File]::WriteAllText($tmp205, $code205, [Text.UTF8Encoding]::new($false))
+            Invoke-Checked git @('apply', '--cached', '--check', '-C1', '--whitespace=nowarn', $tmp205) | Out-Host
+            Invoke-Checked git @('apply', '--cached', '-C1', '--whitespace=nowarn', $tmp205) | Out-Host
+            Invoke-Checked git @('restore', '--worktree', '--', 'crates/larp-gpu/src/overlay.rs') | Out-Host
+            Add-LarpSource 'crates/larp-gpu/src/overlay.rs' $test205
+            Invoke-Checked git @('diff', '--cached', '--check') | Out-Host
+            Invoke-Checked git ($gitIdentity + @('commit', '-m', 'Port DropItLikeItsHot PR #205 HDR overlay encoding cache', '-m', "Source: RicerBoy/DropItLikeItsHot@$fork205Head")) | Out-Host
+        } catch {
+            $error205 = $_
+            Invoke-Checked git @('reset', '--hard', 'HEAD') | Out-Host
+            throw "Could not port DropItLikeItsHot PR #205. No build or install attempted. $error205"
+        } finally {
+            Remove-Item -LiteralPath $tmp205 -Force -ErrorAction SilentlyContinue
+        }
+
+        . (Join-Path $PSScriptRoot 'Apply-SelectedForkPorts.ps1')
+        Invoke-SelectedForkPorts -GitIdentity $gitIdentity -MigrationRoot $PSScriptRoot
+
+        foreach ($prNumber in $performancePrs) {
+            $prCommit = Invoke-Checked git @('rev-parse', "refs/remotes/origin/pr/$prNumber")
+            Write-Host "Applying PR #$prNumber at $prCommit"
+            $message = "Apply LARP PR #$prNumber"
+            try {
+                Invoke-Checked git ($gitIdentity + @('merge', '--no-edit', '--no-ff', '-m', $message, $prCommit))
+            } catch {
+                $mergeError = $_
+                $mergeHead = Invoke-Checked git @('rev-parse', '--git-path', 'MERGE_HEAD')
+                if (-not (Test-Path -LiteralPath $mergeHead)) { throw }
+                try {
+                    if (-not (Resolve-KnownPrMerge -PrNumber $prNumber)) { throw $mergeError }
+                    Invoke-Checked git ($gitIdentity + @('commit', '-m', $message))
+                } catch {
+                    $resolutionError = $_
+                    Write-Host "Unresolved PR #$prNumber; index stages and conflict diff follow:"
+                    & git ls-files -u
+                    & git diff --cc --no-ext-diff
+                    Invoke-Checked git @('merge', '--abort')
+                    throw "Could not apply PR #$prNumber to the custom stack. No build or install was attempted. $resolutionError"
+                }
+            }
+        }
+
+        $commit = Invoke-Checked git @('rev-parse', 'HEAD')
+        $shortCommit = $commit.Substring(0, 7)
+        if ($PatchOnly) {
+            Write-Host "Verified and applied the custom PRs, DLSS RR patch, and DropItLikeItsHot fixes at $commit"
+            Write-Host "Source checkout: $SourceRoot"
+            return
+        }
+        Write-Host "Building custom revision: $commit"
+
+        $targetDir = Join-Path $SourceRoot 'target'
+        $builtShaders = Join-Path $targetDir 'shader-replace'
+        # This is generated build output. Start fresh so removed upstream shaders cannot carry over.
+        if (Test-Path -LiteralPath $builtShaders) {
+            $shaderDir = Get-Item -LiteralPath $builtShaders -Force
+            if ($shaderDir.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+                throw "Generated shader output is a link. Use a fresh -SourceRoot."
+            }
+            Remove-Item -LiteralPath $builtShaders -Recurse -Force
+        }
+
+        if ($RunTests) {
+            Invoke-Checked cargo @('test', '--locked', '--workspace', '--target', $target, '--target-dir', $targetDir)
+        }
+        # Upstream release emits line tables. Override it for the deployed executable.
+        Invoke-Checked cargo @(
+            'rustc', '--locked', '--release', '--no-default-features',
+            '--config', 'profile.release.opt-level=3',
+            '--config', 'profile.release.debug=0',
+            '--config', 'profile.release.debug-assertions=false',
+            '--config', 'profile.release.strip=true',
+            '-p', 'larp', '--bin', 'larp', '--target', $target, '--target-dir', $targetDir,
+            '--', '-C', 'link-arg=/DEBUG:NONE'
+        )
+
+        $builtExe = Join-Path $targetDir "$target\release\larp.exe"
+        if (-not (Test-Path -LiteralPath $builtExe -PathType Leaf) -or
+            -not (Test-Path -LiteralPath $builtShaders -PathType Container)) {
+            throw 'The build did not produce the expected executable and shader directory.'
+        }
+        $shaderCount = @(Get-ChildItem -LiteralPath $builtShaders -Recurse -File -Filter '*.dxil').Count
+        if ($shaderCount -eq 0) {
+            throw 'The build did not produce any replacement shaders.'
+        }
+        # Preserve Cargo's output. Some link configurations leave a CodeView PDB reference.
+        $releaseCopyDir = Join-Path $targetDir 'larp-deploy'
+        New-Item -ItemType Directory -Path $releaseCopyDir -Force | Out-Null
+        $releaseCopy = Join-Path $releaseCopyDir 'larp.exe'
+        Copy-Item -LiteralPath $builtExe -Destination $releaseCopy -Force
+        Assert-StrippedWindowsExe -Path $releaseCopy -RemoveCodeView
+        Assert-StrippedWindowsExe -Path $releaseCopy
+        $builtExe = $releaseCopy
+        Write-Host 'Verified Windows x64 executable without debug symbols.'
+        $hash = (Get-FileHash -LiteralPath $builtExe -Algorithm SHA256).Hash
+    } finally {
+        Pop-Location
+    }
+
+    if ($BuildOnly) {
+        Write-Host "Built executable: $builtExe"
+        Write-Host "Generated shaders: $builtShaders"
+        Write-Host "SHA-256 $hash"
+        return
+    }
+
+    if (Get-Process -Name 'larp' -ErrorAction SilentlyContinue) {
+        throw 'Close LARP before installing. The build succeeded and the live files were untouched.'
+    }
+
+    # Keep staging and backups on the same volume as the live runtime.
+    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
+    $backup = Join-Path $GameRoot "backups\$stamp-$shortCommit"
+    $stage = Join-Path $backup 'pending'
+    New-Item -ItemType Directory -Path $stage | Out-Null
+    Copy-Item -LiteralPath $builtExe -Destination $stage
+    Copy-Item -LiteralPath $builtShaders -Destination $stage -Recurse
+
+    $stagedExe = Join-Path $stage 'larp.exe'
+    $stagedShaders = Join-Path $stage 'shader-replace'
+    if ((Get-FileHash -LiteralPath $stagedExe -Algorithm SHA256).Hash -ne $hash -or
+        @(Get-ChildItem -LiteralPath $stagedShaders -Recurse -File -Filter '*.dxil').Count -ne $shaderCount) {
+        throw 'The staged copy did not match the build outputs. The live files were untouched.'
+    }
+
+    if (Get-Process -Name 'larp' -ErrorAction SilentlyContinue) {
+        throw 'LARP started while staging. Close it and rerun the updater.'
+    }
+
+    $savedExe = Join-Path $backup 'larp.exe'
+    $savedShaders = Join-Path $backup 'shader-replace'
+    try {
+        Move-Item -LiteralPath $installedExe -Destination $savedExe
+        Move-Item -LiteralPath $installedShaders -Destination $savedShaders
+        Move-Item -LiteralPath $stagedShaders -Destination $installedShaders
+        Move-Item -LiteralPath $stagedExe -Destination $installedExe
+        if ((Get-FileHash -LiteralPath $installedExe -Algorithm SHA256).Hash -ne $hash) {
+            throw 'The installed executable failed its SHA-256 check.'
+        }
+    } catch {
+        $deployError = $_
+        $restoreErrors = @()
+        foreach ($item in @(
+            @{ Saved = $savedExe; Live = $installedExe; Pending = $stagedExe }
+            @{ Saved = $savedShaders; Live = $installedShaders; Pending = $stagedShaders }
+        )) {
+            try {
+                if (Test-Path -LiteralPath $item.Saved) {
+                    if (Test-Path -LiteralPath $item.Live) {
+                        Move-Item -LiteralPath $item.Live -Destination $item.Pending
+                    }
+                    Move-Item -LiteralPath $item.Saved -Destination $item.Live
+                }
+            } catch {
+                $restoreErrors += $_.Exception.Message
+            }
+        }
+        if ($restoreErrors.Count) {
+            throw "Install failed: $deployError Automatic rollback was incomplete. Recover from $backup. $($restoreErrors -join ' | ')"
+        }
+        throw "Install failed and the previous installation was restored. $deployError"
+    }
+
+    Remove-Item -LiteralPath $stage -ErrorAction SilentlyContinue
+    Write-Host "Installed $shortCommit to $bin"
+    Write-Host "SHA-256 $hash"
+    Write-Host "Rollback copy: $backup"
+    if (-not $SkipPrecompile) {
+        try { Invoke-InstalledPrecompile -Exe $installedExe -Root $GameRoot -Jobs $PrecompileJobs }
+        catch { Write-Warning "Build installed successfully, but offline precompile failed: $_. Existing rollback: $backup" }
+    } else { Write-Host 'Offline precompile skipped by request.' }
+} finally {
+    $lock.Dispose()
+}
+
+        $actualIndex = $actualIndex -creplace $docStage, '100644 <reviewed-context> 2 docs/environment-variables.md'
+        $expectedIndex = $expectedIndex -creplace $docStage, '100644 <reviewed-context> 2 docs/environment-variables.md'
+    }
+    if ($actualIndex -cne $expectedIndex) {
         return $false
     }
     $paths = @($unmerged | ForEach-Object { ($_ -split "`t", 2)[1] } | Select-Object -Unique)
