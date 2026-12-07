@@ -1,8 +1,9 @@
-//! The performance panels, in a corner of the output ([`super::show_painted_in_corner`]): F9
-//! (`larp_hle`'s gameinput) goes through its sizes, small (one line: the frame rate, the frame
-//! time and the 1 % low), medium (the frame rate and its lows, the picture, the card, the
-//! processor and the memory, graphs of the last 30 s) and off. Shown from the start with
-//! `LARP_PERF_OVERLAY` (`mini`, `1` or `medium`). The settings menu, in the middle, shows beside it.
+//! The performance panels: F9 (`larp_hle`'s gameinput) goes through its sizes, small (one line in
+//! a corner of the output: the frame rate, the frame time and the 1 % low), medium (in the corner:
+//! the frame rate and its lows, the picture, the card, the processor and the memory, graphs of the
+//! last 30 s), large (a bar along the top of the output and one along the bottom) and off. Shown
+//! from the start with `LARP_PERF_OVERLAY` (`mini` or `small`, `1` or `medium`, `large` or `big`;
+//! off with `0`, `off` or nothing). The settings menu, in the middle, shows beside it.
 //!
 //! Hidden, a present reads one atomic here (and, at most every 50 ms, F9: [`poll_key`]). Shown, each of
 //! the title's frames at the host's present is noted by [`super::painted`], which paints the panel on
@@ -11,25 +12,27 @@
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-/// The panel's size: off, small or medium.
+/// The panel's size: off, small, medium or large.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Size {
     Off = 0,
     Small = 1,
     Medium = 2,
+    Large = 3,
 }
 
 impl Size {
     pub fn of(n: u32) -> Size {
-        match n % 3 {
+        match n % 4 {
             1 => Size::Small,
             2 => Size::Medium,
+            3 => Size::Large,
             _ => Size::Off,
         }
     }
 }
 
-/// Presses of F9 so far (the size is this modulo 3, [`Size::of`]), with the
+/// Presses of F9 so far (the size is this modulo 4, [`Size::of`]), with the
 /// environment's start size; [`UNREAD`] until the environment was read.
 static TOGGLES: AtomicU32 = AtomicU32::new(UNREAD);
 const UNREAD: u32 = u32::MAX;
@@ -43,6 +46,7 @@ fn toggles() -> u32 {
     let start = match std::env::var("LARP_PERF_OVERLAY").unwrap_or_default().trim().to_ascii_lowercase().as_str() {
         "" | "0" | "off" => Size::Off,
         "mini" | "small" => Size::Small,
+        "large" | "big" => Size::Large,
         _ => Size::Medium,
     };
     let _ = TOGGLES.compare_exchange(UNREAD, start as u32, Ordering::AcqRel, Ordering::Acquire);
@@ -64,23 +68,52 @@ static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(
 
 /// F9 seen held or not (by the title's input or by [`poll_key`]): a press shows the next size.
 pub fn key(held: bool) {
-    if HELD.swap(held, Ordering::AcqRel) != held && held {
-        toggle();
-    }
+    seen(held, "input");
 }
 
-/// F9 read while the game's window has the focus, at most every [`POLL_EVERY_MS`]: the title does not
-/// poll its input at every moment (at the start, while it loads), and a press then was lost. (A
-/// press is held for longer than that, and the queries are system calls: not made at each present.)
-fn poll_key() {
-    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+/// The least time between two presses: the title's input and [`poll_key`] read the key apart, and
+/// one press seen by one as held and by the other as let go between must not count twice.
+const PRESS_APART_MS: u64 = 250;
+
+/// [`key`], saying who saw it.
+fn seen(held: bool, by: &str) {
+    if HELD.swap(held, Ordering::AcqRel) == held || !held {
+        return;
+    }
     static LAST: AtomicU64 = AtomicU64::new(0);
-    let now = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1;
+    let now = since_start_ms();
     let last = LAST.load(Ordering::Relaxed);
-    if last != 0 && now - last < POLL_EVERY_MS {
+    if last != 0 && now.saturating_sub(last) < PRESS_APART_MS {
+        tracing::debug!("panel: F9 seen again by the {by} {} ms after the last press; not counted", now - last);
         return;
     }
     LAST.store(now, Ordering::Relaxed);
+    toggle();
+    tracing::debug!("panel: F9 (seen by the {by}) -> {:?}", size());
+}
+
+/// Milliseconds since the first call (never 0).
+fn since_start_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+/// Starts, once, a small thread reading F9 every [`POLL_EVERY_MS`] while the game's window has the
+/// focus: the title does not poll its input at every moment (at the start, while it loads its
+/// pipelines), and its presents may then be far apart too, so a press read only there was lost.
+/// (A press is held for longer than that; the queries are two system calls.)
+fn poll_key() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new().name("larp-panel-key".into()).spawn(|| loop {
+            std::thread::sleep(std::time::Duration::from_millis(POLL_EVERY_MS));
+            read_key();
+        });
+    });
+}
+
+/// F9 read once, if the game's window has the focus.
+fn read_key() {
     use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
     use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
     let mut pid = 0u32;
@@ -91,18 +124,18 @@ fn poll_key() {
     };
     if ours {
         // SAFETY: as above.
-        key(unsafe { GetAsyncKeyState(0x78) } as u16 & 0x8000 != 0);
+        seen(unsafe { GetAsyncKeyState(0x78) } as u16 & 0x8000 != 0, "poll");
     }
 }
 
 /// The time between two readings of F9 by [`poll_key`].
 const POLL_EVERY_MS: u64 = 50;
 
-/// The next size: small, medium, off, and small again.
+/// The next size: small, medium, large, off, and small again.
 pub fn toggle() {
     toggles();
     let now = Size::of(TOGGLES.fetch_add(1, Ordering::AcqRel).wrapping_add(1));
-    if now == Size::Off {
+    if matches!(now, Size::Off | Size::Large) {
         super::hide_corner();
     }
     super::painted::sized(now);
@@ -111,12 +144,12 @@ pub fn toggle() {
 /// Shows the panel at `size` from now on (the settings menu): as F9 would after enough presses.
 pub fn set_size(size: Size) {
     let t = toggles();
-    let ahead = (size as u32 + 3 - t % 3) % 3;
+    let ahead = (size as u32 + 4 - t % 4) % 4;
     if ahead == 0 {
         return;
     }
     TOGGLES.store(t + ahead, Ordering::Release);
-    if size == Size::Off {
+    if matches!(size, Size::Off | Size::Large) {
         super::hide_corner();
     }
     super::painted::sized(size);
