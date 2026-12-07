@@ -301,6 +301,8 @@ Resume with `Rebuild.ps1 -Resume -AuditReview <review.json> -PatchOnly`, then `R
 
 ## Deployment, regression tests and runtime configuration
 
+The standalone deployer installed snapshot `20261207-113004-808-da077bd4f00d` on 2026-12-07. The executable SHA-256 was `36E4CFCEC46CA27AE87B6AD9E7911E0FD5EE62CBB9AE5EC38AC41BD499DBB0F6`. All 249 installed shader hashes matched the published manifest. The executable and shaders in `backups/20261207-153512-112-deploy-da077bd4f00d` matched the previous deployment manifest, and the backup contains the rollback receipt. The launcher and options retained their original checksums. Standalone deployment left caches alone, and the game was left closed.
+
 `Deploy-ValidatedBuild.ps1` selects the newest validated published manifest and verifies local artifacts against it. Use `-SnapshotId` for a particular build. Schema-1 manifests remain supported when workspace tests were recorded and the compiled artifacts still match. New snapshots retain a local artifact copy under `build/target/larp-snapshots/<snapshot-id>/artifacts`. The entry point reads published refs and never contacts upstream source repositories. It logs verification, deployment and rollback into the consolidated log and applicable attempt archive. `-Rollback` verifies and restores the previous runtime from the latest deployment receipt.
 
 BuildOnly runs the locked workspace tests and 15 supplemental D3D12/DXC invocations, including the cross-queue regression with default and synchronous submission. They use isolated caches under `build/target/larp-validation` and their detailed logs remain there. The manifest records counts, warnings, exit codes and durations. A registered test failure or zero-test run blocks publication.

@@ -1,13 +1,16 @@
 #Requires -Version 5.1
 [CmdletBinding()]
 param(
-    [string]$SourceRoot = (Join-Path (Split-Path -Parent $PSScriptRoot) 'build'),
+    [string]$SourceRoot,
     [string]$GameRoot = 'D:\Games\Grand Theft Auto VI\CNF-Larp',
     [ValidatePattern('^\d{8}-\d{6}-\d{3}-[0-9a-f]{12}$')][string]$SnapshotId,
     [switch]$Rollback
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
+if (-not $PSBoundParameters.ContainsKey('SourceRoot')) {
+    $SourceRoot = Join-Path (Split-Path -Parent $PSScriptRoot) 'build'
+}
 . (Join-Path $PSScriptRoot 'resolver\BuildLog.ps1')
 . (Join-Path $PSScriptRoot 'resolver\RuntimeDeployment.ps1')
 if (-not $LarpBuildLogWorker) {
