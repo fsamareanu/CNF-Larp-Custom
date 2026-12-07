@@ -17,6 +17,7 @@ mod mods;
 #[cfg(windows)]
 mod nvprofile;
 mod pieces;
+mod precompile;
 mod run;
 mod shader;
 mod subrender;
@@ -163,6 +164,20 @@ enum Command {
         #[arg(last = true)]
         title_args: Vec<String>,
     },
+    /// Compile the shaders and recorded pipelines into the game caches before play.
+    Precompile {
+        /// Files or folders containing shader containers; omit for recorded pipelines only.
+        paths: Vec<PathBuf>,
+        /// Only previously drawn graphics, their recorded quad variants, and compute pipelines.
+        #[arg(long)]
+        used_only: bool,
+        /// Return immediately when the completion stamp matches.
+        #[arg(long)]
+        if_needed: bool,
+        /// Number of workers (1-64).
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..=64))]
+        jobs: Option<u16>,
+    },
     /// Show the paths the environment gives (`LARP_GAME_DIR`,
     /// `LARP_CACHE_DIR`, `LARP_DATA_DIR`) and check them.
     Config,
@@ -284,6 +299,9 @@ fn main() -> Result<()> {
                 card_budget,
                 &title_args,
             )
+        }
+        Command::Precompile { paths, used_only, if_needed, jobs } => {
+            precompile::run(paths, used_only, if_needed, jobs.map(usize::from))
         }
         Command::Config => show_config(),
         Command::ZipLogs => ziplogs::run(),
