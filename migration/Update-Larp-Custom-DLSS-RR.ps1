@@ -2317,36 +2317,37 @@ function Apply-LarpTexturePort {
     } finally { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
 
     $tex = 'crates/larp-gpu/src/texevents.rs'
-    $old = @'
-/// diagnostics builds, the bytes of the runs that were not there (by
-/// 64 KiB block, `crate::texture::mapped_bytes`; 0 in other builds).
-'@
-    $new = @'
-/// diagnostics builds or with LARP_FILLED_LEVELS, the bytes of the runs
-/// that were not there (by 64 KiB block, `crate::texture::mapped_bytes`;
-/// 0 otherwise).
-'@
-    Edit-LarpSource $tex $old $new
-    $old = @'
-        #[cfg_attr(not(feature = "diagnostics"), allow(unused_mut))]
-        let mut missing = 0;
-'@
-    $new = @'
-        let mut missing = 0;
-'@
-    Edit-LarpSource $tex $old $new
-    $old = @'
+    # A separate comment hunk can already have been applied by git.
+    # The operational edits are independent of prose; restrict them to with_runs.
+    $texPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($tex)
+    $texRaw = [IO.File]::ReadAllText($texPath)
+    $texLf = $texRaw.Replace("`r`n", "`n")
+    $runPattern = '(?ms)^fn with_runs<R>\([^\n]*\n.*?^\}'
+    $runMatches = [regex]::Matches($texLf, $runPattern)
+    if ($runMatches.Count -ne 1) { throw 'Expected exactly one with_runs function' }
+    $run = $runMatches[0].Value
+    $updated = $run
+    $attribute = '        #[cfg_attr(not(feature = "diagnostics"), allow(unused_mut))]' + "`n"
+    if ($updated.Contains($attribute)) { $updated = $updated.Replace($attribute, '') }
+    $oldMissing = @'
                 #[cfg(feature = "diagnostics")]
                 {
                     missing += (len as u64).saturating_sub(crate::texture::mapped_bytes(from as *const u8, len));
                 }
 '@
-    $new = @'
+    $newMissing = @'
                 if cfg!(feature = "diagnostics") || filled_on() {
                     missing += (len as u64).saturating_sub(crate::texture::mapped_bytes(from as *const u8, len));
                 }
 '@
-    Edit-LarpSource $tex $old $new
+    $oldMissing = $oldMissing.Replace("`r`n", "`n")
+    $newMissing = $newMissing.Replace("`r`n", "`n")
+    if ($updated.Contains($oldMissing)) { $updated = $updated.Replace($oldMissing, $newMissing) }
+    if (-not $updated.Contains($newMissing) -or -not $updated.Contains('let mut missing = 0;') -or
+        -not $updated.Contains('shrink_read_scratch(&mut read)') -or -not $updated.Contains('MAX_RETAINED_READ')) {
+        throw 'The filled-level read accounting or PR 1534 scratch-buffer invariant is missing'
+    }
+    if ($updated -cne $run) { Edit-LarpSource $tex $run $updated }
     # Use existing containers rather than add fields to every Shader constructor (#1108).
     $old = @'
     if hashes.is_empty() {
