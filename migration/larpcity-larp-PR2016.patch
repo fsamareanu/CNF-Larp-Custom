@@ -1,0 +1,2495 @@
+diff --git a/crates/larp-gpu/src/copystat.rs b/crates/larp-gpu/src/copystat.rs
+index 2dfad67655b757b05a305c4fb6ae05e49b2f30c7..318809f6aca1cebb7027f3c1d0574c75ee5b25b4 100644
+--- a/crates/larp-gpu/src/copystat.rs
++++ b/crates/larp-gpu/src/copystat.rs
+@@ -708,6 +708,18 @@ fn log_memory() {
+         kept[2],
+         mb(kept[3]),
+     );
++    let cache = crate::pipeline::translation_cache_stats();
++    tracing::debug!(
++        entries = cache.entries,
++        bytes = cache.bytes,
++        capacity_mib = cache.capacity_bytes >> 20,
++        unbounded = cache.capacity_bytes == 0,
++        hits = cache.hits,
++        misses = cache.misses,
++        evictions = cache.evictions,
++        reloads = cache.reloads,
++        "shader translation cache (capacity_mib 0/unbounded is the default; entries and bytes include leased translations, which may exceed a set budget)"
++    );
+     tracing::debug!(
+         "memory of textures: {} title textures have no host copy yet ({:.0} MB of title memory); \
+          host copies the host renders to or writes: {} alive {:.0} MB; host copies the title \
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index 12c7ec3e4d23098b41391924a90846b6f2824e6e..b1bc0d1447838cd7b56717606196d83865b86de5 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -178,6 +178,9 @@ impl From<QuadN> for usize {
+ 
+ /// Diagnostics: a pixel program's quad mask variant was translated; whether the
+ /// console depth-tests the program before it runs, and whether it stores.
++/// Counted per translation attempt: a variant made again after the cache
++/// evicted it is counted again, so the totals are overstated relative to
++/// distinct programs.
+ #[cfg(feature = "diagnostics")]
+ pub(crate) fn quad_variant_translated(first: bool, stores: bool) {
+     quad_count(QuadN::Translated, 1);
+diff --git a/crates/larp-gpu/src/halves.rs b/crates/larp-gpu/src/halves.rs
+index 4d4991d19a67a3d479872a5dea83318bb4a1829e..d487a3ab5d91f59e340a09b5a04a5d3f547a54d3 100644
+--- a/crates/larp-gpu/src/halves.rs
++++ b/crates/larp-gpu/src/halves.rs
+@@ -106,8 +106,10 @@ fn once(format: u32) {
+     });
+ }
+ 
+-/// A translation that moves halves through table places: said once per
+-/// program, and counted.
++/// A translation that moves halves through table places: counted each time a
++/// translation is made. A translation let go and made again after an eviction
++/// counts (and names) the same program again, so the totals are an upper
++/// bound on distinct programs, not a count of them.
+ pub(crate) fn translated(hash: &str, stage: &str, host: &larp_shader::emit::HostShader) {
+     if host.half_views.is_empty() {
+         return;
+@@ -129,7 +131,8 @@ pub(crate) fn translated(hash: &str, stage: &str, host: &larp_shader::emit::Host
+ #[derive(Clone, Copy)]
+ pub(crate) enum N {
+     /// Programs translated that name half places, their places, their
+-    /// accesses lowered as unsigned integers.
++    /// accesses lowered as unsigned integers. Counted per translation attempt:
++    /// a program made again after an eviction counts again.
+     Programs,
+     Places,
+     Accesses,
+diff --git a/crates/larp-gpu/src/heapfeed.rs b/crates/larp-gpu/src/heapfeed.rs
+index 959a48ee5f41a3e3698362ebcc20b5fd2ee4a275..8010b3ed0342cc859949fd7a7910fa413c49193d 100644
+--- a/crates/larp-gpu/src/heapfeed.rs
++++ b/crates/larp-gpu/src/heapfeed.rs
+@@ -280,6 +280,20 @@ pub(crate) fn trim_uploads(finished: u64, now: u64) {
+     }
+ }
+ 
++/// Lets go of every upload arena whose last submission has finished, for a
++/// failed host commit, whatever the idle wait. Returns the bytes released.
++pub(crate) fn reclaim_uploads(finished: u64) -> u64 {
++    let (released, bytes) = match FEED.try_lock() {
++        Ok(mut feed) => feed.staging.reclaim(finished),
++        Err(_) => return 0,
++    };
++    if !released.is_empty() {
++        tracing::debug!(arenas = released.len(), "fed graphics heap: released upload arenas for a failed commit");
++    }
++    drop(released);
++    bytes
++}
++
+ /// The heap's title range `[start, end)` once its card buffer is made (0, 0
+ /// before): asked with no lock. Set once, under the feed's lock.
+ static RANGE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 1cf2e931865c2c677c69146d22b5652c6dc4c236..c01f6cca1b9a8ee174cf69b29b4ad5ef510b8f4b 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -1204,6 +1204,17 @@ fn should_sweep_before_submit(behind: bool, now: u64, last_swept: u64) -> bool {
+     !behind || now > last_swept + SWEEP_SETTLE_MS
+ }
+ 
++/// Whether a failed commit asked for the larger reclaimable stores to be
++/// trimmed at the next sweep (`crate::reclaim::reclaim_commit`).
++static RECLAIM_SOON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++/// Asks the next [`sweep`] to trim host copies and upload arenas without
++/// their idle waits. Called from a failed commit's path, where their locks
++/// and COM releases are not safe to take.
++pub(crate) fn reclaim_soon() {
++    RECLAIM_SOON.store(true, Ordering::Relaxed);
++}
++
+ /// Once a second, before a submission starts: lets go of what nothing
+ /// names any more (copies of windows of title memory).
+ fn sweep() {
+@@ -1223,6 +1234,13 @@ fn sweep() {
+     crate::pipeline::save_lists_soon();
+     crate::shadow::let_go_idle();
+     let finished = finished();
++    if RECLAIM_SOON.swap(false, Ordering::Relaxed) {
++        // A commit failed since the last sweep: let go whatever is only
++        // held by its table now, not after the usual idle waits.
++        crate::shadow::reclaim_unheld();
++        crate::shadow::reclaim_uploads(finished);
++        crate::heapfeed::reclaim_uploads(finished);
++    }
+     crate::shadow::trim_uploads(finished, now);
+     crate::heapfeed::trim_uploads(finished, now);
+ }
+diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
+index ea528873ce42ab9458cb8b68e9fe30dfee31e889..c5632e37b15f93e23b3493fbfda9c232ef82ef0b 100644
+--- a/crates/larp-gpu/src/lib.rs
++++ b/crates/larp-gpu/src/lib.rs
+@@ -100,6 +100,8 @@ mod primitive;
+ pub mod query;
+ pub mod queue;
+ mod queues;
++mod reclaim;
++pub use reclaim::{CommitRetry, reclaim_commit, retry_commit_limit};
+ pub mod reflex;
+ pub mod regions;
+ mod residency;
+diff --git a/crates/larp-gpu/src/pipeline.rs b/crates/larp-gpu/src/pipeline.rs
+index b29fb4ea6fc47cf1f2ef91963c506874740eaec1..bafe68a47d1b9b9daf1101df5261e5677333ec75 100644
+--- a/crates/larp-gpu/src/pipeline.rs
++++ b/crates/larp-gpu/src/pipeline.rs
+@@ -6,8 +6,10 @@
+ //! Host pipelines are made on a pipeline's first draw, not at creation:
+ //! The title creates some 60,000 pipelines in its first 20
+ //! seconds and draws with a few dozen (decision 0007, step 3). Shader
+-//! containers are shared by content hash and translated once, on first
+-//! use (decision 0003).
++//! containers are shared by content hash and translated on first
++//! use (decision 0003); a translation is leased by the host pipelines that
++//! use it, and when the opt-in `LARP_TRANSLATION_CACHE_MB` budget is set, one
++//! nothing leases may be let go and made again (`translations`).
+ //!
+ //! shortcut: only vertex plus pixel pipelines from streams and compute
+ //! pipelines get host pipelines; mesh, tessellation and geometry stages,
+@@ -18,11 +20,20 @@
+ 
+ use std::collections::HashMap;
+ use std::mem::offset_of;
++use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+ use std::sync::{Arc, Mutex, OnceLock};
+ 
+ use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
+ use crate::resource::PAGEABLE_IIDS;
+ 
++mod translations;
++pub use translations::TranslationCacheStats;
++use translations::{How, Key as TranslationKey, Lease, Variant};
++
++/// An owned lease on a translation: it stays valid while this exists, even if
++/// the cache evicts its entry.
++pub(crate) type TranslationLease = Lease<Translated>;
++
+ const PIPELINE_IIDS: [Iid; 4] = [
+     guid(
+         0x765a30f3,
+@@ -61,9 +72,17 @@ pub(crate) struct Shader {
+     /// The first 8 bytes of its BLAKE3, as logged.
+     pub(crate) hash: String,
+     container: Vec<u8>,
+-    translated: OnceLock<Option<Translated>>,
+-    /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
+-    quad: OnceLock<Option<Translated>>,
++    /// Its full content hash: its key in the translation cache.
++    key: [u8; 32],
++    /// Its translation and quad mask variant, made one at a time.
++    making: [Mutex<()>; 2],
++    /// The [`Variant`]s it does not translate, a bit each: told once, and
++    /// re-requesting does not try again.
++    failed: AtomicU8,
++    /// A translation made with the shader rather than by the cache
++    /// ([`quad_mask_stage`]): a pixel stage the title has no program for,
++    /// kept for the shader's life.
++    inline: Option<Arc<Translated>>,
+ }
+ 
+ impl std::fmt::Debug for Shader {
+@@ -72,26 +91,49 @@ impl std::fmt::Debug for Shader {
+     }
+ }
+ 
+-/// Every container seen, by full content hash.
++/// [`Shader::failed`] bit: its quad mask variant is none because the base
++/// translation is a replacement's. Set and warned of once, so later quad
++/// requests do not lease (or, after an eviction, remake) the base again.
++const QUAD_NONE: u8 = 1 << 2;
++
++/// Every container seen, by full content hash. Containers stay for the run in
++/// this slice; only translations are leased and bounded
++/// ([`translations`]). Lookup only: its counts are [`CONTAINERS`], so the
++/// memory line does not hold this lock over the whole table.
+ static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
+ 
+-/// For the memory lines: containers kept and their bytes, translations
+-/// kept and the bytes of their host code. None of them is ever let go.
+-static KEPT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
++/// Containers kept and their bytes. They never drop in this slice, so these
++/// are updated on insertion and read without the table's lock.
++static CONTAINERS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+ 
+ /// What the shader table keeps in memory: containers and their bytes,
+-/// translations and their bytes.
++/// translations kept and the bytes of their host code. Containers stay for
++/// the run; translations are kept for the run unless the opt-in
++/// `LARP_TRANSLATION_CACHE_MB` bounds them, and a translation a live host
++/// pipeline leases stays past that budget (it is included in these counts).
+ #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+ pub(crate) fn kept() -> [u64; 4] {
+-    use std::sync::atomic::Ordering::Relaxed;
++    let (translations, translation_bytes) = translations::resident();
+     [
+-        KEPT[0].load(Relaxed),
+-        KEPT[1].load(Relaxed),
+-        KEPT[2].load(Relaxed),
+-        KEPT[3].load(Relaxed),
++        CONTAINERS[0].load(Ordering::Relaxed),
++        CONTAINERS[1].load(Ordering::Relaxed),
++        translations,
++        translation_bytes,
+     ]
+ }
+ 
++/// What the translation cache holds now and has done since the start.
++pub fn translation_cache_stats() -> TranslationCacheStats {
++    translations::stats()
++}
++
++/// Lets go of unleased translations, oldest first, up to `target` bytes (`0`
++/// for every one), for a failed host commit. Containers stay; see
++/// [`SHADERS`]. Only the translation cache's lock is taken.
++pub(crate) fn reclaim_translations(target: u64) -> u64 {
++    translations::reclaim_unleased(target)
++}
++
+ /// The shared container for `bytes`.
+ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
+     shader_hashed(stage, bytes, blake3::hash(bytes))
+@@ -104,14 +146,16 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
+         .get_or_insert_with(HashMap::new)
+         .entry(*full.as_bytes())
+         .or_insert_with(|| {
+-            KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+-            KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
++            CONTAINERS[0].fetch_add(1, Ordering::Relaxed);
++            CONTAINERS[1].fetch_add(bytes.len() as u64, Ordering::Relaxed);
+             Arc::new(Shader {
+                 stage,
+                 hash: full.to_hex()[..16].to_owned(),
++                key: *full.as_bytes(),
+                 container: bytes.to_vec(),
+-                translated: OnceLock::new(),
+-                quad: OnceLock::new(),
++                making: [const { Mutex::new(()) }; 2],
++                failed: AtomicU8::new(0),
++                inline: None,
+             })
+         })
+         .clone()
+@@ -138,172 +182,246 @@ pub(crate) struct Translated {
+ }
+ 
+ impl Shader {
+-    /// The translation, made on first use; a shader that does not
+-    /// translate is logged once.
+-    pub(crate) fn translated(&self) -> Option<&Translated> {
+-        timed(
+-            &self.translated,
+-            || {
+-                let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
+-                let mut done = translate(&self.container, false);
+-                drop(zone);
+-                // A program that does not translate, with a replacement whose interface is made
+-                // from the console layout (`shader_replace::without_translation`).
+-                let mut without = false;
+-                if let Err(e) = &done
+-                    && let Some(t) = untranslated(&self.container, &self.hash, self.stage)
+-                {
+-                    tracing::debug!(
+-                        stage = self.stage,
+-                        hash = %self.hash,
+-                        error = %e,
+-                        "shader: does not translate, its replacement is used without a translation"
+-                    );
+-                    done = Ok(t);
+-                    without = true;
+-                }
+-                // `LARP_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
+-                // translated (`.dxil`), by the hash crash reports name it with
+-                if let Some(dir) = std::env::var_os("LARP_SHADER_SAVE") {
+-                    let dir = std::path::PathBuf::from(dir);
+-                    let _ = std::fs::create_dir_all(&dir);
+-                    let stem = format!("{}.{}", self.hash, self.stage);
+-                    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
+-                    if let Ok(t) = &done {
+-                        let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
+-                    }
+-                }
+-                // Our own code for the program in place of the translation's, its bindings the
+-                // translation's (`shader_replace`); after the save, which keeps the translator's
+-                // output.
+-                match &mut done {
+-                    Ok(t) => {
+-                        let applied = crate::shader_replace::apply(&self.hash, self.stage, &mut t.host);
+-                        t.replaced = applied.is_some();
+-                        if without && applied.is_none() {
+-                            done = Err("it does not translate, and its replacement was refused".to_owned());
+-                        }
+-                    }
+-                    Err(_) => crate::shader_replace::untranslated(&self.hash, self.stage),
+-                }
+-                if let Ok(t) = &done {
+-                    crate::halves::translated(&self.hash, self.stage, &t.host);
+-                    #[cfg(feature = "diagnostics")]
+-                    if let [made, left] = t.host.lds_meetings
+-                        && made + left > 0
+-                    {
+-                        use std::sync::atomic::Ordering::Relaxed;
+-                        LDS_MEETINGS[0].fetch_add(1, Relaxed);
+-                        LDS_MEETINGS[1].fetch_add(u64::from(made), Relaxed);
+-                        LDS_MEETINGS[2].fetch_add(u64::from(left), Relaxed);
+-                        tracing::debug!(
+-                            hash = %self.hash,
+-                            made,
+-                            left,
+-                            "console waves in two host waves: LDS meetings made, and left out where no LDS write lies \
+-                             since they met"
+-                        );
+-                    }
+-                    KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+-                    KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+-                }
+-                match &done {
+-                    Ok(t) => tracing::trace!(
+-                        stage = self.stage,
+-                        hash = %self.hash,
+-                        user_data = t.host.user_data.len(),
+-                        samplers = t.host.samplers.len(),
+-                        "shader: translated"
+-                    ),
+-                    Err(e) => tracing::warn!(
+-                        stage = self.stage,
+-                        hash = %self.hash,
+-                        error = %e,
+-                        "shader: does not translate, its pipelines' draws are dropped"
+-                    ),
+-                }
+-                if let Some(e) = larp_shader::emit::live_quads_fell_back() {
+-                    tracing::debug!(
+-                        hash = %self.hash,
+-                        error = %e,
+-                        "killed lanes: leave at the kill in this program, which does not translate with them going on \
+-                         with their quad"
+-                    );
+-                }
+-                #[cfg(feature = "diagnostics")]
+-                if done.is_ok() && self.stage == "pixel" {
+-                    let kills = larp_shader::emit::live_quad_kills(&self.container);
+-                    if kills > 0 {
+-                        use std::sync::atomic::Ordering::Relaxed;
+-                        LIVE_QUADS[0].fetch_add(1, Relaxed);
+-                        LIVE_QUADS[1].fetch_add(kills as u64, Relaxed);
+-                        tracing::trace!(hash = %self.hash, kills, "killed lanes go on with their quad");
+-                    }
+-                }
+-                #[cfg(feature = "diagnostics")]
+-                if done.is_ok() {
+-                    use std::sync::atomic::Ordering::Relaxed;
+-                    for (k, n) in larp_shader::emit::lane_reads(&self.container).into_iter().enumerate() {
+-                        if n > 0 {
+-                            LANE_READS[2 * k].fetch_add(1, Relaxed);
+-                            LANE_READS[2 * k + 1].fetch_add(n as u64, Relaxed);
+-                        }
+-                    }
+-                }
+-                done.ok()
+-            },
+-        )
++    /// The translation, made on first use and leased to the caller: the cache
++    /// may evict its entry, but the returned value stays valid. A shader that
++    /// does not translate is logged once and gives none.
++    pub(crate) fn translated(&self) -> Option<TranslationLease> {
++        self.lease(Variant::Base)
+     }
+ 
+-    /// A pixel program's quad mask variant, made on first use: its translation
+-    /// that begins by killing the pixels the draw's quad sample mask leaves out
+-    /// and is depth-tested after it runs
++    /// A pixel program's quad mask variant, made on first use and leased: its
++    /// translation that begins by killing the pixels the draw's quad sample
++    /// mask leaves out and is depth-tested after it runs
+     /// (`larp_shader::emit::translate_quad_masked`). None for other stages, for
+     /// a program that does not translate, and for one whose code is a
+     /// replacement's (a replacement has no variant): its draws with a quad
+     /// sample mask are drawn whole. Each is said once.
+-    pub(crate) fn quad_translated(&self) -> Option<&Translated> {
+-        timed(
+-            &self.quad,
++    pub(crate) fn quad_translated(&self) -> Option<TranslationLease> {
++        if self.stage != "pixel" || self.inline.is_some() {
++            return None;
++        }
++        // Decided once: the base replacement has no quad variant, and asking
++        // again must not lease or remake the base to find that out.
++        if self.failed.load(Ordering::Relaxed) & QUAD_NONE != 0 {
++            return None;
++        }
++        let base = self.translated()?;
++        if base.replaced {
++            let already = self.failed.fetch_or(QUAD_NONE, Ordering::Relaxed) & QUAD_NONE != 0;
++            if !already {
++                tracing::warn!(
++                    hash = %self.hash,
++                    "quad mask variant: none for a replaced pixel program, its draws with a quad sample \
++                     mask are drawn whole"
++                );
++            }
++            return None;
++        }
++        drop(base);
++        self.lease(Variant::Quad)
++    }
++
++    /// Whether this shader's translation was found not to translate (and is
++    /// not tried again): for the diagnostics that name what a pipeline lacks.
++    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
++    pub(crate) fn translation_failed(&self) -> bool {
++        self.failed(Variant::Base)
++    }
++
++    fn failed(&self, variant: Variant) -> bool {
++        self.failed.load(Ordering::Relaxed) & variant.bit() != 0
++    }
++
++    /// [`Shader::translated`] or [`Shader::quad_translated`]'s translation,
++    /// from the cache or made now, leased to the caller.
++    fn lease(&self, variant: Variant) -> Option<TranslationLease> {
++        if let Some(inline) = &self.inline {
++            return Some(Lease::new(Arc::clone(inline)));
++        }
++        if self.failed(variant) {
++            return None;
++        }
++        let key = TranslationKey {
++            shader: self.key,
++            variant,
++        };
++        // One translation of a kind at a time (the `making` lock), never with
++        // the cache's lock held over `make`. A hit takes no clock; the wait or
++        // the make does, and only those are added to the translation time.
++        let (done, how, ns) = translations::get_or_make(
++            key,
++            &self.making[variant.index()],
+             || {
+-                if self.stage != "pixel" || self.translated()?.replaced {
+-                    if self.stage == "pixel" {
+-                        tracing::warn!(
+-                            hash = %self.hash,
+-                            "quad mask variant: none for a replaced pixel program, its draws with a quad sample \
+-                             mask are drawn whole"
+-                        );
+-                    }
++                // A thread that waited for another's attempt sees its
++                // negative result here, under the same lock, and does not
++                // translate or log again.
++                if self.failed(variant) {
+                     return None;
+                 }
+-                let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
+-                let done = translate(&self.container, true);
+-                drop(zone);
+-                match done {
+-                    Ok(t) => {
+-                        let first = depth_first(&self.container);
+-                        let stores = t.stores || t.stores_images;
+-                        tracing::trace!(
+-                            hash = %self.hash,
+-                            depth_tested_first_on_the_console = first,
+-                            stores,
+-                            "quad mask variant: translated"
+-                        );
+-                        #[cfg(feature = "diagnostics")]
+-                        crate::draw::quad_variant_translated(first, stores);
+-                        Some(t)
++                match self.make(variant) {
++                    Some(translated) => {
++                        let bytes = translated.host.dxil.len() as u64;
++                        Some((Arc::new(translated), bytes))
+                     }
+-                    Err(e) => {
+-                        tracing::warn!(
+-                            hash = %self.hash,
+-                            error = %e,
+-                            "quad mask variant: does not translate, draws with a quad sample mask are drawn whole"
+-                        );
++                    None => {
++                        self.failed.fetch_or(variant.bit(), Ordering::Relaxed);
+                         None
+                     }
+                 }
+             },
+-        )
++        );
++        if how != How::Found {
++            let ns = u64::try_from(ns.as_nanos()).unwrap_or(u64::MAX);
++            TRANSLATION_NS[usize::from(how == How::Waited)].fetch_add(ns, Ordering::Relaxed);
++        }
++        if done.is_none() {
++            self.failed.fetch_or(variant.bit(), Ordering::Relaxed);
++        }
++        done
++    }
++
++    fn make(&self, variant: Variant) -> Option<Translated> {
++        match variant {
++            Variant::Base => self.make_base(),
++            Variant::Quad => self.make_quad(),
++        }
++    }
++
++    /// The translation of the container, with our replacements and the save
++    /// switch; a shader that does not translate is logged once.
++    fn make_base(&self) -> Option<Translated> {
++        let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
++        let mut done = translate(&self.container, false);
++        drop(zone);
++        // A program that does not translate, with a replacement whose interface is made
++        // from the console layout (`shader_replace::without_translation`).
++        let mut without = false;
++        if let Err(e) = &done
++            && let Some(t) = untranslated(&self.container, &self.hash, self.stage)
++        {
++            tracing::debug!(
++                stage = self.stage,
++                hash = %self.hash,
++                error = %e,
++                "shader: does not translate, its replacement is used without a translation"
++            );
++            done = Ok(t);
++            without = true;
++        }
++        // `LARP_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
++        // translated (`.dxil`), by the hash crash reports name it with
++        if let Some(dir) = std::env::var_os("LARP_SHADER_SAVE") {
++            let dir = std::path::PathBuf::from(dir);
++            let _ = std::fs::create_dir_all(&dir);
++            let stem = format!("{}.{}", self.hash, self.stage);
++            let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
++            if let Ok(t) = &done {
++                let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
++            }
++        }
++        // Our own code for the program in place of the translation's, its bindings the
++        // translation's (`shader_replace`); after the save, which keeps the translator's
++        // output.
++        match &mut done {
++            Ok(t) => {
++                let applied = crate::shader_replace::apply(&self.hash, self.stage, &mut t.host);
++                t.replaced = applied.is_some();
++                if without && applied.is_none() {
++                    done = Err("it does not translate, and its replacement was refused".to_owned());
++                }
++            }
++            Err(_) => crate::shader_replace::untranslated(&self.hash, self.stage),
++        }
++        if let Ok(t) = &done {
++            crate::halves::translated(&self.hash, self.stage, &t.host);
++            #[cfg(feature = "diagnostics")]
++            if let [made, left] = t.host.lds_meetings
++                && made + left > 0
++            {
++                LDS_MEETINGS[0].fetch_add(1, Ordering::Relaxed);
++                LDS_MEETINGS[1].fetch_add(u64::from(made), Ordering::Relaxed);
++                LDS_MEETINGS[2].fetch_add(u64::from(left), Ordering::Relaxed);
++                tracing::debug!(
++                    hash = %self.hash,
++                    made,
++                    left,
++                    "console waves in two host waves: LDS meetings made, and left out where no LDS write lies \
++                     since they met"
++                );
++            }
++        }
++        match &done {
++            Ok(t) => tracing::trace!(
++                stage = self.stage,
++                hash = %self.hash,
++                user_data = t.host.user_data.len(),
++                samplers = t.host.samplers.len(),
++                "shader: translated"
++            ),
++            Err(e) => tracing::warn!(
++                stage = self.stage,
++                hash = %self.hash,
++                error = %e,
++                "shader: does not translate, its pipelines' draws are dropped"
++            ),
++        }
++        if let Some(e) = larp_shader::emit::live_quads_fell_back() {
++            tracing::debug!(
++                hash = %self.hash,
++                error = %e,
++                "killed lanes: leave at the kill in this program, which does not translate with them going on \
++                 with their quad"
++            );
++        }
++        #[cfg(feature = "diagnostics")]
++        if done.is_ok() && self.stage == "pixel" {
++            let kills = larp_shader::emit::live_quad_kills(&self.container);
++            if kills > 0 {
++                LIVE_QUADS[0].fetch_add(1, Ordering::Relaxed);
++                LIVE_QUADS[1].fetch_add(kills as u64, Ordering::Relaxed);
++                tracing::trace!(hash = %self.hash, kills, "killed lanes go on with their quad");
++            }
++        }
++        #[cfg(feature = "diagnostics")]
++        if done.is_ok() {
++            for (k, n) in larp_shader::emit::lane_reads(&self.container).into_iter().enumerate() {
++                if n > 0 {
++                    LANE_READS[2 * k].fetch_add(1, Ordering::Relaxed);
++                    LANE_READS[2 * k + 1].fetch_add(n as u64, Ordering::Relaxed);
++                }
++            }
++        }
++        done.ok()
++    }
++
++    /// The pixel program's quad mask variant (`larp_shader::emit::translate_quad_masked`).
++    fn make_quad(&self) -> Option<Translated> {
++        let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
++        let done = translate(&self.container, true);
++        drop(zone);
++        match done {
++            Ok(t) => {
++                let first = depth_first(&self.container);
++                let stores = t.stores || t.stores_images;
++                tracing::trace!(
++                    hash = %self.hash,
++                    depth_tested_first_on_the_console = first,
++                    stores,
++                    "quad mask variant: translated"
++                );
++                #[cfg(feature = "diagnostics")]
++                crate::draw::quad_variant_translated(first, stores);
++                Some(t)
++            }
++            Err(e) => {
++                tracing::warn!(
++                    hash = %self.hash,
++                    error = %e,
++                    "quad mask variant: does not translate, draws with a quad sample mask are drawn whole"
++                );
++                None
++            }
++        }
+     }
+ }
+ 
+@@ -315,23 +433,6 @@ impl Shader {
+ pub(crate) static TRANSLATION_NS: [std::sync::atomic::AtomicU64; 2] =
+     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+ 
+-/// `cell`'s translation, made by `init` on first use, its time counted in
+-/// [`TRANSLATION_NS`] unless it was there already.
+-fn timed(cell: &OnceLock<Option<Translated>>, init: impl FnOnce() -> Option<Translated>) -> Option<&Translated> {
+-    if let Some(t) = cell.get() {
+-        return t.as_ref();
+-    }
+-    let began = std::time::Instant::now();
+-    let mut made_here = false;
+-    let t = cell.get_or_init(|| {
+-        made_here = true;
+-        init()
+-    });
+-    let ns = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
+-    TRANSLATION_NS[usize::from(!made_here)].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+-    t.as_ref()
+-}
+-
+ /// Whether the console depth-tests the pixel program of `container` before it
+ /// runs (its depth control's test-before-the-program bit, 12, with no depth,
+ /// stencil or coverage export, bits 0 to 2 and 8). For the diagnostics'
+@@ -356,15 +457,15 @@ fn depth_first(container: &[u8]) -> bool {
+ /// its first stage `first` (`larp_shader::emit::quad_mask_ps`): it reads
+ /// nothing of the title's and stores nothing.
+ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
+-    let host = match larp_shader::emit::quad_mask_ps(&first.translated()?.host.dxil) {
++    let lease = first.translated()?;
++    let host = match larp_shader::emit::quad_mask_ps(&lease.host.dxil) {
+         Ok(host) => host,
+         Err(e) => {
+             tracing::warn!(first = %first.hash, error = %e, "quad mask variant: no pixel stage made");
+             return None;
+         }
+     };
+-    let translated = OnceLock::new();
+-    let _ = translated.set(Some(Translated {
++    let translated = Arc::new(Translated {
+         host,
+         used: Vec::new(),
+         stores: false,
+@@ -372,14 +473,16 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
+         stores_images: false,
+         threads: None,
+         replaced: false,
+-    }));
++    });
+     Some(Arc::new(Shader {
+         stage: "pixel",
+         // (not a program's hash: nothing is found by it)
+         hash: format!("{}-quad-mask", first.hash),
+         container: Vec::new(),
+-        translated,
+-        quad: OnceLock::new(),
++        key: [0; 32],
++        making: [const { Mutex::new(()) }; 2],
++        failed: AtomicU8::new(0),
++        inline: Some(translated),
+     }))
+ }
+ 
+@@ -1029,9 +1132,11 @@ pub(crate) fn blobs_report() {
+ #[cfg(feature = "diagnostics")]
+ static LIVE_QUADS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+ 
+-/// Compute programs translated (or taken from the cache), not replaced, whose console waves run
+-/// as two host waves that meet around their LDS accesses, with their meetings made and left out
+-/// (`larp_shader::emit::HostShader::lds_meetings`).
++/// Compute programs translated, not replaced, whose console waves run as two host waves that
++/// meet around their LDS accesses, with their meetings made and left out
++/// (`larp_shader::emit::HostShader::lds_meetings`). Counted per translation attempt: a program
++/// made again after the cache evicted its translation is counted again, so the totals are
++/// overstated relative to distinct programs.
+ #[cfg(feature = "diagnostics")]
+ static LDS_MEETINGS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+ 
+@@ -1049,9 +1154,11 @@ pub(crate) fn lds_meetings_report() {
+     );
+ }
+ 
+-/// Programs translated (or taken from the cache) that read other lanes as the console's lanes, and
+-/// those instructions, by kind (`larp_shader::emit::lane_reads`): pixel reads within a quad,
+-/// compute samples with implicit derivatives, `ds_bpermute_b32` in a compute wave of 64.
++/// Programs translated that read other lanes as the console's lanes, and those instructions,
++/// by kind (`larp_shader::emit::lane_reads`): pixel reads within a quad, compute samples with
++/// implicit derivatives, `ds_bpermute_b32` in a compute wave of 64. Counted per translation
++/// attempt: a program made again after the cache evicted its translation is counted again, so
++/// the totals are overstated relative to distinct programs.
+ #[cfg(feature = "diagnostics")]
+ static LANE_READS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+ 
+@@ -1087,6 +1194,119 @@ pub(crate) fn live_quads_report() {
+     );
+ }
+ 
++#[cfg(test)]
++mod translation_tests {
++    use super::*;
++
++    fn replaced_translation() -> Arc<Translated> {
++        Arc::new(Translated {
++            host: larp_shader::emit::HostShader {
++                stage: larp_shader::HwStage::Ps,
++                dxil: vec![1; 8],
++                user_data: Vec::new(),
++                samplers: Vec::new(),
++                static_samplers: Vec::new(),
++                root_cbvs: Vec::new(),
++                root_srvs: Vec::new(),
++                root_uavs: Vec::new(),
++                root_indexed_views: Vec::new(),
++                half_views: Vec::new(),
++                half_accesses: 0,
++                lds_meetings: [0; 2],
++                constant_reads: Vec::new(),
++                slot_views: Vec::new(),
++            },
++            used: Vec::new(),
++            stores: false,
++            stores_by_address: false,
++            stores_images: false,
++            threads: None,
++            replaced: true,
++        })
++    }
++
++    #[test]
++    fn a_replaced_base_decides_the_quad_variant_once() {
++        let key = TranslationKey {
++            shader: [0x5a; 32],
++            variant: Variant::Base,
++        };
++        drop(translations::put_for_test(key, replaced_translation(), 8));
++        let shader = Shader {
++            stage: "pixel",
++            hash: "5a5a5a5a5a5a5a5a".to_owned(),
++            key: [0x5a; 32],
++            container: Vec::new(),
++            making: [const { Mutex::new(()) }; 2],
++            failed: AtomicU8::new(0),
++            inline: None,
++        };
++        assert!(shader.quad_translated().is_none());
++        assert_ne!(shader.failed.load(Ordering::Relaxed) & QUAD_NONE, 0);
++        assert_eq!(
++            shader.failed.load(Ordering::Relaxed) & Variant::Base.bit(),
++            0,
++            "the base was reused, not made again"
++        );
++        assert!(translations::remove_for_test(key));
++        assert!(!translations::contains_for_test(key));
++        assert!(shader.quad_translated().is_none());
++        // A second lease or remake of the base would have failed on the empty
++        // container and set its failure bit; the memo must short-circuit it.
++        assert_eq!(shader.failed.load(Ordering::Relaxed) & Variant::Base.bit(), 0);
++        assert!(!translations::contains_for_test(key));
++    }
++
++    #[test]
++    fn a_cache_hit_adds_nothing_to_the_translation_time() {
++        let key = TranslationKey {
++            shader: [0x77; 32],
++            variant: Variant::Base,
++        };
++        drop(translations::put_for_test(key, replaced_translation(), 8));
++        let shader = Shader {
++            stage: "vertex",
++            hash: "7777777777777777".to_owned(),
++            key: [0x77; 32],
++            container: Vec::new(),
++            making: [const { Mutex::new(()) }; 2],
++            failed: AtomicU8::new(0),
++            inline: None,
++        };
++        let before = [
++            TRANSLATION_NS[0].load(Ordering::Relaxed),
++            TRANSLATION_NS[1].load(Ordering::Relaxed),
++        ];
++        assert!(shader.translated().is_some());
++        let after = [
++            TRANSLATION_NS[0].load(Ordering::Relaxed),
++            TRANSLATION_NS[1].load(Ordering::Relaxed),
++        ];
++        assert_eq!(
++            before, after,
++            "a cache hit is neither a make nor a wait: it must not add to the translation time"
++        );
++        assert!(translations::remove_for_test(key));
++    }
++
++    #[test]
++    fn a_failed_translation_is_not_tried_again() {
++        let shader = Shader {
++            stage: "pixel",
++            hash: "0000000000000000".to_owned(),
++            key: [0x42; 32],
++            container: Vec::new(),
++            making: [const { Mutex::new(()) }; 2],
++            failed: AtomicU8::new(Variant::Base.bit()),
++            inline: None,
++        };
++        assert!(shader.translation_failed());
++        // The negative memo short-circuits `translated`, so the empty
++        // container is never handed to the translator: `None`, at once.
++        assert!(shader.translated().is_none());
++    }
++}
++
+ #[cfg(test)]
+ mod stream_tests {
+     use super::{subobject_data_size, subobject_end};
+diff --git a/crates/larp-gpu/src/pipeline/host.rs b/crates/larp-gpu/src/pipeline/host.rs
+index 9cd5a02ddc070d0eb7496b44385d8c460c1e6a27..1223f46c76636f402a4b8d153610001372b4ee1c 100644
+--- a/crates/larp-gpu/src/pipeline/host.rs
++++ b/crates/larp-gpu/src/pipeline/host.rs
+@@ -15,7 +15,7 @@ use windows::Win32::Graphics::Direct3D12::*;
+ use windows::Win32::Graphics::Dxgi::Common::*;
+ use windows::core::PCSTR;
+ 
+-use super::{Shader, Translated};
++use super::{Shader, TranslationLease, Translated};
+ use crate::host::host;
+ 
+ #[cfg(test)]
+@@ -376,6 +376,10 @@ const QUADS: i32 = 32;
+ /// One stage of a host pipeline and where its bindings go.
+ pub(crate) struct Stage {
+     pub(crate) shader: Arc<Shader>,
++    /// Its translation (or quad mask variant), leased for this host
++    /// pipeline's life: the translation cache never evicts it while this
++    /// stage lives, and a bind reads it without translating again.
++    translation: TranslationLease,
+     /// The root parameter of its user data, and its size in dwords.
+     pub(crate) user_data: Option<(u32, u32)>,
+     /// Root parameters of its root views: (title root parameter, ours).
+@@ -391,8 +395,6 @@ pub(crate) struct Stage {
+     /// (`crate::shader_replace::heap_structures`): each bind keeps what the
+     /// heap's structure slots show (`crate::rt::heap_structures`).
+     pub(crate) heap_structures: bool,
+-    /// The stage runs its program's quad mask variant (`Shader::quad_translated`).
+-    pub(crate) quad: bool,
+     /// What a bind reads of the stage's program ([`Plan`]).
+     pub(crate) plan: Plan,
+ }
+@@ -545,8 +547,7 @@ impl Plan {
+ 
+ impl Stage {
+     pub(crate) fn translated(&self) -> &Translated {
+-        if self.quad { self.shader.quad_translated() } else { self.shader.translated() }
+-            .expect("host pipelines are made from translated shaders")
++        &self.translation
+     }
+ }
+ 
+@@ -687,12 +688,15 @@ impl HostPipeline {
+         if mesh.is_some() && !host()?.mesh_shaders() {
+             return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
+         }
+-        fn translation(s: &Shader, quad: bool) -> Option<&Translated> {
++        fn translation(s: &Shader, quad: bool) -> Option<TranslationLease> {
+             if quad { s.quad_translated() } else { s.translated() }
+         }
+-        for &(s, _, quad) in &stages {
+-            translation(s, quad)?;
+-        }
++        // Leased from here to the host object's creation, so no translation
++        // is evicted between the check and the description that uses it.
++        let translations: Vec<TranslationLease> = stages
++            .iter()
++            .map(|&(shader, _, quad)| translation(shader, quad))
++            .collect::<Option<Vec<_>>>()?;
+         let host = host()?;
+ 
+         // The root signature the translated shaders' bindings define.
+@@ -704,11 +708,11 @@ impl HostPipeline {
+         let mut bound = Vec::new();
+         // Where the driver keeps the static samplers (`super::samplers`).
+         let mut places = Vec::new();
+-        for &(shader, visibility, quad) in &stages {
+-            let translated = translation(shader, quad)?;
++        for (&(shader, visibility, _quad), translated) in stages.iter().zip(&translations) {
+             let t = &translated.host;
+             let mut stage = Stage {
+                 shader: shader.clone(),
++                translation: translated.clone(),
+                 user_data: None,
+                 root_cbvs: Vec::new(),
+                 root_srvs: Vec::new(),
+@@ -716,8 +720,7 @@ impl HostPipeline {
+                 walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
+                     && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
+                 heap_structures: crate::shader_replace::heap_structures(&shader.hash),
+-                quad,
+-                plan: Plan::of(translated),
++                plan: Plan::of(&*translated),
+             };
+             let dwords = t.user_data_dwords();
+             if dwords > 0 {
+@@ -841,17 +844,18 @@ impl HostPipeline {
+         // Only names the cached blobs from here on.
+         root_blob.extend(places);
+         let code = |i: usize| {
+-            stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)).map_or(
+-                D3D12_SHADER_BYTECODE::default(),
+-                |t| D3D12_SHADER_BYTECODE {
+-                    pShaderBytecode: t.host.dxil.as_ptr().cast(),
+-                    BytecodeLength: t.host.dxil.len(),
+-                },
+-            )
++            bound.get(i).map_or(D3D12_SHADER_BYTECODE::default(), |stage| {
++                let dxil = &stage.translated().host.dxil;
++                D3D12_SHADER_BYTECODE {
++                    pShaderBytecode: dxil.as_ptr().cast(),
++                    BytecodeLength: dxil.len(),
++                }
++            })
+         };
+         // The same code as bytes for the pipeline's name on disk, borrowed
+-        // (a stage's DXIL runs to hundreds of kilobytes).
+-        let dxil = |i: usize| code_slice(stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)));
++        // (a stage's DXIL runs to hundreds of kilobytes). The leases taken
++        // above keep each translation valid here.
++        let dxil = |i: usize| code_slice(translations.get(i).map(|t| &**t));
+         if compute.is_some() {
+             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                 // SAFETY: a borrowed pointer the description never releases.
+@@ -963,9 +967,9 @@ impl HostPipeline {
+         // fall back on what `draw` does for rectangles.
+         let mut rect_gs = None;
+         if g.topology.0 == RECTANGLES {
+-            let ps = stages.get(1).and_then(|&(s, _, quad)| translation(s, quad));
+-            let vs = &stages[0].0.translated()?.host.dxil;
+-            match larp_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
++            let vs = &bound[0].translated().host.dxil;
++            let ps = bound.get(1).map(|s| &s.translated().host.dxil[..]);
++            match larp_shader::emit::rect_list_gs(vs, ps) {
+                 Ok(gs) => rect_gs = Some(gs),
+                 Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
+             }
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+index af5a584854b7489caad1a9f3c278be56033f31a5..1ebcc4b9bed66e0487bd4a10a02676d540121ed1 100644
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -396,7 +396,7 @@ pub(crate) fn missing(p: &Pending) -> Option<String> {
+             let failed: Vec<String> = p
+                 .shaders
+                 .iter()
+-                .filter(|s| matches!(s.translated.get(), Some(None)))
++                .filter(|s| s.translation_failed())
+                 .map(|s| format!("{} {}", s.stage, s.hash))
+                 .collect();
+             Some(if failed.is_empty() {
+@@ -410,9 +410,11 @@ pub(crate) fn missing(p: &Pending) -> Option<String> {
+ 
+ static KEEP_GRAPHICS_PIPELINES: OnceLock<bool> = OnceLock::new();
+ 
+-// The resident gameplay run reached about 65 GiB of process private commit.
+-// Warn about comparable workloads at startup without imposing a hard limit.
+-const STARTUP_COMMIT_HEADROOM_BYTES: u64 = 64 << 30;
++// The resident gameplay run reached about 65 GiB of process private commit,
++// and keeping the graphics pipelines again took 11.7 GB. Warn at startup when
++// that is a risk. (The old 64 GiB threshold fired on every 64 GB PC, whose
++// commit limit cannot exceed its RAM plus page file, and so said nothing.)
++const STARTUP_COMMIT_HEADROOM_BYTES: u64 = 16 << 30;
+ const LOW_COMMIT_HEADROOM_BYTES: u64 = 8 << 30;
+ /// Stop retaining additional previously-drawn graphics pipelines once Windows
+ /// commit headroom drops below 4 GiB so 16-32 GiB PCs cannot OOM.
+@@ -2381,9 +2383,18 @@ fn say_drained() {
+     use super::blobs::{LOADED, MADE};
+     if PEAK.swap(0, Ordering::Relaxed) >= 10 {
+         let (from_blob, compiled) = super::blobs::in_play_counts();
++        let translations = super::translation_cache_stats();
+         tracing::debug!(
+             made = MADE.load(Ordering::Relaxed),
+             loaded = LOADED.load(Ordering::Relaxed),
++            shader_cache_entries = translations.entries,
++            shader_cache_mb = translations.bytes >> 20,
++            shader_cache_capacity_mb = translations.capacity_bytes >> 20,
++            shader_cache_unbounded = translations.capacity_bytes == 0,
++            shader_cache_hits = translations.hits,
++            shader_cache_misses = translations.misses,
++            shader_cache_evictions = translations.evictions,
++            shader_cache_reloads = translations.reloads,
+             made_by_title_threads = MADE_HERE.load(Ordering::Relaxed),
+             created_in_play = from_blob.n + compiled.n,
+             created_in_play_from_blob = from_blob.n,
+@@ -2667,9 +2678,11 @@ mod tests {
+         let shader = Arc::new(Shader {
+             stage,
+             hash: name.to_owned(),
++            key: [0; 32],
+             container: Default::default(),
+-            translated: OnceLock::new(),
+-            quad: OnceLock::new(),
++            making: [const { Mutex::new(()) }; 2],
++            failed: AtomicU8::new(0),
++            inline: None,
+         });
+         Arc::new(Pending::new(vec![shader], None))
+     }
+diff --git a/crates/larp-gpu/src/pipeline/translations.rs b/crates/larp-gpu/src/pipeline/translations.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..f355ccb33dbb88c1f0c5e1a7418d7c6461423bbf
+--- /dev/null
++++ b/crates/larp-gpu/src/pipeline/translations.rs
+@@ -0,0 +1,853 @@
++//! Translated shaders kept in memory, bounded in bytes and leased by their
++//! users.
++//!
++//! A translation is made on first use and kept as an `Arc<Translated>`: the
++//! cache holds one reference, and every user holds a [`Lease`] (an owned
++//! `Arc` clone) for as long as it needs the bytes. A host pipeline's stage
++//! holds one for the pipeline's life (`super::host::Stage`), so a draw never
++//! makes or evicts a translation. A pipeline being made holds them until the
++//! host object is created. Nothing borrows a translation from the cache: a
++//! lease keeps the value valid even if the cache evicts its entry.
++//!
++//! The cache lets an entry go only when nothing but the cache holds it
++//! (`Arc::strong_count == 1`), oldest use first. A later request makes the
++//! translation again, or reads it from the disk cache (`crate::shader_cache`).
++//! Correctness never depends on residency. The containers themselves stay in
++//! [`SHADERS`](super::SHADERS) for the run in this slice; see the commit
++//! message for what a full container-ownership change would need.
++//!
++//! `LARP_TRANSLATION_CACHE_MB` is opt-in. Unset (or `0`) keeps every
++//! translation made in the run, as on main, and a positive value bounds the
++//! cache in MiB. The bound has not been measured in a game run yet, so it is
++//! not the default.
++//!
++//! Locks: the cache's lock is never held while a translation runs or reads
++//! the disk. Translation is serialized per shader by the `making` locks in
++//! [`Shader`](super::Shader), and the cache lock is taken alone, after them.
++//! [`reclaim_unleased`] takes only the cache lock and drops the leases it
++//! removes after the lock is let go. The commit-failure path may call it
++//! while `larp-hle`'s `xmem` holds its physical-pages table; no path in this
++//! module takes that table, so there is no inversion.
++//!
++//! `get`, `insert`, budget eviction and [`reclaim_unleased`] all take that one
++//! mutex, so they cannot race each other's map or LRU. `get_or_make_in` lets
++//! the lock go while `make` runs; a reclaim in that window can let go other
++//! unleased entries but not the key being made (it is not inserted yet) nor
++//! any entry a [`Lease`] holds (`Arc::strong_count > 1`). The lease returned
++//! by `insert` makes the new entry un-evictable before the lock is released.
++
++use std::collections::{BTreeMap, HashMap, HashSet};
++use std::hash::Hash;
++use std::ops::Deref;
++use std::sync::{Arc, Mutex, OnceLock};
++use std::time::{Duration, Instant};
++
++use super::Translated;
++
++/// The default in-memory budget for translations, in MiB: `0`, no budget, so
++/// every translation made in the run is kept as on main. The bounded cache is
++/// opt-in with a positive `LARP_TRANSLATION_CACHE_MB`.
++const DEFAULT_MB: u64 = 0;
++
++/// The most entries one insert looks at while it looks for room.
++const EVICT_SCAN: usize = 256;
++/// The most evicted keys remembered to count reloads. Past this the set is
++/// cleared: it is only a gauge, and must not grow for the run.
++const EVICTED_MOST: usize = 4096;
++
++/// What identifies a cached translation: its container's full BLAKE3, and
++/// whether it is the translation or the pixel program's quad mask variant.
++#[derive(Clone, Copy, PartialEq, Eq, Hash)]
++pub(crate) struct Key {
++    pub(crate) shader: [u8; 32],
++    pub(crate) variant: Variant,
++}
++
++/// Which translation of a container [`Key`] names.
++#[derive(Clone, Copy, PartialEq, Eq, Hash)]
++pub(crate) enum Variant {
++    /// The container's translation (`larp_shader::emit::translate`).
++    Base,
++    /// A pixel program's quad mask variant
++    /// (`larp_shader::emit::translate_quad_masked`).
++    Quad,
++}
++
++impl Variant {
++    /// Its index in a shader's `making` locks and failure bits.
++    pub(crate) const fn index(self) -> usize {
++        match self {
++            Variant::Base => 0,
++            Variant::Quad => 1,
++        }
++    }
++
++    /// Its bit in a shader's failure byte.
++    pub(crate) const fn bit(self) -> u8 {
++        1 << self.index()
++    }
++}
++
++/// An owned lease on a cached value: the cache may evict its entry, but the
++/// value stays alive and unchanged while this exists.
++pub(crate) struct Lease<V>(Arc<V>);
++
++impl<V> Lease<V> {
++    pub(crate) fn new(value: Arc<V>) -> Lease<V> {
++        Lease(value)
++    }
++}
++
++impl<V> Clone for Lease<V> {
++    fn clone(&self) -> Lease<V> {
++        Lease(Arc::clone(&self.0))
++    }
++}
++
++impl<V> Deref for Lease<V> {
++    type Target = V;
++
++    fn deref(&self) -> &V {
++        &self.0
++    }
++}
++
++/// What the translation cache holds now and has done since the start.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct TranslationCacheStats {
++    /// Translations kept (the base translation and the quad mask variant each
++    /// count once), leased ones included.
++    pub entries: u64,
++    /// Their bytes: the host code of each, as `HostShader::dxil`. Leased
++    /// entries are included and can take this past [`Self::capacity_bytes`],
++    /// which bounds only eviction of unleased entries.
++    pub bytes: u64,
++    /// The budget for unleased entries; `0` keeps every translation for the
++    /// run. `0` is the default: the bounded cache is opt-in.
++    pub capacity_bytes: u64,
++    /// Requests that found a translation.
++    pub hits: u64,
++    /// Requests that did not: a translation is made (or attempted).
++    pub misses: u64,
++    /// Unleased entries let go to stay within the budget or for a failed
++    /// commit.
++    pub evictions: u64,
++    /// Requests for a translation that had been evicted, and had to be made
++    /// again.
++    pub reloads: u64,
++}
++
++struct Entry<V> {
++    value: Arc<V>,
++    /// Its bytes, as counted when it was inserted.
++    bytes: u64,
++    /// Its place in [`Cache::lru`].
++    stamp: u64,
++}
++
++/// Values kept in memory, bounded in bytes, oldest use evicted first.
++///
++/// Generic so the lease and eviction rules can be tested without a shader or
++/// a host.
++pub(crate) struct Cache<K, V> {
++    entries: HashMap<K, Entry<V>>,
++    /// Keys by last use, oldest first.
++    lru: BTreeMap<u64, K>,
++    bytes: u64,
++    capacity: u64,
++    clock: u64,
++    /// Keys whose entries were let go while unleased: a later insert of one
++    /// is a reload. Bounded to [`EVICTED_MOST`] (cleared when full), so this
++    /// gauge cannot grow for the run.
++    evicted: HashSet<K>,
++    hits: u64,
++    misses: u64,
++    evictions: u64,
++    reloads: u64,
++}
++
++impl<K: Copy + Eq + Hash, V> Cache<K, V> {
++    pub(crate) fn new(capacity: u64) -> Cache<K, V> {
++        Cache {
++            entries: HashMap::new(),
++            lru: BTreeMap::new(),
++            bytes: 0,
++            capacity,
++            clock: 0,
++            evicted: HashSet::new(),
++            hits: 0,
++            misses: 0,
++            evictions: 0,
++            reloads: 0,
++        }
++    }
++
++    /// The value for `key`, counted as a hit or a miss. A hit is now the most
++    /// recently used.
++    pub(crate) fn get(&mut self, key: K) -> Option<Lease<V>> {
++        match self.touch(key) {
++            Some(value) => {
++                self.hits += 1;
++                Some(value)
++            }
++            None => {
++                self.misses += 1;
++                None
++            }
++        }
++    }
++
++    /// [`Cache::get`] without counting a hit or miss: for a second look after
++    /// waiting for another thread's translation.
++    fn peek(&mut self, key: K) -> Option<Lease<V>> {
++        self.touch(key)
++    }
++
++    /// Keeps `value` for `key` after a miss. The returned lease keeps it alive
++    /// whatever the budget; several may be held.
++    fn insert(&mut self, key: K, value: Arc<V>, bytes: u64) -> Lease<V> {
++        if self.evicted.remove(&key) {
++            self.reloads += 1;
++        }
++        if let Some(old) = self.remove(key) {
++            self.bytes = self.bytes.saturating_sub(old.bytes);
++        }
++        let stamp = self.next_stamp();
++        self.bytes = self.bytes.saturating_add(bytes);
++        self.entries.insert(
++            key,
++            Entry {
++                value: Arc::clone(&value),
++                bytes,
++                stamp,
++            },
++        );
++        self.lru.insert(stamp, key);
++        self.evict_to_fit(Some(key));
++        Lease::new(value)
++    }
++
++    /// Lets go of unleased entries, oldest use first, until `target` bytes are
++    /// let go (`0` lets go of every unleased entry), whatever the budget:
++    /// what a failed host commit asks for. Returns the bytes let go and the
++    /// leases removed, to be dropped after the caller lets the cache's lock
++    /// go.
++    pub(crate) fn reclaim_unleased(&mut self, target: u64) -> (u64, Vec<Arc<V>>) {
++        if self.capacity == 0 {
++            return (0, Vec::new());
++        }
++        let target = if target == 0 { u64::MAX } else { target };
++        // The oldest unleased entries, enough to meet the target. (A leased
++        // one is skipped; its user keeps it alive and it cannot be evicted.)
++        let mut keys = Vec::new();
++        let mut wanted: u64 = 0;
++        for key in self.lru.values().copied() {
++            if let Some(entry) = self.entries.get(&key)
++                && Arc::strong_count(&entry.value) == 1
++            {
++                wanted = wanted.saturating_add(entry.bytes);
++                keys.push(key);
++                if wanted >= target {
++                    break;
++                }
++            }
++        }
++        let mut bytes = 0;
++        let mut removed = Vec::new();
++        for key in keys {
++            if let Some(entry) = self.remove(key) {
++                self.bytes = self.bytes.saturating_sub(entry.bytes);
++                self.evictions += 1;
++                self.note_evicted(key);
++                bytes += entry.bytes;
++                removed.push(entry.value);
++            }
++        }
++        (bytes, removed)
++    }
++
++    pub(crate) fn stats(&self) -> TranslationCacheStats {
++        TranslationCacheStats {
++            entries: self.entries.len() as u64,
++            bytes: self.bytes,
++            capacity_bytes: self.capacity,
++            hits: self.hits,
++            misses: self.misses,
++            evictions: self.evictions,
++            reloads: self.reloads,
++        }
++    }
++
++    #[cfg(test)]
++    pub(crate) fn contains(&self, key: K) -> bool {
++        self.entries.contains_key(&key)
++    }
++
++    /// `key`'s value, made the most recently used; a lease on it.
++    fn touch(&mut self, key: K) -> Option<Lease<V>> {
++        let entry = self.entries.get(&key)?;
++        let value = Arc::clone(&entry.value);
++        let old = entry.stamp;
++        let now = self.next_stamp();
++        self.lru.remove(&old);
++        if let Some(entry) = self.entries.get_mut(&key) {
++            entry.stamp = now;
++        }
++        self.lru.insert(now, key);
++        Some(Lease::new(value))
++    }
++
++    /// Removes `key`, leaving its bytes to the caller to subtract.
++    fn remove(&mut self, key: K) -> Option<Entry<V>> {
++        let entry = self.entries.remove(&key)?;
++        self.lru.remove(&entry.stamp);
++        Some(entry)
++    }
++
++    fn next_stamp(&mut self) -> u64 {
++        self.clock = self.clock.wrapping_add(1);
++        self.clock
++    }
++
++    /// Evicts unleased entries, oldest first, until the cache fits; `protect`
++    /// is the entry just inserted or grown, which its caller holds.
++    fn evict_to_fit(&mut self, protect: Option<K>) {
++        if self.capacity == 0 {
++            return;
++        }
++        let mut scanned = 0;
++        while self.bytes > self.capacity && scanned < EVICT_SCAN && scanned < self.entries.len() {
++            let Some((stamp, key)) = self.lru.pop_first() else {
++                break;
++            };
++            scanned += 1;
++            let leased = self
++                .entries
++                .get(&key)
++                .is_some_and(|entry| Arc::strong_count(&entry.value) > 1);
++            if Some(key) == protect || leased {
++                // A live user holds it, or it is the entry just added: it
++                // stays, at the most-recently-used end, and the search goes on
++                // with the entries after it.
++                let now = self.next_stamp();
++                if let Some(entry) = self.entries.get_mut(&key) {
++                    debug_assert_eq!(entry.stamp, stamp);
++                    entry.stamp = now;
++                }
++                self.lru.insert(now, key);
++                continue;
++            }
++            let Some(entry) = self.remove(key) else {
++                continue;
++            };
++            self.bytes = self.bytes.saturating_sub(entry.bytes);
++            self.evictions += 1;
++            self.note_evicted(key);
++        }
++    }
++
++    fn note_evicted(&mut self, key: K) {
++        if self.evicted.len() >= EVICTED_MOST {
++            self.evicted.clear();
++        }
++        self.evicted.insert(key);
++    }
++}
++
++/// The translations kept in memory.
++static CACHE: Mutex<Option<Cache<Key, Translated>>> = Mutex::new(None);
++
++fn cache() -> std::sync::MutexGuard<'static, Option<Cache<Key, Translated>>> {
++    CACHE.lock().unwrap_or_else(|e| e.into_inner())
++}
++
++/// How a request for a translation was satisfied.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum How {
++    /// Found in the cache: no translation ran.
++    Found,
++    /// Another thread's attempt finished while this call waited for the
++    /// `making` lock.
++    Waited,
++    /// This call ran `make` (or attempted to and failed).
++    Made,
++}
++
++/// The translation for `key`, made by `make` if absent. One `make` runs at a
++/// time per `making` (a shader's variant), and never with the cache's lock
++/// held. Returns how the request was satisfied and, for [`How::Waited`] and
++/// [`How::Made`], the time it took; a [`How::Found`] hit takes no clock.
++pub(crate) fn get_or_make(
++    key: Key,
++    making: &Mutex<()>,
++    make: impl FnOnce() -> Option<(Arc<Translated>, u64)>,
++) -> (Option<Lease<Translated>>, How, Duration) {
++    get_or_make_in(&CACHE, capacity(), key, making, make)
++}
++
++fn get_or_make_in<K: Copy + Eq + Hash, V>(
++    cache: &Mutex<Option<Cache<K, V>>>,
++    capacity: u64,
++    key: K,
++    making: &Mutex<()>,
++    make: impl FnOnce() -> Option<(Arc<V>, u64)>,
++) -> (Option<Lease<V>>, How, Duration) {
++    let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
++    if let Some(value) = held.get_or_insert_with(|| Cache::new(capacity)).get(key) {
++        return (Some(value), How::Found, Duration::ZERO);
++    }
++    drop(held);
++    // The miss path: the clock starts here and covers the wait for another
++    // thread's translation and this one's make. A hit never reads the clock,
++    // so it cannot be counted as waiting for a translation.
++    let began = Instant::now();
++    // Single flight: another thread waits here rather than making the same
++    // translation beside this one.
++    let _making = making.lock().unwrap_or_else(|e| e.into_inner());
++    {
++        let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
++        let store = held.get_or_insert_with(|| Cache::new(capacity));
++        if let Some(value) = store.peek(key) {
++            // Made while this thread waited for the lock.
++            return (Some(value), How::Waited, began.elapsed());
++        }
++    }
++    let Some((value, bytes)) = make() else {
++        return (None, How::Made, began.elapsed());
++    };
++    let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
++    let store = held.get_or_insert_with(|| Cache::new(capacity));
++    (
++        Some(store.insert(key, value, bytes)),
++        How::Made,
++        began.elapsed(),
++    )
++}
++
++/// Lets go of unleased translations, oldest use first, up to `target` bytes
++/// (`0` for every unleased one), for a failed host commit. Only the cache's
++/// lock is taken; the translations removed are freed after it is let go.
++/// Returns the bytes let go; 0 when the cache is unbounded (the default, with
++/// `LARP_TRANSLATION_CACHE_MB` unset or `0`).
++pub(crate) fn reclaim_unleased(target: u64) -> u64 {
++    let (bytes, removed) = {
++        let mut cache = cache();
++        match cache.as_mut() {
++            Some(cache) => cache.reclaim_unleased(target),
++            None => (0, Vec::new()),
++        }
++    };
++    drop(removed);
++    bytes
++}
++
++/// What the cache holds now and has done since the start.
++pub(crate) fn stats() -> TranslationCacheStats {
++    let cache = cache();
++    match cache.as_ref() {
++        Some(cache) => cache.stats(),
++        None => TranslationCacheStats {
++            capacity_bytes: capacity(),
++            ..Default::default()
++        },
++    }
++}
++
++/// The cache's budget in bytes, from `LARP_TRANSLATION_CACHE_MB`. Unset or `0`
++/// is no budget (every translation is kept, as on main); a positive value is
++/// the bound in MiB. The bounded mode is opt-in and has not been measured in a
++/// game run yet.
++fn capacity() -> u64 {
++    static CAPACITY: OnceLock<u64> = OnceLock::new();
++    *CAPACITY.get_or_init(|| {
++        let value = std::env::var("LARP_TRANSLATION_CACHE_MB").ok();
++        let mb = mb_from(value.as_deref());
++        if mb == 0 {
++            tracing::info!(
++                budget_mb = "none",
++                "shader translations: no byte budget (LARP_TRANSLATION_CACHE_MB unset or 0); every translation made in the run is kept, as on main"
++            );
++        } else {
++            tracing::info!(
++                mb,
++                "shader translations: bounded in memory by LARP_TRANSLATION_CACHE_MB (opt-in, not measured in a game run yet); unleased translations are let go and made again when next needed"
++            );
++        }
++        mb.saturating_mul(1 << 20)
++    })
++}
++
++/// The megabyte count in `LARP_TRANSLATION_CACHE_MB`; junk keeps the unbounded
++/// default.
++fn mb_from(value: Option<&str>) -> u64 {
++    let Some(value) = value else {
++        return DEFAULT_MB;
++    };
++    match value.trim().parse::<u64>() {
++        Ok(mb) => mb,
++        Err(_) => {
++            tracing::warn!(
++                value,
++                default_mb = DEFAULT_MB,
++                "shader translations: LARP_TRANSLATION_CACHE_MB is not a megabyte count, the unbounded default is used"
++            );
++            DEFAULT_MB
++        }
++    }
++}
++
++#[cfg(test)]
++pub(crate) fn put_for_test(key: Key, value: Arc<Translated>, bytes: u64) -> Lease<Translated> {
++    let mut cache = cache();
++    cache
++        .get_or_insert_with(|| Cache::new(capacity()))
++        .insert(key, value, bytes)
++}
++
++#[cfg(test)]
++pub(crate) fn contains_for_test(key: Key) -> bool {
++    cache().as_ref().is_some_and(|cache| cache.contains(key))
++}
++
++#[cfg(test)]
++pub(crate) fn remove_for_test(key: Key) -> bool {
++    let mut cache = cache();
++    cache.as_mut().and_then(|cache| cache.remove(key)).is_some()
++}
++
++/// For `super::kept`: translations kept and their bytes. Leased entries are
++/// included: the budget bounds eviction of unleased ones, not live use.
++pub(crate) fn resident() -> (u64, u64) {
++    let cache = cache();
++    cache.as_ref().map_or((0, 0), |cache| {
++        (cache.entries.len() as u64, cache.bytes)
++    })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn value(byte: u8, bytes: usize) -> Arc<Vec<u8>> {
++        Arc::new(vec![byte; bytes])
++    }
++
++    #[test]
++    fn a_lease_held_while_another_thread_evicts_keeps_its_value() {
++        let cache = Arc::new(Mutex::new(Cache::new(100)));
++        let lease = cache
++            .lock()
++            .unwrap()
++            .insert(1u32, value(1, 60), 60);
++        let held_by_the_caller = lease.clone();
++        let evictor = {
++            let cache = Arc::clone(&cache);
++            std::thread::spawn(move || {
++                let mut cache = cache.lock().unwrap();
++                cache.insert(2, value(2, 60), 60);
++                cache.insert(3, value(3, 60), 60);
++                let (_, removed) = cache.reclaim_unleased(0);
++                drop(removed);
++            })
++        };
++        evictor.join().unwrap();
++        // The leased translation is still exactly what it was; it was never
++        // evicted, so no later request had to make it again.
++        assert_eq!(lease.len(), 60);
++        assert!(lease.iter().all(|&b| b == 1));
++        assert_eq!(held_by_the_caller.len(), 60);
++        let cache = cache.lock().unwrap();
++        assert!(cache.contains(1));
++        // The unleased entries were let go.
++        assert!(!cache.contains(2));
++        assert!(!cache.contains(3));
++    }
++
++    #[test]
++    fn an_unleased_entry_is_evicted_and_a_later_request_reloads_it() {
++        let mut cache = Cache::new(100);
++        let first = cache.insert(1u32, value(1, 60), 60);
++        drop(first);
++        let second = cache.insert(2u32, value(2, 60), 60);
++        assert!(!cache.contains(1), "the unleased oldest entry is evicted");
++        assert!(cache.contains(2));
++        drop(second);
++        // A later request misses (counted by `get`) and inserts again.
++        assert!(cache.get(1).is_none());
++        let reloaded = cache.insert(1u32, value(1, 60), 60);
++        assert_eq!(reloaded.len(), 60);
++        let stats = cache.stats();
++        assert_eq!(stats.reloads, 1);
++        assert_eq!(stats.misses, 1);
++        // 1 was evicted for 2, then 2 for the reloaded 1.
++        assert_eq!(stats.evictions, 2);
++    }
++
++    #[test]
++    fn a_permanent_cache_keeps_everything_and_reclaims_nothing() {
++        let mut cache = Cache::new(0);
++        let first = cache.insert(1u32, value(1, 64), 64);
++        let second = cache.insert(2u32, value(2, 64), 64);
++        assert!(cache.contains(1));
++        assert!(cache.contains(2));
++        assert_eq!(cache.reclaim_unleased(0).0, 0);
++        assert_eq!(cache.stats().evictions, 0);
++        drop((first, second));
++    }
++
++    #[test]
++    fn stats_count_entries_bytes_hits_misses_evictions_and_reloads() {
++        let mut cache = Cache::new(100);
++        let first = cache.get(1); // miss
++        assert!(first.is_none());
++        cache.insert(1u32, value(1, 40), 40);
++        assert!(cache.get(1).is_some()); // hit
++        assert!(cache.get(2).is_none()); // miss
++        cache.insert(2u32, value(2, 40), 40);
++        let stats = cache.stats();
++        assert_eq!(stats.entries, 2);
++        assert_eq!(stats.bytes, 80);
++        assert_eq!(stats.hits, 1);
++        assert_eq!(stats.misses, 2);
++    }
++
++    #[test]
++    fn a_live_lease_is_not_counted_as_evictable() {
++        let mut cache = Cache::new(1000);
++        let lease = cache.insert(1u32, value(1, 40), 40);
++        let _held = lease.clone();
++        assert_eq!(cache.reclaim_unleased(0).0, 0);
++        assert!(cache.contains(1));
++    }
++
++    #[test]
++    fn the_budget_is_read_from_megabytes() {
++        assert_eq!(mb_from(None), 0, "unset is unbounded, as on main");
++        assert_eq!(mb_from(Some("0")), 0, "0 is unbounded too");
++        assert_eq!(mb_from(Some(" 128 ")), 128);
++        assert_eq!(
++            mb_from(Some("not a number")),
++            0,
++            "junk keeps the unbounded default"
++        );
++    }
++
++    #[test]
++    fn the_unbounded_default_keeps_translations_past_the_old_512_mib_cap() {
++        for setting in [None, Some("0")] {
++            let budget = mb_from(setting).saturating_mul(1 << 20);
++            assert_eq!(budget, 0, "unset and 0 both mean no budget");
++            let mut cache = Cache::new(budget);
++            // 600 MiB is past the old 512 MiB default threshold; both stay
++            // because an unbounded cache never evicts.
++            let first = cache.insert(1u32, value(1, 1), 300 << 20);
++            let second = cache.insert(2u32, value(2, 1), 300 << 20);
++            assert!(cache.contains(1));
++            assert!(cache.contains(2));
++            let stats = cache.stats();
++            assert_eq!(stats.bytes, 600 << 20);
++            assert_eq!(stats.evictions, 0);
++            assert_eq!(stats.reloads, 0);
++            drop((first, second));
++        }
++    }
++
++    #[test]
++    fn a_positive_megabyte_budget_evicts_and_a_later_request_reloads() {
++        let budget = mb_from(Some("1")).saturating_mul(1 << 20);
++        let mut cache = Cache::new(budget);
++        let mib = 1u64 << 20;
++        let first = cache.insert(1u32, value(1, 1), mib);
++        drop(first);
++        let second = cache.insert(2u32, value(2, 1), mib);
++        assert!(!cache.contains(1), "the unleased oldest is evicted");
++        assert!(cache.contains(2));
++        drop(second);
++        assert!(cache.get(1).is_none(), "it was evicted, so this is a miss");
++        cache.insert(1u32, value(1, 1), mib);
++        let stats = cache.stats();
++        assert_eq!(stats.reloads, 1);
++        assert_eq!(stats.evictions, 2);
++    }
++
++    #[test]
++    fn insert_eviction_and_reclaim_keep_a_held_lease() {
++        let cache = Arc::new(Mutex::new(Cache::new(80)));
++        let lease = cache.lock().unwrap().insert(1u32, value(1, 40), 40);
++        let worker = {
++            let cache = Arc::clone(&cache);
++            std::thread::spawn(move || {
++                for n in 0..100u32 {
++                    let mut cache = cache.lock().unwrap();
++                    let key = 100 + n;
++                    let just_made = cache.insert(key, value((n % 255) as u8, 40), 40);
++                    drop(just_made);
++                    let (_, removed) = cache.reclaim_unleased(0);
++                    drop(removed);
++                }
++            })
++        };
++        worker.join().unwrap();
++        // Insertion, budget eviction and reclaim all took the same lock; the
++        // lease holder's value is still valid and still cached.
++        assert_eq!(lease.len(), 40);
++        assert!(lease.iter().all(|&b| b == 1));
++        assert!(cache.lock().unwrap().contains(1));
++    }
++
++    #[test]
++    fn reclaim_takes_the_oldest_unleased_entries_first() {
++        let mut cache = Cache::new(1000);
++        for (key, byte) in [(1u32, 1), (2, 2), (3, 3)] {
++            let lease = cache.insert(key, value(byte, 40), 40);
++            drop(lease);
++        }
++        let (bytes, removed) = cache.reclaim_unleased(40);
++        drop(removed);
++        assert_eq!(bytes, 40);
++        assert!(!cache.contains(1), "the oldest is let go first");
++        assert!(cache.contains(2));
++        assert!(cache.contains(3));
++    }
++
++    fn translation(byte: u8) -> Arc<Translated> {
++        Arc::new(Translated {
++            host: larp_shader::emit::HostShader {
++                stage: larp_shader::HwStage::Ps,
++                dxil: vec![byte; 8],
++                user_data: Vec::new(),
++                samplers: Vec::new(),
++                static_samplers: Vec::new(),
++                root_cbvs: Vec::new(),
++                root_srvs: Vec::new(),
++                root_uavs: Vec::new(),
++                root_indexed_views: Vec::new(),
++                half_views: Vec::new(),
++                half_accesses: 0,
++                lds_meetings: [0; 2],
++                constant_reads: Vec::new(),
++                slot_views: Vec::new(),
++            },
++            used: Vec::new(),
++            stores: false,
++            stores_by_address: false,
++            stores_images: false,
++            threads: None,
++            replaced: false,
++        })
++    }
++
++    #[test]
++    fn a_translation_lease_keeps_its_dxil_even_after_eviction_pressure() {
++        let mut cache = Cache::new(100);
++        let key = Key {
++            shader: [7; 32],
++            variant: Variant::Base,
++        };
++        let lease = cache.insert(key, translation(7), 8);
++        // Other translations fill the cache; the leased one cannot go.
++        for byte in 1..=4 {
++            let other = Key {
++                shader: [byte; 32],
++                variant: Variant::Base,
++            };
++            let held = cache.insert(other, translation(byte), 40);
++            drop(held);
++        }
++        let (_, removed) = cache.reclaim_unleased(0);
++        drop(removed);
++        assert!(cache.contains(key));
++        assert_eq!(lease.host.dxil, vec![7; 8]);
++    }
++
++    #[test]
++    fn concurrent_requests_of_a_key_make_one_translation() {
++        use std::sync::Barrier;
++        use std::sync::atomic::{AtomicU64, Ordering};
++
++        let cache = Arc::new(Mutex::new(None::<Cache<u32, usize>>));
++        let making = Arc::new(Mutex::new(()));
++        let made = Arc::new(AtomicU64::new(0));
++        let start = Arc::new(Barrier::new(2));
++        let mut threads = Vec::new();
++        for byte in [1usize, 2] {
++            let cache = Arc::clone(&cache);
++            let making = Arc::clone(&making);
++            let made = Arc::clone(&made);
++            let start = Arc::clone(&start);
++            threads.push(std::thread::spawn(move || {
++                start.wait();
++                let (lease, how, _) = get_or_make_in(&cache, 100, 1u32, &making, || {
++                    made.fetch_add(1, Ordering::SeqCst);
++                    std::thread::sleep(std::time::Duration::from_millis(20));
++                    Some((Arc::new(byte), 8))
++                });
++                (lease.expect("made or found"), how)
++            }));
++        }
++        let results: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
++        assert_eq!(made.load(Ordering::SeqCst), 1, "only one make runs");
++        assert_eq!(
++            results.iter().filter(|(_, how)| *how == How::Made).count(),
++            1
++        );
++        assert_eq!(
++            results.iter().filter(|(_, how)| *how == How::Waited).count(),
++            1,
++            "the other call waited and found the made value"
++        );
++        assert_eq!(*results[0].0, *results[1].0, "both callers see the made value");
++    }
++
++    #[test]
++    fn a_cache_hit_is_found_takes_no_clock_and_makes_nothing() {
++        use std::sync::atomic::{AtomicU64, Ordering};
++
++        let cache = Arc::new(Mutex::new(None::<Cache<Key, Translated>>));
++        let making = Mutex::new(());
++        let key = Key {
++            shader: [3; 32],
++            variant: Variant::Base,
++        };
++        let made = AtomicU64::new(0);
++        fn make(made: &AtomicU64) -> Option<(Arc<Translated>, u64)> {
++            made.fetch_add(1, Ordering::SeqCst);
++            Some((translation(3), 8))
++        }
++        let (first, how, _) = get_or_make_in(&cache, 100, key, &making, || make(&made));
++        assert_eq!(how, How::Made);
++        assert_eq!(made.load(Ordering::SeqCst), 1);
++        drop(first);
++        let (again, how, elapsed) = get_or_make_in(&cache, 100, key, &making, || make(&made));
++        assert_eq!(how, How::Found);
++        assert_eq!(elapsed, Duration::ZERO, "a hit takes no clock");
++        assert_eq!(made.load(Ordering::SeqCst), 1, "a hit makes nothing");
++        assert!(again.is_some());
++    }
++
++    #[test]
++    fn a_translation_made_again_after_eviction_has_the_same_dxil() {
++        // The blob a pipeline is found by is named from its translation's
++        // host code (`blobs::name`): a translation let go and made again must
++        // give exactly the same bytes, or a remade pipeline would miss it.
++        let cache = Arc::new(Mutex::new(None::<Cache<Key, Translated>>));
++        let making = Mutex::new(());
++        let key = Key {
++            shader: [5; 32],
++            variant: Variant::Base,
++        };
++        let (first, how, _) = get_or_make_in(&cache, 100, key, &making, || Some((translation(5), 8)));
++        assert_eq!(how, How::Made);
++        let first = first.expect("made");
++        let dxil = first.host.dxil.clone();
++        drop(first);
++        let (_, removed) = {
++            let mut held = cache.lock().unwrap();
++            held.as_mut().expect("cache").reclaim_unleased(0)
++        };
++        drop(removed);
++        let (again, how, _) = get_or_make_in(&cache, 100, key, &making, || Some((translation(5), 8)));
++        assert_eq!(how, How::Made, "it had been let go, so this is a remake");
++        assert_eq!(again.expect("remade").host.dxil, dxil);
++    }
++}
+diff --git a/crates/larp-gpu/src/reclaim.rs b/crates/larp-gpu/src/reclaim.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..e89854e04639d5217218a51b8299a3062501fe07
+--- /dev/null
++++ b/crates/larp-gpu/src/reclaim.rs
+@@ -0,0 +1,193 @@
++//! Memory the layer can make again, let go when the host cannot commit more.
++//!
++//! [`retry_commit_limit`] runs an allocation attempt; on
++//! `ERROR_COMMITMENT_LIMIT` it takes [`reclaim_commit`]'s small, synchronous
++//! rung and retries exactly once. If nothing is evictable it returns the first
++//! failure without retrying. A second failure is returned as it is: there is
++//! no loop.
++//!
++//! The synchronous rung is the translation cache
++//! (`crate::pipeline::reclaim_translations`): unleased translations, oldest
++//! first, up to the bytes the allocation asked for. It only takes the
++//! translation cache's mutex, never translates, and never drops a COM object.
++//! The larger stores (host copies of title-memory windows and idle upload
++//! arenas) are asked for here, but trimmed by the periodic sweep
++//! (`crate::host::reclaim_soon`), where their locks and COM releases are safe.
++//!
++//! Locks: called from `larp-hle`'s `xmem` while its physical-pages table is
++//! held. This module takes only the translation cache's mutex, which never
++//! takes `xmem`'s table (nor `SHADERS`, `QUEUE`, `DONE` or `making`), so the
++//! order is `xmem` -> translation cache and never the reverse.
++//!
++//! Only the Windows `VirtualAlloc`/`VirtualAlloc2` paths use this retry:
++//! they set `ERROR_COMMITMENT_LIMIT` in the thread's last-error. Rust's
++//! `alloc_zeroed` does not document or guarantee that, so `resource`'s own
++//! contiguous allocator deliberately does not retry (a stale last-error
++//! could evict translations for an unrelated OOM).
++
++use std::io::Error;
++
++/// Reclaims what can be let go at once, up to `target` bytes, and asks the
++/// next sweep for the larger stores. Returns the bytes reclaimed now. Called
++/// by [`retry_commit_limit`], and safe to call directly.
++pub fn reclaim_commit(target: u64) -> u64 {
++    let translations = crate::pipeline::reclaim_translations(target);
++    // The window copies and upload arenas are trimmed by the periodic sweep:
++    // their locks and COM releases do not belong in a commit-failure path.
++    crate::host::reclaim_soon();
++    if translations > 0 {
++        tracing::info!(
++            translations_mib = translations >> 20,
++            target_mib = target >> 20,
++            "commit limit: reclaimed unleased translations; other reclaimable memory is trimmed at the next sweep"
++        );
++    } else {
++        tracing::warn!(
++            target_mib = target >> 20,
++            "commit limit: no unleased translation to reclaim; other reclaimable memory is trimmed at the next sweep"
++        );
++    }
++    translations
++}
++
++/// The result of an attempt that may have needed a reclaim.
++#[derive(Debug)]
++pub struct CommitRetry<T> {
++    /// The attempt's last result.
++    pub result: std::io::Result<T>,
++    /// The bytes [`reclaim_commit`] (or the caller's reclaim) reported.
++    pub reclaimed: u64,
++    /// Whether a second attempt was made.
++    pub tried_again: bool,
++}
++
++/// Runs `attempt`. On `ERROR_COMMITMENT_LIMIT`, runs `reclaim`; if it
++/// reclaimed anything, runs `attempt` exactly once more. Any other failure,
++/// or a reclaim that found nothing evictable, returns the first result. The
++/// host's error is read from `std::io::Error::last_os_error` immediately after
++/// the failing call, as Windows sets it.
++pub fn retry_commit_limit<T>(
++    mut attempt: impl FnMut() -> std::io::Result<T>,
++    mut reclaim: impl FnMut() -> u64,
++) -> CommitRetry<T> {
++    let first = match attempt() {
++        Ok(value) => {
++            return CommitRetry {
++                result: Ok(value),
++                reclaimed: 0,
++                tried_again: false,
++            };
++        }
++        Err(error) if !commit_limit(&error) => {
++            return CommitRetry {
++                result: Err(error),
++                reclaimed: 0,
++                tried_again: false,
++            };
++        }
++        Err(error) => error,
++    };
++    let reclaimed = reclaim();
++    if reclaimed == 0 {
++        // Nothing was evictable: the failure stands, as the guidance says.
++        return CommitRetry {
++            result: Err(first),
++            reclaimed: 0,
++            tried_again: false,
++        };
++    }
++    CommitRetry {
++        result: attempt(),
++        reclaimed,
++        tried_again: true,
++    }
++}
++
++/// Whether `error` is the host refusing commit (the paging file is too small
++/// for the request).
++fn commit_limit(error: &Error) -> bool {
++    error.raw_os_error()
++        == Some(windows_sys::Win32::Foundation::ERROR_COMMITMENT_LIMIT as i32)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::cell::Cell;
++
++    fn commit_limit_error() -> Error {
++        Error::from_raw_os_error(windows_sys::Win32::Foundation::ERROR_COMMITMENT_LIMIT as i32)
++    }
++
++    #[test]
++    fn a_commit_limit_failure_reclaims_once_and_retries() {
++        let attempts = Cell::new(0);
++        let reclaims = Cell::new(0);
++        let outcome = retry_commit_limit(
++            || {
++                attempts.set(attempts.get() + 1);
++                if attempts.get() == 1 {
++                    Err(commit_limit_error())
++                } else {
++                    Ok(7u32)
++                }
++            },
++            || {
++                reclaims.set(reclaims.get() + 1);
++                1234
++            },
++        );
++        assert!(outcome.tried_again);
++        assert_eq!(outcome.reclaimed, 1234);
++        assert_eq!(outcome.result.unwrap(), 7);
++        assert_eq!(attempts.get(), 2);
++        assert_eq!(reclaims.get(), 1);
++    }
++
++    #[test]
++    fn a_repeated_commit_limit_failure_is_returned_without_looping() {
++        let attempts = Cell::new(0);
++        let outcome = retry_commit_limit(
++            || {
++                attempts.set(attempts.get() + 1);
++                Err::<(), _>(commit_limit_error())
++            },
++            || 4096,
++        );
++        assert!(outcome.tried_again);
++        assert_eq!(outcome.reclaimed, 4096);
++        assert!(outcome.result.is_err());
++        assert_eq!(attempts.get(), 2, "the attempt is made exactly twice");
++    }
++
++    #[test]
++    fn nothing_evictable_returns_the_first_failure_without_retrying() {
++        let attempts = Cell::new(0);
++        let outcome = retry_commit_limit(
++            || {
++                attempts.set(attempts.get() + 1);
++                Err::<(), _>(commit_limit_error())
++            },
++            || 0,
++        );
++        assert!(!outcome.tried_again);
++        assert_eq!(outcome.reclaimed, 0);
++        assert_eq!(attempts.get(), 1);
++        assert!(outcome.result.is_err());
++    }
++
++    #[test]
++    fn another_error_is_not_retried_or_reclaimed() {
++        let attempts = Cell::new(0);
++        let outcome = retry_commit_limit(
++            || {
++                attempts.set(attempts.get() + 1);
++                Err::<(), _>(Error::from_raw_os_error(5))
++            },
++            || panic!("only a commit-limit failure reclaims"),
++        );
++        assert!(!outcome.tried_again);
++        assert_eq!(attempts.get(), 1);
++        assert!(outcome.result.is_err());
++    }
++}
+diff --git a/crates/larp-gpu/src/resource.rs b/crates/larp-gpu/src/resource.rs
+index 691b58ce5ba5636c73746c75a4a8493a47787ce7..1e5ce7031927562913fbfc50e2f6b740a43c2ec6 100644
+--- a/crates/larp-gpu/src/resource.rs
++++ b/crates/larp-gpu/src/resource.rs
+@@ -999,6 +999,11 @@ impl Memory {
+             .filter(|&(size, _)| size > 0)
+             .and_then(|(size, align)| Layout::from_size_align(size, align).ok())
+             .ok_or(E_INVALIDARG)?;
++        // No commit-limit retry here: Rust's allocator does not reliably set
++        // the thread's last-error on failure, so `last_os_error` could name a
++        // stale `ERROR_COMMITMENT_LIMIT` and this would evict translations for
++        // an unrelated OOM. The retries are on the Windows `VirtualAlloc`
++        // paths in `xmem` (`crate::reclaim`), where last-error is reliable.
+         // SAFETY: the size is non-zero.
+         let ptr = NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or(E_OUTOFMEMORY)?;
+         // The big ones are named in the log: the memory line counts our own
+diff --git a/crates/larp-gpu/src/shadow.rs b/crates/larp-gpu/src/shadow.rs
+index 26e7888187abba643cd156b07bf54f66ddc78891..27ee73ee0969f12efe8be54fdc562c79419f1578 100644
+--- a/crates/larp-gpu/src/shadow.rs
++++ b/crates/larp-gpu/src/shadow.rs
+@@ -1596,13 +1596,28 @@ pub(crate) fn window_use() -> [u64; 7] {
+ /// The next read of that memory makes a new copy and copies the window
+ /// again. Called before a submission starts, by the thread that submits.
+ pub(crate) fn let_go_idle() {
++    let _ = let_go(false);
++}
++
++/// [`let_go_idle`] whatever the idle wait, for a failed host commit: a copy
++/// only its table holds, and that nothing reads, is let go at once.
++/// Returns the bytes let go (queued for release once the submissions in
++/// flight finish, as [`let_go_idle`]'s are).
++pub(crate) fn reclaim_unheld() -> u64 {
++    let (_, bytes) = let_go(true);
++    bytes
++}
++
++/// [`let_go_idle`] with `force` skipping the idle wait. Returns how many
++/// windows went and their bytes.
++fn let_go(force: bool) -> (u64, u64) {
+     const IDLE_FRAMES: u64 = 4;
+     let gone: Vec<Arc<Shadow>> = {
+         // Held from the look to the removal: `loose` hands a copy out
+         // under the same lock, so none is handed out in between.
+         let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+         if map.is_empty() {
+-            return;
++            return (0, 0);
+         }
+         let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+         // With the card's memory at its target, a window whose copy is in
+@@ -1617,15 +1632,16 @@ pub(crate) fn let_go_idle() {
+                 let limit_ms = if s.mapped || s.card.is_some() { vram_idle_ms } else { idle_ms };
+                 !s.owned
+                     && Arc::strong_count(s) == 1
+-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), limit_ms, IDLE_FRAMES)
++                    && (force || crate::host::long_ago(s.used.load(Ordering::Relaxed), limit_ms, IDLE_FRAMES))
+                     && crate::host::references(&s.buffer) == 1
+             })
+             .map(|(key, _)| *key)
+             .collect();
+         idle.into_iter().filter_map(|key| map.remove(&key)).collect()
+     };
+-    if !gone.is_empty() {
+-        let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
++    let went = gone.len() as u64;
++    let bytes = gone.iter().map(|s| s.len).sum::<u64>();
++    if went > 0 {
+         crate::host::trail(|| {
+             format!("sweep: {went} host copies of windows of title memory let go ({} KiB), held by no list and no slot", bytes >> 10)
+         });
+@@ -1637,6 +1653,7 @@ pub(crate) fn let_go_idle() {
+         // in-flight submissions complete (never blocks the submit thread).
+         crate::host::retire_release(shadow.len as usize, shadow);
+     }
++    (went, bytes)
+ }
+ 
+ /// Of windows outside buffers, each given as its copy (the `Arc`'s
+@@ -3828,6 +3845,20 @@ pub(crate) fn trim_uploads(finished: u64, now: u64) {
+     }
+ }
+ 
++/// Lets go of every upload arena whose last submission has finished, for a
++/// failed host commit, whatever the idle wait. Returns the bytes released.
++pub(crate) fn reclaim_uploads(finished: u64) -> u64 {
++    let (released, bytes) = match OWNED_SENDS.try_lock() {
++        Ok(mut sends) => sends.staging.reclaim(finished),
++        Err(_) => return 0,
++    };
++    if !released.is_empty() {
++        tracing::debug!(arenas = released.len(), "buffer objects: released upload arenas for a failed commit");
++    }
++    drop(released);
++    bytes
++}
++
+ /// Whether [`OWNED_SENDS`] may hold any (asked at every submission).
+ static OWNED_WAITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+ 
+diff --git a/crates/larp-gpu/src/staging.rs b/crates/larp-gpu/src/staging.rs
+index 1b5cdbe0c74d42e14d1d5af37496a8c9e2d2c227..f33fdeb179266344259e22c1b1674e24637c3d51 100644
+--- a/crates/larp-gpu/src/staging.rs
++++ b/crates/larp-gpu/src/staging.rs
+@@ -212,6 +212,22 @@ impl Staging {
+         }
+         released
+     }
++
++    /// Takes every spare arena whose last submission has finished, whatever
++    /// the idle wait: for a failed host commit. Keep the current arena for
++    /// the next cut. The caller drops the returned buffers outside its lock
++    /// and adds the bytes of the arenas taken.
++    pub(crate) fn reclaim(&mut self, finished: u64) -> (Vec<ID3D12Resource>, u64) {
++        let mut released = Vec::new();
++        let mut bytes = 0;
++        for (i, slot) in self.arenas.iter_mut().enumerate() {
++            if Some(i) != self.current && slot.as_ref().is_some_and(|a| a.usage.reusable(finished)) {
++                released.push(slot.take().unwrap().buffer);
++                bytes += ARENA;
++            }
++        }
++        (released, bytes)
++    }
+ }
+ 
+ /// Upload memory a [`Staging::cut`] wants made: an arena, or a buffer of
+diff --git a/crates/larp-hle/src/modules/xmem.rs b/crates/larp-hle/src/modules/xmem.rs
+index 0205e5124c5817cba888bb9e0da3201000a38382..bd4f804c3bd114a99dbffd406c9a009921f1a6a9 100644
+--- a/crates/larp-hle/src/modules/xmem.rs
++++ b/crates/larp-hle/src/modules/xmem.rs
+@@ -414,53 +414,93 @@ pub extern "system" fn XMemVirtualAlloc(
+     }
+     // SAFETY: the title's own arguments, cleaned of console bits; the
+     // parameter points at `requirements`, which outlives the call.
+-    let mut at = unsafe {
+-        VirtualAlloc2(
+-            GetCurrentProcess(),
+-            base,
+-            size,
+-            kind,
+-            protect,
+-            if constrained {
+-                &mut parameter
+-            } else {
+-                std::ptr::null_mut()
+-            },
+-            constrained.into(),
+-        )
+-    };
+-    if at.is_null() && constrained && flags & ADDRESS_32BIT != 0 && release_low4g_cushion() {
+-        // SAFETY: same arguments, retrying into the freshly freed low-4GiB cushion.
+-        at = unsafe {
++    let mut allocate = || -> Result<*mut c_void, std::io::Error> {
++        let at = unsafe {
+             VirtualAlloc2(
+                 GetCurrentProcess(),
+                 base,
+                 size,
+                 kind,
+                 protect,
+-                &mut parameter,
+-                1,
++                if constrained {
++                    &mut parameter
++                } else {
++                    std::ptr::null_mut()
++                },
++                constrained.into(),
+             )
+         };
+-    }
+-    if at.is_null() {
++        if !at.is_null() {
++            return Ok(at);
++        }
+         let error = std::io::Error::last_os_error();
+-        tracing::warn!(
+-            base = format_args!("{base:p}"),
+-            size,
+-            size_mb = size / MIB,
+-            asked_kind = format_args!("{asked_kind:#x}"),
+-            kind = format_args!("{kind:#x}"),
+-            flags = format_args!("{flags:#x}"),
+-            lowest = format_args!("{lowest:#x}"),
+-            highest = format_args!("{highest:#x}"),
+-            %error,
+-            "XMemVirtualAlloc: failed"
+-        );
+-        if base.is_null() && flags & ADDRESS_32BIT != 0 {
+-            log_low4g_map();
++        if constrained && flags & ADDRESS_32BIT != 0 && release_low4g_cushion() {
++            // SAFETY: same arguments, retrying into the freshly freed low-4GiB cushion.
++            let at = unsafe {
++                VirtualAlloc2(
++                    GetCurrentProcess(),
++                    base,
++                    size,
++                    kind,
++                    protect,
++                    &mut parameter,
++                    1,
++                )
++            };
++            if !at.is_null() {
++                return Ok(at);
++            }
++            return Err(std::io::Error::last_os_error());
++        }
++        Err(error)
++    };
++    // Only a commit charges the page file; a reservation that failed for want
++    // of commit does not, and must not evict translations for nothing.
++    let may_commit = kind & MEM_COMMIT != 0;
++    let retry = larp_gpu::retry_commit_limit(&mut allocate, || {
++        if may_commit {
++            larp_gpu::reclaim_commit(size as u64)
++        } else {
++            0
++        }
++    });
++    if retry.tried_again {
++        match &retry.result {
++            Ok(_) => tracing::info!(
++                reclaimed_mib = retry.reclaimed >> 20,
++                size,
++                "XMemVirtualAlloc: commit limit reached; reclaimed memory and retried"
++            ),
++            Err(error) => tracing::warn!(
++                reclaimed_mib = retry.reclaimed >> 20,
++                size,
++                %error,
++                "XMemVirtualAlloc: commit limit reached; reclaiming did not free enough, retried and failed"
++            ),
+         }
+-    } else if base.is_null() {
++    }
++    let at = match retry.result {
++        Ok(at) => at,
++        Err(error) => {
++            tracing::warn!(
++                base = format_args!("{base:p}"),
++                size,
++                size_mb = size / MIB,
++                asked_kind = format_args!("{asked_kind:#x}"),
++                kind = format_args!("{kind:#x}"),
++                flags = format_args!("{flags:#x}"),
++                lowest = format_args!("{lowest:#x}"),
++                highest = format_args!("{highest:#x}"),
++                %error,
++                "XMemVirtualAlloc: failed"
++            );
++            if base.is_null() && flags & ADDRESS_32BIT != 0 {
++                log_low4g_map();
++            }
++            std::ptr::null_mut()
++        }
++    };
++    if !at.is_null() && base.is_null() {
+         tracing::debug!(
+             size,
+             kind = format_args!("{kind:#x}"),
+@@ -1603,26 +1643,52 @@ fn commit(base: usize, len: usize, slice: &Slice) -> bool {
+     if pages.clone().all(|i| committed[i / 64].load(Acquire) >> (i % 64) & 1 != 0) {
+         return true;
+     }
+-    // SAFETY: `[base, base + len)` is a view of a reserved section.
+-    if !unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
+-        for i in pages {
+-            committed[i / 64].fetch_or(1 << (i % 64), Release);
++    let mut allocate = || {
++        // SAFETY: `[base, base + len)` is a view of a reserved section.
++        if unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
++            Err(std::io::Error::last_os_error())
++        } else {
++            Ok(())
++        }
++    };
++    let retry = larp_gpu::retry_commit_limit(&mut allocate, || larp_gpu::reclaim_commit(len as u64));
++    if retry.tried_again {
++        match &retry.result {
++            Ok(()) => tracing::info!(
++                reclaimed_mib = retry.reclaimed >> 20,
++                len,
++                "physical pages: commit limit reached; reclaimed memory and retried, committed"
++            ),
++            Err(error) => tracing::warn!(
++                reclaimed_mib = retry.reclaimed >> 20,
++                len,
++                %error,
++                "physical pages: commit limit reached; reclaiming did not free enough, retried and failed"
++            ),
+         }
+-        return true;
+     }
+-    let error = std::io::Error::last_os_error();
+-    if error.raw_os_error() == Some(ERROR_COMMITMENT_LIMIT as i32) {
+-        let mut info = PERFORMANCE_INFORMATION {
+-            cb: size_of::<PERFORMANCE_INFORMATION>() as u32,
+-            ..Default::default()
+-        };
+-        // SAFETY: the buffer and size describe a writable PERFORMANCE_INFORMATION.
+-        let queried = unsafe { K32GetPerformanceInfo(&mut info, info.cb) } != 0;
+-        larp_loader::log_crash(&commit_limit_message(len, &error, queried.then_some(&info)));
+-    } else {
+-        tracing::warn!(len, %error, "physical pages: committing failed");
++    match retry.result {
++        Ok(()) => {
++            for i in pages {
++                committed[i / 64].fetch_or(1 << (i % 64), Release);
++            }
++            true
++        }
++        Err(error) => {
++            if error.raw_os_error() == Some(ERROR_COMMITMENT_LIMIT as i32) {
++                let mut info = PERFORMANCE_INFORMATION {
++                    cb: size_of::<PERFORMANCE_INFORMATION>() as u32,
++                    ..Default::default()
++                };
++                // SAFETY: the buffer and size describe a writable PERFORMANCE_INFORMATION.
++                let queried = unsafe { K32GetPerformanceInfo(&mut info, info.cb) } != 0;
++                larp_loader::log_crash(&commit_limit_message(len, &error, queried.then_some(&info)));
++            } else {
++                tracing::warn!(len, %error, "physical pages: committing failed");
++            }
++            false
++        }
+     }
+-    false
+ }
+ 
+ fn commit_limit_message(
+diff --git a/docs/environment-variables.md b/docs/environment-variables.md
+index 835376680428c42fbdf6b4e57284ff9212f7be62..dffe7f3e3cd09125e95d3ed9376542f90c3a6b71 100644
+--- a/docs/environment-variables.md
++++ b/docs/environment-variables.md
+@@ -119,7 +119,8 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
+ | `LARP_QUAD_VARIANT_WAIT` | `1` | off | A draw waits for its quad mask variant being made, as before. Off: drawn with its base pipeline until the workers have made it (a few frames, the first time), instead of the title's thread making it (up to seconds). |
+ | `LARP_KEEP_WORLD_LOAD` | `0`, `1` | `0` (off) | Opt-in. `1` keeps the pipelines the title creates during its world's load (after the menu's hold, before its render phases are built). Without it, one nothing has asked for yet is made and released, or skipped, and the world's first frames make it again at its draws (139 in the first second of one run, a 1.6 s frame at world entry). Only while larp's detour of the title's render-phase build is placed (it closes the window); the window also closes 10 minutes after the hold. At most 256 are kept, and none once Windows commit headroom falls below 4 GiB (the floor that also pauses `LARP_KEEP_DRAWN_PIPELINES` and the quad mask variants' retention). |
+ | `LARP_KEEP_DRAWN_PIPELINES` | `0`, `off`, `false`, `no` to disable | `1` (on) | Keeps only the graphics pipelines that actual draws asked for in earlier runs (`drawn-pipelines.txt`) resident in RAM at startup to eliminate first-use hitches without requiring 64 GB RAM. Automatically pauses retention if Windows commit headroom falls below 4 GiB, and is disabled during `LARP_PRELOAD=1` runs. |
+-| `LARP_KEEP_GRAPHICS_PIPELINES` | `0`, `1` | `0` (off) | Keeps warmed graphics pipelines in system RAM to reduce first-use hitches. Enable only with **64 GB or more of installed system RAM** and sufficient Windows commit headroom. The page file and memory committed by other processes affect that headroom. The log reports current commit and the limit at startup, warns below 64 GiB of startup headroom, and checks every 30 seconds for headroom below 8 GiB during play. Set `keep_graphics_pipelines = on` under `[layer]` in `data\<title id>\settings.ini` for a persistent setting. The environment variable takes precedence when set. Restart to apply. |
++| `LARP_KEEP_GRAPHICS_PIPELINES` | `0`, `1` | `0` (off) | Keeps warmed graphics pipelines in system RAM to reduce first-use hitches. Enable only with **64 GB or more of installed system RAM** and sufficient Windows commit headroom. The page file and memory committed by other processes affect that headroom. The log reports current commit and the limit at startup, warns below 16 GiB of startup headroom, and checks every 30 seconds for headroom below 8 GiB during play. Set `keep_graphics_pipelines = on` under `[layer]` in `data\<title id>\settings.ini` for a persistent setting. The environment variable takes precedence when set. Restart to apply. |
++| `LARP_TRANSLATION_CACHE_MB` | `<MiB>`, `0` | unset (`0`: no budget) | Opt-in in-memory budget for translated shaders. Unset or `0` keeps every translation made in the run, as on main. A positive value bounds the cache: a translation no live host pipeline (or other user) leases is let go, oldest first, and made again when next needed (usually from the disk shader cache). Live host pipelines hold a lease and are never evicted. Shader containers themselves stay for the run in this build. The bounded mode has not been measured in a game run yet, so it is not the default. Junk reads as the unbounded default. Promotion gate: keep the opt-in mode for one release cycle; retain it only if a same-scene A/B shows a material peak-commit reduction without a meaningful first-draw p95/p99 or reload regression, otherwise remove the switch and the bounded mode. |
+ | `LARP_LANGUAGE` | `auto`, `en`, `de`, `fr`, `es`, `pl`, `pt-BR`, `ru`, `tr`, `zh-CN`, `zh-TW` | `auto` (OS UI) | UI/overlay/CLI language (also switchable live in the `F10` menu or via `--lang`). |
+ | `LARP_LOG` | `<filter>` (e.g. `larp_loader=trace,info`) | unset (`info` in release builds; `info,larp=debug` in diagnostics builds) | Tracing log filter for `play.log`; falls back to `RUST_LOG` when unset. In a release build the filter is capped at info level however it is set. |
+ | `LARP_DSTORAGE_WORKERS` | `<1..64>` (clamped) | logical processors (`available_parallelism()`, 4 if undetermined), capped by installed memory (`4` up to 16 GiB, `6` up to 24 GiB, `12` up to 32 GiB, `16` up to 64 GiB, `24` above, `8` if unknown) | Worker thread count for DirectStorage decompression (unset default shares RAM safely alongside concurrent pipeline compilation and staging buffers; explicit values are not RAM-capped). |
+diff --git a/docs/faq.md b/docs/faq.md
+index 35e606ebdd2ad48d3f33c72ee6db33d5440025b3..4221d0afbe6f8c64524129b8429ce6b896b070a9 100644
+--- a/docs/faq.md
++++ b/docs/faq.md
+@@ -9,7 +9,7 @@ Console titles expect a 16 GB **Unified Memory Architecture (UMA)** where CPU an
+ 1. **Direct Graphics Heap Feed (`heapfeed.rs`):** Feeds the title's graphics heap (`0x10340000+0xae00000`) into a single GPU buffer over the async copy queue at title announcements — no page guards, no byte-by-byte CPU diffing, and no readbacks.
+ 2. **D3D12 Tiled / Reserved Resources (`sparse.rs`):** Ray-tracing acceleration structures (BVH), triangle position pools, and streamed geometry use hardware tiled resources (`Tier 2+`), mapping physical VRAM tiles only where used.
+ 3. **Pooled Placed Textures (`texheap.rs`):** Cuts textures from 64 MB `D3D12MemAlloc` heaps within your GPU's VRAM budget.
+-4. **Disk-Backed PSO Release + Hot Drawn-Pipeline Residency (`pipeline/make.rs`):** Unasked graphics pipelines are compiled once to disk blobs and immediately freed from host RAM — saving **~11.7 GB of system RAM** compared to keeping all ~95,000 PSOs resident. Since **v1.1.11**, `larp` records only the graphics pipelines actual draws use (`drawn-pipelines.txt`) and keeps that hot subset resident from your 2nd launch onward (with an automatic 4 GiB Windows commit-headroom guard for 16–32 GB PCs; opt-out via `LARP_KEEP_DRAWN_PIPELINES=0`).
++4. **Disk-Backed PSO Release + Hot Drawn-Pipeline Residency (`pipeline/make.rs`):** Unasked graphics pipelines are compiled once to disk blobs and immediately freed from host RAM — saving **~11.7 GB of system RAM** compared to keeping all ~95,000 PSOs resident. Since **v1.1.11**, `larp` records only the graphics pipelines actual draws use (`drawn-pipelines.txt`) and keeps that hot subset resident from your 2nd launch onward (with an automatic 4 GiB Windows commit-headroom guard for 16–32 GB PCs; opt-out via `LARP_KEEP_DRAWN_PIPELINES=0`). Translations are leased by the host pipelines that use them and kept in memory for the run, as on main. The opt-in `LARP_TRANSLATION_CACHE_MB=<MiB>` bounds the cache (unleased translations are let go and made again when next needed); it is not the default because the runtime trade-off has not been measured yet. Promotion gate: keep the opt-in mode for one release cycle; retain it only if a same-scene A/B shows a material peak-commit reduction without a meaningful first-draw p95/p99 or reload regression, otherwise remove the switch and the bounded mode.
+ 
+ ---
+ 

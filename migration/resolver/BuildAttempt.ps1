@@ -22,11 +22,12 @@ function Save-LarpBuildAttempt {
     return [pscustomobject]$attempt
 }
 function Read-LarpBuildAttempt {
-    param([string]$Path,[int[]]$PrNumbers,[string[]]$DilihCommits,[hashtable]$ExtraForkPrs,[string[]]$ExtraForkCommits,[int[]]$HistoricalPrNumbers,[string[]]$HistoricalExtraForkCommits,[string]$ApprovedPresentWait)
+    param([string]$Path,[int[]]$PrNumbers,[string[]]$DilihCommits,[hashtable]$ExtraForkPrs,[string[]]$ExtraForkCommits,[int[]]$HistoricalPrNumbers,[string[]]$HistoricalExtraForkCommits,[string]$ApprovedPresentWait,[int[]]$PreviousPrNumbers)
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw 'No pinned attempt exists. Run a normal rebuild first.' }
     $a = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
     $allowedStacks = @(($PrNumbers -join ','))
     if ($HistoricalPrNumbers.Count) { $allowedStacks += ($HistoricalPrNumbers -join ',') }
+    if ($PreviousPrNumbers.Count) { $allowedStacks += ($PreviousPrNumbers -join ',') }
     $allowedExtras = @(($ExtraForkCommits -join ','))
     if ($HistoricalExtraForkCommits.Count) { $allowedExtras += ($HistoricalExtraForkCommits -join ',') }
     if ($a.schema -ne 1 -or $a.id -cnotmatch '^\d{8}-\d{6}-\d{3}$' -or

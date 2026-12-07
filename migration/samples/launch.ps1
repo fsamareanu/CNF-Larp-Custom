@@ -108,6 +108,7 @@ $env:LARP_BG_CORES = 'free'            # Disable background E-core isolation (PR
 # $env:LARP_PRELOAD_THREADS = '12'       # Override shader compiler worker count (1-32; more workers use more RAM).
 # $env:LARP_PIPELINE_HOLD_PRIORITY = 'normal' # Raise compiler priority during initial menu hold.
 $env:LARP_PSO_LOOKAHEAD = '1'          # Replay likely first-use graphics pipelines; may increase RAM use.
+$env:LARP_TRANSLATION_CACHE_MB = '512' # #2016: 512 MiB target for cached DXIL on this 32 GB PC. 0 keeps translations for the run.
 $env:LARP_KEEP_DRAWN_PIPELINES = '0'   # Disable default retention of previously drawn graphics pipelines.
 # $env:LARP_KEEP_GRAPHICS_PIPELINES = '1' # Retain all warmed graphics PSOs; 64 GB+ RAM and ample commit only.
 # $env:LARP_QUAD_VARIANT_WAIT = '1'      # Wait for quad-mask variant instead of drawing with base pipeline.

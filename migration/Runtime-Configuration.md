@@ -7,6 +7,7 @@ Reviewed the integrated source `da077bd4f00dd57a4bb3f1d7a330690d910f05d1` agains
 - RTX 4090 and i9-13900K: retain the approved HDR, Streamline, external MFG, DirectStorage staging, wait, lookahead, residency, audio and CPU settings from the sample. Keep the 30 FPS base cap and default streaming budget. The sample explicitly retains `LARP_BG_CORES=free`.
 - Leave `LARP_SHADER_OPT`, `LARP_ASYNC_SUBMIT`, `LARP_EARLY_COPY_FLUSH` and `LARP_SHADER_REPLACE` implicit. The default shader mask includes native FP16. The runtime handles GPU and CPU capability checks.
 - Leave quad prewarm, PIX and GPU timing unset for normal play. Change one diagnostic switch at a time. GPU timing and PIX forwarding can affect submission timing, so use ordinary settings for comparative gameplay benchmarks.
+- Use the sample's 512 MiB translation-cache target for the first #2016 trial on this 32 GB PC. Compare with `0` and keep other launch settings fixed.
 
 ## Integrated performance changes
 
@@ -15,6 +16,7 @@ Reviewed the integrated source `da077bd4f00dd57a4bb3f1d7a330690d910f05d1` agains
 | #1025 | Always enabled. Resource refresh uses scoped eviction and fewer allocations. There is no launcher, CLI or F10 switch. Windows gameplay gains remain unmeasured. |
 | #759 | Enabled by default on hosts that report native SM 6.2 16-bit operations through D3D12 OPTIONS4, for eligible shader operations. Unsupported hardware and operations use the existing lowering path. `LARP_SHADER_OPT` accepts a trimmed unsigned decimal or `0x` hexadecimal mask. Unset or invalid input uses `1151` (`0x47f`). Bit `1024` enables native FP16. An explicit mask of `1024` alone disables the other default bits. For a controlled FP16 comparison, `127` preserves those other bits and clears FP16. Shader cache identity includes the mask and host capability, so a comparison can incur cold shader or PSO work. The selected PR revision added LARP_HOST_NATIVE16. Leave it unset to follow a positive device probe, or use 0 to disable native FP16 at the device gate. An explicit 1 cannot override a negative device probe. Offline translation without a device probe requires explicit opt-in. |
 | #2264 | Runtime detection selects AVX2 and FMA on supported x86-64 CPUs, including the i9-13900K. Otherwise the same DSP uses the scalar path. No switch is needed. The optimization affects active convolution, so its microbenchmark is not an FPS prediction. |
+| #2016 | `LARP_TRANSLATION_CACHE_MB` is read once per process. A positive unsigned decimal value is a MiB target for cached translated DXIL. Unset, `0`, or invalid input leaves normal retention unbounded. The sample selects `512` for the 32 GB profile. Only unleased translations are evictable, so live leases may exceed the target. Shader containers, the disk shader cache and driver PSO blobs have separate lifetimes. Windows commitment-limit recovery can evict eligible translations and retry certain allocations once regardless of the configured target. Compare `512` with `0` on the same warmed route and record process private bytes, system commit headroom, cache reloads and first-use frame times. |
 
 ## New and modified upstream controls
 

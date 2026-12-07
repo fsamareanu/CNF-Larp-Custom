@@ -80,12 +80,14 @@ $prNumbers = @(
 
 # Measured performance candidates, appended after the original stack.
 $historicalPerformancePrs = @(1964, 1965, 1966, 1926, 1874, 1983, 1959)
-$newPerformancePrs = @(1025, 759, 2264)
+$previousPerformancePrs = @(1025, 759, 2264)
+$newPerformancePrs = $previousPerformancePrs + @(2016)
 $performancePrs = $historicalPerformancePrs + $newPerformancePrs
 
 # Load reviewed conflict rules separately from the build orchestration.
 . (Join-Path $PSScriptRoot 'resolver\ReviewedRules.ps1')
 . (Join-Path $PSScriptRoot 'resolver\ConflictHandlers.ps1')
+. (Join-Path $PSScriptRoot 'resolver\TranslationCache.ps1')
 . (Join-Path $PSScriptRoot 'resolver\BuildAttempt.ps1')
 . (Join-Path $PSScriptRoot 'resolver\DilihReleasePorts.ps1')
 if ($Resume -and $Latest) { throw 'Choose -Resume or -Latest, not both.' }
@@ -182,6 +184,10 @@ function Resolve-KnownPrMerge {
     $docPatch = if ($docResolution) { $docResolution.Patch } else { '' }
     Resolve-LarpDocumentationConflicts -ReviewedPatch $docPatch
     if (@(Invoke-Checked git @('ls-files', '--unmerged')).Count -eq 0) { return $true }
+
+    if ($PrNumber -eq 2016) {
+        return (Resolve-LarpTranslationCacheMerge @(Invoke-Checked git @('diff', '--name-only', '--diff-filter=U')))
+    }
 
     if ($PrNumber -eq 996) {
         $path = 'crates/larp-gpu/src/pipeline/make.rs'
@@ -1420,7 +1426,7 @@ try {
         $extraForkCommits = $historicalExtraForkCommits + @($larpDilih123Groups | ForEach-Object commits)
         $presentWait = '3b4136473fefc56d970925933cd05fd0143bcad8'
         if ($Resume) {
-            $attempt = Read-LarpBuildAttempt -Path $attemptFile -PrNumbers ($prNumbers + $performancePrs) -HistoricalPrNumbers ($prNumbers + $historicalPerformancePrs) -DilihCommits $dilihCommits -ExtraForkPrs $reviewedExtraForkPrs -ExtraForkCommits $extraForkCommits -HistoricalExtraForkCommits $historicalExtraForkCommits -ApprovedPresentWait $presentWait
+            $attempt = Read-LarpBuildAttempt -Path $attemptFile -PrNumbers ($prNumbers + $performancePrs) -HistoricalPrNumbers ($prNumbers + $historicalPerformancePrs) -PreviousPrNumbers ($prNumbers + $historicalPerformancePrs + $previousPerformancePrs) -DilihCommits $dilihCommits -ExtraForkPrs $reviewedExtraForkPrs -ExtraForkCommits $extraForkCommits -HistoricalExtraForkCommits $historicalExtraForkCommits -ApprovedPresentWait $presentWait
             $extraForkCommits = @($attempt.extra)
             $performancePrs = @($attempt.prs.number | Where-Object { $_ -notin $prNumbers })
             foreach ($pr in $attempt.fork_prs) { $extraForkPrs[[int]$pr.number] = $pr.commit }
@@ -1682,9 +1688,9 @@ try {
         Invoke-SelectedForkPorts -GitIdentity $gitIdentity -MigrationRoot $PSScriptRoot -Audit $audit `
             -ForkHeads $extraForkPrs -ReviewedHeads $reviewedExtraForkPrs
 
-        foreach ($prNumber in $performancePrs) {
+        function Merge-LarpPerformancePr([int]$prNumber) {
             Enter-LarpBuildStage "Integrate performance PR #$prNumber"
-            if (-not (Test-LarpRetainIntegration "upstream-pr-$prNumber" $audit $gitIdentity $PSScriptRoot)) { continue }
+            if (-not (Test-LarpRetainIntegration "upstream-pr-$prNumber" $audit $gitIdentity $PSScriptRoot)) { return }
             $prCommit = Invoke-Checked git @('rev-parse', "refs/remotes/origin/pr/$prNumber")
             Write-Host "Applying PR #$prNumber at $prCommit"
             $message = "Apply LARP PR #$prNumber"
@@ -1707,6 +1713,9 @@ try {
                     throw "Could not apply PR #$prNumber to the custom stack. No build or install was attempted. $resolutionError"
                 }
             }
+        }
+        foreach ($prNumber in $performancePrs) {
+            if ($prNumber -ne 2016) { Merge-LarpPerformancePr $prNumber }
         }
 
         Enter-LarpBuildStage 'Verify source integration'
@@ -1757,6 +1766,15 @@ fn submit(queue: &GuestObject, list: &GuestObject) {
                     Assert-LarpMergeResolved
                     Invoke-Checked git ($gitIdentity + @('commit','-m','Port opt-in #433 present wait','-m',"Source: Lynat1k/larp@$($attempt.present_wait).")) | Out-Host
                 } finally { Remove-Item -LiteralPath $tmp -Force }
+            }
+        }
+        # Lease adaptation uses the final shader pack, binding plans and
+        # shader-dump filter from the earlier compatibility and release ports.
+        if ($performancePrs -contains 2016) {
+            Merge-LarpPerformancePr 2016
+            if ((Test-Path -LiteralPath 'crates/larp-gpu/src/pipeline/translations.rs') -and (Update-LarpTranslationCacheTestPlan)) {
+                Assert-LarpMergeResolved
+                Invoke-Checked git ($gitIdentity + @('commit', '-m', 'Initialize the cached binding plan in the #2016 test fixture'))
             }
         }
         $commit = Invoke-Checked git @('rev-parse', 'HEAD')

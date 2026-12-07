@@ -1,12 +1,33 @@
 #Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'ConflictHandlers.ps1')
+. (Join-Path $PSScriptRoot 'TranslationCache.ps1')
 
 function Assert-ResolverFixture {
     param([bool]$Passed, [string]$Case)
     if (-not $Passed) { throw "Resolver fixture failed: $Case" }
     Write-Host "PASS $Case"
 }
+
+$translationStage = @(
+    '    // Earlier source additions stay in the merge.'
+    '    let mut stage = Stage {'
+    '        translation: translated.clone(),'
+    '<<<<<<< HEAD'
+    '                quad,'
+    '                plan: translated.plan(),'
+    '======='
+    '                plan: Plan::of(&*translated),'
+    '>>>>>>> incoming'
+    '    };'
+    ''
+) -join "`n"
+$resolvedStage = Merge-LarpTranslationCacheConflict 'crates/larp-gpu/src/pipeline/host.rs' $translationStage
+Assert-ResolverFixture ($resolvedStage.Contains('translation: translated.clone(),') -and
+    $resolvedStage.Contains('plan: translated.plan(),') -and -not $resolvedStage.Contains('<<<<<<<') -and
+    $resolvedStage.Contains('Earlier source additions')) '#2016 retains the translation lease and shared plan'
+Assert-ResolverFixture ($null -eq (Merge-LarpTranslationCacheConflict 'crates/larp-gpu/src/pipeline/host.rs' (
+    $translationStage.Replace('Plan::of(&*translated)', 'Plan::changed(&*translated)')))) '#2016 rejects a different binding plan API'
 
 $modules = @(
     'mod make;'

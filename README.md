@@ -16,6 +16,8 @@ Performance improvements are candidates, not guaranteed gains. The sample config
 
 The selected DropItLikeItsHot 1.2.3 ports and their reproducible source revisions are documented in the [release integration review](migration/DILIH-v1.2.3.md).
 
+The 32 GB sample profile opts into a 512 MiB in-memory shader translation cache target for approved PR #2016. The [configuration reference](migration/Runtime-Configuration.md#integrated-performance-changes) explains what the budget counts and how to compare it with unlimited retention.
+
 ## How the source stack is assembled
 
 Each rebuild fetches the current upstream main and selected PR heads. The generated source checkout is separate from this repository and is reconstructed rather than maintained as a permanent divergent source branch.

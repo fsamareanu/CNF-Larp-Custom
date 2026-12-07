@@ -4,7 +4,7 @@ Upstream: https://github.com/larpcity/larp
 Custom repository: https://github.com/fsamareanu/CNF-Larp-Custom  
 Selected fork: https://github.com/RicerBoy/DropItLikeItsHot
 
-This directory contains the active updater, selected patch archives and adapted source ports. The fresh-build audit covers **52 selected integration items**, including 30 upstream PRs and 22 fork items. The reviewed audit determines which items need to be applied. Historical 38-item attempts retain their original inputs.
+This directory contains the active updater, selected patch archives and adapted source ports. The fresh-build audit covers the selected upstream PRs, fork items and approved standalone ports. The reviewed audit determines which items need to be applied. Historical 38-item attempts retain their original inputs.
 
 The six [DropItLikeItsHot 1.2.3 groups](DILIH-v1.2.3.md) are applied after the previously selected stack and retain separate source commits. The review records provenance, parity decisions, source evidence and the proposed regression and gameplay comparisons.
 
@@ -17,7 +17,7 @@ The six [DropItLikeItsHot 1.2.3 groups](DILIH-v1.2.3.md) are applied after the p
 
 ## 1. Upstream LARP pull requests (merge order)
 
-Fresh rebuilds fetch all 30 selected upstream PR heads. The final ten are listed in the measured-performance batch. Archive links identify reference diffs.
+Fresh rebuilds fetch all selected upstream PR heads. The appended PRs are listed in the performance batch. Archive links identify reference diffs.
 
 | Order | PR / archive | Purpose | Classification | Integration details |
 | ---: | --- | --- | --- | --- |
@@ -229,6 +229,7 @@ The combined rebuild entry point can run installed offline precompile after depl
 | 39 | [#1025](https://github.com/larpcity/larp/pull/1025) / [patch](larpcity-larp-PR1025.patch) | `d6310f965cffccce02ecef48c8fbff4ab0756242` | Validated | Scope resource refresh eviction and preserve range generations, retirement and published bounds. |
 | 40 | [#759](https://github.com/larpcity/larp/pull/759) / [patch](larpcity-larp-PR759.patch) | `f8fed2e5026b644e6c4d4eba08be85d24cf63c12` | Validated | Use native FP16 on capable adapters, preserve fallback and scope shader/PSO cache keys. |
 | 41 | [#2264](https://github.com/larpcity/larp/pull/2264) / [patch](larpcity-larp-PR2264.patch) | `e0fe9d2509c71917920ffc4b9735c015f037b310` | Validated | Add guarded AVX2/FMA convolution on top of upstream #1824 and retain scalar DSP. |
+| 42 | [#2016](https://github.com/larpcity/larp/pull/2016) / [patch](larpcity-larp-PR2016.patch) | `9f8facb83dbd13d1b82f31b587c264036778faaf` | Approved, adapted merge | Merge after the release ports, pipeline compatibility and #433. Lease cached translations, reclaim outside the COM/upload locks and retry supported Windows allocations once. Preserve the shader pack, replacement variants, filtered dumps, shared binding plans and normal upload-arena trim. The 512 MiB sample setting is an initial trial value. |
 
 ### Approved resource refresh, FP16 and audio batch
 
@@ -253,6 +254,9 @@ The audit checks the exact regressions for these replacements. The current repla
 | [#1025](larpcity-larp-PR1025.patch) | `d6310f965cffccce02ecef48c8fbff4ab0756242` | `5eb9796ab66e2b3ec6083ef23da3a6822d45df5b` |
 | [#759](larpcity-larp-PR759.patch) | `f8fed2e5026b644e6c4d4eba08be85d24cf63c12` | `555f453167d550a2a0eeac8b683fda6920b2c91f` |
 | [#2264](larpcity-larp-PR2264.patch) | `e0fe9d2509c71917920ffc4b9735c015f037b310` | `13e71fe84009bd3fe9a8832f9b9776dd4b3195c4` |
+| [#2016](larpcity-larp-PR2016.patch) | `9f8facb83dbd13d1b82f31b587c264036778faaf` | `5807999432e8636aa619180ee2defe1999cb8c0e` |
+
+The approved #2016 head plus its adaptations passed on the deployed snapshot's source baseline `f0648b9ecc7db00efa1b4afdc5ed142a502f1480` in an isolated checkout. The resulting tree `7c6282e52ecf75511d481630e42fe8a3f0ab70f7` passed 1,088 workspace checks (48 ignored in that invocation, 4m 44s) and all 15 supplemental D3D12/DXC cases (9.81s), including both submission modes and native PSO blob scoping. The workspace still reports the existing unused `has_pending_async_work` helper warning. Windows PowerShell 5.1 parsed the scripts and passed the resolver fixtures. Fresh-stack replay, snapshot publication and the warmed-route gameplay comparison remain pending.
 
 Attempt 20261207-105417-228 passed with source da077bd4f00dd57a4bb3f1d7a330690d910f05d1 and tree 4d2686b965f6ceb24f0ea21cbf002255f9f85e43. Windows workspace tests passed 959 checks (45 ignored by default), and 15 supplemental checks passed across default and synchronous submission modes. Release compilation took 71.583 seconds. Verified 249 shader checksums and executable SHA-256 36E4CFCEC46CA27AE87B6AD9E7911E0FD5EE62CBB9AE5EC38AC41BD499DBB0F6. The manifest records the compiler warnings and individual test results. Gameplay A/B remains pending. [Published build manifest](https://github.com/fsamareanu/CNF-Larp-Custom/blob/snapshots/build/20261207-113004-808-da077bd4f00d/build.lock.json)
 
