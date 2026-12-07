@@ -157,6 +157,77 @@ function Resolve-KnownPrMerge {
     Resolve-LarpDocumentationConflicts -ReviewedPatch $docPatch
     if (@(Invoke-Checked git @('ls-files', '--unmerged')).Count -eq 0) { return $true }
 
+    # PR 1413: retain world-load residency and speculative failure recovery,
+    # while using the incoming writer-budget-aware helper. Preserve clean merges.
+    if ($PrNumber -eq 1413) {
+        $path1413 = 'crates/larp-gpu/src/pipeline/make.rs'
+        $entries1413 = @(Invoke-Checked git @('ls-files', '--unmerged'))
+        $expected1413 = @'
+100644 43be39c3c30635e86ae06f373f9a8ff6ab1aa348 1	crates/larp-gpu/src/pipeline/make.rs
+100644 48321e76830417ec650cf1488d977f8702a67862 2	crates/larp-gpu/src/pipeline/make.rs
+100644 33064a4c82bf6e9d313a756f5c1d7da3d68053d8 3	crates/larp-gpu/src/pipeline/make.rs
+'@
+        $expectedLines1413 = @(($expected1413 -replace "`r`n", "`n") -split "`n")
+        if (($entries1413 -join "`n") -ceq ($expectedLines1413 -join "`n") -or
+            (Test-LarpReviewedConflictBodies -Expected $expectedLines1413 -Actual $entries1413)) {
+            $full1413 = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($path1413)
+            $raw1413 = [IO.File]::ReadAllText($full1413)
+            $lf1413 = $raw1413.Replace("`r`n", "`n")
+            $blocks1413 = [regex]::Matches($lf1413, '(?ms)^<<<<<<<[^\n]*\n(.*?)^=======[^\n]*\n(.*?)^>>>>>>>[^\n]*(?:\n|$)')
+            if ($blocks1413.Count -ne 1) { throw 'Unexpected PR 1413 conflict count.' }
+            $m1413 = $blocks1413[0]
+            $ours1413 = $m1413.Groups[1].Value
+            $theirs1413 = $m1413.Groups[2].Value
+            $old1413 = @'
+        let warming = self.needs_blob_only(keep_resident);
+        let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
+        if passed {
+            if self.release_if_unasked(keep_resident) {
+                let (lock, done) = &DONE;
+                let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+                done.notify_all();
+                return;
+            }
+            made = host();
+        }
+'@
+            $old1413 = $old1413.Replace("`r`n", "`n")
+            $incoming1413 = @'
+        let keep_resident = compute || keep_quad || keep_graphics_pipelines() || keep_drawn;
+        let Some(made) = self.compile_or_skip_warmup(
+            keep_resident,
+            super::blobs::budget_has_room,
+            host,
+        ) else {
+            let (lock, done) = &DONE;
+            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            done.notify_all();
+            return;
+        };
+'@
+            $incoming1413 = $incoming1413.Replace("`r`n", "`n")
+            if ($theirs1413.TrimEnd("`n") -cne $incoming1413 -or
+                -not $ours1413.Contains('let keep_resident = compute || speculative || keep_quad || keep_graphics_pipelines() || keep_drawn || world;') -or
+                -not $ours1413.Contains('if speculative && made.is_none() {') -or
+                $ours1413.IndexOf($old1413,[StringComparison]::Ordinal) -lt 0 -or
+                $ours1413.IndexOf($old1413,[StringComparison]::Ordinal) -ne $ours1413.LastIndexOf($old1413,[StringComparison]::Ordinal)) { throw 'Unexpected PR 1413 warmup conflict.' }
+            # Borrow the callable: speculative recovery may invoke host again.
+            $new1413 = $incoming1413.Substring($incoming1413.IndexOf('        let Some(made)')).Replace('Some(made)', 'Some(mut made)').Replace('            host,','            &host,')
+            $replacement1413 = $ours1413.Replace($old1413,$new1413)
+            $fixed1413 = $lf1413.Remove($m1413.Index,$m1413.Length).Insert($m1413.Index,$replacement1413)
+            foreach ($required1413 in @('fn compile_or_skip_warmup<T>', 'if warming && !budget_has_room()', 'if speculative && made.is_none()', 'prefetch::release_failed(self)', 'prefetch::completed(self)', 'WORLD_LOAD_KEPT.fetch_add', 'fn saturated_blob_budget_skips_blob_only_warmup_without_blocking_draw_requests()', 'mod leave_out_tests')) {
+                if (-not $fixed1413.Contains($required1413)) { throw "PR 1413 lost required code: $required1413" }
+            }
+            if ($fixed1413 -match '(?m)^<<<<<<<|^=======|^>>>>>>>') { throw 'Conflict markers remain in PR 1413.' }
+            if ($raw1413.Contains("`r`n")) { $fixed1413 = $fixed1413.Replace("`n", "`r`n") }
+            [IO.File]::WriteAllText($full1413,$fixed1413,[Text.UTF8Encoding]::new($false))
+            Invoke-Checked git @('add','--',$path1413) | Out-Host
+            Assert-LarpMergeResolved
+            Write-Host 'Resolved PR #1413: preserve writer budget, speculative recovery, world residency and both test suites.'
+            return $true
+        }
+    }
+
     # PR 1534: independent test modules appended at EOF. Preserve clean merges.
     if ($PrNumber -eq 1534) {
         $path1534 = 'crates/larp-gpu/src/cardzones.rs'
