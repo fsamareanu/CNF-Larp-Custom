@@ -1,0 +1,554 @@
+diff --git a/apps/larp/src/main.rs b/apps/larp/src/main.rs
+--- a/apps/larp/src/main.rs
++++ b/apps/larp/src/main.rs
+@@ -11,6 +11,7 @@ mod hooks;
+ mod inspect;
+ mod mips;
+ mod pieces;
++mod precompile;
+ mod run;
+ mod shader;
+ mod subrender;
+@@ -130,6 +131,24 @@ enum Command {
+     /// (`larp-gpu` `nvprofile.rs`). Exit code 0 set, 1 failed, 2 needs
+     /// administrator rights, 3 nothing to do here.
+     Nvprofile,
++    /// Make the game's pipelines before play, outside the game: translate
++    /// the shaders in the given files (the game's shaders.rpf, its exe and
++    /// DLLs) and create every pipeline earlier runs listed, on every
++    /// processor, into the caches the game loads (`LARP_CACHE_DIR`). Run it
++    /// with the game's `LARP_*` switches; resumable.
++    Precompile {
++        /// Files or folders to translate the shaders of (none: only the listed pipelines).
++        paths: Vec<PathBuf>,
++        /// Only the pipelines runs drew with, and the compute pipelines.
++        #[arg(long)]
++        used_only: bool,
++        /// Return at once when nothing changed since the last precompile.
++        #[arg(long)]
++        if_needed: bool,
++        /// Threads (default: every logical processor).
++        #[arg(long)]
++        jobs: Option<usize>,
++    },
+ }
+ 
+ #[derive(Clone, Copy, ValueEnum)]
+@@ -192,6 +211,7 @@ fn main() -> Result<()> {
+         } => run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args),
+         Command::Config => show_config(),
+         Command::Nvprofile => std::process::exit(larp_hle::nvprofile::command()),
++        Command::Precompile { paths, used_only, if_needed, jobs } => precompile::run(paths, used_only, if_needed, jobs),
+     }
+ }
+ 
+diff --git a/apps/larp/src/precompile.rs b/apps/larp/src/precompile.rs
+new file mode 100644
+--- /dev/null
++++ b/apps/larp/src/precompile.rs
+@@ -0,0 +1,67 @@
++//! `larp precompile`: translates the game's shaders and makes the pipelines
++//! earlier runs listed, outside the game and before play, into the caches
++//! the game reads (`larp_gpu::pipeline::precompile`). Run it with the same
++//! `LARP_*` switches as the game (the launcher does): the translation key
++//! it prints must be the run's.
++
++use std::collections::HashSet;
++use std::path::PathBuf;
++
++use anyhow::Result;
++use larp_hle::modules::d3d12x::{precompile, shader_replace};
++
++use crate::shader::{MAX_FILE, sources};
++
++pub fn run(paths: Vec<PathBuf>, used_only: bool, if_needed: bool, jobs: Option<usize>) -> Result<()> {
++    let cfg = larp_core::Config::load()?;
++    larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
++    // As the game does: the replaced programs' blobs are of our code.
++    shader_replace::open().map_err(anyhow::Error::msg)?;
++    let jobs = jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
++    let done = precompile::pipelines(used_only, if_needed, jobs, || {
++        if paths.is_empty() {
++            return;
++        }
++        let containers = containers(&paths);
++        eprintln!("precompile: {} shader containers in {} paths", containers.len(), paths.len());
++        let ok = precompile::translate(&containers, jobs);
++        eprintln!("precompile: {ok} of them translate");
++    })
++    .map_err(anyhow::Error::msg)?;
++    if done.up_to_date {
++        println!("precompile: up to date (nothing changed since the last precompile)");
++    } else {
++        println!(
++            "precompile: {} pipelines in {:.0} s ({:.0}/s): {} compiled, {} already cached",
++            done.pipelines,
++            done.seconds,
++            done.pipelines as f64 / done.seconds.max(0.001),
++            done.compiled,
++            done.cached
++        );
++    }
++    Ok(())
++}
++
++/// Every shader container in the files under `paths` (as `larp translate`
++/// finds them), each once.
++fn containers(paths: &[PathBuf]) -> Vec<Vec<u8>> {
++    let mut seen = HashSet::new();
++    let mut out = Vec::new();
++    for root in paths {
++        for entry in walkdir::WalkDir::new(root).into_iter().filter_map(Result::ok) {
++            if !entry.file_type().is_file() || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
++                continue;
++            }
++            let Ok(data) = std::fs::read(entry.path()) else { continue };
++            for source in sources(&data) {
++                if let Some(bytes) = source.bytes()
++                    && seen.insert(*blake3::hash(&bytes).as_bytes())
++                {
++                    out.push(bytes.into_owned());
++                }
++            }
++        }
++    }
++    out
++}
+diff --git a/crates/larp-gpu/src/pipeline.rs b/crates/larp-gpu/src/pipeline.rs
+--- a/crates/larp-gpu/src/pipeline.rs
++++ b/crates/larp-gpu/src/pipeline.rs
+@@ -916,6 +916,7 @@ pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
+ mod created;
+ pub(crate) mod host;
+ mod make;
++pub mod precompile;
+ 
+ /// Has the blobs' writer append to the lists of the title's creations
+ /// (`blobs::save_soon`); called by the host's sweep.
+diff --git a/crates/larp-gpu/src/pipeline/blobs.rs b/crates/larp-gpu/src/pipeline/blobs.rs
+--- a/crates/larp-gpu/src/pipeline/blobs.rs
++++ b/crates/larp-gpu/src/pipeline/blobs.rs
+@@ -769,6 +769,21 @@ pub(crate) fn save_soon() {
+     send(Job::Created);
+ }
+ 
++/// The folder this host's entries are in (`None` before the host device,
++/// or without one: kept in memory only).
++pub(crate) fn folder() -> Option<PathBuf> {
++    store()?.entries.clone()
++}
++
++/// Waits until the writer's queue is written, however long (`larp
++/// precompile`), and says the counts.
++pub(crate) fn flush() {
++    while COUNTS.queue.load(Relaxed) > 0 {
++        std::thread::sleep(Duration::from_millis(20));
++    }
++    say("the end of a precompile");
++}
++
+ /// At the end (`end_title`): waits up to 2 s for the
+ /// writer's queue to be written, then says the counts.
+ pub(crate) fn end() {
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -119,7 +119,7 @@ impl Pending {
+     /// choice is made under the queue's lock, where a first ask queues it
+     /// ([`start`]): an ask before the choice is seen by it, and one after
+     /// finds the pipeline not queued.
+-    fn make(&self) {
++    pub(super) fn make(&self) {
+         if self.made.get().is_some() {
+             return;
+         }
+@@ -200,7 +200,7 @@ impl Pending {
+     }
+ 
+     /// Whether it is a compute pipeline.
+-    fn computes(&self) -> bool {
++    pub(super) fn computes(&self) -> bool {
+         matches!(self.shaders.as_slice(), [only] if only.stage == "compute")
+     }
+ 
+diff --git a/crates/larp-gpu/src/pipeline/precompile.rs b/crates/larp-gpu/src/pipeline/precompile.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/larp-gpu/src/pipeline/precompile.rs
+@@ -0,0 +1,229 @@
++//! `larp precompile`: the title's pipelines made outside the game, before
++//! play, as DILIH's `translate --cache --pipelines` did. Every pipeline of
++//! the list earlier runs wrote (`super::created`) is translated and created
++//! on every processor, its blob kept where the game loads it
++//! (`super::blobs`, the host's own folder), the ones runs drew with
++//! (`used-pipelines.txt`) first. What is cached already is passed over, so
++//! a precompile cut short (Ctrl+C: entries are written whole or not at
++//! all) goes on where it stopped. The game then holds at its menu only for
++//! what is still missing (`super::make::listed`).
++//!
++//! The translations are those of the switches this process runs with: a
++//! precompile with other `LARP_*` translator switches than the game's fills
++//! a cache the game never reads (DILIH: AO180). The key it filled is said,
++//! and kept in [`STAMP`] with the blob folder and the list's length, so
++//! `--if-needed` returns at once when nothing changed.
++
++use std::collections::HashSet;
++use std::io::Write;
++use std::sync::Arc;
++use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
++use std::time::{Duration, Instant};
++
++use super::make::Pending;
++
++/// Beside the list: what the last whole precompile was made for.
++const STAMP: &str = "precompiled.txt";
++
++/// How a precompile ended.
++pub struct Done {
++    /// Pipelines it went through; those compiled, and those passed over or
++    /// loaded because their blob was there.
++    pub pipelines: usize,
++    pub compiled: u64,
++    pub cached: u64,
++    pub seconds: f64,
++    /// Nothing to do (`--if-needed` and the stamp matched).
++    pub up_to_date: bool,
++}
++
++/// The translator's key and the host's blob folder (made with the host
++/// device, which both depend on); `None` without a host device or cache.
++pub fn key() -> Option<(String, String)> {
++    crate::host::host()?;
++    let folder = super::blobs::folder()?;
++    Some((crate::shader_cache::key_hex(), folder.file_name()?.to_string_lossy().into_owned()))
++}
++
++/// Translates the shader containers `containers` into the cache on `jobs`
++/// threads, with a bar; how many translated.
++pub fn translate(containers: &[Vec<u8>], jobs: usize) -> usize {
++    let next = AtomicUsize::new(0);
++    let ok = AtomicUsize::new(0);
++    let finished = AtomicBool::new(false);
++    std::thread::scope(|s| {
++        s.spawn(|| bar("shaders", containers.len(), || next.load(Relaxed).min(containers.len()), &finished, String::new));
++        let workers: Vec<_> = (0..jobs)
++            .map(|_| {
++                s.spawn(|| {
++                    while let Some(c) = containers.get(next.fetch_add(1, Relaxed)) {
++                        if crate::shader_cache::translate_into_cache(c) {
++                            ok.fetch_add(1, Relaxed);
++                        }
++                    }
++                })
++            })
++            .collect();
++        workers.into_iter().for_each(|w| drop(w.join()));
++        finished.store(true, Relaxed);
++    });
++    ok.into_inner()
++}
++
++/// Makes the listed pipelines on `jobs` threads: the used ones first
++/// (compute before graphics, the slowest), then the rest, or with
++/// `used_only` the used ones and every compute pipeline (what the game's
++/// start holds for). With `if_needed`, nothing when the stamp says this
++/// translator, host folder and list were done already; `first` runs after
++/// that check (the translation of the game's files).
++pub fn pipelines(used_only: bool, if_needed: bool, jobs: usize, first: impl FnOnce()) -> Result<Done, String> {
++    let began = Instant::now();
++    let (key, folder) = key().ok_or("no host device or no cache folder")?;
++    let dir = super::blobs::dir().ok_or("no cache folder")?;
++    let list = super::created::list();
++    let used = super::created::keys(super::created::USED);
++    let stamp = format!(
++        "translation {key}\nblobs {folder}\nlisted {}\nused {}\nmode {}\n",
++        list.len(),
++        used.len(),
++        if used_only { "used" } else { "all" }
++    );
++    eprintln!("precompile: translation key {key}\nprecompile: blobs into {}", dir.join(&folder).display());
++    if if_needed && std::fs::read_to_string(dir.join(STAMP)).is_ok_and(|s| s == stamp || s.replace("mode all", "mode used") == stamp) {
++        return Ok(Done { pipelines: 0, compiled: 0, cached: 0, seconds: 0.0, up_to_date: true });
++    }
++    first();
++    if list.is_empty() {
++        eprintln!("precompile: no pipeline list yet (written by the first run of the game); only translations were made");
++    }
++    let order = ordered(&list, &used, used_only);
++    let containers = super::created::containers();
++    let with_variant = super::created::keys(super::created::QUAD);
++    let target_sets: HashSet<String> = list
++        .iter()
++        .filter(|l| with_variant.contains(&l.key()))
++        .filter_map(|l| Some(l.graphics()?.target_set()))
++        .collect();
++    let mut todo: Vec<Arc<Pending>> = Vec::new();
++    for &i in &order {
++        let l = &list[i];
++        let shaders: Option<Vec<_>> =
++            l.shaders.iter().map(|(stage, hash)| containers.get(hash).map(|c| super::shader(stage, c))).collect();
++        let Some(shaders) = shaders else { continue };
++        let graphics = l.graphics();
++        let variant = graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()))
++            && (!used_only || used.contains(&l.key()));
++        let p = Arc::new(Pending::new(shaders, graphics));
++        if variant {
++            todo.push(Arc::new(Pending::quad_of(&p)));
++        }
++        todo.push(p);
++    }
++    drop(containers);
++    let [made0, loaded0, passed0] = counts();
++    let next = AtomicUsize::new(0);
++    let finished = AtomicBool::new(false);
++    std::thread::scope(|s| {
++        s.spawn(|| {
++            bar("pipelines", todo.len(), || next.load(Relaxed).min(todo.len()), &finished, || {
++                let [m, l, p] = counts();
++                format!("  compiled {}, from cache {}", m - made0, l - loaded0 + p - passed0)
++            })
++        });
++        let workers: Vec<_> = (0..jobs)
++            .map(|_| {
++                s.spawn(|| {
++                    while let Some(p) = todo.get(next.fetch_add(1, Relaxed)) {
++                        p.make();
++                    }
++                })
++            })
++            .collect();
++        workers.into_iter().for_each(|w| drop(w.join()));
++        finished.store(true, Relaxed);
++    });
++    super::blobs::flush();
++    let [made, loaded, passed] = counts();
++    if let Err(e) = std::fs::write(dir.join(STAMP), stamp) {
++        eprintln!("precompile: {STAMP} not written: {e}");
++    }
++    Ok(Done {
++        pipelines: todo.len(),
++        compiled: made - made0,
++        cached: loaded - loaded0 + passed - passed0,
++        seconds: began.elapsed().as_secs_f64(),
++        up_to_date: false,
++    })
++}
++
++/// Compiled, loaded from a blob, and passed over for a blob on disk.
++fn counts() -> [u64; 3] {
++    use super::blobs::{LOADED, MADE, PASSED_OVER};
++    [MADE.load(Relaxed), LOADED.load(Relaxed), PASSED_OVER.load(Relaxed)]
++}
++
++/// The order the list is made in: the used ones (compute first), then the
++/// other compute pipelines, then the other graphics pipelines; with
++/// `used_only` the used ones and every compute pipeline.
++fn ordered(list: &[super::created::Listed], used: &HashSet<String>, used_only: bool) -> Vec<usize> {
++    let rank = |i: usize| {
++        let compute = list[i].shaders.iter().all(|(stage, _)| *stage == "compute");
++        match (used.contains(&list[i].key()), compute) {
++            (true, true) => 0,
++            (true, false) => 1,
++            (false, true) => 2,
++            (false, false) => 3,
++        }
++    };
++    let mut order: Vec<(u8, usize)> = (0..list.len()).map(|i| (rank(i), i)).filter(|&(r, _)| !used_only || r < 3).collect();
++    order.sort_by_key(|&(r, i)| (r, i));
++    order.into_iter().map(|(_, i)| i).collect()
++}
++
++/// A bar on the console, every half second until `finished`: `what`,
++/// done of `total`, the rate, the time left at that rate, and `extra`.
++fn bar(what: &str, total: usize, done: impl Fn() -> usize, finished: &AtomicBool, extra: impl Fn() -> String) {
++    let began = Instant::now();
++    loop {
++        let end = finished.load(Relaxed);
++        let n = if end { total } else { done() };
++        let secs = began.elapsed().as_secs_f64().max(0.001);
++        let rate = n as f64 / secs;
++        let left = if rate > 0.0 { (total - n) as f64 / rate } else { 0.0 };
++        eprint!("\r{}", line(what, n, total, rate, left, &extra()));
++        let _ = std::io::stderr().flush();
++        if end {
++            eprintln!();
++            return;
++        }
++        std::thread::sleep(Duration::from_millis(500));
++    }
++}
++
++fn line(what: &str, n: usize, total: usize, rate: f64, left: f64, extra: &str) -> String {
++    const WIDTH: usize = 30;
++    let filled = (n * WIDTH).checked_div(total).unwrap_or(WIDTH);
++    let left = left as u64;
++    format!(
++        "{what:<9} [{}{}] {n}/{total}  {rate:.0}/s  ETA {}:{:02}:{:02}{extra}   ",
++        "#".repeat(filled),
++        ".".repeat(WIDTH - filled),
++        left / 3600,
++        left / 60 % 60,
++        left % 60
++    )
++}
++
++#[cfg(test)]
++mod tests {
++    use super::line;
++
++    #[test]
++    fn the_bar_reads() {
++        assert_eq!(
++            line("pipelines", 50, 200, 12.4, 3725.0, ", x"),
++            "pipelines [#######.......................] 50/200  12/s  ETA 1:02:05, x   "
++        );
++        assert!(line("shaders", 0, 0, 0.0, 0.0, "").contains("[##############################] 0/0"));
++    }
++}
+diff --git a/crates/larp-gpu/src/shader_cache.rs b/crates/larp-gpu/src/shader_cache.rs
+--- a/crates/larp-gpu/src/shader_cache.rs
++++ b/crates/larp-gpu/src/shader_cache.rs
+@@ -91,6 +91,19 @@ fn build() -> &'static [u8; 32] {
+     })
+ }
+ 
++/// This translator's key ([`build`]) as hex: what a precompile filled the
++/// cache for, to be the same as the run's.
++pub(crate) fn key_hex() -> String {
++    build().iter().map(|b| format!("{b:02x}")).collect()
++}
++
++/// Translates `container` into the cache if it is not there (`larp
++/// precompile` over the game's files); whether it translates.
++pub fn translate_into_cache(container: &[u8]) -> bool {
++    crate::descriptor::host::probe_view_limit();
++    host_shader(container).is_ok()
++}
++
+ /// The translation of a console shader container, from the cache when
+ /// there is one.
+ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
+diff --git a/crates/larp-hle/src/modules/d3d12x.rs b/crates/larp-hle/src/modules/d3d12x.rs
+--- a/crates/larp-hle/src/modules/d3d12x.rs
++++ b/crates/larp-hle/src/modules/d3d12x.rs
+@@ -45,6 +45,8 @@ pub use larp_gpu::pipeline::{save_pipeline_cache, stacks_at_stall, wait_until_al
+ /// Our own compiled shaders in place of translations, for the run's start and the offline
+ /// translator.
+ pub use larp_gpu::shader_replace;
++/// `larp precompile`: the pipelines made outside the game, before play.
++pub use larp_gpu::pipeline::precompile;
+ 
+ /// The title's watchdog heartbeat is at `at`: it is fed while the title's
+ /// threads wait for pipelines.
+diff --git a/launcher/Launcher.cs b/launcher/Launcher.cs
+--- a/launcher/Launcher.cs
++++ b/launcher/Launcher.cs
+@@ -98,6 +98,10 @@ public static Opt[] Options()
+                     new string[] { "normal", "above", "high" },
+                     new string[] { "Normal", "Above normal", "High" },
+                     "The priority Windows gives larp's process. Higher can steady frame times when other programs are busy."),
++                new Opt("precompile", "Precompile shaders", false, "auto",
++                    new string[] { "auto", "off" },
++                    new string[] { "Before play, when needed (default)", "Skip" },
++                    "Before the game starts, larp.exe precompile translates the game's shaders and makes the pipelines earlier runs used, on every processor, in a window of its own with a progress bar. It does so only when something changed (a new larp, other switches, new pipelines), and a run cut short goes on where it stopped. Skip: the game makes what is missing at its menu and while it plays."),
+                 new Opt("log", "Log", false, "info",
+                     new string[] { "info", "warn" },
+                     new string[] { "Full (for bug reports)", "Warnings only" },
+@@ -210,6 +214,9 @@ public MainForm()
+             shortcut.SetBounds(logs.Left - 2 - 126, 24, 126, 32);
+             Button heap = Theme.Button("Shader heap", ButtonKind.Ghost);
+             heap.SetBounds(shortcut.Left - 2 - 100, 24, 100, 32);
++            Button precompile = Theme.Button("Precompile shaders", ButtonKind.Ghost);
++            precompile.SetBounds(heap.Left - 2 - 140, 24, 140, 32);
++            precompile.Click += delegate { Precompile(false, null); };
+             Section folders = new Section("Folders");
+             gameBox = PathRow(folders, "Game", pad, 38, w, PickGame);
+             cacheBox = PathRow(folders, "Cache folder", pad, 38 + 34, w, delegate { PickFolder("cache_dir", "A folder for larp's caches (translated shaders and pipelines: several GB). Cancel to go back to the default."); });
+@@ -251,7 +258,7 @@ public MainForm()
+             shortcut.Click += delegate { status.Text = MakeShortcut() ? "A shortcut to this launcher is on the desktop." : "The shortcut could not be made."; };
+             heap.Click += delegate { ShaderHeap(); };
+             heap.Enter += delegate { panel.Help.Set("Shader heap", "NVIDIA cards: larp puts the driver's larger shader heap into its driver profile at every start, but writing the profile needs administrator rights once. This runs larp.exe nvprofile, and asks for those rights only if it needs them."); };
+-            Controls.AddRange(new Control[] { folders, rows, panel.Help, status, play, quit, shortcut, heap, logs });
++            Controls.AddRange(new Control[] { folders, rows, panel.Help, status, play, quit, shortcut, heap, precompile, logs });
+             ClientSize = new Size(full + 2 * m, y + 44 + 18);
+             AcceptButton = play;
+             ActiveControl = play;
+@@ -428,9 +435,78 @@ static int RunNvprofile(string larp, bool elevated)
+             catch (System.ComponentModel.Win32Exception) { return -1; }
+         }
+ 
++        // ---- precompiling ----
++
++        Process precompiling;
++
++        // `larp precompile` with the game's switches, in a console window of its own (its progress bar); then
++        // `then` (null: nothing). With `ifNeeded` it returns at once when nothing changed since the last one.
++        void Precompile(bool ifNeeded, Action then)
++        {
++            if (game != null || precompiling != null) return;
++            store.Set("extra", extraBox.Text.Replace("\r", ""));
++            store.Save();
++            string larp = Settings.LarpExe();
++            if (larp == null) { status.Text = "larp.exe is not beside this launcher (nor in a bin folder beside it)."; return; }
++            string exe = store.Get("game_exe", "");
++            Dictionary<string, string> env = Settings.Environment_(store, larp);
++            StringBuilder args = new StringBuilder("precompile");
++            if (ifNeeded) args.Append(" --if-needed");
++            // The game's own shaders: read here and translated, nothing of them leaves this PC.
++            if (File.Exists(exe))
++                foreach (string name in new string[] { "shaders.rpf", Path.GetFileName(exe), "XboxBvhBuilder.dll", "amd_fidelityfx_upscaler_xbox.dll" })
++                {
++                    string f = Path.Combine(Path.GetDirectoryName(exe), name);
++                    if (File.Exists(f)) args.Append(" \"").Append(f).Append("\"");
++                }
++            try
++            {
++                Directory.CreateDirectory(env["LARP_CACHE_DIR"]);
++                ProcessStartInfo i = new ProcessStartInfo(larp, args.ToString());
++                i.UseShellExecute = false; i.CreateNoWindow = false;
++                i.WorkingDirectory = Settings.Root(larp);
++                List<string> inherited = new List<string>();
++                foreach (System.Collections.DictionaryEntry e in i.EnvironmentVariables)
++                    if (e.Key.ToString().StartsWith("LARP_", StringComparison.OrdinalIgnoreCase)) inherited.Add(e.Key.ToString());
++                foreach (string k in inherited) i.EnvironmentVariables.Remove(k);
++                foreach (KeyValuePair<string, string> p in env) i.EnvironmentVariables[p.Key] = p.Value;
++                Process p2 = new Process();
++                p2.StartInfo = i;
++                p2.EnableRaisingEvents = true;
++                p2.Exited += delegate
++                {
++                    BeginInvoke((MethodInvoker)delegate
++                    {
++                        int code = p2.ExitCode;
++                        p2.Dispose();
++                        precompiling = null;
++                        play.Enabled = true;
++                        status.Text = code == 0 ? "Shaders precompiled." : "Precompile ended with code " + code + " (the game makes what is missing itself).";
++                        if (then != null) then();
++                    });
++                };
++                p2.Start();
++                precompiling = p2;
++                play.Enabled = false;
++                status.Text = "Precompiling shaders: the console window shows the progress. Closing it stops (the next one goes on).";
++            }
++            catch (Exception e)
++            {
++                status.Text = "larp precompile could not be started: " + e.Message;
++                if (then != null) then();
++            }
++        }
++
+         // ---- starting ----
+ 
+         void Play()
++        {
++            if (game != null || precompiling != null) return;
++            if (store.Get("precompile", "auto") == "auto" && File.Exists(store.Get("game_exe", ""))) Precompile(true, Launch);
++            else Launch();
++        }
++
++        void Launch()
+         {
+             if (game != null) return;
+             store.Set("extra", extraBox.Text.Replace("\r", ""));

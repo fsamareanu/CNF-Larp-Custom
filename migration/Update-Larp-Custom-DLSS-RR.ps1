@@ -7,7 +7,7 @@ Builds upstream LARP main with the custom PRs, the DLSS RR port, and five DropIt
 The checkout is separate from the stock updater. Each run fetches current
 upstream main and the listed PR heads, then merges the PRs in order. A merge
 conflict stops the update before installation. After the PRs, the updater
-applies Larp-DLSS-RR.patch from beside this script and then cherry-picks the
+applies RicerBoy-DropItLikeItsHot-commit-5e7292bb73a159731933d811bf557787719bd534.patch from beside this script and then cherry-picks the
 three pinned DropItLikeItsHot commits and two targeted source ports.
 The additional XMA audio patch is excluded. The ports preserve existing PR logic.
 Use -PatchOnly to stop after verifying and committing the full source stack.
@@ -2595,9 +2595,9 @@ function Assert-StrippedWindowsExe {
 if ($PatchOnly -and ($BuildOnly -or $RunTests)) {
     throw '-PatchOnly cannot be combined with -BuildOnly or -RunTests.'
 }
-$rrPatchPath = Join-Path $PSScriptRoot 'Larp-DLSS-RR.patch'
+$rrPatchPath = Join-Path $PSScriptRoot 'RicerBoy-DropItLikeItsHot-commit-5e7292bb73a159731933d811bf557787719bd534.patch'
 if (-not (Test-Path -LiteralPath $rrPatchPath -PathType Leaf)) {
-    throw "Save Larp-DLSS-RR.patch beside this updater. Expected it at $rrPatchPath."
+    throw "Save RicerBoy-DropItLikeItsHot-commit-5e7292bb73a159731933d811bf557787719bd534.patch beside this updater. Expected it at $rrPatchPath."
 }
 
 foreach ($supportFile in @('larp-precompile-app.rs', 'larp-precompile-gpu.rs')) {
@@ -2675,6 +2675,10 @@ try {
             "+${dilihCommit}:refs/larp-updater/dilih/$dilihCommit"
         }
         Invoke-Checked git (@('fetch', '--atomic', '--no-tags', $dilihRepository) + $dilihRefspecs)
+        $fork205Ref = 'refs/larp-updater/dilih/pr/205'
+        Invoke-Checked git @('fetch', '--no-tags', $dilihRepository, "+refs/pull/205/head:${fork205Ref}")
+        $fork205Head = Invoke-Checked git @('rev-parse', $fork205Ref)
+        Write-Host "DropItLikeItsHot PR #205 head: $fork205Head"
         $mainCommit = Invoke-Checked git @('rev-parse', $mainRef)
         Invoke-Checked git @('switch', '--detach', $mainCommit)
         Write-Host "Main commit: $mainCommit"
@@ -2796,6 +2800,40 @@ try {
                     throw "Could not apply DropItLikeItsHot $dilihCommit. No build or install was attempted. $resolutionError"
                 }
             }
+        }
+
+        # Apply the selected fork PR's actual change, not its unrelated branch ancestry.
+        # Current PR 205 is a single-commit change. Future revisions with another
+        # history need review rather than accidentally importing a fork release.
+        $reviewed205 = '36a3a3d6cdbd75a8f420b7a9dd77eba830eba32a'
+        if ($fork205Head -ne $reviewed205) {
+            throw "DropItLikeItsHot PR #205 has changed to $fork205Head; refresh its targeted port before building."
+        }
+        $patch205 = Join-Path $PSScriptRoot 'RicerBoy-DropItLikeItsHot-PR205.patch'
+        $tmp205 = [IO.Path]::GetTempFileName()
+        try {
+            # Apply the three functional hunks; append the regression test at
+            # file scope because upstream has additional overlay tests.
+            $text205 = [IO.File]::ReadAllText($patch205).Replace("`r`n", "`n")
+            $testPattern205 = '(?ms)^@@ [^\n]*\n(?:(?!^@@ |^diff --git )[^\n]*\n)*'
+            $tests205 = @([regex]::Matches($text205, $testPattern205) | Where-Object { $_.Value.Contains('+mod hdr_encode_tests {') })
+            if ($tests205.Count -ne 1) { throw 'Unexpected PR 205 test hunk' }
+            $test205 = (($tests205[0].Value -split "`n") | Where-Object { $_.StartsWith('+') } | ForEach-Object { $_.Substring(1) }) -join "`n"
+            $test205 = $test205.Replace('Picture { width, height, pixels }', 'Picture { width, height, pixels, rgba: None }')
+            $code205 = $text205.Remove($tests205[0].Index, $tests205[0].Length)
+            [IO.File]::WriteAllText($tmp205, $code205, [Text.UTF8Encoding]::new($false))
+            Invoke-Checked git @('apply', '--cached', '--check', '-C1', '--whitespace=nowarn', $tmp205) | Out-Host
+            Invoke-Checked git @('apply', '--cached', '-C1', '--whitespace=nowarn', $tmp205) | Out-Host
+            Invoke-Checked git @('restore', '--worktree', '--', 'crates/larp-gpu/src/overlay.rs') | Out-Host
+            Add-LarpSource 'crates/larp-gpu/src/overlay.rs' $test205
+            Invoke-Checked git @('diff', '--cached', '--check') | Out-Host
+            Invoke-Checked git ($gitIdentity + @('commit', '-m', 'Port DropItLikeItsHot PR #205 HDR overlay encoding cache', '-m', "Source: RicerBoy/DropItLikeItsHot@$fork205Head")) | Out-Host
+        } catch {
+            $error205 = $_
+            Invoke-Checked git @('reset', '--hard', 'HEAD') | Out-Host
+            throw "Could not port DropItLikeItsHot PR #205. No build or install attempted. $error205"
+        } finally {
+            Remove-Item -LiteralPath $tmp205 -Force -ErrorAction SilentlyContinue
         }
 
         $commit = Invoke-Checked git @('rev-parse', 'HEAD')

@@ -46,7 +46,7 @@ PRs 1142, 1416, 1601 and 1418 are excluded experimental changes. Do not reintrod
 
 ## 5. Custom patches
 
-After merging the selected PRs, preserve the DLSS Ray Reconstruction port in migration/Larp-DLSS-RR.patch (origin: RicerBoy/DropItLikeItsHot@5e7292bb73a159731933d811bf557787719bd534), then integrate these five selected fork commits in order:
+After merging the selected PRs, preserve the DLSS Ray Reconstruction port in migration/RicerBoy-DropItLikeItsHot-commit-5e7292bb73a159731933d811bf557787719bd534.patch (origin: RicerBoy/DropItLikeItsHot@5e7292bb73a159731933d811bf557787719bd534), then integrate these five selected fork commits in order:
 
 | Commit | Feature |
 | --- | --- |
@@ -55,6 +55,10 @@ After merging the selected PRs, preserve the DLSS Ray Reconstruction port in mig
 | 451cf6b7ef8cad7be1a026e88c8ed33b0b8ff20f | HDR paper white, display detection and metadata |
 | dae497b13d5ff054c4841e0941eb4e80e16d3aec | Filled texture levels and critical culling pipeline waits |
 | f0fcc23866c091b89c2273b7b5a88497009fa0bf | Offline shader/pipeline precompilation |
+
+After these commits, integrate RicerBoy/DropItLikeItsHot PR #205 (HDR overlay PQ cache and scRGB lookup table). Fetch its live PR head each rebuild; adapt the isolated changes to our tree, never merge the entire fork ancestry. If the head changes beyond the reviewed port, stop for adaptation rather than silently using an older revision.
+
+On every maintenance run review the fork's current main, release and relevant feature branches for changes to the selected features, including RR, texture/culling, precompile, upload cancellation, indirect dispatch and HDR. Original commit SHAs are provenance anchors, not a policy to ignore newer fixes. Record dispositions and port applicable updates; do not import unrelated features. Automatic exhaustive fork discovery during local rebuild is still outstanding.
 
 The additional XMA audio patch 0ccc025c653b756e30a310634de50d4598c8cbe5 is explicitly excluded. Existing PR #763 audio optimization remains included. The texture/culling and precompile commits are targeted ports rather than wholesale replacement of newer upstream source. Retain source attribution and applicable licenses.
 
@@ -92,7 +96,7 @@ Resolve PowerShell relative paths through the current PowerShell filesystem loca
 Before publishing a candidate, perform all feasible checks. Prefer an actual clean upstream checkout and the complete integration sequence rather than synthetic snippets alone.
 
 1. Fetch latest upstream main and all 20 live PR heads.
-2. Apply the complete ordered stack: 20 PRs, RR port, five fork changes (26 integration items).
+2. Apply the complete ordered stack: 20 upstream PRs, RR port, five fork changes and fork PR #205 (27 integration items).
 3. Resolve failures and retest; check the Git index, git diff --check, source invariants and patch integrity.
 4. Check PowerShell syntax and run the patch-only path when execution is available.
 5. Compile and run relevant regression tests when the Windows toolchain is available. Report compilation separately from patch application.
