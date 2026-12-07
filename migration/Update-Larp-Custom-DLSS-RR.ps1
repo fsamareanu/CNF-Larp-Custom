@@ -396,7 +396,7 @@ function Resolve-KnownPrMerge {
     }
     if (($unmerged -join "`n") -cne ($expectedSourceIndex -join "`n")) {
         if (-not (Test-LarpContextResolution -PrNumber $PrNumber -Rule $resolution -Expected $expectedSourceIndex -Actual $unmerged)) { return $false }
-        Write-Host "PR #$PrNumber: reviewed incoming/base unchanged; full source patch context verified."
+        Write-Host "PR #${PrNumber}: reviewed incoming/base unchanged; full source patch context verified."
     }
     $paths = @($unmerged | ForEach-Object { ($_ -split "`t", 2)[1] } | Select-Object -Unique)
     Write-Host "Resolving PR #$PrNumber. $($resolution.Reason)"
