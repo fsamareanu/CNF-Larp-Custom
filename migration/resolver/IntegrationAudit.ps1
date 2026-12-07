@@ -13,6 +13,8 @@ function Get-LarpAuditInventory {
 
 function New-LarpIntegrationAudit {
     param($Attempt, [string]$OutputPath, [switch]$OfflineEvidence)
+    $OutputPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputPath)
+    $OutputEncoding = [Text.UTF8Encoding]::new($false)
     $rows = @(Get-LarpAuditInventory $Attempt)
     $headers = @{ Accept = 'application/vnd.github+json'; 'User-Agent' = 'CNF-Larp-Custom-Integration-Audit' }
     if ($env:GITHUB_TOKEN) { $headers.Authorization = "Bearer $env:GITHUB_TOKEN" }
@@ -41,10 +43,13 @@ function New-LarpIntegrationAudit {
             $mergeAncestor = $LASTEXITCODE -eq 0
         }
         if ($local) {
-            $base = (Invoke-Checked git @('merge-base', $Attempt.main, $row.head)).Trim()
+            $candidateBase = Invoke-LarpLoggedCommand git @('merge-base', $Attempt.main, $row.head) -CaptureOutput
+            if ($LASTEXITCODE -notin @(0,1)) { throw "Could not check ancestry for $($row.id)." }
+            # Some fork commits have independent roots but still merit a source and patch comparison.
+            $base = if ($candidateBase) { $candidateBase.Trim() }
             $ancestor = $base -ceq $row.head
             $parent = (Invoke-Checked git @('rev-parse', "$($row.head)^")).Trim()
-            $diffBase = if ($ancestor -or -not $row.number -or $row.repository -ne 'larpcity/larp') { $parent } else { $base }
+            $diffBase = if (-not $base -or $ancestor -or -not $row.number -or $row.repository -ne 'larpcity/larp') { $parent } else { $base }
             $paths = @(Invoke-Checked git @('diff', '--name-only', $diffBase, $row.head))
             if ($paths.Count) {
                 $differentPaths = @(Invoke-Checked git (@('diff','--name-only',$Attempt.main,$row.head,'--') + $paths))
@@ -55,12 +60,14 @@ function New-LarpIntegrationAudit {
             if ($LASTEXITCODE -ne 0) { throw "Could not compute patch ID for $($row.id)." }
             if (-not $ancestor) {
                 $rebased = @(Invoke-Checked git @('cherry', $Attempt.main, $row.head, $diffBase) | Where-Object { $_ -like '- *' })
-                $lineage = @(Invoke-Checked git @('rev-list', "$base..$($row.head)"))
+                $dependencyBase = if ($base) { $base } else { $diffBase }
+                $lineage = @(Invoke-Checked git @('rev-list', "$dependencyBase..$($row.head)"))
                 $dependencies = @($rows | Where-Object { $_.id -cne $row.id -and $_.head -cne $row.head -and $_.head -cin $lineage } | ForEach-Object { $_.id })
                 if ($patchId -and $paths.Count) {
                     # Path-limited first-parent diffs also cover the net change of a squash or merge.
+                    $upstreamRange = if ($base) { "$base..$($Attempt.main)" } else { $Attempt.main }
                     $squashMatches = @(Invoke-Checked git (@('log', '--first-parent', '--diff-merges=first-parent', '--no-ext-diff', '-p',
-                        "$base..$($Attempt.main)", '--') + $paths) | git patch-id --stable |
+                        $upstreamRange, '--') + $paths) | git patch-id --stable |
                         Where-Object { $_.StartsWith("$patchId ") } | ForEach-Object { ($_ -split ' ')[1] })
                     if ($LASTEXITCODE -ne 0) { throw "Could not compare upstream patch IDs for $($row.id)." }
                 }
@@ -92,6 +99,7 @@ function New-LarpIntegrationAudit {
 
 function Complete-LarpIntegrationAudit {
     param($Audit, [string]$ReviewPath, [string]$OutputPath)
+    $OutputPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputPath)
     if (-not $ReviewPath) { throw "Integration source review is required. See $OutputPath." }
     $review = Get-Content -LiteralPath $ReviewPath -Raw | ConvertFrom-Json
     if ($review.schema_version -ne 1 -or $review.attempt_id -cne $Audit.attempt_id -or $review.upstream -cne $Audit.upstream -or
@@ -171,6 +179,19 @@ function Assert-LarpAuditInputs {
     foreach ($row in $expected) {
         $entries = @($Audit.integrations | Where-Object id -ceq $row.id)
         if ($entries.Count -ne 1 -or $entries[0].head -cne $row.head) { throw "Integration audit head mismatch for $($row.id)." }
+        if ($Audit.status -ne 'REVIEWED') { continue }
+        $entry = $entries[0]
+        $actions = @{ ACTIVE = 'retain'; UPSTREAMED = 'retire'; SUPERSEDED = 'retire'; PARTIALLY_UPSTREAMED = 'partial' }
+        if (-not $entry.classification -or $entry.action -cne $actions[$entry.classification]) {
+            throw "Invalid reviewed classification or action for $($row.id)."
+        }
+        foreach ($field in @('implementation','configuration','dependencies','regression_tests')) {
+            if ([string]::IsNullOrWhiteSpace($entry.review.$field)) { throw "Missing reviewed $field evidence for $($row.id)." }
+        }
+        if ($entry.action -ne 'retain' -and
+            (-not @($entry.required_tests | Where-Object { $_ }).Count -or -not @($entry.upstream_paths | Where-Object { $_ }).Count)) {
+            throw "A source and test record is required for $($row.id)."
+        }
     }
 }
 
@@ -185,8 +206,11 @@ function Test-LarpRetainIntegration {
         return $false
     }
     if ($entry[0].action -ne 'partial') { throw "Invalid integration action for $Id." }
+    if ($entry[0].port -cnotmatch '^ports/[a-zA-Z0-9][a-zA-Z0-9_.-]*\.patch$' -or
+        $entry[0].port_sha256 -cnotmatch '^[a-fA-F0-9]{64}$') { throw "Invalid reviewed partial port for $Id." }
     $path = Join-Path $MigrationRoot $entry[0].port
     if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ine $entry[0].port_sha256) { throw "Reviewed port checksum mismatch for $Id." }
+    if (Invoke-Checked git @('status','--porcelain')) { throw "The source checkout must be clean before applying $Id." }
     $temp = [IO.Path]::GetTempFileName()
     try {
         [IO.File]::WriteAllText($temp, [IO.File]::ReadAllText($path).Replace("`r`n","`n"), [Text.UTF8Encoding]::new($false))
@@ -194,6 +218,9 @@ function Test-LarpRetainIntegration {
         Invoke-Checked git @('apply','--index','--',$temp) | Out-Host
         Assert-LarpMergeResolved
         Invoke-Checked git ($GitIdentity + @('commit','-m',"Apply remaining functionality for $Id",'-m',"Reviewed source: $($entry[0].head); upstream: $($Audit.upstream)")) | Out-Host
+    } catch {
+        Invoke-Checked git @('reset','--hard','HEAD') | Out-Host
+        throw
     } finally { Remove-Item -LiteralPath $temp -Force }
     return $false
 }

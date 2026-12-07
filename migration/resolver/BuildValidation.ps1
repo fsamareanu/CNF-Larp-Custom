@@ -6,8 +6,12 @@ function Invoke-LarpValidationCommand {
     $previous = $ErrorActionPreference
     try {
         $ErrorActionPreference = 'Continue'
-        Invoke-LarpLoggedCommand $Program $Arguments 2>&1 | ForEach-Object { "$_" } |
-            Tee-Object -LiteralPath $LogPath | Out-Host
+        Invoke-LarpLoggedCommand $Program $Arguments 2>&1 | ForEach-Object {
+            $line = "$_"
+            if ($_ -is [Management.Automation.ErrorRecord]) { [Console]::Error.WriteLine($line) }
+            else { Write-Host $line }
+            $line
+        } | Tee-Object -LiteralPath $LogPath | Out-Null
         $code = $LASTEXITCODE
     } finally { $ErrorActionPreference = $previous }
     $warnings = @(Select-String -LiteralPath $LogPath -Pattern '^warning(?:\[[^\]]+\])?:' | ForEach-Object Line)

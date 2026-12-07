@@ -91,12 +91,13 @@ In Developer PowerShell for VS 2022, with Rust and Git installed:
 
     cd D:\work\larp-updater-source-custom
     git pull --ff-only
-    .\migration\Rebuild.ps1 -PatchOnly
-    .\migration\Rebuild.ps1
+    .\migration\Rebuild.ps1 -Latest -AuditOnly
+    .\migration\Rebuild.ps1 -Resume -AuditReview <review.json> -PatchOnly
+    .\migration\Rebuild.ps1 -Resume -BuildOnly -RunTests
 
-Rebuild.ps1 clones the custom repository if absent, otherwise fast-forward pulls it, then invokes the updater. It refuses to overwrite tracked changes or a non-Git nonempty directory. The updater separately fetches upstream into D:\work\larp-updater-source-custom\build. Use -BuildOnly to compile without deploying, or -RunTests to run workspace tests. Existing launch.ps1 is preserved.
+Rebuild.ps1 clones the custom repository if absent, otherwise fast-forward pulls it, then invokes the updater. It refuses to overwrite tracked changes or a non-Git nonempty directory. A fresh build fetches upstream into `build`; a resume replays verified pinned inputs. BuildOnly compiles and tests without deployment. Use `Deploy-ValidatedBuild.ps1` for deployment and rollback.
 
-`-Resume -PatchOnly` replays the active attempt recorded in the nested checkout using its verified pinned refs and the current updater code. `-Latest -PatchOnly` fetches fresh refs and records a new attempt.
+`-Resume -PatchOnly` replays the active attempt in the nested checkout. `-Latest -AuditOnly` fetches fresh refs and records a new attempt for audit before source assembly.
 
 Both entry points stream into `build\logs\latest-build.log`. A retry appends to the live log and the pinned attempt's archive. Per-invocation details are in `build\logs\runs`; per-attempt archives are in `build\logs\attempts`. See the [live monitoring command](../README.md#watch-the-live-build-log).
 
@@ -212,7 +213,7 @@ All 31 integrations passed on upstream `eb85fe362f24b4c7379e20e68ad657e33910d0b6
 
 All 38 items passed Windows PatchOnly for attempt `20261207-081703-479`, upstream `018661f509a2e36ab9c48fa058a5b6f511e5bbcd`, and updater `34484cbea6173ee1729dfed74bae4db86facdd86`. The result was `1488bf67c48d8c910addb992c5a4d9247f5a05f0` with tree `2d1df037d831e2828811b3e3d5c6e024559ae942`. The full source diff passed `git diff --check`. Compilation, regression tests, deployment and gameplay remain outstanding for this checkpoint.
 
-After successful deployment, detect the installed `precompile` command and run `precompile --if-needed --jobs 8` with discovered shaders.rpf paths and existing pipeline catalog. Logs: logs/precompile.log. No cache deletion, no title launch, no launcher modifications. `-SkipPrecompile` opts out; `-PrecompileJobs N` changes worker count (1–64). PatchOnly/BuildOnly do not touch installed caches. The existing per-title pipeline cache setting is respected; explicit shell LARP_PIPELINE_CACHE_DIR is forwarded. Offline compilation uses standard environment paths, not arbitrary installed launcher-specific translation switches. Incomplete or failed offline precompile is reported separately from successful deployment; do not discard the successful installation or claim all PSOs are compiled. This has not yet run on Windows.
+The combined rebuild entry point can run installed offline precompile after deployment. Its log is `logs/precompile.log` under the installation root. `-SkipPrecompile` opts out and `-PrecompileJobs N` sets the worker count (1–64). Standalone deployment and rollback leave the caches alone. Offline compilation uses standard environment paths and honors an explicit shell `LARP_PIPELINE_CACHE_DIR`. Precompile status is separate from deployment status.
 
 | Additional order | PR | Pinned head | Classification | Integration details |
 |---:|---|---|---|---|

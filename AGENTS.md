@@ -143,7 +143,7 @@ Resolve PowerShell relative paths through the current PowerShell filesystem loca
 Before publishing a candidate, perform all feasible checks. Prefer an actual clean upstream checkout and the complete integration sequence rather than synthetic snippets alone.
 
 1. Fetch latest upstream main and all 27 live PR heads for a fresh attempt, or verify the exact pinned refs for an explicit resume.
-2. Apply the complete ordered stack: 20 upstream PRs, RR port, five original fork changes, fork PR #205, four additional targeted ports and seven measured-performance PRs (38 integration items).
+2. Apply the audited effective stack in the recorded order. The historical baseline contains 20 upstream PRs, RR, five original fork changes, fork PR #205, four targeted ports and seven measured-performance PRs.
 3. Resolve failures and retest; check the Git index, git diff --check, source invariants and patch integrity.
 4. Check PowerShell syntax and run the patch-only path when execution is available.
 5. Compile and run relevant regression tests when the Windows toolchain is available. Report compilation separately from patch application.
@@ -157,7 +157,8 @@ Run from Developer PowerShell for VS 2022 with Git and Rust installed:
 
     cd D:\work\larp-updater-source-custom
     git pull --ff-only
-    .\migration\Rebuild.ps1 -Latest -PatchOnly
+    .\migration\Rebuild.ps1 -Latest -AuditOnly
+    .\migration\Rebuild.ps1 -Resume -AuditReview <review.json> -PatchOnly
 
 After the complete patch-only run succeeds (default autonomous workflow):
 
@@ -204,4 +205,4 @@ After the original 31-item stack, merge #1964, #1965, #1966, #1926, #1874, #1983
 - 2026-12-07 Windows build checkpoint for the same attempt: verified the PatchOnly tree before repairs, then preserved all 38 pinned integrations and applied the catalog API repair and test-only asynchronous submission synchronization. BuildOnly passed on source `4b51a10954bc97c9ab61af713ae192f3099f493b`, tree `2528aa3073313dd9c740b0f8d22c7e763e5612da`. Workspace tests passed (866 passed, 41 ignored by default); 14 distinct supplemental D3D12/DXC checks passed, including the cross-queue test in both submission modes. Verified the stripped x64 executable, 180 compiled shaders, 69 shader sidecars and both remote snapshot refs. See the [migration checkpoint](migration/README.md#2026-12-07-pinned-windows-build-checkpoint) for artifact hashes and outstanding validation.
 - Final logged Windows PowerShell 5.1 replay for the same attempt passed on source `7a177b126885242c6aec64a1ab48c74e36197b46` with the same validated tree. Verified the live log, preserved failure and retry records, matching per-run and attempt archives, all artifact hashes and both published refs for snapshot `20261207-092120-260-7a177b126885`.
 
-After successful deployment, detect the installed `precompile` command and run `precompile --if-needed --jobs 8` with discovered shaders.rpf paths and existing pipeline catalog. Logs: logs/precompile.log. No cache deletion, no title launch, no launcher modifications. `-SkipPrecompile` opts out; `-PrecompileJobs N` changes worker count (1–64). PatchOnly/BuildOnly do not touch installed caches. The existing per-title pipeline cache setting is respected; explicit shell LARP_PIPELINE_CACHE_DIR is forwarded. Offline compilation uses standard environment paths, not arbitrary installed launcher-specific translation switches. Incomplete or failed offline precompile is reported separately from successful deployment; do not discard the successful installation or claim all PSOs are compiled. This has not yet run on Windows.
+The combined rebuild entry point can run the installed `precompile --if-needed --jobs 8` after deployment. `-SkipPrecompile` opts out and `-PrecompileJobs N` sets the worker count (1–64). Standalone deployment and rollback leave installed caches alone. The precompile log is `logs/precompile.log` under the installation root. Offline compilation uses standard environment paths and honors an explicit shell `LARP_PIPELINE_CACHE_DIR`. Report offline precompile results separately from deployment.
