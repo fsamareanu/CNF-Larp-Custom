@@ -2242,7 +2242,16 @@ index a907798..dfff76d 100644
 100644 be29e9fc03a49451a2aa9660efc52094a9c588a9 3	crates/larp-gpu/src/host.rs
 '@
         $actual1959 = @(Invoke-Checked git @('ls-files', '--unmerged')) -join "`n"
-        if ($actual1959 -cne ($expected1959 -replace "`r`n", "`n")) { return $false }
+        $expectedLatest1959 = @'
+100644 a3a08b04c159d942d056fff8aaf416fbb79b9783 1	crates/larp-gpu/src/host.rs
+100644 b142cdeaad8f6840ae26868ec495b1a4218637e5 2	crates/larp-gpu/src/host.rs
+100644 be29e9fc03a49451a2aa9660efc52094a9c588a9 3	crates/larp-gpu/src/host.rs
+100644 5f65ad9bd387163d1ea244c3f42f3ad6b43cbeb5 1	crates/larp-gpu/src/queue.rs
+100644 70bf143c7916ba570caa5305e13eae3dd9e626dd 2	crates/larp-gpu/src/queue.rs
+100644 db8a14cafe7fc046f7c1078d46e1cf337d0ee788 3	crates/larp-gpu/src/queue.rs
+'@
+        $hasQueue1959 = $actual1959 -ceq ($expectedLatest1959 -replace "`r`n", "`n")
+        if (-not $hasQueue1959 -and $actual1959 -cne ($expected1959 -replace "`r`n", "`n")) { return $false }
         $path1959 = 'crates/larp-gpu/src/host.rs'
         $full1959 = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($path1959)
         $raw1959 = [IO.File]::ReadAllText($full1959)
@@ -2266,6 +2275,31 @@ index a907798..dfff76d 100644
         if ($raw1959.Contains("`r`n")) { $fixed1959 = $fixed1959.Replace("`n", "`r`n") }
         [IO.File]::WriteAllText($full1959, $fixed1959, [Text.UTF8Encoding]::new($false))
         Invoke-Checked git @('add', '--', $path1959) | Out-Host
+        if ($hasQueue1959) {
+            $queuePath1959 = 'crates/larp-gpu/src/queue.rs'
+            $queueFull1959 = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($queuePath1959)
+            $queueRaw1959 = [IO.File]::ReadAllText($queueFull1959)
+            $queueLf1959 = $queueRaw1959.Replace("`r`n", "`n")
+            $queueBlocks1959 = [regex]::Matches($queueLf1959, $pattern1959)
+            if ($queueBlocks1959.Count -ne 1) { throw 'Unexpected PR 1959 queue conflict count' }
+            $qm1959 = $queueBlocks1959[0]
+            $qo1959 = $qm1959.Groups[1].Value
+            $qt1959 = $qm1959.Groups[2].Value
+            if (-not ($qo1959.Contains('fn suspend_returns_once_the_flights_in_the_air_have_landed()') -and
+                $qo1959.TrimEnd().EndsWith('assert!(asked.elapsed() < Duration::from_secs(2));') -and
+                $qt1959.Contains('fn copied_planes_preserve_base_selection_after_caller_stack_is_cleared()') -and
+                $qt1959.Contains('fn com_hold_keeps_fence_alive_until_async_worker_finishes_signal_and_flush()') -and
+                $qt1959.TrimEnd().EndsWith('assert_eq!(release_fn(fence_out), 0);'))) { throw 'Unexpected PR 1959 queue test conflict' }
+            # The shared closing brace closes the last incoming test.
+            # Close the upstream test explicitly before appending incoming tests.
+            $queueReplacement1959 = $qo1959 + "    }`n`n" + $qt1959
+            $queueFixed1959 = $queueLf1959.Remove($qm1959.Index, $qm1959.Length).Insert($qm1959.Index, $queueReplacement1959)
+            if ($queueFixed1959 -match '(?m)^<<<<<<<|^=======|^>>>>>>>') { throw 'Conflict markers remain in PR 1959 queue' }
+            if ($queueRaw1959.Contains("`r`n")) { $queueFixed1959 = $queueFixed1959.Replace("`n", "`r`n") }
+            [IO.File]::WriteAllText($queueFull1959, $queueFixed1959, [Text.UTF8Encoding]::new($false))
+            Invoke-Checked git @('add', '--', $queuePath1959) | Out-Host
+            Write-Host 'Resolved PR #1959 queue: retain upstream suspend test and both incoming async tests.'
+        }
         if (@(Invoke-Checked git @('ls-files', '-u')).Count -gt 0) { throw 'Unmerged PR 1959 entries remain' }
         Invoke-Checked git @('diff', '--cached', '--check') | Out-Host
         Write-Host 'Resolved PR #1959: preserve retirement buckets and use async-safe submission targets.'
