@@ -3202,7 +3202,7 @@ try {
             Invoke-Checked cargo @('test', '--locked', '--workspace', '--target', $target, '--target-dir', $targetDir)
         }
         # Upstream release emits line tables. Override it for the deployed executable.
-        Invoke-Checked cargo @(
+        $releaseCargoArguments = @(
             'rustc', '--locked', '--release', '--no-default-features',
             '--config', 'profile.release.opt-level=3',
             '--config', 'profile.release.debug=0',
@@ -3211,6 +3211,7 @@ try {
             '-p', 'larp', '--bin', 'larp', '--target', $target, '--target-dir', $targetDir,
             '--', '-C', 'link-arg=/DEBUG:NONE'
         )
+        Invoke-Checked cargo $releaseCargoArguments
 
         $builtExe = Join-Path $targetDir "$target\release\larp.exe"
         if (-not (Test-Path -LiteralPath $builtExe -PathType Leaf) -or
@@ -3231,6 +3232,12 @@ try {
         $builtExe = $releaseCopy
         Write-Host 'Verified Windows x64 executable without debug symbols.'
         $hash = (Get-FileHash -LiteralPath $builtExe -Algorithm SHA256).Hash
+        . (Join-Path $PSScriptRoot 'Save-BuildSnapshot.ps1')
+        Save-LarpBuildSnapshot -MigrationRoot $PSScriptRoot -SourceRoot $SourceRoot -SourceCommit $commit `
+            -UpstreamCommit $mainCommit -OriginalPrs $prNumbers -PerformancePrs $performancePrs `
+            -DilihCommits $dilihCommits -Fork205Head $fork205Head -ExtraForkPrs $extraForkPrs `
+            -ExtraForkCommits $extraForkCommits -Target $target -CargoArguments $releaseCargoArguments `
+            -BuiltExe $builtExe -BuiltShaders $builtShaders -TestsRan ([bool]$RunTests)
     } finally {
         Pop-Location
     }
