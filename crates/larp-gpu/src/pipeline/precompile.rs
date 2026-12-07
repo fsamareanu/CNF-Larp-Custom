@@ -59,7 +59,7 @@ pub fn pipelines(used_only: bool, if_needed: bool, jobs: usize, inputs: &str, fi
     let used = created::drawn();
     let quads = created::quads();
     let mut todo = Vec::new();
-    let list_bytes = created::list_bytes();
+    let list_bytes = created::list_bytes_in(dir).map_err(|e| format!("precompile: read pipeline recipes: {e}"))?;
     let mut states = created::GraphicsStates::default();
     let whole = created::visit_listed(&list_bytes, |listed| {
         let compute = listed.shaders().iter().all(|(stage, _)| *stage == "compute");
@@ -78,8 +78,12 @@ pub fn pipelines(used_only: bool, if_needed: bool, jobs: usize, inputs: &str, fi
     }
     todo.sort_by_key(|entry| entry.0);
     if todo.is_empty() { eprintln!("precompile: no selected pipeline recipes; play must create the catalog first"); }
-    let bytes = created::container_bytes();
-    let stored = Mutex::new(created::ListedShaders::new(&bytes));
+    let bytes = created::container_bytes_in(dir).map_err(|e| format!("precompile: read shader containers: {e}"))?;
+    let (stored, whole) = created::ListedShaders::new(&bytes);
+    if whole != bytes.len() as u64 {
+        return Err("precompile: incomplete or unrecognized shader catalog".into());
+    }
+    let stored = Mutex::new(stored);
     let next = AtomicUsize::new(0);
     let completed = AtomicUsize::new(0);
     let failed = AtomicUsize::new(shader_failed);
