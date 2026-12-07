@@ -1069,6 +1069,7 @@ pub(crate) fn prepare_host() {
 /// (`created::save`).
 pub fn save_pipeline_cache() {
     crate::copyslab::report_at_exit();
+    crate::bufahead::report_at_exit();
     make::prefetch::stop();
     blobs::end();
     pack::flush();
