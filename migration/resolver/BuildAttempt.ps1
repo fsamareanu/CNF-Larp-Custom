@@ -1,0 +1,46 @@
+#Requires -Version 5.1
+function Save-LarpBuildAttempt {
+    param([string]$Path,[string]$MainCommit,[int[]]$PrNumbers,[string[]]$DilihCommits,[string]$Fork205Head,[hashtable]$ExtraForkPrs,[string[]]$ExtraForkCommits)
+    $id = [DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss-fff')
+    $prs = @(foreach ($n in $PrNumbers) {
+        [ordered]@{ number = $n; commit = (Invoke-Checked git @('rev-parse',"refs/remotes/origin/pr/$n")).Trim() }
+    })
+    $forkPrs = @(foreach ($n in @(197,108)) { [ordered]@{ number = $n; commit = $ExtraForkPrs[$n] } })
+    $attempt = [ordered]@{ schema = 1; id = $id; main = $MainCommit; prs = $prs; dilih = $DilihCommits; fork205 = $Fork205Head; fork_prs = $forkPrs; extra = $ExtraForkCommits }
+    # Keep all input commits reachable independently of moving fetch refs.
+    $refs = @([ordered]@{ name = 'main'; commit = $MainCommit },[ordered]@{ name = 'fork205'; commit = $Fork205Head })
+    $refs += @(foreach ($p in $prs) { [ordered]@{ name = "pr/$($p.number)"; commit = $p.commit } })
+    $refs += @(foreach ($p in $forkPrs) { [ordered]@{ name = "fork-pr/$($p.number)"; commit = $p.commit } })
+    $refs += @(foreach ($c in ($DilihCommits + $ExtraForkCommits)) { [ordered]@{ name = "fork/$c"; commit = $c } })
+    foreach ($ref in $refs) { Invoke-Checked git @('update-ref',"refs/larp-updater/attempts/$id/$($ref.name)",$ref.commit) | Out-Null }
+    $temp = "$Path.tmp"
+    [IO.File]::WriteAllText($temp,($attempt | ConvertTo-Json -Depth 8),[Text.UTF8Encoding]::new($false))
+    if ([IO.File]::Exists($Path)) { [IO.File]::Replace($temp,$Path,$null) } else { [IO.File]::Move($temp,$Path) }
+    Write-Host "Pinned build attempt $id : $Path"
+    return [pscustomobject]$attempt
+}
+function Read-LarpBuildAttempt {
+    param([string]$Path,[int[]]$PrNumbers,[string[]]$DilihCommits,[hashtable]$ExtraForkPrs,[string[]]$ExtraForkCommits)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw 'No pinned attempt exists. Run a normal rebuild first.' }
+    $a = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
+    if ($a.schema -ne 1 -or $a.id -cnotmatch '^\d{8}-\d{6}-\d{3}$' -or
+        ($a.prs.number -join ',') -cne ($PrNumbers -join ',') -or
+        ($a.dilih -join ',') -cne ($DilihCommits -join ',') -or
+        ($a.extra -join ',') -cne ($ExtraForkCommits -join ',')) { throw 'Attempt schema or selected stack changed; start a new build with -Latest.' }
+    foreach ($n in @(197,108)) {
+        $p = @($a.fork_prs | Where-Object { $_.number -eq $n })
+        if ($p.Count -ne 1 -or $p[0].commit -cne $ExtraForkPrs[$n]) { throw 'Reviewed fork port changed; start a new build with -Latest.' }
+    }
+    $refs = @([ordered]@{ name = 'main'; commit = $a.main; dest = 'refs/remotes/origin/main' },[ordered]@{ name = 'fork205'; commit = $a.fork205; dest = 'refs/larp-updater/dilih/pr/205' })
+    $refs += @(foreach ($p in $a.prs) { [ordered]@{ name = "pr/$($p.number)"; commit = $p.commit; dest = "refs/remotes/origin/pr/$($p.number)" } })
+    $refs += @(foreach ($p in $a.fork_prs) { [ordered]@{ name = "fork-pr/$($p.number)"; commit = $p.commit; dest = "refs/larp-updater/dilih/pr/$($p.number)" } })
+    $refs += @(foreach ($c in ($DilihCommits + $ExtraForkCommits)) { [ordered]@{ name = "fork/$c"; commit = $c; dest = "refs/larp-updater/dilih/$c" } })
+    foreach ($r in $refs) {
+        if ($r.commit -cnotmatch '^[0-9a-f]{40}$') { throw 'Invalid pinned commit.' }
+        $actual = (Invoke-Checked git @('rev-parse',"refs/larp-updater/attempts/$($a.id)/$($r.name)")).Trim()
+        if ($actual -cne $r.commit) { throw "Pinned ref mismatch: $($r.name)" }
+        Invoke-Checked git @('cat-file','-e',($r.commit + '^{commit}')) | Out-Null
+    }
+    foreach ($r in $refs) { Invoke-Checked git @('update-ref',$r.dest,$r.commit) | Out-Null }
+    return $a
+}
