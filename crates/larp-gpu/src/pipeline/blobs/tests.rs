@@ -814,7 +814,7 @@ fn release_disk_index_frees_index_and_falls_back_to_metadata() {
     // filesystem metadata and still observe files accurately.
     store.release_disk_index();
     assert!(!store.disk_index.is_active());
-    assert!(store.disk_index.entries.read().unwrap().is_none());
+    assert!(matches!(*store.disk_index.entries.read().unwrap(), DiskIndexState::Inactive));
     assert!(store.on_disk(PSO));
     assert!(store.on_disk_bytes(&pso_key));
 
@@ -844,4 +844,91 @@ fn with_compile_gate_bypass_and_predicate_honor_bypass_now_and_urgent_flag() {
     });
     URGENT.store(false, Ordering::SeqCst);
     assert!(!compile_gate_bypassed(), "urgent_flag must be restored on scope exit");
+}
+
+#[test]
+fn write_completed_during_disk_index_priming_is_retained_after_publication() {
+    const PSO_WRITTEN_MID_SCAN: &str = "0123456789abcdef0123456789abcdef";
+    const PSO_REMOVED_MID_SCAN: &str = "01ffffffffffffffffffffffffffffff";
+
+    let scratch = Scratch::new();
+    let store = disk(&scratch.0, A);
+    let dir = store.entries.as_deref().unwrap();
+
+    // Seed one pre-existing blob in bucket `01` so bucket `01` already exists
+    // and is scanned, while `PSO_WRITTEN_MID_SCAN` (also in bucket `01`) does
+    // not exist yet during the directory walk.
+    assert!(write(dir, PSO_REMOVED_MID_SCAN, BLOB_B, false));
+
+    let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+    let hook_gate = Arc::clone(&gate);
+    *store.prime_after_scan_hook.lock().unwrap() = Some(Arc::new(move || {
+        let (lock, cv) = &*hook_gate;
+        let mut st = lock.lock().unwrap();
+        st.0 = true; // bucket scan finished, publication not yet run
+        cv.notify_all();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !st.1 {
+            let rest = deadline.saturating_duration_since(Instant::now());
+            if rest.is_zero() {
+                break;
+            }
+            let (guard, _) = cv.wait_timeout(st, rest).unwrap();
+            st = guard;
+        }
+        assert!(st.1, "timed out waiting for concurrent write during priming");
+    }));
+
+    std::thread::scope(|s| {
+        let prime_store = &store;
+        let primer = s.spawn(move || prime_store.prime_disk_index());
+
+        // Wait until `prime_disk_index` has finished scanning bucket `01` and is
+        // paused right before publishing the scanned snapshot.
+        {
+            let (lock, cv) = &*gate;
+            let mut st = lock.lock().unwrap();
+            while !st.0 {
+                st = cv.wait(st).unwrap();
+            }
+        }
+
+        // Write `PSO_WRITTEN_MID_SCAN` through the real writer thread (`keep` ->
+        // `write` -> `insert_if_active` -> `forget`) and wait until `pending` is
+        // completely drained BEFORE the primed index is published.
+        assert!(!store.disk_index.is_active(), "index must not be active during priming");
+        keep(&store, PSO_WRITTEN_MID_SCAN, Arc::from(BLOB_A), false);
+        await_persistence(&store, BLOB_A);
+        assert!(store.pending.lock().unwrap().is_empty(), "pending entry already forgotten before publication");
+
+        // Also exercise an invalidation landing during the priming window.
+        store.unindex(PSO_REMOVED_MID_SCAN);
+
+        // Resume publication.
+        {
+            let (lock, cv) = &*gate;
+            let mut st = lock.lock().unwrap();
+            st.1 = true;
+            cv.notify_all();
+        }
+        primer.join().unwrap();
+    });
+
+    *store.prime_after_scan_hook.lock().unwrap() = None;
+
+    let written_key = hex16(PSO_WRITTEN_MID_SCAN).unwrap();
+    let removed_key = hex16(PSO_REMOVED_MID_SCAN).unwrap();
+    assert!(store.disk_index.is_active());
+    assert_eq!(
+        store.disk_index.contains(&written_key),
+        Some(true),
+        "blob written after its bucket was scanned must be replayed from priming journal before publication"
+    );
+    assert!(store.on_disk(PSO_WRITTEN_MID_SCAN));
+    assert!(store.on_disk_bytes(&written_key));
+    assert_eq!(
+        store.disk_index.contains(&removed_key),
+        Some(false),
+        "blob invalidated during priming must not be resurrected by stale scan snapshot"
+    );
 }

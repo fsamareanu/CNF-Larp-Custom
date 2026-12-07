@@ -42,7 +42,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::{self, Relaxed}};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering::{self, Relaxed}};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
@@ -93,40 +93,114 @@ enum Scope<'a> {
 
 type Pending = Mutex<HashMap<String, Arc<[u8]>>>;
 
+const INDEX_INACTIVE: u8 = 0;
+const INDEX_PRIMING: u8 = 1;
+const INDEX_ACTIVE: u8 = 2;
+
+enum JournalOp {
+    Insert([u8; 16]),
+    Remove([u8; 16]),
+}
+
+enum DiskIndexState {
+    Inactive,
+    Priming(Vec<JournalOp>),
+    Active(HashSet<[u8; 16]>),
+}
+
 /// Startup-only snapshot of valid on-disk blob keys (`[u8; 16]`), populated
 /// once by [`Store::prime_disk_index`] and released via
 /// [`Store::release_disk_index`] when the startup menu hold ends so zero index
 /// memory is retained during gameplay.
+///
+/// While [`Store::prime_disk_index`] scans the 256 bucket directories, the
+/// index transitions through [`DiskIndexState::Priming`], journaling any
+/// concurrent writes (`insert_if_active`) and invalidations (`remove_if_active`)
+/// so they are replayed in order before publication (`INDEX_ACTIVE`) without
+/// losing updates that land after a bucket has already been scanned.
 struct DiskIndex {
-    active: AtomicBool,
-    entries: RwLock<Option<HashSet<[u8; 16]>>>,
+    state: AtomicU8,
+    entries: RwLock<DiskIndexState>,
+}
+
+/// RAII guard for an in-flight [`DiskIndex`] scan; restores `Inactive` if the
+/// scan aborts early or unwinds before [`PrimingGuard::finish`].
+struct PrimingGuard<'a> {
+    index: &'a DiskIndex,
+    finished: bool,
+}
+
+impl PrimingGuard<'_> {
+    fn finish(mut self, mut set: HashSet<[u8; 16]>) -> Option<(usize, usize)> {
+        self.finished = true;
+        let mut guard = self.index.entries.write().unwrap_or_else(|e| e.into_inner());
+        match std::mem::replace(&mut *guard, DiskIndexState::Inactive) {
+            DiskIndexState::Priming(ops) => {
+                for op in ops {
+                    match op {
+                        JournalOp::Insert(key) => {
+                            set.insert(key);
+                        }
+                        JournalOp::Remove(key) => {
+                            set.remove(&key);
+                        }
+                    }
+                }
+                let stats = (set.len(), set.capacity());
+                *guard = DiskIndexState::Active(set);
+                self.index.state.store(INDEX_ACTIVE, Ordering::SeqCst);
+                Some(stats)
+            }
+            other => {
+                *guard = other;
+                None
+            }
+        }
+    }
+}
+
+impl Drop for PrimingGuard<'_> {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        let mut guard = self.index.entries.write().unwrap_or_else(|e| e.into_inner());
+        if matches!(*guard, DiskIndexState::Priming(_)) {
+            *guard = DiskIndexState::Inactive;
+            self.index.state.store(INDEX_INACTIVE, Ordering::SeqCst);
+        }
+    }
 }
 
 impl DiskIndex {
     fn new() -> Self {
-        Self { active: AtomicBool::new(false), entries: RwLock::new(None) }
+        Self { state: AtomicU8::new(INDEX_INACTIVE), entries: RwLock::new(DiskIndexState::Inactive) }
     }
 
     fn is_active(&self) -> bool {
-        self.active.load(Ordering::Acquire)
+        self.state.load(Ordering::Acquire) == INDEX_ACTIVE
     }
 
-    fn publish(&self, set: HashSet<[u8; 16]>) -> bool {
+    fn begin_priming(&self) -> Option<PrimingGuard<'_>> {
         let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
-        if guard.is_some() {
-            return false;
+        if !matches!(*guard, DiskIndexState::Inactive) {
+            return None;
         }
-        *guard = Some(set);
-        self.active.store(true, Ordering::Release);
-        true
+        *guard = DiskIndexState::Priming(Vec::new());
+        self.state.store(INDEX_PRIMING, Ordering::SeqCst);
+        Some(PrimingGuard { index: self, finished: false })
     }
 
     fn release(&self) -> Option<(usize, usize)> {
-        if !self.active.swap(false, Ordering::AcqRel) {
+        if self.state.load(Ordering::Acquire) == INDEX_INACTIVE {
             return None;
         }
         let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
-        guard.take().map(|set| (set.len(), set.capacity()))
+        self.state.store(INDEX_INACTIVE, Ordering::SeqCst);
+        match std::mem::replace(&mut *guard, DiskIndexState::Inactive) {
+            DiskIndexState::Active(set) => Some((set.len(), set.capacity())),
+            DiskIndexState::Priming(_) | DiskIndexState::Inactive => None,
+        }
     }
 
     fn contains(&self, key: &[u8; 16]) -> Option<bool> {
@@ -134,31 +208,48 @@ impl DiskIndex {
             return None;
         }
         let guard = self.entries.read().unwrap_or_else(|e| e.into_inner());
-        guard.as_ref().map(|set| set.contains(key))
+        match &*guard {
+            DiskIndexState::Active(set) => Some(set.contains(key)),
+            DiskIndexState::Inactive | DiskIndexState::Priming(_) => None,
+        }
     }
 
     fn insert_if_active(&self, key: [u8; 16]) {
-        if !self.is_active() {
+        let state = self.state.load(Ordering::SeqCst);
+        if state == INDEX_INACTIVE {
             return;
         }
-        let guard = self.entries.read().unwrap_or_else(|e| e.into_inner());
-        if guard.as_ref().is_none_or(|set| set.contains(&key)) {
-            return;
+        if state == INDEX_ACTIVE {
+            let guard = self.entries.read().unwrap_or_else(|e| e.into_inner());
+            if matches!(&*guard, DiskIndexState::Active(set) if set.contains(&key)) {
+                return;
+            }
         }
-        drop(guard);
         let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(set) = guard.as_mut() {
-            set.insert(key);
+        match &mut *guard {
+            DiskIndexState::Active(set) => {
+                set.insert(key);
+            }
+            DiskIndexState::Priming(ops) => {
+                ops.push(JournalOp::Insert(key));
+            }
+            DiskIndexState::Inactive => {}
         }
     }
 
     fn remove_if_active(&self, key: &[u8; 16]) {
-        if !self.is_active() {
+        if self.state.load(Ordering::SeqCst) == INDEX_INACTIVE {
             return;
         }
         let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(set) = guard.as_mut() {
-            set.remove(key);
+        match &mut *guard {
+            DiskIndexState::Active(set) => {
+                set.remove(key);
+            }
+            DiskIndexState::Priming(ops) => {
+                ops.push(JournalOp::Remove(*key));
+            }
+            DiskIndexState::Inactive => {}
         }
     }
 }
@@ -299,6 +390,11 @@ struct Store {
     /// `pending_count` to prove a concurrent reader observed the positive count.
     #[cfg(test)]
     read_count_hook: Mutex<Option<Arc<dyn Fn(usize) + Send + Sync>>>,
+    /// Test-only hook invoked inside [`Store::prime_disk_index`] after scanning
+    /// the bucket directories and before publishing the scanned set, to test
+    /// writes/invalidations completing during the priming window.
+    #[cfg(test)]
+    prime_after_scan_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 /// The blobs retained in process with no folder for them ([`retain`]):
@@ -378,6 +474,8 @@ impl Store {
             keep_after_insert_hook: Mutex::new(None),
             #[cfg(test)]
             read_count_hook: Mutex::new(None),
+            #[cfg(test)]
+            prime_after_scan_hook: Mutex::new(None),
         }
     }
 
@@ -387,10 +485,8 @@ impl Store {
     /// file type and length straight from `WIN32_FIND_DATAW` without opening
     /// each file.
     fn prime_disk_index(&self) {
-        if self.disk_index.is_active() {
-            return;
-        }
         let Some(dir) = &self.entries else { return };
+        let Some(priming) = self.disk_index.begin_priming() else { return };
         let began = Instant::now();
         let mut buckets: Vec<(u8, PathBuf)> = Vec::new();
         match std::fs::read_dir(dir) {
@@ -406,10 +502,7 @@ impl Store {
                     }
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let _ = self.disk_index.publish(HashSet::new());
-                return;
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
                 tracing::debug!(
                     error = %e,
@@ -467,9 +560,11 @@ impl Store {
         for chunk in chunks {
             set.extend(chunk);
         }
-        let count = set.len();
-        let capacity = set.capacity();
-        if self.disk_index.publish(set) {
+        #[cfg(test)]
+        if let Some(hook) = self.prime_after_scan_hook.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            hook();
+        }
+        if let Some((count, capacity)) = priming.finish(set) {
             tracing::info!(
                 blobs = count,
                 capacity,
