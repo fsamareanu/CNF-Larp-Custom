@@ -516,9 +516,10 @@ function Resolve-KnownPrMerge {
             if ($pix1959) {
                 if (-not ($qo1959.Contains('fn old_and_newer_queue_marker_slots_match_title_layout()') -and
                     $qo1959.Contains('fn suspend_returns_once_the_flights_in_the_air_have_landed()') -and
-                    $qt1959.Contains('fn copied_planes_preserve_base_selection_after_caller_stack_is_cleared()') -and
+                    $qo1959.TrimEnd().EndsWith('assert!(asked.elapsed() < Duration::from_secs(2));') -and
+                    $qt1959.StartsWith('    fn copied_planes_preserve_base_selection_after_caller_stack_is_cleared()') -and
                     $qt1959.Contains('fn com_hold_keeps_fence_alive_until_async_worker_finishes_signal_and_flush()'))) { throw 'Unexpected PIX and async test conflict.' }
-                $queueReplacement1959 = $qo1959 + $qt1959
+                $queueReplacement1959 = $qo1959 + "    }`n`n    #[test]`n" + $qt1959
             } elseif (-not ($qo1959.Contains('fn suspend_returns_once_the_flights_in_the_air_have_landed()') -and
                 $qo1959.TrimEnd().EndsWith('assert!(asked.elapsed() < Duration::from_secs(2));') -and
                 $qt1959.Contains('fn copied_planes_preserve_base_selection_after_caller_stack_is_cleared()') -and
