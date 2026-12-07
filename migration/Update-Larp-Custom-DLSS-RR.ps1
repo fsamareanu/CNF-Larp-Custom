@@ -1130,7 +1130,7 @@ diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline
 100644 7ccd5be9b07a7b2d6bc2b24ba8d182d260e77f04 2	crates/larp-hle/src/modules/apu.rs
 100644 86c94e91fb85b16c946dbf205ef1f9f868f91d77 3	crates/larp-hle/src/modules/apu.rs
 100644 cf22e48541a1c2a96c108e6bc86e0605ffe801f9 1	crates/larp-hle/src/modules/audio.rs
-100644 2a7d7f6bffd3269c338ab19cfe644de9fe1c6be9 2	crates/larp-hle/src/modules/audio.rs
+100644 f20d7123c457dc6ce841d28783702555fec131bc 2	crates/larp-hle/src/modules/audio.rs
 100644 9eb3d8cab92482a8f95c7512b3bbd343a7b54b1e 3	crates/larp-hle/src/modules/audio.rs
 '@
             Reason = 'Combine the audio pools and denormal handling with the newer scratch buffers and decoder wakeup.'

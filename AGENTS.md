@@ -141,3 +141,5 @@ Use the standard pull/rebuild commands rather than requiring manual file downloa
 - Maintain the user-approved migration/samples/options.ini alongside the sample launcher (30 FPS base, default stream budget). Preserve comments and never deploy it automatically; document that the installed file belongs in the package root, not bin/.
 
 - 2026-12-07: Windows PatchOnly on upstream eb85fe362f24b4c7379e20e68ad657e33910d0b6 confirms #1074 and #1558 conflict corrections and all first ten PRs through #1450. Refresh #1413's reviewed stage-2 identity to 3a9ec55c4154c8632a29df1fc05ff99b7841a7bb, preserving the existing targeted resolution and upstream leave-out tests. Full stack remains pending Windows validation.
+
+- 2026-12-07: Windows PatchOnly on eb85fe36 confirms first 13 PRs through #1108 including #1413. #763 audio.rs stage-2 refreshed to f20d7123c457dc6ce841d28783702555fec131bc. Existing APU/audio resolution retained; all 22 old hunk contexts found on upstream, including two identical test-initializer contexts in ordered positions. Full integration and build still pending.
