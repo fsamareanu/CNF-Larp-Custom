@@ -224,9 +224,35 @@ The combined rebuild entry point can run installed offline precompile after depl
 | 36 | [#1874](https://github.com/larpcity/larp/pull/1874) / [patch](larpcity-larp-PR1874.patch) | `ab8f9167894e2227f104b4ac4b9219e912cdbc17` | Direct merge | Shader translation and cold PSO time |
 | 37 | [#1983](https://github.com/larpcity/larp/pull/1983) / [patch](larpcity-larp-PR1983.patch) | `1f13fcab6fe5484561bb92b1339a6176d44af0c5` | Adapted merge | Retains normalized placement parsing, hybrid CPU masks, locked descriptor retirement, both host exports and the budgeted background writer. |
 | 38 | [#1959](https://github.com/larpcity/larp/pull/1959) / [patch](larpcity-larp-PR1959.patch) | `8a3f40d385b77aa355bac3a64090aea998cb2e85` | Adapted merge | Retains indexed copy runs, early fence signaling, retirement buckets, the upstream suspend test, both incoming async tests and independent runtime kill switches. The cross-queue regression waits for the CPU worker before checking fences while the GPU gate remains closed. |
-| 39 | [#1025](https://github.com/larpcity/larp/pull/1025) / [patch](larpcity-larp-PR1025.patch) | `d6310f965cffccce02ecef48c8fbff4ab0756242` | Approved | Scope resource refresh eviction and preserve range generations, retirement and published bounds. |
-| 40 | [#759](https://github.com/larpcity/larp/pull/759) / [patch](larpcity-larp-PR759.patch) | `f8fed2e5026b644e6c4d4eba08be85d24cf63c12` | Approved | Use native FP16 on capable adapters, preserve fallback and scope shader/PSO cache keys. |
-| 41 | [#2264](https://github.com/larpcity/larp/pull/2264) / [patch](larpcity-larp-PR2264.patch) | `e0fe9d2509c71917920ffc4b9735c015f037b310` | Approved | Add guarded AVX2/FMA convolution on top of upstream #1824 and retain scalar DSP. |
+| 39 | [#1025](https://github.com/larpcity/larp/pull/1025) / [patch](larpcity-larp-PR1025.patch) | `d6310f965cffccce02ecef48c8fbff4ab0756242` | Validated | Scope resource refresh eviction and preserve range generations, retirement and published bounds. |
+| 40 | [#759](https://github.com/larpcity/larp/pull/759) / [patch](larpcity-larp-PR759.patch) | `f8fed2e5026b644e6c4d4eba08be85d24cf63c12` | Validated | Use native FP16 on capable adapters, preserve fallback and scope shader/PSO cache keys. |
+| 41 | [#2264](https://github.com/larpcity/larp/pull/2264) / [patch](larpcity-larp-PR2264.patch) | `e0fe9d2509c71917920ffc4b9735c015f037b310` | Validated | Add guarded AVX2/FMA convolution on top of upstream #1824 and retain scalar DSP. |
+
+### Approved resource refresh, FP16 and audio batch
+
+The first audited replay of the approved batch pinned upstream `399096496474f22781c0774729ada2a82031f922`. The review found complete upstream parity for five historical integrations. Their approval history and archives remain available for pinned replay.
+
+| Historical PR | Upstream replacement | Preserved behavior |
+| --- | --- | --- |
+| [#1419](https://github.com/larpcity/larp/pull/1419) | `a9d77b8618a2d1b492d37d549361da2af53a4549` | Contended descriptor reads retry until publication. |
+| [#1161](https://github.com/larpcity/larp/pull/1161) | `040205745bba4723a74d7e0bb5143d279289551b` | Copy-queue fence signaling, with #1959's async additions retained. |
+| [#1450](https://github.com/larpcity/larp/pull/1450) | `6308c71d9b34db55ca2dad1d962642defc8f30c1` | WDDM resource and heap priority tiers and the existing opt-out. |
+| [#1313](https://github.com/larpcity/larp/pull/1313) | `832d1888ca17398b460116923bee6f3d5b9c6657` | Retry incomplete catalog writes without losing completed keys. |
+| [#1926](https://github.com/larpcity/larp/pull/1926) | `b217c7ea49904c8276462744cac09a6ebeb40ef4` | One-pass title view range alias lookup. |
+
+The audit checks the exact regressions for these replacements. The current replay also keeps #1074's wait budget alongside upstream quad prewarm, ports #1874's descriptor and widening changes onto #2233's fixed lowering state, and maintains PIX marker ordering across #1959's async submission. The #759 merge preserves the fixed-wave retry and both GPU capability inputs in shader cache identity.
+
+| Archive | Reviewed head | Merge base |
+| --- | --- | --- |
+| [#1049](larpcity-larp-PR1049.patch) | `4bb3170cfe9162ba7d3b8b492411a1a5eb3f69e5` | `19d6bdbcf5aadbbb9525e0205b79e154f6947b61` |
+| [#1012](larpcity-larp-PR1012.patch) | `2ab04dbeb98285ed1644b04bde38c58eff28125f` | `018661f509a2e36ab9c48fa058a5b6f511e5bbcd` |
+| [#1013](larpcity-larp-PR1013.patch) | `29a522e3f07213c95a23a8eebfc489dae7b14484` | `018661f509a2e36ab9c48fa058a5b6f511e5bbcd` |
+| [#1983](larpcity-larp-PR1983.patch) | `27bd1216068ceba89800764713e2f4cdd451a0d8` | `13e71fe84009bd3fe9a8832f9b9776dd4b3195c4` |
+| [#1025](larpcity-larp-PR1025.patch) | `d6310f965cffccce02ecef48c8fbff4ab0756242` | `5eb9796ab66e2b3ec6083ef23da3a6822d45df5b` |
+| [#759](larpcity-larp-PR759.patch) | `f8fed2e5026b644e6c4d4eba08be85d24cf63c12` | `555f453167d550a2a0eeac8b683fda6920b2c91f` |
+| [#2264](larpcity-larp-PR2264.patch) | `e0fe9d2509c71917920ffc4b9735c015f037b310` | `13e71fe84009bd3fe9a8832f9b9776dd4b3195c4` |
+
+Attempt 20261207-105417-228 passed with source da077bd4f00dd57a4bb3f1d7a330690d910f05d1 and tree 4d2686b965f6ceb24f0ea21cbf002255f9f85e43. Windows workspace tests passed 959 checks (45 ignored by default), and 15 supplemental checks passed across default and synchronous submission modes. Release compilation took 71.583 seconds. Verified 249 shader checksums and executable SHA-256 36E4CFCEC46CA27AE87B6AD9E7911E0FD5EE62CBB9AE5EC38AC41BD499DBB0F6. The manifest records the compiler warnings and individual test results. Gameplay A/B remains pending. [Published build manifest](https://github.com/fsamareanu/CNF-Larp-Custom/blob/snapshots/build/20261207-113004-808-da077bd4f00d/build.lock.json)
 
 ### 2026-12-07 pinned Windows build checkpoint
 
