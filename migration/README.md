@@ -42,7 +42,7 @@ All 20 heads are fetched live each rebuild. Archive links identify the reference
 
 ## 2. DropItLikeItsHot changes (application order)
 
-These are applied after upstream PR #521. Standalone commit SHAs are origin/provenance identifiers. Fork PRs are fetched live, and a changed head stops the build until the reviewed port is refreshed. The original six fork items and PR #205 passed patch-only validation; the four newest entries are pending integration/compilation validation.
+These are applied after upstream PR #521. Standalone commit SHAs are origin/provenance identifiers. Fork PRs are fetched live, and a changed head stops the build until the reviewed port is refreshed. The original six fork items and PR #205 passed patch-only validation; the four newest entries subsequently passed PatchOnly; compilation remains pending.
 
 | Order | Source / archive | Purpose | Classification | Included / adapted / omitted |
 | ---: | --- | --- | --- | --- |
@@ -81,7 +81,7 @@ These are applied after upstream PR #521. Standalone commit SHAs are origin/prov
 | --- | --- | --- | --- |
 | Original 26 items | `3a4c0c7829b8d07d7fb9cdcdf45763f685686468` | `dd8a1687a310e4b65089dceebc900c87c5c613b3` | Windows optimized release compiled and deployed; executable verified stripped. |
 | 27 items including PR #205 | `16a6aa1ff575a852311550f4ecc712c8a19d0101` | `c7be1c80fe9497c44214e1aaa490794536f6a335` | PatchOnly passed; compilation not confirmed by this log. |
-| Current 31 items | Live main at rebuild | Custom updater revision `638027f` | Four newest ports pending PatchOnly, Windows build and gameplay validation. |
+| Current 31 items | Live main at rebuild | Custom updater revision `638027f` | PatchOnly subsequently passed (see latest checkpoint below); Windows build and gameplay validation pending. |
 
 These are historical checkpoints, not pins. A successful patch-only result does not certify compilation or gameplay. No new build validation was performed during this README update.
 
@@ -197,3 +197,8 @@ Check logs/play.log for the selected Streamline backend, plugin initialization, 
 ### Optional performance A/B test (2026-12-07)
 
 The sample's approved pipeline/audio settings are applied after clearing inherited LARP variables. The supplied [sample options.ini](samples/options.ini) sets frame_rate = 30 and stream_budget = default. Copy it to the installed package root (beside game-dir.txt), not bin/, after backing up any existing options.ini. Choose 2x frame generation separately in F10; the sample INI does not control frame generation. Neither sample file is deployed automatically. Keep DLSS or DLSS-RR selectable in F10. The optional NVIDIA profile command `larp.exe nv-profile --mb 2048` is a separate administrative action, not executed by the launcher; check `nv-profile --help` before using it. On a 32 GiB system with sufficient SSD space, a separate page-file experiment of 32768 MiB initial / 65536 MiB maximum can increase commit headroom; it does not increase physical RAM. Do not install Blackwell-only shader sidecars on Ada merely because a tuning guide recommends them. These settings are test candidates, not benchmark-proven defaults for every system.
+
+
+### 2026-12-07 full-stack PatchOnly checkpoint
+
+All 31 integrations passed on upstream `eb85fe362f24b4c7379e20e68ad657e33910d0b6`, resulting in detached source `64672ffd7fa95666a86d70f1eddbadc8eebdd8e0`. Live heads #1552 `bf24f354dee7135c1698d995be6cb4b958b76cc3`, #1012 `1d00378bdd52c4912ba253f861ab3d50f5bfdb17`, #1013 `b656fad5d4b2406eebde7cd12a5259f985c0ebe3` merged cleanly. All eleven fork integrations passed, including the four newest ports. The 9621280 patch applied with reduced context on two fragments. Windows compilation, regression tests, installation and gameplay remain unverified for this checkpoint. This is not a pin.

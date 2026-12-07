@@ -145,3 +145,8 @@ Use the standard pull/rebuild commands rather than requiring manual file downloa
 - 2026-12-07: Windows PatchOnly on eb85fe36 confirms first 13 PRs through #1108 including #1413. #763 audio.rs stage-2 refreshed to f20d7123c457dc6ce841d28783702555fec131bc. Existing APU/audio resolution retained; all 22 old hunk contexts found on upstream, including two identical test-initializer contexts in ordered positions. Full integration and build still pending.
 
 - 2026-12-07: Windows PatchOnly on eb85fe36 confirms all 20 upstream PRs, including updated #1552 bf24f354, #1012 1d00378b and #1013 b656fad5. RR patch refreshed for upstream wanted_for numeric-off support, whitespace-aware jitter parsing and named upscaler scale documentation. Preserve those upstream features. RR and subsequent fork ports remain pending Windows validation.
+
+
+### 2026-12-07 full-stack PatchOnly checkpoint
+
+All 31 integrations passed on upstream `eb85fe362f24b4c7379e20e68ad657e33910d0b6`, resulting in detached source `64672ffd7fa95666a86d70f1eddbadc8eebdd8e0`. Live heads #1552 `bf24f354dee7135c1698d995be6cb4b958b76cc3`, #1012 `1d00378bdd52c4912ba253f861ab3d50f5bfdb17`, #1013 `b656fad5d4b2406eebde7cd12a5259f985c0ebe3` merged cleanly. All eleven fork integrations passed, including the four newest ports. The 9621280 patch applied with reduced context on two fragments. Windows compilation, regression tests, installation and gameplay remain unverified for this checkpoint. This is not a pin.
