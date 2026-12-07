@@ -3224,20 +3224,6 @@ pub(crate) fn dred_on() -> bool {
     *ON.get_or_init(|| larp_core::switch::on("LARP_D3D12_DRED"))
 }
 
-/// Whether per-draw `SetMarker` breadcrumbs are recorded in release builds
-/// (`LARP_D3D12_DRED=markers`). Keeping them opt-in avoids per-draw UTF-16
-/// allocations and marker recording while DRED breadcrumbs/page-faults remain
-/// active under `LARP_D3D12_DRED=1`.
-#[cfg(not(feature = "diagnostics"))]
-fn dred_markers_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("LARP_D3D12_DRED")
-            .ok()
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("markers"))
-    })
-}
-
 /// Indirect mesh dispatches since the last frame line: the largest group
 /// count a record asked for, and the groups asked in all (from the lists'
 /// budget buffers, a run late).
@@ -11442,7 +11428,7 @@ impl HostList {
     /// command of the layer's own has no marker before it.
     #[cfg(not(feature = "diagnostics"))]
     pub(crate) fn note_program(&self, what: impl FnOnce() -> String) {
-        if dred_markers_on() {
+        if dred_on() {
             self.marker(what(), None);
         }
     }
@@ -11516,9 +11502,6 @@ impl HostList {
 
     /// Notes a pipeline the list binds.
     pub(crate) fn used_pipeline(&self, name: &str) {
-        if !dred_on() && !cfg!(feature = "diagnostics") {
-            return;
-        }
         let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
         if !pipelines.contains(name) {
             pipelines.insert(name.to_owned());
