@@ -618,6 +618,13 @@ pub(crate) fn making() -> u64 {
     make::waiting()
 }
 
+/// Pipelines made and the title's ended waits for them since the last
+/// call, and the waits, makes and queue under way now
+/// (`make::since_report`).
+pub(crate) fn since_report() -> SinceReport {
+    make::since_report()
+}
+
 /// Host pipelines, for the performance panel: made (compiled by the
 /// driver) and loaded from the library since the start; being made now (our
 /// translation and the driver's compile), and queued and not made yet.
@@ -968,6 +975,9 @@ static FUNCTIONS: Table<24> = {
 
 mod blobs;
 pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
+pub(crate) use make::SinceReport;
+#[cfg(test)]
+pub(crate) use make::testing as make_testing;
 mod created;
 pub(crate) mod host;
 mod make;
