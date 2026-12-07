@@ -2157,6 +2157,60 @@ index a907798..dfff76d 100644
             Reason = 'Keep #1142 color-space transport and linear compositing, and take the MVFG output alpha clamp.'
         }
     }
+    # Latest PR 1552: resolve only the reviewed index stages, preserving both sides' telemetry.
+    if ($PrNumber -eq 1552) {
+        $expected1552 = @'
+100644 38a879db7d86f45ad6c617c3799bd04fc64f4555 1	crates/larp-gpu/src/pipeline.rs
+100644 31e7297b6bd467632b5575c145856e1bb9724642 2	crates/larp-gpu/src/pipeline.rs
+100644 f2f89cca1402fa6c3db5c5a6367140f363721dd2 3	crates/larp-gpu/src/pipeline.rs
+100644 e3c41539638be6fff1b3b93eea8964aed24456a9 1	crates/larp-gpu/src/pipeline/make.rs
+100644 e4b3da497afafd1f7ee885c48ae6dfb547dd647d 2	crates/larp-gpu/src/pipeline/make.rs
+100644 fdd1201b36dc563f75c080ff9d266cfe63bbfdb9 3	crates/larp-gpu/src/pipeline/make.rs
+'@
+        $actual1552 = @(Invoke-Checked git @('ls-files', '--unmerged')) -join "`n"
+        if ($actual1552 -ceq ($expected1552 -replace "`r`n", "`n")) {
+            $pattern1552 = '(?ms)^<<<<<<<[^\n]*\n(.*?)^=======[^\n]*\n(.*?)^>>>>>>>[^\n]*(?:\n|$)'
+            $paths1552 = @('crates/larp-gpu/src/pipeline.rs', 'crates/larp-gpu/src/pipeline/make.rs')
+            foreach ($path1552 in $paths1552) {
+                $full1552 = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($path1552)
+                $raw1552 = [IO.File]::ReadAllText($full1552)
+                $lf1552 = $raw1552.Replace("`r`n", "`n")
+                $blocks1552 = [regex]::Matches($lf1552, $pattern1552)
+                $expectedCount1552 = if ($path1552.EndsWith('/make.rs')) { 5 } else { 1 }
+                if ($blocks1552.Count -ne $expectedCount1552) { throw "Unexpected PR 1552 conflict count in $path1552" }
+                $fixed1552 = [regex]::Replace($lf1552, $pattern1552, [System.Text.RegularExpressions.MatchEvaluator]{
+                    param($m)
+                    $ours = $m.Groups[1].Value
+                    $theirs = $m.Groups[2].Value
+                    if ($ours.Contains('pub(crate) mod pack;') -and $theirs.Contains('pub(crate) use make::SinceReport;')) {
+                        return $ours + $theirs
+                    }
+                    if ($ours.Contains('fn blocked_ms()') -and $theirs.Contains('struct SinceReport')) {
+                        # The common closing brace after the conflict closes since_report.
+                        return $ours + "}`n`n" + $theirs
+                    }
+                    if ($ours.Contains('BLOCKED_US.fetch_add(waited.as_micros()') -and $theirs.Contains('waits().end(waited.as_micros()')) {
+                        return $ours + $theirs
+                    }
+                    if ($ours.Contains('super::blobs::in_play(|| p.make());') -and $theirs.Contains('waits().making(true);')) {
+                        return "    waits().making(true);`n" + $ours + "    waits().making(false);`n"
+                    }
+                    if ($ours.Contains('let whole = started.elapsed();') -and $theirs.Contains('waits().end(started.elapsed().as_micros()')) {
+                        return $ours.Replace('    let waited = whole.min(left);', "    waits().end(whole.as_micros() as u64);`n    let waited = whole.min(left);")
+                    }
+                    throw 'Unexpected PR 1552 conflict content'
+                })
+                if ($fixed1552 -match '(?m)^<<<<<<<|^=======|^>>>>>>>') { throw 'Conflict markers remain in PR 1552' }
+                if ($raw1552.Contains("`r`n")) { $fixed1552 = $fixed1552.Replace("`n", "`r`n") }
+                [IO.File]::WriteAllText($full1552, $fixed1552, [Text.UTF8Encoding]::new($false))
+                Invoke-Checked git @('add', '--', $path1552) | Out-Host
+            }
+            Invoke-Checked git @('diff', '--cached', '--check') | Out-Host
+            Write-Host 'Resolved PR #1552: preserve shader pack, samplers, blocked time, in-play split and expanded wait telemetry.'
+            return $true
+        }
+    }
+
     # PR 1108 and upstream sampler cache both add a module at the same anchor.
     # Resolve only a declaration-only conflict; leave every other conflict untouched.
     if ($PrNumber -eq 1108) {
