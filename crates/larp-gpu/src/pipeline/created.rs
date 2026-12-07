@@ -701,14 +701,13 @@ fn read_or_empty(path: &Path) -> io::Result<Vec<u8>> {
 
 /// The stored containers: empty without a file; an error other than a
 /// missing file is returned.
-#[cfg(test)]
-fn container_bytes_in(dir: &Path) -> io::Result<Vec<u8>> {
+pub(super) fn container_bytes_in(dir: &Path) -> io::Result<Vec<u8>> {
     read_or_empty(&dir.join(SHADERS_FILE))
 }
 
 /// The list of saved creations: empty without a file; an error other than a
 /// missing file is returned.
-fn list_bytes_in(dir: &Path) -> io::Result<Vec<u8>> {
+pub(super) fn list_bytes_in(dir: &Path) -> io::Result<Vec<u8>> {
     read_or_empty(&dir.join(FILE))
 }
 
