@@ -77,6 +77,22 @@ function Invoke-Checked {
 # Documentation is not part of the compiled patch stack. Preserve current
 # upstream text on conflicts, and reapply reviewed documentation hunks if safe.
 # Never classify executable examples, source files, manifests or license files as docs.
+# Windows PowerShell 5.1 can turn native stderr redirection into a terminating
+# error under ErrorActionPreference=Stop, even when a nonzero exit is expected.
+function Test-LarpGitApply {
+    param([string[]]$Arguments)
+    $previous = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $PSNativeCommandUseErrorActionPreference = $false
+        & git @Arguments 2>&1 | Out-Null
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $previous
+    }
+    return ($code -eq 0)
+}
+
 function Test-LarpDocumentationPath {
     param([string]$Path)
     return ($Path -cmatch '(?i)^(?:[^/]+/)*[^/]+\.(?:md|markdown|rst|adoc)$' -or
@@ -108,8 +124,7 @@ function Resolve-LarpDocumentationConflicts {
             $tmpDoc = [IO.Path]::GetTempFileName()
             try {
                 [IO.File]::WriteAllText($tmpDoc, ($ReviewedPatch -replace "`r`n", "`n") + "`n", [Text.UTF8Encoding]::new($false))
-                & git apply --cached --check --whitespace=nowarn "--include=$path" $tmpDoc 2>$null
-                if ($LASTEXITCODE -eq 0) {
+                if (Test-LarpGitApply -Arguments @('apply', '--cached', '--check', '--whitespace=nowarn', "--include=$path", $tmpDoc)) {
                     Invoke-Checked git @('apply', '--cached', '--whitespace=nowarn', "--include=$path", $tmpDoc) | Out-Host
                     Invoke-Checked git @('restore', '--worktree', '--', $path) | Out-Host
                     Write-Host "Documentation conflict: retained upstream and applied reviewed hunks in $path."
@@ -2973,16 +2988,14 @@ try {
             } | Select-Object -Unique)
             $rrDocExcludes = @($rrDocPaths | ForEach-Object { "--exclude=$_" })
             # Source hunks are mandatory; documentation is applied independently.
-            & git apply --check --index @rrDocExcludes -- $rrTempPatch
-            if ($LASTEXITCODE -eq 0) {
+            if (Test-LarpGitApply -Arguments (@('apply', '--check', '--index') + $rrDocExcludes + @('--', $rrTempPatch))) {
                 Invoke-Checked git (@('apply', '--index') + $rrDocExcludes + @('--', $rrTempPatch))
             } else {
                 Write-Host 'DLSS RR: exact source context changed; attempting a three-way application.'
                 Invoke-Checked git (@('apply', '--3way', '--index') + $rrDocExcludes + @('--', $rrTempPatch))
             }
             foreach ($rrDocPath in $rrDocPaths) {
-                & git apply --check --index "--include=$rrDocPath" -- $rrTempPatch 2>$null
-                if ($LASTEXITCODE -eq 0) {
+                if (Test-LarpGitApply -Arguments @('apply', '--check', '--index', "--include=$rrDocPath", '--', $rrTempPatch)) {
                     Invoke-Checked git @('apply', '--index', "--include=$rrDocPath", '--', $rrTempPatch)
                     Write-Host "DLSS RR: applied documentation $rrDocPath."
                 } else {
