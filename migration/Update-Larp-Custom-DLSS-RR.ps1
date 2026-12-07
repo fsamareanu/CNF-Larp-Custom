@@ -2967,12 +2967,27 @@ try {
             # The archived RR port includes full preimage blob IDs. Try an exact
             # application first, then a real three-way merge with the current PR stack.
             # Never accept a partial patch or overwrite a conflicting source file.
-            & git apply --check --index -- $rrTempPatch
+            $rrDocPaths = @([regex]::Matches($rrText, '(?m)^diff --git a/(.+?) b/(.+?)$') | ForEach-Object {
+                $path = $_.Groups[2].Value
+                if (Test-LarpDocumentationPath $path) { $path }
+            } | Select-Object -Unique)
+            $rrDocExcludes = @($rrDocPaths | ForEach-Object { "--exclude=$_" })
+            # Source hunks are mandatory; documentation is applied independently.
+            & git apply --check --index @rrDocExcludes -- $rrTempPatch
             if ($LASTEXITCODE -eq 0) {
-                Invoke-Checked git @('apply', '--index', '--', $rrTempPatch)
+                Invoke-Checked git (@('apply', '--index') + $rrDocExcludes + @('--', $rrTempPatch))
             } else {
-                Write-Host 'DLSS RR: exact context changed; attempting a three-way application.'
-                Invoke-Checked git @('apply', '--3way', '--index', '--', $rrTempPatch)
+                Write-Host 'DLSS RR: exact source context changed; attempting a three-way application.'
+                Invoke-Checked git (@('apply', '--3way', '--index') + $rrDocExcludes + @('--', $rrTempPatch))
+            }
+            foreach ($rrDocPath in $rrDocPaths) {
+                & git apply --check --index "--include=$rrDocPath" -- $rrTempPatch 2>$null
+                if ($LASTEXITCODE -eq 0) {
+                    Invoke-Checked git @('apply', '--index', "--include=$rrDocPath", '--', $rrTempPatch)
+                    Write-Host "DLSS RR: applied documentation $rrDocPath."
+                } else {
+                    Write-Warning "DLSS RR: retained current documentation $rrDocPath; archived hunks no longer match."
+                }
             }
             if (@(Invoke-Checked git @('ls-files', '-u')).Count -ne 0) {
                 throw 'Unresolved DLSS RR index entries remain.'
