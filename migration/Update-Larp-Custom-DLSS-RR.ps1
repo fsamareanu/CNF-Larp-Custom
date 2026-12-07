@@ -79,7 +79,11 @@ if ($Resume -and $Latest) { throw 'Choose -Resume or -Latest, not both.' }
 function Invoke-Checked {
     param([string]$Program, [string[]]$Arguments)
 
-    $capture = ($Program -eq 'git' -and $Arguments[0] -in @('rev-parse', 'status', 'remote', 'ls-files', 'show', 'cat-file', 'merge-base')) -or
+    $commandIndex = 0
+    while ($Arguments[$commandIndex] -in @('-C', '-c')) { $commandIndex += 2 }
+    $capture = ($Program -eq 'git' -and $Arguments[$commandIndex] -in @(
+        'rev-parse', 'status', 'remote', 'ls-files', 'show', 'cat-file', 'merge-base',
+        'hash-object', 'write-tree', 'commit-tree')) -or
         ($Program -in @('cargo', 'rustc') -and $Arguments[0] -in @('-V', '-Vv'))
     Invoke-LarpLoggedCommand $Program $Arguments -CaptureOutput:$capture
     if ($LASTEXITCODE -ne 0) {

@@ -1,4 +1,5 @@
 #Requires -Version 5.1
+param([string]$WorkerRequest)
 
 function Enter-LarpBuildStage {
     param([string]$Name)
@@ -143,20 +144,11 @@ function Invoke-LarpBuildLogging {
         }
         $request = @{ Path = $ScriptPath; Parameters = $bound } | ConvertTo-Json -Compress
         $encodedRequest = [Convert]::ToBase64String($utf8.GetBytes($request))
-        $loader = @'
-$ErrorActionPreference = 'Stop'
-[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-$LarpBuildLogWorker = $true
-$request = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__REQUEST__')) | ConvertFrom-Json
-$arguments = @{}
-foreach ($property in $request.Parameters.PSObject.Properties) { $arguments[$property.Name] = $property.Value }
-try { & $request.Path @arguments; exit 0 }
-catch { [Console]::Error.WriteLine(($_ | Out-String).TrimEnd()); exit 1 }
-'@
-        $encodedLoader = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($loader.Replace('__REQUEST__', $encodedRequest)))
         $hostName = if ($PSVersionTable.PSEdition -eq 'Desktop') { 'powershell.exe' } else { 'pwsh.exe' }
         $start = [Diagnostics.ProcessStartInfo]::new((Join-Path $PSHOME $hostName))
-        $start.Arguments = "-NoProfile -NonInteractive -OutputFormat Text -EncodedCommand $encodedLoader"
+        # Windows PowerShell serializes host messages to stderr with -EncodedCommand.
+        $workerPath = $MyInvocation.MyCommand.ScriptBlock.File
+        $start.Arguments = '-NoProfile -NonInteractive -File "' + $workerPath + '" -WorkerRequest ' + $encodedRequest
         $start.WorkingDirectory = $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.Path
         $start.UseShellExecute = $false
         $start.CreateNoWindow = $true
@@ -225,5 +217,22 @@ catch { [Console]::Error.WriteLine(($_ | Out-String).TrimEnd()); exit 1 }
     if ($exitCode -ne 0) {
         $detail = if ($log.DetailPath) { $log.DetailPath } else { $log.BootstrapPath }
         throw "LARP build exited with code $exitCode. See $detail."
+    }
+}
+
+if ($WorkerRequest) {
+    $ErrorActionPreference = 'Stop'
+    $ProgressPreference = 'SilentlyContinue'
+    [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+    $LarpBuildLogWorker = $true
+    try {
+        $request = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($WorkerRequest)) | ConvertFrom-Json
+        $arguments = @{}
+        foreach ($property in $request.Parameters.PSObject.Properties) { $arguments[$property.Name] = $property.Value }
+        & $request.Path @arguments
+        exit 0
+    } catch {
+        [Console]::Error.WriteLine(($_ | Out-String).TrimEnd())
+        exit 1
     }
 }
