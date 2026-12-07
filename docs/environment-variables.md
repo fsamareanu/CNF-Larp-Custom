@@ -122,6 +122,8 @@ Folder and file variables (`LARP_DATA_DIR`, `LARP_CACHE_DIR`, `LARP_GAME_DIR`, `
 | `LARP_DLSS_NR` | `0`, `1`, `off`, `on` | `0` (`off`) | Opt-in native DLSS 5 Neural Rendering (NGX Feature 18), running post-tonemap pre-HUD and pre-FG (also live in `F10 -> DLSS 5`, `F11`, and `dlss5.ini`). Never downloads or auto-loads any compatibility DLL while off. All tuning (preset, style, strengths, backend, `allow_unverified`) lives in `dlss5.ini` and `F10`, not in the environment; see [docs/dlss5.md](dlss5.md). |
 | `LARP_DLSS_NR_PATH` | `<path>` | local search paths | Explicit file or folder path to a user-supplied local `nvngx_dlssnr.dll` (never downloaded; loaded only after explicit enable and SHA-256 verification). Neither this nor `LARP_DLSS_NR` changes the compiled pipelines: switching either keeps the warm manifest (`LARP_WARM_MANIFEST`). |
 
+
+
 ### Audio
 | Variable | Values | Default | Description |
 |---|---|---|---|
