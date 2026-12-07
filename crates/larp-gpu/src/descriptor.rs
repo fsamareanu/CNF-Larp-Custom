@@ -719,7 +719,7 @@ fn constant_of(i: u32, generation: u32) -> View {
 /// Zeroes struct padding and unused union tail words in a placed view
 /// description so uninitialized stack bytes from the title do not create
 /// distinct [`Shape`] entries for identical views.
-fn normalize_placed_desc(unordered: bool, desc: &[u32; 16]) -> [u32; 16] {
+pub(crate) fn normalize_placed_desc(unordered: bool, desc: &[u32; 16]) -> [u32; 16] {
     let mut out = [0u32; 16];
     let used = if unordered {
         match desc[1] {
