@@ -346,7 +346,7 @@ index 0ddf48bf0d78853ac07a6305e0d8c33fb7bba38c..572d031bafee5fc5ba7b5b8f106431ca
  
  /// The report's line (diagnostics builds): what was counted since the last.
 diff --git a/crates/larp-gpu/src/dlssfg.rs b/crates/larp-gpu/src/dlssfg.rs
-index 6417d14195778078ce5b96fc2efc86de9ef6ac63..a1393b63f55372a02a17525cd3b3ee4b2fc7eab9 100644
+index 6417d14195778078ce5b96fc2efc86de9ef6ac63..a62b85a0413f9544960a7772c0910a5dee29a7f0 100644
 --- a/crates/larp-gpu/src/dlssfg.rs
 +++ b/crates/larp-gpu/src/dlssfg.rs
 @@ -222,6 +222,22 @@ fn offered_by(generator: Generator) -> Result<u32, String> {
@@ -442,13 +442,23 @@ index 6417d14195778078ce5b96fc2efc86de9ef6ac63..a1393b63f55372a02a17525cd3b3ee4b
      // The upscaler's jitter is in render pixels; in clip space as the title
      // gives it to its shaders: twice it, with y down, over the size.
      map.set_f32(c"DLSSG.JitterOffsetX", 2.0 * inputs.jitter[0] / width);
-@@ -2538,6 +2589,130 @@ pub(crate) struct ForStreamline {
+@@ -2538,6 +2589,140 @@ pub(crate) struct ForStreamline {
  /// title's camera.
  static SL_EARLIER: Mutex<Option<(View, bool)>> = Mutex::new(None);
  
 +/// Clears Streamline's remembered previous view and any pending/submitted
-+/// frame inputs.
++/// frame inputs when Streamline is active (`crate::slfg::live()`).
++///
++/// Enforcing the live check here keeps native NGX/FSR frame-generation
++/// inputs untouched if called while Streamline is inactive.
 +pub(crate) fn clear_streamline_history() {
++    if !crate::slfg::live() {
++        return;
++    }
++    clear_streamline_history_unconditional();
++}
++
++fn clear_streamline_history_unconditional() {
 +    *held(&SL_EARLIER) = None;
 +    forget_inputs();
 +}
@@ -461,7 +471,7 @@ index 6417d14195778078ce5b96fc2efc86de9ef6ac63..a1393b63f55372a02a17525cd3b3ee4b
 +#[cfg(test)]
 +impl Drop for TestInputsGuard {
 +    fn drop(&mut self) {
-+        clear_streamline_history();
++        clear_streamline_history_unconditional();
 +    }
 +}
 +
@@ -573,7 +583,7 @@ index 6417d14195778078ce5b96fc2efc86de9ef6ac63..a1393b63f55372a02a17525cd3b3ee4b
  impl View {
      /// No camera record: the camera at the origin looking down its negative
      /// third axis, with the dispatch's planes, field of view and the render
-@@ -2575,7 +2750,10 @@ impl View {
+@@ -2575,7 +2760,10 @@ impl View {
  /// Streamline's frame generation; `None` without one or without a usable
  /// camera.
  pub(crate) fn for_streamline() -> Option<ForStreamline> {
@@ -585,7 +595,7 @@ index 6417d14195778078ce5b96fc2efc86de9ef6ac63..a1393b63f55372a02a17525cd3b3ee4b
      let recorded = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs));
      let camera = recorded.is_some();
      let Some(view) = recorded.or_else(|| View::projection_only(&inputs)) else {
-@@ -2606,6 +2784,128 @@ pub(crate) fn for_streamline() -> Option<ForStreamline> {
+@@ -2606,6 +2794,128 @@ pub(crate) fn for_streamline() -> Option<ForStreamline> {
      })
  }
  
@@ -714,7 +724,7 @@ index 6417d14195778078ce5b96fc2efc86de9ef6ac63..a1393b63f55372a02a17525cd3b3ee4b
  impl ForStreamline {
      /// Streamline's common constants of the frame. As Darner gives them
      /// (which shows generated frames under Proton): the jitter in render
-@@ -2613,39 +2913,222 @@ impl ForStreamline {
+@@ -2613,38 +2923,230 @@ impl ForStreamline {
      /// to normalised screen space (FidelityFX's scale over the vectors'
      /// size).
      pub(crate) fn constants(&self) -> crate::slfg::abi::Constants {
@@ -768,8 +778,8 @@ index 6417d14195778078ce5b96fc2efc86de9ef6ac63..a1393b63f55372a02a17525cd3b3ee4b
 +mod streamline_handoff_tests {
 +    use super::{
 +        Generator, StreamlineFrameMeta, View, asks_dlss_for, clear_streamline_history,
-+        input_counts_for_test, seed_inputs_for_test, set_ngx_clip_matrices, single,
-+        streamline_constants, use_clip_matrices_from, wanted_for,
++        clear_streamline_history_unconditional, input_counts_for_test, seed_inputs_for_test,
++        set_ngx_clip_matrices, single, streamline_constants, use_clip_matrices_from, wanted_for,
 +    };
 +
 +    #[test]
@@ -851,8 +861,8 @@ index 6417d14195778078ce5b96fc2efc86de9ef6ac63..a1393b63f55372a02a17525cd3b3ee4b
 +            assert_eq!(clip_driven.camera_pos, [10.0, 20.0, 30.0]);
 +            assert!((clip_driven.camera_aspect_ratio - (4.0 / 3.0)).abs() < 1e-6);
 +            assert!((clip_driven.mvec_scale[0] - (1.0 / 1280.0)).abs() < 1e-7);
-         }
-     }
++        }
++    }
 +
 +    #[test]
 +    fn native_ngx_keeps_title_clip_matrices_while_streamline_defaults_to_identity() {
@@ -861,7 +871,7 @@ index 6417d14195778078ce5b96fc2efc86de9ef6ac63..a1393b63f55372a02a17525cd3b3ee4b
 +        }
 +        for on in [Some("1"), Some(" 1 "), Some("on"), Some("TRUE")] {
 +            assert!(use_clip_matrices_from(on), "expected true for {on:?}");
-+        }
+         }
 +
 +        let identity_f64 = [
 +            [1.0, 0.0, 0.0, 0.0],
@@ -959,38 +969,63 @@ index 6417d14195778078ce5b96fc2efc86de9ef6ac63..a1393b63f55372a02a17525cd3b3ee4b
 +    }
 +
 +    #[test]
++    fn clear_streamline_history_preserves_native_inputs_when_streamline_is_not_live() {
++        let _guard = seed_inputs_for_test();
++        assert!(!crate::slfg::live());
++        assert_eq!(input_counts_for_test(), (1, true, true, true, true));
++        clear_streamline_history();
++        assert_eq!(input_counts_for_test(), (1, true, true, true, true));
++    }
++
++    #[test]
 +    fn clear_streamline_history_clears_sl_earlier_and_inputs() {
 +        let _guard = seed_inputs_for_test();
 +        assert_eq!(input_counts_for_test(), (1, true, true, true, true));
-+        clear_streamline_history();
++        clear_streamline_history_unconditional();
 +        assert_eq!(input_counts_for_test(), (0, false, false, false, false));
-+    }
+     }
  }
  
- #[cfg(test)]
 diff --git a/crates/larp-gpu/src/slfg.rs b/crates/larp-gpu/src/slfg.rs
-index ebe5c9e585d5724e9254980d0a8ee71c68a909c8..7d0c7925fae74c6564dc316c5bd030c58d4616c1 100644
+index ebe5c9e585d5724e9254980d0a8ee71c68a909c8..ed152a18a1cf13350d5bcece487a7795861f1350 100644
 --- a/crates/larp-gpu/src/slfg.rs
 +++ b/crates/larp-gpu/src/slfg.rs
-@@ -742,6 +742,9 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
+@@ -731,6 +731,16 @@ static UNTAGGED: AtomicU64 = AtomicU64::new(0);
+ static SHOWN: AtomicU64 = AtomicU64::new(0);
+ static PRESENTS: AtomicU64 = AtomicU64::new(0);
+ 
++/// Clears Streamline's remembered previous view and any pending/submitted
++/// frame inputs. No-op when Streamline is inactive (`!live()`), keeping
++/// native NGX/FSR inputs untouched by construction for all callers.
++fn clear_streamline_history() {
++    if !live() {
++        return;
++    }
++    crate::dlssfg::clear_streamline_history();
++}
++
+ /// Before the present of frame `frame` (its Reflex number) of a picture of
+ /// `size` (the back buffer's): the frame's constants and tags, and frame
+ /// generation switched as the layer's setting asks. Call only on a swap
+@@ -742,6 +752,9 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
      let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
      PRESENTS.fetch_add(1, Relaxed);
      let wanted = crate::dlssfg::asked_count();
 +    if wanted == 0 {
-+        crate::dlssfg::clear_streamline_history();
++        clear_streamline_history();
 +    }
      let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
      let state = state.get_or_insert_with(State::default);
      if frame == 0 {
-@@ -749,6 +752,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
+@@ -749,6 +762,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
          if wanted != 0 {
              once!(warn, "Streamline: a present without a Reflex frame number (Reflex refused?): frame generation needs Reflex");
          }
-+        crate::dlssfg::clear_streamline_history();
++        clear_streamline_history();
          switch(functions, state, false, wanted, size);
          return;
      }
-@@ -757,7 +761,8 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
+@@ -757,7 +771,8 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
          return;
      };
      let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
@@ -1000,15 +1035,15 @@ index ebe5c9e585d5724e9254980d0a8ee71c68a909c8..7d0c7925fae74c6564dc316c5bd030c5
      let tagged = match &inputs {
          Some(f) => {
              let constants = f.constants();
-@@ -950,6 +955,7 @@ pub(crate) fn resizing() {
+@@ -950,6 +965,7 @@ pub(crate) fn resizing() {
      if !live() {
          return;
      }
-+    crate::dlssfg::clear_streamline_history();
++    clear_streamline_history();
      let Some(set_options) = FUNCTIONS.get().and_then(|f| f.dlssg_set_options) else { return };
      let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
      if let Some(s) = state.as_mut().filter(|s| s.on) {
-@@ -971,7 +977,7 @@ pub fn shown_per_frame() -> u32 {
+@@ -971,7 +987,7 @@ pub fn shown_per_frame() -> u32 {
  
  /// For the layer's menu: what Streamline does, or why it does not.
  pub(crate) fn status() -> Option<String> {
@@ -1017,7 +1052,7 @@ index ebe5c9e585d5724e9254980d0a8ee71c68a909c8..7d0c7925fae74c6564dc316c5bd030c5
          return None;
      }
      if let Some(why) = WHY_NOT.get() {
-@@ -1047,4 +1053,13 @@ mod tests {
+@@ -1047,4 +1063,22 @@ mod tests {
          assert_eq!(plugin_search_paths(sl, Some(sl_variant)).len(), 1);
          assert_eq!(plugin_search_paths(sl, None).len(), 1);
      }
@@ -1030,9 +1065,18 @@ index ebe5c9e585d5724e9254980d0a8ee71c68a909c8..7d0c7925fae74c6564dc316c5bd030c5
 +        resizing();
 +        assert_eq!(crate::dlssfg::input_counts_for_test(), (1, true, true, true, true));
 +    }
++
++    #[test]
++    fn clear_streamline_history_preserves_native_inputs_when_streamline_is_not_live() {
++        let _guard = crate::dlssfg::seed_inputs_for_test();
++        assert!(!live());
++        assert_eq!(crate::dlssfg::input_counts_for_test(), (1, true, true, true, true));
++        clear_streamline_history();
++        assert_eq!(crate::dlssfg::input_counts_for_test(), (1, true, true, true, true));
++    }
  }
 diff --git a/docs/environment-variables.md b/docs/environment-variables.md
-index 835376680428c42fbdf6b4e57284ff9212f7be62..8112c00abb6e951526fad457016448dc426a7d46 100644
+index f138d6bcb756fcd69e0a528787d79d1c7bfe6926..5d95be148c427944a0a7841b0e71fdd926261579 100644
 --- a/docs/environment-variables.md
 +++ b/docs/environment-variables.md
 @@ -74,7 +74,9 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v

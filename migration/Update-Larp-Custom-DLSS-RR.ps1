@@ -82,7 +82,9 @@ $prNumbers = @(
 $historicalPerformancePrs = @(1964, 1965, 1966, 1926, 1874, 1983, 1959)
 $previousPerformancePrs = @(1025, 759, 2264)
 $preDecember8PerformancePrs = $previousPerformancePrs + @(2016)
-$newPerformancePrs = $preDecember8PerformancePrs + @(2811)
+$previousValidatedPerformancePrs = $preDecember8PerformancePrs + @(2811)
+$latestPerformancePrs = @(2999, 2843, 3090)
+$newPerformancePrs = $previousValidatedPerformancePrs + $latestPerformancePrs
 $performancePrs = $historicalPerformancePrs + $newPerformancePrs
 
 # Load reviewed conflict rules separately from the build orchestration.
@@ -194,6 +196,27 @@ function Resolve-KnownPrMerge {
         return (Resolve-LarpNvidiaUserDataMerge)
     }
 
+    if ($PrNumber -in @(2843,2999)) {
+        $path = if ($PrNumber -eq 2843) { 'crates/larp-gpu/src/pipeline/manifest.rs' } else { 'crates/larp-gpu/src/heaps.rs' }
+        $unmerged = @(Invoke-Checked git @('diff', '--name-only', '--diff-filter=U'))
+        if ($unmerged.Count -ne 1 -or $unmerged[0] -cne $path) { return $false }
+        $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($path)
+        $source = [IO.File]::ReadAllText($full)
+        if ($PrNumber -eq 2843) {
+            $resolved = Merge-LarpRustStringArrayHeader $source 'RUNTIME_ONLY'
+            $message = 'retain the runtime-only manifest exclusions from both sides'
+        } else {
+            $resolved = Merge-LarpPlacedHeapSizing $source
+            $message = 'use per-kind heap capacity on demand and in the selected preallocator'
+        }
+        if ($null -eq $resolved) { return $false }
+        [IO.File]::WriteAllText($full,$resolved,[Text.UTF8Encoding]::new($false))
+        Invoke-Checked git @('add','--',$path) | Out-Host
+        Assert-LarpMergeResolved
+        Write-Host ('Resolved #{0}: {1}.' -f $PrNumber,$message)
+        return $true
+    }
+
     if ($PrNumber -eq 996) {
         $path = 'crates/larp-gpu/src/pipeline/make.rs'
         $conflicts = @(Invoke-Checked git @('diff', '--name-only', '--diff-filter=U'))
@@ -245,7 +268,16 @@ function Resolve-KnownPrMerge {
 100644 6c070bf4e447b5a25c6d7809eb1c59fe50ce9a47 2	crates/larp-shader/src/emit/mod.rs
 100644 dac433dcff4e46440c5540e41a0787393bf622f3 3	crates/larp-shader/src/emit/mod.rs
 '@ -replace "`r`n", "`n"
-        $isCurrent = ($actual -join "`n") -ceq $current
+        $currentTests = @(
+            '100644 f8ce959e951d6ee342d8112d3c07f1644589d1ba 1	apps/larp/src/translate.rs'
+            '100644 c1583fe523bd12e9fdf2f360df423e3cd89bc3b3 2	apps/larp/src/translate.rs'
+            '100644 96b804d49628cb7e907fc5b14bf404d8b91785c1 3	apps/larp/src/translate.rs'
+            '100644 be553a49b645dc87c37525efe7c6cdc73067fde5 1	crates/larp-gpu/src/host.rs'
+            '100644 4dc6862041c6929f7d548f7d9f6541540190603f 2	crates/larp-gpu/src/host.rs'
+            '100644 19be5f541427ea449a2efa9fb966e1be24796bb5 3	crates/larp-gpu/src/host.rs'
+        ) -join [char]10
+        $extended = $currentTests + [char]10 + $current.Replace('f3f61deefc83de7239e1a9ccba461a82e7076988','b1473651ef21018048172404c57028c76a67385f')
+        $isCurrent = ($actual -join "`n") -cin @($current,$extended)
         $isUpdated = $isCurrent -or ($actual -join "`n") -ceq (($exports + $updated) -join "`n")
         if (-not $isUpdated -and ($actual -join "`n") -cne $legacy) { return $false }
         $paths = @($actual | ForEach-Object { ($_ -split "`t", 2)[1] } | Select-Object -Unique)
@@ -256,6 +288,19 @@ function Resolve-KnownPrMerge {
             if ($blocks.Count -ne 1) { throw "Unexpected FP16 conflict boundaries in $path." }
             $block = $blocks[0]
             $ours, $incoming = $block.Groups[1].Value, $block.Groups[2].Value
+            if ($path -cin @('apps/larp/src/translate.rs','crates/larp-gpu/src/host.rs')) {
+                $nl = if ($source.Contains([Environment]::NewLine)) { [Environment]::NewLine } else { [string][char]10 }
+                if ($path.EndsWith('/translate.rs')) {
+                    if (-not $ours.Contains('mod host_max_wave_tests') -or -not $incoming.Contains('configure_native16(')) { return $false }
+                    $fixed = $ours + '}' + $nl + $nl + $incoming
+                } else {
+                    if (-not $ours.Contains('mod nvidia_driver_version_tests') -or -not $incoming.Contains('mod native16_tests')) { return $false }
+                    $fixed = $ours + '    }' + $nl + '}' + $nl + $nl + '#[cfg(test)]' + $nl + $incoming
+                }
+                [IO.File]::WriteAllText($full,$source.Remove($block.Index,$block.Length).Insert($block.Index,$fixed),[Text.UTF8Encoding]::new($false))
+                Invoke-Checked git @('add','--',$path) | Out-Host
+                continue
+            }
             if ($path.EndsWith('/lib.rs')) {
                 $replacement = $incoming.Replace('on_alt_enter, on_every_report', 'on_alt_enter, on_background_thread, on_every_report')
             } elseif ($path.EndsWith('/mod.rs')) {
@@ -897,7 +942,7 @@ function Resolve-KnownPrMerge {
         if (($actualAudio -join "`n") -cne ($priorAudio -join "`n") -and
             (Test-LarpReviewedStage2Evolution -Expected $priorAudio -Actual $actualAudio)) {
             Write-Host 'Resolve #763 using the reviewed three-way port of the audio pools on the current bounded carry and Opus code.'
-            return Invoke-LarpReviewedMergePort -Expected $actualAudio -PatchPath $audioPort
+            return Invoke-LarpReviewedMergePort -Expected $actualAudio -PatchPath $audioPort -ThreeWay
         }
     }
 
@@ -931,6 +976,26 @@ function Resolve-KnownPrMerge {
     if (-not $resolution) { return $false }
 
     $unmerged = @(Invoke-Checked git @('ls-files', '--unmerged'))
+    if ($PrNumber -eq 1558) {
+        $streamlineIndex = @'
+100644 0ddf48bf0d78853ac07a6305e0d8c33fb7bba38c 1	crates/larp-gpu/src/dlss.rs
+100644 ba13aa4f22c9d3de2341250dd5ed91185876db3a 2	crates/larp-gpu/src/dlss.rs
+100644 572d031bafee5fc5ba7b5b8f106431cad3ee89a4 3	crates/larp-gpu/src/dlss.rs
+100644 6417d14195778078ce5b96fc2efc86de9ef6ac63 1	crates/larp-gpu/src/dlssfg.rs
+100644 65a484919086cb7306d790ed625afcb937492032 2	crates/larp-gpu/src/dlssfg.rs
+100644 a62b85a0413f9544960a7772c0910a5dee29a7f0 3	crates/larp-gpu/src/dlssfg.rs
+100644 ebe5c9e585d5724e9254980d0a8ee71c68a909c8 1	crates/larp-gpu/src/slfg.rs
+100644 456dd2846d6e58c8e4fd83ee7b70671c9236737b 2	crates/larp-gpu/src/slfg.rs
+100644 ed152a18a1cf13350d5bcece487a7795861f1350 3	crates/larp-gpu/src/slfg.rs
+'@
+        if (($unmerged -join "`n") -ceq ($streamlineIndex -replace '\r\n', "`n")) {
+            $resolution = @{
+                Index = $streamlineIndex
+                Patch = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'ports\PR1558-streamline-projection-resolution.patch')).TrimEnd()
+                Reason = 'Combine #590 projection validation and tag resets with #1558 handoff, reactive mask and opt-in title camera.'
+            }
+        }
+    }
     $expectedSourceIndex = @(($resolution.Index -replace "`r`n", "`n") -split "`n" | Where-Object {
         -not (Test-LarpDocumentationPath (($_ -split "`t", 2)[1]))
     })
@@ -1498,7 +1563,7 @@ try {
         $extraForkCommits = $preDecember8ExtraForkCommits + @($larpDilih124Groups | ForEach-Object commits)
         $presentWait = '3b4136473fefc56d970925933cd05fd0143bcad8'
         if ($Resume) {
-            $attempt = Read-LarpBuildAttempt -Path $attemptFile -PrNumbers ($prNumbers + $performancePrs) -HistoricalPrNumbers ($prNumbers + $historicalPerformancePrs) -PreviousPrNumbers ($prNumbers + $historicalPerformancePrs + $previousPerformancePrs) -PreDecember8PrNumbers ($prNumbers + $historicalPerformancePrs + $preDecember8PerformancePrs) -DilihCommits $dilihCommits -ExtraForkPrs $reviewedExtraForkPrs -ExtraForkCommits $extraForkCommits -HistoricalExtraForkCommits $historicalExtraForkCommits -PreDecember8ExtraForkCommits $preDecember8ExtraForkCommits -ApprovedPresentWait $presentWait
+            $attempt = Read-LarpBuildAttempt -Path $attemptFile -PrNumbers ($prNumbers + $performancePrs) -HistoricalPrNumbers ($prNumbers + $historicalPerformancePrs) -PreviousPrNumbers ($prNumbers + $historicalPerformancePrs + $previousPerformancePrs) -PreDecember8PrNumbers ($prNumbers + $historicalPerformancePrs + $preDecember8PerformancePrs) -PreviousValidatedPrNumbers ($prNumbers + $historicalPerformancePrs + $previousValidatedPerformancePrs) -DilihCommits $dilihCommits -ExtraForkPrs $reviewedExtraForkPrs -ExtraForkCommits $extraForkCommits -HistoricalExtraForkCommits $historicalExtraForkCommits -PreDecember8ExtraForkCommits $preDecember8ExtraForkCommits -ApprovedPresentWait $presentWait
             $extraForkCommits = @($attempt.extra)
             $performancePrs = @($attempt.prs.number | Where-Object { $_ -notin $prNumbers })
             foreach ($pr in $attempt.fork_prs) { $extraForkPrs[[int]$pr.number] = $pr.commit }
@@ -1623,6 +1688,28 @@ try {
                 if ($oldSeedHunk.Matches($rrText).Count -ne 1) { throw 'Unexpected RR test fixture hunk.' }
                 $rrText = $oldSeedHunk.Replace($rrText, '', 1)
                 Write-Host 'DLSS RR: retain #1558 test fixture borrowing before ownership transfer.'
+            }
+            $dlssSource = Get-Content -LiteralPath 'crates/larp-gpu/src/dlss.rs' -Raw
+            $presetContext = '         parse_negate_jitter, plan_reactive_transition, with_reactive_transition,'
+            if ($dlssSource.Contains('parse_negate_jitter, parse_preset, plan_reactive_transition, with_reactive_transition,')) {
+                if ([regex]::Matches($rrText,[regex]::Escape($presetContext)).Count -ne 1) { throw 'Unexpected RR preset test import context.' }
+                $rrText = $rrText.Replace($presetContext,$presetContext.Replace('parse_negate_jitter,','parse_negate_jitter, parse_preset,'))
+            }
+            $newCameraCall = '    let view = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs));'
+            if ($fgSource.Contains($newCameraCall)) {
+                $cameraHunk = '(?m)^@@[^\n]* fn for_streamline\(\) -> Option<ForStreamline> \{\n(?:[ +\-][^\n]*\n)*?-    let recorded = inputs\.camera\.as_ref\(\)\.and_then\(\|camera\| View::of\(camera, &inputs\)\);\n\+    let recorded = inputs\.camera\.as_ref\(\)\.and_then\(\|camera\| View::of\(camera, inputs\.planes, inputs\.fov, inputs\.depth_inverted\)\);\n(?: [^\n]*\n)*'
+                if ([regex]::Matches($rrText,$cameraHunk).Count -ne 1) { throw 'Unexpected RR camera signature hunk.' }
+                $cameraReplacement = @(
+                    '@@ -2687,4 +2698,4 @@'
+                    '     };'
+                    "-$newCameraCall"
+                    ('+' + $newCameraCall.Replace('View::of(camera, &inputs)','View::of(camera, inputs.planes, inputs.fov, inputs.depth_inverted)'))
+                    '     let mut earlier = held(&SL_EARLIER);'
+                    '     let camera_changed = earlier.is_some() != view.is_some();'
+                    ''
+                ) -join [char]10
+                $rrText = [regex]::Replace($rrText,$cameraHunk,$cameraReplacement)
+                Write-Host 'DLSS RR: preserve upstream projection validation and adapt the title-camera call.'
             }
             [IO.File]::WriteAllText($rrTempPatch, $rrText, [Text.UTF8Encoding]::new($false))
             # The archived RR port includes full preimage blob IDs. Try an exact
@@ -1795,7 +1882,7 @@ try {
             }
         }
         foreach ($prNumber in $performancePrs) {
-            if ($prNumber -ne 2016) { Merge-LarpPerformancePr $prNumber }
+            if ($prNumber -ne 2016 -and $prNumber -notin $latestPerformancePrs) { Merge-LarpPerformancePr $prNumber }
         }
 
         Enter-LarpBuildStage 'Verify source integration'
@@ -1858,6 +1945,9 @@ fn submit(queue: &GuestObject, list: &GuestObject) {
                 Assert-LarpMergeResolved
                 Invoke-Checked git ($gitIdentity + @('commit', '-m', 'Initialize the cached binding plan in the #2016 test fixture'))
             }
+        }
+        foreach ($prNumber in $latestPerformancePrs) {
+            if ($prNumber -in $performancePrs) { Merge-LarpPerformancePr $prNumber }
         }
         $commit = Invoke-Checked git @('rev-parse', 'HEAD')
         $shortCommit = $commit.Substring(0, 7)

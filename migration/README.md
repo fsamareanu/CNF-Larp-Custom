@@ -213,6 +213,16 @@ All 31 integrations passed on upstream `eb85fe362f24b4c7379e20e68ad657e33910d0b6
 
 ## Measured-performance batch
 
+### Approved readback, warm startup and GPU-owned holds
+
+| Replay order after #2016 | Approved upstream head | Reference merge base | Invariant |
+| --- | --- | --- | --- |
+| [#2999](https://github.com/larpcity/larp/pull/2999) / [archive](larpcity-larp-PR2999.patch) | a989f0b58ad195dc05026ec27b4fe638dea12f2d | e8ab3cf4e9825cf5262eda311b1053cd1faa5967 | 32 MiB readback/shared heaps, 128 MiB card/upload heaps, and the per-kind boundary check. Maintain the selected upload preallocator. |
+| [#2843](https://github.com/larpcity/larp/pull/2843) / [archive](larpcity-larp-PR2843.patch) | 4f5fb88fe0a60cb2680c6fb5517ad40e87e50057 | fb79b97751a1466ca4ccab293bd441c0ca4a2055 | Maintain the Windows adapter/driver/PIX blob scope, warm-manifest identity, cold-compile gate, precompile and in-play wait policies. |
+| [#3090](https://github.com/larpcity/larp/pull/3090) / [archive](larpcity-larp-PR3090.patch) | ae1c722280fcbeb8899e5838e719429b0c997217 | c38637fd6c9791db09298ed51da6d3817df77cd8 | Preserve GPU-owned resource ownership, cross-list dependencies and fence/retirement handling alongside the existing slab and buffer-ahead policies. |
+
+On upstream f541e3ec0c7743353ec2cda882b547605320f181 each isolated Windows GPU suite passed before combination: #2999 passed 412, #2843 passed 419, and #3090 passed 413, with zero failures and 29 ignored per run. The three features are source-level changes and add no launcher switches. Keep the five verified upstream retirements and the two historical approved omissions. Other active integrations remain selected.
+
 ### Approved December 8 stack changes
 
 - DILIH DirectStorage [`ccc88424`](https://github.com/RicerBoy/DropItLikeItsHot/commit/ccc884247e53dfd8da05744179a3b740f9712802) uses oldest-batch scheduling within each priority and targeted worker wakeups. The [port](ports/DILIH-v1.2.4-dstorage.patch) preserves upstream mip cancellation and has queue-order and staging regressions.

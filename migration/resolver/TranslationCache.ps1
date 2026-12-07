@@ -88,7 +88,7 @@ if let Some(dir) = std::env::var_os("LARP_SHADER_SAVE").filter(|_| {
 function Resolve-LarpTranslationCacheMerge {
     param([string[]]$Paths)
 
-    if ((Invoke-Checked git @('rev-parse', 'MERGE_HEAD')) -cne '9f8facb83dbd13d1b82f31b587c264036778faaf') { return $false }
+    if ((Invoke-Checked git @('rev-parse', 'MERGE_HEAD')) -cnotin @('9f8facb83dbd13d1b82f31b587c264036778faaf','094c881a408a6ca55327223c7950a80c214c268f')) { return $false }
     $resolved = [ordered]@{}
     foreach ($path in $Paths) {
         $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($path)

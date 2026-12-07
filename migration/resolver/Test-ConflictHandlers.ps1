@@ -119,3 +119,28 @@ $manifestModules = $modules.Replace('pub(crate) mod samplers;', "mod manifest;`n
 $manifestExpected = $expected.Replace('pub(crate) mod samplers;', "mod manifest;`npub(crate) mod samplers;")
 Assert-ResolverFixture ((Merge-LarpRustModuleAdditions $manifestModules $base samplers pack make manifest) -ceq $manifestExpected) 'preserve independent private manifest'
 Assert-ResolverFixture ($null -eq (Merge-LarpRustModuleAdditions $manifestModules "mod make;`nmod manifest;" samplers pack make manifest)) 'reject existing private manifest'
+
+$runtimeStringArray = @'
+/// Instrumentation is not part of the identity.
+@OURS@ upstream
+const RUNTIME_ONLY: [&str; 2] = [
+@SPLIT@
+/// Include display settings.
+const RUNTIME_ONLY: [&str; 2] = [
+@THEIRS@ incoming
+    "LARP_LOG",
+    "LARP_TRACY_FINE",
+    "LARP_DISPLAY_MODE",
+];
+'@
+$runtimeStringArray = $runtimeStringArray.Replace('@OURS@',('<' * 7)).Replace('@SPLIT@',('=' * 7)).Replace('@THEIRS@',('>' * 7))
+$runtimeResolved = Merge-LarpRustStringArrayHeader $runtimeStringArray 'RUNTIME_ONLY'
+if ($runtimeResolved -cnotmatch 'const RUNTIME_ONLY: \[&str; 3\]' -or
+    $runtimeResolved -cnotmatch 'LARP_TRACY_FINE' -or $runtimeResolved -cnotmatch 'LARP_DISPLAY_MODE') {
+    throw 'Runtime-only manifest resolver failed to preserve both additions.'
+}
+if ((Merge-LarpRustStringArrayHeader ($runtimeStringArray.Replace('LARP_DISPLAY_MODE','LARP_LOG')) 'RUNTIME_ONLY') -or
+    (Merge-LarpRustStringArrayHeader $runtimeStringArray 'RUNTIME_ONLY_PREFIXES')) {
+    throw 'Runtime-only manifest resolver accepted an invalid array.'
+}
+Write-Host 'PASS runtime-only manifest array length, retained entries and rejection cases'

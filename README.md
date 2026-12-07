@@ -47,7 +47,7 @@ The authoritative list is in [Update-Larp-Custom-DLSS-RR.ps1](migration/Update-L
 | Additional shader, memory and submission improvements | [#1964](https://github.com/larpcity/larp/pull/1964), [#1965](https://github.com/larpcity/larp/pull/1965), [#1966](https://github.com/larpcity/larp/pull/1966), [#1926](https://github.com/larpcity/larp/pull/1926), [#1874](https://github.com/larpcity/larp/pull/1874), [#1983](https://github.com/larpcity/larp/pull/1983), [#1959](https://github.com/larpcity/larp/pull/1959) |
 | Resource refresh, native FP16 and DSP convolution | [#1025](https://github.com/larpcity/larp/pull/1025), [#759](https://github.com/larpcity/larp/pull/759), [#2264](https://github.com/larpcity/larp/pull/2264) |
 
-PRs already integrated into upstream main do not need to be independently reapplied. Experimental HDR PRs #1142, #1416, #1601 and #1418 are currently disabled in the original PR list following a visual regression.
+The audit retains active integrations and records five historical upstream retirements (#1419, #1161, #1450, #1313, #1926) and the approved earlier omissions of #1413 and #1959. The selected performance additions are #2999 (readback/shared heap sizing), #2843 (warm pipeline startup), and #3090 (batched GPU-owned resource holds). Experimental HDR PRs #1142, #1416, #1601 and #1418 are currently disabled in the original PR list following a visual regression.
 
 ### Selected DropItLikeItsHot changes
 

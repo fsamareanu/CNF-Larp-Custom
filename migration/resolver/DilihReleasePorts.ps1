@@ -59,15 +59,31 @@ function Invoke-LarpDilihReleasePorts {
                         $mergeError = $_
                         $hostPath = 'crates/larp-gpu/src/host.rs'
                         $conflicts = @(Invoke-Checked git @('diff','--name-only','--diff-filter=U'))
-                        if ($group.name -cne 'heap-ahead' -or $conflicts.Count -ne 1 -or $conflicts[0] -cne $hostPath) { throw $mergeError }
-                        $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($hostPath)
-                        $text = [IO.File]::ReadAllText($full).Replace("`r`n", "`n")
-                        $block = @(Get-LarpConflictBlocks $text)
-                        if ($block.Count -ne 1 -or $block[0].Groups[1].Value.Trim() -cne 'crate::copyslab::report();' -or
-                            $block[0].Groups[2].Value.Trim() -cne 'crate::heaps::ahead_report();') { throw $mergeError }
-                        [IO.File]::WriteAllText($full, $text.Replace($block[0].Value, ($block[0].Groups[1].Value + $block[0].Groups[2].Value)), [Text.UTF8Encoding]::new($false))
-                        Invoke-Checked git @('add','--',$hostPath) | Out-Host
-                        Write-Host 'Preserved both copy-slab and heap-ahead meter reports.'
+                        $storagePath = 'crates/larp-hle/src/modules/dstorage.rs'
+                        if ($group.name -ceq 'dstorage' -and $conflicts.Count -eq 1 -and $conflicts[0] -ceq $storagePath) {
+                            $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($storagePath)
+                            $source = [IO.File]::ReadAllText($full).Replace("`r`n", "`n")
+                            $block = @(Get-LarpConflictBlocks $source)
+                            $drain = 'for command in lane.unsubmitted.drain(..) {'
+                            $take = 'for command in std::mem::take(&mut lane.unsubmitted) {'
+                            if ($block.Count -ne 1 -or $block[0].Groups[1].Value.Trim() -cne $drain -or
+                                $block[0].Groups[2].Value -cnotmatch 'let mut batch = before;' -or
+                                [regex]::Matches($block[0].Groups[2].Value,[regex]::Escape($take)).Count -ne 1) { throw $mergeError }
+                            $resolved = $source.Replace($block[0].Value,$block[0].Groups[2].Value.Replace($take,$drain))
+                            [IO.File]::WriteAllText($full,$resolved,[Text.UTF8Encoding]::new($false))
+                            Invoke-Checked git @('add','--',$storagePath) | Out-Host
+                            Write-Host 'Preserved upstream submit buffer reuse and DILIH scheduler batch boundaries.'
+                        } else {
+                            if ($group.name -cne 'heap-ahead' -or $conflicts.Count -ne 1 -or $conflicts[0] -cne $hostPath) { throw $mergeError }
+                            $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($hostPath)
+                            $text = [IO.File]::ReadAllText($full).Replace("`r`n", "`n")
+                            $block = @(Get-LarpConflictBlocks $text)
+                            if ($block.Count -ne 1 -or $block[0].Groups[1].Value.Trim() -cne 'crate::copyslab::report();' -or
+                                $block[0].Groups[2].Value.Trim() -cne 'crate::heaps::ahead_report();') { throw $mergeError }
+                            [IO.File]::WriteAllText($full, $text.Replace($block[0].Value, ($block[0].Groups[1].Value + $block[0].Groups[2].Value)), [Text.UTF8Encoding]::new($false))
+                            Invoke-Checked git @('add','--',$hostPath) | Out-Host
+                            Write-Host 'Preserved both copy-slab and heap-ahead meter reports.'
+                        }
                     }
                 }
                 Assert-LarpMergeResolved
