@@ -72,8 +72,8 @@ $env:LARP_DSTORAGE_STAGING_MB = '256'
 $env:LARP_PIPELINE_WAIT_MS = '16'
 $env:LARP_PIPELINE_WAIT_MULTI_DROP = '0'
 $env:LARP_COLOUR_FIRST = '1'
-# Normal XMA audio decoder thread priority.
-$env:LARP_XMA_PRIORITY = '0'
+# Above-normal XMA audio decoder thread priority to reduce scheduling-related underruns.
+$env:LARP_XMA_PRIORITY = '1'
 
 # Optional performance / troubleshooting switches.
 # Recommended performance overrides are active; other optional settings remain commented.

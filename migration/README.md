@@ -111,7 +111,7 @@ Review the fork's current main, release and relevant feature branches during mai
 
 ## 7. Sample launcher and optional NVIDIA runtimes
 
-The [sample launch.ps1](samples/launch.ps1) is based on the latest user-supplied launcher (2026-12-07), with approved tuning: 16 ms graphics pipeline wait budget, multi-drop disabled, colour-first enabled, and normal XMA decoder priority. It preserves Series X/S, Intro, game-dir.txt, options.ini, cache/data/log and existing custom settings. DLSS versus DLSS-RR and frame generation are selected in F10, not forced by the sample. It is a sample, not an automatically installed file. The updater never replaces an existing launch.ps1. Streamline uses its normal bin/streamline discovery path; the external MFG DLL path is explicit.
+The [sample launch.ps1](samples/launch.ps1) is based on the latest user-supplied launcher (2026-12-07), with approved tuning: 16 ms graphics pipeline wait budget, multi-drop disabled, colour-first enabled, and above-normal XMA decoder priority. It preserves Series X/S, Intro, game-dir.txt, options.ini, cache/data/log and existing custom settings. DLSS versus DLSS-RR and frame generation are selected in F10, not forced by the sample. It is a sample, not an automatically installed file. The updater never replaces an existing launch.ps1. Streamline uses its normal bin/streamline discovery path; the external MFG DLL path is explicit.
 
 ### Install directory layout
 
@@ -195,7 +195,7 @@ Review the script first. To preserve your working launch.ps1, copy the sample un
     Copy-Item -LiteralPath '.\migration\samples\launch.ps1' -Destination (Join-Path $root 'bin\launch-sample.ps1')
     & (Join-Path $root 'bin\launch-sample.ps1')
 
-The script intentionally clears inherited LARP_* environment variables, so put any desired overrides inside your installed launcher after that reset. It enables HDR and uses the existing game-dir.txt and options.ini. The sample does not force DLSS-RR or frame generation. The approved settings are LARP_PIPELINE_WAIT_MS=16, LARP_PIPELINE_WAIT_MULTI_DROP=0, LARP_COLOUR_FIRST=1 and LARP_XMA_PRIORITY=0. Review settings for your own GPU.
+The script intentionally clears inherited LARP_* environment variables, so put any desired overrides inside your installed launcher after that reset. It enables HDR and uses the existing game-dir.txt and options.ini. The sample does not force DLSS-RR or frame generation. The approved settings are LARP_PIPELINE_WAIT_MS=16, LARP_PIPELINE_WAIT_MULTI_DROP=0, LARP_COLOUR_FIRST=1 and LARP_XMA_PRIORITY=1. Review settings for your own GPU.
 
 Check logs/play.log for the selected Streamline backend, plugin initialization, MFG DLL load and RR availability. Check the external MFG log/menu if it fails. A successful LARP build alone does not validate any downloaded runtime DLL combination. Preserve your existing working DLLs and record versions/checksums when testing upgrades. No third-party binaries or user game data are stored in this repository.
 
