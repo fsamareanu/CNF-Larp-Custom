@@ -27,3 +27,7 @@ The archived PR diffs describe their respective merge-base-to-head changes; for 
 ## Fork changes
 
 The adapted RR patch is RicerBoy-DropItLikeItsHot-commit-5e7292bb73a159731933d811bf557787719bd534.patch. The five standalone fork commits are archived by full SHA. RicerBoy-DropItLikeItsHot-PR205.patch is the upstream HDR overlay caching diff; the updater fetches its current PR head and ports its functional hunks and adapted regression test. A changed PR head stops the build for review. Review the fork's current release and feature branches during each maintenance run; automatic exhaustive fork discovery during local rebuild is not implemented yet.
+
+## Additional selected ports
+
+After PR #205 apply HDR10 PQ (c1b903f), PR #197 (direct mip normalization), PR #108 (opt-in LARP_COLOUR_FIRST=1), and conservative compute retry/indirect guard (9621280). Original diffs are archived with owner/repository-qualified names; adapted patch files live in ports/. PR #197 and #108 heads are fetched live and checked against reviewed revisions. The 9621280 port excludes unrelated CLI, DRED and host capability-reporting changes. Full integration/compilation is pending. PRs #107, #110, #114 and #172 are not active.

@@ -1,0 +1,333 @@
+diff --git a/crates/larp-gpu/src/dlssfg.rs b/crates/larp-gpu/src/dlssfg.rs
+--- a/crates/larp-gpu/src/dlssfg.rs
++++ b/crates/larp-gpu/src/dlssfg.rs
+@@ -95,7 +95,9 @@ use windows::Win32::Graphics::Direct3D12::{
+     D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATES, ID3D12CommandAllocator, ID3D12Fence,
+     ID3D12GraphicsCommandList, ID3D12Resource,
+ };
+-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC};
++use windows::Win32::Graphics::Dxgi::Common::{
++    DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
++};
+ use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
+ use windows::core::Interface;
+ 
+@@ -106,6 +108,25 @@ use crate::object::This;
+ /// `NVSDK_NGX_Feature_FrameGeneration`.
+ const NGX_FEATURE_FRAME_GENERATION: i32 = 11;
+ 
++fn color_buffers_hdr(format: i32, hdr_active: bool) -> bool {
++    format == DXGI_FORMAT_R16G16B16A16_FLOAT.0
++        || (format == DXGI_FORMAT_R10G10B10A2_UNORM.0 && hdr_active)
++}
++
++#[cfg(test)]
++mod hdr_tests {
++    use super::*;
++
++    #[test]
++    fn color_buffers_hdr_tracks_scrgb_and_active_hdr10_pq() {
++        assert!(color_buffers_hdr(DXGI_FORMAT_R16G16B16A16_FLOAT.0, false));
++        assert!(color_buffers_hdr(DXGI_FORMAT_R16G16B16A16_FLOAT.0, true));
++        assert!(color_buffers_hdr(DXGI_FORMAT_R10G10B10A2_UNORM.0, true));
++        assert!(!color_buffers_hdr(DXGI_FORMAT_R10G10B10A2_UNORM.0, false));
++        assert!(!color_buffers_hdr(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM.0, true));
++    }
++}
++
+ /// The most frames generated to one of the title's (a 6x rate).
+ const MOST_GENERATED: u32 = 5;
+ 
+@@ -1475,7 +1496,10 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
+     map.set_f32(c"DLSSG.CameraFar", view.far);
+     map.set_f32(c"DLSSG.CameraFOV", view.fov);
+     map.set_f32(c"DLSSG.CameraAspectRatio", view.aspect);
+-    map.set_u32(c"DLSSG.ColorBuffersHDR", u32::from(e.pictures.made_for.2 == DXGI_FORMAT_R16G16B16A16_FLOAT.0));
++    map.set_u32(
++        c"DLSSG.ColorBuffersHDR",
++        u32::from(color_buffers_hdr(e.pictures.made_for.2, crate::hdr::hdr_active())),
++    );
+     map.set_u32(c"DLSSG.DepthInverted", u32::from(inputs.depth_inverted));
+     map.set_u32(c"DLSSG.CameraMotionIncluded", 1);
+     map.set_u32(c"DLSSG.Reset", u32::from(e.reset && index == 1));
+diff --git a/crates/larp-gpu/src/fsrfg.rs b/crates/larp-gpu/src/fsrfg.rs
+--- a/crates/larp-gpu/src/fsrfg.rs
++++ b/crates/larp-gpu/src/fsrfg.rs
+@@ -38,7 +38,9 @@ use std::ffi::c_void;
+ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+ 
+ use windows::Win32::Graphics::Direct3D12::{ID3D12GraphicsCommandList, ID3D12Resource};
+-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT};
++use windows::Win32::Graphics::Dxgi::Common::{
++    DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
++};
+ use windows::core::Interface;
+ 
+ use crate::ffx::{self, Header, OK, Resource};
+@@ -58,6 +60,7 @@ const HEADERS_VERSION: u32 = (4 << 22) | 2;
+ 
+ /// `FfxApiBackbufferTransferFunction`.
+ const TRANSFER_SRGB: u32 = 0;
++const TRANSFER_PQ: u32 = 1;
+ const TRANSFER_SCRGB: u32 = 2;
+ 
+ /// `ffxCreateContextDescFrameGeneration`.
+@@ -174,11 +177,25 @@ pub(crate) fn flags(depth_inverted: bool, vectors_jittered: bool, vectors_at_out
+     flags
+ }
+ 
+-/// The swap chain's colour space is left at DXGI's default, which for a
+-/// half-float picture is linear scRGB: the one picture format of ours that
+-/// is high dynamic range.
+-fn hdr(picture: DXGI_FORMAT) -> bool {
++/// The swap chain's colour space is scRGB (`R16G16B16A16_FLOAT`) or HDR10 PQ
++/// (`R10G10B10A2_UNORM` when HDR output is active).
++fn hdr_with(picture: DXGI_FORMAT, hdr_active: bool) -> bool {
+     picture == DXGI_FORMAT_R16G16B16A16_FLOAT
++        || (picture == DXGI_FORMAT_R10G10B10A2_UNORM && hdr_active)
++}
++
++fn hdr(picture: DXGI_FORMAT) -> bool {
++    hdr_with(picture, crate::hdr::hdr_active())
++}
++
++fn transfer_and_luminance(picture: DXGI_FORMAT, hdr_active: bool) -> (u32, [f32; 2]) {
++    if picture == DXGI_FORMAT_R10G10B10A2_UNORM && hdr_active {
++        (TRANSFER_PQ, [0.0, 10000.0])
++    } else if picture == DXGI_FORMAT_R16G16B16A16_FLOAT {
++        (TRANSFER_SCRGB, [0.0, 80.0])
++    } else {
++        (TRANSFER_SRGB, [0.0, 0.0])
++    }
+ }
+ 
+ /// A frame generation context of the runtime's.
+@@ -355,18 +372,17 @@ impl Context {
+         }
+         let mut outputs = [Resource::NONE; 4];
+         outputs[0] = ffx::resource(f.output, ffx::STATE_UNORDERED_ACCESS);
+-        let hdr = hdr(f.format);
++        let (transfer, luminance) = transfer_and_luminance(f.format, crate::hdr::hdr_active());
+         let generate = Generate {
+             header: Header::new(ffx::DISPATCH_FRAMEGENERATION),
+             list: list.as_raw(),
+             picture: ffx::resource(f.picture, ffx::STATE_COMPUTE_READ),
+             outputs,
+             count: 1,
+             reset: f.reset,
+-            // scRGB's 1.0 is 80 nits: a range of 0 to 80 leaves its values
+-            // as they are in the runtime's linear colour.
+-            transfer: if hdr { TRANSFER_SCRGB } else { TRANSFER_SRGB },
+-            luminance: if hdr { [0.0, 80.0] } else { [0.0, 0.0] },
++            // scRGB's 1.0 is 80 nits; HDR10 PQ uses 0..10000 nits.
++            transfer,
++            luminance,
+             rect,
+             frame,
+         };
+@@ -378,3 +394,23 @@ impl Context {
+         Ok(())
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
++
++    use super::*;
++
++    #[test]
++    fn hdr_and_transfer_distinguish_scrgb_hdr10_pq_and_sdr() {
++        assert!(hdr_with(DXGI_FORMAT_R16G16B16A16_FLOAT, false));
++        assert!(hdr_with(DXGI_FORMAT_R10G10B10A2_UNORM, true));
++        assert!(!hdr_with(DXGI_FORMAT_R10G10B10A2_UNORM, false));
++        assert!(!hdr_with(DXGI_FORMAT_R8G8B8A8_UNORM, true));
++
++        assert_eq!(transfer_and_luminance(DXGI_FORMAT_R16G16B16A16_FLOAT, true), (TRANSFER_SCRGB, [0.0, 80.0]));
++        assert_eq!(transfer_and_luminance(DXGI_FORMAT_R10G10B10A2_UNORM, true), (TRANSFER_PQ, [0.0, 10000.0]));
++        assert_eq!(transfer_and_luminance(DXGI_FORMAT_R10G10B10A2_UNORM, false), (TRANSFER_SRGB, [0.0, 0.0]));
++        assert_eq!(transfer_and_luminance(DXGI_FORMAT_R8G8B8A8_UNORM, true), (TRANSFER_SRGB, [0.0, 0.0]));
++    }
++}
+diff --git a/crates/larp-gpu/src/mvfg.hlsl b/crates/larp-gpu/src/mvfg.hlsl
+--- a/crates/larp-gpu/src/mvfg.hlsl
++++ b/crates/larp-gpu/src/mvfg.hlsl
+@@ -36,8 +36,20 @@ cbuffer Constants : register(b0)
+ #define F_NOCORE 64u
+ #define F_NOBOTH 128u
+ #define F_MVFLIP 256u  // the title's vectors point the other way
++#define F_PQ 512u      // the picture is HDR10 PQ (R10G10B10A2_UNORM)
+ #define F_NOFRINGE 0x80000000u
+ 
++float3 pq_encode(float3 lin)
++{
++    const float3 y = pow(saturate(lin * (80.0 / 10000.0)), 0.1593017578);
++    return pow((0.8359375 + 18.8515625 * y) / (1.0 + 18.6875 * y), 78.84375);
++}
++float3 pq_decode(float3 e)
++{
++    const float3 p = pow(saturate(e), 1.0 / 78.84375);
++    return pow(max(p - 0.8359375, 0.0) / max(18.8515625 - 18.6875 * p, 1e-6), 1.0 / 0.1593017578) * (10000.0 / 80.0);
++}
++
+ Texture2D<float4> frameA : register(t0);
+ Texture2D<float4> frameB : register(t1);
+ Texture2D<float4> depthB : register(t2);
+@@ -216,17 +228,14 @@ void splat(float2 pos, uint key, float4 v)
+ #elif PASS == 6 // ---------------- resolve: the generated frame at time t ----------------
+ // Colors are worked on in "8-bit units", 0..255 of a display encoding (as stored for the title's 8-bit pictures, PQ
+ // for a linear HDR one), so every threshold means what it meant on the PS5.
+-float3 pq_encode(float3 lin)
++float4 enc(float4 c)
+ {
+-    const float3 y = pow(max(lin * (80.0 / 10000.0), 0.0), 0.1593017578);
+-    return pow((0.8359375 + 18.8515625 * y) / (1.0 + 18.6875 * y), 78.84375);
+-}
+-float3 pq_decode(float3 e)
+-{
+-    const float3 p = pow(max(e, 0.0), 1.0 / 78.84375);
+-    return pow(max(p - 0.8359375, 0.0) / (18.8515625 - 18.6875 * p), 1.0 / 0.1593017578) * (10000.0 / 80.0);
++    if ((flags & F_HDR) != 0u)
++        return float4(pq_encode(c.rgb) * 255.0, c.a);
++    if ((flags & F_PQ) != 0u)
++        return float4(saturate(c.rgb) * 255.0, c.a * 255.0);
++    return c * 255.0;
+ }
+-float4 enc(float4 c) { return (flags & F_HDR) != 0u ? float4(pq_encode(c.rgb) * 255.0, c.a) : c * 255.0; }
+ float4 fetch(Texture2D<float4> s, int2 q) { return enc(s.Load(int3(clamp(q, int2(0, 0), int2(osz) - 1), 0))); }
+ float4 bilinear(Texture2D<float4> s, float2 q) { return enc(s.SampleLevel(linearClamp, q / float2(osz), 0.0)); }
+ float3 lp5(Texture2D<float4> s, float2 q)
+@@ -244,7 +253,7 @@ float4 out_of(float3 c, float a)
+ {
+     if ((flags & F_HDR) != 0u)
+         return float4(pq_decode(c / 255.0), a);
+-    return float4(saturate(c / 255.0), a / 255.0);
++    return float4(saturate(c / 255.0), saturate(a / 255.0));
+ }
+ // is a texel next to this one clearly nearer than zP? (a background sample taken right beside something nearer
+ // carries its color: soft edges)
+@@ -491,12 +500,25 @@ bool near_edge(bool inA_, int2 q, float zP)
+         return;
+     const float4 shown = frameA.Load(int3(p, 0));
+     const float3 bare = frameB.Load(int3(p, 0)).rgb;
+-    const float3 d = abs(shown.rgb - bare);
++    const bool is_hdr = (flags & F_HDR) != 0u;
++    const bool is_pq = (flags & F_PQ) != 0u;
++    const float3 s_lin = is_pq ? pq_decode(shown.rgb) : shown.rgb;
++    const float3 b_lin = is_pq ? pq_decode(bare) : bare;
++    const float3 d = abs(s_lin - b_lin);
+     float w = max(d.r, max(d.g, d.b));
+-    if ((flags & F_HDR) != 0u)
+-        w /= max(1.0, max(max(shown.r, max(shown.g, shown.b)), max(bare.r, max(bare.g, bare.b))));
++    if (is_hdr || is_pq)
++        w /= max(1.0, max(max(s_lin.r, max(s_lin.g, s_lin.b)), max(b_lin.r, max(b_lin.g, b_lin.b))));
+     w = saturate(w * 64.0);
+     if (w > 0.0)
+-        outImg[p] = lerp(outImg[p], shown, w);
++    {
++        if (is_pq)
++        {
++            const float4 gen = outImg[p];
++            const float3 g_lin = pq_decode(gen.rgb);
++            outImg[p] = float4(pq_encode(lerp(g_lin, s_lin, w)), lerp(gen.a, shown.a, w));
++        }
++        else
++            outImg[p] = lerp(outImg[p], shown, w);
++    }
+ }
+ #endif
+diff --git a/crates/larp-gpu/src/mvfg.rs b/crates/larp-gpu/src/mvfg.rs
+--- a/crates/larp-gpu/src/mvfg.rs
++++ b/crates/larp-gpu/src/mvfg.rs
+@@ -62,6 +62,36 @@ const PASSES: usize = 8;
+ const F_DEPTH_INVERTED: u32 = 1;
+ const F_HDR: u32 = 2;
+ const F_SHOW_B: u32 = 4;
++const F_PQ: u32 = 512;
++
++fn pq_with(format: DXGI_FORMAT, hdr_active: bool) -> bool {
++    read_format(format) == DXGI_FORMAT_R10G10B10A2_UNORM && hdr_active
++}
++
++fn pq(format: DXGI_FORMAT) -> bool {
++    pq_with(format, crate::hdr::hdr_active())
++}
++
++#[cfg(test)]
++mod hdr_tests {
++    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
++
++    use super::*;
++
++    #[test]
++    fn pq_tracks_active_r10g10b10a2_and_passes_compile_with_fxc() {
++        assert!(pq_with(DXGI_FORMAT_R10G10B10A2_UNORM, true));
++        assert!(!pq_with(DXGI_FORMAT_R10G10B10A2_UNORM, false));
++        assert!(!pq_with(DXGI_FORMAT_R16G16B16A16_FLOAT, true));
++        assert!(!pq_with(DXGI_FORMAT_R8G8B8A8_UNORM, true));
++
++        for pass in 0..PASSES {
++            let source = format!("#define PASS {pass}\n{SOURCE}");
++            crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
++                .unwrap_or_else(|e| panic!("mvfg PASS={pass} failed to compile: {e}"));
++        }
++    }
++}
+ 
+ /// The rules turned off for comparing, as the shader's flag bits: `LARP_MVFG_OFF`, names separated by commas
+ /// (nogap, noedge, noshade, nocore, noboth, nofringe), and `mvflip` for vectors that point the other way.
+@@ -438,6 +468,8 @@ impl Context {
+         }
+         if read_format(f.format) == DXGI_FORMAT_R16G16B16A16_FLOAT {
+             flags |= F_HDR;
++        } else if pq(f.format) {
++            flags |= F_PQ;
+         }
+         if show_b {
+             flags |= F_SHOW_B;
+@@ -618,6 +650,8 @@ pub(crate) fn interface(
+     let mut flags = 0;
+     if read_format(format) == DXGI_FORMAT_R16G16B16A16_FLOAT {
+         flags |= F_HDR;
++    } else if pq(format) {
++        flags |= F_PQ;
+     }
+     let constants = Constants { osz: size, flags, ..Default::default() };
+     // One table a frame: t0 the picture, t1 the one without the interface, u9 the frame; the pass reads no other.
+diff --git a/crates/larp-gpu/src/planes.rs b/crates/larp-gpu/src/planes.rs
+--- a/crates/larp-gpu/src/planes.rs
++++ b/crates/larp-gpu/src/planes.rs
+@@ -63,15 +63,18 @@ float3 linear_to_pq(float3 nits) {
+ }
+ float4 texel(Corner c) : SV_Target {
+     float4 col = plane.Sample(stretch, c.uv);
+-    // flags & 2: SDR UI plane over HDR10 PQ back buffer
++    // flags & 2: SDR UI plane over HDR10 PQ back buffer (un-premultiply before sRGB->PQ, then re-premultiply)
+     if ((flags & 2u) != 0u) {
+-        float3 lin709 = pow(saturate(col.rgb), 2.2);
++        float alpha = saturate(col.a);
++        float3 straight = col.rgb / max(alpha, 1e-4);
++        float3 lin709 = pow(saturate(straight), 2.2);
+         float3 lin2020 = float3(
+             0.6274039 * lin709.r + 0.3292830 * lin709.g + 0.0433131 * lin709.b,
+             0.0690973 * lin709.r + 0.9195404 * lin709.g + 0.0113623 * lin709.b,
+             0.0163914 * lin709.r + 0.0880133 * lin709.g + 0.8955953 * lin709.b
+         );
+-        col.rgb = linear_to_pq(lin2020 * paper_white_nits);
++        col.rgb = linear_to_pq(lin2020 * paper_white_nits) * alpha;
++        col.a = alpha;
+         return col;
+     }
+     if (exposure_mul != 1.0) {
+@@ -430,4 +433,11 @@ mod tests {
+         assert_eq!(uw.TopLeftY, 0.0);
+         assert!((uw.Width - 2857.67).abs() < 1.0);
+     }
++
++    #[test]
++    fn pq_and_scrgb_plane_shader_compiles_with_fxc() {
++        use windows::core::s;
++        assert!(crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1")).is_ok());
++        assert!(crate::host::compile(SOURCE, s!("texel"), s!("ps_5_1")).is_ok());
++    }
+ }

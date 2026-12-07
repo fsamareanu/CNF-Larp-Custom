@@ -62,6 +62,8 @@ On every maintenance run review the fork's current main, release and relevant fe
 
 The additional XMA audio patch 0ccc025c653b756e30a310634de50d4598c8cbe5 is explicitly excluded. Existing PR #763 audio optimization remains included. The texture/culling and precompile commits are targeted ports rather than wholesale replacement of newer upstream source. Retain source attribution and applicable licenses.
 
+Additional selected fork items (after PR #205): HDR10 PQ frame-generation/plane fix c1b903f36dedec2bd14ef5f8d8454bbbc4148a52; PR #197 (missing direct mip normalization only); PR #108 (opt-in LARP_COLOUR_FIRST, preserve current lasting/quad policies); 96212805248c2b83531fc4c0b1dab54c24e73082 (conservative compute translation/retry and refused-dispatch indirect guard). Fetch live heads of #197 and #108; stop if changed until their ports are reviewed. Keep original archive diffs distinct from adapted ports in migration/ports/. Do not add PRs #107, #110, #114 or #172 in this batch. The additional 9621280 CLI, DRED and host capability reporting are not included in this reliability-focused port; preserve current upstream host reporting.
+
 ## 6. Repository layout and archive maintenance
 
 - Store generated project source, patch files, scripts, manifests and migration documentation in migration/. Root AGENTS.md and Git metadata/configuration are intentional exceptions.
@@ -96,7 +98,7 @@ Resolve PowerShell relative paths through the current PowerShell filesystem loca
 Before publishing a candidate, perform all feasible checks. Prefer an actual clean upstream checkout and the complete integration sequence rather than synthetic snippets alone.
 
 1. Fetch latest upstream main and all 20 live PR heads.
-2. Apply the complete ordered stack: 20 upstream PRs, RR port, five fork changes and fork PR #205 (27 integration items).
+2. Apply the complete ordered stack: 20 upstream PRs, RR port, five original fork changes, fork PR #205 and four additional targeted ports (31 integration items).
 3. Resolve failures and retest; check the Git index, git diff --check, source invariants and patch integrity.
 4. Check PowerShell syntax and run the patch-only path when execution is available.
 5. Compile and run relevant regression tests when the Windows toolchain is available. Report compilation separately from patch application.

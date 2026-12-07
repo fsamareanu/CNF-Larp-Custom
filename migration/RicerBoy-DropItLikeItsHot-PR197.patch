@@ -1,0 +1,230 @@
+diff --git a/crates/larp-gpu/src/descriptor.rs b/crates/larp-gpu/src/descriptor.rs
+index 9eed5a99..e13d47e7 100644
+--- a/crates/larp-gpu/src/descriptor.rs
++++ b/crates/larp-gpu/src/descriptor.rs
+@@ -1414,6 +1414,76 @@ pub(crate) extern "system" fn create_uav(
+     record(handle, view);
+ }
+ 
++/// A placed view's descriptions (`unordered`: an unordered-access view's)
++/// with every word that no field reads set to zero: the padding, and the
++/// words of the view's union past the member its dimension names. The title
++/// builds these descriptions on its stack and sets only the fields; the
++/// other words hold whatever was there before. Left in, nearly every view
++/// was a new shape ([`shape_number`]): the [`SHAPES`] filled within half an
++/// hour of play, and every later view went to the table, which only grows
++/// (about 150 MB a minute). No reader (the host's view, [`crate::texevents`],
++/// [`crate::mips`]) reads these words, nor does a driver.
++///
++/// The view's words past 9 (the address and the console's fields) are kept.
++/// A dimension not known here keeps its union whole.
++pub(crate) fn without_padding(unordered: bool, resource: &mut [u32; 14], desc: &mut [u32; 16]) {
++    // Resource: after Dimension, before the 8-byte Alignment; the tail of
++    // the 56 bytes (`crate::resource::placed_desc_key` leaves both out).
++    resource[1] = 0;
++    resource[13] = 0;
++    // The first union word past the member each dimension names.
++    let end = if unordered {
++        // Format, ViewDimension, then the union at word 2 (its buffer member
++        // has a 64-bit first element): ends at 10.
++        match desc[1] {
++            // Buffer: FirstElement (2), NumElements, StructureByteStride,
++            // CounterOffsetInBytes (6), Flags.
++            1 => 9,
++            // 1D: MipSlice.
++            2 => 3,
++            // 1D array: MipSlice, FirstArraySlice, ArraySize.
++            3 => 5,
++            // 2D: MipSlice, PlaneSlice.
++            4 => 4,
++            // 2D array: MipSlice, FirstArraySlice, ArraySize, PlaneSlice.
++            5 => 6,
++            // 2D multisampled: one unused word.
++            6 => 3,
++            // 2D multisampled array: FirstArraySlice, ArraySize.
++            7 => 4,
++            // 3D: MipSlice, FirstWSlice, WSize.
++            8 => 5,
++            // Every member ends by word 8; word 9 is the tail.
++            _ => 9,
++        }
++    } else {
++        // Format, ViewDimension, Shader4ComponentMapping, a word of padding,
++        // then the union at word 4: ends at 10.
++        desc[3] = 0;
++        match desc[1] {
++            // Buffer: FirstElement (4), NumElements, StructureByteStride,
++            // Flags.
++            1 => 9,
++            // 1D, 3D, cube: MostDetailedMip, MipLevels, ResourceMinLODClamp.
++            2 | 8 | 9 => 7,
++            // 1D array: MostDetailedMip, MipLevels, FirstArraySlice,
++            // ArraySize, ResourceMinLODClamp; cube array: MostDetailedMip,
++            // MipLevels, First2DArrayFace, NumCubes, ResourceMinLODClamp.
++            3 | 10 => 9,
++            // 2D: MostDetailedMip, MipLevels, PlaneSlice, ResourceMinLODClamp.
++            4 => 8,
++            // 2D multisampled: one unused word.
++            6 => 5,
++            // 2D multisampled array: FirstArraySlice, ArraySize; ray-tracing
++            // acceleration structure: Location (64 bits).
++            7 | 11 => 6,
++            // 2D array (all six words), and dimensions not known here.
++            _ => 10,
++        }
++    };
++    desc[end..10].fill(0);
++}
++
+ /// Device methods 0x230 and 0x238: shader resource and unordered access
+ /// views of memory the title placed itself, `(resource desc, view desc,
+ /// handle)`.
+@@ -1424,7 +1494,8 @@ pub(crate) extern "system" fn create_placed_srv(
+     handle: u64,
+ ) {
+     let _zone = larp_tracy::zone_fine!("views: the title creates a view");
+-    if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
++    if let (Some(mut resource), Some(mut desc)) = (words(resource), words(desc)) {
++        without_padding(false, &mut resource, &mut desc);
+         // A mip handle where the address was: the view of the handle's
+         // texture (`crate::mips`; the title's view writers call it directly).
+         if crate::mips::is_handle(u64::from(desc[10]) | u64::from(desc[11]) << 32) {
+@@ -1512,7 +1583,8 @@ pub(crate) extern "system" fn create_placed_uav(
+     handle: u64,
+ ) {
+     let _zone = larp_tracy::zone_fine!("views: the title creates a view");
+-    if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
++    if let (Some(mut resource), Some(mut desc)) = (words(resource), words(desc)) {
++        without_padding(true, &mut resource, &mut desc);
+         placed_record(handle, View::Placed(true, resource, desc));
+     }
+ }
+@@ -1720,3 +1792,112 @@ static FUNCTIONS: Table<24> = {
+     f[10] = start as *const (); // 0x50 GPU
+     Table(f)
+ };
++
++#[cfg(test)]
++mod padding_tests {
++    use windows::Win32::Graphics::Direct3D12::*;
++
++    use super::without_padding;
++
++    /// Words that are all junk but the dimension.
++    fn junk(dimension: u32) -> [u32; 16] {
++        let mut desc = std::array::from_fn(|i| 0xA5A5_0000 | i as u32);
++        desc[1] = dimension;
++        desc
++    }
++
++    /// The view's 40 bytes as `T`.
++    fn read<T>(desc: &[u32; 16]) -> T {
++        assert!(size_of::<T>() == 40);
++        // SAFETY: 40 bytes of plain words.
++        unsafe { desc.as_ptr().cast::<T>().read_unaligned() }
++    }
++
++    /// Every field the dimension's union member has keeps its word; the
++    /// rest of the 40 bytes is zero.
++    fn check<T, M: PartialEq + std::fmt::Debug>(unordered: bool, dimension: u32, member: impl Fn(&T) -> M) {
++        let before = junk(dimension);
++        let mut after = before;
++        let mut resource = [7; 14];
++        without_padding(unordered, &mut resource, &mut after);
++        assert_eq!(member(&read::<T>(&before)), member(&read::<T>(&after)), "dimension {dimension}");
++        assert_eq!(after[..3], before[..3]);
++        assert_eq!(after[10..], before[10..]);
++        assert_eq!((resource[1], resource[13]), (0, 0));
++        // The member's words: those that change when it is written over.
++        let mut probe = [0u32; 16];
++        probe[1] = dimension;
++        let mut set = read::<T>(&probe);
++        // SAFETY: as `read`.
++        let bytes = unsafe { std::slice::from_raw_parts_mut(std::ptr::from_mut(&mut set).cast::<u8>(), 40) };
++        let start = if unordered { 8 } else { 16 };
++        let len = size_of::<M>();
++        bytes[start..start + len].fill(0xFF);
++        let set: [u32; 10] = unsafe { std::ptr::from_ref(&set).cast::<[u32; 10]>().read_unaligned() };
++        for i in 3..10 {
++            if set[i] == 0 {
++                assert_eq!(after[i], 0, "dimension {dimension}: word {i} is no field's");
++            }
++        }
++    }
++
++    #[test]
++    fn shader_views_keep_their_fields() {
++        type D = D3D12_SHADER_RESOURCE_VIEW_DESC;
++        unsafe {
++            check(false, 1, |d: &D| { let b = d.Anonymous.Buffer; (b.FirstElement, b.NumElements, b.StructureByteStride, b.Flags.0) });
++            check(false, 2, |d: &D| { let t = d.Anonymous.Texture1D; (t.MostDetailedMip, t.MipLevels, t.ResourceMinLODClamp.to_bits()) });
++            check(false, 3, |d: &D| { let t = d.Anonymous.Texture1DArray; (t.MostDetailedMip, t.MipLevels, t.FirstArraySlice, t.ArraySize, t.ResourceMinLODClamp.to_bits()) });
++            check(false, 4, |d: &D| { let t = d.Anonymous.Texture2D; (t.MostDetailedMip, t.MipLevels, t.PlaneSlice, t.ResourceMinLODClamp.to_bits()) });
++            check(false, 5, |d: &D| { let t = d.Anonymous.Texture2DArray; (t.MostDetailedMip, t.MipLevels, t.FirstArraySlice, t.ArraySize, t.PlaneSlice, t.ResourceMinLODClamp.to_bits()) });
++            check(false, 6, |d: &D| d.Anonymous.Texture2DMS.UnusedField_NothingToDefine);
++            check(false, 7, |d: &D| { let t = d.Anonymous.Texture2DMSArray; (t.FirstArraySlice, t.ArraySize) });
++            check(false, 8, |d: &D| { let t = d.Anonymous.Texture3D; (t.MostDetailedMip, t.MipLevels, t.ResourceMinLODClamp.to_bits()) });
++            check(false, 9, |d: &D| { let t = d.Anonymous.TextureCube; (t.MostDetailedMip, t.MipLevels, t.ResourceMinLODClamp.to_bits()) });
++            check(false, 10, |d: &D| { let t = d.Anonymous.TextureCubeArray; (t.MostDetailedMip, t.MipLevels, t.First2DArrayFace, t.NumCubes, t.ResourceMinLODClamp.to_bits()) });
++            check(false, 11, |d: &D| d.Anonymous.RaytracingAccelerationStructure.Location);
++        }
++    }
++
++    #[test]
++    fn unordered_views_keep_their_fields() {
++        type D = D3D12_UNORDERED_ACCESS_VIEW_DESC;
++        unsafe {
++            check(true, 1, |d: &D| { let b = d.Anonymous.Buffer; (b.FirstElement, b.NumElements, b.StructureByteStride, b.CounterOffsetInBytes, b.Flags.0) });
++            check(true, 2, |d: &D| d.Anonymous.Texture1D.MipSlice);
++            check(true, 3, |d: &D| { let t = d.Anonymous.Texture1DArray; (t.MipSlice, t.FirstArraySlice, t.ArraySize) });
++            check(true, 4, |d: &D| { let t = d.Anonymous.Texture2D; (t.MipSlice, t.PlaneSlice) });
++            check(true, 5, |d: &D| { let t = d.Anonymous.Texture2DArray; (t.MipSlice, t.FirstArraySlice, t.ArraySize, t.PlaneSlice) });
++            check(true, 6, |d: &D| d.Anonymous.Texture2DMS.UnusedField_NothingToDefine);
++            check(true, 7, |d: &D| { let t = d.Anonymous.Texture2DMSArray; (t.FirstArraySlice, t.ArraySize) });
++            check(true, 8, |d: &D| { let t = d.Anonymous.Texture3D; (t.MipSlice, t.FirstWSlice, t.WSize) });
++        }
++    }
++
++    /// Two views that differ only in their junk are one shape.
++    #[test]
++    fn junk_makes_no_new_shape() {
++        for unordered in [false, true] {
++            for dimension in 1..=11 {
++                let (mut a, mut b) = (junk(dimension), junk(dimension).map(|w| w ^ 0x0101_0000));
++                for i in [0, 1, 2, 10, 11, 12, 13, 14, 15] {
++                    b[i] = a[i];
++                }
++                // The fields the dimension's member has, alike in both.
++                let mut probe = a;
++                let (mut r1, mut r2) = ([3; 14], [3; 14]);
++                r2[1] = 9;
++                r2[13] = 9;
++                without_padding(unordered, &mut r1, &mut probe);
++                for i in 0..10 {
++                    if probe[i] != 0 {
++                        b[i] = a[i];
++                    }
++                }
++                without_padding(unordered, &mut r1, &mut a);
++                without_padding(unordered, &mut r2, &mut b);
++                assert_eq!((r1, a), (r2, b), "unordered {unordered}, dimension {dimension}");
++            }
++        }
++    }
++}
+diff --git a/crates/larp-gpu/src/mips.rs b/crates/larp-gpu/src/mips.rs
+index d70100f5..693918f3 100644
+--- a/crates/larp-gpu/src/mips.rs
++++ b/crates/larp-gpu/src/mips.rs
+@@ -868,7 +868,10 @@ pub unsafe extern "system" fn view(resource: *const [u32; 14], desc: *const [u32
+         return;
+     }
+     // SAFETY: the caller's descriptions.
+-    let (resource, desc) = unsafe { (resource.read_unaligned(), desc.read_unaligned()) };
++    let (mut resource, mut desc) = unsafe { (resource.read_unaligned(), desc.read_unaligned()) };
++    // As the device method's (`crate::descriptor::create_placed_srv`): its
++    // record names a placed view's shape.
++    crate::descriptor::without_padding(false, &mut resource, &mut desc);
+     view_of(&resource, &desc, slot, false);
+ }
+ 

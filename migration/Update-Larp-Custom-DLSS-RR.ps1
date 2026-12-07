@@ -2679,6 +2679,20 @@ try {
         Invoke-Checked git @('fetch', '--no-tags', $dilihRepository, "+refs/pull/205/head:${fork205Ref}")
         $fork205Head = Invoke-Checked git @('rev-parse', $fork205Ref)
         Write-Host "DropItLikeItsHot PR #205 head: $fork205Head"
+        $extraForkPrs = @{ 197 = 'f61a37457a3fa3777116da026d520c2f98a3f360'; 108 = 'd5c3a192b7ebe4310fbd692a92304dd2d1267daa' }
+        foreach ($number in @(197, 108)) {
+            $localRef = "refs/larp-updater/dilih/pr/$number"
+            Invoke-Checked git @('fetch', '--no-tags', $dilihRepository, "+refs/pull/$number/head:${localRef}")
+            $liveHead = Invoke-Checked git @('rev-parse', $localRef)
+            Write-Host "DropItLikeItsHot PR #$number head: $liveHead"
+            if ($liveHead -ne $extraForkPrs[$number]) {
+                throw "Fork PR #$number changed to $liveHead; refresh its reviewed targeted port."
+            }
+        }
+        $extraForkCommits = @('c1b903f36dedec2bd14ef5f8d8454bbbc4148a52', '96212805248c2b83531fc4c0b1dab54c24e73082')
+        foreach ($extraCommit in $extraForkCommits) {
+            Invoke-Checked git @('fetch', '--no-tags', $dilihRepository, "+${extraCommit}:refs/larp-updater/dilih/$extraCommit")
+        }
         $mainCommit = Invoke-Checked git @('rev-parse', $mainRef)
         Invoke-Checked git @('switch', '--detach', $mainCommit)
         Write-Host "Main commit: $mainCommit"
@@ -2835,6 +2849,9 @@ try {
         } finally {
             Remove-Item -LiteralPath $tmp205 -Force -ErrorAction SilentlyContinue
         }
+
+        . (Join-Path $PSScriptRoot 'Apply-SelectedForkPorts.ps1')
+        Invoke-SelectedForkPorts -GitIdentity $gitIdentity -MigrationRoot $PSScriptRoot
 
         $commit = Invoke-Checked git @('rev-parse', 'HEAD')
         $shortCommit = $commit.Substring(0, 7)

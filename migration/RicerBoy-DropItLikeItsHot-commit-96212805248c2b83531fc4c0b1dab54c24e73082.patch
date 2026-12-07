@@ -1,0 +1,856 @@
+diff --git a/CREDITS.md b/CREDITS.md
+--- a/CREDITS.md
++++ b/CREDITS.md
+@@ -32,6 +32,11 @@ Third-party code shipped by larp:
+   `filled.rs`; commit d9bfc1cf9 `DILIH_CULL_FIRST`, `dilih-gpu` `cullwatch.rs` and `pipeline/make.rs`
+   `program_name`), fitted to larp's texture registry and pipeline waits.
+ 
++- Refused pipelines (`crates/larp-gpu/src/hostcaps.rs`; `retry_conservative` and `LARP_REFUSE_PIPELINES` in
++  `pipeline/host.rs`; `indirect::guard`/`bound`; the device-removed data mark in `host.rs`; `translate_conservative`
++  and `set_host_min_wave` in `larp-shader`) are ours, from DropItLikeItsHot (branch `fix/larp-refused-pipelines`),
++  after a player's report on a larp fork; shared with other larp forks as a patch under GPL-3.0-or-later.
++
+ Ported into larp's translator (`crates/larp-shader/src/emit/levers.rs`, each off unless its switch is `1`):
+ - From DropItLikeItsHot (RicerBoy/DropItLikeItsHot, GPL-3.0-or-later), `crates/dilih-shader/src/emit/`:
+   - `LARP_MINMAX_NONZERO` (its `minmax_nz.rs`, after Darner de329bf `DARNER_MINMAX_NONZERO`, GPL-3.0);
+diff --git a/README.md b/README.md
+--- a/README.md
++++ b/README.md
+@@ -113,6 +113,38 @@ state; "a read found levels without bytes" lines (at powers of two) count
+ what `LARP_FILLED_LEVELS` did. LOD cross-fades already go through larp's
+ quad sample mask variants (the title's method 0x470), with no switch.
+ 
++## Pipelines the host card refuses
++
++A driver can refuse a translated program's pipeline (`E_INVALIDARG`) that
++another card's takes: the log's "host pipeline: refused" line. Seen on a
++player's NVIDIA laptop GPU for three 1024-thread compute programs
++(`CS_CalcRasterClassificationListCounts` `eae3498e6553afa8`,
++`CS_CalcRTClassificationListCounts` `67353810417f6c19`,
++`CS_WriteRTClassificationResults` `4e9b58cc637d9272`), which an RTX 5080
++takes; minutes later the laptop's device hung.
++
++- At the start the log's "host card" line names the card, its driver
++  version (NVIDIA's as its tools show it) and the device features the
++  translations use; a card without one of them gets an error line naming it.
++- A refused compute pipeline is made once more from the program's
++  conservative translation: the same code without its `WaveSize` pin where
++  every wave of the card has that size anyway (NVIDIA: 32). The log says it
++  loudly, with the program's name, whether that one is taken or not.
++- A dispatch of a program still without a pipeline is dropped. From the
++  first such drop on, every indirect draw and dispatch has its records
++  bounded on the card before they are read (a pass of ours per execution),
++  so arguments or counts that program would have written cannot run the card
++  until the display driver resets.
++- `LARP_D3D12_DRED` (device-removed data: breadcrumbs and page faults in the
++  removal report, at some cost): `1` on, `0` off; unset, it is on for the one
++  start after a run whose device was removed without it (the mark is
++  `dred-next-start` in the pipeline cache folder).
++- `LARP_REFUSE_PIPELINES=<hash>[:all],...` (a test switch): the listed
++  compute programs' pipelines are taken as refused, without asking the
++  driver; `:all` refuses the conservative retry too.
++- `larp translate --conservative` translates as the retry does
++  (`LARP_HOST_MIN_WAVE=32 LARP_HOST_MAX_WAVE=32` for an NVIDIA card).
++
+ ## License
+ 
+ GPL-3.0-or-later. See [LICENSE](LICENSE).
+diff --git a/apps/larp/src/main.rs b/apps/larp/src/main.rs
+--- a/apps/larp/src/main.rs
++++ b/apps/larp/src/main.rs
+@@ -91,6 +91,11 @@ enum Command {
+         /// Worker threads (default: every logical core).
+         #[arg(long)]
+         jobs: Option<usize>,
++        /// Translate as the layer's retry after a host refusal does
++        /// (`larp_shader::emit::translate_conservative`; with
++        /// `LARP_HOST_MIN_WAVE` and `LARP_HOST_MAX_WAVE` for the host's waves).
++        #[arg(long)]
++        conservative: bool,
+     },
+     /// Prepare, map and bind a title executable; with --execute, run it.
+     Run {
+@@ -172,13 +177,14 @@ fn main() -> Result<()> {
+             pipelines,
+             list,
+             jobs,
++            conservative,
+         } => {
+             // `LARP_VIEW_LIMIT=<null slot>`: translate as on a host whose view heap is capped
+             // there, with the end of the title's slots that follows from it.
+             if let Some(n) = std::env::var("LARP_VIEW_LIMIT").ok().and_then(|v| v.parse().ok()) {
+                 larp_hle::translate_as_host(n);
+             }
+-            translate::run(paths, validate, pipelines, list, jobs)
++            translate::run(paths, validate, pipelines, list, jobs, conservative)
+         }
+         Command::Run {
+             exe,
+diff --git a/apps/larp/src/translate.rs b/apps/larp/src/translate.rs
+--- a/apps/larp/src/translate.rs
++++ b/apps/larp/src/translate.rs
+@@ -173,6 +173,7 @@ pub fn run(
+     pipelines: bool,
+     list: bool,
+     jobs: Option<usize>,
++    conservative: bool,
+ ) -> Result<()> {
+     let paths = crate::default_paths(paths)?;
+     // As the layer does, with our replacements (`shader_replace`).
+@@ -182,6 +183,11 @@ pub fn run(
+     if let Some(n) = std::env::var("LARP_HOST_MAX_WAVE").ok().and_then(|v| v.parse().ok()) {
+         larp_shader::emit::set_host_max_wave(n);
+     }
++    // `LARP_HOST_MIN_WAVE=32` with it: a host whose waves are all of 32 lanes (NVIDIA), where
++    // `--conservative` leaves the wave-size pin out.
++    if let Some(n) = std::env::var("LARP_HOST_MIN_WAVE").ok().and_then(|v| v.parse().ok()) {
++        larp_shader::emit::set_host_min_wave(n);
++    }
+     let dll = validate.then(Validator::default_path).flatten();
+     if validate {
+         Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;
+@@ -232,7 +238,11 @@ pub fn run(
+                                 .flatten(),
+                         };
+                         while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+-                            translate(job, entry.path(), &seen, &mut t, &mut checks);
++                            if conservative {
++                                emit::conservatively(|| translate(job, entry.path(), &seen, &mut t, &mut checks));
++                            } else {
++                                translate(job, entry.path(), &seen, &mut t, &mut checks);
++                            }
+                         }
+                         lock(&total).merge(t);
+                     });
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -3837,6 +3837,9 @@ impl State {
+                 "dispatch: dropped, no host pipeline"
+             );
+             DROPPED.fetch_add(1, Ordering::Relaxed);
++            if let Some(shaders) = crate::pipeline::refused(self.pipeline as This) {
++                crate::indirect::guard(&shaders);
++            }
+             #[cfg(feature = "diagnostics")]
+             {
+                 crate::pipeline::note_drop(self.pipeline as This);
+@@ -6269,6 +6272,11 @@ impl State {
+         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+             #[cfg(feature = "diagnostics")]
+             crate::pipeline::note_drop(self.pipeline as This);
++            if kind == DISPATCH
++                && let Some(shaders) = crate::pipeline::refused(self.pipeline as This)
++            {
++                crate::indirect::guard(&shaders);
++            }
+             return false;
+         };
+         // Indirect rectangles (the title's tiled lighting, 256
+@@ -6356,9 +6364,15 @@ impl State {
+             // apply to it. Records executed in parts are clamped: a clamp
+             // binds a compute pipeline of its own and copies clamped active
+             // records into a place of a scratch buffer.
+-            let unclamped = parts.is_none();
++            // (After a refused program's dispatch was dropped, every record is clamped:
++            // `crate::indirect::guard`.)
++            let guarded = parts.is_none() && crate::indirect::guarded();
++            let unclamped = parts.is_none() && !guarded;
+             let bounded = if parts.is_some() {
+                 crate::indirect::bound_split(list, (&args.buffer, offset))
++            } else if guarded {
++                let count = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
++                crate::indirect::bound(list, (&args.buffer, offset), count, (kind, stride, max))
+             } else {
+                 Some((args.buffer.clone(), offset))
+             };
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -1500,6 +1500,8 @@ fn create() -> windows::core::Result<Host> {
+         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
+             .ok();
++        // The card, its driver and what it has; the translator's wave sizes.
++        crate::hostcaps::report(&device, adapter.as_ref());
+         tracing::info!("host device: D3D12 device made");
+         Ok(Host {
+             device,
+@@ -2337,9 +2339,63 @@ fn record_twin_copy(
+ /// without, the program of each of the title's draws and dispatches
+ /// ([`HostList::note_program`]), so the report of either names the programs
+ /// the card stood in.
++///
++/// Unset, it is on for the one start after a run whose device was removed
++/// without it ([`DRED_MARK`] in the pipeline cache folder, taken at the
++/// start): the next removal is then reported with the card's breadcrumbs.
++/// `0` keeps it off.
+ pub(crate) fn dred_on() -> bool {
+     static ON: OnceLock<bool> = OnceLock::new();
+-    *ON.get_or_init(|| std::env::var_os("LARP_D3D12_DRED").is_some())
++    *ON.get_or_init(|| {
++        let mark = crate::pipeline::cache_dir().map(|d| d.join(DRED_MARK));
++        let marked = mark.as_ref().is_some_and(|m| m.exists());
++        let on = dred_wanted(std::env::var("LARP_D3D12_DRED").ok().as_deref(), marked);
++        if on && marked && std::env::var_os("LARP_D3D12_DRED").is_none() {
++            let _ = mark.as_ref().map(std::fs::remove_file);
++            tracing::warn!(
++                "device-removed data: on for this start, as the last run's device was removed without it                  (LARP_D3D12_DRED=0 keeps it off)"
++            );
++        }
++        on
++    })
++}
++
++/// The file whose presence turns device-removed data on for the next start ([`dred_on`]).
++const DRED_MARK: &str = "dred-next-start";
++
++/// [`dred_on`] from `LARP_D3D12_DRED` (`env`) and the mark of a removal without it.
++fn dred_wanted(env: Option<&str>, marked: bool) -> bool {
++    match env {
++        Some("0") => false,
++        Some(_) => true,
++        None => marked,
++    }
++}
++
++/// The device was removed with device-removed data off: on for the next start ([`dred_on`]),
++/// unless `LARP_D3D12_DRED=0` keeps it off. What the report says of it.
++fn dred_next_start() -> &'static str {
++    if std::env::var("LARP_D3D12_DRED").as_deref() == Ok("0") {
++        return "; no breadcrumbs (device-removed data off by LARP_D3D12_DRED=0)";
++    }
++    match crate::pipeline::cache_dir().map(|d| std::fs::write(d.join(DRED_MARK), b"")) {
++        Some(Ok(())) => {
++            "; no breadcrumbs (device-removed data was off: the next start turns it on once; LARP_D3D12_DRED=1              always)"
++        }
++        _ => "; no breadcrumbs (device-removed data was off: LARP_D3D12_DRED=1 turns it on)",
++    }
++}
++
++#[cfg(test)]
++mod dred_tests {
++    #[test]
++    fn device_removed_data_follows_the_switch_then_the_mark() {
++        use super::dred_wanted;
++        assert!(dred_wanted(Some("1"), false));
++        assert!(!dred_wanted(Some("0"), true));
++        assert!(dred_wanted(None, true));
++        assert!(!dred_wanted(None, false));
++    }
+ }
+ 
+ /// Indirect mesh dispatches since the last frame line: the largest group
+@@ -9241,9 +9297,12 @@ impl Host {
+     /// command in a diagnostics build, the program in one without; or, in
+     /// lists that never started, the pipelines they bind).
+     fn removal_data(&self, runs: &[&HostList]) -> String {
++        if !dred_on() {
++            return dred_next_start().to_owned();
++        }
+         let Ok(dred) = self.device.cast::<ID3D12DeviceRemovedExtendedData1>() else {
+             // vkd3d-proton has only the settings, as stubs: no data.
+-            return if dred_on() { "; no device-removed data from this D3D12".to_owned() } else { String::new() };
++            return "; no device-removed data from this D3D12".to_owned();
+         };
+         let mut text = String::new();
+         let mut fault_va = None;
+diff --git a/crates/larp-gpu/src/hostcaps.rs b/crates/larp-gpu/src/hostcaps.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/larp-gpu/src/hostcaps.rs
+@@ -0,0 +1,161 @@
++//! What the host card is and has, said once at the start: its name and
++//! driver version, and the device features the translations use. A card
++//! without one of them refuses every pipeline whose program uses it (the
++//! driver answers `E_INVALIDARG`), so the start names what is missing
++//! instead of leaving a refused pipeline to be explained later. The wave
++//! sizes also go to the translator (`larp_shader::emit::set_host_min_wave`):
++//! where every wave has one size, the retry after a refusal leaves the
++//! wave-size pin out (`crate::pipeline::host`).
++
++use windows::Win32::Graphics::Direct3D12::*;
++use windows::Win32::Graphics::Dxgi::*;
++use windows::core::Interface;
++
++/// The device features the translated programs use, as the device says.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub(crate) struct Caps {
++    /// Shader model 6.6 or later (`createHandleFromHeap`, `WaveSize`).
++    pub sm66: bool,
++    /// Resource binding tier 3: heaps indexed from shaders.
++    pub binding_tier3: bool,
++    /// 64-bit integers in shaders.
++    pub int64: bool,
++    /// Wave operations.
++    pub wave_ops: bool,
++    /// Typed unordered-access loads of the additional formats.
++    pub typed_uav_loads: bool,
++    /// The narrowest and widest wave.
++    pub waves: (u32, u32),
++}
++
++impl Caps {
++    /// The device's answers; a query that fails leaves its features off.
++    pub(crate) fn of(device: &ID3D12Device) -> Caps {
++        let mut caps = Caps::default();
++        let mut model = D3D12_FEATURE_DATA_SHADER_MODEL { HighestShaderModel: D3D_SHADER_MODEL_6_6 };
++        let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
++        let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
++        // SAFETY: feature structures of the asked kinds and sizes.
++        unsafe {
++            if device
++                .CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, (&raw mut model).cast(), size_of_val(&model) as u32)
++                .is_ok()
++            {
++                caps.sm66 = model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0;
++            }
++            if device
++                .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, (&raw mut o).cast(), size_of_val(&o) as u32)
++                .is_ok()
++            {
++                caps.binding_tier3 = o.ResourceBindingTier.0 >= D3D12_RESOURCE_BINDING_TIER_3.0;
++                caps.typed_uav_loads = o.TypedUAVLoadAdditionalFormats.as_bool();
++            }
++            if device
++                .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut o1).cast(), size_of_val(&o1) as u32)
++                .is_ok()
++            {
++                caps.int64 = o1.Int64ShaderOps.as_bool();
++                caps.wave_ops = o1.WaveOps.as_bool();
++                caps.waves = (o1.WaveLaneCountMin, o1.WaveLaneCountMax);
++            }
++        }
++        caps
++    }
++
++    /// The features the translations use that the device lacks.
++    pub(crate) fn missing(&self) -> Vec<&'static str> {
++        [
++            (self.sm66, "shader model 6.6"),
++            (self.binding_tier3, "resource binding tier 3 (heaps indexed from shaders)"),
++            (self.int64, "64-bit integer shader operations"),
++            (self.wave_ops, "wave operations"),
++            (self.typed_uav_loads, "typed unordered-access loads of additional formats"),
++        ]
++        .into_iter()
++        .filter(|(has, _)| !has)
++        .map(|(_, what)| what)
++        .collect()
++    }
++}
++
++/// A driver's version as DXGI gives it (`CheckInterfaceSupport`'s four
++/// 16-bit parts), and for NVIDIA (vendor 0x10de) the version its own
++/// tools show: the last five digits of the last two parts (32.0.15.7642 is
++/// 576.42).
++pub(crate) fn driver_version(umd: i64, vendor: u32) -> String {
++    let part = |k: u32| (umd >> (48 - 16 * k)) as u16;
++    let dotted = format!("{}.{}.{}.{}", part(0), part(1), part(2), part(3));
++    if vendor != 0x10de {
++        return dotted;
++    }
++    let nv = u32::from(part(2)) % 10 * 10_000 + u32::from(part(3));
++    format!("{}.{:02} ({dotted})", nv / 100, nv % 100)
++}
++
++/// Says the card and what it has, and gives the translator its wave sizes.
++/// Before any program is translated.
++pub(crate) fn report(device: &ID3D12Device, adapter: Option<&IDXGIAdapter3>) {
++    let caps = Caps::of(device);
++    larp_shader::emit::set_host_min_wave(caps.waves.0);
++    let (name, driver, memory_mb) = adapter
++        .and_then(|a| {
++            // SAFETY: plain queries of a live adapter.
++            let desc = unsafe { a.GetDesc1() }.ok()?;
++            let umd = unsafe { a.CheckInterfaceSupport(&IDXGIDevice::IID) }.ok();
++            let name = String::from_utf16_lossy(&desc.Description).trim_end_matches('\0').to_owned();
++            let driver = umd.map_or_else(|| "not known".to_owned(), |v| driver_version(v, desc.VendorId));
++            Some((name, driver, desc.DedicatedVideoMemory / (1 << 20)))
++        })
++        .unwrap_or_else(|| ("not known".to_owned(), "not known".to_owned(), 0));
++    tracing::info!(
++        adapter = %name,
++        driver = %driver,
++        memory_mb,
++        waves = ?caps.waves,
++        sm66 = caps.sm66,
++        binding_tier3 = caps.binding_tier3,
++        int64 = caps.int64,
++        wave_ops = caps.wave_ops,
++        typed_uav_loads = caps.typed_uav_loads,
++        "host card"
++    );
++    let missing = caps.missing();
++    if !missing.is_empty() {
++        tracing::error!(
++            adapter = %name,
++            driver = %driver,
++            ?missing,
++            "host card: lacks what the translated programs use; every pipeline whose program uses it is refused \
++             (a newer driver may add it)"
++        );
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn a_card_with_everything_misses_nothing() {
++        let all = Caps {
++            sm66: true,
++            binding_tier3: true,
++            int64: true,
++            wave_ops: true,
++            typed_uav_loads: true,
++            waves: (32, 32),
++        };
++        assert!(all.missing().is_empty());
++        let old = Caps { sm66: false, int64: false, ..all };
++        assert_eq!(old.missing(), ["shader model 6.6", "64-bit integer shader operations"]);
++        assert_eq!(Caps::default().missing().len(), 5);
++    }
++
++    #[test]
++    fn driver_versions_read_as_their_vendors_show_them() {
++        let umd = |a: i64, b: i64, c: i64, d: i64| a << 48 | b << 32 | c << 16 | d;
++        assert_eq!(driver_version(umd(32, 0, 15, 7642), 0x10de), "576.42 (32.0.15.7642)");
++        assert_eq!(driver_version(umd(32, 0, 16, 1742), 0x10de), "617.42 (32.0.16.1742)");
++        assert_eq!(driver_version(umd(31, 0, 101, 5590), 0x8086), "31.0.101.5590");
++    }
++}
+diff --git a/crates/larp-gpu/src/indirect.rs b/crates/larp-gpu/src/indirect.rs
+--- a/crates/larp-gpu/src/indirect.rs
++++ b/crates/larp-gpu/src/indirect.rs
+@@ -406,6 +406,45 @@ pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Optio
+     clamp_into_at(list, c, (&dst, at), budget, src, None, spec, IN_PARTS).then_some((dst, at))
+ }
+ 
++/// Set once a dispatch of a compute program the host refused was dropped ([`guard`]).
++static GUARDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++/// A dispatch of a compute program the host refused (`shaders`, as named) was dropped:
++/// what it would have written – indirect arguments and counts among them – holds another
++/// frame's values or whatever the memory held, and the title's later indirect executions
++/// read it as made. From now on every indirect execution's records are bounded by the clamp
++/// ([`bound`]) before the GPU reads them, as this module's notes describe, so a record nothing
++/// wrote cannot run the card until the display driver resets.
++pub(crate) fn guard(shaders: &str) {
++    if !GUARDED.swap(true, std::sync::atomic::Ordering::Relaxed) {
++        tracing::error!(
++            shaders,
++            "indirect execution: a dispatch of a program the host refused was dropped; every indirect              execution's records are bounded from now on (their work capped, records nothing wrote cannot run              away)"
++        );
++    }
++}
++
++/// Whether [`guard`] has been called.
++pub(crate) fn guarded() -> bool {
++    GUARDED.load(std::sync::atomic::Ordering::Relaxed)
++}
++
++/// Records, in `list`, the clamp of the `records` records of PC kind `kind`
++/// (0 draw, 1 indexed draw, 2 dispatch, 10 mesh dispatch) `stride` bytes apart at `src`,
++/// counted by the word at `count` if given, into a place of the list's scratch buffer
++/// ([`clamp_into_at`]): where they are then, for an execution with the same count.
++pub(crate) fn bound(
++    list: &HostList,
++    src: (&ID3D12Resource, u64),
++    count: Option<(&ID3D12Resource, u64)>,
++    spec: (u32, u32, u32),
++) -> Option<(ID3D12Resource, u64)> {
++    let bytes = validate_layout(spec, src.1, count.map(|c| c.1))?;
++    let (c, budget) = (clamp()?, list.budget()?);
++    let (dst, at) = list.indirect_slot(bytes)?;
++    clamp_into_at(list, c, (&dst, at), budget, src, count, spec, 0).then_some((dst, at))
++}
++
+ /// Bits of the clamp's `has_count`.
+ const IN_PARTS: u32 = 4;
+ /// The check of a record executed as made ([`record_check`]).
+diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
+--- a/crates/larp-gpu/src/lib.rs
++++ b/crates/larp-gpu/src/lib.rs
+@@ -78,6 +78,7 @@ mod fillclose;
+ mod formatviews;
+ mod halves;
+ mod host;
++mod hostcaps;
+ mod indirect;
+ pub mod list;
+ #[cfg(feature = "diagnostics")]
+diff --git a/crates/larp-gpu/src/pipeline.rs b/crates/larp-gpu/src/pipeline.rs
+--- a/crates/larp-gpu/src/pipeline.rs
++++ b/crates/larp-gpu/src/pipeline.rs
+@@ -650,6 +650,20 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
+         .map(|shader| shader.hash.as_str())
+ }
+ 
++/// When the host refused the title's pipeline `this` for good (no host pipeline will be made):
++/// its shaders, by stage, hash and the title's name.
++pub(crate) fn refused(this: This) -> Option<String> {
++    if this.is_null() || !make::refused(&pipeline(this).host) {
++        return None;
++    }
++    let shaders = &pipeline(this).shaders;
++    let named: Vec<String> = shaders
++        .iter()
++        .map(|s| format!("{} {} {}", s.stage, s.hash, make::entry_name(&s.container).unwrap_or("?")))
++        .collect();
++    Some(named.join(", "))
++}
++
+ pub(crate) fn is_skipped(this: This) -> bool {
+     !this.is_null() && skipped_shader(&pipeline(this).shaders).is_some()
+ }
+@@ -937,6 +951,11 @@ pub fn stacks_at_stall(dump: fn()) {
+ 
+ /// Keeps compiled host pipelines, and the list of the pipelines the title
+ /// creates, in `dir` (a folder of the cache) across runs.
++/// The pipeline cache folder, if there is one.
++pub(crate) fn cache_dir() -> Option<&'static std::path::PathBuf> {
++    blobs::dir()
++}
++
+ pub fn use_pipeline_cache(dir: std::path::PathBuf) {
+     blobs::use_pipeline_cache(dir);
+ }
+diff --git a/crates/larp-gpu/src/pipeline/host.rs b/crates/larp-gpu/src/pipeline/host.rs
+--- a/crates/larp-gpu/src/pipeline/host.rs
++++ b/crates/larp-gpu/src/pipeline/host.rs
+@@ -546,6 +546,106 @@ pub(crate) struct HostPipeline {
+     pub(crate) card_name: std::sync::OnceLock<&'static str>,
+ }
+ 
++/// `LARP_REFUSE_PIPELINES=<hash>[:all],...` (a test switch): the compute programs whose
++/// pipelines are taken as refused by the host, as a driver that will not take them refuses
++/// them (`E_INVALIDARG`), without asking it: the first creation alone, or (`:all`) the
++/// retry too ([`retry_conservative`]). The hash's `:all`, if the program is listed.
++fn refusal_asked(hash: &str) -> Option<bool> {
++    static LISTED: std::sync::OnceLock<Vec<(String, bool)>> = std::sync::OnceLock::new();
++    LISTED
++        .get_or_init(|| refusals(&std::env::var("LARP_REFUSE_PIPELINES").unwrap_or_default()))
++        .iter()
++        .find(|(h, _)| h == hash)
++        .map(|&(_, all)| all)
++}
++
++/// The entries of `LARP_REFUSE_PIPELINES`: 16-digit hashes, each with whether `:all` follows.
++fn refusals(value: &str) -> Vec<(String, bool)> {
++    value
++        .split(',')
++        .map(str::trim)
++        .filter(|e| !e.is_empty())
++        .filter_map(|e| {
++            let (hash, all) = e.strip_suffix(":all").map_or((e, false), |h| (h, true));
++            let ok = hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit());
++            if !ok {
++                tracing::warn!(entry = e, "LARP_REFUSE_PIPELINES: expects 16-digit shader hashes, this one is ignored");
++            }
++            ok.then(|| (hash.to_ascii_lowercase(), all))
++        })
++        .collect()
++}
++
++/// After the host refused the pipeline of compute program `cs` (`first`): the pipeline
++/// made once more, under the same root signature, from the program's conservative
++/// translation (`larp_shader::emit::translate_conservative`: no wave-size pin where every
++/// host wave has that size), which binds what the first one does. Said loudly either way,
++/// with the program's name: a program without a host pipeline has its dispatches dropped,
++/// and what it would have written is then guarded against (`crate::indirect::guard`).
++fn retry_conservative(
++    cs: &Shader,
++    root: &ID3D12RootSignature,
++    root_blob: &[u8],
++    first: &windows::core::Error,
++) -> Option<ID3D12PipelineState> {
++    let host = host()?;
++    let name = super::make::entry_name(&cs.container).unwrap_or("?");
++    let give_up = |why: &str| {
++        tracing::error!(
++            hash = %cs.hash,
++            name,
++            first = %first,
++            "host pipeline: REFUSED, compute program left without a host pipeline: {why}; its dispatches are \
++             dropped and indirect executions are bounded from the first one on"
++        );
++        None
++    };
++    let t = cs.translated()?;
++    if t.replaced {
++        return give_up("its code is a replacement's, which has no conservative form");
++    }
++    let again = match crate::shader_cache::host_shader_conservative(&cs.container) {
++        Ok(again) => again,
++        Err(e) => return give_up(&format!("the conservative translation failed ({e})")),
++    };
++    if again.dxil == t.host.dxil {
++        return give_up("the conservative translation is the same (no wave-size pin it may leave out)");
++    }
++    if (larp_shader::emit::HostShader { dxil: t.host.dxil.clone(), ..again.clone() }) != t.host {
++        return give_up("the conservative translation binds otherwise");
++    }
++    let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
++        // SAFETY: a borrowed pointer the description never releases.
++        pRootSignature: unsafe { std::mem::transmute_copy(root) },
++        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: again.dxil.as_ptr().cast(), BytecodeLength: again.dxil.len() },
++        ..Default::default()
++    };
++    let blob = super::blobs::name("compute", root_blob, &[&again.dxil], "conservative");
++    let made = match refusal_asked(&cs.hash) {
++        Some(true) => Err(windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG)),
++        // SAFETY: the description points at live data; the cached blob outlives the call.
++        _ => super::blobs::pipeline(&blob, "compute", |cached| unsafe {
++            host.device.CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
++        }),
++    };
++    match made {
++        Ok(pso) => {
++            tracing::warn!(
++                hash = %cs.hash,
++                name,
++                first = %first,
++                "host pipeline: REFUSED by the host, made again from the conservative translation (no wave-size pin); \
++                 the program runs"
++            );
++            Some(pso)
++        }
++        Err(e) => {
++            host.log_messages();
++            give_up(&format!("the conservative translation was refused too ({e})"))
++        }
++    }
++}
++
+ /// Logs a pipeline that gets no host pipeline, once per reason.
+ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline> {
+     static SEEN: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
+@@ -784,12 +884,17 @@ impl HostPipeline {
+                     host.device.CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
+                 },
+             );
++            // `LARP_REFUSE_PIPELINES`: the refusal of a driver that will not take it, for tests.
++            let made = match refusal_asked(&shaders[0].hash) {
++                Some(_) => Err(windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG)),
++                None => made,
++            };
+             let pso = match made {
+                 Ok(pso) => pso,
+                 Err(e) => {
+                     tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
+                     host.log_messages();
+-                    return None;
++                    retry_conservative(&shaders[0], &root, &root_blob, &e)?
+                 }
+             };
+             tracing::trace!(?shaders, "host pipeline: made");
+@@ -1293,3 +1398,20 @@ fn root_signature(
+         Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
+     }
+ }
++
++#[cfg(test)]
++mod refusal_tests {
++    #[test]
++    fn refusals_are_read_by_hash_with_their_retry() {
++        let listed = super::refusals(" eae3498e6553afa8, 67353810417F6C19:all,,bad,4e9b58cc637d9272:all ");
++        assert_eq!(
++            listed,
++            [
++                ("eae3498e6553afa8".to_owned(), false),
++                ("67353810417f6c19".to_owned(), true),
++                ("4e9b58cc637d9272".to_owned(), true),
++            ]
++        );
++        assert!(super::refusals("").is_empty());
++    }
++}
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -231,9 +231,8 @@ pub(crate) fn key_of<'a>(shaders: impl Iterator<Item = (&'a str, &'a str)>, grap
+ }
+ 
+ /// The title's name of a shader (`PS_<name>_<hash>_Wrapped`), as its
+-/// container holds it (diagnostics).
+-#[cfg(feature = "diagnostics")]
+-fn entry_name(container: &[u8]) -> Option<&str> {
++/// container holds it.
++pub(crate) fn entry_name(container: &[u8]) -> Option<&str> {
+     const END: &[u8] = b"_Wrapped";
+     let end = container.windows(END.len()).position(|w| w == END)? + END.len();
+     let start = container[..end]
+@@ -266,6 +265,12 @@ pub(crate) fn note_dropped(p: &Pending) {
+     );
+ }
+ 
++/// Whether the host refused `p` for good (or a shader of it does not translate): it was made
++/// and has no host pipeline.
++pub(crate) fn refused(p: &Pending) -> bool {
++    matches!(p.made.get(), Some(None))
++}
++
+ /// Why a pipeline has no host pipeline (diagnostics): its shaders that do
+ /// not translate, else "refused" or "being made"; `None` if it has one.
+ #[cfg(feature = "diagnostics")]
+diff --git a/crates/larp-gpu/src/shader_cache.rs b/crates/larp-gpu/src/shader_cache.rs
+--- a/crates/larp-gpu/src/shader_cache.rs
++++ b/crates/larp-gpu/src/shader_cache.rs
+@@ -74,6 +74,9 @@ fn build() -> &'static [u8; 32] {
+         // And whether the host runs waves of 32 (wave64 programs are made
+         // for them then): known once the host is made, as it is now.
+         hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
++        // And whether its waves are all of one size, where the conservative translation
++        // leaves the wave-size pin out (`host_shader_conservative`).
++        hash.update(&[u8::from(larp_shader::emit::pin_droppable(32)), u8::from(larp_shader::emit::pin_droppable(64))]);
+         // So are the switches a translation reads: without them here a
+         // run with a translator switch set is served the translations an
+         // earlier run of the same executable cached with the switch unset.
+@@ -106,6 +109,13 @@ pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, St
+     translation(container, "shader-quad-mask.dxil", translate)
+ }
+ 
++/// The conservative translation (`larp_shader::emit::translate_conservative`), for the retry
++/// after the host refused a compute program's pipeline: an entry of its own.
++pub(crate) fn host_shader_conservative(container: &[u8]) -> Result<HostShader, String> {
++    let translate = |c: &[u8]| larp_shader::emit::translate_conservative(c).map_err(|e| e.to_string());
++    translation(container, "shader-conservative.dxil", translate)
++}
++
+ fn translation(
+     container: &[u8],
+     id: &'static str,
+diff --git a/crates/larp-shader/src/emit/lower.rs b/crates/larp-shader/src/emit/lower.rs
+--- a/crates/larp-shader/src/emit/lower.rs
++++ b/crates/larp-shader/src/emit/lower.rs
+@@ -1986,6 +1986,61 @@ pub fn set_host_max_wave(lanes: u32) {
+     HOST_MAX_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
+ }
+ 
++/// The narrowest wave the host GPU runs (0: not known); see [`set_host_min_wave`].
++static HOST_MIN_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
++
++/// The host GPU's `WaveLaneCountMin`: with [`set_host_max_wave`], whether every host wave has
++/// one size ([`pin_droppable`]).
++pub fn set_host_min_wave(lanes: u32) {
++    HOST_MIN_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
++}
++
++/// Whether a `WaveSize(n)` pin says nothing the host does not do anyway: every wave it runs
++/// has `n` lanes. Such a pin may be left out ([`with_unpinned`]).
++pub fn pin_droppable(n: u32) -> bool {
++    use std::sync::atomic::Ordering::Relaxed;
++    waves_fixed_at(HOST_MIN_WAVE.load(Relaxed), HOST_MAX_WAVE.load(Relaxed), n)
++}
++
++fn waves_fixed_at(min: u32, max: u32, n: u32) -> bool {
++    n != 0 && min == n && max == n
++}
++
++/// Runs `f` with the wave-size pin left out of compute programs where the host's waves are
++/// all of that size anyway ([`pin_droppable`]): the retry after the host refused a program's
++/// pipeline (`super::translate_conservative`). Everything else is translated as before.
++pub(super) fn with_unpinned<R>(f: impl FnOnce() -> R) -> R {
++    let was = UNPINNED.replace(true);
++    let r = f();
++    UNPINNED.set(was);
++    r
++}
++
++/// Whether [`with_unpinned`] holds on this thread.
++pub(super) fn unpinned_on() -> bool {
++    UNPINNED.get()
++}
++
++#[cfg(test)]
++mod pin_tests {
++    #[test]
++    fn a_pin_is_droppable_only_where_every_host_wave_has_its_size() {
++        use super::waves_fixed_at;
++        // NVIDIA: waves of 32 only.
++        assert!(waves_fixed_at(32, 32, 32));
++        assert!(!waves_fixed_at(32, 32, 64));
++        // AMD RDNA: 32 or 64, the pin chooses.
++        assert!(!waves_fixed_at(32, 64, 32));
++        assert!(!waves_fixed_at(32, 64, 64));
++        // Intel: 8 to 32 (16 or 32 on Arc).
++        assert!(!waves_fixed_at(16, 32, 32));
++        // Not known (no host yet), or no pin.
++        assert!(!waves_fixed_at(0, 0, 0));
++        assert!(!waves_fixed_at(0, 32, 32));
++        assert!(!waves_fixed_at(32, 32, 0));
++    }
++}
++
+ thread_local! {
+     /// See [`take_needs`].
+     static NEEDS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+@@ -1999,6 +2054,8 @@ thread_local! {
+     static LOCAL_ANY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+     /// See [`with_made`].
+     static MADE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++    /// See [`with_unpinned`].
++    static UNPINNED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+ }
+ 
+ /// Runs `f` with console wave64 programs on 32-lane hosts lowered with their first-lane
+diff --git a/crates/larp-shader/src/emit/mod.rs b/crates/larp-shader/src/emit/mod.rs
+--- a/crates/larp-shader/src/emit/mod.rs
++++ b/crates/larp-shader/src/emit/mod.rs
+@@ -120,7 +120,7 @@ use crate::native::{HwStage, NativeProgram, RootType};
+ use crate::{ShaderError, io, ir, resource, structure};
+ 
+ pub use sampler::StaticSampler;
+-pub use lower::{host_uses_wave32, set_host_max_wave};
++pub use lower::{host_uses_wave32, pin_droppable, set_host_max_wave, set_host_min_wave};
+ pub use rect::rect_list_gs;
+ pub use shader::{
+     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES,
+@@ -339,6 +339,19 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+     translate_built(&c, &native, &p)
+ }
+ 
++/// [`translate`] as the retry after the host refused the program's pipeline: the same
++/// translation, bindings and all, without the `WaveSize` pin where every host wave has that
++/// size anyway ([`pin_droppable`]), so the pin cannot be what a driver refuses. The same
++/// bytes as [`translate`]'s where nothing is left out.
++pub fn translate_conservative(container: &[u8]) -> Result<HostShader, ShaderError> {
++    conservatively(|| translate(container))
++}
++
++/// Runs `f` (translations on this thread) as [`translate_conservative`] translates.
++pub fn conservatively<R>(f: impl FnOnce() -> R) -> R {
++    lower::with_unpinned(f)
++}
++
+ /// [`translate`] of a pixel program's container, as the variant that takes the
+ /// quad sample mask: the program begins by killing every pixel whose bit of the
+ /// [`USER_QUAD_MASK`] dword is clear, and is depth-tested after it runs
+diff --git a/crates/larp-shader/src/emit/shader.rs b/crates/larp-shader/src/emit/shader.rs
+--- a/crates/larp-shader/src/emit/shader.rs
++++ b/crates/larp-shader/src/emit/shader.rs
+@@ -1039,7 +1039,12 @@ impl Shader {
+                 }
+             }
+         }
+-        if let Some(n) = self.wave_size {
++        // (Left out in the retry after a host refusal where the host's waves are all of
++        // that size: `super::translate_conservative`.)
++        let pinned = self
++            .wave_size
++            .filter(|&n| !(super::lower::unpinned_on() && super::lower::pin_droppable(n)));
++        if let Some(n) = pinned {
+             props.push(i32c(&mut self, 11));
+             let n = Some(i32c(&mut self, n));
+             props.push(self.m.md_node(vec![n]));
+@@ -1141,7 +1146,7 @@ impl Shader {
+             geometry: self.geometry.map(|g| g.max_vertices),
+             bindings: &bindings,
+             threads: self.host_threads().unwrap_or_default(),
+-            wave_size: self.wave_size,
++            wave_size: pinned,
+         });
+         let hash = [0u8; 20];
+         let psg1 = container::signature(&self.prims, false);

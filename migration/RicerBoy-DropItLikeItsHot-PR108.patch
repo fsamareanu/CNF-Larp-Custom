@@ -1,0 +1,125 @@
+diff --git a/crates/victory-gpu/src/pipeline/host.rs b/crates/victory-gpu/src/pipeline/host.rs
+index 56db3a94..23e6c227 100644
+--- a/crates/victory-gpu/src/pipeline/host.rs
++++ b/crates/victory-gpu/src/pipeline/host.rs
+@@ -241,6 +241,21 @@ impl GraphicsState {
+             && self.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
+     }
+ 
++    /// (#86) Whether the draws colour what a depth pass already drew: a target, not blended,
++    /// depth tested equal (or equal-or-nearer either way round) and not written. Dropped while
++    /// its pipeline is made, such an object keeps its silhouette in depth and reads black.
++    pub(crate) fn over_depth(&self) -> bool {
++        self.targets.NumRenderTargets > 0
++            && !self.blend.RenderTarget[0].BlendEnable.as_bool()
++            && self.depth_format != DXGI_FORMAT_UNKNOWN
++            && self.depth.DepthEnable.as_bool()
++            && self.depth.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ZERO
++            && matches!(
++                self.depth.DepthFunc,
++                D3D12_COMPARISON_FUNC_EQUAL | D3D12_COMPARISON_FUNC_LESS_EQUAL | D3D12_COMPARISON_FUNC_GREATER_EQUAL
++            )
++    }
++
+     /// Takes in one subobject of a stream: its type, then its data at +4
+     /// (+8 for those holding pointers).
+     ///
+@@ -1204,6 +1219,31 @@ mod tests {
+     use super::*;
+ 
+  
++    /// (#86) Only an unblended colour draw that tests depth equal or nearer without writing it
++    /// colours what a depth pass drew.
++    #[test]
++    fn a_colour_pass_over_depth_is_told_apart() {
++        let mut g = GraphicsState::default();
++        g.targets.NumRenderTargets = 1;
++        g.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
++        g.depth_format = DXGI_FORMAT_D32_FLOAT;
++        assert!(!g.over_depth(), "writes depth");
++        g.depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
++        assert!(!g.over_depth(), "tests less");
++        for func in [D3D12_COMPARISON_FUNC_EQUAL, D3D12_COMPARISON_FUNC_LESS_EQUAL, D3D12_COMPARISON_FUNC_GREATER_EQUAL] {
++            g.depth.DepthFunc = func;
++            assert!(g.over_depth());
++        }
++        g.blend.RenderTarget[0].BlendEnable = true.into();
++        assert!(!g.over_depth(), "blended");
++        g.blend.RenderTarget[0].BlendEnable = false.into();
++        g.depth.DepthEnable = false.into();
++        assert!(!g.over_depth(), "no depth test");
++        g.depth.DepthEnable = true.into();
++        g.targets.NumRenderTargets = 0;
++        assert!(!g.over_depth(), "a depth pass itself");
++    }
++
+     /// (fxceless a35c557) A draw needs another host pipeline only for a bound view whose
+     /// format its pipeline does not name for that slot.
+     #[test]
+diff --git a/crates/victory-gpu/src/pipeline/make.rs b/crates/victory-gpu/src/pipeline/make.rs
+index 22820e03..9e9fbeb1 100644
+--- a/crates/victory-gpu/src/pipeline/make.rs
++++ b/crates/victory-gpu/src/pipeline/make.rs
+@@ -43,7 +43,8 @@ pub(crate) struct Pending {
+     used: AtomicBool,
+     /// A pass over the screen ([`GraphicsState::screen_pass`]) or a confirmed
+     /// opening-scene / bake producer that must never sit behind cold RT shaders;
+-    /// with `VICTORY_COMPUTE_FIRST=1`, a compute pipeline too ([`compute_first`]).
++    /// with `VICTORY_COMPUTE_FIRST=1`, a compute pipeline too ([`compute_first`]); with
++    /// `VICTORY_COLOUR_FIRST=1`, a colour draw over a depth pass ([`colour_first`]).
+     screen: bool,
+     /// Confirmed first-scene / bake producer prepared early even on a cold cache.
+     scene_input: bool,
+@@ -180,7 +181,8 @@ impl Pending {
+         let screen = (graphics.as_ref().is_some_and(|g| g.screen_pass())
+             && shaders.iter().all(|s| s.stage != "mesh"))
+             || scene_input
+-            || (compute_first() && is_compute(&shaders));
++            || (compute_first() && is_compute(&shaders))
++            || (colour_first() && graphics.as_ref().is_some_and(|g| g.over_depth()));
+         let family = family(&shaders);
+         let left_out = left_out(&shaders, family);
+         Pending {
+@@ -341,6 +343,19 @@ fn compute_first() -> bool {
+     })
+ }
+ 
++/// (#86) `VICTORY_COLOUR_FIRST=1`: colour draws over a depth pass ([`GraphicsState::over_depth`],
++/// a G-buffer pass after its depth prepass) are queued and waited for as passes over the
++/// screen are. One dropped while its pipeline is made leaves its object drawn in depth and
++/// black (signs, buildings, an ATM). Off by default: a first use can hold the frame.
++fn colour_first() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = std::env::var_os("VICTORY_COLOUR_FIRST").is_some_and(|v| v == "1");
++        tracing::info!(on, "colour draws over a depth pass queued and waited for as passes over the screen (VICTORY_COLOUR_FIRST)");
++        on
++    })
++}
++
+ /// Whether `shaders` are those of a compute pipeline.
+ fn is_compute(shaders: &[Arc<Shader>]) -> bool {
+     matches!(shaders, [s] if s.stage == "compute")
+diff --git a/scripts/scarlet-fps.ps1 b/scripts/scarlet-fps.ps1
+index 856943bd..8cd3688a 100644
+--- a/scripts/scarlet-fps.ps1
++++ b/scripts/scarlet-fps.ps1
+@@ -15,6 +15,8 @@ param(
+     [switch]$RayTracing,
+     # (#75) Compute pipelines (the skinning passes) waited for like passes over the screen, not dropped.
+     [switch]$ComputeFirst,
++    # (#86) Colour draws over a depth pass (G-buffer after its prepass) waited for, not dropped to black.
++    [switch]$ColourFirst,
+     [switch]$Prewarm,
+     # Seconds after the start during which A is pressed by itself (0: off).
+     [int]$AutoA = 0,
+@@ -148,6 +150,9 @@ if ($Tiled -and -not $NoTiled) {
+ if ($ComputeFirst) {
+     $set.VICTORY_COMPUTE_FIRST = '1'
+ }
++if ($ColourFirst) {
++    $set.VICTORY_COLOUR_FIRST = '1'
++}
+ if ($NoThin) {
+     $set.Remove('VICTORY_THIN')
+     $set.Remove('VICTORY_THIN_THREADS')
