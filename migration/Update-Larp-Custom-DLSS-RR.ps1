@@ -2286,9 +2286,17 @@ index a907798..dfff76d 100644
 100644 e57dda7a335562eb8c3ab7168867ec39d2207283 3	crates/larp-gpu/src/pipeline/blobs.rs
 '@
         $actual1983 = @(Invoke-Checked git @('ls-files', '--unmerged')) -join "`n"
-        if ($actual1983 -cne ($expected1983 -replace "`r`n", "`n")) { return $false }
+        # Upstream can merge some of the previously conflicting files cleanly.
+        # Accept only complete, exact reviewed stage triplets for remaining paths.
+        $expectedLines1983 = @(($expected1983 -replace "`r`n", "`n") -split "`n")
+        $actualLines1983 = @($actual1983 -split "`n")
+        $paths1983 = @($actualLines1983 | ForEach-Object { ($_ -split "`t", 2)[1] } | Select-Object -Unique)
+        foreach ($reviewPath1983 in $paths1983) {
+            $expectedTriplet1983 = @($expectedLines1983 | Where-Object { ($_ -split "`t", 2)[1] -ceq $reviewPath1983 })
+            $actualTriplet1983 = @($actualLines1983 | Where-Object { ($_ -split "`t", 2)[1] -ceq $reviewPath1983 })
+            if ($expectedTriplet1983.Count -ne 3 -or ($actualTriplet1983 -join "`n") -cne ($expectedTriplet1983 -join "`n")) { return $false }
+        }
         $pattern1983 = '(?ms)^<<<<<<<[^\n]*\n(.*?)^=======[^\n]*\n(.*?)^>>>>>>>[^\n]*(?:\n|$)'
-        $paths1983 = @('crates/larp-gpu/src/descriptor/host.rs', 'crates/larp-gpu/src/lib.rs', 'crates/larp-gpu/src/pipeline/blobs.rs')
         foreach ($path1983 in $paths1983) {
             $full1983 = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($path1983)
             $raw1983 = [IO.File]::ReadAllText($full1983)
