@@ -667,6 +667,9 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
     if hashes.is_empty() {
         return None;
     }
+    if crate::cullfirst::on() && shaders.iter().any(|s| crate::cullfirst::of_container(s.stage, &s.container)) {
+        return None;
+    }
     shaders
         .iter()
         .find(|shader| hashes.contains(&shader.hash))
