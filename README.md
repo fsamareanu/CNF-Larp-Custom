@@ -112,6 +112,116 @@ The defaults reflect the maintainer's workstation. Override them for another ins
 
 Run upstream workspace tests before the release build with `-RunTests`. Use `-SkipPrecompile` to skip the post-install offline shader/pipeline precompile, or `-PrecompileJobs 8` to control its worker count (1–64).
 
+## Reproducing a successful build
+
+Every validated compilation automatically publishes a pair of branches to this repository, including `-BuildOnly` and `-SkipPrecompile` runs. `-PatchOnly` and unsuccessful builds do not publish. Git for Windows must be authenticated with write access. Publication is an atomic push, before deployment; a failed push stops deployment and leaves local recovery information under `build/target/larp-snapshots/<id>/` (run the command in `publish-command.txt` to retry).
+
+- `snapshots/source/<id>`: exact merged source commit and reachable Git history.
+- `snapshots/build/<id>`: `build.lock.json`, including the source commit/tree, upstream and PR revisions, fork ports, updater revision, migration input hashes, Cargo arguments and compiler versions, dependency lockfile hash, and executable/shader checksums.
+
+A snapshot records a successful compilation (`BUILT`), not validated gameplay. Branches should not be force-pushed or deleted. The snapshot contains no game files, saves, runtime caches or compiled executables.
+
+### 1. Select and retrieve a snapshot
+
+Use Developer PowerShell for Visual Studio with Git, Rust and upstream build prerequisites installed. Choose an existing ID from the list below (UTC timestamp plus source commit prefix). Use a new directory outside the rolling build workspace.
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$remote = 'https://github.com/fsamareanu/CNF-Larp-Custom.git'
+git ls-remote --heads $remote 'refs/heads/snapshots/build/*'
+
+$id = Read-Host 'Enter the snapshot ID (after snapshots/build/)'
+$root = Join-Path 'D:\work\larp-reproduced' $id
+if (Test-Path -LiteralPath $root) { throw 'Choose a new reproduction directory.' }
+New-Item -ItemType Directory -Path $root -Force | Out-Null
+$meta = Join-Path $root 'metadata'
+$src = Join-Path $root 'source'
+function Run-SnapshotGit {
+    & git @args
+    if ($LASTEXITCODE -ne 0) { throw "Git failed: $args" }
+}
+Run-SnapshotGit clone --single-branch --branch "snapshots/build/$id" $remote $meta
+$lock = Get-Content -LiteralPath (Join-Path $meta 'build.lock.json') -Raw | ConvertFrom-Json
+if ($lock.snapshot_id -ne $id -or $lock.status -ne 'BUILT') { throw 'Unexpected snapshot manifest.' }
+Run-SnapshotGit clone --single-branch --branch "snapshots/source/$id" $remote $src
+Run-SnapshotGit -C $src switch --detach $lock.source.commit
+if ((Run-SnapshotGit -C $src rev-parse HEAD) -ne $lock.source.commit) { throw 'Source commit mismatch.' }
+if ((Run-SnapshotGit -C $src rev-parse 'HEAD^{tree}') -ne $lock.source.tree) { throw 'Source tree mismatch.' }
+if ((Get-FileHash (Join-Path $src 'Cargo.lock') -Algorithm SHA256).Hash -ne $lock.build.cargo_lock_sha256) {
+    throw 'Cargo.lock hash mismatch; check checkout line-ending settings.'
+}
+```
+
+### 2. Restore the compiler environment and compile
+
+Inspect `$lock.build` and match its Rust/Cargo versions. Install the recorded Rust toolchain with `rustup toolchain install <version>` and `rustup target add x86_64-pc-windows-msvc --toolchain <version>` (replace `<version>` with the actual release reported by `rustc -Vv`). If necessary, select it with `rustup override set <version>` from the restored source directory. Match the original MSVC, Windows SDK and DXC environment as closely as possible; these native tool versions are not yet captured by the lockfile.
+
+**Do not run `migration/Rebuild.ps1` against this restored checkout.** That script fetches current upstream HEAD and reconstructs the rolling patch stack instead of reproducing the snapshot. Use the recorded Cargo arguments, replacing only the machine-specific target directory:
+
+```powershell
+Push-Location $src
+try {
+    rustc -Vv
+    cargo -V
+    $targetDir = Join-Path $src 'target'
+    $cargoArgs = @($lock.build.cargo_arguments)
+    $at = [Array]::IndexOf($cargoArgs, '--target-dir')
+    if ($at -lt 0 -or $at + 1 -ge $cargoArgs.Count) { throw 'Missing target directory argument.' }
+    $cargoArgs[$at + 1] = $targetDir
+    & cargo @cargoArgs
+    if ($LASTEXITCODE -ne 0) { throw 'Snapshot compilation failed.' }
+} finally { Pop-Location }
+```
+
+### 3. Reproduce the executable post-processing and verify outputs
+
+The snapshot hashes the validated deployment copy, not necessarily Cargo's raw executable. Retrieve the recorded updater revision and extract only its PE validation function through the PowerShell AST; do not execute the full updater (which would fetch new source).
+
+```powershell
+$automation = Join-Path $root 'updater'
+Run-SnapshotGit clone --single-branch --branch main $remote $automation
+Run-SnapshotGit -C $automation switch --detach $lock.updater.commit
+$script = Join-Path $automation 'migration\Update-Larp-Custom-DLSS-RR.ps1'
+$tokens = $null; $errors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($script, [ref]$tokens, [ref]$errors)
+if ($errors.Count) { throw 'Archived updater syntax error.' }
+$fn = $ast.FindAll({ param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+    $node.Name -eq 'Assert-StrippedWindowsExe'
+}, $true)
+if ($fn.Count -ne 1) { throw 'Expected one PE validation function.' }
+. ([scriptblock]::Create($fn[0].Extent.Text))
+$rawExe = Join-Path $targetDir ($lock.build.target + '\release\larp.exe')
+$exe = Join-Path $root 'larp.exe'
+Copy-Item -LiteralPath $rawExe -Destination $exe
+Assert-StrippedWindowsExe -Path $exe -RemoveCodeView
+Assert-StrippedWindowsExe -Path $exe
+$actual = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+Write-Host "Executable SHA256: $actual"
+if ($actual -ne $lock.outputs.larp_exe_sha256) { Write-Warning 'Executable checksum differs from snapshot.' }
+$shaderRoot = Join-Path $targetDir 'shader-replace'
+$mismatches = @(foreach ($shader in $lock.outputs.shaders) {
+    $file = Join-Path $shaderRoot $shader.path
+    if (-not (Test-Path -LiteralPath $file -PathType Leaf) -or
+        (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $shader.sha256) { $shader.path }
+})
+$expectedPaths = @($lock.outputs.shaders | ForEach-Object { $_.path })
+$unexpected = @(Get-ChildItem -LiteralPath $shaderRoot -Recurse -File | ForEach-Object {
+    $relative = $_.FullName.Substring($shaderRoot.Length + 1).Replace('\', '/')
+    if ($relative -notin $expectedPaths) { $relative }
+})
+if ($mismatches.Count -or $unexpected.Count) {
+    Write-Warning 'Shader output differs from snapshot.'
+    $mismatches; $unexpected
+} else { Write-Host 'All replacement shader checksums match.' }
+```
+
+The executable and replacement shaders remain in the separate reproduction workspace; these steps do not install them or alter your live cache. Matching source commit/tree and Cargo.lock establishes source reproducibility. Matching all output checksums additionally establishes byte-identical outputs; differing native toolchains, build paths or compiler metadata can prevent this even with identical source. Investigate differences before treating a reproduction as binary-identical. Snapshot selection/rebuild automation is not yet implemented; the procedure above is the supported manual recovery path.
+
+### Local publication recovery
+
+If the GitHub push failed, find the snapshot under `build/target/larp-snapshots/<id>/`, read `build.lock.json` and execute the saved command in `publish-command.txt` after correcting authentication/network access. Both refs must publish successfully. Do not delete the local build checkout until publication has been confirmed.
+
 ## Shader and pipeline caches
 
 The offline precompile port fills the caches from available pipeline recipes after a successful installation. The default is eight workers. Check `logs/precompile.log` for compiled, cached and failed counts. An empty or incomplete catalog may require gameplay to collect recipes first. New source revisions and shader translation settings can invalidate caches, so a first run may take longer.
