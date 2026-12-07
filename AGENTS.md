@@ -17,7 +17,7 @@ These instructions apply to the entire custom repository. Observe upstream AGENT
 - Installed executable: bin\larp.exe under the game installation.
 - Canonical updater: migration/Update-Larp-Custom-DLSS-RR.ps1.
 - Rebuild entry point: migration/Rebuild.ps1.
-- Keep the root updater compatibility wrapper functional.
+- The root updater compatibility wrapper has been removed. Use migration/Rebuild.ps1 as the supported entry point; do not recreate the root wrapper.
 - Never modify the user's launch.ps1, environment preferences, saves or game data.
 
 ## 3. Operating expectations
@@ -60,7 +60,7 @@ The additional XMA audio patch 0ccc025c653b756e30a310634de50d4598c8cbe5 is expli
 
 ## 6. Repository layout and archive maintenance
 
-- Store generated project source, patch files, scripts, manifests and migration documentation in migration/. Root AGENTS.md, Git metadata/configuration and the compatibility entry point are intentional exceptions.
+- Store generated project source, patch files, scripts, manifests and migration documentation in migration/. Root AGENTS.md and Git metadata/configuration are intentional exceptions.
 - Archive each selected PR as migration/<number>.patch (e.g. migration/1413.patch), without a PR prefix.
 - Refresh these snapshots to the current reviewed PR heads when publishing an integration revision. Include exact head/merge-base provenance when possible. Check that the diff is complete, not an API-truncated excerpt. Never represent an outdated archive as current.
 - Archives are reference diffs; the existing updater integrates live PR heads through Git merges. Do not apply archive files a second time. Stacked PR diffs may overlap.
