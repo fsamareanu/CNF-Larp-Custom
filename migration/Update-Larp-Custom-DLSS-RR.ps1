@@ -1376,6 +1376,38 @@ try {
             }
         }
 
+        # PR #1959 can return from ExecuteCommandLists before its CPU worker
+        # has published the fence. The D3D12 test must observe worker completion
+        # without opening the GPU gate or waiting for the GPU to finish.
+        $waitTestPath = 'crates/larp-gpu/src/list/wait_tests.rs'
+        $oldWaitTest = @'
+fn submit(queue: &GuestObject, list: &GuestObject) {
+    assert_eq!(close(list.0), S_OK);
+    let execute: extern "system" fn(This, u32, *const This) = unsafe { transmute(queue.slot(10)) };
+    execute(queue.0, 1, &list.0);
+}
+'@
+        $newWaitTest = @'
+fn submit(queue: &GuestObject, list: &GuestObject) {
+    assert_eq!(close(list.0), S_OK);
+    let execute: extern "system" fn(This, u32, *const This) = unsafe { transmute(queue.slot(10)) };
+    execute(queue.0, 1, &list.0);
+    // Observe submission on the CPU without waiting for the gated GPU work.
+    crate::queue::flush_async_if_external();
+}
+'@
+        $waitTest = (Get-Content -LiteralPath $waitTestPath -Raw).Replace("`r`n", "`n")
+        if (-not $waitTest.Contains($newWaitTest.Replace("`r`n", "`n"))) {
+            try {
+                Edit-LarpSource $waitTestPath $oldWaitTest $newWaitTest
+                Assert-LarpMergeResolved
+                Invoke-Checked git ($gitIdentity + @('commit', '-m', 'Adapt D3D12 cross-queue test to asynchronous submission'))
+            } catch {
+                Invoke-Checked git @('restore', '--source=HEAD', '--staged', '--worktree', '--', $waitTestPath) | Out-Host
+                throw
+            }
+        }
+
         $commit = Invoke-Checked git @('rev-parse', 'HEAD')
         $shortCommit = $commit.Substring(0, 7)
         if ($PatchOnly) {
