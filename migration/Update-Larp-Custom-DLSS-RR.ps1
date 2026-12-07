@@ -157,6 +157,44 @@ function Resolve-KnownPrMerge {
     Resolve-LarpDocumentationConflicts -ReviewedPatch $docPatch
     if (@(Invoke-Checked git @('ls-files', '--unmerged')).Count -eq 0) { return $true }
 
+    # PR 1966: independent shader regression tests share an attribute and closing brace.
+    if ($PrNumber -eq 1966) {
+        $path1966 = 'crates/larp-gpu/src/shader_replace.rs'
+        $entries1966 = @(Invoke-Checked git @('ls-files', '--unmerged'))
+        $expected1966 = @'
+100644 00814b1a2453e214de128f6d35c900b8b646e8ae 1	crates/larp-gpu/src/shader_replace.rs
+100644 7c03b9acf41e0d98c6986911d0927dbbb02303a3 2	crates/larp-gpu/src/shader_replace.rs
+100644 976e5438a27ad212aea742b68129e2ea992f362c 3	crates/larp-gpu/src/shader_replace.rs
+'@
+        $expectedLines1966 = @(($expected1966 -replace "`r`n", "`n") -split "`n")
+        if (($entries1966 -join "`n") -ceq ($expectedLines1966 -join "`n") -or
+            (Test-LarpReviewedConflictBodies -Expected $expectedLines1966 -Actual $entries1966)) {
+            $full1966 = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($path1966)
+            $raw1966 = [IO.File]::ReadAllText($full1966)
+            $lf1966 = $raw1966.Replace("`r`n", "`n")
+            $blocks1966 = [regex]::Matches($lf1966, '(?ms)^<<<<<<<[^\n]*\n(.*?)^=======[^\n]*\n(.*?)^>>>>>>>[^\n]*(?:\n|$)')
+            if ($blocks1966.Count -ne 1) { throw 'Unexpected PR 1966 conflict count.' }
+            $m1966 = $blocks1966[0]
+            $ours1966 = $m1966.Groups[1].Value
+            $theirs1966 = $m1966.Groups[2].Value
+            if (-not ($ours1966.StartsWith('    fn wave_reduction_guards_and_single_thread_tile_writes_stay_intact() {') -and
+                $ours1966.TrimEnd().EndsWith('assert!(s_1f1f.contains("sqrt(max(far2, 0.0f))"));') -and
+                $theirs1966.StartsWith('    fn voxel_foliage_policy_gates_to_discrete_nvidia_with_env_overrides() {') -and
+                $theirs1966.TrimEnd().EndsWith('assert_eq!(voxel_foliage_policy("07c93bfb77fecebb", "pixel", Some("0"), true), VoxelFoliagePolicy::Use);') -and
+                $lf1966.Substring(0,$m1966.Index).TrimEnd().EndsWith('#[test]') -and
+                $lf1966.Substring($m1966.Index + $m1966.Length) -match '^\s*}\s*}\s*$')) { throw 'Unexpected PR 1966 test conflict.' }
+            $replacement1966 = $ours1966 + "    }`n`n    #[test]`n" + $theirs1966
+            $fixed1966 = $lf1966.Remove($m1966.Index,$m1966.Length).Insert($m1966.Index,$replacement1966)
+            if ($fixed1966 -match '(?m)^<<<<<<<|^=======|^>>>>>>>') { throw 'Conflict markers remain in PR 1966.' }
+            if ($raw1966.Contains("`r`n")) { $fixed1966 = $fixed1966.Replace("`n", "`r`n") }
+            [IO.File]::WriteAllText($full1966,$fixed1966,[Text.UTF8Encoding]::new($false))
+            Invoke-Checked git @('add','--',$path1966) | Out-Host
+            Assert-LarpMergeResolved
+            Write-Host 'Resolved PR #1966: retain wave-reduction guards and voxel-foliage policy tests.'
+            return $true
+        }
+    }
+
     # PR 1413: retain world-load residency and speculative failure recovery,
     # while using the incoming writer-budget-aware helper. Preserve clean merges.
     if ($PrNumber -eq 1413) {
