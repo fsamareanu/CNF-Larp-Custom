@@ -12,6 +12,7 @@ Enter these prompts in Codex:
 | **Build the latest source** | Discover performance improvements, fetch latest HEAD and PRs, audit upstreamed functionality, resolve conflicts, compile, test and publish snapshots. No deployment. |
 | **Build and deploy the latest source** | Complete the validated build workflow and safely install the resulting build. |
 | **Deploy the latest validated build** | Install previously validated artifacts without refreshing upstream or recompiling. |
+| **Analyze the latest gameplay log** | Automatically read the default local play.log, diagnose issues, research both GitHub repositories, recommend verified solutions and save a local report. No runtime changes. |
 | **Rollback the latest deployment** | Verify the backup and restore the previous installation. |
 
 Performance discovery covers [larpcity/larp](https://github.com/larpcity/larp) and [RicerBoy/DropItLikeItsHot](https://github.com/RicerBoy/DropItLikeItsHot), including unmerged PRs, commits, feature branches, benchmarks and dependencies. New, previously unapproved integrations require explicit user approval.
@@ -24,13 +25,14 @@ These are natural-language requests, not formally registered maintenance command
 | --- | --- |
 | Check which of our PRs are already upstream. | Audit redundant integrations and identify candidates for retirement. |
 | Resume the current pinned build and resolve all remaining errors. | Continue troubleshooting without changing upstream revisions. |
-| Analyze the latest gameplay log. | Investigate FPS, stuttering, memory utilization, GPU utilization and rendering errors. |
 | Compare the last two validated builds. | Identify source, integration, compilation and regression-test differences. |
 | Review the current patch resolvers and make them more generic. | Improve resilience to unrelated upstream source changes. |
 | Validate project instructions. | Check AGENTS.md completeness, contradictions and instruction-loading limits. |
 | Check the latest build logs for errors and warnings. | Inspect centralized logging and investigate outstanding problems. |
 | Commit and push all validated project changes. | Publish verified changes to GitHub. |
 | Pull the latest custom repository and reload AGENTS.md. | Synchronize instructions before starting a new task. |
+
+The gameplay command reads `D:\Games\Grand Theft Auto VI\CNF-Larp\logs\play.log` by default (including `play.log.err` if present). Reports are saved under `build\logs\gameplay-analysis\`. See the [analysis procedure](migration/Gameplay-Analysis.md).
 
 ## 3. Performance-specific research prompts
 
@@ -85,6 +87,7 @@ Read `build-summary.txt` beside the manifest in the validated snapshot folder. F
 | File | Purpose |
 | --- | --- |
 | [AGENTS.md](AGENTS.md) | Permanent Codex instructions |
+| [Gameplay-Analysis.md](migration/Gameplay-Analysis.md) | Mandatory local gameplay diagnosis and GitHub research workflow |
 | [performance-candidates.json](migration/performance-candidates.json) | Performance candidate inventory |
 | [Migration README](migration/README.md) | Integration inventory and validation |
 | [launch.ps1](migration/samples/launch.ps1) | Approved sample launcher configuration |
