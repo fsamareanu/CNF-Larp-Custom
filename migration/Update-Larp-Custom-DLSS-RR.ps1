@@ -58,30 +58,7 @@ $prNumbers = @(
     # 1142, 1416, 1601, 1418      # Experimental HDR fixes, disabled after the visual regression
 )
 
-# The newer #1049 head changes the exact #1413 merge input; retain the compatible lookahead revision.
-# The newer #1552 head conflicts with #1108. Keep the compatible telemetry revision.
-$pinnedPrHeads = @{
-    432 = '4114365928495caef1aeb86786a8b7f04434916e'
-    521 = 'a9acc333d49fd3dfb598fb77cb82f3c030a79907'
-    666 = '404d3332244e9859a586fdd459eceb5ee06c63f3'
-    763 = '054ac2dfe8c207e453d2c04ffac14b2a92725947'
-    996 = '06f6a7ce25b616b5f2d7c35e57381e10f3f49b3e'
-    1012 = 'cb3f48ca6a4ace78c9730083af6db7cbb12e5ad0'
-    1013 = '6b32b3877d75db17c78d24e2aa01f969647f8b38'
-    1049 = '7769042c11c890fbf21bb8382910e512489e5a06'
-    1074 = '810e613b8827f4adb418540d8681f12cce639ee3'
-    1108 = 'ae94865239ef7e97000b9cf2ba8cc5fb80f3f55c'
-    1161 = 'dd38385eede4540dff6f0a74b1cb6d6bc5ca9ac2'
-    1308 = 'a1c56e8747e5b084403b2adaed88788df2032a7e'
-    1313 = '2969a22b0fe0c0c48a29502ea6cc91f3921ae3f4'
-    1403 = 'c9e3c3cd3b2f111e7ca450d41d5142b9a98a1755'
-    1413 = '4e617c2625acc573caf1b374978f7b8cc2ef566f'
-    1419 = 'c4386f2c9af94f75dfc5cefde7d07412e916f037'
-    1450 = 'e834d678bc92eb4ef604f49c31fee8df6c920dd6'
-    1534 = '4b0df54418d173c4d31680854ad8da39abfa691f'
-    1552 = 'f1cd6cdc984e904dac93ae3c7eb687bb7f54293a'
-    1558 = '07cf8fb89b5a311b7d926464bc86dabeb1ad434f'
-}
+# Always fetch current upstream main and every selected PR head; no pinned PR fallback.
 
 function Invoke-Checked {
     param([string]$Program, [string[]]$Arguments)
@@ -2181,6 +2158,27 @@ index a907798..dfff76d 100644
             Reason = 'Keep #1142 color-space transport and linear compositing, and take the MVFG output alpha clamp.'
         }
     }
+    # PR 1108 and upstream sampler cache both add a module at the same anchor.
+    # Resolve only a declaration-only conflict; leave every other conflict untouched.
+    if ($PrNumber -eq 1108) {
+        $paths1108 = @(Invoke-Checked git @('diff', '--name-only', '--diff-filter=U'))
+        if ($paths1108.Count -eq 1 -and $paths1108[0] -ceq 'crates/larp-gpu/src/pipeline.rs') {
+            $path1108 = $paths1108[0]
+            $raw1108 = [IO.File]::ReadAllText([IO.Path]::GetFullPath($path1108))
+            $lf1108 = $raw1108.Replace("`r`n", "`n")
+            $pattern1108 = '(?m)^<<<<<<<[^\n]*\n(?:pub\(crate\) mod samplers;\n)=======[^\n]*\n(?:pub\(crate\) mod pack;\n)>>>>>>>[^\n]*(?=\n|$)'
+            $matches1108 = [regex]::Matches($lf1108, $pattern1108)
+            if ($matches1108.Count -eq 1 -and ([regex]::Matches($lf1108, '(?m)^<<<<<<< ').Count -eq 1)) {
+                $fixed1108 = [regex]::Replace($lf1108, $pattern1108, "pub(crate) mod pack;`npub(crate) mod samplers;")
+                if ($raw1108.Contains("`r`n")) { $fixed1108 = $fixed1108.Replace("`n", "`r`n") }
+                [IO.File]::WriteAllText([IO.Path]::GetFullPath($path1108), $fixed1108, [Text.UTF8Encoding]::new($false))
+                Write-Host 'Resolving PR #1108: retain upstream samplers and incoming shader pack.'
+                Invoke-Checked git @('add', '--', $path1108) | Out-Host
+                return $true
+            }
+        }
+    }
+
     $resolution = $resolutions[$PrNumber]
     if (-not $resolution) { return $false }
 
@@ -2616,9 +2614,6 @@ try {
         $refspecs = @("+refs/heads/main:${mainRef}")
         $refspecs += foreach ($prNumber in $prNumbers) {
             $remoteRef = "refs/pull/$prNumber/head"
-            if ($pinnedPrHeads.ContainsKey($prNumber)) {
-                $remoteRef = $pinnedPrHeads[$prNumber]
-            }
             "+${remoteRef}:refs/remotes/origin/pr/$prNumber"
         }
         Invoke-Checked git (@('fetch', '--atomic', $repository) + $refspecs)
@@ -2650,6 +2645,9 @@ try {
                     Invoke-Checked git ($gitIdentity + @('commit', '-m', $message))
                 } catch {
                     $resolutionError = $_
+                    Write-Host "Unresolved PR #$prNumber; index stages and conflict diff follow:"
+                    & git ls-files -u
+                    & git diff --cc --no-ext-diff
                     Invoke-Checked git @('merge', '--abort')
                     throw "Could not apply PR #$prNumber to the custom stack. No build or install was attempted. $resolutionError"
                 }
