@@ -2177,7 +2177,8 @@ function Test-LarpReviewedConflictBodies {
             $previous = $ErrorActionPreference
             try {
                 $ErrorActionPreference = 'Continue'
-                $reference = (& git -c merge.conflictStyle=merge merge-file --stdout (Join-Path $tmp '1.txt') (Join-Path $tmp '0.txt') (Join-Path $tmp '2.txt') 2>$null) -join "`n"
+                $reference = (Invoke-LarpLoggedCommand git @('-c', 'merge.conflictStyle=merge', 'merge-file', '--stdout',
+                    (Join-Path $tmp '1.txt'), (Join-Path $tmp '0.txt'), (Join-Path $tmp '2.txt')) -CaptureOutput) -join "`n"
                 $code = $LASTEXITCODE
             } finally { $ErrorActionPreference = $previous }
             if ($code -lt 1 -or $code -gt 127) { return $false }

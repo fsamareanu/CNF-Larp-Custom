@@ -123,7 +123,7 @@ fn colour_first() -> bool {
             Invoke-Checked git ($GitIdentity + @('commit', '-m', "Port DropItLikeItsHot $item", '-m', "Adapted from RicerBoy/DropItLikeItsHot@$source (GPL-3.0-or-later).")) | Out-Host
         } catch {
             $portError = $_
-            & git diff --cached --stat
+            Invoke-LarpLoggedCommand git @('diff', '--cached', '--stat')
             Invoke-Checked git @('reset', '--hard', 'HEAD') | Out-Host
             throw "Could not port $item. No build or install attempted. $portError"
         }

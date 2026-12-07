@@ -37,6 +37,12 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
+. (Join-Path $PSScriptRoot 'resolver\BuildLog.ps1')
+if (-not $LarpBuildLogWorker) {
+    Invoke-LarpBuildLogging -ScriptPath $PSCommandPath -Parameters $PSBoundParameters -SourceRoot $SourceRoot -Resume:$Resume
+    return
+}
+Enter-LarpBuildStage 'Validate updater inputs'
 $legacyRepository = 'https://github.com/gamingwithhomie/larp.git'
 $repository = 'https://github.com/larpcity/larp.git'
 $dilihRepository = 'https://github.com/RicerBoy/DropItLikeItsHot.git'
@@ -73,7 +79,9 @@ if ($Resume -and $Latest) { throw 'Choose -Resume or -Latest, not both.' }
 function Invoke-Checked {
     param([string]$Program, [string[]]$Arguments)
 
-    & $Program @Arguments
+    $capture = ($Program -eq 'git' -and $Arguments[0] -in @('rev-parse', 'status', 'remote', 'ls-files', 'show', 'cat-file', 'merge-base')) -or
+        ($Program -in @('cargo', 'rustc') -and $Arguments[0] -in @('-V', '-Vv'))
+    Invoke-LarpLoggedCommand $Program $Arguments -CaptureOutput:$capture
     if ($LASTEXITCODE -ne 0) {
         throw "$Program $($Arguments -join ' ') failed with exit code $LASTEXITCODE."
     }
@@ -90,7 +98,7 @@ function Test-LarpGitApply {
     try {
         $ErrorActionPreference = 'Continue'
         $PSNativeCommandUseErrorActionPreference = $false
-        & git @Arguments 2>&1 | Out-Null
+        Invoke-LarpLoggedCommand git $Arguments -CaptureOutput | Out-Null
         $code = $LASTEXITCODE
     } finally {
         $ErrorActionPreference = $previous
@@ -937,7 +945,7 @@ function Invoke-InstalledPrecompile {
         $previous = $ErrorActionPreference
         try {
             $ErrorActionPreference = 'Continue'
-            & $Exe @arguments 2>&1 | ForEach-Object { "$_" } | Tee-Object -LiteralPath $log
+            Invoke-LarpLoggedCommand $Exe $arguments 2>&1 | ForEach-Object { "$_" } | Tee-Object -LiteralPath $log
             $code = $LASTEXITCODE
         } finally { $ErrorActionPreference = $previous }
         if ($code -ne 0) { throw "Offline precompile exited $code. See $log" }
@@ -1110,6 +1118,7 @@ if (-not (Test-Path -LiteralPath $installedExe -PathType Leaf) -or
 $SourceRoot = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($SourceRoot)
 $lockPath = Join-Path $GameRoot '.larp-update.lock'
 try {
+    Enter-LarpBuildStage 'Prepare source checkout'
     $lock = [System.IO.FileStream]::new(
         $lockPath, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite,
         [System.IO.FileShare]::None, 4096, [System.IO.FileOptions]::DeleteOnClose
@@ -1127,6 +1136,7 @@ try {
         throw "The source path already exists and is not a Git checkout. Choose a fresh -SourceRoot."
     }
 
+    Enter-LarpBuildStage 'Verify source checkout'
     Push-Location -LiteralPath $SourceRoot
     try {
         $origin = Invoke-Checked git @('remote', 'get-url', 'origin')
@@ -1137,6 +1147,7 @@ try {
             throw "There are local changes in $SourceRoot. Use a clean checkout or a fresh -SourceRoot."
         }
 
+        Enter-LarpBuildStage 'Resolve pinned input revisions'
         $attemptFile = Join-Path $SourceRoot '.git\larp-build-attempt.json'
         $extraForkPrs = @{ 197 = 'f61a37457a3fa3777116da026d520c2f98a3f360'; 108 = 'd5c3a192b7ebe4310fbd692a92304dd2d1267daa' }
         $extraForkCommits = @('c1b903f36dedec2bd14ef5f8d8454bbbc4148a52', '96212805248c2b83531fc4c0b1dab54c24e73082')
@@ -1187,6 +1198,7 @@ try {
             '-c', 'commit.gpgsign=false'
         )
         foreach ($prNumber in $prNumbers) {
+            Enter-LarpBuildStage "Integrate upstream PR #$prNumber"
             $prCommit = Invoke-Checked git @('rev-parse', "refs/remotes/origin/pr/$prNumber")
             Write-Host "Applying PR #$prNumber at $prCommit"
             $message = "Apply LARP PR #$prNumber"
@@ -1203,14 +1215,15 @@ try {
                 } catch {
                     $resolutionError = $_
                     Write-Host "Unresolved PR #$prNumber; index stages and conflict diff follow:"
-                    & git ls-files -u
-                    & git diff --cc --no-ext-diff
+                    Invoke-LarpLoggedCommand git @('ls-files', '-u')
+                    Invoke-LarpLoggedCommand git @('diff', '--cc', '--no-ext-diff')
                     Invoke-Checked git @('merge', '--abort')
                     throw "Could not apply PR #$prNumber to the custom stack. No build or install was attempted. $resolutionError"
                 }
             }
         }
 
+        Enter-LarpBuildStage 'Apply DLSS Ray Reconstruction port'
         Write-Host 'Checking the DropItLikeItsHot DLSS Ray Reconstruction patch.'
         $rrTempPatch = [IO.Path]::GetTempFileName()
         try {
@@ -1248,8 +1261,8 @@ try {
         } catch {
             $rrError = $_
             Write-Host 'Unresolved DLSS RR port; index stages and conflict diff follow:'
-            & git ls-files -u
-            & git diff --cc --no-ext-diff
+            Invoke-LarpLoggedCommand git @('ls-files', '-u')
+            Invoke-LarpLoggedCommand git @('diff', '--cc', '--no-ext-diff')
             Invoke-Checked git @('reset', '--hard', 'HEAD') | Out-Host
             throw "The DLSS Ray Reconstruction patch did not apply to the merged PR stack. Build and install were skipped. $rrError"
         } finally {
@@ -1262,6 +1275,7 @@ try {
 
         $pickOptions = $gitIdentity + @('-c', 'core.editor=true', '-c', 'rerere.enabled=false')
         foreach ($dilihCommit in $dilihCommits) {
+            Enter-LarpBuildStage "Integrate fork commit $($dilihCommit.Substring(0, 7))"
             if ($dilihCommit -in @('dae497b13d5ff054c4841e0941eb4e80e16d3aec', 'f0fcc23866c091b89c2273b7b5a88497009fa0bf')) {
                 Write-Host "Porting DropItLikeItsHot $dilihCommit onto the current custom stack"
                 try {
@@ -1306,8 +1320,8 @@ try {
                 } catch {
                     $resolutionError = $_
                     Write-Host "Unresolved cherry-pick $dilihCommit; index stages and conflict diff follow:"
-                    & git ls-files -u
-                    & git diff --cc --no-ext-diff
+                    Invoke-LarpLoggedCommand git @('ls-files', '-u')
+                    Invoke-LarpLoggedCommand git @('diff', '--cc', '--no-ext-diff')
                     Invoke-Checked git ($pickOptions + @('cherry-pick', '--abort'))
                     throw "Could not apply DropItLikeItsHot $dilihCommit. No build or install was attempted. $resolutionError"
                 }
@@ -1317,6 +1331,7 @@ try {
         # Apply the selected fork PR's actual change, not its unrelated branch ancestry.
         # Current PR 205 is a single-commit change. Future revisions with another
         # history need review rather than accidentally importing a fork release.
+        Enter-LarpBuildStage 'Apply fork PR #205'
         $reviewed205 = '36a3a3d6cdbd75a8f420b7a9dd77eba830eba32a'
         if ($fork205Head -ne $reviewed205) {
             throw "DropItLikeItsHot PR #205 has changed to $fork205Head; refresh its targeted port before building."
@@ -1348,10 +1363,12 @@ try {
             Remove-Item -LiteralPath $tmp205 -Force -ErrorAction SilentlyContinue
         }
 
+        Enter-LarpBuildStage 'Apply additional fork ports'
         . (Join-Path $PSScriptRoot 'Apply-SelectedForkPorts.ps1')
         Invoke-SelectedForkPorts -GitIdentity $gitIdentity -MigrationRoot $PSScriptRoot
 
         foreach ($prNumber in $performancePrs) {
+            Enter-LarpBuildStage "Integrate performance PR #$prNumber"
             $prCommit = Invoke-Checked git @('rev-parse', "refs/remotes/origin/pr/$prNumber")
             Write-Host "Applying PR #$prNumber at $prCommit"
             $message = "Apply LARP PR #$prNumber"
@@ -1368,14 +1385,15 @@ try {
                 } catch {
                     $resolutionError = $_
                     Write-Host "Unresolved PR #$prNumber; index stages and conflict diff follow:"
-                    & git ls-files -u
-                    & git diff --cc --no-ext-diff
+                    Invoke-LarpLoggedCommand git @('ls-files', '-u')
+                    Invoke-LarpLoggedCommand git @('diff', '--cc', '--no-ext-diff')
                     Invoke-Checked git @('merge', '--abort')
                     throw "Could not apply PR #$prNumber to the custom stack. No build or install was attempted. $resolutionError"
                 }
             }
         }
 
+        Enter-LarpBuildStage 'Verify source integration'
         # PR #1959 can return from ExecuteCommandLists before its CPU worker
         # has published the fence. The D3D12 test must observe worker completion
         # without opening the GPU gate or waiting for the GPU to finish.
@@ -1429,6 +1447,7 @@ fn submit(queue: &GuestObject, list: &GuestObject) {
         }
 
         if ($RunTests) {
+            Enter-LarpBuildStage 'Run workspace regression tests'
             Invoke-Checked cargo @('test', '--locked', '--workspace', '--target', $target, '--target-dir', $targetDir)
         }
         # Upstream release emits line tables. Override it for the deployed executable.
@@ -1441,8 +1460,10 @@ fn submit(queue: &GuestObject, list: &GuestObject) {
             '-p', 'larp', '--bin', 'larp', '--target', $target, '--target-dir', $targetDir,
             '--', '-C', 'link-arg=/DEBUG:NONE'
         )
+        Enter-LarpBuildStage 'Compile Windows release'
         Invoke-Checked cargo $releaseCargoArguments
 
+        Enter-LarpBuildStage 'Validate executable and shaders'
         $builtExe = Join-Path $targetDir "$target\release\larp.exe"
         if (-not (Test-Path -LiteralPath $builtExe -PathType Leaf) -or
             -not (Test-Path -LiteralPath $builtShaders -PathType Container)) {
@@ -1462,6 +1483,7 @@ fn submit(queue: &GuestObject, list: &GuestObject) {
         $builtExe = $releaseCopy
         Write-Host 'Verified Windows x64 executable without debug symbols.'
         $hash = (Get-FileHash -LiteralPath $builtExe -Algorithm SHA256).Hash
+        Enter-LarpBuildStage 'Publish reproducible build snapshots'
         Write-Host 'Collecting and publishing successful build snapshot (GitHub authentication may be required)...'
         . (Join-Path $PSScriptRoot 'Save-BuildSnapshot.ps1')
         Save-LarpBuildSnapshot -MigrationRoot $PSScriptRoot -SourceRoot $SourceRoot -SourceCommit $commit `
@@ -1480,6 +1502,7 @@ fn submit(queue: &GuestObject, list: &GuestObject) {
         return
     }
 
+    Enter-LarpBuildStage 'Deploy validated runtime'
     if (Get-Process -Name 'larp' -ErrorAction SilentlyContinue) {
         throw 'Close LARP before installing. The build succeeded and the live files were untouched.'
     }
@@ -1542,6 +1565,7 @@ fn submit(queue: &GuestObject, list: &GuestObject) {
     Write-Host "SHA-256 $hash"
     Write-Host "Rollback copy: $backup"
     if (-not $SkipPrecompile) {
+        Enter-LarpBuildStage 'Run installed offline precompile'
         try { Invoke-InstalledPrecompile -Exe $installedExe -Root $GameRoot -Jobs $PrecompileJobs }
         catch { Write-Warning "Build installed successfully, but offline precompile failed: $_. Existing rollback: $backup" }
     } else { Write-Host 'Offline precompile skipped by request.' }

@@ -14,9 +14,16 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
+. (Join-Path $PSScriptRoot 'resolver\BuildLog.ps1')
+if (-not $LarpBuildLogWorker) {
+    Invoke-LarpBuildLogging -ScriptPath $PSCommandPath -Parameters $PSBoundParameters -SourceRoot $SourceRoot -Resume:$Resume
+    return
+}
+Enter-LarpBuildStage 'Update custom repository'
 $repo = 'https://github.com/fsamareanu/CNF-Larp-Custom.git'
 function Run-Git {
-    & git @args
+    $capture = 'get-url' -in $args -or 'status' -in $args -or '--show-current' -in $args
+    Invoke-LarpLoggedCommand git $args -CaptureOutput:$capture
     if ($LASTEXITCODE -ne 0) { throw "git failed (exit $LASTEXITCODE): $args" }
 }
 if (-not (Get-Command git -CommandType Application -ErrorAction SilentlyContinue)) { throw 'Git is required.' }
