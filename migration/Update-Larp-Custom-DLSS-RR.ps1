@@ -78,7 +78,7 @@ function Resolve-KnownPrMerge {
         1558 = @{
             Index = @'
 100644 d1453af38c0034efdc53dff0643a66a6efdcfbc1 1	crates/larp-gpu/src/dlss.rs
-100644 8901077f8fcee8fe91a01e532a4091e691a47275 2	crates/larp-gpu/src/dlss.rs
+100644 10a8132e2093f07848a3e4ad0fb5fb5678f00cdd 2	crates/larp-gpu/src/dlss.rs
 100644 6dae1377da4061ac6e511765dfbeb8d7e4e948a1 3	crates/larp-gpu/src/dlss.rs
 '@
             Reason = 'Preserve upstream GPU timing and the custom PR behavior.'
@@ -298,10 +298,10 @@ diff --git a/crates/larp-gpu/src/dlss.rs b/crates/larp-gpu/src/dlss.rs
  
  #[cfg(test)]
  mod tests {
--    use super::History;
+-    use super::{History, parse_negate_jitter};
 +    use super::{
 +        FFX_LEGACY_STATE_MAP, FfxLegacyState, History, bias_mask_on_from, ffx_legacy_state,
-+        plan_reactive_transition, with_reactive_transition,
++        parse_negate_jitter, plan_reactive_transition, with_reactive_transition,
 +    };
  
      const NGX_SUCCESS: u32 = 1;
