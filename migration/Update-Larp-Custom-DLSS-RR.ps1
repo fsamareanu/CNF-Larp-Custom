@@ -2162,6 +2162,44 @@ index a907798..dfff76d 100644
             Reason = 'Keep #1142 color-space transport and linear compositing, and take the MVFG output alpha clamp.'
         }
     }
+    # PR 1959: retain the PR 1983 retirement buckets and use the async-safe target.
+    if ($PrNumber -eq 1959) {
+        $expected1959 = @'
+100644 a3a08b04c159d942d056fff8aaf416fbb79b9783 1	crates/larp-gpu/src/host.rs
+100644 d29420c9a1fac485956bf895922f23024ea30dc7 2	crates/larp-gpu/src/host.rs
+100644 be29e9fc03a49451a2aa9660efc52094a9c588a9 3	crates/larp-gpu/src/host.rs
+'@
+        $actual1959 = @(Invoke-Checked git @('ls-files', '--unmerged')) -join "`n"
+        if ($actual1959 -cne ($expected1959 -replace "`r`n", "`n")) { return $false }
+        $path1959 = 'crates/larp-gpu/src/host.rs'
+        $full1959 = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($path1959)
+        $raw1959 = [IO.File]::ReadAllText($full1959)
+        $fixed1959 = $raw1959.Replace("`r`n", "`n")
+        $pattern1959 = '(?ms)^<<<<<<<[^\n]*\n(.*?)^=======[^\n]*\n(.*?)^>>>>>>>[^\n]*(?:\n|$)'
+        $blocks1959 = [regex]::Matches($fixed1959, $pattern1959)
+        if ($blocks1959.Count -ne 2) { throw 'Unexpected PR 1959 conflict count' }
+        for ($i1959 = $blocks1959.Count - 1; $i1959 -ge 0; $i1959--) {
+            $m1959 = $blocks1959[$i1959]
+            $ours1959 = $m1959.Groups[1].Value
+            $theirs1959 = $m1959.Groups[2].Value
+            if ($i1959 -eq 0) {
+                if (-not ($ours1959.Contains('.entry(started)') -and $ours1959.Contains('.push(Retired(Box::new(object)));') -and $theirs1959.Contains('.push((target, Retired(Box::new(object))));'))) { throw 'Unexpected PR 1959 retire conflict' }
+            } else {
+                if (-not ($ours1959.Contains('.entry(started)') -and $ours1959.Contains('.push((bytes, Box::new(object)));') -and $theirs1959.Contains('.push((target, bytes, Box::new(object)));'))) { throw 'Unexpected PR 1959 retire_release conflict' }
+            }
+            $replacement1959 = $ours1959.Replace('.entry(started)', '.entry(target)')
+            $fixed1959 = $fixed1959.Remove($m1959.Index, $m1959.Length).Insert($m1959.Index, $replacement1959)
+        }
+        if ($fixed1959 -match '(?m)^<<<<<<<|^=======|^>>>>>>>') { throw 'Conflict markers remain in PR 1959' }
+        if ($raw1959.Contains("`r`n")) { $fixed1959 = $fixed1959.Replace("`n", "`r`n") }
+        [IO.File]::WriteAllText($full1959, $fixed1959, [Text.UTF8Encoding]::new($false))
+        Invoke-Checked git @('add', '--', $path1959) | Out-Host
+        if (@(Invoke-Checked git @('ls-files', '-u')).Count -gt 0) { throw 'Unmerged PR 1959 entries remain' }
+        Invoke-Checked git @('diff', '--cached', '--check') | Out-Host
+        Write-Host 'Resolved PR #1959: preserve retirement buckets and use async-safe submission targets.'
+        return $true
+    }
+
     # PR 1983: keep the existing atomic descriptor return and budgeted writer.
     if ($PrNumber -eq 1983) {
         $expected1983 = @'
