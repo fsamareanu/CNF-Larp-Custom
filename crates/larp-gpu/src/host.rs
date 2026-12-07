@@ -2165,6 +2165,19 @@ fn presents_ahead() -> std::sync::MutexGuard<'static, Option<PresentsAhead>> {
     PRESENTS_AHEAD.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// `LARP_PRESENT_WAIT=1`: wait after `present_ahead` until `FINISHED` reaches
+/// that present's submission (opt-in workaround for #433 black textures).
+fn present_wait_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_PRESENT_WAIT").ok().is_some_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("present wait: enabled via LARP_PRESENT_WAIT=1 (#433 workaround)");
+        }
+        on
+    })
+}
+
 /// A present sent ahead as submission `flown`, with `air` earlier ones not
 /// finished, whose `Present` took `call`.
 fn present_ahead(flown: u64, air: u64, call: std::time::Duration) {
@@ -17331,6 +17344,9 @@ impl Host {
                 }
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());
+                    if present_wait_enabled() {
+                        relay_wait(WHY_MOST, |_| FINISHED.load(Ordering::Acquire) >= flown);
+                    }
                 }
             }
             p.meter.frame(p.hwnd);
