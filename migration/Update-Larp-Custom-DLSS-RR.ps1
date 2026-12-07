@@ -830,6 +830,17 @@ function Invoke-LarpMaintenanceSourceUpdates {
             Edit-LarpSource $source "    pub(crate) $signature" "    $signature"
         }
     }
+    # #432 adds this module on older bases. Newer main requires all shader
+    # sources to be registered in the translator cache identity.
+    $shaderInventory = 'crates/larp-shader/src/lib.rs'
+    $irTests = '        include_str!("ir/tests.rs"),'
+    if ((Test-Path -LiteralPath 'crates/larp-shader/tests/sources.rs') -and
+        (Test-Path -LiteralPath 'crates/larp-shader/src/ir/tests.rs') -and
+        -not (Get-Content -LiteralPath $shaderInventory -Raw).Contains($irTests)) {
+        $irEntry = '        include_str!("ir.rs"),'
+        Edit-LarpSource $shaderInventory $irEntry ($irEntry + "`n" + $irTests)
+        Write-Host 'Registered the #432 IR test module in the shader cache source inventory.'
+    }
     $doc = 'docs/environment-variables.md'
     $heading = '## Custom runtime environment variables'
     $reference = ([IO.File]::ReadAllText((Join-Path $MigrationRoot 'Environment-Variables.md')) -replace '\r\n', "`n").TrimEnd()
