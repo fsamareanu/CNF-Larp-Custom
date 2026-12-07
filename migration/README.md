@@ -1,13 +1,91 @@
 # LARP custom migration
 
-Upstream: https://github.com/larpcity/larp
-Custom repository: https://github.com/fsamareanu/CNF-Larp-Custom
+Upstream: https://github.com/larpcity/larp  
+Custom repository: https://github.com/fsamareanu/CNF-Larp-Custom  
+Selected fork: https://github.com/RicerBoy/DropItLikeItsHot
 
-This directory is the canonical location for project-generated source ports, updater scripts and PR patch archives. Each active PR is archived as <owner>-<repository>-PR<number>.patch (for example, larpcity-larp-PR1413.patch). Standalone commits without a PR number use <owner>-<repository>-commit-<full-sha>.patch. The updater fetches every selected PR's latest head on each run, in its established merge order; the archives are reference diffs, not an additional patch application step. Do not apply them a second time. The 1013 archive includes its stacked predecessor, 1012.
+This directory contains the active updater, selected patch archives and adapted source ports. The current ordered stack contains **31 integration items**: 20 upstream PRs and 11 fork items (including three fork PRs). An archive is not evidence of successful patch application, compilation or gameplay.
 
-Latest upstream main observed during this migration: 3a4c0c7829b8d07d7fb9cdcdf45763f685686468. This is not a tested build baseline. The updater fetches upstream main at execution time and stops on unfamiliar merge conflicts. All 20 PR heads are fetched live, including 1049 and 1552. No fallback to older PR heads is allowed. The extra XMA carry port is intentionally excluded; PR 763 is retained.
+## Integration classifications
 
-## Rebuild on Windows
+- **Direct merge / direct cherry-pick (unmodified integration):** no manual edits or conflict resolver was required in the latest validated run. Git can still combine surrounding upstream changes; this does not certify byte-for-byte identity of every final file or patch ID.
+- **Adapted merge / adapted port:** custom conflict resolution or source/API adjustments are used to retain the selected functionality alongside other changes.
+- **Partial:** only an identified subset is imported, or functionality already present upstream is reused instead of importing duplicate code. Omitted portions are listed explicitly.
+- Classification describes how the source is integrated, not whether it has passed tests. The upstream merge classifications below are based on the latest successful 27-item PatchOnly log, using upstream `16a6aa1ff575a852311550f4ecc712c8a19d0101`. Future heads may require different resolutions.
+
+## 1. Upstream LARP pull requests (merge order)
+
+All 20 heads are fetched live each rebuild. Archive links identify the reference patch, not a second application step.
+
+| Order | PR / archive | Purpose | Classification | Integration details |
+| ---: | --- | --- | --- | --- |
+| 1 | [#1074](https://github.com/larpcity/larp/pull/1074) / [patch](larpcity-larp-PR1074.patch) | Pipeline wait budget / multi-drop | Adapted merge | Preserves upstream quad-mask fallback and opt-in repeated drops; known conflict resolver. |
+| 2 | [#1419](https://github.com/larpcity/larp/pull/1419) / [patch](larpcity-larp-PR1419.patch) | Descriptor read changes | Direct merge | No manual resolution in latest successful patch-only run. |
+| 3 | [#1161](https://github.com/larpcity/larp/pull/1161) / [patch](larpcity-larp-PR1161.patch) | Host submission changes | Direct merge | No manual resolution. |
+| 4 | [#1558](https://github.com/larpcity/larp/pull/1558) / [patch](larpcity-larp-PR1558.patch) | Streamline frame generation / DLSS integration | Adapted merge | Combines upstream GPU timing with incoming DLSS/Streamline behavior. |
+| 5 | [#1049](https://github.com/larpcity/larp/pull/1049) / [patch](larpcity-larp-PR1049.patch) | Speculative pipeline lookahead | Direct merge | Latest head merged cleanly; older guarded resolver exists for different revisions. |
+| 6 | [#666](https://github.com/larpcity/larp/pull/666) / [patch](larpcity-larp-PR666.patch) | BCPack strip decoder | Direct merge | Latest head merged cleanly; older guarded resolver exists. |
+| 7 | [#996](https://github.com/larpcity/larp/pull/996) / [patch](larpcity-larp-PR996.patch) | Pipeline/runtime and thread-priority changes | Direct merge | No manual resolution. |
+| 8 | [#1534](https://github.com/larpcity/larp/pull/1534) / [patch](larpcity-larp-PR1534.patch) | Retained RAM / scratch-buffer caps | Adapted merge | Resolves cardzones conflict; retains bounded texture scratch (2 MiB) when later texture port is applied. |
+| 9 | [#1403](https://github.com/larpcity/larp/pull/1403) / [patch](larpcity-larp-PR1403.patch) | Staging memory management | Direct merge | No manual resolution. |
+| 10 | [#1450](https://github.com/larpcity/larp/pull/1450) / [patch](larpcity-larp-PR1450.patch) | GPU residency management | Direct merge | No manual resolution. |
+| 11 | [#1413](https://github.com/larpcity/larp/pull/1413) / [patch](larpcity-larp-PR1413.patch) | Nonblocking pipeline blob writer / warmup | Adapted merge | Preserves 64 MiB gameplay writer budget, lookahead retries, quad residency and telemetry. |
+| 12 | [#1313](https://github.com/larpcity/larp/pull/1313) / [patch](larpcity-larp-PR1313.patch) | Pipeline creation retry tracking | Direct merge | No manual resolution. |
+| 13 | [#1108](https://github.com/larpcity/larp/pull/1108) / [patch](larpcity-larp-PR1108.patch) | Shader translation pack | Adapted merge | Retains both pack and upstream sampler modules, plus existing prefetch shutdown. |
+| 14 | [#763](https://github.com/larpcity/larp/pull/763) / [patch](larpcity-larp-PR763.patch) | Audio pools / denormal handling | Adapted merge | Combines incoming audio changes with upstream scratch buffers and decoder wakeup. |
+| 15 | [#1552](https://github.com/larpcity/larp/pull/1552) / [patch](larpcity-larp-PR1552.patch) | Pipeline wait telemetry | Adapted merge | Combines latest SinceReport/Waits, BLOCKED_US, in-play compilation accounting, pack and samplers. |
+| 16 | [#1308](https://github.com/larpcity/larp/pull/1308) / [patch](larpcity-larp-PR1308.patch) | Bundled launcher scripts | Direct merge | No manual resolution; user's launch.ps1 not changed. |
+| 17 | [#1012](https://github.com/larpcity/larp/pull/1012) / [patch](larpcity-larp-PR1012.patch) | Medium performance overlay | Direct merge | No manual resolution. |
+| 18 | [#1013](https://github.com/larpcity/larp/pull/1013) / [patch](larpcity-larp-PR1013.patch) | Large performance overlay | Direct merge | Stacked on #1012; archive overlaps #1012, do not apply twice. |
+| 19 | [#432](https://github.com/larpcity/larp/pull/432) / [patch](larpcity-larp-PR432.patch) | Tiled shadow shader translation | Direct merge | Latest head merged cleanly; older guarded resolver exists. |
+| 20 | [#521](https://github.com/larpcity/larp/pull/521) / [patch](larpcity-larp-PR521.patch) | Replacement compute shaders | Direct merge | No manual resolution. |
+
+## 2. DropItLikeItsHot changes (application order)
+
+These are applied after upstream PR #521. Standalone commit SHAs are origin/provenance identifiers. Fork PRs are fetched live, and a changed head stops the build until the reviewed port is refreshed. The original six fork items and PR #205 passed patch-only validation; the four newest entries are pending integration/compilation validation.
+
+| Order | Source / archive | Purpose | Classification | Included / adapted / omitted |
+| ---: | --- | --- | --- | --- |
+| 21 | [5e7292b](https://github.com/RicerBoy/DropItLikeItsHot/commit/5e7292bb73a159731933d811bf557787719bd534) / [patch](RicerBoy-DropItLikeItsHot-commit-5e7292bb73a159731933d811bf557787719bd534.patch) | DLSS Ray Reconstruction | Adapted port | Local RR patch (not raw upstream diff); applies after 20 PRs. Integrates settings, NGX RR, G-buffer, decode, drawing and reporting. Not a byte-identical cherry-pick. |
+| 22 | [2ef9123](https://github.com/RicerBoy/DropItLikeItsHot/commit/2ef9123256876f48dc2d0bf76b8aef533f15b67f) / [patch](RicerBoy-DropItLikeItsHot-commit-2ef9123256876f48dc2d0bf76b8aef533f15b67f.patch) | Cancel queued uploads for released pieces | Direct cherry-pick | Entire commit selected; clean cherry-pick in latest validated run. |
+| 23 | [6956496](https://github.com/RicerBoy/DropItLikeItsHot/commit/69564964ecc5dc3d030cfc547d02fa0506456e5f) / [patch](RicerBoy-DropItLikeItsHot-commit-69564964ecc5dc3d030cfc547d02fa0506456e5f.patch) | Split oversized indirect dispatches into four | Direct cherry-pick | Entire commit selected; automatic Git merge of indirect.rs, no manual edits. |
+| 24 | [451cf6b](https://github.com/RicerBoy/DropItLikeItsHot/commit/451cf6b7ef8cad7be1a026e88c8ed33b0b8ff20f) / [patch](RicerBoy-DropItLikeItsHot-commit-451cf6b7ef8cad7be1a026e88c8ed33b0b8ff20f.patch) | HDR paper white, display detection and metadata | Adapted / partial (documentation) | Retains incoming HDR source code; deliberately excludes fork README, CHANGELOG and CREDITS modifications to preserve LARP documentation layout. Attribution retained through cherry-pick. |
+| 25 | [dae497b](https://github.com/RicerBoy/DropItLikeItsHot/commit/dae497b13d5ff054c4841e0941eb4e80e16d3aec) / [patch](RicerBoy-DropItLikeItsHot-commit-dae497b13d5ff054c4841e0941eb4e80e16d3aec.patch) | Filled texture levels and critical culling waits | Adapted port | Six selected GPU source paths; replaces overlapping with_runs hunk to retain #1534 cap; identifies culling shaders using existing containers and bypasses budget for critical chains. Fork-only documentation/integration details not imported wholesale. |
+| 26 | [f0fcc23](https://github.com/RicerBoy/DropItLikeItsHot/commit/f0fcc23866c091b89c2273b7b5a88497009fa0bf) / [patch](RicerBoy-DropItLikeItsHot-commit-f0fcc23866c091b89c2273b7b5a88497009fa0bf.patch) | Offline shader/pipeline precompile | Adapted port | Local precompile Rust modules and targeted CLI/cache edits; uses current catalog/device/cache APIs and synchronous offline blob writing while preserving nonblocking gameplay writer. Fork implementation is not copied verbatim. |
+| 27 | [#205](https://github.com/RicerBoy/DropItLikeItsHot/pull/205) / [patch](RicerBoy-DropItLikeItsHot-PR205.patch) | HDR overlay PQ/sRGB cache | Adapted port | Three functional hunks retained; regression test moved to file scope and Picture initialized with rgba: None for #1012/#1013 compatibility. |
+| 28 | [c1b903f](https://github.com/RicerBoy/DropItLikeItsHot/commit/c1b903f36dedec2bd14ef5f8d8454bbbc4148a52) / [patch](RicerBoy-DropItLikeItsHot-commit-c1b903f36dedec2bd14ef5f8d8454bbbc4148a52.patch) | HDR10 PQ across FG and planes | Adapted port | All five source-file diffs retained with context adjusted for upstream 6x FG limit (MOST_GENERATED=5); includes DLSS-FG, FSR-FG, MVFG and premultiplied HUD correction/tests. |
+| 29 | [#197](https://github.com/RicerBoy/DropItLikeItsHot/pull/197) / [patch](RicerBoy-DropItLikeItsHot-PR197.patch) | Placed-view normalization | Partial / upstream overlap | Only exposes existing normalize_placed_desc and normalizes resource/description at direct mips::view entry. Existing upstream device SRV/UAV and shape-key normalization retained. Does not import the fork's full without_padding function, changed dimension policy, console-tail policy or its new tests. |
+| 30 | [#108](https://github.com/RicerBoy/DropItLikeItsHot/pull/108) / [patch](RicerBoy-DropItLikeItsHot-PR108.patch) | Color pass over depth protection | Adapted / partial (launcher) | Ports over_depth classification and its regression test; uses LARP's lasting path for base pipelines with LARP_COLOUR_FIRST=1 (off by default). Keeps quad fallback, multi-drop and culling policies. Does not import Victory screen-worker scheduling or Scarlet launcher switch. |
+| 31 | [9621280](https://github.com/RicerBoy/DropItLikeItsHot/commit/96212805248c2b83531fc4c0b1dab54c24e73082) / [patch](RicerBoy-DropItLikeItsHot-commit-96212805248c2b83531fc4c0b1dab54c24e73082.patch) | Refused compute pipeline reliability | Partial adapted port | Includes fixed-wave conservative translation/cache key, retry with binding compatibility check, refusal test switch, indirect guard after permanent refusal, min-wave detection and relevant tests. Excludes fork CLI --conservative, standalone hostcaps module/report, DRED next-start marker, cache_dir helper and fork docs. Existing 4-way indirect split retained. |
+
+### Applied artifacts versus reference archives
+
+- Upstream PR files and standalone fork source archives normally describe original source changes; the updater merges/cherry-picks or ports the live/fetched revisions instead of applying those reference archives again. PR #1013 includes its stacked predecessor #1012.
+- Exception: the RR archive is itself the adapted patch consumed by the updater. PR #205's archive is used as input to its targeted hunk/test adapter.
+- `ports/` contains applied adapted patch files for HDR PQ and 9621280; the identically named files at the migration root are source-reference diffs.
+- `Apply-SelectedForkPorts.ps1` handles the four newest ports, including source edits for #197 and #108.
+- `larp-precompile-app.rs` and `larp-precompile-gpu.rs` are adapted source modules used by the offline precompile port.
+- Archive naming: `<owner>-<repository>-PR<number>.patch` or `<owner>-<repository>-commit-<full-sha>.patch` for standalone commits. Do not invent PR numbers.
+- Archive freshness is separate from live integration. The archived upstream PRs #1049, #1552, #1012 and #1013 were previously captured at older revisions; their refresh remains outstanding. No stale archive is used as a live PR fallback. Raw archive byte identity/completeness has not been independently audited in this documentation update.
+
+## 3. Exclusions and deliberate omissions
+
+- Upstream PRs #1142, #1416, #1601 and #1418: experimental HDR changes excluded after visual regression.
+- Fork XMA patch `0ccc025c653b756e30a310634de50d4598c8cbe5`: excluded; upstream #763 remains active.
+- Fork PRs #107, #110, #114 and #172: reviewed candidates, not active in this batch. Older Victory architecture requires additional work.
+- No wholesale fork merge, native DXR overhaul, unrelated launcher or experimental features.
+
+## 4. Validation checkpoints (2026-12-07)
+
+| Checkpoint | Upstream main | Source result | Validation |
+| --- | --- | --- | --- |
+| Original 26 items | `3a4c0c7829b8d07d7fb9cdcdf45763f685686468` | `dd8a1687a310e4b65089dceebc900c87c5c613b3` | Windows optimized release compiled and deployed; executable verified stripped. |
+| 27 items including PR #205 | `16a6aa1ff575a852311550f4ecc712c8a19d0101` | `c7be1c80fe9497c44214e1aaa490794536f6a335` | PatchOnly passed; compilation not confirmed by this log. |
+| Current 31 items | Live main at rebuild | Custom updater revision `638027f` | Four newest ports pending PatchOnly, Windows build and gameplay validation. |
+
+These are historical checkpoints, not pins. A successful patch-only result does not certify compilation or gameplay. No new build validation was performed during this README update.
+
+## 5. Rebuild on Windows
 
 In Developer PowerShell for VS 2022, with Rust and Git installed:
 
@@ -18,16 +96,10 @@ In Developer PowerShell for VS 2022, with Rust and Git installed:
 
 Rebuild.ps1 clones the custom repository if absent, otherwise fast-forward pulls it, then invokes the updater. It refuses to overwrite tracked changes or a non-Git nonempty directory. The updater separately fetches upstream into D:\work\larp-updater-source-custom\build. Use -BuildOnly to compile without deploying, or -RunTests to run workspace tests. Existing launch.ps1 is preserved.
 
-## Maintenance policy
+## 6. Maintenance policy
 
 Refresh upstream and inspect the exact revision before editing. Keep owner/repository-qualified PR patch archives synchronized with reviewed PR revisions. Fetch refs/heads/main from https://github.com/larpcity/larp.git and every selected refs/pull/<number>/head on each rebuild; abort on fetch or unresolved merge failure. Log the exact revisions. Preserve all existing selected features unless explicitly instructed otherwise. Keep all custom project source and scripts under migration/ and commit changes to main in the custom repository. Never commit game data, binaries, local build output or diagnostics. The build folder is ignored.
 
 The archived PR diffs describe their respective merge-base-to-head changes; for stacked PRs they can overlap. A patch archive is not evidence of a successful source integration or Windows build.
 
-## Fork changes
-
-The adapted RR patch is RicerBoy-DropItLikeItsHot-commit-5e7292bb73a159731933d811bf557787719bd534.patch. The five standalone fork commits are archived by full SHA. RicerBoy-DropItLikeItsHot-PR205.patch is the upstream HDR overlay caching diff; the updater fetches its current PR head and ports its functional hunks and adapted regression test. A changed PR head stops the build for review. Review the fork's current release and feature branches during each maintenance run; automatic exhaustive fork discovery during local rebuild is not implemented yet.
-
-## Additional selected ports
-
-After PR #205 apply HDR10 PQ (c1b903f), PR #197 (direct mip normalization), PR #108 (opt-in LARP_COLOUR_FIRST=1), and conservative compute retry/indirect guard (9621280). Original diffs are archived with owner/repository-qualified names; adapted patch files live in ports/. PR #197 and #108 heads are fetched live and checked against reviewed revisions. The 9621280 port excludes unrelated CLI, DRED and host capability-reporting changes. Full integration/compilation is pending. PRs #107, #110, #114 and #172 are not active.
+Review the fork's current main, release and relevant feature branches during maintenance and port applicable changes. The local rebuild currently fetches the selected fork PR heads and original commit objects; exhaustive automatic discovery and adaptation of newer standalone fork changes on every rebuild is still outstanding. Do not claim this is already implemented. Keep this inventory and AGENTS.md updated whenever selected features, source fidelity, omissions, or validation status materially change.
