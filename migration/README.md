@@ -101,7 +101,7 @@ Rebuild.ps1 clones the custom repository if absent, otherwise fast-forward pulls
 
 `-Resume -PatchOnly` replays the active attempt in the nested checkout. `-Latest -AuditOnly` fetches fresh refs and records a new attempt for audit before source assembly.
 
-Both entry points stream into `build\logs\latest-build.log`. A retry appends to the live log and the pinned attempt's archive. Per-invocation details are in `build\logs\runs`; per-attempt archives are in `build\logs\attempts`. See the [live monitoring command](../README.md#watch-the-live-build-log).
+Builds, audits, deployments and rollbacks stream into `build\logs\latest-build.log`. A retry appends to the live log and the pinned attempt's archive. Per-invocation details are in `build\logs\runs`; per-attempt archives are in `build\logs\attempts`. See the [live monitoring command](../README.md#watch-the-live-build-log).
 
 ## 6. Maintenance policy
 

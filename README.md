@@ -116,7 +116,7 @@ In a second PowerShell window at the repository root, run:
 Get-Content .\build\logs\latest-build.log -Tail 50 -Wait
 ```
 
-The updater flushes both output streams as lines arrive. The log records timestamps, stage and command boundaries, durations and exit codes. Retries append to the same live log. Each invocation also has a detailed file in `build\logs\runs\`, and each pinned attempt has an archive in `build\logs\attempts\<attempt-id>.log`. On the first clone, the updater prints the temporary setup log path and copies its contents into the live log once the source checkout exists. Logs stay local.
+The updater flushes both output streams as lines arrive. The log records timestamps, stage and command boundaries, durations and exit codes. Retries append to the same live log. Each invocation also has a detailed file in `build\logs\runs\`, and each pinned attempt has an archive in `build\logs\attempts\<attempt-id>.log`. Logging starts before source checkout setup. A custom SourceRoot still uses the same live log, run details, and attempt archive. Logs stay local.
 
 ### Custom paths and options
 

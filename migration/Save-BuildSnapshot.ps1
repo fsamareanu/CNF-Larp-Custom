@@ -95,7 +95,7 @@ function Save-LarpBuildSnapshot {
         }
     }
     $catalog = Get-Content -LiteralPath (Join-Path $MigrationRoot 'performance-candidates.json') -Raw | ConvertFrom-Json
-    $attemptLog = if ($AttemptId -match '^\d{8}-\d{6}-\d{3}$') { Join-Path $SourceRoot "logs\attempts\$AttemptId.log" }
+    $attemptLog = if ($AttemptId -match '^\d{8}-\d{6}-\d{3}$') { Join-Path (Get-LarpLogRoot) "attempts\$AttemptId.log" }
     $events = @(Get-LarpSummaryLines @($attemptLog,$env:LARP_RUN_LOG))
     Write-LarpSnapshotSummary -Path $summaryPath -Manifest $manifest -Previous $Previous -Evidence $SummaryEvidence -Discovery $catalog -Events $events
     $manifest.summary_sha256 = (Get-FileHash -LiteralPath $summaryPath -Algorithm SHA256).Hash

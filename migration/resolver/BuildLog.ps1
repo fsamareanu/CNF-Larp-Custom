@@ -43,10 +43,17 @@ function Write-LarpLogRecord {
     }
 }
 
-function Open-LarpLogDestination {
-    param($Log, [string]$SourceRoot)
-    # The generated logs must not appear as local source changes.
-    $excludePath = Join-Path $SourceRoot '.git\info\exclude'
+function Get-LarpLogRoot {
+    $migrationRoot = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.ScriptBlock.File)
+    Join-Path (Split-Path -Parent $migrationRoot) 'build\logs'
+}
+
+function Set-LarpLogExclusions {
+    param([string]$LogRoot)
+    $gitDir = Join-Path (Split-Path -Parent $LogRoot) '.git'
+    if (-not [IO.Directory]::Exists($gitDir)) { return }
+    # The canonical build directory doubles as the default source checkout.
+    $excludePath = Join-Path $gitDir 'info\exclude'
     $rules = @('/logs/latest-build.log', '/logs/runs/*.log', '/logs/runs/*-build-summary.txt', '/logs/attempts/*.log')
     $currentRules = if ([IO.File]::Exists($excludePath)) { [IO.File]::ReadAllLines($excludePath) } else { @() }
     $missing = @($rules | Where-Object { $_ -cnotin $currentRules })
@@ -54,21 +61,13 @@ function Open-LarpLogDestination {
         [void][IO.Directory]::CreateDirectory((Split-Path -Parent $excludePath))
         [IO.File]::AppendAllText($excludePath, "`n" + ($missing -join "`n") + "`n")
     }
+}
 
-    $Log.Root = Join-Path $SourceRoot 'logs'
-    [void][IO.Directory]::CreateDirectory((Join-Path $Log.Root 'runs'))
-    [void][IO.Directory]::CreateDirectory((Join-Path $Log.Root 'attempts'))
+function Open-LarpLogDestination {
+    param($Log)
     $Log.DetailPath = Join-Path $Log.Root "runs\$($Log.Run).log"
     $Log.Latest = Open-LarpLogWriter (Join-Path $Log.Root 'latest-build.log')
     $Log.Detail = Open-LarpLogWriter $Log.DetailPath
-    if ($Log.Bootstrap) {
-        $Log.Bootstrap.Dispose()
-        $Log.Bootstrap = $null
-        foreach ($record in [IO.File]::ReadLines($Log.BootstrapPath)) {
-            $Log.Latest.WriteLine($record)
-            $Log.Detail.WriteLine($record)
-        }
-    }
     Write-Host "Live build log: $(Join-Path $Log.Root 'latest-build.log')"
 }
 
@@ -93,23 +92,25 @@ function Invoke-LarpBuildLogging {
     if ([string]::IsNullOrWhiteSpace($SourceRoot)) { $SourceRoot = 'D:\work\larp-updater-source-custom\build' }
     $source = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($SourceRoot)
     $gitDir = Join-Path $source '.git'
+    $logRoot = Get-LarpLogRoot
+    $runs = Join-Path $logRoot 'runs'
+    [void][IO.Directory]::CreateDirectory($runs)
+    [void][IO.Directory]::CreateDirectory((Join-Path $logRoot 'attempts'))
     $utf8 = [Text.UTF8Encoding]::new($false)
     $run = [DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss-fff') + "-$PID"
     $log = @{
-        Run = $run; Root = $null; Stage = 'Workflow startup'
+        Run = $run; Root = $logRoot; Stage = 'Workflow startup'
         Latest = $null; Detail = $null; Archive = $null
-        DetailPath = $null; Bootstrap = $null; BootstrapPath = $null
+        DetailPath = $null
     }
     $hasher = [Security.Cryptography.SHA256]::Create()
-    try { $lockKey = [Convert]::ToBase64String($hasher.ComputeHash($utf8.GetBytes($source.ToUpperInvariant()))).Replace('/', '_') }
+    try { $lockKey = [Convert]::ToBase64String($hasher.ComputeHash($utf8.GetBytes($logRoot.ToUpperInvariant()))).Replace('/', '_') }
     finally { $hasher.Dispose() }
     $lockPath = Join-Path ([IO.Path]::GetTempPath()) "larp-logging-$lockKey.lock"
     try {
         $lock = [IO.FileStream]::new($lockPath, 'OpenOrCreate', 'ReadWrite', 'None', 4096, 'DeleteOnClose')
     } catch {
-        $reason = "Cannot acquire the build log lock for $source : $($_.Exception.Message)"
-        $runs = Join-Path $source 'logs\runs'
-        if (-not [IO.Directory]::Exists($runs)) { $runs = [IO.Path]::GetTempPath() }
+        $reason = "Cannot acquire the build log lock for $logRoot : $($_.Exception.Message)"
         $failureLog = Join-Path $runs "$run.log"
         [IO.File]::WriteAllText($failureLog, "$($started.ToString('o')) [Workflow startup] [stderr] $reason", $utf8)
         Write-LarpRunSummary -Path (Join-Path $runs "$run-build-summary.txt") -Detail $failureLog -Run $run -Started $started `
@@ -124,23 +125,16 @@ function Invoke-LarpBuildLogging {
     $stageTimer = [Diagnostics.Stopwatch]::StartNew()
     $exitCode = 1
     try {
-        if ([IO.Directory]::Exists($gitDir)) {
-            Open-LarpLogDestination $log $source
-            if ($Resume) {
-                # The updater verifies the manifest and its refs separately.
-                $savedPath = Join-Path $gitDir 'larp-build-attempt.json'
-                if ([IO.File]::Exists($savedPath)) {
-                    try { $saved = Get-Content -LiteralPath $savedPath -Raw | ConvertFrom-Json -ErrorAction Stop }
-                    catch { $saved = $null }
-                    if ($saved) { $attemptId = $saved.id; Set-LarpLogAttempt $log $attemptId }
-                }
+        Open-LarpLogDestination $log
+        Set-LarpLogExclusions $logRoot
+        if ($Resume) {
+            # The attempt still belongs to the selected source checkout.
+            $savedPath = Join-Path $gitDir 'larp-build-attempt.json'
+            if ([IO.File]::Exists($savedPath)) {
+                try { $saved = Get-Content -LiteralPath $savedPath -Raw | ConvertFrom-Json -ErrorAction Stop }
+                catch { $saved = $null }
+                if ($saved) { $attemptId = $saved.id; Set-LarpLogAttempt $log $attemptId }
             }
-        } else {
-            # Git clone requires an empty destination. Promote this log when the checkout exists.
-            $log.BootstrapPath = Join-Path ([IO.Path]::GetTempPath()) "larp-build-$run.log"
-            $log.Bootstrap = Open-LarpLogWriter $log.BootstrapPath
-            $log.Detail = $log.Bootstrap
-            Write-Host "Build log until source checkout exists: $($log.BootstrapPath)"
         }
         Write-LarpLogRecord $log 'stage begin' $log.Stage
         $options = @('Latest', 'Resume', 'AuditOnly', 'PerformanceDiscoveryOnly', 'PatchOnly', 'BuildOnly', 'RunTests', 'Rollback', 'SkipPrecompile') |
@@ -168,7 +162,7 @@ function Invoke-LarpBuildLogging {
         $start.StandardOutputEncoding = $utf8
         $start.StandardErrorEncoding = $utf8
         $start.EnvironmentVariables['LARP_RUN_STARTED_UTC'] = $started.ToString('o')
-        $start.EnvironmentVariables['LARP_RUN_LOG'] = Join-Path $source "logs\runs\$run.log"
+        $start.EnvironmentVariables['LARP_RUN_LOG'] = $log.DetailPath
         $process = [Diagnostics.Process]::Start($start)
         $readers = @{ stdout = $process.StandardOutput; stderr = $process.StandardError }
         $pending = @{ stdout = $readers.stdout.ReadLineAsync(); stderr = $readers.stderr.ReadLineAsync() }
@@ -186,9 +180,6 @@ function Invoke-LarpBuildLogging {
                 continue
             } elseif ($stream -eq 'stdout' -and $line -match '^\[LARP stage\] (.+)$') {
                 $next = $Matches[1]
-                if (-not $log.Root -and $next -eq 'Verify source checkout' -and [IO.Directory]::Exists($gitDir)) {
-                    Open-LarpLogDestination $log $source
-                }
                 Write-LarpLogRecord $log 'stage end' "duration=$($stageTimer.Elapsed) | exit=0"
                 $log.Stage = $next
                 $stageTimer.Restart()
@@ -224,7 +215,7 @@ function Invoke-LarpBuildLogging {
             }
             Write-LarpLogRecord $log 'stage end' "duration=$($stageTimer.Elapsed) | exit=$exitCode"
             Write-LarpLogRecord $log 'run end' "run=$run | duration=$($timer.Elapsed) | exit=$exitCode"
-            $detail = if ($log.DetailPath) { $log.DetailPath } else { $log.BootstrapPath }
+            $detail = $log.DetailPath
             if ($detail) {
                 $summary = Join-Path (Split-Path -Parent $detail) ([IO.Path]::GetFileNameWithoutExtension($detail) + '-build-summary.txt')
                 Write-LarpRunSummary -Path $summary -Detail $detail -Run $run -Started $started -Elapsed $timer.Elapsed `
@@ -241,8 +232,7 @@ function Invoke-LarpBuildLogging {
     }
     $global:LASTEXITCODE = $exitCode
     if ($exitCode -ne 0) {
-        $detail = if ($log.DetailPath) { $log.DetailPath } else { $log.BootstrapPath }
-        throw "LARP build exited with code $exitCode. See $detail."
+        throw "LARP build exited with code $exitCode. See $($log.DetailPath)."
     }
 }
 

@@ -1384,7 +1384,16 @@ $lock = $null
 
 try {
     Enter-LarpBuildStage 'Prepare source checkout'
-    if (-not (Test-Path -LiteralPath $SourceRoot)) {
+    $logRoot = Get-LarpLogRoot
+    if ($SourceRoot.TrimEnd('\', '/') -ieq (Split-Path -Parent $logRoot) -and
+        -not (Test-Path -LiteralPath (Join-Path $SourceRoot '.git')) -and
+        -not @(Get-ChildItem -LiteralPath $SourceRoot -Force | Where-Object { $_.FullName -ine $logRoot }).Count) {
+        # The log already exists on the first run. Initialize this log-only
+        # directory and let the normal pinned fetch populate its source refs.
+        Invoke-Checked git @('-C', $SourceRoot, 'init', '--initial-branch=main')
+        Set-LarpLogExclusions $logRoot
+        Invoke-Checked git @('-C', $SourceRoot, 'remote', 'add', 'origin', $repository)
+    } elseif (-not (Test-Path -LiteralPath $SourceRoot)) {
         New-Item -ItemType Directory -Path (Split-Path -Parent $SourceRoot) -Force | Out-Null
         Invoke-Checked git @('clone', '--branch', 'main', '--single-branch', $repository, $SourceRoot)
     }
