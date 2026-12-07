@@ -5,10 +5,16 @@ Reviewed the integrated source `da077bd4f00dd57a4bb3f1d7a330690d910f05d1` agains
 ## Reference profile
 
 - RTX 4090 and i9-13900K: retain the approved HDR, Streamline, external MFG, DirectStorage staging, wait, lookahead, residency, audio and CPU settings from the sample. Keep the 30 FPS base cap and default streaming budget. The sample explicitly retains `LARP_BG_CORES=free`.
-- Leave `LARP_SHADER_OPT`, `LARP_ASYNC_SUBMIT`, `LARP_EARLY_COPY_FLUSH` and `LARP_SHADER_REPLACE` implicit. The default shader mask includes native FP16. The runtime handles GPU and CPU capability checks.
+- Leave `LARP_SHADER_OPT` and `LARP_SHADER_REPLACE` implicit. The default shader mask includes native FP16. The runtime handles GPU and CPU capability checks. `LARP_ASYNC_SUBMIT` and `LARP_EARLY_COPY_FLUSH` remain documented for snapshots that include #1959.
 - Leave quad prewarm, PIX and GPU timing unset for normal play. Change one diagnostic switch at a time. GPU timing and PIX forwarding can affect submission timing, so use ordinary settings for comparative gameplay benchmarks.
 - Keep the sample's `LARP_TRANSLATION_CACHE_MB=0` for this 32 GB PC. Use `512` only for a controlled comparison and keep the other launch settings fixed.
 - Keep `LARP_SLFG_CLIP_MATRICES=1` for the sample's Streamline frame-generation profile. The enabled path passes the title's camera projection, position, axes and clip-space transforms between frames alongside motion vectors. The executable defaults to a projection with identity clip-history transforms and relies on the motion vectors for camera movement. The switch accepts `1`, `on` and `true`, ignoring case and surrounding whitespace. Set `0` and restart for a controlled comparison. Native NGX already uses the title's matrices independently of this setting.
+
+## DILIH 1.2.4 and NVIDIA shader controls
+
+- `LARP_DSTORAGE_ORDER` defaults to `oldest`, and `fair` restores the previous policy within each priority. `LARP_DSTORAGE_WAKE` defaults to `one`, and `all` restores wake-all behavior. Keep `LARP_DSTORAGE_STAGING_MB=256` when comparing the schedulers.
+- `LARP_HEAP_AHEAD` is off by default in this port. Use `report` for allocation counters or `1` to enable preallocation. `LARP_HEAP_AHEAD_UPLOAD_MB` sets the upload-heap retention bound in MiB (default 1024, clamped to 256–8192). `LARP_HEAP_AHEAD_UPLOAD_HEAPS` sets the startup stock (default 4, capped at 64). Compare long-session RAM, commit and VRAM before leaving preallocation enabled.
+- #2811 applies its dynamic user-data row calculation automatically for NVIDIA graphics shaders. It has no launcher override, and shader cache identity incorporates the hardware gate.
 
 ## Integrated performance changes
 

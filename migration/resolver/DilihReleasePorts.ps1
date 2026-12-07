@@ -10,9 +10,14 @@ $larpDilih123Groups = @(
     [ordered]@{ name = 'dlss-finite'; commits = @('f867ab9d316eac4f80a9da5206a57c7ab1545361') }
 )
 
-function Invoke-LarpDilih123Ports {
-    param([string[]]$Pinned, $Audit, [string[]]$GitIdentity, [string]$MigrationRoot)
-    foreach ($group in $larpDilih123Groups) {
+$larpDilih124Groups = @(
+    [ordered]@{ name = 'dstorage'; commits = @('ccc884247e53dfd8da05744179a3b740f9712802') }
+    [ordered]@{ name = 'heap-ahead'; commits = @('802efb97a0408dbbf85cbe9a33bdebe1a46686df', '9ec0a3aef54d2a52da919e1b0901d17aa3f8a833') }
+)
+
+function Invoke-LarpDilihReleasePorts {
+    param([string[]]$Pinned, $Audit, [string[]]$GitIdentity, [string]$MigrationRoot, [string]$Release, [object[]]$Groups)
+    foreach ($group in $Groups) {
         $members = @($group.commits | Where-Object { $_ -cin $Pinned })
         if (-not $members.Count) { continue }
         if ($members.Count -ne $group.commits.Count) { throw "Incomplete pinned group $($group.name)." }
@@ -20,7 +25,7 @@ function Invoke-LarpDilih123Ports {
         $decisions = @($Audit.integrations | Where-Object { $_.id -cin $ids })
         if ($decisions.Count -ne $ids.Count) { throw "Incomplete audit for $($group.name)." }
         $retained = @($decisions | Where-Object action -ceq 'retain')
-        Enter-LarpBuildStage "Integrate DILIH 1.2.3 $($group.name)"
+        Enter-LarpBuildStage "Integrate DILIH $Release $($group.name)"
         if (-not $retained.Count) {
             foreach ($id in $ids) {
                 if (Test-LarpRetainIntegration $id $Audit $GitIdentity $MigrationRoot) {
@@ -33,7 +38,7 @@ function Invoke-LarpDilih123Ports {
             throw "Mixed audit decisions require a reviewed replacement for the complete $($group.name) group."
         }
 
-        $patch = Join-Path $MigrationRoot "ports\DILIH-v1.2.3-$($group.name).patch"
+        $patch = Join-Path $MigrationRoot "ports\DILIH-v$Release-$($group.name).patch"
         if (Invoke-Checked git @('status','--porcelain')) { throw "Source must be clean before $($group.name)." }
         $tmp = [IO.Path]::GetTempFileName()
         try {
@@ -48,11 +53,26 @@ function Invoke-LarpDilih123Ports {
                 if ($LASTEXITCODE -eq 0) {
                     Invoke-Checked git @('apply','--index','--',$tmp) | Out-Host
                 } else {
-                    Invoke-Checked git @('apply','--3way','--index','--',$tmp) | Out-Host
+                    try {
+                        Invoke-Checked git @('apply','--3way','--index','--',$tmp) | Out-Host
+                    } catch {
+                        $mergeError = $_
+                        $hostPath = 'crates/larp-gpu/src/host.rs'
+                        $conflicts = @(Invoke-Checked git @('diff','--name-only','--diff-filter=U'))
+                        if ($group.name -cne 'heap-ahead' -or $conflicts.Count -ne 1 -or $conflicts[0] -cne $hostPath) { throw $mergeError }
+                        $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($hostPath)
+                        $text = [IO.File]::ReadAllText($full).Replace("`r`n", "`n")
+                        $block = @(Get-LarpConflictBlocks $text)
+                        if ($block.Count -ne 1 -or $block[0].Groups[1].Value.Trim() -cne 'crate::copyslab::report();' -or
+                            $block[0].Groups[2].Value.Trim() -cne 'crate::heaps::ahead_report();') { throw $mergeError }
+                        [IO.File]::WriteAllText($full, $text.Replace($block[0].Value, ($block[0].Groups[1].Value + $block[0].Groups[2].Value)), [Text.UTF8Encoding]::new($false))
+                        Invoke-Checked git @('add','--',$hostPath) | Out-Host
+                        Write-Host 'Preserved both copy-slab and heap-ahead meter reports.'
+                    }
                 }
                 Assert-LarpMergeResolved
                 $sources = ($members | ForEach-Object { "RicerBoy/DropItLikeItsHot@$_" }) -join ", "
-                Invoke-Checked git ($GitIdentity + @('commit','-m',"Port DILIH 1.2.3 $($group.name)",'-m',"Sources: $sources (GPL-3.0-or-later).")) | Out-Host
+                Invoke-Checked git ($GitIdentity + @('commit','-m',"Port DILIH $Release $($group.name)",'-m',"Sources: $sources (GPL-3.0-or-later).")) | Out-Host
             } catch {
                 Invoke-LarpLoggedCommand git @('diff','--cc','--no-ext-diff')
                 $tracked = @(Invoke-Checked git @('ls-tree','-r','--name-only','HEAD','--') | Where-Object { $_ -cin $paths })
@@ -75,7 +95,14 @@ function Invoke-LarpPinnedPipelineCompatibility {
     if (-not $catalog.Contains('fn container_bytes_in(dir: &Path)')) { return }
     Enter-LarpBuildStage 'Adapt offline catalog and pipeline tests'
     $patch = Join-Path $MigrationRoot 'ports\DILIH-v1.2.3-pipeline-compatibility.patch'
-    Invoke-Checked git @('apply','--index','--',$patch) | Out-Host
+    $options = @('apply','--index')
+    $blobs = Get-Content -LiteralPath 'crates/larp-gpu/src/pipeline/blobs.rs' -Raw
+    if (-not $blobs.Contains('fn keep_with_sender(')) {
+        # Upstream already retains memory-only blobs. These three hunks adapt
+        # the writer-budget implementation and tests from historical #1413.
+        $options += @('--exclude=crates/larp-gpu/src/pipeline/blobs.rs', '--exclude=crates/larp-gpu/src/pipeline/blobs/tests.rs', '--exclude=crates/larp-gpu/src/pipeline/make.rs')
+    }
+    Invoke-Checked git ($options + @('--',$patch)) | Out-Host
     Assert-LarpMergeResolved
     Invoke-Checked git ($GitIdentity + @('commit','-m','Adapt offline catalog and regression helpers to pinned pipeline APIs')) | Out-Host
 }

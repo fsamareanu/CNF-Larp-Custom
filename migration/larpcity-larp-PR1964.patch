@@ -1,26 +1,157 @@
+diff --git a/crates/larp-gpu/src/shader_replace.rs b/crates/larp-gpu/src/shader_replace.rs
+index 0ccf1ac4e9b36581271bf7a914b57fb6b97a057c..696d480d2b028ad368e03ae814f26d8dda44ad97 100644
+--- a/crates/larp-gpu/src/shader_replace.rs
++++ b/crates/larp-gpu/src/shader_replace.rs
+@@ -933,6 +933,49 @@ fn nvidia_shadow_policy(
+     NvidiaShadowPolicy::UseO3
+ }
+ 
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum B8f3f797ReplacePolicy {
++    Use,
++    SkipUnverifiedHost,
++    SkipByOverride,
++}
++
++/// Selects whether the `b8f3f7979d6bbc50` compute replacement is applied.
++/// - Default policy gates this replacement to discrete NVIDIA Wave32 hosts
++///   (`is_discrete_nvidia && host_uses_wave32`, including native Windows and
++///   Linux/Proton) so AMD Wave64, Intel, and other wave-size implementations
++///   fall back to the translator until hardware runtime checks pass. Note that
++///   runtime validation evidence so far is Linux (Proton / vkd3d-proton) on
++///   RTX 5090 only; native Windows and non-Blackwell NVIDIA GPUs have not yet
++///   been runtime-tested.
++/// - `LARP_B8F3F797_REPLACE`: `1`/`on`/`force`/`true` opts in on any host (for
++///   hardware validation on AMD Wave64 or other wave sizes);
++///   `0`/`off`/`skip`/`false` disables the replacement everywhere and falls back
++///   to the translator (not the previous `main` replacement).
++/// - Temporary gate: remove the host check and env override once hardware validation
++///   passes on AMD Wave64 and at least one additional wave-size implementation.
++fn b8f3f797_replace_policy(
++    hash: &str,
++    stage: &str,
++    env_override: Option<&str>,
++    is_discrete_nvidia: bool,
++    host_uses_wave32: bool,
++) -> B8f3f797ReplacePolicy {
++    if stage != "compute" || hash != "b8f3f7979d6bbc50" {
++        return B8f3f797ReplacePolicy::Use;
++    }
++    match env_override.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
++        Some("1" | "on" | "force" | "true") => return B8f3f797ReplacePolicy::Use,
++        Some("0" | "off" | "skip" | "false") => return B8f3f797ReplacePolicy::SkipByOverride,
++        _ => {}
++    }
++    if is_discrete_nvidia && host_uses_wave32 {
++        B8f3f797ReplacePolicy::Use
++    } else {
++        B8f3f797ReplacePolicy::SkipUnverifiedHost
++    }
++}
++
+ /// Puts the replacement for program `hash` of `stage`, if the folder has a
+ /// usable one, in place of `host`'s code, with the structure views it
+ /// declares added to the interface. The file's path when it did.
+@@ -986,6 +1029,26 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static
+                 o3_variant?
+             }
+         }
++    } else if stage == "compute" && hash == "b8f3f7979d6bbc50" {
++        let env_b8 = std::env::var("LARP_B8F3F797_REPLACE").ok();
++        let discrete_nv = crate::host::host().is_some_and(|h| h.is_discrete_nvidia());
++        let wave32 = larp_shader::emit::host_uses_wave32();
++        match b8f3f797_replace_policy(hash, stage, env_b8.as_deref(), discrete_nv, wave32) {
++            B8f3f797ReplacePolicy::Use => o3_variant?,
++            B8f3f797ReplacePolicy::SkipByOverride => {
++                tracing::info!(hash, "shader replacement skipped (LARP_B8F3F797_REPLACE=0)");
++                return None;
++            }
++            B8f3f797ReplacePolicy::SkipUnverifiedHost => {
++                tracing::info!(
++                    hash,
++                    discrete_nv,
++                    wave32,
++                    "shader replacement skipped on unverified host wave/vendor (set LARP_B8F3F797_REPLACE=1 to opt in for validation)"
++                );
++                return None;
++            }
++        }
+     } else {
+         o3_variant?
+     };
+@@ -1226,7 +1289,7 @@ pub(crate) fn report() {
+ 
+ #[cfg(test)]
+ mod tests {
+-    use super::{NvidiaShadowPolicy, nvidia_shadow_policy};
++    use super::{B8f3f797ReplacePolicy, NvidiaShadowPolicy, b8f3f797_replace_policy, nvidia_shadow_policy};
+ 
+     #[test]
+     fn replacement_folder_is_looked_for_beside_the_exe_then_in_both_build_tree_layouts() {
+@@ -1309,6 +1372,31 @@ mod tests {
+         assert_eq!(nvidia_shadow_policy(H, "compute", Some("0"), Some(62147), true, true), NvidiaShadowPolicy::SkipByOverride);
+         assert_eq!(nvidia_shadow_policy("07c93bfb77fecebb", "compute", Some("0"), Some(61664), true, true), NvidiaShadowPolicy::UseO3);
+     }
++
++    #[test]
++    fn b8f3f797_replace_policy_gates_to_verified_wave32_nvidia_by_default() {
++        const H: &str = "b8f3f7979d6bbc50";
++        // Default: enabled only on verified Wave32 discrete NVIDIA hosts.
++        assert_eq!(b8f3f797_replace_policy(H, "compute", None, true, true), B8f3f797ReplacePolicy::Use);
++        assert_eq!(b8f3f797_replace_policy(H, "compute", None, false, false), B8f3f797ReplacePolicy::SkipUnverifiedHost);
++        assert_eq!(b8f3f797_replace_policy(H, "compute", None, false, true), B8f3f797ReplacePolicy::SkipUnverifiedHost);
++        assert_eq!(b8f3f797_replace_policy(H, "compute", None, true, false), B8f3f797ReplacePolicy::SkipUnverifiedHost);
++
++        // Explicit opt-in for AMD Wave64 / other wave-size validation runs.
++        for on in ["1", "on", "ON", "force", " true ", " 1 "] {
++            assert_eq!(b8f3f797_replace_policy(H, "compute", Some(on), false, false), B8f3f797ReplacePolicy::Use);
++            assert_eq!(b8f3f797_replace_policy(H, "compute", Some(on), false, true), B8f3f797ReplacePolicy::Use);
++        }
++
++        // Explicit opt-out on verified NVIDIA Wave32 hosts (for A/B testing).
++        for off in ["0", "off", "OFF", "skip", " false ", " 0 "] {
++            assert_eq!(b8f3f797_replace_policy(H, "compute", Some(off), true, true), B8f3f797ReplacePolicy::SkipByOverride);
++        }
++
++        // Non-matching shaders and stages are unaffected.
++        assert_eq!(b8f3f797_replace_policy("07c93bfb77fecebb", "compute", None, false, false), B8f3f797ReplacePolicy::Use);
++        assert_eq!(b8f3f797_replace_policy(H, "pixel", None, false, false), B8f3f797ReplacePolicy::Use);
++    }
+ }
+ 
+ #[cfg(test)]
+diff --git a/docs/environment-variables.md b/docs/environment-variables.md
+index f138d6bcb756fcd69e0a528787d79d1c7bfe6926..1fc8acd12cb7cad7925f2781dd9ee96903a49699 100644
+--- a/docs/environment-variables.md
++++ b/docs/environment-variables.md
+@@ -143,6 +143,7 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
+ | `LARP_NVIDIA_SHADOW_REPLACE` | `auto`, `1`/`o3`, `od`, `0` | `auto` | Controls `191ecaed66eea3b1` (`CS_ShadowRenderTiledCascades`) on Windows NVIDIA. `auto` uses `-O3` on Ada/Ampere/Turing (`#1201`) and selects the `nvidia-od` `-Od` sidecar on Blackwell `616.00..620.99` to avoid `ptxas` OOM (`#249`/`#1215`); `1`/`o3` forces `-O3`, `od` forces `-Od`, `0` skips the replacement. |
+ | `LARP_HOST_FLOAT` | `0`/`off`, `1`/`on`, bitmask `1..7` | `0` (off) | Opt-in NVIDIA-only float lowering fast-paths (`1` / `on` enables `0b111`; bit `0` = native `FMax`/`FMin`, bit `1` = `legacy_mul` normal non-zero constant shortcut, bit `2` = `med3` clamp for two non-NaN constants). Gated strictly to DXGI `VendorId == 0x10de` at runtime (no-op on AMD/Intel) and folded into `shader_cache.rs` `build()` so `=0` and `=1` shader caches stay isolated. |
+ | `LARP_HOST_NVIDIA` | `1`/`on`/`true`, `0`/unset | unset (`false`) | Manual CLI-only override for offline `larp translate` (e.g. testing `LARP_HOST_MAX_WAVE=32` with `LARP_HOST_FLOAT=1` without a live GPU). Not a runtime GPU-detection substitute; `larp-gpu` always checks DXGI `VendorId == 0x10de`. |
++| `LARP_B8F3F797_REPLACE` | `auto`, `1`/`on`/`force`, `0`/`off`/`skip` | `auto` | Temporary runtime gate for the `b8f3f7979d6bbc50` compute replacement. `auto` applies it only on discrete NVIDIA Wave32 hosts (`is_discrete_nvidia && host_uses_wave32`, including native Windows; runtime evidence so far is Linux/Proton RTX 5090 only) and falls back to the translator on AMD Wave64 / Intel / other wave-size GPUs until hardware validation passes; `1`/`on`/`force` opts in on any host for testing, `0`/`off`/`skip` disables the replacement and falls back to the translator. Planned for removal once AMD Wave64 and another wave-size implementation are runtime-verified. |
+ | `LARP_OWNERLESS_VIEWS` | `<n>`, `0` | `1048576` | How many view-table entries with no resource to free them are kept. A placed view that no longer fits a shape record becomes one, and nothing else frees it: about 15,000 a second once the shapes are full, 16.7 GB after 70 minutes, and the frame time doubles. `0` keeps them all, as before. The oldest past the cap are dropped. A slot still naming a dropped entry reads as no view until the title writes that slot again. |
+ | `LARP_KEPT_MIPS_MB` | `<MiB>` | one twenty-fourth of the card's target, bounded between 128 and 512 MiB | Overrides the ceiling for unused mip textures. `0` disables the cache. The card's budget can still cause earlier eviction. A smaller cache may reread textures when an area is revisited. |
+ | `LARP_FAST_HEAP_TABLES` | `0`/`off` to disable (takes effect on restart) | on | Fast-path `(list.id(), heaps)` cache check in `draw::State::heap_buffers` and `view_shifts`. |
 diff --git a/shaders/replace/b8f3f7979d6bbc50.compute.hlsl b/shaders/replace/b8f3f7979d6bbc50.compute.hlsl
-index 0c222f0eb..22eb82862 100644
+index 0c222f0eb76094748aaeff00fd60292f33876ad9..de852fef4c2651c29c7cfae9763149e10be5407d 100644
 --- a/shaders/replace/b8f3f7979d6bbc50.compute.hlsl
 +++ b/shaders/replace/b8f3f7979d6bbc50.compute.hlsl
-@@ -1,307 +1,217 @@
--// b8f3f7979d6bbc50, compute: CS_WriteRasterClassificationResults_71bbdf9d_Wrapped. Sorts the screen's 16 x 16
--// tiles into the lists of their classes: one thread a tile, 1024 a group (16 console waves of 64).
-+// b8f3f7979d6bbc50, compute: CS_WriteRasterClassificationResults_71bbdf9d_Wrapped.
-+// Sorts up to 1024 screen 16x16 tiles per thread group into 18 reachable classification lists
-+// (subset of classes 0..24) and scatters packed tile descriptors into table 0 +0x780.
+@@ -1,6 +1,8 @@
+ // b8f3f7979d6bbc50, compute: CS_WriteRasterClassificationResults_71bbdf9d_Wrapped. Sorts the screen's 16 x 16
+ // tiles into the lists of their classes: one thread a tile, 1024 a group (16 console waves of 64).
  //
--// The tile: gid = (s6 << 10) + v0 (0x24; s6 the group, plus the first group of this part, Other(260)); its
--// x = gid % s10 and y = gid / s10 (0x50-0xc4, the console's division by the reciprocal; s8, s9, s10 = dwords
--// 0-2 of table 1 +0x60's constants, 0x2c-0x44). A thread with 16 x < f17 and 16 y < f18 (floats at bytes 68,
--// 72 of table 1 +0x0, 0xa4, 0xdc-0xf4) and gid < s9 (0x10c) reads its word, element 2 s9 + gid of table 0
--// +0x780's typed buffer (0x114, 0x124), and is live: the others leave EXEC for good (0x12c, 0x130), and a
--// console wave with no live lane ends (0x134).
--//
--// Its classes (0x138-0x280), none unless bit 0 of the word is set: with A = !bit9 && (bit4 || bit 8 of s8),
--//   bit1 == 0: bit11 ? (bit10 ? 15 : A ? 12 : 10) : (bit10 ? 6 : A ? 3 : 1)
--//   bit1 == 1: bit11 ? (A ? (bit10 ? 14 : 11) : (bit10 ? 13 : 9)) : (A ? (bit10 ? 5 : 2) : (bit10 ? 4 : 0))
--// and a second one, 18 + bit6 + (bit13 ? 2 : 0), when bit2 or bit13 is set; a mask of 25 bits (classes 0-24).
--//
++// Console-program provenance (addresses are the console program's listing, with the translation as reference):
++//
+ // The tile: gid = (s6 << 10) + v0 (0x24; s6 the group, plus the first group of this part, Other(260)); its
+ // x = gid % s10 and y = gid / s10 (0x50-0xc4, the console's division by the reciprocal; s8, s9, s10 = dwords
+ // 0-2 of table 1 +0x60's constants, 0x2c-0x44). A thread with 16 x < f17 and 16 y < f18 (floats at bytes 68,
+@@ -12,296 +14,291 @@
+ //   bit1 == 0: bit11 ? (bit10 ? 15 : A ? 12 : 10) : (bit10 ? 6 : A ? 3 : 1)
+ //   bit1 == 1: bit11 ? (A ? (bit10 ? 14 : 11) : (bit10 ? 13 : 9)) : (A ? (bit10 ? 5 : 2) : (bit10 ? 4 : 0))
+ // and a second one, 18 + bit6 + (bit13 ? 2 : 0), when bit2 or bit13 is set; a mask of 25 bits (classes 0-24).
++// Note: each live thread produces at most 2 disjoint classes: c0 in {0..6, 9..15} (14 classes) and optional
++// c1 in {18..21} (4 classes); classes {7, 8, 16, 17, 22, 23, 24} are statically unreachable.
+ //
 -// The lists (0x28c-0x110c): thread 0, if live, clears group-shared dwords 0-799 (0x28c-0xf2c); a barrier
 -// (0xf34); per class c the console wave's count of its live lanes in c goes to dword c * 32 + w (w = v0 >> 6;
 -// the first live lane writes it, 0xf80-0xf9c) and each lane keeps the count of those below it (mbcnt, 0xf6c,
@@ -30,18 +161,29 @@ index 0c222f0eb..22eb82862 100644
 -// of its mask, stores (y << 8) | x | (word << 16) in the four components of table 0 +0x780's typed buffer at
 -// element (dword c of table 1 +0x20) + dword 800 + c + dword c * 32 + w + its count below (0x1060-0x110c).
 -// The program writes memory there alone.
--//
--// The interface is the translation's: user data b0 space0, 8 dwords (4: table 0, root parameter 0; 5: table 1,
--// root parameter 1; 6: Other(260)); t252, t253 space1; views from the heap typed as the translation's handles
--// (table 0 +0x780 RWBuffer<float4>, read .x and written whole; table 1 +0x0 a raw SRV; +0x20 and +0x40 raw
--// UAVs, read only, their strides 8 and 100 the translation's, from the container's resource entries; +0x60 a
++// The lists (0x28c-0x110c): on the console, thread 0, if live, clears group-shared dwords 0-799 (0x28c-0xf2c);
++// a barrier (0xf34); per class c the console wave's count of its live lanes in c goes to dword c * 32 + w
++// (w = v0 >> 6; the first live lane writes it, 0xf80-0xf9c) and each lane keeps the count of those below it
++// (mbcnt, 0xf6c, 0xf7c); a barrier (0xfbc); thread 0, if live, makes the counts of each class exclusive sums
++// over the 16 waves (0xfe8-0x1024) and puts the group's first element of class c, the dword at element s6,
++// byte 4 c of table 1 +0x40, into dword 800 + c (0x1028-0x1048); a barrier (0x105c); then each live thread,
++// per class c of its mask, stores (y << 8) | x | (word << 16) in the four components of table 0 +0x780's
++// typed buffer at element (dword c of table 1 +0x20) + dword 800 + c + dword c * 32 + w + its count below
++// (0x1060-0x110c). The program writes memory there alone.
+ //
+ // The interface is the translation's: user data b0 space0, 8 dwords (4: table 0, root parameter 0; 5: table 1,
+ // root parameter 1; 6: Other(260)); t252, t253 space1; views from the heap typed as the translation's handles
+ // (table 0 +0x780 RWBuffer<float4>, read .x and written whole; table 1 +0x0 a raw SRV; +0x20 and +0x40 raw
+ // UAVs, read only, their strides 8 and 100 the translation's, from the container's resource entries; +0x60 a
 -// constant view read as raw bytes, README "Descriptors"). [numthreads(1024, 1, 1)] and
 -// [WaveSize(32)] as the translation: the code takes host waves of 32.
 -//
 -// Written from the console program's listing (its disassembly; addresses
 -// are the console program's), with the translation
 -// as its reference.
--//
++// constant view read as raw bytes, README "Descriptors"). [numthreads(1024, 1, 1)], wave-size parameterized via
++// WaveGetLaneCount() (no [WaveSize(32)] attribute).
+ //
 -// The threads are numbered as the translation numbers them: dword 928 counts the host waves as they come, a
 -// barrier, and each host wave's lanes are console threads first..first + 31. The console's counts are over
 -// its wave of 64: here each host wave counts its own 32 lanes (WaveActiveCountBits, and WavePrefixCountBits
@@ -51,13 +193,15 @@ index 0c222f0eb..22eb82862 100644
 -// lower host wave if it has one, writes the sum.
 -//
 -// What the translation had and this file does not:
--// - its meetings: the barriers around each of thread 0's clears (0x2ac-0xf24) and each pass of its sums
--//   (0xfe8-0x1024), and the exchanges of the two host waves of a console wave in each pass of the counts
++// What the translation had and this file does not (inherited from `main`'s listing breakdown):
+ // - its meetings: the barriers around each of thread 0's clears (0x2ac-0xf24) and each pass of its sums
+ //   (0xfe8-0x1024), and the exchanges of the two host waves of a console wave in each pass of the counts
 -//   (0xf3c-0xfb4). The clears and the sums are thread 0's alone, at dwords no other lane reads or writes until
 -//   the barrier after them (0xf34, 0x105c), which stays. The counts' exchange needs one meeting for all
 -//   classes, the barrier 0xf34 (above).
--// - its whole-group tests (WaveActiveAnyTrue and the exchange of the host waves' flags) for the console's
--//   skips: each lane's own branch. 0xfc (the load) and 0x1090 (a class's store): no operation across lanes
++//   (0xf3c-0xfb4). Here, `xch[18][129]` fuses the counts and prefix sums across 3 group-shared barriers.
+ // - its whole-group tests (WaveActiveAnyTrue and the exchange of the host waves' flags) for the console's
+ //   skips: each lane's own branch. 0xfc (the load) and 0x1090 (a class's store): no operation across lanes
 -//   between the branch and its target. 0x28c and 0xfc4: thread 0 alone runs the code they skip. 0x134 (a
 -//   console wave with no live lane ends; in the translation both its host waves return): here its threads go
 -//   on to the barriers but are not live, and every operation of the code after 0x134 that crosses lanes takes
@@ -67,18 +211,29 @@ index 0c222f0eb..22eb82862 100644
 -// - the first-lane read of the reciprocal (0x68): the lane's own value, made from s10 alone (0x44-0x64). The
 -//   first-lane read and the read of the first live lane in the sums (0x1014): the lane's own value; thread 0
 -//   alone runs there.
--// - the guard of 4,096 passes on each loop. The loops' own stops: the counts at 25 classes (0xfb0
--//   s_cmp_eq_u32 s5, 25), the sums at 16 waves (0xffc s_cmp_gt_u32 s10, 15) and 25 classes (0x1034), the
++//   between the branch and its target. 0x28c and 0xfc4: thread 0 alone ran the code they skip on the console.
++//   0x134 (a console wave with no live lane ends; in the translation both its host waves return): here its
++//   threads go on to the barriers but are not live, and every operation after 0x134 that crosses lanes
++//   masks with `live` (via sentinel `k0/k1 = 255u`), so non-live threads add nothing, as lanes out of EXEC
++//   add nothing on the console.
++// - the first-lane read of the reciprocal (0x68; made from s10 alone at 0x44-0x64) and first-lane /
++//   first-live-lane reads in the sums (0x1014): each lane computes from s10, and prefix sums run per class.
+ // - the guard of 4,096 passes on each loop. The loops' own stops: the counts at 25 classes (0xfb0
+ //   s_cmp_eq_u32 s5, 25), the sums at 16 waves (0xffc s_cmp_gt_u32 s10, 15) and 25 classes (0x1034), the
 -//   stores at 25 classes (0x1108); the loops over classes are unrolled.
--// - each slot read from its list at every use: read once, where the console loads the descriptor (table 1
--//   +0x60 0x2c, table 0 +0x780 0x38, table 1 +0x0 0x80, table 1 +0x40 0xfc8, table 1 +0x20 0x1060), and the
--//   shifts with them; table 0 +0x780 is one handle for the load (0x124) and the stores (0x10f4), as the
--//   console's one descriptor s[12:15].
++//   stores at 25 classes (0x1108); the reachable 18 classes are unrolled statically.
+ // - each slot read from its list at every use: read once, where the console loads the descriptor (table 1
+ //   +0x60 0x2c, table 0 +0x780 0x38, table 1 +0x0 0x80, table 1 +0x40 0xfc8, table 1 +0x20 0x1060), and the
+ //   shifts with them; table 0 +0x780 is one handle for the load (0x124) and the stores (0x10f4), as the
+ //   console's one descriptor s[12:15].
 -// - thread 0's clears and sums done by thread 0: by thread t the clear of dword t (t < 800) and the sums of
 -//   class t (t < 25), each under thread 0's test, which every thread makes for itself (gid = s6 << 10 through
 -//   the same division, compares and count). Each class's sums touch only its own dwords (c * 32 + w for w up
 -//   to 15, 800 + c); the dwords and their values are the console's.
--// - the barriers' order of all memory (AllMemoryBarrierWithGroupSync): each orders group-shared memory alone.
++// - thread 0's clears and sums done by thread 0: here no 800-dword clear is needed because each wave writes
++//   its own `xch[k][host_wave]` entries, and 18 threads (one per reachable class) compute each class's
++//   prefix sum and hoisted `first_c + group_base` independently.
+ // - the barriers' order of all memory (AllMemoryBarrierWithGroupSync): each orders group-shared memory alone.
 -//   Every buffer read before a barrier has its value used before it (the word in the mask and the counts'
 -//   exchange, the first elements in dwords 800-824), and every buffer write follows the last barrier.
 -// - bounds: the read of a table's list, none; the shift's index into t253, min 2097151
@@ -91,10 +246,39 @@ index 0c222f0eb..22eb82862 100644
 -// - the legacy multiply's test for a zero operand in the division (0x5c): the plain product. Its operands are
 -//   the literal 0x4f7ffffe and 1 / float(s10), which is never zero (float(s10) is finite), so the test never
 -//   gave its +0.
--//
++//   Every buffer read before a barrier has its value used before it, and every buffer write follows the last
++//   barrier.
++// - bounds: the read of a table's list, none; the shift's index into t253, min MAX_BIAS_IDX (2097151) alone;
++//   table 1 +0x0's offsets, none: the console's are the literal 0x44 and 0x48 (0xa4); table 1 +0x20's, none:
++//   8 c with c up to 24 (0x1108) and the shift at most 12.
++// Bounds kept: a slot from a list, min NULL_SLOT (via view_heap_layout.hlsli for 1M and 2M builds); the
++// constant view's offset, min MAX_BYTE (2147483584); table 1 +0x40's offset, 100 * group + 4 * c (group not
++// bounded in the listing), the wrap test and min MAX_BYTE; the typed buffer's elements, 2 * count + gid and
++// the scatter index at 0x10ec (count and the dwords of table 1 +0x20 and +0x40 not bounded in the listing),
++// min MAX_ELEMENT (134217727).
++// - the legacy multiply's test for a zero operand in the division (0x5c): replaced together with the
++//   reciprocal division (0x50-0xc4) by guarded 32-bit unsigned division below.
+ //
 -// Kept from the translation, as it has them: its numbering of the threads (above); the division as the console
 -// makes it (0x50-0xc4); `precise` on the float operations.
--//
++// Changes over the previous `main` replacement:
++//   1. Parameterizes wave math via `WaveGetLaneCount()` instead of `[WaveSize(32)]`:
++//      - Removes `[WaveSize(32)]` and hardcoded 32-lane arithmetic (`nwaves = min(1024u / wsize, 128u)`,
++//        `xch[18][129]` sized for any wave width >= 8 with +1 stride padding against LDS bank conflicts).
++//      - Runtime gate: until hardware validation passes on AMD Wave64 and at least one additional
++//        wave-size implementation, `shader_replace.rs` enables this replacement by default only on discrete
++//        NVIDIA Wave32 hosts (`is_discrete_nvidia && host_uses_wave32`; runtime evidence so far
++//        is Linux/Proton RTX 5090 only). Other hosts fall back to the translator unless opted in
++//        with `LARP_B8F3F797_REPLACE=1`.
++//   2. Replaces `uint64_t` reciprocal division (0x50-0xc4, which required optional `Int64ShaderOps`)
++//      with exact 32-bit unsigned division guarded by `width != 0u`.
++//   3. Fuses the console-wave merge and 16-wave prefix sum into a single per-host-wave exclusive
++//      prefix sum directly over `xch[18][129]`, cutting GroupMemoryBarrierWithGroupSync from 4 to 3
++//      and eliminating `lds[929]` (TGSM = 9,292 B, safe down to Wave8).
++//   4. Counts only the 18 reachable classes with scalar ranks `below0` / `below1` (sentinel `255u`
++//      keeps wave ballot/prefix ops in uniform CFG) and guards per-class base loading with
++//      `class_total != 0u` while hoisting `first_c + group_base` once per non-empty class.
+ //
 -// Not established:
 -// - The numbering of the threads: the conversion rules let it go for a group of one console wave; this group is 16, and
 -//   whether the host's lanes of a wave are always 32 consecutive threads of the group is not shown here.
@@ -107,34 +291,29 @@ index 0c222f0eb..22eb82862 100644
 -//   conversion of +inf.
 -// - The typed buffer is read and written as the translation types it, RWBuffer<float4>, the word as the bits
 -//   of x: that the bits reach the texel unchanged rests on the format of the host's view.
--// - The strides of table 1 +0x40 and +0x20 (100, 8) are the translation's, not read in the listing (they are
--//   the console descriptors').
--// - The bounds kept above, for want of a bound in the listing.
-+// Improvements over the existing replacement:
-+//   1. Wave-size portable across Wave8 / Wave16 / Wave32 / Wave64 / Wave128:
-+//      - Removes `[WaveSize(32)]` and hardcoded 32-lane arithmetic; queries `WaveGetLaneCount()`
-+//        dynamically (`nwaves = min(1024u / wsize, 128u)`, `xch[18][129]` supports all D3D12
-+//        hardware wave sizes >= 8 including Intel SIMD8 with +1 stride padding against 32/64/128-way
-+//        LDS bank conflicts).
-+//      - Preserves vendor-safe wave numbering via `InterlockedAdd(wave_ctr, 1u, wave_idx)` so no
-+//        assumption is made about `SV_GroupIndex` <-> wave-lane mapping.
-+//   2. Removes `uint64_t` reciprocal division (eliminates the optional `Int64ShaderOps` DXIL
-+//      capability requirement) in favor of exact 32-bit unsigned division guarded by `width != 0u`.
-+//   3. Fuses the console-wave merge (`writer` pass) and 16-wave prefix sum into a single
-+//      per-host-wave exclusive prefix sum directly over `xch[18][129]`:
-+//      - Cuts GroupMemoryBarrierWithGroupSync count from 4 to 3.
-+//      - Eliminates `lds[929]` (0 800-dword clear, 0 `writer` pass; TGSM = 9,292 B, well within
-+//        the 32 KB D3D12 limit while remaining safe down to Wave8).
-+//   4. Exploits exact class reachability: each active thread produces at most 2 disjoint classes:
-+//      c0 in {0..6, 9..15} (14 classes) and optional c1 in {18..21} (4 classes); classes
-+//      {7, 8, 16, 17, 22, 23, 24} are statically unreachable.
-+//      - Replaces `uint below[25]` with 2 scalar ranks `below0` / `below1`.
-+//      - Counts only the 18 reachable classes (-28% wave ballot/prefix work).
-+//   5. Guards per-class base loading with `class_total != 0u` (fixes the `live0 == false` edge
-+//      case where a non-live thread 0 skipped prefix sums while later threads scattered, and
-+//      skips global `bv`/`fv` loads for empty classes) and hoists `first_c + group_base` once
-+//      per non-empty class instead of per active thread.
-+//   6. Uses `view_heap_layout.hlsli` for 1M and 2M descriptor-heap builds.
++// Not established (load-bearing assumptions & intentional divergences):
++// - Thread numbering and wave arrival order: `t = (host_wave * wsize + lane) & 1023u` assigns each host
++//   wave a contiguous slice of `wsize` console threads in `InterlockedAdd(wave_ctr, 1u, wave_idx)` arrival
++//   order (matching the translation's wave-counter numbering, generalized from 32 to `wsize`). This assumes
++//   each host wave's lanes correspond to a contiguous slice of the group's 1024 threads and only preserves
++//   relative tile ordering within each host wave, while inter-wave order depends on wave arrival order.
++// - Thread 0 / `live0 == false`: the console cleared and summed only when thread 0 was live (0x28c, 0xfc4);
++//   when thread 0 was not live while a later thread was (possible only if thread 0 failed the x edge test while
++//   a later row wrapped to x = 0), the console left dwords 0-824 uninitialized/raw. This replacement instead
++//   gates each class's prefix sum and base loads on `class_total != 0u`, so live threads in any class still
++//   get well-defined prefix sums and base offsets (and empty classes skip global `bv`/`fv` loads).
++// - `width == 0` divergence from `main`'s previous host replacement: the console's `v_rcp_iflag_f32` (0x58)
++//   + corrections (0x98-0xc4) produced exact quotient/remainder for `s10 != 0`; for `s10 == 0`, the previous
++//   `main` host replacement (and the translation) evaluated `1.0 / 0.0` and passed `+inf` through host `uint`
++//   conversion (implementation-defined on the host, rather than an established console behavior). Here, the
++//   32-bit integer division path explicitly forces `live = false` when `width == 0u` to avoid divide-by-zero
++//   UB; for all valid screen resolutions (`width = ceil(screen_w / 16) > 0`), the 32-bit unsigned division is
++//   bit-exact with the console's quotient and remainder.
++// - The typed buffer is read and written as the translation types it, `RWBuffer<float4>`, the word as the bits
++//   of `.x`: that the bits reach the texel unchanged rests on the format of the host's view.
+ // - The strides of table 1 +0x40 and +0x20 (100, 8) are the translation's, not read in the listing (they are
+ //   the console descriptors').
+ // - The bounds kept above, for want of a bound in the listing.
  
  #include "view_heap_layout.hlsli"
  
@@ -198,7 +377,8 @@ index 0c222f0eb..22eb82862 100644
      uint table0 = u.x;
      uint table1 = u.y;
 -    uint group = group_id.x + u.z;              // s6
--
++    uint group  = group_id.x + u.z;
+ 
 -    // The translation's numbering of the console's threads: host wave by host wave, in the order they come.
 -    lds[928u] = 0u;
 -    GroupMemoryBarrierWithGroupSync();
@@ -209,18 +389,13 @@ index 0c222f0eb..22eb82862 100644
 -    uint host_wave = t >> 5u;                   // 0..31
 -    uint w = t >> 6u;                           // the console wave, 0..15 (0xf38)
 -    bool upper = (host_wave & 1u) != 0u;        // the console wave's lanes 32..63
--
--    uint gid = (group << 10u) + t;              // 0x24
--
--    // 0x2c-0x44: table 1 +0x60, constants: s8 = .x, s9 = .y (the count), s10 = .z (tiles in a row).
-+    uint group  = group_id.x + u.z;
-+
 +    // Vendor-safe dynamic host-wave numbering (zero assumption on SV_GroupIndex wave layout
 +    // or fixed wave width; supports Wave8/16/32/64/128).
 +    if (gidx == 0u)
 +        wave_ctr = 0u;
 +    GroupMemoryBarrierWithGroupSync(); // Barrier #1
-+
+ 
+-    uint gid = (group << 10u) + t;              // 0x24
 +    uint lane   = WaveGetLaneIndex();
 +    uint wsize  = WaveGetLaneCount();
 +    uint nwaves = min(1024u / wsize, 128u);
@@ -230,7 +405,8 @@ index 0c222f0eb..22eb82862 100644
 +    uint host_wave = min(WaveReadLaneFirst(wave_idx), 127u); // 0 .. nwaves - 1
 +    uint t         = (host_wave * wsize + lane) & 1023u;
 +    uint gid       = (group << 10u) + t;
-+
+ 
+-    // 0x2c-0x44: table 1 +0x60, constants: s8 = .x, s9 = .y (the count), s10 = .z (tiles in a row).
 +    // Table 1 +0x60 (CBV): k.x = flags, k.y = count, k.z = width
      uint ce = list_word(table1, 96u);
      bool ce_heap = (ce >> 31u) != 0u;
@@ -267,6 +443,8 @@ index 0c222f0eb..22eb82862 100644
 -    // 0xfc-0x130: a thread inside both and below the count reads its word, element 2 s9 + gid of table 0
 -    // +0x780's typed buffer; it alone is live after 0x130 (the others are never in EXEC again).
 -    bool live = false;
++    // Intentional divergence from `main` for width == 0 (see header "Not established"):
++    // forcing `live = false` avoids divide-by-zero / implementation-defined `+inf`->`uint` conversion.
 +    bool live = (width != 0u) && (edge.x > float(x << 4u)) && (edge.y > float(y << 4u)) && (gid < count);
      uint word = 0u;
 -    if (in_x && in_y && gid < count)
@@ -275,13 +453,13 @@ index 0c222f0eb..22eb82862 100644
          word = asuint(words[min((count << 1u) + gid, MAX_ELEMENT)].x);
 -        live = true;
 -    }
--
+ 
 -    // Thread 0's test (0xfc-0x130 for gid = s6 << 10), which every thread makes for itself: thread 0 alone
 -    // clears the counts (0x28c-0xf2c) and makes their sums (0xfc0-0x1050), and only when it is live.
 -    uint x0, y0;
 -    divide(group << 10u, width, y0, x0);
 -    bool live0 = edge_x > float(x0 << 4u) && edge_y > float(y0 << 4u) && (group << 10u) < count;
- 
+-
 -    // 0x138-0x280: its classes, at most two, as a mask.
 -    uint mask = 0u;
 -    if (live && (word & 1u) != 0u)

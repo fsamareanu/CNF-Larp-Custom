@@ -81,7 +81,8 @@ $prNumbers = @(
 # Measured performance candidates, appended after the original stack.
 $historicalPerformancePrs = @(1964, 1965, 1966, 1926, 1874, 1983, 1959)
 $previousPerformancePrs = @(1025, 759, 2264)
-$newPerformancePrs = $previousPerformancePrs + @(2016)
+$preDecember8PerformancePrs = $previousPerformancePrs + @(2016)
+$newPerformancePrs = $preDecember8PerformancePrs + @(2811)
 $performancePrs = $historicalPerformancePrs + $newPerformancePrs
 
 # Load reviewed conflict rules separately from the build orchestration.
@@ -189,6 +190,10 @@ function Resolve-KnownPrMerge {
         return (Resolve-LarpTranslationCacheMerge @(Invoke-Checked git @('diff', '--name-only', '--diff-filter=U')))
     }
 
+    if ($PrNumber -eq 2811) {
+        return (Resolve-LarpNvidiaUserDataMerge)
+    }
+
     if ($PrNumber -eq 996) {
         $path = 'crates/larp-gpu/src/pipeline/make.rs'
         $conflicts = @(Invoke-Checked git @('diff', '--name-only', '--diff-filter=U'))
@@ -226,7 +231,22 @@ function Resolve-KnownPrMerge {
             "100644 feba23b0713070b91c88346234ee2d42e6b9fb6b 2`tcrates/larp-gpu/src/lib.rs"
             "100644 31b3d02640462b8546a71c48a5749e726d8b93cb 3`tcrates/larp-gpu/src/lib.rs"
         )
-        $isUpdated = ($actual -join "`n") -ceq (($exports + $updated) -join "`n")
+        $current = @'
+100644 3ddd490a269f07210db71e6b820b7c36708e0b7a 1	crates/larp-gpu/src/lib.rs
+100644 4d7d0953c60407e6d636885d0c9d76b5cc754747 2	crates/larp-gpu/src/lib.rs
+100644 1d6154eeac3ea204ae666d3a59730ee93aab748b 3	crates/larp-gpu/src/lib.rs
+100644 89c0405775e711be56dca7158071cc27d92e0bbc 1	crates/larp-gpu/src/shader_cache.rs
+100644 82ccebe4316fc71b0b54198e9411d94ebb24a4a9 2	crates/larp-gpu/src/shader_cache.rs
+100644 84b39e403c639c2178625c8bf3d12d2c36d79317 3	crates/larp-gpu/src/shader_cache.rs
+100644 1f1323b82605c6c81d20583b36a1764a84bf003b 1	crates/larp-shader/src/emit/lower.rs
+100644 f3f61deefc83de7239e1a9ccba461a82e7076988 2	crates/larp-shader/src/emit/lower.rs
+100644 e3ae2f10be02f7c98d576e7ab658b337609e2b59 3	crates/larp-shader/src/emit/lower.rs
+100644 da9dcd2ea425a40228c133e87298caa23de69472 1	crates/larp-shader/src/emit/mod.rs
+100644 6c070bf4e447b5a25c6d7809eb1c59fe50ce9a47 2	crates/larp-shader/src/emit/mod.rs
+100644 dac433dcff4e46440c5540e41a0787393bf622f3 3	crates/larp-shader/src/emit/mod.rs
+'@ -replace "`r`n", "`n"
+        $isCurrent = ($actual -join "`n") -ceq $current
+        $isUpdated = $isCurrent -or ($actual -join "`n") -ceq (($exports + $updated) -join "`n")
         if (-not $isUpdated -and ($actual -join "`n") -cne $legacy) { return $false }
         $paths = @($actual | ForEach-Object { ($_ -split "`t", 2)[1] } | Select-Object -Unique)
         foreach ($path in $paths) {
@@ -239,7 +259,11 @@ function Resolve-KnownPrMerge {
             if ($path.EndsWith('/lib.rs')) {
                 $replacement = $incoming.Replace('on_alt_enter, on_every_report', 'on_alt_enter, on_background_thread, on_every_report')
             } elseif ($path.EndsWith('/mod.rs')) {
-                $replacement = $ours.Replace('pub use lower::{', 'pub use lower::{host_native16, ').Replace('set_host_min_wave};', 'set_host_min_wave, set_host_native16};')
+                $replacement = if ($isCurrent) {
+                    $ours.Replace('pub use lower::{', 'pub use lower::{host_native16, set_host_native16, ')
+                } else {
+                    $ours.Replace('pub use lower::{', 'pub use lower::{host_native16, ').Replace('set_host_min_wave};', 'set_host_min_wave, set_host_native16};')
+                }
             } elseif ($path.EndsWith('/lower.rs')) {
                 # Git factors out the final brace shared by the pin-test module
                 # and native16 test helper. Close the first item before joining.
@@ -278,7 +302,41 @@ function Resolve-KnownPrMerge {
             -PatchPath (Join-Path $PSScriptRoot 'ports\larpcity-larp-PR1874-upstream-2233.patch')
     }
 
-    # PR 1966: independent shader regression tests share an attribute and closing brace.
+    # Independent shader regression tests can share an attribute and closing brace.
+    if ($PrNumber -in @(1964, 1966)) {
+        $path = 'crates/larp-gpu/src/shader_replace.rs'
+        $paths = @(Invoke-Checked git @('diff', '--name-only', '--diff-filter=U'))
+        if ($paths.Count -eq 1 -and $paths[0] -ceq $path) {
+            $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($path)
+            $text = [IO.File]::ReadAllText($full).Replace("`r`n", "`n")
+            if ($PrNumber -eq 1966) {
+                $combined = Merge-LarpShaderReplacementPolicies $text
+                if ($combined) {
+                    [IO.File]::WriteAllText($full, $combined, [Text.UTF8Encoding]::new($false))
+                    Invoke-Checked git @('add','--',$path) | Out-Host
+                    Assert-LarpMergeResolved
+                    Write-Host 'Resolved PR #1966: preserve both replacement-selection branches and their regression tests.'
+                    return $true
+                }
+            }
+            $blocks = @(Get-LarpConflictBlocks $text)
+            $testName = if ($PrNumber -eq 1964) { 'b8f3f797_replace_policy_gates_to_verified_wave32_nvidia_by_default' } else { 'voxel_foliage_policy_gates_to_discrete_nvidia_with_env_overrides' }
+            if ($blocks.Count -eq 1 -and
+                $blocks[0].Groups[1].Value -cmatch '^    fn (screen_probes_barriers_quad_grad_decal_nans_and_structure_guards_stay_intact|wave_reduction_guards_and_single_thread_tile_writes_stay_intact|b8f3f797_replace_policy_gates_to_verified_wave32_nvidia_by_default)\(\) \{' -and
+                $blocks[0].Groups[2].Value.StartsWith("    fn $testName() {")) {
+                $fixed = Join-LarpReviewedRustTests $text '#\[test\]\s*\z' '^    }\n}(?:\n|\z)' "    }`n`n    #[test]`n"
+                if ($fixed) {
+                    [IO.File]::WriteAllText($full, $fixed, [Text.UTF8Encoding]::new($false))
+                    Invoke-Checked git @('add','--',$path) | Out-Host
+                    Assert-LarpMergeResolved
+                    Write-Host "Resolved PR #$PrNumber by retaining both independent shader regression tests."
+                    return $true
+                }
+            }
+        }
+    }
+
+    # Older #1966 checkpoints retain their reviewed preimage fast path.
     if ($PrNumber -eq 1966) {
         $path1966 = 'crates/larp-gpu/src/shader_replace.rs'
         $entries1966 = @(Invoke-Checked git @('ls-files', '--unmerged'))
@@ -949,7 +1007,7 @@ function Add-LarpSource {
 }
 
 function Invoke-LarpMaintenanceSourceUpdates {
-    param([string[]]$GitIdentity, [string]$MigrationRoot)
+    param([string[]]$GitIdentity, [string]$MigrationRoot, $Audit)
     Enter-LarpBuildStage 'Refresh runtime environment and overlay test helpers'
     $source = 'crates/larp-gpu/src/overlay/painted.rs'
     $tests = Get-Content -LiteralPath $source -Raw
@@ -973,8 +1031,21 @@ function Invoke-LarpMaintenanceSourceUpdates {
     $heading = '## Custom runtime environment variables'
     $reference = ([IO.File]::ReadAllText((Join-Path $MigrationRoot 'Environment-Variables.md')) -replace '\r\n', "`n").TrimEnd()
     $appendix = $reference.Replace('# Custom runtime environment variables', $heading)
+    if (@($Audit.integrations | Where-Object { $_.id -ceq 'upstream-pr-1959' -and $_.action -ceq 'remove-approved' }).Count) {
+        $appendix = $appendix -creplace '(?m)^\| `LARP_(ASYNC_SUBMIT|EARLY_COPY_FLUSH)`[^\n]*\n', ''
+    }
+    if ('fork-ccc884247e53dfd8da05744179a3b740f9712802' -cin $Audit.integrations.id) {
+        $runtime = [IO.File]::ReadAllText((Join-Path $MigrationRoot 'Runtime-Configuration.md')).Replace("`r`n", "`n")
+        $newControls = [regex]::Match($runtime, '(?ms)^## DILIH 1\.2\.4 and NVIDIA shader controls\n.*?(?=^## |\z)')
+        if (-not $newControls.Success) { throw 'Missing DILIH 1.2.4 runtime documentation.' }
+        $appendix += "`n`n" + $newControls.Value.TrimEnd()
+    }
     $current = (Get-Content -LiteralPath $doc -Raw).Replace("`r`n","`n")
-    if (-not $current.Contains($heading)) { Add-LarpSource $doc $appendix }
+    if (-not $current.Contains($heading)) {
+        $fullDoc = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($doc)
+        [IO.File]::WriteAllText($fullDoc, ($current.TrimEnd("`n") + "`n`n" + $appendix + "`n"), [Text.UTF8Encoding]::new($false))
+        Invoke-Checked git @('add','--',$doc) | Out-Host
+    }
     elseif (-not $current.Contains($appendix)) { throw 'Existing custom runtime environment appendix requires review.' }
     if (Invoke-Checked git @('diff','--cached','--name-only')) {
         Assert-LarpMergeResolved
@@ -1122,13 +1193,13 @@ pub(crate) fn key_hex() -> String {
 }
 '@
     # Offline workers synchronously persist their blobs, serialized at the file writer.
-    # Do NOT weaken the gameplay writer's 64 MiB budget or its nonblocking behavior.
+    # Preserve the gameplay writer selected by the audit. Offline writes are
+    # serialized separately for both historical and current source stacks.
     $blobs = 'crates/larp-gpu/src/pipeline/blobs.rs'
-    $old = @'
-fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
-    keep_with_sender(store, BudgetRef::Static(&WRITER_BUDGET), writer(), name, blob, replace);
-}
-'@
+    $blobSource = Get-Content -LiteralPath $blobs -Raw
+    $budgetedWriter = $blobSource.Contains('keep_with_sender(store, BudgetRef::Static(&WRITER_BUDGET), writer(), name, blob, replace);')
+    if (-not $budgetedWriter -and -not $blobSource.Contains('if !send(Job::Entry {')) { throw 'Unexpected pipeline blob writer API.' }
+    $old = 'fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {'
     $new = @'
 fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
     if PRECOMPILE.load(Relaxed) {
@@ -1138,11 +1209,9 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
             return;
         }
     }
-    keep_with_sender(store, BudgetRef::Static(&WRITER_BUDGET), writer(), name, blob, replace);
-}
 '@
     Edit-LarpSource $blobs $old $new
-    Add-LarpSource $blobs @'
+    $precompileHelpers = @'
 static PRECOMPILE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static PRECOMPILE_WRITER: Mutex<()> = Mutex::new(());
 
@@ -1151,7 +1220,7 @@ pub(super) fn precompile_mode(on: bool) { PRECOMPILE.store(on, Relaxed); }
 pub(super) fn precompile_folder() -> Option<PathBuf> { store()?.entries.clone() }
 
 pub(super) fn precompile_failures() -> u64 {
-    COUNTS.write_failed.load(Relaxed) + COUNTS.blob_failed.load(Relaxed) + COUNTS.dropped.load(Relaxed)
+    COUNTS.write_failed.load(Relaxed) + COUNTS.blob_failed.load(Relaxed)COUNT_DROPPED
 }
 
 pub(super) fn precompile_flush(limit: Duration) -> bool {
@@ -1162,6 +1231,8 @@ pub(super) fn precompile_flush(limit: Duration) -> bool {
     COUNTS.queue.load(Relaxed) == 0
 }
 '@
+    $droppedFailures = if ($budgetedWriter) { ' + COUNTS.dropped.load(Relaxed)' } else { '' }
+    Add-LarpSource $blobs $precompileHelpers.Replace('COUNT_DROPPED', $droppedFailures)
     $modules = @{
         'apps/larp/src/precompile.rs' = 'larp-precompile-app.rs'
         'crates/larp-gpu/src/pipeline/precompile.rs' = 'larp-precompile-gpu.rs'
@@ -1423,10 +1494,11 @@ try {
         $reviewedExtraForkPrs = @{ 197 = 'f61a37457a3fa3777116da026d520c2f98a3f360'; 108 = 'd5c3a192b7ebe4310fbd692a92304dd2d1267daa' }
         $extraForkPrs = @{}
         $historicalExtraForkCommits = @('c1b903f36dedec2bd14ef5f8d8454bbbc4148a52', '96212805248c2b83531fc4c0b1dab54c24e73082')
-        $extraForkCommits = $historicalExtraForkCommits + @($larpDilih123Groups | ForEach-Object commits)
+        $preDecember8ExtraForkCommits = $historicalExtraForkCommits + @($larpDilih123Groups | ForEach-Object commits)
+        $extraForkCommits = $preDecember8ExtraForkCommits + @($larpDilih124Groups | ForEach-Object commits)
         $presentWait = '3b4136473fefc56d970925933cd05fd0143bcad8'
         if ($Resume) {
-            $attempt = Read-LarpBuildAttempt -Path $attemptFile -PrNumbers ($prNumbers + $performancePrs) -HistoricalPrNumbers ($prNumbers + $historicalPerformancePrs) -PreviousPrNumbers ($prNumbers + $historicalPerformancePrs + $previousPerformancePrs) -DilihCommits $dilihCommits -ExtraForkPrs $reviewedExtraForkPrs -ExtraForkCommits $extraForkCommits -HistoricalExtraForkCommits $historicalExtraForkCommits -ApprovedPresentWait $presentWait
+            $attempt = Read-LarpBuildAttempt -Path $attemptFile -PrNumbers ($prNumbers + $performancePrs) -HistoricalPrNumbers ($prNumbers + $historicalPerformancePrs) -PreviousPrNumbers ($prNumbers + $historicalPerformancePrs + $previousPerformancePrs) -PreDecember8PrNumbers ($prNumbers + $historicalPerformancePrs + $preDecember8PerformancePrs) -DilihCommits $dilihCommits -ExtraForkPrs $reviewedExtraForkPrs -ExtraForkCommits $extraForkCommits -HistoricalExtraForkCommits $historicalExtraForkCommits -PreDecember8ExtraForkCommits $preDecember8ExtraForkCommits -ApprovedPresentWait $presentWait
             $extraForkCommits = @($attempt.extra)
             $performancePrs = @($attempt.prs.number | Where-Object { $_ -notin $prNumbers })
             foreach ($pr in $attempt.fork_prs) { $extraForkPrs[[int]$pr.number] = $pr.commit }
@@ -1544,6 +1616,14 @@ try {
             # Git for Windows may check out patch archives as CRLF. Git apply
             # expects LF patch records, irrespective of the checkout settings.
             $rrText = [IO.File]::ReadAllText($rrPatchPath).Replace("`r`n", "`n")
+            $fgSource = Get-Content -LiteralPath 'crates/larp-gpu/src/dlssfg.rs' -Raw
+            if ($fgSource -cmatch '(?s)fn seed_inputs_for_test\(\) -> TestInputsGuard \{(?:(?!\n\}).)*pending\.push\(\(0x1234, inputs\(&copies\)\)\);(?:(?!\n\}).)*\*held\(&SUBMITTED\) = Some\(inputs\(&copies\)\);\s*\*held\(&COPIES\) = Some\(copies\);') {
+                # The refreshed #1558 test fixture finishes both borrows before moving copies.
+                $oldSeedHunk = [regex]'(?m)^@@[^\n]* fn seed_inputs_for_test\(\) -> TestInputsGuard \{\n(?:[ +\-][^\n]*\n)*?-    \*held\(&COPIES\) = Some\(copies\);\n\+    \*held\(&COPIES\) = Some\(copies\.clone\(\)\);\n(?: [^\n]*\n)*'
+                if ($oldSeedHunk.Matches($rrText).Count -ne 1) { throw 'Unexpected RR test fixture hunk.' }
+                $rrText = $oldSeedHunk.Replace($rrText, '', 1)
+                Write-Host 'DLSS RR: retain #1558 test fixture borrowing before ownership transfer.'
+            }
             [IO.File]::WriteAllText($rrTempPatch, $rrText, [Text.UTF8Encoding]::new($false))
             # The archived RR port includes full preimage blob IDs. Try an exact
             # application first, then a real three-way merge with the current PR stack.
@@ -1740,7 +1820,8 @@ fn submit(queue: &GuestObject, list: &GuestObject) {
 }
 '@
         $waitTest = (Get-Content -LiteralPath $waitTestPath -Raw).Replace("`r`n", "`n")
-        if (-not $waitTest.Contains($newWaitTest.Replace("`r`n", "`n"))) {
+        $hasAsyncSubmit = Select-String -LiteralPath 'crates/larp-gpu/src/queue.rs' -SimpleMatch 'fn flush_async_if_external(' -Quiet
+        if ($hasAsyncSubmit -and -not $waitTest.Contains($newWaitTest.Replace("`r`n", "`n"))) {
             try {
                 Edit-LarpSource $waitTestPath $oldWaitTest $newWaitTest
                 Assert-LarpMergeResolved
@@ -1751,8 +1832,9 @@ fn submit(queue: &GuestObject, list: &GuestObject) {
             }
         }
 
-        Invoke-LarpMaintenanceSourceUpdates -GitIdentity $gitIdentity -MigrationRoot $PSScriptRoot
-        Invoke-LarpDilih123Ports -Pinned $attempt.extra -Audit $audit -GitIdentity $gitIdentity -MigrationRoot $PSScriptRoot
+        Invoke-LarpMaintenanceSourceUpdates -GitIdentity $gitIdentity -MigrationRoot $PSScriptRoot -Audit $audit
+        Invoke-LarpDilihReleasePorts -Pinned $attempt.extra -Audit $audit -GitIdentity $gitIdentity -MigrationRoot $PSScriptRoot -Release '1.2.3' -Groups $larpDilih123Groups
+        Invoke-LarpDilihReleasePorts -Pinned $attempt.extra -Audit $audit -GitIdentity $gitIdentity -MigrationRoot $PSScriptRoot -Release '1.2.4' -Groups $larpDilih124Groups
         Invoke-LarpPinnedPipelineCompatibility -GitIdentity $gitIdentity -MigrationRoot $PSScriptRoot
         if ($attempt.present_wait) {
             Enter-LarpBuildStage 'Integrate approved #433 present wait'

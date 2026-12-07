@@ -1,5 +1,7 @@
 #Requires -Version 5.1
 
+$larpApprovedIntegrationRemovals = @('upstream-pr-1413', 'upstream-pr-1959')
+
 function Get-LarpAuditInventory {
     param($Attempt)
     foreach ($pr in $Attempt.prs) { [ordered]@{ id = "upstream-pr-$($pr.number)"; number = $pr.number; repository = 'larpcity/larp'; head = $pr.commit } }
@@ -150,7 +152,10 @@ function Complete-LarpIntegrationAudit {
         foreach ($field in @('implementation','configuration','dependencies','regression_tests')) {
             if ([string]::IsNullOrWhiteSpace($decision.evidence.$field)) { throw "Missing $field evidence for $($entry.id)." }
         }
-        if ($decision.classification -cin @('UPSTREAMED','SUPERSEDED','PARTIALLY_UPSTREAMED')) {
+        if ($decision.approved_removal -and ($entry.id -cnotin $larpApprovedIntegrationRemovals -or $decision.classification -cne 'ACTIVE')) {
+            throw "No explicit removal approval for $($entry.id)."
+        }
+        if ($decision.approved_removal -or $decision.classification -cin @('UPSTREAMED','SUPERSEDED','PARTIALLY_UPSTREAMED')) {
             if (-not @($decision.upstream_paths | Where-Object { $_ }).Count -or
                 -not @($decision.required_tests | Where-Object { $_ }).Count) {
                 throw "Audited upstream source paths and exact regression test names are required for $($entry.id)."
@@ -170,7 +175,7 @@ function Complete-LarpIntegrationAudit {
         $entry.classification = $decision.classification
         Add-Member -InputObject $entry -NotePropertyName review -NotePropertyValue $decision.evidence -Force
         switch ($entry.classification) {
-            'ACTIVE' { $entry.action = 'retain' }
+            'ACTIVE' { $entry.action = if ($decision.approved_removal) { 'remove-approved' } else { 'retain' } }
             { $_ -cin @('UPSTREAMED','SUPERSEDED') } { $entry.action = 'retire' }
             'PARTIALLY_UPSTREAMED' {
                 if ($decision.port -cnotmatch '^ports/[a-zA-Z0-9][a-zA-Z0-9_.-]*\.patch$' -or
@@ -217,7 +222,9 @@ function Assert-LarpAuditInputs {
         if ($Audit.status -ne 'REVIEWED') { continue }
         $entry = $entries[0]
         $actions = @{ ACTIVE = 'retain'; UPSTREAMED = 'retire'; SUPERSEDED = 'retire'; PARTIALLY_UPSTREAMED = 'partial' }
-        if (-not $entry.classification -or $entry.action -cne $actions[$entry.classification]) {
+        $approvedRemoval = $entry.action -ceq 'remove-approved' -and $entry.classification -ceq 'ACTIVE' -and
+            $entry.id -cin $larpApprovedIntegrationRemovals
+        if (-not $approvedRemoval -and (-not $entry.classification -or $entry.action -cne $actions[$entry.classification])) {
             throw "Invalid reviewed classification or action for $($row.id)."
         }
         foreach ($field in @('implementation','configuration','dependencies','regression_tests')) {
@@ -238,6 +245,10 @@ function Test-LarpRetainIntegration {
     if ($entry[0].action -eq 'retain') { return $true }
     if ($entry[0].action -eq 'retire') {
         Write-Host "Retired $Id on reviewed upstream $($Audit.upstream)."
+        return $false
+    }
+    if ($entry[0].action -ceq 'remove-approved' -and $Id -cin $larpApprovedIntegrationRemovals) {
+        Write-Host "Omitted $Id by explicit user approval. The change remains distinct from upstream."
         return $false
     }
     if ($entry[0].action -ne 'partial') { throw "Invalid integration action for $Id." }

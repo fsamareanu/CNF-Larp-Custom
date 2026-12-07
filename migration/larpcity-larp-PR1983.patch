@@ -1,400 +1,8 @@
-diff --git a/apps/larp/src/subrender.rs b/apps/larp/src/subrender.rs
-index 8b6f913aa70a7029e48415c12867e0d9eb16e449..5aabeeab7867aafc102f88eedc44af3ef964ce62 100644
---- a/apps/larp/src/subrender.rs
-+++ b/apps/larp/src/subrender.rs
-@@ -103,27 +103,98 @@ impl Live {
-     }
- }
- 
-+/// Number of lock shards for the backing `TRACK` and `SHADOW_VIEWS` maps.
-+const SHARDS: usize = 64;
-+
-+/// Size of the per-thread direct-mapped cache for `track_cell` (power of two).
-+const TRACK_TLS_SIZE: usize = 2048;
-+/// Size of the per-thread direct-mapped cache for `shadow_view` (power of two).
-+const SHADOW_TLS_SIZE: usize = 512;
-+
-+#[inline(always)]
-+fn hash_usize(x: usize) -> usize {
-+    // Fibonacci / golden-ratio multiplicative mix folded from high bits so
-+    // power-of-two-spaced addresses (e.g. 1 KiB / 4 KiB apart) spread across
-+    // all shards and TLS slots instead of colliding in low bits.
-+    let h = (x >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15usize);
-+    h ^ (h >> 32) ^ (h >> 16)
-+}
-+
-+#[inline(always)]
-+fn hash_shadow_key(row: usize, thread: usize, index: usize) -> usize {
-+    let h = (hash_usize(row) ^ thread.wrapping_mul(0x517C_C1B7_2722_0A95usize))
-+        .wrapping_mul(0x9E37_79B9_7F4A_7C15usize)
-+        ^ index;
-+    h ^ (h >> 32) ^ (h >> 16)
-+}
-+
- /// The pointers a texture's state record would hold for the queue slots
- /// behind the build's five (two for each: `first_use_rec`, `worker_xrec`),
- /// by the record's address. A record's cells are never taken away: the
- /// title clears a record it allocates, and so are they then.
--static TRACK: std::sync::RwLock<Option<std::collections::HashMap<usize, &'static [std::sync::atomic::AtomicU64; 6]>>> = std::sync::RwLock::new(None);
-+///
-+/// Backed by 64 lock shards and fronted by a zero-lock, zero-atomic
-+/// `thread_local!` direct-mapped cache on each recording thread. Because the
-+/// leaked `&'static [AtomicU64; 6]` pointers are immortal and `track_made`
-+/// resets the atomics in place, cached pointers never become stale.
-+type TrackMap = std::collections::HashMap<usize, &'static [std::sync::atomic::AtomicU64; 6]>;
-+static TRACK: [std::sync::RwLock<Option<TrackMap>>; SHARDS] =
-+    [const { std::sync::RwLock::new(None) }; SHARDS];
-+
-+thread_local! {
-+    static TRACK_TLS: std::cell::UnsafeCell<Box<[(usize, Option<&'static [std::sync::atomic::AtomicU64; 6]>); TRACK_TLS_SIZE]>> =
-+        std::cell::UnsafeCell::new(vec![(0, None); TRACK_TLS_SIZE].into_boxed_slice().try_into().unwrap());
-+    static SHADOW_TLS: std::cell::UnsafeCell<Box<[((usize, usize, usize), usize); SHADOW_TLS_SIZE]>> =
-+        std::cell::UnsafeCell::new(vec![((0, 0, 0), 0); SHADOW_TLS_SIZE].into_boxed_slice().try_into().unwrap());
-+}
-+
-+#[cold]
-+fn track_cell_slow(entry: usize) -> &'static [std::sync::atomic::AtomicU64; 6] {
-+    let shard = &TRACK[hash_usize(entry) & (SHARDS - 1)];
-+    if let Some(cells) = shard
-+        .read()
-+        .unwrap_or_else(|e| e.into_inner())
-+        .as_ref()
-+        .and_then(|map| map.get(&entry).copied())
-+    {
-+        return cells;
-+    }
-+    let mut map = shard.write().unwrap_or_else(|e| e.into_inner());
-+    *map.get_or_insert_with(Default::default)
-+        .entry(entry)
-+        .or_insert_with(|| Box::leak(Box::new([const { std::sync::atomic::AtomicU64::new(0) }; 6])))
-+}
- 
- /// Where record `entry` keeps pointer `kind` (0, 1) of queue slot `slot`
- /// (5 to 7).
- extern "C" fn track_cell(entry: usize, slot: usize, kind: usize) -> *const std::sync::atomic::AtomicU64 {
-     let at = ((slot - BUILT) * 2 + kind).min(5);
--    if let Some(cells) = TRACK.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry)) {
--        return &cells[at];
--    }
--    let mut map = TRACK.write().unwrap_or_else(|e| e.into_inner());
--    let cells = *map.get_or_insert_with(Default::default).entry(entry).or_insert_with(|| Box::leak(Box::new([const { std::sync::atomic::AtomicU64::new(0) }; 6])));
-+    let idx = hash_usize(entry) & (TRACK_TLS_SIZE - 1);
-+    let cells = TRACK_TLS.with(|tls| {
-+        // SAFETY: thread-local, non-reentrant access within this function only.
-+        let table = unsafe { &mut *tls.get() };
-+        let slot_ref = &mut table[idx];
-+        if slot_ref.0 == entry
-+            && let Some(cells) = slot_ref.1
-+        {
-+            return cells;
-+        }
-+        let cells = track_cell_slow(entry);
-+        *slot_ref = (entry, Some(cells));
-+        cells
-+    });
-     &cells[at]
- }
- 
- /// After the title cleared a record it just allocated (`entry`).
- fn track_made(entry: usize, _: usize) {
--    if let Some(cells) = TRACK.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry)) {
-+    let shard = &TRACK[hash_usize(entry) & (SHARDS - 1)];
-+    if let Some(cells) = shard
-+        .read()
-+        .unwrap_or_else(|e| e.into_inner())
-+        .as_ref()
-+        .and_then(|map| map.get(&entry).copied())
-+    {
-         for cell in cells.iter() {
-             cell.store(0, Ordering::Relaxed);
-         }
-@@ -137,7 +208,26 @@ struct View([u8; 32]);
- 
- /// An added thread's views of the shadow maps' depth targets, by the row,
- /// the thread and the target.
--static SHADOW_VIEWS: std::sync::RwLock<Option<std::collections::HashMap<(usize, usize, usize), usize>>> = std::sync::RwLock::new(None);
-+type ShadowMap = std::collections::HashMap<(usize, usize, usize), usize>;
-+static SHADOW_VIEWS: [std::sync::RwLock<Option<ShadowMap>>; SHARDS] =
-+    [const { std::sync::RwLock::new(None) }; SHARDS];
-+
-+#[cold]
-+fn shadow_view_slow(key: (usize, usize, usize), hash: usize) -> usize {
-+    let shard = &SHADOW_VIEWS[hash & (SHARDS - 1)];
-+    if let Some(known) = shard
-+        .read()
-+        .unwrap_or_else(|e| e.into_inner())
-+        .as_ref()
-+        .and_then(|map| map.get(&key).copied())
-+    {
-+        return known;
-+    }
-+    let mut map = shard.write().unwrap_or_else(|e| e.into_inner());
-+    *map.get_or_insert_with(Default::default)
-+        .entry(key)
-+        .or_insert_with(|| Box::leak(Box::new(View([0; 32]))) as *mut View as usize)
-+}
- 
- /// The view of target `index` of the row at `row` for the thread whose
- /// index byte is `scaled / 16`. The title's five views of a target differ
-@@ -146,11 +236,20 @@ static SHADOW_VIEWS: std::sync::RwLock<Option<std::collections::HashMap<(usize,
- /// on one thread: an added thread's is a copy of the first thread's, taken
- /// again at every use so that it follows the title's making the views anew.
- extern "C" fn shadow_view(row: usize, scaled: usize, index: usize) -> usize {
--    let key = (row, scaled >> 4, index);
--    let known = SHADOW_VIEWS.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&key).copied());
--    let view = known.unwrap_or_else(|| {
--        let mut map = SHADOW_VIEWS.write().unwrap_or_else(|e| e.into_inner());
--        *map.get_or_insert_with(Default::default).entry(key).or_insert_with(|| Box::leak(Box::new(View([0; 32]))) as *mut View as usize)
-+    let thread = scaled >> 4;
-+    let key = (row, thread, index);
-+    let hash = hash_shadow_key(row, thread, index);
-+    let idx = hash & (SHADOW_TLS_SIZE - 1);
-+    let view = SHADOW_TLS.with(|tls| {
-+        // SAFETY: thread-local, non-reentrant access within this function only.
-+        let table = unsafe { &mut *tls.get() };
-+        let slot_ref = &mut table[idx];
-+        if slot_ref.0 == key && slot_ref.1 != 0 {
-+            return slot_ref.1;
-+        }
-+        let view = shadow_view_slow(key, hash);
-+        *slot_ref = (key, view);
-+        view
-     });
-     unsafe {
-         let first = *((*(row as *const usize) + index * 8) as *const usize);
-@@ -795,3 +894,57 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
-     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
-     Ok(s.replay.len())
- }
-+
-+#[cfg(test)]
-+mod tests {
-+    use super::*;
-+
-+    #[test]
-+    fn track_cell_tls_returns_stable_pointers_and_observes_in_place_reset() {
-+        let entry = 0x1000_2040usize;
-+        let p1 = track_cell(entry, BUILT, 0);
-+        let p2 = track_cell(entry, BUILT, 0);
-+        assert_eq!(p1, p2);
-+        // SAFETY: `track_cell` returns a valid `&'static AtomicU64`.
-+        unsafe { (*p1).store(0xDEAD_BEEF, Ordering::Relaxed) };
-+        track_made(entry, 0);
-+        assert_eq!(unsafe { (*p2).load(Ordering::Relaxed) }, 0);
-+
-+        // Second thread resolves the exact same backing cell pointer.
-+        let other = std::thread::spawn(move || track_cell(entry, BUILT, 0) as usize)
-+            .join()
-+            .unwrap();
-+        assert_eq!(other, p1 as usize);
-+    }
-+
-+    #[test]
-+    fn shadow_view_tls_copies_first_view_and_reuses_slot() {
-+        let mut first_view = [0u8; 32];
-+        for (i, b) in first_view.iter_mut().enumerate() {
-+            *b = (i as u8).wrapping_mul(3);
-+        }
-+        let table = [first_view.as_ptr() as usize];
-+        let table_ptr = table.as_ptr() as usize;
-+        let row = &table_ptr as *const usize as usize;
-+        let v1 = shadow_view(row, 5 << 4, 0);
-+        let v2 = shadow_view(row, 5 << 4, 0);
-+        assert_eq!(v1, v2);
-+        // SAFETY: `shadow_view` returns a leaked 32-byte `View`.
-+        let copied = unsafe { std::slice::from_raw_parts(v1 as *const u8, 32) };
-+        assert_eq!(copied, &first_view);
-+    }
-+
-+    #[test]
-+    fn hash_usize_spreads_power_of_two_spaced_addresses_across_shards_and_tls() {
-+        let mut shards = std::collections::HashSet::new();
-+        let mut slots = std::collections::HashSet::new();
-+        for i in 0..64usize {
-+            let addr = 0x1_0000_0000usize + i * 4096;
-+            let h = hash_usize(addr);
-+            shards.insert(h & (SHARDS - 1));
-+            slots.insert(h & (TRACK_TLS_SIZE - 1));
-+        }
-+        assert!(shards.len() >= 32, "expected wide shard spread, got {}", shards.len());
-+        assert!(slots.len() >= 56, "expected wide TLS spread, got {}", slots.len());
-+    }
-+}
-diff --git a/crates/larp-gpu/src/descriptor.rs b/crates/larp-gpu/src/descriptor.rs
-index 545b1eead53796a78f5531bf83f8a1f68428fc52..46fff106685a625679240524b492196e6841fbf0 100644
---- a/crates/larp-gpu/src/descriptor.rs
-+++ b/crates/larp-gpu/src/descriptor.rs
-@@ -1357,7 +1357,7 @@ static ENDED: std::sync::Mutex<std::collections::VecDeque<(u64, u32)>> =
- static ENDED_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
- /// Entries [`ENDED`] keeps: after more releases than this between two asks,
- /// the asker is told that it does not have them all.
--const ENDED_LOG: usize = 1 << 14;
-+const ENDED_LOG: usize = 1 << 16;
- 
- /// How many table entries releases have ended so far. A record read after
- /// this count names a view a later release ends only with a later count.
-diff --git a/crates/larp-gpu/src/descriptor/host.rs b/crates/larp-gpu/src/descriptor/host.rs
-index 0ce8bc525319ff49506f42e38f4c53767873e731..76ead9a5b1e8c11aeeb00fb244d91f19dd96d499 100644
---- a/crates/larp-gpu/src/descriptor/host.rs
-+++ b/crates/larp-gpu/src/descriptor/host.rs
-@@ -93,6 +93,10 @@ pub(crate) struct HostHeap {
-     /// released the resource may still be read, and a freed host resource
-     /// read there is a GPU page fault (the console reads stale memory).
-     kept: Vec<Mutex<Option<ID3D12Resource>>>,
-+    /// Set once any dynamic slot (`index >= dynamic_base`) stores a resource in
-+    /// `kept`, allowing `HostHeap::release()` to skip the per-slot mutex loop
-+    /// when dynamic slots never hold kept resources.
-+    dynamic_kept: std::sync::atomic::AtomicBool,
-     /// Where the search for free dynamic slots starts, and which are taken
-     /// (by lists not yet reset).
-     next: Mutex<(u32, Vec<bool>)>,
-@@ -546,6 +550,7 @@ impl HostHeap {
-                 .map(|_| std::sync::atomic::AtomicU8::new(if sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV }))
-                 .collect(),
-             kept: (0..slots_end).map(|_| Mutex::new(None)).collect(),
-+            dynamic_kept: std::sync::atomic::AtomicBool::new(false),
-             // (A view heap's first dynamic slot is the heap view's for good:
-             // `HostHeap::heap_view`; with the loop report its second is
-             // the report's, `crate::loopreport`.)
-@@ -1397,7 +1402,12 @@ impl HostHeap {
-         let Some(at) = first.checked_sub(self.dynamic_base) else {
-             return;
-         };
--        let old = give_back(&self.next, &self.kept, self.dynamic_base, self.dynamic, at, n, |given| {
-+        let kept = if self.dynamic_kept.load(std::sync::atomic::Ordering::Acquire) {
-+            self.kept.as_slice()
-+        } else {
-+            &[]
-+        };
-+        let old = give_back(&self.next, kept, self.dynamic_base, self.dynamic, at, n, |given| {
-             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
-             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
-         });
-@@ -1481,6 +1491,9 @@ impl HostHeap {
-             crate::host::shown_after_let_go(resource, index, "kept by the slot");
-         }
-         if let Some(slot) = self.kept.get(index as usize) {
-+            if resource.is_some() && index >= self.dynamic_base {
-+                self.dynamic_kept.store(true, std::sync::atomic::Ordering::Release);
-+            }
-             let old = std::mem::replace(&mut *slot.lock().unwrap_or_else(|e| e.into_inner()), resource);
-             // A running submission may still read the old resource through
-             // this slot.
-@@ -1500,6 +1513,9 @@ impl HostHeap {
-         #[cfg(feature = "diagnostics")]
-         crate::host::shown_after_let_go(resource, index, "kept by the slot");
-         if let Some(slot) = self.kept.get(index as usize) {
-+            if index >= self.dynamic_base {
-+                self.dynamic_kept.store(true, std::sync::atomic::Ordering::Release);
-+            }
-             let mut kept = slot.lock().unwrap_or_else(|e| e.into_inner());
-             if kept.as_ref().is_some_and(|k| k.as_raw() == resource.as_raw()) {
-                 return;
-diff --git a/crates/larp-gpu/src/descriptor/stage.rs b/crates/larp-gpu/src/descriptor/stage.rs
-index f90af1ffaece8818580ac8f2421a7fd7daa5be7c..8ad9216b9f057928ef64359ef7593babfbcba6f5 100644
---- a/crates/larp-gpu/src/descriptor/stage.rs
-+++ b/crates/larp-gpu/src/descriptor/stage.rs
-@@ -145,7 +145,7 @@ const SWEEP_FRAMES: u64 = 4;
- const FRAMED_MOST: usize = 1 << 15;
- /// Changes of host copies kept for those that ask what was told since a
- /// count ([`met_since`], [`changes_in`]).
--const LOG: usize = 4096;
-+const LOG: usize = 65536;
- const BUFFER: u32 = 1;
- 
- /// On lines of memory of its own (64 bytes each): what recording threads
-diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
-index 12c7ec3e4d23098b41391924a90846b6f2824e6e..ea3bb2e8dba8301dcb0c88b47ac62df95f00558e 100644
---- a/crates/larp-gpu/src/draw.rs
-+++ b/crates/larp-gpu/src/draw.rs
-@@ -3215,8 +3215,7 @@ impl State {
-             self.host_pipeline = p.pso.as_raw() as usize;
-             list.used_pipeline(&p.name);
-             // The title may release the pipeline before it submits the list.
--            list.keep(&p.pso);
--            list.keep(&p.root);
-+            list.keep_pair(&p.pso, &p.root);
-         }
-         for stage in &p.stages {
-             let t = stage.translated();
-diff --git a/crates/larp-gpu/src/frame.rs b/crates/larp-gpu/src/frame.rs
-index accbc6ae3f2704c85ef8ff2f4559ae075a0ce3c1..aac88e252b4e8d153db7e188f18b9ce32088a664 100644
---- a/crates/larp-gpu/src/frame.rs
-+++ b/crates/larp-gpu/src/frame.rs
-@@ -154,10 +154,14 @@ pub(crate) extern "system" fn wait(
-     }
-     crate::framewaits::slept(wait.min(limit).as_micros() as u64);
-     let hr = if wait > limit {
--        std::thread::sleep(limit);
-+        if !limit.is_zero() {
-+            std::thread::sleep(limit);
-+        }
-         TIMEOUT
-     } else {
--        std::thread::sleep(wait);
-+        if !wait.is_zero() {
-+            std::thread::sleep(wait);
-+        }
-         last(kind).fetch_max(tick, Ordering::Relaxed);
-         S_OK
-     };
 diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
-index 85b71dd8bfb5e0ae87113acb37a4774e69192255..85f0b9a4dad9ecf2f686d0bd7b60816e2dc79fde 100644
+index be553a49b645dc87c37525efe7c6cdc73067fde5..f559a8281461a352bbd2fca7d7bcdd7e9d834b83 100644
 --- a/crates/larp-gpu/src/host.rs
 +++ b/crates/larp-gpu/src/host.rs
-@@ -133,7 +133,10 @@ unsafe impl Sync for Host {}
- /// releases reach the host at once, from its own threads, while the host
- /// runs a submission: freeing there is a GPU page fault on the freed
- /// texture (a device hang).
--static RETIRED: Mutex<Vec<(u64, Retired)>> = Mutex::new(Vec::new());
-+static RETIRED: Mutex<std::collections::BTreeMap<u64, Vec<Retired>>> =
-+    Mutex::new(std::collections::BTreeMap::new());
-+/// Lock-free count of objects currently queued across `RETIRED` and `RETIRED_RELEASE`.
-+static RETIRED_WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
- /// Submissions started and finished (waited for).
- static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
- static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-@@ -1178,17 +1181,21 @@ pub(crate) fn retire<T: 'static>(object: T) {
-         return;
-     }
-     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-+    RETIRED_WAITING.fetch_add(1, Ordering::Relaxed);
-     RETIRED
-         .lock()
-         .unwrap_or_else(|e| e.into_inner())
--        .push((started, Retired(Box::new(object))));
-+        .entry(started)
-+        .or_default()
-+        .push(Retired(Box::new(object)));
- }
- 
- /// Bounded background reaper for release-only GPU objects (upload buffers,
- /// shadow Arcs) whose `Drop` performs only COM `Release()` / memory free —
- /// never completion side effects such as `rt::Remake`.
--type ReleaseEntry = (u64, usize, Box<dyn std::any::Any + Send>);
--static RETIRED_RELEASE: Mutex<Vec<ReleaseEntry>> = Mutex::new(Vec::new());
-+type ReleaseEntry = (usize, Box<dyn std::any::Any + Send>);
-+static RETIRED_RELEASE: Mutex<std::collections::BTreeMap<u64, Vec<ReleaseEntry>>> =
-+    Mutex::new(std::collections::BTreeMap::new());
- /// Approximate upload bytes currently queued in `larp-reaper`; batches that
- /// would push retained memory over `REAPER_BYTE_BUDGET` drop inline instead.
- static REAPER_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-@@ -1202,10 +1209,13 @@ pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
-         return;
-     }
-     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-+    RETIRED_WAITING.fetch_add(1, Ordering::Relaxed);
-     RETIRED_RELEASE
-         .lock()
-         .unwrap_or_else(|e| e.into_inner())
--        .push((started, bytes, Box::new(object)));
-+        .entry(started)
-+        .or_default()
-+        .push((bytes, Box::new(object)));
- }
- 
- fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<ReleaseEntry>)>> {
-@@ -1216,6 +1226,7 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
+@@ -1616,6 +1616,7 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
          std::thread::Builder::new()
              .name("larp-reaper".into())
              .spawn(move || {
@@ -402,98 +10,13 @@ index 85b71dd8bfb5e0ae87113acb37a4774e69192255..85f0b9a4dad9ecf2f686d0bd7b60816e
                  #[cfg(windows)]
                  unsafe {
                      use windows::Win32::System::Threading::{
-@@ -1242,36 +1253,47 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
- /// uploads/shadows) is handed to the bounded `larp-reaper` worker when enabled
- /// and within `REAPER_BYTE_BUDGET`, falling back to inline drop otherwise.
- fn bury(finished: u64) {
--    let done: Vec<(u64, Retired)> = {
-+    let done: std::collections::BTreeMap<u64, Vec<Retired>> = {
-         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
-         if retired.is_empty() {
--            Vec::new()
-+            std::collections::BTreeMap::new()
-+        } else if finished == u64::MAX {
-+            std::mem::take(&mut *retired)
-         } else {
--            let (done, keep) = std::mem::take(&mut *retired)
--                .into_iter()
--                .partition(|(at, _)| *at <= finished);
--            *retired = keep;
--            done
-+            let keep = retired.split_off(&(finished + 1));
-+            std::mem::replace(&mut *retired, keep)
-         }
-     };
--    drop(done);
--    let release_done: Vec<ReleaseEntry> = {
-+    if !done.is_empty() {
-+        let count: usize = done.values().map(Vec::len).sum();
-+        RETIRED_WAITING.fetch_sub(count, Ordering::Relaxed);
-+        drop(done);
-+    }
-+    let release_buckets: std::collections::BTreeMap<u64, Vec<ReleaseEntry>> = {
-         let mut retired = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
-         if retired.is_empty() {
-             return;
-         }
--        let (done, keep) = std::mem::take(&mut *retired)
--            .into_iter()
--            .partition(|(at, ..)| *at <= finished);
--        *retired = keep;
--        done
-+        if finished == u64::MAX {
-+            std::mem::take(&mut *retired)
-+        } else {
-+            let keep = retired.split_off(&(finished + 1));
-+            std::mem::replace(&mut *retired, keep)
-+        }
-     };
--    if release_done.is_empty() {
-+    if release_buckets.is_empty() {
-         return;
-     }
--    let batch_bytes = release_done
--        .iter()
--        .fold(0usize, |acc, (_, b, _)| acc.saturating_add(*b));
-+    let count: usize = release_buckets.values().map(Vec::len).sum();
-+    RETIRED_WAITING.fetch_sub(count, Ordering::Relaxed);
-+    let mut release_done = Vec::with_capacity(count);
-+    let mut batch_bytes = 0usize;
-+    for (_, mut entries) in release_buckets {
-+        for &(b, _) in &entries {
-+            batch_bytes = batch_bytes.saturating_add(b);
-+        }
-+        release_done.append(&mut entries);
-+    }
-     if crate::perf_flags::opt_release_held()
-         && batch_bytes <= REAPER_BYTE_BUDGET
-         && let Some(tx) = reaper_tx()
-@@ -1304,7 +1326,7 @@ pub(crate) fn reap_now<T: Send + 'static>(bytes: usize, object: T) {
-     {
-         let prev = REAPER_BYTES.fetch_add(bytes, Ordering::Relaxed);
-         if prev.saturating_add(bytes) <= REAPER_BYTE_BUDGET {
--            let entry: ReleaseEntry = (0, bytes, Box::new(object));
-+            let entry: ReleaseEntry = (bytes, Box::new(object));
-             if let Err(
-                 std::sync::mpsc::TrySendError::Full((b, batch))
-                 | std::sync::mpsc::TrySendError::Disconnected((b, batch)),
-@@ -1329,8 +1351,7 @@ static RETIREMENTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atom
- /// For the memory line (`crate::shadow::memory_line`): the objects that
- /// wait for a submission to finish now ([`RETIRED`], [`RETIRED_RELEASE`]).
- pub(crate) fn retired_waiting() -> usize {
--    let retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner()).len();
--    retired + RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner()).len()
-+    RETIRED_WAITING.load(Ordering::Relaxed)
- }
- 
- /// What the layer did to the host's objects lately, newest last (sweeps
-@@ -1919,11 +1940,21 @@ pub fn on_every_report(report: fn()) {
+@@ -2350,11 +2351,21 @@ pub fn on_every_report(report: fn()) {
  /// the title's threads run).
  static ON_FRAME_THREAD: OnceLock<fn()> = OnceLock::new();
  
 +/// What each of the layer's non-blocking background threads (reaper, disk
 +/// writers, watchers) calls first (`larp-hle`'s placement: binds it to
-+/// efficiency cores on hybrid CPUs so background work never steals P-cores).
++/// lower-`EfficiencyClass` E-cores with EcoQoS on hybrid CPUs).
 +static ON_BACKGROUND_THREAD: OnceLock<fn()> = OnceLock::new();
 +
  /// Sets what each of the layer's frame threads calls first.
@@ -509,13 +32,13 @@ index 85b71dd8bfb5e0ae87113acb37a4774e69192255..85f0b9a4dad9ecf2f686d0bd7b60816e
  /// Called first by each of the layer's frame threads: the relay, its
  /// helper and the lander, the memory value watcher, the shadow refresh
  /// workers, the texture thread, the frame pacer. The layer's other
-@@ -1935,6 +1966,15 @@ pub(crate) fn frame_thread() {
+@@ -2366,6 +2377,15 @@ pub(crate) fn frame_thread() {
      }
  }
  
 +/// Called first by non-blocking background threads (COM reaper, pipeline blob
 +/// disk writer, progress/watchdog helpers) so hybrid CPUs can isolate them
-+/// to efficiency cores.
++/// to efficiency cores with EcoQoS.
 +pub(crate) fn background_thread() {
 +    if let Some(start) = ON_BACKGROUND_THREAD.get() {
 +        start();
@@ -525,50 +48,27 @@ index 85b71dd8bfb5e0ae87113acb37a4774e69192255..85f0b9a4dad9ecf2f686d0bd7b60816e
  /// Ends the run on a host GPU failure: what failed, the removal reason and
  /// the debug layer's first error, if any (`LARP_D3D12_DEBUG=1` names
  /// the command, on a D3D12 that has the layer).
-@@ -12154,6 +12194,22 @@ impl HostList {
-         }
-     }
- 
-+    /// Keeps two objects (e.g. a pipeline and its root signature) alive until
-+    /// the list is reset under a single lock acquisition.
-+    pub(crate) fn keep_pair(&self, first: &impl Interface, second: &impl Interface) {
-+        let mut deferred = self.deferred();
-+        if deferred.kept_ids.insert(first.as_raw() as usize)
-+            && let Ok(object) = first.cast::<windows::core::IUnknown>()
-+        {
-+            deferred.kept.push(object);
-+        }
-+        if deferred.kept_ids.insert(second.as_raw() as usize)
-+            && let Ok(object) = second.cast::<windows::core::IUnknown>()
-+        {
-+            deferred.kept.push(object);
-+        }
-+    }
-+
-     #[cfg(test)]
-     pub(crate) fn kept_for_test(&self, object: &impl Interface) -> bool {
-         self.deferred().kept_ids.contains(&(object.as_raw() as usize))
 diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
-index 35bd6d0e2330145db257fc349f84cfef97ae5ec4..2e68aa3d3bc949f795769562757937b908d8e78a 100644
+index 3ddd490a269f07210db71e6b820b7c36708e0b7a..b1a91918992201200db65d5e0f5d55339ca34652 100644
 --- a/crates/larp-gpu/src/lib.rs
 +++ b/crates/larp-gpu/src/lib.rs
-@@ -134,7 +134,10 @@ pub mod wcdemand;
- #[cfg(feature = "diagnostics")]
+@@ -140,8 +140,9 @@ pub mod wcdemand;
  mod writers;
  
--pub use host::{alt_enter, on_alt_enter, on_every_report, on_failure, on_frame_thread, on_report, set_borderless};
-+pub use host::{
-+    alt_enter, on_alt_enter, on_background_thread, on_every_report, on_failure, on_frame_thread,
+ pub use host::{
+-    WindowMessageHandler, alt_enter, dispatch_presenter_message, on_alt_enter, on_every_report,
+-    on_failure, on_frame_thread, on_presenter_message, on_report, set_borderless,
++    WindowMessageHandler, alt_enter, dispatch_presenter_message, on_alt_enter,
++    on_background_thread, on_every_report, on_failure, on_frame_thread, on_presenter_message,
 +    on_report, set_borderless,
-+};
+ };
  pub use output_mode::{set_default_present_cap, set_present_size};
  pub use hostmem::title_wc_heap;
- pub use titleviews::title_memory_view;
 diff --git a/crates/larp-gpu/src/pipeline/blobs.rs b/crates/larp-gpu/src/pipeline/blobs.rs
-index 5d0faa6469d5ee8e74c50b0c6f38ea2a563e9cbc..e57dda7a335562eb8c3ab7168867ec39d2207283 100644
+index a1854c142b634d449b7cef609b815538584f223f..8478d2871ce6c2e6b2cefefca6c6d23670370a67 100644
 --- a/crates/larp-gpu/src/pipeline/blobs.rs
 +++ b/crates/larp-gpu/src/pipeline/blobs.rs
-@@ -756,6 +756,7 @@ fn send(job: Job) -> bool {
+@@ -857,6 +857,7 @@ fn send(job: Job) -> bool {
      let writer = WRITER.get_or_init(|| {
          let (sender, jobs) = channel::<Job>();
          let spawned = std::thread::Builder::new().name("larp-pipeline-blobs".into()).spawn(move || {
@@ -576,42 +76,6 @@ index 5d0faa6469d5ee8e74c50b0c6f38ea2a563e9cbc..e57dda7a335562eb8c3ab7168867ec39
              // Below the title's threads and ours that it waits for.
              // SAFETY: a plain call on our own thread.
              unsafe {
-diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
-index a9c5041e8c36f3a2fd84a1ca4382a9732a3d479f..26dbbbb1bee2bdc8e49800773c3ec3d6fc8e8d36 100644
---- a/crates/larp-gpu/src/pipeline/make.rs
-+++ b/crates/larp-gpu/src/pipeline/make.rs
-@@ -943,6 +943,7 @@ fn feeder() {
-     static STARTED: std::sync::Once = std::sync::Once::new();
-     STARTED.call_once(|| {
-         let spawned = std::thread::Builder::new().name("larp-watchdog-feed".into()).spawn(|| {
-+            crate::host::background_thread();
-             let mut fed = false;
-             loop {
-                 std::thread::sleep(Duration::from_millis(500));
-@@ -1512,6 +1513,7 @@ fn progress() {
-     /// made in play would flash the bar.
-     const SHOWN_FROM: u64 = 10;
-     let spawned = std::thread::Builder::new().name("larp-pipelines-progress".into()).spawn(|| {
-+        crate::host::background_thread();
-         // What was finished when the batch began, and since when the queue is empty.
-         let mut batch_from = FINISHED.load(Ordering::Relaxed);
-         let mut batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
-diff --git a/crates/larp-hle/src/modules/dstorage.rs b/crates/larp-hle/src/modules/dstorage.rs
-index 9a66c06d8417bd53e348545efce2247e239bbc80..9d0a6ad70690f2ce5152b4a202e85e1c786c3bde 100644
---- a/crates/larp-hle/src/modules/dstorage.rs
-+++ b/crates/larp-hle/src/modules/dstorage.rs
-@@ -515,7 +515,10 @@ fn scheduler() -> Option<&'static Scheduler> {
-             .filter(|i| {
-                 std::thread::Builder::new()
-                     .name(format!("dstorage {i}"))
--                    .spawn(|| work(scheduler))
-+                    .spawn(|| {
-+                        crate::modules::placement::background_thread();
-+                        work(scheduler)
-+                    })
-                     .is_ok()
-             })
-             .count();
 diff --git a/crates/larp-hle/src/modules/dstorage/store.rs b/crates/larp-hle/src/modules/dstorage/store.rs
 index 53a5cc3fd72f1cb75521faa9cf1875dc21356101..a907f1a07cf7c46e0c034add63c2ae59cf4b8e09 100644
 --- a/crates/larp-hle/src/modules/dstorage/store.rs
@@ -625,10 +89,50 @@ index 53a5cc3fd72f1cb75521faa9cf1875dc21356101..a907f1a07cf7c46e0c034add63c2ae59
              match load(store, &dir) {
                  Ok(files) => {
 diff --git a/crates/larp-hle/src/modules/placement.rs b/crates/larp-hle/src/modules/placement.rs
-index a775d202b73590457015aacfa06b39f43deda0f0..47795a605bf92cdfcde91d1c0c1a394dec3729f7 100644
+index a775d202b73590457015aacfa06b39f43deda0f0..3bc5823efbf2a3b5116acc6dfd404db4f05beb6e 100644
 --- a/crates/larp-hle/src/modules/placement.rs
 +++ b/crates/larp-hle/src/modules/placement.rs
-@@ -205,18 +205,34 @@ fn largest_cache_mask(caches: &[(u64, u64)], fast: u64) -> u64 {
+@@ -13,23 +13,28 @@
+ //! - `fast`, the default: the threads that run the title are bound to the
+ //!   host's better cores ([`better`]), with the layer's threads that do a
+ //!   frame's work beside them, and the title's masks are not passed on: the
+-//!   host's scheduler spreads those threads over those cores. Every other
+-//!   thread runs on all the processors the process was started with, so
+-//!   that compiles and writes do not take processors from the title's
+-//!   threads while the others idle: the layer's pipeline workers, its
+-//!   writers and watchers, the emulated console units (storage, XMA), and
+-//!   the host libraries' threads (the host D3D12's, the card driver's, the
+-//!   host's thread pool). The process itself is not bound: a thread's mask
+-//!   must lie inside its process's. A new thread starts with its process's
+-//!   mask, not its creator's (on Windows; Wine's server does the same), so
+-//!   each thread is bound by itself, before it runs anything of its own:
++//!   host's scheduler spreads those threads over those cores. On hybrid CPUs
++//!   with genuine lower-`EfficiencyClass` E-cores (at least two logical
++//!   E-processors), non-blocking bulk background workers (`larp-reaper`,
++//!   `larp-pipeline-blobs`, `dstorage store`) are isolated to those E-cores
++//!   with Windows Thread Director EcoQoS unless `LARP_BG_CORES=free|0|off`
++//!   is set, while title and frame threads request High-Performance QoS.
++//!   Every other thread (pipeline workers, watchdog/progress control threads,
++//!   storage request workers, XMA, and host/driver threads) runs on all the
++//!   processors the process was started with. The process itself is not
++//!   bound: a thread's mask must lie inside its process's. A new thread
++//!   starts with its process's mask, not its creator's (on Windows; Wine's
++//!   server does the same), so each thread is bound by itself, before it
++//!   runs anything of its own:
+ //!   - the title's main thread first thing (`spawn_main`'s start, [`title_thread`]);
+ //!   - every thread a title image creates: the title's `CreateThread` is
+ //!     this module's, which creates it suspended and binds it ([`CreateThread`]);
+ //!   - the layer's threads that run title code (the task queues' workers,
+ //!     delayed deliveries and completions, input callbacks, suspend
+ //!     routines) as each starts ([`title_thread`]);
+-//!   - the layer's frame threads as each starts (`larp_gpu::on_frame_thread`).
++//!   - the layer's frame threads as each starts (`larp_gpu::on_frame_thread`);
++//!   - the layer's bulk background threads as each starts (`larp_gpu::on_background_thread`,
++//!     [`background_thread`]).
+ //!
+ //!   A mask a title image gives a thread with `SetThreadAffinityMask` (the
+ //!   video library's, for its own threads: one console processor) is not
+@@ -205,18 +210,34 @@ fn largest_cache_mask(caches: &[(u64, u64)], fast: u64) -> u64 {
      masks.into_iter().fold(0, |all, mask| all | mask)
  }
  
@@ -669,7 +173,7 @@ index a775d202b73590457015aacfa06b39f43deda0f0..47795a605bf92cdfcde91d1c0c1a394d
      // (size, the processors under it) of each third-level cache over them.
      let caches: Vec<(u64, u64)> = described(CACHE)
          .unwrap_or_default()
-@@ -226,13 +242,28 @@ fn better() -> Option<u64> {
+@@ -226,13 +247,28 @@ fn better() -> Option<u64> {
          .filter(|cache| cache.1 & fast != 0)
          .collect();
      let under = largest_cache_mask(&caches, fast);
@@ -700,7 +204,7 @@ index a775d202b73590457015aacfa06b39f43deda0f0..47795a605bf92cdfcde91d1c0c1a394d
      Title,
      Free,
  }
-@@ -250,24 +281,82 @@ fn mode() -> Mode {
+@@ -250,24 +286,96 @@ fn mode() -> Mode {
  }
  
  /// `LARP_CORES` (`fast`, `title` or `free`), as [`larp_core::switch::word`]
@@ -713,22 +217,28 @@ index a775d202b73590457015aacfa06b39f43deda0f0..47795a605bf92cdfcde91d1c0c1a394d
 -        _ => Mode::Fast,
 +        Some("fast") => Mode::Fast { explicit: true },
 +        _ => Mode::Fast { explicit: false },
-+    }
-+}
-+
-+/// Whether `LARP_BG_CORES=free` disables E-core isolation for background threads.
-+fn bg_cores_free() -> bool {
-+    match std::env::var("LARP_BG_CORES").as_deref().map(str::trim) {
-+        Ok("free") | Ok("0") | Ok("off") => true,
-+        _ => false,
      }
  }
  
++/// Parses `LARP_BG_CORES` via the shared switch reader (`free`/`0`/`off`
++/// disables E-core isolation; `ecores`/`auto` or unset keeps it enabled).
++fn parse_bg_cores_free(value: Option<&std::ffi::OsStr>) -> bool {
++    matches!(
++        larp_core::switch::word_in("LARP_BG_CORES", value, &["free", "0", "off", "ecores", "auto"]),
++        Some("free" | "0" | "off")
++    )
++}
++
++/// Whether `LARP_BG_CORES=free|0|off` disables E-core isolation for background threads.
++fn bg_cores_free() -> bool {
++    parse_bg_cores_free(std::env::var_os("LARP_BG_CORES").as_deref())
++}
++
 +/// Selected processor masks for a CPU topology:
 +/// - `fast`: preferred P-cores / L3 domain for title + frame threads
 +/// - `background`: genuine lower-`EfficiencyClass` E-cores for non-blocking
-+///   background workers (reaper, disk writers, dstorage); `None` on
-+///   uniform-class CPUs even when multiple L3 domains exist.
++///   bulk background workers (`larp-reaper`, `larp-pipeline-blobs`, `dstorage store`);
++///   `None` on uniform-class CPUs even when multiple L3 domains exist.
 +#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 +struct Masks {
 +    fast: Option<usize>,
@@ -736,7 +246,7 @@ index a775d202b73590457015aacfa06b39f43deda0f0..47795a605bf92cdfcde91d1c0c1a394d
 +}
 +
 +/// Pure topology selection helper (unit-tested across hybrid P/E and
-+/// uniform-class dual-CCD layouts).
++/// uniform-class dual-CCD / asymmetric-L3 layouts).
 +fn select_masks(
 +    better: u64,
 +    efficiency: u64,
@@ -748,18 +258,26 @@ index a775d202b73590457015aacfa06b39f43deda0f0..47795a605bf92cdfcde91d1c0c1a394d
 +    if wanted == 0 || wanted == allowed {
 +        return Masks { fast: None, background: None };
 +    }
-+    if !explicit_fast && wanted.count_ones() < AUTO_BIND_MIN_LOGICAL_CPUS {
-+        return Masks { fast: None, background: None };
-+    }
 +    // Derive background isolation strictly from lower EfficiencyClass cores,
 +    // never from uniform-class sibling CCDs outside the preferred L3 domain.
++    // Evaluated independently from the P-core auto-bind threshold so mobile
++    // hybrids (e.g. 4P+8E) still isolate bulk background work onto E-cores
++    // even when foreground threads stay unpinned.
 +    let e_cores = efficiency & allowed & !wanted;
-+    let background = if !bg_free && e_cores.count_ones() >= AUTO_BG_MIN_LOGICAL_CPUS {
-+        Some(e_cores as usize)
-+    } else {
++    let background = (!bg_free && e_cores.count_ones() >= AUTO_BG_MIN_LOGICAL_CPUS)
++        .then_some(e_cores as usize);
++    // Only apply the hybrid P-core oversubscription guard when lower-class
++    // E-cores are present; uniform-class CPUs with asymmetric L3 domains
++    // keep their preferred cache domain unconditionally.
++    let fast = if !explicit_fast
++        && efficiency != 0
++        && wanted.count_ones() < AUTO_BIND_MIN_LOGICAL_CPUS
++    {
 +        None
++    } else {
++        Some(wanted as usize)
 +    };
-+    Masks { fast: Some(wanted as usize), background }
++    Masks { fast, background }
 +}
  /// Reads the mode and, in [`Mode::Fast`], which processors threads are
 -/// bound to, and has the layer's frame threads bound as they start. Called
@@ -788,7 +306,7 @@ index a775d202b73590457015aacfa06b39f43deda0f0..47795a605bf92cdfcde91d1c0c1a394d
  }
  
  /// The processors the title's threads and the layer's frame threads are
-@@ -275,39 +364,66 @@ pub fn start() {
+@@ -275,39 +383,67 @@ pub fn start() {
  /// within the process's processors, where they are fewer than those;
  /// otherwise none, and nothing is bound.
  fn bound_to() -> Option<usize> {
@@ -845,10 +363,11 @@ index a775d202b73590457015aacfa06b39f43deda0f0..47795a605bf92cdfcde91d1c0c1a394d
 +    if masks.fast.is_none() {
 +        tracing::info!(
 +            better = listed(wanted),
++            background = masks.background.map(|bg| listed(bg as u64)),
 +            processors = listed(allowed_u64),
 +            min_logical = AUTO_BIND_MIN_LOGICAL_CPUS,
-+            "thread placement: fewer than {AUTO_BIND_MIN_LOGICAL_CPUS} logical processors in the fastest class; \
-+             leaving scheduling free so recording threads do not oversubscribe P-cores (LARP_CORES=fast forces pinning)"
++            "thread placement: fewer than {AUTO_BIND_MIN_LOGICAL_CPUS} logical P-core processors on hybrid CPU; \
++             leaving foreground scheduling free so recording threads do not oversubscribe P-cores (LARP_CORES=fast forces pinning)"
 +        );
 +        return masks;
 +    }
@@ -858,7 +377,7 @@ index a775d202b73590457015aacfa06b39f43deda0f0..47795a605bf92cdfcde91d1c0c1a394d
 +            background = listed(bg as u64),
 +            free = listed(allowed_u64),
 +            "thread placement: hybrid dual-cluster active — title and frame threads bound to P-cores, \
-+             non-blocking background workers (reaper, disk writers, dstorage) isolated to E-cores \
++             bulk background workers (reaper, blob writer, dstorage store) isolated to E-cores \
 +             (LARP_BG_CORES=free to disable E-core isolation)"
 +        );
 +    } else {
@@ -874,7 +393,7 @@ index a775d202b73590457015aacfa06b39f43deda0f0..47795a605bf92cdfcde91d1c0c1a394d
  }
  
  /// Whose a bound thread is.
-@@ -315,18 +431,49 @@ fn chosen() -> Option<usize> {
+@@ -315,18 +451,49 @@ fn chosen() -> Option<usize> {
  enum Side {
      Title,
      Layer,
@@ -931,7 +450,7 @@ index a775d202b73590457015aacfa06b39f43deda0f0..47795a605bf92cdfcde91d1c0c1a394d
              tracing::warn!(
                  error = %std::io::Error::last_os_error(),
                  "thread placement: the host refused to bind a thread; it runs on all of the process's processors"
-@@ -334,9 +481,16 @@ fn bind(thread: *mut c_void, side: Side) {
+@@ -334,9 +501,16 @@ fn bind(thread: *mut c_void, side: Side) {
          }
          return;
      }
@@ -948,7 +467,7 @@ index a775d202b73590457015aacfa06b39f43deda0f0..47795a605bf92cdfcde91d1c0c1a394d
  fn current_thread() -> *mut c_void {
      host!("kernel32.dll", "GetCurrentThread": extern "system" fn() -> *mut c_void)()
  }
-@@ -353,22 +507,30 @@ fn frame_thread() {
+@@ -353,22 +527,30 @@ fn frame_thread() {
      bind(current_thread(), Side::Layer);
  }
  
@@ -984,7 +503,7 @@ index a775d202b73590457015aacfa06b39f43deda0f0..47795a605bf92cdfcde91d1c0c1a394d
      );
  }
  
-@@ -548,14 +710,17 @@ pub(crate) fn module() -> HleModule {
+@@ -548,14 +730,17 @@ pub(crate) fn module() -> HleModule {
  
  #[cfg(test)]
  mod tests {
@@ -1005,7 +524,7 @@ index a775d202b73590457015aacfa06b39f43deda0f0..47795a605bf92cdfcde91d1c0c1a394d
          assert_eq!(mode("title"), Mode::Title);
          assert_eq!(mode("free"), Mode::Free);
          assert_eq!(mode("FREE"), Mode::Free);
-@@ -566,7 +731,7 @@ mod tests {
+@@ -566,7 +751,7 @@ mod tests {
      fn cores_mode_reads_empty_and_other_values_as_fast() {
          let mode = |v: &str| parse_mode(Some(OsStr::new(v)));
          for value in ["", " ", "fre", "freely", "1"] {
@@ -1014,19 +533,24 @@ index a775d202b73590457015aacfa06b39f43deda0f0..47795a605bf92cdfcde91d1c0c1a394d
          }
      }
  
-@@ -647,4 +812,87 @@ mod tests {
+@@ -647,4 +832,134 @@ mod tests {
      fn no_l3_cache_data_returns_an_empty_mask() {
          assert_eq!(largest_cache_mask(&[], u64::MAX), 0);
      }
 +
 +    #[test]
 +    fn hybrid_dual_cluster_selects_p_and_e_masks_correctly() {
-+        // 4P+8E mobile (8 P-threads + 8 E-threads): auto-frees unless explicit fast
++        // 4P+8E mobile (8 P-threads + 8 E-threads): foreground stays free unless
++        // explicit fast, while bulk background workers still isolate to E-cores.
 +        let p4 = 0x00FFu64;
 +        let e8 = 0xFF00u64;
 +        let all_4p8e = p4 | e8;
 +        assert_eq!(
 +            select_masks(p4, e8, all_4p8e, false, false),
++            Masks { fast: None, background: Some(0xFF00) }
++        );
++        assert_eq!(
++            select_masks(p4, e8, all_4p8e, false, true),
 +            Masks { fast: None, background: None }
 +        );
 +        assert_eq!(
@@ -1034,13 +558,13 @@ index a775d202b73590457015aacfa06b39f43deda0f0..47795a605bf92cdfcde91d1c0c1a394d
 +            Masks { fast: Some(0x00FF), background: Some(0xFF00) }
 +        );
 +
-+        // Exact boundary: 9 auto-frees, 10 binds P + E
++        // Exact boundary: 9 auto-frees foreground (background still isolates), 10 binds P + E
 +        let p9 = (1u64 << 9) - 1;
 +        let all_9_4 = (1u64 << 13) - 1;
 +        let e_9_4 = all_9_4 & !p9;
 +        assert_eq!(
 +            select_masks(p9, e_9_4, all_9_4, false, false),
-+            Masks { fast: None, background: None }
++            Masks { fast: None, background: Some(e_9_4 as usize) }
 +        );
 +        assert_eq!(
 +            select_masks(p9, e_9_4, all_9_4, true, false),
@@ -1055,13 +579,26 @@ index a775d202b73590457015aacfa06b39f43deda0f0..47795a605bf92cdfcde91d1c0c1a394d
 +            Masks { fast: Some(p10 as usize), background: Some(e_10_4 as usize) }
 +        );
 +
-+        // 6P+4E desktop (12 P-threads 0-11, 4 E-cores 12-15)
++        // Fewer than 2 E-threads: keeps P-core pinning but disables E-core isolation
++        let e1 = 1u64 << 12;
 +        let p6 = 0x0FFFu64;
++        assert_eq!(
++            select_masks(p6, e1, p6 | e1, false, false),
++            Masks { fast: Some(0x0FFF), background: None }
++        );
++
++        // 6P+4E desktop (12 P-threads 0-11, 4 E-cores 12-15)
 +        let e4 = 0xF000u64;
 +        let all_6p4e = p6 | e4;
 +        assert_eq!(
 +            select_masks(p6, e4, all_6p4e, false, false),
 +            Masks { fast: Some(0x0FFF), background: Some(0xF000) }
++        );
++        // Restricted process affinity mask (e.g. only 2 E-cores allowed)
++        let restricted = p6 | 0x3000u64;
++        assert_eq!(
++            select_masks(p6, e4, restricted, false, false),
++            Masks { fast: Some(0x0FFF), background: Some(0x3000) }
 +        );
 +        // LARP_BG_CORES=free keeps P-core pinning while leaving background free
 +        assert_eq!(
@@ -1086,6 +623,35 @@ index a775d202b73590457015aacfa06b39f43deda0f0..47795a605bf92cdfcde91d1c0c1a394d
 +    }
 +
 +    #[test]
++    fn uniform_class_asymmetric_l3_keeps_cache_preference_even_under_10_logical() {
++        // Uniform efficiency class with an asymmetric 8-thread larger L3 domain
++        // (e.g. smaller X3D/asymmetric cache CCD): efficiency == 0, so the hybrid
++        // P-core oversubscription guard must not disable cache-domain pinning.
++        let larger = 0x00FFu64;
++        let smaller = 0xFF00u64;
++        assert_eq!(
++            select_masks(larger, 0, larger | smaller, false, false),
++            Masks { fast: Some(0x00FF), background: None }
++        );
++    }
++
++    #[test]
++    fn bg_cores_switch_parses_case_whitespace_and_unknown_values() {
++        use super::parse_bg_cores_free;
++        use std::ffi::OsStr;
++        let free = |v: &str| parse_bg_cores_free(Some(OsStr::new(v)));
++        assert!(!parse_bg_cores_free(None));
++        assert!(free("free"));
++        assert!(free("FREE"));
++        assert!(free(" off\r"));
++        assert!(free("0"));
++        assert!(!free("ecores"));
++        assert!(!free("auto"));
++        assert!(!free(""));
++        assert!(!free("typo"));
++    }
++
++    #[test]
 +    fn uniform_class_dual_l3_domain_keeps_foreground_cache_preference_and_disables_ecore_isolation() {
 +        // One efficiency class (0) across two 8C/16T L3 domains (e.g. dual-CCD Ryzen):
 +        // no lower EfficiencyClass exists, so background/E-core isolation must stay None.
@@ -1103,11 +669,11 @@ index a775d202b73590457015aacfa06b39f43deda0f0..47795a605bf92cdfcde91d1c0c1a394d
 +    }
  }
 diff --git a/docs/environment-variables.md b/docs/environment-variables.md
-index 97f0252abe7f21ab88464c6a3060c5c822b79f1e..7a34b5fbd2dbfa6ac8456c153d0ac82377451533 100644
+index f138d6bcb756fcd69e0a528787d79d1c7bfe6926..8ff314e8bf482279e9ba6b5a689387be7d9166c2 100644
 --- a/docs/environment-variables.md
 +++ b/docs/environment-variables.md
-@@ -151,3 +151,4 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
+@@ -158,3 +158,4 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
  | `LARP_FSR_PRE_EXPOSURE` | positive finite float (e.g. `0.25`) | title default | Experimental AMD FSR-only override for `DispatchUpscale::pre_exposure`. Invalid, zero, negative, NaN and infinite values are ignored. Ignored by DLSS and DittoSR. |
  | `LARP_TEXTURE_AT_CACHE` | `1`, `on`, `true`, `yes` to enable | `0` (off) | Opt-in bounded per-thread cache (up to 16,384 entries/thread) for canonicalized `(address, desc)` lookups in `resource::texture_at`, avoiding `PLACED_TEXTURES` mutex contention on repeated draws (`PLACED_TEXTURES` is append-only for process lifetime). Trades small per-thread RAM (~1 MiB worst case per recording thread) for lower lock contention; tested only on Linux (Proton / vkd3d-proton) with NVIDIA GeForce RTX 5090 (not yet measured in isolation on native Windows D3D12, AMD, or Intel). |
  | `LARP_COPY_MEMO` | `1`, `on`, `true`, `yes` to enable | `0` (off) | Opt-in per-list 64-slot thread-local weak memo (`Weak<Shadow>`) for repeated `shadow::find` lookups within a command list's `draw::State::bind` scope (invalidated on list close/reset, stage sequence, or frame change, without pinning idle streaming windows above `Arc::strong_count == 1`). Tested only on Linux (Proton / vkd3d-proton) with NVIDIA GeForce RTX 5090; native Windows D3D12, AMD, and Intel are not yet validated. |
-+| `LARP_BG_CORES` | `free`, `0`, `off` to disable (restart required) | auto (on for hybrid CPUs with ≥10 P-threads and ≥2 lower-`EfficiencyClass` E-threads) | Controls whether non-blocking background workers (`larp-reaper`, `larp-pipeline-blobs`, `larp-watchdog-feed`, `larp-pipelines-progress`, `dstorage` workers and `dstorage store`) are isolated strictly to lower-`EfficiencyClass` E-cores with EcoQoS on hybrid CPUs. Set `free`/`0`/`off` to leave background workers unpinned across all process processors. |
++| `LARP_BG_CORES` | `free`, `0`, `off`, `ecores`, `auto` (case-insensitive; restart required) | auto (on for hybrid CPUs with ≥2 lower-`EfficiencyClass` E-threads) | Controls whether non-blocking bulk background workers (`larp-reaper`, `larp-pipeline-blobs`, `dstorage store`) are isolated strictly to lower-`EfficiencyClass` E-cores with Windows 11 Thread Director EcoQoS on hybrid CPUs. Set `free`/`0`/`off` to leave background workers unpinned across all process processors. |

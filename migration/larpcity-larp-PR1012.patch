@@ -201,7 +201,7 @@ index a63822cd4c1175f20d15565d59a95a80d9a39039..21a2b6e731aa692215a5058895300ad6
      pub(crate) fn is_discrete_nvidia(&self) -> bool {
          self.adapter
 diff --git a/crates/larp-gpu/src/overlay.rs b/crates/larp-gpu/src/overlay.rs
-index 98a15af76778d4fe275169199bad4b6db425b97f..1a8c43508dcfb150a926663ac966ca5ceea6e0b3 100644
+index 98a15af76778d4fe275169199bad4b6db425b97f..efef1fa32168435ff0ab036602e82c00462960db 100644
 --- a/crates/larp-gpu/src/overlay.rs
 +++ b/crates/larp-gpu/src/overlay.rs
 @@ -164,20 +164,24 @@ struct Slot {
@@ -439,7 +439,7 @@ index 98a15af76778d4fe275169199bad4b6db425b97f..1a8c43508dcfb150a926663ac966ca5c
  
  /// A painted picture blended over the back buffer by each pixel's alpha:
  /// one triangle whose pixel shader reads the picture from an upload
-@@ -927,6 +997,73 @@ mod copy {
+@@ -927,6 +997,99 @@ mod copy {
          inset: u32,
          /// The buffer holds RGBA blended over the frame, not a texture copied.
          blend: bool,
@@ -510,10 +510,36 @@ index 98a15af76778d4fe275169199bad4b6db425b97f..1a8c43508dcfb150a926663ac966ca5c
 +        DRAWN[at as usize].lock().unwrap().as_mut().unwrap().last = Some(pixels.clone());
 +        release(at);
 +        assert_eq!(std::sync::Arc::strong_count(&pixels), 1);
++    }
++
++    #[cfg(test)]
++    #[test]
++    #[ignore = "requires a D3D12 adapter"]
++    fn a_copy_whose_drawing_fails_still_keeps_the_card_buffer() {
++        use windows::core::Interface;
++        let host = crate::host::host().expect("LARP D3D12 host");
++        let (back, _) = host.upload_buffer(crate::hostmem::Pool::Upload, 256).expect("a resource");
++        // SAFETY: plain creations on our device; the list is never executed.
++        let (_allocator, list) = unsafe {
++            let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
++            let list: ID3D12GraphicsCommandList =
++                host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
++            (allocator, list)
++        };
++        let painter: super::Painter = std::sync::Arc::new(|_, _| Some((4, 4, std::sync::Arc::new(vec![[0u8; 4]; 16]))));
++        super::put_content(Place::Middle, super::Content::Painted(painter, true));
++        // An output too small for the picture: its rows are copied, and it is not drawn.
++        let kept = record(host, &list, &back, DXGI_FORMAT_R8G8B8A8_UNORM, 1, 1).expect("the copy's buffers");
++        let card = DRAWN[Place::Middle as usize].lock().unwrap().as_ref().and_then(|d| d.card.as_ref().map(|c| c.0.clone()));
++        super::take_away(Place::Middle);
++        let card = card.expect("a buffer on the card");
++        assert!(kept.iter().any(|b| b.as_raw() == card.as_raw()));
++        // SAFETY: our open list.
++        unsafe { list.Close().unwrap() };
      }
  
      /// Between the corner's panel and the output's edges, before scaling.
-@@ -971,11 +1108,15 @@ mod copy {
+@@ -971,11 +1134,15 @@ mod copy {
          height: u32,
      ) -> Option<Vec<ID3D12Resource>> {
          let texel = texel(format)?;
@@ -528,13 +554,13 @@ index 98a15af76778d4fe275169199bad4b6db425b97f..1a8c43508dcfb150a926663ac966ca5c
 +            if let Some(b) = record_one(host, list, back, format, texel, width, height, place, &mut keep) {
 +                buffers.push(b);
 +            }
-+            // (An upload a changed picture's rows were copied from, kept even if its drawing failed.)
++            // (Both ends of a copy of changed rows, kept even if the drawing failed.)
 +            buffers.append(&mut keep);
 +        }
          (!buffers.is_empty()).then_some(buffers)
      }
  
-@@ -990,6 +1131,7 @@ mod copy {
+@@ -990,6 +1157,7 @@ mod copy {
          width: u32,
          height: u32,
          place: Place,
@@ -542,7 +568,7 @@ index 98a15af76778d4fe275169199bad4b6db425b97f..1a8c43508dcfb150a926663ac966ca5c
      ) -> Option<ID3D12Resource> {
          let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
          let sq = squeeze_of(width, height);
-@@ -997,7 +1139,7 @@ mod copy {
+@@ -997,7 +1165,7 @@ mod copy {
          if drawn.as_ref().is_some_and(|d| d.output != output) {
              *drawn = None;
          }
@@ -551,7 +577,7 @@ index 98a15af76778d4fe275169199bad4b6db425b97f..1a8c43508dcfb150a926663ac966ca5c
          let (fx, fy) = (sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
          let draw = |panel: &Panel| {
              let (picture, inset) = match place {
-@@ -1015,12 +1157,59 @@ mod copy {
+@@ -1015,12 +1183,61 @@ mod copy {
              };
              Some((squeeze(picture, fx, fy), inset))
          };
@@ -602,6 +628,8 @@ index 98a15af76778d4fe275169199bad4b6db425b97f..1a8c43508dcfb150a926663ac966ca5c
 +                                )]);
 +                            }
 +                            keep.push(upload);
++                            // (And its destination: the drawing may fail, and the place let go of it.)
++                            keep.push(card.clone());
 +                            d.last = Some(rgba.clone());
 +                            card.clone()
 +                        }
@@ -615,7 +643,7 @@ index 98a15af76778d4fe275169199bad4b6db425b97f..1a8c43508dcfb150a926663ac966ca5c
                  let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                      Offset: 0,
                      Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-@@ -1038,6 +1227,13 @@ mod copy {
+@@ -1038,6 +1255,13 @@ mod copy {
                  return blended(host, list, back, format, width, height, d, place);
              }
              d.blend = false;
@@ -629,7 +657,7 @@ index 98a15af76778d4fe275169199bad4b6db425b97f..1a8c43508dcfb150a926663ac966ca5c
              let pitch = (picture.width as u64 * texel.bytes() as u64)
                  .next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
              let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
-@@ -1121,6 +1317,18 @@ mod copy {
+@@ -1121,6 +1345,18 @@ mod copy {
  mod tests {
      use super::{Band, Panel, Row, Span, Tone};
  
@@ -1842,7 +1870,7 @@ index 8f92816a05d1a598c41c3bc8875692ee17ec906d..6f6974b85a53d39f45360cede856dc24
      }
  }
 diff --git a/crates/larp-gpu/src/overlay/painted/canvas.rs b/crates/larp-gpu/src/overlay/painted/canvas.rs
-index f7be8a143d4a70d01efd750f5d4c4c51241a2a52..497aa5ef3bc144e5a5fe5bcb925f6f5d45600fc4 100644
+index f7be8a143d4a70d01efd750f5d4c4c51241a2a52..c64de0b21540eb12e6a6475547a85457150c4109 100644
 --- a/crates/larp-gpu/src/overlay/painted/canvas.rs
 +++ b/crates/larp-gpu/src/overlay/painted/canvas.rs
 @@ -18,6 +18,8 @@ pub(crate) struct Canvas {
@@ -1956,6 +1984,20 @@ index f7be8a143d4a70d01efd750f5d4c4c51241a2a52..497aa5ef3bc144e5a5fe5bcb925f6f5d
  }
  
  /// Whether this thread's GDI draws `face` in one of Bahnschrift's.
+@@ -163,10 +232,10 @@ fn is_digit(unit: u16) -> bool {
+     (u16::from(b'0')..=u16::from(b'9')).contains(&unit)
+ }
+ 
+-/// Whether a text is laid out digit by digit: Segoe UI's semibold digits differ in width (its
+-/// regular and bold ones do not). (Not with a surrogate pair, which must not be split.)
++/// Whether a text is laid out digit by digit: the figures' face (Bahnschrift) has digits of
++/// different widths (the labels' does not). (Not with a surrogate pair, which must not be split.)
+ fn tabular(weight: i32, wide: &[u16]) -> bool {
+-    weight == 600
++    weight >= 600
+         && wide.iter().any(|&u| is_digit(u))
+         && !wide.iter().any(|u| (0xD800..0xE000).contains(u))
+ }
 @@ -291,6 +360,20 @@ impl Gdi {
          unsafe { SelectObject(self.dc, font) };
      }
@@ -1965,7 +2007,7 @@ index f7be8a143d4a70d01efd750f5d4c4c51241a2a52..497aa5ef3bc144e5a5fe5bcb925f6f5d
 +        let times = self.times(size);
 +        self.font(size.round() * times as f32, weight);
 +        let wide: Vec<u16> = text.encode_utf16().collect();
-+        if self.face == Face::Plain && tabular(weight, &wide) {
++        if tabular(weight, &wide) {
 +            return self.places(&wide).1.div_ceil(times);
 +        }
 +        let mut sz = windows_sys::Win32::Foundation::SIZE::default();
@@ -1977,6 +2019,15 @@ index f7be8a143d4a70d01efd750f5d4c4c51241a2a52..497aa5ef3bc144e5a5fe5bcb925f6f5d
      /// How many times as large a text of `size` is drawn before it is brought down: GDI fits
      /// small letters to the pixels, which opened holes in words ("Tem p"); drawn large and
      /// averaged down they keep their shapes. Less for a text too tall for the picture.
+@@ -365,7 +448,7 @@ impl Gdi {
+         unsafe {
+             GetTextExtentPoint32W(self.dc, wide.as_ptr(), wide.len() as i32, &mut sz);
+             let places =
+-                (self.face == Face::Plain && tabular(weight, &wide)).then(|| self.places(&wide));
++                tabular(weight, &wide).then(|| self.places(&wide));
+             if let Some((_, total)) = &places {
+                 sz.cx = *total as i32;
+             }
 diff --git a/crates/larp-gpu/src/overlay/painted/cpu.rs b/crates/larp-gpu/src/overlay/painted/cpu.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..1c23be757a9df4d57d5bc97f9b749dba5992a9b3

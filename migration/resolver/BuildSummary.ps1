@@ -63,6 +63,7 @@ function Write-LarpSnapshotSummary {
             $present[$item.id] = $true
             $change = switch ($item.action) {
                 'retire' { 'retired' }
+                'remove-approved' { 'removed by request' }
                 'partial' { 'partially upstreamed' }
                 default {
                     if (-not $Previous) { 'recorded' }

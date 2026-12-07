@@ -68,6 +68,13 @@ $env:LARP_MFG_UNLOCKER = '1'
 $env:LARP_MFG_UNLOCKER_DLL = Join-Path $PSScriptRoot 'mfg\MFGUnlocker.dll'
 #We have a fast NVME drive, might just as well use it.
 $env:LARP_DSTORAGE_STAGING_MB = '256'
+# DirectStorage starts older batches first and wakes one worker per read by default.
+# $env:LARP_DSTORAGE_ORDER = 'fair'      # Restore fair scheduling for an A/B test.
+# $env:LARP_DSTORAGE_WAKE = 'all'        # Restore the old wake-all behavior.
+# $env:LARP_HEAP_AHEAD = 'report'        # Count heap activity without preallocating. Use '1' to preallocate.
+# $env:LARP_HEAP_AHEAD_UPLOAD_MB = '1024'  # Retained upload-heap bound when heap preallocation is enabled.
+# $env:LARP_HEAP_AHEAD_UPLOAD_HEAPS = '4'  # Upload heaps to preallocate at startup when enabled.
+# The #2811 stale shader-user-data fix is automatic on NVIDIA graphics pipelines.
 #Pipeline stuff
 $env:LARP_PIPELINE_WAIT_MS = '16'
 $env:LARP_PIPELINE_WAIT_MULTI_DROP = '0'
@@ -129,8 +136,6 @@ $env:LARP_SLFG_CLIP_MATRICES = '1'     # Streamline FG uses the title's camera t
 $env:LARP_REFLEX_SLEEP = '0'          # Skip pre-tick Reflex sleep; may increase input latency.
 
 # Diagnostics (leave commented for normal performance testing).
-# $env:LARP_ASYNC_SUBMIT = '0'           # Use synchronous CPU submission for a queue comparison.
-# $env:LARP_EARLY_COPY_FLUSH = '0'       # Disable early copy-fence signals independently of async submission.
 # $env:LARP_GPU_TIMING = '1'             # Serialize GPU submissions to isolate late-submission issues.
 # $env:LARP_PIX = '1'                    # Load installed Microsoft PIX capture DLLs before device creation.
 # $env:LARP_PIX_MARKERS = 'log'          # Log decoded markers. Use all to also forward or 0 to disable.

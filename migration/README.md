@@ -68,7 +68,7 @@ These are applied after upstream PR #521. Standalone commit SHAs are origin/prov
 - `Apply-SelectedForkPorts.ps1` handles the four newest ports, including source edits for #197 and #108.
 - `larp-precompile-app.rs` and `larp-precompile-gpu.rs` are adapted source modules used by the offline precompile port.
 - Archive naming: `<owner>-<repository>-PR<number>.patch` or `<owner>-<repository>-commit-<full-sha>.patch` for standalone commits. Do not invent PR numbers.
-- Archive freshness is separate from live integration. The archived upstream PRs #1049, #1552, #1012 and #1013 were previously captured at older revisions; their refresh remains outstanding. No stale archive is used as a live PR fallback. Raw archive byte identity/completeness has not been independently audited in this documentation update.
+- Archive freshness is separate from live integration. The December 8 refresh captures #1049, #1552, #1012 and #1013 and the other changed active heads as complete merge-base-to-head Git diffs. The pinned manifest records their exact head revisions and audit evidence.
 
 ## 3. Exclusions and deliberate omissions
 
@@ -213,9 +213,18 @@ All 31 integrations passed on upstream `eb85fe362f24b4c7379e20e68ad657e33910d0b6
 
 ## Measured-performance batch
 
+### Approved December 8 stack changes
+
+- DILIH DirectStorage [`ccc88424`](https://github.com/RicerBoy/DropItLikeItsHot/commit/ccc884247e53dfd8da05744179a3b740f9712802) uses oldest-batch scheduling within each priority and targeted worker wakeups. The [port](ports/DILIH-v1.2.4-dstorage.patch) preserves upstream mip cancellation and has queue-order and staging regressions.
+- DILIH heap preallocation [`9ec0a3ae`](https://github.com/RicerBoy/DropItLikeItsHot/commit/9ec0a3aef54d2a52da919e1b0901d17aa3f8a833) and its worker prerequisite [`802efb97`](https://github.com/RicerBoy/DropItLikeItsHot/commit/802efb97a0408dbbf85cbe9a33bdebe1a46686df) are replayed as one [opt-in port](ports/DILIH-v1.2.4-heap-ahead.patch). Keep the heap worker off by default pending long-session memory measurements.
+- [#2811](https://github.com/larpcity/larp/pull/2811) at `d012725cc41dac878072057d839619533b4dad9b` addresses stale shader user data on NVIDIA graphics. The merge preserves upstream host-float lowering and keys the cache on both settings. The fix activates automatically. The [runtime controls](Runtime-Configuration.md#dilih-124-and-nvidia-shader-controls) describe the supported launcher options.
+- The user approved omitting #1413 and #1959. The audit retains both identities for provenance and records the approved removal as distinct from upstream parity. The original patches remain available for pinned replay. The existing five upstream retirements stay in effect. DLSS-RR, #1012/#1013, #1049 and #1874 remain selected.
+
 All 38 items passed Windows PatchOnly for attempt `20261207-081703-479`, upstream `018661f509a2e36ab9c48fa058a5b6f511e5bbcd`, and updater `34484cbea6173ee1729dfed74bae4db86facdd86`. The result was `1488bf67c48d8c910addb992c5a4d9247f5a05f0` with tree `2d1df037d831e2828811b3e3d5c6e024559ae942`. The full source diff passed `git diff --check`. Compilation, regression tests, deployment and gameplay remain outstanding for this checkpoint.
 
 The combined rebuild entry point can run installed offline precompile after deployment. Its log is `logs/precompile.log` under the installation root. `-SkipPrecompile` opts out and `-PrecompileJobs N` sets the worker count (1–64). Standalone deployment and rollback leave the caches alone. Offline compilation uses standard environment paths and honors an explicit shell `LARP_PIPELINE_CACHE_DIR`. Precompile status is separate from deployment status.
+
+The table records historical batch inputs. The December 8 approval above controls the omission of #1413 and #1959 in the current stack.
 
 | Additional order | PR | Pinned head | Classification | Integration details |
 |---:|---|---|---|---|

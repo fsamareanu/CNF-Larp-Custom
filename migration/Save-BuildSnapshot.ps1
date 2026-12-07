@@ -32,8 +32,14 @@ function Save-LarpBuildSnapshot {
     if ('bf0388970f091445d31107907a134f4e604d4e3f' -cin $ExtraForkCommits) {
         $applicationOrder += 'approved DILIH 1.2.3 ports'
     }
+    if ('ccc884247e53dfd8da05744179a3b740f9712802' -cin $ExtraForkCommits) {
+        $applicationOrder += 'approved DILIH 1.2.4 DirectStorage and heap ports'
+    }
     if (@($IntegrationAudit.integrations | Where-Object { $_.id -ceq 'present-wait-433' -and $_.action -ne 'retire' }).Count) {
         $applicationOrder += 'approved #433 present wait'
+    }
+    if (2016 -in $PerformancePrs -and 'ccc884247e53dfd8da05744179a3b740f9712802' -cin $ExtraForkCommits) {
+        $applicationOrder += 'shader translation cache #2016'
     }
     $manifest = [ordered]@{
         schema_version = 2
