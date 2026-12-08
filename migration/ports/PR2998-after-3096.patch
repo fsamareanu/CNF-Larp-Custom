@@ -1,0 +1,222 @@
+diff --git a/crates/larp-shader/src/emit/by_hash/code.rs b/crates/larp-shader/src/emit/by_hash/code.rs
+--- a/crates/larp-shader/src/emit/by_hash/code.rs
++++ b/crates/larp-shader/src/emit/by_hash/code.rs
+@@ -849,4 +849,31 @@
+         ],
+     },
++    // CS_GenerateRayCoords (022eb4531da1421b) emits a 2x2 block of fog
++    // reconstruction tiles per group. The final group can extend one tile
++    // past the visible grid on either axis. Padding must never take a slot
++    // from either compacted list. Use the same dimensions as the list stride.
++    // A 16384x16384 D3D12 fog image has at most 2048x2048 8x8 tiles,
++    // so even two lists of width*height entries fit signed 32-bit indices.
++    // Keep the last instruction at its original offset: the code is followed
++    // by a PC-relative lookup table read during the preceding texture work.
++    Code { len: 2240, fnv: 0x344d95a200f626b7, every_host: true, from: 0x708, to: 0x718,
++        words: &[
++            0xBF88_002A,              // s_cbranch_execz 0x7b4 (same exit, after the last barrier)
++            0xF424_0318, 0xFA00_0B90, // s_buffer_load_dwordx2 s[12:13], s[48:51], 0xb90
++            0xBF8C_C07F,              // s_waitcnt lgkmcnt(0)
++        ],
++    },
++    Code { len: 2240, fnv: 0x344d95a200f626b7, every_host: true, from: 0x750, to: 0x75c,
++        words: include!("fog_tile_bounds.rs"),
++    },
++    Code { len: 2240, fnv: 0x344d95a200f626b7, every_host: true, from: 0x76c, to: 0x780,
++        words: &[
++            0xD501_0002, 0x0011_0081, // v_cndmask_b32 v2, 1, 0, s4 (fold the list-select XOR)
++            0xD76F_0000, 0x0415_2100, // v_lshl_or_b32 v0, v0, 16, v5 (pack x:y)
++            0x7E02_0280,              // v_mov_b32 v1, 0 (unused output channel)
++        ],
++    },
++    Code { len: 2240, fnv: 0x344d95a200f626b7, every_host: true, from: 0x798, to: 0x79c,
++        words: &[0x9304_0D0C] }, // s_mul_i32 s4, s12, s13 (the list stride)
+ ]
+ }
+diff --git a/crates/larp-shader/src/emit/by_hash/fog_tile_bounds.rs b/crates/larp-shader/src/emit/by_hash/fog_tile_bounds.rs
+new file mode 100644
+index 0000000000..1c5a430fcf
+--- /dev/null
++++ b/crates/larp-shader/src/emit/by_hash/fog_tile_bounds.rs
+@@ -0,0 +1,7 @@
++// The entries of the fog tile-list bounds check in by_hash::CODE.
++// The active lanes hold an unpacked tile coordinate in v0 (x), v5 (y).
++&[
++    0x7DA8_000C, // v_cmpx_gt_u32 s12, v0 (x < width)
++    0x7DA8_0A0D, // v_cmpx_gt_u32 s13, v5 (y < height)
++    0xBF88_0016, // s_cbranch_execz 0x7b4 (exit before the atomic and store)
++]
+diff --git a/crates/larp-shader/tests/fog_tile_bounds.rs b/crates/larp-shader/tests/fog_tile_bounds.rs
+new file mode 100644
+index 0000000000..0eb24d0fe6
+--- /dev/null
++++ b/crates/larp-shader/tests/fog_tile_bounds.rs
+@@ -0,0 +1,168 @@
++// Exercise the replacement's decoded bounds guard on a synthetic fog dispatch.
++use larp_shader::gfx10::{self, Fields, Operand};
++
++const GUARD: &[u32] = include!("../src/emit/by_hash/fog_tile_bounds.rs");
++
++fn bounds_compares() -> [(usize, usize); 2] {
++    // Stand in for the append and early-exit paths with distinct s_endpgms.
++    let end = 0x7b4 - 0x750;
++    let mut code = vec![0xbf81_0000_u32; end / 4 + 1];
++    code[..GUARD.len()].copy_from_slice(GUARD);
++    let bytes: Vec<_> = code.into_iter().flat_map(u32::to_le_bytes).collect();
++    let ins = gfx10::decode(&bytes).unwrap();
++    assert_eq!(ins.len(), 5);
++    assert_eq!(ins[2].name(), Some("s_cbranch_execz"));
++    assert_eq!(ins[3].offset, GUARD.len() * 4);
++    assert_eq!(ins[4].offset, end);
++
++    std::array::from_fn(|i| {
++        assert_eq!(ins[i].name(), Some("v_cmpx_gt_u32"));
++        let Fields::Valu(operands) = ins[i].fields(false) else {
++            panic!("expected a vector compare");
++        };
++        let [Operand::Scalar { code, .. }, Operand::Vector { reg, .. }] = operands.src[..] else {
++            panic!("expected a scalar dimension and a vector coordinate");
++        };
++        let dimension = match code {
++            12 => 0, // width
++            13 => 1, // height
++            _ => panic!("unexpected dimension register s{code}"),
++        };
++        let coordinate = match reg {
++            0 => 0, // x
++            5 => 1, // y
++            _ => panic!("unexpected coordinate register v{reg}"),
++        };
++        (dimension, coordinate)
++    })
++}
++
++// An empty EXEC branches around the append. Partial groups fall through
++// with the surviving lanes still active.
++fn append_lanes(
++    compares: [(usize, usize); 2],
++    size: [u32; 2],
++    tiles: [[u32; 2]; 4],
++) -> Option<[bool; 4]> {
++    let mut exec = [true; 4];
++    for (dimension, coordinate) in compares {
++        for (active, tile) in exec.iter_mut().zip(tiles) {
++            *active &= size[dimension] > tile[coordinate];
++        }
++    }
++    exec.contains(&true).then_some(exec)
++}
++
++#[test]
++fn partial_fog_groups_only_reserve_visible_tiles() {
++    const SIZES: [u32; 5] = [1, 2, 159, 160, 161];
++    let compares = bounds_compares();
++    for width in SIZES {
++        for height in SIZES {
++            let size = [width, height];
++            // Move a synthetic straight class boundary past each edge of the grid.
++            for axis in 0..2 {
++                let n = size[axis];
++                for split in [0, 1, 2, n.saturating_sub(1), n, n + 1] {
++                    let mut lists = [Vec::new(), Vec::new()];
++                    // Include one wholly padded group on each axis to hit the early exit.
++                    for y in (0..height + 2).step_by(2) {
++                        for x in (0..width + 2).step_by(2) {
++                            let tiles = [[x, y], [x + 1, y], [x, y + 1], [x + 1, y + 1]];
++                            let Some(exec) = append_lanes(compares, size, tiles) else {
++                                continue;
++                            };
++                            for (active, tile) in exec.into_iter().zip(tiles) {
++                                if active {
++                                    let class = usize::from(tile[axis] < split);
++                                    lists[class].push(tile);
++                                }
++                            }
++                        }
++                    }
++                    assert_eq!(lists[1].len(), (split.min(n) * size[1 - axis]) as usize);
++                    let mut seen = vec![false; (width * height) as usize];
++                    for [x, y] in lists.into_iter().flatten() {
++                        assert!(
++                            x < width && y < height,
++                            "tile ({x},{y}) outside {width}x{height}"
++                        );
++                        let slot = &mut seen[(y * width + x) as usize];
++                        assert!(!*slot, "duplicate tile ({x},{y}) in {width}x{height}");
++                        *slot = true;
++                    }
++                    assert!(
++                        seen.iter().all(|&present| present),
++                        "missing tile in {width}x{height}"
++                    );
++                }
++            }
++        }
++    }
++}
++
++#[test]
++fn fog_guard_checks_unsigned_coordinates_before_append() {
++    let compares = bounds_compares();
++    for axis in 0..2 {
++        // -1 and INT_MIN as register bits. A high coordinate on one axis
++        // must not alias a visible tile via packing or slot arithmetic.
++        let tiles_at = |values: [u32; 4]| {
++            values.map(|value| {
++                let mut tile = [0, 0];
++                tile[axis] = value;
++                tile
++            })
++        };
++        assert_eq!(
++            append_lanes(
++                compares,
++                [160, 160],
++                tiles_at([159, 160, u32::MAX, 1 << 31])
++            ),
++            Some([true, false, false, false])
++        );
++
++        // Predicate-only limits, independent of supported texture extents.
++        // Exercise both sides of the unsigned sign bit and the largest
++        // representable bound without allocating a grid or adding one to MAX.
++        for (bound, coords, expected) in [
++            (0, [0, 1, 1 << 31, u32::MAX], None),
++            (
++                1 << 31,
++                [i32::MAX as u32, 1 << 31, u32::MAX - 1, u32::MAX],
++                Some([true, false, false, false]),
++            ),
++            (
++                u32::MAX,
++                [i32::MAX as u32, 1 << 31, u32::MAX - 1, u32::MAX],
++                Some([true, true, true, false]),
++            ),
++        ] {
++            let mut size = [1, 1];
++            size[axis] = bound;
++            assert_eq!(append_lanes(compares, size, tiles_at(coords)), expected);
++        }
++    }
++}
++
++#[test]
++fn largest_fog_grid_keeps_both_lists_addressable() {
++    // D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION, in texels. The reconstruction
++    // dispatch processes 8x8 texels per tile.
++    const D3D12_TEXTURE_AXIS: u32 = 16_384;
++    let axis = D3D12_TEXTURE_AXIS.div_ceil(8);
++    let last = axis - 1;
++    let tiles = [[last, last], [axis, last], [last, axis], [u32::MAX, last]];
++    assert_eq!(
++        append_lanes(bounds_compares(), [axis, axis], tiles),
++        Some([true, false, false, false])
++    );
++
++    // The shader has a signed 32-bit stride and adds the list-local index
++    // to either zero or that stride. Check the last possible entry.
++    let axis = i32::try_from(axis).unwrap();
++    let stride = axis.checked_mul(axis).unwrap();
++    assert_eq!(stride, 4_194_304);
++    assert_eq!(stride.checked_add(stride - 1), Some(8_388_607));
++}
