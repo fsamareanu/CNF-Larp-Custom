@@ -87,7 +87,8 @@ $previousPerformancePrs = @(1025, 759, 2264)
 $preDecember8PerformancePrs = $previousPerformancePrs + @(2016)
 $previousValidatedPerformancePrs = $preDecember8PerformancePrs + @(2811)
 $previousHeapPerformancePrs = @(2999, 2843, 3090)
-$latestPerformancePrs = $previousHeapPerformancePrs + @(1432, 3157)
+$previousReviewPerformancePrs = $previousHeapPerformancePrs + @(1432, 3157)
+$latestPerformancePrs = @(2999, 2843, 1432, 3157)
 $newPerformancePrs = $previousValidatedPerformancePrs + $latestPerformancePrs
 $performancePrs = $historicalPerformancePrs + $newPerformancePrs
 
@@ -1567,10 +1568,12 @@ try {
         $extraForkCommits = $preDecember8ExtraForkCommits + @($larpDilih124Groups | ForEach-Object commits)
         $presentWait = '3b4136473fefc56d970925933cd05fd0143bcad8'
         if ($Resume) {
-            $attempt = Read-LarpBuildAttempt -Path $attemptFile -PrNumbers ($prNumbers + $performancePrs) -HistoricalPrNumbers ($historicalOriginalPrs + $historicalPerformancePrs) -PreviousPrNumbers ($historicalOriginalPrs + $historicalPerformancePrs + $previousPerformancePrs) -PreDecember8PrNumbers ($historicalOriginalPrs + $historicalPerformancePrs + $preDecember8PerformancePrs) -PreviousValidatedPrNumbers ($historicalOriginalPrs + $historicalPerformancePrs + $previousValidatedPerformancePrs) -PreviousHeapPrNumbers ($historicalOriginalPrs + $historicalPerformancePrs + $previousValidatedPerformancePrs + $previousHeapPerformancePrs) -PreviousReviewPrNumbers ($historicalOriginalPrs + $performancePrs) -DilihCommits $dilihCommits -ExtraForkPrs $reviewedExtraForkPrs -ExtraForkCommits $extraForkCommits -HistoricalExtraForkCommits $historicalExtraForkCommits -PreDecember8ExtraForkCommits $preDecember8ExtraForkCommits -ApprovedPresentWait $presentWait
+            $attempt = Read-LarpBuildAttempt -Path $attemptFile -PrNumbers ($prNumbers + $performancePrs) -HistoricalPrNumbers ($historicalOriginalPrs + $historicalPerformancePrs) -PreviousPrNumbers ($historicalOriginalPrs + $historicalPerformancePrs + $previousPerformancePrs) -PreDecember8PrNumbers ($historicalOriginalPrs + $historicalPerformancePrs + $preDecember8PerformancePrs) -PreviousValidatedPrNumbers ($historicalOriginalPrs + $historicalPerformancePrs + $previousValidatedPerformancePrs) -PreviousHeapPrNumbers ($historicalOriginalPrs + $historicalPerformancePrs + $previousValidatedPerformancePrs + $previousHeapPerformancePrs) -PreviousReviewPrNumbers ($historicalOriginalPrs + $historicalPerformancePrs + $previousValidatedPerformancePrs + $previousReviewPerformancePrs) -PreviousAudioPrNumbers ($prNumbers + $historicalPerformancePrs + $previousValidatedPerformancePrs + $previousReviewPerformancePrs) -DilihCommits $dilihCommits -ExtraForkPrs $reviewedExtraForkPrs -ExtraForkCommits $extraForkCommits -HistoricalExtraForkCommits $historicalExtraForkCommits -PreDecember8ExtraForkCommits $preDecember8ExtraForkCommits -ApprovedPresentWait $presentWait
             $extraForkCommits = @($attempt.extra)
             if ($attempt.prs.number -contains 763) { $prNumbers = $historicalOriginalPrs }
             $performancePrs = @($attempt.prs.number | Where-Object { $_ -notin $prNumbers })
+            # Preserve late application order for a historical attempt that included #3090.
+            if ($performancePrs -contains 3090) { $latestPerformancePrs = $previousReviewPerformancePrs }
             foreach ($pr in $attempt.fork_prs) { $extraForkPrs[[int]$pr.number] = $pr.commit }
             $mainCommit = $attempt.main
             $fork205Head = $attempt.fork205

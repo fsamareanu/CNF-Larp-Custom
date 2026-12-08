@@ -392,3 +392,7 @@ Upstream `06c7b8573e2062678a3f8ee3e463ee9abffc2d48`; DILIH `a8ddda47707643681334
 ## Canonical audio replacement (user approved)
 
 Fresh attempts select [#1955](https://github.com/larpcity/larp/pull/1955) at reviewed head `20facd7772a99aaa76d4f8bd4389c23fc113dde7` in the former #763 slot. [Maintainer decision](https://github.com/larpcity/larp/pull/1143#issuecomment-7486774760) supersedes #1143 as duplicate of #1955. Do not apply #763, its bounded audio conflict port, or #1143 to new attempts. Retain archives and resolver for historical replay. Validate bounded mono/stereo streams, XMA buffer/context teardown, carry marker, denormal mode and placement integration. No native combined build claimed.
+
+## Approved #3090 removal
+
+User approved dropping [#3090](https://github.com/larpcity/larp/pull/3090) from fresh builds after the [author reported a gameplay hang](https://github.com/larpcity/larp/pull/3090#issuecomment-7499579016) in a follow-up release build and abandoned the PR. Keep the archive and original late-application order for historical pinned attempts. #2999/#2843 and all other selected integrations remain unchanged. This is an approved omission, not an upstream retirement.
