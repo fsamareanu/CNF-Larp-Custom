@@ -39,6 +39,8 @@ pub(super) struct Extra {
     /// Reflex (none where not known), and HDR's paper white in nits when the output is HDR.
     pub scene: Option<(u32, u32)>,
     pub generator: String,
+    /// Active DLSS Neural Rendering timing and style (None when inactive).
+    pub neural: Option<String>,
     pub reflex: Option<bool>,
     pub hdr_nits: Option<f32>,
     /// The milliseconds of a frame the submitting thread waited for the card.
@@ -102,6 +104,7 @@ pub(super) fn full_extra(e: &Extra) -> Extra {
     f.scene.get_or_insert((1, 1));
     f.reflex.get_or_insert(true);
     f.hdr_nits.get_or_insert(0.0);
+    f.neural.get_or_insert_with(|| "-".to_owned());
     f.compiling.get_or_insert((0, 0));
     if f.generator.is_empty() {
         f.generator = "FG".into();
@@ -363,6 +366,10 @@ pub(super) fn paint_at(s: &Snapshot, e: &Extra, k: f32) -> Canvas {
         );
         left_pair(&mut c, y, "HDR", &hdr, "");
         y += row;
+        if let Some(neural) = &e.neural {
+            model(&mut c, y, "DLSS 5", neural);
+            y += row;
+        }
     }
 
     // The card: its name, its use, its memory (by the layer's pools) and the draws.
