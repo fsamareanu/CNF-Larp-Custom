@@ -410,3 +410,7 @@ The existing selected HDR encoder port was rechecked on the supplied frozen sour
 
 ## Approved DILIH #209 and runtime profile
 Retain #197's existing targeted mip normalization and #205's HDR encoder port. Apply [#209](https://github.com/RicerBoy/DropItLikeItsHot/pull/209) accepted commit `7aebac1c7f7fbd4c235d8017f19ff39de4b8dbf4` as the [frozen-context weather port](ports/DILIH-PR209-weather.patch), with original archive [here](RicerBoy-DropItLikeItsHot-PR209.patch). Default-on for the exact supported title; `LARP_WEATHER_FIX=0` opts out. The accepted fork commit is added to the frozen extra input list by explicit approval, all other source pins unchanged. Sample launcher enables the new opt-in controls and panel settings; see [Runtime-Configuration.md](Runtime-Configuration.md). Source-context checks passed; native replay, Rust tests and mission/save validation pending.
+
+### DLSS Neural Rendering installation (RTX 4090)
+
+See [DLSS-Neural-Rendering.md](DLSS-Neural-Rendering.md). The sample uses the existing `LARP_DLSS_PATH` folder for the separate `nvngx_dlssnr.dll`; obtain and build the verified compatibility DLL yourself.
