@@ -8,6 +8,17 @@ This directory contains the active updater, selected patch archives and adapted 
 
 The six [DropItLikeItsHot 1.2.3 groups](DILIH-v1.2.3.md) are applied after the previously selected stack and retain separate source commits. The review records provenance, parity decisions, source evidence and the proposed regression and gameplay comparisons.
 
+## Pinned performance ports
+
+On `codex/performance-audit-20261209`, use `-Resume -PinnedPerformancePorts -PatchOnly` with the existing pinned checkout, then `-Resume -PinnedPerformancePorts -BuildOnly -RunTests -ExpectedSourceTree <tree>` on the same checkout. The updater verifies attempt `20261208-211921-530`, upstream `4cca837568d80d2fc18f9d56168821ad0c1f9eed` and the reconstructed tree before applying the ports to exact source commit `e015f4d728dcfd2949ca5e8dca3d04f02a703b31`. The snapshot records the ordered pins from [the port configuration](../configuration/pinned-performance-ports.json). Recovery of the baseline and incoming Git objects can use `backups/pinned-performance-4cca8375.bundle` alongside the existing frozen input backup.
+
+1. [LARP-AMD atomic VRAM reservation](https://github.com/iceboerg00/larp-amd/commit/b53f699e00b9fe15c2f90522a6b7359d0f9950d2) applies directly and preserves the current VRAM threshold.
+2. [#4011 legacy barrier resource ownership](https://github.com/larpcity/larp/pull/4011) applies directly and retains host textures and depth twins on the command list.
+3. [#3958 local-shadow ballot](https://github.com/larpcity/larp/pull/3958) applies directly to the four #3096 replacement shaders. Artifact validation requires each shader to compile.
+4. [#4014 DirectStorage priority](https://github.com/larpcity/larp/pull/4014) uses its separate compatibility patch to preserve DILIH's `oldest` and `fair` policies, wake settings and staging boundaries alongside #3951. Regressions cover the real-time class under both ordering policies.
+
+These four changes add no runtime switches and keep the existing sample settings. TrinityForever15 #1 stays deferred.
+
 ## Integration classifications
 
 - **Direct merge / direct cherry-pick (unmodified integration):** no manual edits or conflict resolver was required in the latest validated run. Git can still combine surrounding upstream changes; this does not certify byte-for-byte identity of every final file or patch ID.

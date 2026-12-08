@@ -6,6 +6,7 @@ param(
     [string]$GameRoot = 'D:\Games\Grand Theft Auto VI\CNF-Larp',
     [switch]$RunTests,
     [switch]$Resume,
+    [switch]$PinnedPerformancePorts,
     [switch]$Latest,
     [switch]$AuditOnly,
     [switch]$PerformanceDiscoveryOnly,
@@ -25,7 +26,7 @@ if (-not $LarpBuildLogWorker) {
     return
 }
 if ($PerformanceDiscoveryOnly) {
-    if ($Resume -or $Latest -or $AuditOnly -or $AuditReview -or $FrozenInputs -or $PatchOnly -or $BuildOnly -or $RunTests) {
+    if ($Resume -or $Latest -or $AuditOnly -or $AuditReview -or $FrozenInputs -or $PatchOnly -or $BuildOnly -or $RunTests -or $PinnedPerformancePorts) {
         throw 'Use -PerformanceDiscoveryOnly separately from rebuild options.'
     }
     . (Join-Path $RepoRoot 'scripts/resolver/PerformanceDiscovery.ps1')
@@ -56,7 +57,9 @@ if (-not (Test-Path -LiteralPath (Join-Path $RepoRoot '.git'))) {
         throw "Tracked local modifications exist in $RepoRoot. Refusing to overwrite them."
     }
     $branch = Run-Git -C $RepoRoot branch --show-current
-    if ($branch -cnotin @('main', 'larp-rr')) { throw "Unexpected updater branch in $RepoRoot : $branch" }
+    if ($branch -cnotin @('main', 'larp-rr') -and -not ($PinnedPerformancePorts -and $branch -ceq 'codex/performance-audit-20261209')) {
+        throw "Unexpected updater branch in $RepoRoot : $branch"
+    }
     try { Run-Git -C $RepoRoot pull --ff-only origin $branch }
     catch {
         $pullError = $_
@@ -73,6 +76,7 @@ if (-not (Test-Path -LiteralPath $script -PathType Leaf)) { throw "Missing updat
 $opts = @{ SourceRoot = $SourceRoot; GameRoot = $GameRoot }
 if ($RunTests) { $opts.RunTests = $true }
 if ($Resume) { $opts.Resume = $true }
+if ($PinnedPerformancePorts) { $opts.PinnedPerformancePorts = $true }
 if ($Latest) { $opts.Latest = $true }
 if ($AuditOnly) { $opts.AuditOnly = $true }
 if ($AuditReview) { $opts.AuditReview = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($AuditReview) }
