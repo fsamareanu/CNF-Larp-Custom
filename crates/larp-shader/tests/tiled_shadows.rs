@@ -22,9 +22,10 @@ const STRIPPED_GONE: &[u64] = include!("../src/emit/by_hash/stripped_gone.rs");
 
 /// The tiled shadow variants with no code that moves values between lanes: on a host of
 /// 32-lane waves, in lane pairs before any other form (`by_hash::rule_of` is `WHOLE`'s
-/// first entry for the hash). Each also stays in `STRIPPED_GONE`: `emit_forms` goes on to
-/// the stripped forms when lane pairs refuse a program, and those keep their marks only
-/// for the programs that list names.
+/// first entry for the hash). The ten upstream variants stay in `STRIPPED_GONE`.
+/// Their stripped forms retain their marks if lane pairs refuse the shader.
+/// DILIH excludes MiscCB because its stripped translation produced block artifacts.
+/// The lane-pair rule still applies to MiscCB.
 ///
 /// Only these: the form of the other tiled shadow programs is not this test's to decide.
 #[test]
@@ -45,9 +46,10 @@ fn tiled_shadows_without_cross_lane_code_are_lane_pairs() {
     for (hash, name) in programs {
         let rule = WHOLE.iter().find(|e| e.0 == hash).map(|e| e.1);
         assert_eq!(rule, Some(Rule::LanePairs), "{name} ({hash:016x})");
-        assert!(
+        assert_eq!(
             STRIPPED_GONE.contains(&hash),
-            "{name} ({hash:016x}): its stripped form would lose its marks"
+            hash != 0x804b342cb4b9d1e9,
+            "{name} ({hash:016x}): wrong stripped-form mark policy"
         );
     }
 }
