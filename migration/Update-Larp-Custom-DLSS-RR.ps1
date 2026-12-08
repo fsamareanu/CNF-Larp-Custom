@@ -72,11 +72,14 @@ $prNumbers = @(
     666, 996                     # Decompression and thread priority; #1549 is in main
     1534, 1403, 1450              # RAM retention and VRAM residency
     1413, 1313, 1108              # Pipeline and shader cache
-    763, 1552, 1308               # Audio, wait telemetry, bundled launchers
+    1955, 1552, 1308               # Audio, wait telemetry, bundled launchers
     1012, 1013                    # Medium, then large panel (#1011 is in main)
     432, 521                      # Tiled shadow translation, then replacement shader fixes
     # 1142, 1416, 1601, 1418      # Experimental HDR fixes, disabled after the visual regression
 )
+
+# Historical attempts retain #763 in its original slot; fresh builds use only #1955.
+$historicalOriginalPrs = @($prNumbers | ForEach-Object { if ($_ -eq 1955) { 763 } else { $_ } })
 
 # Measured performance candidates, appended after the original stack.
 $historicalPerformancePrs = @(1964, 1965, 1966, 1926, 1874, 1983, 1959)
@@ -1564,8 +1567,9 @@ try {
         $extraForkCommits = $preDecember8ExtraForkCommits + @($larpDilih124Groups | ForEach-Object commits)
         $presentWait = '3b4136473fefc56d970925933cd05fd0143bcad8'
         if ($Resume) {
-            $attempt = Read-LarpBuildAttempt -Path $attemptFile -PrNumbers ($prNumbers + $performancePrs) -HistoricalPrNumbers ($prNumbers + $historicalPerformancePrs) -PreviousPrNumbers ($prNumbers + $historicalPerformancePrs + $previousPerformancePrs) -PreDecember8PrNumbers ($prNumbers + $historicalPerformancePrs + $preDecember8PerformancePrs) -PreviousValidatedPrNumbers ($prNumbers + $historicalPerformancePrs + $previousValidatedPerformancePrs) -PreviousHeapPrNumbers ($prNumbers + $historicalPerformancePrs + $previousValidatedPerformancePrs + $previousHeapPerformancePrs) -DilihCommits $dilihCommits -ExtraForkPrs $reviewedExtraForkPrs -ExtraForkCommits $extraForkCommits -HistoricalExtraForkCommits $historicalExtraForkCommits -PreDecember8ExtraForkCommits $preDecember8ExtraForkCommits -ApprovedPresentWait $presentWait
+            $attempt = Read-LarpBuildAttempt -Path $attemptFile -PrNumbers ($prNumbers + $performancePrs) -HistoricalPrNumbers ($historicalOriginalPrs + $historicalPerformancePrs) -PreviousPrNumbers ($historicalOriginalPrs + $historicalPerformancePrs + $previousPerformancePrs) -PreDecember8PrNumbers ($historicalOriginalPrs + $historicalPerformancePrs + $preDecember8PerformancePrs) -PreviousValidatedPrNumbers ($historicalOriginalPrs + $historicalPerformancePrs + $previousValidatedPerformancePrs) -PreviousHeapPrNumbers ($historicalOriginalPrs + $historicalPerformancePrs + $previousValidatedPerformancePrs + $previousHeapPerformancePrs) -PreviousReviewPrNumbers ($historicalOriginalPrs + $performancePrs) -DilihCommits $dilihCommits -ExtraForkPrs $reviewedExtraForkPrs -ExtraForkCommits $extraForkCommits -HistoricalExtraForkCommits $historicalExtraForkCommits -PreDecember8ExtraForkCommits $preDecember8ExtraForkCommits -ApprovedPresentWait $presentWait
             $extraForkCommits = @($attempt.extra)
+            if ($attempt.prs.number -contains 763) { $prNumbers = $historicalOriginalPrs }
             $performancePrs = @($attempt.prs.number | Where-Object { $_ -notin $prNumbers })
             foreach ($pr in $attempt.fork_prs) { $extraForkPrs[[int]$pr.number] = $pr.commit }
             $mainCommit = $attempt.main
@@ -1580,7 +1584,7 @@ try {
             }
             Invoke-Checked git (@('fetch', '--atomic', $repository) + $refspecs)
             $performanceInventory = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'performance-candidates.json') -Raw | ConvertFrom-Json
-            foreach ($number in $newPerformancePrs) {
+            foreach ($number in (@(1955) + $newPerformancePrs)) {
                 $candidate = @($performanceInventory.candidates | Where-Object url -ceq "https://github.com/larpcity/larp/pull/$number")
                 if ($candidate.Count -ne 1) { throw "Missing reviewed performance candidate #$number." }
                 if (@($candidate[0].revisions | Where-Object status -ceq 'INTEGRATED').Count) { continue }

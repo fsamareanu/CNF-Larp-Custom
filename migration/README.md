@@ -34,7 +34,7 @@ Fresh rebuilds fetch all selected upstream PR heads. The appended PRs are listed
 | 11 | [#1413](https://github.com/larpcity/larp/pull/1413) / [patch](larpcity-larp-PR1413.patch) | Nonblocking pipeline blob writer / warmup | Adapted merge | Preserves 64 MiB gameplay writer budget, lookahead retries, quad residency and telemetry. |
 | 12 | [#1313](https://github.com/larpcity/larp/pull/1313) / [patch](larpcity-larp-PR1313.patch) | Pipeline creation retry tracking | Direct merge | No manual resolution. |
 | 13 | [#1108](https://github.com/larpcity/larp/pull/1108) / [patch](larpcity-larp-PR1108.patch) | Shader translation pack | Adapted merge | Retains both pack and upstream sampler modules, plus existing prefetch shutdown. The resolver verifies both declarations were independently added with `pub(crate)` visibility. |
-| 14 | [#763](https://github.com/larpcity/larp/pull/763) / [patch](larpcity-larp-PR763.patch) | Audio pools / denormal handling | Adapted merge | Combines incoming audio changes with upstream scratch buffers and decoder wakeup. |
+| 14 | [#1955](https://github.com/larpcity/larp/pull/1955) / [patch](larpcity-larp-PR1955.patch) | Audio pools / denormal handling | Approved, pending validation | Replaces #763 and #1143; historical #763 port retained only for pinned replay. |
 | 15 | [#1552](https://github.com/larpcity/larp/pull/1552) / [patch](larpcity-larp-PR1552.patch) | Pipeline wait telemetry | Direct merge | Pinned head merged automatically. The guarded resolver remains available for reviewed conflict shapes. |
 | 16 | [#1308](https://github.com/larpcity/larp/pull/1308) / [patch](larpcity-larp-PR1308.patch) | Bundled launcher scripts | Direct merge | No manual resolution; user's launch.ps1 not changed. |
 | 17 | [#1012](https://github.com/larpcity/larp/pull/1012) / [patch](larpcity-larp-PR1012.patch) | Medium performance overlay | Direct merge | No manual resolution. |
@@ -73,7 +73,7 @@ These are applied after upstream PR #521. Standalone commit SHAs are origin/prov
 ## 3. Exclusions and deliberate omissions
 
 - Upstream PRs #1142, #1416, #1601 and #1418: experimental HDR changes excluded after visual regression.
-- Fork XMA patch `0ccc025c653b756e30a310634de50d4598c8cbe5`: excluded; upstream #763 remains active.
+- Fork XMA patch `0ccc025c653b756e30a310634de50d4598c8cbe5`: excluded; #1955 replaces #763 in fresh attempts.
 - Fork PRs #107, #110, #114 and #172: reviewed candidates, not active in this batch. Older Victory architecture requires additional work.
 - No wholesale fork merge, native DXR overhaul, unrelated launcher or experimental features.
 
@@ -388,3 +388,7 @@ Upstream `06c7b8573e2062678a3f8ee3e463ee9abffc2d48`; DILIH `a8ddda47707643681334
 - [#1964](https://github.com/larpcity/larp/pull/1964) / [archive](larpcity-larp-PR1964.patch): `b1ab02eb7626555dd6ff1d21b8461f1d2a6bb57a`. Retain NVIDIA Wave32 gate and opt-out; shader cache and replacement validation required.
 
 #2811 is already refreshed. Preserve #1419, #1161, #1450, #1313 and #1926 as historical audited retirements and #1413/#1959 as approved omissions. No further full upstream parity established. #763 is superseded by [#1143](https://github.com/larpcity/larp/pull/1143) (`804e6665b12fe97f05a7a915dd1a45d461093b09`); its [reference archive](larpcity-larp-PR1143.patch) is staged for reconciliation with the custom bounded audio port, not yet selected. #3090 author [reported a follow-up gameplay hang](https://github.com/larpcity/larp/pull/3090#issuecomment-7499579016); recommend omission, not classified as upstreamed. DILIH selected PR heads unchanged; main delta launcher/package only. No full fork branch parity audit or Windows test performed.
+
+## Canonical audio replacement (user approved)
+
+Fresh attempts select [#1955](https://github.com/larpcity/larp/pull/1955) at reviewed head `20facd7772a99aaa76d4f8bd4389c23fc113dde7` in the former #763 slot. [Maintainer decision](https://github.com/larpcity/larp/pull/1143#issuecomment-7486774760) supersedes #1143 as duplicate of #1955. Do not apply #763, its bounded audio conflict port, or #1143 to new attempts. Retain archives and resolver for historical replay. Validate bounded mono/stereo streams, XMA buffer/context teardown, carry marker, denormal mode and placement integration. No native combined build claimed.
