@@ -1,5 +1,236 @@
+diff --git a/crates/larp-gpu/src/burst_bench.rs b/crates/larp-gpu/src/burst_bench.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..c62da3a55a19adc1078385d90c2b9c4203ce7889
+--- /dev/null
++++ b/crates/larp-gpu/src/burst_bench.rs
+@@ -0,0 +1,225 @@
++use std::hint::black_box;
++use std::sync::Barrier;
++use std::sync::atomic::{AtomicUsize, Ordering};
++use std::time::Instant;
++
++use windows_sys::Win32::System::ProcessStatus::{
++    K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
++};
++use windows_sys::Win32::System::Threading::GetCurrentProcess;
++
++use crate::cardzones::bench_support::{
++    BenchLayer, BenchSpareBounded, BenchSpareUnbounded, make_bench_layer,
++};
++use crate::copyback::readbacks::bench_title_hash;
++use crate::texevents::burst_bench_support::{BenchObjects, bench_read_cap, bench_with_runs};
++
++#[derive(Clone, Copy)]
++struct MemSample {
++    private_bytes: u64,
++    working_set_bytes: u64,
++}
++
++fn sample_process_mem() -> MemSample {
++    let mut pmc: PROCESS_MEMORY_COUNTERS_EX = unsafe { std::mem::zeroed() };
++    pmc.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
++    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut pmc).cast(), pmc.cb) };
++    assert_ne!(ok, 0, "K32GetProcessMemoryInfo failed");
++    MemSample {
++        private_bytes: pmc.PrivateUsage as u64,
++        working_set_bytes: pmc.WorkingSetSize as u64,
++    }
++}
++
++fn delta_mib(after: u64, before: u64) -> f64 {
++    (after as f64 - before as f64) / (1024.0 * 1024.0)
++}
++
++fn percentile_f64(sorted: &[f64], p: usize) -> f64 {
++    let idx = ((sorted.len() - 1) * p) / 100;
++    sorted[idx]
++}
++
++struct BurstResult {
++    peak_priv_mib: f64,
++    peak_ws_mib: f64,
++    retained_priv_mib: f64,
++    retained_ws_mib: f64,
++    elapsed_ms: f64,
++    spare_layers: usize,
++    spare_bytes: usize,
++    read_cap_total: usize,
++    objects_filled: usize,
++    objects_video_sets: usize,
++}
++
++fn run_burst_cycle(bounded: bool, src_rb: &[u8], src_tex: &[u8]) -> BurstResult {
++    const WORKERS: usize = 4;
++    const LAYERS: usize = 48;
++    const LAYER_MARK_BYTES: usize = 1024 * 1024;
++    const OBJECTS_TOTAL: usize = 4096;
++    const OBJECTS_RELEASE: usize = 4000;
++
++    let before = sample_process_mem();
++    let started = Instant::now();
++
++    let peak_barrier = Barrier::new(WORKERS + 1);
++    let release_barrier = Barrier::new(WORKERS + 1);
++    let steady_barrier = Barrier::new(WORKERS + 1);
++    let exit_barrier = Barrier::new(WORKERS + 1);
++    let read_cap_sum = AtomicUsize::new(0);
++
++    let (spare_layers, spare_bytes, objects_filled, objects_video_sets, peak, retained) =
++        std::thread::scope(|s| {
++            for _ in 0..WORKERS {
++                s.spawn(|| {
++                    // Burst 1: oversized readback title_hash SCRATCH (8 MiB per thread).
++                    let h0 = bench_title_hash(src_rb, bounded);
++                    black_box(h0);
++
++                    // Burst 2: oversized texevents READ scratch (16 MiB per thread), holding peak
++                    // at the barrier so all worker READ buffers overlap simultaneously.
++                    let h1 = bench_with_runs(src_tex, bounded, |bytes| {
++                        let hash = *blake3::hash(bytes).as_bytes();
++                        peak_barrier.wait();
++                        release_barrier.wait();
++                        hash
++                    });
++                    black_box(h1);
++
++                    // Post-burst steady state: 4 smaller frames within caps.
++                    let rb_small = &src_rb[..256 * 1024];
++                    let tex_small = &src_tex[..512 * 1024];
++                    for _ in 0..4 {
++                        black_box(bench_title_hash(rb_small, bounded));
++                        black_box(bench_with_runs(tex_small, bounded, |bytes| {
++                            *blake3::hash(bytes).as_bytes()
++                        }));
++                    }
++
++                    read_cap_sum.fetch_add(bench_read_cap(bounded), Ordering::Relaxed);
++                    steady_barrier.wait();
++                    exit_barrier.wait();
++                });
++            }
++
++            // Main thread builds burst CardZones layers + texevents Objects tracking.
++            let layers: Vec<BenchLayer> = (0..LAYERS)
++                .map(|_| make_bench_layer(LAYER_MARK_BYTES))
++                .collect();
++            let mut objects = BenchObjects::new(bounded);
++            objects.populate_and_release(OBJECTS_TOTAL, 0);
++
++            peak_barrier.wait();
++            let peak = sample_process_mem();
++            release_barrier.wait();
++
++            let mut spare_bounded = BenchSpareBounded::new();
++            let mut spare_unbounded = BenchSpareUnbounded::new();
++            let (spare_layers, spare_bytes) = if bounded {
++                spare_bounded.return_layers(layers);
++                objects.populate_and_release(0, OBJECTS_RELEASE);
++                spare_bounded.stats()
++            } else {
++                spare_unbounded.return_layers(layers);
++                spare_unbounded.stats()
++            };
++            let (objects_filled, objects_video_sets) = objects.counts();
++
++            steady_barrier.wait();
++            let retained = sample_process_mem();
++            exit_barrier.wait();
++
++            (
++                spare_layers,
++                spare_bytes,
++                objects_filled,
++                objects_video_sets,
++                peak,
++                retained,
++            )
++        });
++
++    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
++    let read_cap_total = read_cap_sum.load(Ordering::Relaxed);
++
++    BurstResult {
++        peak_priv_mib: delta_mib(peak.private_bytes, before.private_bytes),
++        peak_ws_mib: delta_mib(peak.working_set_bytes, before.working_set_bytes),
++        retained_priv_mib: delta_mib(retained.private_bytes, before.private_bytes),
++        retained_ws_mib: delta_mib(retained.working_set_bytes, before.working_set_bytes),
++        elapsed_ms,
++        spare_layers,
++        spare_bytes,
++        read_cap_total,
++        objects_filled,
++        objects_video_sets,
++    }
++}
++
++#[test]
++#[ignore = "isolated synthetic burst A/B benchmark; run in --release -- --ignored --nocapture"]
++fn bench_synthetic_burst_ab_isolated() {
++    let mut src_rb = vec![0x5Au8; 8 * 1024 * 1024];
++    let mut src_tex = vec![0xA5u8; 16 * 1024 * 1024];
++    for i in (0..src_rb.len()).step_by(4096) {
++        src_rb[i] = (i >> 12) as u8;
++    }
++    for i in (0..src_tex.len()).step_by(4096) {
++        src_tex[i] = (i >> 12) as u8;
++    }
++
++    // Warm up allocator/thread/blake3 paths.
++    let _ = run_burst_cycle(true, &src_rb, &src_tex);
++    let _ = run_burst_cycle(false, &src_rb, &src_tex);
++
++    const ROUNDS: usize = 101;
++    let mut base_results = Vec::with_capacity(ROUNDS);
++    let mut head_results = Vec::with_capacity(ROUNDS);
++
++    for r in 0..ROUNDS {
++        if r % 2 == 0 {
++            base_results.push(run_burst_cycle(false, &src_rb, &src_tex));
++            head_results.push(run_burst_cycle(true, &src_rb, &src_tex));
++        } else {
++            head_results.push(run_burst_cycle(true, &src_rb, &src_tex));
++            base_results.push(run_burst_cycle(false, &src_rb, &src_tex));
++        }
++    }
++
++    let summarize = |label: &str, items: &[BurstResult]| {
++        let mut peak_priv: Vec<f64> = items.iter().map(|x| x.peak_priv_mib).collect();
++        let mut peak_ws: Vec<f64> = items.iter().map(|x| x.peak_ws_mib).collect();
++        let mut ret_priv: Vec<f64> = items.iter().map(|x| x.retained_priv_mib).collect();
++        let mut ret_ws: Vec<f64> = items.iter().map(|x| x.retained_ws_mib).collect();
++        let mut ms: Vec<f64> = items.iter().map(|x| x.elapsed_ms).collect();
++        for v in [
++            &mut peak_priv,
++            &mut peak_ws,
++            &mut ret_priv,
++            &mut ret_ws,
++            &mut ms,
++        ] {
++            v.sort_by(f64::total_cmp);
++        }
++        let last = items.last().unwrap();
++        println!(
++            "{label}: peak_priv_p50={:.2} MiB peak_ws_p50={:.2} MiB | retained_priv_p50={:.2} MiB retained_ws_p50={:.2} MiB | burst_ms p50={:.2} p95={:.2} p99={:.2} | spare_layers={} spare_mib={:.2} read_cap_mib={:.2} obj_filled={} obj_video_sets={}",
++            percentile_f64(&peak_priv, 50),
++            percentile_f64(&peak_ws, 50),
++            percentile_f64(&ret_priv, 50),
++            percentile_f64(&ret_ws, 50),
++            percentile_f64(&ms, 50),
++            percentile_f64(&ms, 95),
++            percentile_f64(&ms, 99),
++            last.spare_layers,
++            last.spare_bytes as f64 / (1024.0 * 1024.0),
++            last.read_cap_total as f64 / (1024.0 * 1024.0),
++            last.objects_filled,
++            last.objects_video_sets,
++        );
++    };
++
++    summarize("base_unbounded", &base_results);
++    summarize("head_bounded", &head_results);
++}
 diff --git a/crates/larp-gpu/src/cardzones.rs b/crates/larp-gpu/src/cardzones.rs
-index ef89ce247e02ebc1460f7d27052af367fcd099ce..192064cc5a808ecd09750d4058133ec78718fdbe 100644
+index ba7853a395c91dabe6658c03bf6d7cbec2d69b57..a38515c908a602682441b8e2a82477ee7b357b2e 100644
 --- a/crates/larp-gpu/src/cardzones.rs
 +++ b/crates/larp-gpu/src/cardzones.rs
 @@ -225,15 +225,19 @@ impl OnList {
@@ -26,7 +257,7 @@ index ef89ce247e02ebc1460f7d27052af367fcd099ce..192064cc5a808ecd09750d4058133ec7
      }
  }
  
-@@ -402,7 +406,78 @@ thread_local! {
+@@ -408,7 +412,78 @@ thread_local! {
  
  /// Layers whose runs were read, or will not be: their timestamps are
  /// used again by the next [`layer`].
@@ -106,7 +337,7 @@ index ef89ce247e02ebc1460f7d27052af367fcd099ce..192064cc5a808ecd09750d4058133ec7
  
  /// At the start of `list`, a list of the layer's own, open and recorded
  /// while a submission is prepared on this thread (or, the present's copy,
-@@ -672,7 +747,7 @@ pub(crate) fn layers_unread() {
+@@ -678,7 +753,7 @@ pub(crate) fn layers_unread() {
      }
      SENT.take();
      let layers = LAYERS.with(|l| std::mem::take(&mut *l.borrow_mut()));
@@ -115,7 +346,7 @@ index ef89ce247e02ebc1460f7d27052af367fcd099ce..192064cc5a808ecd09750d4058133ec7
  }
  
  /// As a flight lands, before its title list of place `run` in the order
-@@ -688,7 +763,7 @@ pub(crate) fn layers_landed(layers: &mut Vec<Layer>, run: usize, sent: Sending)
+@@ -694,7 +769,7 @@ pub(crate) fn layers_landed(layers: &mut Vec<Layer>, run: usize, sent: Sending)
      for layer in &done {
          landed_on(layer.queue, &layer.zones, if layer.ahead { layer.sent } else { sent });
      }
@@ -124,7 +355,7 @@ index ef89ce247e02ebc1460f7d27052af367fcd099ce..192064cc5a808ecd09750d4058133ec7
  }
  
  /// A host queue's row in the profiler, and when the profiler was last told
-@@ -1095,6 +1170,63 @@ pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
+@@ -1101,6 +1176,63 @@ pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
      }
  }
  
@@ -188,11 +419,87 @@ index ef89ce247e02ebc1460f7d27052af367fcd099ce..192064cc5a808ecd09750d4058133ec7
  #[cfg(test)]
  mod name_tests {
      use super::{AFTER_UPSCALER, START};
+@@ -1303,3 +1435,75 @@ mod owner_landed_tests {
+         }
+     }
+ }
++
++#[cfg(test)]
++pub(crate) mod bench_support {
++    use super::*;
++
++    pub(crate) struct BenchLayer(Layer);
++
++    pub(crate) fn make_bench_layer(mark_bytes: usize) -> BenchLayer {
++        let zones = OnList::default();
++        let count = mark_bytes / std::mem::size_of::<Mark>();
++        {
++            let mut m = zones.marks();
++            m.marks.reserve_exact(count);
++            m.marks.resize_with(count, || Mark {
++                scope: None,
++                name: Cow::Borrowed("bench"),
++            });
++        }
++        BenchLayer(Layer {
++            list: 0,
++            zones,
++            queue: 0,
++            ahead: false,
++            at: None,
++            sent: Sending::default(),
++        })
++    }
++
++    pub(crate) struct BenchSpareBounded(SpareLayers);
++
++    impl BenchSpareBounded {
++        pub(crate) const fn new() -> Self {
++            Self(SpareLayers::new())
++        }
++
++        pub(crate) fn return_layers(&mut self, layers: Vec<BenchLayer>) {
++            let raw: Vec<Layer> = layers.into_iter().map(|l| l.0).collect();
++            for layer in &raw {
++                layer.zones.clear_marks();
++            }
++            let excess = self.0.extend(raw);
++            drop(excess);
++        }
++
++        pub(crate) fn stats(&self) -> (usize, usize) {
++            (self.0.layers.len(), self.0.bytes)
++        }
++    }
++
++    pub(crate) struct BenchSpareUnbounded(Vec<Layer>);
++
++    impl BenchSpareUnbounded {
++        pub(crate) const fn new() -> Self {
++            Self(Vec::new())
++        }
++
++        pub(crate) fn return_layers(&mut self, layers: Vec<BenchLayer>) {
++            let raw: Vec<Layer> = layers.into_iter().map(|l| l.0).collect();
++            for layer in &raw {
++                layer.zones.clear_marks();
++            }
++            self.0.extend(raw);
++        }
++
++        pub(crate) fn stats(&self) -> (usize, usize) {
++            (
++                self.0.len(),
++                self.0.iter().map(layer_retained_bytes).sum(),
++            )
++        }
++    }
++}
 diff --git a/crates/larp-gpu/src/copyback/readbacks.rs b/crates/larp-gpu/src/copyback/readbacks.rs
-index 0ca109f7db08b813bdde7fec5001d26fe1f4c32f..c7a043b76b4a315080ab526e7fd75eda0cced553 100644
+index 4b276b23b27fb5f5073d79b2989ad030049b407c..1cc7fb389493811b30dcac3149a11a656a4a86b1 100644
 --- a/crates/larp-gpu/src/copyback/readbacks.rs
 +++ b/crates/larp-gpu/src/copyback/readbacks.rs
-@@ -472,6 +472,17 @@ pub(super) fn recorded(last: &HostList, copies: Vec<Copy>, frame: u64) {
+@@ -536,6 +536,17 @@ pub(super) fn recorded(last: &HostList, copies: Vec<Copy>, frame: u64) {
      last.defer_readback_backs(backs);
  }
  
@@ -210,7 +517,7 @@ index 0ca109f7db08b813bdde7fec5001d26fe1f4c32f..c7a043b76b4a315080ab526e7fd75eda
  /// The hash of the object's title memory now; `None` if not readable.
  fn title_hash(rb: &Readback) -> Option<[u8; 32]> {
      thread_local! {
-@@ -480,7 +491,9 @@ fn title_hash(rb: &Readback) -> Option<[u8; 32]> {
+@@ -544,7 +555,9 @@ fn title_hash(rb: &Readback) -> Option<[u8; 32]> {
      SCRATCH.with(|s| {
          let mut s = s.borrow_mut();
          s.resize(rb.len, 0);
@@ -221,7 +528,7 @@ index 0ca109f7db08b813bdde7fec5001d26fe1f4c32f..c7a043b76b4a315080ab526e7fd75eda
      })
  }
  
-@@ -844,3 +857,30 @@ pub(super) fn report(frames: f64) {
+@@ -909,3 +922,74 @@ pub(super) fn report(frames: f64) {
          ever[VERIFY_DIFFERENT],
      );
  }
@@ -252,11 +559,55 @@ index 0ca109f7db08b813bdde7fec5001d26fe1f4c32f..c7a043b76b4a315080ab526e7fd75eda
 +        assert!(big.capacity() <= MAX_RETAINED_SCRATCH);
 +    }
 +}
++
++#[cfg(test)]
++pub(crate) fn bench_title_hash(buf: &[u8], bounded: bool) -> Option<[u8; 32]> {
++    if bounded {
++        let rb = Readback {
++            start: buf.as_ptr() as usize,
++            len: buf.len(),
++            #[cfg(feature = "diagnostics")]
++            coherent: true,
++            alive: Mutex::new(true),
++            #[cfg(feature = "diagnostics")]
++            copy: Mutex::new(Weak::new()),
++            buffers: Mutex::default(),
++            in_air: Mutex::default(),
++            landed_sent: AtomicU64::new(0),
++            sent: AtomicU64::new(0),
++            seq: AtomicU64::new(0),
++            hash: Mutex::new(None),
++            #[cfg(feature = "diagnostics")]
++            landings: AtomicU64::new(0),
++            #[cfg(feature = "diagnostics")]
++            reads: [const { AtomicU64::new(0) }; FOUND],
++            #[cfg(feature = "diagnostics")]
++            cpu_writes: AtomicU64::new(0),
++            #[cfg(feature = "diagnostics")]
++            verify: Mutex::new(None),
++            #[cfg(feature = "diagnostics")]
++            verified: AtomicU64::new(0),
++            #[cfg(feature = "diagnostics")]
++            checked: AtomicU64::new(0),
++            #[cfg(feature = "diagnostics")]
++            said: AtomicBool::new(false),
++        };
++        return title_hash(&rb);
++    }
++    thread_local! {
++        static BASE_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
++    }
++    BASE_SCRATCH.with(|s| {
++        let mut s = s.borrow_mut();
++        s.resize(buf.len(), 0);
++        crate::host::read_title(buf.as_ptr(), &mut s).then(|| *blake3::hash(&s).as_bytes())
++    })
++}
 diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
-index 230eb660f4bd29febabb8c8d7ac6b09ec466dba0..4ae37220a283785d8cf86e35d6f69284a9a1f974 100644
+index 36df1bcb91db3c095915bef9791fa8bbc07c8ff9..1e1bf40074d03338d1c8afeb1b806d3182bae012 100644
 --- a/crates/larp-gpu/src/host.rs
 +++ b/crates/larp-gpu/src/host.rs
-@@ -706,16 +706,22 @@ pub(crate) fn tick() {
+@@ -1104,16 +1104,22 @@ pub(crate) fn tick() {
      COARSE_MS.fetch_max(now_ms(), Ordering::Relaxed);
  }
  
@@ -283,7 +634,7 @@ index 230eb660f4bd29febabb8c8d7ac6b09ec466dba0..4ae37220a283785d8cf86e35d6f69284
      (crate::frame::current() << 32) | ((ms / 100) & 0xffff_ffff)
  }
  
-@@ -880,6 +886,7 @@ fn sweep() {
+@@ -1284,6 +1290,7 @@ fn sweep() {
      let finished = finished();
      crate::shadow::trim_uploads(finished, now);
      crate::heapfeed::trim_uploads(finished, now);
@@ -291,7 +642,7 @@ index 230eb660f4bd29febabb8c8d7ac6b09ec466dba0..4ae37220a283785d8cf86e35d6f69284
  }
  
  /// The number of the last submission finished (waited for, or landed).
-@@ -3511,6 +3518,8 @@ struct CardWork {
+@@ -4330,6 +4337,8 @@ struct CardWork {
      differs: (ID3D12Resource, usize, u64),
      /// Where the pieces that differ are fetched to: PC memory, mapped.
      fetched: Option<(ID3D12Resource, usize, u64)>,
@@ -300,7 +651,7 @@ index 230eb660f4bd29febabb8c8d7ac6b09ec466dba0..4ae37220a283785d8cf86e35d6f69284
      /// The dwords of `differs` taken by plans whose results were not read
      /// yet.
      taken: u32,
-@@ -3552,6 +3561,42 @@ unsafe impl Send for CardWork {}
+@@ -4371,6 +4380,42 @@ unsafe impl Send for CardWork {}
  
  static CARD_WORK: Mutex<Option<CardWork>> = Mutex::new(None);
  
@@ -343,7 +694,7 @@ index 230eb660f4bd29febabb8c8d7ac6b09ec466dba0..4ae37220a283785d8cf86e35d6f69284
  pub(crate) fn root_param_constants(
      shader_register: u32,
      num_32bit_values: u32,
-@@ -8116,6 +8161,7 @@ impl Host {
+@@ -9001,6 +9046,7 @@ impl Host {
                  pso,
                  differs: (differs, data as usize, RESULTS),
                  fetched: None,
@@ -351,7 +702,7 @@ index 230eb660f4bd29febabb8c8d7ac6b09ec466dba0..4ae37220a283785d8cf86e35d6f69284
                  taken: 0,
                  out: 0,
                  inflight: if inflight_fetch() { self.make_card_inflight(RESULTS) } else { None },
-@@ -9226,6 +9272,7 @@ impl Host {
+@@ -10111,6 +10157,7 @@ impl Host {
                  work.fetched =
                      self.shared_buffer(Pool::ReadBack, size).map(|(buffer, data)| (buffer, data as usize, size));
              }
@@ -359,8 +710,18 @@ index 230eb660f4bd29febabb8c8d7ac6b09ec466dba0..4ae37220a283785d8cf86e35d6f69284
              let Some((fetched, data, _)) = &work.fetched else {
                  fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes)"));
              };
+diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
+index 3ddd490a269f07210db71e6b820b7c36708e0b7a..d9f2b58f3abc9947f606365e1f49b89b6e3c4208 100644
+--- a/crates/larp-gpu/src/lib.rs
++++ b/crates/larp-gpu/src/lib.rs
+@@ -213,3 +213,5 @@ pub use watch::{
+ };
+ 
+ pub mod hud_layout;
++#[cfg(test)]
++mod burst_bench;
 diff --git a/crates/larp-gpu/src/texevents.rs b/crates/larp-gpu/src/texevents.rs
-index 81185525dfce218d901a433477c27aad1da44051..9a76bbd252502be4b7a861156e5c4bc8ed0faaeb 100644
+index 81185525dfce218d901a433477c27aad1da44051..55b9e5639b89dd9cae5c6cd221016fd44b719243 100644
 --- a/crates/larp-gpu/src/texevents.rs
 +++ b/crates/larp-gpu/src/texevents.rs
 @@ -1120,6 +1120,11 @@ fn with_queue<R>(f: impl FnOnce(&mut Queue) -> R) -> R {
@@ -625,3 +986,116 @@ index 81185525dfce218d901a433477c27aad1da44051..9a76bbd252502be4b7a861156e5c4bc8
  /// Fed textures found changed after their event at a use, since the start:
  /// video planes, other texture objects.
  #[cfg(feature = "diagnostics")]
+@@ -4908,3 +5094,112 @@ pub mod mips {
+         }
+     }
+ }
++
++#[cfg(test)]
++pub(crate) mod burst_bench_support {
++    use super::*;
++
++    thread_local! {
++        static BASE_READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
++    }
++
++    pub(crate) fn bench_with_runs<R>(
++        src: &[u8],
++        bounded: bool,
++        f: impl FnOnce(&[u8]) -> R,
++    ) -> R {
++        if bounded {
++            return with_runs(
++                src.as_ptr() as u64,
++                src.len(),
++                &[(0, src.len() as u64)],
++                Reader::Thread,
++                f,
++            )
++            .0;
++        }
++        BASE_READ.with(|read| {
++            let mut read = read.borrow_mut();
++            let size = src.len();
++            if read.len() < size {
++                read.resize(size, 0);
++            }
++            let bytes = &mut read[..size];
++            let _ = crate::host::read_title(src.as_ptr(), bytes);
++            f(bytes)
++        })
++    }
++
++    pub(crate) fn bench_read_cap(bounded: bool) -> usize {
++        if bounded {
++            READ.with(|r| r.borrow().capacity())
++        } else {
++            BASE_READ.with(|r| r.borrow().capacity())
++        }
++    }
++
++    pub(crate) struct BenchObjects(BenchObjectsInner);
++
++    enum BenchObjectsInner {
++        Bounded(Objects),
++        Unbounded {
++            filled: BTreeMap<u64, Filled>,
++            last_set: crate::host::FastMap<usize, u32>,
++        },
++    }
++
++    impl BenchObjects {
++        pub(crate) fn new(bounded: bool) -> Self {
++            Self(if bounded {
++                BenchObjectsInner::Bounded(Objects::default())
++            } else {
++                BenchObjectsInner::Unbounded {
++                    filled: BTreeMap::new(),
++                    last_set: crate::host::FastMap::default(),
++                }
++            })
++        }
++
++        pub(crate) fn populate_and_release(&mut self, total: usize, release_count: usize) {
++            const BASE_ADDR: u64 = 0x1_0000_0000;
++            const STRIDE: u64 = 0x10_000;
++            for p in 0..total {
++                let addr = BASE_ADDR + (p as u64) * STRIDE;
++                let filled = Filled {
++                    runs: vec![(0, 4096); 64],
++                    size: 4096,
++                    frame: p as u64,
++                    ..Default::default()
++                };
++                match &mut self.0 {
++                    BenchObjectsInner::Bounded(o) => {
++                        o.filled.insert(addr, filled);
++                        let _ = o.record_video_set(
++                            p,
++                            (p & 3) as u32,
++                            p as u64,
++                            [addr, addr + 0x1000],
++                        );
++                    }
++                    BenchObjectsInner::Unbounded { filled: f, last_set } => {
++                        f.insert(addr, filled);
++                        let _ = last_set.insert(p, (p & 3) as u32);
++                    }
++                }
++            }
++            if let BenchObjectsInner::Bounded(o) = &mut self.0 {
++                let end = BASE_ADDR + (release_count as u64) * STRIDE;
++                o.forget_range(BASE_ADDR, end);
++            }
++        }
++
++        pub(crate) fn counts(&self) -> (usize, usize) {
++            match &self.0 {
++                BenchObjectsInner::Bounded(o) => (o.filled.len(), o.last_set.len()),
++                BenchObjectsInner::Unbounded { filled, last_set } => {
++                    (filled.len(), last_set.len())
++                }
++            }
++        }
++    }
++}

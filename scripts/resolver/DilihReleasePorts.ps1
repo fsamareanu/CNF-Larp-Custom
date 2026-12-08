@@ -88,13 +88,28 @@ function Invoke-LarpDilihReleasePorts {
                         if ($group.name -ceq 'dstorage' -and $conflicts.Count -eq 1 -and $conflicts[0] -ceq $storagePath) {
                             $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($storagePath)
                             $source = [IO.File]::ReadAllText($full).Replace("`r`n", "`n")
-                            $block = @(Get-LarpConflictBlocks $source)
+                            $blocks = @(Get-LarpConflictBlocks $source)
                             $drain = 'for command in lane.unsubmitted.drain(..) {'
                             $take = 'for command in std::mem::take(&mut lane.unsubmitted) {'
-                            if ($block.Count -ne 1 -or $block[0].Groups[1].Value.Trim() -cne $drain -or
-                                $block[0].Groups[2].Value -cnotmatch 'let mut batch = before;' -or
-                                [regex]::Matches($block[0].Groups[2].Value,[regex]::Escape($take)).Count -ne 1) { throw $mergeError }
-                            $resolved = $source.Replace($block[0].Value,$block[0].Groups[2].Value.Replace($take,$drain))
+                            if (-not $blocks.Count) { throw $mergeError }
+                            $resolved = $source
+                            foreach ($block in $blocks) {
+                                $ours = $block.Groups[1].Value
+                                $incoming = $block.Groups[2].Value
+                                if ($ours.Trim() -ceq $drain -and $incoming -cmatch 'let mut batch = before;' -and
+                                    [regex]::Matches($incoming,[regex]::Escape($take)).Count -eq 1) {
+                                    $merged = $incoming.Replace($take,$drain)
+                                } elseif ($ours.Trim() -ceq "use std::os::windows::io::{AsRawHandle, FromRawHandle};`nuse std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};" -and
+                                          $incoming.Trim() -ceq "use std::os::windows::io::FromRawHandle;`nuse std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};") {
+                                    $merged = $ours.Replace('AtomicU32, Ordering','AtomicU32, AtomicUsize, Ordering')
+                                } elseif ($ours -cmatch 'fn concurrent_reads_of_a_file_take_handles_of_their_own\(' -and
+                                          $ours -cmatch 'fn a_file_that_cannot_be_reopened_reads_through_its_own_handle\(' -and
+                                          $incoming -cmatch 'static GLOBAL_SCHEDULER: Mutex<\(\)> = Mutex::new\(\(\)\);' -and
+                                          $incoming -cnotmatch '(?m)^\s*fn ') {
+                                    $merged = $ours.TrimEnd() + "`n`n" + $incoming
+                                } else { throw $mergeError }
+                                $resolved = $resolved.Replace($block.Value,$merged)
+                            }
                             [IO.File]::WriteAllText($full,$resolved,[Text.UTF8Encoding]::new($false))
                             Invoke-Checked git @('add','--',$storagePath) | Out-Host
                             Write-Host 'Preserved upstream submit buffer reuse and DILIH scheduler batch boundaries.'

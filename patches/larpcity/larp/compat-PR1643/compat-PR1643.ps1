@@ -1,6 +1,30 @@
-param([string[]]$GitIdentity)
+param([string[]]$GitIdentity, [string]$MeshDeltaHead)
 
 $path = 'crates/larp-gpu/src/pipeline/make.rs'
+if ($MeshDeltaHead) {
+    $oldParent = '59ea0b7e8a818677722ac75212c5406039ebd8bf'
+    $docs = 'docs/environment-variables.md'
+    $paths = @(Invoke-LarpLoggedCommand git @('diff','--name-only',$oldParent,$MeshDeltaHead) -CaptureOutput)
+    if ($LASTEXITCODE -ne 0 -or $MeshDeltaHead -cne 'ddcb415d4188de5e058fc9a6463dbe7db2b687ad' -or
+        (Invoke-Checked git @('rev-parse',"$MeshDeltaHead^")).Trim() -cne $oldParent -or
+        $paths.Count -ne 2 -or $path -cnotin $paths -or $docs -cnotin $paths) {
+        throw 'Review the current #1643 single-commit delta before replaying it on the new #1642.'
+    }
+    try {
+        Invoke-Checked git ($GitIdentity + @('cherry-pick','--no-commit',$MeshDeltaHead)) | Out-Host
+        $meshSource = [IO.File]::ReadAllText($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($path))
+        if (-not $meshSource.Contains('frame <= dropped_frame || (multi_drop_mesh && is_mesh)') -or
+            -not $meshSource.Contains('fn mesh_pipelines_skip_in_flight_across_frames_only_when_multi_drop_enabled')) {
+            throw '#1643 lost the mesh-only gate or its regression.'
+        }
+        Assert-LarpMergeResolved
+        Invoke-Checked git ($GitIdentity + @('commit','-m','Replay #1643 mesh-only pipeline multi-drop','-m',"Source: $MeshDeltaHead")) | Out-Host
+    } catch {
+        Invoke-LarpLoggedCommand git @('diff','--cc','--no-ext-diff')
+        Invoke-Checked git (@('restore','--source=HEAD','--staged','--worktree','--') + $paths) | Out-Host
+        throw
+    }
+}
 $source = (Get-Content -LiteralPath $path -Raw).Replace("`r`n","`n")
 $old = @'
         let mk_shader = |stage: &'static str, hash: &str| {

@@ -28,6 +28,7 @@ param(
     [string]$SourceRoot,
     [switch]$RunTests,
     [switch]$Resume,
+    [switch]$PinnedPerformancePorts,
     [switch]$Latest,
     [switch]$AuditOnly,
     [string]$AuditReview,
@@ -215,6 +216,10 @@ function Resolve-KnownPrMerge {
     Resolve-LarpDocumentationConflicts -ReviewedPatch $docPatch
     if (@(Invoke-Checked git @('ls-files', '--unmerged')).Count -eq 0) { return $true }
     if (Resolve-LarpFrozenPort -PrNumber $PrNumber -RepoRoot $RepoRoot) { return $true }
+
+    if ($PrNumber -eq 1642) {
+        return (& (Join-Path $RepoRoot 'patches/larpcity/larp/compat-PR1642/compat-PR1642.ps1') -MergeRefreshed)
+    }
 
     if ($PrNumber -eq 2016) {
         return (Resolve-LarpTranslationCacheMerge @(Invoke-Checked git @('diff', '--name-only', '--diff-filter=U')))
@@ -1227,6 +1232,9 @@ function Assert-StrippedWindowsExe {
 if ($PatchOnly -and ($BuildOnly -or $RunTests)) {
     throw '-PatchOnly cannot be combined with -BuildOnly or -RunTests.'
 }
+if ($PinnedPerformancePorts -and (-not $Resume -or $AuditOnly -or -not ($PatchOnly -or $BuildOnly))) {
+    throw '-PinnedPerformancePorts requires -Resume with -PatchOnly or -BuildOnly.'
+}
 if ($AuditOnly -and ($BuildOnly -or $RunTests -or $PatchOnly -or $AuditReview)) { throw 'Run -AuditOnly before selecting build or review options.' }
 Enter-LarpBuildStage 'Run resolver regression fixtures'
 & (Join-Path $RepoRoot 'scripts/tests/Test-ConflictHandlers.ps1')
@@ -1633,7 +1641,15 @@ fn submit(queue: &GuestObject, list: &GuestObject) {
                 $sameFrameHead = (Invoke-Checked git @('rev-parse','refs/remotes/origin/pr/1642')).Trim()
                 Invoke-Checked git @('merge-base','--is-ancestor',$sameFrameHead,'HEAD') | Out-Null
                 $meshHead = (Invoke-Checked git @('rev-parse','refs/remotes/origin/pr/1643')).Trim()
-                Invoke-Checked git @('merge-base','--is-ancestor',$sameFrameHead,$meshHead) | Out-Null
+                Invoke-LarpLoggedCommand git @('merge-base','--is-ancestor',$sameFrameHead,$meshHead)
+                if ($LASTEXITCODE -eq 1) {
+                    Enter-LarpBuildStage 'Replay the mesh-only #1643 delta after refreshed #1642'
+                    if (Test-LarpRetainIntegration 'upstream-pr-1643' $audit $gitIdentity $RepoRoot) {
+                        & (Join-Path $RepoRoot 'patches/larpcity/larp/compat-PR1643/compat-PR1643.ps1') -GitIdentity $gitIdentity -MeshDeltaHead $meshHead
+                    }
+                    continue
+                }
+                if ($LASTEXITCODE -ne 0) { throw 'Could not verify the #1643 dependency.' }
             }
             if ($prNumber -eq 2998) {
                 Enter-LarpBuildStage 'Integrate approved #2998 atmospheric fog tile bounds'
@@ -1676,6 +1692,11 @@ fn submit(queue: &GuestObject, list: &GuestObject) {
             Enter-LarpBuildStage 'Restore thick 3D texture slab layout (#3845)'
             Assert-LarpPatchArchives $attempt $RepoRoot
             & (Join-Path $RepoRoot 'patches/standalone/larpcity/larp/compat-e108d24787e4010a8d94029b39a600fe348ec87e/compat-e108d24787e4010a8d94029b39a600fe348ec87e.ps1') -GitIdentity $gitIdentity
+        }
+        $pinnedPorts = $null
+        if ($PinnedPerformancePorts) {
+            . (Join-Path $RepoRoot 'scripts/resolver/PinnedPerformancePorts.ps1')
+            $pinnedPorts = Invoke-LarpPinnedPerformancePorts -RepoRoot $RepoRoot -Attempt $attempt -GitIdentity $gitIdentity
         }
         $commit = Invoke-Checked git @('rev-parse', 'HEAD')
         $shortCommit = $commit.Substring(0, 7)
@@ -1725,6 +1746,7 @@ fn submit(queue: &GuestObject, list: &GuestObject) {
                 if ($test -cnotin $validation.workspace.passed_tests) { throw "Texture layout #3845 requires passing regression $test." }
             }
         }
+        if ($pinnedPorts) { Confirm-LarpPinnedPortTests $pinnedPorts $validation }
         Confirm-LarpAuditedRegressions $audit $validation
         # Upstream release emits line tables. Override it for the deployed executable.
         $releaseCargoArguments = @(
@@ -1751,6 +1773,7 @@ fn submit(queue: &GuestObject, list: &GuestObject) {
         if ($shaderCount -eq 0) {
             throw 'The build did not produce any replacement shaders.'
         }
+        if ($pinnedPorts) { Assert-LarpPinnedPortShaders $pinnedPorts $builtShaders }
         # Preserve Cargo's output. Some link configurations leave a CodeView PDB reference.
         $releaseCopyDir = Join-Path $targetDir 'larp-deploy'
         New-Item -ItemType Directory -Path $releaseCopyDir -Force | Out-Null
@@ -1769,7 +1792,7 @@ fn submit(queue: &GuestObject, list: &GuestObject) {
             -DilihCommits $dilihCommits -Fork205Head $fork205Head -ExtraForkPrs $extraForkPrs `
             -ExtraForkCommits $extraForkCommits -Target $target -CargoArguments $releaseCargoArguments `
             -BuiltExe $builtExe -BuiltShaders $builtShaders -AttemptId $attempt.id -Validation $validation -IntegrationAudit $audit -DlssRr $attempt.dlss_rr `
-            -Previous $previous -SummaryEvidence $summaryEvidence
+            -Previous $previous -SummaryEvidence $summaryEvidence -PinnedPerformancePorts $pinnedPorts
     } finally {
         Pop-Location
     }

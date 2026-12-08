@@ -7,7 +7,7 @@ function Save-LarpBuildSnapshot {
         [string[]]$DilihCommits, [string]$Fork205Head, [hashtable]$ExtraForkPrs,
         [string[]]$ExtraForkCommits, [string]$Target, [string[]]$CargoArguments,
         [string]$BuiltExe, [string]$BuiltShaders, [string]$AttemptId, $Validation, $IntegrationAudit,
-        $Previous, [hashtable]$SummaryEvidence = @{}, [string]$DlssRr
+        $Previous, [hashtable]$SummaryEvidence = @{}, [string]$DlssRr, $PinnedPerformancePorts
     )
     $remote = 'https://github.com/fsamareanu/CNF-Larp-Custom.git'
     $updaterRoot = $RepoRoot
@@ -80,6 +80,7 @@ function Save-LarpBuildSnapshot {
         }
         outputs = $outputs
     }
+    if ($PinnedPerformancePorts) { $manifest.pinned_performance_ports = $PinnedPerformancePorts }
     $localDir = Join-Path $SourceRoot "target\larp-snapshots\$id"
     New-Item -ItemType Directory -Path $localDir -Force | Out-Null
     $artifacts = Join-Path $localDir 'artifacts'

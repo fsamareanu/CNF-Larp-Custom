@@ -50,7 +50,16 @@ function Resolve-LarpNativeFp16Merge {
     $withoutLegacyRr = $frozenHalf.Replace('4d7d0953c60407e6d636885d0c9d76b5cc754747','7581de3a6723bb2f71d109bb838d661cfb2004b8')
     $isFrozenHalf = ($actual -join "`n") -cin @($frozenHalf, $withoutLegacyRr)
     $isCurrent = $isFrozenHalf -or ($actual -join "`n") -cin @($current,$extended)
-    $isUpdated = $isCurrent -or ($actual -join "`n") -ceq (($exports + $updated) -join "`n")
+    # The reviewed rebase keeps the same four semantic overlaps, with the
+    # earlier #1534 benchmark module and upstream reciprocal lowering present.
+    $freshExports = $exports -join "`n"
+    $freshExports = $freshExports.Replace('35bd6d0e2330145db257fc349f84cfef97ae5ec4','3ddd490a269f07210db71e6b820b7c36708e0b7a').
+        Replace('feba23b0713070b91c88346234ee2d42e6b9fb6b','0e99a68885960ad4be2955ee1b322df07201d2a9').
+        Replace('31b3d02640462b8546a71c48a5749e726d8b93cb','1d6154eeac3ea204ae666d3a59730ee93aab748b')
+    $fresh = $freshExports + "`n" + $updated.Replace('a593cfa293a4d1987808a863c844a11d5880cf5e','4e7840058a3fe45ccb41586b682a3b81ec294a8d').
+        Replace('f722a7e26e9cb45e696464d098abec57ebcbca11','5af87dbb5b8afb2935ec961daa6c2efa7aef9fd7').
+        Replace('cfe24a7bc9c0552fa918a4191449876e93e67cf7','473d51c137fe52e9fdd2668b9d6ad73b9fdd5586')
+    $isUpdated = $isCurrent -or ($actual -join "`n") -cin @((($exports + $updated) -join "`n"), $fresh)
     if (-not $isUpdated -and ($actual -join "`n") -cne $legacy) { return $false }
     $paths = @($actual | ForEach-Object { ($_ -split "`t", 2)[1] } | Select-Object -Unique)
     foreach ($path in $paths) {
@@ -133,6 +142,19 @@ function Resolve-LarpNativeFp16Merge {
         Invoke-Checked git @('add', '--', $path) | Out-Host
     }
     if ($isUpdated) { Set-LarpNative16Default }
+    if (($actual -join "`n") -ceq $fresh) {
+        $docPath = 'docs/environment-variables.md'
+        $doc = [IO.File]::ReadAllText($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($docPath))
+        if ($doc -cnotmatch '(?m)^\| `LARP_HOST_NATIVE16` \|') {
+            $row = '| `LARP_HOST_NATIVE16` | `0`, `1` | Hardware probe | Native FP16 on a supported device. Use `0` to disable. `1` cannot override a negative device probe. Translation without a device probe requires explicit opt-in. |'
+            $anchor = [regex]::Matches($doc, '(?m)^(\| `LARP_NVIDIA_SHADOW_REPLACE` \|[^\r\n]*)\r?\n')
+            if ($anchor.Count -ne 1) { throw 'Could not locate the NVIDIA translation settings table.' }
+            $doc = $doc.Remove($anchor[0].Index,$anchor[0].Length).
+                Insert($anchor[0].Index,$anchor[0].Groups[1].Value + "`n" + $row + "`n")
+            [IO.File]::WriteAllText($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($docPath),$doc,[Text.UTF8Encoding]::new($false))
+            Invoke-Checked git @('add','--',$docPath) | Out-Host
+        }
+    }
     Assert-LarpMergeResolved
     Write-Host 'Resolved #759: include native FP16 and fixed-wave capabilities in shader lowering and cache identity.'
     return $true

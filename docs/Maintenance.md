@@ -8,6 +8,17 @@ This directory contains the active updater, selected patch archives and adapted 
 
 The six [DropItLikeItsHot 1.2.3 groups](DILIH-v1.2.3.md) are applied after the previously selected stack and retain separate source commits. The review records provenance, parity decisions, source evidence and the proposed regression and gameplay comparisons.
 
+## Pinned performance ports
+
+On `codex/performance-audit-20261209`, use `-Resume -PinnedPerformancePorts -PatchOnly` with the existing pinned checkout, then `-Resume -PinnedPerformancePorts -BuildOnly -RunTests -ExpectedSourceTree <tree>` on the same checkout. The updater verifies attempt `20261208-211921-530`, upstream `4cca837568d80d2fc18f9d56168821ad0c1f9eed` and the reconstructed tree before applying the ports to exact source commit `e015f4d728dcfd2949ca5e8dca3d04f02a703b31`. The snapshot records the ordered pins from [the port configuration](../configuration/pinned-performance-ports.json). Recovery of the baseline and incoming Git objects can use `backups/pinned-performance-4cca8375.bundle` alongside the existing frozen input backup.
+
+1. [LARP-AMD atomic VRAM reservation](https://github.com/iceboerg00/larp-amd/commit/b53f699e00b9fe15c2f90522a6b7359d0f9950d2) applies directly and preserves the current VRAM threshold.
+2. [#4011 legacy barrier resource ownership](https://github.com/larpcity/larp/pull/4011) applies directly and retains host textures and depth twins on the command list.
+3. [#3958 local-shadow ballot](https://github.com/larpcity/larp/pull/3958) applies directly to the four #3096 replacement shaders. Artifact validation requires each shader to compile.
+4. [#4014 DirectStorage priority](https://github.com/larpcity/larp/pull/4014) uses its separate compatibility patch to preserve DILIH's `oldest` and `fair` policies, wake settings and staging boundaries alongside #3951. Regressions cover the real-time class under both ordering policies.
+
+These four changes add no runtime switches and keep the existing sample settings. TrinityForever15 #1 stays deferred.
+
 ## Integration classifications
 
 - **Direct merge / direct cherry-pick (unmodified integration):** no manual edits or conflict resolver was required in the latest validated run. Git can still combine surrounding upstream changes; this does not certify byte-for-byte identity of every final file or patch ID.
@@ -430,7 +441,9 @@ User approved dropping [#3090](https://github.com/larpcity/larp/pull/3090) from 
 
 ## Approved pipeline policy replacement
 
-Fresh builds omit #1074 and #1049. Apply #1642 (`59ea0b7e8a818677722ac75212c5406039ebd8bf`) then #1643 (`ddcb415d4188de5e058fc9a6463dbe7db2b687ad`) in the late performance phase; #1643 is one commit atop #1642. Retain `LARP_PIPELINE_WAIT_MULTI_DROP` as mesh-only opt-in (sample remains 0, installed launcher untouched). #1643 was parked upstream over unbounded mesh skips; user explicitly selected it. Preserve historical replay order and archives. #2811 must precede #2843; the updater checks ancestry and the NVIDIA hash input before and after merging #2843 onto current integrated HEAD, and after the late batch. Conflicts fail closed; native combined replay and tests pending.
+Fresh builds omit #1074 and #1049. Apply #1642 before #1643 in the late performance phase. The refreshed #1642 (`12bc9969470925d27a7b8d5640846ef3697916f3`) uses upstream worker boosting. #1643 (`ddcb415d4188de5e058fc9a6463dbe7db2b687ad`) still names the historical #1642 as its parent, so replay its single-commit delta on the refreshed stack. `LARP_PIPELINE_WAIT_MULTI_DROP` is opt-in and limits repeated skips to non-lasting mesh pipelines with a positive wait budget. The sample sets it to `1`. #2811 must precede #2843 so the NVIDIA cache hash remains in manifest identity. Preserve historical replay and the original archived patch bytes.
+
+Attempt `20261208-211921-530` pins upstream `4cca837568d80d2fc18f9d56168821ad0c1f9eed`, which includes #3951 (`447b9cb12d82df989f1f4181709ff635d5ddc605`). The DILIH DirectStorage port retains its queue ordering and wake policies with the upstream Windows seek-penalty gate. That attempt also pins #1534 at `3332cc35636f038fe0c8fa73063ed97976869770`, #1558 at `4dc024185959af033336f4a15e75dee8a6c448ed` and #759 at `2190e7a5142cbee5e49080c65ad1e60de032d62e`. The #759 adapter retains the hardware-gated native FP16 default and the corresponding shader cache identity.
 
 ## Frozen source reconciliation follow-up
 

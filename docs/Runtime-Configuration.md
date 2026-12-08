@@ -13,6 +13,7 @@ Reviewed the integrated source `da077bd4f00dd57a4bb3f1d7a330690d910f05d1` agains
 ## DILIH 1.2.4 and NVIDIA shader controls
 
 - `LARP_DSTORAGE_ORDER` defaults to `oldest`, and `fair` restores the previous policy within each priority. `LARP_DSTORAGE_WAKE` defaults to `one`, and `all` restores wake-all behavior. Keep `LARP_DSTORAGE_STAGING_MB=256` when comparing the schedulers.
+- Upstream #3951 gives concurrent reads separate cached archive handles on volumes Windows reports as having no seek penalty. Seeking drives, unknown volume types and failed handle reopens keep the original single-handle path. Worker scheduling and staging controls continue to apply. No launcher override is needed for #3951.
 - `LARP_HEAP_AHEAD` is off by default in this port. Use `report` for allocation counters or `1` to enable preallocation. `LARP_HEAP_AHEAD_UPLOAD_MB` sets the upload-heap retention bound in MiB (default 1024, clamped to 256–8192). `LARP_HEAP_AHEAD_UPLOAD_HEAPS` sets the startup stock (default 4, capped at 64). Compare long-session RAM, commit and VRAM before leaving preallocation enabled.
 - #2811 applies its dynamic user-data row calculation automatically for NVIDIA graphics shaders. It has no launcher override, and shader cache identity incorporates the hardware gate.
 
