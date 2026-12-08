@@ -115,6 +115,7 @@ $env:LARP_BG_CORES = 'free'            # Disable background E-core isolation (PR
 # Pipeline cache / RAM.
 # $env:LARP_PRELOAD_THREADS = '12'       # Override shader compiler worker count (1-32; more workers use more RAM).
 # $env:LARP_PIPELINE_HOLD_PRIORITY = 'normal' # Raise compiler priority during initial menu hold.
+$env:LARP_PSO_LOOKAHEAD = '1'          # Older builds only. The current build ignores this setting.
 $env:LARP_TRANSLATION_CACHE_MB = '0'   # #2016: Unlimited normal retention. Use 512 for a 512 MiB comparison.
 $env:LARP_KEEP_DRAWN_PIPELINES = '0'   # Disable default retention of previously drawn graphics pipelines.
 # $env:LARP_KEEP_GRAPHICS_PIPELINES = '1' # Retain all warmed graphics PSOs; 64 GB+ RAM and ample commit only.
@@ -134,28 +135,28 @@ $env:LARP_DLSS_BIAS_MASK = '1'         # #1558: feed title reactive mask to DLSS
 $env:LARP_SLFG_CLIP_MATRICES = '1'     # #1558: Streamline FG uses title camera transforms; existing approved setting.
 $env:LARP_DLSS_NR = '1'                # #3157: enable DLSS neural rendering; RTX 4090 requires a verified local openNR DLL.
 $env:LARP_DLSS_NR_PATH = $env:LARP_DLSS_PATH # #3157: verified openNR nvngx_dlssnr.dll in bin\dlss; see docs/DLSS-Neural-Rendering.md.
-$env:LARP_B8F3F797_REPLACE = 'auto'     # #1964: enable replacement on discrete NVIDIA Wave32; upstream recommended default.
+# $env:LARP_B8F3F797_REPLACE = 'auto'     # #1964: enable replacement on discrete NVIDIA Wave32; upstream recommended default.
 # $env:LARP_DLSS_RR_PRESET = 'default'   # Ray Reconstruction model: default, d, e or f.
 $env:LARP_REFLEX_SLEEP = '0'          # Skip pre-tick Reflex sleep; may increase input latency.
 
-# #1012/#1013 painted HUD sections: all enabled on request; F9 chooses panel size.
-$env:LARP_PANEL_SYSTEM = '1'         # Show system information.
-$env:LARP_PANEL_HARDWARE = '1'       # Show CPU/GPU hardware and utilization.
-$env:LARP_PANEL_PICTURE = '1'        # Show picture settings and NR status.
-$env:LARP_PANEL_POOLS = '1'          # Show video memory pool usage.
-$env:LARP_PANEL_PIPELINES = '1'      # Show pipeline counters.
-$env:LARP_PANEL_MINI_GRAPHS = '1'    # Show mini graphs.
-$env:LARP_PANEL_COST = '1'           # Show overlay timing/cost.
-$env:LARP_PANEL_SUBMIT = '1'         # Show submission timing.
-$env:LARP_PANEL_FPS_GRAPH = '1'      # Show FPS graph.
-$env:LARP_PANEL_FRAME_GRAPH = '1'    # Show frame-time graph.
-$env:LARP_PANEL_LARGE_FPS = '1'      # Show large FPS column.
-$env:LARP_PANEL_LARGE_TIME = '1'     # Show large frame-time column.
-$env:LARP_PANEL_LARGE_INFO = '1'     # Show large info column.
-$env:LARP_PANEL_LARGE_PICTURE = '1'  # Show large picture column.
-$env:LARP_PANEL_LARGE_GPU = '1'      # Show large GPU column.
-$env:LARP_PANEL_LARGE_CPU = '1'      # Show large CPU column.
-$env:LARP_PANEL_LARGE_RESPONSE = '1' # Show large response column.
+# #1012/#1013 painted HUD sections. Uncomment overrides as needed. F9 chooses panel size.
+# $env:LARP_PANEL_SYSTEM = '1'         # Show system information.
+# $env:LARP_PANEL_HARDWARE = '1'       # Show CPU/GPU hardware and utilization.
+# $env:LARP_PANEL_PICTURE = '1'        # Show picture settings and NR status.
+# $env:LARP_PANEL_POOLS = '1'          # Show video memory pool usage.
+# $env:LARP_PANEL_PIPELINES = '1'      # Show pipeline counters.
+# $env:LARP_PANEL_MINI_GRAPHS = '1'    # Show mini graphs.
+# $env:LARP_PANEL_COST = '1'           # Show overlay timing/cost.
+# $env:LARP_PANEL_SUBMIT = '1'         # Show submission timing.
+# $env:LARP_PANEL_FPS_GRAPH = '1'      # Show FPS graph.
+# $env:LARP_PANEL_FRAME_GRAPH = '1'    # Show frame-time graph.
+# $env:LARP_PANEL_LARGE_FPS = '1'      # Show large FPS column.
+# $env:LARP_PANEL_LARGE_TIME = '1'     # Show large frame-time column.
+# $env:LARP_PANEL_LARGE_INFO = '1'     # Show large info column.
+# $env:LARP_PANEL_LARGE_PICTURE = '1'  # Show large picture column.
+# $env:LARP_PANEL_LARGE_GPU = '1'      # Show large GPU column.
+# $env:LARP_PANEL_LARGE_CPU = '1'      # Show large CPU column.
+# $env:LARP_PANEL_LARGE_RESPONSE = '1' # Show large response column.
 
 # Diagnostics (leave commented for normal performance testing).
 # $env:LARP_GPU_TIMING = '1'             # Serialize GPU submissions to isolate late-submission issues.

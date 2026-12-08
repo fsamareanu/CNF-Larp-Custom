@@ -19,9 +19,10 @@ Expected original NVIDIA DLL: 266,424,944 bytes; SHA-256 `2BC19BC09A7B89DD44F73E
 Use an x64 Developer PowerShell for VS 2022. Example work location, with Git available:
 
 ```powershell
-cd D:\work
-git clone https://github.com/clshortfuse/openNR.git
-cd openNR
+Set-Location D:\work\larp-updater-source-custom
+New-Item -ItemType Directory -Force .\dlss-nr | Out-Null
+git clone https://github.com/clshortfuse/openNR.git .\dlss-nr\openNR
+Set-Location .\dlss-nr\openNR
 New-Item -ItemType Directory -Force .\bin | Out-Null
 # Copy the extracted, original NVIDIA DLL to:
 # .\bin\nvngx_dlssnr.310.9.16.dll
