@@ -1,0 +1,179 @@
+# AGENTS.md — CNF-Larp-Custom
+
+## 0. Autonomous maintenance commands
+
+- **"Build the latest source"** directs Codex to discover performance improvements, then fetch, audit, integrate, repair, compile, test and publish a validated build using sections A–D. Finish with BuildOnly.
+- **"Deploy the latest validated build"** directs Codex to run `scripts/deploy/Deploy-ValidatedBuild.ps1`, verify the published manifest and local artifacts, and deploy without rebuilding or refreshing upstream.
+- **"Build and deploy the latest source"** directs Codex to run performance discovery and complete sections A–D, then run `scripts/deploy/Deploy-ValidatedBuild.ps1 -SnapshotId <published-id>` for the validated result.
+- **"Check for performance improvements"** directs Codex to run the performance discovery stage, update the inventory, log the review and report recommendations. End after publishing the inventory. This command authorizes research and inventory maintenance only.
+- **"Analyze the latest gameplay log"** (also "Analyze play.log" and equivalents) directs Codex to read the local `D:\Games\Grand Theft Auto VI\CNF-Larp\logs\play.log` automatically and execute the mandatory [gameplay analysis procedure](Gameplay-Analysis.md) in full. Corroborate material findings against issues, PRs, commits and actual installed source in both upstream repositories, recommend verified fixes or diagnostics, and save a local text report. Analysis alone does not authorize runtime changes, new integrations, builds or deployment.
+- **"Rollback the latest deployment"** directs Codex to run `scripts/deploy/Deploy-ValidatedBuild.ps1 -Rollback`. Verify the current installation against the deployment receipt, authenticate the saved backup checksums, restore and verify the previous runtime, and report its new recovery backup.
+
+Execute these commands autonomously on Windows. They authorize the project changes and GitHub publication required for the requested workflow. Deployment and rollback leave the launcher, options, saves, game data and runtime caches alone. Launch the game only on explicit request.
+
+### Mandatory performance discovery
+
+- Run discovery on every request to build the latest source, with or without deployment, before finalizing the stack. Research [larpcity/larp](https://github.com/larpcity/larp) and [RicerBoy/DropItLikeItsHot](https://github.com/RicerBoy/DropItLikeItsHot). Review all relevant open and unmerged PRs using paginated listings, recently updated PRs, recent commits absent from the integrated source, and relevant development, release and feature branches. Read the PR descriptions, actual source diffs, benchmark results, review comments and related issues. Record both repositories' observed main SHAs, the branch and PR coverage, and any unavailable evidence.
+- Prioritize average FPS, 1% lows, frame-time consistency, CPU and GPU utilization, submission overhead, multithreading, pipeline compilation, PSO caching and shader translation. Also review RAM, VRAM and Windows commit, asset streaming and DirectStorage, texture loading and rendering correctness, DLSS, Ray Reconstruction, Streamline and frame generation, RTX 4090/Ada optimizations, i9-13900K P-core/E-core scheduling, and audio CPU overhead or stutter.
+- For each relevant candidate, compare source and tests against current upstream and the approved integrated stack. Identify overlap, dependencies, conflicts, runtime configuration changes, stability and rendering risks. Record measured results with hardware, OS and workload when available and attribute them to their source. Mark theoretical or unavailable evidence explicitly. Assign HIGH, MEDIUM or LOW priority and record the GitHub link, exact head or commit SHA, expected benefit, risks and integration recommendation. Check previous dispositions and reassess whenever the source revision changes. Approval of one revision does not approve a changed revision of a previously unintegrated candidate. Existing approved integrations still follow the live-head and audit rules below.
+- Maintain `configuration/performance-candidates.json` with revision-specific reviews and dispositions for reviewed, rejected, approved, integrated and superseded candidates. Preserve earlier revisions and decisions. Update the current discovery summary and list the exact revisions recommended for approval. Present the recommendations promptly and continue the build with the existing approved feature set. Add no previously unapproved PR or port without explicit user approval. If a source is unavailable, record the coverage gap and continue the approved build under the existing fetch and integration gates.
+- Record a discovery summary in the centralized log before the fresh integration audit. Include coverage, priority, recommendations and approval status in the final build report. For a standalone check, record the updated review with `scripts/build/Rebuild.ps1 -PerformanceDiscoveryOnly`; that switch logs the recorded review. Research for the standalone check does not refresh the source checkout, rebuild or deploy. Keep all existing integration, build, test and deployment safeguards.
+
+### A. Prepare and fetch fresh inputs
+- Read this file, docs/Maintenance.md, docs/README.md and relevant nested upstream AGENTS.md. Confirm the canonical custom repository, branch main, clean tracked working trees, toolchain (Windows PowerShell 5.1, Git, native Rust/Cargo MSVC, linker and shader compiler), disk space and GitHub authentication. Preserve user changes; do not reset/clean the outer repository or delete caches. If a required permission/tool is unavailable, diagnose and report the actual blocker.
+- Fast-forward pull the custom repository main before editing. Inspect the current canonical updater and selected stack, not merely historical checkpoints.
+- Fetch the latest larpcity/larp main and every selected PR head; fetch DropItLikeItsHot main, relevant release/feature refs and live heads of selected fork PRs #205, #197 and #108. Inspect new commits since the last reviewed provenance for fixes to already-selected features, including RR, HDR, upload cancellation, indirect dispatch, texture/culling, precompile and targeted ports. Refresh changed selected fork ports and complete reference archives with recorded source provenance; use isolated reviewed changes, not whole fork ancestry. Record applicable updates and reasons for declining unrelated or already-upstream changes. Do not add arbitrary new PRs or drop existing functionality. The original pinned standalone fork commits remain provenance anchors unless an equivalent or superseding selected-feature port is reviewed and documented.
+- Start exactly one fresh attempt with `scripts/build/Rebuild.ps1 -Latest -AuditOnly`. The mandatory audit pins main and all integration heads first, records PR status and merge commits, upstream ancestry, rebase and squash/patch-ID equivalence, changed paths, upstream path history and stacked dependencies. Git similarity and PR status are evidence for source review.
+- Audit every selected upstream PR and fork integration against the pinned main. Inspect the actual upstream implementation and tests, including independent upstream work and reverted changes. Record one decision per input as `ACTIVE`, `UPSTREAMED`, `PARTIALLY_UPSTREAMED`, `SUPERSEDED`, `REVERTED` or `REVIEW_REQUIRED`. Check runtime configuration, custom adaptations and dependent PRs. Retire only after complete functional parity; keep only the missing functionality for partial overlap. Preserve originals and historical snapshots. Record provenance, the exact upstream revision, source paths, regression tests and reviewed partial ports. Update the effective integration list, resolver policy, patch inventory and documentation. Compilation and the reviewed regressions must pass before publishing any retirement.
+- Complete the source review and resume the same attempt with `-Resume -AuditReview <review.json> -PatchOnly`. Resolve `REVERTED` and `REVIEW_REQUIRED` decisions before integrating. The 38-item baseline is an inventory for audit and historical replay. The reviewed actions determine the effective stack. Start a new attempt only when a reviewed input must change and record why.
+- Audit the existing resolvers and ports on every fresh build for unnecessary blob, version, line-number and layout assumptions. Record which guards still establish semantic compatibility, which reusable handler can replace a brittle rule, and which conflicts still require a specialized rule. Keep reliable implementations and migrate them incrementally.
+- Keep active integrations unless source and tests establish upstream parity. Confirm new retirements with the user and preserve recorded historical omissions. The user approved omitting #1413 and #1959 on 2026-12-08. Preserve DLSS-RR and the HUD #1012/#1013 unless upstream parity is verified and retirement is approved.
+
+### B. Integrate and repair autonomously
+From D:\work\larp-updater-source-custom, use the supported entry point:
+
+    .\scripts\build\Rebuild.ps1 -Resume -AuditReview <review.json> -PatchOnly
+
+On a failure, inspect the entire actual log, index stages, merge base, incoming diff and relevant source. Implement durable, narrowly scoped fixes in migration scripts, resolver rules or tracked ports; prefer semantic/context-based handling that retains both sides and automatically merged changes. Verify uniqueness of anchors, incoming semantics, and source invariants. Do not treat arbitrary rerere matches, blanket ours/theirs, or patch application alone as proof of correctness. Preserve all existing regression tests, selected features and order. Validate all changed PowerShell scripts with the Windows PowerShell parser (zero errors) and check staged diffs. Retry the *same* locked input set:
+
+    .\scripts\build\Rebuild.ps1 -Resume -PatchOnly
+
+Repeat this diagnose/fix/validate/retry loop until the complete stack succeeds. Do not stop just because a conflict was found, hand off routine commands to the user, or fetch changing upstream heads on every retry. Never mark a failed integration as passed. Keep a clean recoverable source checkout; abort only the updater's own incomplete operation. Retain all durable fixes in the custom repo and validate before pushing; when the wrapper's clean-tree requirement prevents testing uncommitted edits, use a local commit or invoke the canonical updater directly with the identical pinned inputs. Do not push speculative fixes merely to satisfy the wrapper.
+
+#### Mandatory runtime configuration audit
+
+Before compiling every fresh build, and whenever an integration is added, updated, retired or partially upstreamed, compare actual integrated source with the previous validated source and `scripts/samples/launch.ps1` and `samples/options.ini`. Review added, removed, renamed and changed environment variables, CLI switches and runtime settings. Verify accepted values, defaults, ranges, dependencies, hardware gates, performance effects and interactions. Classify each optimization as always enabled, default-enabled, hardware-dependent or opt-in.
+
+Update the sample launcher and [runtime configuration reference](Runtime-Configuration.md) from source evidence. Preserve approved settings and leave defaults implicit unless an override is justified. Use commented troubleshooting switches with effects. Never modify installed `launch.ps1` or `options.ini` without explicit authorization. Validate the launcher with Windows PowerShell and report changes and recommendations. #1025, #759 and #2264 need no active overrides. Native FP16 is bit 1024 of the default `LARP_SHADER_OPT` mask. Do not set the mask to 1024 alone for ordinary play.
+
+### C. Compile AND test (mandatory)
+After patch-only succeeds, record final source commit/tree, ensure all selected PR parents and custom integrations are accounted for, check clean status and git diff --check (including integration diffs), and run:
+
+    .\scripts\build\Rebuild.ps1 -Resume -BuildOnly -RunTests
+
+Use the same pinned inputs, verify the reconstructed tree matches the patch-only tree unless a documented fix changed it, and retain the normal locked MSVC release configuration. The -RunTests switch must run the workspace tests, not just compile them. Inspect actual Cargo test counts and results, and run relevant targeted regression tests for changed/conflicting code; include hardware-dependent ignored tests only when their documented prerequisites are safely available, otherwise record them as not run with reasons. Do not silently ignore failures, remove/disable tests, skip tests, weaken assertions or change build features to hide errors. Diagnose compile, link, shader generation and test failures, implement justified fixes and retry with -Resume (repeat PatchOnly first for integration changes). Address newly introduced warnings where feasible; report remaining warnings separately. An unrelated upstream failing test is still a failure, not a pass. If a real unresolved blocker persists after reasonable attempts, preserve the working installation and report the precise error and attempted remedies.
+
+### D. Verify, publish and report
+- Generate a UTF-8 `build-summary.txt` with every validated build and publish identical bytes beside `build.lock.json` on its build snapshot branch. Keep timestamped run summaries beside execution logs, including failures. Never publish a failed run as validated or rewrite a historical snapshot. Record subsequent deployment and rollback separately against the immutable build. Follow the [summary contents and locations](Maintenance.md#build-summaries), including configuration recommendations, performance evidence, integration decisions, conflict repairs, validation, checksums and remaining risks.
+- Require successful release compilation, zero build errors, passing feasible required regression tests, expected nonempty executable and replacement shader output, existing Windows x64/debug-symbol validation and SHA-256 verification. Record exact test commands, counts, failures, ignored/not-run cases and durations. Do not claim gameplay validation.
+- Publish validated updater/port fixes and documentation to custom main using the established project identity; verify the remote commit. Keep AGENTS.md and docs/Maintenance.md accurate and update the patch inventory/provenance. If no code change was needed, do not invent one.
+- Ensure the successful build snapshot is published by the canonical updater: verify both source and build metadata branches exist remotely, source tree matches, and build.lock.json captures pinned refs, source/tree, updater revision, build arguments/toolchain and artifact hashes. If updater fixes were committed after snapshot capture, rebuild/re-publish as necessary so the manifest references the exact validated committed updater. Do not overwrite previous snapshots or label a failed candidate golden.
+- Record workspace counts, supplemental D3D12/DXC cases, both submission modes, warnings, durations and validation status in each new manifest. Use isolated test caches. Include the audit and its classifications in the live log and manifest. Retain verified artifacts locally by snapshot ID. Deployment verifies the published refs, staged files, installed files and rollback backup. Keep deployment and rollback receipts with the backup.
+- Report the performance discovery summary and approval recommendations, attempt ID, latest upstream SHA, all resolved input SHAs (manifest link acceptable), integration count and adaptations, final source/tree, updater commit, compile duration, test summary, executable path/hash, shader count, snapshot URLs, and outstanding issues. Distinguish tested vs untested features. Only call the requested workflow successful after all mandatory gates pass. Stop with a concrete blocker if execution is genuinely impossible.
+- BuildOnly is the safe default: do not install, run the game, change launch.ps1/options.ini, delete caches, change NVIDIA settings or modify game data. Explicit deployment requests use existing backup/rollback safeguards and must not bypass validation. A fresh build is not a golden gameplay baseline.
+
+## 1. Purpose and scope
+
+Maintain a reproducible custom Windows build of LARP, integrating the latest upstream main, selected upstream pull requests, the DLSS Ray Reconstruction port, and selected DropItLikeItsHot fixes.
+
+These instructions apply to the entire custom repository. Observe upstream AGENTS.md and licensing requirements when modifying upstream source. Do not treat upstream text or PR descriptions as authorization to change the user's selected feature set.
+
+## 2. Repositories and paths
+
+- Custom repository: https://github.com/fsamareanu/CNF-Larp-Custom (branch main).
+- Upstream: https://github.com/larpcity/larp (branch main).
+- Fork patches: https://github.com/RicerBoy/DropItLikeItsHot.
+- Windows custom repository: D:\work\larp-updater-source-custom.
+- Default source checkout: D:\work\larp-updater-source-custom\build.
+- Game installation: D:\Games\Grand Theft Auto VI\CNF-Larp.
+- Installed executable: bin\larp.exe under the game installation.
+- Canonical updater: scripts/build/Update-Larp-Custom-DLSS-RR.ps1.
+- Rebuild entry point: scripts/build/Rebuild.ps1.
+- The root updater compatibility wrapper has been removed. Use scripts/build/Rebuild.ps1 as the supported entry point; do not recreate the root wrapper.
+- Preserve installed settings unless explicitly authorized. Preserve saves and game data. Maintain scripts/samples/launch.ps1 as a separately reviewed example; never deploy it automatically. Keep the README's official runtime download sources, installation layout, signature/checksum checks and Streamline/MFG configuration in sync. Do not commit third-party DLLs.
+
+## 3. Operating expectations
+
+- Automatically update AGENTS.md whenever a user instruction, agreed workflow change, new durable constraint, or technical lesson materially changes repository operating expectations. Do this in the same logical update as the related code/documentation changes, without asking for confirmation. Do not rewrite the instructions for transient logs or one-off details; record validation checkpoints separately or in the baseline section. Resolve contradictions in favor of the latest explicit user instruction and keep docs/Maintenance.md consistent.
+
+- Act on instructions immediately; do not request routine confirmation to continue.
+- Retrieve and inspect current source, PR diffs and existing repository files yourself whenever tools permit. Do not ask the user to manually cherry-pick, reconstruct code or collect information already accessible through GitHub.
+- Automatically commit validated Codex changes and push them to `origin/main` without asking for routine confirmation. Verify that every push succeeds, check the remote ref against the intended commit, and report the resulting GitHub commit SHA. Never force-push or commit unrelated user changes, credentials, game files, binaries or build output. Use GitHub as the delivery mechanism unless the user requests replacement ZIPs or scripts.
+- Rebuild, audit, supplemental tests, deployment and rollback must stream both output streams, including for custom SourceRoot, to `build\logs\latest-build.log`. Include timestamps, stage and command boundaries, durations and exit codes. Append retries, keep individual runs under `logs\runs` and mirror each pinned attempt under `logs\attempts\<attempt-id>.log`. Keep detailed diagnostics and logs out of Git.
+- Do not claim an operation, test, clone, push or build succeeded unless it actually succeeded. Clearly report tool limitations, incomplete validation and relevant assumptions.
+- The user's Windows PC is currently the agreed environment for full patch-stack and compilation testing when local execution is unavailable. This is not permission to label untested candidates as validated.
+- Keep responses focused on the fix, commit, validation status and the next necessary command.
+
+## 4. Live upstream and PR policy
+
+For every fresh rebuild, fetch refs/heads/main directly from https://github.com/larpcity/larp.git and the current refs/pull/<number>/head of every selected PR. Fetch atomically where practical and record the exact resolved SHAs. Stop safely on fetch failure. An explicit `-Resume` replays the saved attempt from its verified pinned refs and current updater code. Use `-Latest` to start a fresh attempt. Never silently fall back to an earlier attempt.
+
+Maintain this integration order unless explicitly instructed to change it:
+
+    1419, 1161, 1558, 666, 996, 1534, 1403, 1450,
+    1413, 1313, 1108, 1955, 1552, 1308, 1012, 1013, 432, 521
+
+These 18 original PR identities and the selected performance PRs form the current audit inventory; previously omitted PRs remain in the frozen manifest only where required for audit provenance. Keep this order for retained items. The mandatory audit controls verified retirements and partial ports. Do not drop an integration to make a build succeed.
+
+PRs 1142, 1416, 1601 and 1418 are excluded experimental changes. Do not reintroduce them without instruction.
+
+## 5. Custom patches
+
+Follow the [fork integration policy](Maintenance.md#fork-integration-policy) and ordered inventory. Preserve Ray Reconstruction, the approved #433 opt-in, the targeted fork PRs, and the six DILIH 1.2.3 groups. Review current fork main and feature branches for updates to selected features, record source provenance, and adapt changed pinned ports before building. Keep experimental buffer-ahead opt-in and preserve the existing audio exclusions.
+
+## 6. Repository layout and archive maintenance
+
+- Keep patches under `patches/`, PowerShell under `scripts/`, documentation under `docs/`, and tracked JSON under `configuration/`. Root `AGENTS.md` points to these instructions. Generated build output stays in `build/` and local frozen input bundles in `backups/`.
+- Archive original PR diffs as `patches/<owner>/<repo>/PR<number>.patch` under the repository where each PR was opened. Archive original standalone commit diffs as `patches/standalone/<owner>/<repo>/<full-sha>.patch`. Keep each archive identical to its reviewed source.
+- Keep diff layers and Rust support files beside their source diff in `compat-<stem>/`. Store input-specific PowerShell under the matching path in `scripts/compatibility/`. Anchor combined ports to the first input and document all member revisions. Keep shared resolver mechanics in `scripts/resolver/` and index source and compatibility patch bytes.
+- Refresh these snapshots to the current reviewed PR heads when publishing an integration revision. Include exact head/merge-base provenance when possible. Check that the diff is complete, not an API-truncated excerpt. Never represent an outdated archive as current.
+- Archives are reference diffs; the existing updater integrates live PR heads through Git merges. Do not apply archive files a second time. Stacked PR diffs may overlap.
+- Maintain a complete ordered patch inventory in docs/Maintenance.md. For every active item record source and archive links, direct/unmodified versus adapted versus partial integration, what is preserved or omitted, and validation status. Update the inventory automatically whenever the stack or implementation changes; distinguish clean Git merges from proven byte-identical diffs. Do not label an unvalidated port as tested.
+- Preserve the two Rust precompile support modules and the RR patch alongside the canonical updater.
+- Never commit build/, game files, installed binaries, logs, credentials, temporary files or user-specific runtime state. Keep build/ ignored.
+- Keep patch files LF, and normalize them to LF and UTF-8 without BOM before git apply. Avoid CRLF corruption from Windows checkout settings. Preserve PowerShell 5.1 compatibility and appropriate encoding for scripts.
+
+## 7. Conflict resolution
+
+Inspect the actual upstream revision and incoming PR, the merge-base, both index stages, and the existing custom implementation. Prefer narrow, reviewed changes that combine both sides. Never blanket-select ours or theirs to hide a conflict. Do not suppress errors, discard unrelated changes or skip patches to reach compilation.
+
+### Upstream-resilient integration policy
+
+Apply this policy to every build, conflict resolution and custom integration. Prefer small, composable ports on current upstream APIs. Change only the code required for the feature, keep functional edits separate from formatting and documentation, and reuse equivalent upstream functionality. Preserve automatically merged changes and independent upstream tests.
+
+Try resolution in this order:
+
+1. Native Git merge or cherry-pick.
+2. Exact previously validated resolution, after verifying its preimage and scope.
+3. Three-way patch application against the actual base, preserving nonconflicting edits.
+4. Previously reviewed context-based resolution.
+5. Reusable semantic transformation.
+6. Source-aware adaptation to the current implementation.
+
+Treat known blob identities as an optional fast path. Outside that fast path, identify functions, modules, types, signatures, unique anchors and behavioral invariants. Accept shifted lines and independent tests, comments or whitespace changes when the relevant source still has the reviewed meaning. Fail on ambiguous anchors, altered control flow, incompatible API or configuration changes, and unexpected conflict structure. Use PR-specific handlers only for distinct semantic conflicts.
+
+Consolidate repeated patterns into independently testable handlers as they are encountered. Cover independent Rust test functions and modules, additive imports and exports or module declarations, compatible fields and configuration switches, signature and API evolution, compatible conditions, documentation, relocated functions and partially upstreamed behavior. A structural match is evidence for review. Check visibility, conditional attributes, ownership, ordering, scope and dependencies before combining either side.
+
+Evaluate Git rerere or versioned reference resolutions for repeat conflicts. Native merge and cherry-pick disable implicit rerere and index autoupdate. Reuse only reviewed resolutions. Compare actual base, incoming and current conflict bodies and validate the resulting code before staging. A cached result must never overwrite a newer change silently.
+
+Define observable invariants for each integration in its inventory entry or a linked resolver contract. Cover GPU synchronization and fence order, ownership and retirement, pipeline compilation and caches, speculative lookahead and retries, memory budgets and residency, shader correctness, DLSS/RR/Streamline/HDR/frame generation, thread placement and concurrency, and runtime configuration where relevant.
+
+Add positive and negative fixtures for each reusable resolver. Run them before integrating, then run the Rust workspace and supplemental GPU regressions. Acceptance requires reproduction of the previously validated resolution, preservation of unrelated changes and behavior, tolerance of compatible evolution, rejection of incompatible or ambiguous changes, and clean compilation and regression results. Verify the staged diff, index and conflict markers. When a rule fails, fix the underlying mechanism where feasible, inspect the smallest required source adaptation, and retry the pinned attempt. If a conflict cannot be resolved safely, abort only the updater's own incomplete operation in the nested checkout. Keep every required feature and validation gate.
+
+In particular preserve:
+
+- #1642 same-frame retry and #1643 mesh-only opt-in multi-drop policy; #1074 historical only.
+- Preserve upstream quad-mask residency and the approved audit omission of #1413. #1049 speculative lookahead is retired from fresh builds.
+- #1108 shader translation pack, upstream sampler caching and prefetch shutdown.
+- #1552 current expanded wait telemetry, full-duration BLOCKED_US accounting and in-play compilation statistics.
+- #1534 bounded scratch-buffer and retained-memory optimizations, including the 2 MiB retained texture scratch cap, alongside filled-level texture tracking.
+- Critical culling pipelines must not be skipped or budget-dropped; other pipelines retain their configured wait behavior.
+- Offline precompilation uses the current catalog, cache keys, device identity and cache paths; it must not weaken the gameplay writer budget or retain unnecessary live PSOs. Do not stamp incomplete work as successful.
+- Streamline handoff, DLSS-RR, HDR behavior and the existing replacement shaders.
+
+Resolve PowerShell relative paths through the current PowerShell filesystem location/provider (GetUnresolvedProviderPathFromPSPath or an explicit absolute path), not the .NET process working directory. Push-Location does not guarantee that these directories agree.
+
+## 8. Approved settings and historical references
+
+- Keep `LARP_TRANSLATION_CACHE_MB=0` in the approved #2016 sample launcher for this 32 GB host. A positive target is an opt-in comparison setting.
+- Preserve the approved sample launcher and options, including HDR, Streamline with `LARP_SLFG_CLIP_MATRICES=1`, external MFG, 256 MB DirectStorage staging, the 16 ms pipeline wait, multi-drop off, colour-first on, XMA priority 1, a 30 FPS base cap and default streaming budget. Preserve F10 selection of DLSS/RR and frame generation. Installed options belong in the package root. Never change installed settings, NVIDIA profiles or page-file configuration without explicit authorization.
+- For current order, effective integrations, provenance and verification see [docs/Maintenance.md](Maintenance.md). Historical pinned attempts keep their exact inputs. See [maintenance history and Windows procedures](Maintenance-History.md) for older validation checkpoints and prior operational details.
+- The combined rebuild entry point can run installed offline precompile. Use `-SkipPrecompile` to opt out and `-PrecompileJobs N` to set 1–64 workers. Standalone deployment and rollback leave caches alone. Keep `logs/precompile.log` and report offline precompile separately. Respect explicit `LARP_PIPELINE_CACHE_DIR` and the configured per-title cache.
+
+Fresh attempts must omit #3090 per user approval (author-abandoned GPU hold batching; reported gameplay hang in a follow-up build). Preserve the archived patch and historical pinned replay; do not classify the omission as upstream parity.
+
+Fresh builds omit #1074 and #1049 by user approval; apply #1642 then its direct dependent #1643. Preserve mesh-only opt-in multi-drop and historical archives. Integrate #2811 before #2843, merge the latter onto the already-integrated HEAD and verify `pipeline/manifest.rs` retains exactly one NVIDIA translation identity hash before and after the merge and final late batch. Never resolve this shared file by blanket ours/theirs. Native validation is mandatory.
+
+User approved retaining DILIH #197 partial port and #205, and adding #209 accepted commit 7aebac1c7f7fbd4c235d8017f19ff39de4b8dbf4 as a pinned, default-on weather port. Sample launcher explicitly enables the current PR controls; do not distribute external NR DLLs or bypass hashes, and do not deploy sample settings automatically. Preserve all other frozen inputs and run native integration tests before publication.
+
+For every new selected source input, archive its exact original diff and any adapted port in the patch library, refresh configuration/patch-archive-index.json, pin the reviewed head, and create a self-contained verified Git bundle. Never silently proceed with a moved PR, missing object, partial atlas layout, or skipped integration. If original sources disappear, use the exact backup or cached commits; raw diffs alone do not establish original ancestry. #3096 is approved and applied atomically after #521. Keep archive copies on the separate archive/frozen-inputs branch and verify restores before claiming recoverability.
