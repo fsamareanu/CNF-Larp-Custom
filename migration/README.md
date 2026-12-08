@@ -400,3 +400,7 @@ User approved dropping [#3090](https://github.com/larpcity/larp/pull/3090) from 
 ## Approved pipeline policy replacement
 
 Fresh builds omit #1074 and #1049. Apply #1642 (`59ea0b7e8a818677722ac75212c5406039ebd8bf`) then #1643 (`ddcb415d4188de5e058fc9a6463dbe7db2b687ad`) in the late performance phase; #1643 is one commit atop #1642. Retain `LARP_PIPELINE_WAIT_MULTI_DROP` as mesh-only opt-in (sample remains 0, installed launcher untouched). #1643 was parked upstream over unbounded mesh skips; user explicitly selected it. Preserve historical replay order and archives. #2811 must precede #2843; the updater checks ancestry and the NVIDIA hash input before and after merging #2843 onto current integrated HEAD, and after the late batch. Conflicts fail closed; native combined replay and tests pending.
+
+## Frozen source reconciliation follow-up
+
+See [Frozen-Patch-Repair-Notes.md](Frozen-Patch-Repair-Notes.md) for the supplied source-ZIP checks, guarded resolver ports and remaining native replay work. The input manifest is unchanged; no new feature selections were made.

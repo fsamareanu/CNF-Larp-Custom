@@ -1982,6 +1982,7 @@ fn submit(queue: &GuestObject, list: &GuestObject) {
                 Invoke-Checked git @('merge-base','--is-ancestor',$sameFrameHead,$meshHead) | Out-Null
             }
             Merge-LarpPerformancePr $prNumber
+            if ($prNumber -eq 3157) { Invoke-LarpFrozenNrOverlayPort -MigrationRoot $PSScriptRoot -GitIdentity $gitIdentity }
             if ($prNumber -eq 2843 -and $performancePrs -contains 2811) {
                 Assert-LarpNvidiaManifestIdentity ([IO.File]::ReadAllText((Join-Path $SourceRoot 'crates/larp-gpu/src/pipeline/manifest.rs')))
             }

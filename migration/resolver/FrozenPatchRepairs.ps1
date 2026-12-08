@@ -72,6 +72,18 @@ function Assert-LarpFrozenPortResult {
             if (-not $Source.Contains($required)) { throw "#1955 missing regression: $required" }
         }
     }
+    if ($Number -eq 3157 -and $Path -ceq 'crates/larp-gpu/src/pipeline/manifest.rs') {
+        Assert-LarpNvidiaManifestIdentity $Source
+        $list = [regex]::Match($Source,'(?ms)^const RUNTIME_ONLY: \[&str; ([0-9]+)\] = \[\n(.*?)^\];')
+        if (-not $list.Success) { throw '#3157 missing runtime-only array.' }
+        $names = @([regex]::Matches($list.Groups[2].Value,'"([A-Z0-9_]+)"') | ForEach-Object { $_.Groups[1].Value })
+        if ([int]$list.Groups[1].Value -ne $names.Count -or @($names | Select-Object -Unique).Count -ne $names.Count) {
+            throw '#3157 invalid or duplicate runtime-only manifest entries.'
+        }
+        foreach ($required in @('LARP_DLSS_NR','LARP_DLSS_NR_PATH','LARP_TRACY_FINE','LARP_TRACY_WAIT','LARP_FRAME_RATE')) {
+            if ($required -cnotin $names) { throw "#3157 lost runtime-only identity exclusion: $required" }
+        }
+    }
     if ($Number -eq 1643 -and $Path -ceq 'crates/larp-gpu/src/pipeline/make.rs') {
         if ($Source -cnotmatch 'frame <= dropped_frame \|\| \(multi_drop_mesh && is_mesh\)' -or
             $Source -cnotmatch 'fn mesh_pipelines_skip_in_flight_across_frames_only_when_multi_drop_enabled') {
@@ -82,7 +94,7 @@ function Assert-LarpFrozenPortResult {
 
 function Resolve-LarpFrozenPort {
     param([int]$PrNumber,[string]$MigrationRoot)
-    if ($PrNumber -notin @(1108,1955,2843,1642,1643)) { return $false }
+    if ($PrNumber -notin @(1108,1955,2843,3157,1642,1643)) { return $false }
     $freezePath = Join-Path $MigrationRoot 'frozen-inputs.json'
     if (-not (Test-Path -LiteralPath $freezePath -PathType Leaf)) { return $false }
     $freeze = Get-Content -LiteralPath $freezePath -Raw | ConvertFrom-Json
@@ -113,8 +125,19 @@ function Resolve-LarpFrozenPort {
     foreach ($path in $conflicts.Keys) {
         $before = Get-LarpFrozenPatchSection $original $path
         $repair = Get-LarpFrozenPatchSection $adapted $path
-        if (-not $before -or -not $repair -or -not (Test-LarpFrozenPortStages $before $conflicts[$path])) { return $false }
-        $sections[$path] = $repair
+        if (-not $before -or -not (Test-LarpFrozenPortStages $before $conflicts[$path])) { return $false }
+        if ($PrNumber -eq 3157 -and $path -ceq 'crates/larp-gpu/src/overlay/perf.rs') {
+            # #1012/#1013 replaced this text sampler. The only incoming
+            # source change is the three-line NR telemetry row, ported
+            # explicitly into the painted panels after the merge.
+            if ([regex]::Matches($before,'(?m)^\+(?!\+\+ )').Count -ne 3 -or
+                [regex]::Matches($before,'(?m)^-(?!-- )').Count -ne 0 -or
+                $before -cnotmatch 'rows\.push\(line\("DLSS 5", nr, Tone::Value\)\)') { return $false }
+            $sections[$path] = ''
+        } else {
+            if (-not $repair) { return $false }
+            $sections[$path] = $repair
+        }
     }
     # Work on exact stage-2 bytes in a separate directory; only update the real
     # merge index when every conflicting path passes strict apply and invariants.
@@ -126,10 +149,15 @@ function Resolve-LarpFrozenPort {
             $local = Join-Path $scratch $path
             [void][IO.Directory]::CreateDirectory((Split-Path -Parent $local))
             Write-LarpGitBlob $conflicts[$path][2] $local
+            if ($PrNumber -eq 3157 -and $path -ceq 'crates/larp-gpu/src/overlay/perf.rs') {
+                $current = [IO.File]::ReadAllText($local)
+                if ($current -cnotmatch 'super::painted::' -or $current -cmatch 'mod sampler\s*\{|crate::dlssnr::perf_line\(') { return $false }
+                continue
+            }
             $patch = Join-Path $scratch 'repair.patch'
             [IO.File]::WriteAllText($patch,$sections[$path],$utf8)
-            $args = @('-C',$scratch,'apply','--check','--',$patch)
-            if (-not (Test-LarpGitApply -Arguments $args)) {
+            $applyArgs = @('-C',$scratch,'apply','--check','--',$patch)
+            if (-not (Test-LarpGitApply -Arguments $applyArgs)) {
                 Write-Host "Frozen #$PrNumber port no longer matches $path; normal reviewed resolver will handle it."
                 return $false
             }
@@ -148,4 +176,35 @@ function Resolve-LarpFrozenPort {
         Write-Host "Resolved #$PrNumber using frozen source-aware port; exact incoming stages verified."
         return $true
     } finally { Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+# Complete the #3157 feature port after its native merge. Never reintroduce
+# the removed text sampler or drop NR timing from the painted medium HUD.
+function Invoke-LarpFrozenNrOverlayPort {
+    param([string]$MigrationRoot,[string[]]$GitIdentity)
+    $freezePath = Join-Path $MigrationRoot 'frozen-inputs.json'
+    if (-not (Test-Path -LiteralPath $freezePath -PathType Leaf)) { return }
+    $freeze = Get-Content -LiteralPath $freezePath -Raw | ConvertFrom-Json
+    $nr = @($freeze.prs | Where-Object number -eq 3157)
+    if ($nr.Count -ne 1 -or (Invoke-Checked git @('rev-parse','refs/remotes/origin/main')).Trim() -cne $freeze.main -or
+        (Invoke-Checked git @('rev-parse','refs/remotes/origin/pr/3157')).Trim() -cne $nr[0].commit) { return }
+    Invoke-Checked git @('merge-base','--is-ancestor',$nr[0].commit,'HEAD') | Out-Null
+    Assert-LarpFrozenPortResult 3157 'crates/larp-gpu/src/pipeline/manifest.rs' ([IO.File]::ReadAllText('crates/larp-gpu/src/pipeline/manifest.rs'))
+    $perf = [IO.File]::ReadAllText('crates/larp-gpu/src/overlay/perf.rs')
+    if ($perf -cnotmatch 'super::painted::' -or $perf -cmatch 'mod sampler\s*\{|crate::dlssnr::perf_line\(') {
+        throw 'Unexpected #3157 HUD source; reconcile the NR status port with the painted panels.'
+    }
+    $patch = Join-Path $MigrationRoot 'ports\PR3157-painted-nr.patch'
+    $tmp = [IO.Path]::GetTempFileName()
+    try {
+        [IO.File]::WriteAllText($tmp,[IO.File]::ReadAllText($patch).Replace("`r`n","`n"),[Text.UTF8Encoding]::new($false))
+        if (Test-LarpGitApply -Arguments @('apply','--reverse','--check','--index','--',$tmp)) {
+            Write-Host 'Painted NR status port already present.'
+            return
+        }
+        Invoke-Checked git @('apply','--check','--index','--',$tmp) | Out-Host
+        Invoke-Checked git @('apply','--index','--',$tmp) | Out-Host
+        Assert-LarpMergeResolved
+        Invoke-Checked git ($GitIdentity + @('commit','-m','Port #3157 NR status into painted F9 panels')) | Out-Host
+    } finally { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
 }
