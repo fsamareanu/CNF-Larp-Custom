@@ -37,13 +37,13 @@ function Invoke-SelectedForkPorts {
                     $source = 'c1b903f36dedec2bd14ef5f8d8454bbbc4148a52'
                 }
                 'PR197' {
-                    . (Join-Path $RepoRoot 'scripts/compatibility/RicerBoy/DropItLikeItsHot/compat-PR197/compat-PR197.ps1')
+                    . (Join-Path $RepoRoot 'patches/RicerBoy/DropItLikeItsHot/compat-PR197/compat-PR197.ps1')
                 }
                 'PR108' {
-                    . (Join-Path $RepoRoot 'scripts/compatibility/RicerBoy/DropItLikeItsHot/compat-PR108/compat-PR108.ps1')
+                    . (Join-Path $RepoRoot 'patches/RicerBoy/DropItLikeItsHot/compat-PR108/compat-PR108.ps1')
                 }
                 '9621280' {
-                    . (Join-Path $RepoRoot 'scripts/compatibility/standalone/RicerBoy/DropItLikeItsHot/compat-96212805248c2b83531fc4c0b1dab54c24e73082/compat-96212805248c2b83531fc4c0b1dab54c24e73082.ps1')
+                    . (Join-Path $RepoRoot 'patches/standalone/RicerBoy/DropItLikeItsHot/compat-96212805248c2b83531fc4c0b1dab54c24e73082/compat-96212805248c2b83531fc4c0b1dab54c24e73082.ps1')
                 }
             }
             if (@(Invoke-Checked git @('ls-files', '-u')).Count -ne 0) { throw 'Unmerged index entries remain' }

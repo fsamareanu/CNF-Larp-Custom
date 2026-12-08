@@ -2,7 +2,7 @@
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '../resolver/ConflictHandlers.ps1')
 . (Join-Path $PSScriptRoot '../resolver/FrozenPatchRepairs.ps1')
-. (Join-Path $PSScriptRoot '../compatibility/larpcity/larp/compat-PR2016/compat-PR2016.ps1')
+. (Join-Path $PSScriptRoot '../../patches/larpcity/larp/compat-PR2016/compat-PR2016.ps1')
 
 function Assert-ResolverFixture {
     param([bool]$Passed, [string]$Case)

@@ -91,8 +91,7 @@ Additional selected fork items (after PR #205): HDR10 PQ frame-generation/plane 
 | [patches/larpcity/larp](../patches/larpcity/larp//) | Source PR diffs for larpcity/larp |
 | [patches/RicerBoy/DropItLikeItsHot](../patches/RicerBoy/DropItLikeItsHot//) | Source PR diffs for DropItLikeItsHot |
 | [patches/standalone](../patches/standalone//) | Source commit diffs grouped by owner and repository, named by full SHA |
-| `compat-<stem>/` beside the source diff | Compatible patch variants and supporting Rust tests or modules |
-| [scripts/compatibility](../scripts/compatibility/) | PowerShell adaptations using the same source-repository and patch names |
+| `compat-<stem>/` beside the source diff | Patch-specific PowerShell adaptations, compatible patch variants, and supporting Rust tests or modules |
 
 Keep source archives identical to the reviewed upstream diffs. The updater uses native Git integration and reviewed fallbacks. Archives for stacked PRs such as #1012 and #1013 can overlap. A compatibility patch can be a reviewed replacement diff or an additional delta, as specified by its caller. Multi-commit DILIH release ports live beside the group's first source commit. See [DILIH release provenance](DILIH-v1.2.3.md) for group members and [the patch index](../configuration/patch-archive-index.json) for blob IDs and historical port paths.
 

@@ -3,7 +3,7 @@
 function Get-LarpResolutionRules {
     $resolutions = @{}
     foreach ($number in @(1558, 1534, 1074, 1049, 666, 1413, 763, 1552, 432, 1142, 1416, 1601)) {
-        $resolutions[$number] = & (Join-Path $PSScriptRoot "../compatibility/larpcity/larp/compat-PR$number/compat-PR$number-reviewed.ps1")
+        $resolutions[$number] = & (Join-Path $PSScriptRoot "../../patches/larpcity/larp/compat-PR$number/compat-PR$number-reviewed.ps1")
     }
     return $resolutions
 }

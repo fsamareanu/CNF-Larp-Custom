@@ -36,14 +36,14 @@ Known merge conflicts are resolved by reviewed handlers. Unexpected conflicts st
 | Directory | Contents |
 | --- | --- |
 | [scripts](../scripts/) | Build, deployment, backup, resolver, test and sample PowerShell scripts |
-| [patches](../patches/) | Original source archives, compatibility diffs and their Rust support files |
+| [patches](../patches/) | Original source archives and adjacent compatibility diffs, PowerShell scripts, and Rust support files |
 | [configuration](../configuration/) | Frozen input pins, patch hashes and the performance inventory |
 | [samples](../samples/) | Sample game options |
 | [docs](./) | Operating instructions, maintenance guide and historical build summaries |
 
 ### Selected upstream pull requests
 
-Original PR and commit diffs are grouped by source in [patches](../patches/). Compatibility diffs sit beside their source archives. PowerShell adaptations follow the same source and patch names under [scripts/compatibility](../scripts/compatibility/). See the [patch layout and inventory](Maintenance.md#patch-archive-layout).
+Original PR and commit diffs are grouped by source in [patches](../patches/). Each `compat-*` directory beside a source archive holds its patch-specific adaptations, including PowerShell scripts and compatibility diffs. See the [patch layout and inventory](Maintenance.md#patch-archive-layout).
 
 The authoritative list is in [Update-Larp-Custom-DLSS-RR.ps1](../scripts/build/Update-Larp-Custom-DLSS-RR.ps1). The current configured selection includes:
 

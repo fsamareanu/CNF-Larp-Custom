@@ -102,20 +102,20 @@ $performancePrs = $historicalPerformancePrs + $newPerformancePrs
 # Load reviewed conflict rules separately from the build orchestration.
 . (Join-Path $RepoRoot 'scripts/resolver/ReviewedRules.ps1')
 . (Join-Path $RepoRoot 'scripts/resolver/ConflictHandlers.ps1')
-. (Join-Path $RepoRoot 'scripts/compatibility/standalone/RicerBoy/DropItLikeItsHot/compat-dae497b13d5ff054c4841e0941eb4e80e16d3aec/compat-dae497b13d5ff054c4841e0941eb4e80e16d3aec.ps1')
-. (Join-Path $RepoRoot 'scripts/compatibility/standalone/RicerBoy/DropItLikeItsHot/compat-f0fcc23866c091b89c2273b7b5a88497009fa0bf/compat-f0fcc23866c091b89c2273b7b5a88497009fa0bf.ps1')
-. (Join-Path $RepoRoot 'scripts/compatibility/standalone/RicerBoy/DropItLikeItsHot/compat-5e7292bb73a159731933d811bf557787719bd534/compat-5e7292bb73a159731933d811bf557787719bd534.ps1')
-. (Join-Path $RepoRoot 'scripts/compatibility/RicerBoy/DropItLikeItsHot/compat-PR205/compat-PR205.ps1')
-. (Join-Path $RepoRoot 'scripts/compatibility/larpcity/larp/compat-PR2811/compat-PR2811.ps1')
-. (Join-Path $RepoRoot 'scripts/compatibility/larpcity/larp/compat-PR2999/compat-PR2999.ps1')
-. (Join-Path $RepoRoot 'scripts/compatibility/larpcity/larp/compat-PR1959/compat-PR1959.ps1')
-. (Join-Path $RepoRoot 'scripts/compatibility/larpcity/larp/compat-PR1983/compat-PR1983.ps1')
-. (Join-Path $RepoRoot 'scripts/compatibility/larpcity/larp/compat-PR1413/compat-PR1413.ps1')
-. (Join-Path $RepoRoot 'scripts/compatibility/larpcity/larp/compat-PR3157/compat-PR3157.ps1')
+. (Join-Path $RepoRoot 'patches/standalone/RicerBoy/DropItLikeItsHot/compat-dae497b13d5ff054c4841e0941eb4e80e16d3aec/compat-dae497b13d5ff054c4841e0941eb4e80e16d3aec.ps1')
+. (Join-Path $RepoRoot 'patches/standalone/RicerBoy/DropItLikeItsHot/compat-f0fcc23866c091b89c2273b7b5a88497009fa0bf/compat-f0fcc23866c091b89c2273b7b5a88497009fa0bf.ps1')
+. (Join-Path $RepoRoot 'patches/standalone/RicerBoy/DropItLikeItsHot/compat-5e7292bb73a159731933d811bf557787719bd534/compat-5e7292bb73a159731933d811bf557787719bd534.ps1')
+. (Join-Path $RepoRoot 'patches/RicerBoy/DropItLikeItsHot/compat-PR205/compat-PR205.ps1')
+. (Join-Path $RepoRoot 'patches/larpcity/larp/compat-PR2811/compat-PR2811.ps1')
+. (Join-Path $RepoRoot 'patches/larpcity/larp/compat-PR2999/compat-PR2999.ps1')
+. (Join-Path $RepoRoot 'patches/larpcity/larp/compat-PR1959/compat-PR1959.ps1')
+. (Join-Path $RepoRoot 'patches/larpcity/larp/compat-PR1983/compat-PR1983.ps1')
+. (Join-Path $RepoRoot 'patches/larpcity/larp/compat-PR1413/compat-PR1413.ps1')
+. (Join-Path $RepoRoot 'patches/larpcity/larp/compat-PR3157/compat-PR3157.ps1')
 . (Join-Path $RepoRoot 'scripts/resolver/FrozenPatchRepairs.ps1')
-. (Join-Path $RepoRoot 'scripts/compatibility/larpcity/larp/compat-PR3096/compat-PR3096.ps1')
-. (Join-Path $RepoRoot 'scripts/compatibility/larpcity/larp/compat-PR2998/compat-PR2998.ps1')
-. (Join-Path $RepoRoot 'scripts/compatibility/larpcity/larp/compat-PR2016/compat-PR2016.ps1')
+. (Join-Path $RepoRoot 'patches/larpcity/larp/compat-PR3096/compat-PR3096.ps1')
+. (Join-Path $RepoRoot 'patches/larpcity/larp/compat-PR2998/compat-PR2998.ps1')
+. (Join-Path $RepoRoot 'patches/larpcity/larp/compat-PR2016/compat-PR2016.ps1')
 . (Join-Path $RepoRoot 'scripts/resolver/InputBackup.ps1')
 . (Join-Path $RepoRoot 'scripts/resolver/BuildAttempt.ps1')
 . (Join-Path $RepoRoot 'scripts/resolver/DilihReleasePorts.ps1')
@@ -1744,10 +1744,10 @@ fn submit(queue: &GuestObject, list: &GuestObject) {
         }
         # The wheelchair port belongs to the new approved stack; historical attempts remain unchanged.
         if ($performancePrs -contains 1432 -and $performancePrs -contains 3157) {
-            & (Join-Path $RepoRoot 'scripts/compatibility/standalone/GreedTV92/CNF-Mouse-Keyboard/compat-fd74c9f0f18d5c990b2b8f86d4a663f87ba72e07/compat-fd74c9f0f18d5c990b2b8f86d4a663f87ba72e07.ps1') -RepoRoot $RepoRoot
+            & (Join-Path $RepoRoot 'patches/standalone/GreedTV92/CNF-Mouse-Keyboard/compat-fd74c9f0f18d5c990b2b8f86d4a663f87ba72e07/compat-fd74c9f0f18d5c990b2b8f86d4a663f87ba72e07.ps1') -RepoRoot $RepoRoot
         }
         if ($attempt.extra -contains $weatherCommit) {
-            & (Join-Path $RepoRoot 'scripts/compatibility/RicerBoy/DropItLikeItsHot/compat-PR209/compat-PR209.ps1') -RepoRoot $RepoRoot
+            & (Join-Path $RepoRoot 'patches/RicerBoy/DropItLikeItsHot/compat-PR209/compat-PR209.ps1') -RepoRoot $RepoRoot
         }
         $commit = Invoke-Checked git @('rev-parse', 'HEAD')
         $shortCommit = $commit.Substring(0, 7)
