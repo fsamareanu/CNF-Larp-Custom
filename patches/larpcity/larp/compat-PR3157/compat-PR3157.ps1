@@ -4,7 +4,7 @@ function Invoke-LarpFrozenNrOverlayPort {
     if (-not (Test-Path -LiteralPath $freezePath -PathType Leaf)) { return }
     $freeze = Get-Content -LiteralPath $freezePath -Raw | ConvertFrom-Json
     $nr = @($freeze.prs | Where-Object number -eq 3157)
-    if ($nr.Count -ne 1 -or (Invoke-Checked git @('rev-parse','refs/remotes/origin/main')).Trim() -cne $freeze.main -or
+    if ($nr.Count -ne 1 -or
         (Invoke-Checked git @('rev-parse','refs/remotes/origin/pr/3157')).Trim() -cne $nr[0].commit) { return }
     Invoke-Checked git @('merge-base','--is-ancestor',$nr[0].commit,'HEAD') | Out-Null
     Assert-LarpFrozenPortResult 3157 'crates/larp-gpu/src/pipeline/manifest.rs' ([IO.File]::ReadAllText($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath('crates/larp-gpu/src/pipeline/manifest.rs')))

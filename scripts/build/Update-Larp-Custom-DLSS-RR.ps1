@@ -216,6 +216,10 @@ function Resolve-KnownPrMerge {
     if (@(Invoke-Checked git @('ls-files', '--unmerged')).Count -eq 0) { return $true }
     if (Resolve-LarpFrozenPort -PrNumber $PrNumber -RepoRoot $RepoRoot) { return $true }
 
+    if ($PrNumber -eq 1642) {
+        return (& (Join-Path $RepoRoot 'patches/larpcity/larp/compat-PR1642/compat-PR1642.ps1') -MergeRefreshed)
+    }
+
     if ($PrNumber -eq 2016) {
         return (Resolve-LarpTranslationCacheMerge @(Invoke-Checked git @('diff', '--name-only', '--diff-filter=U')))
     }
@@ -1633,7 +1637,15 @@ fn submit(queue: &GuestObject, list: &GuestObject) {
                 $sameFrameHead = (Invoke-Checked git @('rev-parse','refs/remotes/origin/pr/1642')).Trim()
                 Invoke-Checked git @('merge-base','--is-ancestor',$sameFrameHead,'HEAD') | Out-Null
                 $meshHead = (Invoke-Checked git @('rev-parse','refs/remotes/origin/pr/1643')).Trim()
-                Invoke-Checked git @('merge-base','--is-ancestor',$sameFrameHead,$meshHead) | Out-Null
+                Invoke-LarpLoggedCommand git @('merge-base','--is-ancestor',$sameFrameHead,$meshHead)
+                if ($LASTEXITCODE -eq 1) {
+                    Enter-LarpBuildStage 'Replay the mesh-only #1643 delta after refreshed #1642'
+                    if (Test-LarpRetainIntegration 'upstream-pr-1643' $audit $gitIdentity $RepoRoot) {
+                        & (Join-Path $RepoRoot 'patches/larpcity/larp/compat-PR1643/compat-PR1643.ps1') -GitIdentity $gitIdentity -MeshDeltaHead $meshHead
+                    }
+                    continue
+                }
+                if ($LASTEXITCODE -ne 0) { throw 'Could not verify the #1643 dependency.' }
             }
             if ($prNumber -eq 2998) {
                 Enter-LarpBuildStage 'Integrate approved #2998 atmospheric fog tile bounds'

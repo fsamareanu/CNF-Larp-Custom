@@ -30,7 +30,7 @@ function Invoke-LarpFork205Port {
             }
             Invoke-Checked git @('restore', '--worktree', '--', 'crates/larp-gpu/src/overlay.rs') | Out-Host
             Add-LarpSource 'crates/larp-gpu/src/overlay.rs' $test205
-            if ($frozen205) {
+            if ($frozen205 -or $mainCommit.Trim() -ceq '4cca837568d80d2fc18f9d56168821ad0c1f9eed') {
                 $extra205 = [IO.File]::ReadAllText((Join-Path $RepoRoot 'patches/RicerBoy/DropItLikeItsHot/compat-PR205/compat-PR205-tests.rs'))
                 Add-LarpSource 'crates/larp-gpu/src/overlay.rs' $extra205
             }

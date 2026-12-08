@@ -430,7 +430,9 @@ User approved dropping [#3090](https://github.com/larpcity/larp/pull/3090) from 
 
 ## Approved pipeline policy replacement
 
-Fresh builds omit #1074 and #1049. Apply #1642 (`59ea0b7e8a818677722ac75212c5406039ebd8bf`) then #1643 (`ddcb415d4188de5e058fc9a6463dbe7db2b687ad`) in the late performance phase; #1643 is one commit atop #1642. Retain `LARP_PIPELINE_WAIT_MULTI_DROP` as mesh-only opt-in (sample remains 0, installed launcher untouched). #1643 was parked upstream over unbounded mesh skips; user explicitly selected it. Preserve historical replay order and archives. #2811 must precede #2843; the updater checks ancestry and the NVIDIA hash input before and after merging #2843 onto current integrated HEAD, and after the late batch. Conflicts fail closed; native combined replay and tests pending.
+Fresh builds omit #1074 and #1049. Apply #1642 before #1643 in the late performance phase. The refreshed #1642 (`12bc9969470925d27a7b8d5640846ef3697916f3`) uses upstream worker boosting. #1643 (`ddcb415d4188de5e058fc9a6463dbe7db2b687ad`) still names the historical #1642 as its parent, so replay its single-commit delta on the refreshed stack. `LARP_PIPELINE_WAIT_MULTI_DROP` is opt-in and limits repeated skips to non-lasting mesh pipelines with a positive wait budget. The sample sets it to `1`. #2811 must precede #2843 so the NVIDIA cache hash remains in manifest identity. Preserve historical replay and the original archived patch bytes.
+
+Attempt `20261208-211921-530` pins upstream `4cca837568d80d2fc18f9d56168821ad0c1f9eed`, which includes #3951 (`447b9cb12d82df989f1f4181709ff635d5ddc605`). The DILIH DirectStorage port retains its queue ordering and wake policies with the upstream Windows seek-penalty gate. That attempt also pins #1534 at `3332cc35636f038fe0c8fa73063ed97976869770`, #1558 at `4dc024185959af033336f4a15e75dee8a6c448ed` and #759 at `2190e7a5142cbee5e49080c65ad1e60de032d62e`. The #759 adapter retains the hardware-gated native FP16 default and the corresponding shader cache identity.
 
 ## Frozen source reconciliation follow-up
 

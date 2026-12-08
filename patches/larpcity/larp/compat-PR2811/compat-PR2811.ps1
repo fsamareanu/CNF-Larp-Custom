@@ -4,9 +4,13 @@ function Resolve-LarpNvidiaUserDataMerge {
     $emitPath = 'crates/larp-shader/src/emit/mod.rs'
     $lowerPath = 'crates/larp-shader/src/emit/lower.rs'
     $bitcodePath = 'crates/larp-shader/src/emit/bitcode.rs'
+    $manifestPath = 'crates/larp-gpu/src/pipeline/manifest.rs'
     $conflicts = @(Invoke-Checked git @('diff', '--name-only', '--diff-filter=U'))
     $hasBitcodeConflict = $bitcodePath -cin $conflicts
-    $paths = if ($hasBitcodeConflict) { @($bitcodePath, $cachePath, $emitPath) } else { @($hostPath, $cachePath, $emitPath) }
+    $hasManifestConflict = $manifestPath -cin $conflicts
+    $paths = if ($hasBitcodeConflict) { @($bitcodePath, $cachePath, $emitPath) }
+             elseif ($hasManifestConflict) { @($manifestPath, $cachePath, $emitPath) }
+             else { @($hostPath, $cachePath, $emitPath) }
     if ($conflicts.Count -ne $paths.Count -or @($conflicts | Where-Object { $_ -cnotin $paths }).Count) { return $false }
 
     $files = @{}
@@ -28,6 +32,16 @@ function Resolve-LarpNvidiaUserDataMerge {
             $incoming.TrimEnd() -cnotmatch '\}\)\.collect\(\)\z' -or
             $files[$bitcodePath].Substring($block.Index + $block.Length) -cnotmatch '^    \}\n') { return $false }
         $files[$bitcodePath] = $files[$bitcodePath].Replace($block.Value, ($ours + "    }`n`n" + $incoming))
+    } elseif ($hasManifestConflict) {
+        $blocks = @(Get-LarpConflictBlocks $files[$manifestPath])
+        if ($blocks.Count -ne 2 -or
+            $blocks[0].Groups[1].Value -cnotmatch 'host_native16' -or
+            $blocks[0].Groups[2].Value -cnotmatch 'host_nvidia' -or
+            $blocks[1].Groups[1].Value.Trim() -cne 'hash.update(&[u8::from(native16)]);' -or
+            $blocks[1].Groups[2].Value.Trim() -cne 'hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);') { return $false }
+        $comment = '/// (host_uses_wave32), native FP16 (host_native16), NVIDIA (host_nvidia),' + "`n/// every switch a translation reads`n"
+        $files[$manifestPath] = $files[$manifestPath].Replace($blocks[0].Value,$comment).
+            Replace($blocks[1].Value, ($blocks[1].Groups[1].Value + $blocks[1].Groups[2].Value))
     } else {
         $hostBlock = @(Get-LarpConflictBlocks $files[$hostPath])
         if ($hostBlock.Count -ne 1) { return $false }
@@ -43,7 +57,7 @@ function Resolve-LarpNvidiaUserDataMerge {
     $cacheIncoming = $cacheBlock[0].Groups[2].Value
     $hasFloatIdentity = $cacheOurs -cmatch 'hash\.update\(&larp_shader::emit::host_float_bits\(\)\.to_le_bytes\(\)\)'
     $hasNativeIdentity = $cacheOurs -cmatch 'emit::pin_droppable\(' -and $cacheOurs -cmatch 'emit::host_native16\('
-    if ((-not $hasFloatIdentity -and -not ($hasBitcodeConflict -and $hasNativeIdentity)) -or
+    if ((-not $hasFloatIdentity -and -not (($hasBitcodeConflict -or $hasManifestConflict) -and $hasNativeIdentity)) -or
         $cacheIncoming -cnotmatch 'hash\.update\(&\[u8::from\(larp_shader::emit::host_nvidia\(\)\)\]\)' -or
         $cacheOurs -cmatch 'emit::host_nvidia\(') { return $false }
     $files[$cachePath] = $files[$cachePath].Replace($cacheBlock[0].Value, ($cacheOurs + $cacheIncoming))
@@ -71,7 +85,7 @@ pub fn set_host_nvidia(nvidia: bool) {
 
 '@
     $extraSetter = $extraSetter.Replace("`r`n", "`n")
-    if ($hasBitcodeConflict -and [regex]::Matches($lower,'(?m)^static HOST_NVIDIA:').Count -eq 1 -and
+    if (($hasBitcodeConflict -or $hasManifestConflict) -and [regex]::Matches($lower,'(?m)^static HOST_NVIDIA:').Count -eq 1 -and
         [regex]::Matches($lower,'(?m)^pub fn set_host_nvidia\(').Count -eq 1 -and
         $lower -cmatch 'pub fn host_nvidia\(' -and $lower -cmatch 'fn user_zero_wanted\(') {
         $files.Remove($lowerPath)

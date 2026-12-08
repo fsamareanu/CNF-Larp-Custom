@@ -100,8 +100,7 @@ function Resolve-LarpFrozenPort {
     if (-not (Test-Path -LiteralPath $freezePath -PathType Leaf)) { return $false }
     $freeze = Get-Content -LiteralPath $freezePath -Raw | ConvertFrom-Json
     $pin = @($freeze.prs | Where-Object number -eq $PrNumber)
-    if ($pin.Count -ne 1 -or (Invoke-Checked git @('rev-parse','MERGE_HEAD')).Trim() -cne $pin[0].commit -or
-        (Invoke-Checked git @('rev-parse','refs/remotes/origin/main')).Trim() -cne $freeze.main) { return $false }
+    if ($pin.Count -ne 1 -or (Invoke-Checked git @('rev-parse','MERGE_HEAD')).Trim() -cne $pin[0].commit) { return $false }
     if ($PrNumber -eq 1643) {
         # The archived PR is stacked. Use only the exact single-commit delta.
         $parent = @($freeze.prs | Where-Object number -eq 1642)
@@ -109,7 +108,10 @@ function Resolve-LarpFrozenPort {
         $original = ((Invoke-Checked git @('diff','--no-ext-diff','--full-index','--no-renames',$parent[0].commit,$pin[0].commit)) -join "`n") + "`n"
         $adapted = $original
     } else {
-        $original = [IO.File]::ReadAllText((Join-Path $RepoRoot "patches/larpcity/larp/PR$PrNumber.patch"))
+        $index = Get-Content -LiteralPath (Join-Path $RepoRoot 'configuration/patch-archive-index.json') -Raw | ConvertFrom-Json
+        $entry = @($index.selected | Where-Object { $_.id -ceq "upstream-pr-$PrNumber" -and $_.head -ceq $pin[0].commit })
+        if ($entry.Count -ne 1) { return $false }
+        $original = [IO.File]::ReadAllText((Join-Path $RepoRoot $entry[0].archive))
         $adapted = [IO.File]::ReadAllText((Join-Path $RepoRoot "patches/larpcity/larp/compat-PR$PrNumber/compat-PR$PrNumber-frozen.patch"))
     }
     $conflicts = @{}
