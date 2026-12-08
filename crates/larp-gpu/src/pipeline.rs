@@ -188,6 +188,10 @@ impl Translated {
 }
 
 impl Shader {
+    pub(crate) fn rr_history(&self, cap: f32) -> Option<larp_shader::emit::HostShader> {
+        larp_shader::emit::translate_rr_history(&self.container, cap)
+    }
+
     /// The translation, made on first use and leased to the caller: the cache
     /// may evict its entry, but the returned value stays valid. A shader that
     /// does not translate is logged once and gives none.
