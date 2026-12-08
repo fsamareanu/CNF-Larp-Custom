@@ -368,6 +368,7 @@ impl Recorder {
             e.scene = Some((sw.max(0) as u32, sh.max(0) as u32));
         }
         e.generator = super::perf::generation().1.to_owned();
+        e.neural = crate::dlssnr::perf_line();
         e.reflex = Some(crate::reflex::active());
         e.hdr_nits = crate::hdr::hdr_active().then(crate::hdr::paper_white);
         e.gpu_wait_ms = figure(&GPU_MS);
@@ -945,6 +946,7 @@ pub(crate) mod tests {
             compiling: Some((3, 41)),
             scene: Some((1280, 720)),
             generator: String::new(),
+            neural: None,
             reflex: Some(true),
             hdr_nits: None,
             gpu_wait_ms: 3.2,
