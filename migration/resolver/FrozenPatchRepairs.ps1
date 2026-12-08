@@ -46,6 +46,7 @@ function Write-LarpGitBlob {
 
 function Assert-LarpFrozenPortResult {
     param([int]$Number,[string]$Path,[string]$Source)
+    $Source = $Source.Replace("`r`n","`n")
     if ($Number -eq 1642 -and $Path -ceq 'crates/larp-gpu/src/pipeline/make.rs') {
         if ([regex]::Matches($Source,'dropped_frame: AtomicU64::new\(u64::MAX\)').Count -ne 2 -or
             $Source -cmatch '\bdropped_once\b|\bBoostGuard\b|\bBOOSTED_REQUESTED\b') {
@@ -189,8 +190,8 @@ function Invoke-LarpFrozenNrOverlayPort {
     if ($nr.Count -ne 1 -or (Invoke-Checked git @('rev-parse','refs/remotes/origin/main')).Trim() -cne $freeze.main -or
         (Invoke-Checked git @('rev-parse','refs/remotes/origin/pr/3157')).Trim() -cne $nr[0].commit) { return }
     Invoke-Checked git @('merge-base','--is-ancestor',$nr[0].commit,'HEAD') | Out-Null
-    Assert-LarpFrozenPortResult 3157 'crates/larp-gpu/src/pipeline/manifest.rs' ([IO.File]::ReadAllText('crates/larp-gpu/src/pipeline/manifest.rs'))
-    $perf = [IO.File]::ReadAllText('crates/larp-gpu/src/overlay/perf.rs')
+    Assert-LarpFrozenPortResult 3157 'crates/larp-gpu/src/pipeline/manifest.rs' ([IO.File]::ReadAllText($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath('crates/larp-gpu/src/pipeline/manifest.rs')))
+    $perf = [IO.File]::ReadAllText($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath('crates/larp-gpu/src/overlay/perf.rs'))
     if ($perf -cnotmatch 'super::painted::' -or $perf -cmatch 'mod sampler\s*\{|crate::dlssnr::perf_line\(') {
         throw 'Unexpected #3157 HUD source; reconcile the NR status port with the painted panels.'
     }
