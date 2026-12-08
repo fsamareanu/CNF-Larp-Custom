@@ -734,6 +734,7 @@ mod tests {
             stores_images: false,
             threads: None,
             replaced: false,
+            plan: OnceLock::new(),
         })
     }
 
