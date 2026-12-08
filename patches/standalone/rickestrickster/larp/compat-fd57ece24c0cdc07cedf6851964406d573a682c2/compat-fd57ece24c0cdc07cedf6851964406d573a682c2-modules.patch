@@ -1,0 +1,1965 @@
+diff --git a/crates/larp-gpu/src/dlssrr/camera.rs b/crates/larp-gpu/src/dlssrr/camera.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..a73a1580a9234af4479f3047aaa7aaf076b7aecb
+--- /dev/null
++++ b/crates/larp-gpu/src/dlssrr/camera.rs
+@@ -0,0 +1,80 @@
++type M4 = [[f64; 4]; 4];
++
++#[derive(Clone, Copy)]
++pub(crate) struct CameraFrame {
++    pub world_to_view: [[f32; 4]; 4],
++    pub view_to_clip: [[f32; 4]; 4],
++    pub cam_right: [f32; 3],
++    pub cam_up: [f32; 3],
++    pub cam_back: [f32; 3],
++    pub inv_sx: f32,
++    pub inv_sy: f32,
++    pub near: f32,
++    pub far: f32,
++    pub depth_inverted: bool,
++    pub(crate) cam_pos: [f64; 3],
++    pub(crate) from_world_f64: M4,
++    pub(crate) to_clip_f64: M4,
++}
++
++impl CameraFrame {
++    /// Camera-relative transform (in `f64`, cast to `f32`) taking a point expressed
++    /// as an offset from `self`'s camera origin (`P_world - self.cam_pos`) into
++    /// `prev`'s unjittered clip space. Avoids large-world-coordinate cancellation.
++    pub(crate) fn cam_rel_to_prev_clip(&self, prev: &CameraFrame) -> [[f32; 4]; 4] {
++        let d = [
++            self.cam_pos[0] - prev.cam_pos[0],
++            self.cam_pos[1] - prev.cam_pos[1],
++            self.cam_pos[2] - prev.cam_pos[2],
++        ];
++        let pf = &prev.from_world_f64;
++        // Row-vector transform: `(rel + d) * prev_rot`.
++        let rel_to_prev_view: M4 = [
++            [pf[0][0], pf[0][1], pf[0][2], 0.0],
++            [pf[1][0], pf[1][1], pf[1][2], 0.0],
++            [pf[2][0], pf[2][1], pf[2][2], 0.0],
++            [
++                d[0] * pf[0][0] + d[1] * pf[1][0] + d[2] * pf[2][0],
++                d[0] * pf[0][1] + d[1] * pf[1][1] + d[2] * pf[2][1],
++                d[0] * pf[0][2] + d[1] * pf[1][2] + d[2] * pf[2][2],
++                1.0,
++            ],
++        ];
++        std::array::from_fn(|i| {
++            std::array::from_fn(|j| {
++                (0..4)
++                    .map(|k| rel_to_prev_view[i][k] * prev.to_clip_f64[k][j])
++                    .sum::<f64>() as f32
++            })
++        })
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn previous_view_preserves_small_motion_at_large_world_coordinates() {
++        let identity =
++            std::array::from_fn(|i| std::array::from_fn(|j| f64::from(u8::from(i == j))));
++        let view = |x| CameraFrame {
++            world_to_view: [[0.0; 4]; 4],
++            view_to_clip: [[0.0; 4]; 4],
++            cam_right: [1.0, 0.0, 0.0],
++            cam_up: [0.0, 1.0, 0.0],
++            cam_back: [0.0, 0.0, 1.0],
++            inv_sx: 1.0,
++            inv_sy: 1.0,
++            near: 0.1,
++            far: 10000.0,
++            depth_inverted: true,
++            cam_pos: [x, 0.0, 0.0],
++            from_world_f64: identity,
++            to_clip_f64: identity,
++        };
++        let previous = view(1_000_000.0);
++        let current = view(1_000_000.01);
++        assert!((current.cam_rel_to_prev_clip(&previous)[3][0] - 0.01).abs() < 1e-6);
++    }
++}
+diff --git a/crates/larp-gpu/src/dlssrr/capture.rs b/crates/larp-gpu/src/dlssrr/capture.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..12dd6911a7acc8a6e65da8a29ec749c01a177bcb
+--- /dev/null
++++ b/crates/larp-gpu/src/dlssrr/capture.rs
+@@ -0,0 +1,184 @@
++//! The title's G-buffer, watched while DLSS Ray Reconstruction is the
++//! upscaler (`crate::dlss`): its guides (diffuse and specular albedo,
++//! normals, roughness) come from the targets of the title's opaque deferred
++//! pass. Ported from DropItLikeItsHot (`dilih-gpu` `streamline/rr.rs`).
++//!
++//! The set (`known-pipelines.bin`: 5,427 opaque deferred pipelines declare
++//! it) is `[29, 28, 28, 28, 34, 28]` with depth: RGBA8 sRGB, RGBA8 x3,
++//! RG16F, RGBA8. Read from its pixel shaders' translations:
++//!
++//! - 0 (sRGB): `base * (1 - metalness)`, the diffuse albedo.
++//! - 1: red smoothness (`1 - roughness`); green, blue, alpha a 24-bit
++//!   octahedral world normal, 12 bits a side, low byte in green.
++//! - 2: `sqrt(1 - sqrt(1 - F0))` per channel: the specular albedo, encoded.
++//! - 4 (RG16F): motion vectors; 3 and 5: no guide.
++//!
++//! Slots 0 to 2 go through [`super::guides`] before they are handed to
++//! ray reconstruction.
++
++use std::sync::Mutex;
++use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
++
++use crate::object::This;
++
++// DXGI formats of the title's deferred pass.
++const RGBA8_UNORM: u32 = 28;
++const RGBA8_UNORM_SRGB: u32 = 29;
++const RG16_FLOAT: u32 = 34;
++/// The G-buffer's colour targets.
++const COLOUR_TARGETS: usize = 6;
++/// The slot of the motion vectors.
++const MOTION_SLOT: usize = 4;
++/// The slots the guides are read from: albedo, normals with smoothness,
++/// specular.
++const GUIDE_SLOTS: [usize; 3] = [0, 1, 2];
++
++/// Frames a G-buffer seen stays good for the upscaling (its targets are the
++/// same textures from frame to frame; this drops a set the title stopped
++/// binding: a menu, a load).
++pub(crate) const FRESH_FRAMES: u64 = 8;
++
++/// Whether a render target set (eight colour formats, then depth's) is the
++/// title's G-buffer: RGBA8 (sRGB or not) in slots 0 to 3 and 5, RG16F in
++/// slot 4, nothing in 6 and 7, with depth. Its blended decal pipelines draw
++/// into six RGBA8 targets instead.
++pub(crate) fn is_gbuffer(formats: &[u32; 9]) -> bool {
++    let rgba8 = |f: u32| f == RGBA8_UNORM || f == RGBA8_UNORM_SRGB;
++    (0..COLOUR_TARGETS).all(|s| {
++        if s == MOTION_SLOT {
++            formats[s] == RG16_FLOAT
++        } else {
++            rgba8(formats[s])
++        }
++    }) && formats[COLOUR_TARGETS..8].iter().all(|&f| f == 0)
++        && formats[8] != 0
++}
++
++/// Whether a G-buffer seen at frame `seen` of `size` can guide an upscaling
++/// at frame `now` of a `render`-sized scene.
++pub(crate) fn usable(
++    seen: u64,
++    now: u64,
++    size: [u32; 2],
++    render: [u32; 2],
++) -> Result<(), &'static str> {
++    if now.saturating_sub(seen) > FRESH_FRAMES {
++        return Err("no G-buffer bound in the last frames");
++    }
++    if size[0] < render[0] || size[1] < render[1] {
++        return Err("the G-buffer is smaller than the scene");
++    }
++    Ok(())
++}
++
++/// Binds are watched (ray reconstruction was asked for and can run).
++static WATCHING: AtomicBool = AtomicBool::new(false);
++
++pub(crate) fn watch(on: bool) {
++    if WATCHING.swap(on, Relaxed) && !on {
++        *SEEN.lock().unwrap_or_else(|e| e.into_inner()) = None;
++        super::guides::clear_history();
++        super::denoise::reset();
++    }
++}
++
++/// Whether render target binds are to be shown to [`targets_bound`].
++pub(crate) fn watching() -> bool {
++    WATCHING.load(Relaxed)
++}
++
++/// The last G-buffer bound: the title resources in the guide slots, whether
++/// the albedo target was bound sRGB, its size and the frame.
++struct Seen {
++    slots: [usize; 3],
++    vectors: usize,
++    depth: usize,
++    albedo_srgb: bool,
++    size: [u32; 2],
++    frame: u64,
++}
++
++static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
++
++/// Render targets were bound (`crate::draw`): `formats` as [`is_gbuffer`]
++/// takes them, `slots` the title's resources in the colour slots (0 where
++/// none). Kept if they are the G-buffer.
++pub(crate) fn targets_bound(formats: &[u32; 9], slots: &[usize; 8], depth: usize) {
++    if !watching() || !is_gbuffer(formats) {
++        return;
++    }
++    let Some(first) = crate::resource::host_resource(slots[0] as This) else {
++        return;
++    };
++    // SAFETY: a live texture.
++    let desc = unsafe { first.GetDesc() };
++    let seen = Seen {
++        slots: GUIDE_SLOTS.map(|s| slots[s]),
++        vectors: slots[MOTION_SLOT],
++        depth,
++        albedo_srgb: formats[0] == RGBA8_UNORM_SRGB,
++        size: [desc.Width as u32, desc.Height],
++        frame: crate::frame::current(),
++    };
++    let mut slot = SEEN.lock().unwrap_or_else(|e| e.into_inner());
++    if slot.is_none() {
++        tracing::info!(size = ?seen.size, ?formats, "DLSS Ray Reconstruction: the title's G-buffer found (its guides come from it)");
++    }
++    *slot = Some(seen);
++}
++
++/// The G-buffer targets the guides come from.
++pub(crate) struct Guides {
++    /// Title resources: albedo, normals with smoothness, specular.
++    pub targets: [This; 3],
++    /// The albedo target was bound sRGB (read through an sRGB view).
++    pub albedo_srgb: bool,
++}
++
++/// The guides for a `render`-sized scene; why not if there are none.
++pub(crate) fn guides(render: [u32; 2], vectors: This, depth: This) -> Result<Guides, &'static str> {
++    let seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
++    let seen = seen.as_ref().ok_or("no G-buffer bound yet")?;
++    usable(seen.frame, crate::frame::current(), seen.size, render)?;
++    if seen.vectors != vectors as usize || seen.depth != depth as usize {
++        return Err("G-buffer does not match the dispatch depth and motion vectors");
++    }
++    let targets = seen.slots.map(|s| s as This);
++    // The title may have let a target go since (a slot is a resource noted
++    // up to [`FRESH_FRAMES`] ago).
++    if targets.iter().any(|&t| !crate::resource::is_resource(t)) {
++        return Err("a G-buffer target of a guide is gone");
++    }
++    Ok(Guides {
++        targets,
++        albedo_srgb: seen.albedo_srgb,
++    })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn the_gbuffer_is_recognised() {
++        let mut f = [29, 28, 28, 28, 34, 28, 0, 0, 45];
++        assert!(is_gbuffer(&f));
++        f[0] = 28;
++        assert!(is_gbuffer(&f));
++        // Without depth, a seventh target, RG16F last, the decals' six
++        // RGBA8, the lit scene's targets: not it.
++        assert!(!is_gbuffer(&[29, 28, 28, 28, 34, 28, 0, 0, 0]));
++        assert!(!is_gbuffer(&[29, 28, 28, 28, 34, 28, 28, 0, 45]));
++        assert!(!is_gbuffer(&[28, 28, 28, 28, 28, 34, 0, 0, 45]));
++        assert!(!is_gbuffer(&[29, 28, 28, 28, 28, 28, 0, 0, 45]));
++        assert!(!is_gbuffer(&[10, 42, 0, 0, 0, 0, 0, 0, 45]));
++    }
++
++    #[test]
++    fn a_gbuffer_guides_while_fresh_and_large_enough() {
++        assert!(usable(100, 100, [1707, 960], [1707, 960]).is_ok());
++        assert!(usable(100, 100 + FRESH_FRAMES, [2560, 1440], [1707, 960]).is_ok());
++        assert!(usable(100, 101 + FRESH_FRAMES, [2560, 1440], [1707, 960]).is_err());
++        assert!(usable(100, 100, [1280, 720], [1707, 960]).is_err());
++    }
++}
+diff --git a/crates/larp-gpu/src/dlssrr/config.rs b/crates/larp-gpu/src/dlssrr/config.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..971a2612a20ac4883aad2afa5347b8d3974a4d74
+--- /dev/null
++++ b/crates/larp-gpu/src/dlssrr/config.rs
+@@ -0,0 +1,164 @@
++//! Per-process startup settings. The graphics menu can update these atomics.
++use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
++use std::sync::{Mutex, OnceLock};
++
++const HIT: u32 = 1;
++const SPECULAR_MOTION: u32 = 2;
++const FILTER: u32 = 4;
++const ENV_BRDF: u32 = 8;
++const DEFAULT: u32 = HIT | SPECULAR_MOTION | FILTER | ENV_BRDF;
++
++#[derive(Clone, Copy)]
++pub(crate) struct Guides(u32);
++impl Guides {
++    pub(crate) fn hit(self) -> bool {
++        self.0 & HIT != 0
++    }
++    pub(crate) fn specular_motion(self) -> bool {
++        self.hit() && self.0 & SPECULAR_MOTION != 0
++    }
++    pub(crate) fn filter(self) -> bool {
++        self.0 & FILTER != 0
++    }
++    pub(crate) fn environment_brdf(self) -> bool {
++        self.0 & ENV_BRDF != 0
++    }
++}
++
++fn flags() -> &'static AtomicU32 {
++    static FLAGS: OnceLock<AtomicU32> = OnceLock::new();
++    FLAGS.get_or_init(|| {
++        let value = [
++            ("LARP_DLSS_RR_HIT_DIST", HIT),
++            ("LARP_DLSS_RR_SPEC_MV", SPECULAR_MOTION),
++            ("LARP_DLSS_RR_GUIDE_FILTER", FILTER),
++            ("LARP_DLSS_RR_ENV_BRDF", ENV_BRDF),
++        ]
++        .into_iter()
++        .fold(DEFAULT, |value, (name, bit)| {
++            match std::env::var(name)
++                .ok()
++                .as_deref()
++                .map(str::trim)
++                .map(str::to_ascii_lowercase)
++                .as_deref()
++            {
++                Some("0" | "false" | "off" | "no") => value & !bit,
++                _ => value,
++            }
++        });
++        AtomicU32::new(value)
++    })
++}
++
++pub(crate) fn snapshot() -> Guides {
++    Guides(flags().load(Relaxed))
++}
++pub(crate) fn hit_distance_wanted() -> bool {
++    super::capture::watching() && frame_settings().guides.hit()
++}
++
++/// Change one guide setting without disturbing the rest of the per-dispatch snapshot.
++pub fn set_guide(index: u32, enabled: bool) {
++    let bit = match index {
++        0 => HIT,
++        1 => SPECULAR_MOTION,
++        2 => FILTER,
++        3 => ENV_BRDF,
++        _ => return,
++    };
++    if enabled {
++        flags().fetch_or(bit, Relaxed);
++    } else {
++        flags().fetch_and(!bit, Relaxed);
++    }
++}
++
++static SR_PRESET: AtomicU32 = AtomicU32::new(u32::MAX);
++static RR_PRESET: AtomicU32 = AtomicU32::new(u32::MAX);
++pub fn set_preset(rr: bool, preset: u32) {
++    let target = if rr { &RR_PRESET } else { &SR_PRESET };
++    target.store(preset, Relaxed);
++}
++
++pub(crate) fn preset(rr: bool, startup: u32) -> u32 {
++    let target = if rr { &RR_PRESET } else { &SR_PRESET };
++    match target.load(Relaxed) {
++        u32::MAX => startup,
++        preset => preset,
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn specular_motion_requires_hit_distance() {
++        assert!(!Guides(SPECULAR_MOTION).specular_motion());
++        assert!(Guides(HIT | SPECULAR_MOTION).specular_motion());
++        assert!(!Guides(HIT).specular_motion());
++    }
++}
++
++static REFLECTION_HISTORY: AtomicU32 = AtomicU32::new(100);
++static SHADOW_DENOISER: AtomicU32 = AtomicU32::new(1);
++static REFLECTION_POST_BLUR: AtomicU32 = AtomicU32::new(2);
++
++pub fn set_denoiser(index: u32, value: Option<f64>) {
++    match index {
++        0 => REFLECTION_HISTORY.store(
++            (value.unwrap_or(1.0).clamp(0.0, 1.0) * 100.0).round() as u32,
++            Relaxed,
++        ),
++        1 => SHADOW_DENOISER.store(u32::from(value.is_none_or(|v| v >= 0.5)), Relaxed),
++        2 => REFLECTION_POST_BLUR.store(value.map_or(2, |v| u32::from(v >= 0.5)), Relaxed),
++        _ => {}
++    }
++}
++pub(super) fn denoisers() -> (u32, bool, bool) {
++    let history = REFLECTION_HISTORY.load(Relaxed);
++    let shadow = SHADOW_DENOISER.load(Relaxed) != 0;
++    let post_blur = match REFLECTION_POST_BLUR.load(Relaxed) {
++        0 => false,
++        1 => true,
++        _ => history == 100,
++    };
++    (history, shadow, post_blur)
++}
++
++#[derive(Clone, Copy)]
++pub(super) struct FrameSettings {
++    pub guides: Guides,
++    pub history: u32,
++    pub shadow: bool,
++    pub post_blur: bool,
++}
++
++pub(super) fn frame_settings() -> FrameSettings {
++    static FRAME: Mutex<Option<(u64, FrameSettings)>> = Mutex::new(None);
++    let frame = crate::frame::current();
++    let mut slot = FRAME.lock().unwrap_or_else(|e| e.into_inner());
++    if let Some((key, settings)) = *slot {
++        if frame == key {
++            return settings;
++        }
++    }
++    let (history, shadow, post_blur) = denoisers();
++    let settings = FrameSettings {
++        guides: snapshot(),
++        history,
++        shadow,
++        post_blur,
++    };
++    *slot = Some((frame, settings));
++    settings
++}
++
++pub(crate) fn matrices(matrices: [[[f32; 4]; 4]; 2]) -> [[[f32; 4]; 4]; 2] {
++    static TRANSPOSE: OnceLock<bool> = OnceLock::new();
++    if !*TRANSPOSE.get_or_init(|| larp_core::switch::on("LARP_DLSS_RR_TRANSPOSE")) {
++        return matrices;
++    }
++    matrices.map(|m| std::array::from_fn(|i| std::array::from_fn(|j| m[j][i])))
++}
+diff --git a/crates/larp-gpu/src/dlssrr/denoise.rs b/crates/larp-gpu/src/dlssrr/denoise.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..64ec2cfb116ef0227b9ff140dfe7fd7429f79654
+--- /dev/null
++++ b/crates/larp-gpu/src/dlssrr/denoise.rs
+@@ -0,0 +1,165 @@
++//! Experimental denoiser controls for Ray Reconstruction.
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++use std::sync::{Arc, Mutex};
++use windows::Win32::Graphics::Direct3D12::*;
++use windows::core::Interface;
++
++use crate::host::HostList;
++use crate::pipeline::host::{HostPipeline, Stage};
++
++const TEMPORAL: &str = "71883e40620a567a";
++const NEVER: u64 = u64::MAX;
++static LAST_RR: AtomicU64 = AtomicU64::new(NEVER);
++static ALTERED: AtomicU64 = AtomicU64::new(NEVER);
++
++pub(super) fn reset() {
++    LAST_RR.store(NEVER, Relaxed);
++}
++pub(crate) fn evaluated(ok: bool) {
++    LAST_RR.store(if ok { crate::frame::current() } else { NEVER }, Relaxed);
++}
++
++/// A downgraded frame cannot go through SR with its stock denoisers missing.
++pub(crate) fn stock_input() -> bool {
++    ALTERED.load(Relaxed) != crate::frame::current()
++}
++
++fn armed(frame: u64, last: u64) -> bool {
++    last != NEVER && frame.saturating_sub(last) <= 1
++}
++
++pub(crate) enum Choice {
++    Stock,
++    Bypass,
++    Variant(Arc<Specialized>),
++}
++
++pub(crate) fn choose(pipeline: &HostPipeline) -> Choice {
++    if !super::capture::watching() || !armed(crate::frame::current(), LAST_RR.load(Relaxed)) {
++        return Choice::Stock;
++    }
++    let Some(stage) = pipeline.stages.first().filter(|_| pipeline.compute) else {
++        return Choice::Stock;
++    };
++    let hash = stage.shader.hash.as_str();
++    if !matches!(
++        hash,
++        TEMPORAL | "0ea6fac38d096770" | "dce085c07b9414b6" | "6fad2980c2774c90"
++    ) {
++        return Choice::Stock;
++    }
++    let settings = super::config::frame_settings();
++    let (history, shadow, blur) = (settings.history, settings.shadow, settings.post_blur);
++    if (!shadow && hash == "0ea6fac38d096770")
++        || (!blur && matches!(hash, "dce085c07b9414b6" | "6fad2980c2774c90"))
++    {
++        mark();
++        return Choice::Bypass;
++    }
++    if history < 100 && hash == TEMPORAL {
++        if let Some(pso) = specialized(pipeline, stage, history) {
++            return Choice::Variant(pso);
++        }
++    }
++    Choice::Stock
++}
++
++fn mark() {
++    ALTERED.store(crate::frame::current(), Relaxed);
++}
++
++pub(crate) struct Specialized {
++    // Keep the identity alive even after the source pipeline is dropped.
++    _root: ID3D12RootSignature,
++    pso: ID3D12PipelineState,
++}
++// SAFETY: D3D12 objects are free-threaded.
++unsafe impl Send for Specialized {}
++unsafe impl Sync for Specialized {}
++impl Specialized {
++    pub(crate) fn bind(self: Arc<Self>, list: &HostList) {
++        // SAFETY: a live compute list, with bindings for the identical root.
++        unsafe {
++            list.list.SetPipelineState(&self.pso);
++        }
++        list.hold(Box::new(self));
++        mark();
++    }
++}
++
++struct Cached {
++    root: ID3D12RootSignature,
++    history: u32,
++    pso: Option<Arc<Specialized>>,
++}
++// SAFETY: D3D12 root signatures are free-threaded.
++unsafe impl Send for Cached {}
++static VARIANTS: Mutex<Vec<Cached>> = Mutex::new(Vec::new());
++
++fn specialized(pipeline: &HostPipeline, stage: &Stage, history: u32) -> Option<Arc<Specialized>> {
++    if stage.translated().replaced {
++        return None;
++    }
++    let mut cache = VARIANTS.lock().unwrap_or_else(|e| e.into_inner());
++    if let Some(entry) = cache
++        .iter()
++        .find(|v| v.root.as_raw() == pipeline.root.as_raw() && v.history == history)
++    {
++        return entry.pso.clone();
++    }
++    let pso = (|| {
++        let host = crate::host::host()?;
++        let alt = stage.shader.rr_history(history as f32 / 100.0)?;
++        let base = &stage.translated().host;
++        if alt.stage != base.stage
++            || alt.user_data != base.user_data
++            || alt.static_samplers != base.static_samplers
++            || alt.root_cbvs != base.root_cbvs
++            || alt.root_srvs != base.root_srvs
++            || alt.root_uavs != base.root_uavs
++            || alt.root_indexed_views != base.root_indexed_views
++            || alt.half_views != base.half_views
++        {
++            tracing::warn!(
++                history,
++                "DLSS-RR: reflection variant changed resource bindings; keeping the stock shader"
++            );
++            return None;
++        }
++        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
++            pRootSignature: unsafe { std::mem::transmute_copy(&pipeline.root) },
++            CS: D3D12_SHADER_BYTECODE {
++                pShaderBytecode: alt.dxil.as_ptr().cast(),
++                BytecodeLength: alt.dxil.len(),
++            },
++            ..Default::default()
++        };
++        let pso = unsafe { host.device.CreateComputePipelineState(&desc) }.ok()?;
++        tracing::info!(history, "DLSS-RR: compiled a reflection history variant");
++        Some(Arc::new(Specialized {
++            _root: pipeline.root.clone(),
++            pso,
++        }))
++    })();
++    if cache.len() >= 16 {
++        cache.remove(0);
++    }
++    cache.push(Cached {
++        root: pipeline.root.clone(),
++        history,
++        pso: pso.clone(),
++    });
++    pso
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn bypass_requires_recent_successful_rr() {
++        assert!(!armed(2, NEVER));
++        assert!(!armed(11, 9));
++        assert!(armed(11, 10));
++    }
++}
+diff --git a/crates/larp-gpu/src/dlssrr/guides.rs b/crates/larp-gpu/src/dlssrr/guides.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..1cf02414f70a04407671a43c811cac2a6c90affa
+--- /dev/null
++++ b/crates/larp-gpu/src/dlssrr/guides.rs
+@@ -0,0 +1,951 @@
++//! NVIDIA DLSS Ray Reconstruction (DLSS-RR / `nvngx_dlssd.dll`) G-buffer
++//! capture, `SpecularHitDistance` snapshot, and unpack pass for `dlss-rr`.
++//!
++//! The title's FidelityFX upscaler dispatch (`ffxDispatch`) only supplies
++//! colour, depth, motion vectors, exposure and output. DLSS-RR additionally
++//! uses Diffuse Albedo, Specular Albedo, World Normals, Roughness, the camera's
++//! WorldToView / ViewToClip matrices, and optional `DLSSD.SpecularHitDistance`.
++//!
++//! On this title every full opaque G-buffer MRT draw binds 6 targets + depth:
++//!   RT0 (`R8G8B8A8_TYPELESS`): `.rgb` sRGB diffuse albedo, `.a` material id
++//!   RT1 (`R8G8B8A8_UNORM`):    `.x` smoothness (`1 - roughness`), `.yzw` 24-bit 12:12 octahedral world normal
++//!   RT2 (`R8G8B8A8_UNORM`):    `.rgb` double-sqrt-compressed specular reflectance (`o = sqrt(1 - sqrt(1 - F0))`)
++//!   RT3 (`R8G8B8A8_UNORM`):    cavity / AO / shading flags
++//!   RT4 (`R16G16_FLOAT`):      motion vectors (identical resource to `ffxDispatch` `vectors`)
++//!   RT5 (`R8G8B8A8_UNORM`):    subsurface / cloth
++//!   Depth (`R32G8X24_TYPELESS`): hardware depth (identical resource to `ffxDispatch` `depth`)
++//!
++//! Additionally, when `CS_TemporalResolve2_Opaque_FrameStatistics` (`71883e40620a567a`)
++//! runs, `Srv s1+16` holds the half-resolution (`(W/2) x (H/2)` in top-left quadrant)
++//! signed world-space specular ray hit distance produced by `SpatialFilter_Std` /
++//! `SpatialFilter` before that texture is aliased later in the frame. [`snapshot_hit_distance`]
++//! copies that half-resolution subrect into a persistent 4-slot ring, and [`unpack`]
++//! upsamples and sanitizes it into a full-resolution `R16_FLOAT` guide buffer for
++//! `DLSSD.SpecularHitDistance`.
++
++use std::ffi::c_void;
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
++use std::sync::{Arc, Mutex, OnceLock};
++
++use windows::Win32::Graphics::Direct3D12::*;
++use windows::Win32::Graphics::Dxgi::Common::*;
++use windows::core::Interface;
++
++use super::{CameraFrame, config};
++
++use crate::host::{HostList, transition};
++use crate::object::This;
++
++struct HitSnapPool {
++    half_size: [u32; 2],
++    textures: Vec<Arc<HitTexture>>,
++}
++
++// SAFETY: D3D12 resources are free-threaded.
++unsafe impl Send for HitSnapPool {}
++unsafe impl Sync for HitSnapPool {}
++
++#[derive(Clone)]
++struct HitEntry {
++    vectors: usize,
++    depth: usize,
++    snap: Arc<HitTexture>,
++    frame: u64,
++}
++
++// SAFETY: D3D12 resources are free-threaded.
++unsafe impl Send for HitEntry {}
++unsafe impl Sync for HitEntry {}
++
++struct HitTexture(ID3D12Resource);
++// SAFETY: D3D12 objects are free-threaded.
++unsafe impl Send for HitTexture {}
++unsafe impl Sync for HitTexture {}
++
++static HIT_POOL: Mutex<Option<HitSnapPool>> = Mutex::new(None);
++static PREV_VIEW: Mutex<Option<(u64, [u32; 2], CameraFrame)>> = Mutex::new(None);
++static HIT_RING: Mutex<Vec<HitEntry>> = Mutex::new(Vec::new());
++
++fn make_texture(
++    device: &ID3D12Device,
++    size: [u32; 2],
++    format: DXGI_FORMAT,
++    uav: bool,
++) -> windows::core::Result<ID3D12Resource> {
++    let heap = D3D12_HEAP_PROPERTIES {
++        Type: D3D12_HEAP_TYPE_DEFAULT,
++        ..Default::default()
++    };
++    let desc = D3D12_RESOURCE_DESC {
++        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
++        Alignment: 0,
++        Width: u64::from(size[0]),
++        Height: size[1],
++        DepthOrArraySize: 1,
++        MipLevels: 1,
++        Format: format,
++        SampleDesc: DXGI_SAMPLE_DESC {
++            Count: 1,
++            Quality: 0,
++        },
++        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
++        Flags: if uav {
++            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
++        } else {
++            D3D12_RESOURCE_FLAG_NONE
++        },
++    };
++    let mut made: Option<ID3D12Resource> = None;
++    // SAFETY: plain committed texture creation.
++    unsafe {
++        device.CreateCommittedResource(
++            &heap,
++            D3D12_HEAP_FLAG_NONE,
++            &desc,
++            REST_STATE,
++            None,
++            &mut made,
++        )?;
++    }
++    let tex = made.ok_or_else(windows::core::Error::empty)?;
++    crate::hostmem::committed(crate::hostmem::Pool::Sharpen, &heap, &tex);
++    Ok(tex)
++}
++
++fn hit_snap_texture(device: &ID3D12Device, half_size: [u32; 2]) -> Option<Arc<HitTexture>> {
++    let mut slot = HIT_POOL.lock().unwrap_or_else(|e| e.into_inner());
++    if slot.as_ref().is_none_or(|p| p.half_size != half_size) {
++        *slot = Some(HitSnapPool {
++            half_size,
++            textures: Vec::new(),
++        });
++    }
++    let pool = slot.as_mut()?;
++    if let Some(free) = pool.textures.iter().find(|t| Arc::strong_count(t) == 1) {
++        return Some(free.clone());
++    }
++    if pool.textures.len() >= 8 {
++        return None;
++    }
++    let fresh = Arc::new(HitTexture(
++        make_texture(device, half_size, DXGI_FORMAT_R16G16B16A16_FLOAT, false).ok()?,
++    ));
++    pool.textures.push(fresh.clone());
++    Some(fresh)
++}
++
++pub(crate) fn clear_view_history() {
++    *PREV_VIEW.lock().unwrap_or_else(|e| e.into_inner()) = None;
++}
++
++pub(super) fn clear_history() {
++    clear_view_history();
++    HIT_RING.lock().unwrap_or_else(|e| e.into_inner()).clear();
++    *HIT_POOL.lock().unwrap_or_else(|e| e.into_inner()) = None;
++    if let Some(pass) = PASS.get().and_then(Option::as_ref) {
++        pass.targets
++            .lock()
++            .unwrap_or_else(|e| e.into_inner())
++            .clear();
++    }
++}
++
++/// Snapshots the top-left `(W/2) x (H/2)` specular ray hit-distance subrect of
++/// `hit_src` (`Srv s1+16` of `71883e40620a567a`) before the title aliases it.
++/// Uses `CopyTextureRegion` + enhanced barriers on `hit_src` so the currently
++/// bound compute pipeline, root signature, and descriptor heaps stay intact.
++pub(crate) fn snapshot_hit_distance(list: &HostList, vectors: usize, depth: usize, hit_src: usize) {
++    if vectors == 0 || depth == 0 || hit_src == 0 {
++        return;
++    }
++    let Some(texture) = crate::resource::host_resource(hit_src as This) else {
++        return;
++    };
++    let Some(host_texture) = crate::resource::host_copy(hit_src as This) else {
++        return;
++    };
++    let Some(layout) = list.layout_now(&host_texture) else {
++        return;
++    };
++    // SAFETY: a live D3D12 texture resource.
++    let desc = unsafe { texture.GetDesc() };
++    if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
++        || desc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT
++        || desc.DepthOrArraySize != 1
++        || desc.MipLevels != 1
++        || desc.SampleDesc.Count != 1
++        || desc.Width < 2
++        || desc.Height < 2
++    {
++        return;
++    }
++    let half_size = [(desc.Width as u32) / 2, desc.Height / 2];
++    let Some(host) = crate::host::host() else {
++        return;
++    };
++    let Some(lease) = hit_snap_texture(&host.device, half_size) else {
++        return;
++    };
++    let snap = &lease.0;
++
++    let [to, back] = crate::barriers::around(
++        texture,
++        crate::barriers::WHOLE,
++        layout,
++        crate::barriers::ACCESS_COPY_SOURCE,
++    );
++    let src_box = D3D12_BOX {
++        left: 0,
++        top: 0,
++        front: 0,
++        right: half_size[0],
++        bottom: half_size[1],
++        back: 1,
++    };
++    // SAFETY: `snap` and `texture` are live for the duration of this scope and kept
++    // alive on `list` below; `transmute_copy` populates `ManuallyDrop` without extra Drop.
++    unsafe {
++        let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
++            pResource: std::mem::transmute_copy(snap),
++            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
++            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
++                SubresourceIndex: 0,
++            },
++        };
++        let src_loc = D3D12_TEXTURE_COPY_LOCATION {
++            pResource: std::mem::transmute_copy(texture),
++            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
++            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
++                SubresourceIndex: 0,
++            },
++        };
++        list.list
++            .ResourceBarrier(&[transition(snap, REST_STATE, D3D12_RESOURCE_STATE_COPY_DEST)]);
++        crate::barriers::record_textures(&list.list, std::slice::from_ref(&to));
++        list.list
++            .CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, Some(&src_box));
++        crate::barriers::record_textures(&list.list, std::slice::from_ref(&back));
++        list.list
++            .ResourceBarrier(&[transition(snap, D3D12_RESOURCE_STATE_COPY_DEST, REST_STATE)]);
++    }
++    list.hold(Box::new(lease.clone()));
++    list.hold(Box::new(host_texture));
++
++    let mut ring = HIT_RING.lock().unwrap_or_else(|e| e.into_inner());
++    if let Some(existing) = ring
++        .iter_mut()
++        .find(|e| e.vectors == vectors && e.depth == depth)
++    {
++        existing.snap = lease;
++        existing.frame = crate::frame::current();
++    } else {
++        if ring.len() >= 8 {
++            ring.remove(0);
++        }
++        ring.push(HitEntry {
++            vectors,
++            depth,
++            snap: lease,
++            frame: crate::frame::current(),
++        });
++    }
++
++    static LOGGED: AtomicBool = AtomicBool::new(false);
++    if !LOGGED.swap(true, Relaxed) {
++        tracing::info!(
++            half_size = format_args!("{}x{}", half_size[0], half_size[1]),
++            "DLSS-RR: captured first RT reflection SpecularHitDistance snapshot"
++        );
++    }
++}
++
++fn take_hit_snap(vectors: This, depth: This) -> Option<Arc<HitTexture>> {
++    if !config::hit_distance_wanted() {
++        return None;
++    }
++    let (v, d) = (vectors as usize, depth as usize);
++    let mut ring = HIT_RING.lock().unwrap_or_else(|e| e.into_inner());
++    let pos = ring.iter().rposition(|e| e.vectors == v && e.depth == d)?;
++    let entry = ring.remove(pos);
++    (entry.frame == crate::frame::current()).then_some(entry.snap)
++}
++
++/// Resting state of our unpacked textures between dispatches (ready for NGX to read).
++const REST_STATE: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATES(
++    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0,
++);
++
++/// 11 views per dispatch (t0..t5 SRVs + u0..u4 UAVs) x 16 ring slots = 176 descriptors.
++const VIEWS_PER_PASS: u32 = 11;
++
++fn depth_srv_format(fmt: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
++    match fmt {
++        DXGI_FORMAT_R32G8X24_TYPELESS
++        | DXGI_FORMAT_D32_FLOAT_S8X24_UINT
++        | DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS => Some(DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS),
++        DXGI_FORMAT_R32_TYPELESS | DXGI_FORMAT_D32_FLOAT | DXGI_FORMAT_R32_FLOAT => {
++            Some(DXGI_FORMAT_R32_FLOAT)
++        }
++        DXGI_FORMAT_R24G8_TYPELESS
++        | DXGI_FORMAT_D24_UNORM_S8_UINT
++        | DXGI_FORMAT_R24_UNORM_X8_TYPELESS => Some(DXGI_FORMAT_R24_UNORM_X8_TYPELESS),
++        DXGI_FORMAT_R16_TYPELESS | DXGI_FORMAT_D16_UNORM | DXGI_FORMAT_R16_UNORM => {
++            Some(DXGI_FORMAT_R16_UNORM)
++        }
++        _ => None,
++    }
++}
++
++fn mv_srv_format(fmt: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
++    match fmt {
++        DXGI_FORMAT_R16G16_TYPELESS | DXGI_FORMAT_R16G16_FLOAT => Some(DXGI_FORMAT_R16G16_FLOAT),
++        DXGI_FORMAT_R32G32_TYPELESS | DXGI_FORMAT_R32G32_FLOAT => Some(DXGI_FORMAT_R32G32_FLOAT),
++        DXGI_FORMAT_R16G16B16A16_TYPELESS | DXGI_FORMAT_R16G16B16A16_FLOAT => {
++            Some(DXGI_FORMAT_R16G16B16A16_FLOAT)
++        }
++        DXGI_FORMAT_R32G32B32A32_TYPELESS | DXGI_FORMAT_R32G32B32A32_FLOAT => {
++            Some(DXGI_FORMAT_R32G32B32A32_FLOAT)
++        }
++        _ => None,
++    }
++}
++
++const UNPACK_HLSL: &str = include_str!("shaders/guides.hlsl");
++
++static GIVEN_UP: OnceLock<String> = OnceLock::new();
++static UNPACKED_COUNT: AtomicU64 = AtomicU64::new(0);
++
++fn give_up(why: String) {
++    if GIVEN_UP.set(why.clone()).is_ok() {
++        tracing::warn!(
++            "DLSS-RR: G-buffer unpack pass given up for the run; falling back to DLSS-SR: {why}"
++        );
++    }
++}
++
++struct UnpackTargets {
++    size: [u32; 2],
++    diffuse: ID3D12Resource,
++    specular: ID3D12Resource,
++    normal_roughness: ID3D12Resource,
++    hit_distance: ID3D12Resource,
++    spec_mvec: ID3D12Resource,
++}
++
++// SAFETY: D3D12 resources are free-threaded.
++unsafe impl Send for UnpackTargets {}
++unsafe impl Sync for UnpackTargets {}
++
++struct HeapPool(Vec<ID3D12DescriptorHeap>);
++unsafe impl Send for HeapPool {}
++static FREE_HEAPS: Mutex<HeapPool> = Mutex::new(HeapPool(Vec::new()));
++
++struct HeapLease(Option<ID3D12DescriptorHeap>);
++// SAFETY: D3D12 descriptor heaps are free-threaded.
++unsafe impl Send for HeapLease {}
++
++impl Drop for HeapLease {
++    fn drop(&mut self) {
++        if let Some(heap) = self.0.take() {
++            let mut free = FREE_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
++            if free.0.len() < 8 {
++                free.0.push(heap);
++            }
++        }
++    }
++}
++
++fn descriptor_heap(device: &ID3D12Device) -> Option<HeapLease> {
++    let recycled = FREE_HEAPS.lock().unwrap_or_else(|e| e.into_inner()).0.pop();
++    let heap = match recycled {
++        Some(heap) => heap,
++        None => unsafe {
++            device
++                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
++                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
++                    NumDescriptors: VIEWS_PER_PASS,
++                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
++                    NodeMask: 0,
++                })
++                .ok()?
++        },
++    };
++    Some(HeapLease(Some(heap)))
++}
++
++struct Pass {
++    root: ID3D12RootSignature,
++    pipeline: ID3D12PipelineState,
++    targets: Mutex<Vec<Arc<UnpackTargets>>>,
++}
++
++// SAFETY: D3D12 objects are free-threaded.
++unsafe impl Send for Pass {}
++unsafe impl Sync for Pass {}
++
++static PASS: OnceLock<Option<Pass>> = OnceLock::new();
++
++fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
++    PASS.get_or_init(|| {
++        Pass::new(device)
++            .map_err(|e| give_up(format!("init failed ({e})")))
++            .ok()
++    })
++    .as_ref()
++}
++
++impl Pass {
++    fn new(device: &ID3D12Device) -> windows::core::Result<Pass> {
++        use windows::core::s;
++        let ranges = [
++            D3D12_DESCRIPTOR_RANGE {
++                RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
++                NumDescriptors: 6,
++                BaseShaderRegister: 0,
++                RegisterSpace: 0,
++                OffsetInDescriptorsFromTableStart: 0,
++            },
++            D3D12_DESCRIPTOR_RANGE {
++                RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
++                NumDescriptors: 5,
++                BaseShaderRegister: 0,
++                RegisterSpace: 0,
++                OffsetInDescriptorsFromTableStart: 6,
++            },
++        ];
++        let params = [
++            crate::host::root_param_constants(0, 40),
++            D3D12_ROOT_PARAMETER {
++                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
++                Anonymous: D3D12_ROOT_PARAMETER_0 {
++                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
++                        NumDescriptorRanges: ranges.len() as u32,
++                        pDescriptorRanges: ranges.as_ptr(),
++                    },
++                },
++                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
++            },
++        ];
++        let desc = D3D12_ROOT_SIGNATURE_DESC {
++            NumParameters: params.len() as u32,
++            pParameters: params.as_ptr(),
++            NumStaticSamplers: 0,
++            pStaticSamplers: std::ptr::null(),
++            Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
++        };
++        let code = crate::host::compile(UNPACK_HLSL, s!("main"), s!("cs_5_1"))?;
++        // SAFETY: live descriptors, bytecode, and device.
++        unsafe {
++            let mut blob: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
++            D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)?;
++            let blob = blob.ok_or_else(windows::core::Error::empty)?;
++            let bytes = std::slice::from_raw_parts(
++                blob.GetBufferPointer().cast::<u8>(),
++                blob.GetBufferSize(),
++            );
++            let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
++            let pipeline: ID3D12PipelineState =
++                device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
++                    pRootSignature: std::mem::transmute_copy(&root),
++                    CS: D3D12_SHADER_BYTECODE {
++                        pShaderBytecode: code.as_ptr().cast(),
++                        BytecodeLength: code.len(),
++                    },
++                    ..Default::default()
++                })?;
++            Ok(Pass {
++                root,
++                pipeline,
++                targets: Mutex::new(Vec::new()),
++            })
++        }
++    }
++
++    fn targets(&self, device: &ID3D12Device, size: [u32; 2]) -> Option<Arc<UnpackTargets>> {
++        let mut slot = self.targets.lock().unwrap_or_else(|e| e.into_inner());
++        slot.retain(|t| t.size == size || Arc::strong_count(t) != 1);
++        if let Some(t) = slot
++            .iter()
++            .find(|t| t.size == size && Arc::strong_count(t) == 1)
++        {
++            return Some(t.clone());
++        }
++        if slot.len() >= 8 {
++            return None;
++        }
++        let made = (|| -> windows::core::Result<UnpackTargets> {
++            Ok(UnpackTargets {
++                size,
++                diffuse: make_texture(device, size, DXGI_FORMAT_R16G16B16A16_FLOAT, true)?,
++                specular: make_texture(device, size, DXGI_FORMAT_R16G16B16A16_FLOAT, true)?,
++                normal_roughness: make_texture(device, size, DXGI_FORMAT_R16G16B16A16_FLOAT, true)?,
++                hit_distance: make_texture(device, size, DXGI_FORMAT_R16_FLOAT, true)?,
++                spec_mvec: make_texture(device, size, DXGI_FORMAT_R16G16_FLOAT, true)?,
++            })
++        })();
++        match made {
++            Ok(t) => {
++                let arc = Arc::new(t);
++                slot.push(arc.clone());
++                tracing::info!(
++                    size = format_args!("{}x{}", size[0], size[1]),
++                    "DLSS-RR: unpacked G-buffer + SpecularHitDistance + SpecularMvec textures created (3x RGBA16F + R16F + RG16F)"
++                );
++                Some(arc)
++            }
++            Err(e) => {
++                give_up(format!(
++                    "unpacked G-buffer allocation {}x{} ({e})",
++                    size[0], size[1]
++                ));
++                None
++            }
++        }
++    }
++}
++
++/// Unpacked G-buffer resources ready for NGX `NVSDK_NGX_Feature_RayReconstruction`.
++pub(crate) struct Unpacked {
++    pub diffuse: *mut c_void,
++    pub specular: *mut c_void,
++    pub normal_roughness: *mut c_void,
++    pub hit_distance: Option<*mut c_void>,
++    pub spec_mvec: Option<*mut c_void>,
++    _hold: Arc<UnpackTargets>,
++}
++
++/// Unpacks the title's G-buffer (`RT0..RT2`), `SpecularHitDistance` snapshot,
++/// and analytic `GBuffer.SpecularMvec` on `list`, immediately before DLSS-RR evaluation.
++pub(crate) fn unpack(
++    list: &HostList,
++    state: &mut crate::draw::State,
++    vectors: This,
++    depth: This,
++    render: [u32; 2],
++    mv_scale: [f32; 2],
++    reset: bool,
++    view: &CameraFrame,
++) -> Option<Unpacked> {
++    if GIVEN_UP.get().is_some() || render[0] == 0 || render[1] == 0 {
++        return None;
++    }
++    let Ok(gbuffer) = super::capture::guides(render, vectors, depth) else {
++        static SAID: AtomicBool = AtomicBool::new(false);
++        if !SAID.swap(true, Relaxed) {
++            tracing::debug!(
++                "DLSS-RR: waiting for 6-MRT G-buffer matching (vectors, depth); using DLSS-SR meanwhile"
++            );
++        }
++        return None;
++    };
++    let [t_rt0, t_rt1, t_rt2] = gbuffer.targets;
++    let (Some(rt0), Some(rt1), Some(rt2), Some(depth_res), Some(mv_res)) = (
++        crate::dlss::input_resource(list, t_rt0),
++        crate::dlss::input_resource(list, t_rt1),
++        crate::dlss::input_resource(list, t_rt2),
++        crate::dlss::input_resource(list, depth),
++        crate::dlss::input_resource(list, vectors),
++    ) else {
++        return None;
++    };
++    let host = crate::host::host()?;
++    let pass = pass(&host.device)?;
++    let targets = pass.targets(&host.device, render)?;
++    let depth_size = unsafe { depth_res.GetDesc() };
++    let motion_size = unsafe { mv_res.GetDesc() };
++    if depth_size.Width < u64::from(render[0])
++        || depth_size.Height < render[1]
++        || motion_size.Width < u64::from(render[0])
++        || motion_size.Height < render[1]
++    {
++        return None;
++    }
++    let hit_snap = take_hit_snap(vectors, depth);
++    let has_hit = hit_snap.as_ref().is_some_and(|snap| {
++        let desc = unsafe { snap.0.GetDesc() };
++        desc.Width >= u64::from(render[0] / 2) && desc.Height >= render[1] / 2
++    });
++    let has_camera = view.inv_sx.is_finite()
++        && view.inv_sy.is_finite()
++        && view.near.is_finite()
++        && view.far.is_finite()
++        && view.far > view.near
++        && view
++            .cam_right
++            .iter()
++            .chain(&view.cam_up)
++            .chain(&view.cam_back)
++            .all(|v| v.is_finite());
++
++    let prev_view = {
++        let mut slot = PREV_VIEW.lock().unwrap_or_else(|e| e.into_inner());
++        let frame = crate::frame::current();
++        let prev = if reset { None } else { *slot };
++        *slot = has_camera.then_some((frame, render, *view));
++        prev.filter(|(seen, size, old)| {
++            frame.checked_sub(*seen) == Some(1)
++                && *size == render
++                && old.depth_inverted == view.depth_inverted
++        })
++        .map(|(_, _, old)| old)
++    };
++    let depth_fmt = Some(depth_srv_format(depth_size.Format)?);
++    let mv_fmt = mv_srv_format(motion_size.Format)?;
++    let config = config::frame_settings().guides;
++    let sx = if mv_scale[0].is_finite() && mv_scale[0] != 0.0 {
++        mv_scale[0]
++    } else {
++        1.0
++    };
++    let sy = if mv_scale[1].is_finite() && mv_scale[1] != 0.0 {
++        mv_scale[1]
++    } else {
++        1.0
++    };
++    let prev_m = prev_view.map(|pv| view.cam_rel_to_prev_clip(&pv));
++    let has_spec_mv = config.specular_motion()
++        && has_hit
++        && has_camera
++        && depth_fmt.is_some()
++        && prev_m
++            .as_ref()
++            .is_some_and(|m| m.iter().flatten().all(|v| v.is_finite()));
++    let pm = prev_m.unwrap_or([[0.0; 4]; 4]);
++
++    let views = descriptor_heap(&host.device)?;
++    let heap = views.0.as_ref()?;
++    let cpu_start = unsafe { heap.GetCPUDescriptorHandleForHeapStart() }.ptr;
++    let gpu_start = unsafe { heap.GetGPUDescriptorHandleForHeapStart() };
++    let step = unsafe {
++        host.device
++            .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
++    };
++    let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
++        ptr: cpu_start + (at * step) as usize,
++    };
++    let srv_desc = |format: DXGI_FORMAT| D3D12_SHADER_RESOURCE_VIEW_DESC {
++        Format: format,
++        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
++        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
++        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
++            Texture2D: D3D12_TEX2D_SRV {
++                MostDetailedMip: 0,
++                MipLevels: 1,
++                ..Default::default()
++            },
++        },
++    };
++    let srv_unorm = srv_desc(DXGI_FORMAT_R8G8B8A8_UNORM);
++    let read_as_srgb = unsafe { rt0.GetDesc().Format } == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
++    let srv_albedo = if read_as_srgb {
++        srv_desc(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB)
++    } else {
++        srv_unorm
++    };
++    let srv_rgba16f = srv_desc(DXGI_FORMAT_R16G16B16A16_FLOAT);
++    let srv_depth = srv_desc(depth_fmt.unwrap_or(DXGI_FORMAT_R8G8B8A8_UNORM));
++    let srv_mv = srv_desc(mv_fmt);
++    let uav_desc = |format: DXGI_FORMAT| D3D12_UNORDERED_ACCESS_VIEW_DESC {
++        Format: format,
++        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
++        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
++            Texture2D: D3D12_TEX2D_UAV {
++                MipSlice: 0,
++                PlaneSlice: 0,
++            },
++        },
++    };
++    let uav_rgba16f = uav_desc(DXGI_FORMAT_R16G16B16A16_FLOAT);
++    let uav_r16f = uav_desc(DXGI_FORMAT_R16_FLOAT);
++    let uav_rg16f = uav_desc(DXGI_FORMAT_R16G16_FLOAT);
++    let l = &list.list;
++    crate::cardzones::own(list, "layer: DLSS-RR G-buffer unpack");
++    let flags = u32::from(has_hit)
++        | (u32::from(has_spec_mv) << 1)
++        | (u32::from(has_camera) << 2)
++        | (u32::from(view.depth_inverted) << 3)
++        | (u32::from(depth_fmt.is_some()) << 4)
++        | (u32::from(config.filter()) << 5)
++        | (u32::from(config.environment_brdf()) << 6)
++        | (u32::from(gbuffer.albedo_srgb && !read_as_srgb) << 7);
++    let constants: [u32; 40] = [
++        render[0],
++        render[1],
++        flags,
++        0,
++        sx.to_bits(),
++        sy.to_bits(),
++        (1.0f32 / sx).to_bits(),
++        (1.0f32 / sy).to_bits(),
++        view.near.to_bits(),
++        view.far.to_bits(),
++        view.inv_sx.to_bits(),
++        view.inv_sy.to_bits(),
++        view.cam_right[0].to_bits(),
++        view.cam_right[1].to_bits(),
++        view.cam_right[2].to_bits(),
++        0,
++        view.cam_up[0].to_bits(),
++        view.cam_up[1].to_bits(),
++        view.cam_up[2].to_bits(),
++        0,
++        view.cam_back[0].to_bits(),
++        view.cam_back[1].to_bits(),
++        view.cam_back[2].to_bits(),
++        0,
++        pm[0][0].to_bits(),
++        pm[0][1].to_bits(),
++        pm[0][2].to_bits(),
++        pm[0][3].to_bits(),
++        pm[1][0].to_bits(),
++        pm[1][1].to_bits(),
++        pm[1][2].to_bits(),
++        pm[1][3].to_bits(),
++        pm[2][0].to_bits(),
++        pm[2][1].to_bits(),
++        pm[2][2].to_bits(),
++        pm[2][3].to_bits(),
++        pm[3][0].to_bits(),
++        pm[3][1].to_bits(),
++        pm[3][2].to_bits(),
++        pm[3][3].to_bits(),
++    ];
++    // SAFETY: an open host list; live title G-buffer, depth, and MV textures in
++    // SHADER_RESOURCE, `hit_snap` (or `rt2`) in SRV state, and unpacked targets
++    // transitioned around Dispatch.
++    unsafe {
++        host.device
++            .CreateShaderResourceView(rt0, Some(&srv_albedo), cpu(0));
++        host.device
++            .CreateShaderResourceView(rt1, Some(&srv_unorm), cpu(1));
++        host.device
++            .CreateShaderResourceView(rt2, Some(&srv_unorm), cpu(2));
++        if let Some(snap) = hit_snap.as_ref() {
++            host.device
++                .CreateShaderResourceView(&snap.0, Some(&srv_rgba16f), cpu(3));
++        } else {
++            host.device
++                .CreateShaderResourceView(rt2, Some(&srv_unorm), cpu(3));
++        }
++        let depth_srv_res = if depth_fmt.is_some() { depth_res } else { rt2 };
++        host.device
++            .CreateShaderResourceView(depth_srv_res, Some(&srv_depth), cpu(4));
++        host.device
++            .CreateShaderResourceView(mv_res, Some(&srv_mv), cpu(5));
++        host.device.CreateUnorderedAccessView(
++            &targets.diffuse,
++            None::<&ID3D12Resource>,
++            Some(&uav_rgba16f),
++            cpu(6),
++        );
++        host.device.CreateUnorderedAccessView(
++            &targets.specular,
++            None::<&ID3D12Resource>,
++            Some(&uav_rgba16f),
++            cpu(7),
++        );
++        host.device.CreateUnorderedAccessView(
++            &targets.normal_roughness,
++            None::<&ID3D12Resource>,
++            Some(&uav_rgba16f),
++            cpu(8),
++        );
++        host.device.CreateUnorderedAccessView(
++            &targets.hit_distance,
++            None::<&ID3D12Resource>,
++            Some(&uav_r16f),
++            cpu(9),
++        );
++        host.device.CreateUnorderedAccessView(
++            &targets.spec_mvec,
++            None::<&ID3D12Resource>,
++            Some(&uav_rg16f),
++            cpu(10),
++        );
++        l.ResourceBarrier(&[
++            transition(
++                &targets.diffuse,
++                REST_STATE,
++                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++            ),
++            transition(
++                &targets.specular,
++                REST_STATE,
++                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++            ),
++            transition(
++                &targets.normal_roughness,
++                REST_STATE,
++                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++            ),
++            transition(
++                &targets.hit_distance,
++                REST_STATE,
++                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++            ),
++            transition(
++                &targets.spec_mvec,
++                REST_STATE,
++                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++            ),
++        ]);
++        l.SetDescriptorHeaps(&[Some(heap.clone())]);
++        l.SetComputeRootSignature(&pass.root);
++        l.SetPipelineState(&pass.pipeline);
++        l.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
++        l.SetComputeRootDescriptorTable(1, gpu_start);
++        l.Dispatch(render[0].div_ceil(8), render[1].div_ceil(8), 1);
++        l.ResourceBarrier(&[
++            transition(
++                &targets.diffuse,
++                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++                REST_STATE,
++            ),
++            transition(
++                &targets.specular,
++                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++                REST_STATE,
++            ),
++            transition(
++                &targets.normal_roughness,
++                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++                REST_STATE,
++            ),
++            transition(
++                &targets.hit_distance,
++                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++                REST_STATE,
++            ),
++            transition(
++                &targets.spec_mvec,
++                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++                REST_STATE,
++            ),
++        ]);
++    }
++    if let Some(snap) = hit_snap {
++        list.hold(Box::new(snap));
++    }
++    list.hold(Box::new(views));
++    list.hold(Box::new(targets.clone()));
++    state.after_foreign(list);
++    if UNPACKED_COUNT.fetch_add(1, Relaxed) == 0 {
++        tracing::info!(
++            render = format_args!("{}x{}", render[0], render[1]),
++            has_hit_distance = has_hit,
++            has_spec_mvec = has_spec_mv,
++            has_env_brdf = has_camera,
++            "DLSS-RR: first G-buffer unpack pass recorded"
++        );
++    }
++    if has_hit {
++        static HIT_BOUND: AtomicBool = AtomicBool::new(false);
++        if !HIT_BOUND.swap(true, Relaxed) {
++            tracing::info!(
++                render = format_args!("{}x{}", render[0], render[1]),
++                "DLSS-RR: first SpecularHitDistance bound to NGX (5x5 filtered, roughness < 0.55)"
++            );
++        }
++    }
++    if has_spec_mv {
++        static SMV_BOUND: AtomicBool = AtomicBool::new(false);
++        if !SMV_BOUND.swap(true, Relaxed) {
++            tracing::info!(
++                render = format_args!("{}x{}", render[0], render[1]),
++                "DLSS-RR: first analytic GBuffer.SpecularMvec bound to NGX"
++            );
++        }
++    }
++    Some(Unpacked {
++        diffuse: targets.diffuse.as_raw(),
++        specular: targets.specular.as_raw(),
++        normal_roughness: targets.normal_roughness.as_raw(),
++        hit_distance: has_hit.then(|| targets.hit_distance.as_raw()),
++        spec_mvec: has_spec_mv.then(|| targets.spec_mvec.as_raw()),
++        _hold: targets,
++    })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// The shader's normal decode, in Rust.
++    fn oct24(t: [f32; 4]) -> [f32; 3] {
++        let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
++        let (b0, b1, b2) = (byte(t[1]), byte(t[2]), byte(t[3]));
++        let u = b0 | ((b1 & 15) << 8);
++        let v = (b1 >> 4) | (b2 << 4);
++        let (mut x, mut y) = (
++            u as f32 * (2.0 / 4095.0) - 1.0,
++            v as f32 * (2.0 / 4095.0) - 1.0,
++        );
++        let z = 1.0 - x.abs() - y.abs();
++        let f = (-z).clamp(0.0, 1.0);
++        x += if x >= 0.0 { -f } else { f };
++        y += if y >= 0.0 { -f } else { f };
++        let l = (x * x + y * y + z * z).sqrt();
++        [x / l, y / l, z / l]
++    }
++
++    /// The shader's specular decode of one channel.
++    fn specular(t: f32) -> f32 {
++        let t = t.clamp(0.0, 1.0);
++        let a = 1.0 - t * t;
++        1.0 - a * a
++    }
++
++    /// The title's encoding of a unit normal: octahedral, 12 bits an axis
++    /// (`2047.5 * o + 2047.5`, truncated), as UNORM green, blue, alpha.
++    fn title_oct24(n: [f32; 3]) -> [f32; 4] {
++        let l1 = n[0].abs() + n[1].abs() + n[2].abs();
++        let (x, y, z) = (n[0] / l1, n[1] / l1, n[2] / l1);
++        let sign = |v: f32| if v >= 0.0 { 1.0 } else { -1.0 };
++        let (ox, oy) = if z >= 0.0 {
++            (x, y)
++        } else {
++            ((1.0 - y.abs()) * sign(x), (1.0 - x.abs()) * sign(y))
++        };
++        let bits = (2047.5 * ox + 2047.5) as u32 | ((2047.5 * oy + 2047.5) as u32) << 12;
++        let byte = |shift: u32| ((bits >> shift) & 255) as f32 / 255.0;
++        [0.0, byte(0), byte(8), byte(16)]
++    }
++
++    #[test]
++    fn the_title_normals_come_back() {
++        let n = 4000;
++        let mut worst = 0.0f32;
++        for i in 0..n {
++            let z = 1.0 - 2.0 * (i as f32 + 0.5) / n as f32;
++            let r = (1.0 - z * z).sqrt();
++            let phi = i as f32 * 2.399_963;
++            let d = [r * phi.cos(), r * phi.sin(), z];
++            let back = oct24(title_oct24(d));
++            let dot = (d[0] * back[0] + d[1] * back[1] + d[2] * back[2]).clamp(-1.0, 1.0);
++            worst = worst.max(dot.acos());
++        }
++        // 12 bits an axis, truncated: within a fifth of a degree.
++        assert!(worst < 0.003, "worst {worst} rad");
++        assert!(oct24(title_oct24([0.0, 0.0, 1.0]))[2] > 0.9999);
++        assert!(oct24(title_oct24([0.0, 0.0, -1.0]))[2] < -0.9999);
++        // A cleared target decodes to a unit normal (straight down).
++        assert!(oct24([0.0; 4])[2] < -0.9999);
++    }
++
++    #[test]
++    fn specular_albedo_comes_back() {
++        for i in 0..=100 {
++            let f0 = i as f32 / 100.0;
++            let stored = (1.0 - (1.0 - f0).sqrt()).sqrt();
++            assert!((specular(stored) - f0).abs() < 1e-5, "{f0}");
++        }
++    }
++
++    #[test]
++    fn unpack_hlsl_compiles_as_cs_5_1() {
++        use windows::core::s;
++        let bytecode = crate::host::compile(UNPACK_HLSL, s!("main"), s!("cs_5_1"))
++            .expect("DLSS-RR UNPACK_HLSL failed to compile with D3DCompile");
++        assert!(!bytecode.is_empty());
++    }
++}
+diff --git a/crates/larp-gpu/src/dlssrr/mod.rs b/crates/larp-gpu/src/dlssrr/mod.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..b7908d5dd872b7a4e3201b05ac752b59b2884c6e
+--- /dev/null
++++ b/crates/larp-gpu/src/dlssrr/mod.rs
+@@ -0,0 +1,36 @@
++//! Enhanced Ray Reconstruction guides adapted from Rickestrickster fd57ece24.
++mod camera;
++pub(crate) mod capture;
++pub mod config;
++pub(crate) mod denoise;
++mod guides;
++
++pub(crate) use camera::CameraFrame;
++pub(crate) use guides::{Unpacked, clear_view_history, snapshot_hit_distance, unpack};
++
++pub(crate) fn log_guides(preset: u32) {
++    let settings = config::frame_settings();
++    let hash = settings.guides.hit() as u32
++        | ((settings.guides.specular_motion() as u32) << 1)
++        | ((settings.guides.filter() as u32) << 2)
++        | ((settings.guides.environment_brdf() as u32) << 3)
++        | (preset << 4)
++        | (settings.history << 8)
++        | ((settings.shadow as u32) << 16)
++        | ((settings.post_blur as u32) << 17);
++    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
++    static LAST: AtomicU32 = AtomicU32::new(u32::MAX);
++    if LAST.swap(hash, Relaxed) != hash {
++        tracing::info!(
++            preset,
++            hit_distance = settings.guides.hit(),
++            specular_motion = settings.guides.specular_motion(),
++            toksvig = settings.guides.filter(),
++            environment_brdf = settings.guides.environment_brdf(),
++            history = settings.history,
++            shadows = settings.shadow,
++            post_blur = settings.post_blur,
++            "DLSS-RR: evaluated with the current guide and denoiser settings"
++        );
++    }
++}
+diff --git a/crates/larp-gpu/src/dlssrr/ngx.rs b/crates/larp-gpu/src/dlssrr/ngx.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..f3c39a4835ac4b31165dee6182521e2fc55d4e5c
+--- /dev/null
++++ b/crates/larp-gpu/src/dlssrr/ngx.rs
+@@ -0,0 +1,78 @@
++//! NGX Feature 13 parameters, sharing the ordinary DLSS loader and lifecycle.
++use super::{DLSS_RR, Feature, Map, missing, rr_preset};
++use crate::dlssrr::{CameraFrame, Unpacked};
++
++pub(super) fn capability(map: &Map) -> (Option<String>, u32) {
++    // `nvsdk_ngx_defs_dlssd.h`: ray reconstruction (`nvngx_dlssd.dll`).
++    let rr_available = map.get_i32(c"SuperSamplingDenoising.Available");
++    let rr_old_driver = map.get_i32(c"SuperSamplingDenoising.NeedsUpdatedDriver");
++    let rr_init_result = map.get_i32(c"SuperSamplingDenoising.FeatureInitResult");
++    let rr_why = if rr_old_driver.is_some_and(|v| v != 0) {
++        Some("DLSS Ray Reconstruction needs a newer driver".to_owned())
++    } else if rr_available != Some(1) {
++        Some(format!(
++            "DLSS Ray Reconstruction is not available (SuperSamplingDenoising.Available {rr_available:?}, \
++             FeatureInitResult {rr_init_result:?}; nvngx_dlssd.dll in the model folder?)"
++        ))
++    } else {
++        None
++    };
++    if let Some(why) = &rr_why {
++        missing(DLSS_RR, why);
++    }
++    let rr_preset = match std::env::var("LARP_DLSS_RR_PRESET") {
++        Ok(name) => rr_preset(&name).unwrap_or_else(|| {
++            tracing::warn!(
++                "LARP_DLSS_RR_PRESET={name}: not one of default, d, e, f; preset F is used"
++            );
++            6
++        }),
++        Err(_) => 6,
++    };
++    (rr_why, rr_preset)
++}
++
++pub(super) fn create_parameters(map: &Map, preset: u32) {
++    // `NGX_D3D12_CREATE_DLSSD_EXT` (`nvsdk_ngx_helpers_dlssd_d3d.h`):
++    // denoising on, roughness in the normals' alpha, the title's depth
++    // as the card wrote it.
++    map.set_i32(c"DLSS.Denoise.Mode", 1);
++    map.set_u32(c"DLSS.Roughness.Mode", 1);
++    map.set_u32(c"DLSS.Use.HW.Depth", 1);
++    for hint in [
++        c"RayReconstruction.Hint.Render.Preset.DLAA",
++        c"RayReconstruction.Hint.Render.Preset.Quality",
++        c"RayReconstruction.Hint.Render.Preset.Balanced",
++        c"RayReconstruction.Hint.Render.Preset.Performance",
++        c"RayReconstruction.Hint.Render.Preset.UltraPerformance",
++        c"RayReconstruction.Hint.Render.Preset.UltraQuality",
++    ] {
++        map.set_u32(hint, preset);
++    }
++}
++
++pub(super) fn guide_parameters(
++    map: &Map,
++    feature: &Feature,
++    outputs: &Unpacked,
++    camera: &CameraFrame,
++) {
++    map.set_resource(c"DLSS.Input.DiffuseAlbedo", outputs.diffuse);
++    map.set_resource(c"DLSS.Input.SpecularAlbedo", outputs.specular);
++    // Normals with roughness in their alpha (made packed).
++    map.set_resource(c"GBuffer.Normals", outputs.normal_roughness);
++    let mut kept = feature.camera.lock().unwrap_or_else(|e| e.into_inner());
++    map.set_resource(
++        c"DLSSD.SpecularHitDistance",
++        outputs.hit_distance.unwrap_or(std::ptr::null_mut()),
++    );
++    map.set_resource(
++        c"GBuffer.SpecularMvec",
++        outputs.spec_mvec.unwrap_or(std::ptr::null_mut()),
++    );
++    *kept = crate::dlssrr::config::matrices([camera.world_to_view, camera.view_to_clip]);
++    // The feature's own copy: it lives as long as the map.
++    let [to_view, to_clip] = &*kept;
++    map.set_pointer(c"WorldToViewMatrix", to_view.as_ptr().cast());
++    map.set_pointer(c"ViewToClipMatrix", to_clip.as_ptr().cast());
++}
+diff --git a/crates/larp-gpu/src/dlssrr/shaders/guides.hlsl b/crates/larp-gpu/src/dlssrr/shaders/guides.hlsl
+new file mode 100644
+index 0000000000000000000000000000000000000000..796b57669dfd236f95eb6af5f7bbd5acb45154f6
+--- /dev/null
++++ b/crates/larp-gpu/src/dlssrr/shaders/guides.hlsl
+@@ -0,0 +1,259 @@
++cbuffer Params : register(b0) {
++    uint Width;
++    uint Height;
++    // bit 0: HasHit, bit 1: HasSpecMv, bit 2: HasCamera, bit 3: DepthInverted,
++    // bit 4: HasDepth, bit 5: GuideFilter, bit 6: UseEnvBrdf
++    uint Flags;
++    float _pad0;
++    float2 MvScale;
++    float2 InvMvScale;
++    float NearP;
++    float FarP;
++    float InvSx;     // 1.0 / to_clip[0][0]
++    float InvSy;     // 1.0 / to_clip[1][1]
++    float3 CamRight; // world-space camera +X axis (row 0 of to_world)
++    float _pad1;
++    float3 CamUp;    // world-space camera +Y axis (row 1 of to_world)
++    float _pad2;
++    float3 CamBack;  // world-space camera +Z axis (row 2 of to_world, pointing behind eye)
++    float _pad3;
++    float4 PrevM0;   // rows 0..3 of current-camera-relative -> previous unjittered clip
++    float4 PrevM1;
++    float4 PrevM2;
++    float4 PrevM3;
++};
++
++Texture2D<float4> gRT0           : register(t0);
++Texture2D<float4> gRT1           : register(t1);
++Texture2D<float4> gRT2           : register(t2);
++Texture2D<float4> gHitSnap       : register(t3);
++Texture2D<float>  gDepth         : register(t4);
++Texture2D<float2> gMotionVectors : register(t5);
++
++RWTexture2D<float4> gDiffuseAlbedo       : register(u0);
++RWTexture2D<float4> gSpecularAlbedo      : register(u1);
++RWTexture2D<float4> gNormalRoughness     : register(u2);
++RWTexture2D<float>  gSpecularHitDistance : register(u3);
++RWTexture2D<float2> gSpecularMvec        : register(u4);
++
++float srgb_to_linear(float c) {
++    return (c <= 0.04045f) ? (c / 12.92f) : pow(max((c + 0.055f) / 1.055f, 0.0f), 2.4f);
++}
++
++// 24-bit 12:12 Signed Octahedral World-Space Normal (RT1.yzw).
++float3 decode_oct24(float4 rt1) {
++    uint b0 = (uint)(rt1.y * 255.0f + 0.5f);
++    uint b1 = (uint)(rt1.z * 255.0f + 0.5f);
++    uint b2 = (uint)(rt1.w * 255.0f + 0.5f);
++    uint packed24 = b0 | (b1 << 8u) | (b2 << 16u);
++    float qx = (float)(packed24 & 0xfffu) * (2.0f / 4095.0f) - 1.0f;
++    float qy = (float)((packed24 >> 12u) & 0xfffu) * (2.0f / 4095.0f) - 1.0f;
++    float qz = (1.0f - abs(qx)) - abs(qy);
++    float qt = saturate(-qz);
++    qx += (qx >= 0.0f) ? -qt : qt;
++    qy += (qy >= 0.0f) ? -qt : qt;
++    float3 n = float3(qx, qy, qz);
++    float len2 = dot(n, n);
++    return (len2 > 1e-8f) ? (n * rsqrt(len2)) : float3(0.0f, 0.0f, 1.0f);
++}
++
++// Lazarov / Karis / NVIDIA DLSS-RR pre-integrated EnvBRDF specular albedo,
++// with the title's own F90 specular micro-occlusion (saturate(16.5 * sum(f0)))
++// so low-F0 matte/crevice surfaces do not receive bright grazing Fresnel spikes.
++float3 env_brdf_approx(float3 f0, float roughness, float ndotv) {
++    float4 c0 = float4(-1.0f, -0.0275f, -0.572f, 0.022f);
++    float4 c1 = float4( 1.0f,  0.0425f,  1.04f, -0.04f);
++    float4 r = roughness * c0 + c1;
++    float a004 = min(r.x * r.x, exp2(-9.28f * ndotv)) * r.x + r.y;
++    float2 ab = float2(-1.04f, 1.04f) * a004 + r.zw;
++    float micro_occ = saturate(16.5f * (f0.x + f0.y + f0.z));
++    return saturate(f0 * ab.x + ab.y * micro_occ);
++}
++
++[numthreads(8, 8, 1)]
++void main(uint3 dtid : SV_DispatchThreadID) {
++    if (dtid.x >= Width || dtid.y >= Height) {
++        return;
++    }
++    int3 p = int3(dtid.xy, 0);
++    float4 rt0 = gRT0.Load(p);
++    float4 rt1 = gRT1.Load(p);
++    float4 rt2 = gRT2.Load(p);
++
++    // Diffuse albedo (sRGB -> linear). Title already bakes (1 - metallic) into RT0.
++    float3 diffuse = (Flags & 128u) != 0u ? float3(
++        srgb_to_linear(rt0.x),
++        srgb_to_linear(rt0.y),
++        srgb_to_linear(rt0.z)
++    ) : rt0.rgb;
++
++    // Specular F0 reflectance: inverse of o = sqrt(1 - sqrt(1 - F0)).
++    float3 u = 1.0f - rt2.xyz * rt2.xyz;
++    float3 f0 = saturate(1.0f - u * u);
++
++    // Roughness = 1 - smoothness (RT1.x), and decoded oct24 world normal (RT1.yzw).
++    float roughness = saturate(1.0f - rt1.x);
++    float3 n = decode_oct24(rt1);
++
++    float ndc_x = ((float(dtid.x) + 0.5f) / float(Width)) * 2.0f - 1.0f;
++    float ndc_y = 1.0f - ((float(dtid.y) + 0.5f) / float(Height)) * 2.0f;
++    float3 ray_unnorm = (ndc_x * InvSx) * CamRight + (ndc_y * InvSy) * CamUp - CamBack;
++    float3 ray_dir = normalize(ray_unnorm);
++
++    float d_hw = ((Flags & 16u) != 0u) ? gDepth.Load(p) : 0.0f;
++    float rz = ((Flags & 8u) != 0u) ? d_hw : (1.0f - d_hw);
++    bool valid_depth = ((Flags & 16u) != 0u) && ((Flags & 4u) != 0u) && (rz > 1e-6f) && isfinite(rz);
++    float z_lin = valid_depth ? ((NearP * FarP) / (NearP + rz * (FarP - NearP))) : 0.0f;
++
++    // Depth-aware 3x3 Toksvig normal & roughness stabilization for grazing-angle
++    // surfaces (e.g. polished wood floors, wet asphalt edges) where 1080p normal/
++    // roughness maps alias pixel-to-pixel under sub-pixel jitter and cause DLSS-RR
++    // Preset F to preserve specular grain instead of denoising smoothly.
++    // Smooth mirrors/car paint (n_len ~ 1) and depth/normal edges stay razor-sharp.
++    float3 n_out = n;
++    float r_out = roughness;
++    if ((Flags & 32u) != 0u && valid_depth) {
++        float z_eps = max(z_lin * 0.015f, 0.025f);
++        float3 n_sum = n * 2.0f;
++        float r_sum = roughness * 2.0f;
++        float w_sum = 2.0f;
++        int2 max_xy = int2(int(Width) - 1, int(Height) - 1);
++        [unroll]
++        for (int dy = -1; dy <= 1; ++dy) {
++            [unroll]
++            for (int dx = -1; dx <= 1; ++dx) {
++                if (dx == 0 && dy == 0) {
++                    continue;
++                }
++                int2 q = clamp(int2(dtid.xy) + int2(dx, dy), int2(0, 0), max_xy);
++                float dq = gDepth.Load(int3(q, 0));
++                float rzq = ((Flags & 8u) != 0u) ? dq : (1.0f - dq);
++                if (rzq > 1e-6f && isfinite(rzq)) {
++                    float zq = (NearP * FarP) / (NearP + rzq * (FarP - NearP));
++                    float dz = abs(zq - z_lin);
++                    if (dz < z_eps) {
++                        float4 rt1q = gRT1.Load(int3(q, 0));
++                        float3 nq = decode_oct24(rt1q);
++                        float ndot = dot(n, nq);
++                        if (ndot > 0.72f) {
++                            float wz = 1.0f - (dz / z_eps);
++                            float wn = saturate((ndot - 0.72f) / 0.28f);
++                            float ws = (dx == 0 || dy == 0) ? 1.0f : 0.707f;
++                            float w = wz * wn * ws;
++                            n_sum += nq * w;
++                            r_sum += saturate(1.0f - rt1q.x) * w;
++                            w_sum += w;
++                        }
++                    }
++                }
++            }
++        }
++        float3 n_avg = n_sum / w_sum;
++        float n_len = length(n_avg);
++        float3 n_filt = (n_len > 1e-4f) ? (n_avg / n_len) : n;
++        float r_filt = r_sum / w_sum;
++        float toksvig = saturate((1.0f - n_len) / max(n_len, 0.25f));
++        float r_toksvig = sqrt(saturate(r_filt * r_filt + toksvig * 0.65f));
++        float ndotv_filt = saturate(dot(n_filt, -ray_dir));
++        float grazing = saturate((0.75f - ndotv_filt) / 0.45f);
++        float alias_w = saturate(toksvig * 12.0f);
++        float filt_w = saturate(max(grazing * 0.85f, alias_w * 0.75f));
++        n_out = normalize(lerp(n, n_filt, filt_w));
++        r_out = lerp(roughness, r_toksvig, filt_w);
++    }
++
++    // View-dependent Fresnel EnvBRDF specular albedo for DLSS-RR using stabilized
++    // normal/roughness and a soft grazing NdotV floor to prevent demodulation spikes.
++    float3 spec = f0;
++    if ((Flags & 64u) != 0u && (Flags & 4u) != 0u && max(f0.x, max(f0.y, f0.z)) > 1e-4f) {
++        float ndotv = max(saturate(dot(n_out, -ray_dir)), 0.12f);
++        spec = env_brdf_approx(f0, r_out, ndotv);
++    }
++
++    // Glossy & semi-glossy SpecularHitDistance with 5x5 center-weighted hole-fill
++    // over the sparse half-res 0.25-spp RT reflection hitT buffer.
++    float hit_d = 0.0f;
++    if ((Flags & 1u) != 0u && r_out < 0.48f) {
++        int2 half_max = int2(max(int(Width >> 1u) - 1, 0), max(int(Height >> 1u) - 1, 0));
++        int2 hc = clamp(int2(dtid.xy >> 1u), int2(0, 0), half_max);
++        float geom_sum = 0.0f;
++        float geom_w = 0.0f;
++        float sky_w = 0.0f;
++        [unroll]
++        for (int dy = -2; dy <= 2; ++dy) {
++            [unroll]
++            for (int dx = -2; dx <= 2; ++dx) {
++                int2 q = clamp(hc + int2(dx, dy), int2(0, 0), half_max);
++                float raw_hit = gHitSnap.Load(int3(q, 0)).x;
++                if (isfinite(raw_hit)) {
++                    float d = abs(raw_hit);
++                    if (d > 0.001f) {
++                        float w = 1.0f / (1.0f + 0.5f * float(dx * dx + dy * dy));
++                        if (d >= 9000.0f) {
++                            sky_w += w;
++                        } else {
++                            geom_sum += d * w;
++                            geom_w += w;
++                        }
++                    }
++                }
++            }
++        }
++        if (geom_w > 0.0f && geom_w >= sky_w * 0.4f) {
++            hit_d = clamp(geom_sum / geom_w, 0.0f, 10000.0f);
++        } else if (sky_w > 0.0f) {
++            hit_d = 10000.0f;
++        }
++    }
++
++    // Analytic GBuffer.SpecularMvec: virtual-reflection-point reprojection using
++    // camera-relative previous view-projection matrix, hardware depth, and hit_d.
++    // Strongest on sharp glossy reflections (< 0.22), fading smoothly to surface MVs
++    // by roughness 0.42 so semi-rough floors do not get noisy parallax MV jumps.
++    float2 surf_mv_raw = gMotionVectors.Load(p);
++    float2 spec_mv_raw = surf_mv_raw;
++    if ((Flags & 2u) != 0u && valid_depth && hit_d > 0.001f && r_out < 0.42f) {
++        float3 rel_pos = z_lin * ray_unnorm;
++        float4 prev_surf_clip = rel_pos.x * PrevM0 + rel_pos.y * PrevM1 + rel_pos.z * PrevM2 + PrevM3;
++        float4 prev_virt_clip;
++        bool is_sky = (hit_d >= 9000.0f);
++        if (is_sky) {
++            prev_virt_clip = ray_dir.x * PrevM0 + ray_dir.y * PrevM1 + ray_dir.z * PrevM2;
++        } else {
++            float3 rel_virt = rel_pos + ray_dir * hit_d;
++            prev_virt_clip = rel_virt.x * PrevM0 + rel_virt.y * PrevM1 + rel_virt.z * PrevM2 + PrevM3;
++        }
++        if (prev_surf_clip.w > 1e-4f && prev_virt_clip.w > 1e-4f) {
++            float2 curr_px = float2(dtid.xy) + 0.5f;
++            float2 prev_surf_ndc = prev_surf_clip.xy / prev_surf_clip.w;
++            float2 prev_surf_px = float2(
++                (prev_surf_ndc.x * 0.5f + 0.5f) * float(Width),
++                (0.5f - prev_surf_ndc.y * 0.5f) * float(Height)
++            );
++            float2 prev_virt_ndc = prev_virt_clip.xy / prev_virt_clip.w;
++            float2 prev_virt_px = float2(
++                (prev_virt_ndc.x * 0.5f + 0.5f) * float(Width),
++                (0.5f - prev_virt_ndc.y * 0.5f) * float(Height)
++            );
++            float2 surf_mv_px = surf_mv_raw * MvScale;
++            float2 static_mv_px = prev_surf_px - curr_px;
++            float2 virt_mv_px = prev_virt_px - curr_px;
++            float2 obj_mv_px = surf_mv_px - static_mv_px;
++            float dyn_w = is_sky ? 0.0f : saturate(z_lin / (z_lin + hit_d));
++            float2 target_mv_px = virt_mv_px + obj_mv_px * dyn_w;
++            float2 diff_px = target_mv_px - surf_mv_px;
++            float max_delta = float(Width) * 0.5f;
++            if (all(isfinite(target_mv_px)) && dot(diff_px, diff_px) <= max_delta * max_delta) {
++                float spec_w = saturate((0.42f - r_out) / 0.20f);
++                float2 out_mv_px = lerp(surf_mv_px, target_mv_px, spec_w);
++                spec_mv_raw = out_mv_px * InvMvScale;
++            }
++        }
++    }
++
++    gDiffuseAlbedo[dtid.xy]       = float4(diffuse, 1.0f);
++    gSpecularAlbedo[dtid.xy]      = float4(spec, 1.0f);
++    gNormalRoughness[dtid.xy]     = float4(n_out, r_out);
++    gSpecularHitDistance[dtid.xy] = hit_d;
++    gSpecularMvec[dtid.xy]        = spec_mv_raw;
++}

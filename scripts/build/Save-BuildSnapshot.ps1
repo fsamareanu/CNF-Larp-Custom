@@ -7,7 +7,7 @@ function Save-LarpBuildSnapshot {
         [string[]]$DilihCommits, [string]$Fork205Head, [hashtable]$ExtraForkPrs,
         [string[]]$ExtraForkCommits, [string]$Target, [string[]]$CargoArguments,
         [string]$BuiltExe, [string]$BuiltShaders, [string]$AttemptId, $Validation, $IntegrationAudit,
-        $Previous, [hashtable]$SummaryEvidence = @{}
+        $Previous, [hashtable]$SummaryEvidence = @{}, [string]$DlssRr
     )
     $remote = 'https://github.com/fsamareanu/CNF-Larp-Custom.git'
     $updaterRoot = $RepoRoot
@@ -30,7 +30,10 @@ function Save-LarpBuildSnapshot {
     })
     if ($Validation.status -cne 'PASSED') { throw 'A validated regression result is required before publishing.' }
     $outputs = Get-LarpArtifactInventory $BuiltExe $BuiltShaders
-    $applicationOrder = @('original PRs', 'DLSS RR', 'DILIH commits', 'DILIH PR205', 'HDR10 PQ', 'PR197', 'PR108', '9621280', 'performance PRs')
+    if (-not $DlssRr) { $DlssRr = '5e7292bb73a159731933d811bf557787719bd534' }
+    $applicationOrder = @('original PRs')
+    if ($DlssRr -ceq '5e7292bb73a159731933d811bf557787719bd534') { $applicationOrder += 'DLSS RR' }
+    $applicationOrder += @('DILIH commits', 'DILIH PR205', 'HDR10 PQ', 'PR197', 'PR108', '9621280', 'performance PRs')
     if ('bf0388970f091445d31107907a134f4e604d4e3f' -cin $ExtraForkCommits) {
         $applicationOrder += 'approved DILIH 1.2.3 ports'
     }
@@ -43,6 +46,7 @@ function Save-LarpBuildSnapshot {
     if (2016 -in $PerformancePrs -and 'ccc884247e53dfd8da05744179a3b740f9712802' -cin $ExtraForkCommits) {
         $applicationOrder += 'shader translation cache #2016'
     }
+    if ($DlssRr -ceq 'fd57ece24c0cdc07cedf6851964406d573a682c2') { $applicationOrder += 'Rickestrickster enhanced DLSS RR' }
     $manifest = [ordered]@{
         schema_version = 2
         snapshot_id = $id
@@ -57,7 +61,8 @@ function Save-LarpBuildSnapshot {
         pull_requests = $prHeads
         fork = [ordered]@{
             repository = 'https://github.com/RicerBoy/DropItLikeItsHot.git'
-            dlss_rr = '5e7292bb73a159731933d811bf557787719bd534'
+            dlss_rr = $DlssRr
+            dlss_rr_repository = if ($DlssRr -ceq 'fd57ece24c0cdc07cedf6851964406d573a682c2') { 'https://github.com/rickestrickster/larp.git' } else { 'https://github.com/RicerBoy/DropItLikeItsHot.git' }
             commits = $DilihCommits
             pull_requests = $forkPrHeads
             extra_commits = $ExtraForkCommits

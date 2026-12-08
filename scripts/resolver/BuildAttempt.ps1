@@ -8,6 +8,16 @@ function Save-LarpBuildAttempt {
     $forkPrs = @(foreach ($n in @(197,108)) { [ordered]@{ number = $n; commit = $ExtraForkPrs[$n] } })
     $attempt = [ordered]@{ schema = 1; id = $id; main = $MainCommit; prs = $prs; dilih = $DilihCommits; fork205 = $Fork205Head; fork_prs = $forkPrs; extra = $ExtraForkCommits; audit_required = $true }
     if ($PresentWait) { $attempt.present_wait = $PresentWait }
+    $attempt.dlss_rr = if ($FrozenInputs) {
+        (Get-Content -LiteralPath $FrozenInputs -Raw | ConvertFrom-Json).dlss_rr
+    } else { 'fd57ece24c0cdc07cedf6851964406d573a682c2' }
+    if ($attempt.dlss_rr -ceq 'fd57ece24c0cdc07cedf6851964406d573a682c2') {
+        $rrRef = 'refs/larp-updater/rickestrickster/dlss-rr'
+        if (-not (Test-LarpBackupGit @('-C',$SourceRoot,'cat-file','-e',"$($attempt.dlss_rr)^{commit}"))) {
+            Invoke-Checked git @('fetch','--no-tags','https://github.com/rickestrickster/larp.git',"$($attempt.dlss_rr):$rrRef") | Out-Null
+        }
+        Invoke-Checked git @('update-ref',$rrRef,$attempt.dlss_rr) | Out-Null
+    }
     if ($FrozenInputs) { Assert-LarpFrozenAttempt $attempt $FrozenInputs }
     $attempt.input_source = $InputSource
     Assert-LarpPatchArchives $attempt $RepoRoot
@@ -18,6 +28,7 @@ function Save-LarpBuildAttempt {
     $refs += @(foreach ($p in $forkPrs) { [ordered]@{ name = "fork-pr/$($p.number)"; commit = $p.commit } })
     $refs += @(foreach ($c in ($DilihCommits + $ExtraForkCommits)) { [ordered]@{ name = "fork/$c"; commit = $c } })
     if ($PresentWait) { $refs += @{ name = 'present-wait'; commit = $PresentWait } }
+    if ($attempt.dlss_rr -ceq 'fd57ece24c0cdc07cedf6851964406d573a682c2') { $refs += @{ name = 'dlss-rr'; commit = $attempt.dlss_rr } }
     foreach ($ref in $refs) { Invoke-Checked git @('update-ref',"refs/larp-updater/attempts/$id/$($ref.name)",$ref.commit) | Out-Null }
     $temp = "$Path.tmp"
     [IO.File]::WriteAllText($temp,($attempt | ConvertTo-Json -Depth 8),[Text.UTF8Encoding]::new($false))
@@ -64,6 +75,11 @@ function Read-LarpBuildAttempt {
         }
         $refs += @{ name = 'present-wait'; commit = $a.present_wait; dest = 'refs/larp-updater/lynat1k/present-wait' }
     }
+    if ($a.dlss_rr -ceq 'fd57ece24c0cdc07cedf6851964406d573a682c2') {
+        $refs += @{ name = 'dlss-rr'; commit = $a.dlss_rr; dest = 'refs/larp-updater/rickestrickster/dlss-rr' }
+    } elseif ($a.dlss_rr -and $a.dlss_rr -cne '5e7292bb73a159731933d811bf557787719bd534') {
+        throw 'Unknown Ray Reconstruction port in pinned attempt.'
+    }
     $missingRefs = @()
     foreach ($r in $refs) {
         if ($r.commit -cnotmatch '^[0-9a-f]{40}$') { throw 'Invalid pinned commit.' }
@@ -97,5 +113,8 @@ function Assert-LarpFrozenAttempt {
         $wanted = @($frozen.$field | ForEach-Object { "$($_.number):$($_.commit)" })
         if (($actual -join ',') -cne ($wanted -join ',')) { throw "Frozen input mismatch: $field; review moved heads before retrying." }
     }
+    $wantedRr = if ($frozen.dlss_rr) { $frozen.dlss_rr } else { '5e7292bb73a159731933d811bf557787719bd534' }
+    $actualRr = if ($Attempt.dlss_rr) { $Attempt.dlss_rr } else { '5e7292bb73a159731933d811bf557787719bd534' }
+    if ($wantedRr -cne $actualRr) { throw 'Frozen input mismatch: dlss_rr.' }
     Write-Host 'Frozen input identities verified.'
 }

@@ -35,6 +35,9 @@ function Get-LarpInputRefs {
         foreach ($commit in (@($Inputs.dilih) + @($Inputs.extra))) {
             [pscustomobject]@{ dest = "refs/larp-updater/dilih/$commit"; commit = $commit; repository = $dilih }
         }
+        if ($Inputs.dlss_rr -ceq 'fd57ece24c0cdc07cedf6851964406d573a682c2') {
+            [pscustomobject]@{ dest = 'refs/larp-updater/rickestrickster/dlss-rr'; commit = $Inputs.dlss_rr; repository = 'https://github.com/rickestrickster/larp.git' }
+        }
         if ($Inputs.present_wait) {
             [pscustomobject]@{ dest = 'refs/larp-updater/lynat1k/present-wait'; commit = $Inputs.present_wait; repository = 'https://github.com/Lynat1k/larp.git' }
         }
@@ -75,7 +78,7 @@ function Assert-LarpPatchArchives {
         foreach ($pr in $Inputs.fork_prs) { @{ id = "fork-pr-$($pr.number)"; head = $pr.commit } }
         @{ id = 'fork-pr-205'; head = $Inputs.fork205 }
         foreach ($commit in (@($Inputs.dilih) + @($Inputs.extra))) { @{ id = "fork-$commit"; head = $commit } }
-        @{ id = 'dlss-rr'; head = '5e7292bb73a159731933d811bf557787719bd534' }
+        @{ id = 'dlss-rr'; head = $(if ($Inputs.dlss_rr) { $Inputs.dlss_rr } else { '5e7292bb73a159731933d811bf557787719bd534' }) }
         if ($Inputs.present_wait) { @{ id = 'present-wait-433'; head = $Inputs.present_wait } }
         if ($Inputs.prs.number -contains 1432 -and $Inputs.prs.number -contains 3157) {
             @{ id = 'wheelchair'; head = 'fd74c9f0f18d5c990b2b8f86d4a663f87ba72e07' }

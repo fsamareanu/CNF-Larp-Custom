@@ -62,7 +62,7 @@ These are applied after upstream PR #521. Standalone commit SHAs are origin/prov
 
 ### Fork integration policy
 
-After merging the selected PRs, preserve the DLSS Ray Reconstruction port from RicerBoy/DropItLikeItsHot@5e7292bb73a159731933d811bf557787719bd534, then integrate these five selected fork commits in order:
+For historical attempts, apply the original RicerBoy Ray Reconstruction port before the five fork commits. For enhanced attempts, apply Rickestrickster Ray Reconstruction once after the complete selected stack. Keep these five fork commits in order:
 
 | Commit | Feature |
 | --- | --- |
@@ -453,3 +453,19 @@ See [Input-Backup.md](Input-Backup.md). Every fresh attempt requires its exact c
 ## Ordered shader correctness ports
 
 Retain #521 before #3096 (shadow atlas), then #2998 (fog reconstruction bounds). #2998 at `1205bba80484faaed037e4627dd40ec51ed4fafc` is a distinct shader fix and uses `patches/larpcity/larp/compat-PR2998/compat-PR2998-after-3096.patch`. Both original archives and the adapted port are indexed. Do not apply #2998 twice or replace the shadow rules. #2840 is a redundant warning about the defect fixed by #3096; it remains unselected. #2941 and #2890 are not selected or classified as duplicates. Neither retained fix adds runtime switches. Native replay and shader regression validation remain required.
+
+### Enhanced Ray Reconstruction inventory
+
+The enhanced port also applies its [F10 compatibility patch](../patches/standalone/rickestrickster/larp/compat-fd57ece24c0cdc07cedf6851964406d573a682c2/compat-fd57ece24c0cdc07cedf6851964406d573a682c2-f10.patch). A settings regression checks both menu layouts for upscaler and DLSS5 NR visibility. See [F10 and startup overrides](Ray-Reconstruction.md#f10-and-startup-overrides).
+
+| Integration | Source revision | Application and dependencies |
+| --- | --- | --- |
+| Enhanced RR | [Rickestrickster commit](https://github.com/rickestrickster/larp/commit/fd57ece24c0cdc07cedf6851964406d573a682c2) | Full original source diff archived. Apply the reviewed modules and hooks after the frozen stack. Preserve #1558 camera validation, the #3157 NR/Streamline handoff and the independent NVIDIA shader identity. |
+| Thick 3D textures on `larp-rr` | [Issue #3845 diagnosis](https://github.com/larpcity/larp/issues/3845#issuecomment-7526634702) and [original #1436 diff](../patches/standalone/larpcity/larp/e108d24787e4010a8d94029b39a600fe348ec87e.patch) | Apply the [targeted compatibility patch](../patches/standalone/larpcity/larp/compat-e108d24787e4010a8d94029b39a600fe348ec87e/compat-e108d24787e4010a8d94029b39a600fe348ec87e.patch) after enhanced RR. Each guest depth slab contains a complete mip chain, including its own tail. Preserve cached block dimensions and optimized copies. Require fixed guest offsets, correct all-tail addressing and the safe full-backing path for partial streaming. The correction has no launcher or runtime switches. Historical snapshots retain the behavior of their recorded updater revisions. |
+
+The [#3845 source attachment](https://github.com/larpcity/larp/issues/3845#issuecomment-7526808634) at base `a832093c05da0d8dd28c70ad0251b0569ab690c3` changes only `crates/larp-formats/src/texture.rs` after normalizing line endings and accounting for the omitted GitHub metadata. The compatibility patch matches its guest offsets for the complete 64×64×32, 16×16×64 and 128×128×64 RGBA8 mip chains. It keeps the pinned stack and adds a GPU-side streaming regression for the existing full-backing fallback.
+| Historical RR | [RicerBoy commit](https://github.com/RicerBoy/DropItLikeItsHot/commit/5e7292bb73a159731933d811bf557787719bd534) | Superseded in the enhanced stack. Its archive and resolver remain available to pinned attempts that name it or predate the explicit RR pin. |
+
+The no-legacy replay exposed the exact #759 preimage difference: the GPU crate has neither of the historical module declarations. The reviewed FP16 merge accepts that alternate frozen preimage and preserves the same unrelated shader-lowering and cache-identity changes.
+
+[Runtime controls and rollback](Ray-Reconstruction.md)

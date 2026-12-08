@@ -1,0 +1,581 @@
+diff --git a/crates/larp-gpu/src/dlss.rs b/crates/larp-gpu/src/dlss.rs
+index 10eb2c802bcb3d8722468f388ddc1aea9efe1713..d2db8a696e55f8de406556dc7cdc0c8505532915 100644
+--- a/crates/larp-gpu/src/dlss.rs
++++ b/crates/larp-gpu/src/dlss.rs
+@@ -124,12 +124,16 @@ fn upscaler_of(taken: u64) -> u32 {
+     (taken >> UPSCALER_SHIFT) as u32
+ }
+ 
++fn default_upscaler() -> u32 {
++    [DLSS, FSR].into_iter().find(|&u| ready(u)).unwrap_or(OWN)
++}
++
+ /// The upscaler asked for, as it can answer: the default is DLSS where it
+ /// is ready, else FSR where it is, else the title's own; one asked that is
+ /// not ready leaves the title's own ([`status`] says why).
+ fn asked_upscaler() -> u32 {
+     match ASKED_UPSCALER.load(Relaxed) {
+-        DEFAULT => [DLSS, FSR].into_iter().find(|&u| ready(u)).unwrap_or(OWN),
++        DEFAULT => default_upscaler(),
+         u if ready(u) => u,
+         DLSS_RR if ready(DLSS) => DLSS,
+         _ => OWN,
+@@ -156,7 +160,14 @@ pub fn missing(upscaler: u32, why: &str) {
+     }
+ }
+ 
+-pub fn rr_selected() -> bool { ASKED_UPSCALER.load(Relaxed) == DLSS_RR }
++/// The menu follows the explicit choice even during a rendering fallback.
++/// Only the default choice is resolved according to available backends.
++pub fn menu_upscaler() -> u32 {
++    match ASKED_UPSCALER.load(Relaxed) {
++        DEFAULT => default_upscaler(),
++        selected => selected,
++    }
++}
+ 
+ /// Asks for a render size of `scale` of the output size (to the title's
+ /// grid: [`render_size`]); from any thread, taken at the title's frame
+diff --git a/crates/larp-hle/src/settings.rs b/crates/larp-hle/src/settings.rs
+index 67e1a7801089604bf2b2501666d91521a8d7dd5b..93b3e7428cf0d97cb0a1a8c0a697a2b6e5adfff4 100644
+--- a/crates/larp-hle/src/settings.rs
++++ b/crates/larp-hle/src/settings.rs
+@@ -61,11 +61,40 @@ struct Opt {
+     env: Option<(String, f64)>,
+ }
+ 
+-impl Opt {
+-    fn shown(&self) -> bool {
+-        !self.def.key.starts_with("dlss_rr_") || larp_gpu::dlss::rr_selected()
++#[derive(Clone, Copy, PartialEq, Eq)]
++struct VisibleOptions {
++    upscaler: u32,
++    nr_ready: bool,
++    nr_enabled: bool,
++}
++
++impl VisibleOptions {
++    fn current() -> Self {
++        let nr_ready = larp_gpu::dlssnr::ready();
++        Self {
++            upscaler: larp_gpu::dlss::menu_upscaler(),
++            nr_ready,
++            nr_enabled: nr_ready && larp_gpu::dlssnr::current().enabled,
++        }
+     }
+ 
++    fn shows(self, def: &Setting) -> bool {
++        use larp_gpu::dlss::{DLSS, DLSS_RR};
++        match def.key {
++            "dlss_sr_preset" => matches!(self.upscaler, DLSS | DLSS_RR),
++            "dlss_nr" => self.nr_ready,
++            key if key.starts_with("dlss_rr_") => self.upscaler == DLSS_RR,
++            key if key.starts_with("dlss_nr_") => self.nr_enabled,
++            _ => true,
++        }
++    }
++
++    fn sr_fallback(self, def: &Setting) -> bool {
++        def.target == Target::DlssSrPreset && self.upscaler == larp_gpu::dlss::DLSS_RR
++    }
++}
++
++impl Opt {
+     /// The number this run writes, if any.
+     fn written(&self) -> Option<f64> {
+         self.env
+diff --git a/crates/larp-hle/src/settings/look.rs b/crates/larp-hle/src/settings/look.rs
+index 18d573465550cdd2f0e70195ab2949f2bc455b2f..337d264bd70ab7073add2bf98ee18bda94ecd269 100644
+--- a/crates/larp-hle/src/settings/look.rs
++++ b/crates/larp-hle/src/settings/look.rs
+@@ -33,7 +33,7 @@ pub(super) struct Place {
+     ask_reset: bool,
+     /// Choosing a value of the row from its list (Enter opened it): the
+     /// value the cursor is on.
+-    pub(super) choosing: Option<usize>,
++    pub(super) choosing: Option<(Item, usize)>,
+     /// The last input came from a pad: its buttons are shown at the foot.
+     pub(super) pad: bool,
+ }
+@@ -137,7 +137,24 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
+     (
+         "look.tab.upscaling",
+         &[
+-            ("look.section.upscaler", &["upscaler", "scaling_mode", "upscaler_mode", "upscaler_sharpening"]),
++            (
++                "look.section.upscaler",
++                &[
++                    "upscaler",
++                    "scaling_mode",
++                    "upscaler_mode",
++                    "upscaler_sharpening",
++                    "dlss_sr_preset",
++                    "dlss_rr_preset",
++                    "dlss_rr_hit_dist",
++                    "dlss_rr_spec_mv",
++                    "dlss_rr_depth_filter",
++                    "dlss_rr_env_brdf",
++                    "dlss_rr_rt_blend",
++                    "dlss_rr_post_blur",
++                    "dlss_rr_shadow_denoiser",
++                ],
++            ),
+             ("look.section.detail", &["taa", "texture_detail", "+graphics_preset"]),
+         ],
+     ),
+@@ -193,7 +210,7 @@ fn untested_tab(key: &str) -> usize {
+ }
+ 
+ /// The tabs with the options there are, every option in one of them.
+-fn tabs(s: &State) -> Vec<Tab> {
++fn tabs(s: &State, visible: super::VisibleOptions) -> Vec<Tab> {
+     let find = |key: &str| s.opts.iter().position(|o| o.def.key == key);
+     let mut placed = vec![false; s.opts.len()];
+     let mut tabs: Vec<Tab> = LAYOUT
+@@ -239,7 +256,7 @@ fn tabs(s: &State) -> Vec<Tab> {
+                             }
+                             let o = find(k).filter(|&o| s.opts[o].def.page == Page::Picture)?;
+                             placed[o] = true;
+-                            Some(Item::Opt(o))
++                            visible.shows(s.opts[o].def).then_some(Item::Opt(o))
+                         })
+                         .collect(),
+                 })
+@@ -248,13 +265,13 @@ fn tabs(s: &State) -> Vec<Tab> {
+         .collect();
+     // Tested options this layout does not name: under "Other" in the first tab.
+     let other: Vec<Item> = (0..s.opts.len())
+-        .filter(|&o| !placed[o] && s.opts[o].def.page == Page::Picture && s.opts[o].shown())
++        .filter(|&o| !placed[o] && s.opts[o].def.page == Page::Picture && visible.shows(s.opts[o].def))
+         .map(Item::Opt)
+         .collect();
+     tabs[0].sections.push(Section { title: "look.section.other", items: other });
+     let mut untested: Vec<Vec<Item>> = vec![Vec::new(); UNTESTED_TABS.len()];
+     for (o, opt) in s.opts.iter().enumerate() {
+-        if opt.def.page == Page::Untested {
++        if opt.def.page == Page::Untested && visible.shows(opt.def) {
+             untested[untested_tab(opt.def.key)].push(Item::Opt(o));
+         }
+     }
+@@ -335,7 +352,7 @@ fn set_to(s: &mut State, item: Item, to: usize) {
+ 
+ /// The new look's share of a press: `act`, the actions pressed or repeating.
+ pub(super) fn act_on(s: &mut State, act: u32) {
+-    let tabs = tabs(s);
++    let tabs = tabs(s, super::VisibleOptions::current());
+     let n = tabs.len();
+     s.menu.look.row.resize(n, 0);
+     s.menu.look.tab = s.menu.look.tab.min(n - 1);
+@@ -361,18 +378,18 @@ pub(super) fn act_on(s: &mut State, act: u32) {
+         return;
+     }
+     // Choosing from the row's list: up and down move, Enter takes, back leaves.
+-    if let Some(k) = s.menu.look.choosing {
+-        let Some((n, _)) = list.get(at).and_then(|i| values_of(s, i)) else {
++    if let Some((item, k)) = s.menu.look.choosing {
++        let Some((n, _)) = values_of(s, &item).filter(|_| list.get(at) == Some(&item)) else {
+             s.menu.look.choosing = None;
+             return;
+         };
+         if act & UP != 0 {
+-            s.menu.look.choosing = Some((k + n - 1) % n);
++            s.menu.look.choosing = Some((item, (k + n - 1) % n));
+         } else if act & DOWN != 0 {
+-            s.menu.look.choosing = Some((k + 1) % n);
++            s.menu.look.choosing = Some((item, (k + 1) % n));
+         } else if act & CONFIRM != 0 {
+             s.menu.look.choosing = None;
+-            set_to(s, list[at], k);
++            set_to(s, item, k);
+         } else if act & BACK != 0 {
+             s.menu.look.choosing = None;
+         }
+@@ -389,10 +406,11 @@ pub(super) fn act_on(s: &mut State, act: u32) {
+     } else if act & RESET_ALL != 0 {
+         s.menu.look.ask_reset = true;
+     } else if act & CONFIRM != 0
+-        && let Some((n, now)) = list.get(at).and_then(|i| values_of(s, i))
++        && let Some(&item) = list.get(at)
++        && let Some((n, now)) = values_of(s, &item)
+         && n > 2
+     {
+-        s.menu.look.choosing = Some(now);
++        s.menu.look.choosing = Some((item, now));
+     } else if act & (LEFT | RIGHT | CONFIRM | RESET) != 0 {
+         let back = act & LEFT != 0;
+         match list.get(at) {
+@@ -588,7 +606,8 @@ fn console_name(series_s: bool) -> &'static str {
+ 
+ fn view(s: &State) -> View {
+     let chinese = larp_core::i18n::language().starts_with("zh");
+-    let tabs = tabs(s);
++    let visible = super::VisibleOptions::current();
++    let tabs = tabs(s, visible);
+     let tab = s.menu.look.tab.min(tabs.len() - 1);
+     let list = rows(&tabs[tab]);
+     let at = s.menu.look.row.get(tab).copied().unwrap_or(0).min(list.len().saturating_sub(1));
+@@ -712,7 +731,7 @@ fn view(s: &State) -> View {
+                 }
+                 Item::Opt(o) => {
+                     let opt = &s.opts[o];
+-                    let label = menu::setting_label(opt.def).to_owned();
++                    let label = menu::setting_label(opt.def, visible).to_owned();
+                     match &opt.env {
+                         Some((text, _)) => Line::Row {
+                             label,
+@@ -891,7 +910,12 @@ fn view(s: &State) -> View {
+             if s.manager.is_none() && opt.def.target.in_block() {
+                 notes.push(t("menu.status.no_hooks").to_owned());
+             }
+-            (menu::setting_label(opt.def).to_owned(), menu::setting_about(opt.def).to_owned(), options, notes)
++            (
++                menu::setting_label(opt.def, visible).to_owned(),
++                menu::setting_about(opt.def, visible).to_owned(),
++                options,
++                notes,
++            )
+         }
+         None => (String::new(), String::new(), Vec::new(), Vec::new()),
+     };
+@@ -913,7 +937,7 @@ fn view(s: &State) -> View {
+         help_title: upper(&help_title, chinese),
+         help_text,
+         options,
+-        choosing: s.menu.look.choosing,
++        choosing: s.menu.look.choosing.filter(|(item, _)| list.get(at) == Some(item)).map(|(_, choice)| choice),
+         notes,
+         foot_note,
+         pad: s.menu.look.pad,
+@@ -1784,6 +1808,46 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn f10_dlss_controls_follow_upscaler_and_nr_in_both_layouts() {
++        use crate::settings::{Opt, VisibleOptions, file};
++        use larp_game::settings::SETTINGS;
++        use larp_gpu::dlss::{DITTO, DLSS, DLSS_RR, FSR, OWN};
++
++        let s = State {
++            path: Default::default(),
++            file: file::File::parse(""),
++            opts: SETTINGS
++                .iter()
++                .map(|def| Opt { def, wanted: None, running: None, queued: None, title: None, env: None })
++                .collect(),
++            menu: Default::default(),
++            manager: None,
++            live: false,
++            applied: false,
++        };
++        for upscaler in [OWN, FSR, DITTO, DLSS, DLSS_RR] {
++            for (nr_ready, nr_enabled) in [(false, false), (true, false), (true, true)] {
++                let visible = VisibleOptions { upscaler, nr_ready, nr_enabled };
++                let classic = menu::on_page(&s, menu::TAB_PICTURE, visible);
++                let modern: Vec<_> = tabs(&s, visible).iter().flat_map(rows).collect();
++                for (i, opt) in s.opts.iter().enumerate().filter(|(_, opt)| opt.def.page == Page::Picture) {
++                    let key = opt.def.key;
++                    let expected = match key {
++                        "dlss_sr_preset" => matches!(upscaler, DLSS | DLSS_RR),
++                        "dlss_nr" => nr_ready,
++                        key if key.starts_with("dlss_rr_") => upscaler == DLSS_RR,
++                        key if key.starts_with("dlss_nr_") => nr_enabled,
++                        _ => true,
++                    };
++                    assert_eq!(classic.contains(&i), expected, "classic {key}, mode {upscaler}");
++                    assert_eq!(modern.contains(&Item::Opt(i)), expected, "modern {key}, mode {upscaler}");
++                    assert_eq!(visible.sr_fallback(opt.def), key == "dlss_sr_preset" && upscaler == DLSS_RR);
++                }
++            }
++        }
++    }
++
+     #[test]
+     fn untested_tabs() {
+         assert_eq!(untested_tab("shadow_soft_shadows"), 1);
+diff --git a/crates/larp-hle/src/settings/menu.rs b/crates/larp-hle/src/settings/menu.rs
+index 46dcc104266d1f95c398d7781d0e221e0c1a51cf..23c29c49f73b429cfa2ed576ad41d66d9e5eeaae 100644
+--- a/crates/larp-hle/src/settings/menu.rs
++++ b/crates/larp-hle/src/settings/menu.rs
+@@ -96,7 +96,7 @@ const ABOUT_ROWS: usize = 2;
+ const EFFECT_ROWS: usize = 2;
+ 
+ const PAGE_COUNT: usize = 3;
+-const TAB_PICTURE: usize = 0;
++pub(super) const TAB_PICTURE: usize = 0;
+ const TAB_CONTROLS: usize = 1;
+ const TAB_UNTESTED: usize = 2;
+ 
+@@ -153,6 +153,8 @@ pub(super) struct Menu {
+     /// While a value is being chosen: its index in the option's picks
+     /// (0 the default on settings pages).
+     edit: Option<usize>,
++    editing_option: Option<usize>,
++    visible_options: Option<super::VisibleOptions>,
+     /// While waiting for the user to press a key to rebind.
+     rebind: Option<Rebind>,
+     /// Ignore navigation keys until the bound key is released after a rebind finishes.
+@@ -257,14 +259,14 @@ pub(super) fn switch_style(s: &mut State) {
+ }
+ 
+ /// The options of a settings page (`TAB_PICTURE` or `TAB_UNTESTED`), by index.
+-fn on_page(s: &State, page: usize) -> Vec<usize> {
++pub(super) fn on_page(s: &State, page: usize, visible: super::VisibleOptions) -> Vec<usize> {
+     let target = match page {
+         TAB_PICTURE => Page::Picture,
+         TAB_UNTESTED => Page::Untested,
+         _ => return Vec::new(),
+     };
+     let mut list: Vec<usize> = (0..s.opts.len())
+-        .filter(|&i| s.opts[i].def.page == target && s.opts[i].shown())
++        .filter(|&i| s.opts[i].def.page == target && visible.shows(s.opts[i].def))
+         .collect();
+     // The first page ends with the menu's style (the way to the new look) and
+     // the export and import of the settings.
+@@ -516,10 +518,12 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
+         }
+         return block;
+     }
+-    // F9 changed the panel's size with the menu open: the row of it is shown again.
++    // Refresh when F9 or a live DLSS setting changed outside the open menu.
+     let size = larp_gpu::overlay::perf::size() as u32;
+-    if size != s.menu.panel_size {
++    let visible = Some(super::VisibleOptions::current());
++    if size != s.menu.panel_size || visible != s.menu.visible_options {
+         s.menu.panel_size = size;
++        s.menu.visible_options = visible;
+         show(s);
+     }
+     let mut act = pressed;
+@@ -549,6 +553,7 @@ pub(super) fn close(s: &mut State) {
+     s.menu.look.choosing = None;
+     super::set_menu_open(false);
+     s.menu.edit = None;
++    s.menu.editing_option = None;
+     s.menu.rebind = None;
+     s.menu.rebind_swallow = None;
+     s.menu.dialog_release = None;
+@@ -585,8 +590,13 @@ fn act_on(s: &mut State, act: u32) {
+         act_on_controls(s, act);
+         return;
+     }
+-    let list = on_page(s, page);
++    let list = on_page(s, page, super::VisibleOptions::current());
+     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
++    if s.menu.edit.is_some() && s.menu.editing_option != list.get(at).copied() {
++        s.menu.edit = None;
++        s.menu.editing_option = None;
++        return;
++    }
+     let Some(&o) = list.get(at) else { return };
+     s.menu.note = None;
+     if o == STYLE_ROW && act & CONFIRM != 0 {
+@@ -628,7 +638,10 @@ fn act_on(s: &mut State, act: u32) {
+             Some(var) => {
+                 s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&var]));
+             }
+-            None => s.menu.edit = Some(index(s.opts[o].wanted)),
++            None => {
++                s.menu.editing_option = Some(o);
++                s.menu.edit = Some(index(s.opts[o].wanted));
++            }
+         }
+     } else if act & BACK != 0 {
+         close(s);
+@@ -997,12 +1010,18 @@ fn when_text(when: When) -> (&'static str, Tone) {
+     }
+ }
+ 
+-pub(super) fn setting_label(def: &larp_game::settings::Setting) -> &str {
++pub(super) fn setting_label(def: &larp_game::settings::Setting, visible: super::VisibleOptions) -> &str {
++    if visible.sr_fallback(def) {
++        return larp_core::i18n::text("setting.dlss_sr_fallback.label");
++    }
+     let key = format!("setting.{}.label", def.key);
+     larp_core::i18n::lookup(&key).unwrap_or(def.label)
+ }
+ 
+-pub(super) fn setting_about(def: &larp_game::settings::Setting) -> &str {
++pub(super) fn setting_about(def: &larp_game::settings::Setting, visible: super::VisibleOptions) -> &str {
++    if visible.sr_fallback(def) {
++        return larp_core::i18n::text("setting.dlss_sr_fallback.about");
++    }
+     let key = format!("setting.{}.about", def.key);
+     larp_core::i18n::lookup(&key).unwrap_or(def.about)
+ }
+@@ -1253,9 +1272,10 @@ fn show_classic(s: &State) {
+         show_controls(s);
+         return;
+     }
+-    let list = on_page(s, page);
++    let visible = super::VisibleOptions::current();
++    let list = on_page(s, page, visible);
+     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
+-    let top = s.menu.top[page];
++    let top = s.menu.top[page].min(at);
+     let mut rows = Vec::new();
+     rows.push(title_row(page));
+     let about_page = match page {
+@@ -1295,8 +1315,8 @@ fn show_classic(s: &State) {
+         }
+         let opt = &s.opts[o];
+         let label_tone = if selected { Tone::Heading } else { Tone::Text };
+-        let mut spans = vec![span(LABEL_AT, setting_label(opt.def), label_tone)];
+-        match (&opt.env, s.menu.edit.filter(|_| selected)) {
++        let mut spans = vec![span(LABEL_AT, setting_label(opt.def, visible), label_tone)];
++        match (&opt.env, s.menu.edit.filter(|_| selected && s.menu.editing_option == Some(o))) {
+             (Some((text, _)), _) => {
+                 spans.push(span(VALUE_AT, text.clone(), Tone::Fixed));
+                 spans.push(span(
+@@ -1337,7 +1357,7 @@ fn show_classic(s: &State) {
+     let special_row = list.get(at).copied().filter(|&o| special(o));
+     let selected = list.get(at).filter(|&&o| !special(o)).map(|&o| &s.opts[o]);
+     let mut about = match (selected, special_row) {
+-        (Some(o), _) => wrap(setting_about(o.def), (COLUMNS - 2) as usize),
++        (Some(o), _) => wrap(setting_about(o.def, visible), (COLUMNS - 2) as usize),
+         (None, Some(STYLE_ROW)) => wrap(larp_core::i18n::text("look.menu_style.about"), (COLUMNS - 2) as usize),
+         (None, Some(EXPORT_ROW)) => wrap(&larp_core::i18n::format("look.share.export.about", &[&share::FILE_NAME]), (COLUMNS - 2) as usize),
+         (None, Some(_)) => wrap(larp_core::i18n::text("look.share.import.about"), (COLUMNS - 2) as usize),
+diff --git a/locales/de.json b/locales/de.json
+index 4db35ea60c76eef09fb0e734f2ea046cda0f4605..3ebc2890c4cdc84cb850b176d989e700a5704880 100644
+--- a/locales/de.json
++++ b/locales/de.json
+@@ -396,6 +396,8 @@
+         "setting.dlss_rr_shadow_denoiser.label": "DLSS RR Schatten-Entrauschung",
+         "setting.dlss_rr_spec_mv.label": "DLSS RR Spiegelungsbewegung",
+         "setting.dlss_sr_preset.label": "DLSS SR Modellvorgabe",
++        "setting.dlss_sr_fallback.label": "DLSS-SR-Ersatzpreset",
++        "setting.dlss_sr_fallback.about": "Wird verwendet, wenn Ray Reconstruction auf Super Resolution zurückfällt. Diese Vorgabe gilt auch, wenn du normales DLSS auswählst.",
+         "setting.exposure.about": "Live-Helligkeitskorrektur in EV für das fertige Bild (-2,0 bis +2,0 EV). Wirkt sofort.",
+         "setting.exposure.label": "Belichtung (EV)",
+         "setting.first_person.about": "Sicht aus den Augen der Figur, zu Fuß und im Fahrzeug (im Spiel vorhanden, aber ohne Taste). F7 schaltet sie ebenfalls um. Nur Spielversion 1.0.2.1.",
+diff --git a/locales/en.json b/locales/en.json
+index 362c5d33ffc632333c5f2adf4189efbe06e64beb..61f9cc721186d75f996efcc96313b282e26c84c8 100644
+--- a/locales/en.json
++++ b/locales/en.json
+@@ -393,6 +393,8 @@
+         "setting.dlss_rr_shadow_denoiser.label": "DLSS RR shadow denoiser",
+         "setting.dlss_rr_spec_mv.label": "DLSS RR specular motion",
+         "setting.dlss_sr_preset.label": "DLSS SR preset",
++        "setting.dlss_sr_fallback.label": "DLSS SR fallback preset",
++        "setting.dlss_sr_fallback.about": "Used when Ray Reconstruction falls back to Super Resolution. This is also the preset used when you select plain DLSS.",
+         "setting.exposure.about": "Live brightness offset in EV for the finished picture (-2.0 to +2.0 EV). Works immediately without restarting.",
+         "setting.exposure.label": "Exposure (EV)",
+         "setting.first_person.about": "The view from the character's eyes, on foot and driving (the title has it, no control of its reaches it). F7 switches it too. Game build 1.0.2.1 only.",
+diff --git a/locales/es.json b/locales/es.json
+index eba6321dcb1b15da88f6732079683ed708b4fe8e..237b1f2ac663a7a59e94f123433c7e51d1ce940c 100644
+--- a/locales/es.json
++++ b/locales/es.json
+@@ -394,6 +394,8 @@
+         "setting.dlss_rr_shadow_denoiser.label": "DLSS RR filtro de sombras",
+         "setting.dlss_rr_spec_mv.label": "DLSS RR movimiento especular",
+         "setting.dlss_sr_preset.label": "DLSS SR preajuste",
++        "setting.dlss_sr_fallback.label": "Preajuste DLSS SR de respaldo",
++        "setting.dlss_sr_fallback.about": "Se usa cuando Ray Reconstruction recurre a Super Resolution. También se aplica al seleccionar DLSS sin Ray Reconstruction.",
+         "setting.exposure.about": "Ajuste de brillo en directo en EV de la imagen final (-2,0 a +2,0 EV). Funciona al momento sin reiniciar.",
+         "setting.exposure.label": "Exposición (EV)",
+         "setting.first_person.about": "La vista desde los ojos del personaje, a pie y conduciendo (el título la tiene, pero ningún control la alcanza). F7 también la activa. Solo build 1.0.2.1.",
+diff --git a/locales/fr.json b/locales/fr.json
+index 06a9363f9886d72785da0f08982c0a68af77a5dc..57c866a23e01ae360b399b99b5518d827533c327 100644
+--- a/locales/fr.json
++++ b/locales/fr.json
+@@ -396,6 +396,8 @@
+         "setting.dlss_rr_shadow_denoiser.label": "DLSS RR débruitage des ombres",
+         "setting.dlss_rr_spec_mv.label": "DLSS RR mouvement spéculaire",
+         "setting.dlss_sr_preset.label": "DLSS SR préréglage",
++        "setting.dlss_sr_fallback.label": "Préréglage DLSS SR de secours",
++        "setting.dlss_sr_fallback.about": "Utilisé lorsque Ray Reconstruction repasse en Super Resolution. Ce préréglage s’applique aussi en mode DLSS standard.",
+         "setting.exposure.about": "Décalage de luminosité en direct en EV pour l'image finale (-2,0 à +2,0 EV). Sans redémarrage.",
+         "setting.exposure.label": "Exposition (EV)",
+         "setting.first_person.about": "Vue depuis les yeux du personnage, à pied et en conduisant (présente dans le jeu, sans commande pour l'activer). F7 la bascule aussi. Version du jeu 1.0.2.1 uniquement.",
+diff --git a/locales/it.json b/locales/it.json
+index bfb1e07c781113f6b2c65be4525daa4edbfa967e..8d8d66f312c6137c6051c9761e0e0276e31d3b9e 100644
+--- a/locales/it.json
++++ b/locales/it.json
+@@ -393,6 +393,8 @@
+         "setting.dlss_rr_shadow_denoiser.label": "DLSS RR filtro ombre",
+         "setting.dlss_rr_spec_mv.label": "DLSS RR movimento speculare",
+         "setting.dlss_sr_preset.label": "DLSS SR preimpostazione",
++        "setting.dlss_sr_fallback.label": "Preset DLSS SR di riserva",
++        "setting.dlss_sr_fallback.about": "Usato quando Ray Reconstruction ripiega su Super Resolution. Lo stesso preset si applica quando selezioni DLSS standard.",
+         "setting.exposure.about": "Scostamento della luminosità in tempo reale in EV per l'immagine finita (da -2,0 a +2,0 EV). Funziona subito, senza riavviare.",
+         "setting.exposure.label": "Esposizione (EV)",
+         "setting.first_person.about": "La vista dagli occhi del personaggio, a piedi e in guida (il gioco la ha, ma nessun controllo la raggiunge). Anche F7 la attiva. Solo versione del gioco 1.0.2.1.",
+diff --git a/locales/pl.json b/locales/pl.json
+index 01a8d66706349921b7f1f913616918212fce7194..b8f5729f79e192068eafc315cdb15a215e4477cd 100644
+--- a/locales/pl.json
++++ b/locales/pl.json
+@@ -392,6 +392,8 @@
+         "setting.dlss_rr_shadow_denoiser.label": "DLSS RR odszumianie cieni",
+         "setting.dlss_rr_spec_mv.label": "DLSS RR ruch odbić",
+         "setting.dlss_sr_preset.label": "DLSS SR ustawienie modelu",
++        "setting.dlss_sr_fallback.label": "Preset awaryjny DLSS SR",
++        "setting.dlss_sr_fallback.about": "Używany, gdy Ray Reconstruction przełącza się na Super Resolution. Ten sam preset obowiązuje po wybraniu zwykłego DLSS.",
+         "setting.exposure.about": "Korekta jasności gotowego obrazu w EV na żywo (od -2,0 do +2,0 EV). Działa od razu, bez restartu.",
+         "setting.exposure.label": "Ekspozycja (EV)",
+         "setting.first_person.about": "Widok oczami postaci, pieszo i w pojeździe (gra go zawiera, ale żadne jej sterowanie go nie włącza). F7 również go przełącza. Tylko wersja gry 1.0.2.1.",
+diff --git a/locales/pt-BR.json b/locales/pt-BR.json
+index fe6872c8e062e7ff89eb767d2f59e517a051acbd..832ffa7ac5cda3356dbe457a9e77e1426663643c 100644
+--- a/locales/pt-BR.json
++++ b/locales/pt-BR.json
+@@ -392,6 +392,8 @@
+         "setting.dlss_rr_shadow_denoiser.label": "DLSS RR filtro de sombras",
+         "setting.dlss_rr_spec_mv.label": "DLSS RR movimento especular",
+         "setting.dlss_sr_preset.label": "DLSS SR predefinição",
++        "setting.dlss_sr_fallback.label": "Predefinição reserva do DLSS SR",
++        "setting.dlss_sr_fallback.about": "Usada quando o Ray Reconstruction recorre ao Super Resolution. Esta predefinição também é usada ao selecionar o DLSS padrão.",
+         "setting.exposure.about": "Deslocamento de brilho em tempo real em EV para a imagem final (-2,0 a +2,0 EV). Funciona imediatamente sem reiniciar.",
+         "setting.exposure.label": "Exposição (EV)",
+         "setting.first_person.about": "A visão dos olhos do personagem, a pé e dirigindo (o jogo tem essa vista, mas nenhum controle a alcança). F7 também alterna. Somente na build 1.0.2.1.",
+diff --git a/locales/ru.json b/locales/ru.json
+index 16650626a9ec8e40d4d9e54537aae5a7f15def12..97538b2bcbc414e41919ccc4613c697a7754a9ea 100644
+--- a/locales/ru.json
++++ b/locales/ru.json
+@@ -390,6 +390,8 @@
+     "setting.dlss_rr_shadow_denoiser.label": "DLSS RR шумоподавление теней",
+     "setting.dlss_rr_spec_mv.label": "DLSS RR движение отражений",
+     "setting.dlss_sr_preset.label": "DLSS SR предустановка",
++    "setting.dlss_sr_fallback.label": "Резервный пресет DLSS SR",
++    "setting.dlss_sr_fallback.about": "Используется, когда Ray Reconstruction переключается на Super Resolution. Этот же пресет применяется при выборе обычного DLSS.",
+     "setting.exposure.about": "Сдвиг яркости готового кадра в EV (от -2.0 до +2.0 EV). Работает сразу без перезапуска.",
+     "setting.exposure.label": "Экспозиция (EV)",
+     "setting.first_person.about": "Вид от первого лица пешком и в авто (встроен в игру, но без штатной кнопки). Также переключается по F7. Только билд 1.0.2.1.",
+diff --git a/locales/tr.json b/locales/tr.json
+index de4cb9d0cb457c4509730a974e17b854423ee3d5..a2a47cd02e2c75d3fc7bbe38e1247dc300e209a1 100644
+--- a/locales/tr.json
++++ b/locales/tr.json
+@@ -393,6 +393,8 @@
+         "setting.dlss_rr_shadow_denoiser.label": "DLSS RR gölge gürültü filtresi",
+         "setting.dlss_rr_spec_mv.label": "DLSS RR speküler hareket",
+         "setting.dlss_sr_preset.label": "DLSS SR model ön ayarı",
++        "setting.dlss_sr_fallback.label": "DLSS SR yedek ön ayarı",
++        "setting.dlss_sr_fallback.about": "Ray Reconstruction, Super Resolution’a geri döndüğünde kullanılır. Standart DLSS seçildiğinde de bu ön ayar kullanılır.",
+         "setting.exposure.about": "Son görüntü için canlı parlaklık EV sapması (-2,0 ile +2,0 EV). Yeniden başlatmadan çalışır.",
+         "setting.exposure.label": "Pozlama (EV)",
+         "setting.first_person.about": "Karakterin gözünden görünüm, yürürken ve sürerken (oyunda var ama hiçbir kontrol açmıyor). F7 de değiştirir. Yalnızca oyun sürümü 1.0.2.1.",
+diff --git a/locales/zh-CN.json b/locales/zh-CN.json
+index ff893d81adceb0ec5cee74c5d462af1e95e7ab49..dce2d3499425a0e461457a05c5755f4f6c78c989 100644
+--- a/locales/zh-CN.json
++++ b/locales/zh-CN.json
+@@ -396,6 +396,8 @@
+         "setting.dlss_rr_shadow_denoiser.label": "DLSS RR 阴影降噪",
+         "setting.dlss_rr_spec_mv.label": "DLSS RR 镜面反射运动",
+         "setting.dlss_sr_preset.label": "DLSS SR 模型预设",
++        "setting.dlss_sr_fallback.label": "DLSS SR 回退预设",
++        "setting.dlss_sr_fallback.about": "Ray Reconstruction 回退到 Super Resolution 时使用。选择普通 DLSS 时也使用此预设。",
+         "setting.exposure.about": "成品画面的实时亮度 EV 偏移（-2.0 到 +2.0 EV），无需重启立即生效。",
+         "setting.exposure.label": "曝光 (EV)",
+         "setting.first_person.about": "以角色视角观看，步行和驾驶时均可（游戏自带但没有按键可开启）。也可按 F7 切换。仅限游戏版本 1.0.2.1。",
+diff --git a/locales/zh-TW.json b/locales/zh-TW.json
+index 2a726c42fce0ce51f74bea99af182435e78bf2ad..e7f43a32ea81b3549f22cc0fd1d02bf8edbc83f2 100644
+--- a/locales/zh-TW.json
++++ b/locales/zh-TW.json
+@@ -395,6 +395,8 @@
+         "setting.dlss_rr_shadow_denoiser.label": "DLSS RR 陰影降噪",
+         "setting.dlss_rr_spec_mv.label": "DLSS RR 鏡面反射運動",
+         "setting.dlss_sr_preset.label": "DLSS SR 模型預設",
++        "setting.dlss_sr_fallback.label": "DLSS SR 後備預設",
++        "setting.dlss_sr_fallback.about": "Ray Reconstruction 回退至 Super Resolution 時使用。選擇一般 DLSS 時也會使用此預設。",
+         "setting.exposure.about": "成品畫面的即時亮度 EV 偏移（-2.0 到 +2.0 EV），無需重啟立即生效。",
+         "setting.exposure.label": "曝光 (EV)",
+         "setting.first_person.about": "以角色視角觀看，步行和駕駛時皆可（遊戲內建但沒有按鍵可開啟）。也可按 F7 切換。僅限遊戲版本 1.0.2.1。",
