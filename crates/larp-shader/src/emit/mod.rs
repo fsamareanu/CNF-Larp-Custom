@@ -194,7 +194,8 @@ pub fn loop_report() -> bool {
 /// does).
 pub fn shader_opt() -> u32 {
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()))
+    let global = *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()));
+    by_hash::opt_passes_of(by_hash::current_hash()).map_or(global, |allowed| global & allowed)
 }
 
 /// `LARP_SHADER_OPT`'s value; every pass when it is unset or
