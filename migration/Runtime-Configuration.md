@@ -74,3 +74,7 @@ The approved GreedTV92 wheelchair port adds no setting: it retains the existing 
 ## Canonical audio replacement (#1955)
 
 Fresh attempts use #1955 only, not #763 or #1143. Default FTZ/DAZ is enabled; `LARP_DENORMALS=keep` is the upstream comparison opt-out. Existing DILIH placement/denormal policy must be reconciled on replay rather than duplicating thread wrappers. No sample or installed launcher change; validate the combined accepted values and context teardown before deployment.
+
+## Pipeline wait policy (#1642/#1643)
+
+#1074 and #1049 are omitted from fresh builds. `LARP_PIPELINE_WAIT_MS` remains unchanged (sample 16 ms). `LARP_PIPELINE_WAIT_MULTI_DROP` remains supported by #1643, default off, and only permits repeated cross-frame drops for non-lasting mesh pipelines with a positive wait budget. The sample remains `0` unless explicitly changed; `1` opts in. Non-mesh and lasting pipelines retain later-frame blocking protection. Check the installed launcher separately for obsolete #1049 controls; do not modify it automatically.

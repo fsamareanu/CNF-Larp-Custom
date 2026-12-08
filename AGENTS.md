@@ -190,3 +190,5 @@ Resolve PowerShell relative paths through the current PowerShell filesystem loca
 - The combined rebuild entry point can run installed offline precompile. Use `-SkipPrecompile` to opt out and `-PrecompileJobs N` to set 1–64 workers. Standalone deployment and rollback leave caches alone. Keep `logs/precompile.log` and report offline precompile separately. Respect explicit `LARP_PIPELINE_CACHE_DIR` and the configured per-title cache.
 
 Fresh attempts must omit #3090 per user approval (author-abandoned GPU hold batching; reported gameplay hang in a follow-up build). Preserve the archived patch and historical pinned replay; do not classify the omission as upstream parity.
+
+Fresh builds omit #1074 and #1049 by user approval; apply #1642 then its direct dependent #1643. Preserve mesh-only opt-in multi-drop and historical archives. Integrate #2811 before #2843, merge the latter onto the already-integrated HEAD and verify `pipeline/manifest.rs` retains exactly one NVIDIA translation identity hash before and after the merge and final late batch. Never resolve this shared file by blanket ours/theirs. Native validation is mandatory.
