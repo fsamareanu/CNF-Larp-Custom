@@ -62,7 +62,7 @@ These are applied after upstream PR #521. Standalone commit SHAs are origin/prov
 
 ### Fork integration policy
 
-After merging the selected PRs, preserve the DLSS Ray Reconstruction port from RicerBoy/DropItLikeItsHot@5e7292bb73a159731933d811bf557787719bd534, then integrate these five selected fork commits in order:
+For historical attempts, apply the original RicerBoy Ray Reconstruction port before the five fork commits. For enhanced attempts, apply Rickestrickster Ray Reconstruction once after the complete selected stack. Keep these five fork commits in order:
 
 | Commit | Feature |
 | --- | --- |
@@ -453,3 +453,14 @@ See [Input-Backup.md](Input-Backup.md). Every fresh attempt requires its exact c
 ## Ordered shader correctness ports
 
 Retain #521 before #3096 (shadow atlas), then #2998 (fog reconstruction bounds). #2998 at `1205bba80484faaed037e4627dd40ec51ed4fafc` is a distinct shader fix and uses `patches/larpcity/larp/compat-PR2998/compat-PR2998-after-3096.patch`. Both original archives and the adapted port are indexed. Do not apply #2998 twice or replace the shadow rules. #2840 is a redundant warning about the defect fixed by #3096; it remains unselected. #2941 and #2890 are not selected or classified as duplicates. Neither retained fix adds runtime switches. Native replay and shader regression validation remain required.
+
+### Enhanced Ray Reconstruction inventory
+
+| Integration | Source revision | Application and dependencies |
+| --- | --- | --- |
+| Enhanced RR | [Rickestrickster commit](https://github.com/rickestrickster/larp/commit/fd57ece24c0cdc07cedf6851964406d573a682c2) | Full original source diff archived. Apply the reviewed modules and hooks after the frozen stack. Preserve #1558 camera validation, the #3157 NR/Streamline handoff and the independent NVIDIA shader identity. |
+| Historical RR | [RicerBoy commit](https://github.com/RicerBoy/DropItLikeItsHot/commit/5e7292bb73a159731933d811bf557787719bd534) | Superseded in the enhanced stack. Its archive and resolver remain available to pinned attempts that name it or predate the explicit RR pin. |
+
+The no-legacy replay exposed the exact #759 preimage difference: the GPU crate has neither of the historical module declarations. The reviewed FP16 merge accepts that alternate frozen preimage and preserves the same unrelated shader-lowering and cache-identity changes.
+
+[Runtime controls and rollback](Ray-Reconstruction.md)

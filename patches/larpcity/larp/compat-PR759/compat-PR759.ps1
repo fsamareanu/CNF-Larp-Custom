@@ -46,7 +46,9 @@ function Resolve-LarpNativeFp16Merge {
         Replace('82ccebe4316fc71b0b54198e9411d94ebb24a4a9','c1dcd7a6140321882db70c3bf52f17ec9b8d2544').
         Replace('b1473651ef21018048172404c57028c76a67385f','d41a8f86769ed62dfc01eaf043166d8328e394bf').
         Replace('6c070bf4e447b5a25c6d7809eb1c59fe50ce9a47','573f02133c73ed719ee871f96b169378f1a84314')
-    $isFrozenHalf = ($actual -join "`n") -ceq $frozenHalf
+    # The frozen baseline for the enhanced RR port omits only the legacy module declarations.
+    $withoutLegacyRr = $frozenHalf.Replace('4d7d0953c60407e6d636885d0c9d76b5cc754747','7581de3a6723bb2f71d109bb838d661cfb2004b8')
+    $isFrozenHalf = ($actual -join "`n") -cin @($frozenHalf, $withoutLegacyRr)
     $isCurrent = $isFrozenHalf -or ($actual -join "`n") -cin @($current,$extended)
     $isUpdated = $isCurrent -or ($actual -join "`n") -ceq (($exports + $updated) -join "`n")
     if (-not $isUpdated -and ($actual -join "`n") -cne $legacy) { return $false }

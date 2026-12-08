@@ -13,7 +13,11 @@ function Test-LarpCompatibilityPatchPath {
 function Get-LarpAuditInventory {
     param($Attempt)
     foreach ($pr in $Attempt.prs) { [ordered]@{ id = "upstream-pr-$($pr.number)"; number = $pr.number; repository = 'larpcity/larp'; head = $pr.commit } }
-    [ordered]@{ id = 'dlss-rr'; repository = 'RicerBoy/DropItLikeItsHot'; head = '5e7292bb73a159731933d811bf557787719bd534' }
+    if ($Attempt.dlss_rr -ceq 'fd57ece24c0cdc07cedf6851964406d573a682c2') {
+        [ordered]@{ id = 'dlss-rr'; repository = 'rickestrickster/larp'; head = $Attempt.dlss_rr }
+    } else {
+        [ordered]@{ id = 'dlss-rr'; repository = 'RicerBoy/DropItLikeItsHot'; head = '5e7292bb73a159731933d811bf557787719bd534' }
+    }
     foreach ($commit in ($Attempt.dilih + $Attempt.extra)) {
         [ordered]@{ id = "fork-$commit"; repository = 'RicerBoy/DropItLikeItsHot'; head = $commit }
     }
@@ -138,7 +142,7 @@ function New-LarpIntegrationAudit {
                 }
             }
         } elseif ($row.id -eq 'dlss-rr') {
-            # The RR port has its own adapted archive even if the original commit is absent locally.
+            # Historical RR had only an adapted archive locally. The enhanced port carries the exact source object.
             $paths = @(git apply --numstat (Join-Path $RepoRoot "patches/standalone/RicerBoy/DropItLikeItsHot/$($row.head).patch") |
                 ForEach-Object { ($_ -split "`t")[-1] })
             if ($LASTEXITCODE -ne 0) { throw 'Could not inspect the DLSS RR port archive.' }

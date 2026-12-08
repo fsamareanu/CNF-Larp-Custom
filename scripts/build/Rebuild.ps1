@@ -56,12 +56,12 @@ if (-not (Test-Path -LiteralPath (Join-Path $RepoRoot '.git'))) {
         throw "Tracked local modifications exist in $RepoRoot. Refusing to overwrite them."
     }
     $branch = Run-Git -C $RepoRoot branch --show-current
-    if ($branch -ne 'main') { throw "Expected main branch in $RepoRoot; found $branch." }
-    try { Run-Git -C $RepoRoot pull --ff-only origin main }
+    if ($branch -cnotin @('main', 'larp-rr')) { throw "Unexpected updater branch in $RepoRoot : $branch" }
+    try { Run-Git -C $RepoRoot pull --ff-only origin $branch }
     catch {
         $pullError = $_
         # A reachable remote with a rejected fast-forward is not an outage.
-        & git -C $RepoRoot ls-remote --exit-code origin refs/heads/main | Out-Null
+        & git -C $RepoRoot ls-remote --exit-code origin "refs/heads/$branch" | Out-Null
         if ($LASTEXITCODE -eq 0) { throw $pullError }
         if (Run-Git -C $RepoRoot status --porcelain --untracked-files=no) { throw $pullError }
         Write-Warning 'Custom remote unavailable; retaining the clean local updater and pinned inputs.'

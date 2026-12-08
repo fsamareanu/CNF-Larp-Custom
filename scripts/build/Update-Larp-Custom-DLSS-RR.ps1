@@ -7,7 +7,7 @@ Builds upstream LARP main with the custom PRs, the DLSS RR port, and five DropIt
 The checkout is separate from the stock updater. Each run fetches current
 upstream main and the listed PR heads, then merges the PRs in order. A merge
 conflict stops the update before installation. After the PRs, the updater
-applies patches/standalone/RicerBoy/DropItLikeItsHot/compat-5e7292bb73a159731933d811bf557787719bd534/compat-5e7292bb73a159731933d811bf557787719bd534.patch from the patch compatibility layer and then cherry-picks the
+applies the attempt-specific Ray Reconstruction port and cherry-picks the
 three pinned DropItLikeItsHot commits and two targeted source ports.
 The additional XMA audio patch is excluded. The ports preserve existing PR logic.
 Use -PatchOnly to stop after verifying and committing the full source stack.
@@ -105,7 +105,6 @@ $performancePrs = $historicalPerformancePrs + $newPerformancePrs
 . (Join-Path $RepoRoot 'scripts/resolver/ConflictHandlers.ps1')
 . (Join-Path $RepoRoot 'patches/standalone/RicerBoy/DropItLikeItsHot/compat-dae497b13d5ff054c4841e0941eb4e80e16d3aec/compat-dae497b13d5ff054c4841e0941eb4e80e16d3aec.ps1')
 . (Join-Path $RepoRoot 'patches/standalone/RicerBoy/DropItLikeItsHot/compat-f0fcc23866c091b89c2273b7b5a88497009fa0bf/compat-f0fcc23866c091b89c2273b7b5a88497009fa0bf.ps1')
-. (Join-Path $RepoRoot 'patches/standalone/RicerBoy/DropItLikeItsHot/compat-5e7292bb73a159731933d811bf557787719bd534/compat-5e7292bb73a159731933d811bf557787719bd534.ps1')
 . (Join-Path $RepoRoot 'patches/RicerBoy/DropItLikeItsHot/compat-PR205/compat-PR205.ps1')
 . (Join-Path $RepoRoot 'patches/larpcity/larp/compat-PR2811/compat-PR2811.ps1')
 . (Join-Path $RepoRoot 'patches/larpcity/larp/compat-PR2999/compat-PR2999.ps1')
@@ -1231,10 +1230,6 @@ if ($PatchOnly -and ($BuildOnly -or $RunTests)) {
 if ($AuditOnly -and ($BuildOnly -or $RunTests -or $PatchOnly -or $AuditReview)) { throw 'Run -AuditOnly before selecting build or review options.' }
 Enter-LarpBuildStage 'Run resolver regression fixtures'
 & (Join-Path $RepoRoot 'scripts/tests/Test-ConflictHandlers.ps1')
-$rrPatchPath = Join-Path $RepoRoot 'patches/standalone/RicerBoy/DropItLikeItsHot/compat-5e7292bb73a159731933d811bf557787719bd534/compat-5e7292bb73a159731933d811bf557787719bd534.patch'
-if (-not (Test-Path -LiteralPath $rrPatchPath -PathType Leaf)) {
-    throw "Missing DLSS Ray Reconstruction compatibility patch: $rrPatchPath"
-}
 
 foreach ($supportFile in @('patches/standalone/RicerBoy/DropItLikeItsHot/compat-f0fcc23866c091b89c2273b7b5a88497009fa0bf/compat-f0fcc23866c091b89c2273b7b5a88497009fa0bf-app.rs', 'patches/standalone/RicerBoy/DropItLikeItsHot/compat-f0fcc23866c091b89c2273b7b5a88497009fa0bf/compat-f0fcc23866c091b89c2273b7b5a88497009fa0bf-gpu.rs')) {
     if (-not (Test-Path -LiteralPath (Join-Path $RepoRoot $supportFile) -PathType Leaf)) {
@@ -1463,7 +1458,13 @@ try {
             }
         }
 
-        if (Test-LarpRetainIntegration 'dlss-rr' $audit $gitIdentity $RepoRoot) { Invoke-LarpRayReconstructionPort }
+        $enhancedRr = $attempt.dlss_rr -ceq 'fd57ece24c0cdc07cedf6851964406d573a682c2'
+        if (-not $enhancedRr -and (Test-LarpRetainIntegration 'dlss-rr' $audit $gitIdentity $RepoRoot)) {
+            $legacyRrDirectory = Join-Path $RepoRoot 'patches/standalone/RicerBoy/DropItLikeItsHot/compat-5e7292bb73a159731933d811bf557787719bd534'
+            $rrPatchPath = Join-Path $legacyRrDirectory 'compat-5e7292bb73a159731933d811bf557787719bd534.patch'
+            . (Join-Path $legacyRrDirectory 'compat-5e7292bb73a159731933d811bf557787719bd534.ps1')
+            Invoke-LarpRayReconstructionPort
+        }
 
         $pickOptions = $mergeOptions + @('-c', 'core.editor=true')
         foreach ($dilihCommit in $dilihCommits) {
@@ -1667,6 +1668,10 @@ fn submit(queue: &GuestObject, list: &GuestObject) {
         if ($attempt.extra -contains $weatherCommit) {
             & (Join-Path $RepoRoot 'patches/RicerBoy/DropItLikeItsHot/compat-PR209/compat-PR209.ps1') -RepoRoot $RepoRoot
         }
+        if ($enhancedRr -and (Test-LarpRetainIntegration 'dlss-rr' $audit $gitIdentity $RepoRoot)) {
+            Enter-LarpBuildStage 'Integrate Rickestrickster enhanced Ray Reconstruction'
+            & (Join-Path $RepoRoot 'patches/standalone/rickestrickster/larp/compat-fd57ece24c0cdc07cedf6851964406d573a682c2/compat-fd57ece24c0cdc07cedf6851964406d573a682c2.ps1') -GitIdentity $gitIdentity
+        }
         $commit = Invoke-Checked git @('rev-parse', 'HEAD')
         $shortCommit = $commit.Substring(0, 7)
         $sourceTree = (Invoke-Checked git @('rev-parse','HEAD^{tree}')).Trim()
@@ -1749,7 +1754,7 @@ fn submit(queue: &GuestObject, list: &GuestObject) {
             -UpstreamCommit $mainCommit -OriginalPrs $prNumbers -PerformancePrs $performancePrs `
             -DilihCommits $dilihCommits -Fork205Head $fork205Head -ExtraForkPrs $extraForkPrs `
             -ExtraForkCommits $extraForkCommits -Target $target -CargoArguments $releaseCargoArguments `
-            -BuiltExe $builtExe -BuiltShaders $builtShaders -AttemptId $attempt.id -Validation $validation -IntegrationAudit $audit `
+            -BuiltExe $builtExe -BuiltShaders $builtShaders -AttemptId $attempt.id -Validation $validation -IntegrationAudit $audit -DlssRr $attempt.dlss_rr `
             -Previous $previous -SummaryEvidence $summaryEvidence
     } finally {
         Pop-Location

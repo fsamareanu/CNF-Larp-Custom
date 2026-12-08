@@ -85,3 +85,5 @@ Weather #209 defaults on for the matching title hash; sample `LARP_WEATHER_FIX=1
 ## DLSS Neural Rendering setup
 
 Use the existing `bin/dlss` folder; see [DLSS-Neural-Rendering.md](DLSS-Neural-Rendering.md) for official input download, pinned toolchain, openNR build and SHA-256 verification. Do not replace SR, RR or FG DLLs. The sample enables NR, but no DLL is distributed and the runtime trust check remains enabled.
+
+For the enhanced branch’s F10 options, startup precedence and fallback behavior, see [Ray Reconstruction](Ray-Reconstruction.md).

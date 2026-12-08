@@ -135,7 +135,12 @@ $env:LARP_SLFG_CLIP_MATRICES = '1'     # #1558: Streamline FG uses title camera 
 $env:LARP_DLSS_NR = '1'                # #3157: enable DLSS neural rendering; RTX 4090 requires a verified local openNR DLL.
 $env:LARP_DLSS_NR_PATH = $env:LARP_DLSS_PATH # #3157: verified openNR nvngx_dlssnr.dll in bin\dlss; see docs/DLSS-Neural-Rendering.md.
 # $env:LARP_B8F3F797_REPLACE = 'auto'     # #1964: enable replacement on discrete NVIDIA Wave32; upstream recommended default.
-# $env:LARP_DLSS_RR_PRESET = 'default'   # Ray Reconstruction model: default, d, e or f.
+# $env:LARP_DLSS_RR_PRESET = 'f'       # Enhanced RR model (F by default). Select DLSS-RR in F10.
+# $env:LARP_DLSS_RR_HIT_DIST = '0'     # Troubleshoot by disabling hit-distance capture and dependent specular motion.
+# $env:LARP_DLSS_RR_SPEC_MV = '0'      # Disable analytic specular motion while keeping the hit-distance guide.
+# $env:LARP_DLSS_RR_GUIDE_FILTER = '0' # Disable depth-aware Toksvig normal and roughness filtering.
+# $env:LARP_DLSS_RR_ENV_BRDF = '0'     # Disable view-dependent environment BRDF correction.
+# $env:LARP_DLSS_RR_RT_BLEND = '1'    # Keep the stock temporal history. Lower values are experimental.
 $env:LARP_REFLEX_SLEEP = '0'          # Skip pre-tick Reflex sleep; may increase input latency.
 
 # #1012/#1013 painted HUD sections. Uncomment overrides as needed. F9 chooses panel size.

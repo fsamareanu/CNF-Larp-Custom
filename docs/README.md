@@ -24,7 +24,7 @@ Each rebuild fetches the current upstream main and selected PR heads. The genera
 
 1. Check out the latest fetched `larpcity/larp` main commit.
 2. Merge the original selected upstream PRs.
-3. Apply the archived DLSS Ray Reconstruction port.
+3. Apply the attempt’s Ray Reconstruction port in its recorded order. The enhanced port runs after the selected stack.
 4. Cherry-pick or adapt the selected DropItLikeItsHot commits and PR changes.
 5. Merge the additional upstream performance PRs.
 6. Build the Windows x64 release executable and replacement shaders, unless patch-only mode was requested.
@@ -295,3 +295,7 @@ This is a rolling integration of upstream HEAD and live PR heads, not a pinned s
 All underlying LARP development belongs to the [larpcity/larp](https://github.com/larpcity/larp) project and its contributors. Additional fixes and ports originate from [RicerBoy/DropItLikeItsHot](https://github.com/RicerBoy/DropItLikeItsHot) and its contributors. Credit also goes to the individual PR and commit authors linked above.
 
 CNF-Larp-Custom focuses on integration, compatibility, build automation and configuration. Upstream code and third-party components retain their respective licenses and notices. This project is unofficial and is not affiliated with Rockstar Games, NVIDIA or the upstream projects.
+
+### Enhanced Ray Reconstruction
+
+The `larp-rr` branch replaces the historical RicerBoy RR path with the reviewed Rickestrickster port. [Configuration, migration and rollback](Ray-Reconstruction.md).

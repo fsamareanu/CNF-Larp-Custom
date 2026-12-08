@@ -1,0 +1,1641 @@
+diff --git a/apps/larp/src/run.rs b/apps/larp/src/run.rs
+index 2d208217640150f72ad4405c7e1c6575f7961730..23de551bf81c275174b5f9023ae896ff2d95c1db 100644
+--- a/apps/larp/src/run.rs
++++ b/apps/larp/src/run.rs
+@@ -421,7 +421,7 @@ fn bvh_builder(image: &larp_loader::LoadedImage, hash: &str) -> Result<()> {
+     Ok(())
+ }
+ 
+-/// Unless `LARP_UPSCALER=off` (or `0`): the title's FidelityFX upscaler is answered
++/// When selected, the title's FidelityFX upscaler is answered
+ /// by DLSS, FSR or DittoSR (`larp_gpu::dlss`, `larp_gpu::fsr`): the four
+ /// FidelityFX imports go to the layer and the title's upscaler pick is
+ /// detoured to the FidelityFX path. Everything is checked first (the build's
+@@ -431,12 +431,6 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
+     use larp_hle::dlss;
+     const DLL: &str = "amd_fidelityfx_loader_xbox";
+     let mode = larp_game::hooks::hooks(hash).and_then(|h| h.upscaler_mode);
+-    if !dlss::wanted() {
+-        if let Some(mode) = mode {
+-            crate::hooks::upscaler_mode_pick_only(image.base(), &mode);
+-        }
+-        return Ok(());
+-    }
+     let not_used = |why: &str| {
+         println!("dlss           not used: {why}");
+         dlss::not_used(why);
+diff --git a/crates/larp-game/src/settings.rs b/crates/larp-game/src/settings.rs
+index 6ec7b24840acdd4ff510e2d92d5ebd4053d74764..2ab91a9f85240ae44d8ab3fb5bea9aeef5b4c4ef 100644
+--- a/crates/larp-game/src/settings.rs
++++ b/crates/larp-game/src/settings.rs
+@@ -39,6 +39,15 @@ pub enum Target {
+     /// What answers the title's upscaler (`larp_gpu::dlss`): 0 the
+     /// title's own, 1 DLSS, 2 FSR.
+     Upscaler,
++    DlssSrPreset,
++    DlssRrPreset,
++    DlssRrHit,
++    DlssRrSpecMv,
++    DlssRrGuideFilter,
++    DlssRrEnvBrdf,
++    DlssRrHistory,
++    DlssRrBlur,
++    DlssRrShadow,
+     /// The upscaled picture's sharpening (`larp_gpu::sharpen`): 0 off
+     /// to 1.
+     Sharpening,
+@@ -99,6 +108,15 @@ impl Target {
+             Target::Field { .. } | Target::OutputSize { .. } => None,
+             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
+             Target::UpscalerScale => Some("performance"),
++            Target::DlssSrPreset => Some("M"),
++            Target::DlssRrPreset => Some("F"),
++            Target::DlssRrHit => Some("on"),
++            Target::DlssRrSpecMv => Some("on"),
++            Target::DlssRrGuideFilter => Some("on"),
++            Target::DlssRrEnvBrdf => Some("on"),
++            Target::DlssRrHistory => Some("100%"),
++            Target::DlssRrBlur => Some("auto"),
++            Target::DlssRrShadow => Some("on"),
+             Target::Sharpening => Some("off"),
+             Target::Exposure => Some("0.0 EV"),
+             Target::HudPlacement => Some("centered"),
+@@ -136,6 +154,15 @@ impl Target {
+             Target::UpscalerScale
+             | Target::Reflex
+             | Target::Upscaler
++            | Target::DlssSrPreset
++            | Target::DlssRrPreset
++            | Target::DlssRrHit
++            | Target::DlssRrSpecMv
++            | Target::DlssRrGuideFilter
++            | Target::DlssRrEnvBrdf
++            | Target::DlssRrHistory
++            | Target::DlssRrBlur
++            | Target::DlssRrShadow
+             | Target::Sharpening
+             | Target::HudPlacement
+             | Target::HudScale
+@@ -379,12 +406,102 @@ pub const SETTINGS: &[Setting] = &[
+         key: "upscaler",
+         page: Page::Picture,
+         label: "Upscaler",
+-        about: "What upscales the picture: NVIDIA DLSS, AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1) or DittoSR (its folder dittosr beside larp.exe, or LARP_DITTOSR_PATH), in place of the title's own, which renders at two thirds of the output size (off).",
++        about: "What upscales the picture: NVIDIA DLSS, DLSS Ray Reconstruction (dlss-rr), AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1) or DittoSR (its folder dittosr beside larp.exe, or LARP_DITTOSR_PATH), in place of the title's own, which renders at two thirds of the output size (off).",
+         target: Target::Upscaler,
+-        choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0), c("dittosr", 3.0)],
++        choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0), c("dittosr", 3.0), c("dlss-rr", 4.0)],
+         when: When::Reset,
+         env: Some("LARP_UPSCALER"),
+     },
++    Setting {
++        key: "dlss_sr_preset",
++        page: Page::Picture,
++        label: "DLSS SR model preset",
++        about: "NGX Super Resolution model preset.",
++        target: Target::DlssSrPreset,
++        choices: &[c("ngx default", 0.0), c("A", 1.0), c("B", 2.0), c("C", 3.0), c("D", 4.0), c("E", 5.0), c("F", 6.0), c("G", 7.0), c("H", 8.0), c("I", 9.0), c("J", 10.0), c("K", 11.0), c("L", 12.0), c("M", 13.0), c("N", 14.0), c("O", 15.0)],
++        when: When::Now,
++        env: Some("LARP_DLSS_PRESET"),
++    },
++    Setting {
++        key: "dlss_rr_preset",
++        page: Page::Picture,
++        label: "DLSS RR model preset",
++        about: "NGX Ray Reconstruction model preset.",
++        target: Target::DlssRrPreset,
++        choices: &[c("ngx default", 0.0), c("D", 4.0), c("E", 5.0), c("F", 6.0)],
++        when: When::Now,
++        env: Some("LARP_DLSS_RR_PRESET"),
++    },
++    Setting {
++        key: "dlss_rr_hit_dist",
++        page: Page::Picture,
++        label: "RR specular hit distance",
++        about: "Snapshot the reflection hit-distance buffer for Ray Reconstruction.",
++        target: Target::DlssRrHit,
++        choices: &[c("off", 0.0), c("on", 1.0)],
++        when: When::Now,
++        env: Some("LARP_DLSS_RR_HIT_DIST"),
++    },
++    Setting {
++        key: "dlss_rr_spec_mv",
++        page: Page::Picture,
++        label: "RR analytic specular motion",
++        about: "Requires specular hit-distance capture.",
++        target: Target::DlssRrSpecMv,
++        choices: &[c("off", 0.0), c("on", 1.0)],
++        when: When::Now,
++        env: Some("LARP_DLSS_RR_SPEC_MV"),
++    },
++    Setting {
++        key: "dlss_rr_depth_filter",
++        page: Page::Picture,
++        label: "RR Toksvig guide filtering",
++        about: "Stabilize normal and roughness guides with a depth-aware filter.",
++        target: Target::DlssRrGuideFilter,
++        choices: &[c("off", 0.0), c("on", 1.0)],
++        when: When::Now,
++        env: Some("LARP_DLSS_RR_GUIDE_FILTER"),
++    },
++    Setting {
++        key: "dlss_rr_env_brdf",
++        page: Page::Picture,
++        label: "RR environment BRDF",
++        about: "Apply view-dependent specular guide correction.",
++        target: Target::DlssRrEnvBrdf,
++        choices: &[c("off", 0.0), c("on", 1.0)],
++        when: When::Now,
++        env: Some("LARP_DLSS_RR_ENV_BRDF"),
++    },
++    Setting {
++        key: "dlss_rr_rt_blend",
++        page: Page::Picture,
++        label: "RR reflection history",
++        about: "Experimental cap on the stock reflection temporal history.",
++        target: Target::DlssRrHistory,
++        choices: &[c("0%", 0.0), c("25%", 0.25), c("50%", 0.5), c("75%", 0.75), c("100%", 1.0)],
++        when: When::Now,
++        env: Some("LARP_DLSS_RR_RT_BLEND"),
++    },
++    Setting {
++        key: "dlss_rr_post_blur",
++        page: Page::Picture,
++        label: "RR reflection post-blur",
++        about: "Experimental. Default follows reflection history; on always keeps the stock blur.",
++        target: Target::DlssRrBlur,
++        choices: &[c("off", 0.0), c("on", 1.0)],
++        when: When::Now,
++        env: Some("LARP_DLSS_RR_POST_BLUR"),
++    },
++    Setting {
++        key: "dlss_rr_shadow_denoiser",
++        page: Page::Picture,
++        label: "RR shadow denoiser",
++        about: "Experimental. Off bypasses the stock spatial shadow filter only while RR is active.",
++        target: Target::DlssRrShadow,
++        choices: &[c("off", 0.0), c("on", 1.0)],
++        when: When::Now,
++        env: Some("LARP_DLSS_RR_SHADOW_DENOISER"),
++    },
+     Setting {
+         key: "upscaler_mode",
+         page: Page::Picture,
+diff --git a/crates/larp-gpu/src/dlss.rs b/crates/larp-gpu/src/dlss.rs
+index efb39862abcf1f49c1331c25da8ba0a18a42cfae..10eb2c802bcb3d8722468f388ddc1aea9efe1713 100644
+--- a/crates/larp-gpu/src/dlss.rs
++++ b/crates/larp-gpu/src/dlss.rs
+@@ -1,5 +1,5 @@
+ //! NVIDIA DLSS or AMD FSR in place of the title's FidelityFX upscaler
+-//! (on by default; `LARP_UPSCALER=off` leaves the title as it is).
++//! (on by default; `LARP_UPSCALER=off` starts on the title path).
+ //!
+ //! The title calls FidelityFX through four imports of
+ //! `amd_fidelityfx_loader_xbox.dll`; `apps/larp` puts [`create_context`],
+@@ -54,44 +54,16 @@ use windows::core::Interface;
+ 
+ use crate::object::This;
+ 
++#[path = "dlssrr/ngx.rs"]
++mod rr_ngx;
++
+ /// The title's upscaler is answered by DLSS or FSR where the host has one
+ /// (checked when the title loads; with neither, the title keeps its own).
+-/// `LARP_UPSCALER=off` (or `0`, its number) leaves the title's own, unhooked.
+-pub fn wanted() -> bool {
+-    static ON: OnceLock<bool> = OnceLock::new();
+-    *ON.get_or_init(|| wanted_for(std::env::var("LARP_UPSCALER").ok().as_deref()))
+-}
+-
+-/// [`wanted`] for the variable's value: every value but `off` or `0`, the
+-/// settings' off by its text or its number (`larp_hle::settings`).
+-fn wanted_for(value: Option<&str>) -> bool {
+-    value.is_none_or(|v| {
+-        let v = v.trim();
+-        !(v.eq_ignore_ascii_case("off") || v == "0")
+-    })
+-}
+-
+-#[cfg(test)]
+-mod wanted_tests {
+-    use super::wanted_for;
+-
+-    #[test]
+-    fn upscaler_off_by_text_or_number_is_unhooked() {
+-        assert!(wanted_for(None));
+-        for off in ["off", " OFF ", "0", " 0 "] {
+-            assert!(!wanted_for(Some(off)), "{off:?}");
+-        }
+-        for on in ["dlss", "fsr", "dittosr", "1", "2", "3", ""] {
+-            assert!(wanted_for(Some(on)), "{on:?}");
+-        }
+-    }
+-}
+-
+-/// The upscalers: the title's own (TAA2), DLSS, FSR.
+ pub const OWN: u32 = 0;
+ pub const DLSS: u32 = 1;
+ pub const FSR: u32 = 2;
+ pub const DITTO: u32 = 3;
++pub const DLSS_RR: u32 = 4;
+ /// Asked for: the default ([`ask_upscaler`]).
+ const DEFAULT: u32 = u32::MAX;
+ 
+@@ -106,8 +78,8 @@ static TAKEN: AtomicU64 = AtomicU64::new(NOT_TAKEN);
+ const NOT_TAKEN: u64 = u64::MAX;
+ const UPSCALER_SHIFT: u32 = 32;
+ 
+-/// Why DLSS and FSR, by their number less one, cannot answer in this run.
+-static MISSING: [OnceLock<String>; 3] = [const { OnceLock::new() }; 3];
++/// Why each external upscaler, indexed by its number less one, cannot answer.
++static MISSING: [OnceLock<String>; 4] = [const { OnceLock::new() }; 4];
+ 
+ /// The title's request for its frame reset (`g_frame_reset_request`, a
+ /// byte), as an address; 0 where the reset is not hooked, and what is asked
+@@ -132,6 +104,7 @@ fn ready(upscaler: u32) -> bool {
+         DLSS => NGX.get().is_some(),
+         FSR => crate::fsr::ready(crate::ffx::Library::Amd),
+         DITTO => crate::fsr::ready(crate::ffx::Library::Ditto),
++        DLSS_RR => NGX.get().is_some_and(|ngx| ngx.rr),
+         _ => true,
+     }
+ }
+@@ -141,6 +114,7 @@ fn name(upscaler: u32) -> &'static str {
+         DLSS => "DLSS",
+         FSR => "FSR",
+         DITTO => "DittoSR",
++        DLSS_RR => "DLSS Ray Reconstruction",
+         _ => "the title's own",
+     }
+ }
+@@ -157,6 +131,7 @@ fn asked_upscaler() -> u32 {
+     match ASKED_UPSCALER.load(Relaxed) {
+         DEFAULT => [DLSS, FSR].into_iter().find(|&u| ready(u)).unwrap_or(OWN),
+         u if ready(u) => u,
++        DLSS_RR if ready(DLSS) => DLSS,
+         _ => OWN,
+     }
+ }
+@@ -165,11 +140,11 @@ fn asked_for() -> u64 {
+     u64::from(ASKED_SCALE.load(Relaxed)) | u64::from(asked_upscaler()) << UPSCALER_SHIFT
+ }
+ 
+-/// Asks for an upscaler: [`OWN`], [`DLSS`] or [`FSR`]; `None` (or any other
++/// Asks for an upscaler: [`OWN`], [`DLSS`], [`FSR`] or [`DLSS_RR`]; `None` (or any other
+ /// number) for the default. From any thread, taken at the title's frame
+ /// reset (module comment).
+ pub fn ask_upscaler(which: Option<u32>) {
+-    let which = which.filter(|w| matches!(*w, OWN | DLSS | FSR | DITTO)).unwrap_or(DEFAULT);
++    let which = which.filter(|w| matches!(*w, OWN | DLSS | FSR | DITTO | DLSS_RR)).unwrap_or(DEFAULT);
+     ASKED_UPSCALER.store(which, Relaxed);
+ }
+ 
+@@ -181,6 +156,8 @@ pub fn missing(upscaler: u32, why: &str) {
+     }
+ }
+ 
++pub fn rr_selected() -> bool { ASKED_UPSCALER.load(Relaxed) == DLSS_RR }
++
+ /// Asks for a render size of `scale` of the output size (to the title's
+ /// grid: [`render_size`]); from any thread, taken at the title's frame
+ /// reset.
+@@ -219,9 +196,10 @@ pub fn status() -> String {
+     }
+     let mut said = Vec::new();
+     let asked = ASKED_UPSCALER.load(Relaxed);
+-    if matches!(asked, DLSS | FSR | DITTO) && !ready(asked) {
++    if matches!(asked, DLSS | FSR | DITTO | DLSS_RR) && !ready(asked) {
+         let why = MISSING[asked as usize - 1]
+             .get()
++            .or_else(|| if asked == DLSS_RR { MISSING[0].get() } else { None })
+             .map(String::as_str)
+             .unwrap_or_else(|| larp_core::i18n::text("status.not_readied"));
+         said.push(larp_core::i18n::format("status.upscaler_missing", &[&name(asked), &why]));
+@@ -241,6 +219,10 @@ pub fn status() -> String {
+                 Some(v) => larp_core::i18n::format("status.fsr_version_answers", &[&v]),
+                 None => larp_core::i18n::text("status.fsr_answers").to_owned(),
+             }),
++            DLSS_RR => said.push(match RR_FELL_BACK.lock().unwrap_or_else(|e| e.into_inner()).as_deref() {
++                Some(why) => format!("DLSS Super Resolution in place of Ray Reconstruction: {why}."),
++                None => "DLSS Ray Reconstruction answers.".to_owned(),
++            }),
+             _ => {}
+         },
+     }
+@@ -295,6 +277,7 @@ pub fn resetting() {
+     crate::slotfree::frame_reset();
+     let asked = asked_for();
+     let was = TAKEN.swap(asked, Relaxed);
++    if was != asked { crate::dlssrr::capture::watch(false); }
+     if was != asked {
+         tracing::info!(
+             upscaler = name(upscaler_of(asked)),
+@@ -307,7 +290,7 @@ pub fn resetting() {
+ /// DLSS or FSR answers in place of the title's own upscaler (for the
+ /// detour of its pick): the layer answers the title's FidelityFX path.
+ pub fn answers() -> bool {
+-    wanted() && NOT_USED.get().is_none() && upscaler_of(taken()) != OWN
++    NOT_USED.get().is_none() && upscaler_of(taken()) != OWN
+ }
+ 
+ /// The render size on the path DLSS or FSR answers for an output of `width` x
+@@ -343,6 +326,8 @@ const FFX_AUTO_EXPOSURE: u32 = 1 << 5;
+ const NGX_VERSION_API: u32 = 0x15;
+ const NGX_ENGINE_CUSTOM: i32 = 0;
+ const NGX_FEATURE_SUPER_SAMPLING: i32 = 1;
++/// `NVSDK_NGX_Feature_RayReconstruction`.
++const NGX_FEATURE_RAY_RECONSTRUCTION: i32 = 13;
+ const DLSS_IS_HDR: i32 = 1 << 0;
+ const DLSS_MV_LOW_RES: i32 = 1 << 1;
+ const DLSS_MV_JITTERED: i32 = 1 << 2;
+@@ -729,6 +714,10 @@ pub(crate) struct Ngx {
+     pub(crate) layout: Layout,
+     preset: u32,
+     negate_jitter: bool,
++    /// Ray reconstruction is there (the capability parameters say so), and
++    /// its preset (`LARP_DLSS_RR_PRESET`).
++    rr: bool,
++    rr_preset: u32,
+ }
+ 
+ // SAFETY: function pointers into the core, and plain values.
+@@ -915,7 +904,7 @@ fn preset() -> u32 {
+ /// `LARP_DLSS_PRESET`'s value as NGX's preset number: `A`..`O` are 1..15,
+ /// and a number is taken as it is if NGX has it (0, its default, to 15).
+ /// Unset or blank is M; anything else is the trimmed value, refused.
+-fn parse_preset(value: Option<&str>) -> Result<u32, &str> {
++pub fn parse_preset(value: Option<&str>) -> Result<u32, &str> {
+     let v = value.unwrap_or("").trim();
+     if v.is_empty() {
+         return Ok(PRESET_M);
+@@ -930,6 +919,19 @@ fn parse_preset(value: Option<&str>) -> Result<u32, &str> {
+     }
+ }
+ 
++/// `LARP_DLSS_RR_PRESET`: ray reconstruction's model (`default`, `d`, `e`,
++/// `f`; `NVSDK_NGX_RayReconstruction_Hint_Render_Preset`: A to C are gone,
++/// G on revert to the default).
++pub fn rr_preset(name: &str) -> Option<u32> {
++    Some(match name.trim().to_ascii_lowercase().as_str() {
++        "" | "default" | "0" => 0,
++        "d" | "4" => 4,
++        "e" | "5" => 5,
++        "f" | "6" => 6,
++        _ => return None,
++    })
++}
++
+ fn preset_name(preset: u32) -> String {
+     match preset {
+         1..=15 => char::from(b'A' + (preset - 1) as u8).to_string(),
+@@ -1032,6 +1034,7 @@ pub fn prepare() -> Result<String, String> {
+     let available = map.get_i32(c"SuperSampling.Available");
+     let old_driver = map.get_i32(c"SuperSampling.NeedsUpdatedDriver");
+     let init_result = map.get_i32(c"SuperSampling.FeatureInitResult");
++    let (rr_why, rr_preset) = rr_ngx::capability(&map);
+     // SAFETY: a map from `get_capability`, which the caller destroys.
+     unsafe { destroy(caps) };
+     if old_driver.is_some_and(|v| v != 0) {
+@@ -1057,13 +1060,19 @@ pub fn prepare() -> Result<String, String> {
+         layout,
+         preset,
+         negate_jitter,
++        rr: rr_why.is_none(),
++        rr_preset,
+     });
+     Ok(format!(
+-        "NGX core {core}, model folder {}, preset {}, parameter maps with {}{}",
++        "NGX core {core}, model folder {}, preset {}, parameter maps with {}{}; {}",
+         model.as_deref().unwrap_or("none (the program's own)"),
+         preset_name(preset),
+         layout.name,
+-        if negate_jitter { ", jitter negated (LARP_DLSS_JITTER=negate)" } else { "" }
++        if negate_jitter { ", jitter negated (LARP_DLSS_JITTER=negate)" } else { "" },
++        match &rr_why {
++            None => format!("Ray Reconstruction available (dlss-rr; preset {})", if rr_preset == 0 { "default".to_owned() } else { preset_name(rr_preset) }),
++            Some(why) => why.clone(),
++        }
+     ))
+ }
+ 
+@@ -1096,6 +1105,11 @@ struct Feature {
+     /// Made to find the exposure itself (the context's flag, or a dispatch
+     /// without an exposure texture).
+     auto_exposure: bool,
++    /// Ray reconstruction's (else Super Resolution's), and the camera its
++    /// map points at (world to view, view to clip), kept while it lives.
++    rr: bool,
++    preset: u32,
++    camera: Mutex<[[[f32; 4]; 4]; 2]>,
+ }
+ 
+ /// Only the dispatch following a successful evaluation can reproject from
+@@ -1152,9 +1166,14 @@ struct Context {
+     /// What the last feature that could not be made was asked for (render
+     /// and output size, auto exposure): not tried again as long as the
+     /// title asks the same.
+-    refused: Mutex<Option<([u32; 2], [u32; 2], bool)>>,
++    refused: Mutex<Option<([u32; 2], [u32; 2], bool, bool, u32)>>,
++    rr_feature: Mutex<Option<Arc<Feature>>>,
++    rejected_rr_preset: AtomicU32,
+     /// Made for FSR: the runtime's side ([`crate::fsr`]); none, for DLSS.
+     fsr: Option<crate::fsr::Context>,
++    /// Made for DLSS Ray Reconstruction: Super Resolution stands in for
++    /// frames without guides or camera.
++    rr: bool,
+ }
+ 
+ /// Since the start: features made and released, the detour's answers that
+@@ -1283,8 +1302,15 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
+         feature: Mutex::new(None),
+         dispatches: AtomicU64::new(0),
+         refused: Mutex::new(None),
++        rr_feature: Mutex::new(None),
++        rejected_rr_preset: AtomicU32::new(u32::MAX),
+         fsr,
++        rr: upscaler == DLSS_RR,
+     };
++    // The G-buffer is watched, and the guide decode pass made, only for ray
++    // reconstruction.
++    crate::dlssrr::capture::watch(ctx.rr);
++    if ctx.rr { rr_fell_back(Some("waiting for the first successful evaluation")); }
+     tracing::info!(
+         upscaler = name(upscaler),
+         flags = format_args!("{:#x}", ctx.flags),
+@@ -1448,6 +1474,8 @@ fn make_feature(
+     render: [u32; 2],
+     output: [u32; 2],
+     auto_exposure: bool,
++    rr: bool,
++    preset: u32,
+ ) -> Option<Feature> {
+     let _zone = larp_tracy::zone!("upscaler: make the feature");
+     let mut params = std::ptr::null_mut();
+@@ -1485,15 +1513,17 @@ fn make_feature(
+     map.set_i32(c"DLSS.Feature.Create.Flags", flags);
+     map.set_i32(c"DLSS.Enable.Output.Subrects", 0);
+     map.set_i32(c"FreeMemOnReleaseFeature", 1);
+-    for hint in [
+-        c"DLSS.Hint.Render.Preset.DLAA",
+-        c"DLSS.Hint.Render.Preset.Quality",
+-        c"DLSS.Hint.Render.Preset.Balanced",
+-        c"DLSS.Hint.Render.Preset.Performance",
+-        c"DLSS.Hint.Render.Preset.UltraPerformance",
+-        c"DLSS.Hint.Render.Preset.UltraQuality",
+-    ] {
+-        map.set_u32(hint, ngx.preset);
++    if rr {
++        rr_ngx::create_parameters(&map, preset);
++    } else {
++        for hint in [
++            c"DLSS.Hint.Render.Preset.DLAA",
++            c"DLSS.Hint.Render.Preset.Quality",
++            c"DLSS.Hint.Render.Preset.Balanced",
++            c"DLSS.Hint.Render.Preset.Performance",
++            c"DLSS.Hint.Render.Preset.UltraPerformance",
++            c"DLSS.Hint.Render.Preset.UltraQuality",
++        ] { map.set_u32(hint, preset); }
+     }
+     let mut handle = std::ptr::null_mut();
+     // (What the feature takes of the card is in no pool of the account:
+@@ -1505,7 +1535,8 @@ fn make_feature(
+     };
+     memory("right before the DLSS feature is made");
+     // SAFETY: an open host list, a map of the core's and its out pointer.
+-    let result = unsafe { (ngx.create)(list, NGX_FEATURE_SUPER_SAMPLING, params, &mut handle) };
++    let feature = if rr { NGX_FEATURE_RAY_RECONSTRUCTION } else { NGX_FEATURE_SUPER_SAMPLING };
++    let result = unsafe { (ngx.create)(list, feature, params, &mut handle) };
+     memory("right after the DLSS feature is made");
+     if !succeeded(result) || handle.is_null() {
+         // SAFETY: a map from `allocate`.
+@@ -1518,8 +1549,9 @@ fn make_feature(
+         render = format_args!("{}x{}", render[0], render[1]),
+         output = format_args!("{}x{}", output[0], output[1]),
+         perf_quality = quality,
+-        preset = preset_name(ngx.preset),
++        preset = preset_name(preset),
+         flags = format_args!("{flags:#x}"),
++        ray_reconstruction = rr,
+         "DLSS: feature made"
+     );
+     Some(Feature {
+@@ -1529,6 +1561,9 @@ fn make_feature(
+         render,
+         output,
+         auto_exposure,
++        rr,
++        preset,
++        camera: Mutex::new([[[0.0; 4]; 4]; 2]),
+     })
+ }
+ 
+@@ -1758,13 +1793,20 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
+         frame_ms,
+     );
+     if let Some(fsr) = &ctx.fsr {
+-        return crate::fsr::dispatch(fsr, ctx.flags, desc, title_list);
++        return if crate::dlssrr::denoise::stock_input() {
++            crate::fsr::dispatch(fsr, ctx.flags, desc, title_list)
++        } else {
++            FFX_ERROR
++        };
+     }
+     let Some(ngx) = NGX.get() else { return FFX_ERROR };
+     let dispatch = ctx.dispatches.fetch_add(1, Relaxed).wrapping_add(1);
+     let mut code = FFX_ERROR;
+     let mut ran = false;
+     let (title_depth, title_vectors) = (depth, vectors);
++    let planes: [f32; 2] = [read(desc, 0x19C), read(desc, 0x1A0)];
++    let fov: f32 = read(desc, 0x1A4);
++    let depth_inverted = ctx.flags & FFX_DEPTH_INVERTED != 0;
+     crate::list::with_state(title_list, |list, state| {
+         ran = true;
+         let found = (input(list, color), input(list, depth), input(list, vectors), output(list, out));
+@@ -1789,12 +1831,42 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
+         }
+         let raw = list.list.as_raw();
+         let wanted_render = [ctx.max_render[0].max(render[0]), ctx.max_render[1].max(render[1])];
++        // Ray reconstruction where its guides and the title's camera are
++        // there, else Super Resolution. A change of kind is a feature made
++        // anew: its history starts over (the camera came or went).
++        let requested_rr_preset = crate::dlssrr::config::preset(true, ngx.rr_preset);
++        let rejected = ctx.rejected_rr_preset.load(Relaxed) == requested_rr_preset;
++        let rr_camera = (ctx.rr && !rejected)
++            .then(|| crate::dlssfg::current_view_frame(planes, fov, depth_inverted))
++            .flatten();
++        let guides = rr_camera.as_ref().and_then(|camera| crate::dlssrr::unpack(
++            list, state, title_vectors, title_depth, render, scale, reset, camera,
++        ));
++        if ctx.rr && guides.is_none() && !rejected {
++            rr_fell_back(Some("missing validated camera, matching G-buffer, or guide resources"));
++        }
++        let rr = guides.is_some();
++        if !rr {
++            if ctx.rr {
++                crate::dlssrr::denoise::evaluated(false);
++                crate::dlssrr::clear_view_history();
++            }
++            if !crate::dlssrr::denoise::stock_input() {
++                // The dispatcher must not send bypassed denoiser output to SR.
++                // Report this failed dispatch and restore stock passes next frame.
++                rr_fell_back(Some("guide loss after denoiser override; restoring stock passes"));
++                tracing::warn!(dispatch, "DLSS-RR: failed dispatch deliberately left unprocessed instead of falling back with altered title denoisers");
++                return;
++            }
++        }
++        let preset = if rr { requested_rr_preset } else { crate::dlssrr::config::preset(false, ngx.preset) };
+         // The feature for these sizes, made on this list if it is not yet.
+         // NGX's creation records into the list (`make_feature`), failed or
+         // not: the list's state is NGX's from then on.
+         let mut made_here = false;
+         let (feature, old) = {
+-            let mut slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
++            let bank = if rr { &ctx.rr_feature } else { &ctx.feature };
++            let mut slot = bank.lock().unwrap_or_else(|e| e.into_inner());
+             // With no exposure texture the feature finds the exposure.
+             let auto_exposure = ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none();
+             let fits = slot.as_ref().is_some_and(|f| {
+@@ -1802,8 +1874,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
+                     && render[0] <= f.render[0]
+                     && render[1] <= f.render[1]
+                     && (f.auto_exposure || !auto_exposure)
++                    && f.rr == rr
++                    && f.preset == preset
+             });
+-            let asked = (wanted_render, upscale, auto_exposure);
++            let asked = (wanted_render, upscale, auto_exposure, rr, preset);
+             let mut refused = ctx.refused.lock().unwrap_or_else(|e| e.into_inner());
+             if fits {
+                 (slot.clone(), None)
+@@ -1814,7 +1888,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
+                 crate::cardzones::own(list, CARD_UPSCALING);
+                 let made = {
+                     let _held = lock();
+-                    make_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure)
++                    make_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure, rr, preset)
+                 };
+                 *refused = made.is_none().then_some(asked);
+                 let feature = made.map(Arc::new);
+@@ -1825,7 +1899,13 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
+         // The context's share of a feature replaced goes outside the lock.
+         drop(old);
+         let Some(feature) = feature else {
+-            if made_here {
++            if rr {
++                // Super Resolution from the next frame on, not no picture.
++                crate::dlssrr::denoise::evaluated(false);
++            ctx.rejected_rr_preset.store(preset, Relaxed);
++                rr_fell_back(Some("its feature could not be made"));
++            }
++            if made_here || rr {
+                 // A failed creation may have set heaps, a root signature or
+                 // a pipeline of NGX's: the title's next draw sets its own.
+                 state.after_foreign(list);
+@@ -1834,7 +1914,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
+             return;
+         };
+         crate::cardzones::own(list, "layer: upscaler (DLSS)");
+-        let reactive_on = bias_mask_on();
++        let reactive_on = !rr && bias_mask_on();
+         let bias_move = plan_reactive_transition(
+             reactive_on,
+             !reactive.is_null() && crate::resource::host_side(reactive).is_some(),
+@@ -1862,6 +1942,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
+                 if reactive_on {
+                     map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", bias_mask.unwrap_or(std::ptr::null_mut()));
+                 }
++                if let (Some(outputs), Some(camera)) = (&guides, &rr_camera) {
++                    rr_ngx::guide_parameters(&map, &feature, outputs, camera);
++                }
+                 map.set_resource(c"Color", color);
+                 map.set_resource(c"Output", out);
+                 map.set_resource(c"Depth", depth);
+@@ -1893,6 +1976,16 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
+         list.hold(Box::new(feature));
+         if succeeded(result) {
+             EVALUATED.fetch_add(1, Relaxed);
++            if rr {
++                crate::dlssrr::denoise::evaluated(true);
++                RECONSTRUCTED.fetch_add(1, Relaxed);
++                rr_fell_back(None);
++                crate::dlssrr::log_guides(preset);
++                static SAID: AtomicBool = AtomicBool::new(false);
++                if !SAID.swap(true, Relaxed) {
++                    tracing::info!("DLSS Ray Reconstruction: first successful NGX evaluation");
++                }
++            }
+             RESETS.fetch_add(u64::from(reset), Relaxed);
+             code = FFX_OK;
+             crate::sharpen::record(list, state, out, ctx.flags & FFX_HDR != 0);
+@@ -1909,13 +2002,17 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
+                     vectors_scale: scale,
+                     jitter,
+                     reset,
+-                    planes: [read(desc, 0x19C), read(desc, 0x1A0)],
+-                    fov: read(desc, 0x1A4),
+-                    depth_inverted: ctx.flags & FFX_DEPTH_INVERTED != 0,
++                    planes,
++                    fov,
++                    depth_inverted,
+                     vectors_jittered: ctx.flags & FFX_MV_JITTERED != 0,
+                     vectors_at_output: ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0,
+                 },
+             );
++        } else if rr {
++            crate::dlssrr::denoise::evaluated(false);
++            ctx.rejected_rr_preset.store(preset, Relaxed);
++            rr_fell_back(Some("an evaluation failed"));
+         } else {
+             once_failed("evaluating", result);
+         }
+@@ -1938,10 +2035,31 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
+ #[cfg(test)]
+ mod tests {
+     use super::{
+-        FFX_LEGACY_STATE_MAP, FfxLegacyState, History, bias_mask_on_from, ffx_legacy_state,
++        FFX_LEGACY_STATE_MAP, FfxLegacyState, History, LAYOUTS, bias_mask_on_from, ffx_legacy_state, rr_preset,
+         parse_negate_jitter, parse_preset, plan_reactive_transition, with_reactive_transition,
+     };
+ 
++    #[test]
++    fn rr_presets_follow_the_header() {
++        assert_eq!(rr_preset("default"), Some(0));
++        assert_eq!(rr_preset(""), Some(0));
++        assert_eq!(rr_preset("D"), Some(4));
++        assert_eq!(rr_preset(" f "), Some(6));
++        // A to C are gone, G on revert to the default: refused.
++        assert_eq!(rr_preset("a"), None);
++        assert_eq!(rr_preset("g"), None);
++    }
++
++    #[test]
++    fn the_pointer_overload_is_last_declared() {
++        // `nvsdk_ngx_params.h` declares Set for u64, f32, f64, u32, i32,
++        // D3D11, D3D12, void*: the pointer's slot is the last in declared
++        // order and the first in reverse.
++        let [reverse, declared] = LAYOUTS;
++        assert_eq!((reverse.set_pointer, reverse.set_d3d12, reverse.set_i32), (0, 1, 3));
++        assert_eq!((declared.set_pointer, declared.set_d3d12, declared.set_i32), (7, 6, 4));
++    }
++
+     const NGX_SUCCESS: u32 = 1;
+     const NGX_FAIL: u32 = 0xBAD0_0000;
+ 
+@@ -2137,6 +2255,24 @@ mod tests {
+     }
+ }
+ 
++/// Why the last dispatch of a ray reconstruction context went to Super
++/// Resolution (`None`: it did not), for [`status`].
++static RR_FELL_BACK: Mutex<Option<&'static str>> = Mutex::new(None);
++/// Since the last report: evaluations by ray reconstruction.
++static RECONSTRUCTED: AtomicU64 = AtomicU64::new(0);
++
++/// Notes why this dispatch is not ray reconstruction's; a line when that
++/// changes.
++fn rr_fell_back(why: Option<&'static str>) {
++    let was = std::mem::replace(&mut *RR_FELL_BACK.lock().unwrap_or_else(|e| e.into_inner()), why);
++    if was != why {
++        match why {
++            Some(why) => tracing::info!("DLSS Ray Reconstruction: Super Resolution in its place ({why})"),
++            None => tracing::info!("DLSS Ray Reconstruction: it does the upscaling"),
++        }
++    }
++}
++
+ /// The report's line (diagnostics builds): what was counted since the last.
+ #[cfg(feature = "diagnostics")]
+ pub(crate) fn report(frames: f64) {
+@@ -2151,12 +2287,13 @@ pub(crate) fn report(frames: f64) {
+     let pre = pre.map_or("none".to_owned(), |(p, bad)| format!("{}..{}, {bad} not finite", p[0], p[1]));
+     let fsr = crate::fsr::report(frames);
+     tracing::debug!(
+-        "  upscaler (LARP_UPSCALER) per frame: DLSS {:.2} evaluated, {:.2} failed, {:.2} resets, {:.2} dispatches \
++        "  upscaler (LARP_UPSCALER) per frame: DLSS {:.2} evaluated ({:.2} by Ray Reconstruction), {:.2} failed, {:.2} resets, {:.2} dispatches \
+          with nothing recorded (no host list or resource), {:.2} without an exposure texture; {fsr}; queries {:.2} \
+          phase counts, {:.2} jitters, {:.2} memory, {:.2} other; jitter passed {jitter}; pre-exposure passed {pre}; \
+          last render {}x{}, output {}x{}; since the start {} DLSS features made, {} released, {} mode picks answered \
+          with FidelityFX",
+         per(&EVALUATED),
++        per(&RECONSTRUCTED),
+         per(&FAILED),
+         per(&RESETS),
+         per(&SKIPPED),
+diff --git a/crates/larp-gpu/src/dlssfg.rs b/crates/larp-gpu/src/dlssfg.rs
+index 24f34cd079420c9c049538fc198575e3c2547544..fdd14fa13ff000ce947d21b6c92f7dddfdd338b6 100644
+--- a/crates/larp-gpu/src/dlssfg.rs
++++ b/crates/larp-gpu/src/dlssfg.rs
+@@ -1075,6 +1075,32 @@ fn a_discarded_recording_has_no_inputs_when_its_list_is_reused() {
+     assert_eq!(take_pending(&mut pending, 2), Some("another list"));
+ }
+ 
++/// The current frame's camera frame (`WorldToView`, `ViewToClip`, and view-ray
++/// basis) for DLSS-RR, derived from the title's live camera record.
++pub(crate) fn current_view_frame(
++    planes: [f32; 2],
++    fov: f32,
++    depth_inverted: bool,
++) -> Option<crate::dlssrr::CameraFrame> {
++    let camera = CAMERA_SOURCE.get()?()?;
++    let view = View::of(&camera, planes, fov, depth_inverted)?;
++    Some(crate::dlssrr::CameraFrame {
++        world_to_view: single(&view.from_world),
++        view_to_clip: single(&view.to_clip),
++        cam_right: [view.to_world[0][0] as f32, view.to_world[0][1] as f32, view.to_world[0][2] as f32],
++        cam_up: [view.to_world[1][0] as f32, view.to_world[1][1] as f32, view.to_world[1][2] as f32],
++        cam_back: [view.to_world[2][0] as f32, view.to_world[2][1] as f32, view.to_world[2][2] as f32],
++        inv_sx: view.from_clip[0][0] as f32,
++        inv_sy: view.from_clip[1][1] as f32,
++        near: view.near,
++        far: view.far,
++        depth_inverted,
++        cam_pos: [view.to_world[3][0], view.to_world[3][1], view.to_world[3][2]],
++        from_world_f64: view.from_world,
++        to_clip_f64: view.to_clip,
++    })
++}
++
+ type M4 = [[f64; 4]; 4];
+ 
+ fn mul(a: &M4, b: &M4) -> M4 {
+@@ -1112,7 +1138,7 @@ impl View {
+     /// From the title's camera, if it is one: finite, its axes of length
+     /// one and at right angles, and its projection the one the dispatch
+     /// names.
+-    fn of(camera: &Camera, inputs: &Inputs) -> Option<View> {
++    fn of(camera: &Camera, planes: [f32; 2], fov_given: f32, depth_inverted: bool) -> Option<View> {
+         let m = camera.matrix;
+         let axis = |i: usize| [f64::from(m[i][0]), f64::from(m[i][1]), f64::from(m[i][2])];
+         let (right, up, back, at) = (axis(0), axis(1), axis(2), axis(3));
+@@ -1135,9 +1161,9 @@ impl View {
+             return None;
+         }
+         // The dispatch's planes and field of view come from this record.
+-        let (least, most) = (f64::from(inputs.planes[0].min(inputs.planes[1])), f64::from(inputs.planes[0].max(inputs.planes[1])));
++        let (least, most) = (f64::from(planes[0].min(planes[1])), f64::from(planes[0].max(planes[1])));
+         let close = |a: f64, b: f64| (a - b).abs() <= 1e-3 * a.abs().max(b.abs());
+-        if !(close(near, least) && close(far, most) && close(fov, f64::from(inputs.fov))) {
++        if !(close(near, least) && close(far, most) && close(fov, f64::from(fov_given))) {
+             return None;
+         }
+         let to_world = [
+@@ -1156,7 +1182,7 @@ impl View {
+         // The camera looks down its negative third axis; depth runs from 0
+         // at the near plane to 1 at the far one, or the other way round.
+         let (sx, sy) = (1.0 / ((fov / 2.0).tan() * aspect), 1.0 / (fov / 2.0).tan());
+-        let (a, b) = if inputs.depth_inverted {
++        let (a, b) = if depth_inverted {
+             (near / (far - near), near * far / (far - near))
+         } else {
+             (far / (near - far), near * far / (near - far))
+@@ -2182,7 +2208,7 @@ pub(crate) fn present(
+         return aside(p, &STEPPED_ASIDE);
+     }
+     let Some(inputs) = inputs else { return aside(p, &NO_INPUTS) };
+-    let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
++    let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, inputs.planes, inputs.fov, inputs.depth_inverted)) else {
+         static SAID: AtomicBool = AtomicBool::new(false);
+         if !SAID.swap(true, Relaxed) {
+             tracing::warn!(
+@@ -2921,7 +2947,7 @@ pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
+         return None;
+     };
+     let clip_views = if use_clip_matrices() {
+-        let recorded = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs));
++        let recorded = inputs.camera.as_ref().and_then(|camera| View::of(camera, inputs.planes, inputs.fov, inputs.depth_inverted));
+         let mut earlier_slot = held(&SL_EARLIER);
+         if let Some(view) = recorded {
+             let earlier = if inputs.reset { view } else { earlier_slot.unwrap_or(view) };
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index f76c37b6ccd8607d59d55e297f4fe9ff3bf30cca..bc5042497051904ffba4fae6ab09e9eb4d2818e5 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -2723,6 +2723,10 @@ impl State {
+         self.targets.clear();
+         let mut rtvs = std::mem::take(&mut self.scratch.rtvs);
+         rtvs.clear();
++        // DLSS Ray Reconstruction's G-buffer (`crate::dlssrr::capture`): the colour
++        // formats with depth's (0: none) and the title's targets by slot.
++        let watch_gbuffer = crate::dlssrr::capture::watching();
++        let mut gbuffer = ([0u32; 9], [0usize; 8]);
+         for record in &self.target_views {
+             let Some(texture) = crate::resource::host_resource(record.resource) else {
+                 // A typed null view (or a target without a host copy) still
+@@ -2742,6 +2746,13 @@ impl State {
+             self.targets.push(record.resource as usize);
+             #[cfg(feature = "diagnostics")]
+             crate::capture::note_target(record.resource);
++            if watch_gbuffer && let Some(target) = gbuffer.1.get_mut(rtvs.len()) {
++                gbuffer.0[rtvs.len()] = record.desc().map(|d| d.Format).filter(|f| f.0 != 0).unwrap_or_else(|| {
++                    // SAFETY: a live texture.
++                    unsafe { texture.GetDesc() }.Format
++                }).0 as u32;
++                *target = record.resource as usize;
++            }
+             rtvs.push(host.rtv(rtvs.len() as u32, Some(texture), record.desc().as_ref()));
+         }
+         self.depth = 0;
+@@ -2754,6 +2765,10 @@ impl State {
+             crate::capture::note_target(record.resource);
+             Some(host.dsv(texture, record.depth_desc().as_ref()))
+         });
++        if watch_gbuffer {
++            gbuffer.0[8] = u32::from(self.depth != 0);
++            crate::dlssrr::capture::targets_bound(&gbuffer.0, &gbuffer.1, self.depth);
++        }
+         self.targets_key = self.targets.iter().fold(self.depth as u64, |key, &t| key.rotate_left(17) ^ t as u64) << 2 | 2;
+         // SAFETY: an open list; the views were just made.
+         unsafe {
+@@ -4263,6 +4278,14 @@ impl State {
+             DROPPED.fetch_add(1, Ordering::Relaxed);
+             return;
+         }
++        match crate::dlssrr::denoise::choose(p) {
++            crate::dlssrr::denoise::Choice::Stock => {}
++            crate::dlssrr::denoise::Choice::Bypass => return,
++            crate::dlssrr::denoise::Choice::Variant(variant) => {
++                variant.bind(list);
++                self.host_pipeline = 0;
++            }
++        }
+         let asked = [x, y, z];
+         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
+         #[cfg(feature = "diagnostics")]
+@@ -7017,6 +7040,33 @@ impl State {
+                 return Prepare::Dropped;
+             }
+         }
++        if kind == DISPATCH
++            && crate::dlssrr::config::hit_distance_wanted()
++            && p.stages.first().is_some_and(|s| s.shader.hash == "71883e40620a567a")
++        {
++            let srv_at = |slot: usize, dwords: u64| -> Option<usize> {
++                let Root::Table(base) = *self.roots_ref(true).get(slot)? else { return None };
++                match crate::descriptor::view(base + dwords * 4)? {
++                    crate::descriptor::View::Shader(resource, _) => Some(resource),
++                    _ => None,
++                }
++            };
++            if let (Some(vectors), Some(depth), Some(hit)) =
++                (srv_at(0, 528), srv_at(0, 448), srv_at(1, 16))
++            {
++                crate::dlssrr::snapshot_hit_distance(list, vectors, depth, hit);
++            }
++        }
++        if kind == DISPATCH {
++            match crate::dlssrr::denoise::choose(p) {
++                crate::dlssrr::denoise::Choice::Stock => {}
++                crate::dlssrr::denoise::Choice::Bypass => return Prepare::MaskedOut,
++                crate::dlssrr::denoise::Choice::Variant(variant) => {
++                    variant.bind(list);
++                    self.host_pipeline = 0;
++                }
++            }
++        }
+         #[cfg(feature = "diagnostics")]
+         list.note_op(|| {
+             self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
+diff --git a/crates/larp-gpu/src/hostmem.rs b/crates/larp-gpu/src/hostmem.rs
+index 382d5f1d30e74096c4826844e31ac8f56b70eaab..f2cccdb64ea5096b4ba0069fa3cd32a54e619b3f 100644
+--- a/crates/larp-gpu/src/hostmem.rs
++++ b/crates/larp-gpu/src/hostmem.rs
+@@ -83,7 +83,8 @@ pub(crate) enum Pool {
+     Bind,
+     /// Frame generation's own textures (`crate::dlssfg`).
+     FrameGen,
+-    /// The sharpening pass's copy of the upscaled picture (`crate::sharpen`).
++    /// The sharpening pass's copy of the upscaled picture (`crate::sharpen`)
++    /// and ray reconstruction's decoded guides (`crate::dlssrr`).
+     Sharpen,
+     /// Upload and staging memory the CPU fills for the card to read.
+     Upload,
+diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
+index aeeb70e2914b92e72facafd811ef340516ce5088..8d33f8be0ac34edcd9bf0fc8e1c43d4c141ed0e8 100644
+--- a/crates/larp-gpu/src/lib.rs
++++ b/crates/larp-gpu/src/lib.rs
+@@ -56,6 +56,7 @@ pub mod dlssnr;
+ pub mod dof;
+ pub mod mfg;
+ pub mod slfg;
++pub mod dlssrr;
+ pub mod ffx;
+ pub mod fsr;
+ mod fsrfg;
+diff --git a/crates/larp-gpu/src/overlay/painted.rs b/crates/larp-gpu/src/overlay/painted.rs
+index e176ddca2291a32a61422989c4a9a4d64654e2ff..c48e1fc96817147800850d235825cef69bb29dc9 100644
+--- a/crates/larp-gpu/src/overlay/painted.rs
++++ b/crates/larp-gpu/src/overlay/painted.rs
+@@ -450,6 +450,7 @@ impl Recorder {
+             .sqrt();
+         let upscaler = match crate::dlss::upscaler() {
+             crate::dlss::DLSS => "DLSS".to_owned(),
++            crate::dlss::DLSS_RR => "DLSS RR".to_owned(),
+             crate::dlss::FSR => "FSR".to_owned(),
+             crate::dlss::DITTO => "DittoSR".to_owned(),
+             _ => larp_core::i18n::text("panel.native").to_owned(),
+diff --git a/crates/larp-gpu/src/pipeline.rs b/crates/larp-gpu/src/pipeline.rs
+index 6c43208164b8895e198000aeb9e68ecf3cddadef..8fd4954b4a36d19e32f600ab07e5b58836bd49c6 100644
+--- a/crates/larp-gpu/src/pipeline.rs
++++ b/crates/larp-gpu/src/pipeline.rs
+@@ -188,6 +188,10 @@ impl Translated {
+ }
+ 
+ impl Shader {
++    pub(crate) fn rr_history(&self, cap: f32) -> Option<larp_shader::emit::HostShader> {
++        larp_shader::emit::translate_rr_history(&self.container, cap)
++    }
++
+     /// The translation, made on first use and leased to the caller: the cache
+     /// may evict its entry, but the returned value stays valid. A shader that
+     /// does not translate is logged once and gives none.
+diff --git a/crates/larp-gpu/src/sharpen.rs b/crates/larp-gpu/src/sharpen.rs
+index 32207fc5e1ec453e7e43b521d150deaac993f379..8f9a2e3eef639ccc0c7d848125d1af39b131177e 100644
+--- a/crates/larp-gpu/src/sharpen.rs
++++ b/crates/larp-gpu/src/sharpen.rs
+@@ -474,7 +474,7 @@ pub fn status() -> String {
+         return larp_core::i18n::format("status.sharpen_nis_failed", &[why]);
+     }
+     match crate::dlss::upscaler() {
+-        crate::dlss::DLSS if LAST_DLSS.load(Relaxed) != 0 => {
++        crate::dlss::DLSS | crate::dlss::DLSS_RR if LAST_DLSS.load(Relaxed) != 0 => {
+             let mode = if HDR.load(Relaxed) {
+                 larp_core::i18n::text("status.sharpen_mode_hdr")
+             } else {
+@@ -482,7 +482,7 @@ pub fn status() -> String {
+             };
+             larp_core::i18n::format("status.sharpen_nis_mode", &[&mode])
+         }
+-        crate::dlss::DLSS => larp_core::i18n::text("status.sharpen_nis").to_owned(),
++        crate::dlss::DLSS | crate::dlss::DLSS_RR => larp_core::i18n::text("status.sharpen_nis").to_owned(),
+         crate::dlss::FSR => larp_core::i18n::text("status.sharpen_fsr").to_owned(),
+         _ => larp_core::i18n::text("status.sharpen_title_unsupported").to_owned(),
+     }
+diff --git a/crates/larp-hle/src/settings.rs b/crates/larp-hle/src/settings.rs
+index 7a404877c0999ba2daf1054c3d590550470b254b..bfa417c49c60f7109453914d67ce27ab11650f36 100644
+--- a/crates/larp-hle/src/settings.rs
++++ b/crates/larp-hle/src/settings.rs
+@@ -62,6 +62,10 @@ struct Opt {
+ }
+ 
+ impl Opt {
++    fn shown(&self) -> bool {
++        !self.def.key.starts_with("dlss_rr_") || larp_gpu::dlss::rr_selected()
++    }
++
+     /// The number this run writes, if any.
+     fn written(&self) -> Option<f64> {
+         self.env
+@@ -265,12 +269,26 @@ fn env(s: &Setting) -> Option<(String, f64)> {
+         // One of the option's own values, by its text, or its number; off
+         // (`off` or `0`) also leaves the title's upscaler unhooked
+         // (`larp_gpu::dlss::wanted`).
++        Target::DlssRrHistory => text.trim().parse::<f64>().ok().filter(|v| (0.0..=1.0).contains(v))
++            .map(|v| (v * 4.0).round() / 4.0),
++        Target::DlssRrBlur | Target::DlssRrShadow => match text.trim().to_ascii_lowercase().as_str() {
++            "1" | "true" | "on" | "yes" => Some(1.0),
++            "0" | "false" | "off" | "no" => Some(0.0),
++            _ => None,
++        },
++        Target::DlssSrPreset => larp_gpu::dlss::parse_preset(Some(&text)).ok().map(f64::from),
++        Target::DlssRrPreset => larp_gpu::dlss::rr_preset(&text).map(f64::from),
++        Target::DlssRrHit | Target::DlssRrSpecMv | Target::DlssRrGuideFilter | Target::DlssRrEnvBrdf => match text.trim().to_ascii_lowercase().as_str() {
++            "1" | "true" | "on" | "yes" => Some(1.0),
++            "0" | "false" | "off" | "no" => Some(0.0),
++            _ => None,
++        },
+         Target::Upscaler | Target::FrameGenerator => match text.trim() {
+             "0" if s.target == Target::Upscaler => Some(0.0),
+             "1" => Some(1.0),
+             "2" => Some(2.0),
+             "3" => Some(3.0),
+-            "4" if s.target == Target::FrameGenerator => Some(4.0),
++            "4" => Some(4.0),
+             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
+         },
+         // A strength from 0 to 1, or off.
+@@ -389,6 +407,15 @@ fn ours(target: Target, value: Option<f64>) {
+             larp_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
+         }
+         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
++        Target::DlssSrPreset => larp_gpu::dlssrr::config::set_preset(false, value.unwrap_or(13.0) as u32),
++        Target::DlssRrPreset => larp_gpu::dlssrr::config::set_preset(true, value.unwrap_or(6.0) as u32),
++        Target::DlssRrHit => larp_gpu::dlssrr::config::set_guide(0, value.is_none_or(|v| v >= 0.5)),
++        Target::DlssRrSpecMv => larp_gpu::dlssrr::config::set_guide(1, value.is_none_or(|v| v >= 0.5)),
++        Target::DlssRrGuideFilter => larp_gpu::dlssrr::config::set_guide(2, value.is_none_or(|v| v >= 0.5)),
++        Target::DlssRrEnvBrdf => larp_gpu::dlssrr::config::set_guide(3, value.is_none_or(|v| v >= 0.5)),
++        Target::DlssRrHistory => larp_gpu::dlssrr::config::set_denoiser(0, value),
++        Target::DlssRrBlur => larp_gpu::dlssrr::config::set_denoiser(2, value),
++        Target::DlssRrShadow => larp_gpu::dlssrr::config::set_denoiser(1, value),
+         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
+         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
+         Target::Exposure => larp_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
+@@ -466,7 +493,7 @@ fn ours_status(target: Target) -> String {
+     match target {
+         Target::Reflex => larp_gpu::reflex::status(),
+         Target::FrameGeneration => larp_gpu::dlssfg::status(),
+-        Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
++        Target::Upscaler | Target::UpscalerScale | Target::DlssSrPreset | Target::DlssRrPreset | Target::DlssRrHit | Target::DlssRrSpecMv | Target::DlssRrGuideFilter | Target::DlssRrEnvBrdf | Target::DlssRrHistory | Target::DlssRrBlur | Target::DlssRrShadow => larp_gpu::dlss::status(),
+         Target::Sharpening => larp_gpu::sharpen::status(),
+         Target::Exposure => larp_gpu::planes::exposure_status(),
+         Target::HudPlacement | Target::HudScale => String::new(),
+@@ -757,6 +784,20 @@ pub fn load(path: PathBuf) {
+         }
+     }
+     for o in &mut opts {
++        if matches!(o.def.target, Target::Upscaler | Target::DlssSrPreset | Target::DlssRrPreset | Target::DlssRrHit | Target::DlssRrSpecMv | Target::DlssRrGuideFilter | Target::DlssRrEnvBrdf | Target::DlssRrHistory | Target::DlssRrBlur | Target::DlssRrShadow) {
++            // These variables initialize the menu choice once. Unlike a fixed
++            // environment override, they do not lock F10 for this run.
++            if let Some((_, value)) = o.env.take() {
++                if let Some(index) = o.def.choices.iter().position(|choice| choice.value == value) {
++                    o.wanted = Some(index);
++                }
++            }
++        }
++        if o.def.target == Target::Upscaler
++            && std::env::var("LARP_UPSCALER").is_ok_and(|v| v.trim().eq_ignore_ascii_case("default"))
++        {
++            o.wanted = None;
++        }
+         o.running = o.wanted;
+         if o.def.target != Target::Language || o.written().is_some() {
+             ours(o.def.target, o.written());
+@@ -1054,6 +1095,15 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
+             Target::UpscalerScale
+             | Target::Reflex
+             | Target::Upscaler
++            | Target::DlssSrPreset
++            | Target::DlssRrPreset
++            | Target::DlssRrHit
++            | Target::DlssRrSpecMv
++            | Target::DlssRrGuideFilter
++            | Target::DlssRrEnvBrdf
++            | Target::DlssRrHistory
++            | Target::DlssRrBlur
++            | Target::DlssRrShadow
+             | Target::Sharpening
+             | Target::HudPlacement
+             | Target::HudScale
+@@ -1115,6 +1165,15 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
+             Target::UpscalerScale
+             | Target::Reflex
+             | Target::Upscaler
++            | Target::DlssSrPreset
++            | Target::DlssRrPreset
++            | Target::DlssRrHit
++            | Target::DlssRrSpecMv
++            | Target::DlssRrGuideFilter
++            | Target::DlssRrEnvBrdf
++            | Target::DlssRrHistory
++            | Target::DlssRrBlur
++            | Target::DlssRrShadow
+             | Target::Sharpening
+             | Target::HudPlacement
+             | Target::HudScale
+@@ -1545,3 +1604,36 @@ mod tests {
+         assert_eq!(scale_from_env("junk"), None);
+     }
+ }
++
++#[cfg(test)]
++mod rr_menu_tests {
++    use super::*;
++
++    fn definition(target: Target) -> &'static Setting {
++        SETTINGS.iter().find(|s| s.target == target).unwrap()
++    }
++
++    #[test]
++    fn rr_keeps_the_persisted_upscaler_ids_and_names() {
++        let s = definition(Target::Upscaler);
++        for (value, expected) in [("off", 0.0), ("dlss", 1.0), ("fsr", 2.0), ("dittosr", 3.0), ("dlss-rr", 4.0)] {
++            let pick = parse(s, value).unwrap().unwrap();
++            assert_eq!(s.choices[pick].value, expected);
++        }
++    }
++
++    #[test]
++    fn rr_controls_round_trip_as_settings_choices() {
++        for (target, names) in [
++            (Target::DlssRrPreset, &["F", "E", "D"][..]),
++            (Target::DlssRrHistory, &["0%", "50%", "100%"][..]),
++            (Target::DlssRrShadow, &["off", "on"][..]),
++        ] {
++            let s = definition(target);
++            for name in names {
++                let pick = parse(s, name).unwrap().unwrap();
++                assert_eq!(s.choices[pick].text, *name);
++            }
++        }
++    }
++}
+diff --git a/crates/larp-hle/src/settings/look.rs b/crates/larp-hle/src/settings/look.rs
+index bc3fa894e2b382abf809a930dd560be2c9a71f36..18d573465550cdd2f0e70195ab2949f2bc455b2f 100644
+--- a/crates/larp-hle/src/settings/look.rs
++++ b/crates/larp-hle/src/settings/look.rs
+@@ -248,7 +248,7 @@ fn tabs(s: &State) -> Vec<Tab> {
+         .collect();
+     // Tested options this layout does not name: under "Other" in the first tab.
+     let other: Vec<Item> = (0..s.opts.len())
+-        .filter(|&o| !placed[o] && s.opts[o].def.page == Page::Picture)
++        .filter(|&o| !placed[o] && s.opts[o].def.page == Page::Picture && s.opts[o].shown())
+         .map(Item::Opt)
+         .collect();
+     tabs[0].sections.push(Section { title: "look.section.other", items: other });
+diff --git a/crates/larp-hle/src/settings/menu.rs b/crates/larp-hle/src/settings/menu.rs
+index cb180ec8d179168c15ef093816c323837574371c..46dcc104266d1f95c398d7781d0e221e0c1a51cf 100644
+--- a/crates/larp-hle/src/settings/menu.rs
++++ b/crates/larp-hle/src/settings/menu.rs
+@@ -264,7 +264,7 @@ fn on_page(s: &State, page: usize) -> Vec<usize> {
+         _ => return Vec::new(),
+     };
+     let mut list: Vec<usize> = (0..s.opts.len())
+-        .filter(|&i| s.opts[i].def.page == target)
++        .filter(|&i| s.opts[i].def.page == target && s.opts[i].shown())
+         .collect();
+     // The first page ends with the menu's style (the way to the new look) and
+     // the export and import of the settings.
+diff --git a/crates/larp-shader/src/emit/bitcode/opt.rs b/crates/larp-shader/src/emit/bitcode/opt.rs
+index c2882f092898475fecde2646b2300c7e24e2f8aa..b4ce3138464d34b69fc975912a1360327ac7c5d2 100644
+--- a/crates/larp-shader/src/emit/bitcode/opt.rs
++++ b/crates/larp-shader/src/emit/bitcode/opt.rs
+@@ -502,6 +502,139 @@ impl Module {
+         }
+     }
+ 
++    /// For `LARP_DLSS_RR`: adjusts the title's opaque RT reflection temporal
++    /// history blend `FMad(history - current, history_weight, current)` (where
++    /// `history_weight` derives from `FMax(0.25, ...)`):
++    /// - `cap <= 0.0`: replaces the `FMad`s with `current` directly (raw 1-frame
++    ///   input; `drop_dead` strips the unused history gathers).
++    /// - `0.0 < cap < 1.0`: clamps `history_weight` via `FMin(weight, cap)`
++    ///   (e.g. `0.75` = ~4 frames of parallax-reprojected accumulation so
++    ///   half-res 0.25-spp rays reach ~1.0 spp without 31-frame lag/smearing).
++    pub(crate) fn cap_rt_temporal_resolve(&mut self, cap: f32) -> usize {
++        let (Some(&bin_f32), Some(&ter_f32)) = (
++            self.func_ids.get("dx.op.binary.f32"),
++            self.func_ids.get("dx.op.tertiary.f32"),
++        ) else {
++            return 0;
++        };
++        let is_i32 = |consts: &[(Ty, Const)], v: V, want: i64| {
++            matches!(v, V::Const(c) if matches!(consts.get(c as usize), Some((_, Const::Int(k))) if *k == want))
++        };
++        let is_f32_bits = |consts: &[(Ty, Const)], v: V, want: u32| {
++            matches!(v, V::Const(c) if matches!(consts.get(c as usize), Some((_, Const::Float(b))) if *b == want))
++        };
++        let mut weights = std::collections::HashSet::new();
++        for (i, inst) in self.insts.iter().enumerate() {
++            if let Op::Call(f, args) = &inst.op
++                && *f == bin_f32
++                && args.len() == 3
++                && is_i32(&self.consts, args[0], 35)
++                && (is_f32_bits(&self.consts, args[1], 0x3E80_0000)
++                    || is_f32_bits(&self.consts, args[2], 0x3E80_0000))
++            {
++                weights.insert(V::Inst(i as u32));
++            }
++        }
++        if weights.is_empty() {
++            return 0;
++        }
++        loop {
++            let before = weights.len();
++            for (i, inst) in self.insts.iter().enumerate() {
++                let propagate = match &inst.op {
++                    Op::Select(_, a, b) => weights.contains(a) || weights.contains(b),
++                    Op::Cast(Cast::Bitcast, x) => weights.contains(x),
++                    Op::Phi(arms) => arms.iter().any(|(v, _)| weights.contains(v)),
++                    _ => false,
++                };
++                if propagate {
++                    weights.insert(V::Inst(i as u32));
++                }
++            }
++            if weights.len() == before {
++                break;
++            }
++        }
++        if cap <= 0.0 {
++            let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
++            let mut replaced = 0usize;
++            for (i, inst) in self.insts.iter().enumerate() {
++                if let Op::Call(f, args) = &inst.op
++                    && *f == ter_f32
++                    && args.len() == 4
++                    && is_i32(&self.consts, args[0], 46)
++                    && (weights.contains(&args[1]) || weights.contains(&args[2]))
++                {
++                    repl[i] = Some(args[3]);
++                    replaced += 1;
++                }
++            }
++            if replaced == 0 {
++                return 0;
++            }
++            for blk in &mut self.blocks {
++                if let Some(Term::CondBr(c, t, f)) = blk.term {
++                    blk.term = Some(Term::CondBr(resolve(&repl, c), t, f));
++                }
++            }
++            let (blocks, insts) = (&self.blocks, &mut self.insts);
++            for blk in blocks {
++                for &i in blk.phis.iter().chain(&blk.body) {
++                    map_operands(&mut insts[i as usize].op, |v| resolve(&repl, v));
++                }
++            }
++            return replaced;
++        }
++
++        // Clamp mode (`0.0 < cap < 1.0`): insert `FMin(weight, cap)` right before
++        // each matched `FMad` in its block (reusing one clamp per `(block, weight)`).
++        let op_fmin = self.i32(36);
++        let c_cap = self.f32(cap.to_bits());
++        let f32t = self.float();
++        let mut clamped_count = 0usize;
++        for b in 0..self.blocks.len() {
++            let mut new_body = Vec::with_capacity(self.blocks[b].body.len() + 2);
++            let mut clamped_in_block: std::collections::HashMap<V, V> = std::collections::HashMap::new();
++            let old_body = std::mem::take(&mut self.blocks[b].body);
++            for inst_id in old_body {
++                let matched_slot = match &self.insts[inst_id as usize].op {
++                    Op::Call(f, args)
++                        if *f == ter_f32
++                            && args.len() == 4
++                            && is_i32(&self.consts, args[0], 46) =>
++                    {
++                        if weights.contains(&args[1]) {
++                            Some((1usize, args[1]))
++                        } else if weights.contains(&args[2]) {
++                            Some((2usize, args[2]))
++                        } else {
++                            None
++                        }
++                    }
++                    _ => None,
++                };
++                if let Some((slot, w)) = matched_slot {
++                    let capped = *clamped_in_block.entry(w).or_insert_with(|| {
++                        let new_id = self.insts.len() as u32;
++                        self.insts.push(super::Inst {
++                            ty: f32t,
++                            op: Op::Call(bin_f32, vec![op_fmin, w, c_cap]),
++                        });
++                        new_body.push(new_id);
++                        V::Inst(new_id)
++                    });
++                    if let Op::Call(_, args) = &mut self.insts[inst_id as usize].op {
++                        args[slot] = capped;
++                    }
++                    clamped_count += 1;
++                }
++                new_body.push(inst_id);
++            }
++            self.blocks[b].body = new_body;
++        }
++        clamped_count
++    }
++
+     /// Per function: what a call of it does.
+     pub(super) fn effects(&self) -> Vec<Effect> {
+         self.funcs.iter().map(effect).collect()
+diff --git a/crates/larp-shader/src/emit/mod.rs b/crates/larp-shader/src/emit/mod.rs
+index 49346f2cb7a6cfbc5fee1fb6054bb4312293247f..c65a744bf5a8536ae9fa265a83a982bdf485011d 100644
+--- a/crates/larp-shader/src/emit/mod.rs
++++ b/crates/larp-shader/src/emit/mod.rs
+@@ -344,6 +344,17 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+     translate_built(&c, &native, &p)
+ }
+ 
++/// Builds one opaque reflection temporal resolve specialization. No normal
++/// translation or disk pipeline cache entry can acquire this specialization.
++pub fn translate_rr_history(container: &[u8], cap: f32) -> Option<HostShader> {
++    let parsed = Container::parse(container).ok()?;
++    if by_hash::hash(&parsed) != 0x71883e40620a567a || !(0.0..1.0).contains(&cap) {
++        return None;
++    }
++    let (result, matched) = shader::with_rr_history(cap, || translate(container));
++    matched.then_some(result.ok()).flatten()
++}
++
+ /// [`translate`] as the retry after the host refused the program's pipeline: the same
+ /// translation, bindings and all, without the `WaveSize` pin where every host wave has that
+ /// size anyway ([`pin_droppable`]), so the pin cannot be what a driver refuses. The same
+diff --git a/crates/larp-shader/src/emit/shader.rs b/crates/larp-shader/src/emit/shader.rs
+index cffe8ef007cbab8904990bdc925dccf90a44e7ae..722bd231088f32f777489de1c9d47c6858caf658 100644
+--- a/crates/larp-shader/src/emit/shader.rs
++++ b/crates/larp-shader/src/emit/shader.rs
+@@ -5,6 +5,22 @@
+ use super::bitcode::{Attr, Md, Module, Ty, V};
+ use super::container::{self, Binding, Psv, SigElement};
+ 
++thread_local! {
++    // A direct, uncached translation of the one RR denoiser variant.
++    static RR_HISTORY: std::cell::Cell<(Option<f32>, usize)> = const { std::cell::Cell::new((None, 0)) };
++}
++
++pub(super) fn with_rr_history<R>(cap: f32, translate: impl FnOnce() -> R) -> (R, bool) {
++    struct Restore((Option<f32>, usize));
++    impl Drop for Restore {
++        fn drop(&mut self) { RR_HISTORY.set(self.0); }
++    }
++    let _restore = Restore(RR_HISTORY.replace((Some(cap), 0)));
++    let result = translate();
++    (result, RR_HISTORY.get().1 != 0)
++}
++
++
+ #[cfg(test)]
+ thread_local! {
+     /// `(sampler, nonuniform)` of each view-heap handle made on this thread
+@@ -811,8 +827,14 @@ impl Shader {
+         // feature whose last use it removed must not be declared (the
+         // validator compares the flags with what the code uses).
+         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
+-        if passes != 0 {
+-            self.m.optimise(passes);
++        if passes != 0 { self.m.optimise(passes); }
++        let (cap, _) = RR_HISTORY.get();
++        let adjusted = cap.map_or(0, |v| self.m.cap_rt_temporal_resolve(v));
++        if adjusted != 0 {
++            RR_HISTORY.set((cap, adjusted));
++            if passes != 0 { self.m.optimise(passes); }
++        }
++        if passes != 0 || adjusted != 0 {
+             let used = self.m.usage();
+             for (flag, used) in [
+                 (flags::WAVE_OPS, used.wave_ops),
+diff --git a/docs/dlss-ray-reconstruction.md b/docs/dlss-ray-reconstruction.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..679436261c1f575a223305853d0ca1abaa4f730a
+--- /dev/null
++++ b/docs/dlss-ray-reconstruction.md
+@@ -0,0 +1,9 @@
++# DLSS Ray Reconstruction
++
++Choose DLSS-RR under Upscaler in F10. NVIDIA NGX Feature 13 needs a compatible device, driver and the separately supplied nvngx_dlssd.dll in the model directory. Preset F is the default. Ordinary DLSS uses the independent Super Resolution preset, M by default.
++
++The renderer uses the title's validated depth, motion vectors and camera with matched G-buffer guides. The enhanced guides include the half-resolution reflection hit-distance snapshot, analytic specular motion, depth-aware Toksvig filtering and the environment BRDF. Disable those optional guides for a basic RR comparison. Reflection history, post-blur and shadow filter overrides are experimental. Start with the original denoisers for a baseline.
++
++When guides are temporarily absent, the SR feature handles stock frames while the RR feature keeps its own lifetime and resets history after gaps. If denoisers were already changed, the dispatch reports failure and restores the stock denoisers before fallback. F10 changes persist. Launcher overrides seed the initial menu choice at process start.
++
++Source: Rickestrickster fd57ece24c0cdc07cedf6851964406d573a682c2 (GPL-3.0-or-later). The resource matching and shared NGX interfaces use the validated integration and retain attribution to the earlier DropItLikeItsHot port.
+diff --git a/locales/de.json b/locales/de.json
+index 7d088e466809473b43acf0e877698eb684d1815c..f13781e446004c21e56ee634b8d3d5c743900369 100644
+--- a/locales/de.json
++++ b/locales/de.json
+@@ -387,6 +387,15 @@
+         "setting.directional_screen_space_shadow_quality.label": "Sonnen-SS-Schatten",
+         "setting.directional_shadow_quality.about": "Qualität der Sonnenschatten.",
+         "setting.directional_shadow_quality.label": "Sonnenschatten",
++        "setting.dlss_rr_depth_filter.label": "DLSS RR: Toksvig-Filter für Führungsdaten",
++        "setting.dlss_rr_env_brdf.label": "DLSS RR: Umgebungs-BRDF",
++        "setting.dlss_rr_hit_dist.label": "DLSS RR: spekulare Trefferentfernung",
++        "setting.dlss_rr_post_blur.label": "DLSS RR: Reflexions-Weichzeichnung (experimentell)",
++        "setting.dlss_rr_preset.label": "DLSS RR: Modellvorgabe",
++        "setting.dlss_rr_rt_blend.label": "DLSS RR: Reflexionsverlauf (experimentell)",
++        "setting.dlss_rr_shadow_denoiser.label": "DLSS RR: Schatten-Entrauschung (experimentell)",
++        "setting.dlss_rr_spec_mv.label": "DLSS RR: analytische spekulare Bewegung",
++        "setting.dlss_sr_preset.label": "DLSS SR: Modellvorgabe",
+         "setting.exposure.about": "Live-Helligkeitskorrektur in EV für das fertige Bild (-2,0 bis +2,0 EV). Wirkt sofort.",
+         "setting.exposure.label": "Belichtung (EV)",
+         "setting.first_person.about": "Sicht aus den Augen der Figur, zu Fuß und im Fahrzeug (im Spiel vorhanden, aber ohne Taste). F7 schaltet sie ebenfalls um. Nur Spielversion 1.0.2.1.",
+diff --git a/locales/en.json b/locales/en.json
+index 992abaff6f9088ad56018ed756e1868b47b0b5dd..df0f87fe1b6140612dcbd183e6c6afd852e89663 100644
+--- a/locales/en.json
++++ b/locales/en.json
+@@ -384,6 +384,15 @@
+         "setting.directional_screen_space_shadow_quality.label": "Sun screen-space shadows",
+         "setting.directional_shadow_quality.about": "Quality of the sun's shadows.",
+         "setting.directional_shadow_quality.label": "Sun shadow quality",
++        "setting.dlss_rr_depth_filter.label": "DLSS RR Toksvig guide filtering",
++        "setting.dlss_rr_env_brdf.label": "DLSS RR environment BRDF",
++        "setting.dlss_rr_hit_dist.label": "DLSS RR specular hit distance",
++        "setting.dlss_rr_post_blur.label": "DLSS RR reflection post-blur (experimental)",
++        "setting.dlss_rr_preset.label": "DLSS RR model preset",
++        "setting.dlss_rr_rt_blend.label": "DLSS RR reflection history (experimental)",
++        "setting.dlss_rr_shadow_denoiser.label": "DLSS RR shadow denoiser (experimental)",
++        "setting.dlss_rr_spec_mv.label": "DLSS RR analytic specular motion",
++        "setting.dlss_sr_preset.label": "DLSS SR model preset",
+         "setting.exposure.about": "Live brightness offset in EV for the finished picture (-2.0 to +2.0 EV). Works immediately without restarting.",
+         "setting.exposure.label": "Exposure (EV)",
+         "setting.first_person.about": "The view from the character's eyes, on foot and driving (the title has it, no control of its reaches it). F7 switches it too. Game build 1.0.2.1 only.",
+diff --git a/locales/es.json b/locales/es.json
+index fdf07c070c942d868c224222ce4e4524131852ff..2222959d4e807d15739050aee1c05ee98e7668ac 100644
+--- a/locales/es.json
++++ b/locales/es.json
+@@ -385,6 +385,15 @@
+         "setting.directional_screen_space_shadow_quality.label": "Sombras del sol en pantalla",
+         "setting.directional_shadow_quality.about": "Calidad de las sombras del sol.",
+         "setting.directional_shadow_quality.label": "Calidad de sombras del sol",
++        "setting.dlss_rr_depth_filter.label": "DLSS RR: filtrado Toksvig de las guías",
++        "setting.dlss_rr_env_brdf.label": "DLSS RR: BRDF del entorno",
++        "setting.dlss_rr_hit_dist.label": "DLSS RR: distancia de impacto especular",
++        "setting.dlss_rr_post_blur.label": "DLSS RR: desenfoque posterior de reflejos (experimental)",
++        "setting.dlss_rr_preset.label": "DLSS RR: preajuste del modelo",
++        "setting.dlss_rr_rt_blend.label": "DLSS RR: historial de reflejos (experimental)",
++        "setting.dlss_rr_shadow_denoiser.label": "DLSS RR: reducción del ruido en sombras (experimental)",
++        "setting.dlss_rr_spec_mv.label": "DLSS RR: movimiento especular analítico",
++        "setting.dlss_sr_preset.label": "DLSS SR: preajuste del modelo",
+         "setting.exposure.about": "Ajuste de brillo en directo en EV de la imagen final (-2,0 a +2,0 EV). Funciona al momento sin reiniciar.",
+         "setting.exposure.label": "Exposición (EV)",
+         "setting.first_person.about": "La vista desde los ojos del personaje, a pie y conduciendo (el título la tiene, pero ningún control la alcanza). F7 también la activa. Solo build 1.0.2.1.",
+diff --git a/locales/fr.json b/locales/fr.json
+index c440e6345dbc3e8d5694147f320bce24128aac68..7f91db5db45ab5966c14718216251dbd4fcfc30b 100644
+--- a/locales/fr.json
++++ b/locales/fr.json
+@@ -387,6 +387,15 @@
+         "setting.directional_screen_space_shadow_quality.label": "Ombres solaires écran",
+         "setting.directional_shadow_quality.about": "Qualité des ombres du soleil.",
+         "setting.directional_shadow_quality.label": "Ombres du soleil",
++        "setting.dlss_rr_depth_filter.label": "DLSS RR : filtrage Toksvig des guides",
++        "setting.dlss_rr_env_brdf.label": "DLSS RR : BRDF de l’environnement",
++        "setting.dlss_rr_hit_dist.label": "DLSS RR : distance d’impact spéculaire",
++        "setting.dlss_rr_post_blur.label": "DLSS RR : flou des reflets en post-traitement (expérimental)",
++        "setting.dlss_rr_preset.label": "DLSS RR : préréglage du modèle",
++        "setting.dlss_rr_rt_blend.label": "DLSS RR : historique des reflets (expérimental)",
++        "setting.dlss_rr_shadow_denoiser.label": "DLSS RR : débruitage des ombres (expérimental)",
++        "setting.dlss_rr_spec_mv.label": "DLSS RR : mouvement spéculaire analytique",
++        "setting.dlss_sr_preset.label": "DLSS SR : préréglage du modèle",
+         "setting.exposure.about": "Décalage de luminosité en direct en EV pour l'image finale (-2,0 à +2,0 EV). Sans redémarrage.",
+         "setting.exposure.label": "Exposition (EV)",
+         "setting.first_person.about": "Vue depuis les yeux du personnage, à pied et en conduisant (présente dans le jeu, sans commande pour l'activer). F7 la bascule aussi. Version du jeu 1.0.2.1 uniquement.",
+diff --git a/locales/it.json b/locales/it.json
+index c1011a7a1bb5793a45889b489174b4ba2d9d09b9..0e00fbc4ce18883f43768a3bb24df7397f1c3346 100644
+--- a/locales/it.json
++++ b/locales/it.json
+@@ -384,6 +384,15 @@
+         "setting.directional_screen_space_shadow_quality.label": "Ombre screen-space del sole",
+         "setting.directional_shadow_quality.about": "Qualità delle ombre del sole.",
+         "setting.directional_shadow_quality.label": "Qualità delle ombre del sole",
++        "setting.dlss_rr_depth_filter.label": "DLSS RR: filtro Toksvig delle guide",
++        "setting.dlss_rr_env_brdf.label": "DLSS RR: BRDF ambientale",
++        "setting.dlss_rr_hit_dist.label": "DLSS RR: distanza di impatto speculare",
++        "setting.dlss_rr_post_blur.label": "DLSS RR: sfocatura dei riflessi in post-elaborazione (sperimentale)",
++        "setting.dlss_rr_preset.label": "DLSS RR: preimpostazione del modello",
++        "setting.dlss_rr_rt_blend.label": "DLSS RR: cronologia dei riflessi (sperimentale)",
++        "setting.dlss_rr_shadow_denoiser.label": "DLSS RR: riduzione del rumore delle ombre (sperimentale)",
++        "setting.dlss_rr_spec_mv.label": "DLSS RR: movimento speculare analitico",
++        "setting.dlss_sr_preset.label": "DLSS SR: preimpostazione del modello",
+         "setting.exposure.about": "Scostamento della luminosità in tempo reale in EV per l'immagine finita (da -2,0 a +2,0 EV). Funziona subito, senza riavviare.",
+         "setting.exposure.label": "Esposizione (EV)",
+         "setting.first_person.about": "La vista dagli occhi del personaggio, a piedi e in guida (il gioco la ha, ma nessun controllo la raggiunge). Anche F7 la attiva. Solo versione del gioco 1.0.2.1.",
+diff --git a/locales/pl.json b/locales/pl.json
+index 770ed5cd1f8ae5e766bbf390ec6191c753a515db..897a5517fa1c5400f121b463a8c160c790ac05e9 100644
+--- a/locales/pl.json
++++ b/locales/pl.json
+@@ -383,6 +383,15 @@
+         "setting.directional_screen_space_shadow_quality.label": "Cienie słońca (ekranowe)",
+         "setting.directional_shadow_quality.about": "Jakość cieni słońca.",
+         "setting.directional_shadow_quality.label": "Cienie słońca",
++        "setting.dlss_rr_depth_filter.label": "DLSS RR: filtrowanie danych pomocniczych metodą Toksviga",
++        "setting.dlss_rr_env_brdf.label": "DLSS RR: BRDF otoczenia",
++        "setting.dlss_rr_hit_dist.label": "DLSS RR: odległość trafienia promienia odbitego",
++        "setting.dlss_rr_post_blur.label": "DLSS RR: rozmycie odbić w przetwarzaniu końcowym (eksperymentalne)",
++        "setting.dlss_rr_preset.label": "DLSS RR: ustawienie modelu",
++        "setting.dlss_rr_rt_blend.label": "DLSS RR: historia odbić (eksperymentalne)",
++        "setting.dlss_rr_shadow_denoiser.label": "DLSS RR: odszumianie cieni (eksperymentalne)",
++        "setting.dlss_rr_spec_mv.label": "DLSS RR: analityczny ruch odbić",
++        "setting.dlss_sr_preset.label": "DLSS SR: ustawienie modelu",
+         "setting.exposure.about": "Korekta jasności gotowego obrazu w EV na żywo (od -2,0 do +2,0 EV). Działa od razu, bez restartu.",
+         "setting.exposure.label": "Ekspozycja (EV)",
+         "setting.first_person.about": "Widok oczami postaci, pieszo i w pojeździe (gra go zawiera, ale żadne jej sterowanie go nie włącza). F7 również go przełącza. Tylko wersja gry 1.0.2.1.",
+diff --git a/locales/pt-BR.json b/locales/pt-BR.json
+index 8028275a115940d4b21284c82872e0e4ddecaf00..15d5ed82d5782e6160e9778e2a2cf492f217bc63 100644
+--- a/locales/pt-BR.json
++++ b/locales/pt-BR.json
+@@ -383,6 +383,15 @@
+         "setting.directional_screen_space_shadow_quality.label": "Sombras do sol em tela",
+         "setting.directional_shadow_quality.about": "Qualidade das sombras do sol.",
+         "setting.directional_shadow_quality.label": "Qualidade de sombra do sol",
++        "setting.dlss_rr_depth_filter.label": "DLSS RR: filtragem Toksvig das guias",
++        "setting.dlss_rr_env_brdf.label": "DLSS RR: BRDF do ambiente",
++        "setting.dlss_rr_hit_dist.label": "DLSS RR: distância de impacto especular",
++        "setting.dlss_rr_post_blur.label": "DLSS RR: desfoque de reflexos no pós-processamento (experimental)",
++        "setting.dlss_rr_preset.label": "DLSS RR: predefinição do modelo",
++        "setting.dlss_rr_rt_blend.label": "DLSS RR: histórico de reflexos (experimental)",
++        "setting.dlss_rr_shadow_denoiser.label": "DLSS RR: redução de ruído em sombras (experimental)",
++        "setting.dlss_rr_spec_mv.label": "DLSS RR: movimento especular analítico",
++        "setting.dlss_sr_preset.label": "DLSS SR: predefinição do modelo",
+         "setting.exposure.about": "Deslocamento de brilho em tempo real em EV para a imagem final (-2,0 a +2,0 EV). Funciona imediatamente sem reiniciar.",
+         "setting.exposure.label": "Exposição (EV)",
+         "setting.first_person.about": "A visão dos olhos do personagem, a pé e dirigindo (o jogo tem essa vista, mas nenhum controle a alcança). F7 também alterna. Somente na build 1.0.2.1.",
+diff --git a/locales/ru.json b/locales/ru.json
+index bafffcd1a49394e7ae310c542600732ccc349673..206ec96821b2a331c2187ab896b10bb0806dcd5e 100644
+--- a/locales/ru.json
++++ b/locales/ru.json
+@@ -381,6 +381,15 @@
+     "setting.directional_screen_space_shadow_quality.label": "Экранные тени солнца",
+     "setting.directional_shadow_quality.about": "Качество основных теней от солнца.",
+     "setting.directional_shadow_quality.label": "Качество теней солнца",
++    "setting.dlss_rr_depth_filter.label": "DLSS RR: фильтрация направляющих по Токсвигу",
++    "setting.dlss_rr_env_brdf.label": "DLSS RR: BRDF окружения",
++    "setting.dlss_rr_hit_dist.label": "DLSS RR: расстояние до пересечения отражённого луча",
++    "setting.dlss_rr_post_blur.label": "DLSS RR: размытие отражений при постобработке (экспериментально)",
++    "setting.dlss_rr_preset.label": "DLSS RR: предустановка модели",
++    "setting.dlss_rr_rt_blend.label": "DLSS RR: история отражений (экспериментально)",
++    "setting.dlss_rr_shadow_denoiser.label": "DLSS RR: шумоподавление теней (экспериментально)",
++    "setting.dlss_rr_spec_mv.label": "DLSS RR: аналитическое движение отражений",
++    "setting.dlss_sr_preset.label": "DLSS SR: предустановка модели",
+     "setting.exposure.about": "Сдвиг яркости готового кадра в EV (от -2.0 до +2.0 EV). Работает сразу без перезапуска.",
+     "setting.exposure.label": "Экспозиция (EV)",
+     "setting.first_person.about": "Вид от первого лица пешком и в авто (встроен в игру, но без штатной кнопки). Также переключается по F7. Только билд 1.0.2.1.",
+diff --git a/locales/tr.json b/locales/tr.json
+index 62f10c2f34901b506d150c4f695708e06dd36e91..d7f1a6f94a174e8d2a812bf927110b759913ac02 100644
+--- a/locales/tr.json
++++ b/locales/tr.json
+@@ -384,6 +384,15 @@
+         "setting.directional_screen_space_shadow_quality.label": "Güneş ekran gölgeleri",
+         "setting.directional_shadow_quality.about": "Güneş gölgelerinin kalitesi.",
+         "setting.directional_shadow_quality.label": "Güneş gölge kalitesi",
++        "setting.dlss_rr_depth_filter.label": "DLSS RR: Toksvig kılavuz filtreleme",
++        "setting.dlss_rr_env_brdf.label": "DLSS RR: ortam BRDF’si",
++        "setting.dlss_rr_hit_dist.label": "DLSS RR: speküler isabet mesafesi",
++        "setting.dlss_rr_post_blur.label": "DLSS RR: yansıma son bulanıklaştırması (deneysel)",
++        "setting.dlss_rr_preset.label": "DLSS RR: model ön ayarı",
++        "setting.dlss_rr_rt_blend.label": "DLSS RR: yansıma geçmişi (deneysel)",
++        "setting.dlss_rr_shadow_denoiser.label": "DLSS RR: gölge gürültü giderme (deneysel)",
++        "setting.dlss_rr_spec_mv.label": "DLSS RR: analitik speküler hareket",
++        "setting.dlss_sr_preset.label": "DLSS SR: model ön ayarı",
+         "setting.exposure.about": "Son görüntü için canlı parlaklık EV sapması (-2,0 ile +2,0 EV). Yeniden başlatmadan çalışır.",
+         "setting.exposure.label": "Pozlama (EV)",
+         "setting.first_person.about": "Karakterin gözünden görünüm, yürürken ve sürerken (oyunda var ama hiçbir kontrol açmıyor). F7 de değiştirir. Yalnızca oyun sürümü 1.0.2.1.",
+diff --git a/locales/zh-CN.json b/locales/zh-CN.json
+index 312de0a82030b762b42234bbc18be074dc98a597..32d3fcf3ac296a83493524b1aedf8c5a5dba01ff 100644
+--- a/locales/zh-CN.json
++++ b/locales/zh-CN.json
+@@ -387,6 +387,15 @@
+         "setting.directional_screen_space_shadow_quality.label": "太阳屏幕阴影",
+         "setting.directional_shadow_quality.about": "太阳阴影品质。",
+         "setting.directional_shadow_quality.label": "太阳阴影品质",
++        "setting.dlss_rr_depth_filter.label": "DLSS RR Toksvig 引导滤波",
++        "setting.dlss_rr_env_brdf.label": "DLSS RR 环境 BRDF",
++        "setting.dlss_rr_hit_dist.label": "DLSS RR 镜面反射命中距离",
++        "setting.dlss_rr_post_blur.label": "DLSS RR 反射后置模糊（实验性）",
++        "setting.dlss_rr_preset.label": "DLSS RR 模型预设",
++        "setting.dlss_rr_rt_blend.label": "DLSS RR 反射历史（实验性）",
++        "setting.dlss_rr_shadow_denoiser.label": "DLSS RR 阴影降噪（实验性）",
++        "setting.dlss_rr_spec_mv.label": "DLSS RR 解析镜面反射运动",
++        "setting.dlss_sr_preset.label": "DLSS SR 模型预设",
+         "setting.exposure.about": "成品画面的实时亮度 EV 偏移（-2.0 到 +2.0 EV），无需重启立即生效。",
+         "setting.exposure.label": "曝光 (EV)",
+         "setting.first_person.about": "以角色视角观看，步行和驾驶时均可（游戏自带但没有按键可开启）。也可按 F7 切换。仅限游戏版本 1.0.2.1。",
+diff --git a/locales/zh-TW.json b/locales/zh-TW.json
+index d0d4c2a83487a67e1cf26af6c35ac0c553f9d513..f046586f1d4cda4b07bc9d3311e49abea1f5aecc 100644
+--- a/locales/zh-TW.json
++++ b/locales/zh-TW.json
+@@ -386,6 +386,15 @@
+         "setting.directional_screen_space_shadow_quality.label": "太陽螢幕陰影",
+         "setting.directional_shadow_quality.about": "太陽陰影品質。",
+         "setting.directional_shadow_quality.label": "太陽陰影品質",
++        "setting.dlss_rr_depth_filter.label": "DLSS RR Toksvig 引導濾波",
++        "setting.dlss_rr_env_brdf.label": "DLSS RR 環境 BRDF",
++        "setting.dlss_rr_hit_dist.label": "DLSS RR 鏡面反射命中距離",
++        "setting.dlss_rr_post_blur.label": "DLSS RR 反射後置模糊（實驗性）",
++        "setting.dlss_rr_preset.label": "DLSS RR 模型預設",
++        "setting.dlss_rr_rt_blend.label": "DLSS RR 反射歷史（實驗性）",
++        "setting.dlss_rr_shadow_denoiser.label": "DLSS RR 陰影降噪（實驗性）",
++        "setting.dlss_rr_spec_mv.label": "DLSS RR 解析鏡面反射運動",
++        "setting.dlss_sr_preset.label": "DLSS SR 模型預設",
+         "setting.exposure.about": "成品畫面的即時亮度 EV 偏移（-2.0 到 +2.0 EV），無需重啟立即生效。",
+         "setting.exposure.label": "曝光 (EV)",
+         "setting.first_person.about": "以角色視角觀看，步行和駕駛時皆可（遊戲內建但沒有按鍵可開啟）。也可按 F7 切換。僅限遊戲版本 1.0.2.1。",

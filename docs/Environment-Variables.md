@@ -15,3 +15,5 @@ The following behavior was checked against the integrated source for pinned atte
 | `LARP_REFUSE_PIPELINES` | Unset | Compute retry diagnostic. A comma-separated list of 16-digit shader hashes simulates normal-path pipeline refusal. Append `:all` to a hash to refuse the conservative retry as well. |
 
 The default-on performance switches accept trimmed `0` and case-insensitive `off`. They are read once per process.
+
+The enhanced RR branch documents its live startup overrides, defaults and dependencies in [Ray Reconstruction](Ray-Reconstruction.md).
