@@ -96,7 +96,7 @@ const ABOUT_ROWS: usize = 2;
 const EFFECT_ROWS: usize = 2;
 
 const PAGE_COUNT: usize = 3;
-const TAB_PICTURE: usize = 0;
+pub(super) const TAB_PICTURE: usize = 0;
 const TAB_CONTROLS: usize = 1;
 const TAB_UNTESTED: usize = 2;
 
@@ -153,6 +153,8 @@ pub(super) struct Menu {
     /// While a value is being chosen: its index in the option's picks
     /// (0 the default on settings pages).
     edit: Option<usize>,
+    editing_option: Option<usize>,
+    visible_options: Option<super::VisibleOptions>,
     /// While waiting for the user to press a key to rebind.
     rebind: Option<Rebind>,
     /// Ignore navigation keys until the bound key is released after a rebind finishes.
@@ -257,14 +259,14 @@ pub(super) fn switch_style(s: &mut State) {
 }
 
 /// The options of a settings page (`TAB_PICTURE` or `TAB_UNTESTED`), by index.
-fn on_page(s: &State, page: usize) -> Vec<usize> {
+pub(super) fn on_page(s: &State, page: usize, visible: super::VisibleOptions) -> Vec<usize> {
     let target = match page {
         TAB_PICTURE => Page::Picture,
         TAB_UNTESTED => Page::Untested,
         _ => return Vec::new(),
     };
     let mut list: Vec<usize> = (0..s.opts.len())
-        .filter(|&i| s.opts[i].def.page == target)
+        .filter(|&i| s.opts[i].def.page == target && visible.shows(s.opts[i].def))
         .collect();
     // The first page ends with the menu's style (the way to the new look) and
     // the export and import of the settings.
@@ -516,10 +518,12 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         }
         return block;
     }
-    // F9 changed the panel's size with the menu open: the row of it is shown again.
+    // Refresh when F9 or a live DLSS setting changed outside the open menu.
     let size = larp_gpu::overlay::perf::size() as u32;
-    if size != s.menu.panel_size {
+    let visible = Some(super::VisibleOptions::current());
+    if size != s.menu.panel_size || visible != s.menu.visible_options {
         s.menu.panel_size = size;
+        s.menu.visible_options = visible;
         show(s);
     }
     let mut act = pressed;
@@ -549,6 +553,7 @@ pub(super) fn close(s: &mut State) {
     s.menu.look.choosing = None;
     super::set_menu_open(false);
     s.menu.edit = None;
+    s.menu.editing_option = None;
     s.menu.rebind = None;
     s.menu.rebind_swallow = None;
     s.menu.dialog_release = None;
@@ -585,8 +590,13 @@ fn act_on(s: &mut State, act: u32) {
         act_on_controls(s, act);
         return;
     }
-    let list = on_page(s, page);
+    let list = on_page(s, page, super::VisibleOptions::current());
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
+    if s.menu.edit.is_some() && s.menu.editing_option != list.get(at).copied() {
+        s.menu.edit = None;
+        s.menu.editing_option = None;
+        return;
+    }
     let Some(&o) = list.get(at) else { return };
     s.menu.note = None;
     if o == STYLE_ROW && act & CONFIRM != 0 {
@@ -628,7 +638,10 @@ fn act_on(s: &mut State, act: u32) {
             Some(var) => {
                 s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&var]));
             }
-            None => s.menu.edit = Some(index(s.opts[o].wanted)),
+            None => {
+                s.menu.editing_option = Some(o);
+                s.menu.edit = Some(index(s.opts[o].wanted));
+            }
         }
     } else if act & BACK != 0 {
         close(s);
@@ -997,12 +1010,18 @@ fn when_text(when: When) -> (&'static str, Tone) {
     }
 }
 
-pub(super) fn setting_label(def: &larp_game::settings::Setting) -> &str {
+pub(super) fn setting_label(def: &larp_game::settings::Setting, visible: super::VisibleOptions) -> &str {
+    if visible.sr_fallback(def) {
+        return larp_core::i18n::text("setting.dlss_sr_fallback.label");
+    }
     let key = format!("setting.{}.label", def.key);
     larp_core::i18n::lookup(&key).unwrap_or(def.label)
 }
 
-pub(super) fn setting_about(def: &larp_game::settings::Setting) -> &str {
+pub(super) fn setting_about(def: &larp_game::settings::Setting, visible: super::VisibleOptions) -> &str {
+    if visible.sr_fallback(def) {
+        return larp_core::i18n::text("setting.dlss_sr_fallback.about");
+    }
     let key = format!("setting.{}.about", def.key);
     larp_core::i18n::lookup(&key).unwrap_or(def.about)
 }
@@ -1253,9 +1272,10 @@ fn show_classic(s: &State) {
         show_controls(s);
         return;
     }
-    let list = on_page(s, page);
+    let visible = super::VisibleOptions::current();
+    let list = on_page(s, page, visible);
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
-    let top = s.menu.top[page];
+    let top = s.menu.top[page].min(at);
     let mut rows = Vec::new();
     rows.push(title_row(page));
     let about_page = match page {
@@ -1295,8 +1315,8 @@ fn show_classic(s: &State) {
         }
         let opt = &s.opts[o];
         let label_tone = if selected { Tone::Heading } else { Tone::Text };
-        let mut spans = vec![span(LABEL_AT, setting_label(opt.def), label_tone)];
-        match (&opt.env, s.menu.edit.filter(|_| selected)) {
+        let mut spans = vec![span(LABEL_AT, setting_label(opt.def, visible), label_tone)];
+        match (&opt.env, s.menu.edit.filter(|_| selected && s.menu.editing_option == Some(o))) {
             (Some((text, _)), _) => {
                 spans.push(span(VALUE_AT, text.clone(), Tone::Fixed));
                 spans.push(span(
@@ -1337,7 +1357,7 @@ fn show_classic(s: &State) {
     let special_row = list.get(at).copied().filter(|&o| special(o));
     let selected = list.get(at).filter(|&&o| !special(o)).map(|&o| &s.opts[o]);
     let mut about = match (selected, special_row) {
-        (Some(o), _) => wrap(setting_about(o.def), (COLUMNS - 2) as usize),
+        (Some(o), _) => wrap(setting_about(o.def, visible), (COLUMNS - 2) as usize),
         (None, Some(STYLE_ROW)) => wrap(larp_core::i18n::text("look.menu_style.about"), (COLUMNS - 2) as usize),
         (None, Some(EXPORT_ROW)) => wrap(&larp_core::i18n::format("look.share.export.about", &[&share::FILE_NAME]), (COLUMNS - 2) as usize),
         (None, Some(_)) => wrap(larp_core::i18n::text("look.share.import.about"), (COLUMNS - 2) as usize),
