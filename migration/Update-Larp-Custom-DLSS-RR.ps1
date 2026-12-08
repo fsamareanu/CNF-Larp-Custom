@@ -1950,6 +1950,19 @@ fn submit(queue: &GuestObject, list: &GuestObject) {
         foreach ($prNumber in $latestPerformancePrs) {
             if ($prNumber -in $performancePrs) { Merge-LarpPerformancePr $prNumber }
         }
+        # The wheelchair port belongs to the new approved stack; historical attempts remain unchanged.
+        if ($performancePrs -contains 1432 -and $performancePrs -contains 3157) {
+            Enter-LarpBuildStage 'Integrate approved GreedTV92 wheelchair input fix'
+            $wheelchairPatch = Join-Path $PSScriptRoot 'ports\GreedTV92-fd74c9f-wheelchair.patch'
+            if (Test-LarpGitApply -Arguments @('apply','--reverse','--check','--index','--',$wheelchairPatch)) {
+                Write-Host 'Wheelchair input patch already present in source.'
+            } else {
+                Invoke-Checked git @('apply','--check','--index','--',$wheelchairPatch) | Out-Host
+                Invoke-Checked git @('apply','--index','--',$wheelchairPatch) | Out-Host
+                Assert-LarpMergeResolved
+                Invoke-Checked git ($gitIdentity + @('commit','-m','Port wheelchair passenger input classification','-m','Source: GreedTV92/CNF-Mouse-Keyboard fd74c9f0f18d5c990b2b8f86d4a663f87ba72e07 (GPL-3.0-or-later).')) | Out-Host
+            }
+        }
         $commit = Invoke-Checked git @('rev-parse', 'HEAD')
         $shortCommit = $commit.Substring(0, 7)
         Write-Host "[LARP summary context] Source: $commit | Tree: $(Invoke-Checked git @('rev-parse','HEAD^{tree}'))"

@@ -372,3 +372,7 @@ Apply [Lynat1k commit 3b413647](https://github.com/Lynat1k/larp/commit/3b4136473
 - [v1.2.6-rc.1](https://github.com/larpcity/larp/releases/tag/v1.2.6-rc.1) is already in upstream main; normal refresh brings all 17 commits, including #3033 fence lifetime, #3196 null sampler view, #3245 offset saturation, #2282 RT index buffer sizing, #2493 empty views, #2484 DRED addresses and #3179 audio fallback. Do not duplicate them. RC FPS within noise, no demonstrated memory saving.
 
 This is a selection and reference-archive update, not a validated source snapshot. Complete the normal fresh audit, conflict resolution, release build and tests before merging or deploying.
+
+## Approved wheelchair input port (pending validation)
+
+[GreedTV92/CNF-Mouse-Keyboard fd74c9f](https://git.gtahub.st/GreedTV92/CNF-Mouse-Keyboard/commit/fd74c9f0f18d5c990b2b8f86d4a663f87ba72e07), GPL-3.0-or-later. [Adapted patch](ports/GreedTV92-fd74c9f-wheelchair.patch) targets the existing upstream `vehicle.rs`, reuses its size-aware ECS slot helper, and classifies wheelchair drivers as passengers while retaining normal aircraft, driving and camera behavior. The tag lookup and bounded bitset regression are ported; fork-specific vehicle-type logging and duplicate helper rewrite are omitted. Runs after the new #1432/#3157 stack, never historical replays. No other MnK changes, binaries, settings or cache invalidation. Validate the tag regression and hospital scene, regular driving and flight. GitHub-only staging; native Windows replay/build/test pending.

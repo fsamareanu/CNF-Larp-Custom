@@ -68,3 +68,5 @@ For controls backed by the shared on/off parser, `1`, `on`, `true` and `yes` tur
 ## Approved optional DLSS neural rendering (#3157; pending integration validation)
 
 `dlss_nr` defaults to off. `LARP_DLSS_NR` enables NR; `LARP_DLSS_NR_PATH` points to the user-supplied runtime. Both must remain runtime-only for warm pipeline identity. Tuning is through `dlss5.ini` and F10; F11 toggles only when NR is loaded. Ada/RTX 4090 uses the unofficial openNR compatibility path, not official RTX 50 NGX NR. Do not set either variable in the sample launcher or distribute a third-party DLL. Preserve RR and Streamline frame-generation settings; test the disabled path first. #1432 and #2811 require no new runtime variables.
+
+The approved GreedTV92 wheelchair port adds no setting: it retains the existing build and keyboard-driving gates and reports a tagged wheelchair driver as a passenger. Normal controls remain unchanged. Pending Windows validation.
