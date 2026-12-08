@@ -26,7 +26,7 @@ function Save-LarpBuildAttempt {
     return [pscustomobject]$attempt
 }
 function Read-LarpBuildAttempt {
-    param([string]$Path,[int[]]$PrNumbers,[string[]]$DilihCommits,[hashtable]$ExtraForkPrs,[string[]]$ExtraForkCommits,[int[]]$HistoricalPrNumbers,[string[]]$HistoricalExtraForkCommits,[string]$ApprovedPresentWait,[int[]]$PreviousPrNumbers,[int[]]$PreDecember8PrNumbers,[string[]]$PreDecember8ExtraForkCommits,[int[]]$PreviousValidatedPrNumbers,[int[]]$PreviousHeapPrNumbers,[int[]]$PreviousReviewPrNumbers,[int[]]$PreviousAudioPrNumbers,[int[]]$PreviousPipelinePrNumbers,[string[]]$PreviousWeatherExtraForkCommits,[int[]]$PreviousShadowAtlasPrNumbers,[string]$MigrationRoot,[string]$SourceRoot)
+    param([string]$Path,[int[]]$PrNumbers,[string[]]$DilihCommits,[hashtable]$ExtraForkPrs,[string[]]$ExtraForkCommits,[int[]]$HistoricalPrNumbers,[string[]]$HistoricalExtraForkCommits,[string]$ApprovedPresentWait,[int[]]$PreviousPrNumbers,[int[]]$PreDecember8PrNumbers,[string[]]$PreDecember8ExtraForkCommits,[int[]]$PreviousValidatedPrNumbers,[int[]]$PreviousHeapPrNumbers,[int[]]$PreviousReviewPrNumbers,[int[]]$PreviousAudioPrNumbers,[int[]]$PreviousPipelinePrNumbers,[string[]]$PreviousWeatherExtraForkCommits,[int[]]$PreviousShadowAtlasPrNumbers,[int[]]$PreviousFogBoundsPrNumbers,[string]$MigrationRoot,[string]$SourceRoot)
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw 'No pinned attempt exists. Run a normal rebuild first.' }
     $a = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
     $allowedStacks = @(($PrNumbers -join ','))
@@ -39,6 +39,7 @@ function Read-LarpBuildAttempt {
     if ($PreviousAudioPrNumbers.Count) { $allowedStacks += ($PreviousAudioPrNumbers -join ',') }
     if ($PreviousPipelinePrNumbers.Count) { $allowedStacks += ($PreviousPipelinePrNumbers -join ',') }
     if ($PreviousShadowAtlasPrNumbers.Count) { $allowedStacks += ($PreviousShadowAtlasPrNumbers -join ',') }
+    if ($PreviousFogBoundsPrNumbers.Count) { $allowedStacks += ($PreviousFogBoundsPrNumbers -join ',') }
     $allowedExtras = @(($ExtraForkCommits -join ','))
     if ($HistoricalExtraForkCommits.Count) { $allowedExtras += ($HistoricalExtraForkCommits -join ',') }
     if ($PreDecember8ExtraForkCommits.Count) { $allowedExtras += ($PreDecember8ExtraForkCommits -join ',') }

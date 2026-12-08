@@ -418,3 +418,7 @@ See [DLSS-Neural-Rendering.md](DLSS-Neural-Rendering.md). The sample uses the ex
 ## Source availability and permanent input archive
 
 See [Input-Backup.md](Input-Backup.md). Every fresh attempt requires its exact checked-in archive inventory, saves a complete verified Git bundle, and can recover pinned source objects from the local cache or the custom repository's `archive/frozen-inputs` branch if an original source fetch fails. The archive workflow creates an independent copy without running upstream code. Native merge history is preserved. #3096 is the complete, atomic nine-file source port and is pinned after #521.
+
+## Ordered shader correctness ports
+
+Retain #521 before #3096 (shadow atlas), then #2998 (fog reconstruction bounds). #2998 at `1205bba80484faaed037e4627dd40ec51ed4fafc` is a distinct shader fix and uses `ports/PR2998-after-3096.patch`. Both original archives and the adapted port are indexed. Do not apply #2998 twice or replace the shadow rules. #2840 is a redundant warning about the defect fixed by #3096; it remains unselected. #2941 and #2890 are not selected or classified as duplicates. Neither retained fix adds runtime switches. Native replay and shader regression validation remain required.
