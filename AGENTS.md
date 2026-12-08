@@ -100,10 +100,10 @@ For every fresh rebuild, fetch refs/heads/main directly from https://github.com/
 
 Maintain this integration order unless explicitly instructed to change it:
 
-    1074, 1419, 1161, 1558, 1049, 666, 996, 1534, 1403, 1450,
+    1419, 1161, 1558, 666, 996, 1534, 1403, 1450,
     1413, 1313, 1108, 1955, 1552, 1308, 1012, 1013, 432, 521
 
-These 20 PRs and the seven measured-performance PRs in the final section form the historical selected inventory. Keep this order for retained items. The mandatory audit controls verified retirements and partial ports. Do not drop an integration to make a build succeed.
+These 18 original PR identities and the selected performance PRs form the current audit inventory; previously omitted PRs remain in the frozen manifest only where required for audit provenance. Keep this order for retained items. The mandatory audit controls verified retirements and partial ports. Do not drop an integration to make a build succeed.
 
 PRs 1142, 1416, 1601 and 1418 are excluded experimental changes. Do not reintroduce them without instruction.
 
@@ -171,8 +171,8 @@ Add positive and negative fixtures for each reusable resolver. Run them before i
 
 In particular preserve:
 
-- #1074 pipeline wait budget and multi-drop policy.
-- #1049 speculative lookahead and failure recovery, alongside #1413's nonblocking 64 MiB gameplay blob-writer budget and upstream quad-mask residency.
+- #1642 same-frame retry and #1643 mesh-only opt-in multi-drop policy; #1074 historical only.
+- Preserve upstream quad-mask residency and the approved audit omission of #1413. #1049 speculative lookahead is retired from fresh builds.
 - #1108 shader translation pack, upstream sampler caching and prefetch shutdown.
 - #1552 current expanded wait telemetry, full-duration BLOCKED_US accounting and in-play compilation statistics.
 - #1534 bounded scratch-buffer and retained-memory optimizations, including the 2 MiB retained texture scratch cap, alongside filled-level texture tracking.

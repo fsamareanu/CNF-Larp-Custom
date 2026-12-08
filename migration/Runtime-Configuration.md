@@ -4,7 +4,7 @@ Reviewed the integrated source `da077bd4f00dd57a4bb3f1d7a330690d910f05d1` agains
 
 ## Reference profile
 
-- RTX 4090 and i9-13900K: retain the approved HDR, Streamline, external MFG, DirectStorage staging, wait, lookahead, residency, audio and CPU settings from the sample. Keep the 30 FPS base cap and default streaming budget. The sample explicitly retains `LARP_BG_CORES=free`.
+- RTX 4090 and i9-13900K: retain the approved HDR, Streamline, external MFG, DirectStorage staging, wait, residency, audio and CPU settings from the sample. Keep the 30 FPS base cap and default streaming budget. The sample explicitly retains `LARP_BG_CORES=free`.
 - Leave `LARP_SHADER_OPT` and `LARP_SHADER_REPLACE` implicit. The default shader mask includes native FP16. The runtime handles GPU and CPU capability checks. `LARP_ASYNC_SUBMIT` and `LARP_EARLY_COPY_FLUSH` remain documented for snapshots that include #1959.
 - Leave quad prewarm, PIX and GPU timing unset for normal play. Change one diagnostic switch at a time. GPU timing and PIX forwarding can affect submission timing, so use ordinary settings for comparative gameplay benchmarks.
 - Keep the sample's `LARP_TRANSLATION_CACHE_MB=0` for this 32 GB PC. Use `512` only for a controlled comparison and keep the other launch settings fixed.
@@ -25,7 +25,6 @@ Reviewed the integrated source `da077bd4f00dd57a4bb3f1d7a330690d910f05d1` agains
 | #2264 | Runtime detection selects AVX2 and FMA on supported x86-64 CPUs, including the i9-13900K. Otherwise the same DSP uses the scalar path. No switch is needed. The optimization affects active convolution, so its microbenchmark is not an FPS prediction. |
 | #2999 | Automatic. Readback and shared backing heaps use 32 MiB; card and upload backing heaps stay at 128 MiB. No new launcher setting. |
 | #2843 | Automatic for Windows pipeline startup. A bounded cold-compilation gate is separate from the warm manifest and disk index. The index is released after startup. No new launcher setting. |
-| #3090 | Automatic for eligible GPU-owned buffer spans. Batches keep their normal list and fence lifetime. No new launcher setting. |
 | #2016 | `LARP_TRANSLATION_CACHE_MB` is read once per process. A positive unsigned decimal value is a MiB target for cached translated DXIL. Unset, `0`, or invalid input leaves normal retention unbounded. The sample explicitly selects `0`. Only unleased translations are evictable, so live leases may exceed a positive target. Shader containers, the disk shader cache and driver PSO blobs have separate lifetimes. Windows commitment-limit recovery can evict eligible translations and retry certain allocations once regardless of the configured target. |
 
 The 0 run peaked at 10,844 MB of sampled private working set, compared with 12,544 MB at 512 MiB. It logged three gameplay windows with a present gap of at least 100 ms out of 88, compared with five out of 77. The runs used the same executable but had different frame-generation timing and did not measure system commit at peak memory. Treat the result as an observation from those runs. For a controlled comparison, restart between settings and use the same warmed route, fixed frame-generation state, and Windows memory counters.
