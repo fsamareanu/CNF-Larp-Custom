@@ -47,6 +47,7 @@ $env:LARP_FSR_PATH = Join-Path $bin 'fsr'
 $env:LARP_DS_TRIGGERS = '1'
 $env:LARP_PROMPTS = 'auto'
 $env:LARP_TRAINER = '1'
+$env:LARP_WEATHER_FIX = '1'           # DILIH #209: repair dynamic weather, seasonal progression and stuck weather on supported builds.
 
 # Custom stuff
 #Streamline support
@@ -76,8 +77,8 @@ $env:LARP_DSTORAGE_STAGING_MB = '256'
 # $env:LARP_HEAP_AHEAD_UPLOAD_HEAPS = '4'  # Upload heaps to preallocate at startup when enabled.
 # The #2811 stale shader-user-data fix is automatic on NVIDIA graphics pipelines.
 #Pipeline stuff
-$env:LARP_PIPELINE_WAIT_MS = '16'
-$env:LARP_PIPELINE_WAIT_MULTI_DROP = '0'
+$env:LARP_PIPELINE_WAIT_MS = '8'      # #1642/#1643: 8 ms per-frame wait budget, author-tested RTX 4080 profile.
+$env:LARP_PIPELINE_WAIT_MULTI_DROP = '1' # #1643: allow repeated skips only for non-lasting mesh PSOs; watch for pop-in.
 $env:LARP_COLOUR_FIRST = '1'
 # Above-normal XMA audio decoder thread priority to reduce scheduling-related underruns.
 $env:LARP_XMA_PRIORITY = '1'
@@ -129,10 +130,32 @@ $env:LARP_KEEP_DRAWN_PIPELINES = '0'   # Disable default retention of previously
 # #433 workaround. Wait for eligible ahead-present submissions with frame generation off or using Streamline.
 # Successful native NGX frame generation bypasses this wait.
 $env:LARP_PRESENT_WAIT = '1'
-# $env:LARP_DLSS_BIAS_MASK = '1'         # Feed title reactive mask to DLSS; may introduce shimmer.
-$env:LARP_SLFG_CLIP_MATRICES = '1'     # Streamline FG uses the title's camera transforms between frames.
+$env:LARP_DLSS_BIAS_MASK = '1'         # #1558: feed title reactive mask to DLSS; disable if shimmer occurs.
+$env:LARP_SLFG_CLIP_MATRICES = '1'     # #1558: Streamline FG uses title camera transforms; existing approved setting.
+$env:LARP_DLSS_NR = '1'                # #3157: enable DLSS neural rendering; RTX 4090 requires a verified local openNR DLL.
+$env:LARP_DLSS_NR_PATH = Join-Path $here 'runtime\nvngx_dlssnr.dll' # #3157: upstream-supported DLL location; supply verified openNR 310.9.16 yourself.
+$env:LARP_B8F3F797_REPLACE = 'auto'     # #1964: enable replacement on discrete NVIDIA Wave32; upstream recommended default.
 # $env:LARP_DLSS_RR_PRESET = 'default'   # Ray Reconstruction model: default, d, e or f.
 $env:LARP_REFLEX_SLEEP = '0'          # Skip pre-tick Reflex sleep; may increase input latency.
+
+# #1012/#1013 painted HUD sections: all enabled on request; F9 chooses panel size.
+$env:LARP_PANEL_SYSTEM = '1'         # Show system information.
+$env:LARP_PANEL_HARDWARE = '1'       # Show CPU/GPU hardware and utilization.
+$env:LARP_PANEL_PICTURE = '1'        # Show picture settings and NR status.
+$env:LARP_PANEL_POOLS = '1'          # Show video memory pool usage.
+$env:LARP_PANEL_PIPELINES = '1'      # Show pipeline counters.
+$env:LARP_PANEL_MINI_GRAPHS = '1'    # Show mini graphs.
+$env:LARP_PANEL_COST = '1'           # Show overlay timing/cost.
+$env:LARP_PANEL_SUBMIT = '1'         # Show submission timing.
+$env:LARP_PANEL_FPS_GRAPH = '1'      # Show FPS graph.
+$env:LARP_PANEL_FRAME_GRAPH = '1'    # Show frame-time graph.
+$env:LARP_PANEL_LARGE_FPS = '1'      # Show large FPS column.
+$env:LARP_PANEL_LARGE_TIME = '1'     # Show large frame-time column.
+$env:LARP_PANEL_LARGE_INFO = '1'     # Show large info column.
+$env:LARP_PANEL_LARGE_PICTURE = '1'  # Show large picture column.
+$env:LARP_PANEL_LARGE_GPU = '1'      # Show large GPU column.
+$env:LARP_PANEL_LARGE_CPU = '1'      # Show large CPU column.
+$env:LARP_PANEL_LARGE_RESPONSE = '1' # Show large response column.
 
 # Diagnostics (leave commented for normal performance testing).
 # $env:LARP_GPU_TIMING = '1'             # Serialize GPU submissions to isolate late-submission issues.

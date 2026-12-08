@@ -23,7 +23,7 @@ function Save-LarpBuildAttempt {
     return [pscustomobject]$attempt
 }
 function Read-LarpBuildAttempt {
-    param([string]$Path,[int[]]$PrNumbers,[string[]]$DilihCommits,[hashtable]$ExtraForkPrs,[string[]]$ExtraForkCommits,[int[]]$HistoricalPrNumbers,[string[]]$HistoricalExtraForkCommits,[string]$ApprovedPresentWait,[int[]]$PreviousPrNumbers,[int[]]$PreDecember8PrNumbers,[string[]]$PreDecember8ExtraForkCommits,[int[]]$PreviousValidatedPrNumbers,[int[]]$PreviousHeapPrNumbers,[int[]]$PreviousReviewPrNumbers,[int[]]$PreviousAudioPrNumbers,[int[]]$PreviousPipelinePrNumbers)
+    param([string]$Path,[int[]]$PrNumbers,[string[]]$DilihCommits,[hashtable]$ExtraForkPrs,[string[]]$ExtraForkCommits,[int[]]$HistoricalPrNumbers,[string[]]$HistoricalExtraForkCommits,[string]$ApprovedPresentWait,[int[]]$PreviousPrNumbers,[int[]]$PreDecember8PrNumbers,[string[]]$PreDecember8ExtraForkCommits,[int[]]$PreviousValidatedPrNumbers,[int[]]$PreviousHeapPrNumbers,[int[]]$PreviousReviewPrNumbers,[int[]]$PreviousAudioPrNumbers,[int[]]$PreviousPipelinePrNumbers,[string[]]$PreviousWeatherExtraForkCommits)
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw 'No pinned attempt exists. Run a normal rebuild first.' }
     $a = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
     $allowedStacks = @(($PrNumbers -join ','))
@@ -38,6 +38,7 @@ function Read-LarpBuildAttempt {
     $allowedExtras = @(($ExtraForkCommits -join ','))
     if ($HistoricalExtraForkCommits.Count) { $allowedExtras += ($HistoricalExtraForkCommits -join ',') }
     if ($PreDecember8ExtraForkCommits.Count) { $allowedExtras += ($PreDecember8ExtraForkCommits -join ',') }
+    if ($PreviousWeatherExtraForkCommits.Count) { $allowedExtras += ($PreviousWeatherExtraForkCommits -join ',') }
     if ($a.schema -ne 1 -or $a.id -cnotmatch '^\d{8}-\d{6}-\d{3}$' -or
         ($a.prs.number -join ',') -cnotin $allowedStacks -or
         ($a.dilih -join ',') -cne ($DilihCommits -join ',') -or

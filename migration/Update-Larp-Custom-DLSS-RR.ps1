@@ -1571,10 +1571,12 @@ try {
         $extraForkPrs = @{}
         $historicalExtraForkCommits = @('c1b903f36dedec2bd14ef5f8d8454bbbc4148a52', '96212805248c2b83531fc4c0b1dab54c24e73082')
         $preDecember8ExtraForkCommits = $historicalExtraForkCommits + @($larpDilih123Groups | ForEach-Object commits)
-        $extraForkCommits = $preDecember8ExtraForkCommits + @($larpDilih124Groups | ForEach-Object commits)
+        $previousWeatherExtraForkCommits = $preDecember8ExtraForkCommits + @($larpDilih124Groups | ForEach-Object commits)
+        $weatherCommit = '7aebac1c7f7fbd4c235d8017f19ff39de4b8dbf4'
+        $extraForkCommits = $previousWeatherExtraForkCommits + @($weatherCommit)
         $presentWait = '3b4136473fefc56d970925933cd05fd0143bcad8'
         if ($Resume) {
-            $attempt = Read-LarpBuildAttempt -Path $attemptFile -PrNumbers ($prNumbers + $performancePrs) -HistoricalPrNumbers ($historicalOriginalPrs + $historicalPerformancePrs) -PreviousPrNumbers ($historicalOriginalPrs + $historicalPerformancePrs + $previousPerformancePrs) -PreDecember8PrNumbers ($historicalOriginalPrs + $historicalPerformancePrs + $preDecember8PerformancePrs) -PreviousValidatedPrNumbers ($historicalOriginalPrs + $historicalPerformancePrs + $previousValidatedPerformancePrs) -PreviousHeapPrNumbers ($historicalOriginalPrs + $historicalPerformancePrs + $previousValidatedPerformancePrs + $previousHeapPerformancePrs) -PreviousReviewPrNumbers ($historicalOriginalPrs + $historicalPerformancePrs + $previousValidatedPerformancePrs + $previousReviewPerformancePrs) -PreviousAudioPrNumbers ($previousPipelineOriginalPrs + $historicalPerformancePrs + $previousValidatedPerformancePrs + $previousReviewPerformancePrs) -PreviousPipelinePrNumbers ($previousPipelineOriginalPrs + $historicalPerformancePrs + $previousValidatedPerformancePrs + $previousNo3090PerformancePrs) -DilihCommits $dilihCommits -ExtraForkPrs $reviewedExtraForkPrs -ExtraForkCommits $extraForkCommits -HistoricalExtraForkCommits $historicalExtraForkCommits -PreDecember8ExtraForkCommits $preDecember8ExtraForkCommits -ApprovedPresentWait $presentWait
+            $attempt = Read-LarpBuildAttempt -Path $attemptFile -PrNumbers ($prNumbers + $performancePrs) -HistoricalPrNumbers ($historicalOriginalPrs + $historicalPerformancePrs) -PreviousPrNumbers ($historicalOriginalPrs + $historicalPerformancePrs + $previousPerformancePrs) -PreDecember8PrNumbers ($historicalOriginalPrs + $historicalPerformancePrs + $preDecember8PerformancePrs) -PreviousValidatedPrNumbers ($historicalOriginalPrs + $historicalPerformancePrs + $previousValidatedPerformancePrs) -PreviousHeapPrNumbers ($historicalOriginalPrs + $historicalPerformancePrs + $previousValidatedPerformancePrs + $previousHeapPerformancePrs) -PreviousReviewPrNumbers ($historicalOriginalPrs + $historicalPerformancePrs + $previousValidatedPerformancePrs + $previousReviewPerformancePrs) -PreviousAudioPrNumbers ($previousPipelineOriginalPrs + $historicalPerformancePrs + $previousValidatedPerformancePrs + $previousReviewPerformancePrs) -PreviousPipelinePrNumbers ($previousPipelineOriginalPrs + $historicalPerformancePrs + $previousValidatedPerformancePrs + $previousNo3090PerformancePrs) -DilihCommits $dilihCommits -ExtraForkPrs $reviewedExtraForkPrs -ExtraForkCommits $extraForkCommits -HistoricalExtraForkCommits $historicalExtraForkCommits -PreDecember8ExtraForkCommits $preDecember8ExtraForkCommits -PreviousWeatherExtraForkCommits $previousWeatherExtraForkCommits -ApprovedPresentWait $presentWait
             if ($FrozenInputs) { Assert-LarpFrozenAttempt $attempt $FrozenInputs }
             $extraForkCommits = @($attempt.extra)
             if ($attempt.prs.number -contains 763) { $prNumbers = $historicalOriginalPrs }
@@ -2013,6 +2015,24 @@ fn submit(queue: &GuestObject, list: &GuestObject) {
                 Invoke-Checked git @('apply','--index','--',$wheelchairPatch) | Out-Host
                 Assert-LarpMergeResolved
                 Invoke-Checked git ($gitIdentity + @('commit','-m','Port wheelchair passenger input classification','-m','Source: GreedTV92/CNF-Mouse-Keyboard fd74c9f0f18d5c990b2b8f86d4a663f87ba72e07 (GPL-3.0-or-later).')) | Out-Host
+            }
+        }
+        if ($attempt.extra -contains $weatherCommit) {
+            Enter-LarpBuildStage 'Integrate approved DILIH #209 weather fix'
+            if (Test-LarpRetainIntegration "fork-$weatherCommit" $audit $gitIdentity $PSScriptRoot) {
+                $weatherPatch = Join-Path $PSScriptRoot 'ports\DILIH-PR209-weather.patch'
+                $weatherTmp = [IO.Path]::GetTempFileName()
+                try {
+                    [IO.File]::WriteAllText($weatherTmp,[IO.File]::ReadAllText($weatherPatch).Replace("`r`n","`n"),[Text.UTF8Encoding]::new($false))
+                    if (Test-LarpGitApply -Arguments @('apply','--reverse','--check','--index','--',$weatherTmp)) {
+                        Write-Host 'DILIH #209 weather port already present.'
+                    } else {
+                        Invoke-Checked git @('apply','--check','--index','--',$weatherTmp) | Out-Host
+                        Invoke-Checked git @('apply','--index','--',$weatherTmp) | Out-Host
+                        Assert-LarpMergeResolved
+                        Invoke-Checked git ($gitIdentity + @('commit','-m','Port DILIH #209 dynamic weather and seasons','-m',"Source: RicerBoy/DropItLikeItsHot@$weatherCommit; original sov87 PR #209.")) | Out-Host
+                    }
+                } finally { Remove-Item -LiteralPath $weatherTmp -Force -ErrorAction SilentlyContinue }
             }
         }
         $commit = Invoke-Checked git @('rev-parse', 'HEAD')
