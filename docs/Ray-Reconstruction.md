@@ -6,7 +6,7 @@ Select **DLSS-RR** from the existing F10 Upscaler control. Regular DLSS still us
 
 ## F10 and startup overrides
 
-An explicit launcher override seeds the matching F10 control at startup. Otherwise the saved setting wins, followed by the built-in default. A later F10 edit takes effect during that run and is saved, and launcher overrides can apply again on the next start. The upscaler changes use the existing frame-reset mechanism. The fork’s separate RR enable variable is omitted.
+The selected setting help displays the experimental warnings for the three denoiser controls. An explicit launcher override seeds the matching F10 control at startup. Otherwise the saved setting wins, followed by the built-in default. A later F10 edit takes effect during that run and is saved, and launcher overrides can apply again on the next start. The upscaler changes use the existing frame-reset mechanism. The fork’s separate RR enable variable is omitted.
 
 | Control | Startup variable | Default |
 | --- | --- | --- |
@@ -17,9 +17,9 @@ An explicit launcher override seeds the matching F10 control at startup. Otherwi
 | RR analytic specular motion | `LARP_DLSS_RR_SPEC_MV` | On. Requires hit distance |
 | RR depth-aware guide filter | `LARP_DLSS_RR_GUIDE_FILTER` | On |
 | RR environment BRDF | `LARP_DLSS_RR_ENV_BRDF` | On |
-| Experimental reflection history | `LARP_DLSS_RR_RT_BLEND` | 100%. F10 steps 0%, 25%, 50%, 75%, 100%; launcher fractions 0–1 select the nearest step |
-| Experimental reflection post-blur | `LARP_DLSS_RR_POST_BLUR` | Automatic. Keeps stock blur at 100% history; explicit on/off overrides it |
-| Experimental original shadow denoiser | `LARP_DLSS_RR_SHADOW_DENOISER` | On |
+| Reflection history | `LARP_DLSS_RR_RT_BLEND` | 100%. F10 steps 0%, 25%, 50%, 75%, 100%; launcher fractions 0–1 select the nearest step |
+| Reflection post-blur | `LARP_DLSS_RR_POST_BLUR` | Automatic. Keeps stock blur at 100% history; explicit on/off overrides it |
+| Original shadow denoiser | `LARP_DLSS_RR_SHADOW_DENOISER` | On |
 
 `LARP_DLSS_RR_TRANSPOSE=1` is an environment-only matrix diagnostic. For basic RR leave the denoisers at default and turn off the four optional guide improvements. Compare the same route, output size and DLSS mode when testing. Unsupported capability or temporarily missing guides use SR for stock-denoised frames. An already altered frame does not enter SR. It reports a failed dispatch, disarms the overrides and resumes stock denoising before subsequent fallback. F10 status reports the active path and logs capability, feature creation, guide settings and fallback. NGX model DLL version is subject to driver reporting.
 
