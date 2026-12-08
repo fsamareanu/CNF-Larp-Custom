@@ -1672,6 +1672,11 @@ fn submit(queue: &GuestObject, list: &GuestObject) {
             Enter-LarpBuildStage 'Integrate Rickestrickster enhanced Ray Reconstruction'
             & (Join-Path $RepoRoot 'patches/standalone/rickestrickster/larp/compat-fd57ece24c0cdc07cedf6851964406d573a682c2/compat-fd57ece24c0cdc07cedf6851964406d573a682c2.ps1') -GitIdentity $gitIdentity
         }
+        if ($enhancedRr) {
+            Enter-LarpBuildStage 'Restore thick 3D texture slab layout (#3845)'
+            Assert-LarpPatchArchives $attempt $RepoRoot
+            & (Join-Path $RepoRoot 'patches/standalone/larpcity/larp/compat-e108d24787e4010a8d94029b39a600fe348ec87e/compat-e108d24787e4010a8d94029b39a600fe348ec87e.ps1') -GitIdentity $gitIdentity
+        }
         $commit = Invoke-Checked git @('rev-parse', 'HEAD')
         $shortCommit = $commit.Substring(0, 7)
         $sourceTree = (Invoke-Checked git @('rev-parse','HEAD^{tree}')).Trim()
@@ -1711,6 +1716,15 @@ fn submit(queue: &GuestObject, list: &GuestObject) {
         }
 
         $validation = Invoke-LarpBuildTests -SourceRoot $SourceRoot -Target $target -TargetDir $targetDir
+        if ($enhancedRr) {
+            foreach ($test in @(
+                'texture::tests::thick_3d_cloud_volume_uses_guest_offsets',
+                'texture::tests::thick_3d_all_tail_repeats_the_tail_in_each_slab',
+                'texevents::filled_tests::thick_volume_partial_mips_require_full_backing'
+            )) {
+                if ($test -cnotin $validation.workspace.passed_tests) { throw "Texture layout #3845 requires passing regression $test." }
+            }
+        }
         Confirm-LarpAuditedRegressions $audit $validation
         # Upstream release emits line tables. Override it for the deployed executable.
         $releaseCargoArguments = @(
