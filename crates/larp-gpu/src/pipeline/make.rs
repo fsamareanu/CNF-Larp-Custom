@@ -3151,8 +3151,8 @@ mod tests {
         assert_eq!(default_workers_for(4, Some(127)), 3);
     }
 
-    fn pending(stage: &'static str, name: &str) -> Arc<Pending> {
-        let shader = Arc::new(Shader {
+    fn test_shader(stage: &'static str, name: &str) -> Arc<Shader> {
+        Arc::new(Shader {
             stage,
             hash: name.to_owned(),
             full_hash: [0; 32],
@@ -3160,8 +3160,11 @@ mod tests {
             making: [const { Mutex::new(()) }; 2],
             failed: AtomicU8::new(0),
             inline: None,
-        });
-        Arc::new(Pending::new(vec![shader], None))
+        })
+    }
+
+    fn pending(stage: &'static str, name: &str) -> Arc<Pending> {
+        Arc::new(Pending::new(vec![test_shader(stage, name)], None))
     }
 
     fn drained(queue: &mut Queue) -> Vec<String> {
@@ -3460,15 +3463,7 @@ mod tests {
 
     #[test]
     fn pending_is_mesh_classifies_mesh_and_quad_variants() {
-        let mk_shader = |stage: &'static str, hash: &str| {
-            Arc::new(Shader {
-                stage,
-                hash: hash.to_owned(),
-                container: Default::default(),
-                translated: OnceLock::new(),
-                quad: OnceLock::new(),
-            })
-        };
+        let mk_shader = test_shader;
         let mesh_ps = Arc::new(Pending::new(vec![mk_shader("mesh", "m1"), mk_shader("pixel", "p1")], None));
         let mesh_only = pending("mesh", "m_only");
         let mesh_quad = Pending::quad_of(&mesh_ps);
