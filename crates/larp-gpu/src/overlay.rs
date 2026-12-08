@@ -621,6 +621,28 @@ fn half(v: f32) -> u16 {
 pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch: usize) {
     // A ten-bit back buffer in HDR10 holds PQ: the panel at paper white, not at 10,000 nits.
     let pq = (texel == Texel::Rgb10a2 && crate::hdr::hdr_active()).then(crate::hdr::paper_white);
+    // SAFETY: caller upholds `to` and `pitch` bounds.
+    unsafe { encode_with_pq(picture, texel, pq, to, pitch) };
+}
+
+/// [`encode`] with explicit HDR10 PQ paper white (`Some(nits)` for `Rgb10a2` on HDR10).
+///
+/// # Safety
+/// Same as [`encode`].
+unsafe fn encode_with_pq(picture: &Picture, texel: Texel, pq: Option<f32>, to: *mut u8, pitch: usize) {
+    // Cache [r, g, b] -> PQ word so panel redraws (a few dozen unique colours across
+    // hundreds of thousands of pixels at 4K) avoid millions of `f64::powf` calls on the
+    // present thread while holding `dlssfg::PRESENTING`.
+    let mut pq_cache = if pq.is_some() {
+        std::collections::HashMap::with_capacity(256)
+    } else {
+        std::collections::HashMap::new()
+    };
+    let mut last_rgb = [0u8; 3];
+    let mut last_pq = pq.map_or(0, |white| crate::hdr::pq_word(last_rgb, white));
+    if pq.is_some() {
+        pq_cache.insert(last_rgb, last_pq);
+    }
     let linear = |v: u8| {
         let c = f32::from(v) / 255.0;
         if c <= 0.04045 {
@@ -629,6 +651,9 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
             ((c + 0.055) / 1.055).powf(2.4)
         }
     };
+    let linear_half = (texel == Texel::Rgba16f)
+        .then(|| std::array::from_fn::<u16, 256, _>(|v| half(linear(v as u8))));
+    let half_one = half(1.0);
     for y in 0..picture.height as usize {
         let row = &picture.pixels[y * picture.width as usize..(y + 1) * picture.width as usize];
         // SAFETY: inside the caller's rows.
@@ -648,13 +673,31 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
                     Texel::Rgb10a2 => {
                         let ten = |v: u8| u32::from(v) * 1023 / 255;
                         let v = match pq {
-                            Some(white) => crate::hdr::pq_word([r, g, b], white),
+                            Some(white) => {
+                                let rgb = [r, g, b];
+                                if rgb == last_rgb {
+                                    last_pq
+                                } else {
+                                    let w = *pq_cache
+                                        .entry(rgb)
+                                        .or_insert_with(|| crate::hdr::pq_word(rgb, white));
+                                    last_rgb = rgb;
+                                    last_pq = w;
+                                    w
+                                }
+                            }
                             None => ten(r) | ten(g) << 10 | ten(b) << 20 | 3 << 30,
                         };
                         out.add(4 * x).cast::<u32>().write_unaligned(v);
                     }
                     Texel::Rgba16f => {
-                        let v = [half(linear(r)), half(linear(g)), half(linear(b)), half(1.0)];
+                        let lut = linear_half.as_ref().unwrap();
+                        let v = [
+                            lut[usize::from(r)],
+                            lut[usize::from(g)],
+                            lut[usize::from(b)],
+                            half_one,
+                        ];
                         out.add(8 * x).cast::<[u16; 4]>().write_unaligned(v);
                     }
                 }
@@ -1452,5 +1495,104 @@ mod tests {
         };
         let panel = Panel { columns: 29, rows: vec![head] }.fit(0);
         assert_eq!(panel.columns, 29);
+    }
+}
+
+
+#[cfg(test)]
+mod hdr_encode_tests {
+    use super::*;
+
+    #[test]
+    fn hdr10_pq_encode_cache_matches_pq_word_exactly() {
+        let palette = [
+            [0, 0, 0],
+            [18, 20, 24],
+            [255, 255, 255],
+            [255, 180, 40],
+            [80, 200, 120],
+            [220, 60, 60],
+        ];
+        let width = 32u32;
+        let height = 8u32;
+        let mut pixels = Vec::with_capacity((width * height) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                let idx = if x < 16 { (y as usize) % palette.len() } else { ((x + y) as usize) % palette.len() };
+                pixels.push(palette[idx]);
+            }
+        }
+        let pic = Picture { width, height, pixels, rgba: None };
+        let pitch = (width as usize * 4).next_multiple_of(256);
+        let mut buf = vec![0u8; pitch * height as usize];
+        let white = 150.0f32;
+        // SAFETY: `buf` is `pitch * height` bytes and `pitch >= width * 4`.
+        unsafe { encode_with_pq(&pic, Texel::Rgb10a2, Some(white), buf.as_mut_ptr(), pitch) };
+        for y in 0..height as usize {
+            for x in 0..width as usize {
+                let off = y * pitch + x * 4;
+                let got = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+                let want = crate::hdr::pq_word(pic.pixels[y * width as usize + x], white);
+                assert_eq!(got, want, "mismatch at ({x}, {y})");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod hdr_encode_additional_tests {
+    use super::*;
+
+    #[test]
+    fn hdr_overlay_scrgb_lut_matches_scalar_for_all_channels_and_preserves_pitch() {
+        let width = 256u32;
+        let height = 2u32;
+        let pixels = (0..512).map(|i| [i as u8, (255 - i % 256) as u8, (i * 17) as u8]).collect();
+        let picture = Picture { width, height, pixels, rgba: None };
+        let pitch = width as usize * 8 + 256;
+        let mut buf = vec![0xA5u8; pitch * height as usize];
+        let scalar = |v: u8| {
+            let c = f32::from(v) / 255.0;
+            half(if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) })
+        };
+        unsafe { encode_with_pq(&picture, Texel::Rgba16f, None, buf.as_mut_ptr(), pitch) };
+        for (y, row) in buf.chunks_exact(pitch).enumerate() {
+            for (x, texel) in row[..width as usize * 8].chunks_exact(8).enumerate() {
+                let [r, g, b] = picture.pixels[y * width as usize + x];
+                let expected = [scalar(r), scalar(g), scalar(b), half(1.0)];
+                for (bytes, want) in texel.chunks_exact(2).zip(expected) {
+                    assert_eq!(u16::from_le_bytes(bytes.try_into().unwrap()), want);
+                }
+            }
+            assert!(row[width as usize * 8..].iter().all(|&v| v == 0xA5));
+        }
+    }
+
+    #[test]
+    fn hdr_overlay_pq_cache_is_per_encode_and_sdr_is_unchanged() {
+        let picture = Picture { width: 4, height: 1, pixels: vec![[255, 255, 255], [255, 255, 255], [18, 20, 24], [255, 255, 255]], rgba: None };
+        let mut buf = [0xA5u8; 256];
+        let mut previous_white = None;
+        for white in [Some(80.0), Some(200.0), None] {
+            unsafe { encode_with_pq(&picture, Texel::Rgb10a2, white, buf.as_mut_ptr(), 256) };
+            for (bytes, &rgb) in buf[..16].chunks_exact(4).zip(&picture.pixels) {
+                let [r, g, b] = rgb;
+                let ten = |v: u8| u32::from(v) * 1023 / 255;
+                let expected = white.map_or_else(|| ten(r) | ten(g) << 10 | ten(b) << 20 | 3 << 30,
+                    |nits| crate::hdr::pq_word(rgb, nits));
+                assert_eq!(u32::from_le_bytes(bytes.try_into().unwrap()), expected);
+            }
+            let first = u32::from_le_bytes(buf[..4].try_into().unwrap());
+            if let Some(old) = previous_white { assert_ne!(first, old); }
+            previous_white = white.map(|_| first);
+            assert!(buf[16..].iter().all(|&v| v == 0xA5));
+        }
+        for texel in [Texel::Rgba8, Texel::Bgra8] {
+            unsafe { encode_with_pq(&picture, texel, None, buf.as_mut_ptr(), 256) };
+            for (bytes, &[r, g, b]) in buf[..16].chunks_exact(4).zip(&picture.pixels) {
+                assert_eq!(bytes, if texel == Texel::Rgba8 { [r, g, b, 255] } else { [b, g, r, 255] });
+            }
+            assert!(buf[16..].iter().all(|&v| v == 0xA5));
+        }
     }
 }
