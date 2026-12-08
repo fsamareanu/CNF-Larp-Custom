@@ -530,3 +530,13 @@ function Merge-LarpPlacedHeapSizing {
     }
     $text
 }
+
+# Fail closed if the shared warm manifest loses the NVIDIA translation identity.
+function Assert-LarpNvidiaManifestIdentity {
+    param([string]$Source)
+    $source = $Source.Replace("`r`n","`n")
+    $body = [regex]::Match($source, '(?ms)^fn translation_settings\(\) -> \[u8; 32\] \{\n(.*?)^\}')
+    if (-not $body.Success -or [regex]::Matches($body.Groups[1].Value, 'hash\.update\(&\[u8::from\(larp_shader::emit::host_nvidia\(\)\)\]\);').Count -ne 1) {
+        throw 'Shared #2811/#2843 manifest lost or duplicated NVIDIA translation identity; reconcile before building.'
+    }
+}

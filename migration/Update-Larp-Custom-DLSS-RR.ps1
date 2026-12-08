@@ -68,7 +68,7 @@ $target = 'x86_64-pc-windows-msvc'
 $mainRef = 'refs/remotes/origin/main'
 # The original stack was verified on upstream main 6ef5191; 0cef672 changes only CI.
 $prNumbers = @(
-    1074, 1419, 1161, 1558, 1049  # Pipeline waits, frame submission, Streamline
+    1419, 1161, 1558              # Frame submission, Streamline; #1074/#1049 retired
     666, 996                     # Decompression and thread priority; #1549 is in main
     1534, 1403, 1450              # RAM retention and VRAM residency
     1413, 1313, 1108              # Pipeline and shader cache
@@ -79,7 +79,8 @@ $prNumbers = @(
 )
 
 # Historical attempts retain #763 in its original slot; fresh builds use only #1955.
-$historicalOriginalPrs = @($prNumbers | ForEach-Object { if ($_ -eq 1955) { 763 } else { $_ } })
+$previousPipelineOriginalPrs = @(1074, 1419, 1161, 1558, 1049) + @($prNumbers | Where-Object { $_ -notin @(1419,1161,1558) })
+$historicalOriginalPrs = @($previousPipelineOriginalPrs | ForEach-Object { if ($_ -eq 1955) { 763 } else { $_ } })
 
 # Measured performance candidates, appended after the original stack.
 $historicalPerformancePrs = @(1964, 1965, 1966, 1926, 1874, 1983, 1959)
@@ -88,7 +89,8 @@ $preDecember8PerformancePrs = $previousPerformancePrs + @(2016)
 $previousValidatedPerformancePrs = $preDecember8PerformancePrs + @(2811)
 $previousHeapPerformancePrs = @(2999, 2843, 3090)
 $previousReviewPerformancePrs = $previousHeapPerformancePrs + @(1432, 3157)
-$latestPerformancePrs = @(2999, 2843, 1432, 3157)
+$previousNo3090PerformancePrs = @(2999, 2843, 1432, 3157)
+$latestPerformancePrs = @(2999, 2843, 1432, 3157, 1642, 1643)
 $newPerformancePrs = $previousValidatedPerformancePrs + $latestPerformancePrs
 $performancePrs = $historicalPerformancePrs + $newPerformancePrs
 
@@ -1568,9 +1570,10 @@ try {
         $extraForkCommits = $preDecember8ExtraForkCommits + @($larpDilih124Groups | ForEach-Object commits)
         $presentWait = '3b4136473fefc56d970925933cd05fd0143bcad8'
         if ($Resume) {
-            $attempt = Read-LarpBuildAttempt -Path $attemptFile -PrNumbers ($prNumbers + $performancePrs) -HistoricalPrNumbers ($historicalOriginalPrs + $historicalPerformancePrs) -PreviousPrNumbers ($historicalOriginalPrs + $historicalPerformancePrs + $previousPerformancePrs) -PreDecember8PrNumbers ($historicalOriginalPrs + $historicalPerformancePrs + $preDecember8PerformancePrs) -PreviousValidatedPrNumbers ($historicalOriginalPrs + $historicalPerformancePrs + $previousValidatedPerformancePrs) -PreviousHeapPrNumbers ($historicalOriginalPrs + $historicalPerformancePrs + $previousValidatedPerformancePrs + $previousHeapPerformancePrs) -PreviousReviewPrNumbers ($historicalOriginalPrs + $historicalPerformancePrs + $previousValidatedPerformancePrs + $previousReviewPerformancePrs) -PreviousAudioPrNumbers ($prNumbers + $historicalPerformancePrs + $previousValidatedPerformancePrs + $previousReviewPerformancePrs) -DilihCommits $dilihCommits -ExtraForkPrs $reviewedExtraForkPrs -ExtraForkCommits $extraForkCommits -HistoricalExtraForkCommits $historicalExtraForkCommits -PreDecember8ExtraForkCommits $preDecember8ExtraForkCommits -ApprovedPresentWait $presentWait
+            $attempt = Read-LarpBuildAttempt -Path $attemptFile -PrNumbers ($prNumbers + $performancePrs) -HistoricalPrNumbers ($historicalOriginalPrs + $historicalPerformancePrs) -PreviousPrNumbers ($historicalOriginalPrs + $historicalPerformancePrs + $previousPerformancePrs) -PreDecember8PrNumbers ($historicalOriginalPrs + $historicalPerformancePrs + $preDecember8PerformancePrs) -PreviousValidatedPrNumbers ($historicalOriginalPrs + $historicalPerformancePrs + $previousValidatedPerformancePrs) -PreviousHeapPrNumbers ($historicalOriginalPrs + $historicalPerformancePrs + $previousValidatedPerformancePrs + $previousHeapPerformancePrs) -PreviousReviewPrNumbers ($historicalOriginalPrs + $historicalPerformancePrs + $previousValidatedPerformancePrs + $previousReviewPerformancePrs) -PreviousAudioPrNumbers ($previousPipelineOriginalPrs + $historicalPerformancePrs + $previousValidatedPerformancePrs + $previousReviewPerformancePrs) -PreviousPipelinePrNumbers ($previousPipelineOriginalPrs + $historicalPerformancePrs + $previousValidatedPerformancePrs + $previousNo3090PerformancePrs) -DilihCommits $dilihCommits -ExtraForkPrs $reviewedExtraForkPrs -ExtraForkCommits $extraForkCommits -HistoricalExtraForkCommits $historicalExtraForkCommits -PreDecember8ExtraForkCommits $preDecember8ExtraForkCommits -ApprovedPresentWait $presentWait
             $extraForkCommits = @($attempt.extra)
             if ($attempt.prs.number -contains 763) { $prNumbers = $historicalOriginalPrs }
+            elseif ($attempt.prs.number -contains 1074) { $prNumbers = $previousPipelineOriginalPrs }
             $performancePrs = @($attempt.prs.number | Where-Object { $_ -notin $prNumbers })
             # Preserve late application order for a historical attempt that included #3090.
             if ($performancePrs -contains 3090) { $latestPerformancePrs = $previousReviewPerformancePrs }
@@ -1955,7 +1958,25 @@ fn submit(queue: &GuestObject, list: &GuestObject) {
             }
         }
         foreach ($prNumber in $latestPerformancePrs) {
-            if ($prNumber -in $performancePrs) { Merge-LarpPerformancePr $prNumber }
+            if ($prNumber -notin $performancePrs) { continue }
+            if ($prNumber -eq 2843 -and $performancePrs -contains 2811) {
+                $nvidiaHead = (Invoke-Checked git @('rev-parse','refs/remotes/origin/pr/2811')).Trim()
+                Invoke-Checked git @('merge-base','--is-ancestor',$nvidiaHead,'HEAD') | Out-Null
+                Assert-LarpNvidiaManifestIdentity ([IO.File]::ReadAllText((Join-Path $SourceRoot 'crates/larp-gpu/src/pipeline/manifest.rs')))
+            }
+            if ($prNumber -eq 1643) {
+                $sameFrameHead = (Invoke-Checked git @('rev-parse','refs/remotes/origin/pr/1642')).Trim()
+                Invoke-Checked git @('merge-base','--is-ancestor',$sameFrameHead,'HEAD') | Out-Null
+                $meshHead = (Invoke-Checked git @('rev-parse','refs/remotes/origin/pr/1643')).Trim()
+                Invoke-Checked git @('merge-base','--is-ancestor',$sameFrameHead,$meshHead) | Out-Null
+            }
+            Merge-LarpPerformancePr $prNumber
+            if ($prNumber -eq 2843 -and $performancePrs -contains 2811) {
+                Assert-LarpNvidiaManifestIdentity ([IO.File]::ReadAllText((Join-Path $SourceRoot 'crates/larp-gpu/src/pipeline/manifest.rs')))
+            }
+        }
+        if ($performancePrs -contains 2811 -and $performancePrs -contains 2843) {
+            Assert-LarpNvidiaManifestIdentity ([IO.File]::ReadAllText((Join-Path $SourceRoot 'crates/larp-gpu/src/pipeline/manifest.rs')))
         }
         # The wheelchair port belongs to the new approved stack; historical attempts remain unchanged.
         if ($performancePrs -contains 1432 -and $performancePrs -contains 3157) {

@@ -144,3 +144,16 @@ if ((Merge-LarpRustStringArrayHeader ($runtimeStringArray.Replace('LARP_DISPLAY_
     throw 'Runtime-only manifest resolver accepted an invalid array.'
 }
 Write-Host 'PASS runtime-only manifest array length, retained entries and rejection cases'
+
+$identityFixture = @'
+fn translation_settings() -> [u8; 32] {
+    hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
+}
+'@
+Assert-LarpNvidiaManifestIdentity $identityFixture
+foreach ($bad in @($identityFixture.Replace('host_nvidia()', 'host_uses_wave32()'), $identityFixture.Replace('    hash.update', "    hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);`n    hash.update"))) {
+    $rejected = $false
+    try { Assert-LarpNvidiaManifestIdentity $bad } catch { $rejected = $true }
+    if (-not $rejected) { throw 'NVIDIA manifest identity guard accepted a missing or duplicate key.' }
+}
+Write-Host 'PASS NVIDIA manifest identity guard'
