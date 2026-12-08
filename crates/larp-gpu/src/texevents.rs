@@ -5356,6 +5356,27 @@ mod filled_tests {
     use super::{NEVER_READ, NONE_THERE};
 
     #[test]
+    fn thick_volume_partial_mips_require_full_backing() {
+        use larp_formats::texture::{Desc, Dimension, Layout, Swizzle};
+
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex3d,
+            width: 64,
+            height: 64,
+            depth: 32,
+            mips: 7,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::SW_64KB_S,
+        })
+        .unwrap();
+
+        assert_eq!(super::runs(&layout, 0), Some(vec![(0, 0xc_0000)]));
+        assert_eq!(super::runs(&layout, 1), None);
+    }
+
+    #[test]
     fn views_start_at_the_first_level_with_bytes() {
         // All there, or not read yet: the levels the view holds.
         assert_eq!(shown_from_levels(0, 0, 12), 0);
