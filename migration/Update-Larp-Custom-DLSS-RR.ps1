@@ -1856,10 +1856,22 @@ try {
             $test205 = $test205.Replace('Picture { width, height, pixels }', 'Picture { width, height, pixels, rgba: None }')
             $code205 = $text205.Remove($tests205[0].Index, $tests205[0].Length)
             [IO.File]::WriteAllText($tmp205, $code205, [Text.UTF8Encoding]::new($false))
-            Invoke-Checked git @('apply', '--cached', '--check', '-C1', '--whitespace=nowarn', $tmp205) | Out-Host
-            Invoke-Checked git @('apply', '--cached', '-C1', '--whitespace=nowarn', $tmp205) | Out-Host
+            # The frozen HUD/HDR predecessor accepts full context. Keep the
+            # previously reviewed reduced-context fallback for older attempts.
+            $frozen205 = $FrozenInputs -and $mainCommit.Trim() -ceq '7e484178ec24da37b356003503a1a73b6405e6aa'
+            if ($frozen205) {
+                Invoke-Checked git @('apply','--cached','--check',$tmp205) | Out-Host
+                Invoke-Checked git @('apply','--cached',$tmp205) | Out-Host
+            } else {
+                Invoke-Checked git @('apply', '--cached', '--check', '-C1', '--whitespace=nowarn', $tmp205) | Out-Host
+                Invoke-Checked git @('apply', '--cached', '-C1', '--whitespace=nowarn', $tmp205) | Out-Host
+            }
             Invoke-Checked git @('restore', '--worktree', '--', 'crates/larp-gpu/src/overlay.rs') | Out-Host
             Add-LarpSource 'crates/larp-gpu/src/overlay.rs' $test205
+            if ($frozen205) {
+                $extra205 = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'hdr-overlay-tests.rs'))
+                Add-LarpSource 'crates/larp-gpu/src/overlay.rs' $extra205
+            }
             Invoke-Checked git @('diff', '--cached', '--check') | Out-Host
             Invoke-Checked git ($gitIdentity + @('commit', '-m', 'Port DropItLikeItsHot PR #205 HDR overlay encoding cache', '-m', "Source: RicerBoy/DropItLikeItsHot@$fork205Head")) | Out-Host
         } catch {

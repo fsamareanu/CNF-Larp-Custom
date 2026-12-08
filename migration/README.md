@@ -404,3 +404,6 @@ Fresh builds omit #1074 and #1049. Apply #1642 (`59ea0b7e8a818677722ac75212c5406
 ## Frozen source reconciliation follow-up
 
 See [Frozen-Patch-Repair-Notes.md](Frozen-Patch-Repair-Notes.md) for the supplied source-ZIP checks, guarded resolver ports and remaining native replay work. The input manifest is unchanged; no new feature selections were made.
+
+### DILIH #205 frozen recheck
+The existing selected HDR encoder port was rechecked on the supplied frozen source with the #1013 overlay and HDR paper-white predecessor sections applied. All three functional hunks pass full-context application; the original regression uses `rgba: None`. Frozen replay adds two focused Rust regressions from `hdr-overlay-tests.rs` and requires strict context. See [repair notes](Frozen-Patch-Repair-Notes.md). The alpha-blended painted HUD uses a separate path. Full native validation pending.
