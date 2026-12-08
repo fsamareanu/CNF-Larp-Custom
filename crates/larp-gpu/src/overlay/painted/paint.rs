@@ -751,7 +751,9 @@ pub(super) fn paint_overlay(
                     ),
                     (
                         tr("panel.upscaler"),
-                        if s.upscaler.is_empty() {
+                        if e.neural.is_some() {
+                            if s.upscaler.is_empty() { "NR".to_owned() } else { format!("{} + NR", s.upscaler) }
+                        } else if s.upscaler.is_empty() {
                             tr("panel.off").to_owned()
                         } else {
                             s.upscaler.clone()
