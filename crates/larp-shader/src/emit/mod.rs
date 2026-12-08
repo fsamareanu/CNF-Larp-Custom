@@ -344,6 +344,17 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     translate_built(&c, &native, &p)
 }
 
+/// Builds one opaque reflection temporal resolve specialization. No normal
+/// translation or disk pipeline cache entry can acquire this specialization.
+pub fn translate_rr_history(container: &[u8], cap: f32) -> Option<HostShader> {
+    let parsed = Container::parse(container).ok()?;
+    if by_hash::hash(&parsed) != 0x71883e40620a567a || !(0.0..1.0).contains(&cap) {
+        return None;
+    }
+    let (result, matched) = shader::with_rr_history(cap, || translate(container));
+    matched.then_some(result.ok()).flatten()
+}
+
 /// [`translate`] as the retry after the host refused the program's pipeline: the same
 /// translation, bindings and all, without the `WaveSize` pin where every host wave has that
 /// size anyway ([`pin_droppable`]), so the pin cannot be what a driver refuses. The same
