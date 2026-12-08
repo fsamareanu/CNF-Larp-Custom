@@ -363,3 +363,12 @@ Run the resolver-only fixtures with `powershell.exe -NoProfile -File migration/r
 ### Opt-in issue #433 workaround
 
 Apply [Lynat1k commit 3b413647](https://github.com/Lynat1k/larp/commit/3b4136473fefc56d970925933cd05fd0143bcad8) after the reviewed source ports only when the attempt pins it. The [original standalone patch](Lynat1k-larp-commit-3b4136473fefc56d970925933cd05fd0143bcad8.patch) applies only its ahead-present wait and parser. The legacy stack replays without this extra input. The default remains off. Test off/on with one fixed scene and FG off before drawing gameplay conclusions.
+
+## December 8 targeted approved additions (pending Windows validation)
+
+- [#1432](https://github.com/larpcity/larp/pull/1432) / [archive](larpcity-larp-PR1432.patch): `0d64cf6633c3b90cbc58b4834a78ab2120ec73ca`; worker-pool chunk stealing after the existing late performance batch. No shader cache impact or new controls. Preserve custom scheduling and validate panic/concurrency tests.
+- [#3157](https://github.com/larpcity/larp/pull/3157) / [archive](larpcity-larp-PR3157.patch): `d51b1ecefe9225f0a6032a61ef4c7ad970173c0b`; optional NR, off by default. Includes #579; preserve RR, Streamline FG, HUDs, locales and runtime-only cache settings. No DLLs bundled.
+- [#2811](https://github.com/larpcity/larp/pull/2811) / [updated archive](larpcity-larp-PR2811.patch): `26cd37f36396ef6216d4265966af0ab7a98f98b9`; existing selected slot refreshed; includes #3112 regression tests; no extra dependency. Keep vendor and host-float cache keys. Prior validated revision remains in Git history.
+- [v1.2.6-rc.1](https://github.com/larpcity/larp/releases/tag/v1.2.6-rc.1) is already in upstream main; normal refresh brings all 17 commits, including #3033 fence lifetime, #3196 null sampler view, #3245 offset saturation, #2282 RT index buffer sizing, #2493 empty views, #2484 DRED addresses and #3179 audio fallback. Do not duplicate them. RC FPS within noise, no demonstrated memory saving.
+
+This is a selection and reference-archive update, not a validated source snapshot. Complete the normal fresh audit, conflict resolution, release build and tests before merging or deploying.

@@ -22,7 +22,7 @@ function Save-LarpBuildAttempt {
     return [pscustomobject]$attempt
 }
 function Read-LarpBuildAttempt {
-    param([string]$Path,[int[]]$PrNumbers,[string[]]$DilihCommits,[hashtable]$ExtraForkPrs,[string[]]$ExtraForkCommits,[int[]]$HistoricalPrNumbers,[string[]]$HistoricalExtraForkCommits,[string]$ApprovedPresentWait,[int[]]$PreviousPrNumbers,[int[]]$PreDecember8PrNumbers,[string[]]$PreDecember8ExtraForkCommits,[int[]]$PreviousValidatedPrNumbers)
+    param([string]$Path,[int[]]$PrNumbers,[string[]]$DilihCommits,[hashtable]$ExtraForkPrs,[string[]]$ExtraForkCommits,[int[]]$HistoricalPrNumbers,[string[]]$HistoricalExtraForkCommits,[string]$ApprovedPresentWait,[int[]]$PreviousPrNumbers,[int[]]$PreDecember8PrNumbers,[string[]]$PreDecember8ExtraForkCommits,[int[]]$PreviousValidatedPrNumbers,[int[]]$PreviousHeapPrNumbers)
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw 'No pinned attempt exists. Run a normal rebuild first.' }
     $a = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
     $allowedStacks = @(($PrNumbers -join ','))
@@ -30,6 +30,7 @@ function Read-LarpBuildAttempt {
     if ($PreviousPrNumbers.Count) { $allowedStacks += ($PreviousPrNumbers -join ',') }
     if ($PreDecember8PrNumbers.Count) { $allowedStacks += ($PreDecember8PrNumbers -join ',') }
     if ($PreviousValidatedPrNumbers.Count) { $allowedStacks += ($PreviousValidatedPrNumbers -join ',') }
+    if ($PreviousHeapPrNumbers.Count) { $allowedStacks += ($PreviousHeapPrNumbers -join ',') }
     $allowedExtras = @(($ExtraForkCommits -join ','))
     if ($HistoricalExtraForkCommits.Count) { $allowedExtras += ($HistoricalExtraForkCommits -join ',') }
     if ($PreDecember8ExtraForkCommits.Count) { $allowedExtras += ($PreDecember8ExtraForkCommits -join ',') }
