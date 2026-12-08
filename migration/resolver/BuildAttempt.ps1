@@ -1,6 +1,6 @@
 #Requires -Version 5.1
 function Save-LarpBuildAttempt {
-    param([string]$Path,[string]$MainCommit,[int[]]$PrNumbers,[string[]]$DilihCommits,[string]$Fork205Head,[hashtable]$ExtraForkPrs,[string[]]$ExtraForkCommits,[string]$PresentWait)
+    param([string]$Path,[string]$MainCommit,[int[]]$PrNumbers,[string[]]$DilihCommits,[string]$Fork205Head,[hashtable]$ExtraForkPrs,[string[]]$ExtraForkCommits,[string]$PresentWait,[string]$FrozenInputs)
     $id = [DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss-fff')
     $prs = @(foreach ($n in $PrNumbers) {
         [ordered]@{ number = $n; commit = (Invoke-Checked git @('rev-parse',"refs/remotes/origin/pr/$n")).Trim() }
@@ -8,6 +8,7 @@ function Save-LarpBuildAttempt {
     $forkPrs = @(foreach ($n in @(197,108)) { [ordered]@{ number = $n; commit = $ExtraForkPrs[$n] } })
     $attempt = [ordered]@{ schema = 1; id = $id; main = $MainCommit; prs = $prs; dilih = $DilihCommits; fork205 = $Fork205Head; fork_prs = $forkPrs; extra = $ExtraForkCommits; audit_required = $true }
     if ($PresentWait) { $attempt.present_wait = $PresentWait }
+    if ($FrozenInputs) { Assert-LarpFrozenAttempt $attempt $FrozenInputs }
     # Keep all input commits reachable independently of moving fetch refs.
     $refs = @([ordered]@{ name = 'main'; commit = $MainCommit },[ordered]@{ name = 'fork205'; commit = $Fork205Head })
     $refs += @(foreach ($p in $prs) { [ordered]@{ name = "pr/$($p.number)"; commit = $p.commit } })
@@ -65,4 +66,25 @@ function Read-LarpBuildAttempt {
     }
     foreach ($r in $refs) { Invoke-Checked git @('update-ref',$r.dest,$r.commit) | Out-Null }
     return $a
+}
+
+# Explicit freeze: reject any drift before an attempt is saved or resumed.
+function Assert-LarpFrozenAttempt {
+    param($Attempt, [string]$Path)
+    $frozen = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
+    if ($frozen.schema -ne 1) { throw 'Unknown frozen input schema.' }
+    foreach ($field in @('main','fork205','present_wait')) {
+        if ($frozen.$field -cnotmatch '^[0-9a-f]{40}$' -or $Attempt.$field -cne $frozen.$field) {
+            throw "Frozen input mismatch: $field; do not silently refresh."
+        }
+    }
+    foreach ($field in @('dilih','extra')) {
+        if (($Attempt.$field -join ',') -cne ($frozen.$field -join ',')) { throw "Frozen input mismatch: $field." }
+    }
+    foreach ($field in @('prs','fork_prs')) {
+        $actual = @($Attempt.$field | ForEach-Object { "$($_.number):$($_.commit)" })
+        $wanted = @($frozen.$field | ForEach-Object { "$($_.number):$($_.commit)" })
+        if (($actual -join ',') -cne ($wanted -join ',')) { throw "Frozen input mismatch: $field; review moved heads before retrying." }
+    }
+    Write-Host 'Frozen input identities verified.'
 }

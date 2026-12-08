@@ -10,6 +10,7 @@ param(
     [switch]$AuditOnly,
     [switch]$PerformanceDiscoveryOnly,
     [string]$AuditReview,
+    [string]$FrozenInputs,
     [switch]$BuildOnly,
     [switch]$PatchOnly,
     [switch]$SkipPrecompile,
@@ -23,7 +24,7 @@ if (-not $LarpBuildLogWorker) {
     return
 }
 if ($PerformanceDiscoveryOnly) {
-    if ($Resume -or $Latest -or $AuditOnly -or $AuditReview -or $PatchOnly -or $BuildOnly -or $RunTests) {
+    if ($Resume -or $Latest -or $AuditOnly -or $AuditReview -or $FrozenInputs -or $PatchOnly -or $BuildOnly -or $RunTests) {
         throw 'Use -PerformanceDiscoveryOnly separately from rebuild options.'
     }
     . (Join-Path $PSScriptRoot 'resolver\PerformanceDiscovery.ps1')
@@ -65,6 +66,7 @@ if ($Resume) { $opts.Resume = $true }
 if ($Latest) { $opts.Latest = $true }
 if ($AuditOnly) { $opts.AuditOnly = $true }
 if ($AuditReview) { $opts.AuditReview = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($AuditReview) }
+if ($FrozenInputs) { $opts.FrozenInputs = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($FrozenInputs) }
 if ($BuildOnly) { $opts.BuildOnly = $true }
 if ($PatchOnly) { $opts.PatchOnly = $true }
 if ($SkipPrecompile) { $opts.SkipPrecompile = $true }

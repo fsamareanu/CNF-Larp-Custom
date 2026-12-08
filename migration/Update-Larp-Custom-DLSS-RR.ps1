@@ -31,6 +31,7 @@ param(
     [switch]$Latest,
     [switch]$AuditOnly,
     [string]$AuditReview,
+    [string]$FrozenInputs,
     [switch]$BuildOnly,
     [switch]$PatchOnly,
     [switch]$SkipPrecompile,
@@ -45,6 +46,7 @@ if (-not $LarpBuildLogWorker) {
     return
 }
 if ($AuditReview) { $AuditReview = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($AuditReview) }
+if ($FrozenInputs) { $FrozenInputs = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($FrozenInputs) }
 . (Join-Path $PSScriptRoot 'resolver\RuntimeDeployment.ps1')
 . (Join-Path $PSScriptRoot 'resolver\BuildValidation.ps1')
 . (Join-Path $PSScriptRoot 'resolver\IntegrationAudit.ps1')
@@ -1571,6 +1573,7 @@ try {
         $presentWait = '3b4136473fefc56d970925933cd05fd0143bcad8'
         if ($Resume) {
             $attempt = Read-LarpBuildAttempt -Path $attemptFile -PrNumbers ($prNumbers + $performancePrs) -HistoricalPrNumbers ($historicalOriginalPrs + $historicalPerformancePrs) -PreviousPrNumbers ($historicalOriginalPrs + $historicalPerformancePrs + $previousPerformancePrs) -PreDecember8PrNumbers ($historicalOriginalPrs + $historicalPerformancePrs + $preDecember8PerformancePrs) -PreviousValidatedPrNumbers ($historicalOriginalPrs + $historicalPerformancePrs + $previousValidatedPerformancePrs) -PreviousHeapPrNumbers ($historicalOriginalPrs + $historicalPerformancePrs + $previousValidatedPerformancePrs + $previousHeapPerformancePrs) -PreviousReviewPrNumbers ($historicalOriginalPrs + $historicalPerformancePrs + $previousValidatedPerformancePrs + $previousReviewPerformancePrs) -PreviousAudioPrNumbers ($previousPipelineOriginalPrs + $historicalPerformancePrs + $previousValidatedPerformancePrs + $previousReviewPerformancePrs) -PreviousPipelinePrNumbers ($previousPipelineOriginalPrs + $historicalPerformancePrs + $previousValidatedPerformancePrs + $previousNo3090PerformancePrs) -DilihCommits $dilihCommits -ExtraForkPrs $reviewedExtraForkPrs -ExtraForkCommits $extraForkCommits -HistoricalExtraForkCommits $historicalExtraForkCommits -PreDecember8ExtraForkCommits $preDecember8ExtraForkCommits -ApprovedPresentWait $presentWait
+            if ($FrozenInputs) { Assert-LarpFrozenAttempt $attempt $FrozenInputs }
             $extraForkCommits = @($attempt.extra)
             if ($attempt.prs.number -contains 763) { $prNumbers = $historicalOriginalPrs }
             elseif ($attempt.prs.number -contains 1074) { $prNumbers = $previousPipelineOriginalPrs }
@@ -1584,6 +1587,12 @@ try {
         } else {
             # Fetch main and every PR together so a failed fetch cannot mix generations.
             $refspecs = @("+refs/heads/main:${mainRef}")
+            if ($FrozenInputs) {
+                $frozen = Get-Content -LiteralPath $FrozenInputs -Raw | ConvertFrom-Json
+                if ($frozen.schema -ne 1 -or $frozen.main -cnotmatch '^[0-9a-f]{40}$') { throw 'Invalid frozen input manifest.' }
+                # Pin the reviewed upstream SHA even if main has advanced.
+                $refspecs = @("+$($frozen.main):${mainRef}")
+            }
             $refspecs += foreach ($prNumber in ($prNumbers + $performancePrs)) {
                 $remoteRef = "refs/pull/$prNumber/head"
                 "+${remoteRef}:refs/remotes/origin/pr/$prNumber"
@@ -1617,7 +1626,7 @@ try {
             Invoke-Checked git (@('fetch', '--atomic', '--no-tags', $dilihRepository) + $extraRefspecs)
             $mainCommit = Invoke-Checked git @('rev-parse', $mainRef)
             Invoke-Checked git @('fetch', '--no-tags', 'https://github.com/Lynat1k/larp.git', "$($presentWait):refs/larp-updater/lynat1k/present-wait")
-            $attempt = Save-LarpBuildAttempt -Path $attemptFile -MainCommit $mainCommit -PrNumbers ($prNumbers + $performancePrs) -DilihCommits $dilihCommits -Fork205Head $fork205Head -ExtraForkPrs $extraForkPrs -ExtraForkCommits $extraForkCommits -PresentWait $presentWait
+            $attempt = Save-LarpBuildAttempt -Path $attemptFile -MainCommit $mainCommit -PrNumbers ($prNumbers + $performancePrs) -DilihCommits $dilihCommits -Fork205Head $fork205Head -ExtraForkPrs $extraForkPrs -ExtraForkCommits $extraForkCommits -PresentWait $presentWait -FrozenInputs $FrozenInputs
         }
         $audit = $null
         . (Join-Path $PSScriptRoot 'resolver\BuildSummary.ps1')
