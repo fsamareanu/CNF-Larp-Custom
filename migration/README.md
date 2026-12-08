@@ -414,3 +414,7 @@ Retain #197's existing targeted mip normalization and #205's HDR encoder port. A
 ### DLSS Neural Rendering installation (RTX 4090)
 
 See [DLSS-Neural-Rendering.md](DLSS-Neural-Rendering.md). The sample uses the existing `LARP_DLSS_PATH` folder for the separate `nvngx_dlssnr.dll`; obtain and build the verified compatibility DLL yourself.
+
+## Source availability and permanent input archive
+
+See [Input-Backup.md](Input-Backup.md). Every fresh attempt requires its exact checked-in archive inventory, saves a complete verified Git bundle, and can recover pinned source objects from the local cache or the custom repository's `archive/frozen-inputs` branch if an original source fetch fails. The archive workflow creates an independent copy without running upstream code. Native merge history is preserved. #3096 is the complete, atomic nine-file source port and is pinned after #521.

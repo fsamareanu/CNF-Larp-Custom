@@ -103,6 +103,7 @@ $performancePrs = $historicalPerformancePrs + $newPerformancePrs
 . (Join-Path $PSScriptRoot 'resolver\FrozenPatchRepairs.ps1')
 . (Join-Path $PSScriptRoot 'resolver\ShadowAtlasPort.ps1')
 . (Join-Path $PSScriptRoot 'resolver\TranslationCache.ps1')
+. (Join-Path $PSScriptRoot 'resolver\InputBackup.ps1')
 . (Join-Path $PSScriptRoot 'resolver\BuildAttempt.ps1')
 . (Join-Path $PSScriptRoot 'resolver\DilihReleasePorts.ps1')
 if ($Resume -and $Latest) { throw 'Choose -Resume or -Latest, not both.' }
@@ -1550,7 +1551,9 @@ try {
         Invoke-Checked git @('-C', $SourceRoot, 'remote', 'add', 'origin', $repository)
     } elseif (-not (Test-Path -LiteralPath $SourceRoot)) {
         New-Item -ItemType Directory -Path (Split-Path -Parent $SourceRoot) -Force | Out-Null
-        Invoke-Checked git @('clone', '--branch', 'main', '--single-branch', $repository, $SourceRoot)
+        # Initialize rather than clone, so a missing upstream can use the pinned bundle.
+        Invoke-Checked git @('init','--initial-branch=main',$SourceRoot)
+        Invoke-Checked git @('-C',$SourceRoot,'remote','add','origin',$repository)
     }
     if (-not (Test-Path -LiteralPath (Join-Path $SourceRoot '.git'))) {
         throw "The source path already exists and is not a Git checkout. Choose a fresh -SourceRoot."
@@ -1578,7 +1581,7 @@ try {
         $extraForkCommits = $previousWeatherExtraForkCommits + @($weatherCommit)
         $presentWait = '3b4136473fefc56d970925933cd05fd0143bcad8'
         if ($Resume) {
-            $attempt = Read-LarpBuildAttempt -Path $attemptFile -PrNumbers ($prNumbers + $performancePrs) -HistoricalPrNumbers ($historicalOriginalPrs + $historicalPerformancePrs) -PreviousPrNumbers ($historicalOriginalPrs + $historicalPerformancePrs + $previousPerformancePrs) -PreDecember8PrNumbers ($historicalOriginalPrs + $historicalPerformancePrs + $preDecember8PerformancePrs) -PreviousValidatedPrNumbers ($historicalOriginalPrs + $historicalPerformancePrs + $previousValidatedPerformancePrs) -PreviousHeapPrNumbers ($historicalOriginalPrs + $historicalPerformancePrs + $previousValidatedPerformancePrs + $previousHeapPerformancePrs) -PreviousReviewPrNumbers ($historicalOriginalPrs + $historicalPerformancePrs + $previousValidatedPerformancePrs + $previousReviewPerformancePrs) -PreviousAudioPrNumbers ($previousPipelineOriginalPrs + $historicalPerformancePrs + $previousValidatedPerformancePrs + $previousReviewPerformancePrs) -PreviousPipelinePrNumbers ($previousPipelineOriginalPrs + $historicalPerformancePrs + $previousValidatedPerformancePrs + $previousNo3090PerformancePrs) -PreviousShadowAtlasPrNumbers ($prNumbers + $historicalPerformancePrs + $previousValidatedPerformancePrs + $previousShadowAtlasPerformancePrs) -DilihCommits $dilihCommits -ExtraForkPrs $reviewedExtraForkPrs -ExtraForkCommits $extraForkCommits -HistoricalExtraForkCommits $historicalExtraForkCommits -PreDecember8ExtraForkCommits $preDecember8ExtraForkCommits -PreviousWeatherExtraForkCommits $previousWeatherExtraForkCommits -ApprovedPresentWait $presentWait
+            $attempt = Read-LarpBuildAttempt -Path $attemptFile -PrNumbers ($prNumbers + $performancePrs) -HistoricalPrNumbers ($historicalOriginalPrs + $historicalPerformancePrs) -PreviousPrNumbers ($historicalOriginalPrs + $historicalPerformancePrs + $previousPerformancePrs) -PreDecember8PrNumbers ($historicalOriginalPrs + $historicalPerformancePrs + $preDecember8PerformancePrs) -PreviousValidatedPrNumbers ($historicalOriginalPrs + $historicalPerformancePrs + $previousValidatedPerformancePrs) -PreviousHeapPrNumbers ($historicalOriginalPrs + $historicalPerformancePrs + $previousValidatedPerformancePrs + $previousHeapPerformancePrs) -PreviousReviewPrNumbers ($historicalOriginalPrs + $historicalPerformancePrs + $previousValidatedPerformancePrs + $previousReviewPerformancePrs) -PreviousAudioPrNumbers ($previousPipelineOriginalPrs + $historicalPerformancePrs + $previousValidatedPerformancePrs + $previousReviewPerformancePrs) -PreviousPipelinePrNumbers ($previousPipelineOriginalPrs + $historicalPerformancePrs + $previousValidatedPerformancePrs + $previousNo3090PerformancePrs) -PreviousShadowAtlasPrNumbers ($prNumbers + $historicalPerformancePrs + $previousValidatedPerformancePrs + $previousShadowAtlasPerformancePrs) -DilihCommits $dilihCommits -ExtraForkPrs $reviewedExtraForkPrs -ExtraForkCommits $extraForkCommits -HistoricalExtraForkCommits $historicalExtraForkCommits -PreDecember8ExtraForkCommits $preDecember8ExtraForkCommits -PreviousWeatherExtraForkCommits $previousWeatherExtraForkCommits -ApprovedPresentWait $presentWait -MigrationRoot $PSScriptRoot -SourceRoot $SourceRoot
             if ($FrozenInputs) { Assert-LarpFrozenAttempt $attempt $FrozenInputs }
             $extraForkCommits = @($attempt.extra)
             if ($attempt.prs.number -contains 763) { $prNumbers = $historicalOriginalPrs }
@@ -1591,6 +1594,10 @@ try {
             $fork205Head = $attempt.fork205
             Write-Host "Resuming locked attempt $($attempt.id) at $mainCommit"
         } else {
+            # Validate the fallback identity before any refs can be recovered.
+            $recoveryManifestPath = if ($FrozenInputs) { $FrozenInputs } else { Join-Path $PSScriptRoot 'frozen-inputs.json' }
+            $recoveryManifest = Get-Content -LiteralPath $recoveryManifestPath -Raw | ConvertFrom-Json
+            $inputSource = 'online'
             # Fetch main and every PR together so a failed fetch cannot mix generations.
             $refspecs = @("+refs/heads/main:${mainRef}")
             if ($FrozenInputs) {
@@ -1603,7 +1610,42 @@ try {
                 $remoteRef = "refs/pull/$prNumber/head"
                 "+${remoteRef}:refs/remotes/origin/pr/$prNumber"
             }
-            Invoke-Checked git (@('fetch', '--atomic', $repository) + $refspecs)
+            try {
+                Invoke-Checked git (@('fetch', '--atomic', $repository) + $refspecs)
+                $dilihRefspecs = foreach ($dilihCommit in $dilihCommits) {
+                    "+${dilihCommit}:refs/larp-updater/dilih/$dilihCommit"
+                }
+                Invoke-Checked git (@('fetch', '--atomic', '--no-tags', $dilihRepository) + $dilihRefspecs)
+                $fork205Ref = 'refs/larp-updater/dilih/pr/205'
+                Invoke-Checked git @('fetch', '--no-tags', $dilihRepository, "+refs/pull/205/head:${fork205Ref}")
+                $fork205Head = Invoke-Checked git @('rev-parse', $fork205Ref)
+                Write-Host "DropItLikeItsHot PR #205 head: $fork205Head"
+                foreach ($number in @(197, 108)) {
+                    $localRef = "refs/larp-updater/dilih/pr/$number"
+                    Invoke-Checked git @('fetch', '--no-tags', $dilihRepository, "+refs/pull/$number/head:${localRef}")
+                    $liveHead = Invoke-Checked git @('rev-parse', $localRef)
+                    Write-Host "DropItLikeItsHot PR #$number head: $liveHead"
+                    $extraForkPrs[$number] = $liveHead
+                }
+                $extraRefspecs = @($extraForkCommits | ForEach-Object { "+${_}:refs/larp-updater/dilih/$_" })
+                Invoke-Checked git (@('fetch', '--atomic', '--no-tags', $dilihRepository) + $extraRefspecs)
+                $mainCommit = Invoke-Checked git @('rev-parse', $mainRef)
+                Invoke-Checked git @('fetch', '--no-tags', 'https://github.com/Lynat1k/larp.git', "$($presentWait):refs/larp-updater/lynat1k/present-wait")
+            } catch {
+                Write-Warning "An online input fetch failed. Reverting to the complete reviewed pinned input set, not mixing revisions: $_"
+                if (($recoveryManifest.prs.number -join ',') -cne (($prNumbers + $performancePrs) -join ',') -or
+                    ($recoveryManifest.dilih -join ',') -cne ($dilihCommits -join ',') -or
+                    ($recoveryManifest.extra -join ',') -cne ($extraForkCommits -join ',') -or
+                    $recoveryManifest.present_wait -cne $presentWait) { throw 'Fallback manifest does not cover this selected stack.' }
+                Assert-LarpPatchArchives $recoveryManifest $PSScriptRoot
+                Restore-LarpInputRefs $recoveryManifest $PSScriptRoot $SourceRoot
+                $mainCommit = $recoveryManifest.main
+                $fork205Head = $recoveryManifest.fork205
+                $extraForkPrs = @{}
+                foreach ($row in $recoveryManifest.fork_prs) { $extraForkPrs[[int]$row.number] = $row.commit }
+                $FrozenInputs = $recoveryManifestPath
+                $inputSource = 'pinned-recovery'
+            }
             $performanceInventory = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'performance-candidates.json') -Raw | ConvertFrom-Json
             foreach ($number in (@(1955) + $newPerformancePrs)) {
                 $candidate = @($performanceInventory.candidates | Where-Object url -ceq "https://github.com/larpcity/larp/pull/$number")
@@ -1613,26 +1655,7 @@ try {
                 $approved = @($candidate[0].revisions | Where-Object { $_.status -ceq 'APPROVED' -and $_.sha -ceq $liveHead })
                 if ($approved.Count -ne 1) { throw "First integration of #$number requires approval of live head $liveHead." }
             }
-            $dilihRefspecs = foreach ($dilihCommit in $dilihCommits) {
-                "+${dilihCommit}:refs/larp-updater/dilih/$dilihCommit"
-            }
-            Invoke-Checked git (@('fetch', '--atomic', '--no-tags', $dilihRepository) + $dilihRefspecs)
-            $fork205Ref = 'refs/larp-updater/dilih/pr/205'
-            Invoke-Checked git @('fetch', '--no-tags', $dilihRepository, "+refs/pull/205/head:${fork205Ref}")
-            $fork205Head = Invoke-Checked git @('rev-parse', $fork205Ref)
-            Write-Host "DropItLikeItsHot PR #205 head: $fork205Head"
-            foreach ($number in @(197, 108)) {
-                $localRef = "refs/larp-updater/dilih/pr/$number"
-                Invoke-Checked git @('fetch', '--no-tags', $dilihRepository, "+refs/pull/$number/head:${localRef}")
-                $liveHead = Invoke-Checked git @('rev-parse', $localRef)
-                Write-Host "DropItLikeItsHot PR #$number head: $liveHead"
-                $extraForkPrs[$number] = $liveHead
-            }
-            $extraRefspecs = @($extraForkCommits | ForEach-Object { "+${_}:refs/larp-updater/dilih/$_" })
-            Invoke-Checked git (@('fetch', '--atomic', '--no-tags', $dilihRepository) + $extraRefspecs)
-            $mainCommit = Invoke-Checked git @('rev-parse', $mainRef)
-            Invoke-Checked git @('fetch', '--no-tags', 'https://github.com/Lynat1k/larp.git', "$($presentWait):refs/larp-updater/lynat1k/present-wait")
-            $attempt = Save-LarpBuildAttempt -Path $attemptFile -MainCommit $mainCommit -PrNumbers ($prNumbers + $performancePrs) -DilihCommits $dilihCommits -Fork205Head $fork205Head -ExtraForkPrs $extraForkPrs -ExtraForkCommits $extraForkCommits -PresentWait $presentWait -FrozenInputs $FrozenInputs
+            $attempt = Save-LarpBuildAttempt -Path $attemptFile -MainCommit $mainCommit -PrNumbers ($prNumbers + $performancePrs) -DilihCommits $dilihCommits -Fork205Head $fork205Head -ExtraForkPrs $extraForkPrs -ExtraForkCommits $extraForkCommits -PresentWait $presentWait -FrozenInputs $FrozenInputs -MigrationRoot $PSScriptRoot -SourceRoot $SourceRoot -InputSource $inputSource
         }
         $audit = $null
         . (Join-Path $PSScriptRoot 'resolver\BuildSummary.ps1')
@@ -1653,7 +1676,7 @@ try {
             New-Item -ItemType Directory -Force -Path $auditDir | Out-Null
             $auditPath = Join-Path $auditDir "$($attempt.id).json"
             if (-not (Test-Path -LiteralPath $auditPath -PathType Leaf)) {
-                New-LarpIntegrationAudit -Attempt $attempt -OutputPath $auditPath | Out-Null
+                New-LarpIntegrationAudit -Attempt $attempt -OutputPath $auditPath -MigrationRoot $PSScriptRoot -AllowArchivedMetadata:([bool]($attempt.input_source)) | Out-Null
             }
             $audit = Get-Content -LiteralPath $auditPath -Raw | ConvertFrom-Json
             Assert-LarpAuditInputs $audit $attempt
