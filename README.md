@@ -33,6 +33,8 @@ Known merge conflicts are resolved by reviewed handlers. Unexpected conflicts st
 
 ### Selected upstream pull requests
 
+Original PR and commit diffs are grouped by source in [migration/patches](migration/patches/). A patch's `compat-*` directory holds the adaptations needed to integrate it. See the [patch layout and inventory](migration/README.md#patch-archive-layout).
+
 The authoritative list is in [Update-Larp-Custom-DLSS-RR.ps1](migration/Update-Larp-Custom-DLSS-RR.ps1). The current configured selection includes:
 
 | Area | PRs |

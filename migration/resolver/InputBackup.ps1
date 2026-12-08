@@ -69,7 +69,7 @@ function Get-LarpArchiveBlobHash {
 function Assert-LarpPatchArchives {
     param($Inputs,[string]$MigrationRoot)
     $index = Get-Content -LiteralPath (Join-Path $MigrationRoot 'patch-archive-index.json') -Raw | ConvertFrom-Json
-    if ($index.schema -ne 1) { throw 'Unknown patch archive index schema.' }
+    if ($index.schema -ne 2) { throw 'Unknown patch archive index schema.' }
     $required = @(
         foreach ($pr in $Inputs.prs) { @{ id = "upstream-pr-$($pr.number)"; head = $pr.commit } }
         foreach ($pr in $Inputs.fork_prs) { @{ id = "fork-pr-$($pr.number)"; head = $pr.commit } }
@@ -83,14 +83,16 @@ function Assert-LarpPatchArchives {
     )
     foreach ($row in $required) {
         $entry = @($index.selected | Where-Object { $_.id -ceq $row.id -and $_.head -ceq $row.head })
-        if ($entry.Count -ne 1 -or @($index.files | Where-Object path -ceq $entry[0].archive).Count -ne 1) {
+        if ($entry.Count -ne 1 -or $entry[0].archive -match '/compat-' -or
+            @($index.files | Where-Object path -ceq $entry[0].archive).Count -ne 1) {
             throw "No archived patch for $($row.id) at $($row.head). Refresh the reviewed archive and index before integrating a moved head."
         }
     }
     if (@($index.files.path | Select-Object -Unique).Count -ne @($index.files).Count) { throw 'Duplicate patch archive entries.' }
     $utf8 = [Text.UTF8Encoding]::new($false,$true)
     foreach ($file in $index.files) {
-        if ($file.path -cnotmatch '^(ports/)?[A-Za-z0-9][A-Za-z0-9_.-]*\.patch$' -or $file.git_blob -cnotmatch '^[a-f0-9]{40}$') { throw 'Invalid patch archive entry.' }
+        if ($file.path -cnotmatch '^patches/(?:standalone/)?[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*/(?:(compat-[A-Za-z0-9_-]+)/\1(?:-[A-Za-z0-9_-]+)?|PR[0-9]+|[a-f0-9]{40})\.patch$' -or
+            $file.git_blob -cnotmatch '^[a-f0-9]{40}$') { throw 'Invalid patch archive entry.' }
         $path = Join-Path $MigrationRoot $file.path
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing patch archive: $($file.path)" }
         $bytes = [IO.File]::ReadAllBytes($path)

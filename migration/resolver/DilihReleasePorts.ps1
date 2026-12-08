@@ -38,7 +38,7 @@ function Invoke-LarpDilihReleasePorts {
             throw "Mixed audit decisions require a reviewed replacement for the complete $($group.name) group."
         }
 
-        $patch = Join-Path $MigrationRoot "ports\DILIH-v$Release-$($group.name).patch"
+        $patch = Join-Path $MigrationRoot "patches/standalone/RicerBoy/DropItLikeItsHot/compat-$($group.commits[0])/compat-$($group.commits[0]).patch"
         if (Invoke-Checked git @('status','--porcelain')) { throw "Source must be clean before $($group.name)." }
         $tmp = [IO.Path]::GetTempFileName()
         try {
@@ -110,7 +110,7 @@ function Invoke-LarpPinnedPipelineCompatibility {
     $catalog = [IO.File]::ReadAllText((Join-Path (Get-Location).Path 'crates/larp-gpu/src/pipeline/created.rs'))
     if (-not $catalog.Contains('fn container_bytes_in(dir: &Path)')) { return }
     Enter-LarpBuildStage 'Adapt offline catalog and pipeline tests'
-    $patch = Join-Path $MigrationRoot 'ports\DILIH-v1.2.3-pipeline-compatibility.patch'
+    $patch = Join-Path $MigrationRoot 'patches/standalone/RicerBoy/DropItLikeItsHot/compat-bf0388970f091445d31107907a134f4e604d4e3f/compat-bf0388970f091445d31107907a134f4e604d4e3f-pipeline.patch'
     $options = @('apply','--index')
     $blobs = Get-Content -LiteralPath 'crates/larp-gpu/src/pipeline/blobs.rs' -Raw
     if (-not $blobs.Contains('fn keep_with_sender(')) {

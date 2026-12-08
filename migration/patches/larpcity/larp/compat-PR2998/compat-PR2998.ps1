@@ -20,7 +20,7 @@ function Invoke-LarpFogBoundsPort {
     if ((Invoke-Checked git @('rev-parse','refs/remotes/origin/pr/2998')).Trim() -cne $pin) {
         throw '#2998 head changed; review and refresh the archive.'
     }
-    $archive = Join-Path $MigrationRoot 'ports/PR2998-after-3096.patch'
+    $archive = Join-Path $MigrationRoot 'patches/larpcity/larp/compat-PR2998/compat-PR2998-after-3096.patch'
     $code = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath('crates/larp-shader/src/emit/by_hash/code.rs')
     if (Invoke-Checked git @('status','--porcelain')) { throw 'Clean source required before #2998.' }
     $tmp = [IO.Path]::GetTempFileName()

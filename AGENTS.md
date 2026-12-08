@@ -109,32 +109,13 @@ PRs 1142, 1416, 1601 and 1418 are excluded experimental changes. Do not reintrod
 
 ## 5. Custom patches
 
-After merging the selected PRs, preserve the DLSS Ray Reconstruction port in migration/RicerBoy-DropItLikeItsHot-commit-5e7292bb73a159731933d811bf557787719bd534.patch (origin: RicerBoy/DropItLikeItsHot@5e7292bb73a159731933d811bf557787719bd534), then integrate these five selected fork commits in order:
-
-| Commit | Feature |
-| --- | --- |
-| 2ef9123256876f48dc2d0bf76b8aef533f15b67f | Cancel queued uploads for released pieces |
-| 69564964ecc5dc3d030cfc547d02fa0506456e5f | Split oversized indirect dispatches into four parts |
-| 451cf6b7ef8cad7be1a026e88c8ed33b0b8ff20f | HDR paper white, display detection and metadata |
-| dae497b13d5ff054c4841e0941eb4e80e16d3aec | Filled texture levels and critical culling pipeline waits |
-| f0fcc23866c091b89c2273b7b5a88497009fa0bf | Offline shader/pipeline precompilation |
-
-After these commits, integrate RicerBoy/DropItLikeItsHot PR #205 (HDR overlay PQ cache and scRGB lookup table). Fetch its live PR head each rebuild; adapt the isolated changes to our tree, never merge the entire fork ancestry. If the head changes beyond the reviewed port, stop for adaptation rather than silently using an older revision.
-
-On every maintenance run review the fork's current main, release and relevant feature branches for changes to the selected features, including RR, texture/culling, precompile, upload cancellation, indirect dispatch and HDR. Original commit SHAs are provenance anchors, not a policy to ignore newer fixes. Record dispositions and port applicable updates; do not import unrelated features. Automatic exhaustive fork discovery during local rebuild is still outstanding.
-
-The additional XMA audio patch 0ccc025c653b756e30a310634de50d4598c8cbe5 is explicitly excluded. Fresh attempts use #1955 as the sole canonical successor to #763/#1143. Retain #763's archive and conflict handler only for historical pinned attempts. The texture/culling and precompile commits are targeted ports rather than wholesale replacement of newer upstream source. Retain source attribution and applicable licenses.
-
-Pin and audit Lynat1k/larp@3b4136473fefc56d970925933cd05fd0143bcad8 as a separate opt-in #433 integration. The approved sample sets LARP_PRESENT_WAIT=1. Historical attempts without that pin retain their original stack.
-
-Replay the six [DILIH 1.2.3 groups](migration/DILIH-v1.2.3.md) from exact archived revisions. Keep each independently reversible, preserve the complete slab refill policy, and keep experimental buffer-ahead opt-in.
-
-Additional selected fork items (after PR #205): HDR10 PQ frame-generation/plane fix c1b903f36dedec2bd14ef5f8d8454bbbc4148a52; PR #197 (missing direct mip normalization only); PR #108 (opt-in LARP_COLOUR_FIRST, preserve current lasting/quad policies); 96212805248c2b83531fc4c0b1dab54c24e73082 (conservative compute translation/retry and refused-dispatch indirect guard). Fetch live heads of #197 and #108; stop if changed until their ports are reviewed. Keep original archive diffs distinct from adapted ports in migration/ports/. Do not add PRs #107, #110, #114 or #172 in this batch. The additional 9621280 CLI, DRED and host capability reporting are not included in this reliability-focused port; preserve current upstream host reporting.
+Follow the [fork integration policy](migration/README.md#fork-integration-policy) and ordered inventory. Preserve Ray Reconstruction, the approved #433 opt-in, the targeted fork PRs, and the six DILIH 1.2.3 groups. Review current fork main and feature branches for updates to selected features, record source provenance, and adapt changed pinned ports before building. Keep experimental buffer-ahead opt-in and preserve the existing audio exclusions.
 
 ## 6. Repository layout and archive maintenance
 
 - Store generated project source, patch files, scripts, manifests and migration documentation in migration/. Root AGENTS.md and Git metadata/configuration are intentional exceptions.
-- Archive each selected PR as migration/<owner>-<repository>-PR<number>.patch, for example migration/larpcity-larp-PR1413.patch. Use the owner and repository in which the PR was opened, not the author of its branch. For standalone commits without a PR number, use <owner>-<repository>-commit-<full-sha>.patch. Never invent PR numbers.
+- Archive original PR diffs as `migration/patches/<owner>/<repo>/PR<number>.patch` under the repository where each PR was opened. Archive original standalone commit diffs as `migration/patches/standalone/<owner>/<repo>/<full-sha>.patch`. Keep each archive identical to its reviewed source.
+- Store input-specific adaptations beside the source diff in `compat-<stem>/compat-<stem>.<extension>`. Use `.ps1` for scripts and `.patch` for diff layers. Anchor combined ports to the first input and document all member revisions. Keep shared resolver mechanics in `migration/resolver/` and index source and compatibility patch bytes.
 - Refresh these snapshots to the current reviewed PR heads when publishing an integration revision. Include exact head/merge-base provenance when possible. Check that the diff is complete, not an API-truncated excerpt. Never represent an outdated archive as current.
 - Archives are reference diffs; the existing updater integrates live PR heads through Git merges. Do not apply archive files a second time. Stacked PR diffs may overlap.
 - Maintain a complete ordered patch inventory in migration/README.md. For every active item record source and archive links, direct/unmodified versus adapted versus partial integration, what is preserved or omitted, and validation status. Update the inventory automatically whenever the stack or implementation changes; distinguish clean Git merges from proven byte-identical diffs. Do not label an unvalidated port as tested.

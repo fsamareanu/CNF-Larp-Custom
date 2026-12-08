@@ -100,7 +100,7 @@ function Save-LarpBuildSnapshot {
         if ($LASTEXITCODE -eq 0) {
             $SummaryEvidence.adaptations += 'Updater and resolver changes:'
             $SummaryEvidence.adaptations += @(Invoke-Checked git @('-C',$updaterRoot,'log','--format=%h %s',
-                "$($Previous.updater.commit)..$updaterCommit",'--','migration/resolver','migration/ports','migration/Update-Larp-Custom-DLSS-RR.ps1'))
+                "$($Previous.updater.commit)..$updaterCommit",'--','migration/resolver','migration/patches','migration/ports','migration/Update-Larp-Custom-DLSS-RR.ps1'))
         }
     }
     $catalog = Get-Content -LiteralPath (Join-Path $MigrationRoot 'performance-candidates.json') -Raw | ConvertFrom-Json

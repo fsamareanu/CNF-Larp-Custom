@@ -25,4 +25,4 @@ This backup protects source inputs, not the Windows toolchain, Cargo dependency 
 
 ## PR #3096
 
-The complete reference archive is larpcity-larp-PR3096.patch, pinned at c45ddd142974c1ace97c4f1b83febaaff35859e0. Its nine files include all seven HLSL replacements, two translated writer rules (four Code entries), and the shader atlas regression. Apply together after #521; no runtime switch. The port checks the archive's exact normalized Git blob ID, strict forward/reverse apply and staged diff. Source-context checks passed, native replay is pending.
+The complete reference archive is patches/larpcity/larp/PR3096.patch, pinned at c45ddd142974c1ace97c4f1b83febaaff35859e0. Its nine files include all seven HLSL replacements, two translated writer rules (four Code entries), and the shader atlas regression. Apply together after #521; no runtime switch. The port checks the archive's exact normalized Git blob ID, strict forward/reverse apply and staged diff. Source-context checks passed, native replay is pending.

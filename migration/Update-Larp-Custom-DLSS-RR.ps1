@@ -7,7 +7,7 @@ Builds upstream LARP main with the custom PRs, the DLSS RR port, and five DropIt
 The checkout is separate from the stock updater. Each run fetches current
 upstream main and the listed PR heads, then merges the PRs in order. A merge
 conflict stops the update before installation. After the PRs, the updater
-applies RicerBoy-DropItLikeItsHot-commit-5e7292bb73a159731933d811bf557787719bd534.patch from beside this script and then cherry-picks the
+applies patches/standalone/RicerBoy/DropItLikeItsHot/compat-5e7292bb73a159731933d811bf557787719bd534/compat-5e7292bb73a159731933d811bf557787719bd534.patch from the patch compatibility layer and then cherry-picks the
 three pinned DropItLikeItsHot commits and two targeted source ports.
 The additional XMA audio patch is excluded. The ports preserve existing PR logic.
 Use -PatchOnly to stop after verifying and committing the full source stack.
@@ -101,10 +101,20 @@ $performancePrs = $historicalPerformancePrs + $newPerformancePrs
 # Load reviewed conflict rules separately from the build orchestration.
 . (Join-Path $PSScriptRoot 'resolver\ReviewedRules.ps1')
 . (Join-Path $PSScriptRoot 'resolver\ConflictHandlers.ps1')
+. (Join-Path $PSScriptRoot 'patches/standalone/RicerBoy/DropItLikeItsHot/compat-dae497b13d5ff054c4841e0941eb4e80e16d3aec/compat-dae497b13d5ff054c4841e0941eb4e80e16d3aec.ps1')
+. (Join-Path $PSScriptRoot 'patches/standalone/RicerBoy/DropItLikeItsHot/compat-f0fcc23866c091b89c2273b7b5a88497009fa0bf/compat-f0fcc23866c091b89c2273b7b5a88497009fa0bf.ps1')
+. (Join-Path $PSScriptRoot 'patches/standalone/RicerBoy/DropItLikeItsHot/compat-5e7292bb73a159731933d811bf557787719bd534/compat-5e7292bb73a159731933d811bf557787719bd534.ps1')
+. (Join-Path $PSScriptRoot 'patches/RicerBoy/DropItLikeItsHot/compat-PR205/compat-PR205.ps1')
+. (Join-Path $PSScriptRoot 'patches/larpcity/larp/compat-PR2811/compat-PR2811.ps1')
+. (Join-Path $PSScriptRoot 'patches/larpcity/larp/compat-PR2999/compat-PR2999.ps1')
+. (Join-Path $PSScriptRoot 'patches/larpcity/larp/compat-PR1959/compat-PR1959.ps1')
+. (Join-Path $PSScriptRoot 'patches/larpcity/larp/compat-PR1983/compat-PR1983.ps1')
+. (Join-Path $PSScriptRoot 'patches/larpcity/larp/compat-PR1413/compat-PR1413.ps1')
+. (Join-Path $PSScriptRoot 'patches/larpcity/larp/compat-PR3157/compat-PR3157.ps1')
 . (Join-Path $PSScriptRoot 'resolver\FrozenPatchRepairs.ps1')
-. (Join-Path $PSScriptRoot 'resolver\ShadowAtlasPort.ps1')
-. (Join-Path $PSScriptRoot 'resolver\FogBoundsPort.ps1')
-. (Join-Path $PSScriptRoot 'resolver\TranslationCache.ps1')
+. (Join-Path $PSScriptRoot 'patches/larpcity/larp/compat-PR3096/compat-PR3096.ps1')
+. (Join-Path $PSScriptRoot 'patches/larpcity/larp/compat-PR2998/compat-PR2998.ps1')
+. (Join-Path $PSScriptRoot 'patches/larpcity/larp/compat-PR2016/compat-PR2016.ps1')
 . (Join-Path $PSScriptRoot 'resolver\InputBackup.ps1')
 . (Join-Path $PSScriptRoot 'resolver\BuildAttempt.ps1')
 . (Join-Path $PSScriptRoot 'resolver\DilihReleasePorts.ps1')
@@ -360,7 +370,7 @@ function Resolve-KnownPrMerge {
 '@
         Write-Host 'Review #1874 overlap with upstream #2233: preserve fixed lowering state, descriptor uniformity and seeded widening.'
         return Invoke-LarpReviewedMergePort -Expected ($shaderEvidence -split '\r?\n') `
-            -PatchPath (Join-Path $PSScriptRoot 'ports\larpcity-larp-PR1874-upstream-2233.patch')
+            -PatchPath (Join-Path $PSScriptRoot 'patches/larpcity/larp/compat-PR1874/compat-PR1874-upstream-2233.patch')
     }
 
     # Independent shader regression tests can share an attribute and closing brace.
@@ -954,7 +964,7 @@ function Resolve-KnownPrMerge {
     if ($PrNumber -eq 763) {
         $actualAudio = @(Invoke-Checked git @('ls-files','--unmerged'))
         $priorAudio = @(($resolutions[763].Index -replace "`r`n","`n") -split "`n")
-        $audioPort = Join-Path $PSScriptRoot 'ports\larpcity-larp-PR763-bounded-audio-reuse.patch'
+        $audioPort = Join-Path $PSScriptRoot 'patches/larpcity/larp/compat-PR763/compat-PR763-bounded-audio-reuse.patch'
         if (($actualAudio -join "`n") -cne ($priorAudio -join "`n") -and
             (Test-LarpReviewedStage2Evolution -Expected $priorAudio -Actual $actualAudio)) {
             Write-Host 'Resolve #763 using the reviewed three-way port of the audio pools on the current bounded carry and Opus code.'
@@ -1007,7 +1017,7 @@ function Resolve-KnownPrMerge {
         if (($unmerged -join "`n") -ceq ($streamlineIndex -replace '\r\n', "`n")) {
             $resolution = @{
                 Index = $streamlineIndex
-                Patch = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'ports\PR1558-streamline-projection-resolution.patch')).TrimEnd()
+                Patch = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'patches/larpcity/larp/compat-PR1558/compat-PR1558-streamline-projection-resolution.patch')).TrimEnd()
                 Reason = 'Combine #590 projection validation and tag resets with #1558 handoff, reactive mask and opt-in title camera.'
             }
         }
@@ -1134,196 +1144,9 @@ function Invoke-LarpMaintenanceSourceUpdates {
     }
 }
 
-function Apply-LarpTexturePort {
-    param([string]$Commit)
-    # Use the exact pinned fork diff for the texture implementation, its tests, the host drain,
-    # and the new cullfirst module. Exclude the one hunk touching #1534's scratch-buffer code.
-    $paths = @(
-        'crates/larp-gpu/src/cullfirst.rs',
-        'crates/larp-gpu/src/host.rs',
-        'crates/larp-gpu/src/lib.rs',
-        'crates/larp-gpu/src/texevents.rs',
-        'crates/larp-gpu/src/texlevels.rs',
-        'crates/larp-gpu/src/texture.rs'
-    )
-    $diff = (Invoke-Checked git (@('diff', '--no-ext-diff', '--no-color', '--full-index', '--binary', "${Commit}^", $Commit, '--') + $paths)) -join "`n"
-    $diff += "`n"
-    # Match a complete hunk, including its context. Keep all other hunks byte-for-byte.
-    $pattern = '(?ms)^@@ [^\n]*\n(?:(?!^@@ |^diff --git )[^\n]*\n)*'
-    $hunks = @([regex]::Matches($diff, $pattern) | Where-Object {
-        $_.Value.Contains('fn with_runs<R>') -and $_.Value.Contains('let mut missing = 0;')
-    })
-    if ($hunks.Count -ne 1) { throw 'Unexpected texture patch layout; expected exactly one with_runs hunk.' }
-    $diff = $diff.Remove($hunks[0].Index, $hunks[0].Length)
-    $tmp = [IO.Path]::GetTempFileName()
-    try {
-        [IO.File]::WriteAllText($tmp, $diff, [Text.UTF8Encoding]::new($false))
-        Invoke-Checked git @('apply', '--cached', '--check', '-C1', '--whitespace=nowarn', $tmp) | Out-Host
-        Invoke-Checked git @('apply', '--cached', '-C1', '--whitespace=nowarn', $tmp) | Out-Host
-        Invoke-Checked git (@('restore', '--worktree', '--') + $paths) | Out-Host
-    } finally { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
 
-    $tex = 'crates/larp-gpu/src/texevents.rs'
-    # A separate comment hunk can already have been applied by git.
-    # The operational edits are independent of prose; restrict them to with_runs.
-    $texPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($tex)
-    $texRaw = [IO.File]::ReadAllText($texPath)
-    $texLf = $texRaw.Replace("`r`n", "`n")
-    $runPattern = '(?ms)^fn with_runs<R>\([^\n]*\n.*?^\}'
-    $runMatches = [regex]::Matches($texLf, $runPattern)
-    if ($runMatches.Count -ne 1) { throw 'Expected exactly one with_runs function' }
-    $run = $runMatches[0].Value
-    $updated = $run
-    $attribute = '        #[cfg_attr(not(feature = "diagnostics"), allow(unused_mut))]' + "`n"
-    if ($updated.Contains($attribute)) { $updated = $updated.Replace($attribute, '') }
-    $oldMissing = @'
-                #[cfg(feature = "diagnostics")]
-                {
-                    missing += (len as u64).saturating_sub(crate::texture::mapped_bytes(from as *const u8, len));
-                }
-'@
-    $newMissing = @'
-                if cfg!(feature = "diagnostics") || filled_on() {
-                    missing += (len as u64).saturating_sub(crate::texture::mapped_bytes(from as *const u8, len));
-                }
-'@
-    $oldMissing = $oldMissing.Replace("`r`n", "`n")
-    $newMissing = $newMissing.Replace("`r`n", "`n")
-    if ($updated.Contains($oldMissing)) { $updated = $updated.Replace($oldMissing, $newMissing) }
-    if (-not $updated.Contains($newMissing) -or -not $updated.Contains('let mut missing = 0;') -or
-        -not $updated.Contains('shrink_read_scratch(&mut read)') -or -not $updated.Contains('MAX_RETAINED_READ')) {
-        throw 'The filled-level read accounting or PR 1534 scratch-buffer invariant is missing'
-    }
-    if ($updated -cne $run) { Edit-LarpSource $tex $run $updated }
-    # Use existing containers rather than add fields to every Shader constructor (#1108).
-    $old = @'
-    if hashes.is_empty() {
-        return None;
-    }
-    shaders
-'@
-    $new = @'
-    if hashes.is_empty() {
-        return None;
-    }
-    if crate::cullfirst::on() && shaders.iter().any(|s| crate::cullfirst::of_container(s.stage, &s.container)) {
-        return None;
-    }
-    shaders
-'@
-    Edit-LarpSource 'crates/larp-gpu/src/pipeline.rs' $old $new
-    # Critical culling chains bypass the budget entirely. Keep all existing branches for other pipelines.
-    $old = @'
-        start(p, REQUESTED);
-        match budgeted_wait(
-'@
-    $new = @'
-        start(p, REQUESTED);
-        if crate::cullfirst::on() && p.shaders.iter().any(|s| crate::cullfirst::of_container(s.stage, &s.container)) {
-            wait_for(p, frame);
-            return p.made.get()?.as_ref();
-        }
-        match budgeted_wait(
-'@
-    Edit-LarpSource 'crates/larp-gpu/src/pipeline/make.rs' $old $new
-    # The PR #1534 retained-scratch cap must still be present after the port.
-    $texText = [IO.File]::ReadAllText($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($tex))
-    foreach ($marker in @('MAX_RETAINED_READ', 'shrink_read_scratch(&mut read)', 'filled_watch()', 'q.remakes')) {
-        if (-not $texText.Contains($marker)) { throw "Missing texture invariant: $marker" }
-    }
-}
 
-function Apply-LarpPrecompilePort {
-    $app = 'apps/larp/src/main.rs'
-    Edit-LarpSource $app "mod pieces;`nmod run;" "mod pieces;`nmod precompile;`nmod run;"
-    $old = @'
-    /// Show the paths the environment gives (`LARP_GAME_DIR`,
-'@
-    $new = @'
-    /// Compile the shaders and recorded pipelines into the game caches before play.
-    Precompile {
-        /// Files or folders containing shader containers; omit for recorded pipelines only.
-        paths: Vec<PathBuf>,
-        /// Only previously drawn graphics, their recorded quad variants, and compute pipelines.
-        #[arg(long)]
-        used_only: bool,
-        /// Return immediately when the completion stamp matches.
-        #[arg(long)]
-        if_needed: bool,
-        /// Number of workers (1-64).
-        #[arg(long, value_parser = clap::value_parser!(u16).range(1..=64))]
-        jobs: Option<u16>,
-    },
-    /// Show the paths the environment gives (`LARP_GAME_DIR`,
-'@
-    Edit-LarpSource $app $old $new
-    Edit-LarpSource $app '        Command::Config => show_config(),' @'
-        Command::Precompile { paths, used_only, if_needed, jobs } => {
-            precompile::run(paths, used_only, if_needed, jobs.map(usize::from))
-        }
-        Command::Config => show_config(),
-'@
-    Edit-LarpSource 'apps/larp/src/run.rs' 'fn pipelines_dir(cfg: &larp_core::Config, settings: &Path)' 'pub(crate) fn pipelines_dir(cfg: &larp_core::Config, settings: &Path)'
-    Edit-LarpSource 'crates/larp-gpu/src/pipeline.rs' 'mod make;' "mod make;`npub mod precompile;"
-    Edit-LarpSource 'crates/larp-hle/src/modules/d3d12x.rs' 'pub use larp_gpu::shader_replace;' "pub use larp_gpu::shader_replace;`npub use larp_gpu::pipeline::precompile;"
-    Edit-LarpSource 'crates/larp-gpu/src/pipeline/make.rs' 'fn left_out(shaders: &[Arc<Shader>])' 'pub(super) fn left_out(shaders: &[Arc<Shader>])'
-    Add-LarpSource 'crates/larp-gpu/src/shader_cache.rs' @'
-/// Translation cache identity for the offline precompiler.
-pub(crate) fn key_hex() -> String {
-    build().iter().map(|b| format!("{b:02x}")).collect()
-}
-'@
-    # Offline workers synchronously persist their blobs, serialized at the file writer.
-    # Preserve the gameplay writer selected by the audit. Offline writes are
-    # serialized separately for both historical and current source stacks.
-    $blobs = 'crates/larp-gpu/src/pipeline/blobs.rs'
-    $blobSource = Get-Content -LiteralPath $blobs -Raw
-    $budgetedWriter = $blobSource.Contains('keep_with_sender(store, BudgetRef::Static(&WRITER_BUDGET), writer(), name, blob, replace);')
-    if (-not $budgetedWriter -and -not $blobSource.Contains('if !send(Job::Entry {')) { throw 'Unexpected pipeline blob writer API.' }
-    $old = 'fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {'
-    $new = @'
-fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
-    if PRECOMPILE.load(Relaxed) {
-        if let Some(dir) = &store.entries {
-            let _guard = PRECOMPILE_WRITER.lock().unwrap_or_else(|e| e.into_inner());
-            write(dir, name, &blob, replace);
-            return;
-        }
-    }
-'@
-    Edit-LarpSource $blobs $old $new
-    $precompileHelpers = @'
-static PRECOMPILE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static PRECOMPILE_WRITER: Mutex<()> = Mutex::new(());
 
-pub(super) fn precompile_mode(on: bool) { PRECOMPILE.store(on, Relaxed); }
-
-pub(super) fn precompile_folder() -> Option<PathBuf> { store()?.entries.clone() }
-
-pub(super) fn precompile_failures() -> u64 {
-    COUNTS.write_failed.load(Relaxed) + COUNTS.blob_failed.load(Relaxed)COUNT_DROPPED
-}
-
-pub(super) fn precompile_flush(limit: Duration) -> bool {
-    let began = Instant::now();
-    while COUNTS.queue.load(Relaxed) > 0 && began.elapsed() < limit {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    COUNTS.queue.load(Relaxed) == 0
-}
-'@
-    $droppedFailures = if ($budgetedWriter) { ' + COUNTS.dropped.load(Relaxed)' } else { '' }
-    Add-LarpSource $blobs $precompileHelpers.Replace('COUNT_DROPPED', $droppedFailures)
-    $modules = @{
-        'apps/larp/src/precompile.rs' = 'larp-precompile-app.rs'
-        'crates/larp-gpu/src/pipeline/precompile.rs' = 'larp-precompile-gpu.rs'
-    }
-    foreach ($path in $modules.Keys) {
-        if (Test-Path -LiteralPath $path) { throw "Unexpected existing module: $path" }
-        Copy-Item -LiteralPath (Join-Path $PSScriptRoot $modules[$path]) -Destination $path
-        Invoke-Checked git @('add', '--', $path) | Out-Host
-    }
-}
 
 
 function Invoke-InstalledPrecompile {
@@ -1502,12 +1325,12 @@ if ($PatchOnly -and ($BuildOnly -or $RunTests)) {
 if ($AuditOnly -and ($BuildOnly -or $RunTests -or $PatchOnly -or $AuditReview)) { throw 'Run -AuditOnly before selecting build or review options.' }
 Enter-LarpBuildStage 'Run resolver regression fixtures'
 & (Join-Path $PSScriptRoot 'resolver\Test-ConflictHandlers.ps1')
-$rrPatchPath = Join-Path $PSScriptRoot 'RicerBoy-DropItLikeItsHot-commit-5e7292bb73a159731933d811bf557787719bd534.patch'
+$rrPatchPath = Join-Path $PSScriptRoot 'patches/standalone/RicerBoy/DropItLikeItsHot/compat-5e7292bb73a159731933d811bf557787719bd534/compat-5e7292bb73a159731933d811bf557787719bd534.patch'
 if (-not (Test-Path -LiteralPath $rrPatchPath -PathType Leaf)) {
-    throw "Save RicerBoy-DropItLikeItsHot-commit-5e7292bb73a159731933d811bf557787719bd534.patch beside this updater. Expected it at $rrPatchPath."
+    throw "Missing DLSS Ray Reconstruction compatibility patch: $rrPatchPath"
 }
 
-foreach ($supportFile in @('larp-precompile-app.rs', 'larp-precompile-gpu.rs')) {
+foreach ($supportFile in @('patches/standalone/RicerBoy/DropItLikeItsHot/compat-f0fcc23866c091b89c2273b7b5a88497009fa0bf/compat-f0fcc23866c091b89c2273b7b5a88497009fa0bf-app.rs', 'patches/standalone/RicerBoy/DropItLikeItsHot/compat-f0fcc23866c091b89c2273b7b5a88497009fa0bf/compat-f0fcc23866c091b89c2273b7b5a88497009fa0bf-gpu.rs')) {
     if (-not (Test-Path -LiteralPath (Join-Path $PSScriptRoot $supportFile) -PathType Leaf)) {
         throw "Missing port module: $supportFile. Extract the complete updater package."
     }
@@ -1724,87 +1547,6 @@ try {
             }
         }
 
-        function Invoke-LarpRayReconstructionPort {
-        Enter-LarpBuildStage 'Apply DLSS Ray Reconstruction port'
-        Write-Host 'Checking the DropItLikeItsHot DLSS Ray Reconstruction patch.'
-        $rrTempPatch = [IO.Path]::GetTempFileName()
-        try {
-            # Git for Windows may check out patch archives as CRLF. Git apply
-            # expects LF patch records, irrespective of the checkout settings.
-            $rrText = [IO.File]::ReadAllText($rrPatchPath).Replace("`r`n", "`n")
-            $fgSource = Get-Content -LiteralPath 'crates/larp-gpu/src/dlssfg.rs' -Raw
-            if ($fgSource -cmatch '(?s)fn seed_inputs_for_test\(\) -> TestInputsGuard \{(?:(?!\n\}).)*pending\.push\(\(0x1234, inputs\(&copies\)\)\);(?:(?!\n\}).)*\*held\(&SUBMITTED\) = Some\(inputs\(&copies\)\);\s*\*held\(&COPIES\) = Some\(copies\);') {
-                # The refreshed #1558 test fixture finishes both borrows before moving copies.
-                $oldSeedHunk = [regex]'(?m)^@@[^\n]* fn seed_inputs_for_test\(\) -> TestInputsGuard \{\n(?:[ +\-][^\n]*\n)*?-    \*held\(&COPIES\) = Some\(copies\);\n\+    \*held\(&COPIES\) = Some\(copies\.clone\(\)\);\n(?: [^\n]*\n)*'
-                if ($oldSeedHunk.Matches($rrText).Count -ne 1) { throw 'Unexpected RR test fixture hunk.' }
-                $rrText = $oldSeedHunk.Replace($rrText, '', 1)
-                Write-Host 'DLSS RR: retain #1558 test fixture borrowing before ownership transfer.'
-            }
-            $dlssSource = Get-Content -LiteralPath 'crates/larp-gpu/src/dlss.rs' -Raw
-            $presetContext = '         parse_negate_jitter, plan_reactive_transition, with_reactive_transition,'
-            if ($dlssSource.Contains('parse_negate_jitter, parse_preset, plan_reactive_transition, with_reactive_transition,')) {
-                if ([regex]::Matches($rrText,[regex]::Escape($presetContext)).Count -ne 1) { throw 'Unexpected RR preset test import context.' }
-                $rrText = $rrText.Replace($presetContext,$presetContext.Replace('parse_negate_jitter,','parse_negate_jitter, parse_preset,'))
-            }
-            $newCameraCall = '    let view = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs));'
-            if ($fgSource.Contains($newCameraCall)) {
-                $cameraHunk = '(?m)^@@[^\n]* fn for_streamline\(\) -> Option<ForStreamline> \{\n(?:[ +\-][^\n]*\n)*?-    let recorded = inputs\.camera\.as_ref\(\)\.and_then\(\|camera\| View::of\(camera, &inputs\)\);\n\+    let recorded = inputs\.camera\.as_ref\(\)\.and_then\(\|camera\| View::of\(camera, inputs\.planes, inputs\.fov, inputs\.depth_inverted\)\);\n(?: [^\n]*\n)*'
-                if ([regex]::Matches($rrText,$cameraHunk).Count -ne 1) { throw 'Unexpected RR camera signature hunk.' }
-                $cameraReplacement = @(
-                    '@@ -2687,4 +2698,4 @@'
-                    '     };'
-                    "-$newCameraCall"
-                    ('+' + $newCameraCall.Replace('View::of(camera, &inputs)','View::of(camera, inputs.planes, inputs.fov, inputs.depth_inverted)'))
-                    '     let mut earlier = held(&SL_EARLIER);'
-                    '     let camera_changed = earlier.is_some() != view.is_some();'
-                    ''
-                ) -join [char]10
-                $rrText = [regex]::Replace($rrText,$cameraHunk,$cameraReplacement)
-                Write-Host 'DLSS RR: preserve upstream projection validation and adapt the title-camera call.'
-            }
-            [IO.File]::WriteAllText($rrTempPatch, $rrText, [Text.UTF8Encoding]::new($false))
-            # The archived RR port includes full preimage blob IDs. Try an exact
-            # application first, then a real three-way merge with the current PR stack.
-            # Never accept a partial patch or overwrite a conflicting source file.
-            $rrDocPaths = @([regex]::Matches($rrText, '(?m)^diff --git a/(.+?) b/(.+?)$') | ForEach-Object {
-                $path = $_.Groups[2].Value
-                if (Test-LarpDocumentationPath $path) { $path }
-            } | Select-Object -Unique)
-            $rrDocExcludes = @($rrDocPaths | ForEach-Object { "--exclude=$_" })
-            # Source hunks are mandatory; documentation is applied independently.
-            if (Test-LarpGitApply -Arguments (@('apply', '--check', '--index') + $rrDocExcludes + @('--', $rrTempPatch))) {
-                Invoke-Checked git (@('apply', '--index') + $rrDocExcludes + @('--', $rrTempPatch))
-            } else {
-                Write-Host 'DLSS RR: exact source context changed; attempting a three-way application.'
-                Invoke-Checked git (@('apply', '--3way', '--index') + $rrDocExcludes + @('--', $rrTempPatch))
-            }
-            foreach ($rrDocPath in $rrDocPaths) {
-                if (Test-LarpGitApply -Arguments @('apply', '--check', '--index', "--include=$rrDocPath", '--', $rrTempPatch)) {
-                    Invoke-Checked git @('apply', '--index', "--include=$rrDocPath", '--', $rrTempPatch)
-                    Write-Host "DLSS RR: applied documentation $rrDocPath."
-                } else {
-                    Write-Warning "DLSS RR: retained current documentation $rrDocPath; archived hunks no longer match."
-                }
-            }
-            if (@(Invoke-Checked git @('ls-files', '-u')).Count -ne 0) {
-                throw 'Unresolved DLSS RR index entries remain.'
-            }
-            Invoke-Checked git @('diff', '--cached', '--check') | Out-Host
-        } catch {
-            $rrError = $_
-            Write-Host 'Unresolved DLSS RR port; index stages and conflict diff follow:'
-            Invoke-LarpLoggedCommand git @('ls-files', '-u')
-            Invoke-LarpLoggedCommand git @('diff', '--cc', '--no-ext-diff')
-            Invoke-Checked git @('reset', '--hard', 'HEAD') | Out-Host
-            throw "The DLSS Ray Reconstruction patch did not apply to the merged PR stack. Build and install were skipped. $rrError"
-        } finally {
-            Remove-Item -LiteralPath $rrTempPatch -Force -ErrorAction SilentlyContinue
-        }
-        Invoke-Checked git ($gitIdentity + @(
-            'commit', '-m', 'Port DropItLikeItsHot DLSS Ray Reconstruction',
-            '-m', 'Source: RicerBoy/DropItLikeItsHot@5e7292bb73a159731933d811bf557787719bd534'
-        ))
-        }
         if (Test-LarpRetainIntegration 'dlss-rr' $audit $gitIdentity $PSScriptRoot) { Invoke-LarpRayReconstructionPort }
 
         $pickOptions = $mergeOptions + @('-c', 'core.editor=true')
@@ -1866,52 +1608,6 @@ try {
         # Apply the selected fork PR's actual change, not its unrelated branch ancestry.
         # Current PR 205 is a single-commit change. Future revisions with another
         # history need review rather than accidentally importing a fork release.
-        function Invoke-LarpFork205Port {
-        Enter-LarpBuildStage 'Apply fork PR #205'
-        $reviewed205 = '36a3a3d6cdbd75a8f420b7a9dd77eba830eba32a'
-        if ($fork205Head -ne $reviewed205) {
-            throw "DropItLikeItsHot PR #205 has changed to $fork205Head; refresh its targeted port before building."
-        }
-        $patch205 = Join-Path $PSScriptRoot 'RicerBoy-DropItLikeItsHot-PR205.patch'
-        $tmp205 = [IO.Path]::GetTempFileName()
-        try {
-            # Apply the three functional hunks; append the regression test at
-            # file scope because upstream has additional overlay tests.
-            $text205 = [IO.File]::ReadAllText($patch205).Replace("`r`n", "`n")
-            $testPattern205 = '(?ms)^@@ [^\n]*\n(?:(?!^@@ |^diff --git )[^\n]*\n)*'
-            $tests205 = @([regex]::Matches($text205, $testPattern205) | Where-Object { $_.Value.Contains('+mod hdr_encode_tests {') })
-            if ($tests205.Count -ne 1) { throw 'Unexpected PR 205 test hunk' }
-            $test205 = (($tests205[0].Value -split "`n") | Where-Object { $_.StartsWith('+') } | ForEach-Object { $_.Substring(1) }) -join "`n"
-            $test205 = $test205.Replace('Picture { width, height, pixels }', 'Picture { width, height, pixels, rgba: None }')
-            $code205 = $text205.Remove($tests205[0].Index, $tests205[0].Length)
-            [IO.File]::WriteAllText($tmp205, $code205, [Text.UTF8Encoding]::new($false))
-            # The frozen HUD/HDR predecessor accepts full context. Keep the
-            # previously reviewed reduced-context fallback for older attempts.
-            $frozen205 = $FrozenInputs -and $mainCommit.Trim() -ceq '7e484178ec24da37b356003503a1a73b6405e6aa'
-            if ($frozen205) {
-                Invoke-Checked git @('apply','--cached','--check',$tmp205) | Out-Host
-                Invoke-Checked git @('apply','--cached',$tmp205) | Out-Host
-            } else {
-                Invoke-Checked git @('apply', '--cached', '--check', '-C1', '--whitespace=nowarn', $tmp205) | Out-Host
-                Invoke-Checked git @('apply', '--cached', '-C1', '--whitespace=nowarn', $tmp205) | Out-Host
-            }
-            Invoke-Checked git @('restore', '--worktree', '--', 'crates/larp-gpu/src/overlay.rs') | Out-Host
-            Add-LarpSource 'crates/larp-gpu/src/overlay.rs' $test205
-            if ($frozen205) {
-                $extra205 = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'hdr-overlay-tests.rs'))
-                Add-LarpSource 'crates/larp-gpu/src/overlay.rs' $extra205
-            }
-            Invoke-Checked git @('diff', '--cached', '--check') | Out-Host
-            Invoke-Checked git ($gitIdentity + @('commit', '-m', 'Port DropItLikeItsHot PR #205 HDR overlay encoding cache', '-m', "Source: RicerBoy/DropItLikeItsHot@$fork205Head")) | Out-Host
-        } catch {
-            $error205 = $_
-            Invoke-Checked git @('reset', '--hard', 'HEAD') | Out-Host
-            throw "Could not port DropItLikeItsHot PR #205. No build or install attempted. $error205"
-        } finally {
-            Remove-Item -LiteralPath $tmp205 -Force -ErrorAction SilentlyContinue
-        }
-
-        }
         if (Test-LarpRetainIntegration 'fork-pr-205' $audit $gitIdentity $PSScriptRoot) { Invoke-LarpFork205Port }
         Enter-LarpBuildStage 'Apply additional fork ports'
         . (Join-Path $PSScriptRoot 'Apply-SelectedForkPorts.ps1')
@@ -1989,7 +1685,7 @@ fn submit(queue: &GuestObject, list: &GuestObject) {
         if ($attempt.present_wait) {
             Enter-LarpBuildStage 'Integrate approved #433 present wait'
             if (Test-LarpRetainIntegration 'present-wait-433' $audit $gitIdentity $PSScriptRoot) {
-                $patch = Join-Path $PSScriptRoot "Lynat1k-larp-commit-$($attempt.present_wait).patch"
+                $patch = Join-Path $PSScriptRoot "patches/standalone/Lynat1k/larp/$($attempt.present_wait).patch"
                 $tmp = [IO.Path]::GetTempFileName()
                 try {
                     [IO.File]::WriteAllText($tmp, [IO.File]::ReadAllText($patch).Replace("`r`n", "`n"), [Text.UTF8Encoding]::new($false))
@@ -2047,34 +1743,10 @@ fn submit(queue: &GuestObject, list: &GuestObject) {
         }
         # The wheelchair port belongs to the new approved stack; historical attempts remain unchanged.
         if ($performancePrs -contains 1432 -and $performancePrs -contains 3157) {
-            Enter-LarpBuildStage 'Integrate approved GreedTV92 wheelchair input fix'
-            $wheelchairPatch = Join-Path $PSScriptRoot 'ports\GreedTV92-fd74c9f-wheelchair.patch'
-            if (Test-LarpGitApply -Arguments @('apply','--reverse','--check','--index','--',$wheelchairPatch)) {
-                Write-Host 'Wheelchair input patch already present in source.'
-            } else {
-                Invoke-Checked git @('apply','--check','--index','--',$wheelchairPatch) | Out-Host
-                Invoke-Checked git @('apply','--index','--',$wheelchairPatch) | Out-Host
-                Assert-LarpMergeResolved
-                Invoke-Checked git ($gitIdentity + @('commit','-m','Port wheelchair passenger input classification','-m','Source: GreedTV92/CNF-Mouse-Keyboard fd74c9f0f18d5c990b2b8f86d4a663f87ba72e07 (GPL-3.0-or-later).')) | Out-Host
-            }
+            . (Join-Path $PSScriptRoot 'patches/standalone/GreedTV92/CNF-Mouse-Keyboard/compat-fd74c9f0f18d5c990b2b8f86d4a663f87ba72e07/compat-fd74c9f0f18d5c990b2b8f86d4a663f87ba72e07.ps1')
         }
         if ($attempt.extra -contains $weatherCommit) {
-            Enter-LarpBuildStage 'Integrate approved DILIH #209 weather fix'
-            if (Test-LarpRetainIntegration "fork-$weatherCommit" $audit $gitIdentity $PSScriptRoot) {
-                $weatherPatch = Join-Path $PSScriptRoot 'ports\DILIH-PR209-weather.patch'
-                $weatherTmp = [IO.Path]::GetTempFileName()
-                try {
-                    [IO.File]::WriteAllText($weatherTmp,[IO.File]::ReadAllText($weatherPatch).Replace("`r`n","`n"),[Text.UTF8Encoding]::new($false))
-                    if (Test-LarpGitApply -Arguments @('apply','--reverse','--check','--index','--',$weatherTmp)) {
-                        Write-Host 'DILIH #209 weather port already present.'
-                    } else {
-                        Invoke-Checked git @('apply','--check','--index','--',$weatherTmp) | Out-Host
-                        Invoke-Checked git @('apply','--index','--',$weatherTmp) | Out-Host
-                        Assert-LarpMergeResolved
-                        Invoke-Checked git ($gitIdentity + @('commit','-m','Port DILIH #209 dynamic weather and seasons','-m',"Source: RicerBoy/DropItLikeItsHot@$weatherCommit; original sov87 PR #209.")) | Out-Host
-                    }
-                } finally { Remove-Item -LiteralPath $weatherTmp -Force -ErrorAction SilentlyContinue }
-            }
+            & (Join-Path $PSScriptRoot 'patches/RicerBoy/DropItLikeItsHot/compat-PR209/compat-PR209.ps1') -MigrationRoot $PSScriptRoot
         }
         $commit = Invoke-Checked git @('rev-parse', 'HEAD')
         $shortCommit = $commit.Substring(0, 7)

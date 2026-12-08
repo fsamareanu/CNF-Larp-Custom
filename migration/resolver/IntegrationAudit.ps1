@@ -2,6 +2,14 @@
 
 $larpApprovedIntegrationRemovals = @('upstream-pr-1413', 'upstream-pr-1959')
 
+function Test-LarpCompatibilityPatchPath {
+    param([string]$Path, [switch]$CurrentLayout)
+    if ($Path -cmatch '^patches/(?:standalone/)?[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*/(compat-[A-Za-z0-9_-]+)/\1(?:-[A-Za-z0-9_-]+)?\.patch$') {
+        return $true
+    }
+    return (-not $CurrentLayout -and $Path -cmatch '^ports/[A-Za-z0-9][A-Za-z0-9_.-]*\.patch$')
+}
+
 function Get-LarpAuditInventory {
     param($Attempt)
     foreach ($pr in $Attempt.prs) { [ordered]@{ id = "upstream-pr-$($pr.number)"; number = $pr.number; repository = 'larpcity/larp'; head = $pr.commit } }
@@ -125,7 +133,7 @@ function New-LarpIntegrationAudit {
             }
         } elseif ($row.id -eq 'dlss-rr') {
             # The RR port has its own adapted archive even if the original commit is absent locally.
-            $paths = @(git apply --numstat (Join-Path (Split-Path -Parent $PSScriptRoot) "RicerBoy-DropItLikeItsHot-commit-$($row.head).patch") |
+            $paths = @(git apply --numstat (Join-Path (Split-Path -Parent $PSScriptRoot) "patches/standalone/RicerBoy/DropItLikeItsHot/$($row.head).patch") |
                 ForEach-Object { ($_ -split "`t")[-1] })
             if ($LASTEXITCODE -ne 0) { throw 'Could not inspect the DLSS RR port archive.' }
         }
@@ -193,7 +201,7 @@ function Complete-LarpIntegrationAudit {
             'ACTIVE' { $entry.action = if ($decision.approved_removal) { 'remove-approved' } else { 'retain' } }
             { $_ -cin @('UPSTREAMED','SUPERSEDED') } { $entry.action = 'retire' }
             'PARTIALLY_UPSTREAMED' {
-                if ($decision.port -cnotmatch '^ports/[a-zA-Z0-9][a-zA-Z0-9_.-]*\.patch$' -or
+                if (-not (Test-LarpCompatibilityPatchPath $decision.port) -or
                     $decision.port_sha256 -cnotmatch '^[a-fA-F0-9]{64}$') { throw "A reviewed partial port and SHA-256 are required for $($entry.id)." }
                 $entry.action = 'partial'
                 Add-Member -InputObject $entry -NotePropertyName port -NotePropertyValue $decision.port -Force
@@ -267,14 +275,36 @@ function Test-LarpRetainIntegration {
         return $false
     }
     if ($entry[0].action -ne 'partial') { throw "Invalid integration action for $Id." }
-    if ($entry[0].port -cnotmatch '^ports/[a-zA-Z0-9][a-zA-Z0-9_.-]*\.patch$' -or
+    if (-not (Test-LarpCompatibilityPatchPath $entry[0].port) -or
         $entry[0].port_sha256 -cnotmatch '^[a-fA-F0-9]{64}$') { throw "Invalid reviewed partial port for $Id." }
-    $path = Join-Path $MigrationRoot $entry[0].port
-    if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ine $entry[0].port_sha256) { throw "Reviewed port checksum mismatch for $Id." }
+    $port = $entry[0].port
+    $legacyPort = $port.StartsWith('ports/')
+    if ($legacyPort) {
+        $index = Get-Content -LiteralPath (Join-Path $MigrationRoot 'patch-archive-index.json') -Raw | ConvertFrom-Json
+        $mapped = @($index.files | Where-Object legacy_path -CEQ $port)
+        if ($mapped.Count -ne 1 -or -not (Test-LarpCompatibilityPatchPath $mapped[0].path -CurrentLayout)) {
+            throw "No unique compatibility patch for historical path $port."
+        }
+        $port = $mapped[0].path
+    }
+    $path = Join-Path $MigrationRoot $port
+    $patchText = [IO.File]::ReadAllText($path).Replace("`r`n","`n")
+    if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ine $entry[0].port_sha256) {
+        # Historical reviews could hash either Git's LF or Windows' CRLF checkout.
+        if (-not $legacyPort) { throw "Reviewed port checksum mismatch for $Id." }
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try {
+            $utf8 = [Text.UTF8Encoding]::new($false)
+            $matches = @($patchText, $patchText.Replace("`n","`r`n")) | Where-Object {
+                [BitConverter]::ToString($sha.ComputeHash($utf8.GetBytes($_))).Replace('-','') -ieq $entry[0].port_sha256
+            }
+            if (-not $matches) { throw "Reviewed port checksum mismatch for $Id." }
+        } finally { $sha.Dispose() }
+    }
     if (Invoke-Checked git @('status','--porcelain')) { throw "The source checkout must be clean before applying $Id." }
     $temp = [IO.Path]::GetTempFileName()
     try {
-        [IO.File]::WriteAllText($temp, [IO.File]::ReadAllText($path).Replace("`r`n","`n"), [Text.UTF8Encoding]::new($false))
+        [IO.File]::WriteAllText($temp, $patchText, [Text.UTF8Encoding]::new($false))
         Invoke-Checked git @('apply','--check','--index','--',$temp) | Out-Host
         Invoke-Checked git @('apply','--index','--',$temp) | Out-Host
         Assert-LarpMergeResolved

@@ -3,7 +3,7 @@ function Invoke-LarpShadowAtlasPort {
     param([string]$MigrationRoot,[string[]]$GitIdentity)
     $pin = 'c45ddd142974c1ace97c4f1b83febaaff35859e0'
     if ((Invoke-Checked git @('rev-parse','refs/remotes/origin/pr/3096')).Trim() -cne $pin) { throw '#3096 head changed; review and refresh the archived port.' }
-    $archive = Join-Path $MigrationRoot 'larpcity-larp-PR3096.patch'
+    $archive = Join-Path $MigrationRoot 'patches/larpcity/larp/PR3096.patch'
     $tmp = [IO.Path]::GetTempFileName()
     try {
         [IO.File]::WriteAllText($tmp,[IO.File]::ReadAllText($archive).Replace("`r`n","`n"),[Text.UTF8Encoding]::new($false))
