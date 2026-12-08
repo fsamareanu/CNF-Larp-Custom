@@ -99,6 +99,7 @@ $performancePrs = $historicalPerformancePrs + $newPerformancePrs
 # Load reviewed conflict rules separately from the build orchestration.
 . (Join-Path $PSScriptRoot 'resolver\ReviewedRules.ps1')
 . (Join-Path $PSScriptRoot 'resolver\ConflictHandlers.ps1')
+. (Join-Path $PSScriptRoot 'resolver\FrozenPatchRepairs.ps1')
 . (Join-Path $PSScriptRoot 'resolver\TranslationCache.ps1')
 . (Join-Path $PSScriptRoot 'resolver\BuildAttempt.ps1')
 . (Join-Path $PSScriptRoot 'resolver\DilihReleasePorts.ps1')
@@ -196,6 +197,7 @@ function Resolve-KnownPrMerge {
     $docPatch = if ($docResolution) { $docResolution.Patch } else { '' }
     Resolve-LarpDocumentationConflicts -ReviewedPatch $docPatch
     if (@(Invoke-Checked git @('ls-files', '--unmerged')).Count -eq 0) { return $true }
+    if (Resolve-LarpFrozenPort -PrNumber $PrNumber -MigrationRoot $PSScriptRoot) { return $true }
 
     if ($PrNumber -eq 2016) {
         return (Resolve-LarpTranslationCacheMerge @(Invoke-Checked git @('diff', '--name-only', '--diff-filter=U')))

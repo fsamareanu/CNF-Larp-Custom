@@ -1,6 +1,7 @@
 #Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'ConflictHandlers.ps1')
+. (Join-Path $PSScriptRoot 'FrozenPatchRepairs.ps1')
 . (Join-Path $PSScriptRoot 'TranslationCache.ps1')
 
 function Assert-ResolverFixture {
@@ -157,3 +158,11 @@ foreach ($bad in @($identityFixture.Replace('host_nvidia()', 'host_uses_wave32()
     if (-not $rejected) { throw 'NVIDIA manifest identity guard accepted a missing or duplicate key.' }
 }
 Write-Host 'PASS NVIDIA manifest identity guard'
+
+$stageFixture = @{ 1 = ('a' * 40); 2 = ('b' * 40); 3 = ('c' * 40) }
+$patchFixture = "diff --git a/crates/example.rs b/crates/example.rs`nindex aaaaaaa..ccccccc 100644`n--- a/crates/example.rs`n+++ b/crates/example.rs`n@@ -1,1 +1,1 @@`n-old`n+new`n"
+$sectionFixture = Get-LarpFrozenPatchSection $patchFixture 'crates/example.rs'
+Assert-ResolverFixture (Test-LarpFrozenPortStages $sectionFixture $stageFixture) 'frozen port verifies both incoming Git blob identities'
+$stageFixture[3] = ('d' * 40)
+Assert-ResolverFixture (-not (Test-LarpFrozenPortStages $sectionFixture $stageFixture)) 'frozen port rejects a changed incoming blob'
+Assert-ResolverFixture ($null -eq (Get-LarpFrozenPatchSection $patchFixture 'crates/other.rs')) 'frozen port rejects an absent file section'
