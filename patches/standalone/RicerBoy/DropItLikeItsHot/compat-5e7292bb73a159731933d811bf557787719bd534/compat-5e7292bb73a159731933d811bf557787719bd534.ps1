@@ -21,16 +21,32 @@ function Invoke-LarpRayReconstructionPort {
                 $rrText = $rrText.Replace($presetContext,$presetContext.Replace('parse_negate_jitter,','parse_negate_jitter, parse_preset,'))
             }
             $newCameraCall = '    let view = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs));'
-            if ($fgSource.Contains($newCameraCall)) {
+            $clipCameraCall = '        let recorded = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs));'
+            $clipCameraContext = @(
+                '    let clip_views = if use_clip_matrices() {'
+                $clipCameraCall
+                '        let mut earlier_slot = held(&SL_EARLIER);'
+                '        if let Some(view) = recorded {'
+            ) -join "`n"
+            $fgSource = $fgSource.Replace("`r`n", "`n")
+            $clipContextCount = [regex]::Matches($fgSource,[regex]::Escape($clipCameraContext)).Count
+            if ($fgSource.Contains($newCameraCall) -or $clipContextCount -eq 1) {
                 $cameraHunk = '(?m)^@@[^\n]* fn for_streamline\(\) -> Option<ForStreamline> \{\n(?:[ +\-][^\n]*\n)*?-    let recorded = inputs\.camera\.as_ref\(\)\.and_then\(\|camera\| View::of\(camera, &inputs\)\);\n\+    let recorded = inputs\.camera\.as_ref\(\)\.and_then\(\|camera\| View::of\(camera, inputs\.planes, inputs\.fov, inputs\.depth_inverted\)\);\n(?: [^\n]*\n)*'
                 if ([regex]::Matches($rrText,$cameraHunk).Count -ne 1) { throw 'Unexpected RR camera signature hunk.' }
+                if ($clipContextCount -eq 1) {
+                    $newCameraCall = $clipCameraCall
+                    $before = '     let clip_views = if use_clip_matrices() {'
+                    $after = @('         let mut earlier_slot = held(&SL_EARLIER);', '         if let Some(view) = recorded {')
+                } else {
+                    $before = '     };'
+                    $after = @('     let mut earlier = held(&SL_EARLIER);', '     let camera_changed = earlier.is_some() != view.is_some();')
+                }
                 $cameraReplacement = @(
                     '@@ -2687,4 +2698,4 @@'
-                    '     };'
+                    $before
                     "-$newCameraCall"
                     ('+' + $newCameraCall.Replace('View::of(camera, &inputs)','View::of(camera, inputs.planes, inputs.fov, inputs.depth_inverted)'))
-                    '     let mut earlier = held(&SL_EARLIER);'
-                    '     let camera_changed = earlier.is_some() != view.is_some();'
+                    $after
                     ''
                 ) -join [char]10
                 $rrText = [regex]::Replace($rrText,$cameraHunk,$cameraReplacement)

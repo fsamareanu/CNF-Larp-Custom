@@ -73,8 +73,14 @@ function New-LarpIntegrationAudit {
                     Write-Host "Reusing recent PR metadata for $key."
                 }
             }
+            if ($pr -and $pr.head.sha -cne $row.head) {
+                if ($Attempt.input_source -cnotin @('frozen','pinned-recovery')) {
+                    throw "PR $($row.id) moved after the attempt was pinned. Restart the fresh audit."
+                }
+                Write-Host "Live head $($pr.head.sha) differs from the frozen revision of $($row.id). Checking archived evidence."
+                $pr = $null
+            }
             if ($pr) {
-                if ($pr.head.sha -cne $row.head) { throw "PR $($row.id) moved after the attempt was pinned. Restart the fresh audit." }
                 Write-Host "PR state=$($pr.state), merged=$($pr.merged), merge_commit=$($pr.merge_commit_sha)"
             } else {
                 if (-not $AllowArchivedMetadata -or @($archiveIndex.selected | Where-Object { $_.id -ceq $row.id -and $_.head -ceq $row.head }).Count -ne 1 -or

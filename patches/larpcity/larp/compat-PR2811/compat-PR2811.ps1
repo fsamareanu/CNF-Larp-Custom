@@ -3,8 +3,10 @@ function Resolve-LarpNvidiaUserDataMerge {
     $cachePath = 'crates/larp-gpu/src/shader_cache.rs'
     $emitPath = 'crates/larp-shader/src/emit/mod.rs'
     $lowerPath = 'crates/larp-shader/src/emit/lower.rs'
-    $paths = @($hostPath, $cachePath, $emitPath)
+    $bitcodePath = 'crates/larp-shader/src/emit/bitcode.rs'
     $conflicts = @(Invoke-Checked git @('diff', '--name-only', '--diff-filter=U'))
+    $hasBitcodeConflict = $bitcodePath -cin $conflicts
+    $paths = if ($hasBitcodeConflict) { @($bitcodePath, $cachePath, $emitPath) } else { @($hostPath, $cachePath, $emitPath) }
     if ($conflicts.Count -ne $paths.Count -or @($conflicts | Where-Object { $_ -cnotin $paths }).Count) { return $false }
 
     $files = @{}
@@ -12,32 +14,47 @@ function Resolve-LarpNvidiaUserDataMerge {
         $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($path)
         $files[$path] = [IO.File]::ReadAllText($full).Replace("`r`n", "`n")
     }
-    $hostBlock = @(Get-LarpConflictBlocks $files[$hostPath])
     $cacheBlock = @(Get-LarpConflictBlocks $files[$cachePath])
     $emitBlock = @(Get-LarpConflictBlocks $files[$emitPath])
-    if ($hostBlock.Count -ne 1 -or $cacheBlock.Count -ne 1 -or $emitBlock.Count -ne 1) { return $false }
-
-    $hostOurs = $hostBlock[0].Groups[1].Value
-    $hostIncoming = $hostBlock[0].Groups[2].Value
-    if ($hostOurs -cnotmatch 'VendorId == 0x10de' -or $hostOurs -cnotmatch 'set_host_nvidia\(nvidia\)' -or
-        $hostOurs -cnotmatch 'host_float_bits\(\)' -or $hostIncoming -cnotmatch 'VendorId == 0x10de' -or
-        $hostIncoming -cnotmatch 'larp_shader::emit::set_host_nvidia\(') { return $false }
-    $files[$hostPath] = $files[$hostPath].Replace($hostBlock[0].Value, $hostOurs)
+    if ($cacheBlock.Count -ne 1 -or $emitBlock.Count -ne 1) { return $false }
+    if ($hasBitcodeConflict) {
+        $bitcodeBlock = @(Get-LarpConflictBlocks $files[$bitcodePath])
+        if ($bitcodeBlock.Count -ne 1) { return $false }
+        $block = $bitcodeBlock[0]
+        $ours = $block.Groups[1].Value
+        $incoming = $block.Groups[2].Value
+        if ($ours -cnotmatch 'pub fn half_nonzero_k\(' -or $ours.TrimEnd() -cnotmatch '(?m)^        \}\z' -or
+            $incoming -cnotmatch '#\[cfg\(test\)\]\n    pub\(super\) fn cbuffer_rows\(' -or
+            $incoming.TrimEnd() -cnotmatch '\}\)\.collect\(\)\z' -or
+            $files[$bitcodePath].Substring($block.Index + $block.Length) -cnotmatch '^    \}\n') { return $false }
+        $files[$bitcodePath] = $files[$bitcodePath].Replace($block.Value, ($ours + "    }`n`n" + $incoming))
+    } else {
+        $hostBlock = @(Get-LarpConflictBlocks $files[$hostPath])
+        if ($hostBlock.Count -ne 1) { return $false }
+        $hostOurs = $hostBlock[0].Groups[1].Value
+        $hostIncoming = $hostBlock[0].Groups[2].Value
+        if ($hostOurs -cnotmatch 'VendorId == 0x10de' -or $hostOurs -cnotmatch 'set_host_nvidia\(nvidia\)' -or
+            $hostOurs -cnotmatch 'host_float_bits\(\)' -or $hostIncoming -cnotmatch 'VendorId == 0x10de' -or
+            $hostIncoming -cnotmatch 'larp_shader::emit::set_host_nvidia\(') { return $false }
+        $files[$hostPath] = $files[$hostPath].Replace($hostBlock[0].Value, $hostOurs)
+    }
 
     $cacheOurs = $cacheBlock[0].Groups[1].Value
     $cacheIncoming = $cacheBlock[0].Groups[2].Value
-    if ($cacheOurs -cnotmatch 'hash\.update\(&larp_shader::emit::host_float_bits\(\)\.to_le_bytes\(\)\)' -or
+    $hasFloatIdentity = $cacheOurs -cmatch 'hash\.update\(&larp_shader::emit::host_float_bits\(\)\.to_le_bytes\(\)\)'
+    $hasNativeIdentity = $cacheOurs -cmatch 'emit::pin_droppable\(' -and $cacheOurs -cmatch 'emit::host_native16\('
+    if ((-not $hasFloatIdentity -and -not ($hasBitcodeConflict -and $hasNativeIdentity)) -or
         $cacheIncoming -cnotmatch 'hash\.update\(&\[u8::from\(larp_shader::emit::host_nvidia\(\)\)\]\)' -or
         $cacheOurs -cmatch 'emit::host_nvidia\(') { return $false }
     $files[$cachePath] = $files[$cachePath].Replace($cacheBlock[0].Value, ($cacheOurs + $cacheIncoming))
 
-    $export = '^pub use lower::\{([a-z0-9_, ]+)\};$'
+    $export = '^pub use lower::\{\s*([a-z0-9_, \n]+?)\s*\};$'
     $symbols = @(foreach ($side in 1, 2) {
         $row = [regex]::Match($emitBlock[0].Groups[$side].Value.Trim(), $export)
         if (-not $row.Success) { return $false }
-        $row.Groups[1].Value -split ', '
+        $row.Groups[1].Value -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ }
     })
-    if ('host_float_bits' -cnotin $symbols -or 'host_nvidia' -cnotin $symbols) { return $false }
+    if (($hasFloatIdentity -and 'host_float_bits' -cnotin $symbols) -or 'host_nvidia' -cnotin $symbols) { return $false }
     $exports = ($symbols | Sort-Object -CaseSensitive -Unique) -join ', '
     $files[$emitPath] = $files[$emitPath].Replace($emitBlock[0].Value, "pub use lower::{$exports};`n")
 
@@ -54,17 +71,21 @@ pub fn set_host_nvidia(nvidia: bool) {
 
 '@
     $extraSetter = $extraSetter.Replace("`r`n", "`n")
-    if ([regex]::Matches($lower, '(?m)^static HOST_NVIDIA:').Count -ne 2 -or
+    if ($hasBitcodeConflict -and [regex]::Matches($lower,'(?m)^static HOST_NVIDIA:').Count -eq 1 -and
+        [regex]::Matches($lower,'(?m)^pub fn set_host_nvidia\(').Count -eq 1 -and
+        $lower -cmatch 'pub fn host_nvidia\(' -and $lower -cmatch 'fn user_zero_wanted\(') {
+        $files.Remove($lowerPath)
+    } elseif ([regex]::Matches($lower, '(?m)^static HOST_NVIDIA:').Count -ne 2 -or
         [regex]::Matches($lower, '(?m)^pub fn set_host_nvidia\(').Count -ne 2 -or
         -not $lower.Contains($extraState) -or -not $lower.Contains($extraSetter) -or
         $lower -cnotmatch 'pub fn host_nvidia\(' -or $lower -cnotmatch 'fn user_zero_wanted\(') { return $false }
-    $files[$lowerPath] = $lower.Replace($extraState, '').Replace($extraSetter, '')
+    else { $files[$lowerPath] = $lower.Replace($extraState, '').Replace($extraSetter, '') }
 
     foreach ($path in $files.Keys) {
         $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($path)
         [IO.File]::WriteAllText($full, $files[$path], [Text.UTF8Encoding]::new($false))
     }
-    Invoke-Checked git (@('add', '--') + $paths + $lowerPath) | Out-Host
+    Invoke-Checked git (@('add', '--') + @($files.Keys)) | Out-Host
     Write-Host 'Resolved #2811: use one NVIDIA capability and preserve both shader cache inputs.'
     return $true
 }

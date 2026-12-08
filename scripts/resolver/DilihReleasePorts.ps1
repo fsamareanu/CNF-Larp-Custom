@@ -15,6 +15,26 @@ $larpDilih124Groups = @(
     [ordered]@{ name = 'heap-ahead'; commits = @('802efb97a0408dbbf85cbe9a33bdebe1a46686df', '9ec0a3aef54d2a52da919e1b0901d17aa3f8a833') }
 )
 
+function Update-LarpDilihShutdownReportPatch {
+    param([string]$Patch,[string]$Report,[string]$PreviousReport)
+    $path = 'crates/larp-gpu/src/pipeline.rs'
+    $pipeline = (Get-Content -LiteralPath $path -Raw).Replace("`r`n","`n")
+    $context = "pub fn save_pipeline_cache() {`n"
+    if ($PreviousReport) { $context += "    $PreviousReport`n" }
+    if (-not $pipeline.Contains($context + "    blobs::end();`n    pack::flush();")) { return $Patch }
+
+    $section = Get-LarpFrozenPatchSection $Patch $path
+    if (-not $section -or -not $section.Contains("+    $Report`n     make::prefetch::stop();`n")) {
+        throw "Unexpected shutdown report patch for $Report"
+    }
+    $header = [regex]::Match($section,'(?m)^@@ -\d+,6 \+\d+,7 @@')
+    if (-not $header.Success) { throw 'Unexpected shutdown report hunk header.' }
+    $repaired = Set-LarpUniqueText $section $header.Value ($header.Value -replace ',6 ', ',5 ' -replace ',7 @@', ',6 @@')
+    $repaired = Set-LarpUniqueText $repaired "     make::prefetch::stop();`n" ''
+    Write-Host "Preserved $Report alongside the current cache cleanup."
+    return (Set-LarpUniqueText $Patch $section $repaired)
+}
+
 function Invoke-LarpDilihReleasePorts {
     param([string[]]$Pinned, $Audit, [string[]]$GitIdentity, [string]$RepoRoot, [string]$Release, [object[]]$Groups)
     foreach ($group in $Groups) {
@@ -42,7 +62,12 @@ function Invoke-LarpDilihReleasePorts {
         if (Invoke-Checked git @('status','--porcelain')) { throw "Source must be clean before $($group.name)." }
         $tmp = [IO.Path]::GetTempFileName()
         try {
-            [IO.File]::WriteAllText($tmp, [IO.File]::ReadAllText($patch).Replace("`r`n", "`n"), [Text.UTF8Encoding]::new($false))
+            $text = [IO.File]::ReadAllText($patch).Replace("`r`n", "`n")
+            $adapter = [IO.Path]::ChangeExtension($patch,'.ps1')
+            if (Test-Path -LiteralPath $adapter -PathType Leaf) {
+                $text = & $adapter $text
+            }
+            [IO.File]::WriteAllText($tmp, $text, [Text.UTF8Encoding]::new($false))
             $paths = @(Invoke-LarpLoggedCommand git @('apply','--numstat','--',$tmp) -CaptureOutput |
                 ForEach-Object { ($_ -split "`t")[-1] })
             if ($LASTEXITCODE -ne 0 -or -not $paths.Count -or @($paths | Where-Object { $_ -cnotmatch '^(crates|apps)/[a-zA-Z0-9_./-]+\.rs$' }).Count) {

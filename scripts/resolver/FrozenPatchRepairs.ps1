@@ -24,7 +24,7 @@ function Write-LarpGitBlob {
     param([string]$Sha, [string]$Destination)
     if ($Sha -cnotmatch '^[a-f0-9]{40}$') { throw 'Invalid Git blob identity.' }
     $start = [Diagnostics.ProcessStartInfo]::new()
-    $start.FileName = (Get-Command git -CommandType Application -ErrorAction Stop).Source
+    $start.FileName = (Get-Command git -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
     $start.Arguments = "cat-file blob $Sha"
     $start.WorkingDirectory = (Get-Location).ProviderPath
     $start.UseShellExecute = $false
@@ -156,7 +156,12 @@ function Resolve-LarpFrozenPort {
                 continue
             }
             $patch = Join-Path $scratch 'repair.patch'
-            [IO.File]::WriteAllText($patch,$sections[$path],$utf8)
+            $repair = $sections[$path]
+            if ($PrNumber -eq 1642) {
+                $adapter = Join-Path $RepoRoot 'patches/larpcity/larp/compat-PR1642/compat-PR1642.ps1'
+                $repair = & $adapter $repair $path ([IO.File]::ReadAllText($local))
+            }
+            [IO.File]::WriteAllText($patch,$repair,$utf8)
             $applyArgs = @('-C',$scratch,'apply','--check','--',$patch)
             if (-not (Test-LarpGitApply -Arguments $applyArgs)) {
                 Write-Host "Frozen #$PrNumber port no longer matches $path; normal reviewed resolver will handle it."

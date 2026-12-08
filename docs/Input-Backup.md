@@ -4,7 +4,7 @@ The frozen candidate manifest pins the upstream main, every selected upstream an
 
 ## Automatic behavior
 
-1. A fresh attempt fetches the original sources normally. A successfully fetched but moved head is not a network failure: frozen pins and the archive index reject it rather than silently substitute a previous revision.
+1. A fresh attempt without `-FrozenInputs` fetches live heads normally. An explicit `-FrozenInputs` replay restores the exact revisions in that manifest. If live metadata describes a different PR head, the audit checks the indexed archive and local pinned object and records the evidence source.
 2. If a source fetch fails, the updater selects the entire explicit frozen manifest, or the repository's reviewed frozen manifest if none was specified. It checks that the selected stack and archive identities match. No partial mixture of online and old revisions is allowed.
 3. Exact cached Git objects are preferred. Otherwise it restores the exact self-contained bundle from backups or the custom repository's archive/frozen-inputs branch (including a previously fetched branch when offline). It can also retry the original exact commit SHAs if PR refs have disappeared.
 4. Before a new attempt is persisted, archive bytes and heads are checked, and a complete Git bundle is created. It is verified and unbundled in an empty bare Git repository, with every expected ref and object graph checked. Resume restores missing attempt refs from exact objects but rejects conflicting pinned refs.

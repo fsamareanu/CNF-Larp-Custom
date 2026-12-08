@@ -1,5 +1,11 @@
 # Frozen source reconciliation — 8 December 2026
 
+## Native Windows PatchOnly checkpoint
+
+Attempt `20261208-153901-298` replayed the frozen upstream `7e484178ec24da37b356003503a1a73b6405e6aa` and its recorded PR and fork heads. Source commit `56f6bf6b0c13e23788e30b326fe84ba97c464178` and tree `72e443dc00188afc6e16f875db92e65974fcc923` passed the clean-checkout and full source diff checks. The audit retained 58 entries, carried forward five upstream retirements and honored two previously approved omissions. The separately gated wheelchair port also applied.
+
+Explicit frozen mode restored the pinned objects when live #1534 and #1642 heads had changed. The replay exercised the colocated Ray Reconstruction, DropItLikeItsHot, FP16, NVIDIA userdata and late pipeline adapters. Repairs preserved Streamline clip-history handling, native FP16 and NVIDIA shader identities, the shared recording float-mode parser, copy and buffer-ahead shutdown reports, and the critical culling and refused-dispatch guards. Source archives and pins retained their existing hashes. Compilation, runtime tests and deployment remain outside this checkpoint.
+
 Input: user-supplied source ZIP for upstream 7e484178ec24da37b356003503a1a73b6405e6aa and custom repository ZIP at merged PR #2 (1655a770). No original upstream PR/fork commit history was included. Local Git initialized from the source snapshot; synthetic commits are test fixtures, not actual upstream or validated build commits. No native Windows build or PowerShell execution claimed.
 
 ## Tested repairs
