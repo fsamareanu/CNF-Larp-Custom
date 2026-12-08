@@ -1,0 +1,926 @@
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -126,6 +126,16 @@ enum Quad {
+     Pixels(u32, bool),
+ }
+ 
++/// Outcome of [`State::prepare_for`] and [`State::execute_indirect`]: ready to
++/// record, skipped because its quad sample mask enables no pixel (`MaskedOut`
++/// returns without counting a drop or notifying occlusion queries), or dropped.
++#[derive(Clone, Copy, PartialEq, Eq)]
++pub(crate) enum Prepare {
++    Ready,
++    MaskedOut,
++    Dropped,
++}
++
+ /// Diagnostics: the quad sample mask's counts ([`quad_report`]).
+ #[cfg(feature = "diagnostics")]
+ #[derive(Clone, Copy)]
+@@ -2303,16 +2313,13 @@ impl State {
+         Quad::Pixels(pixels, fields.iter().any(|&f| f != 0 && f != all))
+     }
+ 
+-    /// A draw with the bound pipeline whose quad sample mask enables no pixel
+-    /// and whose first stage stores nothing: it is not recorded (no pixel of
+-    /// it exists, and its vertices leave nothing behind).
+-    fn masked_out(&mut self) -> bool {
++    /// Whether a draw with resolved pipeline `p` has a quad sample mask that
++    /// enables no pixel and a first stage that stores nothing (skipped without
++    /// recording, dropping, or notifying occlusion queries).
++    fn is_masked_out(&mut self, p: &HostPipeline) -> bool {
+         if self.quad_mask.is_none() {
+             return false;
+         }
+-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+-            return false;
+-        };
+         let out = matches!(self.quad_class(p), Quad::Pixels(0, _))
+             && !p.stages.first().is_some_and(|s| s.translated().stores || s.translated().stores_images);
+         #[cfg(feature = "diagnostics")]
+@@ -2323,6 +2330,21 @@ impl State {
+         out
+     }
+ 
++    /// Warm fast-path check for [`State::is_masked_out`] without blocking or
++    /// queuing a cold pipeline. When `self.pipeline` is still cold, `prepare_for`
++    /// and `execute_indirect` re-check `is_masked_out(p)` right after
++    /// `host_pipeline` resolves it so masked-out draws never leak into
++    /// `quad_pipeline` or draw whole pixels.
++    fn masked_out(&mut self) -> bool {
++        if self.quad_mask.is_none() {
++            return false;
++        }
++        let Some(p) = crate::pipeline::peek_host_pipeline(self.pipeline as This) else {
++            return false;
++        };
++        self.is_masked_out(p)
++    }
++
+     /// The host pipeline a draw with `p`, the bound pipeline's, runs with:
+     /// its quad mask variant (`crate::pipeline::quad_pipeline`) when the quad
+     /// sample mask leaves out pixels of the quad, with their bits for its
+@@ -2794,23 +2816,32 @@ impl State {
+             .find(|h| h.index(handle).is_some())
+     }
+ 
+-    /// Brings the host list up to date for a draw; false if the draw cannot
+-    /// run on the host.
+-    fn prepare(&mut self, list: &HostList, indexed: bool) -> bool {
++    /// Brings the host list up to date for a draw.
++    fn prepare(&mut self, list: &HostList, indexed: bool) -> Prepare {
+         self.prepare_for(list, indexed, false)
+     }
+ 
+     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
+-    fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
++    fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> Prepare {
+         if crate::pipeline::is_skipped(self.pipeline as This) {
+-            return false;
++            return Prepare::Dropped;
+         }
+         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+-            return false;
++            return Prepare::Dropped;
+         };
++        if self.is_masked_out(p) {
++            return Prepare::MaskedOut;
++        }
+         if p.compute || p.mesh != mesh {
+             once!(mesh, "draw: a draw or mesh dispatch with another kind of pipeline is dropped");
+-            return false;
++            return Prepare::Dropped;
++        }
++        if indexed && !mesh && self.topology == RECTANGLES && !p.rects {
++            // Indexed rectangles are drawn by the rectangle geometry stage
++            // alone (nothing expands them on the CPU); reject before binding
++            // or marking targets written.
++            once!("rectangles: indexed ones not drawn");
++            return Prepare::Dropped;
+         }
+         if p.rects && self.topology != RECTANGLES {
+             // Its geometry stage would turn each triangle into a rectangle.
+@@ -2818,10 +2849,10 @@ impl State {
+         }
+         let p = self.quad_pipeline(p);
+         if !self.bind(list, p, false) {
+-            return false;
++            return Prepare::Dropped;
+         }
+         if !self.input_buffers(list, p.slots, indexed) {
+-            return false;
++            return Prepare::Dropped;
+         }
+         self.targets_used(list);
+         #[cfg(feature = "diagnostics")]
+@@ -2831,7 +2862,7 @@ impl State {
+             (&self.target_handles, self.depth_handle).hash(&mut key);
+             crate::barriers::drawn(list, key.finish());
+         }
+-        true
++        Prepare::Ready
+     }
+ 
+     /// The vertex buffers the pipeline's input layout reads (`slots`) and,
+@@ -4805,7 +4836,11 @@ impl State {
+         };
+         #[cfg(feature = "diagnostics")]
+         self.trace("mesh", x, 0);
+-        let ran = self.prepare_for(list, false, true)
++        let prepared = self.prepare_for(list, false, true);
++        if prepared == Prepare::MaskedOut {
++            return;
++        }
++        let ran = prepared == Prepare::Ready
+             && match list.list.cast::<ID3D12GraphicsCommandList6>() {
+                 Ok(l6) => {
+                     #[cfg(feature = "diagnostics")]
+@@ -6101,7 +6136,7 @@ impl State {
+     /// builds).
+     #[cfg(feature = "diagnostics")]
+     fn reads(&self, compute: bool) -> Vec<String> {
+-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
++        let Some(p) = crate::pipeline::peek_host_pipeline(self.pipeline as This) else {
+             return vec!["no host pipeline".into()];
+         };
+         let mut out = Vec::new();
+@@ -6129,8 +6164,9 @@ impl State {
+     /// presents, the draw is told there, where the colour without the
+     /// interface is copied in front of the title's interface composite.
+     /// `triangle`: one triangle, one instance (the composite's shape).
+-    /// Only copies and barriers are recorded; the target is moved back to
+-    /// a render target by the draw's own preparation.
++    /// Only copies and bracketing barriers are recorded; invoked after
++    /// `prepare` succeeds so cold pipelines are resolved and dropped draws
++    /// never trigger a copy.
+     fn before_shown_target(&self, list: &HostList, triangle: bool) {
+         if self.depth != 0 {
+             return;
+@@ -6138,7 +6174,7 @@ impl State {
+         let &[target] = self.targets.as_slice() else {
+             return;
+         };
+-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
++        let Some(p) = crate::pipeline::peek_host_pipeline(self.pipeline as This) else {
+             return;
+         };
+         if p.compute || p.mesh {
+@@ -6160,19 +6196,25 @@ impl State {
+         }
+         #[cfg(feature = "diagnostics")]
+         self.trace("draw", vertices, first);
+-        if crate::hudless::wanted() {
+-            self.before_shown_target(list, vertices == 3 && instances == 1);
++        let prepared = self.prepare(list, false);
++        if prepared == Prepare::MaskedOut {
++            return;
+         }
+-        let ready = self.prepare(list, false);
++        let ready = prepared == Prepare::Ready;
+         // A pipeline with the rectangle geometry stage draws the title's
+         // vertices as they are; any other gets its rectangles expanded.
+-        let rects = self.topology == RECTANGLES && !self.completes_rects();
++        // Guard behind `ready` so a cold pipeline skips the probe and does not
++        // spuriously invalidate `self.input_vertex`.
++        let rects = ready && self.topology == RECTANGLES && !self.completes_rects();
+         let ran = ready && (!rects || self.rectangles(list, vertices, first));
+         if rects {
+             // (the expansion set vertex buffers of its own on the host list)
+             self.input_vertex = None;
+         }
+         if ran {
++            if crate::hudless::wanted() {
++                self.before_shown_target(list, vertices == 3 && instances == 1);
++            }
+             // Rectangles were expanded into their own vertex buffers.
+             let (count, from) = if rects {
+                 (vertices / 3 * 6, 0)
+@@ -6229,7 +6271,7 @@ impl State {
+         if !list.queries().open() {
+             return;
+         }
+-        crate::query::drawn(list, ran, || match crate::pipeline::host_pipeline(self.pipeline as This) {
++        crate::query::drawn(list, ran, || match crate::pipeline::peek_host_pipeline(self.pipeline as This) {
+             Some(p) if ran => format!(
+                 "{}; {} colour targets, depth target {}",
+                 if p.state.is_empty() { "no state" } else { &p.state },
+@@ -6243,7 +6285,7 @@ impl State {
+     /// Whether the bound pipeline completes rectangles itself, in the
+     /// geometry stage rectangle pipelines get (`HostPipeline::rects`).
+     fn completes_rects(&self) -> bool {
+-        crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| p.rects)
++        crate::pipeline::peek_host_pipeline(self.pipeline as This).is_some_and(|p| p.rects)
+     }
+ 
+     /// Draw the legacy frontend projection on its authored canvas (Darner / DexNom).
+@@ -6456,17 +6498,15 @@ impl State {
+         }
+         #[cfg(feature = "diagnostics")]
+         self.trace("indexed", indices, first);
+-        // Indexed rectangles are drawn by the rectangle geometry stage
+-        // alone (nothing expands them on the CPU).
+-        let lost = self.topology == RECTANGLES && !self.completes_rects();
+-        if lost {
+-            once!("rectangles: indexed ones not drawn");
+-        }
+-        if crate::hudless::wanted() {
+-            self.before_shown_target(list, false);
++        let prepared = self.prepare(list, true);
++        if prepared == Prepare::MaskedOut {
++            return;
+         }
+-        let ran = !lost && self.prepare(list, true);
++        let ran = prepared == Prepare::Ready;
+         if ran {
++            if crate::hudless::wanted() {
++                self.before_shown_target(list, false);
++            }
+             #[cfg(feature = "diagnostics")]
+             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
+             #[cfg(not(feature = "diagnostics"))]
+@@ -6516,22 +6556,25 @@ impl State {
+     /// records `stride` bytes apart at title address `arguments`, and the
+     /// record count at `count` if the title gives one: the GPU reads them
+     /// from the buffer's host copy, where earlier dispatches may have
+-    /// written them. False if it cannot run on the host.
++    /// written them. Returns [`Prepare::Ready`] when recorded,
++    /// [`Prepare::MaskedOut`] when skipped by a zero-pixel quad mask (no drop
++    /// and no occlusion-query update), or [`Prepare::Dropped`] if it cannot
++    /// run on the host.
+     pub(crate) fn execute_indirect(
+         &mut self,
+         list: &HostList,
+         (kind, stride, max): (u32, u32, u32),
+         arguments: u64,
+         count: Option<u64>,
+-    ) -> bool {
++    ) -> Prepare {
+         // Skip before the argument clamp can mutate the indirect buffer.
+         if crate::pipeline::is_skipped(self.pipeline as This) {
+             #[cfg(feature = "diagnostics")]
+             crate::pipeline::note_drop(self.pipeline as This);
+-            return false;
++            return Prepare::Dropped;
+         }
+         if crate::pipeline::is_builder(self.pipeline as This) {
+-            return false;
++            return Prepare::Dropped;
+         }
+         const DRAW: u32 = 0;
+         const INDEXED: u32 = 1;
+@@ -6539,7 +6582,7 @@ impl State {
+         const MESH: u32 = 10;
+         // (done: nothing of it exists)
+         if kind != DISPATCH && self.masked_out() {
+-            return true;
++            return Prepare::MaskedOut;
+         }
+         #[cfg(feature = "diagnostics")]
+         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
+@@ -6548,8 +6591,13 @@ impl State {
+         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+             #[cfg(feature = "diagnostics")]
+             crate::pipeline::note_drop(self.pipeline as This);
+-            return false;
++            return Prepare::Dropped;
+         };
++        // Re-check quad mask once a cold pipeline resolves synchronously,
++        // matching the warm fast-path above without a second `host_pipeline` call.
++        if kind != DISPATCH && self.is_masked_out(p) {
++            return Prepare::MaskedOut;
++        }
+         // Indirect rectangles (the title's tiled lighting, 256
+         // indirect draws a frame, makes their corners from the vertex
+         // number) are completed by the pipeline's geometry stage: the
+@@ -6578,19 +6626,19 @@ impl State {
+                 "pipeline mismatch (compute {}, mesh {}, topology {})",
+                 p.compute, p.mesh, self.topology
+             ));
+-            return false;
++            return Prepare::Dropped;
+         }
+         let len = u64::from(stride) * u64::from(max.max(1));
+         let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {
+             why("arguments outside title buffers");
+-            return false;
++            return Prepare::Dropped;
+         };
+         let counter = match count {
+             Some(at) => match self.memo.find(at, 4, Asker::Indirect) {
+                 Some(s) => Some((s, at)),
+                 None => {
+                     why("count outside title buffers");
+-                    return false;
++                    return Prepare::Dropped;
+                 }
+             },
+             None => None,
+@@ -6600,7 +6648,7 @@ impl State {
+             .flatten()
+         else {
+             why("no host signature");
+-            return false;
++            return Prepare::Dropped;
+         };
+         let offset = args.offset(arguments);
+         // A dispatch by a program that takes the number of its first group,
+@@ -6643,7 +6691,7 @@ impl State {
+             };
+             let Some((bounded, at)) = bounded else {
+                 why("not bounded (no clamp, or arguments not 4-byte aligned)");
+-                return false;
++                return Prepare::Dropped;
+             };
+             #[cfg(feature = "diagnostics")]
+             note_based(exempt, parts.is_some().then_some(p));
+@@ -6665,15 +6713,25 @@ impl State {
+             // scratch buffer, or in the host copy itself.
+             (bounded, at)
+         };
+-        let ran = match kind {
++        let prepared = match kind {
+             DRAW | INDEXED => self.prepare(list, kind == INDEXED),
+             MESH => self.prepare_for(list, false, true),
+-            DISPATCH => self.bind(list, p, true),
+-            _ => false,
++            DISPATCH => {
++                if self.bind(list, p, true) {
++                    Prepare::Ready
++                } else {
++                    Prepare::Dropped
++                }
++            }
++            _ => Prepare::Dropped,
+         };
+-        if !ran {
+-            why("prepare failed");
+-            return false;
++        match prepared {
++            Prepare::Ready => {}
++            Prepare::MaskedOut => return Prepare::MaskedOut,
++            Prepare::Dropped => {
++                why("prepare failed");
++                return Prepare::Dropped;
++            }
+         }
+         #[cfg(feature = "diagnostics")]
+         list.note_op(|| {
+@@ -6735,7 +6793,7 @@ impl State {
+         } else {
+             DRAWN.fetch_add(1, Ordering::Relaxed);
+         }
+-        true
++        Prepare::Ready
+     }
+ }
+ 
+diff --git a/crates/larp-gpu/src/hudless.rs b/crates/larp-gpu/src/hudless.rs
+--- a/crates/larp-gpu/src/hudless.rs
++++ b/crates/larp-gpu/src/hudless.rs
+@@ -165,8 +165,10 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
+     };
+     let Some(copy) = hudless_texture(texture, id) else { return };
+     crate::cardzones::own(list, CARD_COPY);
+     // To a layout that holds the copy's read, the copy, back to the layout
+-    // the draw's own preparation finds it in.
++    // the draw uses (`before_shown_target` runs inside `if ran` after `prepare`
++    // and before the draw call; `targets_used` emits no barriers for
++    // title-owned presented textures, so `layout_now` is unchanged).
+     let [to, back] = crate::barriers::around(texture, crate::barriers::WHOLE, layout, crate::barriers::ACCESS_COPY_SOURCE);
+     crate::barriers::record_textures(&list.list, std::slice::from_ref(&to));
+     // SAFETY: an open list; the source is in a copy-source layout in it,
+diff --git a/crates/larp-gpu/src/list.rs b/crates/larp-gpu/src/list.rs
+--- a/crates/larp-gpu/src/list.rs
++++ b/crates/larp-gpu/src/list.rs
+@@ -2339,7 +2339,7 @@ extern "system" fn execute_indirect(
+     };
+     let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
+     let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
+-    let mut ran = false;
++    let mut outcome = crate::draw::Prepare::Dropped;
+     if let ([[kind, ..]], Some(address)) = (args, address)
+         && (count.is_null() || counter.is_some())
+     {
+@@ -2347,9 +2347,11 @@ extern "system" fn execute_indirect(
+         const DISPATCH_SINGLE: u32 = 105;
+         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
+         with_state(this, |list, s| {
+-            ran = s.execute_indirect(list, (kind, stride, max), address, counter);
+-            if kind != DISPATCH {
+-                s.queried(list, ran);
++            outcome = s.execute_indirect(list, (kind, stride, max), address, counter);
++            // Match direct draws: zero-pixel quad-masked indirect draws are
++            // neither recorded nor dropped, so they do not update occlusion queries.
++            if kind != DISPATCH && outcome != crate::draw::Prepare::MaskedOut {
++                s.queried(list, outcome == crate::draw::Prepare::Ready);
+             }
+         });
+     } else {
+@@ -2360,7 +2362,7 @@ extern "system" fn execute_indirect(
+             count.is_null() || counter.is_some()
+         ));
+     }
+-    if ran {
++    if outcome != crate::draw::Prepare::Dropped {
+         return;
+     }
+     INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+diff --git a/crates/larp-gpu/src/pipeline.rs b/crates/larp-gpu/src/pipeline.rs
+--- a/crates/larp-gpu/src/pipeline.rs
++++ b/crates/larp-gpu/src/pipeline.rs
+@@ -580,6 +580,17 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
+     make::ready(&pipeline(this).host)
+ }
+ 
++/// Non-blocking peek of a title pipeline's host pipeline: returns `Some` only
++/// if it is already made, without queuing, waiting, or advancing drop tracking.
++/// Used by read-only draw probes so a single draw call never invokes
++/// [`make::ready`] twice before `prepare`.
++pub(crate) fn peek_host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
++    if this.is_null() {
++        return None;
++    }
++    make::peek(&pipeline(this).host)
++}
++
+ /// The quad mask variant of a title pipeline's host pipeline: its pixel
+ /// program's variant in place of the program (`Shader::quad_translated`), or a
+ /// pixel stage that kills by the mask where it has none, and the sample mask
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -56,11 +56,13 @@ pub(crate) struct Pending {
+     /// first and the last frame ([`note_dropped`]).
+     #[cfg(feature = "diagnostics")]
+     dropped: Mutex<Option<(u64, u64, u64)>>,
+-    /// A budgeted wait already dropped a draw or dispatch with this
+-    /// pipeline: never budget-drop it again (`ready` waits in full), so a
+-    /// one-time draw unknown to [`Pending::lasting`] can only be lost once
+-    /// per pipeline, not forever (#335).
+-    dropped_once: AtomicBool,
++    /// First title frame in which a budgeted wait (`LARP_PIPELINE_WAIT_MS`)
++    /// dropped a draw with this pipeline (`u64::MAX` while never dropped).
++    /// Tracking the frame instead of a boolean prevents same-frame repeats
++    /// (including zero-budget returns) from escalating immediately into an
++    /// unbounded `wait_for` / inline `claim()` while a worker is building the
++    /// PSO, while preserving next-frame full-wait protection (#335).
++    dropped_frame: AtomicU64,
+     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
+     /// made with its graphics state.
+     base: Option<Arc<Pending>>,
+@@ -85,8 +87,8 @@ impl Pending {
+             warmed: AtomicBool::new(false),
+             world: AtomicBool::new(false),
+             #[cfg(feature = "diagnostics")]
+             dropped: Mutex::new(None),
+-            dropped_once: AtomicBool::new(false),
++            dropped_frame: AtomicU64::new(u64::MAX),
+             base: None,
+         }
+     }
+@@ -104,8 +106,8 @@ impl Pending {
+             warmed: AtomicBool::new(false),
+             world: AtomicBool::new(false),
+             #[cfg(feature = "diagnostics")]
+             dropped: Mutex::new(None),
+-            dropped_once: AtomicBool::new(false),
++            dropped_frame: AtomicU64::new(u64::MAX),
+             base: Some(base.clone()),
+         }
+     }
+@@ -487,6 +489,12 @@ pub(crate) fn waiting() -> u64 {
+     WAITING.load(Ordering::Relaxed)
+ }
+ 
++/// Non-blocking peek of `p`'s host pipeline: returns `Some` only if already
++/// made, without queuing, waiting, or updating drop state.
++pub(crate) fn peek(p: &Pending) -> Option<&HostPipeline> {
++    p.made.get()?.as_ref()
++}
++
+ /// The host pipeline if it is made (or is made within the frame's budget);
+ /// queues it on first use.
+ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+@@ -505,35 +513,42 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+     }
+     if p.made.get().is_none() {
+         start(p, REQUESTED);
+-        match budgeted_wait(
+-            p.lasting(),
+-            p.base.is_some(),
+-            p.dropped_once.load(Ordering::Relaxed),
+-            pipeline_wait_budget(),
+-            quad_variant_waits(),
+-        ) {
+-            BudgetedWait::SkipQuadVariant => {
+-                // `quad_mask` variant: `draw::State::quad_pipeline` seamlessly falls
+-                // back to the already-compiled `base` pipeline while workers compile
+-                // this variant in the background. Spend 0 ms of the frame's wait
+-                // budget so normal pipelines keep the full budget.
+-            }
+-            BudgetedWait::Wait(budget) => {
+-                wait_budgeted(p, frame, budget);
+-                if p.made.get().is_none() {
+-                    // This pipeline has now lost a draw to the budget once;
+-                    // the next ask waits in full (below), so an unknown
+-                    // one-time draw can only be lost once, never forever.
+-                    p.dropped_once.store(true, Ordering::Relaxed);
++        // When worker spawning failed (`!workers()`), `start` already built `p`
++        // synchronously; re-check before applying any budget/wait path.
++        if p.made.get().is_none() {
++            match run_budgeted_wait(
++                p.lasting(),
++                p.base.is_some(),
++                &p.dropped_frame,
++                frame,
++                pipeline_wait_budget(),
++                quad_variant_waits(),
++                |budget| wait_budgeted(p, frame, budget),
++                || p.made.get().is_some(),
++            ) {
++                BudgetedWait::SkipQuadVariant => {
++                    // `quad_mask` variant: `draw::State::quad_pipeline` seamlessly falls
++                    // back to the already-compiled `base` pipeline while workers compile
++                    // this variant in the background. Spend 0 ms of the frame's wait
++                    // budget so normal pipelines keep the full budget.
+                 }
+-            }
+-            BudgetedWait::DefaultPath => {
+-                if waits_for_all() {
+-                    wait_for(p, frame);
+-                } else {
+-                    wait(p, frame);
+-                    if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
+-                        wait_lasting(p, frame);
++                BudgetedWait::SkipInFlight => {
++                    // Already queued and dropped earlier in this frame: return `None`
++                    // immediately (0 us) without spending more frame budget or
++                    // escalating into a same-frame `wait_for` / inline `claim()`.
++                }
++                BudgetedWait::Wait(_) => {
++                    // `run_budgeted_wait` already ran `wait_budgeted` and recorded
++                    // `dropped_frame` if `p.made` is still empty.
++                }
++                BudgetedWait::DefaultPath => {
++                    if waits_for_all() {
++                        wait_for(p, frame);
++                    } else {
++                        wait(p, frame);
++                        if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
++                            wait_lasting(p, frame);
++                        }
+                     }
+                 }
+             }
+@@ -545,20 +560,34 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ enum BudgetedWait {
+     SkipQuadVariant,
++    SkipInFlight,
+     Wait(Duration),
+     DefaultPath,
+ }
+ 
+-/// A quad mask variant that is not lasting is never waited for unless
+-/// `LARP_QUAD_VARIANT_WAIT=1` ([`quad_variant_waits`]), with or without a
+-/// wait budget: its draw has the base pipeline meanwhile
+-/// (`draw::State::quad_pipeline`). A lasting one (its pixel program bakes
+-/// into a target kept across frames) keeps the default wait: drawn whole
+-/// there, the pixels the mask leaves out would stay.
++/// Wait policy for pipelines not yet ready in [`ready`]:
++///
++/// - `lasting` pipelines (compute + `BAKE_PIXEL_SHADERS`, including lasting
++///   quad mask variants) always use `DefaultPath`.
++/// - Non-lasting quad mask variants are never waited for unless
++///   `LARP_QUAD_VARIANT_WAIT=1` ([`quad_variant_waits`], #1640) — and even then
++///   skip the budget under `LARP_PIPELINE_WAIT_MS` (#1277) because
++///   `draw::State::quad_pipeline` falls back to the base pipeline.
++/// - Without `LARP_PIPELINE_WAIT_MS` (unset or `0`), all other pipelines use
++///   `DefaultPath`.
++/// - Under `LARP_PIPELINE_WAIT_MS > 0`:
++///   - First miss (`dropped_frame == u64::MAX`) spends up to `budget` so fast
++///     PSOs still complete in-frame.
++///   - Same-frame repeats (`frame <= dropped_frame`, also guarding a 1-frame
++///     stale read across `ORIGIN`) take `SkipInFlight` instead of escalating to
++///     same-frame `wait_for` / inline `claim()`.
++///   - Later frames (`frame > dropped_frame`) fall back to `DefaultPath` to
++///     preserve Issue #335 cross-frame protection for unknown one-time passes.
+ fn budgeted_wait(
+     lasting: bool,
+     is_quad_variant: bool,
+-    dropped_once: bool,
++    dropped_frame: u64,
++    frame: u64,
+     budget: Option<Duration>,
+     quad_variant_waits: bool,
+ ) -> BudgetedWait {
+@@ -569,8 +598,9 @@ fn budgeted_wait(
+         return BudgetedWait::SkipQuadVariant;
+     }
+     match budget {
+-        Some(_) if !lasting && is_quad_variant => BudgetedWait::SkipQuadVariant,
+-        Some(d) if !lasting && !dropped_once => BudgetedWait::Wait(d),
++        Some(_) if is_quad_variant => BudgetedWait::SkipQuadVariant,
++        Some(d) if dropped_frame == u64::MAX => BudgetedWait::Wait(d),
++        Some(_) if frame <= dropped_frame => BudgetedWait::SkipInFlight,
+         _ => BudgetedWait::DefaultPath,
+     }
+ }
+@@ -593,6 +623,45 @@ fn quad_variant_waits() -> bool {
+     })
+ }
+ 
++/// Records the earliest frame in which a pipeline missed its budgeted wait.
++/// Uses `fetch_min` against the `u64::MAX` sentinel so out-of-order concurrent
++/// misses across an `ORIGIN` boundary converge monotonically to the minimum
++/// missed frame, ensuring same-frame repeats take `SkipInFlight` while later
++/// frames still fall back to `DefaultPath` (#335).
++fn record_budget_miss(dropped_frame: &AtomicU64, frame: u64) {
++    dropped_frame.fetch_min(frame, Ordering::AcqRel);
++}
++
++/// Evaluates [`budgeted_wait`] against a pipeline's `dropped_frame` atomic,
++/// invokes `wait_fn` on `BudgetedWait::Wait`, and records the miss via
++/// [`record_budget_miss`] if `is_ready()` is still false afterward.
++fn run_budgeted_wait(
++    lasting: bool,
++    is_quad_variant: bool,
++    dropped_frame: &AtomicU64,
++    frame: u64,
++    budget: Option<Duration>,
++    quad_variant_waits: bool,
++    wait_fn: impl FnOnce(Duration),
++    is_ready: impl FnOnce() -> bool,
++) -> BudgetedWait {
++    let action = budgeted_wait(
++        lasting,
++        is_quad_variant,
++        dropped_frame.load(Ordering::Acquire),
++        frame,
++        budget,
++        quad_variant_waits,
++    );
++    if let BudgetedWait::Wait(d) = action {
++        wait_fn(d);
++        if !is_ready() {
++            record_budget_miss(dropped_frame, frame);
++        }
++    }
++    action
++}
++
+ fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
+     let ms = raw?.trim().parse::<u64>().ok()?;
+     (ms > 0).then(|| Duration::from_millis(ms))
+@@ -2067,28 +2173,42 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn quad_mask_variants_skip_wait_budget_while_normal_pipelines_keep_dropped_once_guard() {
++    fn quad_mask_variants_skip_wait_budget_and_same_frame_retries_skip_in_flight() {
+         let b = Some(Duration::from_millis(8));
+         // With LARP_QUAD_VARIANT_WAIT=1, an unset budget keeps the default path.
+         for lasting in [false, true] {
+             for is_quad in [false, true] {
+-                for dropped_once in [false, true] {
+-                    assert_eq!(budgeted_wait(lasting, is_quad, dropped_once, None, true), BudgetedWait::DefaultPath);
++                for dropped_frame in [u64::MAX, 10, 11] {
++                    assert_eq!(
++                        budgeted_wait(lasting, is_quad, dropped_frame, 11, None, true),
++                        BudgetedWait::DefaultPath
++                    );
+                 }
+             }
+         }
+-        // Lasting pipelines keep the default wait path.
+-        assert_eq!(budgeted_wait(true, false, false, b, true), BudgetedWait::DefaultPath);
+-        assert_eq!(budgeted_wait(true, true, false, b, true), BudgetedWait::DefaultPath);
+-        // Non-lasting quad_mask variants skip spending wait budget (base fallback).
+-        assert_eq!(budgeted_wait(false, true, false, b, true), BudgetedWait::SkipQuadVariant);
+-        assert_eq!(budgeted_wait(false, true, true, b, true), BudgetedWait::SkipQuadVariant);
+-        // Normal non-lasting pipelines spend budget once, then fall back to DefaultPath.
++        // Lasting pipelines always keep the default wait path.
++        for is_quad in [false, true] {
++            for dropped_frame in [u64::MAX, 10, 11] {
++                assert_eq!(
++                    budgeted_wait(true, is_quad, dropped_frame, 11, b, true),
++                    BudgetedWait::DefaultPath
++                );
++            }
++        }
++        // Non-lasting quad_mask variants skip spending wait budget immediately (#1277).
++        assert_eq!(budgeted_wait(false, true, u64::MAX, 10, b, true), BudgetedWait::SkipQuadVariant);
++        assert_eq!(budgeted_wait(false, true, 10, 10, b, true), BudgetedWait::SkipQuadVariant);
++        assert_eq!(budgeted_wait(false, true, 10, 11, b, true), BudgetedWait::SkipQuadVariant);
++        // Normal non-lasting pipelines spend budget on first miss, skip repeats in the
++        // same frame (and 1-frame stale reads across ORIGIN), and fall back to DefaultPath
++        // on strictly later frames to preserve Issue #335 cross-frame protection.
+         assert_eq!(
+-            budgeted_wait(false, false, false, b, true),
++            budgeted_wait(false, false, u64::MAX, 10, b, true),
+             BudgetedWait::Wait(Duration::from_millis(8))
+         );
+-        assert_eq!(budgeted_wait(false, false, true, b, true), BudgetedWait::DefaultPath);
++        assert_eq!(budgeted_wait(false, false, 10, 10, b, true), BudgetedWait::SkipInFlight);
++        assert_eq!(budgeted_wait(false, false, 11, 10, b, true), BudgetedWait::SkipInFlight);
++        assert_eq!(budgeted_wait(false, false, 10, 11, b, true), BudgetedWait::DefaultPath);
+     }
+ 
+     #[test]
+@@ -2104,17 +2224,23 @@ mod tests {
+     fn quad_mask_variants_are_not_waited_for_by_default() {
+         let b = Some(Duration::from_millis(8));
+         for budget in [None, b] {
+-            for dropped_once in [false, true] {
+-                assert_eq!(budgeted_wait(false, true, dropped_once, budget, false), BudgetedWait::SkipQuadVariant);
++            for dropped_frame in [u64::MAX, 10, 11] {
++                assert_eq!(
++                    budgeted_wait(false, true, dropped_frame, 11, budget, false),
++                    BudgetedWait::SkipQuadVariant
++                );
+                 // A lasting variant (a bake target) keeps the default wait.
+-                assert_eq!(budgeted_wait(true, true, dropped_once, budget, false), BudgetedWait::DefaultPath);
++                assert_eq!(
++                    budgeted_wait(true, true, dropped_frame, 11, budget, false),
++                    BudgetedWait::DefaultPath
++                );
+             }
+         }
+         // Other pipelines are unchanged by it.
+-        assert_eq!(budgeted_wait(false, false, false, None, false), BudgetedWait::DefaultPath);
+-        assert_eq!(budgeted_wait(true, false, false, None, false), BudgetedWait::DefaultPath);
++        assert_eq!(budgeted_wait(false, false, u64::MAX, 10, None, false), BudgetedWait::DefaultPath);
++        assert_eq!(budgeted_wait(true, false, u64::MAX, 10, None, false), BudgetedWait::DefaultPath);
+         assert_eq!(
+-            budgeted_wait(false, false, false, b, false),
++            budgeted_wait(false, false, u64::MAX, 10, b, false),
+             BudgetedWait::Wait(Duration::from_millis(8))
+         );
+     }
+@@ -2133,6 +2259,165 @@ mod tests {
+         let added = BLOCKED_US.load(Ordering::Relaxed).saturating_sub(before);
+         assert!(added >= 10_000, "only {added} us of a >=20 ms wait counted");
+     }
++
++    #[test]
++    fn dropped_frame_state_transitions_across_same_and_next_frame() {
++        let b = Some(Duration::from_millis(8));
++
++        // 1. A pipeline that finishes within its budgeted wait keeps `dropped_frame == u64::MAX`.
++        let fast = pending("vertex", "v_fast");
++        let mut waited = 0usize;
++        assert_eq!(
++            run_budgeted_wait(
++                fast.lasting(),
++                fast.base.is_some(),
++                &fast.dropped_frame,
++                10,
++                b,
++                false,
++                |_| waited += 1,
++                || true,
++            ),
++            BudgetedWait::Wait(Duration::from_millis(8))
++        );
++        assert_eq!(waited, 1);
++        assert_eq!(fast.dropped_frame.load(Ordering::Acquire), u64::MAX);
++
++        // 2. First miss on frame 10 records `10`; concurrent/later `fetch_min`
++        //    preserves `10`; same-frame repeat returns `SkipInFlight` without
++        //    re-waiting; next frame escalates to `DefaultPath` (#335).
++        let slow = pending("vertex", "v_slow");
++        let mut wait_calls = 0usize;
++        assert_eq!(
++            run_budgeted_wait(
++                slow.lasting(),
++                slow.base.is_some(),
++                &slow.dropped_frame,
++                10,
++                b,
++                false,
++                |_| wait_calls += 1,
++                || false,
++            ),
++            BudgetedWait::Wait(Duration::from_millis(8))
++        );
++        assert_eq!(wait_calls, 1);
++        assert_eq!(slow.dropped_frame.load(Ordering::Acquire), 10);
++
++        // Concurrent miss on a newer frame must not overwrite the earliest frame.
++        record_budget_miss(&slow.dropped_frame, 11);
++        assert_eq!(slow.dropped_frame.load(Ordering::Acquire), 10);
++
++        // Same-frame repeat skips immediately (0 us, wait_fn not called).
++        assert_eq!(
++            run_budgeted_wait(
++                slow.lasting(),
++                slow.base.is_some(),
++                &slow.dropped_frame,
++                10,
++                b,
++                false,
++                |_| wait_calls += 1,
++                || false,
++            ),
++            BudgetedWait::SkipInFlight
++        );
++        assert_eq!(wait_calls, 1);
++
++        // Next frame escalates to DefaultPath (#335).
++        assert_eq!(
++            run_budgeted_wait(
++                slow.lasting(),
++                slow.base.is_some(),
++                &slow.dropped_frame,
++                11,
++                b,
++                false,
++                |_| wait_calls += 1,
++                || false,
++            ),
++            BudgetedWait::DefaultPath
++        );
++        assert_eq!(wait_calls, 1);
++    }
++
++    #[test]
++    fn out_of_order_budget_misses_preserve_earliest_frame() {
++        let b = Some(Duration::from_millis(8));
++        let p = pending("vertex", "v_race");
++
++        // Thread B finishes first at frame 11 across an `ORIGIN` boundary, then
++        // Thread A (which entered earlier at frame 10) finishes and records 10.
++        record_budget_miss(&p.dropped_frame, 11);
++        assert_eq!(p.dropped_frame.load(Ordering::Acquire), 11);
++        record_budget_miss(&p.dropped_frame, 10);
++        assert_eq!(p.dropped_frame.load(Ordering::Acquire), 10);
++
++        // A subsequent call on frame 11 must now observe `11 > 10` and escalate
++        // to `DefaultPath` (#335) rather than skipping an extra frame.
++        let mut wait_calls = 0usize;
++        assert_eq!(
++            run_budgeted_wait(
++                p.lasting(),
++                p.base.is_some(),
++                &p.dropped_frame,
++                11,
++                b,
++                false,
++                |_| wait_calls += 1,
++                || false,
++            ),
++            BudgetedWait::DefaultPath
++        );
++        assert_eq!(wait_calls, 0);
++    }
++
++    #[test]
++    fn peek_returns_none_without_side_effects_on_cold_pipeline() {
++        let p = pending("vertex", "v_cold");
++        assert!(peek(&p).is_none());
++        assert_eq!(p.asked.load(Ordering::Relaxed), u64::MAX);
++        assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
++        assert_eq!(p.dropped_frame.load(Ordering::Relaxed), u64::MAX);
++    }
++
++    #[test]
++    fn frame_budget_exhausts_within_frame_and_resets_next_frame() {
++        let spent = Mutex::new((u64::MAX, Duration::ZERO));
++        let budget = Duration::from_millis(8);
++        let mut ran = 0usize;
++
++        // First caller sleeps past the budget, exhausting frame 100.
++        run_with_frame_budget(&spent, budget, 100, |left| {
++            assert_eq!(left, budget);
++            ran += 1;
++            std::thread::sleep(Duration::from_millis(12));
++        });
++        assert_eq!(ran, 1);
++
++        // Second caller in the same frame sees zero remaining budget and skips closure.
++        run_with_frame_budget(&spent, budget, 100, |_| {
++            ran += 1;
++        });
++        assert_eq!(ran, 1);
++
++        // Concurrent caller while budget is held by another thread also skips immediately.
++        {
++            let mut guard = spent.lock().unwrap();
++            *guard = (101, budget);
++        }
++        run_with_frame_budget(&spent, budget, 101, |_| {
++            ran += 1;
++        });
++        assert_eq!(ran, 1);
++
++        // Next frame resets the shared budget cleanly.
++        run_with_frame_budget(&spent, budget, 102, |left| {
++            assert_eq!(left, budget);
++            ran += 1;
++        });
++        assert_eq!(ran, 2);
++    }
+ 
+     #[test]
+     fn boost_targets_only_a_worker_making_a_pipeline_not_yet_made() {

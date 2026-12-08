@@ -56,7 +56,16 @@ if (-not (Test-Path -LiteralPath (Join-Path $RepoRoot '.git'))) {
     }
     $branch = Run-Git -C $RepoRoot branch --show-current
     if ($branch -ne 'main') { throw "Expected main branch in $RepoRoot; found $branch." }
-    Run-Git -C $RepoRoot pull --ff-only origin main
+    try { Run-Git -C $RepoRoot pull --ff-only origin main }
+    catch {
+        $pullError = $_
+        # A reachable remote with a rejected fast-forward is not an outage.
+        & git -C $RepoRoot ls-remote --exit-code origin refs/heads/main | Out-Null
+        if ($LASTEXITCODE -eq 0) { throw $pullError }
+        if (Run-Git -C $RepoRoot status --porcelain --untracked-files=no) { throw $pullError }
+        Write-Warning 'Custom remote unavailable; retaining the clean local updater and pinned inputs.'
+        if (-not $FrozenInputs -and -not $Resume) { $FrozenInputs = Join-Path $RepoRoot 'migration\frozen-inputs.json' }
+    }
 }
 $script = Join-Path $RepoRoot 'migration\Update-Larp-Custom-DLSS-RR.ps1'
 if (-not (Test-Path -LiteralPath $script -PathType Leaf)) { throw "Missing updater: $script" }

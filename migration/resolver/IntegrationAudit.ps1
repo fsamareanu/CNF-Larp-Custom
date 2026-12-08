@@ -15,7 +15,7 @@ function Get-LarpAuditInventory {
 }
 
 function New-LarpIntegrationAudit {
-    param($Attempt, [string]$OutputPath, [switch]$OfflineEvidence)
+    param($Attempt, [string]$OutputPath, [switch]$OfflineEvidence, [string]$MigrationRoot, [switch]$AllowArchivedMetadata)
     $OutputPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputPath)
     $OutputEncoding = [Text.UTF8Encoding]::new($false)
     $rows = @(Get-LarpAuditInventory $Attempt)
@@ -37,30 +37,45 @@ function New-LarpIntegrationAudit {
         }
     }
     $restThrottled = $false
+    $archiveIndex = if ($AllowArchivedMetadata) { Get-Content -LiteralPath (Join-Path $MigrationRoot 'patch-archive-index.json') -Raw | ConvertFrom-Json }
     $entries = @(foreach ($row in $rows) {
         Write-Host "Inspecting integration $($row.id) at $($row.head) against $($Attempt.main)"
         $pr = $null
+        $metadataSource = 'not-requested'
         if ($row.number -and -not $OfflineEvidence) {
             $key = "$($row.repository)/$($row.number)@$($row.head)"
             if (-not $restThrottled) {
                 try {
                     $pr = Invoke-RestMethod -Headers $headers -Uri "https://api.github.com/repos/$($row.repository)/pulls/$($row.number)" -TimeoutSec 30
+                    $metadataSource = 'live'
                 } catch {
                     $response = $_.Exception.Response
-                    if (-not $response -or [int]$response.StatusCode -notin @(403, 429) -or
-                        ([int]$response.StatusCode -eq 403 -and "$($_.ErrorDetails.Message)" -notmatch 'rate limit')) { throw }
-                    $restThrottled = $true
-                    Write-Host 'GitHub throttled PR metadata requests. Checking recent evidence for the same pinned inputs.'
+                    $status = if ($response) { [int]$response.StatusCode } else { 0 }
+                    $throttle = $status -eq 429 -or ($status -eq 403 -and "$($_.ErrorDetails.Message)" -match 'rate limit')
+                    if ($throttle) { $restThrottled = $true }
+                    elseif (-not $AllowArchivedMetadata -or ($status -notin @(0,404,410,500,502,503,504))) { throw }
+                    Write-Warning "Live PR metadata unavailable for $key; checking exact pinned local evidence."
                 }
             }
             if ($restThrottled) {
                 $old = $priorMetadata[$key]
-                if (-not $old) { throw "GitHub throttled $key and no recent audit covers this exact upstream and PR head." }
-                $pr = [pscustomobject]@{ head = @{ sha = $old.head }; state = $old.state; merged = $old.merged; merge_commit_sha = $old.merge_commit }
-                Write-Host "Reusing recent PR metadata for $key."
+                if ($old) {
+                    $pr = [pscustomobject]@{ head = @{ sha = $old.head }; state = $old.state; merged = $old.merged; merge_commit_sha = $old.merge_commit }
+                    $metadataSource = 'recent-audit'
+                    Write-Host "Reusing recent PR metadata for $key."
+                }
             }
-            if ($pr.head.sha -cne $row.head) { throw "PR $($row.id) moved after the attempt was pinned. Restart the fresh audit." }
-            Write-Host "PR state=$($pr.state), merged=$($pr.merged), merge_commit=$($pr.merge_commit_sha)"
+            if ($pr) {
+                if ($pr.head.sha -cne $row.head) { throw "PR $($row.id) moved after the attempt was pinned. Restart the fresh audit." }
+                Write-Host "PR state=$($pr.state), merged=$($pr.merged), merge_commit=$($pr.merge_commit_sha)"
+            } else {
+                if (-not $AllowArchivedMetadata -or @($archiveIndex.selected | Where-Object { $_.id -ceq $row.id -and $_.head -ceq $row.head }).Count -ne 1 -or
+                    -not (Test-LarpBackupGit @('cat-file','-e',"$($row.head)^{commit}"))) {
+                    throw "No exact archived input evidence for $key."
+                }
+                $metadataSource = 'archive-object'
+                Write-Warning "No live PR status for $key. Source ancestry and diff are recomputed; review remains mandatory."
+            }
         }
         $object = Invoke-LarpLoggedCommand git @('rev-parse', '--verify', "$($row.head)^{commit}")
         $local = $LASTEXITCODE -eq 0 -and $object -ceq $row.head
@@ -117,7 +132,7 @@ function New-LarpIntegrationAudit {
         [ordered]@{
             id = $row.id; head = $row.head; repository = $row.repository; number = $row.number
             classification = 'REVIEW_REQUIRED'; action = 'retain'; local_object = $local
-            state = $pr.state; merged = $pr.merged; merge_commit = $pr.merge_commit_sha
+            metadata_source = $metadataSource; state = $pr.state; merged = $pr.merged; merge_commit = $pr.merge_commit_sha
             merge_commit_in_upstream = $mergeAncestor; ancestor = $ancestor; merge_base = $base
             stable_patch_id = $patchId; rebased_commits = $rebased; upstream_patch_id_matches = $squashMatches
             source_paths = $paths; differing_upstream_paths = $differentPaths

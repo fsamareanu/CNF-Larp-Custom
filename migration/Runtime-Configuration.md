@@ -4,7 +4,7 @@ Reviewed the integrated source `da077bd4f00dd57a4bb3f1d7a330690d910f05d1` agains
 
 ## Reference profile
 
-- RTX 4090 and i9-13900K: retain the approved HDR, Streamline, external MFG, DirectStorage staging, wait, lookahead, residency, audio and CPU settings from the sample. Keep the 30 FPS base cap and default streaming budget. The sample explicitly retains `LARP_BG_CORES=free`.
+- RTX 4090 and i9-13900K: retain the approved HDR, Streamline, external MFG, DirectStorage staging, wait, residency, audio and CPU settings from the sample. Keep the 30 FPS base cap and default streaming budget. The sample explicitly retains `LARP_BG_CORES=free`.
 - Leave `LARP_SHADER_OPT` and `LARP_SHADER_REPLACE` implicit. The default shader mask includes native FP16. The runtime handles GPU and CPU capability checks. `LARP_ASYNC_SUBMIT` and `LARP_EARLY_COPY_FLUSH` remain documented for snapshots that include #1959.
 - Leave quad prewarm, PIX and GPU timing unset for normal play. Change one diagnostic switch at a time. GPU timing and PIX forwarding can affect submission timing, so use ordinary settings for comparative gameplay benchmarks.
 - Keep the sample's `LARP_TRANSLATION_CACHE_MB=0` for this 32 GB PC. Use `512` only for a controlled comparison and keep the other launch settings fixed.
@@ -25,7 +25,6 @@ Reviewed the integrated source `da077bd4f00dd57a4bb3f1d7a330690d910f05d1` agains
 | #2264 | Runtime detection selects AVX2 and FMA on supported x86-64 CPUs, including the i9-13900K. Otherwise the same DSP uses the scalar path. No switch is needed. The optimization affects active convolution, so its microbenchmark is not an FPS prediction. |
 | #2999 | Automatic. Readback and shared backing heaps use 32 MiB; card and upload backing heaps stay at 128 MiB. No new launcher setting. |
 | #2843 | Automatic for Windows pipeline startup. A bounded cold-compilation gate is separate from the warm manifest and disk index. The index is released after startup. No new launcher setting. |
-| #3090 | Automatic for eligible GPU-owned buffer spans. Batches keep their normal list and fence lifetime. No new launcher setting. |
 | #2016 | `LARP_TRANSLATION_CACHE_MB` is read once per process. A positive unsigned decimal value is a MiB target for cached translated DXIL. Unset, `0`, or invalid input leaves normal retention unbounded. The sample explicitly selects `0`. Only unleased translations are evictable, so live leases may exceed a positive target. Shader containers, the disk shader cache and driver PSO blobs have separate lifetimes. Windows commitment-limit recovery can evict eligible translations and retry certain allocations once regardless of the configured target. |
 
 The 0 run peaked at 10,844 MB of sampled private working set, compared with 12,544 MB at 512 MiB. It logged three gameplay windows with a present gap of at least 100 ms out of 88, compared with five out of 77. The runs used the same executable but had different frame-generation timing and did not measure system commit at peak memory. Treat the result as an observation from those runs. For a controlled comparison, restart between settings and use the same warmed route, fixed frame-generation state, and Windows memory counters.
@@ -67,14 +66,22 @@ For controls backed by the shared on/off parser, `1`, `on`, `true` and `yes` tur
 
 ## Approved optional DLSS neural rendering (#3157; pending integration validation)
 
-`dlss_nr` defaults to off. `LARP_DLSS_NR` enables NR; `LARP_DLSS_NR_PATH` points to the user-supplied runtime. Both must remain runtime-only for warm pipeline identity. Tuning is through `dlss5.ini` and F10; F11 toggles only when NR is loaded. Ada/RTX 4090 uses the unofficial openNR compatibility path, not official RTX 50 NGX NR. Do not set either variable in the sample launcher or distribute a third-party DLL. Preserve RR and Streamline frame-generation settings; test the disabled path first. #1432 and #2811 require no new runtime variables.
+`dlss_nr` defaults to off. `LARP_DLSS_NR` enables NR; `LARP_DLSS_NR_PATH` points to the user-supplied runtime. Both must remain runtime-only for warm pipeline identity. Tuning is through `dlss5.ini` and F10; F11 toggles only when NR is loaded. Ada/RTX 4090 uses the unofficial openNR compatibility path, not official RTX 50 NGX NR. The user approved enabling NR in the sample and specifying the local runtime DLL path. No third-party DLL is bundled or downloaded; the existing SHA-256 guard remains required. Preserve RR and Streamline frame-generation settings; test the disabled path first. #1432 and #2811 require no new runtime variables.
 
 The approved GreedTV92 wheelchair port adds no setting: it retains the existing build and keyboard-driving gates and reports a tagged wheelchair driver as a passenger. Normal controls remain unchanged. Pending Windows validation.
 
 ## Canonical audio replacement (#1955)
 
-Fresh attempts use #1955 only, not #763 or #1143. Default FTZ/DAZ is enabled; `LARP_DENORMALS=keep` is the upstream comparison opt-out. Existing DILIH placement/denormal policy must be reconciled on replay rather than duplicating thread wrappers. No sample or installed launcher change; validate the combined accepted values and context teardown before deployment.
+Fresh attempts use #1955 only, not #763 or #1143. Default FTZ/DAZ is enabled; `LARP_DENORMALS=keep` is the upstream comparison opt-out. Existing DILIH placement/denormal policy must be reconciled on replay rather than duplicating thread wrappers. The sample retains default-on FTZ/DAZ; no installed launcher change. Validate the combined accepted values and context teardown before deployment.
 
 ## Pipeline wait policy (#1642/#1643)
 
-#1074 and #1049 are omitted from fresh builds. `LARP_PIPELINE_WAIT_MS` remains unchanged (sample 16 ms). `LARP_PIPELINE_WAIT_MULTI_DROP` remains supported by #1643, default off, and only permits repeated cross-frame drops for non-lasting mesh pipelines with a positive wait budget. The sample remains `0` unless explicitly changed; `1` opts in. Non-mesh and lasting pipelines retain later-frame blocking protection. Check the installed launcher separately for obsolete #1049 controls; do not modify it automatically.
+#1074 and #1049 are omitted from fresh builds. `LARP_PIPELINE_WAIT_MS` is 8 ms in the updated sample, matching the author-reported combined #1642/#1643 test profile. `LARP_PIPELINE_WAIT_MULTI_DROP` remains supported by #1643, default off, and only permits repeated cross-frame drops for non-lasting mesh pipelines with a positive wait budget. The user explicitly enabled `1` in the sample. Non-mesh and lasting pipelines retain later-frame blocking protection. Check the installed launcher separately for obsolete #1049 controls; do not modify it automatically.
+
+## User-approved runtime profile — December 8
+
+Weather #209 defaults on for the matching title hash; sample `LARP_WEATHER_FIX=1` explicitly enables it; 0 disables. The sample enables mesh-only multi-drop and uses the author-tested 8 ms wait budget. #1558 reactive mask is explicitly enabled (disable if shimmer); existing clip matrix override stays on. #1964 uses the upstream `auto` NVIDIA Wave32 gate, not an unsafe vendor override. #3157 enables NR and points to the existing `LARP_DLSS_PATH` (`<package>/bin/dlss`), with the distinct filename `nvngx_dlssnr.dll`; supply a verified openNR compat-fp16-310.9.16 DLL separately for RTX 4090. No bypass of hash validation. NR tuning uses `dlss5.ini`/F10; upstream defaults B, natural, local tone 0, mix 0.6. All 17 #1012/#1013 panel sections are enabled by user request; this may add overlay work. Automatic fixes do not require fabricated enable switches. Diagnostics and unrelated prior experimental DILIH preallocation settings remain unchanged. Sample only, never deploy automatically.
+
+## DLSS Neural Rendering setup
+
+Use the existing `bin/dlss` folder; see [DLSS-Neural-Rendering.md](DLSS-Neural-Rendering.md) for official input download, pinned toolchain, openNR build and SHA-256 verification. Do not replace SR, RR or FG DLLs. The sample enables NR, but no DLL is distributed and the runtime trust check remains enabled.

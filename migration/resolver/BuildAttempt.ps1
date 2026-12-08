@@ -1,6 +1,6 @@
 #Requires -Version 5.1
 function Save-LarpBuildAttempt {
-    param([string]$Path,[string]$MainCommit,[int[]]$PrNumbers,[string[]]$DilihCommits,[string]$Fork205Head,[hashtable]$ExtraForkPrs,[string[]]$ExtraForkCommits,[string]$PresentWait,[string]$FrozenInputs)
+    param([string]$Path,[string]$MainCommit,[int[]]$PrNumbers,[string[]]$DilihCommits,[string]$Fork205Head,[hashtable]$ExtraForkPrs,[string[]]$ExtraForkCommits,[string]$PresentWait,[string]$FrozenInputs,[string]$MigrationRoot,[string]$SourceRoot,[string]$InputSource = 'online')
     $id = [DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss-fff')
     $prs = @(foreach ($n in $PrNumbers) {
         [ordered]@{ number = $n; commit = (Invoke-Checked git @('rev-parse',"refs/remotes/origin/pr/$n")).Trim() }
@@ -9,6 +9,9 @@ function Save-LarpBuildAttempt {
     $attempt = [ordered]@{ schema = 1; id = $id; main = $MainCommit; prs = $prs; dilih = $DilihCommits; fork205 = $Fork205Head; fork_prs = $forkPrs; extra = $ExtraForkCommits; audit_required = $true }
     if ($PresentWait) { $attempt.present_wait = $PresentWait }
     if ($FrozenInputs) { Assert-LarpFrozenAttempt $attempt $FrozenInputs }
+    $attempt.input_source = $InputSource
+    Assert-LarpPatchArchives $attempt $MigrationRoot
+    $attempt.input_bundle = [IO.Path]::GetFileName((Save-LarpInputBundle $attempt $MigrationRoot $SourceRoot))
     # Keep all input commits reachable independently of moving fetch refs.
     $refs = @([ordered]@{ name = 'main'; commit = $MainCommit },[ordered]@{ name = 'fork205'; commit = $Fork205Head })
     $refs += @(foreach ($p in $prs) { [ordered]@{ name = "pr/$($p.number)"; commit = $p.commit } })
@@ -23,7 +26,7 @@ function Save-LarpBuildAttempt {
     return [pscustomobject]$attempt
 }
 function Read-LarpBuildAttempt {
-    param([string]$Path,[int[]]$PrNumbers,[string[]]$DilihCommits,[hashtable]$ExtraForkPrs,[string[]]$ExtraForkCommits,[int[]]$HistoricalPrNumbers,[string[]]$HistoricalExtraForkCommits,[string]$ApprovedPresentWait,[int[]]$PreviousPrNumbers,[int[]]$PreDecember8PrNumbers,[string[]]$PreDecember8ExtraForkCommits,[int[]]$PreviousValidatedPrNumbers,[int[]]$PreviousHeapPrNumbers,[int[]]$PreviousReviewPrNumbers,[int[]]$PreviousAudioPrNumbers,[int[]]$PreviousPipelinePrNumbers)
+    param([string]$Path,[int[]]$PrNumbers,[string[]]$DilihCommits,[hashtable]$ExtraForkPrs,[string[]]$ExtraForkCommits,[int[]]$HistoricalPrNumbers,[string[]]$HistoricalExtraForkCommits,[string]$ApprovedPresentWait,[int[]]$PreviousPrNumbers,[int[]]$PreDecember8PrNumbers,[string[]]$PreDecember8ExtraForkCommits,[int[]]$PreviousValidatedPrNumbers,[int[]]$PreviousHeapPrNumbers,[int[]]$PreviousReviewPrNumbers,[int[]]$PreviousAudioPrNumbers,[int[]]$PreviousPipelinePrNumbers,[string[]]$PreviousWeatherExtraForkCommits,[int[]]$PreviousShadowAtlasPrNumbers,[string]$MigrationRoot,[string]$SourceRoot)
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw 'No pinned attempt exists. Run a normal rebuild first.' }
     $a = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
     $allowedStacks = @(($PrNumbers -join ','))
@@ -35,9 +38,11 @@ function Read-LarpBuildAttempt {
     if ($PreviousReviewPrNumbers.Count) { $allowedStacks += ($PreviousReviewPrNumbers -join ',') }
     if ($PreviousAudioPrNumbers.Count) { $allowedStacks += ($PreviousAudioPrNumbers -join ',') }
     if ($PreviousPipelinePrNumbers.Count) { $allowedStacks += ($PreviousPipelinePrNumbers -join ',') }
+    if ($PreviousShadowAtlasPrNumbers.Count) { $allowedStacks += ($PreviousShadowAtlasPrNumbers -join ',') }
     $allowedExtras = @(($ExtraForkCommits -join ','))
     if ($HistoricalExtraForkCommits.Count) { $allowedExtras += ($HistoricalExtraForkCommits -join ',') }
     if ($PreDecember8ExtraForkCommits.Count) { $allowedExtras += ($PreDecember8ExtraForkCommits -join ',') }
+    if ($PreviousWeatherExtraForkCommits.Count) { $allowedExtras += ($PreviousWeatherExtraForkCommits -join ',') }
     if ($a.schema -ne 1 -or $a.id -cnotmatch '^\d{8}-\d{6}-\d{3}$' -or
         ($a.prs.number -join ',') -cnotin $allowedStacks -or
         ($a.dilih -join ',') -cne ($DilihCommits -join ',') -or
@@ -58,12 +63,17 @@ function Read-LarpBuildAttempt {
         }
         $refs += @{ name = 'present-wait'; commit = $a.present_wait; dest = 'refs/larp-updater/lynat1k/present-wait' }
     }
+    $missingRefs = @()
     foreach ($r in $refs) {
         if ($r.commit -cnotmatch '^[0-9a-f]{40}$') { throw 'Invalid pinned commit.' }
-        $actual = (Invoke-Checked git @('rev-parse',"refs/larp-updater/attempts/$($a.id)/$($r.name)")).Trim()
-        if ($actual -cne $r.commit) { throw "Pinned ref mismatch: $($r.name)" }
-        Invoke-Checked git @('cat-file','-e',($r.commit + '^{commit}')) | Out-Null
+        $name = "refs/larp-updater/attempts/$($a.id)/$($r.name)"
+        if (Test-LarpBackupGit @('-C',$SourceRoot,'show-ref','--verify','--quiet',$name)) {
+            $actual = (Invoke-LarpBackupGit @('-C',$SourceRoot,'rev-parse',$name)).Trim()
+            if ($actual -cne $r.commit) { throw "Pinned ref mismatch: $($r.name)" }
+        } else { $missingRefs += $r }
     }
+    Restore-LarpInputObjects $a $MigrationRoot $SourceRoot
+    foreach ($r in $missingRefs) { Invoke-Checked git @('update-ref',"refs/larp-updater/attempts/$($a.id)/$($r.name)",$r.commit) | Out-Null }
     foreach ($r in $refs) { Invoke-Checked git @('update-ref',$r.dest,$r.commit) | Out-Null }
     return $a
 }

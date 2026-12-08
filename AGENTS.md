@@ -100,10 +100,10 @@ For every fresh rebuild, fetch refs/heads/main directly from https://github.com/
 
 Maintain this integration order unless explicitly instructed to change it:
 
-    1074, 1419, 1161, 1558, 1049, 666, 996, 1534, 1403, 1450,
+    1419, 1161, 1558, 666, 996, 1534, 1403, 1450,
     1413, 1313, 1108, 1955, 1552, 1308, 1012, 1013, 432, 521
 
-These 20 PRs and the seven measured-performance PRs in the final section form the historical selected inventory. Keep this order for retained items. The mandatory audit controls verified retirements and partial ports. Do not drop an integration to make a build succeed.
+These 18 original PR identities and the selected performance PRs form the current audit inventory; previously omitted PRs remain in the frozen manifest only where required for audit provenance. Keep this order for retained items. The mandatory audit controls verified retirements and partial ports. Do not drop an integration to make a build succeed.
 
 PRs 1142, 1416, 1601 and 1418 are excluded experimental changes. Do not reintroduce them without instruction.
 
@@ -171,8 +171,8 @@ Add positive and negative fixtures for each reusable resolver. Run them before i
 
 In particular preserve:
 
-- #1074 pipeline wait budget and multi-drop policy.
-- #1049 speculative lookahead and failure recovery, alongside #1413's nonblocking 64 MiB gameplay blob-writer budget and upstream quad-mask residency.
+- #1642 same-frame retry and #1643 mesh-only opt-in multi-drop policy; #1074 historical only.
+- Preserve upstream quad-mask residency and the approved audit omission of #1413. #1049 speculative lookahead is retired from fresh builds.
 - #1108 shader translation pack, upstream sampler caching and prefetch shutdown.
 - #1552 current expanded wait telemetry, full-duration BLOCKED_US accounting and in-play compilation statistics.
 - #1534 bounded scratch-buffer and retained-memory optimizations, including the 2 MiB retained texture scratch cap, alongside filled-level texture tracking.
@@ -192,3 +192,7 @@ Resolve PowerShell relative paths through the current PowerShell filesystem loca
 Fresh attempts must omit #3090 per user approval (author-abandoned GPU hold batching; reported gameplay hang in a follow-up build). Preserve the archived patch and historical pinned replay; do not classify the omission as upstream parity.
 
 Fresh builds omit #1074 and #1049 by user approval; apply #1642 then its direct dependent #1643. Preserve mesh-only opt-in multi-drop and historical archives. Integrate #2811 before #2843, merge the latter onto the already-integrated HEAD and verify `pipeline/manifest.rs` retains exactly one NVIDIA translation identity hash before and after the merge and final late batch. Never resolve this shared file by blanket ours/theirs. Native validation is mandatory.
+
+User approved retaining DILIH #197 partial port and #205, and adding #209 accepted commit 7aebac1c7f7fbd4c235d8017f19ff39de4b8dbf4 as a pinned, default-on weather port. Sample launcher explicitly enables the current PR controls; do not distribute external NR DLLs or bypass hashes, and do not deploy sample settings automatically. Preserve all other frozen inputs and run native integration tests before publication.
+
+For every new selected source input, archive its exact original diff and any adapted port in migration, refresh patch-archive-index.json, pin the reviewed head, and create a self-contained verified Git bundle. Never silently proceed with a moved PR, missing object, partial atlas layout, or skipped integration. If original sources disappear, use the exact backup or cached commits; raw diffs alone do not establish original ancestry. #3096 is approved and applied atomically after #521. Keep archive copies on the separate archive/frozen-inputs branch and verify restores before claiming recoverability.
