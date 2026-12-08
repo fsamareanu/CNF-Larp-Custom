@@ -38,7 +38,7 @@ Known merge conflicts are resolved by reviewed handlers. Unexpected conflicts st
 | [scripts](../scripts/) | Build, deployment, backup, resolver, test and sample PowerShell scripts |
 | [patches](../patches/) | Original source archives and adjacent compatibility diffs, PowerShell scripts, and Rust support files |
 | [configuration](../configuration/) | Frozen input pins, patch hashes and the performance inventory |
-| [samples](../samples/) | Sample game options |
+| [samples](../samples/) | Sample launcher and game options |
 | [docs](./) | Operating instructions, maintenance guide and historical build summaries |
 
 ### Selected upstream pull requests
@@ -268,13 +268,13 @@ The offline precompile port fills the caches from available pipeline recipes aft
 
 The sample launcher and options are copied separately. Deployment preserves your installed settings.
 
-- [launch.ps1](../scripts/samples/launch.ps1): launch-time LARP environment settings, with short descriptions of optional overrides.
+- [launch.ps1](../samples/launch.ps1): launch-time LARP environment settings, with short descriptions of optional overrides.
 - [options.ini](../samples/options.ini): title frame-rate target and stream budget.
 
 To explicitly replace your installed launcher with the sample:
 
 ```powershell
-Copy-Item -LiteralPath '.\scripts\samples\launch.ps1' `
+Copy-Item -LiteralPath '.\samples\launch.ps1' `
     -Destination 'D:\Games\Grand Theft Auto VI\CNF-Larp\bin\launch.ps1' -Force
 ```
 

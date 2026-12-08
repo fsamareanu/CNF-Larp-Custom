@@ -1,6 +1,6 @@
 # Runtime configuration audit
 
-Reviewed the integrated source `da077bd4f00dd57a4bb3f1d7a330690d910f05d1` against the preceding validated source `e3b07f832e8426133dc32516c90bb5a80467ba14`, the [sample launcher](../scripts/samples/launch.ps1) and [sample options](../samples/options.ini). The [custom environment appendix](Environment-Variables.md) is a separate input to historical source replay. This audit and the sample comments document newer behavior without changing the historical source trees.
+Reviewed the integrated source `da077bd4f00dd57a4bb3f1d7a330690d910f05d1` against the preceding validated source `e3b07f832e8426133dc32516c90bb5a80467ba14`, the [sample launcher](../samples/launch.ps1) and [sample options](../samples/options.ini). The [custom environment appendix](Environment-Variables.md) is a separate input to historical source replay. This audit and the sample comments document newer behavior without changing the historical source trees.
 
 ## Reference profile
 

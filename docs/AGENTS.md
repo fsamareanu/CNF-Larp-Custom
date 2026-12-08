@@ -42,7 +42,7 @@ Repeat this diagnose/fix/validate/retry loop until the complete stack succeeds. 
 
 #### Mandatory runtime configuration audit
 
-Before compiling every fresh build, and whenever an integration is added, updated, retired or partially upstreamed, compare actual integrated source with the previous validated source and `scripts/samples/launch.ps1` and `samples/options.ini`. Review added, removed, renamed and changed environment variables, CLI switches and runtime settings. Verify accepted values, defaults, ranges, dependencies, hardware gates, performance effects and interactions. Classify each optimization as always enabled, default-enabled, hardware-dependent or opt-in.
+Before compiling every fresh build, and whenever an integration is added, updated, retired or partially upstreamed, compare actual integrated source with the previous validated source and `samples/launch.ps1` and `samples/options.ini`. Review added, removed, renamed and changed environment variables, CLI switches and runtime settings. Verify accepted values, defaults, ranges, dependencies, hardware gates, performance effects and interactions. Classify each optimization as always enabled, default-enabled, hardware-dependent or opt-in.
 
 Update the sample launcher and [runtime configuration reference](Runtime-Configuration.md) from source evidence. Preserve approved settings and leave defaults implicit unless an override is justified. Use commented troubleshooting switches with effects. Never modify installed `launch.ps1` or `options.ini` without explicit authorization. Validate the launcher with Windows PowerShell and report changes and recommendations. #1025, #759 and #2264 need no active overrides. Native FP16 is bit 1024 of the default `LARP_SHADER_OPT` mask. Do not set the mask to 1024 alone for ordinary play.
 
@@ -80,7 +80,7 @@ These instructions apply to the entire custom repository. Observe upstream AGENT
 - Canonical updater: scripts/build/Update-Larp-Custom-DLSS-RR.ps1.
 - Rebuild entry point: scripts/build/Rebuild.ps1.
 - The root updater compatibility wrapper has been removed. Use scripts/build/Rebuild.ps1 as the supported entry point; do not recreate the root wrapper.
-- Preserve installed settings unless explicitly authorized. Preserve saves and game data. Maintain scripts/samples/launch.ps1 as a separately reviewed example; never deploy it automatically. Keep the README's official runtime download sources, installation layout, signature/checksum checks and Streamline/MFG configuration in sync. Do not commit third-party DLLs.
+- Preserve installed settings unless explicitly authorized. Preserve saves and game data. Maintain samples/launch.ps1 as a separately reviewed example; never deploy it automatically. Keep the README's official runtime download sources, installation layout, signature/checksum checks and Streamline/MFG configuration in sync. Do not commit third-party DLLs.
 
 ## 3. Operating expectations
 

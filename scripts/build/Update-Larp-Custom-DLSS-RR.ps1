@@ -1678,7 +1678,7 @@ fn submit(queue: &GuestObject, list: &GuestObject) {
             Write-Host "Reconstructed source tree verified against $ExpectedSourceTree."
         }
         Enter-LarpBuildStage 'Record runtime configuration audit evidence'
-        $sample = Join-Path $RepoRoot 'scripts/samples/launch.ps1'
+        $sample = Join-Path $RepoRoot 'samples/launch.ps1'
         $sampleTokens = $sampleErrors = $null
         $null = [System.Management.Automation.Language.Parser]::ParseFile($sample,[ref]$sampleTokens,[ref]$sampleErrors)
         if ($sampleErrors) { throw "Sample launcher syntax failed: $($sampleErrors -join ' | ')" }

@@ -176,7 +176,7 @@ function Get-LarpRuntimeConfigEvidence {
     Invoke-LarpLoggedCommand git @('-C',$UpdaterRoot,'cat-file','-e',"$($Previous.updater.commit)^{commit}")
     if ($LASTEXITCODE -eq 0) {
         $samples = @(Invoke-Checked git @('-C',$UpdaterRoot,'diff','--no-ext-diff','-U0',$Previous.updater.commit,$UpdaterCommit,
-            '-M','--','scripts/samples/launch.ps1','samples/options.ini','migration/samples/launch.ps1','migration/samples/options.ini') |
+            '-M','--','samples/launch.ps1','scripts/samples/launch.ps1','samples/options.ini','migration/samples/launch.ps1','migration/samples/options.ini') |
             Where-Object { $_ -match '^diff --git|^[+-](?![+-])' })
         if (-not $samples) { $samples = @('Sample launcher and options match the previous recorded updater revision.') }
     } else { $samples = @('Previous validated updater object unavailable for sample comparison.') }

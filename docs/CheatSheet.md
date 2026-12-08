@@ -90,7 +90,7 @@ Read `build-summary.txt` beside the manifest in the validated snapshot folder. F
 | [Gameplay-Analysis.md](Gameplay-Analysis.md) | Mandatory local gameplay diagnosis and GitHub research workflow |
 | [performance-candidates.json](../configuration/performance-candidates.json) | Performance candidate inventory |
 | [Maintenance guide](Maintenance.md) | Integration inventory and validation |
-| [launch.ps1](../scripts/samples/launch.ps1) | Approved sample launcher configuration |
+| [launch.ps1](../samples/launch.ps1) | Approved sample launcher configuration |
 | [options.ini](../samples/options.ini) | Approved sample game options |
 | [IntegrationAudit.ps1](../scripts/resolver/IntegrationAudit.ps1) | Upstream integration audit |
 | [Deploy-ValidatedBuild.ps1](../scripts/deploy/Deploy-ValidatedBuild.ps1) | Verified deployment and rollback |
