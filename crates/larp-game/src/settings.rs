@@ -72,6 +72,9 @@ pub enum Target {
     DlssNrMaskBlend,
     DlssNrPasses,
     DlssNrBlend,
+    /// How much of DLSS 5's picture `mix` and `ratio` keep (0 to 1; the rest
+    /// is the title's picture).
+    DlssNrMix,
     DlssNrDepth,
     DlssNrMvec,
     DlssNrSplit,
@@ -109,15 +112,16 @@ impl Target {
             Target::FirstPerson => Some("off"),
             Target::DlssNr => Some("off"),
             Target::DlssNrPreset => Some("B (fast)"),
-            Target::DlssNrStyle => Some("default"),
+            Target::DlssNrStyle => Some("natural"),
             Target::DlssNrIntensity => Some("1.0"),
-            Target::DlssNrLocalTone => Some("0.5"),
+            Target::DlssNrLocalTone => Some("0.0"),
             Target::DlssNrLocalStructure => Some("0.8"),
             Target::DlssNrAutoMask => Some("on"),
             Target::DlssNrSkinStructure => Some("0.5"),
             Target::DlssNrMaskBlend => Some("min"),
             Target::DlssNrPasses => Some("1x"),
-            Target::DlssNrBlend => Some("direct"),
+            Target::DlssNrBlend => Some("mix"),
+            Target::DlssNrMix => Some("0.6"),
             Target::DlssNrDepth => Some("engine"),
             Target::DlssNrMvec => Some("engine"),
             Target::DlssNrSplit => Some("off"),
@@ -152,6 +156,7 @@ impl Target {
             | Target::DlssNrMaskBlend
             | Target::DlssNrPasses
             | Target::DlssNrBlend
+            | Target::DlssNrMix
             | Target::DlssNrDepth
             | Target::DlssNrMvec
             | Target::DlssNrSplit
@@ -539,6 +544,19 @@ pub const SETTINGS: &[Setting] = &[
         about: "How DLSS 5 output is composed back: direct (raw NR), mix (linear blend), or ratio (luminance-ratio preserve highlights).",
         target: Target::DlssNrBlend,
         choices: &[c("direct", 0.0), c("mix", 1.0), c("ratio", 2.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "dlss_nr_mix",
+        page: Page::Picture,
+        label: "DLSS 5 mix amount",
+        about: "How much of the DLSS 5 picture the mix and ratio blends keep (0.0 to 1.0; default 0.6, 1.0 = all DLSS 5). Not used by direct.",
+        target: Target::DlssNrMix,
+        choices: &[
+            c("0.0", 0.0), c("0.2", 0.2), c("0.4", 0.4), c("0.5", 0.5), c("0.6", 0.6),
+            c("0.7", 0.7), c("0.8", 0.8), c("0.85", 0.85), c("0.9", 0.9), c("1.0", 1.0),
+        ],
         when: When::Now,
         env: None,
     },

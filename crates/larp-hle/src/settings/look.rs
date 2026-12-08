@@ -130,7 +130,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                     "dlss_nr_mask_blend",
                 ],
             ),
-            ("look.section.dlss5_guides", &["dlss_nr_blend", "dlss_nr_depth", "dlss_nr_mvec"]),
+            ("look.section.dlss5_guides", &["dlss_nr_blend", "dlss_nr_mix", "dlss_nr_depth", "dlss_nr_mvec"]),
         ],
     ),
     (

@@ -698,6 +698,33 @@ pub(crate) fn enabled_fast() -> bool {
     ENABLED_FAST.load(Ordering::Relaxed)
 }
 
+/// The settings that differ between `before` and `after`, as
+/// `name old -> new` joined by `, `; empty when none does.
+pub(crate) fn changes(before: &Config, after: &Config) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut f = |name: &str, a: String, b: String| {
+        if a != b {
+            out.push(format!("{name} {a} -> {b}"));
+        }
+    };
+    f("enabled", before.enabled.to_string(), after.enabled.to_string());
+    f("preset", before.preset.short_name().into(), after.preset.short_name().into());
+    f("style", before.style.short_name().into(), after.style.short_name().into());
+    f("intensity", format!("{:.2}", before.intensity), format!("{:.2}", after.intensity));
+    f("local_tone", format!("{:.2}", before.local_tone), format!("{:.2}", after.local_tone));
+    f("local_structure", format!("{:.2}", before.local_structure), format!("{:.2}", after.local_structure));
+    f("auto_mask", before.auto_mask.to_string(), after.auto_mask.to_string());
+    f("skin_structure", format!("{:.2}", before.skin_structure), format!("{:.2}", after.skin_structure));
+    f("mask_blend", format!("{:?}", before.mask_blend), format!("{:?}", after.mask_blend));
+    f("passes", before.passes.to_string(), after.passes.to_string());
+    f("blend_mode", format!("{:?}", before.blend_mode), format!("{:?}", after.blend_mode));
+    f("mix_amount", format!("{:.2}", before.mix_amount), format!("{:.2}", after.mix_amount));
+    f("depth_mode", format!("{:?}", before.depth_mode), format!("{:?}", after.depth_mode));
+    f("mvec_mode", format!("{:?}", before.mvec_mode), format!("{:?}", after.mvec_mode));
+    f("compare_split", format!("{:.2}", before.compare_split), format!("{:.2}", after.compare_split));
+    out.join(", ")
+}
+
 pub(crate) fn default_ini_path(settings_path: &Path) -> PathBuf {
     settings_path.with_file_name("dlss5.ini")
 }
@@ -705,6 +732,31 @@ pub(crate) fn default_ini_path(settings_path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_latched_change_asks_for_a_rebuild_and_a_blend_change_does_not() {
+        let mut store = Store::new();
+        let t0 = Instant::now();
+        store.update(t0, |c| c.local_tone = 0.2);
+        assert!(store.pending_rebuild_at.is_some(), "local tone latches at CreateFeature: rebuild");
+        store.poll(t0 + REBUILD_DEBOUNCE);
+        assert_eq!(store.applied_build, store.snapshot().build_key(), "the rebuild takes the new value");
+        let epoch = store.rebuild_epoch;
+        store.update(t0, |c| c.mix_amount = 0.85);
+        assert!(store.pending_rebuild_at.is_none(), "mix is applied at evaluate, no rebuild");
+        assert_eq!(store.rebuild_epoch, epoch);
+        assert!((store.snapshot().mix_amount - 0.85).abs() < 1e-6);
+    }
+
+    #[test]
+    fn changes_names_each_setting_old_to_new() {
+        let a = Config::default();
+        let mut b = a.clone();
+        b.local_tone = 0.2;
+        b.mix_amount = 0.85;
+        assert_eq!(changes(&a, &b), "local_tone 0.00 -> 0.20, mix_amount 0.60 -> 0.85");
+        assert_eq!(changes(&a, &a), "");
+    }
 
     #[test]
     fn env_sets_only_switch_and_path_and_ini_covers_all_tuning_knobs() {

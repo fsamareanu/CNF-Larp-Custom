@@ -126,7 +126,14 @@ pub fn ready() -> bool {
 
 fn update_live(f: impl FnOnce(&mut Config)) {
     let mut s = config::store();
+    let before = s.snapshot();
     s.update(Instant::now(), f);
+    let changes = config::changes(&before, &s.snapshot());
+    if !changes.is_empty() {
+        // One line per change, so a run's log shows what the menu (or
+        // settings.ini at start, or a hotkey) gave NR, old -> new.
+        tracing::info!("dlssnr: setting changed: {changes}");
+    }
     if s.snapshot().enabled {
         s.ensure_template();
     }
@@ -202,6 +209,10 @@ pub fn ask_blend_mode(code: u32) {
     update_live(|c| c.blend_mode = BlendMode::from_code(code));
 }
 
+pub fn ask_mix_amount(v: f64) {
+    update_live(|c| c.mix_amount = (v as f32).clamp(0.0, 1.0));
+}
+
 pub fn ask_depth_mode(code: u32) {
     update_live(|c| c.depth_mode = DepthMode::from_code(code));
 }
@@ -212,6 +223,12 @@ pub fn ask_mvec_mode(code: u32) {
 
 pub fn ask_compare_split(v: f64) {
     update_live(|c| c.compare_split = (v as f32).clamp(0.0, 1.0));
+}
+
+/// The configuration NR runs with now (menu, settings.ini, dlss5.ini and
+/// hotkeys applied).
+pub fn current() -> Config {
+    config::store().snapshot()
 }
 
 /// Status string for the `F10` settings menu help area.
