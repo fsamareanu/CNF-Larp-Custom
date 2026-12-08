@@ -5,11 +5,13 @@ on:
     branches:
       - main
       - review/20261208-frozen-patch-repairs
+      - review/20261208-backup-publication
     paths:
       - 'migration/frozen-inputs.json'
       - 'migration/patch-archive-index.json'
       - 'migration/Backup-FrozenInputs.ps1'
       - 'migration/resolver/InputBackup.ps1'
+      - 'migration/Test-InputBackupChunks.ps1'
       - '.github/workflows/archive-frozen-inputs.yml'
 permissions:
   contents: write
@@ -22,12 +24,15 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Test chunk integrity and corruption rejection
+        shell: pwsh
+        run: ./migration/Test-InputBackupChunks.ps1
       - name: Create and independently verify complete Git bundle
         shell: pwsh
         run: |
           $bundle = & ./migration/Backup-FrozenInputs.ps1
           if (-not (Test-Path -LiteralPath $bundle -PathType Leaf)) { throw 'Missing bundle' }
-          if ((Get-Item -LiteralPath $bundle).Length -gt 95MB) { throw 'Bundle exceeds single GitHub blob limit; split into verified parts before publishing.' }
+          Write-Host "Verified bundle bytes: $((Get-Item -LiteralPath $bundle).Length)"
           "LARP_INPUT_BUNDLE=$bundle" >> $env:GITHUB_ENV
       - name: Publish immutable input bundle to custom repository archive branch
         shell: pwsh
@@ -50,18 +55,35 @@ jobs:
           $name = [IO.Path]::GetFileName($env:LARP_INPUT_BUNDLE)
           $dir = Join-Path $archive 'migration/backups'
           New-Item -ItemType Directory -Force -Path $dir | Out-Null
-          $dest = Join-Path $dir $name
-          if (Test-Path -LiteralPath $dest) {
-            . ./migration/resolver/InputBackup.ps1
-            $inputs = Get-Content ./migration/frozen-inputs.json -Raw | ConvertFrom-Json
-            Assert-LarpSelfContainedBundle $inputs $dest
+          . ./migration/resolver/InputBackup.ps1
+          $inputs = Get-Content ./migration/frozen-inputs.json -Raw | ConvertFrom-Json
+          $dest = Join-Path $dir "$name.parts"
+          $verify = Join-Path $env:RUNNER_TEMP ('verify-' + $name)
+          $legacy = Join-Path $dir $name
+          if (Test-Path -LiteralPath $legacy) {
+            Assert-LarpSelfContainedBundle $inputs $legacy
             Write-Host "Archive already contains $name"
             exit 0
           }
-          Copy-Item -LiteralPath $env:LARP_INPUT_BUNDLE -Destination $dest
-          git -C $archive add -- "migration/backups/$name"
+          $existing = Test-Path -LiteralPath $dest
+          if (-not $existing) { Split-LarpInputBundle $env:LARP_INPUT_BUNDLE $dest }
+          Join-LarpInputBundle $dest $verify -ExpectedName $name
+          Assert-LarpSelfContainedBundle $inputs $verify
+          Remove-Item -LiteralPath $verify -Force
+          if ($existing) {
+            Write-Host "Archive already contains verified chunks for $name"
+            exit 0
+          }
+          git -C $archive add -- "migration/backups/$name.parts"
           if ($LASTEXITCODE -ne 0) { throw 'Cannot stage input archive' }
           git -C $archive -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m "Archive exact LARP input bundle $name"
           if ($LASTEXITCODE -ne 0) { throw 'Cannot commit input archive' }
           git -C $archive push origin HEAD:refs/heads/archive/frozen-inputs
           if ($LASTEXITCODE -ne 0) { throw 'Cannot publish input archive; retry without force' }
+          # Read back the published archive through the actual recovery helper.
+          git fetch --no-tags origin '+refs/heads/archive/frozen-inputs:refs/remotes/origin/archive/frozen-inputs'
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot fetch published archive' }
+          $restored = Join-Path $env:RUNNER_TEMP $name
+          if (-not (Import-LarpPublishedBundle $restored (Join-Path $PWD.Path 'migration'))) { throw 'Published archive cannot be recovered' }
+          Assert-LarpSelfContainedBundle $inputs $restored
+          Write-Host "Published archive restored and independently verified: $name"

@@ -156,26 +156,85 @@ function Save-LarpInputBundle {
     } finally { if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force } }
     return $path
 }
+# Chunked publication preserves the exact bundle bytes; no Git blob exceeds 64 MiB.
+function Split-LarpInputBundle {
+    param([string]$Bundle,[string]$Directory,[ValidateRange(1,67108864)][int]$PartBytes = 67108864)
+    if (Test-Path -LiteralPath $Directory) { throw 'Chunk output directory must be new.' }
+    [void][IO.Directory]::CreateDirectory($Directory)
+    $parts = @()
+    $buffer = New-Object byte[] (1MB)
+    $inputFile = [IO.File]::OpenRead($Bundle)
+    try {
+        while ($inputFile.Position -lt $inputFile.Length) {
+            $name = 'part-{0:D6}.bin' -f $parts.Count
+            $path = Join-Path $Directory $name
+            $remaining = [Math]::Min([long]$PartBytes,$inputFile.Length - $inputFile.Position)
+            $output = [IO.File]::Open($path,[IO.FileMode]::CreateNew)
+            try {
+                while ($remaining -gt 0) {
+                    $n = $inputFile.Read($buffer,0,[int][Math]::Min($buffer.Length,$remaining))
+                    if ($n -le 0) { throw 'Unexpected end of bundle.' }
+                    $output.Write($buffer,0,$n)
+                    $remaining -= $n
+                }
+            } finally { $output.Dispose() }
+            $parts += [ordered]@{ name = $name; bytes = (Get-Item -LiteralPath $path).Length; sha256 = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant() }
+        }
+    } finally { $inputFile.Dispose() }
+    if (-not $parts.Count) { throw 'Empty bundle.' }
+    $manifest = [ordered]@{ schema = 1; bundle = [IO.Path]::GetFileName($Bundle); bytes = (Get-Item -LiteralPath $Bundle).Length; sha256 = (Get-FileHash -LiteralPath $Bundle -Algorithm SHA256).Hash.ToLowerInvariant(); parts = $parts }
+    [IO.File]::WriteAllText((Join-Path $Directory 'manifest.json'),($manifest | ConvertTo-Json -Depth 6),[Text.UTF8Encoding]::new($false))
+}
+
+function Join-LarpInputBundle {
+    param([string]$Directory,[string]$Bundle,[string]$ExpectedName = [IO.Path]::GetFileName($Bundle))
+    $m = Get-Content -LiteralPath (Join-Path $Directory 'manifest.json') -Raw | ConvertFrom-Json
+    if ($m.schema -ne 1 -or $m.bundle -cne $ExpectedName -or $m.sha256 -cnotmatch '^[a-f0-9]{64}$' -or $m.bytes -le 0 -or -not @($m.parts).Count) { throw 'Invalid chunk manifest.' }
+    if (Test-Path -LiteralPath $Bundle) { throw 'Refusing to overwrite a bundle.' }
+    $temp = "$Bundle.$([guid]::NewGuid().ToString('N')).tmp"
+    try {
+        $out = [IO.File]::Open($temp,[IO.FileMode]::CreateNew)
+        try {
+            $i = 0
+            foreach ($p in $m.parts) {
+                $expected = 'part-{0:D6}.bin' -f $i
+                if ($p.name -cne $expected -or $p.bytes -le 0 -or $p.bytes -gt 64MB -or $p.sha256 -cnotmatch '^[a-f0-9]{64}$') { throw 'Invalid chunk order or metadata.' }
+                $path = Join-Path $Directory $expected
+                if ((Get-Item -LiteralPath $path -ErrorAction Stop).Length -ne $p.bytes -or (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ine $p.sha256) { throw "Chunk integrity failure: $expected" }
+                $in = [IO.File]::OpenRead($path)
+                try { $in.CopyTo($out) } finally { $in.Dispose() }
+                $i++
+            }
+        } finally { $out.Dispose() }
+        if ((Get-Item -LiteralPath $temp).Length -ne $m.bytes -or (Get-FileHash -LiteralPath $temp -Algorithm SHA256).Hash -ine $m.sha256) { throw 'Reassembled bundle integrity failure.' }
+        [IO.File]::Move($temp,$Bundle)
+    } finally { if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Force } }
+}
+
 function Import-LarpPublishedBundle {
     param([string]$Bundle,[string]$MigrationRoot)
     $custom = Split-Path -Parent $MigrationRoot
     $relative = 'migration/backups/' + [IO.Path]::GetFileName($Bundle)
     $archiveRef = 'refs/remotes/origin/archive/frozen-inputs'
-    $spec = "$($archiveRef):$relative"
-    if (-not (Test-LarpBackupGit @('-C',$custom,'cat-file','-e',$spec))) {
+    $chunkPath = "$relative.parts"
+    $single = "$($archiveRef):$relative"
+    $chunk = "$($archiveRef):$chunkPath/manifest.json"
+    if (-not (Test-LarpBackupGit @('-C',$custom,'cat-file','-e',$chunk)) -and -not (Test-LarpBackupGit @('-C',$custom,'cat-file','-e',$single))) {
         if (-not (Test-LarpBackupGit @('-C',$custom,'fetch','--no-tags','origin',"+refs/heads/archive/frozen-inputs:$archiveRef"))) { return $false }
-        if (-not (Test-LarpBackupGit @('-C',$custom,'cat-file','-e',$spec))) { return $false }
     }
+    $isChunked = Test-LarpBackupGit @('-C',$custom,'cat-file','-e',$chunk)
+    if (-not $isChunked -and -not (Test-LarpBackupGit @('-C',$custom,'cat-file','-e',$single))) { return $false }
     $scratch = Join-Path ([IO.Path]::GetTempPath()) ('larp-bundle-import-' + [guid]::NewGuid().ToString('N'))
     [void][IO.Directory]::CreateDirectory($scratch)
     try {
         $zip = Join-Path $scratch 'backup.zip'
-        Invoke-LarpBackupGit @('-C',$custom,'archive','--format=zip',"--output=$zip",$archiveRef,$relative) | Out-Null
+        $selected = if ($isChunked) { $chunkPath } else { $relative }
+        Invoke-LarpBackupGit @('-C',$custom,'archive','--format=zip',"--output=$zip",$archiveRef,$selected) | Out-Null
         $out = Join-Path $scratch 'out'
         Expand-Archive -LiteralPath $zip -DestinationPath $out
-        $file = Join-Path $out $relative
         [void][IO.Directory]::CreateDirectory((Split-Path -Parent $Bundle))
-        [IO.File]::Copy($file,$Bundle,$false)
+        if ($isChunked) { Join-LarpInputBundle (Join-Path $out $chunkPath) $Bundle }
+        else { [IO.File]::Copy((Join-Path $out $relative),$Bundle,$false) }
         Write-Host "Recovered input bundle from custom repository archive branch: $Bundle"
         return $true
     } finally { Remove-Item -LiteralPath $scratch -Recurse -Force }
