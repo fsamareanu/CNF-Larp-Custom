@@ -77,6 +77,8 @@ fn build() -> &'static [u8; 32] {
         // And whether its waves are all of one size, where the conservative translation
         // leaves the wave-size pin out (`host_shader_conservative`).
         hash.update(&[u8::from(larp_shader::emit::pin_droppable(32)), u8::from(larp_shader::emit::pin_droppable(64))]);
+        // And whether the host supports SM 6.2 native 16-bit shader ops.
+        hash.update(&[u8::from(larp_shader::emit::host_native16())]);
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.
