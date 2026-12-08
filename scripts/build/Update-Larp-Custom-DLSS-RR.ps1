@@ -32,6 +32,7 @@ param(
     [switch]$AuditOnly,
     [string]$AuditReview,
     [string]$FrozenInputs,
+    [ValidatePattern('^[0-9a-f]{40}$')][string]$ExpectedSourceTree,
     [switch]$BuildOnly,
     [switch]$PatchOnly,
     [switch]$SkipPrecompile,
@@ -1665,7 +1666,14 @@ fn submit(queue: &GuestObject, list: &GuestObject) {
         }
         $commit = Invoke-Checked git @('rev-parse', 'HEAD')
         $shortCommit = $commit.Substring(0, 7)
-        Write-Host "[LARP summary context] Source: $commit | Tree: $(Invoke-Checked git @('rev-parse','HEAD^{tree}'))"
+        $sourceTree = (Invoke-Checked git @('rev-parse','HEAD^{tree}')).Trim()
+        Write-Host "[LARP summary context] Source: $commit | Tree: $sourceTree"
+        if ($ExpectedSourceTree) {
+            if ($sourceTree -cne $ExpectedSourceTree) {
+                throw "Reconstructed source tree $sourceTree differs from expected tree $ExpectedSourceTree."
+            }
+            Write-Host "Reconstructed source tree verified against $ExpectedSourceTree."
+        }
         Enter-LarpBuildStage 'Record runtime configuration audit evidence'
         $sample = Join-Path $RepoRoot 'scripts/samples/launch.ps1'
         $sampleTokens = $sampleErrors = $null

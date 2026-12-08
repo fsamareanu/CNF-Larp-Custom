@@ -11,6 +11,7 @@ param(
     [switch]$PerformanceDiscoveryOnly,
     [string]$AuditReview,
     [string]$FrozenInputs,
+    [ValidatePattern('^[0-9a-f]{40}$')][string]$ExpectedSourceTree,
     [switch]$BuildOnly,
     [switch]$PatchOnly,
     [switch]$SkipPrecompile,
@@ -76,6 +77,7 @@ if ($Latest) { $opts.Latest = $true }
 if ($AuditOnly) { $opts.AuditOnly = $true }
 if ($AuditReview) { $opts.AuditReview = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($AuditReview) }
 if ($FrozenInputs) { $opts.FrozenInputs = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($FrozenInputs) }
+if ($ExpectedSourceTree) { $opts.ExpectedSourceTree = $ExpectedSourceTree }
 if ($BuildOnly) { $opts.BuildOnly = $true }
 if ($PatchOnly) { $opts.PatchOnly = $true }
 if ($SkipPrecompile) { $opts.SkipPrecompile = $true }
