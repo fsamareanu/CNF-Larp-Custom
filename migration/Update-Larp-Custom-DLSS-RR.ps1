@@ -92,7 +92,8 @@ $previousValidatedPerformancePrs = $preDecember8PerformancePrs + @(2811)
 $previousHeapPerformancePrs = @(2999, 2843, 3090)
 $previousReviewPerformancePrs = $previousHeapPerformancePrs + @(1432, 3157)
 $previousNo3090PerformancePrs = @(2999, 2843, 1432, 3157)
-$latestPerformancePrs = @(2999, 2843, 1432, 3157, 1642, 1643)
+$previousShadowAtlasPerformancePrs = @(2999, 2843, 1432, 3157, 1642, 1643)
+$latestPerformancePrs = $previousShadowAtlasPerformancePrs + @(3096)
 $newPerformancePrs = $previousValidatedPerformancePrs + $latestPerformancePrs
 $performancePrs = $historicalPerformancePrs + $newPerformancePrs
 
@@ -100,6 +101,7 @@ $performancePrs = $historicalPerformancePrs + $newPerformancePrs
 . (Join-Path $PSScriptRoot 'resolver\ReviewedRules.ps1')
 . (Join-Path $PSScriptRoot 'resolver\ConflictHandlers.ps1')
 . (Join-Path $PSScriptRoot 'resolver\FrozenPatchRepairs.ps1')
+. (Join-Path $PSScriptRoot 'resolver\ShadowAtlasPort.ps1')
 . (Join-Path $PSScriptRoot 'resolver\TranslationCache.ps1')
 . (Join-Path $PSScriptRoot 'resolver\BuildAttempt.ps1')
 . (Join-Path $PSScriptRoot 'resolver\DilihReleasePorts.ps1')
@@ -1576,7 +1578,7 @@ try {
         $extraForkCommits = $previousWeatherExtraForkCommits + @($weatherCommit)
         $presentWait = '3b4136473fefc56d970925933cd05fd0143bcad8'
         if ($Resume) {
-            $attempt = Read-LarpBuildAttempt -Path $attemptFile -PrNumbers ($prNumbers + $performancePrs) -HistoricalPrNumbers ($historicalOriginalPrs + $historicalPerformancePrs) -PreviousPrNumbers ($historicalOriginalPrs + $historicalPerformancePrs + $previousPerformancePrs) -PreDecember8PrNumbers ($historicalOriginalPrs + $historicalPerformancePrs + $preDecember8PerformancePrs) -PreviousValidatedPrNumbers ($historicalOriginalPrs + $historicalPerformancePrs + $previousValidatedPerformancePrs) -PreviousHeapPrNumbers ($historicalOriginalPrs + $historicalPerformancePrs + $previousValidatedPerformancePrs + $previousHeapPerformancePrs) -PreviousReviewPrNumbers ($historicalOriginalPrs + $historicalPerformancePrs + $previousValidatedPerformancePrs + $previousReviewPerformancePrs) -PreviousAudioPrNumbers ($previousPipelineOriginalPrs + $historicalPerformancePrs + $previousValidatedPerformancePrs + $previousReviewPerformancePrs) -PreviousPipelinePrNumbers ($previousPipelineOriginalPrs + $historicalPerformancePrs + $previousValidatedPerformancePrs + $previousNo3090PerformancePrs) -DilihCommits $dilihCommits -ExtraForkPrs $reviewedExtraForkPrs -ExtraForkCommits $extraForkCommits -HistoricalExtraForkCommits $historicalExtraForkCommits -PreDecember8ExtraForkCommits $preDecember8ExtraForkCommits -PreviousWeatherExtraForkCommits $previousWeatherExtraForkCommits -ApprovedPresentWait $presentWait
+            $attempt = Read-LarpBuildAttempt -Path $attemptFile -PrNumbers ($prNumbers + $performancePrs) -HistoricalPrNumbers ($historicalOriginalPrs + $historicalPerformancePrs) -PreviousPrNumbers ($historicalOriginalPrs + $historicalPerformancePrs + $previousPerformancePrs) -PreDecember8PrNumbers ($historicalOriginalPrs + $historicalPerformancePrs + $preDecember8PerformancePrs) -PreviousValidatedPrNumbers ($historicalOriginalPrs + $historicalPerformancePrs + $previousValidatedPerformancePrs) -PreviousHeapPrNumbers ($historicalOriginalPrs + $historicalPerformancePrs + $previousValidatedPerformancePrs + $previousHeapPerformancePrs) -PreviousReviewPrNumbers ($historicalOriginalPrs + $historicalPerformancePrs + $previousValidatedPerformancePrs + $previousReviewPerformancePrs) -PreviousAudioPrNumbers ($previousPipelineOriginalPrs + $historicalPerformancePrs + $previousValidatedPerformancePrs + $previousReviewPerformancePrs) -PreviousPipelinePrNumbers ($previousPipelineOriginalPrs + $historicalPerformancePrs + $previousValidatedPerformancePrs + $previousNo3090PerformancePrs) -PreviousShadowAtlasPrNumbers ($prNumbers + $historicalPerformancePrs + $previousValidatedPerformancePrs + $previousShadowAtlasPerformancePrs) -DilihCommits $dilihCommits -ExtraForkPrs $reviewedExtraForkPrs -ExtraForkCommits $extraForkCommits -HistoricalExtraForkCommits $historicalExtraForkCommits -PreDecember8ExtraForkCommits $preDecember8ExtraForkCommits -PreviousWeatherExtraForkCommits $previousWeatherExtraForkCommits -ApprovedPresentWait $presentWait
             if ($FrozenInputs) { Assert-LarpFrozenAttempt $attempt $FrozenInputs }
             $extraForkCommits = @($attempt.extra)
             if ($attempt.prs.number -contains 763) { $prNumbers = $historicalOriginalPrs }
@@ -1994,6 +1996,13 @@ fn submit(queue: &GuestObject, list: &GuestObject) {
                 Invoke-Checked git @('merge-base','--is-ancestor',$sameFrameHead,'HEAD') | Out-Null
                 $meshHead = (Invoke-Checked git @('rev-parse','refs/remotes/origin/pr/1643')).Trim()
                 Invoke-Checked git @('merge-base','--is-ancestor',$sameFrameHead,$meshHead) | Out-Null
+            }
+            if ($prNumber -eq 3096) {
+                Enter-LarpBuildStage 'Integrate approved #3096 local shadow atlas layout'
+                if (Test-LarpRetainIntegration 'upstream-pr-3096' $audit $gitIdentity $PSScriptRoot) {
+                    Invoke-LarpShadowAtlasPort -MigrationRoot $PSScriptRoot -GitIdentity $gitIdentity
+                }
+                continue
             }
             Merge-LarpPerformancePr $prNumber
             if ($prNumber -eq 3157) { Invoke-LarpFrozenNrOverlayPort -MigrationRoot $PSScriptRoot -GitIdentity $gitIdentity }
