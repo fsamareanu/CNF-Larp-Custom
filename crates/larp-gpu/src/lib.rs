@@ -64,6 +64,7 @@ pub mod console;
 pub mod copyback;
 #[cfg(feature = "diagnostics")]
 mod constcheck;
+mod bufahead;
 mod copyslab;
 #[cfg(feature = "diagnostics")]
 pub mod passrec;
