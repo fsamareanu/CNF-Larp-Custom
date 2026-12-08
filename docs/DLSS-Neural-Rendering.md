@@ -23,6 +23,7 @@ Set-Location D:\work\larp-updater-source-custom
 New-Item -ItemType Directory -Force .\dlss-nr | Out-Null
 git clone https://github.com/clshortfuse/openNR.git .\dlss-nr\openNR
 Set-Location .\dlss-nr\openNR
+git checkout --detach 57ca170cb836f549f0e64544f282d535666b0f7d
 New-Item -ItemType Directory -Force .\bin | Out-Null
 # Copy the extracted, original NVIDIA DLL to:
 # .\bin\nvngx_dlssnr.310.9.16.dll
@@ -73,4 +74,4 @@ NR accepts a DLL path or directory. F10 -> DLSS 5 exposes tuning; F11 toggles NR
 
 The pinned implementation runs post-tonemap on display-encoded SDR scene frames before frame generation. HDR, RR, Streamline and MFG compatibility on this particular combined RTX 4090 stack is not yet established. Compare NR off/on with the same route and settings; don't treat the compatibility build as official NVIDIA support.
 
-References: [pinned LARP NR documentation](https://github.com/larpcity/larp/blob/d51b1ecefe9225f0a6032a61ef4c7ad970173c0b/docs/dlss5.md), [openNR requirements and commands](https://github.com/clshortfuse/openNR), [NVIDIA Remix release notes](https://docs.omniverse.nvidia.com/kit/docs/rtx_remix/1.6.1-0/docs/changelog/remix-releasenotes.html). This setup has been source-checked, not built or executed in this session.
+References: [pinned LARP NR documentation](https://github.com/larpcity/larp/blob/d51b1ecefe9225f0a6032a61ef4c7ad970173c0b/docs/dlss5.md), [openNR requirements and commands](https://github.com/clshortfuse/openNR), [NVIDIA Remix release notes](https://docs.omniverse.nvidia.com/kit/docs/rtx_remix/1.6.1-0/docs/changelog/remix-releasenotes.html). The Windows x64 build at openNR revision `57ca170cb836f549f0e64544f282d535666b0f7d` passed its native CTest and matched the reference DLL hash. The generated runtime still needs an in-game test.
