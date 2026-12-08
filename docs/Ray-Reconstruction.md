@@ -6,6 +6,8 @@ Select **DLSS-RR** from the existing F10 Upscaler control. Regular DLSS still us
 
 ## F10 and startup overrides
 
+Both F10 layouts show DLSS options for the selected DLSS mode, including when Default resolves to DLSS. DLSS-RR shows the RR controls and labels the shared SR preset **DLSS SR fallback preset**. That preset is used if RR falls back to SR and if you later select plain DLSS. Changing the upscaler hides inactive controls while retaining their values. With DLSS5 NR available but off, only its enable toggle appears. Enabling it restores its controls and saved values independently of the selected upscaler.
+
 The selected setting help displays the experimental warnings for the three denoiser controls. An explicit launcher override seeds the matching F10 control at startup. Otherwise the saved setting wins, followed by the built-in default. A later F10 edit takes effect during that run and is saved, and launcher overrides can apply again on the next start. The upscaler changes use the existing frame-reset mechanism. The fork’s separate RR enable variable is omitted.
 
 | Control | Startup variable | Default |

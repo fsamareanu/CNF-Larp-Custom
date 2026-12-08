@@ -456,6 +456,8 @@ Retain #521 before #3096 (shadow atlas), then #2998 (fog reconstruction bounds).
 
 ### Enhanced Ray Reconstruction inventory
 
+The enhanced port also applies its [F10 compatibility patch](../patches/standalone/rickestrickster/larp/compat-fd57ece24c0cdc07cedf6851964406d573a682c2/compat-fd57ece24c0cdc07cedf6851964406d573a682c2-f10.patch). A settings regression checks both menu layouts for upscaler and DLSS5 NR visibility. See [F10 and startup overrides](Ray-Reconstruction.md#f10-and-startup-overrides).
+
 | Integration | Source revision | Application and dependencies |
 | --- | --- | --- |
 | Enhanced RR | [Rickestrickster commit](https://github.com/rickestrickster/larp/commit/fd57ece24c0cdc07cedf6851964406d573a682c2) | Full original source diff archived. Apply the reviewed modules and hooks after the frozen stack. Preserve #1558 camera validation, the #3157 NR/Streamline handoff and the independent NVIDIA shader identity. |
