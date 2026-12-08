@@ -37,7 +37,7 @@ pub fn console_float_mode() {
 }
 
 fn keeps_denormals(value: Option<&str>) -> bool {
-    value.is_some_and(|v| v.trim().eq_ignore_ascii_case("keep"))
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "keep" | "0" | "off"))
 }
 
 #[cfg(test)]
@@ -46,7 +46,8 @@ mod tests {
     fn denormals_are_flushed_unless_explicitly_kept() {
         assert!(!super::keeps_denormals(None));
         assert!(!super::keeps_denormals(Some("")));
-        assert!(!super::keeps_denormals(Some("0")));
+        assert!(super::keeps_denormals(Some("0")));
+        assert!(super::keeps_denormals(Some(" OFF ")));
         assert!(super::keeps_denormals(Some("keep")));
         assert!(super::keeps_denormals(Some(" KEEP ")));
     }

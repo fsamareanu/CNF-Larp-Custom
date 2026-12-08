@@ -65,6 +65,9 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Mutex, OnceLock};
 
+
+#[path = "recordside.rs"]
+mod recordside;
 use crate::modules::files::host;
 use crate::{HleModule, hle_export};
 
@@ -591,6 +594,7 @@ pub extern "system" fn CreateThread(
     id: *mut u32,
 ) -> *mut c_void {
     let create = host!("kernel32.dll", "CreateThread": extern "system" fn(*const c_void, usize, *const c_void, *mut c_void, u32, *mut u32) -> *mut c_void);
+    let recording = recordside::classifies(start as usize, parameter as usize);
     // The title's start routine behind ours, which sets the console's
     // floating point mode first ([`title_start`]).
     let (start, parameter, wrapped) = if !start.is_null() && flush_denormals() {
@@ -610,7 +614,7 @@ pub extern "system" fn CreateThread(
         }
         thread
     };
-    if bound_to().is_none() {
+    if bound_to().is_none() && !recording {
         return free_if_not_made(create(attributes, stack, start, parameter, flags, id));
     }
     let thread = free_if_not_made(create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, id));
@@ -618,6 +622,9 @@ pub extern "system" fn CreateThread(
         return thread;
     }
     bind(thread, Side::Title);
+    if recording {
+        recordside::created(thread);
+    }
     if flags & CREATE_SUSPENDED == 0 {
         host!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32)(thread);
     }
@@ -667,7 +674,8 @@ fn title_priority(asked: i32) -> i32 {
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
     static AS_SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let as_set = *AS_SET.get_or_init(|| !title_priorities_on(std::env::var("LARP_TITLE_PRIORITIES").ok().as_deref()));
-    let priority = if as_set { priority } else { title_priority(priority) };
+    let priority = recordside::priority(thread, priority)
+        .unwrap_or_else(|| if as_set { priority } else { title_priority(priority) });
     host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32)(thread, priority)
 }
 
@@ -789,6 +797,25 @@ pub extern "system" fn SetThreadGroupAffinity(
     }
 }
 
+/// Preserve Windows wake-up priority boosts when the title asks to turn
+/// them off for this process. Explicit off keeps Windows' original behavior.
+pub extern "system" fn SetProcessPriorityBoost(process: *mut c_void, disable: i32) -> i32 {
+    static KEEP: OnceLock<bool> = OnceLock::new();
+    let keep = *KEEP.get_or_init(|| {
+        matches!(std::env::var("LARP_PRIORITY_BOOST").ok().as_deref().map(str::trim), None | Some("keep"))
+    });
+    let set = host!("kernel32.dll", "SetProcessPriorityBoost": extern "system" fn(*mut c_void, i32) -> i32);
+    if keep && disable != 0 {
+        let get_id = host!("kernel32.dll", "GetProcessId": extern "system" fn(*mut c_void) -> u32);
+        let current = host!("kernel32.dll", "GetCurrentProcessId": extern "system" fn() -> u32)();
+        if get_id(process) == current {
+            tracing::info!("title threads: keeping Windows wake-up priority boosts");
+            return 1;
+        }
+    }
+    set(process, disable)
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "placement",
@@ -802,6 +829,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(SetThreadGroupAffinity),
             hle_export!(SetThreadAffinityMask),
             hle_export!(SetThreadPriority),
+            hle_export!(SetProcessPriorityBoost),
             hle_export!(CreateThread),
         ],
     }
