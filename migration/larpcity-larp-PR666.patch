@@ -1,5 +1,5 @@
 diff --git a/crates/larp-formats/src/bcpack.rs b/crates/larp-formats/src/bcpack.rs
-index 74f2a0bb2..d6a268e7e 100644
+index 74f2a0bb28..52acacd548 100644
 --- a/crates/larp-formats/src/bcpack.rs
 +++ b/crates/larp-formats/src/bcpack.rs
 @@ -11,8 +11,12 @@
@@ -541,9 +541,9 @@ index 74f2a0bb2..d6a268e7e 100644
 -/// lanes need are ignored, a stream that runs out is an error.
 +/// Unpacks `src` (BC number `bc`, 1 and 3-7; BC2 is not supported) into
 +/// `dst`, whose length gives the block count. The stream carries no size:
-+/// zero padding may follow the terminal lane states. Truncation, invalid
-+/// states and nonzero tails are errors. On error, earlier strips may already
-+/// have been written to `dst`.
++/// bytes after the last one the lanes need are ignored, whatever they are.
++/// Truncation and invalid states are errors. On error, earlier strips may
++/// already have been written to `dst`.
  pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
      let block = match bc {
          1 | 4 => 8,
@@ -1004,9 +1004,9 @@ index 74f2a0bb2..d6a268e7e 100644
 +            {
 +                return Err(Error("invalid lane terminal state"));
 +            }
-+            if src[*src_pos..].iter().any(|&b| b != 0) {
-+                return Err(Error("nonzero data after the stream"));
-+            }
++            // Bytes after the last one the lanes need are ignored, as on
++            // main: the stream carries no size, and a source's span may end
++            // in padding that is not zero.
 +            return Ok(());
 +        }
 +        idle = if progress { 0 } else { idle + 1 };
@@ -1587,10 +1587,40 @@ index 74f2a0bb2..d6a268e7e 100644
 -fn bc7<'a>(
 -    records: impl Iterator<Item = &'a [u8]>,
 -    out: impl Iterator<Item = &'a mut [u8]>,
--    t: &Tables,
--) -> Result<(), Error> {
++#[inline(always)]
++fn zz_u16(v: u8) -> u16 {
++    u16::from(v >> 1) ^ u16::from(v & 1).wrapping_neg()
++}
++
++thread_local! {
++    /// Per-thread BC7 history ring (~21.5 KiB) reused across decode calls so
++    /// DirectStorage texture requests never pay per-call heap allocation or
++    /// zero-initialisation. [`pick`] only reads slots `i - r` (`1 <= r <= i`)
++    /// written earlier in the same decode call.
++    static BC7_HISTORY: std::cell::RefCell<Box<[(Bc7Ep, Bc7Ix); HISTORY]>> =
++        std::cell::RefCell::new(alloc_boxed_array());
++}
++
++#[inline(never)]
++fn decode_bc7(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
++    BC7_HISTORY.with_borrow_mut(|history| {
++        let history: &mut [(Bc7Ep, Bc7Ix); HISTORY] = history;
++        decode_bc7_with(src, dst, t, history)
++    })
++}
++
++#[inline(always)]
++fn decode_bc7_with(
++    src: &[u8],
++    dst: &mut [u8],
+     t: &Tables,
++    history: &mut [(Bc7Ep, Bc7Ix); HISTORY],
+ ) -> Result<(), Error> {
 -    let mut history = vec![(Bc7Ep::default(), Bc7Ix::default()); HISTORY];
--    let zero = (Bc7Ep::default(), Bc7Ix::default());
++    let mut lanes = [Lane::new(dst.len() / 16 * 2); 16];
++    let mut src_pos = 0usize;
++    let mut strip_buf = [[0u8; 32]; STRIP];
+     let zero = (Bc7Ep::default(), Bc7Ix::default());
 -    for (i, (s, block)) in records.zip(out).enumerate() {
 -        let (ep_ref, ix_ref) = references(s, true);
 -        let ctrl = t.ctrl7[usize::from(s[31] & 15) << 5 | usize::from(s[30] & 31)];
@@ -1638,58 +1668,6 @@ index 74f2a0bb2..d6a268e7e 100644
 -            let p = prec[c / 2];
 -            if p == 0 {
 -                continue;
--            }
--            let mask = 0xffffu16 << (16 - p);
--            for (row, st) in stored.iter().enumerate().take(subsets) {
--                let v = st[c];
--                let residual =
--                    (u16::from(v >> 1) ^ (v & 1).wrapping_neg() as i8 as u16) << (16 - p);
--                let base = r.rows[if row < common { row } else { 0 }][c] & mask;
--                ep.rows[row][c] = base.wrapping_add(residual);
--            }
--        }
--        let bits = BC7_INDEX[mode];
--        let rx = &pick(i, ix_ref, &history, &t.bc7, &zero).1;
--        let mut ix = Bc7Ix {
--            bits,
--            ..Default::default()
--        };
--        for (set, offsets) in [[22, 24, 26, 28], [12, 14, 16, 20]].into_iter().enumerate() {
--            if bits[set] == 0 {
--                continue;
-+#[inline(always)]
-+fn zz_u16(v: u8) -> u16 {
-+    u16::from(v >> 1) ^ u16::from(v & 1).wrapping_neg()
-+}
-+
-+thread_local! {
-+    /// Per-thread BC7 history ring (~21.5 KiB) reused across decode calls so
-+    /// DirectStorage texture requests never pay per-call heap allocation or
-+    /// zero-initialisation. [`pick`] only reads slots `i - r` (`1 <= r <= i`)
-+    /// written earlier in the same decode call.
-+    static BC7_HISTORY: std::cell::RefCell<Box<[(Bc7Ep, Bc7Ix); HISTORY]>> =
-+        std::cell::RefCell::new(alloc_boxed_array());
-+}
-+
-+#[inline(never)]
-+fn decode_bc7(src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
-+    BC7_HISTORY.with_borrow_mut(|history| {
-+        let history: &mut [(Bc7Ep, Bc7Ix); HISTORY] = history;
-+        decode_bc7_with(src, dst, t, history)
-+    })
-+}
-+
-+#[inline(always)]
-+fn decode_bc7_with(
-+    src: &[u8],
-+    dst: &mut [u8],
-+    t: &Tables,
-+    history: &mut [(Bc7Ep, Bc7Ix); HISTORY],
-+) -> Result<(), Error> {
-+    let mut lanes = [Lane::new(dst.len() / 16 * 2); 16];
-+    let mut src_pos = 0usize;
-+    let mut strip_buf = [[0u8; 32]; STRIP];
-+    let zero = (Bc7Ep::default(), Bc7Ix::default());
 +    let dict = &t.bc7;
 +    let ctrl7_meta = &t.ctrl7_meta;
 +    let mut block_base = 0usize;
@@ -1705,12 +1683,13 @@ index 74f2a0bb2..d6a268e7e 100644
 +            if meta.ctrl == 0 {
 +                return Err(Error("unused BC7 control code"));
              }
--            for (k, o) in offsets.into_iter().enumerate() {
--                for (b, &byte) in s[o..o + 2].iter().enumerate() {
--                    let pair = nibbles(byte, k < 3);
--                    for (h, &v) in pair.iter().enumerate() {
--                        let p = 4 * k + 2 * b + h;
--                        ix.ix[set][p] = add_index(v, bits[set], rx.ix[set][p], rx.bits[set]);
+-            let mask = 0xffffu16 << (16 - p);
+-            for (row, st) in stored.iter().enumerate().take(subsets) {
+-                let v = st[c];
+-                let residual =
+-                    (u16::from(v >> 1) ^ (v & 1).wrapping_neg() as i8 as u16) << (16 - p);
+-                let base = r.rows[if row < common { row } else { 0 }][c] & mask;
+-                ep.rows[row][c] = base.wrapping_add(residual);
 +            let subsets = usize::from(meta.subsets);
 +            let prec = meta.prec;
 +            let columns = usize::from(meta.columns);
@@ -1764,10 +1743,20 @@ index 74f2a0bb2..d6a268e7e 100644
 +                        ep.rows[0][c] = (r.rows[0][c] & mask).wrapping_add(zz_u16(s0[c]) << sh);
 +                        ep.rows[1][c] = (r.rows[r1][c] & mask).wrapping_add(zz_u16(s1[c]) << sh);
 +                        ep.rows[2][c] = (r.rows[r2][c] & mask).wrapping_add(zz_u16(s2[c]) << sh);
-                     }
-                 }
++                    }
++                }
 +                _ => {}
-+            }
+             }
+-        }
+-        let bits = BC7_INDEX[mode];
+-        let rx = &pick(i, ix_ref, &history, &t.bc7, &zero).1;
+-        let mut ix = Bc7Ix {
+-            bits,
+-            ..Default::default()
+-        };
+-        for (set, offsets) in [[22, 24, 26, 28], [12, 14, 16, 20]].into_iter().enumerate() {
+-            if bits[set] == 0 {
+-                continue;
 +
 +            let bits = meta.idx_bits;
 +            let rx = &pick(i, ix_ref, history, dict, &zero).1;
@@ -1783,7 +1772,14 @@ index 74f2a0bb2..d6a268e7e 100644
 +                    rx.bits[0],
 +                    &mut ix.ix[0],
 +                );
-+            }
+             }
+-            for (k, o) in offsets.into_iter().enumerate() {
+-                for (b, &byte) in s[o..o + 2].iter().enumerate() {
+-                    let pair = nibbles(byte, k < 3);
+-                    for (h, &v) in pair.iter().enumerate() {
+-                        let p = 4 * k + 2 * b + h;
+-                        ix.ix[set][p] = add_index(v, bits[set], rx.ix[set][p], rx.bits[set]);
+-                    }
 +            if bits[1] != 0 {
 +                decode_index_set(
 +                    [s[12], s[13], s[14], s[15], s[16], s[17], s[20], s[21]],
@@ -1801,7 +1797,7 @@ index 74f2a0bb2..d6a268e7e 100644
 +                2 => {
 +                    dst_slot.0.rows[0] = ep.rows[0];
 +                    dst_slot.0.rows[1] = ep.rows[1];
-+                }
+                 }
 +                _ => dst_slot.0.rows = ep.rows,
 +            }
 +            dst_slot.1.bits = ix.bits;
@@ -2208,7 +2204,7 @@ index 74f2a0bb2..d6a268e7e 100644
      }
      Ok(())
  }
-@@ -1216,6 +1885,923 @@ fn bc6<'a>(
+@@ -1216,6 +1885,920 @@ fn bc6<'a>(
  mod tests {
      use super::*;
  
@@ -3107,9 +3103,6 @@ index 74f2a0bb2..d6a268e7e 100644
 +            let mut records = vec![0u8; blocks * stride];
 +            let mut next = src.iter().copied();
 +            lanes(tables, widths, per, blocks, |_| next.next(), &mut records)?;
-+            if next.any(|b| b != 0) {
-+                return Err(Error("nonzero data after the stream"));
-+            }
 +            let records = records.chunks_exact(stride);
 +            let out = dst.chunks_exact_mut(block);
 +            let t = tables;
@@ -3132,7 +3125,7 @@ index 74f2a0bb2..d6a268e7e 100644
      /// The BC7 dictionary as the console's decoder reads it: the word after
      /// the widths is pixel 0's index (the widths again in all entries but the
      /// first), so set 1 holds only the spilled 32nd word. The old reading
-@@ -1227,26 +2813,870 @@ mod tests {
+@@ -1227,26 +2810,909 @@ mod tests {
              Tables::parse_with(BUILTIN, true).unwrap(),
          );
          for (k, ((_, ix), (_, was))) in new.bc7.iter().zip(&old.bc7).enumerate() {
@@ -3701,13 +3694,24 @@ index 74f2a0bb2..d6a268e7e 100644
 +                    assert_eq!(got, want, "{label} BC{bc} {blocks} blocks");
 +                }
 +            }
-+        }
-+    }
-+
+         }
+     }
+ 
 +    /// Bit-exact oracle parity for ALL BC7 modes (0..=7), rotations (0..=3),
 +    /// subsets (1..=3), index selection bits, and all 64 partitions, with
 +    /// dictionary and history references.
-+    #[test]
+     #[test]
+-    fn decode_reuses_thread_local_scratch() {
+-        let tables = Tables::parse_with(BUILTIN, false).unwrap();
+-        let src = [0u8; 4096];
+-        let mut dst = vec![0u8; 16 * 16];
+-        // Valid-sized empty/short calls or error recovery both exercise scratch resize/reuse cleanly.
+-        let _ = decode(7, &src, &mut dst, &tables);
+-        let cap_first = RECORDS.with(|s| s.borrow().capacity());
+-        assert!(cap_first >= 16 * 32);
+-        let _ = decode(1, &src, &mut dst[..8 * 8], &tables);
+-        let cap_second = RECORDS.with(|s| s.borrow().capacity());
+-        assert_eq!(cap_second, cap_first);
 +    fn oracle_parity_all_bc7_modes_rotations_subsets() {
 +        const CTRL7_OFFSET: usize = MODELS * BUCKETS * 2 + 256 + 64 + 256 + 64 + 64;
 +        let mut raw = tables();
@@ -3820,6 +3824,45 @@ index 74f2a0bb2..d6a268e7e 100644
 +        }
 +    }
 +
++    /// Bytes after the terminal lane states are ignored, whatever they are,
++    /// as on main (`decode`'s doc): a source span that ends in nonzero
++    /// padding decodes as without it, for every format, at strip boundaries,
++    /// with single- and multi-fragment streams.
++    #[test]
++    fn bytes_after_the_stream_are_ignored() {
++        let builtin = Tables::builtin().unwrap();
++        let builtin_ref = ref_oracle::RefTables::builtin().unwrap();
++        let tails: [&[u8]; 5] = [&[0], &[0xff], &[0x01, 0x00, 0x00, 0x00], &[0xa5; 7], &[0x5a; 300]];
++        for (bc, widths, per, block_bytes) in [
++            (1u8, &BC1_WIDTHS[..], 1usize, 8usize),
++            (3, &BC3_WIDTHS[..], 2, 16),
++            (4, &BC4_WIDTHS[..], 1, 8),
++            (5, &BC5_WIDTHS[..], 2, 16),
++            (6, &BC6_WIDTHS[..], 2, 16),
++            (7, &BC7_WIDTHS[..], 2, 16),
++        ] {
++            for blocks in [1usize, 255, 256, 257] {
++                let recs = valid_records_for(bc, &builtin, blocks, 0x7a11_0000 ^ u64::from(bc) ^ blocks as u64);
++                for src in [
++                    stream(&builtin_ref, widths, per, &recs),
++                    stream_multi_fragment(&builtin_ref, widths, per, &recs, 37),
++                ] {
++                    let mut plain = vec![0u8; blocks * block_bytes];
++                    decode(bc, &src, &mut plain, &builtin).unwrap();
++                    for tail in tails {
++                        let padded = [&src[..], tail].concat();
++                        let mut got = vec![0u8; blocks * block_bytes];
++                        let mut want = vec![0u8; blocks * block_bytes];
++                        assert_eq!(decode(bc, &padded, &mut got, &builtin), Ok(()), "BC{bc} {blocks} blocks, tail {tail:02x?}");
++                        ref_oracle::decode(bc, &padded, &mut want, &builtin_ref).unwrap();
++                        assert_eq!(got, plain, "BC{bc} {blocks} blocks, tail {tail:02x?}");
++                        assert_eq!(want, plain, "oracle BC{bc} {blocks} blocks, tail {tail:02x?}");
++                    }
++                }
++            }
++        }
++    }
++
 +    /// Identical error behavior on truncated, corrupt, invalid mode/ctrl, and noise inputs.
 +    #[test]
 +    fn oracle_parity_errors_and_noise() {
@@ -3924,24 +3967,13 @@ index 74f2a0bb2..d6a268e7e 100644
 +                    assert_eq!(got, want, "noise ok round {round} BC{bc}");
 +                }
 +            }
-         }
-     }
- 
++        }
++    }
++
 +    /// The window table finds the bucket a scan of the starts finds, for
 +    /// every slot of every model, in the shipped tables and in ours (whose
 +    /// buckets are wide) and in tables whose buckets are one slot wide.
-     #[test]
--    fn decode_reuses_thread_local_scratch() {
--        let tables = Tables::parse_with(BUILTIN, false).unwrap();
--        let src = [0u8; 4096];
--        let mut dst = vec![0u8; 16 * 16];
--        // Valid-sized empty/short calls or error recovery both exercise scratch resize/reuse cleanly.
--        let _ = decode(7, &src, &mut dst, &tables);
--        let cap_first = RECORDS.with(|s| s.borrow().capacity());
--        assert!(cap_first >= 16 * 32);
--        let _ = decode(1, &src, &mut dst[..8 * 8], &tables);
--        let cap_second = RECORDS.with(|s| s.borrow().capacity());
--        assert_eq!(cap_second, cap_first);
++    #[test]
 +    fn bucket_lookup_matches_a_scan_of_the_starts() {
 +        let mut narrow = tables();
 +        for m in 0..MODELS {

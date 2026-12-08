@@ -376,3 +376,15 @@ This is a selection and reference-archive update, not a validated source snapsho
 ## Approved wheelchair input port (pending validation)
 
 [GreedTV92/CNF-Mouse-Keyboard fd74c9f](https://git.gtahub.st/GreedTV92/CNF-Mouse-Keyboard/commit/fd74c9f0f18d5c990b2b8f86d4a663f87ba72e07), GPL-3.0-or-later. [Adapted patch](ports/GreedTV92-fd74c9f-wheelchair.patch) targets the existing upstream `vehicle.rs`, reuses its size-aware ECS slot helper, and classifies wheelchair drivers as passengers while retaining normal aircraft, driving and camera behavior. The tag lookup and bounded bitset regression are ported; fork-specific vehicle-type logging and duplicate helper rewrite are omitted. Runs after the new #1432/#3157 stack, never historical replays. No other MnK changes, binaries, settings or cache invalidation. Validate the tag regression and hospital scene, regular driving and flight. GitHub-only staging; native Windows replay/build/test pending.
+
+## Selected-input refresh audit (December 8, pending native validation)
+
+Upstream `06c7b8573e2062678a3f8ee3e463ee9abffc2d48`; DILIH `a8ddda47707643681334b024e603f76aee079c4f`. All 37 selected upstream PR heads checked. Five moved references refreshed (live-head selection unchanged):
+
+- [#666](https://github.com/larpcity/larp/pull/666) / [archive](larpcity-larp-PR666.patch): `311f196a1dea6173d2a7bd57785824897e44ef45`. Strip decoder, preserve BC7 and tail contract; revalidate scalar parity.
+- [#1558](https://github.com/larpcity/larp/pull/1558) / [archive](larpcity-larp-PR1558.patch): `f450d9f5206012650c07ceda7660277c8fe7a7df`. Retain native NGX history, Streamline matrix override, reactive mask; #590 is partial.
+- [#1012](https://github.com/larpcity/larp/pull/1012) / [archive](larpcity-larp-PR1012.patch): `728f93de670d68fcf8feb181f08cc29172e5a149`. Keep painted medium HUD; merge before #1013.
+- [#1013](https://github.com/larpcity/larp/pull/1013) / [archive](larpcity-larp-PR1013.patch): `ea7123c151158f38293e1a05141bc2dc81ed118f`. Stacked on #1012; retain large graphs, NVML, locales and NR settings.
+- [#1964](https://github.com/larpcity/larp/pull/1964) / [archive](larpcity-larp-PR1964.patch): `b1ab02eb7626555dd6ff1d21b8461f1d2a6bb57a`. Retain NVIDIA Wave32 gate and opt-out; shader cache and replacement validation required.
+
+#2811 is already refreshed. Preserve #1419, #1161, #1450, #1313 and #1926 as historical audited retirements and #1413/#1959 as approved omissions. No further full upstream parity established. #763 is superseded by [#1143](https://github.com/larpcity/larp/pull/1143) (`804e6665b12fe97f05a7a915dd1a45d461093b09`); its [reference archive](larpcity-larp-PR1143.patch) is staged for reconciliation with the custom bounded audio port, not yet selected. #3090 author [reported a follow-up gameplay hang](https://github.com/larpcity/larp/pull/3090#issuecomment-7499579016); recommend omission, not classified as upstreamed. DILIH selected PR heads unchanged; main delta launcher/package only. No full fork branch parity audit or Windows test performed.
