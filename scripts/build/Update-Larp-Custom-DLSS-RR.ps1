@@ -1650,6 +1650,9 @@ fn submit(queue: &GuestObject, list: &GuestObject) {
             }
             Merge-LarpPerformancePr $prNumber
             if ($prNumber -eq 3157) { Invoke-LarpFrozenNrOverlayPort -RepoRoot $RepoRoot -GitIdentity $gitIdentity }
+            if ($prNumber -eq 1643) {
+                & (Join-Path $RepoRoot 'patches/larpcity/larp/compat-PR1643/compat-PR1643.ps1') -GitIdentity $gitIdentity
+            }
             if ($prNumber -eq 2843 -and $performancePrs -contains 2811) {
                 Assert-LarpNvidiaManifestIdentity ([IO.File]::ReadAllText((Join-Path $SourceRoot 'crates/larp-gpu/src/pipeline/manifest.rs')))
             }
