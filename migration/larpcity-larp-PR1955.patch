@@ -1,0 +1,694 @@
+diff --git a/crates/larp-hle/src/modules/apu.rs b/crates/larp-hle/src/modules/apu.rs
+index 7ccd5be9b..e752889df 100644
+--- a/crates/larp-hle/src/modules/apu.rs
++++ b/crates/larp-hle/src/modules/apu.rs
+@@ -143,7 +143,12 @@ pub struct Connection {
+ }
+ 
+ struct State {
+-    streams: Vec<Option<Stream>>,
++    streams: Vec<Option<Box<Stream>>>,
++    /// At most one connection's worth of streams per channel count.
++    /// Boxes keep decoder storage stable and avoid reserving inline (~10 KiB)
++    /// decoders for every unused slot in all three vectors. Buckets never grow
++    /// on deactivate and avoid a linear search on activate.
++    spare: [Vec<Box<Stream>>; 2],
+     /// Results not yet dequeued, per stream.
+     queued: Vec<u32>,
+     results: VecDeque<ApuResult>,
+@@ -220,11 +225,12 @@ pub extern "system" fn XApuConnect(
+         chunk: input.frames_per_output as usize,
+         state: Mutex::new(State {
+             streams: (0..streams).map(|_| None).collect(),
++            spare: std::array::from_fn(|_| Vec::with_capacity(streams)),
+             queued: vec![0; streams],
+-            results: VecDeque::new(),
++            results: VecDeque::with_capacity(streams * input.commands_per_stream as usize),
+             commands: 0,
+             dequeued: 0,
+-            pcm_scratch: Vec::new(),
++            pcm_scratch: vec![0.0; MAX_FRAMES * 2],
+         }),
+     });
+     // SAFETY: checked non-null.
+@@ -294,10 +300,16 @@ pub extern "system" fn XApuEnqueueCommand(
+             tracing::debug!(stream, channels, process = connection.process, "audio stream activated");
+             result.error = if slot.is_some() {
+                 ALREADY_ACTIVE
++            } else if !(1..=2).contains(&channels) {
++                E_INVALIDARG
++            } else if let Some(mut kept) = state_ref.spare[channels as usize - 1].pop() {
++                kept.restart(start_pitch);
++                *slot = Some(kept);
++                S_OK
+             } else {
+                 match Stream::new(connection.process, channels, start_pitch) {
+                     Some(s) => {
+-                        *slot = Some(s);
++                        *slot = Some(Box::new(s));
+                         S_OK
+                     }
+                     None => {
+@@ -308,7 +320,12 @@ pub extern "system" fn XApuEnqueueCommand(
+             };
+         }
+         DEACTIVATE => {
+-            *slot = None;
++            if let Some(kept) = slot.take() {
++                let bucket = &mut state_ref.spare[kept.channels() - 1];
++                // Every stream originates in one of the connection's slots.
++                debug_assert!(bucket.len() < bucket.capacity());
++                bucket.push(kept);
++            }
+             #[cfg(feature = "diagnostics")]
+             opus_log(handle, stream, None);
+         }
+@@ -321,7 +338,7 @@ pub extern "system" fn XApuEnqueueCommand(
+         PROCESS => {
+             // SAFETY: a process command is this struct.
+             let command = unsafe { command.cast::<Process>().read_unaligned() };
+-            match slot {
++            match slot.as_deref_mut() {
+                 Some(Stream { decoder: Some(d), converter: None, .. }) => {
+                     process(d, connection.options, &command, &mut state_ref.pcm_scratch, &mut result);
+                 }
+@@ -404,6 +421,25 @@ impl Stream {
+         Some(Stream { decoder, converter })
+     }
+ 
++    fn channels(&self) -> usize {
++        match (&self.decoder, &self.converter) {
++            (Some(decoder), _) => decoder.channels(),
++            (_, Some(converter)) => converter.channels,
++            _ => unreachable!("a stream has a decoder or converter"),
++        }
++    }
++
++    /// A new activation, with no decoded history or queued converted samples.
++    fn restart(&mut self, start_pitch: f32) {
++        if let Some(decoder) = &mut self.decoder {
++            let _ = decoder.reset_state();
++        }
++        if let Some(converter) = &mut self.converter {
++            converter.start_pitch = Converter::initial_pitch(start_pitch);
++            converter.reset();
++        }
++    }
++
+     /// Back to as activated: the decoder and the converter, or with
+     /// `XApuCommandOptions::Decoder` the decoder only.
+     fn reset(&mut self, decoder_only: bool) {
+@@ -541,8 +577,12 @@ struct Converter {
+ }
+ 
+ impl Converter {
++    fn initial_pitch(pitch: f32) -> f32 {
++        if pitch.is_finite() { pitch.clamp(*PITCHES.start(), *PITCHES.end()) } else { 1.0 }
++    }
++
+     fn new(channels: usize, start_pitch: f32) -> Converter {
+-        let start_pitch = if start_pitch.is_finite() { start_pitch.clamp(*PITCHES.start(), *PITCHES.end()) } else { 1.0 };
++        let start_pitch = Self::initial_pitch(start_pitch);
+         Converter {
+             channels,
+             start_pitch,
+@@ -1172,6 +1212,102 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn reactivation_resets_converter_and_keeps_its_allocations() {
++        let (handle, _) = connect(CONVERT_PCM, 256, 0);
++        let start = activate(0, 2, 0.5);
++        assert_eq!({ run(handle, (&raw const start).cast()).error }, S_OK);
++        // SAFETY: the connection remains alive until the final disconnect.
++        let connection = unsafe { &*handle };
++        let (stream_at, input_at, output_at, input_room, output_room) = {
++            let mut state = lock(connection);
++            assert_eq!(state.pcm_scratch.len(), MAX_FRAMES * 2);
++            assert!(state.results.capacity() >= 8);
++            let stream = state.streams[0].as_deref_mut().unwrap();
++            let stream_at = stream as *mut Stream;
++            let c = stream.converter.as_mut().unwrap();
++            c.input.extend([0.25; 32]);
++            c.input_head = 8;
++            c.output.extend([0.5; 32]);
++            c.pos = 0.25;
++            c.pitch = 0.25;
++            (stream_at, c.input.as_ptr(), c.output.as_slices().0.as_ptr(), c.input.capacity(), c.output.capacity())
++        };
++        let stop = id(DEACTIVATE, 0);
++        assert_eq!({ run(handle, &stop).error }, S_OK);
++        assert_eq!(lock(connection).spare[1].len(), 1);
++        let start = activate(0, 2, 0.75);
++        assert_eq!({ run(handle, (&raw const start).cast()).error }, S_OK);
++        {
++            let state = lock(connection);
++            let stream = state.streams[0].as_deref().unwrap();
++            assert_eq!(stream as *const Stream, stream_at.cast_const());
++            let c = stream.converter.as_ref().unwrap();
++            assert!(c.input.is_empty() && c.output.is_empty());
++            assert_eq!(c.input_head, 0, "the #1585 compaction cursor resets too");
++            assert_eq!((c.start_pitch, c.pitch, c.pos), (0.75, 0.75, 0.0));
++            assert_eq!((c.input.as_ptr(), c.output.as_slices().0.as_ptr()), (input_at, output_at));
++            assert_eq!((c.input.capacity(), c.output.capacity()), (input_room, output_room));
++        }
++        assert_eq!(XApuDisconnect(handle), S_OK);
++    }
++
++    #[test]
++    fn inactive_streams_are_bounded_and_kept_by_channels() {
++        for process in [DECODE_OPUS, DECODE_CONVERT_OPUS, CONVERT_PCM] {
++            let (handle, _) = connect(process, if process == DECODE_OPUS { 0 } else { 256 }, 0);
++            // SAFETY: a live connection from connect.
++            let connection = unsafe { &*handle };
++            let rooms = lock(connection).spare.each_ref().map(Vec::capacity);
++            let mut first = [[std::ptr::null(); 2]; 2];
++            for cycle in 0..8 {
++                for channels in 1..=2 {
++                    for index in 0..2 {
++                        let start = activate(index, channels, 1.0);
++                        assert_eq!({ run(handle, (&raw const start).cast()).error }, S_OK);
++                        let state = lock(connection);
++                        let stream = state.streams[index as usize].as_deref().unwrap();
++                        assert_eq!(stream.channels(), channels as usize);
++                        if cycle == 0 { first[channels as usize - 1][index as usize] = stream as *const Stream; }
++                        else { assert!(first[channels as usize - 1].contains(&(stream as *const Stream))); }
++                    }
++                    for index in 0..2 {
++                        let stop = id(DEACTIVATE, index);
++                        assert_eq!({ run(handle, &stop).error }, S_OK);
++                        assert_eq!({ run(handle, &stop).error }, S_OK, "a repeated stop adds no duplicate");
++                    }
++                    let state = lock(connection);
++                    assert_eq!(state.spare[channels as usize - 1].len(), 2);
++                    assert_eq!(state.spare.each_ref().map(Vec::capacity), rooms);
++                }
++            }
++            let invalid = activate(0, 3, 1.0);
++            assert_eq!({ run(handle, (&raw const invalid).cast()).error }, E_INVALIDARG);
++            assert_eq!(lock(connection).spare.each_ref().map(Vec::len), [2, 2]);
++            assert_eq!(XApuDisconnect(handle), S_OK);
++        }
++    }
++
++    #[test]
++    fn a_restarted_opus_decoder_matches_a_fresh_stream() {
++        let tone: Vec<f32> = (0..960 * 2)
++            .map(|i| ((i / 2) as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.5)
++            .collect();
++        let mut encoder = OpusEncoder::new(48_000, 2, Application::Audio).unwrap();
++        let mut packet = [0u8; 1500];
++        let n = encoder.encode(&tone, 960, &mut packet).unwrap();
++        let mut used = Stream::new(DECODE_CONVERT_OPUS, 2, 0.5).unwrap();
++        let mut actual = vec![0.0; MAX_FRAMES * 2];
++        used.decoder.as_mut().unwrap().decode(&packet[..n], MAX_FRAMES, &mut actual).unwrap();
++        used.restart(2.0);
++        let mut fresh = Stream::new(DECODE_CONVERT_OPUS, 2, 2.0).unwrap();
++        let mut expected = vec![0.0; MAX_FRAMES * 2];
++        let a = used.decoder.as_mut().unwrap().decode(&packet[..n], MAX_FRAMES, &mut actual).unwrap();
++        let b = fresh.decoder.as_mut().unwrap().decode(&packet[..n], MAX_FRAMES, &mut expected).unwrap();
++        assert_eq!(a, b);
++        assert_eq!(&actual[..a * 2], &expected[..b * 2]);
++    }
++
+     #[test]
+     fn converter_compacts_input_lazily_and_reuses_capacity() {
+         let mut conv = Converter::new(2, 1.0);
+diff --git a/crates/larp-hle/src/modules/audio.rs b/crates/larp-hle/src/modules/audio.rs
+index 8dc271e51..eb007adf6 100644
+--- a/crates/larp-hle/src/modules/audio.rs
++++ b/crates/larp-hle/src/modules/audio.rs
+@@ -508,6 +508,9 @@ pub extern "system" fn AcpHalAllocateShapeContexts(contexts: *mut ShapeContexts)
+         std::ptr::addr_of_mut!((*contexts).apu).write_unaligned(addresses);
+     }
+     *allocated = Some(arrays.map(|p| p as usize));
++    let pool = BufferPool::new(counts[4] as usize);
++    let previous = std::mem::replace(&mut *lock(&BUFFERS), pool);
++    drop(previous);
+     let mut xma = XMA.write().unwrap_or_else(|e| e.into_inner());
+     xma.array = arrays[4] as usize;
+     xma.slots = (0..counts[4]).map(|_| Slot::default()).collect();
+@@ -520,6 +523,8 @@ pub extern "system" fn AcpHalReleaseShapeContexts() -> HRESULT {
+             *XMA.write().unwrap_or_else(|e| e.into_inner()) = Xma::EMPTY;
+             lock(&CARRIES).kept.clear();
+             lock(&SEEN_FLOWGRAPHS).clear();
++            let previous = std::mem::take(&mut *lock(&BUFFERS));
++            drop(previous);
+             arrays.iter().for_each(|&p| heap_free(p as *mut u8));
+             S_OK
+         }
+@@ -645,6 +650,68 @@ fn resume_carry(context: ContextWords, channels: usize, rate: u32) -> Option<xma
+     decoder.resume(&carry).then_some(decoder)
+ }
+ 
++/// Reusable sample and compressed-byte storage; cleared before activation.
++/// Decoder overlap history lives separately in [`CARRIES`].
++struct VoiceBuffers {
++    pcm: VecDeque<i16>,
++    scratch: Vec<i16>,
++    frame_buf: Vec<u8>,
++}
++
++impl VoiceBuffers {
++    fn new() -> Self {
++        Self {
++            // A complete stereo frame plus a partial output block.
++            pcm: VecDeque::with_capacity(2 * xma::FRAME_SAMPLES + SAMPLES_PER_BLOCK),
++            scratch: Vec::with_capacity(2 * xma::FRAME_SAMPLES),
++            frame_buf: Vec::with_capacity(xma::PACKET_BYTES),
++        }
++    }
++
++    fn clear(&mut self) {
++        self.pcm.clear();
++        self.scratch.clear();
++        self.frame_buf.clear();
++    }
++}
++
++/// Sized once with the context array; no growth while returning voices.
++#[derive(Default)]
++struct BufferPool {
++    free: Vec<VoiceBuffers>,
++    limit: usize,
++}
++
++impl BufferPool {
++    fn new(limit: usize) -> Self {
++        Self { free: (0..limit).map(|_| VoiceBuffers::new()).collect(), limit }
++    }
++
++    fn put(&mut self, buffers: VoiceBuffers) -> Option<VoiceBuffers> {
++        if self.free.len() == self.limit {
++            Some(buffers)
++        } else {
++            self.free.push(buffers);
++            None
++        }
++    }
++}
++
++static BUFFERS: Mutex<BufferPool> = Mutex::new(BufferPool { free: Vec::new(), limit: 0 });
++
++fn take_buffers() -> VoiceBuffers {
++    let buffers = lock(&BUFFERS).free.pop();
++    // Allocate only on an unconfigured/test context, outside the pool lock.
++    buffers.unwrap_or_else(VoiceBuffers::new)
++}
++
++fn give_buffers(mut buffers: VoiceBuffers) {
++    buffers.clear();
++    let excess = lock(&BUFFERS).put(buffers);
++    // Teardown or excess buffers are freed outside the pool lock.
++    drop(excess);
++}
++
+ struct Voice {
+     decoder: Option<xma::Decoder>,
+     pcm: VecDeque<i16>,
+@@ -855,11 +922,17 @@ impl Xma {
+         if decoder.is_some() {
+             tracing::debug!(index, "XMA voice goes on from its overlap buffer");
+         }
++        let mut buffers = match voice.take() {
++            Some(old) => VoiceBuffers { pcm: old.pcm, scratch: old.scratch, frame_buf: old.frame_buf },
++            None => take_buffers(),
++        };
++        buffers.clear();
++        let VoiceBuffers { pcm, scratch, frame_buf } = buffers;
+         *voice = Some(Voice {
+             decoder,
+-            pcm: VecDeque::with_capacity(xma::FRAME_SAMPLES * channels),
+-            scratch: Vec::with_capacity(xma::FRAME_SAMPLES * channels),
+-            frame_buf: Vec::with_capacity(xma::PACKET_BYTES),
++            pcm,
++            scratch,
++            frame_buf,
+             skip: words.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
+             ended: false,
+             trace: Trace {
+@@ -906,6 +979,7 @@ impl Xma {
+             input_bits = words.field(0, 0, 12) * xma::PACKET_BYTES as u32 * 8,
+             "XMA voice disabled"
+         );
++        give_buffers(VoiceBuffers { pcm: voice.pcm, scratch: voice.scratch, frame_buf: voice.frame_buf });
+     }
+ 
+     /// Moves the title's read block on, which frees output space.
+@@ -1251,6 +1325,7 @@ fn wake_decoder() {
+         std::thread::Builder::new()
+             .name("larp XMA decoder".into())
+             .spawn(move || {
++                super::float_mode::console_float_mode();
+                 #[cfg(windows)]
+                 if priority != 0 {
+                     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+@@ -1778,6 +1853,63 @@ mod tests {
+         ApuFree(output);
+     }
+ 
++    #[test]
++    fn xma_buffers_survive_reenable_and_disable_and_release_with_contexts() {
++        let _serial = lock(&CONTEXT_TESTS);
++        let mut request = ShapeContexts {
++            counts: [0, 0, 0, 0, 1, 0],
++            arrays: [std::ptr::null_mut(); 6],
++            apu: [0; 6],
++        };
++        assert_eq!(AcpHalAllocateShapeContexts(&mut request), S_OK);
++        assert_eq!(lock(&BUFFERS).free.len(), 1);
++        set_context_field(0, 1, 24, 3, 3);
++        xma().enable(0);
++        let pointers = {
++            let state = xma();
++            let mut voice = lock(&state.slots[0].voice);
++            let v = voice.as_mut().unwrap();
++            v.pcm.extend([1; 300]);
++            v.scratch.extend([2; 300]);
++            // Include a frame larger than the initial compressed-byte reserve.
++            v.frame_buf.extend([3; xma::PACKET_BYTES + 1]);
++            v.ended = true;
++            state.slots[0].state.store(SLOT_DRAINED, Ordering::Release);
++            (v.pcm.as_slices().0.as_ptr(), v.scratch.as_ptr(), v.frame_buf.as_ptr())
++        };
++        let check = || {
++            let state = xma();
++            let voice = lock(&state.slots[0].voice);
++            let v = voice.as_ref().unwrap();
++            assert!(v.pcm.is_empty() && v.scratch.is_empty() && v.frame_buf.is_empty());
++            assert_eq!((v.pcm.as_slices().0.as_ptr(), v.scratch.as_ptr(), v.frame_buf.as_ptr()), pointers);
++            assert_eq!(v.skip, 3 * xma::SUBFRAME_SAMPLES);
++            assert!(!v.ended);
++            assert_eq!(state.slots[0].state.load(Ordering::Acquire), SLOT_ACTIVE);
++        };
++        xma().enable(0);
++        check();
++        xma().disable(0);
++        assert_eq!(lock(&BUFFERS).free.len(), 1);
++        xma().enable(0);
++        check();
++        assert_eq!(AcpHalReleaseShapeContexts(), S_OK);
++        let pool = lock(&BUFFERS);
++        assert!(pool.free.is_empty());
++        assert_eq!(pool.limit, 0);
++    }
++
++    #[test]
++    fn xma_pool_never_retains_more_than_the_context_limit() {
++        let mut pool = BufferPool::new(1);
++        let room = pool.free.capacity();
++        let spare = pool.free.pop().unwrap();
++        assert!(pool.put(spare).is_none());
++        assert!(pool.put(VoiceBuffers::new()).is_some());
++        assert_eq!(pool.free.len(), 1);
++        assert_eq!(pool.free.capacity(), room);
++    }
++
+     #[test]
+     fn xma_snapshot_keeps_format_and_merges_only_changed_fields() {
+         let _serial = lock(&CONTEXT_TESTS);
+@@ -2329,10 +2461,10 @@ mod tests {
+         ApuFree(b);
+     }
+ 
+-    /// Releasing the contexts drops every kept carry: a marker left in a
+-    /// buffer from before does not go on in the contexts allocated after.
++    /// Releasing contexts clears saved carries, reusable buffers and seen
++    /// flowgraph IDs; an old overlap marker cannot resume afterward.
+     #[test]
+-    fn releasing_the_contexts_drops_the_carries() {
++    fn releasing_the_contexts_drops_carries_and_reusable_buffers() {
+         let _serial = lock(&CONTEXT_TESTS);
+         let mut request = ShapeContexts {
+             counts: [0, 0, 0, 0, 1, 0],
+@@ -2340,14 +2472,26 @@ mod tests {
+             apu: [0; 6],
+         };
+         assert_eq!(AcpHalAllocateShapeContexts(&mut request), S_OK);
++        {
++            let pool = lock(&BUFFERS);
++            assert_eq!((pool.free.len(), pool.limit), (1, 1));
++        }
+         let (mut buffer, mut apu) = (std::ptr::null_mut(), 0);
+         assert_eq!(ApuAlloc(&mut buffer, &mut apu, 0x100, 0x80, 2), S_OK);
+         let context = overlap_context(apu);
+         assert!(save_carry(context, &xma::Decoder::new(1, 48_000)));
+         assert!(!lock(&CARRIES).kept.is_empty());
++        lock(&SEEN_FLOWGRAPHS).insert(0x1955);
++        assert!(!lock(&SEEN_FLOWGRAPHS).is_empty());
+ 
+         assert_eq!(AcpHalReleaseShapeContexts(), S_OK);
+         assert!(lock(&CARRIES).kept.is_empty());
++        assert!(lock(&SEEN_FLOWGRAPHS).is_empty());
++        {
++            let pool = lock(&BUFFERS);
++            assert!(pool.free.is_empty());
++            assert_eq!(pool.limit, 0);
++        }
+         assert!(resume_carry(context, 1, 48_000).is_none());
+         ApuFree(buffer);
+     }
+diff --git a/crates/larp-hle/src/modules/float_mode.rs b/crates/larp-hle/src/modules/float_mode.rs
+new file mode 100644
+index 000000000..6cc538bfe
+--- /dev/null
++++ b/crates/larp-hle/src/modules/float_mode.rs
+@@ -0,0 +1,79 @@
++/// MXCSR's flush-to-zero (results) and denormals-are-zero (inputs) bits.
++pub(crate) const FTZ_DAZ: u32 = 0x8000 | 0x0040;
++
++/// Whether title threads get [`FTZ_DAZ`]: on unless `LARP_DENORMALS=keep`.
++pub(crate) fn flush_denormals() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        let value = std::env::var("LARP_DENORMALS").ok();
++        let keep = keeps_denormals(value.as_deref());
++        tracing::info!(
++            flush = !keep,
++            "title threads: denormal floats flushed to zero as on the console (LARP_DENORMALS=keep turns it off)"
++        );
++        !keep
++    })
++}
++
++/// Enables FTZ/DAZ on x86-64 without changing the other MXCSR bits.
++/// Tiny filter and reverb tails can otherwise incur denormal arithmetic
++/// costs. Other architectures (the native ARM harness) leave the hardware
++/// floating-point environment unchanged.
++pub fn console_float_mode() {
++    if !flush_denormals() {
++        return;
++    }
++    #[cfg(target_arch = "x86_64")]
++    {
++        let mut csr = 0u32;
++        // SAFETY: reads and writes this thread's SSE control word; only the
++        // two denormal bits change.
++        unsafe {
++            std::arch::asm!("stmxcsr [{}]", in(reg) &raw mut csr, options(nostack));
++            csr |= FTZ_DAZ;
++            std::arch::asm!("ldmxcsr [{}]", in(reg) &raw const csr, options(nostack));
++        }
++    }
++}
++
++fn keeps_denormals(value: Option<&str>) -> bool {
++    value.is_some_and(|v| v.trim().eq_ignore_ascii_case("keep"))
++}
++
++#[cfg(test)]
++mod tests {
++    #[test]
++    fn denormals_are_flushed_unless_explicitly_kept() {
++        assert!(!super::keeps_denormals(None));
++        assert!(!super::keeps_denormals(Some("")));
++        assert!(!super::keeps_denormals(Some("0")));
++        assert!(super::keeps_denormals(Some("keep")));
++        assert!(super::keeps_denormals(Some(" KEEP ")));
++    }
++
++    #[cfg(target_arch = "x86_64")]
++    #[test]
++    fn float_mode_changes_only_ftz_daz_and_respects_opt_out() {
++        unsafe fn read() -> u32 {
++            let mut value = 0u32;
++            unsafe { std::arch::asm!("stmxcsr [{}]", in(reg) &raw mut value, options(nostack)) };
++            value
++        }
++        unsafe fn write(value: u32) {
++            unsafe { std::arch::asm!("ldmxcsr [{}]", in(reg) &raw const value, options(nostack)) };
++        }
++        struct Restore(u32);
++        impl Drop for Restore {
++            fn drop(&mut self) { unsafe { write(self.0) }; }
++        }
++        // SAFETY: only this test thread's MXCSR; restored even on panic.
++        let saved = Restore(unsafe { read() });
++        let before = saved.0 & !super::FTZ_DAZ;
++        unsafe { write(before) };
++        super::console_float_mode();
++        let after = unsafe { read() };
++        let expected = if super::flush_denormals() { before | super::FTZ_DAZ } else { before };
++        assert_eq!(after, expected);
++    }
++
++}
+diff --git a/crates/larp-hle/src/modules/mod.rs b/crates/larp-hle/src/modules/mod.rs
+index 5571c22d9..c34777348 100644
+--- a/crates/larp-hle/src/modules/mod.rs
++++ b/crates/larp-hle/src/modules/mod.rs
+@@ -21,6 +21,7 @@ pub mod kernel;
+ pub mod lifecycle;
+ pub mod media;
+ pub mod net;
++pub(crate) mod float_mode;
+ pub mod placement;
+ pub mod speech;
+ pub mod storage;
+diff --git a/crates/larp-hle/src/modules/placement.rs b/crates/larp-hle/src/modules/placement.rs
+index a775d202b..b792d0fee 100644
+--- a/crates/larp-hle/src/modules/placement.rs
++++ b/crates/larp-hle/src/modules/placement.rs
+@@ -342,11 +342,33 @@ fn current_thread() -> *mut c_void {
+ }
+ 
+ /// Binds the calling thread, one that runs title code, where the title's
+-/// threads run (the module's text). Called first by such a thread.
++/// threads run (the module's text), and gives it the console's floating
++/// point mode ([`console_float_mode`]). Called first by such a thread.
+ pub fn title_thread() {
++    console_float_mode();
+     bind(current_thread(), Side::Title);
+ }
+ 
++use super::float_mode::{console_float_mode, flush_denormals};
++#[cfg(all(test, target_arch = "x86_64"))]
++use super::float_mode::FTZ_DAZ;
++
++/// A title thread's start routine and its parameter, for [`title_start`].
++struct Start {
++    start: extern "system" fn(*mut c_void) -> u32,
++    parameter: *mut c_void,
++}
++
++/// Where a title image's new thread starts: the console's floating point
++/// mode first, then the title's own start routine.
++extern "system" fn title_start(start: *mut c_void) -> u32 {
++    // SAFETY: made by `CreateThread` below with `Box::into_raw`, for this
++    // thread alone.
++    let Start { start, parameter } = *unsafe { Box::from_raw(start.cast::<Start>()) };
++    console_float_mode();
++    start(parameter)
++}
++
+ /// [`title_thread`] for a thread of the layer's that does a frame's work
+ /// (`larp_gpu::on_frame_thread`).
+ fn frame_thread() {
+@@ -387,10 +409,29 @@ pub extern "system" fn CreateThread(
+     id: *mut u32,
+ ) -> *mut c_void {
+     let create = host!("kernel32.dll", "CreateThread": extern "system" fn(*const c_void, usize, *const c_void, *mut c_void, u32, *mut u32) -> *mut c_void);
++    // The title's start routine behind ours, which sets the console's
++    // floating point mode first ([`title_start`]).
++    let (start, parameter, wrapped) = if !start.is_null() && flush_denormals() {
++        // SAFETY: the title passes a thread start routine.
++        let routine = unsafe { std::mem::transmute::<*const c_void, extern "system" fn(*mut c_void) -> u32>(start) };
++        let wrapped = Box::into_raw(Box::new(Start { start: routine, parameter }));
++        (title_start as *const c_void, wrapped.cast::<c_void>(), Some(wrapped))
++    } else {
++        (start, parameter, None)
++    };
++    let free_if_not_made = |thread: *mut c_void| {
++        if thread.is_null()
++            && let Some(wrapped) = wrapped
++        {
++            // SAFETY: no thread was made to take it.
++            drop(unsafe { Box::from_raw(wrapped) });
++        }
++        thread
++    };
+     if bound_to().is_none() {
+-        return create(attributes, stack, start, parameter, flags, id);
++        return free_if_not_made(create(attributes, stack, start, parameter, flags, id));
+     }
+-    let thread = create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, id);
++    let thread = free_if_not_made(create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, id));
+     if thread.is_null() {
+         return thread;
+     }
+@@ -648,3 +689,48 @@ mod tests {
+         assert_eq!(largest_cache_mask(&[], u64::MAX), 0);
+     }
+ }
++
++#[cfg(all(test, target_arch = "x86_64"))]
++mod float_mode_tests {
++    use super::*;
++
++    fn mxcsr() -> u32 {
++        let mut csr = 0u32;
++        // SAFETY: reads this thread's SSE control word.
++        unsafe { std::arch::asm!("stmxcsr [{}]", in(reg) &raw mut csr, options(nostack)) };
++        csr
++    }
++
++    extern "system" fn report(out: *mut c_void) -> u32 {
++        // A denormal times one: kept with the bits off, zero with them on.
++        let tiny = std::hint::black_box(f32::from_bits(1));
++        // SAFETY: the test passes a `[u32; 2]` that outlives the thread.
++        unsafe { out.cast::<[u32; 2]>().write([mxcsr(), (tiny * std::hint::black_box(1.0f32)).to_bits()]) };
++        7
++    }
++
++    /// A title thread starts with denormals flushed, and its own routine
++    /// gets its parameter and gives its exit code.
++    #[test]
++    fn title_threads_flush_denormals() {
++        let mut seen = [0u32; 2];
++        let thread = CreateThread(
++            std::ptr::null(),
++            0,
++            report as *const c_void,
++            (&raw mut seen).cast(),
++            0,
++            std::ptr::null_mut(),
++        );
++        assert!(!thread.is_null());
++        let wait = host!("kernel32.dll", "WaitForSingleObject": extern "system" fn(*mut c_void, u32) -> u32);
++        let code = host!("kernel32.dll", "GetExitCodeThread": extern "system" fn(*mut c_void, *mut u32) -> i32);
++        assert_eq!(wait(thread, 10_000), 0);
++        let mut exit = 0;
++        assert!(code(thread, &mut exit) != 0);
++        assert_eq!(exit, 7);
++        assert_eq!(seen[0] & FTZ_DAZ, FTZ_DAZ, "mxcsr {:#x}", seen[0]);
++        assert_eq!(seen[1], 0, "the denormal was kept");
++        host!("kernel32.dll", "CloseHandle": extern "system" fn(*mut c_void) -> i32)(thread);
++    }
++}
+diff --git a/docs/environment-variables.md b/docs/environment-variables.md
+index 835376680..795a80350 100644
+--- a/docs/environment-variables.md
++++ b/docs/environment-variables.md
+@@ -97,6 +97,7 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
+ | `LARP_CACHE_DIR` | `<folder>` | unset (`%LOCALAPPDATA%\larp\cache`) | Root for all derived data (translated shaders, pipeline cache, images). An empty value is as unset; the launchers set it next to `larp.exe`. |
+ | `LARP_DATA_DIR` | `<folder>` | unset (`%LOCALAPPDATA%\larp\data`) | Root for persistent local storage — what titles write and must keep (saves, settings), kept separate from the cache, which may be deleted at any time. An empty value is as unset; the launchers set it next to `larp.exe`. |
+ | `LARP_NO_MODS` | `0`, `1` | `0` | Skips loading `.dll`/`.asi` files from `mods\` when `1`. |
++| `LARP_DENORMALS` | `keep` | flushed | Enables MXCSR FTZ/DAZ on x86-64 title threads and the XMA decoder to avoid denormal floating-point costs. `keep` preserves the host mode for comparison. |
+ | `LARP_ALLOW_NO_RT` | any switch word | off | On a GPU with no DirectX ray tracing (DXR tier 0.0), larp stops when it makes its GPU device, with `host device: unsupported GPU` (exit code 78). On starts the title anyway with host ray tracing off; expect stalls or a crash in 3D scenes. Tier 1.0 GPUs run without it, with a warning (host ray tracing needs 1.1). |
+ | `LARP_TITLE_MEMORY` | `title`, `process` | `process` | What `XMemGetWorkingSetStatistics` tells the title it uses. `process`: everything the process has committed (larp's own memory included). `title`: only the title's own memory (its `XMemVirtualAlloc` reservations' committed pages, its default-allocator blocks and its physical pages); the `title memory:` info line then shows both. Another value is taken as `process`, with a warning. |
+ | `LARP_HOST_NAME` | `<file name>` (e.g. `host.exe`) | unset | From the start of `run --execute` until the mods are loaded (a `winmm.dll` proxy beside `larp.exe`, MFG Unlocker, `mods\`; a library loaded early, such as NVIDIA's, can pull the proxy in on its own), the process' main module goes by this file name, in the same folder, for mods that only start in a host program they know (`GetModuleFileNameW(NULL)` in their `DllMain`). Put back right after, so larp's own path is unchanged. `winmm.dll` is delay-loaded, so a proxy beside `larp.exe` is loaded by full path at that point instead of at process start; the log and the run summary name the `winmm.dll` in use. |
+diff --git a/tools/audio-tests/src/lib.rs b/tools/audio-tests/src/lib.rs
+index 1f7e7d826..e8edd43ec 100644
+--- a/tools/audio-tests/src/lib.rs
++++ b/tools/audio-tests/src/lib.rs
+@@ -66,6 +66,10 @@ pub mod Win32 {
+     }
+ }
+ 
++// Use the production float-mode helper too: the XMA worker now calls it.
++#[path = "../../../crates/larp-hle/src/modules/float_mode.rs"]
++mod float_mode;
++
+ #[path = "../../../crates/larp-hle/src/modules/audio.rs"]
+ mod audio;

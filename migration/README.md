@@ -34,7 +34,7 @@ Fresh rebuilds fetch all selected upstream PR heads. The appended PRs are listed
 | 11 | [#1413](https://github.com/larpcity/larp/pull/1413) / [patch](larpcity-larp-PR1413.patch) | Nonblocking pipeline blob writer / warmup | Adapted merge | Preserves 64 MiB gameplay writer budget, lookahead retries, quad residency and telemetry. |
 | 12 | [#1313](https://github.com/larpcity/larp/pull/1313) / [patch](larpcity-larp-PR1313.patch) | Pipeline creation retry tracking | Direct merge | No manual resolution. |
 | 13 | [#1108](https://github.com/larpcity/larp/pull/1108) / [patch](larpcity-larp-PR1108.patch) | Shader translation pack | Adapted merge | Retains both pack and upstream sampler modules, plus existing prefetch shutdown. The resolver verifies both declarations were independently added with `pub(crate)` visibility. |
-| 14 | [#763](https://github.com/larpcity/larp/pull/763) / [patch](larpcity-larp-PR763.patch) | Audio pools / denormal handling | Adapted merge | Combines incoming audio changes with upstream scratch buffers and decoder wakeup. |
+| 14 | [#1955](https://github.com/larpcity/larp/pull/1955) / [patch](larpcity-larp-PR1955.patch) | Audio pools / denormal handling | Approved, pending validation | Replaces #763 and #1143; historical #763 port retained only for pinned replay. |
 | 15 | [#1552](https://github.com/larpcity/larp/pull/1552) / [patch](larpcity-larp-PR1552.patch) | Pipeline wait telemetry | Direct merge | Pinned head merged automatically. The guarded resolver remains available for reviewed conflict shapes. |
 | 16 | [#1308](https://github.com/larpcity/larp/pull/1308) / [patch](larpcity-larp-PR1308.patch) | Bundled launcher scripts | Direct merge | No manual resolution; user's launch.ps1 not changed. |
 | 17 | [#1012](https://github.com/larpcity/larp/pull/1012) / [patch](larpcity-larp-PR1012.patch) | Medium performance overlay | Direct merge | No manual resolution. |
@@ -73,7 +73,7 @@ These are applied after upstream PR #521. Standalone commit SHAs are origin/prov
 ## 3. Exclusions and deliberate omissions
 
 - Upstream PRs #1142, #1416, #1601 and #1418: experimental HDR changes excluded after visual regression.
-- Fork XMA patch `0ccc025c653b756e30a310634de50d4598c8cbe5`: excluded; upstream #763 remains active.
+- Fork XMA patch `0ccc025c653b756e30a310634de50d4598c8cbe5`: excluded; #1955 replaces #763 in fresh attempts.
 - Fork PRs #107, #110, #114 and #172: reviewed candidates, not active in this batch. Older Victory architecture requires additional work.
 - No wholesale fork merge, native DXR overhaul, unrelated launcher or experimental features.
 
@@ -363,3 +363,40 @@ Run the resolver-only fixtures with `powershell.exe -NoProfile -File migration/r
 ### Opt-in issue #433 workaround
 
 Apply [Lynat1k commit 3b413647](https://github.com/Lynat1k/larp/commit/3b4136473fefc56d970925933cd05fd0143bcad8) after the reviewed source ports only when the attempt pins it. The [original standalone patch](Lynat1k-larp-commit-3b4136473fefc56d970925933cd05fd0143bcad8.patch) applies only its ahead-present wait and parser. The legacy stack replays without this extra input. The default remains off. Test off/on with one fixed scene and FG off before drawing gameplay conclusions.
+
+## December 8 targeted approved additions (pending Windows validation)
+
+- [#1432](https://github.com/larpcity/larp/pull/1432) / [archive](larpcity-larp-PR1432.patch): `0d64cf6633c3b90cbc58b4834a78ab2120ec73ca`; worker-pool chunk stealing after the existing late performance batch. No shader cache impact or new controls. Preserve custom scheduling and validate panic/concurrency tests.
+- [#3157](https://github.com/larpcity/larp/pull/3157) / [archive](larpcity-larp-PR3157.patch): `d51b1ecefe9225f0a6032a61ef4c7ad970173c0b`; optional NR, off by default. Includes #579; preserve RR, Streamline FG, HUDs, locales and runtime-only cache settings. No DLLs bundled.
+- [#2811](https://github.com/larpcity/larp/pull/2811) / [updated archive](larpcity-larp-PR2811.patch): `26cd37f36396ef6216d4265966af0ab7a98f98b9`; existing selected slot refreshed; includes #3112 regression tests; no extra dependency. Keep vendor and host-float cache keys. Prior validated revision remains in Git history.
+- [v1.2.6-rc.1](https://github.com/larpcity/larp/releases/tag/v1.2.6-rc.1) is already in upstream main; normal refresh brings all 17 commits, including #3033 fence lifetime, #3196 null sampler view, #3245 offset saturation, #2282 RT index buffer sizing, #2493 empty views, #2484 DRED addresses and #3179 audio fallback. Do not duplicate them. RC FPS within noise, no demonstrated memory saving.
+
+This is a selection and reference-archive update, not a validated source snapshot. Complete the normal fresh audit, conflict resolution, release build and tests before merging or deploying.
+
+## Approved wheelchair input port (pending validation)
+
+[GreedTV92/CNF-Mouse-Keyboard fd74c9f](https://git.gtahub.st/GreedTV92/CNF-Mouse-Keyboard/commit/fd74c9f0f18d5c990b2b8f86d4a663f87ba72e07), GPL-3.0-or-later. [Adapted patch](ports/GreedTV92-fd74c9f-wheelchair.patch) targets the existing upstream `vehicle.rs`, reuses its size-aware ECS slot helper, and classifies wheelchair drivers as passengers while retaining normal aircraft, driving and camera behavior. The tag lookup and bounded bitset regression are ported; fork-specific vehicle-type logging and duplicate helper rewrite are omitted. Runs after the new #1432/#3157 stack, never historical replays. No other MnK changes, binaries, settings or cache invalidation. Validate the tag regression and hospital scene, regular driving and flight. GitHub-only staging; native Windows replay/build/test pending.
+
+## Selected-input refresh audit (December 8, pending native validation)
+
+Upstream `06c7b8573e2062678a3f8ee3e463ee9abffc2d48`; DILIH `a8ddda47707643681334b024e603f76aee079c4f`. All 37 selected upstream PR heads checked. Five moved references refreshed (live-head selection unchanged):
+
+- [#666](https://github.com/larpcity/larp/pull/666) / [archive](larpcity-larp-PR666.patch): `311f196a1dea6173d2a7bd57785824897e44ef45`. Strip decoder, preserve BC7 and tail contract; revalidate scalar parity.
+- [#1558](https://github.com/larpcity/larp/pull/1558) / [archive](larpcity-larp-PR1558.patch): `f450d9f5206012650c07ceda7660277c8fe7a7df`. Retain native NGX history, Streamline matrix override, reactive mask; #590 is partial.
+- [#1012](https://github.com/larpcity/larp/pull/1012) / [archive](larpcity-larp-PR1012.patch): `728f93de670d68fcf8feb181f08cc29172e5a149`. Keep painted medium HUD; merge before #1013.
+- [#1013](https://github.com/larpcity/larp/pull/1013) / [archive](larpcity-larp-PR1013.patch): `ea7123c151158f38293e1a05141bc2dc81ed118f`. Stacked on #1012; retain large graphs, NVML, locales and NR settings.
+- [#1964](https://github.com/larpcity/larp/pull/1964) / [archive](larpcity-larp-PR1964.patch): `b1ab02eb7626555dd6ff1d21b8461f1d2a6bb57a`. Retain NVIDIA Wave32 gate and opt-out; shader cache and replacement validation required.
+
+#2811 is already refreshed. Preserve #1419, #1161, #1450, #1313 and #1926 as historical audited retirements and #1413/#1959 as approved omissions. No further full upstream parity established. #763 is superseded by [#1143](https://github.com/larpcity/larp/pull/1143) (`804e6665b12fe97f05a7a915dd1a45d461093b09`); its [reference archive](larpcity-larp-PR1143.patch) is staged for reconciliation with the custom bounded audio port, not yet selected. #3090 author [reported a follow-up gameplay hang](https://github.com/larpcity/larp/pull/3090#issuecomment-7499579016); recommend omission, not classified as upstreamed. DILIH selected PR heads unchanged; main delta launcher/package only. No full fork branch parity audit or Windows test performed.
+
+## Canonical audio replacement (user approved)
+
+Fresh attempts select [#1955](https://github.com/larpcity/larp/pull/1955) at reviewed head `20facd7772a99aaa76d4f8bd4389c23fc113dde7` in the former #763 slot. [Maintainer decision](https://github.com/larpcity/larp/pull/1143#issuecomment-7486774760) supersedes #1143 as duplicate of #1955. Do not apply #763, its bounded audio conflict port, or #1143 to new attempts. Retain archives and resolver for historical replay. Validate bounded mono/stereo streams, XMA buffer/context teardown, carry marker, denormal mode and placement integration. No native combined build claimed.
+
+## Approved #3090 removal
+
+User approved dropping [#3090](https://github.com/larpcity/larp/pull/3090) from fresh builds after the [author reported a gameplay hang](https://github.com/larpcity/larp/pull/3090#issuecomment-7499579016) in a follow-up release build and abandoned the PR. Keep the archive and original late-application order for historical pinned attempts. #2999/#2843 and all other selected integrations remain unchanged. This is an approved omission, not an upstream retirement.
+
+## Approved pipeline policy replacement
+
+Fresh builds omit #1074 and #1049. Apply #1642 (`59ea0b7e8a818677722ac75212c5406039ebd8bf`) then #1643 (`ddcb415d4188de5e058fc9a6463dbe7db2b687ad`) in the late performance phase; #1643 is one commit atop #1642. Retain `LARP_PIPELINE_WAIT_MULTI_DROP` as mesh-only opt-in (sample remains 0, installed launcher untouched). #1643 was parked upstream over unbounded mesh skips; user explicitly selected it. Preserve historical replay order and archives. #2811 must precede #2843; the updater checks ancestry and the NVIDIA hash input before and after merging #2843 onto current integrated HEAD, and after the late batch. Conflicts fail closed; native combined replay and tests pending.

@@ -68,22 +68,29 @@ $target = 'x86_64-pc-windows-msvc'
 $mainRef = 'refs/remotes/origin/main'
 # The original stack was verified on upstream main 6ef5191; 0cef672 changes only CI.
 $prNumbers = @(
-    1074, 1419, 1161, 1558, 1049  # Pipeline waits, frame submission, Streamline
+    1419, 1161, 1558              # Frame submission, Streamline; #1074/#1049 retired
     666, 996                     # Decompression and thread priority; #1549 is in main
     1534, 1403, 1450              # RAM retention and VRAM residency
     1413, 1313, 1108              # Pipeline and shader cache
-    763, 1552, 1308               # Audio, wait telemetry, bundled launchers
+    1955, 1552, 1308               # Audio, wait telemetry, bundled launchers
     1012, 1013                    # Medium, then large panel (#1011 is in main)
     432, 521                      # Tiled shadow translation, then replacement shader fixes
     # 1142, 1416, 1601, 1418      # Experimental HDR fixes, disabled after the visual regression
 )
+
+# Historical attempts retain #763 in its original slot; fresh builds use only #1955.
+$previousPipelineOriginalPrs = @(1074, 1419, 1161, 1558, 1049) + @($prNumbers | Where-Object { $_ -notin @(1419,1161,1558) })
+$historicalOriginalPrs = @($previousPipelineOriginalPrs | ForEach-Object { if ($_ -eq 1955) { 763 } else { $_ } })
 
 # Measured performance candidates, appended after the original stack.
 $historicalPerformancePrs = @(1964, 1965, 1966, 1926, 1874, 1983, 1959)
 $previousPerformancePrs = @(1025, 759, 2264)
 $preDecember8PerformancePrs = $previousPerformancePrs + @(2016)
 $previousValidatedPerformancePrs = $preDecember8PerformancePrs + @(2811)
-$latestPerformancePrs = @(2999, 2843, 3090)
+$previousHeapPerformancePrs = @(2999, 2843, 3090)
+$previousReviewPerformancePrs = $previousHeapPerformancePrs + @(1432, 3157)
+$previousNo3090PerformancePrs = @(2999, 2843, 1432, 3157)
+$latestPerformancePrs = @(2999, 2843, 1432, 3157, 1642, 1643)
 $newPerformancePrs = $previousValidatedPerformancePrs + $latestPerformancePrs
 $performancePrs = $historicalPerformancePrs + $newPerformancePrs
 
@@ -1563,9 +1570,13 @@ try {
         $extraForkCommits = $preDecember8ExtraForkCommits + @($larpDilih124Groups | ForEach-Object commits)
         $presentWait = '3b4136473fefc56d970925933cd05fd0143bcad8'
         if ($Resume) {
-            $attempt = Read-LarpBuildAttempt -Path $attemptFile -PrNumbers ($prNumbers + $performancePrs) -HistoricalPrNumbers ($prNumbers + $historicalPerformancePrs) -PreviousPrNumbers ($prNumbers + $historicalPerformancePrs + $previousPerformancePrs) -PreDecember8PrNumbers ($prNumbers + $historicalPerformancePrs + $preDecember8PerformancePrs) -PreviousValidatedPrNumbers ($prNumbers + $historicalPerformancePrs + $previousValidatedPerformancePrs) -DilihCommits $dilihCommits -ExtraForkPrs $reviewedExtraForkPrs -ExtraForkCommits $extraForkCommits -HistoricalExtraForkCommits $historicalExtraForkCommits -PreDecember8ExtraForkCommits $preDecember8ExtraForkCommits -ApprovedPresentWait $presentWait
+            $attempt = Read-LarpBuildAttempt -Path $attemptFile -PrNumbers ($prNumbers + $performancePrs) -HistoricalPrNumbers ($historicalOriginalPrs + $historicalPerformancePrs) -PreviousPrNumbers ($historicalOriginalPrs + $historicalPerformancePrs + $previousPerformancePrs) -PreDecember8PrNumbers ($historicalOriginalPrs + $historicalPerformancePrs + $preDecember8PerformancePrs) -PreviousValidatedPrNumbers ($historicalOriginalPrs + $historicalPerformancePrs + $previousValidatedPerformancePrs) -PreviousHeapPrNumbers ($historicalOriginalPrs + $historicalPerformancePrs + $previousValidatedPerformancePrs + $previousHeapPerformancePrs) -PreviousReviewPrNumbers ($historicalOriginalPrs + $historicalPerformancePrs + $previousValidatedPerformancePrs + $previousReviewPerformancePrs) -PreviousAudioPrNumbers ($previousPipelineOriginalPrs + $historicalPerformancePrs + $previousValidatedPerformancePrs + $previousReviewPerformancePrs) -PreviousPipelinePrNumbers ($previousPipelineOriginalPrs + $historicalPerformancePrs + $previousValidatedPerformancePrs + $previousNo3090PerformancePrs) -DilihCommits $dilihCommits -ExtraForkPrs $reviewedExtraForkPrs -ExtraForkCommits $extraForkCommits -HistoricalExtraForkCommits $historicalExtraForkCommits -PreDecember8ExtraForkCommits $preDecember8ExtraForkCommits -ApprovedPresentWait $presentWait
             $extraForkCommits = @($attempt.extra)
+            if ($attempt.prs.number -contains 763) { $prNumbers = $historicalOriginalPrs }
+            elseif ($attempt.prs.number -contains 1074) { $prNumbers = $previousPipelineOriginalPrs }
             $performancePrs = @($attempt.prs.number | Where-Object { $_ -notin $prNumbers })
+            # Preserve late application order for a historical attempt that included #3090.
+            if ($performancePrs -contains 3090) { $latestPerformancePrs = $previousReviewPerformancePrs }
             foreach ($pr in $attempt.fork_prs) { $extraForkPrs[[int]$pr.number] = $pr.commit }
             $mainCommit = $attempt.main
             $fork205Head = $attempt.fork205
@@ -1579,7 +1590,7 @@ try {
             }
             Invoke-Checked git (@('fetch', '--atomic', $repository) + $refspecs)
             $performanceInventory = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'performance-candidates.json') -Raw | ConvertFrom-Json
-            foreach ($number in $newPerformancePrs) {
+            foreach ($number in (@(1955) + $newPerformancePrs)) {
                 $candidate = @($performanceInventory.candidates | Where-Object url -ceq "https://github.com/larpcity/larp/pull/$number")
                 if ($candidate.Count -ne 1) { throw "Missing reviewed performance candidate #$number." }
                 if (@($candidate[0].revisions | Where-Object status -ceq 'INTEGRATED').Count) { continue }
@@ -1947,7 +1958,38 @@ fn submit(queue: &GuestObject, list: &GuestObject) {
             }
         }
         foreach ($prNumber in $latestPerformancePrs) {
-            if ($prNumber -in $performancePrs) { Merge-LarpPerformancePr $prNumber }
+            if ($prNumber -notin $performancePrs) { continue }
+            if ($prNumber -eq 2843 -and $performancePrs -contains 2811) {
+                $nvidiaHead = (Invoke-Checked git @('rev-parse','refs/remotes/origin/pr/2811')).Trim()
+                Invoke-Checked git @('merge-base','--is-ancestor',$nvidiaHead,'HEAD') | Out-Null
+                Assert-LarpNvidiaManifestIdentity ([IO.File]::ReadAllText((Join-Path $SourceRoot 'crates/larp-gpu/src/pipeline/manifest.rs')))
+            }
+            if ($prNumber -eq 1643) {
+                $sameFrameHead = (Invoke-Checked git @('rev-parse','refs/remotes/origin/pr/1642')).Trim()
+                Invoke-Checked git @('merge-base','--is-ancestor',$sameFrameHead,'HEAD') | Out-Null
+                $meshHead = (Invoke-Checked git @('rev-parse','refs/remotes/origin/pr/1643')).Trim()
+                Invoke-Checked git @('merge-base','--is-ancestor',$sameFrameHead,$meshHead) | Out-Null
+            }
+            Merge-LarpPerformancePr $prNumber
+            if ($prNumber -eq 2843 -and $performancePrs -contains 2811) {
+                Assert-LarpNvidiaManifestIdentity ([IO.File]::ReadAllText((Join-Path $SourceRoot 'crates/larp-gpu/src/pipeline/manifest.rs')))
+            }
+        }
+        if ($performancePrs -contains 2811 -and $performancePrs -contains 2843) {
+            Assert-LarpNvidiaManifestIdentity ([IO.File]::ReadAllText((Join-Path $SourceRoot 'crates/larp-gpu/src/pipeline/manifest.rs')))
+        }
+        # The wheelchair port belongs to the new approved stack; historical attempts remain unchanged.
+        if ($performancePrs -contains 1432 -and $performancePrs -contains 3157) {
+            Enter-LarpBuildStage 'Integrate approved GreedTV92 wheelchair input fix'
+            $wheelchairPatch = Join-Path $PSScriptRoot 'ports\GreedTV92-fd74c9f-wheelchair.patch'
+            if (Test-LarpGitApply -Arguments @('apply','--reverse','--check','--index','--',$wheelchairPatch)) {
+                Write-Host 'Wheelchair input patch already present in source.'
+            } else {
+                Invoke-Checked git @('apply','--check','--index','--',$wheelchairPatch) | Out-Host
+                Invoke-Checked git @('apply','--index','--',$wheelchairPatch) | Out-Host
+                Assert-LarpMergeResolved
+                Invoke-Checked git ($gitIdentity + @('commit','-m','Port wheelchair passenger input classification','-m','Source: GreedTV92/CNF-Mouse-Keyboard fd74c9f0f18d5c990b2b8f86d4a663f87ba72e07 (GPL-3.0-or-later).')) | Out-Host
+            }
         }
         $commit = Invoke-Checked git @('rev-parse', 'HEAD')
         $shortCommit = $commit.Substring(0, 7)

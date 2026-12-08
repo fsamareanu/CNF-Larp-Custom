@@ -101,7 +101,7 @@ For every fresh rebuild, fetch refs/heads/main directly from https://github.com/
 Maintain this integration order unless explicitly instructed to change it:
 
     1074, 1419, 1161, 1558, 1049, 666, 996, 1534, 1403, 1450,
-    1413, 1313, 1108, 763, 1552, 1308, 1012, 1013, 432, 521
+    1413, 1313, 1108, 1955, 1552, 1308, 1012, 1013, 432, 521
 
 These 20 PRs and the seven measured-performance PRs in the final section form the historical selected inventory. Keep this order for retained items. The mandatory audit controls verified retirements and partial ports. Do not drop an integration to make a build succeed.
 
@@ -123,7 +123,7 @@ After these commits, integrate RicerBoy/DropItLikeItsHot PR #205 (HDR overlay PQ
 
 On every maintenance run review the fork's current main, release and relevant feature branches for changes to the selected features, including RR, texture/culling, precompile, upload cancellation, indirect dispatch and HDR. Original commit SHAs are provenance anchors, not a policy to ignore newer fixes. Record dispositions and port applicable updates; do not import unrelated features. Automatic exhaustive fork discovery during local rebuild is still outstanding.
 
-The additional XMA audio patch 0ccc025c653b756e30a310634de50d4598c8cbe5 is explicitly excluded. Existing PR #763 audio optimization remains included. The texture/culling and precompile commits are targeted ports rather than wholesale replacement of newer upstream source. Retain source attribution and applicable licenses.
+The additional XMA audio patch 0ccc025c653b756e30a310634de50d4598c8cbe5 is explicitly excluded. Fresh attempts use #1955 as the sole canonical successor to #763/#1143. Retain #763's archive and conflict handler only for historical pinned attempts. The texture/culling and precompile commits are targeted ports rather than wholesale replacement of newer upstream source. Retain source attribution and applicable licenses.
 
 Pin and audit Lynat1k/larp@3b4136473fefc56d970925933cd05fd0143bcad8 as a separate opt-in #433 integration. The approved sample sets LARP_PRESENT_WAIT=1. Historical attempts without that pin retain their original stack.
 
@@ -188,3 +188,7 @@ Resolve PowerShell relative paths through the current PowerShell filesystem loca
 - Preserve the approved sample launcher and options, including HDR, Streamline with `LARP_SLFG_CLIP_MATRICES=1`, external MFG, 256 MB DirectStorage staging, the 16 ms pipeline wait, multi-drop off, colour-first on, XMA priority 1, a 30 FPS base cap and default streaming budget. Preserve F10 selection of DLSS/RR and frame generation. Installed options belong in the package root. Never change installed settings, NVIDIA profiles or page-file configuration without explicit authorization.
 - For current order, effective integrations, provenance and verification see [migration/README.md](migration/README.md). Historical pinned attempts keep their exact inputs. See [maintenance history and Windows procedures](migration/Maintenance-History.md) for older validation checkpoints and prior operational details.
 - The combined rebuild entry point can run installed offline precompile. Use `-SkipPrecompile` to opt out and `-PrecompileJobs N` to set 1–64 workers. Standalone deployment and rollback leave caches alone. Keep `logs/precompile.log` and report offline precompile separately. Respect explicit `LARP_PIPELINE_CACHE_DIR` and the configured per-title cache.
+
+Fresh attempts must omit #3090 per user approval (author-abandoned GPU hold batching; reported gameplay hang in a follow-up build). Preserve the archived patch and historical pinned replay; do not classify the omission as upstream parity.
+
+Fresh builds omit #1074 and #1049 by user approval; apply #1642 then its direct dependent #1643. Preserve mesh-only opt-in multi-drop and historical archives. Integrate #2811 before #2843, merge the latter onto the already-integrated HEAD and verify `pipeline/manifest.rs` retains exactly one NVIDIA translation identity hash before and after the merge and final late batch. Never resolve this shared file by blanket ours/theirs. Native validation is mandatory.

@@ -64,3 +64,17 @@ For controls backed by the shared on/off parser, `1`, `on`, `true` and `yes` tur
 | `LARP_BUFFER_AHEAD` | Off by default. `report` observes view-to-draw lead time; `1`/ `on` schedules ahead. Defaults are 32 MiB and 32 requests per frame (`LARP_BUFFER_AHEAD_FRAME_MB` and `LARP_BUFFER_AHEAD_FRAME_N`), 128 MiB idle (`LARP_BUFFER_AHEAD_IDLE_MB`) and 5 ms report lead (`LARP_BUFFER_AHEAD_LEAD_MS`). Test independently. |
 | `LARP_WC_KEEP`, `LARP_WC_KEEP_MB` | WC reuse is default enabled at 64 MiB. The configured budget is capped at 64 MiB. `0`/ `off` or a zero budget disables reuse. |
 | `LARP_MEMORY_SAVER` | Defaults to `auto` on hosts with up to 32 GiB installed RAM. `on`/`1` always uses sooner idle-copy release; `off`/`0` uses stock timeouts. No change to the existing low-RAM floor. |
+
+## Approved optional DLSS neural rendering (#3157; pending integration validation)
+
+`dlss_nr` defaults to off. `LARP_DLSS_NR` enables NR; `LARP_DLSS_NR_PATH` points to the user-supplied runtime. Both must remain runtime-only for warm pipeline identity. Tuning is through `dlss5.ini` and F10; F11 toggles only when NR is loaded. Ada/RTX 4090 uses the unofficial openNR compatibility path, not official RTX 50 NGX NR. Do not set either variable in the sample launcher or distribute a third-party DLL. Preserve RR and Streamline frame-generation settings; test the disabled path first. #1432 and #2811 require no new runtime variables.
+
+The approved GreedTV92 wheelchair port adds no setting: it retains the existing build and keyboard-driving gates and reports a tagged wheelchair driver as a passenger. Normal controls remain unchanged. Pending Windows validation.
+
+## Canonical audio replacement (#1955)
+
+Fresh attempts use #1955 only, not #763 or #1143. Default FTZ/DAZ is enabled; `LARP_DENORMALS=keep` is the upstream comparison opt-out. Existing DILIH placement/denormal policy must be reconciled on replay rather than duplicating thread wrappers. No sample or installed launcher change; validate the combined accepted values and context teardown before deployment.
+
+## Pipeline wait policy (#1642/#1643)
+
+#1074 and #1049 are omitted from fresh builds. `LARP_PIPELINE_WAIT_MS` remains unchanged (sample 16 ms). `LARP_PIPELINE_WAIT_MULTI_DROP` remains supported by #1643, default off, and only permits repeated cross-frame drops for non-lasting mesh pipelines with a positive wait budget. The sample remains `0` unless explicitly changed; `1` opts in. Non-mesh and lasting pipelines retain later-frame blocking protection. Check the installed launcher separately for obsolete #1049 controls; do not modify it automatically.
