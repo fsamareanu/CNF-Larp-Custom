@@ -5,6 +5,22 @@
 use super::bitcode::{Attr, Md, Module, Ty, V};
 use super::container::{self, Binding, Psv, SigElement};
 
+thread_local! {
+    // A direct, uncached translation of the one RR denoiser variant.
+    static RR_HISTORY: std::cell::Cell<(Option<f32>, usize)> = const { std::cell::Cell::new((None, 0)) };
+}
+
+pub(super) fn with_rr_history<R>(cap: f32, translate: impl FnOnce() -> R) -> (R, bool) {
+    struct Restore((Option<f32>, usize));
+    impl Drop for Restore {
+        fn drop(&mut self) { RR_HISTORY.set(self.0); }
+    }
+    let _restore = Restore(RR_HISTORY.replace((Some(cap), 0)));
+    let result = translate();
+    (result, RR_HISTORY.get().1 != 0)
+}
+
+
 #[cfg(test)]
 thread_local! {
     /// `(sampler, nonuniform)` of each view-heap handle made on this thread
@@ -811,8 +827,14 @@ impl Shader {
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
-        if passes != 0 {
-            self.m.optimise(passes);
+        if passes != 0 { self.m.optimise(passes); }
+        let (cap, _) = RR_HISTORY.get();
+        let adjusted = cap.map_or(0, |v| self.m.cap_rt_temporal_resolve(v));
+        if adjusted != 0 {
+            RR_HISTORY.set((cap, adjusted));
+            if passes != 0 { self.m.optimise(passes); }
+        }
+        if passes != 0 || adjusted != 0 {
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::WAVE_OPS, used.wave_ops),

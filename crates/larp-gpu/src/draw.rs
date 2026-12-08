@@ -2723,6 +2723,10 @@ impl State {
         self.targets.clear();
         let mut rtvs = std::mem::take(&mut self.scratch.rtvs);
         rtvs.clear();
+        // DLSS Ray Reconstruction's G-buffer (`crate::dlssrr::capture`): the colour
+        // formats with depth's (0: none) and the title's targets by slot.
+        let watch_gbuffer = crate::dlssrr::capture::watching();
+        let mut gbuffer = ([0u32; 9], [0usize; 8]);
         for record in &self.target_views {
             let Some(texture) = crate::resource::host_resource(record.resource) else {
                 // A typed null view (or a target without a host copy) still
@@ -2742,6 +2746,13 @@ impl State {
             self.targets.push(record.resource as usize);
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
+            if watch_gbuffer && let Some(target) = gbuffer.1.get_mut(rtvs.len()) {
+                gbuffer.0[rtvs.len()] = record.desc().map(|d| d.Format).filter(|f| f.0 != 0).unwrap_or_else(|| {
+                    // SAFETY: a live texture.
+                    unsafe { texture.GetDesc() }.Format
+                }).0 as u32;
+                *target = record.resource as usize;
+            }
             rtvs.push(host.rtv(rtvs.len() as u32, Some(texture), record.desc().as_ref()));
         }
         self.depth = 0;
@@ -2754,6 +2765,10 @@ impl State {
             crate::capture::note_target(record.resource);
             Some(host.dsv(texture, record.depth_desc().as_ref()))
         });
+        if watch_gbuffer {
+            gbuffer.0[8] = u32::from(self.depth != 0);
+            crate::dlssrr::capture::targets_bound(&gbuffer.0, &gbuffer.1, self.depth);
+        }
         self.targets_key = self.targets.iter().fold(self.depth as u64, |key, &t| key.rotate_left(17) ^ t as u64) << 2 | 2;
         // SAFETY: an open list; the views were just made.
         unsafe {
@@ -4265,6 +4280,14 @@ impl State {
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
+        }
+        match crate::dlssrr::denoise::choose(p) {
+            crate::dlssrr::denoise::Choice::Stock => {}
+            crate::dlssrr::denoise::Choice::Bypass => return,
+            crate::dlssrr::denoise::Choice::Variant(variant) => {
+                variant.bind(list);
+                self.host_pipeline = 0;
+            }
         }
         let asked = [x, y, z];
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
@@ -7018,6 +7041,33 @@ impl State {
             Prepare::Dropped => {
                 why("prepare failed");
                 return Prepare::Dropped;
+            }
+        }
+        if kind == DISPATCH
+            && crate::dlssrr::config::hit_distance_wanted()
+            && p.stages.first().is_some_and(|s| s.shader.hash == "71883e40620a567a")
+        {
+            let srv_at = |slot: usize, dwords: u64| -> Option<usize> {
+                let Root::Table(base) = *self.roots_ref(true).get(slot)? else { return None };
+                match crate::descriptor::view(base + dwords * 4)? {
+                    crate::descriptor::View::Shader(resource, _) => Some(resource),
+                    _ => None,
+                }
+            };
+            if let (Some(vectors), Some(depth), Some(hit)) =
+                (srv_at(0, 528), srv_at(0, 448), srv_at(1, 16))
+            {
+                crate::dlssrr::snapshot_hit_distance(list, vectors, depth, hit);
+            }
+        }
+        if kind == DISPATCH {
+            match crate::dlssrr::denoise::choose(p) {
+                crate::dlssrr::denoise::Choice::Stock => {}
+                crate::dlssrr::denoise::Choice::Bypass => return Prepare::MaskedOut,
+                crate::dlssrr::denoise::Choice::Variant(variant) => {
+                    variant.bind(list);
+                    self.host_pipeline = 0;
+                }
             }
         }
         #[cfg(feature = "diagnostics")]

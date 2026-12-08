@@ -39,6 +39,15 @@ pub enum Target {
     /// What answers the title's upscaler (`larp_gpu::dlss`): 0 the
     /// title's own, 1 DLSS, 2 FSR.
     Upscaler,
+    DlssSrPreset,
+    DlssRrPreset,
+    DlssRrHit,
+    DlssRrSpecMv,
+    DlssRrGuideFilter,
+    DlssRrEnvBrdf,
+    DlssRrHistory,
+    DlssRrBlur,
+    DlssRrShadow,
     /// The upscaled picture's sharpening (`larp_gpu::sharpen`): 0 off
     /// to 1.
     Sharpening,
@@ -99,6 +108,15 @@ impl Target {
             Target::Field { .. } | Target::OutputSize { .. } => None,
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
             Target::UpscalerScale => Some("performance"),
+            Target::DlssSrPreset => Some("M"),
+            Target::DlssRrPreset => Some("F"),
+            Target::DlssRrHit => Some("on"),
+            Target::DlssRrSpecMv => Some("on"),
+            Target::DlssRrGuideFilter => Some("on"),
+            Target::DlssRrEnvBrdf => Some("on"),
+            Target::DlssRrHistory => Some("100%"),
+            Target::DlssRrBlur => Some("auto"),
+            Target::DlssRrShadow => Some("on"),
             Target::Sharpening => Some("off"),
             Target::Exposure => Some("0.0 EV"),
             Target::HudPlacement => Some("centered"),
@@ -136,6 +154,15 @@ impl Target {
             Target::UpscalerScale
             | Target::Reflex
             | Target::Upscaler
+            | Target::DlssSrPreset
+            | Target::DlssRrPreset
+            | Target::DlssRrHit
+            | Target::DlssRrSpecMv
+            | Target::DlssRrGuideFilter
+            | Target::DlssRrEnvBrdf
+            | Target::DlssRrHistory
+            | Target::DlssRrBlur
+            | Target::DlssRrShadow
             | Target::Sharpening
             | Target::HudPlacement
             | Target::HudScale
@@ -379,11 +406,101 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler",
         page: Page::Picture,
         label: "Upscaler",
-        about: "What upscales the picture: NVIDIA DLSS, AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1) or DittoSR (its folder dittosr beside larp.exe, or LARP_DITTOSR_PATH), in place of the title's own, which renders at two thirds of the output size (off).",
+        about: "What upscales the picture: NVIDIA DLSS, DLSS Ray Reconstruction (dlss-rr), AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1) or DittoSR (its folder dittosr beside larp.exe, or LARP_DITTOSR_PATH), in place of the title's own, which renders at two thirds of the output size (off).",
         target: Target::Upscaler,
-        choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0), c("dittosr", 3.0)],
+        choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0), c("dittosr", 3.0), c("dlss-rr", 4.0)],
         when: When::Reset,
         env: Some("LARP_UPSCALER"),
+    },
+    Setting {
+        key: "dlss_sr_preset",
+        page: Page::Picture,
+        label: "DLSS SR preset",
+        about: "Model preset for DLSS SR (Super Resolution).",
+        target: Target::DlssSrPreset,
+        choices: &[c("ngx default", 0.0), c("A", 1.0), c("B", 2.0), c("C", 3.0), c("D", 4.0), c("E", 5.0), c("F", 6.0), c("G", 7.0), c("H", 8.0), c("I", 9.0), c("J", 10.0), c("K", 11.0), c("L", 12.0), c("M", 13.0), c("N", 14.0), c("O", 15.0)],
+        when: When::Now,
+        env: Some("LARP_DLSS_PRESET"),
+    },
+    Setting {
+        key: "dlss_rr_preset",
+        page: Page::Picture,
+        label: "DLSS RR preset",
+        about: "Model preset for DLSS RR (Ray Reconstruction).",
+        target: Target::DlssRrPreset,
+        choices: &[c("ngx default", 0.0), c("D", 4.0), c("E", 5.0), c("F", 6.0)],
+        when: When::Now,
+        env: Some("LARP_DLSS_RR_PRESET"),
+    },
+    Setting {
+        key: "dlss_rr_hit_dist",
+        page: Page::Picture,
+        label: "RR specular hit distance",
+        about: "Snapshot the reflection hit-distance buffer for Ray Reconstruction.",
+        target: Target::DlssRrHit,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: Some("LARP_DLSS_RR_HIT_DIST"),
+    },
+    Setting {
+        key: "dlss_rr_spec_mv",
+        page: Page::Picture,
+        label: "RR analytic specular motion",
+        about: "Requires specular hit-distance capture.",
+        target: Target::DlssRrSpecMv,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: Some("LARP_DLSS_RR_SPEC_MV"),
+    },
+    Setting {
+        key: "dlss_rr_depth_filter",
+        page: Page::Picture,
+        label: "RR Toksvig guide filtering",
+        about: "Stabilize normal and roughness guides with a depth-aware filter.",
+        target: Target::DlssRrGuideFilter,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: Some("LARP_DLSS_RR_GUIDE_FILTER"),
+    },
+    Setting {
+        key: "dlss_rr_env_brdf",
+        page: Page::Picture,
+        label: "RR environment BRDF",
+        about: "Apply view-dependent specular guide correction.",
+        target: Target::DlssRrEnvBrdf,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: Some("LARP_DLSS_RR_ENV_BRDF"),
+    },
+    Setting {
+        key: "dlss_rr_rt_blend",
+        page: Page::Picture,
+        label: "RR reflection history",
+        about: "Experimental. Lower values reduce the game’s reflection history. 100% keeps the original history.",
+        target: Target::DlssRrHistory,
+        choices: &[c("0%", 0.0), c("25%", 0.25), c("50%", 0.5), c("75%", 0.75), c("100%", 1.0)],
+        when: When::Now,
+        env: Some("LARP_DLSS_RR_RT_BLEND"),
+    },
+    Setting {
+        key: "dlss_rr_post_blur",
+        page: Page::Picture,
+        label: "RR reflection post-blur",
+        about: "Experimental. Default follows reflection history. On keeps the original reflection blur.",
+        target: Target::DlssRrBlur,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: Some("LARP_DLSS_RR_POST_BLUR"),
+    },
+    Setting {
+        key: "dlss_rr_shadow_denoiser",
+        page: Page::Picture,
+        label: "RR shadow denoiser",
+        about: "Experimental. Off bypasses the original shadow filter while DLSS RR is active.",
+        target: Target::DlssRrShadow,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: Some("LARP_DLSS_RR_SHADOW_DENOISER"),
     },
     Setting {
         key: "upscaler_mode",
