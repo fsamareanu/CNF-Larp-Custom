@@ -47,8 +47,9 @@ const HEADER: usize = MAGIC.len() + IDENTITY;
 const RECORD: usize = 32;
 
 /// Variables of these names change nothing a blob's name follows from:
-/// runtime knobs, UI/display/input settings, logging and this switch itself.
-const RUNTIME_ONLY: [&str; 35] = [
+/// runtime knobs, UI/display/input settings, logging, this switch itself and DLSS 5 Neural Rendering
+/// (a pass after the title's frame, on pipelines of its own, live-toggled).
+const RUNTIME_ONLY: [&str; 37] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -64,6 +65,8 @@ const RUNTIME_ONLY: [&str; 35] = [
     "LARP_TRACY_FINE",
     "LARP_TRACY_WAIT",
     "LARP_WARM_MANIFEST",
+    "LARP_DLSS_NR",
+    "LARP_DLSS_NR_PATH",
     "LARP_FRAME_RATE",
     "LARP_REFLEX",
     "LARP_REFLEX_SLEEP",
@@ -664,7 +667,8 @@ mod tests {
             "LARP_DS_TRIGGERS", "LARP_DS_HAPTICS", "LARP_DISPLAY_MODE", "LARP_STRETCH", "LARP_PERF_OVERLAY",
             "LARP_PANEL_SCALE", "LARP_MOUSE_SENS", "LARP_NO_ADVISOR", "LARP_CONTROLS", "LARP_VEHICLE_AUTO_CENTER",
             "LARP_HAPTICS_GAIN_DB", "LARP_WHEEL_SCROLL_INVERT", "LARP_AUDIO_LOCK", "LARP_XMA_PRIORITY", "larp_log", "PATH", "LARPX",
-            "LARP_SHADER_REPLACE", "VKD3D_CONFIG", "LARP_PRELOADX", "Larp_Pipeline_Blobs",
+            "LARP_SHADER_REPLACE", "VKD3D_CONFIG", "LARP_PRELOADX", "Larp_Pipeline_Blobs", "LARP_DLSS_NR",
+            "LARP_DLSS_NR_PATH",
         ];
         let env = blob_env(vars.iter().rev().map(|k| (OsString::from(k), OsString::from("v"))));
         let names: Vec<&[u8]> = env.iter().map(|(k, _)| k.as_slice()).collect();
