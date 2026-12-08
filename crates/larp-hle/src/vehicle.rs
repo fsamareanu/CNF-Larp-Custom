@@ -87,6 +87,15 @@ const ENTITY_POOL_PED: usize = 0x0abb_e7d8;
 const GLOBAL_COMP_REGISTRY: usize = 0x0abb_f3b0;
 const GLOBAL_COMP_REG_STRIDE: usize = 0x238;
 const VEH_SEAT_COMP_SLOT_OFF: usize = 0x77;
+/// Vehicle ECS tag component and manager for the hash-checked 1.0.2.1 image.
+/// Adapted from GreedTV92/CNF-Mouse-Keyboard fd74c9f (GPL-3.0-or-later).
+const VEH_COMP_STRIDE: usize = 0x0abb_dfe4;
+const VEH_COMP_MAP: usize = 0x0abb_dff0;
+const VEH_COMP_POOLS: usize = 0x0abb_e000;
+const VEH_COMP_TAGS: usize = 0x0d;
+const VEH_TAGS_BITSET_OFF: u64 = 0x680;
+const VEH_TAG_MGR: usize = 0x0856_6280;
+const VEH_TAG_WHEELCHAIR: u32 = 0xb9c8_d333;
 
 /// The image, once it is known to be build 1.0.2.1 and a feature is on (0: off).
 static BASE: AtomicUsize = AtomicUsize::new(0);
@@ -375,7 +384,11 @@ pub fn seat() -> Seat {
                 match vehicle_ped_is_in(base, player, handle) {
                     None => Seat::None,
                     Some(veh) if is_driver_of(base, veh, player) => {
-                        if is_aircraft(veh) {
+                        // Scripted wheelchair seats use the on-foot aim/fire triggers.
+                        // Passenger keeps driving remaps off and vehicle camera behavior intact.
+                        if is_wheelchair_veh(base, veh) {
+                            Seat::Passenger
+                        } else if is_aircraft(veh) {
                             Seat::AircraftPilot
                         } else {
                             Seat::Driver
@@ -631,6 +644,69 @@ unsafe fn is_driver_of(base: usize, veh: u64, player: u64) -> bool {
 
 /// # Safety
 /// `veh` may be any value.
+unsafe fn veh_has_tag(base: usize, veh_handle: u32, tag_hash: u32) -> bool {
+    if (veh_handle & 0x003e_0000) != 0x0004_0000 {
+        return false;
+    }
+    let ent_idx = (veh_handle & INVALID_HANDLE_IDX) as usize;
+    // SAFETY: the hash-checked image's ECS table and tag manager; validate
+    // pointer shapes, manager count and component bitset bounds before reads.
+    unsafe {
+        let stride = ((base + VEH_COMP_STRIDE) as *const u32).read_unaligned() as usize;
+        let map = ((base + VEH_COMP_MAP) as *const u64).read_unaligned();
+        let pools = ((base + VEH_COMP_POOLS) as *const u64).read_unaligned();
+        let Some((comp, elem_size)) =
+            ecs_slot_ptr_with_size(ent_idx, stride, map, pools, VEH_COMP_TAGS)
+        else {
+            return false;
+        };
+        let mgr = ((base + VEH_TAG_MGR) as *const u64).read_unaligned();
+        if !ptr_ok(mgr) {
+            return false;
+        }
+        let table = ((mgr + 0x10) as *const u64).read_unaligned();
+        let limit = ((mgr + 0x3c) as *const i32).read_unaligned();
+        if !ptr_ok(table) || limit <= 0 {
+            return false;
+        }
+        let count = ((table + 0x14) as *const u32).read_unaligned();
+        let hashes = ((table + 0x18) as *const u64).read_unaligned();
+        if count == 0 || count > 8192 || !ptr_ok(hashes) {
+            return false;
+        }
+        let max_bits = (limit as u32).min(4096);
+        let Some(bit) = (0..count).find(|&i| {
+            ((hashes + u64::from(i) * 4) as *const u32).read_unaligned() == tag_hash
+        }) else {
+            return false;
+        };
+        if bit >= max_bits {
+            return false;
+        }
+        let word_off = VEH_TAGS_BITSET_OFF + u64::from(bit >> 5) * 4;
+        if word_off.checked_add(4).is_none_or(|end| end > elem_size) {
+            return false;
+        }
+        let word = ((comp + word_off) as *const u32).read_unaligned();
+        (word >> (bit & 31)) & 1 != 0
+    }
+}
+
+/// # Safety
+/// `base` is the checked 1.0.2.1 image; `veh` is a checked vehicle.
+unsafe fn is_wheelchair_veh(base: usize, veh: u64) -> bool {
+    let veh = veh & !0x0f;
+    if !ptr_ok(veh) {
+        return false;
+    }
+    unsafe {
+        let veh_handle = ((veh + 0x9c) as *const u32).read_unaligned();
+        veh_has_tag(base, veh_handle, VEH_TAG_WHEELCHAIR)
+    }
+}
+
+/// # Safety
+/// `veh` is a checked vehicle.
 unsafe fn is_aircraft(veh: u64) -> bool {
     let veh = veh & !0x0f;
     if !ptr_ok(veh) {
@@ -792,6 +868,51 @@ mod tests {
             write_u64(&mut arena, CAM_CINEMATIC_ALT_DIRECTOR, 0x100);
             write_u64(&mut arena, CAM_DOMINANT_DIRECTOR, 0x100);
             assert!(!cinematic_camera_active_in(base).0);
+        }
+    }
+
+    #[test]
+    fn wheelchair_tag_matches_engine_bitset_layout_and_bounds() {
+        let mut arena = vec![0u8; VEH_COMP_POOLS + 16];
+        let base = arena.as_ptr() as usize;
+        let stride = 16usize;
+        let ent_idx = 3usize;
+        let slot = 2u16;
+        let elem_size = 0x700u64;
+        let mut comp_map = vec![0xffffu16; (ent_idx + 1) * stride];
+        comp_map[ent_idx * stride + VEH_COMP_TAGS] = slot;
+        let mut pool = vec![0u64; (usize::from(slot) + 1) * elem_size as usize / 8];
+        let mut pools = vec![0u64; stride * 2];
+        pools[VEH_COMP_TAGS * 2] = pool.as_ptr() as u64;
+        pools[VEH_COMP_TAGS * 2 + 1] = elem_size;
+        let mut hashes = vec![0x1111_1111u32; 40];
+        hashes[37] = VEH_TAG_WHEELCHAIR;
+        let mut table = vec![0u64; 8];
+        let mut mgr = vec![0u64; 10];
+        unsafe {
+            let table_bytes = std::slice::from_raw_parts_mut(table.as_mut_ptr().cast::<u8>(), 64);
+            write_u32(table_bytes, 0x14, hashes.len() as u32);
+            write_u64(table_bytes, 0x18, hashes.as_ptr() as u64);
+            let mgr_bytes = std::slice::from_raw_parts_mut(mgr.as_mut_ptr().cast::<u8>(), 80);
+            write_u64(mgr_bytes, 0x10, table.as_ptr() as u64);
+            write_u32(mgr_bytes, 0x3c, 64);
+            write_u32(&mut arena, VEH_COMP_STRIDE, stride as u32);
+            write_u64(&mut arena, VEH_COMP_MAP, comp_map.as_ptr() as u64);
+            write_u64(&mut arena, VEH_COMP_POOLS, pools.as_ptr() as u64);
+            write_u64(&mut arena, VEH_TAG_MGR, mgr.as_ptr() as u64);
+            let handle = 0x0004_0000 | ent_idx as u32;
+            assert!(!veh_has_tag(base, handle, VEH_TAG_WHEELCHAIR));
+            assert!(!veh_has_tag(base, 0x0006_0000 | ent_idx as u32, VEH_TAG_WHEELCHAIR));
+            let word = usize::from(slot) * elem_size as usize + VEH_TAGS_BITSET_OFF as usize + 4;
+            let pool_bytes = std::slice::from_raw_parts_mut(pool.as_mut_ptr().cast::<u8>(), pool.len() * 8);
+            write_u32(pool_bytes, word, 1 << 5);
+            assert!(veh_has_tag(base, handle, VEH_TAG_WHEELCHAIR));
+            write_u32(mgr_bytes, 0x3c, 37);
+            assert!(!veh_has_tag(base, handle, VEH_TAG_WHEELCHAIR));
+            write_u32(mgr_bytes, 0x3c, 64);
+            assert!(veh_has_tag(base, handle, VEH_TAG_WHEELCHAIR));
+            pools[VEH_COMP_TAGS * 2 + 1] = VEH_TAGS_BITSET_OFF + 4;
+            assert!(!veh_has_tag(base, handle, VEH_TAG_WHEELCHAIR));
         }
     }
 
