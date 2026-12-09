@@ -4272,7 +4272,7 @@ mod rr_tests {
         assert_eq!(operations.len(), 1, "only the output call may remain");
         match operations[0] {
             Op::Call(function, args) => {
-                assert_eq!(*function, sink_fn);
+                assert_eq!(V::Func(*function), sink_fn);
                 assert_eq!(args, &[center_ray]);
             }
             other => panic!("unexpected op: {other:?}"),
