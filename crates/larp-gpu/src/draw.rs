@@ -7018,7 +7018,8 @@ impl State {
                 crate::dlssrr::skip_rt_post_blur(h) || crate::dlssrr::skip_shadow_denoiser(h)
             })
         {
-            return true;
+            // The deliberate compute bypass is handled without recording a dispatch.
+            return Prepare::Ready;
         }
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {
