@@ -51,6 +51,8 @@ pub mod tableslots;
 pub mod bvh;
 pub mod dlss;
 pub mod dlssfg;
+pub mod dlssnr;
+pub mod dlssrr;
 /// The programs of the title's depth of field, listed; nothing acts on them yet.
 pub mod dof;
 pub mod mfg;
@@ -64,6 +66,8 @@ pub mod console;
 pub mod copyback;
 #[cfg(feature = "diagnostics")]
 mod constcheck;
+mod bufahead;
+mod copyslab;
 #[cfg(feature = "diagnostics")]
 pub mod passrec;
 #[cfg(feature = "diagnostics")]
@@ -86,7 +90,7 @@ mod formatviews;
 mod halves;
 pub mod hdr;
 pub(crate) mod hudless;
-mod host;
+pub mod host;
 pub mod nvapi;
 mod indirect;
 pub mod list;
@@ -100,6 +104,8 @@ mod primitive;
 pub mod query;
 pub mod queue;
 mod queues;
+mod reclaim;
+pub use reclaim::{CommitRetry, reclaim_commit, retry_commit_limit};
 pub mod reflex;
 pub mod regions;
 mod residency;
@@ -121,6 +127,8 @@ mod nullviews;
 mod skinstat;
 pub mod signature;
 pub mod texevents;
+/// The title's culling chain waits for its pipelines (`LARP_CULL_FIRST`, DILIH's port).
+mod cullfirst;
 #[cfg(feature = "diagnostics")]
 mod pickwatch;
 #[cfg(feature = "diagnostics")]
@@ -140,8 +148,9 @@ pub mod wcdemand;
 mod writers;
 
 pub use host::{
-    WindowMessageHandler, alt_enter, dispatch_presenter_message, on_alt_enter, on_every_report,
-    on_failure, on_frame_thread, on_presenter_message, on_report, set_borderless,
+    WindowMessageHandler, alt_enter, apply_host_native16, dispatch_presenter_message,
+    native16_env_override, on_alt_enter, on_background_thread, on_every_report, on_failure, on_frame_thread,
+    on_presenter_message, on_report, probe_device_native16, resolve_host_native16, set_borderless,
 };
 pub use output_mode::{set_default_present_cap, set_present_size};
 pub use hostmem::title_wc_heap;
@@ -212,4 +221,12 @@ pub use watch::{
     title_memory_view_again, title_memory_view_call, title_memory_view_cut, title_memory_view_short,
 };
 
+/// A switch that is on unless its variable is `0` (the DILIH ports' `LARP_*`
+/// switches, on by default).
+pub(crate) fn switch_on(name: &str) -> bool {
+    std::env::var(name).map_or(true, |v| v.trim() != "0")
+}
+
 pub mod hud_layout;
+#[cfg(test)]
+mod burst_bench;

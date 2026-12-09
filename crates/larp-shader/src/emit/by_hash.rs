@@ -261,6 +261,99 @@ fn idle_lds_reads_of(h: u64) -> bool {
     IDLE_LDS_READS.contains(&h)
 }
 
+/// Opaque RT reflection temporal resolve (`CS_TemporalResolve2_Opaque_FrameStatistics`)
+/// and pre-temporal spatial neighbor filters (`SpatialFilter_Std`, `SpatialFilter`).
+/// Transparent/glass passes (`34992f2b65a789a5` Alpha, `cad2edef5ecea3ba` Transmission)
+/// are intentionally left untouched because glass is not represented in the opaque G-buffer.
+const RT_OPAQUE_TEMPORAL_RESOLVE: u64 = 0x71883e40620a567a;
+const RT_OPAQUE_SPATIAL_FILTER_STD: u64 = 0x63381c3250b287fa;
+const RT_OPAQUE_SPATIAL_FILTER: u64 = 0xff6fdf23ce0b9048;
+
+/// Default temporal history cap for opaque RT reflections when `LARP_DLSS_RR=1`:
+/// `1.0` keeps the title's full virtual-hit-reprojected temporal resolver by
+/// default (paired with `DLSSD.SpecularHitDistance` in Phase 3); override with
+/// `LARP_DLSS_RR_RT_BLEND` (e.g. `0.50` for fast 2-frame blend, or `0.0` for raw 1-frame).
+const DEFAULT_RT_BLEND_CAP: f32 = 1.0;
+
+static ASKED_RT_BLEND_CAP: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(u32::MAX);
+
+/// Configures the optional opaque RT reflection temporal blend cap from
+/// `settings.ini` before shader translation (`None` = keep stock denoiser;
+/// `Some(0.0)` = true 0-history raw 1-frame input paired with `SpatialFilter`
+/// PCG neighbor-blur bypass so DLSS-RR Preset F receives uncorrelated ray samples).
+pub fn set_rt_temporal_blend_cap(cap: Option<f32>) {
+    let bits = match cap {
+        Some(c) if c.is_finite() && c < 0.999 => c.clamp(0.0, 0.99).to_bits(),
+        _ => u32::MAX,
+    };
+    ASKED_RT_BLEND_CAP.store(bits, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn dlss_rr_rt_blend_cap() -> Option<f32> {
+    if std::env::var("LARP_DLSS_RR_RAW_RT")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+    {
+        return None;
+    }
+    if let Ok(raw) = std::env::var("LARP_DLSS_RR_RT_BLEND") {
+        let rr = std::env::var("LARP_DLSS_RR")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+            || ASKED_RT_BLEND_CAP.load(std::sync::atomic::Ordering::Relaxed) != u32::MAX;
+        if rr
+            && let Ok(cap) = raw.trim().parse::<f32>()
+            && cap.is_finite()
+            && cap < 0.999
+        {
+            return Some(cap.clamp(0.0, 0.99));
+        }
+        return None;
+    }
+    let bits = ASKED_RT_BLEND_CAP.load(std::sync::atomic::Ordering::Relaxed);
+    if bits == u32::MAX {
+        let rr = std::env::var("LARP_DLSS_RR")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
+        if rr && DEFAULT_RT_BLEND_CAP < 0.999 {
+            Some(DEFAULT_RT_BLEND_CAP)
+        } else {
+            None
+        }
+    } else {
+        Some(f32::from_bits(bits))
+    }
+}
+
+pub(super) fn rt_temporal_blend_cap(c: &Container) -> Option<f32> {
+    rt_temporal_blend_cap_of(hash(c))
+}
+
+fn rt_temporal_blend_cap_of(h: u64) -> Option<f32> {
+    (h == RT_OPAQUE_TEMPORAL_RESOLVE).then(dlss_rr_rt_blend_cap).flatten()
+}
+
+pub(super) fn rt_spatial_filter_bypass(c: &Container) -> bool {
+    rt_spatial_filter_bypass_of(hash(c))
+}
+
+fn rt_spatial_filter_bypass_of(h: u64) -> bool {
+    if !matches!(h, RT_OPAQUE_SPATIAL_FILTER_STD | RT_OPAQUE_SPATIAL_FILTER) {
+        return false;
+    }
+    if std::env::var("LARP_DLSS_RR_KEEP_SPATIAL")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+    {
+        return false;
+    }
+    // Keep SpatialFilter active in `stock` and `blend` modes so quarter-rate
+    // 0.25-spp reflections start clean during movement; only bypass when
+    // explicit 0.0 raw mode is forced via `LARP_DLSS_RR_RT_BLEND=0`.
+    dlss_rr_rt_blend_cap().is_some_and(|cap| cap <= 0.0)
+}
+
 /// Programs that are one console wave per group and keep wave-uniform data in VGPRs: the
 /// lowering asks [`super::alike`] what every lane of the console wave holds alike and which
 /// blocks the wave reaches together, instead of the plainer `lower::lane_uniform` and
@@ -415,6 +508,14 @@ pub(super) fn current_lowering() -> Lowering {
 /// (d3e5b737ea7cc150), whose APPROXIMATE local-waves form also leaves early-outs out, chose
 /// another form with it and stays as it was.
 pub(super) const STRIPPED_GONE: &[u64] = include!("by_hash/stripped_gone.rs");
+
+/// Clean-up passes held to these bits for these programs (`by_hash/opt_passes.rs`).
+const OPT_PASSES: &[(u64, u32)] = include!("by_hash/opt_passes.rs");
+
+/// The clean-up passes [`OPT_PASSES`] holds the program with hash `h` to, if any.
+pub(super) fn opt_passes_of(h: u64) -> Option<u32> {
+    OPT_PASSES.iter().find(|e| e.0 == h).map(|e| e.1)
+}
 
 /// Whether the program in `c` is one of [`STRIPPED_GONE`].
 pub(super) fn stripped_gone(c: &Container) -> bool {
@@ -692,6 +793,21 @@ fn rules_digest_with_scoped(
         f.bytes(scoped_counted);
         any = true;
     }
+    // Per-program optimization restrictions (tag 9).
+    if let Some(passes) = opt_passes_of(h) {
+        push_tag!(9);
+        f.u32(passes);
+        any = true;
+    }
+    if let Some(cap) = rt_temporal_blend_cap_of(h) {
+        push_tag!(18);
+        f.u32(cap.to_bits());
+        any = true;
+    }
+    if rt_spatial_filter_bypass_of(h) {
+        push_tag!(19);
+        any = true;
+    }
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
 
@@ -751,6 +867,28 @@ impl Feed {
 mod tests {
     use super::*;
 
+    #[test]
+    fn only_reviewed_tiled_shadow_rules_overlap() {
+        // #2586 retains stripped marks as a fallback for these lane-pair shaders.
+        let reviewed = [
+            0x65de113e23fa4fdd, 0x466ec41d3f9d24c0, 0x56f3bf2d9388e5a7,
+            0x31d703207b51549a, 0x240cb516c1af0bc3, 0x1d44a723bdebbf27,
+            0xb4b0427232707598, 0xabd7a22106898c66, 0xab5455fc6abb804f,
+            0xd7db57731ada919b, 0x804b342cb4b9d1e9,
+        ];
+        for hash in reviewed {
+            assert_eq!(rule_of(hash), Some(Rule::LanePairs), "{hash:016x}");
+            assert!(stripped_gone_of(hash), "{hash:016x}");
+        }
+        for &(hash, _) in WHOLE {
+            assert_eq!(stripped_gone_of(hash), reviewed.contains(&hash), "{hash:016x}");
+        }
+        assert_eq!(rule_of(0xf0c91b4d2578f5bf), Some(Rule::WaveWide));
+        assert_eq!(rule_of(0xeb9a057a81d18c42), Some(Rule::WaveWide));
+        assert_eq!(opt_passes_of(0xf0c91b4d2578f5bf), Some(0));
+        assert_eq!(opt_passes_of(0xeb9a057a81d18c42), None);
+    }
+
     /// Each program once per table: of a hash [`TABLE`], [`WHOLE`] or [`OWN_BARRIERS`] names
     /// twice only the first entry would be read, and a list that names one twice holds a copy
     /// meant for another program. ([`CODE`] may hold several stretches of one program's code.)
@@ -758,7 +896,7 @@ mod tests {
     /// depend on the order.
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 12] = [
+        let tables: [(&str, Vec<u64>); 13] = [
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
@@ -771,6 +909,7 @@ mod tests {
             ("ORDERED_VIEWS", ORDERED_VIEWS.to_vec()),
             ("EXCHANGED_ADDS", EXCHANGED_ADDS.to_vec()),
             ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
+            ("OPT_PASSES", OPT_PASSES.iter().map(|entry| entry.0).collect()),
         ];
         for (name, table) in tables {
             let mut seen = std::collections::HashSet::new();
@@ -1072,6 +1211,7 @@ mod tests {
             .chain(ORDERED_VIEWS.iter().copied())
             .chain(EXCHANGED_ADDS.iter().copied())
             .chain(STRIPPED_GONE.iter().copied())
+            .chain(OPT_PASSES.iter().map(|e| e.0))
             .chain([0x9991e29feaa26e3e, 0x67353810417f6c19, 0x4e9b58cc637d9272])
             .chain(super::super::sites::table_hashes())
             .collect();
@@ -1094,7 +1234,10 @@ mod tests {
                     && lowering_of(h1) == lowering_of(h2)
                     && idle_lds_reads_of(h1) == idle_lds_reads_of(h2)
                     && stripped_gone_of(h1) == stripped_gone_of(h2)
-                    && site_digest(h1) == site_digest(h2);
+                    && site_digest(h1) == site_digest(h2)
+                    && opt_passes_of(h1) == opt_passes_of(h2)
+                    && rt_temporal_blend_cap_of(h1) == rt_temporal_blend_cap_of(h2)
+                    && rt_spatial_filter_bypass_of(h1) == rt_spatial_filter_bypass_of(h2);
                 assert_eq!(d1 == d2, eq_vals, "digest equality mismatch for {h1:#018x} vs {h2:#018x}");
             }
         }

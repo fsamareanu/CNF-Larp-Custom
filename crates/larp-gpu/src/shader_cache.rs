@@ -73,6 +73,11 @@ fn build() -> &'static [u8; 32] {
         // And whether the host runs waves of 32 (wave64 programs are made
         // for them then): known once the host is made, as it is now.
         hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
+        // And whether its waves are all of one size, where the conservative translation
+        // leaves the wave-size pin out (`host_shader_conservative`).
+        hash.update(&[u8::from(larp_shader::emit::pin_droppable(32)), u8::from(larp_shader::emit::pin_droppable(64))]);
+        // And whether the host supports SM 6.2 native 16-bit shader ops.
+        hash.update(&[u8::from(larp_shader::emit::host_native16())]);
         hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
         // And whether the host is NVIDIA's, whose graphics stages read user
         // data at rows the driver cannot know (`larp_shader::emit::USER_ZERO`).
@@ -107,6 +112,13 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
     translation(container, "shader-quad-mask.dxil", translate)
+}
+
+/// The conservative translation (`larp_shader::emit::translate_conservative`), for the retry
+/// after the host refused a compute program's pipeline: an entry of its own.
+pub(crate) fn host_shader_conservative(container: &[u8]) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| larp_shader::emit::translate_conservative(c).map_err(|e| e.to_string());
+    translation(container, "shader-conservative.dxil", translate)
 }
 
 fn translation(
@@ -465,6 +477,11 @@ fn page_boundary_shader_cache_replays_dispatch() {
     });
     assert_eq!(counts(), (before.0 + 1, before.1 + 1), "warm dispatch must load from disk");
     std::fs::remove_dir_all(dir).expect("remove test shader cache");
+}
+
+/// Translation cache identity for the offline precompiler.
+pub(crate) fn key_hex() -> String {
+    build().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 #[cfg(test)]

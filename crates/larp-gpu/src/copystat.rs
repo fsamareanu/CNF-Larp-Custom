@@ -680,6 +680,14 @@ fn log_memory() {
     let textures = [0, 1].map(|i| crate::resource::HOST_TEXTURES[i].load(Relaxed));
     let made: Vec<u64> = crate::host::MADE.iter().map(|m| m.load(Relaxed)).collect();
     let windows = crate::shadow::windows();
+    if tracing::enabled!(tracing::Level::DEBUG) {
+        let [(card, card_cap), (upload, upload_cap), (readback, readback_cap), (shared, shared_cap)] =
+            crate::heaps::occupancy();
+        tracing::debug!(
+            "placed heap live/capacity MiB: card {:.0}/{:.0}, upload {:.0}/{:.0}, readback {:.0}/{:.0}, shared {:.0}/{:.0}",
+            mb(card), mb(card_cap), mb(upload), mb(upload_cap), mb(readback), mb(readback_cap), mb(shared), mb(shared_cap),
+        );
+    }
     let textures_now = crate::resource::census();
     let census = textures_now.counts;
     let copies_made = crate::resource::COPIES_MADE.load(Relaxed);
@@ -712,6 +720,18 @@ fn log_memory() {
         mb(kept[1]),
         kept[2],
         mb(kept[3]),
+    );
+    let cache = crate::pipeline::translation_cache_stats();
+    tracing::debug!(
+        entries = cache.entries,
+        bytes = cache.bytes,
+        capacity_mib = cache.capacity_bytes >> 20,
+        unbounded = cache.capacity_bytes == 0,
+        hits = cache.hits,
+        misses = cache.misses,
+        evictions = cache.evictions,
+        reloads = cache.reloads,
+        "shader translation cache (capacity_mib 0/unbounded is the default; entries and bytes include leased translations, which may exceed a set budget)"
     );
     tracing::debug!(
         "memory of textures: {} title textures have no host copy yet ({:.0} MB of title memory); \

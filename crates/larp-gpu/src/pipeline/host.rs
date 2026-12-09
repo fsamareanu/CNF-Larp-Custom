@@ -15,7 +15,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::PCSTR;
 
-use super::{Shader, Translated};
+use super::{Shader, TranslationLease, Translated};
 use crate::host::host;
 
 #[cfg(test)]
@@ -162,6 +162,21 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
 }
 
 impl GraphicsState {
+    /// (#86) Whether the draws colour what a depth pass already drew: a target, not blended,
+    /// depth tested equal (or equal-or-nearer either way round) and not written. Dropped while
+    /// its pipeline is made, such an object keeps its silhouette in depth and reads black.
+    pub(crate) fn over_depth(&self) -> bool {
+        self.targets.NumRenderTargets > 0
+            && !self.blend.RenderTarget[0].BlendEnable.as_bool()
+            && self.depth_format != DXGI_FORMAT_UNKNOWN
+            && self.depth.DepthEnable.as_bool()
+            && self.depth.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ZERO
+            && matches!(
+                self.depth.DepthFunc,
+                D3D12_COMPARISON_FUNC_EQUAL | D3D12_COMPARISON_FUNC_LESS_EQUAL | D3D12_COMPARISON_FUNC_GREATER_EQUAL
+            )
+    }
+
     /// Whether a draw can set the quad sample mask with this pipeline (the
     /// title's dithered fade-in, `super::quad_pipeline`): depth-tested,
     /// depth format 20, triangles, one sample. Every quad mask variant seen
@@ -378,6 +393,10 @@ const QUADS: i32 = 32;
 /// One stage of a host pipeline and where its bindings go.
 pub(crate) struct Stage {
     pub(crate) shader: Arc<Shader>,
+    /// Its translation (or quad mask variant), leased for this host
+    /// pipeline's life: the translation cache never evicts it while this
+    /// stage lives, and a bind reads it without translating again.
+    translation: TranslationLease,
     /// The root parameter of its user data, and its size in dwords.
     pub(crate) user_data: Option<(u32, u32)>,
     /// Root parameters of its root views: (title root parameter, ours).
@@ -393,10 +412,8 @@ pub(crate) struct Stage {
     /// (`crate::shader_replace::heap_structures`): each bind keeps what the
     /// heap's structure slots show (`crate::rt::heap_structures`).
     pub(crate) heap_structures: bool,
-    /// The stage runs its program's quad mask variant (`Shader::quad_translated`).
-    pub(crate) quad: bool,
     /// What a bind reads of the stage's program ([`Plan`]).
-    pub(crate) plan: Plan,
+    pub(crate) plan: Arc<Plan>,
 }
 
 /// What a bind of a stage reads of its program alone, laid out once when
@@ -452,7 +469,7 @@ pub(crate) struct TablePlan {
 }
 
 impl Plan {
-    fn of(t: &Translated) -> Plan {
+    pub(super) fn of(t: &Translated) -> Plan {
         use larp_shader::RootType;
         use larp_shader::emit::{SLOT_MEMORY, SLOT_TABLES, USER_VIEW_BIAS, sites};
         let host = &t.host;
@@ -547,8 +564,7 @@ impl Plan {
 
 impl Stage {
     pub(crate) fn translated(&self) -> &Translated {
-        if self.quad { self.shader.quad_translated() } else { self.shader.translated() }
-            .expect("host pipelines are made from translated shaders")
+        &self.translation
     }
 }
 
@@ -628,6 +644,106 @@ fn with_rect_fallback<T>(
     }
 }
 
+/// `LARP_REFUSE_PIPELINES=<hash>[:all],...` (a test switch): the compute programs whose
+/// pipelines are taken as refused by the host, as a driver that will not take them refuses
+/// them (`E_INVALIDARG`), without asking it: the first creation alone, or (`:all`) the
+/// retry too ([`retry_conservative`]). The hash's `:all`, if the program is listed.
+fn refusal_asked(hash: &str) -> Option<bool> {
+    static LISTED: std::sync::OnceLock<Vec<(String, bool)>> = std::sync::OnceLock::new();
+    LISTED
+        .get_or_init(|| refusals(&std::env::var("LARP_REFUSE_PIPELINES").unwrap_or_default()))
+        .iter()
+        .find(|(h, _)| h == hash)
+        .map(|&(_, all)| all)
+}
+
+/// The entries of `LARP_REFUSE_PIPELINES`: 16-digit hashes, each with whether `:all` follows.
+fn refusals(value: &str) -> Vec<(String, bool)> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        .filter_map(|e| {
+            let (hash, all) = e.strip_suffix(":all").map_or((e, false), |h| (h, true));
+            let ok = hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit());
+            if !ok {
+                tracing::warn!(entry = e, "LARP_REFUSE_PIPELINES: expects 16-digit shader hashes, this one is ignored");
+            }
+            ok.then(|| (hash.to_ascii_lowercase(), all))
+        })
+        .collect()
+}
+
+/// After the host refused the pipeline of compute program `cs` (`first`): the pipeline
+/// made once more, under the same root signature, from the program's conservative
+/// translation (`larp_shader::emit::translate_conservative`: no wave-size pin where every
+/// host wave has that size), which binds what the first one does. Said loudly either way,
+/// with the program's name: a program without a host pipeline has its dispatches dropped,
+/// and what it would have written is then guarded against (`crate::indirect::guard`).
+fn retry_conservative(
+    cs: &Shader,
+    root: &ID3D12RootSignature,
+    root_blob: &[u8],
+    first: &windows::core::Error,
+) -> Option<ID3D12PipelineState> {
+    let host = host()?;
+    let name = super::make::entry_name(&cs.container).unwrap_or("?");
+    let give_up = |why: &str| {
+        tracing::error!(
+            hash = %cs.hash,
+            name,
+            first = %first,
+            "host pipeline: REFUSED, compute program left without a host pipeline: {why}; its dispatches are \
+             dropped and indirect executions are bounded from the first one on"
+        );
+        None
+    };
+    let t = cs.translated()?;
+    if t.replaced {
+        return give_up("its code is a replacement's, which has no conservative form");
+    }
+    let again = match crate::shader_cache::host_shader_conservative(&cs.container) {
+        Ok(again) => again,
+        Err(e) => return give_up(&format!("the conservative translation failed ({e})")),
+    };
+    if again.dxil == t.host.dxil {
+        return give_up("the conservative translation is the same (no wave-size pin it may leave out)");
+    }
+    if (larp_shader::emit::HostShader { dxil: t.host.dxil.clone(), ..again.clone() }) != t.host {
+        return give_up("the conservative translation binds otherwise");
+    }
+    let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        // SAFETY: a borrowed pointer the description never releases.
+        pRootSignature: unsafe { std::mem::transmute_copy(root) },
+        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: again.dxil.as_ptr().cast(), BytecodeLength: again.dxil.len() },
+        ..Default::default()
+    };
+    let blob = super::blobs::name("compute", root_blob, &[&again.dxil], "conservative");
+    let made = match refusal_asked(&cs.hash) {
+        Some(true) => Err(windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG)),
+        // SAFETY: the description points at live data; the cached blob outlives the call.
+        _ => super::blobs::pipeline(&blob, "compute", |cached| unsafe {
+            host.device.CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
+        }),
+    };
+    match made {
+        Ok(pso) => {
+            tracing::warn!(
+                hash = %cs.hash,
+                name,
+                first = %first,
+                "host pipeline: REFUSED by the host, made again from the conservative translation (no wave-size pin); \
+                 the program runs"
+            );
+            Some(pso)
+        }
+        Err(e) => {
+            host.log_messages();
+            give_up(&format!("the conservative translation was refused too ({e})"))
+        }
+    }
+}
+
 /// Logs a pipeline that gets no host pipeline, once per reason.
 fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline> {
     static SEEN: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
@@ -689,12 +805,15 @@ impl HostPipeline {
         if mesh.is_some() && !host()?.mesh_shaders() {
             return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
         }
-        fn translation(s: &Shader, quad: bool) -> Option<&Translated> {
+        fn translation(s: &Shader, quad: bool) -> Option<TranslationLease> {
             if quad { s.quad_translated() } else { s.translated() }
         }
-        for &(s, _, quad) in &stages {
-            translation(s, quad)?;
-        }
+        // Leased from here to the host object's creation, so no translation
+        // is evicted between the check and the description that uses it.
+        let translations: Vec<TranslationLease> = stages
+            .iter()
+            .map(|&(shader, _, quad)| translation(shader, quad))
+            .collect::<Option<Vec<_>>>()?;
         let host = host()?;
 
         // The root signature the translated shaders' bindings define.
@@ -706,11 +825,11 @@ impl HostPipeline {
         let mut bound = Vec::new();
         // Where the driver keeps the static samplers (`super::samplers`).
         let mut places = Vec::new();
-        for &(shader, visibility, quad) in &stages {
-            let translated = translation(shader, quad)?;
+        for (&(shader, visibility, _quad), translated) in stages.iter().zip(&translations) {
             let t = &translated.host;
             let mut stage = Stage {
                 shader: shader.clone(),
+                translation: translated.clone(),
                 user_data: None,
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
@@ -718,8 +837,7 @@ impl HostPipeline {
                 walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
                     && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
                 heap_structures: crate::shader_replace::heap_structures(&shader.hash),
-                quad,
-                plan: Plan::of(translated),
+                plan: translated.plan(),
             };
             let dwords = t.user_data_dwords();
             if dwords > 0 {
@@ -843,17 +961,18 @@ impl HostPipeline {
         // Only names the cached blobs from here on.
         root_blob.extend(places);
         let code = |i: usize| {
-            stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)).map_or(
-                D3D12_SHADER_BYTECODE::default(),
-                |t| D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: t.host.dxil.as_ptr().cast(),
-                    BytecodeLength: t.host.dxil.len(),
-                },
-            )
+            bound.get(i).map_or(D3D12_SHADER_BYTECODE::default(), |stage| {
+                let dxil = &stage.translated().host.dxil;
+                D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: dxil.as_ptr().cast(),
+                    BytecodeLength: dxil.len(),
+                }
+            })
         };
         // The same code as bytes for the pipeline's name on disk, borrowed
-        // (a stage's DXIL runs to hundreds of kilobytes).
-        let dxil = |i: usize| code_slice(stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)));
+        // (a stage's DXIL runs to hundreds of kilobytes). The leases taken
+        // above keep each translation valid here.
+        let dxil = |i: usize| code_slice(translations.get(i).map(|t| &**t));
         if compute.is_some() {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.
@@ -874,12 +993,17 @@ impl HostPipeline {
                     host.device.CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
                 },
             );
+            // `LARP_REFUSE_PIPELINES`: the refusal of a driver that will not take it, for tests.
+            let made = match refusal_asked(&shaders[0].hash) {
+                Some(_) => Err(windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG)),
+                None => made,
+            };
             let pso = match made {
                 Ok(pso) => pso,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
                     host.log_messages();
-                    return None;
+                    retry_conservative(&shaders[0], &root, &root_blob, &e)?
                 }
             };
             tracing::trace!(?shaders, "host pipeline: made");
@@ -965,9 +1089,9 @@ impl HostPipeline {
         // fall back on what `draw` does for rectangles.
         let mut rect_gs = None;
         if g.topology.0 == RECTANGLES {
-            let ps = stages.get(1).and_then(|&(s, _, quad)| translation(s, quad));
-            let vs = &stages[0].0.translated()?.host.dxil;
-            match larp_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
+            let vs = &bound[0].translated().host.dxil;
+            let ps = bound.get(1).map(|s| &s.translated().host.dxil[..]);
+            match larp_shader::emit::rect_list_gs(vs, ps) {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
             }
@@ -1269,6 +1393,23 @@ fn graphics_depth_bounds_pipeline(
             gs: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, d.GS),
         };
         stream_pipeline(device, &mut stream, name, "graphics")
+    }
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    #[test]
+    fn refusals_are_read_by_hash_with_their_retry() {
+        let listed = super::refusals(" eae3498e6553afa8, 67353810417F6C19:all,,bad,4e9b58cc637d9272:all ");
+        assert_eq!(
+            listed,
+            [
+                ("eae3498e6553afa8".to_owned(), false),
+                ("67353810417f6c19".to_owned(), true),
+                ("4e9b58cc637d9272".to_owned(), true),
+            ]
+        );
+        assert!(super::refusals("").is_empty());
     }
 }
 
@@ -1608,5 +1749,34 @@ mod quad_mask_tests {
     fn the_default_state_does_not_take_the_quad_mask() {
         // Topology undefined and no depth format: not prewarmed.
         assert!(!GraphicsState::default().takes_quad_mask());
+    }
+}
+
+#[cfg(test)]
+mod colour_first_tests {
+    use super::*;
+    /// (#86) Only an unblended colour draw that tests depth equal or nearer without writing it
+    /// colours what a depth pass drew.
+    #[test]
+    fn a_colour_pass_over_depth_is_told_apart() {
+        let mut g = GraphicsState::default();
+        g.targets.NumRenderTargets = 1;
+        g.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        g.depth_format = DXGI_FORMAT_D32_FLOAT;
+        assert!(!g.over_depth(), "writes depth");
+        g.depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        assert!(!g.over_depth(), "tests less");
+        for func in [D3D12_COMPARISON_FUNC_EQUAL, D3D12_COMPARISON_FUNC_LESS_EQUAL, D3D12_COMPARISON_FUNC_GREATER_EQUAL] {
+            g.depth.DepthFunc = func;
+            assert!(g.over_depth());
+        }
+        g.blend.RenderTarget[0].BlendEnable = true.into();
+        assert!(!g.over_depth(), "blended");
+        g.blend.RenderTarget[0].BlendEnable = false.into();
+        g.depth.DepthEnable = false.into();
+        assert!(!g.over_depth(), "no depth test");
+        g.depth.DepthEnable = true.into();
+        g.targets.NumRenderTargets = 0;
+        assert!(!g.over_depth(), "a depth pass itself");
     }
 }

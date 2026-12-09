@@ -1104,16 +1104,22 @@ pub(crate) fn tick() {
     COARSE_MS.fetch_max(now_ms(), Ordering::Relaxed);
 }
 
+/// Coarse milliseconds since the first [`now_ms`] call (falls back to [`now_ms`]
+/// before [`tick`] first moves [`COARSE_MS`]).
+pub(crate) fn coarse_ms() -> u64 {
+    match COARSE_MS.load(Ordering::Relaxed) {
+        0 => now_ms(),
+        ms => ms,
+    }
+}
+
 /// This moment, for telling later how long ago it was ([`long_ago`]): the
 /// frames begun so far (high half, `crate::frame::current`) and tenths of a
 /// second since the start, by [`COARSE_MS`] (the clock itself until that is
 /// first moved). Host copies of title memory and host textures note when
 /// they were last used with it.
 pub(crate) fn moment() -> u64 {
-    let ms = match COARSE_MS.load(Ordering::Relaxed) {
-        0 => now_ms(),
-        ms => ms,
-    };
+    let ms = coarse_ms();
     (crate::frame::current() << 32) | ((ms / 100) & 0xffff_ffff)
 }
 
@@ -1161,20 +1167,51 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
 /// shadows), scaled down
 /// when free physical RAM is low. Never returns less than 2,000 ms.
 pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
+    idle_ms_for(avail_phys, memory_saver())
+}
+
+fn idle_ms_for(avail_phys: Option<u64>, saver: bool) -> u64 {
     const GIB: u64 = 1024 * 1024 * 1024;
-    const NORMAL_MS: u64 = 10_000;
-    const MODERATE_MS: u64 = 5_000;
+    // Memory Saver lets go sooner.
+    let normal_ms: u64 = if saver { 5_000 } else { 10_000 };
+    let moderate_ms: u64 = if saver { 3_000 } else { 5_000 };
     const HIGH_MS: u64 = 2_000;
     let Some(avail) = avail_phys else {
-        return NORMAL_MS;
+        return normal_ms;
     };
     if avail < 2 * GIB {
         HIGH_MS
     } else if avail < 4 * GIB {
-        MODERATE_MS
+        moderate_ms
     } else {
-        NORMAL_MS
+        normal_ms
     }
+}
+
+/// `LARP_MEMORY_SAVER` (GIMZZY's larp fork v3.0.0, from StarRock; GPL-3.0):
+/// loose shadows let go after 5 s idle instead of 10 (3 instead of 5 with
+/// under 4 GB free). `on`/`1`: always; `auto`: with 32 GB of installed RAM
+/// or less. Auto is the default; `off` or `0` leaves original timeouts.
+fn memory_saver() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = match std::env::var("LARP_MEMORY_SAVER").unwrap_or_else(|_| "auto".into()).trim().to_ascii_lowercase().as_str() {
+            "on" | "1" => true,
+            "auto" => {
+                let mut kib = 0u64;
+                // SAFETY: the call writes one u64 to our local.
+                let told = unsafe {
+                    windows_sys::Win32::System::SystemInformation::GetPhysicallyInstalledSystemMemory(&mut kib)
+                } != 0;
+                told && kib > 0 && kib <= 32 << 20
+            }
+            _ => false,
+        };
+        if on {
+            tracing::info!("memory saver (LARP_MEMORY_SAVER): idle copies in the PC's memory let go sooner");
+        }
+        on
+    })
 }
 
 /// The least free physical RAM, in MiB, for making new host copies
@@ -1263,6 +1300,17 @@ fn should_sweep_before_submit(behind: bool, now: u64, last_swept: u64) -> bool {
     !behind || now > last_swept + SWEEP_SETTLE_MS
 }
 
+/// Whether a failed commit asked for the larger reclaimable stores to be
+/// trimmed at the next sweep (`crate::reclaim::reclaim_commit`).
+static RECLAIM_SOON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Asks the next [`sweep`] to trim host copies and upload arenas without
+/// their idle waits. Called from a failed commit's path, where their locks
+/// and COM releases are not safe to take.
+pub(crate) fn reclaim_soon() {
+    RECLAIM_SOON.store(true, Ordering::Relaxed);
+}
+
 /// Once a second, before a submission starts: lets go of what nothing
 /// names any more (copies of windows of title memory).
 fn sweep() {
@@ -1282,8 +1330,16 @@ fn sweep() {
     crate::pipeline::save_lists_soon();
     crate::shadow::let_go_idle();
     let finished = finished();
+    if RECLAIM_SOON.swap(false, Ordering::Relaxed) {
+        // A commit failed since the last sweep: let go whatever is only
+        // held by its table now, not after the usual idle waits.
+        crate::shadow::reclaim_unheld();
+        crate::shadow::reclaim_uploads(finished);
+        crate::heapfeed::reclaim_uploads(finished);
+    }
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
+    trim_card_work(now);
 }
 
 /// The number of the last submission finished (waited for, or landed).
@@ -1675,6 +1731,7 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
         std::thread::Builder::new()
             .name("larp-reaper".into())
             .spawn(move || {
+                background_thread();
                 #[cfg(windows)]
                 unsafe {
                     use windows::Win32::System::Threading::{
@@ -2168,8 +2225,34 @@ struct PresentsAhead {
 
 static PRESENTS_AHEAD: Mutex<Option<PresentsAhead>> = Mutex::new(None);
 
+/// Microseconds in the swap chain's `Present` calls since the frame-rate line last took them (the
+/// performance panel's).
+static PRESENT_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A `Present` of the swap chain made elsewhere (frame generation's own) took `call`: it is counted
+/// in the panel's present time, as those of the host's own are.
+pub(crate) fn present_took(call: std::time::Duration) {
+    if !crate::overlay::perf::on() {
+        return;
+    }
+    PRESENT_US.fetch_add(call.as_micros() as u64, Ordering::Relaxed);
+}
+
 fn presents_ahead() -> std::sync::MutexGuard<'static, Option<PresentsAhead>> {
     PRESENTS_AHEAD.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `LARP_PRESENT_WAIT=1`: wait after `present_ahead` until `FINISHED` reaches
+/// that present's submission (opt-in workaround for #433 black textures).
+fn present_wait_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_PRESENT_WAIT").ok().is_some_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("present wait: enabled via LARP_PRESENT_WAIT=1 (#433 workaround)");
+        }
+        on
+    })
 }
 
 /// A present sent ahead as submission `flown`, with `air` earlier ones not
@@ -2178,6 +2261,9 @@ fn present_ahead(flown: u64, air: u64, call: std::time::Duration) {
     let mut p = presents_ahead();
     let p = p.get_or_insert_with(PresentsAhead::default);
     let us = call.as_micros() as u64;
+    if crate::overlay::perf::on() {
+        PRESENT_US.fetch_add(us, Ordering::Relaxed);
+    }
     p.presents += 1;
     p.air = (p.air.0 + air, p.air.1.max(air));
     p.call = (p.call.0 + us, p.call.1.max(us));
@@ -2266,6 +2352,34 @@ fn card_memory_line([own, shared]: [[u64; 4]; 2]) -> String {
         shared[1] >> 20,
         shared[0] >> 20,
     )
+}
+
+/// The line after the frame line, indented as its continuation, while
+/// there is anything to say (`crate::pipeline::since_report`): the host
+/// pipelines made (loaded or compiled) and the title threads' waits for one
+/// that ended since the last line, their milliseconds and the longest; then
+/// what is under way at this line: title threads waiting for a pipeline (the
+/// title stalled on one), those of them making it themselves, the workers
+/// making one, and pipelines queued. A wait or a make that spans
+/// a line is counted when it ends and shows as under way until then. The
+/// counts are of the stretch since the last line and do not say which
+/// frame a wait made long.
+fn pipelines_line(s: crate::pipeline::SinceReport) -> Option<String> {
+    (s != crate::pipeline::SinceReport::default()).then(|| {
+        format!(
+            "  pipelines since the last line: {} made, {} waits for one ended, {:.1} ms waited, \
+             the longest {:.1} ms; under way now: {} title threads waiting, {} of them making it, \
+             {} workers making one, {} queued",
+            s.made,
+            s.waits,
+            s.waited_us as f64 / 1e3,
+            s.longest_us as f64 / 1e3,
+            s.waiting_now,
+            s.making_now,
+            s.workers_making,
+            s.queued,
+        )
+    })
 }
 
 /// The frame line's words for the card's busy share ([`card_clock_line`]).
@@ -2409,9 +2523,19 @@ pub fn on_every_report(report: fn()) {
 /// the title's threads run).
 static ON_FRAME_THREAD: OnceLock<fn()> = OnceLock::new();
 
+/// What each of the layer's non-blocking background threads (reaper, disk
+/// writers, watchers) calls first (`larp-hle`'s placement: binds it to
+/// lower-`EfficiencyClass` E-cores with EcoQoS on hybrid CPUs).
+static ON_BACKGROUND_THREAD: OnceLock<fn()> = OnceLock::new();
+
 /// Sets what each of the layer's frame threads calls first.
 pub fn on_frame_thread(start: fn()) {
     let _ = ON_FRAME_THREAD.set(start);
+}
+
+/// Sets what each of the layer's background threads calls first.
+pub fn on_background_thread(start: fn()) {
+    let _ = ON_BACKGROUND_THREAD.set(start);
 }
 
 /// Called first by each of the layer's frame threads: the relay, its
@@ -2421,6 +2545,15 @@ pub fn on_frame_thread(start: fn()) {
 /// it.
 pub(crate) fn frame_thread() {
     if let Some(start) = ON_FRAME_THREAD.get() {
+        start();
+    }
+}
+
+/// Called first by non-blocking background threads (COM reaper, pipeline blob
+/// disk writer, progress/watchdog helpers) so hybrid CPUs can isolate them
+/// to efficiency cores with EcoQoS.
+pub(crate) fn background_thread() {
+    if let Some(start) = ON_BACKGROUND_THREAD.get() {
         start();
     }
 }
@@ -3082,6 +3215,62 @@ fn headless_adapters_are_named_by_their_description() {
     assert_ne!(identity.adapter, other_identity.adapter);
 }
 
+/// Reads `LARP_HOST_NATIVE16` from the environment (`None` when unset).
+pub fn native16_env_override() -> Option<bool> {
+    std::env::var_os("LARP_HOST_NATIVE16").map(|_| larp_core::switch::on("LARP_HOST_NATIVE16"))
+}
+
+/// Resolves whether SM 6.2 native 16-bit shader ops are enabled from an
+/// optional host `OPTIONS4` probe and optional `LARP_HOST_NATIVE16` override,
+/// returning `(enabled, ignored_force_on)`.
+///
+/// A positive device probe enables native 16-bit shader ops unless
+/// `LARP_HOST_NATIVE16=0`. `LARP_HOST_NATIVE16=1` also enables them when a
+/// host device reports `Native16BitShaderOpsSupported = true` (or in offline
+/// translation where `probed == None`), and is rejected with
+/// `ignored_force_on = true` when a probed host reports `Some(false)`.
+pub fn resolve_host_native16(probed: Option<bool>, env_override: Option<bool>) -> (bool, bool) {
+    match (probed, env_override) {
+        (Some(true), None | Some(true)) => (true, false),
+        (Some(false), Some(true)) => (false, true),
+        (None, Some(true)) => (true, false),
+        _ => (false, false),
+    }
+}
+
+/// Resolves and records the opt-in host native 16-bit shader ops setting in
+/// `larp_shader::emit`, logging when `LARP_HOST_NATIVE16=1` enables SM 6.2
+/// native 16-bit ops on a supported host or is ignored on an unsupported host.
+pub fn apply_host_native16(probed: Option<bool>, env_override: Option<bool>) -> (bool, bool) {
+    let (enabled, ignored_force_on) = resolve_host_native16(probed, env_override);
+    if ignored_force_on {
+        tracing::warn!(
+            "LARP_HOST_NATIVE16=1 ignored: host device does not support Native16BitShaderOpsSupported; keeping non-native 16-bit fallback (force-on is offline translation only)"
+        );
+    } else if probed == Some(true) && enabled {
+        tracing::info!("LARP_HOST_NATIVE16=1: enabling opt-in SM 6.2 native 16-bit shader ops");
+    }
+    larp_shader::emit::set_host_native16(enabled);
+    (enabled, ignored_force_on)
+}
+
+/// Queries `D3D12_FEATURE_D3D12_OPTIONS4` on `device` for
+/// `Native16BitShaderOpsSupported`.
+pub fn probe_device_native16(device: &ID3D12Device) -> bool {
+    let mut o4 = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
+    // SAFETY: `o4` is a valid `OPTIONS4` output buffer of `size_of_val(&o4)` bytes.
+    unsafe {
+        device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS4,
+                (&raw mut o4).cast(),
+                size_of_val(&o4) as u32,
+            )
+            .is_ok()
+            && o4.Native16BitShaderOpsSupported.as_bool()
+    }
+}
+
 fn create() -> windows::core::Result<Host> {
     // Before the device: vkd3d-proton reads its options when it is made.
     crate::pipeline::prepare_host();
@@ -3178,8 +3367,16 @@ fn create() -> windows::core::Result<Host> {
             .is_ok()
         {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host device: wave lanes");
+            larp_shader::emit::set_host_min_wave(o1.WaveLaneCountMin);
             larp_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
         }
+        let probed = probe_device_native16(&device);
+        let (native_16bit, _) = apply_host_native16(Some(probed), native16_env_override());
+        tracing::info!(
+            probed,
+            native_16bit,
+            "host device: native 16-bit shader ops"
+        );
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
@@ -4344,6 +4541,8 @@ struct CardWork {
     differs: (ID3D12Resource, usize, u64),
     /// Where the pieces that differ are fetched to: PC memory, mapped.
     fetched: Option<(ID3D12Resource, usize, u64)>,
+    /// Last timestamp (ms) when `fetched` was allocated or used.
+    fetched_used_ms: u64,
     /// The dwords of `differs` taken by plans whose results were not read
     /// yet.
     taken: u32,
@@ -4384,6 +4583,115 @@ struct CardInflight {
 unsafe impl Send for CardWork {}
 
 static CARD_WORK: Mutex<Option<CardWork>> = Mutex::new(None);
+
+fn card_work_fetched_idle(used_ms: u64, now: u64, idle_ms: u64) -> bool {
+    now.saturating_sub(used_ms) >= idle_ms
+}
+
+/// The plan/fence state [`trim_card_work`] checks before it may drop
+/// `CardWork::fetched`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CardWorkOutstanding {
+    /// `CardWork::taken`: dwords of `differs` reserved by plans whose
+    /// results were not read yet.
+    taken: u32,
+    /// `CardWork::out`: plans made and not done with (`Host::card_done`).
+    out: u32,
+    /// With the fetch inside flights: fetches the old way whose flights
+    /// have not all landed yet (`CardInflight::brought` not empty).
+    inflight_pending: bool,
+}
+
+impl CardWorkOutstanding {
+    fn of(work: &CardWork) -> Self {
+        Self {
+            taken: work.taken,
+            out: work.out,
+            inflight_pending: work.inflight.as_ref().is_some_and(|i| !i.brought.is_empty()),
+        }
+    }
+
+    fn idle(self) -> bool {
+        self.taken == 0 && self.out == 0 && !self.inflight_pending
+    }
+}
+
+/// Whether `CardWork::fetched` may be dropped: idle for `idle_ms` *and* no
+/// plan, result or flight outstanding. An old timestamp alone does not
+/// prove the readback is unreferenced (a plan may stay out longer than the
+/// idle window).
+fn card_work_fetched_trimmable(used_ms: u64, now: u64, idle_ms: u64, outstanding: CardWorkOutstanding) -> bool {
+    outstanding.idle() && card_work_fetched_idle(used_ms, now, idle_ms)
+}
+
+/// Drops `work.fetched` if it has been idle for several seconds and nothing
+/// is outstanding, freeing the readback staging allocation between bursts.
+///
+/// Fence invariant: `fetched` is only written by `Host::card_back`, which
+/// records the copy into it, signals the graphics fence and waits for that
+/// value *before* releasing the `CARD_WORK` lock, so once the lock is held
+/// here no copy into `fetched` is pending on the card. `out == 0` (every
+/// plan reached `Host::card_done`, i.e. its submission ran and its results
+/// were read), `taken == 0` (no reserved result dwords) and no flight with
+/// an old-way fetch still to land are additionally required, so no plan that
+/// could still call `card_back` (and expect the buffer) is in the air.
+fn trim_card_work(now: u64) {
+    const FETCHED_IDLE_MS: u64 = 5_000;
+    let idle_ms = ram_idle_ms(available_physical_ram()).min(FETCHED_IDLE_MS);
+    let dropped = {
+        let mut guard = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(work) = guard.as_mut() else {
+            return;
+        };
+        if work.fetched.is_some()
+            && card_work_fetched_trimmable(work.fetched_used_ms, now, idle_ms, CardWorkOutstanding::of(work))
+        {
+            work.fetched.take()
+        } else {
+            None
+        }
+    };
+    drop(dropped);
+}
+
+#[cfg(test)]
+mod card_work_tests {
+    use super::*;
+
+    #[test]
+    fn card_work_idle_check_respects_saturating_elapsed_window() {
+        assert!(!card_work_fetched_idle(1000, 1000, 5000));
+        assert!(!card_work_fetched_idle(1000, 5999, 5000));
+        assert!(card_work_fetched_idle(1000, 6000, 5000));
+        assert!(!card_work_fetched_idle(5000, 4000, 5000));
+    }
+
+    #[test]
+    fn card_work_trims_only_when_idle_and_nothing_outstanding() {
+        let none = CardWorkOutstanding::default();
+        assert!(card_work_fetched_trimmable(1000, 60_000, 5000, none));
+        assert!(!card_work_fetched_trimmable(1000, 2000, 5000, none));
+    }
+
+    #[test]
+    fn card_work_old_timestamp_with_outstanding_plan_keeps_fetched() {
+        // A timestamp far past the idle window must not trim while a plan
+        // is still out, its result dwords are reserved, or a flight with an
+        // old-way fetch has yet to land.
+        let old = (1000, 1_000_000, 5000);
+        for outstanding in [
+            CardWorkOutstanding { out: 1, ..Default::default() },
+            CardWorkOutstanding { taken: 64, ..Default::default() },
+            CardWorkOutstanding { inflight_pending: true, ..Default::default() },
+            CardWorkOutstanding { taken: 64, out: 2, inflight_pending: true },
+        ] {
+            assert!(
+                !card_work_fetched_trimmable(old.0, old.1, old.2, outstanding),
+                "fetched trimmed with {outstanding:?}"
+            );
+        }
+    }
+}
 
 pub(crate) fn root_param_constants(
     shader_register: u32,
@@ -8678,6 +8986,10 @@ impl Host {
         for handle in drained.mirrors {
             crate::descriptor::mirror_now(handle);
         }
+        // (`LARP_FILLED_LEVELS`) Slots whose texture's first level with bytes changed.
+        for handle in drained.remakes {
+            crate::descriptor::remake(handle, crate::descriptor::host::By::Drain);
+        }
     }
 
     /// [`Host::texture_send`]'s part for the mip handles (`crate::mips`):
@@ -9015,6 +9327,7 @@ impl Host {
                 pso,
                 differs: (differs, data as usize, RESULTS),
                 fetched: None,
+                fetched_used_ms: 0,
                 taken: 0,
                 out: 0,
                 inflight: if inflight_fetch() { self.make_card_inflight(RESULTS) } else { None },
@@ -10125,6 +10438,7 @@ impl Host {
                 work.fetched =
                     self.shared_buffer(Pool::ReadBack, size).map(|(buffer, data)| (buffer, data as usize, size));
             }
+            work.fetched_used_ms = coarse_ms();
             let Some((fetched, data, _)) = &work.fetched else {
                 fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes)"));
             };
@@ -10767,6 +11081,11 @@ impl Host {
         }
         self.card_sent(crate::queues::GRAPHICS);
         Ok(())
+    }
+
+    pub(crate) fn graphics_timestamp_frequency(&self) -> Option<u64> {
+        // SAFETY: plain query on our live direct graphics queue.
+        unsafe { self.queues[crate::queues::GRAPHICS].GetTimestampFrequency() }.ok()
     }
 
     /// Sends `list`, a closed list of ours (the present's copy), as a
@@ -14561,6 +14880,8 @@ struct Presenter {
     /// present in the air, and the submission it last flew as (it is used
     /// again once that one has finished).
     ahead: Vec<(HostList, u64)>,
+    /// Standalone DLSS 5 features/surfaces kept alive until `FINISHED` passes their flight.
+    retiring_nr: Vec<(u64, Box<dyn std::any::Any + Send>)>,
     hwnd: HWND,
     meter: Meter,
 }
@@ -14797,6 +15118,7 @@ impl Meter {
         self.plots.frame();
         crate::overlay::perf::frame();
         crate::cardzones::frame();
+        crate::copyslab::frame();
         let elapsed = now.saturating_duration_since(self.since);
         if elapsed < std::time::Duration::from_secs(1) {
             return;
@@ -14910,6 +15232,15 @@ impl Meter {
             busy,
         );
         crate::overlay::perf::second(busy, copy_mb);
+        crate::overlay::perf::dropped(dropped);
+        crate::overlay::perf::times(
+            cpu,
+            gpu,
+            copy_ms,
+            back_ms,
+            crate::reflex::take_slept_us() as f64 / 1000.0 / frames,
+            PRESENT_US.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames,
+        );
         crate::hostmem::second();
         crate::heapfeed::line(frames);
         copy_line(frames);
@@ -15098,7 +15429,12 @@ impl Meter {
                 tracing::info!("{}", card_memory_line(groups));
             }
             crate::reflex::line();
+            if let Some(line) = pipelines_line(crate::pipeline::since_report()) {
+                tracing::info!("{line}");
+            }
             crate::cardzones::report();
+            crate::copyslab::report();
+            crate::heaps::ahead_report();
             crate::shadow::memory_line();
             crate::descriptor::fill_line();
             if let Some(report) = ON_EVERY_REPORT.get() {
@@ -15472,7 +15808,9 @@ mod meter_tests {
     /// Held by a test for as long as it drives a Meter or changes what one
     /// reads: a Meter takes process-wide counters, so two driven at once
     /// under the parallel runner take each other's counts. No test outside
-    /// this module may drive one or bump the counters these tests read.
+    /// this module may drive one or bump the counters these tests read; the
+    /// pipeline waits' counters are bumped by tests in `pipeline::make` too,
+    /// so the tests that read those take `make_testing::counted_waits` as well.
     ///
     /// The host is made before it returns (`host()`, once per process): a
     /// Meter's report asks for it, and the first ask logs on the asking
@@ -15722,6 +16060,161 @@ mod meter_tests {
             "  card memory, the system's count: the card's own in use 9012 MB of a budget of 10300 MB, the PC's \
              shared with the card in use 312 MB of 15000 MB"
         );
+    }
+
+    #[test]
+    fn the_pipelines_line_says_makes_and_waits_only_while_there_are_any() {
+        use crate::pipeline::SinceReport;
+        assert_eq!(pipelines_line(SinceReport::default()), None);
+        let ended = SinceReport {
+            made: 99,
+            waits: 107,
+            waited_us: 19_267_000,
+            longest_us: 2_437_000,
+            ..SinceReport::default()
+        };
+        assert_eq!(
+            pipelines_line(ended).as_deref(),
+            Some(
+                "  pipelines since the last line: 99 made, 107 waits for one ended, 19267.0 ms waited, \
+                 the longest 2437.0 ms; under way now: 0 title threads waiting, \
+                 0 of them making it, 0 workers making one, 0 queued"
+            )
+        );
+    }
+
+    #[test]
+    fn a_report_between_any_two_steps_of_two_waits_takes_each_wait_whole() {
+        use crate::pipeline::make_testing::{wait_begins, wait_ends};
+        let _serial = serial();
+        let _waits = crate::pipeline::make_testing::counted_waits();
+        // Two title threads' waits: both begin, then one ends after 6 s and
+        // the other after 5.5 s. Each step is one under the waits' lock, so
+        // a report falls between two steps; at each place it can fall, the
+        // first report has each wait under way or ended with its whole time,
+        // and the next report has the rest: (waiting now, waits ended, us
+        // waited, the longest).
+        let steps = [None, None, Some(6_000_000), Some(5_500_000)];
+        let both = (0, 2, 11_500_000, 6_000_000);
+        let expected = [
+            ((0, 0, 0, 0), both),
+            ((1, 0, 0, 0), both),
+            ((2, 0, 0, 0), both),
+            ((1, 1, 6_000_000, 6_000_000), (0, 1, 5_500_000, 5_500_000)),
+            (both, (0, 0, 0, 0)),
+        ];
+        let step = |s: &Option<u64>| match *s {
+            None => wait_begins(),
+            Some(us) => wait_ends(us),
+        };
+        let said =
+            |r: crate::pipeline::SinceReport| (r.waiting_now, r.waits, r.waited_us, r.longest_us);
+        for (at, (first, next)) in expected.into_iter().enumerate() {
+            crate::pipeline::since_report();
+            steps[..at].iter().for_each(step);
+            let first_said = said(crate::pipeline::since_report());
+            steps[at..].iter().for_each(step);
+            let next_said = said(crate::pipeline::since_report());
+            assert_eq!((first_said, next_said), (first, next), "a report after {at} steps");
+        }
+    }
+
+    #[test]
+    fn two_title_threads_waiting_for_one_pipeline_are_two_waits() {
+        use crate::pipeline::make_testing::threads_wait_for_one_pipeline;
+        use crate::pipeline::since_report;
+        let _serial = serial();
+        let _waits = crate::pipeline::make_testing::counted_waits();
+        since_report();
+        let meanwhile = threads_wait_for_one_pipeline(2, since_report);
+        assert_eq!((meanwhile.waiting_now, meanwhile.waits, meanwhile.waited_us), (2, 0, 0));
+        let after = since_report();
+        assert_eq!((after.waiting_now, after.waits), (0, 2), "{after:?}");
+        assert!(
+            after.longest_us <= after.waited_us && after.waited_us <= 2 * after.longest_us,
+            "{after:?}"
+        );
+    }
+
+    #[test]
+    fn a_wait_within_a_frames_budget_is_a_wait_too() {
+        use crate::pipeline::make_testing::budgeted_wait_for_one_never_made;
+        use crate::pipeline::since_report;
+        let _serial = serial();
+        let _waits = crate::pipeline::make_testing::counted_waits();
+        since_report();
+        budgeted_wait_for_one_never_made(std::time::Duration::from_millis(3));
+        let r = since_report();
+        assert_eq!((r.waiting_now, r.making_now, r.waits), (0, 0, 1), "{r:?}");
+        assert!(r.waited_us >= 3_000 && r.longest_us == r.waited_us, "{r:?}");
+    }
+
+    #[test]
+    fn reports_beside_waits_ending_on_other_threads_take_each_wait_whole() {
+        use crate::pipeline::make_testing::{wait_begins, wait_ends};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        const THREADS: u64 = 4;
+        const EACH: u64 = 20_000;
+        const US: u64 = 1_000;
+        let _serial = serial();
+        let _waits = crate::pipeline::make_testing::counted_waits();
+        crate::pipeline::since_report();
+        let finished = AtomicU64::new(0);
+        let (mut reports, mut ended) = (0u64, 0u64);
+        let mut check = |r: crate::pipeline::SinceReport| {
+            assert_eq!(r.waited_us, r.waits * US, "{r:?}");
+            assert_eq!(r.longest_us, if r.waits == 0 { 0 } else { US }, "{r:?}");
+            assert!(r.waiting_now <= THREADS, "{r:?}");
+            reports += 1;
+            ended += r.waits;
+            r
+        };
+        std::thread::scope(|s| {
+            for _ in 0..THREADS {
+                s.spawn(|| {
+                    for _ in 0..EACH {
+                        wait_begins();
+                        wait_ends(US);
+                    }
+                    finished.fetch_add(1, Ordering::Relaxed);
+                });
+            }
+            while finished.load(Ordering::Relaxed) < THREADS {
+                check(crate::pipeline::since_report());
+            }
+        });
+        let last = check(crate::pipeline::since_report());
+        assert_eq!(last.waiting_now, 0);
+        assert_eq!(ended, THREADS * EACH, "over {reports} reports");
+    }
+
+    #[test]
+    fn the_pipelines_line_says_a_wait_under_way_before_any_ends() {
+        use crate::pipeline::SinceReport;
+        // A compile longer than the stretch between two lines: nothing made
+        // and no wait ended yet, one title thread waiting for it and one
+        // making it, three more queued.
+        let under_way = SinceReport {
+            waiting_now: 1,
+            making_now: 1,
+            queued: 3,
+            ..SinceReport::default()
+        };
+        assert_eq!(
+            pipelines_line(under_way).as_deref(),
+            Some(
+                "  pipelines since the last line: 0 made, 0 waits for one ended, 0.0 ms waited, \
+                 the longest 0.0 ms; under way now: 1 title threads waiting, 1 of them making it, \
+                 0 workers making one, 3 queued"
+            )
+        );
+        // Only the workers busy with the queued ones, no title thread
+        // waiting: said too, the compiling apart from the waiting.
+        let queued = SinceReport { workers_making: 8, queued: 40, ..SinceReport::default() };
+        assert!(pipelines_line(queued).is_some_and(|l| l.ends_with(
+            "under way now: 0 title threads waiting, 0 of them making it, \
+             8 workers making one, 40 queued"
+        )));
     }
 
     #[test]
@@ -17187,6 +17680,8 @@ impl Host {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
+            crate::dlssnr::before_resize();
+            p.retiring_nr.clear();
             crate::slfg::resizing();
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
@@ -17220,15 +17715,36 @@ impl Host {
         // generates before it, unless the frame is read back at once.
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
+        // The frame's colour without the interface (`crate::hudless`), consumed
+        // once per present so both DLSS-G and standalone DLSS 5 can use it.
+        let hudless = crate::hudless::presented(&shown.texture);
         // Streamline's frame generation (`crate::slfg`): the swap chain is
         // its own and generates at our present; larp's own stays out.
         let streamline = crate::slfg::live();
         if !streamline
-            && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
+            && crate::dlssfg::present(
+                self,
+                &p.swap_chain,
+                shown,
+                &laid,
+                [own.0, own.1],
+                [width, height],
+                format,
+                read_now,
+                hudless.clone(),
+            )
         {
             p.meter.frame(p.hwnd);
             return Some(false);
         }
+        // DLSS 5 Neural Rendering applies to the frame's colour here whether or
+        // not frame generation is live: with it off larp presents the frame
+        // itself, with Streamline on the enhanced colour is the back buffer
+        // Streamline generates its frames from. Streamline takes the submitted
+        // inputs at `before_present`, so when it is live NR peeks them (a clone
+        // that shares the depth and motion-vector textures) instead of taking.
+        let nr_wanted = !read_now && crate::dlssnr::active();
+        let nr_inputs = if nr_wanted { crate::dlssfg::submitted_inputs_for_nr(streamline) } else { None };
         // SAFETY: our swap chain, list and a live source texture.
         unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();
@@ -17239,8 +17755,9 @@ impl Host {
             // read back at once (a saved or listed frame): then a list of
             // its own, one whose last flight has finished or a new one.
             let mut air = 0;
+            let finished = FINISHED.load(Ordering::Acquire);
+            p.retiring_nr.retain(|(flown, _)| *flown > finished);
             let slot = if late() && !read_now {
-                let finished = FINISHED.load(Ordering::Acquire);
                 air = p.ahead.iter().filter(|(_, flown)| *flown > finished).count() as u64;
                 p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
                     let list = self.new_list().ok()?;
@@ -17260,7 +17777,11 @@ impl Host {
             // Its card time under its own name; it goes with the
             // submission made of it below (`crate::cardzones::layer`).
             crate::cardzones::layer(list, false, "layer: the present's copy");
-            let reads = if whole { crate::barriers::ACCESS_COPY_SOURCE } else { crate::barriers::ACCESS_SHADER_RESOURCE };
+            let reads = if whole && !nr_wanted {
+                crate::barriers::ACCESS_COPY_SOURCE
+            } else {
+                crate::barriers::ACCESS_SHADER_RESOURCE
+            };
             let (mut read, mut unread) = crate::barriers::bracket(shown, reads);
             for plane in &over {
                 let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_SHADER_RESOURCE);
@@ -17268,6 +17789,48 @@ impl Host {
                 unread.extend(from);
             }
             crate::barriers::record_textures(list, &read);
+            let mut nr_source: Option<ID3D12Resource> = None;
+            let mut nr_keep: Option<Box<dyn std::any::Any + Send>> = None;
+            if nr_wanted {
+                let guides = nr_inputs.as_ref().map(|inp| crate::dlssnr::Guides {
+                    depth: &inp.copies.depth,
+                    vectors: &inp.copies.vectors,
+                    render: inp.render,
+                    vectors_size: inp.vectors_size,
+                    vectors_scale: inp.vectors_scale,
+                    depth_inverted: inp.depth_inverted,
+                    reset: inp.reset,
+                });
+                let nr_hudless = if over.is_empty() { hudless.as_ref() } else { None };
+                if let Some(h) = nr_hudless {
+                    list.ResourceBarrier(&[transition(
+                        h,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    )]);
+                }
+                let (bare_in, with_hud_in) = match nr_hudless {
+                    Some(h) => (h, Some(texture)),
+                    None => (texture, None),
+                };
+                if let Some(applied) =
+                    crate::dlssnr::apply(self, list, [own.0, own.1], format, bare_in, with_hud_in, guides.as_ref())
+                {
+                    nr_source = Some(applied.with_hud.unwrap_or(applied.bare));
+                    nr_keep = Some(Box::new((
+                        applied.keep_alive,
+                        nr_inputs.as_ref().map(|i| i.copies.clone()),
+                        hudless.clone(),
+                    )));
+                }
+                if let Some(h) = nr_hudless {
+                    list.ResourceBarrier(&[transition(
+                        h,
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    )]);
+                }
+            }
             // The picture: the first plane, then the others over it. With
             // planes drawn, a saved frame is read from the picture.
             let drawn = !whole || !over.is_empty();
@@ -17278,12 +17841,27 @@ impl Host {
             };
             if whole {
                 to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
-                list.CopyResource(&back, texture);
+                if let Some(ref src) = nr_source {
+                    list.ResourceBarrier(&[transition(
+                        src,
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    )]);
+                    list.CopyResource(&back, src);
+                    list.ResourceBarrier(&[transition(
+                        src,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    )]);
+                } else {
+                    list.CopyResource(&back, texture);
+                }
             }
             if drawn {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 if !whole {
-                    crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
+                    let src = nr_source.as_ref().unwrap_or(texture);
+                    crate::planes::record(self, list, &back, [width, height], format, src, format, false);
                 }
                 for plane in &over {
                     crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
@@ -17338,6 +17916,11 @@ impl Host {
                 // Until the list that copies from it has run.
                 retire(panel);
             }
+            if let Some(keep) = nr_keep
+                && flown != 0
+            {
+                p.retiring_nr.push((flown, keep));
+            }
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
@@ -17353,6 +17936,9 @@ impl Host {
                 }
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());
+                    if present_wait_enabled() {
+                        relay_wait(WHY_MOST, |_| FINISHED.load(Ordering::Acquire) >= flown);
+                    }
                 }
             }
             p.meter.frame(p.hwnd);
@@ -17523,6 +18109,7 @@ impl Host {
                 format,
                 copy,
                 ahead: Vec::new(),
+                retiring_nr: Vec::new(),
                 hwnd,
                 meter: Meter::new(),
             })
@@ -17729,6 +18316,14 @@ impl Host {
             .as_ref()
             .and_then(|a| unsafe { a.GetDesc1() }.ok())
             .is_some_and(|d| d.VendorId == 0x1002)
+    }
+
+    /// The host GPU adapter's name and its own memory in bytes (the large
+    /// performance panel).
+    pub(crate) fn adapter_name(&self) -> Option<(String, u64)> {
+        let d = self.adapter.as_ref().and_then(|a| unsafe { a.GetDesc1() }.ok())?;
+        let end = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
+        Some((String::from_utf16_lossy(&d.Description[..end]), d.DedicatedVideoMemory as u64))
     }
 
     /// Whether the host GPU adapter is a discrete NVIDIA GPU (`VendorId == 0x10de`).
@@ -19618,5 +20213,123 @@ mod fault_address_tests {
         assert!(fault_in(raw, source).ends_with("below its source)"));
         let va = sign_extended_fault(raw).unwrap_or(raw);
         assert_eq!(fault_in(va, source), " (fault at source +0x40000)");
+    }
+}
+
+#[cfg(test)]
+mod native16_tests {
+    use std::ffi::OsString;
+    use std::sync::{Mutex, MutexGuard};
+
+    use super::{apply_host_native16, native16_env_override, resolve_host_native16};
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct Native16EnvGuard {
+        _lock: MutexGuard<'static, ()>,
+        prev_env: Option<OsString>,
+        prev_native16: bool,
+    }
+
+    impl Native16EnvGuard {
+        fn lock() -> Self {
+            let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let prev_env = std::env::var_os("LARP_HOST_NATIVE16");
+            let prev_native16 = larp_shader::emit::host_native16();
+            Self {
+                _lock: lock,
+                prev_env,
+                prev_native16,
+            }
+        }
+    }
+
+    impl Drop for Native16EnvGuard {
+        fn drop(&mut self) {
+            match &self.prev_env {
+                // SAFETY: serialized by `ENV_LOCK` across env-mutating tests in this binary.
+                Some(val) => unsafe { std::env::set_var("LARP_HOST_NATIVE16", val) },
+                // SAFETY: serialized by `ENV_LOCK` across env-mutating tests in this binary.
+                None => unsafe { std::env::remove_var("LARP_HOST_NATIVE16") },
+            }
+            larp_shader::emit::set_host_native16(self.prev_native16);
+        }
+    }
+
+    #[test]
+    fn resolve_host_native16_covers_all_arms() {
+        assert_eq!(resolve_host_native16(Some(true), None), (true, false));
+        assert_eq!(resolve_host_native16(Some(true), Some(false)), (false, false));
+        assert_eq!(resolve_host_native16(Some(true), Some(true)), (true, false));
+        assert_eq!(resolve_host_native16(Some(false), None), (false, false));
+        assert_eq!(resolve_host_native16(Some(false), Some(false)), (false, false));
+        assert_eq!(resolve_host_native16(Some(false), Some(true)), (false, true));
+        assert_eq!(resolve_host_native16(None, None), (false, false));
+        assert_eq!(resolve_host_native16(None, Some(false)), (false, false));
+        assert_eq!(resolve_host_native16(None, Some(true)), (true, false));
+    }
+
+    #[test]
+    fn apply_host_native16_defaults_to_probe_and_never_overrides_negative_probe() {
+        let _guard = Native16EnvGuard::lock();
+
+        // Unset on a probed-supported host enables native FP16.
+        larp_shader::emit::set_host_native16(true);
+        // SAFETY: serialized by `ENV_LOCK`.
+        unsafe { std::env::remove_var("LARP_HOST_NATIVE16") };
+        assert_eq!(native16_env_override(), None);
+        assert_eq!(
+            apply_host_native16(Some(true), native16_env_override()),
+            (true, false)
+        );
+        assert!(larp_shader::emit::host_native16());
+
+        // `=1` on a probed-supported host opts in.
+        // SAFETY: serialized by `ENV_LOCK`.
+        unsafe { std::env::set_var("LARP_HOST_NATIVE16", "1") };
+        assert_eq!(native16_env_override(), Some(true));
+        assert_eq!(
+            apply_host_native16(Some(true), native16_env_override()),
+            (true, false)
+        );
+        assert!(larp_shader::emit::host_native16());
+
+        // `=1` on a probed-unsupported host is rejected.
+        assert_eq!(
+            apply_host_native16(Some(false), native16_env_override()),
+            (false, true)
+        );
+        assert!(!larp_shader::emit::host_native16());
+
+        // Offline (`probed == None`) honors `=1`.
+        assert_eq!(
+            apply_host_native16(None, native16_env_override()),
+            (true, false)
+        );
+        assert!(larp_shader::emit::host_native16());
+
+        // `=0` on a probed-supported host keeps the non-native fallback.
+        // SAFETY: serialized by `ENV_LOCK`.
+        unsafe { std::env::set_var("LARP_HOST_NATIVE16", "0") };
+        assert_eq!(native16_env_override(), Some(false));
+        assert_eq!(
+            apply_host_native16(Some(true), native16_env_override()),
+            (false, false)
+        );
+        assert!(!larp_shader::emit::host_native16());
+    }
+}
+
+#[cfg(test)]
+mod memory_saver_tests {
+    use super::idle_ms_for;
+
+    #[test]
+    fn the_saver_halves_the_idle_time_but_not_the_low_ram_floor() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!([idle_ms_for(Some(16 * GIB), false), idle_ms_for(Some(16 * GIB), true)], [10_000, 5_000]);
+        assert_eq!([idle_ms_for(Some(3 * GIB), false), idle_ms_for(Some(3 * GIB), true)], [5_000, 3_000]);
+        assert_eq!([idle_ms_for(Some(GIB), false), idle_ms_for(Some(GIB), true)], [2_000, 2_000]);
+        assert_eq!(idle_ms_for(None, true), 5_000);
     }
 }

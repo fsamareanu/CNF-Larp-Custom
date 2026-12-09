@@ -5,6 +5,24 @@
 use super::bitcode::{Attr, Md, Module, Ty, V};
 use super::container::{self, Binding, Psv, SigElement};
 
+thread_local! {
+    static RT_TEMPORAL_CAP: std::cell::Cell<Option<f32>> = const { std::cell::Cell::new(None) };
+    static RT_SPATIAL_BYPASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn with_rt_temporal_cap<R>(
+    cap: Option<f32>,
+    spatial_bypass: bool,
+    f: impl FnOnce() -> R,
+) -> R {
+    let was_cap = RT_TEMPORAL_CAP.replace(cap);
+    let was_spatial = RT_SPATIAL_BYPASS.replace(spatial_bypass);
+    let r = f();
+    RT_TEMPORAL_CAP.set(was_cap);
+    RT_SPATIAL_BYPASS.set(was_spatial);
+    r
+}
+
 #[cfg(test)]
 thread_local! {
     /// `(sampler, nonuniform)` of each view-heap handle made on this thread
@@ -224,6 +242,7 @@ pub const USER_ZERO: u32 = 0x10a;
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
     pub const RAW_BUFFERS: u64 = 1 << 4;
+    pub const MIN_PRECISION: u64 = 1 << 5;
     pub const DOUBLES: u64 = 1 << 2;
     /// ForceEarlyDepthStencil (no `SFI0` bit).
     pub const EARLY_DEPTH: u64 = 1 << 3;
@@ -231,6 +250,7 @@ pub(crate) mod flags {
     pub const TYPED_UAV_LOADS: u64 = 1 << 13;
     pub const WAVE_OPS: u64 = 1 << 19;
     pub const BARYCENTRICS: u64 = 1 << 22;
+    pub const NATIVE_16BIT: u64 = 1 << 23;
     pub const INT64: u64 = 1 << 20;
     pub const ATOMIC_TYPED64: u64 = 1 << 27;
     pub const ATOMIC_HEAP64: u64 = 1 << 32;
@@ -809,12 +829,36 @@ impl Shader {
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
+        let rt_cap = RT_TEMPORAL_CAP.get();
+        let rt_spatial_bypass = RT_SPATIAL_BYPASS.get();
         if passes != 0 {
             self.m.optimise(passes);
+        }
+        let mut adjusted = 0usize;
+        if rt_spatial_bypass {
+            let n = self.m.bypass_rt_spatial_filter();
+            if n > 0 {
+                self.m.optimise(
+                    passes | super::bitcode::opt::FOLD | super::bitcode::opt::DEAD,
+                );
+                adjusted += n;
+            }
+        }
+        if let Some(cap) = rt_cap {
+            let n = self.m.cap_rt_temporal_resolve(cap);
+            if n > 0 {
+                if passes != 0 {
+                    self.m.optimise(passes);
+                }
+                adjusted += n;
+            }
+        }
+        if passes != 0 || adjusted > 0 {
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::WAVE_OPS, used.wave_ops),
                 (flags::INT64, used.int64),
+                (flags::MIN_PRECISION | flags::NATIVE_16BIT, used.native_16bit),
                 (flags::TYPED_UAV_LOADS, used.typed_uav_loads),
                 (flags::RESOURCE_HEAP, used.heap_views),
                 (flags::SAMPLER_HEAP, used.heap_samplers),
@@ -824,6 +868,13 @@ impl Shader {
                     self.flags &= !flag;
                 }
             }
+            if used.native_16bit {
+                self.flags |= flags::MIN_PRECISION | flags::NATIVE_16BIT;
+            }
+        } else if self.m.usage().native_16bit {
+            self.flags |= flags::MIN_PRECISION | flags::NATIVE_16BIT;
+        } else {
+            self.flags &= !(flags::MIN_PRECISION | flags::NATIVE_16BIT);
         }
         let mut resources = None;
         let mut bindings = Vec::new();
@@ -1101,7 +1152,12 @@ impl Shader {
                 }
             }
         }
-        if let Some(n) = self.wave_size {
+        // (Left out in the retry after a host refusal where the host's waves are all of
+        // that size: `super::translate_conservative`.)
+        let pinned = self
+            .wave_size
+            .filter(|&n| !(super::lower::unpinned_on() && super::lower::pin_droppable(n)));
+        if let Some(n) = pinned {
             props.push(i32c(&mut self, 11));
             let n = Some(i32c(&mut self, n));
             props.push(self.m.md_node(vec![n]));
@@ -1170,6 +1226,9 @@ impl Shader {
         if self.flags & flags::BARYCENTRICS != 0 {
             features |= 0x2_0000;
         }
+        if self.flags & flags::NATIVE_16BIT != 0 {
+            features |= 0x4_0000;
+        }
         if self.flags & flags::RESOURCE_HEAP != 0 {
             features |= 0x200_0000;
         }
@@ -1203,7 +1262,7 @@ impl Shader {
             geometry: self.geometry.map(|g| g.max_vertices),
             bindings: &bindings,
             threads: self.host_threads().unwrap_or_default(),
-            wave_size: self.wave_size,
+            wave_size: pinned,
         });
         let hash = [0u8; 20];
         let psg1 = container::signature(&self.prims, false);

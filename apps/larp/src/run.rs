@@ -257,6 +257,7 @@ pub fn run(
     crate::hooks::lod_scale(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
+    crate::weather::install(&hash, image.base());
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mapmouse::install(image.base()) };
@@ -303,7 +304,7 @@ pub fn run(
 /// the title starts), else the cache's `pipelines`. A folder asked for that
 /// is inside the source tree or cannot be made is said once, and the
 /// cache's is used.
-fn pipelines_dir(cfg: &larp_core::Config, settings: &Path) -> Result<std::path::PathBuf> {
+pub(crate) fn pipelines_dir(cfg: &larp_core::Config, settings: &Path) -> Result<std::path::PathBuf> {
     use larp_core::config::{PipelinesFrom, cache_dir_at, pipelines_override};
     let setting = larp_hle::settings::layer_value(settings, "pipeline_cache_dir");
     let env = std::env::var_os("LARP_PIPELINE_CACHE_DIR");
@@ -502,6 +503,13 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         for line in larp_hle::dlssfg::prepare() {
             println!("dlss           {line}");
         }
+        let data_dir = larp_hle::runtime::title()
+            .settings_file()
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+            .map(std::path::Path::to_path_buf);
+        println!("dlss 5         {}", larp_hle::dlssnr::prepare(data_dir.as_deref()));
     }
     Ok(())
 }
@@ -877,7 +885,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 18] = [
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 35] = [
         ("controls", "LARP_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),
             "pad" => Some("pad"),
@@ -929,6 +937,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
         ("perf_overlay", "LARP_PERF_OVERLAY", |v| match v {
             "mini" => Some("mini"),
             "1" | "medium" => Some("medium"),
+            "large" => Some("large"),
             _ => None,
         }),
         ("advisor", "LARP_NO_ADVISOR", |v| (v == "0").then_some("1")),
@@ -947,7 +956,17 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             "100" => Some("100"),
             _ => None,
         }),
+        ("panel_fps_graph", "LARP_PANEL_FPS_GRAPH", |v| (v == "0").then_some("0")),
+        ("panel_frame_graph", "LARP_PANEL_FRAME_GRAPH", |v| (v == "0").then_some("0")),
+        ("panel_system", "LARP_PANEL_SYSTEM", |v| (v == "0").then_some("0")),
+        ("panel_pools", "LARP_PANEL_POOLS", |v| (v == "1").then_some("1")),
+        ("panel_pipelines", "LARP_PANEL_PIPELINES", |v| (v == "1").then_some("1")),
         ("panel_small_detail", "LARP_PANEL_SMALL_DETAIL", |v| (v == "0").then_some("0")),
+        ("panel_hardware", "LARP_PANEL_HARDWARE", |v| (v == "0").then_some("0")),
+        ("panel_picture", "LARP_PANEL_PICTURE", |v| (v == "1").then_some("1")),
+        ("panel_mini_graphs", "LARP_PANEL_MINI_GRAPHS", |v| (v == "1").then_some("1")),
+        ("panel_cost", "LARP_PANEL_COST", |v| (v == "1").then_some("1")),
+        ("panel_submit", "LARP_PANEL_SUBMIT", |v| (v == "1").then_some("1")),
         ("panel_scale", "LARP_PANEL_SCALE", |v| match v {
             "50" => Some("50"),
             "60" => Some("60"),
@@ -973,6 +992,13 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             "midnight" => Some("midnight"),
             _ => None,
         }),
+        ("panel_large_fps", "LARP_PANEL_LARGE_FPS", |v| (v == "0").then_some("0")),
+        ("panel_large_time", "LARP_PANEL_LARGE_TIME", |v| (v == "0").then_some("0")),
+        ("panel_large_info", "LARP_PANEL_LARGE_INFO", |v| (v == "0").then_some("0")),
+        ("panel_large_picture", "LARP_PANEL_LARGE_PICTURE", |v| (v == "0").then_some("0")),
+        ("panel_large_gpu", "LARP_PANEL_LARGE_GPU", |v| (v == "0").then_some("0")),
+        ("panel_large_cpu", "LARP_PANEL_LARGE_CPU", |v| (v == "0").then_some("0")),
+        ("panel_large_response", "LARP_PANEL_LARGE_RESPONSE", |v| (v == "0").then_some("0")),
     ];
     for (key, var, to) in vars {
         if std::env::var_os(var).is_some() {

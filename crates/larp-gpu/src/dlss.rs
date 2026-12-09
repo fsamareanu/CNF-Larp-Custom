@@ -92,6 +92,7 @@ pub const OWN: u32 = 0;
 pub const DLSS: u32 = 1;
 pub const FSR: u32 = 2;
 pub const DITTO: u32 = 3;
+pub const DLSS_RR: u32 = 4;
 /// Asked for: the default ([`ask_upscaler`]).
 const DEFAULT: u32 = u32::MAX;
 
@@ -107,7 +108,7 @@ const NOT_TAKEN: u64 = u64::MAX;
 const UPSCALER_SHIFT: u32 = 32;
 
 /// Why DLSS and FSR, by their number less one, cannot answer in this run.
-static MISSING: [OnceLock<String>; 3] = [const { OnceLock::new() }; 3];
+static MISSING: [OnceLock<String>; 4] = [const { OnceLock::new() }; 4];
 
 /// The title's request for its frame reset (`g_frame_reset_request`, a
 /// byte), as an address; 0 where the reset is not hooked, and what is asked
@@ -126,10 +127,24 @@ static NOT_USED: OnceLock<String> = OnceLock::new();
 /// and counts the 16-pixel tiles they hold rounding up.
 const GRID: i32 = 16;
 
+static SR_PRESET: AtomicU32 = AtomicU32::new(u32::MAX);
+
+pub fn ask_sr_preset(preset: Option<u32>) {
+    SR_PRESET.store(preset.unwrap_or(u32::MAX), Relaxed);
+}
+
+fn sr_preset(ngx: &Ngx) -> u32 {
+    match SR_PRESET.load(Relaxed) {
+        u32::MAX => ngx.preset,
+        preset => preset,
+    }
+}
+
 /// Whether `upscaler` can answer in this run.
 fn ready(upscaler: u32) -> bool {
     match upscaler {
         DLSS => NGX.get().is_some(),
+        DLSS_RR => NGX.get().is_some_and(|ngx| ngx.rr_available),
         FSR => crate::fsr::ready(crate::ffx::Library::Amd),
         DITTO => crate::fsr::ready(crate::ffx::Library::Ditto),
         _ => true,
@@ -139,6 +154,7 @@ fn ready(upscaler: u32) -> bool {
 fn name(upscaler: u32) -> &'static str {
     match upscaler {
         DLSS => "DLSS",
+        DLSS_RR => "DLSS Ray Reconstruction",
         FSR => "FSR",
         DITTO => "DittoSR",
         _ => "the title's own",
@@ -154,9 +170,9 @@ fn upscaler_of(taken: u64) -> u32 {
 /// is ready, else FSR where it is, else the title's own; one asked that is
 /// not ready leaves the title's own ([`status`] says why).
 fn asked_upscaler() -> u32 {
-    match ASKED_UPSCALER.load(Relaxed) {
-        DEFAULT => [DLSS, FSR].into_iter().find(|&u| ready(u)).unwrap_or(OWN),
+    match menu_upscaler() {
         u if ready(u) => u,
+        DLSS_RR if ready(DLSS) => DLSS,
         _ => OWN,
     }
 }
@@ -165,12 +181,37 @@ fn asked_for() -> u64 {
     u64::from(ASKED_SCALE.load(Relaxed)) | u64::from(asked_upscaler()) << UPSCALER_SHIFT
 }
 
-/// Asks for an upscaler: [`OWN`], [`DLSS`] or [`FSR`]; `None` (or any other
+/// Asks for an upscaler: [`OWN`], [`DLSS`], [`FSR`], [`DITTO`] or [`DLSS_RR`]; `None` (or any other
 /// number) for the default. From any thread, taken at the title's frame
 /// reset (module comment).
 pub fn ask_upscaler(which: Option<u32>) {
-    let which = which.filter(|w| matches!(*w, OWN | DLSS | FSR | DITTO)).unwrap_or(DEFAULT);
-    ASKED_UPSCALER.store(which, Relaxed);
+    let which = which.filter(|w| matches!(*w, OWN | DLSS | FSR | DITTO | DLSS_RR)).unwrap_or(DEFAULT);
+    let previous = ASKED_UPSCALER.swap(which, Relaxed);
+    if previous != which {
+        crate::dlssrr::note_eval(false, false);
+    }
+    crate::dlssrr::sync_shader_rt_cap();
+}
+
+/// Explicit menu selection takes precedence over the legacy RR environment flag.
+pub(crate) fn rr_selection() -> Option<bool> {
+    match ASKED_UPSCALER.load(Relaxed) {
+        DEFAULT => None,
+        selected => Some(selected == DLSS_RR),
+    }
+}
+
+/// The requested mode, including the RR row while fallback is active.
+pub fn menu_upscaler() -> u32 {
+    match ASKED_UPSCALER.load(Relaxed) {
+        DEFAULT if crate::dlssrr::wanted() => DLSS_RR,
+        DEFAULT => [DLSS, FSR].into_iter().find(|&u| ready(u)).unwrap_or(OWN),
+        selected => selected,
+    }
+}
+
+pub(crate) fn upscaler_allows_dlss() -> bool {
+    matches!(asked_upscaler(), DLSS | DLSS_RR)
 }
 
 /// `upscaler` ([`DLSS`] or [`FSR`]) cannot answer in this run: why, for
@@ -223,8 +264,8 @@ pub fn status() -> String {
         return larp_core::i18n::format("status.not_there", &[why]);
     }
     let mut said = Vec::new();
-    let asked = ASKED_UPSCALER.load(Relaxed);
-    if matches!(asked, DLSS | FSR | DITTO) && !ready(asked) {
+    let asked = menu_upscaler();
+    if matches!(asked, DLSS | FSR | DITTO | DLSS_RR) && !ready(asked) {
         let why = MISSING[asked as usize - 1]
             .get()
             .map(String::as_str)
@@ -238,6 +279,7 @@ pub fn status() -> String {
         }
         taken => match upscaler_of(if taken == NOT_TAKEN { asked_for() } else { taken }) {
             DLSS => said.push(larp_core::i18n::text("status.dlss_answers").to_owned()),
+            DLSS_RR => said.push(crate::dlssrr::status()),
             DITTO => said.push(match crate::fsr::version(crate::ffx::Library::Ditto) {
                 Some(v) => larp_core::i18n::format("status.ditto_version_answers", &[&v]),
                 None => larp_core::i18n::text("status.ditto_answers").to_owned(),
@@ -734,6 +776,7 @@ pub(crate) struct Ngx {
     pub(crate) layout: Layout,
     preset: u32,
     negate_jitter: bool,
+    rr_available: bool,
 }
 
 // SAFETY: function pointers into the core, and plain values.
@@ -840,6 +883,16 @@ pub(crate) fn model_folder() -> Option<String> {
     })
 }
 
+/// The DLSS 5 neural-rendering DLL's folder (`LARP_DLSS_NR_PATH`). Added to
+/// NGX's `FeatureCommonInfo` search paths so the driver's NGX finds
+/// `nvngx_dlssnr.dll` there and reports `DLSSNR.Available == 1`, which lets the
+/// official-NGX backend (`Runtime::OfficialNgx`) create Feature 18 on RTX 50.
+/// Without this, NGX searches only the DLSS model folder, never sees the NR
+/// snippet, and the official path reports the feature unavailable.
+pub(crate) fn nr_model_folder() -> Option<String> {
+    folder_of(std::env::var("LARP_DLSS_NR_PATH").ok())
+}
+
 /// The folder a variable of the value `value` names: none where it is not
 /// set, empty or blank.
 fn folder_of(value: Option<String>) -> Option<String> {
@@ -910,7 +963,7 @@ fn preset() -> u32 {
 /// `LARP_DLSS_PRESET`'s value as NGX's preset number: `A`..`O` are 1..15,
 /// and a number is taken as it is if NGX has it (0, its default, to 15).
 /// Unset or blank is M; anything else is the trimmed value, refused.
-fn parse_preset(value: Option<&str>) -> Result<u32, &str> {
+pub fn parse_preset(value: Option<&str>) -> Result<u32, &str> {
     let v = value.unwrap_or("").trim();
     if v.is_empty() {
         return Ok(PRESET_M);
@@ -969,9 +1022,17 @@ pub fn prepare() -> Result<String, String> {
     };
     // The model's folder, searched after the program's own (or `dlss\` beside `larp.exe`).
     let model = model_folder();
-    // Kept for the run: NGX may look in the folder after init returns.
+    // Also the DLSS 5 neural-rendering DLL's folder, so NGX can find the NR
+    // snippet and the official-NGX backend can create Feature 18 on RTX 50.
+    let nr = nr_model_folder();
+    // Kept for the run: NGX may look in the folders after init returns.
     let paths: &'static [*const u16] = Box::leak(
-        model.as_deref().map(|p| Box::leak(wide(p).into_boxed_slice()).as_ptr()).into_iter().collect(),
+        [model.as_deref(), nr.as_deref()]
+            .into_iter()
+            .flatten()
+            .map(|p| Box::leak(wide(p).into_boxed_slice()).as_ptr())
+            .collect::<Vec<_>>()
+            .into_boxed_slice(),
     );
     let log = std::env::var_os("LARP_DLSS_LOG").is_some_and(|v| v == "1");
     let info: &'static CommonInfo = Box::leak(Box::new(CommonInfo {
@@ -1019,6 +1080,10 @@ pub fn prepare() -> Result<String, String> {
     let available = map.get_i32(c"SuperSampling.Available");
     let old_driver = map.get_i32(c"SuperSampling.NeedsUpdatedDriver");
     let init_result = map.get_i32(c"SuperSampling.FeatureInitResult");
+    let rr_wanted = crate::dlssrr::wanted();
+    let rr_avail = map.get_i32(c"SuperSamplingDenoising.Available");
+    let rr_old_driver = map.get_i32(c"SuperSamplingDenoising.NeedsUpdatedDriver");
+    let rr_init_result = map.get_i32(c"SuperSamplingDenoising.FeatureInitResult");
     // SAFETY: a map from `get_capability`, which the caller destroys.
     unsafe { destroy(caps) };
     if old_driver.is_some_and(|v| v != 0) {
@@ -1032,6 +1097,19 @@ pub fn prepare() -> Result<String, String> {
             model.as_deref().unwrap_or("none: LARP_DLSS_PATH unset")
         ));
     }
+    let rr_available = rr_avail == Some(1) && !rr_old_driver.is_some_and(|v| v != 0);
+    crate::dlssrr::note_ready(rr_available);
+    if !rr_available {
+        missing(DLSS_RR, "NGX SuperSamplingDenoising is unavailable");
+    }
+    if rr_wanted && !rr_available {
+        tracing::warn!(
+            available = ?rr_avail,
+            old_driver = ?rr_old_driver,
+            init_result = %init_result_text(rr_init_result),
+            "DLSS-RR requested but SuperSamplingDenoising is not available; falling back to DLSS-SR"
+        );
+    }
     let preset = preset();
     let negate_jitter = parse_negate_jitter(std::env::var("LARP_DLSS_JITTER").ok().as_deref());
     let _ = NGX.set(Ngx {
@@ -1044,9 +1122,26 @@ pub fn prepare() -> Result<String, String> {
         layout,
         preset,
         negate_jitter,
+        rr_available,
     });
+    let rr_note = if rr_available {
+        let rt_mode = match crate::dlssrr::rt_blend_cap() {
+            Some(c) if c <= 0.0 => "raw RT".to_owned(),
+            Some(c) => format!("opaque RT blend cap {c:.2}"),
+            None => "stock RT denoiser".to_owned(),
+        };
+        let hit_note = if crate::dlssrr::hit_distance_wanted() { ", hit-dist on" } else { "" };
+        format!(
+            ", Ray Reconstruction ready (preset {}, {rt_mode}{hit_note})",
+            crate::dlssrr::preset_name(crate::dlssrr::preset()),
+        )
+    } else if rr_wanted {
+        ", Ray Reconstruction unavailable (fallback DLSS-SR)".to_owned()
+    } else {
+        String::new()
+    };
     Ok(format!(
-        "NGX core {core}, model folder {}, preset {}, parameter maps with {}{}",
+        "NGX core {core}, model folder {}, preset {}, parameter maps with {}{}{rr_note}",
         model.as_deref().unwrap_or("none (the program's own)"),
         preset_name(preset),
         layout.name,
@@ -1074,6 +1169,7 @@ pub fn mode_picked(picked: u32, answered: u32) {
 /// when the last share goes: the context's, and each host list's that
 /// evaluated it ([`crate::host::HostList::hold`]), let go once it has run.
 struct Feature {
+    active_preset: u32,
     handle: usize,
     params: usize,
     history: History,
@@ -1083,6 +1179,11 @@ struct Feature {
     /// Made to find the exposure itself (the context's flag, or a dispatch
     /// without an exposure texture).
     auto_exposure: bool,
+    /// Created as `NVSDK_NGX_Feature_RayReconstruction (13)` instead of Super Sampling.
+    ray_reconstruction: bool,
+    /// Persistent backing storage for `WorldToViewMatrix` and `ViewToClipMatrix`
+    /// pointers held in `params`.
+    camera: Mutex<[[[f32; 4]; 4]; 2]>,
 }
 
 /// Only the dispatch following a successful evaluation can reproject from
@@ -1137,9 +1238,10 @@ struct Context {
     /// Includes dispatches for which the title's list or inputs were unavailable.
     dispatches: AtomicU64,
     /// What the last feature that could not be made was asked for (render
-    /// and output size, auto exposure): not tried again as long as the
-    /// title asks the same.
-    refused: Mutex<Option<([u32; 2], [u32; 2], bool)>>,
+    /// and output size, auto exposure, ray reconstruction): not tried again
+    /// as long as the title asks the same.
+    refused: Mutex<Option<([u32; 2], [u32; 2], bool, bool, u32)>>,
+    rr: bool,
     /// Made for FSR: the runtime's side ([`crate::fsr`]); none, for DLSS.
     fsr: Option<crate::fsr::Context>,
 }
@@ -1270,6 +1372,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         feature: Mutex::new(None),
         dispatches: AtomicU64::new(0),
         refused: Mutex::new(None),
+        rr: upscaler == DLSS_RR,
         fsr,
     };
     tracing::info!(
@@ -1435,6 +1538,7 @@ fn make_feature(
     render: [u32; 2],
     output: [u32; 2],
     auto_exposure: bool,
+    ray_reconstruction: bool,
 ) -> Option<Feature> {
     let _zone = larp_tracy::zone!("upscaler: make the feature");
     let mut params = std::ptr::null_mut();
@@ -1472,16 +1576,36 @@ fn make_feature(
     map.set_i32(c"DLSS.Feature.Create.Flags", flags);
     map.set_i32(c"DLSS.Enable.Output.Subrects", 0);
     map.set_i32(c"FreeMemOnReleaseFeature", 1);
-    for hint in [
-        c"DLSS.Hint.Render.Preset.DLAA",
-        c"DLSS.Hint.Render.Preset.Quality",
-        c"DLSS.Hint.Render.Preset.Balanced",
-        c"DLSS.Hint.Render.Preset.Performance",
-        c"DLSS.Hint.Render.Preset.UltraPerformance",
-        c"DLSS.Hint.Render.Preset.UltraQuality",
-    ] {
-        map.set_u32(hint, ngx.preset);
-    }
+    let (feature_id, active_preset) = if ray_reconstruction {
+        let rr_preset = crate::dlssrr::preset();
+        map.set_i32(c"DLSS.Denoise.Mode", 1); // NVSDK_NGX_DLSS_Denoise_Mode_DLUnified
+        map.set_u32(c"DLSS.Roughness.Mode", 1); // NVSDK_NGX_DLSS_Roughness_Mode_Packed (in GBuffer.Normals.w)
+        map.set_u32(c"DLSS.Use.HW.Depth", 1); // NVSDK_NGX_DLSS_Depth_Type_HW
+        for hint in [
+            c"RayReconstruction.Hint.Render.Preset.DLAA",
+            c"RayReconstruction.Hint.Render.Preset.Quality",
+            c"RayReconstruction.Hint.Render.Preset.Balanced",
+            c"RayReconstruction.Hint.Render.Preset.Performance",
+            c"RayReconstruction.Hint.Render.Preset.UltraPerformance",
+            c"RayReconstruction.Hint.Render.Preset.UltraQuality",
+        ] {
+            map.set_u32(hint, rr_preset);
+        }
+        (crate::dlssrr::NGX_FEATURE_RAY_RECONSTRUCTION, rr_preset)
+    } else {
+        let preset = sr_preset(ngx);
+        for hint in [
+            c"DLSS.Hint.Render.Preset.DLAA",
+            c"DLSS.Hint.Render.Preset.Quality",
+            c"DLSS.Hint.Render.Preset.Balanced",
+            c"DLSS.Hint.Render.Preset.Performance",
+            c"DLSS.Hint.Render.Preset.UltraPerformance",
+            c"DLSS.Hint.Render.Preset.UltraQuality",
+        ] {
+            map.set_u32(hint, preset);
+        }
+        (NGX_FEATURE_SUPER_SAMPLING, preset)
+    };
     let mut handle = std::ptr::null_mut();
     // (What the feature takes of the card is in no pool of the account:
     // the system's figures around its making say it.)
@@ -1490,14 +1614,31 @@ fn make_feature(
             host.log_video_memory(when);
         }
     };
-    memory("right before the DLSS feature is made");
+    memory(if ray_reconstruction {
+        "right before the DLSS-RR feature is made"
+    } else {
+        "right before the DLSS feature is made"
+    });
     // SAFETY: an open host list, a map of the core's and its out pointer.
-    let result = unsafe { (ngx.create)(list, NGX_FEATURE_SUPER_SAMPLING, params, &mut handle) };
-    memory("right after the DLSS feature is made");
+    let result = unsafe { (ngx.create)(list, feature_id, params, &mut handle) };
+    memory(if ray_reconstruction {
+        "right after the DLSS-RR feature is made"
+    } else {
+        "right after the DLSS feature is made"
+    });
     if !succeeded(result) || handle.is_null() {
         // SAFETY: a map from `allocate`.
         unsafe { (ngx.destroy)(params) };
-        once_failed("creating the feature", result);
+        if ray_reconstruction {
+            tracing::warn!(
+                result = %result_text(result),
+                render = format_args!("{}x{}", render[0], render[1]),
+                output = format_args!("{}x{}", output[0], output[1]),
+                "DLSS-RR: Ray Reconstruction feature creation failed; falling back to DLSS-SR"
+            );
+        } else {
+            once_failed("creating the feature", result);
+        }
         return None;
     }
     CREATED.fetch_add(1, Relaxed);
@@ -1505,17 +1646,26 @@ fn make_feature(
         render = format_args!("{}x{}", render[0], render[1]),
         output = format_args!("{}x{}", output[0], output[1]),
         perf_quality = quality,
-        preset = preset_name(ngx.preset),
+        preset = if ray_reconstruction {
+            crate::dlssrr::preset_name(active_preset)
+        } else {
+            preset_name(active_preset)
+        },
         flags = format_args!("{flags:#x}"),
-        "DLSS: feature made"
+        ray_reconstruction,
+        "{}",
+        if ray_reconstruction { "DLSS-RR: Ray Reconstruction feature made" } else { "DLSS: feature made" }
     );
     Some(Feature {
+        active_preset,
         handle: handle as usize,
         params: params as usize,
         history: History::default(),
         render,
         output,
         auto_exposure,
+        ray_reconstruction,
+        camera: Mutex::new([[[0.0; 4]; 4]; 2]),
     })
 }
 
@@ -1562,6 +1712,102 @@ pub(crate) fn output_resource<'a>(list: &crate::host::HostList, resource: This) 
     crate::resource::host_resource(resource)
 }
 
+fn bias_mask_on_from(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+}
+
+/// Opt-in bias-current-color mask (`LARP_DLSS_BIAS_MASK=1`): feeds the
+/// title's FidelityFX reactive mask (`0xD8`) to NGX as
+/// `DLSS.Input.Bias.Current.Color.Mask`. Off by default because the reactive
+/// mask (and the FidelityFX-only transparency/composition mask at `0x108`)
+/// can cause shimmer under Preset M/F.
+fn bias_mask_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| bias_mask_on_from(std::env::var("LARP_DLSS_BIAS_MASK").ok().as_deref()))
+}
+
+/// Supported `FfxApiResourceState` bit-to-legacy-D3D12-state pairs
+/// (`ffxGetDX12StateFromResourceState`).
+const FFX_LEGACY_STATE_MAP: [(u32, u32); 9] = [
+    (1 << 0, 0),                              // FFX_API_RESOURCE_STATE_COMMON
+    (crate::ffx::STATE_UNORDERED_ACCESS, 0x8),
+    (crate::ffx::STATE_COMPUTE_READ, 0x40),
+    (1 << 3, 0x80),                           // pixel read
+    (1 << 4, 0x800),                          // copy source
+    (1 << 5, 0x400),                          // copy destination
+    (1 << 6, 0x200),                          // indirect argument
+    (1 << 8, 0x4),                            // render target
+    (1 << 9, 0x10),                           // depth attachment
+];
+
+const FFX_SUPPORTED_STATE_MASK: u32 = {
+    let mut mask = 0u32;
+    let mut i = 0;
+    while i < FFX_LEGACY_STATE_MAP.len() {
+        mask |= FFX_LEGACY_STATE_MAP[i].0;
+        i += 1;
+    }
+    mask
+};
+
+/// Result of translating `FfxApiResourceState` bits to legacy D3D12 states.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FfxLegacyState {
+    legacy: u32,
+    unknown_bits: u32,
+}
+
+/// Translates `FfxApiResourceState` bits to legacy `D3D12_RESOURCE_STATES`
+/// while preserving any unsupported bits explicitly in `unknown_bits`.
+fn ffx_legacy_state(state: u32) -> FfxLegacyState {
+    let legacy = FFX_LEGACY_STATE_MAP
+        .iter()
+        .filter(|(bit, _)| state & bit != 0)
+        .fold(0, |s, (_, l)| s | l);
+    FfxLegacyState { legacy, unknown_bits: state & !FFX_SUPPORTED_STATE_MASK }
+}
+
+/// Plans the `(before, during)` legacy D3D12 resource states for the `0xD8`
+/// reactive mask (`initial -> 0x40 -> initial`). Skips transition when the flag
+/// is off, the resource has no host side, it is already compute-readable, or
+/// `state` carries unsupported FFX bits (so we never guess a source layout).
+fn plan_reactive_transition(enabled: bool, has_host_side: bool, state: u32) -> Option<u32> {
+    if !enabled || !has_host_side || state & crate::ffx::STATE_COMPUTE_READ != 0 {
+        return None;
+    }
+    let mapped = ffx_legacy_state(state);
+    if mapped.unknown_bits != 0 {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!(
+                state = format_args!("{state:#x}"),
+                unknown_bits = format_args!("{:#x}", mapped.unknown_bits),
+                "DLSS: reactive mask resource has unsupported FFX state bits; skipping state transition (said once)"
+            );
+        }
+        return None;
+    }
+    Some(mapped.legacy)
+}
+
+/// Brackets an evaluation around `reactive` transitions (`from -> 0x40`,
+/// `evaluate`, `0x40 -> from`) when `from` is `Some`.
+fn with_reactive_transition<R>(
+    from: Option<u32>,
+    mut transition: impl FnMut(u32, u32),
+    evaluate: impl FnOnce() -> R,
+) -> R {
+    const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
+    if let Some(initial) = from {
+        transition(initial, NON_PIXEL_SHADER_RESOURCE);
+    }
+    let result = evaluate();
+    if let Some(initial) = from {
+        transition(NON_PIXEL_SHADER_RESOURCE, initial);
+    }
+    result
+}
+
 /// What the card's time in the feature's making and evaluation goes under
 /// (`crate::cardzones`).
 pub(crate) const CARD_UPSCALING: &str = "layer: DLSS upscaling";
@@ -1587,9 +1833,14 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let ctx = unsafe { &*ctx.cast::<Context>() };
     let title_list = read::<usize>(desc, 0x10) as This;
     // `FfxApiResource`: the resource first, 0x30 bytes each.
+    // `0xD8` (reactive mask) and `0x108` (transparency & composition mask)
+    // are intentionally skipped by default to avoid Preset M/F shimmer;
+    // `LARP_DLSS_BIAS_MASK=1` passes `0xD8` as `DLSS.Input.Bias.Current.Color.Mask`.
     let resource = |offset: usize| read::<usize>(desc, offset) as This;
     let (color, depth, vectors, exposure, out) =
         (resource(0x18), resource(0x48), resource(0x78), resource(0xA8), resource(0x138));
+    let reactive = resource(0xD8);
+    let reactive_state: u32 = read(desc, 0x100);
     let mut jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
     if ctx.fsr.is_none() && NGX.get().is_some_and(|ngx| ngx.negate_jitter) {
         jitter = [-jitter[0], -jitter[1]];
@@ -1644,13 +1895,14 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         frame_ms,
     );
     if let Some(fsr) = &ctx.fsr {
+        crate::dlssrr::note_eval(false, false);
         return crate::fsr::dispatch(fsr, ctx.flags, desc, title_list);
     }
     let Some(ngx) = NGX.get() else { return FFX_ERROR };
     let dispatch = ctx.dispatches.fetch_add(1, Relaxed).wrapping_add(1);
     let mut code = FFX_ERROR;
     let mut ran = false;
-    let (title_depth, title_vectors) = (depth, vectors);
+    let (title_color, title_depth, title_vectors) = (color, depth, vectors);
     crate::list::with_state(title_list, |list, state| {
         ran = true;
         let found = (input(list, color), input(list, depth), input(list, vectors), output(list, out));
@@ -1673,6 +1925,30 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         if exposure.is_none() {
             NO_EXPOSURE.fetch_add(1, Relaxed);
         }
+        let planes: [f32; 2] = [read(desc, 0x19C), read(desc, 0x1A0)];
+        let fov: f32 = read(desc, 0x1A4);
+        let depth_inverted = ctx.flags & FFX_DEPTH_INVERTED != 0;
+        let rr_inputs = if ctx.rr && ngx.rr_available {
+            crate::dlssfg::current_view_frame(planes, fov, depth_inverted, render).and_then(|mut vf| {
+                crate::dlssrr::unpack(
+                    list,
+                    state,
+                    title_color,
+                    title_vectors,
+                    title_depth,
+                    render,
+                    scale,
+                    reset,
+                    &mut vf,
+                )
+                .map(|unpacked| (unpacked, vf.world_to_view, vf.view_to_clip))
+            })
+        } else {
+            None
+        };
+        let want_rr = rr_inputs.is_some();
+        let requested_sr_preset = sr_preset(ngx);
+        let requested_preset = if want_rr { crate::dlssrr::preset() } else { requested_sr_preset };
         let raw = list.list.as_raw();
         let wanted_render = [ctx.max_render[0].max(render[0]), ctx.max_render[1].max(render[1])];
         // The feature for these sizes, made on this list if it is not yet.
@@ -1688,24 +1964,62 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     && render[0] <= f.render[0]
                     && render[1] <= f.render[1]
                     && (f.auto_exposure || !auto_exposure)
+                    && f.ray_reconstruction == want_rr
+                    && f.active_preset == requested_preset
             });
-            let asked = (wanted_render, upscale, auto_exposure);
+            let asked = (wanted_render, upscale, auto_exposure, want_rr, requested_preset);
             let mut refused = ctx.refused.lock().unwrap_or_else(|e| e.into_inner());
             if fits {
                 (slot.clone(), None)
             } else if *refused == Some(asked) {
-                (None, slot.take())
+                if want_rr {
+                    // RR was previously refused for these sizes; reuse or create DLSS-SR fallback.
+                    let sr_fits = slot.as_ref().is_some_and(|f| {
+                        !f.ray_reconstruction
+                            && f.active_preset == requested_sr_preset
+                            && f.output == upscale
+                            && render[0] <= f.render[0]
+                            && render[1] <= f.render[1]
+                            && (f.auto_exposure || !auto_exposure)
+                    });
+                    if sr_fits {
+                        (slot.clone(), None)
+                    } else {
+                        made_here = true;
+                        crate::cardzones::own(list, CARD_UPSCALING);
+                        let made = {
+                            let _held = lock();
+                            make_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure, false)
+                        };
+                        let feature = made.map(Arc::new);
+                        let old = std::mem::replace(&mut *slot, feature.clone());
+                        (feature, old)
+                    }
+                } else {
+                    (None, slot.take())
+                }
             } else {
                 made_here = true;
                 crate::cardzones::own(list, CARD_UPSCALING);
                 let made = {
                     let _held = lock();
-                    make_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure)
+                    make_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure, want_rr)
                 };
-                *refused = made.is_none().then_some(asked);
-                let feature = made.map(Arc::new);
-                let old = std::mem::replace(&mut *slot, feature.clone());
-                (feature, old)
+                if made.is_none() && want_rr {
+                    *refused = Some(asked);
+                    let fallback = {
+                        let _held = lock();
+                        make_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure, false)
+                    };
+                    let feature = fallback.map(Arc::new);
+                    let old = std::mem::replace(&mut *slot, feature.clone());
+                    (feature, old)
+                } else {
+                    *refused = made.is_none().then_some(asked);
+                    let feature = made.map(Arc::new);
+                    let old = std::mem::replace(&mut *slot, feature.clone());
+                    (feature, old)
+                }
             }
         };
         // The context's share of a feature replaced goes outside the lock.
@@ -1719,48 +2033,102 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
             return;
         };
-        crate::cardzones::own(list, "layer: upscaler (DLSS)");
+        crate::cardzones::own(
+            list,
+            if feature.ray_reconstruction { "layer: upscaler (DLSS-RR)" } else { "layer: upscaler (DLSS)" },
+        );
+        let reactive_on = !feature.ray_reconstruction && bias_mask_on();
+        let bias_move = plan_reactive_transition(
+            reactive_on,
+            !reactive.is_null() && crate::resource::host_side(reactive).is_some(),
+            reactive_state,
+        );
         let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
         crate::cardzones::own(list, CARD_UPSCALING);
-        let (result, reset) = {
-            let _held = lock();
-            if feature.history.skipped(dispatch) && !reset {
-                // Said for the first few: a release build counts resets nowhere else.
-                static SAID: AtomicU64 = AtomicU64::new(0);
-                if SAID.fetch_add(1, Relaxed) < 3 {
-                    tracing::info!(
-                        dispatch,
-                        "DLSS: history restarted, the upscaler did not get the dispatch before this one (said 3 times at most)"
-                    );
+        let (result, reset) = with_reactive_transition(
+            bias_move,
+            |before, after| crate::barriers::title_transition(list, reactive as usize, u32::MAX, before, after),
+            || {
+                let bias_mask = if reactive_on { input(list, reactive) } else { None };
+                let _held = lock();
+                if feature.history.skipped(dispatch) && !reset {
+                    // Said for the first few: a release build counts resets nowhere else.
+                    static SAID: AtomicU64 = AtomicU64::new(0);
+                    if SAID.fetch_add(1, Relaxed) < 3 {
+                        tracing::info!(
+                            dispatch,
+                            "DLSS: history restarted, the upscaler did not get the dispatch before this one (said 3 times at most)"
+                        );
+                    }
                 }
-            }
-            let reset = feature.history.needs_reset(dispatch, reset);
-            map.set_resource(c"Color", color);
-            map.set_resource(c"Output", out);
-            map.set_resource(c"Depth", depth);
-            map.set_resource(c"MotionVectors", vectors);
-            map.set_resource(c"ExposureTexture", exposure.unwrap_or(std::ptr::null_mut()));
-            map.set_f32(c"Jitter.Offset.X", jitter[0]);
-            map.set_f32(c"Jitter.Offset.Y", jitter[1]);
-            map.set_f32(c"MV.Scale.X", if scale[0] == 0.0 { 1.0 } else { scale[0] });
-            map.set_f32(c"MV.Scale.Y", if scale[1] == 0.0 { 1.0 } else { scale[1] });
-            map.set_i32(c"Reset", i32::from(reset));
-            map.set_f32(c"Sharpness", 0.0);
-            map.set_u32(c"DLSS.Render.Subrect.Dimensions.Width", render[0]);
-            map.set_u32(c"DLSS.Render.Subrect.Dimensions.Height", render[1]);
-            map.set_f32(c"DLSS.Pre.Exposure", if pre_exposure == 0.0 { 1.0 } else { pre_exposure });
-            map.set_f32(c"DLSS.Exposure.Scale", 1.0);
-            map.set_f32(c"FrameTimeDeltaInMsec", frame_ms);
-            // SAFETY: an open host list, a live feature and its map.
-            let result = unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };
-            feature.history.evaluated(dispatch, result);
-            (result, reset)
-        };
+                let reset = feature.history.needs_reset(dispatch, reset);
+                if reactive_on {
+                    map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", bias_mask.unwrap_or(std::ptr::null_mut()));
+                }
+                map.set_resource(c"Color", color);
+                map.set_resource(c"Output", out);
+                map.set_resource(c"Depth", depth);
+                map.set_resource(c"MotionVectors", vectors);
+                map.set_resource(c"ExposureTexture", exposure.unwrap_or(std::ptr::null_mut()));
+                let safe_jitter = sanitize_jitter(jitter);
+                let safe_scale = sanitize_mv_scale(scale);
+                let (safe_pre_exposure, safe_frame_ms) = sanitize_scalars(pre_exposure, frame_ms);
+                map.set_f32(c"Jitter.Offset.X", safe_jitter[0]);
+                map.set_f32(c"Jitter.Offset.Y", safe_jitter[1]);
+                map.set_f32(c"MV.Scale.X", safe_scale[0]);
+                map.set_f32(c"MV.Scale.Y", safe_scale[1]);
+                map.set_i32(c"Reset", i32::from(reset));
+                map.set_f32(c"Sharpness", 0.0);
+                map.set_u32(c"DLSS.Render.Subrect.Dimensions.Width", render[0]);
+                map.set_u32(c"DLSS.Render.Subrect.Dimensions.Height", render[1]);
+                map.set_f32(c"DLSS.Pre.Exposure", safe_pre_exposure);
+                map.set_f32(c"DLSS.Exposure.Scale", 1.0);
+                map.set_f32(c"FrameTimeDeltaInMsec", safe_frame_ms);
+                let rr_mats = if feature.ray_reconstruction {
+                    rr_inputs.as_ref().map(|(_, w2v, v2c)| {
+                        if crate::dlssrr::transpose_matrices() {
+                            (crate::dlssrr::transpose(*w2v), crate::dlssrr::transpose(*v2c))
+                        } else {
+                            (*w2v, *v2c)
+                        }
+                    })
+                } else {
+                    None
+                };
+                if let (Some((unpacked, _, _)), Some((w2v, v2c))) = (&rr_inputs, &rr_mats) {
+                    let hit_ptr = unpacked.hit_distance.unwrap_or(std::ptr::null_mut());
+                    let spec_mv_ptr = unpacked.spec_mvec.unwrap_or(std::ptr::null_mut());
+                    let pre_trans_ptr = unpacked.before_transparency.unwrap_or(std::ptr::null_mut());
+                    let after_trans_ptr = if unpacked.before_transparency.is_some() { color } else { std::ptr::null_mut() };
+                    let react_ptr = unpacked.reactive_mask.unwrap_or(std::ptr::null_mut());
+                    map.set_resource(c"DLSS.Input.DiffuseAlbedo", unpacked.diffuse);
+                    map.set_resource(c"DLSS.Input.SpecularAlbedo", unpacked.specular);
+                    map.set_resource(c"GBuffer.Normals", unpacked.normal_roughness);
+                    map.set_resource(c"DLSSD.SpecularHitDistance", hit_ptr);
+                    map.set_resource(c"MotionVectorsReflection", spec_mv_ptr);
+                    map.set_resource(c"GBuffer.SpecularMvec", spec_mv_ptr);
+                    map.set_resource(c"DLSSD.ColorBeforeTransparency", pre_trans_ptr);
+                    map.set_resource(c"DLSSD.ColorAfterTransparency", after_trans_ptr);
+                    map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", react_ptr);
+                    let mut kept = feature.camera.lock().unwrap_or_else(|e| e.into_inner());
+                    *kept = [*w2v, *v2c];
+                    map.set_pointer(c"WorldToViewMatrix", kept[0].as_ptr().cast());
+                    map.set_pointer(c"ViewToClipMatrix", kept[1].as_ptr().cast());
+                }
+                // SAFETY: an open host list, a live feature and its map.
+                let result = unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };
+                feature.history.evaluated(dispatch, result);
+                (result, reset)
+            },
+        );
         // NGX left the list in a state of its own.
         state.after_foreign(list);
+        let is_rr = feature.ray_reconstruction;
+        let eval_has_hit = is_rr && rr_inputs.as_ref().is_some_and(|(u, _, _)| u.hit_distance.is_some());
         // The list's run needs the feature: released only after it.
         list.hold(Box::new(feature));
         if succeeded(result) {
+            crate::dlssrr::note_eval(is_rr, eval_has_hit);
             EVALUATED.fetch_add(1, Relaxed);
             RESETS.fetch_add(u64::from(reset), Relaxed);
             code = FFX_OK;
@@ -1786,6 +2154,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 },
             );
         } else {
+            crate::dlssrr::note_eval(false, false);
             once_failed("evaluating", result);
         }
         crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
@@ -1806,7 +2175,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 
 #[cfg(test)]
 mod tests {
-    use super::{History, parse_negate_jitter, parse_preset};
+    use super::{
+        FFX_LEGACY_STATE_MAP, FfxLegacyState, History, bias_mask_on_from, ffx_legacy_state,
+        parse_negate_jitter, parse_preset, plan_reactive_transition, with_reactive_transition,
+    };
 
     const NGX_SUCCESS: u32 = 1;
     const NGX_FAIL: u32 = 0xBAD0_0000;
@@ -1863,6 +2235,122 @@ mod tests {
         assert!(history.skipped(3));
         history.evaluated(3, NGX_FAIL);
         assert!(!history.skipped(4));
+    }
+
+    #[test]
+    fn ffx_legacy_state_covers_all_supported_combinations_and_flags_unknown_bits() {
+        // Test every subset of the 9 supported FFX state bits (2^9 = 512 combinations).
+        for subset in 0..(1u32 << FFX_LEGACY_STATE_MAP.len()) {
+            let mut ffx_state = 0u32;
+            let mut expected_legacy = 0u32;
+            for (idx, &(ffx_bit, legacy_bit)) in FFX_LEGACY_STATE_MAP.iter().enumerate() {
+                if subset & (1 << idx) != 0 {
+                    ffx_state |= ffx_bit;
+                    expected_legacy |= legacy_bit;
+                }
+            }
+            assert_eq!(
+                ffx_legacy_state(ffx_state),
+                FfxLegacyState { legacy: expected_legacy, unknown_bits: 0 },
+                "subset {subset:#x} (ffx_state={ffx_state:#x})"
+            );
+        }
+
+        // Unsupported bits (bit 7 and bits 10..=31) are surfaced explicitly rather
+        // than dropped or collapsed to COMMON (`0x0`), and `plan_reactive_transition`
+        // refuses to emit transitions for them.
+        for bit in std::iter::once(7).chain(10..32) {
+            let unknown = 1u32 << bit;
+            assert_eq!(
+                ffx_legacy_state(unknown),
+                FfxLegacyState { legacy: 0, unknown_bits: unknown },
+                "bit {bit}"
+            );
+            assert_eq!(
+                ffx_legacy_state(crate::ffx::STATE_UNORDERED_ACCESS | unknown),
+                FfxLegacyState { legacy: 0x8, unknown_bits: unknown },
+                "bit {bit} with UAV"
+            );
+            assert_eq!(plan_reactive_transition(true, true, unknown), None, "bit {bit}");
+            assert_eq!(
+                plan_reactive_transition(true, true, crate::ffx::STATE_UNORDERED_ACCESS | unknown),
+                None,
+                "bit {bit} with UAV"
+            );
+        }
+        assert_eq!(
+            ffx_legacy_state(crate::ffx::STATE_UNORDERED_ACCESS | (1 << 7) | (1 << 12)),
+            FfxLegacyState { legacy: 0x8, unknown_bits: (1 << 7) | (1 << 12) }
+        );
+    }
+
+    #[test]
+    fn reactive_mask_0xd8_transitions_initial_to_compute_read_and_restores_original() {
+        // Non-compute-readable states transition initial -> 0x40 (NON_PIXEL_SHADER_RESOURCE) -> initial.
+        for (ffx_state, expected_legacy) in [
+            (0, 0x0),
+            (1 << 0, 0x0),
+            (crate::ffx::STATE_UNORDERED_ACCESS, 0x8),
+            (1 << 3, 0x80),
+            (1 << 4, 0x800),
+            (1 << 5, 0x400),
+            (1 << 6, 0x200),
+            (1 << 8, 0x4),
+            (1 << 9, 0x10),
+        ] {
+            let from = plan_reactive_transition(true, true, ffx_state);
+            assert_eq!(from, Some(expected_legacy), "ffx_state={ffx_state:#x}");
+
+            let log = std::cell::RefCell::new(Vec::new());
+            let out = with_reactive_transition(
+                from,
+                |before, after| log.borrow_mut().push(("barrier", before, after)),
+                || {
+                    log.borrow_mut().push(("evaluate", 0, 0));
+                    42u32
+                },
+            );
+            assert_eq!(out, 42);
+            assert_eq!(
+                *log.borrow(),
+                vec![
+                    ("barrier", expected_legacy, 0x40),
+                    ("evaluate", 0, 0),
+                    ("barrier", 0x40, expected_legacy),
+                ]
+            );
+        }
+
+        // Already compute-readable (alone or combined with pixel-read) emits zero transitions.
+        for compute_readable in [
+            crate::ffx::STATE_COMPUTE_READ,
+            crate::ffx::STATE_PIXEL_COMPUTE_READ,
+            crate::ffx::STATE_COMPUTE_READ | crate::ffx::STATE_UNORDERED_ACCESS,
+        ] {
+            assert_eq!(plan_reactive_transition(true, true, compute_readable), None);
+            let mut barriers = Vec::new();
+            with_reactive_transition(
+                plan_reactive_transition(true, true, compute_readable),
+                |b, a| barriers.push((b, a)),
+                || {},
+            );
+            assert!(barriers.is_empty());
+        }
+
+        // Disabled flag, missing host side, or unknown bits emit no transitions.
+        for off in [None, Some(""), Some("0"), Some("off"), Some("false")] {
+            assert!(!bias_mask_on_from(off), "expected false for {off:?}");
+        }
+        for on in [Some("1"), Some(" 1 "), Some("on"), Some("TRUE")] {
+            assert!(bias_mask_on_from(on), "expected true for {on:?}");
+        }
+        assert_eq!(plan_reactive_transition(false, true, crate::ffx::STATE_UNORDERED_ACCESS), None);
+        assert_eq!(plan_reactive_transition(true, false, crate::ffx::STATE_UNORDERED_ACCESS), None);
+        assert_eq!(plan_reactive_transition(true, true, 1 << 7), None);
+        assert_eq!(
+            plan_reactive_transition(true, true, crate::ffx::STATE_UNORDERED_ACCESS | (1 << 10)),
+            None
+        );
     }
 
     #[test]
@@ -1923,4 +2411,38 @@ pub(crate) fn report(frames: f64) {
         RELEASED.load(Relaxed),
         FORCED.load(Relaxed),
     );
+}
+
+/// Non-finite jitter offsets become 0 before NGX (ZerefDragnee1l 3c88d8940).
+fn sanitize_jitter(jitter: [f32; 2]) -> [f32; 2] {
+    jitter.map(|v| if v.is_finite() { v } else { 0.0 })
+}
+
+/// Zero or non-finite motion-vector scales become 1, valid negative ones stay (ZerefDragnee1l 1fd05bbf0).
+fn sanitize_mv_scale(scale: [f32; 2]) -> [f32; 2] {
+    scale.map(|v| if v.is_finite() && v != 0.0 { v } else { 1.0 })
+}
+
+/// A non-positive or non-finite pre-exposure becomes 1, a negative or non-finite frame delta 16.667 ms (3c88d8940).
+fn sanitize_scalars(pre_exposure: f32, frame_ms: f32) -> (f32, f32) {
+    let pre = if pre_exposure.is_finite() && pre_exposure > 0.0 { pre_exposure } else { 1.0 };
+    let delta = if frame_ms.is_finite() && frame_ms >= 0.0 { frame_ms } else { 16.667 };
+    (pre, delta)
+}
+
+#[cfg(test)]
+mod nan_guard_tests {
+    use super::{sanitize_jitter, sanitize_mv_scale, sanitize_scalars};
+
+    #[test]
+    fn sanitizes_nonfinite_and_out_of_range_dlss_scalars() {
+        assert_eq!(sanitize_jitter([0.25, -0.5]), [0.25, -0.5]);
+        assert_eq!(sanitize_jitter([f32::NAN, f32::INFINITY]), [0.0, 0.0]);
+        assert_eq!(sanitize_mv_scale([-1.0, -0.5]), [-1.0, -0.5]);
+        assert_eq!(sanitize_mv_scale([0.0, -0.0]), [1.0, 1.0]);
+        assert_eq!(sanitize_mv_scale([f32::NAN, f32::INFINITY]), [1.0, 1.0]);
+        assert_eq!(sanitize_scalars(2.5, 8.3), (2.5, 8.3));
+        assert_eq!(sanitize_scalars(0.0, -1.0), (1.0, 16.667));
+        assert_eq!(sanitize_scalars(f32::NAN, f32::INFINITY), (1.0, 16.667));
+    }
 }
