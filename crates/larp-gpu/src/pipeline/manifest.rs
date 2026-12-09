@@ -426,7 +426,7 @@ struct Parts {
     /// pipeline and every other compiled part.
     exe: [u8; 32],
     /// The translation's settings ([`translation_settings`]); its sources
-    /// and the package version are in [`Parts::exe`].
+    /// are in [`Parts::exe`].
     translation: [u8; 32],
     diagnostics: bool,
     /// The shader replacements (`crate::shader_replace::identity`).
@@ -502,23 +502,25 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
 
 /// The settings a translation runs with, as the shader cache's identity
 /// takes them in: `build` in `crate::shader_cache` hashes the translator's
-/// sources (`larp_shader::sources`), its own source, the package version,
+/// sources (`larp_shader::sources`), its own source,
 /// the loop limit (`larp_shader::emit::loop_limit`), the view heap's null
 /// slot (`view_heap_limit`) and the end of the title's slots there
 /// (`view_title_limit`), whether the host runs waves of 32
-/// (host_uses_wave32), native FP16 (host_native16), NVIDIA (host_nvidia),
+/// (`host_uses_wave32`), the host's float lowering mode
+/// (`host_float_bits`), whether the host is NVIDIA's (`host_nvidia`),
+/// and native FP16 (`host_native16`),
 /// every switch a translation reads
 /// (`larp_shader::SWITCHES`) and the clean-up passes (`shader_opt`). This
 /// hashes the same settings, by the same accessors, the switches by name
 /// whatever their prefix, so none is left to [`blob_env`]; the sources, that
-/// file and the package version are in the executable's hash
+/// file are in the executable's hash
 /// ([`Parts::exe`]). Not `build`'s hash itself: that file is left as it is.
 /// An input added to `build` is to be added here.
 fn translation_settings() -> [u8; 32] {
-    translation_settings_with(larp_shader::emit::host_native16())
+    translation_settings_for(larp_shader::emit::host_float_bits(), larp_shader::emit::host_native16())
 }
 
-fn translation_settings_with(native16: bool) -> [u8; 32] {
+fn translation_settings_for(float_bits: u32, native16: bool) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     hash.update(&larp_shader::emit::loop_limit().to_le_bytes());
     // The view heap's limits follow from the host's regions, known once
@@ -528,6 +530,9 @@ fn translation_settings_with(native16: bool) -> [u8; 32] {
     hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
     hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
     hash.update(&[u8::from(native16)]);
+    // `LARP_HOST_FLOAT`: the shader cache hashes it, so a warm entry made
+    // under another mode must not be reused.
+    hash.update(&float_bits.to_le_bytes());
     hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
     hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
     hash.update(&(larp_shader::SWITCHES.len() as u64).to_le_bytes());
@@ -627,6 +632,15 @@ mod tests {
             modules: [b"d3d12.dll: C:/w/d3d12.dll".to_vec(), b"D3D12Core.dll: not loaded".to_vec()],
             env: vec![(b"LARP_X".to_vec(), b"1".to_vec())],
         }
+    }
+
+    #[test]
+    fn a_host_float_mode_changes_the_translation_identity() {
+        // `shader_cache::build` hashes the same bits; a warm entry made under
+        // one mode must not be reused under another.
+        assert_ne!(translation_settings_for(0, false), translation_settings_for(1, false));
+        assert_ne!(translation_settings_for(1, false), translation_settings_for(0b111, false));
+        assert_eq!(translation_settings_for(0b101, false), translation_settings_for(0b101, false));
     }
 
     #[test]
@@ -843,8 +857,8 @@ mod tests {
     #[test]
     fn translation_settings_changes_with_host_native16() {
         assert_ne!(
-            super::translation_settings_with(false),
-            super::translation_settings_with(true)
+            super::translation_settings_for(0, false),
+            super::translation_settings_for(0, true)
         );
     }
 }
