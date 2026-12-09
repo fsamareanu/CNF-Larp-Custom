@@ -6,7 +6,9 @@ The branch starts from LARP `release/v1.3.1` at [`3c47b30bcefad3866e7e940af85f06
 | --- | --- |
 | Medium and Large F9 panels | [#1012](https://github.com/larpcity/larp/pull/1012) followed by [#1013](https://github.com/larpcity/larp/pull/1013). The Medium panel keeps the NR Picture row and the Large panel keeps the NR indicator. The two F9 fixture helpers retain their prior test-only visibility fix. |
 | DLSS 5 Neural Rendering | [#3157](https://github.com/larpcity/larp/pull/3157) including its F10 controls, live status and frame-generation handoff. The warm manifest uses the release rules plus the two NR exclusions. |
-| DLSS Ray Reconstruction and F10 fixes | [Rickestrickster's RR beta](https://github.com/rickestrickster/larp/commit/ed7eb434aea522679940d969a34c752badd904e8) plus the existing F10 visibility, naming and SR fallback controls. The port uses the release's camera validation and carries the [upstream f16 interpolation fix](https://github.com/larpcity/larp/commit/255bede955fbe5dd31a25559dd8930ee70b7ccdc) as an RR prerequisite. |
+| DLSS Ray Reconstruction and F10 fixes | [Rickestrickster's RR beta](https://github.com/rickestrickster/larp/commit/ed7eb434aea522679940d969a34c752badd904e8) plus the existing F10 visibility, naming and SR fallback controls. The port uses the release's camera validation. |
+
+The approved rollback removes [#4584](https://github.com/larpcity/larp/pull/4584) from the active replay and restores the release's shader lowering file byte for byte. The RR port omits the independent synthetic FP16 translator test that asserted the reverted behavior. The original beta diff, the #4584 archive and the previous checkpoint remain available. RR-specific tests remain in the active suite. [Previous checkpoint](https://github.com/fsamareanu/CNF-Larp-Custom/commit/9ecfb7108644e6f4c757262326148b1c161459a7)
 
 The release's own FOV, weather, screen-effects, recommendation and frame-generation controls remain available. The settings merge retains those defaults and handlers alongside the DLSS controls and both F10 layouts. The sample explicitly disables auto-loading the MFG Unlocker until its existing opt-in is set.
 
@@ -20,10 +22,10 @@ Run from the CNF repository root. Git fetches only the pinned upstream commit. T
 .\scripts\build\Replay-MinimalSource.ps1
 ```
 
-The default checkout is `build/source-1.3.0-4-v131`. To use another empty location, pass `-SourceRoot`. The replay is recorded in the consolidated build log. Use the [Windows build prerequisites](Build-and-Deployment.md#requirements) before compiling this checkout:
+The default checkout is `build/source-1.3.0-4-v131-no4584`. To use another empty location, pass `-SourceRoot`. The replay is recorded in the consolidated build log. Use the [Windows build prerequisites](Build-and-Deployment.md#requirements) before compiling this checkout:
 
 ```powershell
-Push-Location .\build\source-1.3.0-4-v131
+Push-Location .\build\source-1.3.0-4-v131-no4584
 try {
     cargo test --locked --workspace --target x86_64-pc-windows-msvc
     if ($LASTEXITCODE -ne 0) { throw 'Workspace tests failed.' }
@@ -39,8 +41,6 @@ try {
 
 ## Validation
 
-The first compile exposed the release recommendation panel's call to the old settings label API. The compatibility port now gives it the current F10 visibility context. The successful retry `20261209-163134-387` used source commit `e42eb7c6578afdc44b4f720fdc18f1cc8eb6b0e3` and tree `4b3977f52eaca7772b8833b2425c3bc1bdf577e5`.
+Attempt 20261209-163918-856 built source `370670d0215f20cc60eeb04fccd1489be940fff2` and tree `4fd53751dfcadfee417c22395ad51dc4fd99680b`. A fresh checkout and a repeat check reproduced the tested tree. The full Windows x64 workspace suite reported 1,311 passed, zero failed, and 54 ignored. The RR spatial bypass and both F10 layout regressions passed. All 14 distinct supplemental D3D12/DXC checks passed. The suite also repeated its queue check with the historical async override disabled.
 
-The Windows x64 release compiled in 99.062 seconds with no release warnings. The workspace reported 1,314 passed, zero failed, and 54 ignored. The focused RR and f16 interpolation tests and the F10 visibility regression passed. All 14 distinct supplemental D3D12/DXC checks passed. The existing suite repeated its queue check with the historical async override disabled. This source has one submission mode.
-
-The post-processed executable is 19,085,824 bytes with SHA-256 `CC21CE94FC13DFC7D52049DBF2D4C1C986005367A3C1AFA26ADE772BE2AF2B3C`. All 174 compiled shader replacements and 69 sidecars were checksum-verified. Gameplay, visual quality, and performance remain unverified.
+The release compiled in 43.029 seconds with no release warnings. The post-processed executable is 19,075,584 bytes with SHA-256 `6E8F9D20490175B1C4A79F25D291509CF267FDCC2697A6457F74F5C31617D71B`. All 174 compiled shader replacements and 69 sidecars were checksum-verified. In-game rendering and performance remain unverified.
