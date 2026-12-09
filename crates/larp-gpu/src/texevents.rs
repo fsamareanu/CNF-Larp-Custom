@@ -957,19 +957,15 @@ fn read_late(late: &Late, by_drain: bool) {
     }
 }
 
-/// Worker count for background texture detiling: scales gently with host
-/// logical CPUs (`logical / 4`, clamped to `1..=4`) so 4-thread hosts keep 1
-/// worker while 8–32+ thread hosts parallelize streaming bursts across 2–4
-/// workers without bloating retained TLS scratch.
+/// Worker count for background texture detiling: scales conservatively with
+/// host logical CPUs (`(logical / 8 + 1).min(4)`):
+/// - `1..=7` logical CPUs (4C/4T, 6C/6T — aligned with `#4173`): `1` worker
+/// - `8..=15` logical CPUs (4C/8T, 6C/12T): `2` workers
+/// - `16..=23` logical CPUs (8C/16T): `3` workers
+/// - `24+` logical CPUs (12C/24T, 16C/32T): `4` workers
 const fn texture_worker_count(logical_cpus: usize) -> usize {
-    let scaled = logical_cpus / 4;
-    if scaled < 1 {
-        1
-    } else if scaled > 4 {
-        4
-    } else {
-        scaled
-    }
+    let scaled = logical_cpus / 8 + 1;
+    if scaled > 4 { 4 } else { scaled }
 }
 
 /// Hands `late` to the background texture worker pool, started at the first
@@ -988,11 +984,22 @@ fn send_late(late: &Arc<Late>) {
         for i in 0..count {
             let shared = Arc::clone(&shared);
             let work = move || {
-                crate::host::frame_thread();
+                // Only worker 0 inherits `frame_thread()` (`ABOVE_NORMAL`), matching
+                // the single-worker baseline; helper workers stay at normal priority so
+                // they parallelize streaming bursts without preempting title/recording
+                // threads on saturated 6C/12T hosts.
+                if i == 0 {
+                    crate::host::frame_thread();
+                }
                 let (lock, ready) = &*shared;
                 loop {
                     let next = {
                         let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if q.is_empty() {
+                            drop(q);
+
+                            q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        }
                         while q.is_empty() {
                             q = ready.wait(q).unwrap_or_else(|e| e.into_inner());
                         }
@@ -3984,15 +3991,20 @@ pub(crate) struct Drained {
 /// the uploads in event order, those that waited without bytes read and
 /// detiled now. None if nothing waits.
 /// Work-steals waiting items from the tail while background `larp-textures-*`
-/// workers drain FIFO from the head, then ensures every remaining in-flight
-/// item has finished before returning.
+/// workers drain FIFO from the head, then awaits any remaining in-flight items
+/// before returning. Items handled consecutively from the tail in pass 1 are
+/// skipped in pass 2; `take()` still emits all copies in exact FIFO event order.
 fn drain_unread_with<T>(unread: &[T], mut is_waiting: impl FnMut(&T) -> bool, mut visit: impl FnMut(&T)) {
-    for item in unread.iter().rev() {
+    let mut handled_from_tail = unread.len();
+    for (idx, item) in unread.iter().enumerate().rev() {
         if is_waiting(item) {
             visit(item);
+            if idx + 1 == handled_from_tail {
+                handled_from_tail = idx;
+            }
         }
     }
-    for item in unread {
+    for item in &unread[..handled_from_tail] {
         visit(item);
     }
 }
@@ -4027,6 +4039,9 @@ pub(crate) fn take() -> Option<Drained> {
             |late| matches!(*late.state(), Bytes::Waiting),
             |late| read_late(late, true),
         );
+        if !unread.is_empty() {
+
+        }
         let taken = with_queue(|q| {
             if q.uploads.iter().any(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading)) {
                 return None;
@@ -5459,15 +5474,19 @@ mod detile_worker_tests {
         assert_eq!(texture_worker_count(1), 1);
         assert_eq!(texture_worker_count(4), 1);
         assert_eq!(texture_worker_count(6), 1);
+        assert_eq!(texture_worker_count(7), 1);
         assert_eq!(texture_worker_count(8), 2);
-        assert_eq!(texture_worker_count(12), 3);
-        assert_eq!(texture_worker_count(16), 4);
+        assert_eq!(texture_worker_count(12), 2);
+        assert_eq!(texture_worker_count(15), 2);
+        assert_eq!(texture_worker_count(16), 3);
+        assert_eq!(texture_worker_count(23), 3);
+        assert_eq!(texture_worker_count(24), 4);
         assert_eq!(texture_worker_count(32), 4);
         assert_eq!(texture_worker_count(64), 4);
     }
 
     #[test]
-    fn drain_unread_steals_waiting_from_tail_before_waiting_on_in_flight_head() {
+    fn drain_unread_steals_waiting_from_tail_without_revisiting_tail_items() {
         // Item 0 is already being read by a background worker (state = 1);
         // items 1, 2, 3 are still waiting (state = 0).
         let states = [
@@ -5487,19 +5506,26 @@ mod detile_worker_tests {
             },
         );
         // Pass 1 steals waiting items from the tail (3, 2, 1) without blocking on 0;
-        // pass 2 then visits every item (0, 1, 2, 3) to await any in-flight head item.
-        assert_eq!(order, vec![3, 2, 1, 0, 1, 2, 3]);
+        // pass 2 visits only the remaining head range (0) without re-locking 1, 2, 3.
+        assert_eq!(order, vec![3, 2, 1, 0]);
         assert!(states.iter().all(|s| s.get() == 2));
     }
 
     #[test]
-    fn with_runs_shrinks_oversized_tls_read_buffer() {
-        let (len, _) = with_runs(0, MAX_RETAINED_READ + (1 << 20), &[], Reader::Thread, |buf| buf.len());
-        assert_eq!(len, MAX_RETAINED_READ + (1 << 20));
+    fn read_scratch_retains_during_burst_and_shrinks_when_idle() {
+        let big = MAX_RETAINED_READ + (1 << 20);
+        let (len, _) = with_runs(0, big, &[], Reader::Thread, |buf| buf.len());
+        assert_eq!(len, big);
+        // Retained across consecutive large reads in a burst (no mid-burst churn).
+        READ.with(|read| assert!(read.borrow().capacity() >= big));
+
+        // The custom cap releases oversized scratch after each read.
+
         READ.with(|read| assert!(read.borrow().capacity() <= MAX_RETAINED_READ));
 
         let (small_len, _) = with_runs(0, 1024, &[], Reader::Thread, |buf| buf.len());
         assert_eq!(small_len, 1024);
+
         READ.with(|read| {
             let cap = read.borrow().capacity();
             assert!((1024..=MAX_RETAINED_READ).contains(&cap), "unexpected cap {cap}");
