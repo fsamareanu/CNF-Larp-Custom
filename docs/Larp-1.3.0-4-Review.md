@@ -11,6 +11,7 @@ The branch starts from LARP `release/v1.3.1` at [`3c47b30bcefad3866e7e940af85f06
 | Thick 3D texture layout | [#4123](https://github.com/larpcity/larp/pull/4123) at [`421adca`](https://github.com/oVolkra/larp/commit/421adca892b741efcffffbd23403d11564093b4c) applies directly. Each depth slab holds its own mip chain, fixing the address mismatch diagnosed by garlique in [#3845](https://github.com/larpcity/larp/issues/3845). The adjacent test patch preserves the earlier CNF check that a partially streamed thick volume uses full backing. |
 | Local-shadow tile classification and visibility | [#3854](https://github.com/larpcity/larp/pull/3854) at `8a09ea13` uses lane pairs for the classifier and writes linear visibility from the replacement and translated shader paths. |
 | Local-shadow denoising | [#3958](https://github.com/larpcity/larp/pull/3958) at `022fc09b` applies directly after #3854. Four replacements reuse the pre-branch ballot so DXC preserves denoise records. Use the matching executable and shader pack together. |
+| Texture flicker troubleshooting | [#2665](https://github.com/larpcity/larp/pull/2665) at `27b2fc3` follows #3854 and #3958. The compatibility patch excludes the opt-in switch from warm-manifest identity and retains both DLSS NR exclusions. |
 
 The user dropped [#3096](https://github.com/larpcity/larp/pull/3096) from the active stack after its cooler retest. #3854 supplies the atlas implementation for this checkpoint. Both original patch archives and the prior comparison builds remain available. [#3096 comparison checkpoint](https://github.com/fsamareanu/CNF-Larp-Custom/commit/b2977f051587441925a07eae8cb7e869ee5b6337) · [#3854 comparison checkpoint](https://github.com/fsamareanu/CNF-Larp-Custom/commit/1c620661b874bc14fec747e2f64c793b597ec33d)
 
@@ -28,10 +29,10 @@ Run from the CNF repository root. Git fetches only the pinned upstream commit. T
 .\scripts\build\Replay-MinimalSource.ps1
 ```
 
-The default checkout is `build/source-1.3.0-4-v131-pr3854-pr3958-replay`. To use another empty location, pass `-SourceRoot`. The replay is recorded in the consolidated build log. Use the [Windows build prerequisites](Build-and-Deployment.md#requirements) before compiling this checkout:
+The default checkout is `build/source-1.3.0-4-v131-pr2665-replay`. To use another empty location, pass `-SourceRoot`. The replay is recorded in the consolidated build log. Use the [Windows build prerequisites](Build-and-Deployment.md#requirements) before compiling this checkout:
 
 ```powershell
-Push-Location .\build\source-1.3.0-4-v131-pr3854-pr3958-replay
+Push-Location .\build\source-1.3.0-4-v131-pr2665-replay
 try {
     cargo test --locked --workspace --target x86_64-pc-windows-msvc
     if ($LASTEXITCODE -ne 0) { throw 'Workspace tests failed.' }
@@ -46,6 +47,12 @@ try {
 ```
 
 ## Validation
+
+### #2665 checkpoint
+
+Attempt `20261209-204552-985` compiled source `393d91b2669d61811750ad611c2ab515cc7e74a4` in 86.88 seconds. The independent pinned replay reproduced tree `dfc69d672b5b7272ddf6300353383a9ceefb2587`. The executable SHA-256 is `AA60DD4B423567732B1605806A3D159FA33AFA37FEA34F040983F25EAD524C39`. All 174 DXIL files and 69 sidecars matched the preceding #3854 and #3958 build byte for byte.
+
+The Windows workspace suite passed 1,329 tests with 54 ignored. All 15 supplemental D3D12 and DXC checks passed, including both submission modes. The warm-manifest regression confirmed reuse with the switch set to either `0` or `1`. The local deployment verified the executable, shader pack, and rollback backup. Gameplay comparison remains pending.
 
 ### #3854 and #3958 checkpoint
 

@@ -1,0 +1,164 @@
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 5683dda7e97524ca2ac619138350f7ac1a83ad7a..7e06d2e0b09d31efbcc63baba492170f32ab2cfe 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -6005,6 +6005,8 @@ fn line() -> std::sync::MutexGuard<'static, Line> {
+ 
+ /// Why flights were settled ([`LATE_STATS`]' places from 2 on).
+ const WHY_SYNC: usize = 2;
++/// The end of a present, with `LARP_SETTLE_AT_PRESENT` ([`settle_at_present`]).
++const WHY_PRESENT: usize = 3;
+ const WHY_VALUE: usize = 4;
+ const WHY_STALE: usize = 5;
+ const WHY_READ: usize = 6;
+@@ -6013,7 +6015,7 @@ const WHY_MOST: usize = 8;
+ const WHY_FENCE: usize = 10;
+ 
+ /// Since the last frame-rate line: submissions sent without a wait;
+-/// settles; settles by reason ([`WHY_SYNC`]..; 3, 9 and 11 unused);
++/// settles; settles by reason ([`WHY_SYNC`]..; 9 and 11 unused);
+ /// microseconds settles waited for the card; value waits met by a flight's
+ /// bottom-of-pipe write; fence signals set behind flights.
+ /// Then: the settles for title memory read, by what read it (a buffer
+@@ -7179,6 +7181,34 @@ pub(crate) fn settle_for_suspend() {
+     settle_now(WHY_SYNC);
+ }
+ 
++/// `LARP_SETTLE_AT_PRESENT` (#433, black textures on Windows NVIDIA): when
++/// on, every flight in the air is settled at the end of each present, so
++/// the next frame is not prepared while the last frame's flights run.
++/// Within a frame late submission stays on. A temporary stopgap until the
++/// translator fix for #433 (#2811) lands; it may only reduce the flicker.
++/// Off, a present costs one `OnceLock` read and a branch. Called from the
++/// title's present after the host's present has returned, with no lock of
++/// ours held ([`settle_now`] takes the submission lock, which the thread
++/// that lands flights never takes). A removed host device is not waited
++/// on: its submissions fail elsewhere, and its fences may stay where they
++/// were (vkd3d-proton's fault report), which would keep a settle waiting.
++pub(crate) fn settle_at_present() {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    if *ON.get_or_init(|| {
++        let on = larp_core::switch::on("LARP_SETTLE_AT_PRESENT");
++        if on {
++            tracing::info!("late submission: every flight is settled at each present (LARP_SETTLE_AT_PRESENT)");
++        }
++        on
++    }) {
++        // SAFETY: a plain query.
++        if host().is_some_and(|host| unsafe { host.device.GetDeviceRemovedReason() }.is_err()) {
++            return;
++        }
++        settle_now(WHY_PRESENT);
++    }
++}
++
+ /// For tests: marks the line as being landed (a settle then waits), or
+ /// done and tells the waiters, as the thread that lands flights does. The
+ /// line is the process's: a settle in another test running meanwhile waits
+@@ -7439,7 +7469,8 @@ fn late_line(frames: f64) {
+     let s: Vec<f64> = LATE_STATS.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+     tracing::debug!(
+         "submissions sent ahead per frame: {:.1} in {:.1} settles, {:.1} ms waiting for the card in them; \
+-         settled for: a synchronous submission or present {:.1}, a wait for a memory value {:.1}, \
++         settled for: a synchronous submission or present {:.1}, the end of a present (LARP_SETTLE_AT_PRESENT) {:.1}, \
++         a wait for a memory value {:.1}, \
+          title memory changed under shader writes {:.1}, title memory read {:.1} (by a buffer copy {:.1}, a fill of upload memory {:.1}, \
+          another copy {:.1}), a step of ours {:.1}, lists in the air {:.1}, \
+          a blocking fence wait {:.1}; \
+@@ -7448,6 +7479,7 @@ fn late_line(frames: f64) {
+         s[1],
+         s[12] / 1000.0,
+         s[WHY_SYNC],
++        s[WHY_PRESENT],
+         s[WHY_VALUE],
+         s[WHY_STALE],
+         s[WHY_READ],
+@@ -7479,9 +7511,11 @@ fn late_line(frames: f64) {
+         let w: Vec<f64> = LATE_WAITED.iter().map(|w| w.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames).collect();
+         tracing::debug!(
+             "of the waiting for the card in settles, per frame, by what settled: a synchronous submission or present {:.1} ms, \
++             the end of a present (LARP_SETTLE_AT_PRESENT) {:.1}, \
+              a wait for a memory value {:.1}, title memory changed under shader writes {:.1}, \
+              title memory read {:.1}, a step of ours {:.1}, lists in the air {:.1}, a blocking fence wait {:.1}",
+             w[WHY_SYNC],
++            w[WHY_PRESENT],
+             w[WHY_VALUE],
+             w[WHY_STALE],
+             w[WHY_READ],
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
+index 281ae910d5008be38ba44d2cac4f84e45ed80615..59cc38b21ee7db6eea2e5adb5ab376a092267a21 100644
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
+@@ -48,7 +48,7 @@ const RECORD: usize = 32;
+ 
+ /// Variables of these names change nothing a blob's name follows from:
+ /// runtime knobs, logging and this switch itself.
+-const RUNTIME_ONLY: [&str; 17] = [
++const RUNTIME_ONLY: [&str; 18] = [
+     "LARP_PRELOAD",
+     "LARP_KEEP_GRAPHICS_PIPELINES",
+     "LARP_KEEP_DRAWN_PIPELINES",
+@@ -64,6 +64,7 @@ const RUNTIME_ONLY: [&str; 17] = [
+     "LARP_TRACY_FINE",
+     "LARP_TRACY_WAIT",
+     "LARP_WARM_MANIFEST",
++    "LARP_SETTLE_AT_PRESENT",
+     "LARP_DLSS_NR",
+     "LARP_DLSS_NR_PATH",
+ ];
+@@ -622,7 +623,7 @@ mod tests {
+             "LARP_PRELOAD", "LARP_PRELOAD_FLUSH_S", "LARP_KEEP_GRAPHICS_PIPELINES", "LARP_KEEP_DRAWN_PIPELINES",
+             "LARP_KEEP_WORLD_LOAD", "LARP_QUAD_PREWARM", "LARP_QUAD_VARIANT_WAIT", "LARP_PIPELINE_BLOBS_MEMORY_MB",
+             "LARP_PIPELINE_WAIT_MS", "LARP_PIPELINE_HOLD_PRIORITY", "LARP_WORKER_STACK_MB", "LARP_LOG",
+-            "LARP_LOG_FILE", "LARP_CARD_TIMES", "LARP_WARM_MANIFEST", "larp_log", "PATH", "LARPX",
++            "LARP_LOG_FILE", "LARP_CARD_TIMES", "LARP_WARM_MANIFEST", "LARP_SETTLE_AT_PRESENT", "larp_log", "PATH", "LARPX",
+             "LARP_SHADER_REPLACE", "VKD3D_CONFIG", "LARP_PRELOADX", "Larp_Pipeline_Blobs",
+             "LARP_DLSS_NR", "LARP_DLSS_NR_PATH",
+         ];
+@@ -631,6 +632,21 @@ mod tests {
+         assert_eq!(names, [&b"LARP_PRELOADX"[..], b"LARP_SHADER_REPLACE", b"Larp_Pipeline_Blobs", b"VKD3D_CONFIG"]);
+     }
+ 
++    /// `LARP_SETTLE_AT_PRESENT` only changes when flights land, not what a
++    /// blob's name follows from: turning it on or off keeps the manifest.
++    #[test]
++    fn toggling_settle_at_present_reuses_the_warm_manifest() {
++        let base = parts();
++        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
++        for value in ["1", "0"] {
++            let mut recording = base.clone();
++            recording.env.extend(blob_env([(OsString::from("LARP_SETTLE_AT_PRESENT"), OsString::from(value))].into_iter()));
++            let entries = decode(&bytes, &recording.identity())
++                .unwrap_or_else(|| panic!("LARP_SETTLE_AT_PRESENT={value} invalidated the manifest"));
++            assert_eq!(entries.get(&name(1)), Some(&name(2)));
++        }
++    }
++
+     #[test]
+     fn changing_tracy_settings_reuses_the_warm_manifest() {
+         let base = parts();
+diff --git a/crates/larp-gpu/src/queue.rs b/crates/larp-gpu/src/queue.rs
+index 1ff99524359194a87794223667b027139a8a4b41..b7ffdcc9726fafd8fb15414fa17c66a21ba2f6f2 100644
+--- a/crates/larp-gpu/src/queue.rs
++++ b/crates/larp-gpu/src/queue.rs
+@@ -1282,6 +1282,8 @@ extern "system" fn present(
+         #[cfg(not(feature = "diagnostics"))]
+         let _ = shown;
+     }
++    // `LARP_SETTLE_AT_PRESENT` (#433): settle the frame's flights.
++    crate::host::settle_at_present();
+     // Diagnostics: the pass recorder's frame, triggers and saves.
+     #[cfg(feature = "diagnostics")]
+     crate::passrec::presented(frame);
+diff --git a/docs/environment-variables.md b/docs/environment-variables.md
+index 020da531f1ae6d1df3230144170a2605a14c0f65..ba35eed65c4ec16347c9addaa8f8f564fde8da77 100644
+--- a/docs/environment-variables.md
++++ b/docs/environment-variables.md
+@@ -145,6 +145,7 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
+ | `LARP_STACKS_AT_KILL` | `0`, `1` | `0` | `1` prints every thread's stack when the title's 30 s watchdog kills the run (write to address 0, `+0x23cf683`), to name what the frame loop was stuck in. |
+ | `LARP_TITLE_WATCHDOG` | `0` | unset (left alone) | `0` tells the title's 30 s watchdog to quit (1.0.2.1 only), so a long stall is not ended as a crash at `+0x23cf683`. A real hang then stays a hang. |
+ | `LARP_GPU_TIMING` | `0`, `1` (and the other words `LARP_D3D12_DEBUG` takes) | `0` | `1` turns late submission off, in every build: each submission is sent to the card, waited for and copied back before the next one is prepared, which is slower but keeps the title and the card in step (for telling whether a fault needs late submission). In a diagnostics build each list is also run and timed on its own, and slow ones are logged with their commands. `0` and the other off words leave late submission on. |
++| `LARP_SETTLE_AT_PRESENT` | `0`, `1` (and the other words `LARP_D3D12_DEBUG` takes) | `0` | `1` keeps late submission on within a frame but settles every flight in the air at the end of each present, so the next frame is not prepared while the last one's flights run. A temporary stopgap for the black flickering textures on Windows NVIDIA (#433, #1938) until the translator fix (#2811) lands: it may reduce the flicker (one tester saw it only reduced). Check `play.log` for `late submission: every flight is settled at each present (LARP_SETTLE_AT_PRESENT)` after the start: the bundled launchers clear inherited `LARP_*` variables, so a value set in the shell does not reach larp. |
+ | `LARP_MEMORY_ORPHANS` | `0`, `1` | `0` | Experimental (#468): releases the host copies of buffers the game has freed that only the address table of memory-reading shaders still holds, once idle for 8 frames, instead of keeping them until all 1,023 numbers are in use. Not yet checked in play; the `memory:` lines in the log (once a minute) show what it lets go. |
+ | `LARP_HOST_RAM_FLOOR_MB` | `<MiB>`, `0` | `768` | Least free physical RAM (MiB) for making a new card-side shadow copy; below it copies stay on the host instead. `0` = off. Uploads that return host memory are never gated. |
+ | `LARP_NO_ADVISOR` | `0`, `1` | `0` | Silences startup NVIDIA shader heap and XMP/EXPO RAM speed warnings. |

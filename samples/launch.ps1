@@ -105,6 +105,7 @@ $env:LARP_KEEP_DRAWN_PIPELINES = '0'   # Set to 1 to retain previously drawn gra
 
 # Diagnostics (leave commented for normal performance testing).
 # $env:LARP_GPU_TIMING = '1'             # Serialize GPU submissions to isolate late-submission issues.
+# $env:LARP_SETTLE_AT_PRESENT = '1'      # Wait at each present to troubleshoot texture flicker. Can reduce throughput.
 # $env:LARP_PIX = '1'                    # Load installed Microsoft PIX capture DLLs before device creation.
 # $env:LARP_PIX_MARKERS = 'log'          # Log decoded markers. Use all to also forward or 0 to disable.
 # $env:LARP_SHADER_REPLACE = '0'         # Use translated shaders to isolate a replacement-shader issue.
