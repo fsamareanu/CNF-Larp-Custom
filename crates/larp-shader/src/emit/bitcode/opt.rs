@@ -906,12 +906,15 @@ impl Module {
             return false;
         };
         let to_float = matches!(to_ty, TypeDef::Float);
+        let to_half = matches!(to_ty, TypeDef::Half);
         match self.consts.get(c as usize).map(|(_, k)| k) {
             Some(Const::Int(bits)) if to_float && self.int_bits(from) == Some(32) => {
                 let b32 = *bits as u32;
                 !((b32 & 0x7fc0_0000) == 0x7f80_0000 && (b32 & 0x003f_ffff) != 0)
             }
+            Some(Const::Int(_)) if to_half && self.int_bits(from) == Some(16) => true,
             Some(Const::Float(_)) if self.int_bits(to) == Some(32) => true,
+            Some(Const::Half(_)) if self.int_bits(to) == Some(16) => true,
             Some(Const::Undef) => true,
             _ => false,
         }
@@ -932,7 +935,9 @@ impl Module {
     /// rejecting signaling-NaN integer bit patterns into `f32`.
     fn const_bitcast(&mut self, v: V, from: Ty, to: Ty) -> Option<V> {
         let V::Const(c) = v else { return None };
-        let to_float = matches!(self.types.get(to.0 as usize)?, TypeDef::Float);
+        let to_ty = self.types.get(to.0 as usize)?;
+        let to_float = matches!(to_ty, TypeDef::Float);
+        let to_half = matches!(to_ty, TypeDef::Half);
         match self.consts.get(c as usize)?.1 {
             Const::Int(bits) if to_float && self.int_bits(from) == Some(32) => {
                 let b32 = bits as u32;
@@ -941,10 +946,12 @@ impl Module {
                 }
                 Some(self.f32(b32))
             }
+            Const::Int(bits) if to_half && self.int_bits(from) == Some(16) => {
+                Some(self.f16(bits as u16))
+            }
             Const::Float(bits) if self.int_bits(to) == Some(32) => {
                 Some(self.int_const(to, i64::from(bits as i32)))
             }
-            Const::Int(bits) if self.types[to.0 as usize] == TypeDef::Half && self.int_bits(from) == Some(16) => Some(self.f16(bits as u16)),
             Const::Half(bits) if self.int_bits(to) == Some(16) => Some(self.i16(bits)),
             Const::Undef => Some(self.undef(to)),
             _ => None,
