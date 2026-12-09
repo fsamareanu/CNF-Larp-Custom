@@ -3365,65 +3365,7 @@ mod tests {
 
             k.m.optimise(passes);
             k.m.write();
-    #[test]
-    fn folds_half_i16_bitcasts_and_half_compares() {
-        let mut m = Module::default();
-        let void = m.void();
-        let i1t = m.int(1);
-        let i16t = m.int(16);
-        let f16t = m.half();
-        let main_ty = m.func_ty(void, vec![]);
-        m.function("main", main_ty, None, true);
-        let sink_ty = m.func_ty(void, vec![f16t, i16t, i1t, i1t, i1t]);
-        let sink = m.function("test.sink", sink_ty, None, false);
-
-        let b = m.new_block();
-        let one_i16 = m.i16(0x3C00);
-        let two_h = m.f16(0x4000);
-        let nan_h = m.f16(0x7E00);
-        let one_h = m.f16(0x3C00);
-        let sub_h = m.f16(0x0001);
-        let zero_h = m.f16(0x0000);
-        let h_from_i = m.cast(b, Cast::Bitcast, one_i16, f16t);
-        let i_from_h = m.cast(b, Cast::Bitcast, two_h, i16t);
-        let lt = m.cmp(b, pred::OLT, one_h, two_h);
-        let nan_ord = m.cmp(b, pred::ORD, nan_h, two_h);
-        let sub_gt = m.cmp(b, pred::OGT, sub_h, zero_h);
-        m.call(b, sink, vec![h_from_i, i_from_h, lt, nan_ord, sub_gt]);
-        m.terminate(b, Term::Ret);
-
-        m.optimise(FOLD | DEAD);
-        let Some(sink_call) = m.blocks[b].body.iter().copied().find(|&i| {
-            matches!(&m.insts[i as usize].op, Op::Call(_, args) if args.len() == 5)
-        }) else {
-            panic!("missing sink call");
-        };
-        let Op::Call(_, args) = &m.insts[sink_call as usize].op else {
-            unreachable!();
-        };
-        let args = args.clone();
-        assert_eq!(args[0], m.f16(0x3C00));
-        assert_eq!(args[1], m.i16(0x4000));
-        assert_eq!(args[2], m.bool(true));
-        assert_eq!(args[3], m.bool(false));
-        assert_eq!(args[4], m.bool(true));
-    }
-
-    #[test]
-    fn tracks_native_16bit_usage_and_clears_when_dead() {
-        let mut m = Module::default();
-        let void = m.void();
-        let main_ty = m.func_ty(void, vec![]);
-        m.function("main", main_ty, None, true);
-        let b = m.new_block();
-        let a = m.f16(0x3C00);
-        let c = m.f16(0x4000);
-        let _dead = m.bin(b, Bin::Add, a, c);
-        m.terminate(b, Term::Ret);
-
-        assert!(m.usage().native_16bit);
-        m.optimise(DEAD);
-        assert!(!m.usage().native_16bit);
+        }
     }
 
     #[test]
@@ -4117,6 +4059,67 @@ mod tests {
             consts_before,
             "failed select-bitcast fold must not leak first-arm f32 constant"
         );
+    }
+
+    #[test]
+    fn folds_half_i16_bitcasts_and_half_compares() {
+        let mut m = Module::default();
+        let void = m.void();
+        let i1t = m.int(1);
+        let i16t = m.int(16);
+        let f16t = m.half();
+        let main_ty = m.func_ty(void, vec![]);
+        m.function("main", main_ty, None, true);
+        let sink_ty = m.func_ty(void, vec![f16t, i16t, i1t, i1t, i1t]);
+        let sink = m.function("test.sink", sink_ty, None, false);
+
+        let b = m.new_block();
+        let one_i16 = m.i16(0x3C00);
+        let two_h = m.f16(0x4000);
+        let nan_h = m.f16(0x7E00);
+        let one_h = m.f16(0x3C00);
+        let sub_h = m.f16(0x0001);
+        let zero_h = m.f16(0x0000);
+        let h_from_i = m.cast(b, Cast::Bitcast, one_i16, f16t);
+        let i_from_h = m.cast(b, Cast::Bitcast, two_h, i16t);
+        let lt = m.cmp(b, pred::OLT, one_h, two_h);
+        let nan_ord = m.cmp(b, pred::ORD, nan_h, two_h);
+        let sub_gt = m.cmp(b, pred::OGT, sub_h, zero_h);
+        m.call(b, sink, vec![h_from_i, i_from_h, lt, nan_ord, sub_gt]);
+        m.terminate(b, Term::Ret);
+
+        m.optimise(FOLD | DEAD);
+        let Some(sink_call) = m.blocks[b].body.iter().copied().find(|&i| {
+            matches!(&m.insts[i as usize].op, Op::Call(_, args) if args.len() == 5)
+        }) else {
+            panic!("missing sink call");
+        };
+        let Op::Call(_, args) = &m.insts[sink_call as usize].op else {
+            unreachable!();
+        };
+        let args = args.clone();
+        assert_eq!(args[0], m.f16(0x3C00));
+        assert_eq!(args[1], m.i16(0x4000));
+        assert_eq!(args[2], m.bool(true));
+        assert_eq!(args[3], m.bool(false));
+        assert_eq!(args[4], m.bool(true));
+    }
+
+    #[test]
+    fn tracks_native_16bit_usage_and_clears_when_dead() {
+        let mut m = Module::default();
+        let void = m.void();
+        let main_ty = m.func_ty(void, vec![]);
+        m.function("main", main_ty, None, true);
+        let b = m.new_block();
+        let a = m.f16(0x3C00);
+        let c = m.f16(0x4000);
+        let _dead = m.bin(b, Bin::Add, a, c);
+        m.terminate(b, Term::Ret);
+
+        assert!(m.usage().native_16bit);
+        m.optimise(DEAD);
+        assert!(!m.usage().native_16bit);
     }
 }
 
