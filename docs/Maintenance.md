@@ -1,5 +1,7 @@
 # LARP custom migration
 
+The [1.3.0-2 integration review](Larp-1.3.0-2-Review.md) records the pinned upstream base, official v1.3.0 release comparison, source decisions, and regression results for the current branch.
+
 Upstream: https://github.com/larpcity/larp  
 Custom repository: https://github.com/fsamareanu/CNF-Larp-Custom  
 Selected fork: https://github.com/RicerBoy/DropItLikeItsHot

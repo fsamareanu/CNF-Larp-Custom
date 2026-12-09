@@ -2,7 +2,7 @@
 
 ## 0. Autonomous maintenance commands
 
-Use the `1.3.0-1` branch for ongoing CNF-Larp-Custom work until the user changes the target branch. Fast-forward that branch from its matching remote before editing, commit and push validated changes there, and promote changes to `main` only when the user authorizes it.
+Use the `1.3.0-2` branch for ongoing CNF-Larp-Custom work until the user changes the target branch. Fast-forward that branch from its matching remote before editing, commit and push validated changes there, and promote changes to `main` only when the user authorizes it.
 
 - **"Build the latest source"** directs Codex to discover performance improvements, then fetch, audit, integrate, repair, compile, test and publish a validated build using sections A–D. Finish with BuildOnly.
 - **"Deploy the latest validated build"** directs Codex to run `scripts/deploy/Deploy-ValidatedBuild.ps1`, verify the published manifest and local artifacts, and deploy without rebuilding or refreshing upstream.

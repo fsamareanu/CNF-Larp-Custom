@@ -2,6 +2,13 @@
 
 Reviewed the integrated source `da077bd4f00dd57a4bb3f1d7a330690d910f05d1` against the preceding validated source `e3b07f832e8426133dc32516c90bb5a80467ba14`, the [sample launcher](../samples/launch.ps1) and [sample options](../samples/options.ini). The [custom environment appendix](Environment-Variables.md) is a separate input to historical source replay. This audit and the sample comments document newer behavior without changing the historical source trees.
 
+## 1.3.0-2 changes
+
+- Streamline frame generation uses the title camera by default. LARP_SLFG_CLIP_MATRICES=1 stays in the sample for compatibility with older builds. Explicit 0/off/false/no requests vector-only operation, and LARP_SLFG_NO_CAMERA=1 takes precedence. The older defaults described below apply to the earlier audited snapshot.
+- PR #1983 now keeps pipeline compilation and the pipeline blob writer unpinned and drops the background EcoQoS throttle. Automatic isolation applies only to the reaper and DirectStorage store worker on eligible Intel hybrid CPUs. The sample keeps the accepted off/default settings and documents the existing free opt-out.
+- The refreshed #759 keeps the hardware probe and the default optimization mask (1151). Leave LARP_HOST_NATIVE16 and LARP_SHADER_OPT unset in normal play.
+- Upstream warning #4414 diagnoses an explicitly low stream budget. The default streaming budget and existing DirectStorage and heap controls remain appropriate for the 32 GB profile.
+
 ## Reference profile
 
 - RTX 4090 and i9-13900K: retain the approved HDR, Streamline, external MFG, DirectStorage staging, wait, residency, audio and CPU settings from the sample. Keep the 30 FPS base cap and default streaming budget. The sample explicitly retains `LARP_BG_CORES=free`.
