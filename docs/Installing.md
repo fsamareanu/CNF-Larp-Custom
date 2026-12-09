@@ -2,7 +2,7 @@
 
 **You must compile `larp.exe` from source.** The preview ZIP contains the launcher scripts, Windows NVIDIA runtime DLLs, and replacement shaders. Use your own compatible game installation with `game_scarlett_master.exe`. The archive and the [pinned integrated source snapshot](https://github.com/fsamareanu/CNF-Larp-Custom/tree/snapshots/source/20261209-070501-404-b5102f7f0cac) belong together.
 
-[Preview release](https://github.com/fsamareanu/CNF-Larp-Custom/releases/tag/v1.3.0-1-windows-nvidia-preview) · [PowerShell installer](https://github.com/fsamareanu/CNF-Larp-Custom/releases/download/v1.3.0-1-windows-nvidia-preview/Install-CnfLarp.ps1) · [Preview ZIP](https://github.com/fsamareanu/CNF-Larp-Custom/releases/download/v1.3.0-1-windows-nvidia-preview/CNF-Larp-Windows-NVIDIA-preview.zip) · [SHA-256 checksums](https://github.com/fsamareanu/CNF-Larp-Custom/releases/download/v1.3.0-1-windows-nvidia-preview/SHA256SUMS.txt) · [DLL notices](Windows-NVIDIA-Preview-DLL-Notices.md)
+[Preview release](https://github.com/fsamareanu/CNF-Larp-Custom/releases/tag/v1.3.0-1) · [PowerShell installer](https://github.com/fsamareanu/CNF-Larp-Custom/releases/download/v1.3.0-1/Install-CnfLarp.ps1) · [Preview ZIP](https://github.com/fsamareanu/CNF-Larp-Custom/releases/download/v1.3.0-1/CNF-Larp-Windows-NVIDIA-preview.zip) · [SHA-256 checksums](https://github.com/fsamareanu/CNF-Larp-Custom/releases/download/v1.3.0-1/SHA256SUMS.txt) · [DLL notices](Windows-NVIDIA-Preview-DLL-Notices.md)
 
 ## Automatic installation
 
@@ -51,13 +51,13 @@ Open PowerShell. Set `$destination` to a new, writable folder anywhere you want 
 $ErrorActionPreference = 'Stop'
 $destination = Join-Path $env:LOCALAPPDATA 'CNF-Larp' # Change to any writable destination.
 $zip = Join-Path $env:TEMP 'CNF-Larp-Windows-NVIDIA-preview.zip'
-$url = 'https://github.com/fsamareanu/CNF-Larp-Custom/releases/download/v1.3.0-1-windows-nvidia-preview/CNF-Larp-Windows-NVIDIA-preview.zip'
+$url = 'https://github.com/fsamareanu/CNF-Larp-Custom/releases/download/v1.3.0-1/CNF-Larp-Windows-NVIDIA-preview.zip'
 
 if (Test-Path -LiteralPath $destination) { throw 'Choose a new destination folder.' }
 curl.exe --fail --location --output $zip $url
 if ($LASTEXITCODE -ne 0) { throw 'Preview ZIP download failed.' }
 if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne
-    '9BAB7D982CAC0CFBD944135CC8E28EB46412E8B311EE4C827B37158DA79A95DB') {
+    '682D7434E6EB42A676BAA2ED8E4D2AAF0CE8C3B8431D131D579BDD5E28E6B937') {
     throw 'The package SHA-256 did not match.'
 }
 Expand-Archive -LiteralPath $zip -DestinationPath $destination

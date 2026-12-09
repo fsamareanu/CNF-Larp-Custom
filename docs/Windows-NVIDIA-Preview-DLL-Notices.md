@@ -1,6 +1,6 @@
 # Windows NVIDIA preview DLL notices
 
-The preview bundles unmodified Windows x64 runtime files. The [SHA-256 inventory](https://github.com/fsamareanu/CNF-Larp-Custom/releases/download/v1.3.0-1-windows-nvidia-preview/DLL-SHA256SUMS.txt) lists every bundled DLL by package path. The ZIP includes the supplier license files under `licenses/`.
+The preview bundles unmodified Windows x64 runtime files. The [SHA-256 inventory](https://github.com/fsamareanu/CNF-Larp-Custom/releases/download/v1.3.0-1/DLL-SHA256SUMS.txt) lists every bundled DLL by package path. The ZIP includes the supplier license files under `licenses/`.
 
 | Component | Files and provenance |
 | --- | --- |
