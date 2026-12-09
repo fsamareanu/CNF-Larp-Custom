@@ -9,6 +9,14 @@ The [1.3.0-4 source review](Larp-1.3.0-4-Review.md) describes the minimal stack 
 - The v1.3.1 base can auto-load an installed MFG Unlocker. The sample sets `LARP_MFG_UNLOCKER=0` unless its existing opt-in is enabled. See [upstream's frame-generation guide](https://github.com/larpcity/larp/blob/3c47b30bcefad3866e7e940af85f06a9c01335ea/docs/frame-generation.md) for the OptiScaler interactions.
 - Select `dlss-rr` in F10 for Ray Reconstruction. Its Super Resolution fallback preset remains visible under RR. DLSS 5 Neural Rendering is separate. Select it in F10 or enable `LARP_DLSS_NR=1` after installing the verified DLL. The Medium F9 overlay's Picture section shows NR statistics. The Large overlay marks active NR next to the upscaler.
 
+### NVIDIA DXCache profile
+
+[#4660](https://github.com/larpcity/larp/pull/4660) adds Windows-only NVIDIA profile controls to `larp.exe nv-profile`. Running it without write options reports the effective profile and cache settings. Write options require Administrator access and take effect on the next launch. The sample launcher keeps the driver defaults unless a profile has been configured separately.
+
+- `--isolate-dxcache` uses `nv-dxcache` under LARP's configured cache directory. `--dxcache-dir <DIR>` selects an absolute local directory. Choose one path option.
+- `--dxcache-mb <MB|unlimited>` accepts `4096` through `1048576` MiB or `unlimited`. Without that argument, the existing cap is kept.
+- `--mb <MB>` continues to set the shader heap independently. `--exe <EXE>` can be repeated to report or assign application mappings. `--allow-existing-profile` permits writes to existing non-LARP profiles, which can affect their other applications. `--remove` removes the entire LARP profile, including its shader heap and DXCache settings.
+
 Reviewed the integrated source `da077bd4f00dd57a4bb3f1d7a330690d910f05d1` against the preceding validated source `e3b07f832e8426133dc32516c90bb5a80467ba14`, the [sample launcher](../samples/launch.ps1) and [sample options](../samples/options.ini). The [custom environment appendix](Environment-Variables.md) is a separate input to historical source replay. This audit and the sample comments document newer behavior without changing the historical source trees.
 
 ## 1.3.0-2 changes

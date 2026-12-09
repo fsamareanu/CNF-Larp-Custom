@@ -6,7 +6,7 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 $scriptPath = (Get-Item -LiteralPath $PSCommandPath).FullName
 $repoRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $scriptPath))
-if (-not $SourceRoot) { $SourceRoot = Join-Path $repoRoot 'build/source-1.3.0-4-v131-no4584' }
+if (-not $SourceRoot) { $SourceRoot = Join-Path $repoRoot 'build/source-1.3.0-4-v131-pr4660' }
 $source = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($SourceRoot)
 . (Join-Path $repoRoot 'scripts/resolver/BuildLog.ps1')
 if (-not $LarpBuildLogWorker) {
@@ -70,7 +70,7 @@ if (Test-Path -LiteralPath (Join-Path $source '.git')) {
     if ((Invoke-ReplayGit @('write-tree')) -cne $checkpoint.source_tree) { throw 'Final tree differs from the checkpoint.' }
     [void](Invoke-ReplayGit @(
         '-c', 'user.name=LARP Custom Updater', '-c', 'user.email=larp-custom@localhost',
-        'commit', '--no-gpg-sign', '-m', 'Apply the LARP 1.3.0-4 retained DLSS and UI ports'
+        'commit', '--no-gpg-sign', '-m', 'Apply the LARP 1.3.0-4 pinned integrations'
     ))
 }
 

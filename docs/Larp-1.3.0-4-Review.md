@@ -7,6 +7,7 @@ The branch starts from LARP `release/v1.3.1` at [`3c47b30bcefad3866e7e940af85f06
 | Medium and Large F9 panels | [#1012](https://github.com/larpcity/larp/pull/1012) followed by [#1013](https://github.com/larpcity/larp/pull/1013). The Medium panel keeps the NR Picture row and the Large panel keeps the NR indicator. The two F9 fixture helpers retain their prior test-only visibility fix. |
 | DLSS 5 Neural Rendering | [#3157](https://github.com/larpcity/larp/pull/3157) including its F10 controls, live status and frame-generation handoff. The warm manifest uses the release rules plus the two NR exclusions. |
 | DLSS Ray Reconstruction and F10 fixes | [Rickestrickster's RR beta](https://github.com/rickestrickster/larp/commit/ed7eb434aea522679940d969a34c752badd904e8) plus the existing F10 visibility, naming and SR fallback controls. The port uses the release's camera validation. |
+| NVIDIA DXCache profile controls | [#4660](https://github.com/larpcity/larp/pull/4660) at [`dc321729`](https://github.com/larpcity/larp/commit/dc32172934cde594549a3f46a4e46f417d1bb0ff). The pinned compatibility diff adjusts the CLI context around v1.3.1's `recommend` command. The NVIDIA profile implementation matches the upstream PR blob. The CLI options are opt-in. |
 
 The approved rollback removes [#4584](https://github.com/larpcity/larp/pull/4584) from the active replay and restores the release's shader lowering file byte for byte. The RR port omits the independent synthetic FP16 translator test that asserted the reverted behavior. The original beta diff, the #4584 archive and the previous checkpoint remain available. RR-specific tests remain in the active suite. [Previous checkpoint](https://github.com/fsamareanu/CNF-Larp-Custom/commit/9ecfb7108644e6f4c757262326148b1c161459a7)
 
@@ -22,10 +23,10 @@ Run from the CNF repository root. Git fetches only the pinned upstream commit. T
 .\scripts\build\Replay-MinimalSource.ps1
 ```
 
-The default checkout is `build/source-1.3.0-4-v131-no4584`. To use another empty location, pass `-SourceRoot`. The replay is recorded in the consolidated build log. Use the [Windows build prerequisites](Build-and-Deployment.md#requirements) before compiling this checkout:
+The default checkout is `build/source-1.3.0-4-v131-pr4660`. To use another empty location, pass `-SourceRoot`. The replay is recorded in the consolidated build log. Use the [Windows build prerequisites](Build-and-Deployment.md#requirements) before compiling this checkout:
 
 ```powershell
-Push-Location .\build\source-1.3.0-4-v131-no4584
+Push-Location .\build\source-1.3.0-4-v131-pr4660
 try {
     cargo test --locked --workspace --target x86_64-pc-windows-msvc
     if ($LASTEXITCODE -ne 0) { throw 'Workspace tests failed.' }
@@ -40,6 +41,14 @@ try {
 ```
 
 ## Validation
+
+The checkpoint with #4660 reproduced tree `6087c86a65907383ad0281994bdfad6bdd4122a5` on the same v1.3.1 base. Only `apps/larp/src/main.rs` and `apps/larp/src/nvprofile.rs` differ from the previous validated tree. Shader replacements and cache identities are unchanged by this integration.
+
+Attempt `20261209-192823-960` compiled the Windows release in 58.985 seconds and verified `nv-profile --help` and `recommend --help`. The executable SHA-256 is `EA5F2F048133ED6B22E19FEBF36BA65F078E88D3B897426966F91D9211B25C72`. The installed copy of each of the 174 replacement shaders and 69 sidecars matched the build inventory. The focused RR fixture passed before the larger regression run was canceled at the user's request. The workspace and supplemental suites were skipped for this build.
+
+The Series X smoke test used existing replacement shaders and a previously warmed cache with DLSS Quality and frame generation off. It reached the boat scene and logged zero shader-cache misses and zero pipeline creations without a blob during startup warmup. The logs recorded a 2.45-second opening-load stall and a 629 ms maximum between the end of the interview and the boat. The run used the existing 2048 MiB NVIDIA profile with the driver-default DXCache directory and cap. The executable, launcher and settings of the main installation matched their pre-test checksums.
+
+### Previous checkpoint
 
 Attempt 20261209-163918-856 built source `370670d0215f20cc60eeb04fccd1489be940fff2` and tree `4fd53751dfcadfee417c22395ad51dc4fd99680b`. A fresh checkout and a repeat check reproduced the tested tree. The full Windows x64 workspace suite reported 1,311 passed, zero failed, and 54 ignored. The RR spatial bypass and both F10 layout regressions passed. All 14 distinct supplemental D3D12/DXC checks passed. The suite also repeated its queue check with the historical async override disabled.
 
