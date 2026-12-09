@@ -5554,13 +5554,11 @@ mod detile_worker_tests {
     }
 
     #[test]
-    fn read_scratch_retains_during_burst_and_shrinks_when_idle() {
+    fn detile_scratch_releases_large_reads_and_reuses_small_scratch() {
         let big = MAX_RETAINED_READ + (1 << 20);
         let (len, _) = with_runs(0, big, &[], Reader::Thread, |buf| buf.len());
         assert_eq!(len, big);
         // Retained across consecutive large reads in a burst (no mid-burst churn).
-        READ.with(|read| assert!(read.borrow().capacity() >= big));
-
         // The custom cap releases oversized scratch after each read.
 
         READ.with(|read| assert!(read.borrow().capacity() <= MAX_RETAINED_READ));
