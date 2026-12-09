@@ -877,7 +877,7 @@ pub(crate) mod tests {
     use super::*;
 
     /// A made-up snapshot, for pictures of the panel without the game.
-    pub(crate) fn sample(w: u32, h: u32) -> Snapshot {
+    fn sample(w: u32, h: u32) -> Snapshot {
         let mut r = Recorder::new(0, 0);
         let mut at = 0.0;
         let mut i = 0u32;
@@ -926,7 +926,7 @@ pub(crate) mod tests {
     }
 
     /// Figures for the panels' pictures (made up, not read from a run).
-    pub(crate) fn sample_extra() -> medium::Extra {
+    fn sample_extra() -> medium::Extra {
         medium::Extra {
             console: "Xbox Series X".into(),
             ram_model: "2 × 16 GB DDR4-3600 · Corsair CMK32GX4M2D3600C18".into(),
