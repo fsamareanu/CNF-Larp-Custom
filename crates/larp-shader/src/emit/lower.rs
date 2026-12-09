@@ -4086,7 +4086,7 @@ impl<'a> Lower<'a> {
                 _ => HashSet::new(),
             },
             joined_alike_memo: std::cell::RefCell::new(HashMap::new()),
-            split_join_needed: false,
+            split_join_needed: std::cell::Cell::new(false),
             alike: if exchange.as_ref().is_some_and(|e| !e.1) && !LOCAL_WAVES.get() { alike } else { None },
             batch_slots: if LOCAL_WAVES.get() { None } else { batch_slots },
             lane_batch: HashMap::new(),
@@ -4823,7 +4823,7 @@ impl<'a> Lower<'a> {
             self.mode16 = self.round16[b];
             while i < p.blocks[b].insts.len() {
                 if let Err(e) = self.inst(b, i) {
-                    if self.split_join_needed && matches!(e, Stop::Fail(_)) {
+                    if self.split_join_needed.get() && matches!(e, Stop::Fail(_)) {
                         return Err(unsupported(0, LANE_MASK));
                     }
                     return Err(e);
@@ -4851,13 +4851,13 @@ impl<'a> Lower<'a> {
             }
             self.tail[b] = Some(self.cur);
             if let Err(e) = self.exit(b) {
-                if self.split_join_needed && matches!(e, Stop::Fail(_)) {
+                if self.split_join_needed.get() && matches!(e, Stop::Fail(_)) {
                     return Err(unsupported(0, LANE_MASK));
                 }
                 return Err(e);
             }
         }
-        if self.split_join_needed {
+        if self.split_join_needed.get() {
             return Err(unsupported(0, LANE_MASK));
         }
         self.fill_phis()?;
