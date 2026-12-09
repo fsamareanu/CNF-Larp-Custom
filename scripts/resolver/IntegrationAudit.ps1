@@ -1,6 +1,6 @@
 #Requires -Version 5.1
 
-$larpApprovedIntegrationRemovals = @('upstream-pr-1413', 'upstream-pr-1959')
+$larpApprovedIntegrationRemovals = @('upstream-pr-1413', 'upstream-pr-1959', 'upstream-pr-1874')
 
 function Test-LarpCompatibilityPatchPath {
     param([string]$Path, [switch]$CurrentLayout)
