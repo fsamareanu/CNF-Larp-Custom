@@ -1,6 +1,6 @@
 # LARP 1.3.0-2 integration review
 
-The custom branch starts from CNF-Larp-Custom main at `9fba90268b8a5ce4ce8c2476cdaa4c5032060ee`. The source combines upstream main `c63f5980c2b0a03781ec5b8a0fb6079ca1138ec4` with the previous validated CNF source `b5102f7f0cacf4db9e689946b5f32a279bc14c06` using a reviewed three-way merge. Both parents remain in the published history. The six release ports and test adaptations follow in order. [Source checkpoint](../configuration/larp-1.3.0-2-source.json) · [Upstream base](https://github.com/larpcity/larp/commit/c63f5980c2b0a03781ec5b8a0fb6079ca1138ec4) · [v1.3.0 release](https://github.com/larpcity/larp/releases/tag/v1.3.0)
+The custom branch starts from CNF-Larp-Custom main at `9fba90268b8a5ce4ce8c2476c61edd16cdcdaec4`. The source combines upstream main `c63f5980c2b0a03781ec5b8a0fb6079ca1138ec4` with the previous validated CNF source `b5102f7f0cacf4db9e689946b5f32a279bc14c06` using a reviewed three-way merge. Both parents remain in the published history. The six release ports and test adaptations follow in order. [Source checkpoint](../configuration/larp-1.3.0-2-source.json) · [Upstream base](https://github.com/larpcity/larp/commit/c63f5980c2b0a03781ec5b8a0fb6079ca1138ec4) · [v1.3.0 release](https://github.com/larpcity/larp/releases/tag/v1.3.0)
 
 ## Official release comparison
 
