@@ -4619,7 +4619,7 @@ mod tests {
         // Concurrent caller while budget is held by another thread also skips immediately.
         {
             let mut guard = spent.lock().unwrap();
-            *guard = (101, budget);
+            *guard = (Some(101), budget);
         }
         run_with_frame_budget(&spent, budget, 101, |_| {
             ran += 1;
