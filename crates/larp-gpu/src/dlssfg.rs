@@ -1166,6 +1166,208 @@ impl View {
     }
 }
 
+/// The current frame's camera matrices and ray basis for DLSS-RR,
+/// derived from the title's live camera record on the dispatch thread.
+#[derive(Clone, Copy)]
+pub(crate) struct ViewFrame {
+    pub world_to_view: [[f32; 4]; 4],
+    pub view_to_clip: [[f32; 4]; 4],
+    pub cam_right: [f32; 3],
+    pub cam_up: [f32; 3],
+    pub cam_back: [f32; 3],
+    pub inv_sx: f32,
+    pub inv_sy: f32,
+    pub near: f32,
+    pub far: f32,
+    pub depth_inverted: bool,
+    cam_pos: [f64; 3],
+    from_world_f64: M4,
+    to_clip_f64: M4,
+}
+
+impl ViewFrame {
+    /// Camera-relative transform (in `f64`, cast to `f32`) taking a point expressed
+    /// as an offset from `self`'s camera origin (`P_world - self.cam_pos`) into
+    /// `prev`'s unjittered clip space. Avoids large-world-coordinate cancellation.
+    pub(crate) fn cam_rel_to_prev_clip(&self, prev: &ViewFrame) -> [[f32; 4]; 4] {
+        let d = [
+            self.cam_pos[0] - prev.cam_pos[0],
+            self.cam_pos[1] - prev.cam_pos[1],
+            self.cam_pos[2] - prev.cam_pos[2],
+        ];
+        let pf = &prev.from_world_f64;
+        // Row-vector transform: `(rel + d) * prev_rot`.
+        let rel_to_prev_view: M4 = [
+            [pf[0][0], pf[0][1], pf[0][2], 0.0],
+            [pf[1][0], pf[1][1], pf[1][2], 0.0],
+            [pf[2][0], pf[2][1], pf[2][2], 0.0],
+            [
+                d[0] * pf[0][0] + d[1] * pf[1][0] + d[2] * pf[2][0],
+                d[0] * pf[0][1] + d[1] * pf[1][1] + d[2] * pf[2][1],
+                d[0] * pf[0][2] + d[1] * pf[1][2] + d[2] * pf[2][2],
+                1.0,
+            ],
+        ];
+        single(&mul(&rel_to_prev_view, &prev.to_clip_f64))
+    }
+
+    /// World-space camera origin for this frame.
+    pub(crate) fn cam_pos(&self) -> [f64; 3] {
+        self.cam_pos
+    }
+
+    /// Replaces the CPU viewport-table camera axes, FOV scale, and origin with
+    /// the exact GPU render-frame camera constants bound to
+    /// `CS_TemporalResolve2_Opaque_FrameStatistics` (`71883e40620a567a`).
+    ///
+    /// Eliminates the 1-frame simulation-vs-render rotation & translation skew
+    /// noted in [`ForStreamline::constants`] so DLSS-RR Preset F never
+    /// invalidates specular reflection history during third-person camera orbits
+    /// or player movement. Returns `(frame, align_min_dot)`.
+    pub(crate) fn with_gpu_camera_origin(
+        &self,
+        gpu: &GpuCameraOverride,
+        origin: [f64; 3],
+    ) -> (Self, f64) {
+        let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let cpu_r = [f64::from(self.cam_right[0]), f64::from(self.cam_right[1]), f64::from(self.cam_right[2])];
+        let cpu_u = [f64::from(self.cam_up[0]), f64::from(self.cam_up[1]), f64::from(self.cam_up[2])];
+        let cpu_b = [f64::from(self.cam_back[0]), f64::from(self.cam_back[1]), f64::from(self.cam_back[2])];
+        let align_min = dot(gpu.right, cpu_r).min(dot(gpu.up, cpu_u)).min(dot(gpu.back, cpu_b));
+        let at = origin;
+        let (right, up, back) = (gpu.right, gpu.up, gpu.back);
+        let sx = 1.0 / gpu.inv_sx;
+        let sy = 1.0 / gpu.inv_sy;
+        let (near, far) = (f64::from(self.near), f64::from(self.far));
+        let mut from_world = [
+            [right[0], up[0], back[0], 0.0],
+            [right[1], up[1], back[1], 0.0],
+            [right[2], up[2], back[2], 0.0],
+            [-dot(at, right), -dot(at, up), -dot(at, back), 1.0],
+        ];
+        static USE_RH: OnceLock<bool> = OnceLock::new();
+        let use_rh = *USE_RH.get_or_init(|| std::env::var("LARP_DLSS_RR_RH").as_deref() == Ok("1"));
+        let to_clip = if use_rh {
+            let (a, b) = if self.depth_inverted {
+                (near / (far - near), near * far / (far - near))
+            } else {
+                (far / (near - far), near * far / (near - far))
+            };
+            [[sx, 0.0, 0.0, 0.0], [0.0, sy, 0.0, 0.0], [0.0, 0.0, a, -1.0], [0.0, 0.0, b, 0.0]]
+        } else {
+            for row in &mut from_world {
+                row[2] = -row[2];
+            }
+            let (a, b) = if self.depth_inverted {
+                (-near / (far - near), near * far / (far - near))
+            } else {
+                (far / (far - near), -near * far / (far - near))
+            };
+            [[sx, 0.0, 0.0, 0.0], [0.0, sy, 0.0, 0.0], [0.0, 0.0, a, 1.0], [0.0, 0.0, b, 0.0]]
+        };
+        (
+            Self {
+                world_to_view: single(&from_world),
+                view_to_clip: single(&to_clip),
+                cam_right: [right[0] as f32, right[1] as f32, right[2] as f32],
+                cam_up: [up[0] as f32, up[1] as f32, up[2] as f32],
+                cam_back: [back[0] as f32, back[1] as f32, back[2] as f32],
+                inv_sx: gpu.inv_sx as f32,
+                inv_sy: gpu.inv_sy as f32,
+                near: self.near,
+                far: self.far,
+                depth_inverted: self.depth_inverted,
+                cam_pos: at,
+                from_world_f64: from_world,
+                to_clip_f64: to_clip,
+            },
+            align_min,
+        )
+    }
+}
+
+/// GPU command-list-synchronized camera basis and per-frame displacement
+/// captured directly from the title's opaque RT resolve pass (`Srv s1+8` and
+/// `Cbv s1+152` bytes `416..480`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GpuCameraOverride {
+    pub right: [f64; 3],
+    pub up: [f64; 3],
+    pub back: [f64; 3],
+    pub inv_sx: f64,
+    pub inv_sy: f64,
+    /// Exact per-frame GPU camera displacement `curr_cam_pos - prev_cam_pos`
+    /// solved from `Cbv s1+152` bytes `416..480` (`curr_cam_rel -> prev_clip`).
+    pub delta_pos: Option<[f64; 3]>,
+}
+
+/// The current frame's camera frame (`WorldToView`, `ViewToClip`, and view-ray
+/// basis) for DLSS-RR, derived from the title's live camera record.
+///
+/// Uses exact render-target aspect (`render[0] / render[1]`, matching
+/// [`StreamlineProjection`]) so padded 16-pixel render grids (e.g. `1920x1088`)
+/// do not drift off-center, and DirectX left-handed `+Z` view space
+/// (`ViewSpace.z > 0`, `to_clip[2][3] = +1.0`) unless `LARP_DLSS_RR_RH=1`.
+pub(crate) fn current_view_frame(
+    planes: [f32; 2],
+    fov: f32,
+    depth_inverted: bool,
+    render: [u32; 2],
+) -> Option<ViewFrame> {
+    let camera = CAMERA_SOURCE.get()?()?;
+    let view = View::of_dispatch(&camera, planes, fov, depth_inverted)?;
+    let aspect = if render[0] > 0 && render[1] > 0 {
+        f64::from(render[0]) / f64::from(render[1])
+    } else {
+        f64::from(view.aspect)
+    };
+    let fov_f64 = f64::from(view.fov);
+    let sy = 1.0 / (fov_f64 * 0.5).tan();
+    let sx = sy / aspect;
+    let (near, far) = (f64::from(view.near), f64::from(view.far));
+    static USE_RH: OnceLock<bool> = OnceLock::new();
+    let use_rh = *USE_RH.get_or_init(|| std::env::var("LARP_DLSS_RR_RH").as_deref() == Ok("1"));
+    let (from_world, to_clip) = if use_rh {
+        let (a, b) = if depth_inverted {
+            (near / (far - near), near * far / (far - near))
+        } else {
+            (far / (near - far), near * far / (near - far))
+        };
+        let tc = [[sx, 0.0, 0.0, 0.0], [0.0, sy, 0.0, 0.0], [0.0, 0.0, a, -1.0], [0.0, 0.0, b, 0.0]];
+        (view.from_world, tc)
+    } else {
+        // Flip view-space Z (`forward = -back`) and projection row 2 together:
+        // leaves `WorldToView * ViewToClip` (NDC & depth) identical while giving
+        // DirectX / NVIDIA Streamline left-handed `+Z` view space (`ViewSpace.z > 0`).
+        let mut fw = view.from_world;
+        for row in &mut fw {
+            row[2] = -row[2];
+        }
+        let (a, b) = if depth_inverted {
+            (-near / (far - near), near * far / (far - near))
+        } else {
+            (far / (far - near), -near * far / (far - near))
+        };
+        let tc = [[sx, 0.0, 0.0, 0.0], [0.0, sy, 0.0, 0.0], [0.0, 0.0, a, 1.0], [0.0, 0.0, b, 0.0]];
+        (fw, tc)
+    };
+    Some(ViewFrame {
+        world_to_view: single(&from_world),
+        view_to_clip: single(&to_clip),
+        cam_right: [view.to_world[0][0] as f32, view.to_world[0][1] as f32, view.to_world[0][2] as f32],
+        cam_up: [view.to_world[1][0] as f32, view.to_world[1][1] as f32, view.to_world[1][2] as f32],
+        cam_back: [view.to_world[2][0] as f32, view.to_world[2][1] as f32, view.to_world[2][2] as f32],
+        inv_sx: (1.0 / sx) as f32,
+        inv_sy: (1.0 / sy) as f32,
+        near: view.near,
+        far: view.far,
+        depth_inverted,
+        cam_pos: [view.to_world[3][0], view.to_world[3][1], view.to_world[3][2]],
+        from_world_f64: from_world,
+        to_clip_f64: to_clip,
+    })
+}
+
 /// A list of ours and its allocator, our fence's value behind its last
 /// run, and that run's marks for the card's time.
 struct OwnList {
@@ -3137,5 +3339,68 @@ mod card_time_tests {
         assert_eq!(ran_in_order(sent.into_iter(), 6), [2, 4, 0]);
         assert_eq!(ran_in_order(sent.into_iter(), 7), [2, 4, 0, 3]);
         assert_eq!(ran_in_order(sent.into_iter(), 2), [0usize; 0]);
+    }
+}
+
+#[cfg(test)]
+mod view_frame_tests {
+    use super::{Camera, View, ViewFrame, single};
+
+    fn make_vf(pos: [f32; 3], depth_inverted: bool) -> ViewFrame {
+        let cam = Camera {
+            matrix: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [pos[0], pos[1], pos[2], 1.0],
+            ],
+            near: 0.1,
+            far: 1000.0,
+            fov_degrees: 90.0,
+            aspect: 1.0,
+        };
+        let fov = 90.0f32.to_radians();
+        let view = View::of_dispatch(&cam, [0.1, 1000.0], fov, depth_inverted).expect("valid view");
+        ViewFrame {
+            world_to_view: single(&view.from_world),
+            view_to_clip: single(&view.to_clip),
+            cam_right: [view.to_world[0][0] as f32, view.to_world[0][1] as f32, view.to_world[0][2] as f32],
+            cam_up: [view.to_world[1][0] as f32, view.to_world[1][1] as f32, view.to_world[1][2] as f32],
+            cam_back: [view.to_world[2][0] as f32, view.to_world[2][1] as f32, view.to_world[2][2] as f32],
+            inv_sx: view.from_clip[0][0] as f32,
+            inv_sy: view.from_clip[1][1] as f32,
+            near: view.near,
+            far: view.far,
+            depth_inverted,
+            cam_pos: [view.to_world[3][0], view.to_world[3][1], view.to_world[3][2]],
+            from_world_f64: view.from_world,
+            to_clip_f64: view.to_clip,
+        }
+    }
+
+    fn project_rel(m: &[[f32; 4]; 4], rel: [f32; 3]) -> [f32; 2] {
+        let x = rel[0] * m[0][0] + rel[1] * m[1][0] + rel[2] * m[2][0] + m[3][0];
+        let y = rel[0] * m[0][1] + rel[1] * m[1][1] + rel[2] * m[2][1] + m[3][1];
+        let w = rel[0] * m[0][3] + rel[1] * m[1][3] + rel[2] * m[2][3] + m[3][3];
+        [x / w, y / w]
+    }
+
+    #[test]
+    fn cam_rel_to_prev_clip_reprojects_parallax_with_large_world_coords() {
+        // Large world coordinates (~50 km) to verify f64 camera-relative cancellation.
+        let prev = make_vf([50_000.0, 20.0, -30_000.0], true);
+        let curr = make_vf([50_002.0, 20.0, -30_000.0], true); // camera moved +2m right
+        let m = curr.cam_rel_to_prev_clip(&prev);
+
+        // Stationary point directly ahead at z = 10m in curr frame was at x = +2m, z = 10m in prev frame.
+        // With 90 deg FOV, aspect 1 (sx = 1), prev NDC x = +2 / 10 = +0.2.
+        let ndc_surf = project_rel(&m, [0.0, 0.0, -10.0]);
+        assert!((ndc_surf[0] - 0.2).abs() < 1e-5, "got {ndc_surf:?}");
+        assert!(ndc_surf[1].abs() < 1e-5, "got {ndc_surf:?}");
+
+        // Virtual reflection point 10m behind the surface (total 20m ahead) has half the parallax (+0.1).
+        let ndc_virt = project_rel(&m, [0.0, 0.0, -20.0]);
+        assert!((ndc_virt[0] - 0.1).abs() < 1e-5, "got {ndc_virt:?}");
+        assert!(ndc_virt[1].abs() < 1e-5, "got {ndc_virt:?}");
     }
 }

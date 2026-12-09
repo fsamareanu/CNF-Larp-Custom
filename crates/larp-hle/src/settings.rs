@@ -62,6 +62,39 @@ struct Opt {
     env: Option<(String, f64)>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct VisibleOptions {
+    upscaler: u32,
+    nr_ready: bool,
+    nr_enabled: bool,
+}
+
+impl VisibleOptions {
+    fn current() -> Self {
+        let nr_ready = larp_gpu::dlssnr::ready();
+        Self {
+            upscaler: larp_gpu::dlss::menu_upscaler(),
+            nr_ready,
+            nr_enabled: nr_ready && larp_gpu::dlssnr::current().enabled,
+        }
+    }
+
+    fn shows(self, def: &Setting) -> bool {
+        use larp_gpu::dlss::{DLSS, DLSS_RR};
+        match def.key {
+            "dlss_sr_preset" => matches!(self.upscaler, DLSS | DLSS_RR),
+            "dlss_nr" => self.nr_ready,
+            key if key.starts_with("dlss_rr_") => self.upscaler == DLSS_RR,
+            key if key.starts_with("dlss_nr_") => self.nr_enabled,
+            _ => true,
+        }
+    }
+
+    fn sr_fallback(self, def: &Setting) -> bool {
+        def.target == Target::DlssSrPreset && self.upscaler == larp_gpu::dlss::DLSS_RR
+    }
+}
+
 impl Opt {
     /// The number this run writes, if any.
     fn written(&self) -> Option<f64> {
@@ -274,7 +307,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "1" => Some(1.0),
             "2" => Some(2.0),
             "3" => Some(3.0),
-            "4" if s.target == Target::FrameGenerator => Some(4.0),
+            "4" => Some(4.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // A strength from 0 to 1, or off.
@@ -321,9 +354,37 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         // Nits, any number of the variable's range (`larp_gpu::hdr`).
         Target::HdrPaperWhite => nits_value(&text, 80.0, 500.0),
         Target::HdrPeakNits => nits_value(&text, 200.0, 10_000.0),
-        Target::DlssNr | Target::DlssNrAutoMask => match text.trim().to_ascii_lowercase().as_str() {
-            "0" | "off" | "false" | "no" => Some(0.0),
-            "1" | "on" | "true" | "yes" => Some(1.0),
+        Target::DlssNr | Target::DlssNrAutoMask | Target::DlssRrHitDistance => switch_value(&text),
+        Target::DlssSrPreset => larp_gpu::dlss::parse_preset(Some(&text)).ok().map(f64::from),
+        Target::DlssRrPreset => {
+            let trimmed = text.trim();
+            match trimmed.parse::<u32>() {
+                Ok(n) if (1..=6).contains(&n) => Some(f64::from(n)),
+                _ => s
+                    .choices
+                    .iter()
+                    .find(|c| c.text.eq_ignore_ascii_case(trimmed))
+                    .map(|c| c.value),
+            }
+        }
+        Target::DlssRrRtDenoiser => {
+            let trimmed = text.trim();
+            if let Some(c) = s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(trimmed)) {
+                Some(c.value)
+            } else if trimmed.eq_ignore_ascii_case("raw") {
+                // Legacy `raw` settings.ini value gracefully upgrades to `blend 0.50`
+                // (`LARP_DLSS_RR_RT_BLEND=0` remains available via env var).
+                Some(0.50)
+            } else {
+                trimmed
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+            }
+        }
+        Target::DlssRrShadowDenoiser => match text.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "bypass" | "raw" | "false" | "no" => Some(1.0),
+            "1" | "on" | "stock" | "true" | "yes" => Some(0.0),
             _ => None,
         },
         Target::DlssNrPreset => larp_gpu::dlssnr::config::Preset::parse(&text).map(|p| p as u32 as f64),
@@ -418,6 +479,11 @@ fn ours(target: Target, value: Option<f64>) {
             larp_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
         }
         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
+        Target::DlssSrPreset => larp_gpu::dlss::ask_sr_preset(value.map(|v| v as u32)),
+        Target::DlssRrPreset => larp_gpu::dlssrr::ask_preset(value.unwrap_or(6.0).round() as u32),
+        Target::DlssRrHitDistance => larp_gpu::dlssrr::ask_hit_distance(value.is_none_or(|v| v >= 0.5)),
+        Target::DlssRrRtDenoiser => larp_gpu::dlssrr::ask_rt_blend_cap(value.map(|v| v as f32)),
+        Target::DlssRrShadowDenoiser => larp_gpu::dlssrr::ask_shadow_bypass(value.is_some_and(|v| v >= 0.5)),
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
         Target::Exposure => larp_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
@@ -503,7 +569,11 @@ fn ours_status(target: Target) -> String {
     match target {
         Target::Reflex => larp_gpu::reflex::status(),
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
-        Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
+        Target::Upscaler | Target::UpscalerScale | Target::DlssSrPreset => larp_gpu::dlss::status(),
+        Target::DlssRrPreset
+        | Target::DlssRrHitDistance
+        | Target::DlssRrRtDenoiser
+        | Target::DlssRrShadowDenoiser => larp_gpu::dlssrr::status(),
         Target::Sharpening => larp_gpu::sharpen::status(),
         Target::Exposure => larp_gpu::planes::exposure_status(),
         Target::HudPlacement | Target::HudScale => String::new(),
@@ -784,7 +854,12 @@ pub fn load(path: PathBuf) {
         if LAYER_KEYS.contains(&e.key) {
             continue;
         }
-        let Some(o) = opts.iter_mut().find(|o| o.def.key == e.key) else {
+        let key = match e.key {
+            "dlss_rr_hit_distance" => "dlss_rr_hit_dist",
+            "dlss_rr_rt_denoiser" => "dlss_rr_rt_blend",
+            key => key,
+        };
+        let Some(o) = opts.iter_mut().find(|o| o.def.key == key) else {
             tracing::warn!(
                 "settings: {} line {}: unknown key `{}`, ignored",
                 path.display(),
@@ -1103,6 +1178,11 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             Target::UpscalerScale
             | Target::Reflex
             | Target::Upscaler
+            | Target::DlssSrPreset
+            | Target::DlssRrPreset
+            | Target::DlssRrHitDistance
+            | Target::DlssRrRtDenoiser
+            | Target::DlssRrShadowDenoiser
             | Target::Sharpening
             | Target::HudPlacement
             | Target::HudScale
@@ -1172,6 +1252,11 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             Target::UpscalerScale
             | Target::Reflex
             | Target::Upscaler
+            | Target::DlssSrPreset
+            | Target::DlssRrPreset
+            | Target::DlssRrHitDistance
+            | Target::DlssRrRtDenoiser
+            | Target::DlssRrShadowDenoiser
             | Target::Sharpening
             | Target::HudPlacement
             | Target::HudScale
