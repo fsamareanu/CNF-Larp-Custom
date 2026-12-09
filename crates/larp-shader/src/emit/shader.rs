@@ -5,6 +5,24 @@
 use super::bitcode::{Attr, Md, Module, Ty, V};
 use super::container::{self, Binding, Psv, SigElement};
 
+thread_local! {
+    static RT_TEMPORAL_CAP: std::cell::Cell<Option<f32>> = const { std::cell::Cell::new(None) };
+    static RT_SPATIAL_BYPASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn with_rt_temporal_cap<R>(
+    cap: Option<f32>,
+    spatial_bypass: bool,
+    f: impl FnOnce() -> R,
+) -> R {
+    let was_cap = RT_TEMPORAL_CAP.replace(cap);
+    let was_spatial = RT_SPATIAL_BYPASS.replace(spatial_bypass);
+    let r = f();
+    RT_TEMPORAL_CAP.set(was_cap);
+    RT_SPATIAL_BYPASS.set(was_spatial);
+    r
+}
+
 #[cfg(test)]
 thread_local! {
     /// `(sampler, nonuniform)` of each view-heap handle made on this thread
@@ -811,8 +829,31 @@ impl Shader {
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
+        let rt_cap = RT_TEMPORAL_CAP.get();
+        let rt_spatial_bypass = RT_SPATIAL_BYPASS.get();
         if passes != 0 {
             self.m.optimise(passes);
+        }
+        let mut adjusted = 0usize;
+        if rt_spatial_bypass {
+            let n = self.m.bypass_rt_spatial_filter();
+            if n > 0 {
+                self.m.optimise(
+                    passes | super::bitcode::opt::FOLD | super::bitcode::opt::DEAD,
+                );
+                adjusted += n;
+            }
+        }
+        if let Some(cap) = rt_cap {
+            let n = self.m.cap_rt_temporal_resolve(cap);
+            if n > 0 {
+                if passes != 0 {
+                    self.m.optimise(passes);
+                }
+                adjusted += n;
+            }
+        }
+        if passes != 0 || adjusted > 0 {
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::WAVE_OPS, used.wave_ops),
