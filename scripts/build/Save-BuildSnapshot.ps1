@@ -149,10 +149,10 @@ function Save-LarpBuildSnapshot {
     $savedIndex = $env:GIT_INDEX_FILE
     try {
         $env:GIT_INDEX_FILE = $indexPath
-        $blob = (Invoke-Checked git @('-C', $SourceRoot, 'hash-object', '-w', '--', $manifestPath)).Trim()
+        $blob = (Invoke-Checked git @('-C', $SourceRoot, 'hash-object', '-w', '--no-filters', '--', $manifestPath)).Trim()
         Invoke-Checked git @('-C', $SourceRoot, 'read-tree', '--empty') | Out-Host
         Invoke-Checked git @('-C', $SourceRoot, 'update-index', '--add', '--cacheinfo', "100644,$blob,build.lock.json") | Out-Host
-        $summaryBlob = (Invoke-Checked git @('-C', $SourceRoot, 'hash-object', '-w', '--', $summaryPath)).Trim()
+        $summaryBlob = (Invoke-Checked git @('-C', $SourceRoot, 'hash-object', '-w', '--no-filters', '--', $summaryPath)).Trim()
         Invoke-Checked git @('-C', $SourceRoot, 'update-index', '--add', '--cacheinfo', "100644,$summaryBlob,build-summary.txt") | Out-Host
         $metadataTree = (Invoke-Checked git @('-C', $SourceRoot, 'write-tree')).Trim()
         $metadataCommit = (Invoke-Checked git (@('-C', $SourceRoot) + $identity + @('commit-tree', $metadataTree, '-p', $SourceCommit, '-m', "Build snapshot $id"))).Trim()
