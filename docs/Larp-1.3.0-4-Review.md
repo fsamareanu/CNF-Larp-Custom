@@ -9,6 +9,7 @@ The branch starts from LARP `release/v1.3.1` at [`3c47b30bcefad3866e7e940af85f06
 | DLSS Ray Reconstruction and F10 fixes | [Rickestrickster's RR beta](https://github.com/rickestrickster/larp/commit/ed7eb434aea522679940d969a34c752badd904e8) plus the existing F10 visibility, naming and SR fallback controls. The port uses the release's camera validation. |
 | NVIDIA DXCache profile controls | [#4660](https://github.com/larpcity/larp/pull/4660) at [`dc321729`](https://github.com/larpcity/larp/commit/dc32172934cde594549a3f46a4e46f417d1bb0ff). The pinned compatibility diff adjusts the CLI context around v1.3.1's `recommend` command. The NVIDIA profile implementation matches the upstream PR blob. The CLI options are opt-in. |
 | Thick 3D texture layout | [#4123](https://github.com/larpcity/larp/pull/4123) at [`421adca`](https://github.com/oVolkra/larp/commit/421adca892b741efcffffbd23403d11564093b4c) applies directly. Each depth slab holds its own mip chain, fixing the address mismatch diagnosed by garlique in [#3845](https://github.com/larpcity/larp/issues/3845). The adjacent test patch preserves the earlier CNF check that a partially streamed thick volume uses full backing. |
+| Local-shadow denoising | [#3958](https://github.com/larpcity/larp/pull/3958) at [`022fc09b`](https://github.com/larpcity/larp/commit/022fc09b5b37f8c6268338bbbf968223ab50e1fe) applies directly. Four replacement shaders reuse the ballot taken before a branch so DXC does not lose denoise records. The shaders must be used with the candidate executable for the visual check. |
 
 The approved rollback removes [#4584](https://github.com/larpcity/larp/pull/4584) from the active replay and restores the release's shader lowering file byte for byte. The RR port omits the independent synthetic FP16 translator test that asserted the reverted behavior. The original beta diff, the #4584 archive and the previous checkpoint remain available. RR-specific tests remain in the active suite. [Previous checkpoint](https://github.com/fsamareanu/CNF-Larp-Custom/commit/9ecfb7108644e6f4c757262326148b1c161459a7)
 
@@ -24,10 +25,10 @@ Run from the CNF repository root. Git fetches only the pinned upstream commit. T
 .\scripts\build\Replay-MinimalSource.ps1
 ```
 
-The default checkout is `build/source-1.3.0-4-v131-pr4123`. To use another empty location, pass `-SourceRoot`. The replay is recorded in the consolidated build log. Use the [Windows build prerequisites](Build-and-Deployment.md#requirements) before compiling this checkout:
+The default checkout is `build/source-1.3.0-4-v131-pr3958-replay`. To use another empty location, pass `-SourceRoot`. The replay is recorded in the consolidated build log. Use the [Windows build prerequisites](Build-and-Deployment.md#requirements) before compiling this checkout:
 
 ```powershell
-Push-Location .\build\source-1.3.0-4-v131-pr4123
+Push-Location .\build\source-1.3.0-4-v131-pr3958-replay
 try {
     cargo test --locked --workspace --target x86_64-pc-windows-msvc
     if ($LASTEXITCODE -ne 0) { throw 'Workspace tests failed.' }
@@ -42,6 +43,12 @@ try {
 ```
 
 ## Validation
+
+### #3958 checkpoint
+
+Attempt `20261209-195549-827` compiled the Windows release in 58.84 seconds. The pinned replay independently reproduced tree `19b028ecd38119258064e43161977799cf652793`. The executable SHA-256 is `AD7634549C5FF7252D426E774AD41538B4D2166E52F5EE1621299FBECB57BCA2`. The four changed DXIL files were verified and combined with the previous verified shader pack. Their interfaces are unchanged. The regression suites were skipped for this fast candidate. Scene-specific visual verification is pending.
+
+### #4123 checkpoint
 
 The checkpoint with #4123 reproduced tree `e63b2c24fbc975604702a476e387b2dd74e1042c` on the same v1.3.1 base. The upstream diff changes texture address calculations. The local patch adds only the streaming regression. No launcher or profile switches are required.
 
