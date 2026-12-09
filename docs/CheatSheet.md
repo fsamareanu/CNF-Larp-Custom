@@ -32,7 +32,7 @@ These are natural-language requests, not formally registered maintenance command
 | Commit and push all validated project changes. | Publish verified changes to GitHub. |
 | Pull the latest custom repository and reload AGENTS.md. | Synchronize instructions before starting a new task. |
 
-The gameplay command reads `D:\Games\Grand Theft Auto VI\CNF-Larp\logs\play.log` by default (including `play.log.err` if present). Reports are saved under `build\logs\gameplay-analysis\`. See the [analysis procedure](Gameplay-Analysis.md).
+The gameplay command reads `logs/play.log` under the configured installation by default (including `play.log.err` if present). Reports are saved under `build\logs\gameplay-analysis\`. See the [analysis procedure](Gameplay-Analysis.md).
 
 ## 3. Performance-specific research prompts
 

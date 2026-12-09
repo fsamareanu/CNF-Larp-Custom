@@ -2,14 +2,15 @@
 [CmdletBinding()]
 param(
     [string]$SourceRoot,
-    [string]$GameRoot = 'D:\Games\Grand Theft Auto VI\CNF-Larp',
+    [string]$GameRoot,
     [ValidatePattern('^\d{8}-\d{6}-\d{3}-[0-9a-f]{12}$')][string]$SnapshotId,
     [switch]$Rollback
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
+$repoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 if (-not $PSBoundParameters.ContainsKey('SourceRoot')) {
-    $SourceRoot = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'build'
+    $SourceRoot = Join-Path $repoRoot 'build'
 }
 . (Join-Path $PSScriptRoot '../resolver/BuildLog.ps1')
 . (Join-Path $PSScriptRoot '../resolver/RuntimeDeployment.ps1')
@@ -25,7 +26,7 @@ function Read-SnapshotGit {
 }
 
 $SourceRoot = (Resolve-Path -LiteralPath $SourceRoot).ProviderPath
-$GameRoot = (Resolve-Path -LiteralPath $GameRoot).ProviderPath
+$GameRoot = Resolve-LarpGameRoot -GameRoot $GameRoot -RepoRoot $repoRoot
 Assert-LarpPhysicalPath $SourceRoot
 Assert-LarpClosed
 

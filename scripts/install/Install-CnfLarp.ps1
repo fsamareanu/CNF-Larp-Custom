@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-Installs the pinned CNF-Larp-Custom package and builds its executable from source.
+Installs the CNF-Larp-Custom package and builds the matching release from source by default.
 .DESCRIPTION
 Prompts for the installation, source checkout, and existing game folders.
 Windows Package Manager installs missing build prerequisites. The NVIDIA
@@ -10,12 +10,15 @@ New installation folder. If omitted, prompts with %LOCALAPPDATA%\CNF-Larp as the
 The installer refuses to overwrite an existing folder.
 .PARAMETER SourceDir
 Build checkout folder. If omitted, prompts with %LOCALAPPDATA%\CNF-Larp-source-<snapshot> as the default.
-Use a new folder or a clean checkout of the pinned source snapshot.
+Use a new folder or a clean checkout of the pinned source snapshot. Ignored with -SkipBuild.
 .PARAMETER GameDir
 Existing folder containing game_scarlett_master.exe. If omitted, prompts for the folder without a default.
 .PARAMETER PackagePath
 Path to a local preview ZIP. If omitted, downloads the package pinned to this installer.
 The installer verifies the same pinned SHA-256 in either case.
+.PARAMETER SkipBuild
+Skip build prerequisites, the source checkout, compilation, and copying larp.exe.
+The package and selected runtimes are still installed. The NVIDIA profile step requires the executable.
 .PARAMETER SkipDlss
 Skip all DLSS models, including the Frame Generation model used by Streamline.
 .PARAMETER SkipStreamline
@@ -31,7 +34,7 @@ to downloading the DLL. The launcher leaves the unlocker disabled until you enab
 Skip the NVIDIA shader-heap prompt and administrator operation. Without this switch, the prompt
 defaults to setting and verifying a 2048 MiB shader heap.
 .EXAMPLE
-.\Install-CnfLarp.ps1 -GameDir 'D:\Games\GTA6\game' -SkipMfgUnlocker -SkipNvidiaProfile
+.\Install-CnfLarp.ps1 -GameDir 'D:\Games\YOURGAME\game' -SkipMfgUnlocker -SkipNvidiaProfile
 Prompts for the install and source folders, downloads the preview ZIP, and skips both optional steps.
 #>
 #Requires -Version 5.1
@@ -42,6 +45,7 @@ param(
     [string]$SourceDir,
     [string]$GameDir,
     [string]$PackagePath,
+    [switch]$SkipBuild,
     [switch]$SkipDlss,
     [switch]$SkipStreamline,
     [switch]$SkipAgilitySdk,
@@ -218,24 +222,23 @@ if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { throw 'Run this script in 64-bit 
 
 # Pin the ZIP and its matching source tree together so a fresh install cannot
 # silently combine these runtime files and shaders with a newer upstream build.
-$snapshot = '20261209-070501-404-b5102f7f0cac'
-$sourceCommit = 'b5102f7f0cacf4db9e689946b5f32a279bc14c06'
-$sourceTree = 'fcdefc43bf2c8c8965e45fd76667889e360f23c0'
-$archiveHash = 'FA2F11D52862086B4493A1E87AA9D22A1F929E4908FF0983B1327CE73047B23F'
+$snapshot = '20261209-110052-521-9eac15c50c77'
+$sourceCommit = '9eac15c50c7723f62cc8beaa21c33e7ea98781e1'
+$sourceTree = 'b7316f413326f2e4503c6371e302ac1365881416'
+$archiveHash = '49FEBCCA5D0C74DFC0EA6885D26D346D2885F584272FD7CB3591C749BF1EFAA7'
 # The Git snapshot stores LF. The original Windows validation checkout used CRLF.
 $lockHashes = @(
     '198DA7688F8E33B8CFBA4FC8DA367D0803025B151CB5588F9F1744B7C86B99DC'
     'D98AAF90EE0460B96E1BAA9E9834319461323417768EAECE74AFB02BBBC5AECC'
 )
 $archiveName = 'full-package.zip'
-$archiveUrl = "https://raw.githubusercontent.com/fsamareanu/CNF-Larp-Custom/5bc0300d9b99d46f8e7653ed8e4f189aba9f6e1e/samples/extra/$archiveName"
+$archiveUrl = "https://raw.githubusercontent.com/fsamareanu/CNF-Larp-Custom/62f418048e3bd3e71d7d5a61d7c50b9cd9e971ce/samples/extra/$archiveName"
 $remote = 'https://github.com/fsamareanu/CNF-Larp-Custom.git'
 $toolchain = '1.98.1-x86_64-pc-windows-msvc'
 $target = 'x86_64-pc-windows-msvc'
 
 # Resolve and validate the three folders before installing tools or writing files.
 $install = (Read-InstallPath $InstallDir 'New CNF-Larp installation folder' (Join-Path $env:LOCALAPPDATA 'CNF-Larp')).TrimEnd('\', '/')
-$src = (Read-InstallPath $SourceDir 'Build source checkout folder' (Join-Path $env:LOCALAPPDATA "CNF-Larp-source-$snapshot")).TrimEnd('\', '/')
 $game = Read-InstallPath $GameDir 'Game folder containing game_scarlett_master.exe'
 if ($PackagePath) {
     $PackagePath = Read-InstallPath $PackagePath 'Local preview ZIP'
@@ -247,82 +250,87 @@ if (!(Test-Path -LiteralPath (Join-Path $game 'game_scarlett_master.exe') -PathT
 if ((Test-Path -LiteralPath $install) -or $install -match '^[A-Za-z]:$') {
     throw "The installation folder must be new: $install."
 }
-if ($src -match '^[A-Za-z]:$' -or $install -eq $src -or
-    $src.StartsWith("$install\", [StringComparison]::OrdinalIgnoreCase) -or
-    $install.StartsWith("$src\", [StringComparison]::OrdinalIgnoreCase)) {
-    throw 'Choose separate installation and source folders that do not contain one another.'
+if (!$SkipBuild) {
+    $src = (Read-InstallPath $SourceDir 'Build source checkout folder' (Join-Path $env:LOCALAPPDATA "CNF-Larp-source-$snapshot")).TrimEnd('\', '/')
+    if ($src -match '^[A-Za-z]:$' -or $install -eq $src -or
+        $src.StartsWith("$install\", [StringComparison]::OrdinalIgnoreCase) -or
+        $install.StartsWith("$src\", [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Choose separate installation and source folders that do not contain one another.'
+    }
 }
 $downloadMfg = !$SkipMfgUnlocker
 if (!$PSBoundParameters.ContainsKey('SkipMfgUnlocker')) {
     $downloadMfg = (Read-Host 'Download the optional MFG Unlocker DLL from dashdogy? [Y/n]').Trim() -match '^(y|yes)?$'
 }
 
-# Install missing native tools and locate the Visual Studio developer shell.
-$vsWhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
-if (!(Get-Command git.exe -ErrorAction SilentlyContinue)) { Install-Prerequisite 'Git.Git' }
-$vs = Find-MsvcInstallation $vsWhere
-if (!$vs) {
-    $vsOptions = '--wait --passive --norestart --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended --add Microsoft.VisualStudio.Component.Windows11SDK.26100'
-    Install-Prerequisite 'Microsoft.VisualStudio.2022.BuildTools' @('--override', $vsOptions)
+if (!$SkipBuild) {
+    # Install missing native tools and locate the Visual Studio developer shell.
+    $vsWhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+    if (!(Get-Command git.exe -ErrorAction SilentlyContinue)) { Install-Prerequisite 'Git.Git' }
     $vs = Find-MsvcInstallation $vsWhere
-}
-if (!$vs) { throw 'The Visual Studio C++ build tools were not found. Check Desktop development with C++ in Visual Studio Installer and rerun.' }
-
-# Prefer an explicit DXC override, otherwise use the pinned SDK's x64 compiler.
-if (!$env:DXC) {
-    $env:DXC = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin\10.0.26100.0\x64\dxc.exe'
-    if (!(Test-Path -LiteralPath $env:DXC -PathType Leaf)) {
-        Install-Prerequisite 'Microsoft.WindowsSDK.10.0.26100'
+    if (!$vs) {
+        $vsOptions = '--wait --passive --norestart --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended --add Microsoft.VisualStudio.Component.Windows11SDK.26100'
+        Install-Prerequisite 'Microsoft.VisualStudio.2022.BuildTools' @('--override', $vsOptions)
+        $vs = Find-MsvcInstallation $vsWhere
     }
-}
-if (!(Test-Path -LiteralPath $env:DXC -PathType Leaf)) {
-    $env:DXC = Read-InstallPath '' 'Full path to your x64 dxc.exe'
-}
-if (!(Test-Path -LiteralPath $env:DXC -PathType Leaf)) { throw "DXC was not found at $env:DXC." }
-Invoke-RequiredCommand $env:DXC @('--version')
+    if (!$vs) { throw 'The Visual Studio C++ build tools were not found. Check Desktop development with C++ in Visual Studio Installer and rerun.' }
 
-if (!(Get-Command rustup.exe -ErrorAction SilentlyContinue)) { Install-Prerequisite 'Rustlang.Rustup' }
-$git = (Get-Command git.exe -ErrorAction Stop).Source
-$rustup = (Get-Command rustup.exe -ErrorAction Stop).Source
-# Reuse the pinned Rust toolchain when it is already installed.
-$installedToolchains = Invoke-RequiredCommand $rustup @('toolchain', 'list')
-if (!($installedToolchains -match ('^' + [regex]::Escape($toolchain) + '(\s|$)'))) {
-    Invoke-RequiredCommand $rustup @('toolchain', 'install', $toolchain, '--profile', 'minimal')
-}
-$cargo = (Get-Command cargo.exe -ErrorAction Stop).Source
+    # Prefer an explicit DXC override, otherwise use the pinned SDK's x64 compiler.
+    if (!$env:DXC) {
+        $env:DXC = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin\10.0.26100.0\x64\dxc.exe'
+        if (!(Test-Path -LiteralPath $env:DXC -PathType Leaf)) {
+            Install-Prerequisite 'Microsoft.WindowsSDK.10.0.26100'
+        }
+    }
+    if (!(Test-Path -LiteralPath $env:DXC -PathType Leaf)) {
+        $env:DXC = Read-InstallPath '' 'Full path to your x64 dxc.exe'
+    }
+    if (!(Test-Path -LiteralPath $env:DXC -PathType Leaf)) { throw "DXC was not found at $env:DXC." }
+    Invoke-RequiredCommand $env:DXC @('--version')
 
-# A retry can reuse a clean checkout of the exact snapshot. Never reset or
-# overwrite an existing source directory with different contents.
-if (!(Test-Path -LiteralPath $src)) {
-    Invoke-RequiredCommand $git @('clone', '--config', 'core.autocrlf=false', '--single-branch',
-        '--branch', "snapshots/source/$snapshot", $remote, $src)
-} elseif (!(Test-Path -LiteralPath (Join-Path $src '.git'))) {
-    throw "Choose a new source directory or an existing pinned Git checkout: $src."
-}
-$commit = Invoke-RequiredCommand $git @('-C', $src, 'rev-parse', 'HEAD')
-$tree = Invoke-RequiredCommand $git @('-C', $src, 'rev-parse', 'HEAD^{tree}')
-if ($commit -ne $sourceCommit -or $tree -ne $sourceTree) { throw 'The source checkout does not match the pinned package snapshot.' }
-if (Invoke-RequiredCommand $git @('-C', $src, 'status', '--porcelain')) { throw "The source checkout has local changes: $src." }
-if ((Get-FileHash -LiteralPath (Join-Path $src 'Cargo.lock') -Algorithm SHA256).Hash -notin $lockHashes) {
-    throw 'Cargo.lock does not match the build snapshot.'
-}
+    if (!(Get-Command rustup.exe -ErrorAction SilentlyContinue)) { Install-Prerequisite 'Rustlang.Rustup' }
+    $git = (Get-Command git.exe -ErrorAction Stop).Source
+    $rustup = (Get-Command rustup.exe -ErrorAction Stop).Source
+    # Reuse the pinned Rust toolchain when it is already installed.
+    $installedToolchains = Invoke-RequiredCommand $rustup @('toolchain', 'list')
+    if (!($installedToolchains -match ('^' + [regex]::Escape($toolchain) + '(\s|$)'))) {
+        Invoke-RequiredCommand $rustup @('toolchain', 'install', $toolchain, '--profile', 'minimal')
+    }
+    $cargo = (Get-Command cargo.exe -ErrorAction Stop).Source
 
-# Load the x64 compiler environment and reuse the validated release options.
-& (Join-Path $vs 'Common7\Tools\Launch-VsDevShell.ps1') -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
-Get-Command cl.exe, link.exe -ErrorAction Stop | Out-Null
-$targetDir = Join-Path $src 'target'
-$cargoArguments = @(
-    "+$toolchain", 'rustc', '--locked', '--release', '--no-default-features',
-    '--config', 'profile.release.opt-level=3', '--config', 'profile.release.debug=0',
-    '--config', 'profile.release.debug-assertions=false', '--config', 'profile.release.strip=true',
-    '-p', 'larp', '--bin', 'larp', '--target', $target, '--target-dir', $targetDir,
-    '--', '-C', 'link-arg=/DEBUG:NONE'
-)
-Write-Host "Compiling LARP from $src"
-Push-Location -LiteralPath $src
-try { Invoke-RequiredCommand $cargo $cargoArguments } finally { Pop-Location }
-$built = Join-Path $targetDir "$target\release\larp.exe"
-if (!(Test-Path -LiteralPath $built -PathType Leaf)) { throw "The build did not produce $built." }
+    # A retry can reuse a clean checkout of the exact snapshot. Never reset or
+    # overwrite an existing source directory with different contents.
+    if (!(Test-Path -LiteralPath $src)) {
+        Invoke-RequiredCommand $git @('clone', '--config', 'core.autocrlf=false', '--single-branch',
+            '--branch', "snapshots/source/$snapshot", $remote, $src)
+    } elseif (!(Test-Path -LiteralPath (Join-Path $src '.git'))) {
+        throw "Choose a new source directory or an existing pinned Git checkout: $src."
+    }
+    $commit = Invoke-RequiredCommand $git @('-C', $src, 'rev-parse', 'HEAD')
+    $tree = Invoke-RequiredCommand $git @('-C', $src, 'rev-parse', 'HEAD^{tree}')
+    if ($commit -ne $sourceCommit -or $tree -ne $sourceTree) { throw 'The source checkout does not match the pinned package snapshot.' }
+    if (Invoke-RequiredCommand $git @('-C', $src, 'status', '--porcelain')) { throw "The source checkout has local changes: $src." }
+    if ((Get-FileHash -LiteralPath (Join-Path $src 'Cargo.lock') -Algorithm SHA256).Hash -notin $lockHashes) {
+        throw 'Cargo.lock does not match the build snapshot.'
+    }
+
+    # Load the x64 compiler environment and reuse the validated release options.
+    & (Join-Path $vs 'Common7\Tools\Launch-VsDevShell.ps1') -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+    Get-Command cl.exe, link.exe -ErrorAction Stop | Out-Null
+    $targetDir = Join-Path $src 'target'
+    $cargoArguments = @(
+        "+$toolchain", 'rustc', '--locked', '--release', '--no-default-features',
+        '--config', 'profile.release.opt-level=3', '--config', 'profile.release.debug=0',
+        '--config', 'profile.release.debug-assertions=false', '--config', 'profile.release.strip=true',
+        '-p', 'larp', '--bin', 'larp', '--target', $target, '--target-dir', $targetDir,
+        '--', '-C', 'link-arg=/DEBUG:NONE'
+    )
+    Write-Host "Compiling LARP from $src"
+    Push-Location -LiteralPath $src
+    try { Invoke-RequiredCommand $cargo $cargoArguments } finally { Pop-Location }
+    $built = Join-Path $targetDir "$target\release\larp.exe"
+    if (!(Test-Path -LiteralPath $built -PathType Leaf)) { throw "The build did not produce $built." }
+}
 
 # Extract to a sibling staging folder. Publish the installation only after the
 # ZIP, executable copy, and game path have been verified.
@@ -340,15 +348,22 @@ try {
     }
     Expand-Archive -LiteralPath $zip -DestinationPath $staging
     $package = Join-Path $staging 'full-package'
+    $skipLocalVcRuntime = $SkipVcRuntime
+    if ($SkipBuild -and !$SkipVcRuntime -and [string]::IsNullOrWhiteSpace($env:VCToolsRedistDir)) {
+        Write-Warning 'No MSVC runtime location is configured. Install the official Microsoft x64 Visual C++ Redistributable before running LARP if it is missing.'
+        $skipLocalVcRuntime = $true
+    }
     $runtimeOptions = @{
         SkipDlss = $SkipDlss; SkipStreamline = $SkipStreamline; SkipAgilitySdk = $SkipAgilitySdk
-        SkipVcRuntime = $SkipVcRuntime; SkipMfgUnlocker = !$downloadMfg
+        SkipVcRuntime = $skipLocalVcRuntime; SkipMfgUnlocker = !$downloadMfg
     }
     Install-RuntimeDependencies -Package $package -Staging $staging -VcRedist $env:VCToolsRedistDir @runtimeOptions
-    $exeInPackage = Join-Path $package 'bin\larp.exe'
-    Copy-Item -LiteralPath $built -Destination $exeInPackage
-    $exeHash = (Get-FileHash -LiteralPath $built -Algorithm SHA256).Hash
-    if ((Get-FileHash -LiteralPath $exeInPackage -Algorithm SHA256).Hash -ne $exeHash) { throw 'The copied executable SHA-256 did not match.' }
+    if (!$SkipBuild) {
+        $exeInPackage = Join-Path $package 'bin\larp.exe'
+        Copy-Item -LiteralPath $built -Destination $exeInPackage
+        $exeHash = (Get-FileHash -LiteralPath $built -Algorithm SHA256).Hash
+        if ((Get-FileHash -LiteralPath $exeInPackage -Algorithm SHA256).Hash -ne $exeHash) { throw 'The copied executable SHA-256 did not match.' }
+    }
 
     # configure.cmd calls this same script. Provide the path directly to avoid
     # a duplicate prompt and the batch launcher's pause.
@@ -367,6 +382,10 @@ Remove-Item -LiteralPath $staging
 # profile command and read back the result from the ordinary shell.
 $larpExe = Join-Path $install 'bin\larp.exe'
 Write-Host "Installed in $install"
+if ($SkipBuild) {
+    Write-Host "Copy the matching release's larp.exe into $(Join-Path $install 'bin') before running LARP."
+    return
+}
 Write-Host "larp.exe SHA-256 $exeHash"
 if (!$SkipNvidiaProfile) {
     $answer = Read-Host 'Set the NVIDIA shader heap to 2048 MiB now? [Y/n]'

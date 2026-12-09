@@ -1253,15 +1253,12 @@ foreach ($command in $requiredCommands) {
     }
 }
 
-if ([string]::IsNullOrWhiteSpace($GameRoot)) {
-    $GameRoot = 'D:\Games\Grand Theft Auto VI\CNF-Larp'
-}
 if ([string]::IsNullOrWhiteSpace($SourceRoot)) {
     $SourceRoot = (Join-Path $RepoRoot 'build')
 }
 Write-Host "Source checkout: $SourceRoot"
 if (-not ($PatchOnly -or $BuildOnly -or $AuditOnly)) {
-    $GameRoot = (Resolve-Path -LiteralPath $GameRoot).ProviderPath
+    $GameRoot = Resolve-LarpGameRoot -GameRoot $GameRoot -RepoRoot $RepoRoot
     $installedExe = Join-Path $GameRoot 'bin\larp.exe'
     if (-not (Test-Path -LiteralPath $installedExe -PathType Leaf) -or
         -not (Test-Path -LiteralPath (Join-Path $GameRoot 'bin\shader-replace') -PathType Container)) {
