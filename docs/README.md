@@ -89,6 +89,8 @@ See [Apply-SelectedForkPorts.ps1](../scripts/resolver/Apply-SelectedForkPorts.ps
 
 ## Quick start
 
+To install the packaged launcher and compile its matching executable, follow the [Windows installation guide](Installing.md).
+
 Clone the automation repository in PowerShell:
 
 ```powershell
