@@ -1075,32 +1075,6 @@ fn a_discarded_recording_has_no_inputs_when_its_list_is_reused() {
     assert_eq!(take_pending(&mut pending, 2), Some("another list"));
 }
 
-/// The current frame's camera frame (`WorldToView`, `ViewToClip`, and view-ray
-/// basis) for DLSS-RR, derived from the title's live camera record.
-pub(crate) fn current_view_frame(
-    planes: [f32; 2],
-    fov: f32,
-    depth_inverted: bool,
-) -> Option<crate::dlssrr::CameraFrame> {
-    let camera = CAMERA_SOURCE.get()?()?;
-    let view = View::of(&camera, planes, fov, depth_inverted)?;
-    Some(crate::dlssrr::CameraFrame {
-        world_to_view: single(&view.from_world),
-        view_to_clip: single(&view.to_clip),
-        cam_right: [view.to_world[0][0] as f32, view.to_world[0][1] as f32, view.to_world[0][2] as f32],
-        cam_up: [view.to_world[1][0] as f32, view.to_world[1][1] as f32, view.to_world[1][2] as f32],
-        cam_back: [view.to_world[2][0] as f32, view.to_world[2][1] as f32, view.to_world[2][2] as f32],
-        inv_sx: view.from_clip[0][0] as f32,
-        inv_sy: view.from_clip[1][1] as f32,
-        near: view.near,
-        far: view.far,
-        depth_inverted,
-        cam_pos: [view.to_world[3][0], view.to_world[3][1], view.to_world[3][2]],
-        from_world_f64: view.from_world,
-        to_clip_f64: view.to_clip,
-    })
-}
-
 type M4 = [[f64; 4]; 4];
 
 fn mul(a: &M4, b: &M4) -> M4 {
@@ -1138,7 +1112,7 @@ impl View {
     /// From the title's camera, if it is one: finite, its axes of length
     /// one and at right angles, and its projection the one the dispatch
     /// names.
-    fn of(camera: &Camera, planes: [f32; 2], fov_given: f32, depth_inverted: bool) -> Option<View> {
+    fn of(camera: &Camera, inputs: &Inputs) -> Option<View> {
         let m = camera.matrix;
         let axis = |i: usize| [f64::from(m[i][0]), f64::from(m[i][1]), f64::from(m[i][2])];
         let (right, up, back, at) = (axis(0), axis(1), axis(2), axis(3));
@@ -1161,9 +1135,9 @@ impl View {
             return None;
         }
         // The dispatch's planes and field of view come from this record.
-        let (least, most) = (f64::from(planes[0].min(planes[1])), f64::from(planes[0].max(planes[1])));
+        let (least, most) = (f64::from(inputs.planes[0].min(inputs.planes[1])), f64::from(inputs.planes[0].max(inputs.planes[1])));
         let close = |a: f64, b: f64| (a - b).abs() <= 1e-3 * a.abs().max(b.abs());
-        if !(close(near, least) && close(far, most) && close(fov, f64::from(fov_given))) {
+        if !(close(near, least) && close(far, most) && close(fov, f64::from(inputs.fov))) {
             return None;
         }
         let to_world = [
@@ -1182,7 +1156,7 @@ impl View {
         // The camera looks down its negative third axis; depth runs from 0
         // at the near plane to 1 at the far one, or the other way round.
         let (sx, sy) = (1.0 / ((fov / 2.0).tan() * aspect), 1.0 / (fov / 2.0).tan());
-        let (a, b) = if depth_inverted {
+        let (a, b) = if inputs.depth_inverted {
             (near / (far - near), near * far / (far - near))
         } else {
             (far / (near - far), near * far / (near - far))
@@ -2208,7 +2182,7 @@ pub(crate) fn present(
         return aside(p, &STEPPED_ASIDE);
     }
     let Some(inputs) = inputs else { return aside(p, &NO_INPUTS) };
-    let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, inputs.planes, inputs.fov, inputs.depth_inverted)) else {
+    let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
             tracing::warn!(
@@ -2947,7 +2921,7 @@ pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
         return None;
     };
     let clip_views = if use_clip_matrices() {
-        let recorded = inputs.camera.as_ref().and_then(|camera| View::of(camera, inputs.planes, inputs.fov, inputs.depth_inverted));
+        let recorded = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs));
         let mut earlier_slot = held(&SL_EARLIER);
         if let Some(view) = recorded {
             let earlier = if inputs.reset { view } else { earlier_slot.unwrap_or(view) };

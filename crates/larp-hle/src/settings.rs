@@ -61,39 +61,6 @@ struct Opt {
     env: Option<(String, f64)>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct VisibleOptions {
-    upscaler: u32,
-    nr_ready: bool,
-    nr_enabled: bool,
-}
-
-impl VisibleOptions {
-    fn current() -> Self {
-        let nr_ready = larp_gpu::dlssnr::ready();
-        Self {
-            upscaler: larp_gpu::dlss::menu_upscaler(),
-            nr_ready,
-            nr_enabled: nr_ready && larp_gpu::dlssnr::current().enabled,
-        }
-    }
-
-    fn shows(self, def: &Setting) -> bool {
-        use larp_gpu::dlss::{DLSS, DLSS_RR};
-        match def.key {
-            "dlss_sr_preset" => matches!(self.upscaler, DLSS | DLSS_RR),
-            "dlss_nr" => self.nr_ready,
-            key if key.starts_with("dlss_rr_") => self.upscaler == DLSS_RR,
-            key if key.starts_with("dlss_nr_") => self.nr_enabled,
-            _ => true,
-        }
-    }
-
-    fn sr_fallback(self, def: &Setting) -> bool {
-        def.target == Target::DlssSrPreset && self.upscaler == larp_gpu::dlss::DLSS_RR
-    }
-}
-
 impl Opt {
     /// The number this run writes, if any.
     fn written(&self) -> Option<f64> {
@@ -298,26 +265,12 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         // One of the option's own values, by its text, or its number; off
         // (`off` or `0`) also leaves the title's upscaler unhooked
         // (`larp_gpu::dlss::wanted`).
-        Target::DlssRrHistory => text.trim().parse::<f64>().ok().filter(|v| (0.0..=1.0).contains(v))
-            .map(|v| (v * 4.0).round() / 4.0),
-        Target::DlssRrBlur | Target::DlssRrShadow => match text.trim().to_ascii_lowercase().as_str() {
-            "1" | "true" | "on" | "yes" => Some(1.0),
-            "0" | "false" | "off" | "no" => Some(0.0),
-            _ => None,
-        },
-        Target::DlssSrPreset => larp_gpu::dlss::parse_preset(Some(&text)).ok().map(f64::from),
-        Target::DlssRrPreset => larp_gpu::dlss::rr_preset(&text).map(f64::from),
-        Target::DlssRrHit | Target::DlssRrSpecMv | Target::DlssRrGuideFilter | Target::DlssRrEnvBrdf => match text.trim().to_ascii_lowercase().as_str() {
-            "1" | "true" | "on" | "yes" => Some(1.0),
-            "0" | "false" | "off" | "no" => Some(0.0),
-            _ => None,
-        },
         Target::Upscaler | Target::FrameGenerator => match text.trim() {
             "0" if s.target == Target::Upscaler => Some(0.0),
             "1" => Some(1.0),
             "2" => Some(2.0),
             "3" => Some(3.0),
-            "4" => Some(4.0),
+            "4" if s.target == Target::FrameGenerator => Some(4.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // A strength from 0 to 1, or off.
@@ -436,15 +389,6 @@ fn ours(target: Target, value: Option<f64>) {
             larp_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
         }
         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
-        Target::DlssSrPreset => larp_gpu::dlssrr::config::set_preset(false, value.unwrap_or(13.0) as u32),
-        Target::DlssRrPreset => larp_gpu::dlssrr::config::set_preset(true, value.unwrap_or(6.0) as u32),
-        Target::DlssRrHit => larp_gpu::dlssrr::config::set_guide(0, value.is_none_or(|v| v >= 0.5)),
-        Target::DlssRrSpecMv => larp_gpu::dlssrr::config::set_guide(1, value.is_none_or(|v| v >= 0.5)),
-        Target::DlssRrGuideFilter => larp_gpu::dlssrr::config::set_guide(2, value.is_none_or(|v| v >= 0.5)),
-        Target::DlssRrEnvBrdf => larp_gpu::dlssrr::config::set_guide(3, value.is_none_or(|v| v >= 0.5)),
-        Target::DlssRrHistory => larp_gpu::dlssrr::config::set_denoiser(0, value),
-        Target::DlssRrBlur => larp_gpu::dlssrr::config::set_denoiser(2, value),
-        Target::DlssRrShadow => larp_gpu::dlssrr::config::set_denoiser(1, value),
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
         Target::Exposure => larp_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
@@ -511,7 +455,6 @@ fn display_choice(target: Target, text: &str) -> String {
         "1 level down" => Some("menu.choice.1_level_down"),
         "2 levels down" => Some("menu.choice.2_levels_down"),
         "auto" => Some("menu.choice.auto"),
-        "ngx default" => Some("look.heap.driver_default"),
         _ => None,
     };
     key.map_or_else(|| text.to_owned(), |k| larp_core::i18n::text(k).to_owned())
@@ -523,7 +466,7 @@ fn ours_status(target: Target) -> String {
     match target {
         Target::Reflex => larp_gpu::reflex::status(),
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
-        Target::Upscaler | Target::UpscalerScale | Target::DlssSrPreset | Target::DlssRrPreset | Target::DlssRrHit | Target::DlssRrSpecMv | Target::DlssRrGuideFilter | Target::DlssRrEnvBrdf | Target::DlssRrHistory | Target::DlssRrBlur | Target::DlssRrShadow => larp_gpu::dlss::status(),
+        Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::Sharpening => larp_gpu::sharpen::status(),
         Target::Exposure => larp_gpu::planes::exposure_status(),
         Target::HudPlacement | Target::HudScale => String::new(),
@@ -814,20 +757,6 @@ pub fn load(path: PathBuf) {
         }
     }
     for o in &mut opts {
-        if matches!(o.def.target, Target::Upscaler | Target::DlssSrPreset | Target::DlssRrPreset | Target::DlssRrHit | Target::DlssRrSpecMv | Target::DlssRrGuideFilter | Target::DlssRrEnvBrdf | Target::DlssRrHistory | Target::DlssRrBlur | Target::DlssRrShadow) {
-            // These variables initialize the menu choice once. Unlike a fixed
-            // environment override, they do not lock F10 for this run.
-            if let Some((_, value)) = o.env.take() {
-                if let Some(index) = o.def.choices.iter().position(|choice| choice.value == value) {
-                    o.wanted = Some(index);
-                }
-            }
-        }
-        if o.def.target == Target::Upscaler
-            && std::env::var("LARP_UPSCALER").is_ok_and(|v| v.trim().eq_ignore_ascii_case("default"))
-        {
-            o.wanted = None;
-        }
         o.running = o.wanted;
         if o.def.target != Target::Language || o.written().is_some() {
             ours(o.def.target, o.written());
@@ -1125,15 +1054,6 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             Target::UpscalerScale
             | Target::Reflex
             | Target::Upscaler
-            | Target::DlssSrPreset
-            | Target::DlssRrPreset
-            | Target::DlssRrHit
-            | Target::DlssRrSpecMv
-            | Target::DlssRrGuideFilter
-            | Target::DlssRrEnvBrdf
-            | Target::DlssRrHistory
-            | Target::DlssRrBlur
-            | Target::DlssRrShadow
             | Target::Sharpening
             | Target::HudPlacement
             | Target::HudScale
@@ -1195,15 +1115,6 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             Target::UpscalerScale
             | Target::Reflex
             | Target::Upscaler
-            | Target::DlssSrPreset
-            | Target::DlssRrPreset
-            | Target::DlssRrHit
-            | Target::DlssRrSpecMv
-            | Target::DlssRrGuideFilter
-            | Target::DlssRrEnvBrdf
-            | Target::DlssRrHistory
-            | Target::DlssRrBlur
-            | Target::DlssRrShadow
             | Target::Sharpening
             | Target::HudPlacement
             | Target::HudScale
@@ -1632,38 +1543,5 @@ mod tests {
         assert_eq!(scale_from_env("0.75"), Some(("0.75".to_owned(), 0.75)));
         assert_eq!(scale_from_env("0.2"), None);
         assert_eq!(scale_from_env("junk"), None);
-    }
-}
-
-#[cfg(test)]
-mod rr_menu_tests {
-    use super::*;
-
-    fn definition(target: Target) -> &'static Setting {
-        SETTINGS.iter().find(|s| s.target == target).unwrap()
-    }
-
-    #[test]
-    fn rr_keeps_the_persisted_upscaler_ids_and_names() {
-        let s = definition(Target::Upscaler);
-        for (value, expected) in [("off", 0.0), ("dlss", 1.0), ("fsr", 2.0), ("dittosr", 3.0), ("dlss-rr", 4.0)] {
-            let pick = parse(s, value).unwrap().unwrap();
-            assert_eq!(s.choices[pick].value, expected);
-        }
-    }
-
-    #[test]
-    fn rr_controls_round_trip_as_settings_choices() {
-        for (target, names) in [
-            (Target::DlssRrPreset, &["F", "E", "D"][..]),
-            (Target::DlssRrHistory, &["0%", "50%", "100%"][..]),
-            (Target::DlssRrShadow, &["off", "on"][..]),
-        ] {
-            let s = definition(target);
-            for name in names {
-                let pick = parse(s, name).unwrap().unwrap();
-                assert_eq!(s.choices[pick].text, *name);
-            }
-        }
     }
 }
