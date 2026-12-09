@@ -4087,6 +4087,8 @@ mod tests {
         let one_h = m.f16(0x3C00);
         let sub_h = m.f16(0x0001);
         let zero_h = m.f16(0x0000);
+        assert!(m.can_const_bitcast(one_i16, i16t, f16t));
+        assert!(m.can_const_bitcast(two_h, f16t, i16t));
         let h_from_i = m.cast(b, Cast::Bitcast, one_i16, f16t);
         let i_from_h = m.cast(b, Cast::Bitcast, two_h, i16t);
         let lt = m.cmp(b, pred::OLT, one_h, two_h);

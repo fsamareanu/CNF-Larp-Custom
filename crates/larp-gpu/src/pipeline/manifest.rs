@@ -49,7 +49,7 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, UI/display/input settings, logging, this switch itself and DLSS 5 Neural Rendering
 /// (a pass after the title's frame, on pipelines of its own, live-toggled).
-const RUNTIME_ONLY: [&str; 37] = [
+const RUNTIME_ONLY: [&str; 38] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",

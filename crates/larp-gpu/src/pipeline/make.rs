@@ -4598,7 +4598,7 @@ mod tests {
 
     #[test]
     fn frame_budget_exhausts_within_frame_and_resets_next_frame() {
-        let spent = Mutex::new((u64::MAX, Duration::ZERO));
+        let spent = Mutex::new((None, Duration::ZERO));
         let budget = Duration::from_millis(8);
         let mut ran = 0usize;
 
