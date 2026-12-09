@@ -47,13 +47,10 @@ $env:LARP_FSR_PATH = Join-Path $bin 'fsr'
 $env:LARP_DS_TRIGGERS = '1'
 $env:LARP_PROMPTS = 'auto'
 $env:LARP_TRAINER = '1'
-$env:LARP_WEATHER_FIX = '1'           # DILIH #209: repair dynamic weather, seasonal progression and stuck weather on supported builds.
 
 # Custom stuff
 #Streamline support
 $env:LARP_FG_BACKEND     = 'streamline'
-# Experimental: release orphaned host buffer copies after eight idle frames.
-$env:LARP_MEMORY_ORPHANS   = '1'
 #Because I'm too lazy to press alt+enter
 $env:LARP_DISPLAY_MODE     = 'borderless'
 #And I reaaaaly like HDR
@@ -77,11 +74,9 @@ $env:LARP_DSTORAGE_STAGING_MB = '256'
 # $env:LARP_HEAP_AHEAD_UPLOAD_HEAPS = '4'  # Upload heaps to preallocate at startup when enabled.
 # The #2811 stale shader-user-data fix is automatic on NVIDIA graphics pipelines.
 #Pipeline stuff
-$env:LARP_PIPELINE_WAIT_MS = '8'      # #1642/#1643: 8 ms per-frame wait budget, author-tested RTX 4080 profile.
-$env:LARP_PIPELINE_WAIT_MULTI_DROP = '1' # #1643: allow repeated skips only for non-lasting mesh PSOs; watch for pop-in.
+$env:LARP_PIPELINE_WAIT_MS = '8'
+$env:LARP_PIPELINE_WAIT_MULTI_DROP = '1'
 $env:LARP_COLOUR_FIRST = '1'
-# Above-normal XMA audio decoder thread priority to reduce scheduling-related underruns.
-$env:LARP_XMA_PRIORITY = '1'
 
 
 # DILIH 1.2.3 troubleshooting and A/B controls
@@ -106,7 +101,7 @@ $env:LARP_XMA_PRIORITY = '1'
 # Default-enabled optimizations are left implicit unless deliberately overridden.
 
 # CPU scheduling and storage.
-$env:LARP_BG_CORES = 'free'            # Disable background E-core isolation (PR #1983).
+# $env:LARP_BG_CORES = 'free'            # Disable background E-core isolation (PR #1983).
 # $env:LARP_TITLE_PRIORITIES = '1'       # Raise low-priority title threads; lower pipeline workers.
 # $env:LARP_PROCESS_PRIORITY = 'above_normal' # Raise the entire process priority.
 # $env:LARP_WAIT_SPIN_US = '50'          # Opt-in short polling before title waits; capped at 200 us.
@@ -115,8 +110,8 @@ $env:LARP_BG_CORES = 'free'            # Disable background E-core isolation (PR
 # Pipeline cache / RAM.
 # $env:LARP_PRELOAD_THREADS = '12'       # Override shader compiler worker count (1-32; more workers use more RAM).
 # $env:LARP_PIPELINE_HOLD_PRIORITY = 'normal' # Raise compiler priority during initial menu hold.
-$env:LARP_TRANSLATION_CACHE_MB = '0'   # #2016: Unlimited normal retention. Use 512 for a 512 MiB comparison.
-$env:LARP_KEEP_DRAWN_PIPELINES = '0'   # Disable default retention of previously drawn graphics pipelines.
+# $env:LARP_TRANSLATION_CACHE_MB = '512' # #2016: 512 MiB target for cached DXIL on this 32 GB PC. 0 keeps translations for the run.
+$env:LARP_KEEP_DRAWN_PIPELINES = '1'   # 0 disables default retention of previously drawn graphics pipelines.
 # $env:LARP_KEEP_GRAPHICS_PIPELINES = '1' # Retain all warmed graphics PSOs; 64 GB+ RAM and ample commit only.
 # $env:LARP_QUAD_VARIANT_WAIT = '1'      # Wait for quad-mask variant instead of drawing with base pipeline.
 # $env:LARP_HOST_NATIVE16 = '0'         # Diagnose native FP16 on a supported GPU while retaining the default shader mask.
@@ -130,38 +125,10 @@ $env:LARP_KEEP_DRAWN_PIPELINES = '0'   # Disable default retention of previously
 # #433 workaround. Wait for eligible ahead-present submissions with frame generation off or using Streamline.
 # Successful native NGX frame generation bypasses this wait.
 $env:LARP_PRESENT_WAIT = '1'
-$env:LARP_DLSS_BIAS_MASK = '1'         # #1558: feed title reactive mask to DLSS; disable if shimmer occurs.
-$env:LARP_SLFG_CLIP_MATRICES = '1'     # #1558: Streamline FG uses title camera transforms; existing approved setting.
-$env:LARP_DLSS_NR = '1'                # #3157: enable DLSS neural rendering; RTX 4090 requires a verified local openNR DLL.
-$env:LARP_DLSS_NR_PATH = $env:LARP_DLSS_PATH # #3157: verified openNR nvngx_dlssnr.dll in bin\dlss; see docs/DLSS-Neural-Rendering.md.
-# $env:LARP_B8F3F797_REPLACE = 'auto'     # #1964: enable replacement on discrete NVIDIA Wave32; upstream recommended default.
-# $env:LARP_DLSS_RR_PRESET = 'f'       # Enhanced RR model (F by default). Select DLSS-RR in F10.
-# $env:LARP_DLSS_RR_HIT_DIST = '0'     # Troubleshoot by disabling hit-distance capture and dependent specular motion.
-# $env:LARP_DLSS_RR_SPEC_MV = '0'      # Disable analytic specular motion while keeping the hit-distance guide.
-# $env:LARP_DLSS_RR_GUIDE_FILTER = '0' # Disable depth-aware Toksvig normal and roughness filtering.
-# $env:LARP_DLSS_RR_ENV_BRDF = '0'     # Disable view-dependent environment BRDF correction.
-# $env:LARP_DLSS_RR_RT_BLEND = '1'    # Stock temporal history. Lower values are experimental and require a restart.
-# $env:LARP_DLSS_RR_SHADOW_DENOISER = '0' # Bypass the stock shadow filter when troubleshooting the 1.3.0 RR beta.
-$env:LARP_REFLEX_SLEEP = '0'          # Skip pre-tick Reflex sleep; may increase input latency.
-
-# #1012/#1013 painted HUD sections. Uncomment overrides as needed. F9 chooses panel size.
-# $env:LARP_PANEL_SYSTEM = '1'         # Show system information.
-# $env:LARP_PANEL_HARDWARE = '1'       # Show CPU/GPU hardware and utilization.
-# $env:LARP_PANEL_PICTURE = '1'        # Show picture settings and NR status.
-# $env:LARP_PANEL_POOLS = '1'          # Show video memory pool usage.
-# $env:LARP_PANEL_PIPELINES = '1'      # Show pipeline counters.
-# $env:LARP_PANEL_MINI_GRAPHS = '1'    # Show mini graphs.
-# $env:LARP_PANEL_COST = '1'           # Show overlay timing/cost.
-# $env:LARP_PANEL_SUBMIT = '1'         # Show submission timing.
-# $env:LARP_PANEL_FPS_GRAPH = '1'      # Show FPS graph.
-# $env:LARP_PANEL_FRAME_GRAPH = '1'    # Show frame-time graph.
-# $env:LARP_PANEL_LARGE_FPS = '1'      # Show large FPS column.
-# $env:LARP_PANEL_LARGE_TIME = '1'     # Show large frame-time column.
-# $env:LARP_PANEL_LARGE_INFO = '1'     # Show large info column.
-# $env:LARP_PANEL_LARGE_PICTURE = '1'  # Show large picture column.
-# $env:LARP_PANEL_LARGE_GPU = '1'      # Show large GPU column.
-# $env:LARP_PANEL_LARGE_CPU = '1'      # Show large CPU column.
-# $env:LARP_PANEL_LARGE_RESPONSE = '1' # Show large response column.
+# $env:LARP_DLSS_BIAS_MASK = '1'         # Feed title reactive mask to DLSS; may introduce shimmer.
+$env:LARP_SLFG_CLIP_MATRICES = '1'     # Pass title camera matrices to Streamline FG instead of defaults.
+# $env:LARP_DLSS_RR_PRESET = 'default'   # Ray Reconstruction model: default, d, e or f.
+# $env:LARP_REFLEX_SLEEP = '0'          # Skip pre-tick Reflex sleep; may increase input latency.
 
 # Diagnostics (leave commented for normal performance testing).
 # $env:LARP_GPU_TIMING = '1'             # Serialize GPU submissions to isolate late-submission issues.
