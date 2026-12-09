@@ -35,6 +35,15 @@ function Save-LarpBuildSnapshot {
             $head = if ($updates.ContainsKey([int]$pr.number)) { $updates[[int]$pr.number] } else { $pr.commit }
             [ordered]@{ number = $pr.number; commit = $head; phase = $pr.phase }
         }
+        $added = @{}
+        foreach ($pr in $SourceCheckpoint.upstream_pr_additions) {
+            if ($pr.number -le 0 -or $pr.number -in $Previous.pull_requests.number -or
+                $added.ContainsKey([int]$pr.number) -or $pr.head -cnotmatch '^[0-9a-f]{40}$') {
+                throw "Invalid new checkpoint PR revision for #$($pr.number)."
+            }
+            $added[[int]$pr.number] = $true
+            [ordered]@{ number = $pr.number; commit = $pr.head; phase = 'performance' }
+        }
     } else {
         foreach ($number in ($OriginalPrs + $PerformancePrs)) {
             [ordered]@{ number = $number; commit = (Invoke-Checked git @('-C', $SourceRoot, 'rev-parse', "refs/remotes/origin/pr/$number")).Trim(); phase = $(if ($number -in $OriginalPrs) { 'original' } else { 'performance' }) }
