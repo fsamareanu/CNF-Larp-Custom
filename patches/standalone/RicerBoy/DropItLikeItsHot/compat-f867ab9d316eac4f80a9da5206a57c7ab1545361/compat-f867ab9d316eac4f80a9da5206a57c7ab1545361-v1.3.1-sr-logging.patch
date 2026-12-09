@@ -1,0 +1,51 @@
+diff --git a/crates/larp-gpu/src/dlss.rs b/crates/larp-gpu/src/dlss.rs
+index 12460e1..d8ef5c6 100644
+--- a/crates/larp-gpu/src/dlss.rs
++++ b/crates/larp-gpu/src/dlss.rs
+@@ -1712,6 +1712,34 @@ pub(crate) fn output_resource<'a>(list: &crate::host::HostList, resource: This)
+     crate::resource::host_resource(resource)
+ }
+ 
++/// Keep invalid title inputs out of plain DLSS. Log the first corrections and
++/// exponentially spaced totals so repeated bad inputs cannot flood play.log.
++fn guard_sr_inputs(
++    dispatch: u64,
++    jitter: [f32; 2],
++    scale: [f32; 2],
++    pre_exposure: f32,
++    frame_ms: f32,
++) -> ([f32; 2], [f32; 2], f32, f32) {
++    let safe_jitter = jitter.map(|v| if v.is_finite() { v } else { 0.0 });
++    let safe_scale = scale.map(|v| if v.is_finite() && v != 0.0 { v } else { 1.0 });
++    let safe_exposure = if pre_exposure.is_finite() && pre_exposure > 0.0 { pre_exposure } else { 1.0 };
++    let safe_frame_ms = if frame_ms.is_finite() && frame_ms >= 0.0 { frame_ms } else { 16.667 };
++
++    if (jitter, scale, pre_exposure, frame_ms) != (safe_jitter, safe_scale, safe_exposure, safe_frame_ms) {
++        static CORRECTIONS: AtomicU64 = AtomicU64::new(0);
++        let total = CORRECTIONS.fetch_add(1, Relaxed) + 1;
++        if total <= 8 || total.is_power_of_two() {
++            tracing::warn!(
++                dispatch, total, ?jitter, ?safe_jitter, ?scale, ?safe_scale,
++                pre_exposure, safe_exposure, frame_ms, safe_frame_ms,
++                "DLSS SR: corrected invalid NGX inputs"
++            );
++        }
++    }
++    (safe_jitter, safe_scale, safe_exposure, safe_frame_ms)
++}
++
+ /// What the card's time in the feature's making and evaluation goes under
+ /// (`crate::cardzones`).
+ pub(crate) const CARD_UPSCALING: &str = "layer: DLSS upscaling";
+@@ -1956,6 +1984,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
+             map.set_resource(c"Depth", depth);
+             map.set_resource(c"MotionVectors", vectors);
+             map.set_resource(c"ExposureTexture", exposure.unwrap_or(std::ptr::null_mut()));
++            let (jitter, scale, pre_exposure, frame_ms) = if ctx.rr {
++                (jitter, scale, pre_exposure, frame_ms)
++            } else {
++                guard_sr_inputs(dispatch, jitter, scale, pre_exposure, frame_ms)
++            };
+             map.set_f32(c"Jitter.Offset.X", jitter[0]);
+             map.set_f32(c"Jitter.Offset.Y", jitter[1]);
+             map.set_f32(c"MV.Scale.X", if scale[0] == 0.0 { 1.0 } else { scale[0] });

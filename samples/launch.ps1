@@ -113,6 +113,7 @@ $env:LARP_KEEP_DRAWN_PIPELINES = '0'   # Set to 1 to retain previously drawn gra
 # $env:LARP_PIX_MARKERS = 'log'          # Log decoded markers. Use all to also forward or 0 to disable.
 # $env:LARP_SHADER_REPLACE = '0'         # Use translated shaders to isolate a replacement-shader issue.
 # $env:LARP_D3D12_DRED = '1'             # Collect device-removal details and enable object naming.
+# $env:LARP_DLSS_BIAS_MASK = '1'       # Plain DLSS only. Compare with off if thin edges shimmer.
 # $env:LARP_DLSS_LOG = '1'               # Include NVIDIA NGX messages in play.log.
 
 # Optional: enable DLSS 5 Neural Rendering at launch once the verified NR DLL is installed.

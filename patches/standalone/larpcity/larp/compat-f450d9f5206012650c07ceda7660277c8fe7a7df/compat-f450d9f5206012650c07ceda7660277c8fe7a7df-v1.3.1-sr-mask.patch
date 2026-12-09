@@ -1,0 +1,103 @@
+diff --git a/crates/larp-gpu/src/dlss.rs b/crates/larp-gpu/src/dlss.rs
+index d8ef5c6..3cbbc4e 100644
+--- a/crates/larp-gpu/src/dlss.rs
++++ b/crates/larp-gpu/src/dlss.rs
+@@ -1740,6 +1740,60 @@ fn guard_sr_inputs(
+     (safe_jitter, safe_scale, safe_exposure, safe_frame_ms)
+ }
+ 
++/// Supported `FfxApiResourceState` bit-to-legacy-D3D12-state pairs
++/// (`ffxGetDX12StateFromResourceState`).
++const FFX_LEGACY_STATE_MAP: [(u32, u32); 9] = [
++    (1 << 0, 0),                              // FFX_API_RESOURCE_STATE_COMMON
++    (crate::ffx::STATE_UNORDERED_ACCESS, 0x8),
++    (crate::ffx::STATE_COMPUTE_READ, 0x40),
++    (1 << 3, 0x80),                           // pixel read
++    (1 << 4, 0x800),                          // copy source
++    (1 << 5, 0x400),                          // copy destination
++    (1 << 6, 0x200),                          // indirect argument
++    (1 << 8, 0x4),                            // render target
++    (1 << 9, 0x10),                           // depth attachment
++];
++
++const FFX_SUPPORTED_STATE_MASK: u32 = {
++    let mut mask = 0u32;
++    let mut i = 0;
++    while i < FFX_LEGACY_STATE_MAP.len() {
++        mask |= FFX_LEGACY_STATE_MAP[i].0;
++        i += 1;
++    }
++    mask
++};
++
++/// Result of translating `FfxApiResourceState` bits to legacy D3D12 states.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++struct FfxLegacyState {
++    legacy: u32,
++    unknown_bits: u32,
++}
++
++/// Translates `FfxApiResourceState` bits to legacy `D3D12_RESOURCE_STATES`
++/// while preserving any unsupported bits explicitly in `unknown_bits`.
++fn ffx_legacy_state(state: u32) -> FfxLegacyState {
++    let legacy = FFX_LEGACY_STATE_MAP
++        .iter()
++        .filter(|(bit, _)| state & bit != 0)
++        .fold(0, |s, (_, l)| s | l);
++    FfxLegacyState { legacy, unknown_bits: state & !FFX_SUPPORTED_STATE_MASK }
++}
++
++/// Return the plain-DLSS mask only when its source layout is understood.
++fn sr_bias_mask_transition(state: u32) -> Option<Option<u32>> {
++    let mapped = ffx_legacy_state(state);
++    if state == 0 || mapped.unknown_bits != 0 {
++        static WARNED: AtomicBool = AtomicBool::new(false);
++        if !WARNED.swap(true, Relaxed) {
++            tracing::warn!(state, "DLSS SR: skipped reactive mask with unknown resource state");
++        }
++        return None;
++    }
++    Some((state & crate::ffx::STATE_COMPUTE_READ == 0).then_some(mapped.legacy))
++}
++
+ /// What the card's time in the feature's making and evaluation goes under
+ /// (`crate::cardzones`).
+ pub(crate) const CARD_UPSCALING: &str = "layer: DLSS upscaling";
+@@ -2031,8 +2085,37 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
+                 map.set_pointer(c"WorldToViewMatrix", kept[0].as_ptr().cast());
+                 map.set_pointer(c"ViewToClipMatrix", kept[1].as_ptr().cast());
+             }
++            let mut restore_mask = None;
++            if !ctx.rr {
++                static BIAS_MASK: OnceLock<bool> = OnceLock::new();
++                if *BIAS_MASK.get_or_init(|| larp_core::switch::on("LARP_DLSS_BIAS_MASK")) {
++                    let reactive = resource(0xD8);
++                    let reactive_state = read::<u32>(desc, 0x100);
++                    let mut mask = std::ptr::null_mut();
++                    if !reactive.is_null()
++                        && crate::resource::host_side(reactive).is_some()
++                        && let Some(transition) = sr_bias_mask_transition(reactive_state)
++                    {
++                        if let Some(initial) = transition {
++                            crate::barriers::title_transition(list, reactive as usize, u32::MAX, initial, 0x40);
++                            restore_mask = Some((reactive, initial));
++                        }
++                        if let Some(ptr) = input(list, reactive) {
++                            mask = ptr;
++                            static SAID: AtomicBool = AtomicBool::new(false);
++                            if !SAID.swap(true, Relaxed) {
++                                tracing::info!("DLSS SR: bound title reactive mask (0xD8)");
++                            }
++                        }
++                    }
++                    map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", mask);
++                }
++            }
+             // SAFETY: an open host list, a live feature and its map.
+             let result = unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };
++            if let Some((reactive, initial)) = restore_mask {
++                crate::barriers::title_transition(list, reactive as usize, u32::MAX, 0x40, initial);
++            }
+             feature.history.evaluated(dispatch, result);
+             (result, reset)
+         };

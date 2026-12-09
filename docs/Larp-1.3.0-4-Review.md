@@ -34,10 +34,10 @@ Run from the CNF repository root. Git fetches only the pinned upstream commit. T
 .\scripts\build\Replay-MinimalSource.ps1
 ```
 
-The default checkout is `build/source-1.3.0-4-v131-pr1049-replay`. To use another empty location, pass `-SourceRoot`. The replay is recorded in the consolidated build log. Use the [Windows build prerequisites](Build-and-Deployment.md#requirements) before compiling this checkout:
+The default checkout is `build/source-1.3.0-4-v131-dlss-sr-replay`. To use another empty location, pass `-SourceRoot`. The replay is recorded in the consolidated build log. Use the [Windows build prerequisites](Build-and-Deployment.md#requirements) before compiling this checkout:
 
 ```powershell
-Push-Location .\build\source-1.3.0-4-v131-pr1049-replay
+Push-Location .\build\source-1.3.0-4-v131-dlss-sr-replay
 try {
     cargo test --locked --workspace --target x86_64-pc-windows-msvc
     if ($LASTEXITCODE -ne 0) { throw 'Workspace tests failed.' }
@@ -52,6 +52,12 @@ try {
 ```
 
 ## Validation
+
+### Plain DLSS input guards and reactive-mask candidate
+
+Attempt `20261209-225614-650` compiled source `fab3b231f5b701078a90b7cb5d7028add3b2263c` in 48.85 seconds. The independent replay reproduced tree `a4bd71ade336be57a61ea165509f783c74441861`. Deployment verified the executable SHA-256 `E184523B557C3B2E9C8DD1F900F560A36F0F309A30EE5E0AF17538E790FDEF48`, all 174 replacement shaders and 69 sidecars, and the rollback backup. The shader pack matches the preceding candidate. PowerShell syntax and the executable CLI entry points passed. Regression suites were deferred to the end of the tuning series. Gameplay verification is pending.
+
+The [DILIH input guards](https://github.com/RicerBoy/DropItLikeItsHot/commit/f867ab9d316eac4f80a9da5206a57c7ab1545361) log the first eight corrected plain-DLSS dispatches and subsequent power-of-two totals. [#1558](https://github.com/larpcity/larp/pull/1558) contributes its opt-in plain-DLSS reactive-mask path. The RR evaluation and Streamline code retain their existing behavior. The pinned v1.3.1 base already supplies the [#3838 bumper-flicker fix](https://github.com/larpcity/larp/issues/3838) through the default title-camera and camera-history path.
 
 ### #1049 graphics pipeline lookahead candidate
 
