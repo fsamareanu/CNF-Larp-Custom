@@ -4822,12 +4822,7 @@ impl<'a> Lower<'a> {
             let mut i = 0;
             self.mode16 = self.round16[b];
             while i < p.blocks[b].insts.len() {
-                if let Err(e) = self.inst(b, i) {
-                    if self.split_join_needed.get() && matches!(e, Stop::Fail(_)) {
-                        return Err(unsupported(0, LANE_MASK));
-                    }
-                    return Err(e);
-                }
+                self.inst(b, i)?;
                 self.mode16 = round16_after(&p.blocks[b].insts[i], self.mode16);
                 if let Some(end) = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end) {
                     self.close_span();
@@ -4850,12 +4845,7 @@ impl<'a> Lower<'a> {
                 }
             }
             self.tail[b] = Some(self.cur);
-            if let Err(e) = self.exit(b) {
-                if self.split_join_needed.get() && matches!(e, Stop::Fail(_)) {
-                    return Err(unsupported(0, LANE_MASK));
-                }
-                return Err(e);
-            }
+            self.exit(b)?;
         }
         if self.split_join_needed.get() {
             return Err(unsupported(0, LANE_MASK));
