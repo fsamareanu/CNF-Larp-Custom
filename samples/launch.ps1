@@ -85,6 +85,8 @@ $env:LARP_PIPELINE_WAIT_MS = '16'
 # CPU scheduling and storage.
 # $env:LARP_WAIT_SPIN_US = '50'          # Opt-in short polling before title waits; capped at 200 us.
 # $env:LARP_DSTORAGE_WORKERS = '12'      # Override memory-aware decompression worker count (1-64).
+# $env:LARP_DSTORAGE_ORDER = 'fair'     # Compare the earlier fair scheduler with the default oldest-batch ordering.
+# $env:LARP_DSTORAGE_WAKE = 'all'       # Compare waking all waiting workers with the default targeted wakeups.
 
 # Pipeline cache / RAM.
 # $env:LARP_PRELOAD_THREADS = '12'       # Override shader compiler worker count (1-32; more workers use more RAM).
