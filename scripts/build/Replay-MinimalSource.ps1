@@ -6,7 +6,7 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 $scriptPath = (Get-Item -LiteralPath $PSCommandPath).FullName
 $repoRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $scriptPath))
-if (-not $SourceRoot) { $SourceRoot = Join-Path $repoRoot 'build/source-1.3.0-4-v131-dlss-sr-replay' }
+if (-not $SourceRoot) { $SourceRoot = Join-Path $repoRoot 'build/source-1.3.0-4-v131-pr3690-replay' }
 $source = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($SourceRoot)
 . (Join-Path $repoRoot 'scripts/resolver/BuildLog.ps1')
 if (-not $LarpBuildLogWorker) {

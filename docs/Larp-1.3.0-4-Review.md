@@ -34,10 +34,10 @@ Run from the CNF repository root. Git fetches only the pinned upstream commit. T
 .\scripts\build\Replay-MinimalSource.ps1
 ```
 
-The default checkout is `build/source-1.3.0-4-v131-dlss-sr-replay`. To use another empty location, pass `-SourceRoot`. The replay is recorded in the consolidated build log. Use the [Windows build prerequisites](Build-and-Deployment.md#requirements) before compiling this checkout:
+The default checkout is `build/source-1.3.0-4-v131-pr3690-replay`. To use another empty location, pass `-SourceRoot`. The replay is recorded in the consolidated build log. Use the [Windows build prerequisites](Build-and-Deployment.md#requirements) before compiling this checkout:
 
 ```powershell
-Push-Location .\build\source-1.3.0-4-v131-dlss-sr-replay
+Push-Location .\build\source-1.3.0-4-v131-pr3690-replay
 try {
     cargo test --locked --workspace --target x86_64-pc-windows-msvc
     if ($LASTEXITCODE -ne 0) { throw 'Workspace tests failed.' }
@@ -52,6 +52,12 @@ try {
 ```
 
 ## Validation
+
+### #3690 Native DLSS dimensions candidate
+
+[#3690](https://github.com/larpcity/larp/pull/3690) at cff40d25 applied directly. Plain DLSS Native uses the exact output dimensions. Scaled DLSS, Ray Reconstruction and the other upscalers retain the existing grid calculation. The patch adds no runtime control or replacement shader changes. At 3840×2160 the dimensions already fit the grid, so the reported Native corruption remains a gameplay question.
+
+Attempt 20261209-233113-870 compiled source 8d58a827c51dc29a5ada220b53c11f40af46f099 in 65.79 seconds. The independent replay reproduced tree cd8a28e0eae085e6efd04f7b7aa589aa9ca608d1. The local deployment verified executable SHA-256 4FFD7E54F6D0E7F858CF7244CFD1EFCEF64C8D621F99CC05FA17ABE4FABA3CC9, 174 replacement shaders, 69 sidecars, and the rollback backup. The shader pack matched the previous candidate byte for byte. PowerShell syntax and the CLI checks passed. Tests were skipped for this gameplay trial.
 
 ### Plain DLSS input guards and reactive-mask candidate
 
