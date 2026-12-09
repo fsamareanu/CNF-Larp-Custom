@@ -4266,9 +4266,15 @@ mod rr_tests {
         assert_eq!(m.bypass_rt_spatial_filter(), 1);
         m.optimise(MODULE);
         assert!(m.blocks[b_pcg].body.is_empty(), "PCG block must be pruned");
-        assert_eq!(m.blocks[b_exit].body.len(), 1);
-        match &m.insts[m.blocks[b_exit].body[0] as usize].op {
-            Op::Call(_, args) => assert_eq!(args, &[center_ray]),
+        // CFG simplification may move the output call out of the exit block.
+        let operations: Vec<_> = m.blocks.iter().flat_map(|block| &block.body)
+            .map(|&id| &m.insts[id as usize].op).collect();
+        assert_eq!(operations.len(), 1, "only the output call may remain");
+        match operations[0] {
+            Op::Call(function, args) => {
+                assert_eq!(*function, sink_fn);
+                assert_eq!(args, &[center_ray]);
+            }
             other => panic!("unexpected op: {other:?}"),
         }
     }
