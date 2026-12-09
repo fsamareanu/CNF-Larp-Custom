@@ -10,6 +10,7 @@ The branch starts from LARP `release/v1.3.1` at [`3c47b30bcefad3866e7e940af85f06
 | NVIDIA DXCache profile controls | [#4660](https://github.com/larpcity/larp/pull/4660) at [`dc321729`](https://github.com/larpcity/larp/commit/dc32172934cde594549a3f46a4e46f417d1bb0ff). The pinned compatibility diff adjusts the CLI context around v1.3.1's `recommend` command. The NVIDIA profile implementation matches the upstream PR blob. The CLI options are opt-in. |
 | Thick 3D texture layout | [#4123](https://github.com/larpcity/larp/pull/4123) at [`421adca`](https://github.com/oVolkra/larp/commit/421adca892b741efcffffbd23403d11564093b4c) applies directly. Each depth slab holds its own mip chain, fixing the address mismatch diagnosed by garlique in [#3845](https://github.com/larpcity/larp/issues/3845). The adjacent test patch preserves the earlier CNF check that a partially streamed thick volume uses full backing. |
 | Local-shadow denoising | [#3958](https://github.com/larpcity/larp/pull/3958) at [`022fc09b`](https://github.com/larpcity/larp/commit/022fc09b5b37f8c6268338bbbf968223ab50e1fe) applies directly. Four replacement shaders reuse the ballot taken before a branch so DXC does not lose denoise records. The shaders must be used with the candidate executable for the visual check. |
+| Local-shadow atlas layout | [#3096](https://github.com/larpcity/larp/pull/3096) at [`c45ddd14`](https://github.com/larpcity/larp/commit/c45ddd142974c1ace97c4f1b83febaaff35859e0) applies after #3958. Seven replacement shaders and the translated FullRes and Checkerboard writers use the same atlas layout. Use the matching executable and shader pack together. |
 
 The approved rollback removes [#4584](https://github.com/larpcity/larp/pull/4584) from the active replay and restores the release's shader lowering file byte for byte. The RR port omits the independent synthetic FP16 translator test that asserted the reverted behavior. The original beta diff, the #4584 archive and the previous checkpoint remain available. RR-specific tests remain in the active suite. [Previous checkpoint](https://github.com/fsamareanu/CNF-Larp-Custom/commit/9ecfb7108644e6f4c757262326148b1c161459a7)
 
@@ -25,10 +26,10 @@ Run from the CNF repository root. Git fetches only the pinned upstream commit. T
 .\scripts\build\Replay-MinimalSource.ps1
 ```
 
-The default checkout is `build/source-1.3.0-4-v131-pr3958-replay`. To use another empty location, pass `-SourceRoot`. The replay is recorded in the consolidated build log. Use the [Windows build prerequisites](Build-and-Deployment.md#requirements) before compiling this checkout:
+The default checkout is `build/source-1.3.0-4-v131-pr3096-replay`. To use another empty location, pass `-SourceRoot`. The replay is recorded in the consolidated build log. Use the [Windows build prerequisites](Build-and-Deployment.md#requirements) before compiling this checkout:
 
 ```powershell
-Push-Location .\build\source-1.3.0-4-v131-pr3958-replay
+Push-Location .\build\source-1.3.0-4-v131-pr3096-replay
 try {
     cargo test --locked --workspace --target x86_64-pc-windows-msvc
     if ($LASTEXITCODE -ne 0) { throw 'Workspace tests failed.' }
@@ -43,6 +44,10 @@ try {
 ```
 
 ## Validation
+
+### #3096 checkpoint
+
+Attempt `20261209-200602-301` compiled the Windows release in 77.44 seconds. The pinned replay independently reproduced tree `595d853765da1ac7c358cd6bbf9db0c167ed1fc2`. The executable SHA-256 is `7A443AD5886BA69880E9F79B2E19068374A0485FAA9512F7AFAA555A8A036E8C`. The compiled pack includes the seven affected replacements and their wide-heap variants. All 174 DXIL files and 69 sidecars were checksum-verified. This fast candidate has no local regression suite or cooler-scene result.
 
 ### #3958 checkpoint
 
