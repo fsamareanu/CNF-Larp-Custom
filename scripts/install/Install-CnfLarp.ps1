@@ -14,8 +14,16 @@ Use a new folder or a clean checkout of the pinned source snapshot.
 .PARAMETER GameDir
 Existing folder containing game_scarlett_master.exe. If omitted, prompts for the folder without a default.
 .PARAMETER PackagePath
-Path to a local preview ZIP. If omitted, downloads the release asset.
+Path to a local preview ZIP. If omitted, downloads the package pinned to this installer.
 The installer verifies the same pinned SHA-256 in either case.
+.PARAMETER SkipDlss
+Skip all DLSS models, including the Frame Generation model used by Streamline.
+.PARAMETER SkipStreamline
+Skip NVIDIA Streamline plugins and their local Frame Generation model copy.
+.PARAMETER SkipAgilitySdk
+Skip the DirectX 12 Agility SDK download and its app-local D3D12Core.dll.
+.PARAMETER SkipVcRuntime
+Skip copying the signed x64 Visual C++ runtime from Visual Studio Build Tools.
 .PARAMETER SkipMfgUnlocker
 Skip the optional MFG Unlocker download and its prompt. Without this switch, the prompt defaults
 to downloading the DLL. The launcher leaves the unlocker disabled until you enable it.
@@ -34,6 +42,10 @@ param(
     [string]$SourceDir,
     [string]$GameDir,
     [string]$PackagePath,
+    [switch]$SkipDlss,
+    [switch]$SkipStreamline,
+    [switch]$SkipAgilitySdk,
+    [switch]$SkipVcRuntime,
     [switch]$SkipMfgUnlocker,
     [switch]$SkipNvidiaProfile
 )
@@ -81,32 +93,97 @@ function Save-VerifiedDownload {
     }
 }
 
-function Install-OptionalMfgUnlocker {
-    param([string]$Package, [string]$Staging)
+function Install-VerifiedRuntimeFiles {
+    param([string]$Uri, [string]$ArchiveHash, [string]$Package, [string]$Staging, [object[]]$Files)
 
-    # Download directly from the author. Extract only the verified DLL.
-    $archive = Join-Path $Staging 'MFGUnlocker-v1.7.3.zip'
-    $url = 'https://github.com/dashdogy/MFG-Unlocker/releases/download/v1.7.3/MFGUnlocker-v1.7.3.zip'
-    Save-VerifiedDownload $url $archive '004A22747FD00AA0EA906B5D9A6F2F7EF35578631B7F3849DA73CBA811CD1222'
+    # Extract only named x64 files and verify them before publishing the staged install.
+    $archive = Join-Path $Staging ([IO.Path]::GetFileName(([uri]$Uri).AbsolutePath))
+    Save-VerifiedDownload $Uri $archive $ArchiveHash
     Add-Type -AssemblyName System.IO.Compression.FileSystem
-    $mfgDir = Join-Path $Package 'bin\mfg'
-    $dll = Join-Path $mfgDir 'MFGUnlocker.dll'
-    New-Item -ItemType Directory -Path $mfgDir | Out-Null
-    $mfgZip = [IO.Compression.ZipFile]::OpenRead($archive)
+    $zip = [IO.Compression.ZipFile]::OpenRead($archive)
     try {
-        $entry = $mfgZip.GetEntry('MFGUnlocker.dll')
-        if (!$entry) { throw 'The author archive does not contain MFGUnlocker.dll.' }
-        [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $dll)
+        foreach ($file in $Files) {
+            $entry = $zip.GetEntry($file.Entry)
+            if (!$entry) { throw "Missing $($file.Entry) in $Uri." }
+            $destination = Join-Path $Package $file.Path
+            [void][IO.Directory]::CreateDirectory((Split-Path -Parent $destination))
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $destination)
+            if ((Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash -ne $file.Hash) {
+                throw "SHA-256 verification failed for $($file.Path)."
+            }
+        }
     } finally {
-        $mfgZip.Dispose()
+        $zip.Dispose()
     }
-    if ((Get-FileHash -LiteralPath $dll -Algorithm SHA256).Hash -ne 'AE31D1D40AD47C017E7A61C94B40EE828475EBC544BF4A84711C70B7FA46DB7C') {
-        throw 'MFGUnlocker.dll did not match the pinned checksum.'
-    }
-
-    # Leave the launcher setting off until the user opts in to using the DLL.
     Remove-Item -LiteralPath $archive
 }
+
+function Install-RuntimeDependencies {
+    param([string]$Package, [string]$Staging, [string]$VcRedist,
+        [switch]$SkipDlss, [switch]$SkipStreamline, [switch]$SkipAgilitySdk,
+        [switch]$SkipVcRuntime, [switch]$SkipMfgUnlocker)
+
+    # NVIDIA distributes both categories in one SDK. Copy the FG model
+    # beside Streamline only when both categories are selected.
+    $fgHash = '8D59D49B36410DD6B62FEF2503A5871D347415BD85D943FA0848563A95DD50C7'
+    $nvidia = @(if (!$SkipDlss) {
+        @{ Entry='bin/x64/nvngx_dlss.dll'; Path='bin/dlss/nvngx_dlss.dll'; Hash='D00B5B0AB29C3CA101B70C3A5ECB3A01B7EF33766A3383A28A18623083E6123E' }
+        @{ Entry='bin/x64/nvngx_dlssd.dll'; Path='bin/dlss/nvngx_dlssd.dll'; Hash='B49435AE346F227FEAFE7BBE937D88277EA0EE7323975EC06488F377FDB46CEE' }
+        @{ Entry='bin/x64/nvngx_dlssg.dll'; Path='bin/dlss/nvngx_dlssg.dll'; Hash=$fgHash }
+    })
+    if (!$SkipStreamline) {
+        $nvidia += @(
+            @{ Entry='bin/x64/sl.common.dll'; Path='bin/streamline/sl.common.dll'; Hash='38EEA3B4209AFC455636EA372B5933D65FCC13BECEC6C84D101DCFC4D8648F75' }
+            @{ Entry='bin/x64/sl.dlss_g.dll'; Path='bin/streamline/sl.dlss_g.dll'; Hash='3ED9538DF724993BEA8A050195A6A78B9C8C8A566D5B05ADE477AAB3C390E90F' }
+            @{ Entry='bin/x64/sl.interposer.dll'; Path='bin/streamline/sl.interposer.dll'; Hash='B1D7395AEBD7B9722841D64DCF7433680020B6A8E421F851C16D5BA0C2182EDF' }
+            @{ Entry='bin/x64/sl.pcl.dll'; Path='bin/streamline/sl.pcl.dll'; Hash='5698C38E722318681F215C9FE68E45B9BEDD51378ACC699D8EEE26E961E57770' }
+            @{ Entry='bin/x64/sl.reflex.dll'; Path='bin/streamline/sl.reflex.dll'; Hash='443577E869352436FF7EC8F4D9C90418D3E95368436CE219261E0F4F07A38122' }
+        )
+        if (!$SkipDlss) {
+            $nvidia += @{ Entry='bin/x64/nvngx_dlssg.dll'; Path='bin/streamline/nvngx_dlssg.dll'; Hash=$fgHash }
+        }
+    }
+    if ($nvidia.Count) {
+        Write-Host 'Installing NVIDIA runtime files from Streamline SDK 2.14.16'
+        $url = 'https://github.com/NVIDIA-RTX/Streamline/releases/download/v2.14.16/streamline-sdk-v2.14.16.zip'
+        Install-VerifiedRuntimeFiles $url '32041E51DB0CAB709A271B72A352281B690C2ABBD669A827809401A5DD23956B' $Package $Staging $nvidia
+    }
+    if (!$SkipAgilitySdk) {
+        Write-Host 'Installing Microsoft DirectX 12 Agility SDK 1.620.2'
+        $url = 'https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.d3d12/1.620.2/microsoft.direct3d.d3d12.1.620.2.nupkg'
+        $file = @{ Entry='build/native/bin/x64/D3D12Core.dll'; Path='bin/D3D12/D3D12Core.dll'; Hash='70A6D47D335B4A15180544C01A35B84474522A369DC582D85FE057313A3AEAA0' }
+        Install-VerifiedRuntimeFiles $url '70489669C2BBEAF318B62D72B0AC3E753D521387BFC848C9763791C4E920BFCC' $Package $Staging @($file)
+    }
+    if (!$SkipVcRuntime) {
+        # Use the selected build tools' signed runtime without a system-wide install.
+        Write-Host 'Copying the Microsoft Visual C++ runtime from Build Tools'
+        $crt = @(if ($VcRedist) {
+            Get-ChildItem -Path (Join-Path $VcRedist 'x64/Microsoft.VC*.CRT') -Directory
+        })
+        if ($crt.Count -ne 1) {
+            throw 'Could not locate the selected MSVC x64 redist. Install the official Microsoft x64 redistributable and retry with -SkipVcRuntime.'
+        }
+        foreach ($name in @('msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll')) {
+            $source = Join-Path $crt[0].FullName $name
+            $signature = Get-AuthenticodeSignature -LiteralPath $source
+            if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch '(?:^|,\s*)O=Microsoft Corporation(?:,|$)') {
+                throw "Microsoft signature verification failed for $source."
+            }
+            $destination = Join-Path $Package "bin/$name"
+            Copy-Item -LiteralPath $source -Destination $destination
+            if ((Get-FileHash -LiteralPath $source).Hash -ne (Get-FileHash -LiteralPath $destination).Hash) {
+                throw "The installed runtime copy differs: $destination."
+            }
+        }
+    }
+    if (!$SkipMfgUnlocker) {
+        Write-Host 'Installing the optional MFG Unlocker v1.7.3 DLL'
+        $url = 'https://github.com/dashdogy/MFG-Unlocker/releases/download/v1.7.3/MFGUnlocker-v1.7.3.zip'
+        $file = @{ Entry='MFGUnlocker.dll'; Path='bin/mfg/MFGUnlocker.dll'; Hash='AE31D1D40AD47C017E7A61C94B40EE828475EBC544BF4A84711C70B7FA46DB7C' }
+        Install-VerifiedRuntimeFiles $url '004A22747FD00AA0EA906B5D9A6F2F7EF35578631B7F3849DA73CBA811CD1222' $Package $Staging @($file)
+    }
+}
+
 
 function Install-Prerequisite {
     param([string]$Id, [string[]]$ExtraArguments = @())
@@ -144,14 +221,14 @@ if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { throw 'Run this script in 64-bit 
 $snapshot = '20261209-070501-404-b5102f7f0cac'
 $sourceCommit = 'b5102f7f0cacf4db9e689946b5f32a279bc14c06'
 $sourceTree = 'fcdefc43bf2c8c8965e45fd76667889e360f23c0'
-$archiveHash = '682D7434E6EB42A676BAA2ED8E4D2AAF0CE8C3B8431D131D579BDD5E28E6B937'
+$archiveHash = 'FA2F11D52862086B4493A1E87AA9D22A1F929E4908FF0983B1327CE73047B23F'
 # The Git snapshot stores LF. The original Windows validation checkout used CRLF.
 $lockHashes = @(
     '198DA7688F8E33B8CFBA4FC8DA367D0803025B151CB5588F9F1744B7C86B99DC'
     'D98AAF90EE0460B96E1BAA9E9834319461323417768EAECE74AFB02BBBC5AECC'
 )
-$archiveName = 'CNF-Larp-Windows-NVIDIA-preview.zip'
-$archiveUrl = "https://github.com/fsamareanu/CNF-Larp-Custom/releases/download/v1.3.0-1/$archiveName"
+$archiveName = 'full-package.zip'
+$archiveUrl = "https://raw.githubusercontent.com/fsamareanu/CNF-Larp-Custom/5bc0300d9b99d46f8e7653ed8e4f189aba9f6e1e/samples/extra/$archiveName"
 $remote = 'https://github.com/fsamareanu/CNF-Larp-Custom.git'
 $toolchain = '1.98.1-x86_64-pc-windows-msvc'
 $target = 'x86_64-pc-windows-msvc'
@@ -263,7 +340,11 @@ try {
     }
     Expand-Archive -LiteralPath $zip -DestinationPath $staging
     $package = Join-Path $staging 'full-package'
-    if ($downloadMfg) { Install-OptionalMfgUnlocker $package $staging }
+    $runtimeOptions = @{
+        SkipDlss = $SkipDlss; SkipStreamline = $SkipStreamline; SkipAgilitySdk = $SkipAgilitySdk
+        SkipVcRuntime = $SkipVcRuntime; SkipMfgUnlocker = !$downloadMfg
+    }
+    Install-RuntimeDependencies -Package $package -Staging $staging -VcRedist $env:VCToolsRedistDir @runtimeOptions
     $exeInPackage = Join-Path $package 'bin\larp.exe'
     Copy-Item -LiteralPath $built -Destination $exeInPackage
     $exeHash = (Get-FileHash -LiteralPath $built -Algorithm SHA256).Hash

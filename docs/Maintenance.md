@@ -1,5 +1,7 @@
 # LARP custom migration
 
+The [1.3.0-2 integration review](Larp-1.3.0-2-Review.md) records the pinned upstream base, official v1.3.0 release comparison, source decisions, and regression results for the current branch.
+
 Upstream: https://github.com/larpcity/larp  
 Custom repository: https://github.com/fsamareanu/CNF-Larp-Custom  
 Selected fork: https://github.com/RicerBoy/DropItLikeItsHot
@@ -135,7 +137,7 @@ Follow the [build workflow](Build-and-Deployment.md#quick-start) for prerequisit
 
 ## 6. Maintenance policy
 
-Follow [AGENTS.md](AGENTS.md) for the authorized working branch, fresh-input audit, pinned replay, validation, and publication. Keep the archive paths and [repository layout](Build-and-Deployment.md#repository-layout) consistent, and update this inventory when selected inputs or their validation status change.
+Follow [AGENTS.md](../AGENTS.md) for repository-wide rules and the [maintenance runbook](Maintenance-Runbook.md) for the authorized branch and detailed workflow. Keep the archive paths and [repository layout](Build-and-Deployment.md#repository-layout) consistent, and update this inventory when selected inputs or their validation status change.
 
 The archived PR diffs describe their merge-base-to-head changes and can overlap for stacked PRs. An archive is provenance evidence. The integration audit and build gates verify the assembled source and its behavior.
 

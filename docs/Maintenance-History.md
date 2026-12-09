@@ -1,6 +1,6 @@
 # LARP maintenance history and reference procedures
 
-Current requirements and command order are in [AGENTS.md](AGENTS.md). The checkpoints below describe their original validation scope.
+Current requirements and command order are in [AGENTS.md](../AGENTS.md). The checkpoints below describe their original validation scope.
 
 ## 8. Validation and release gates
 
