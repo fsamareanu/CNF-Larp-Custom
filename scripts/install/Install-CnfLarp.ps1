@@ -85,7 +85,11 @@ $snapshot = '20261209-070501-404-b5102f7f0cac'
 $sourceCommit = 'b5102f7f0cacf4db9e689946b5f32a279bc14c06'
 $sourceTree = 'fcdefc43bf2c8c8965e45fd76667889e360f23c0'
 $archiveHash = 'AF3235E9153632DDCB1D528E46B50A75156E5F533E55D540C80F3952E88D4DE3'
-$lockHash = 'D98AAF90EE0460B96E1BAA9E9834319461323417768EAECE74AFB02BBBC5AECC'
+# The Git snapshot stores LF. The original Windows validation checkout used CRLF.
+$lockHashes = @(
+    '198DA7688F8E33B8CFBA4FC8DA367D0803025B151CB5588F9F1744B7C86B99DC'
+    'D98AAF90EE0460B96E1BAA9E9834319461323417768EAECE74AFB02BBBC5AECC'
+)
 $archiveUrl = 'https://raw.githubusercontent.com/fsamareanu/CNF-Larp-Custom/8274d0f46621587ac7d359a85be0a25d771264f1/samples/extra/full-package.zip'
 $remote = 'https://github.com/fsamareanu/CNF-Larp-Custom.git'
 $toolchain = '1.98.1-x86_64-pc-windows-msvc'
@@ -153,7 +157,7 @@ $commit = Invoke-RequiredCommand $git @('-C', $src, 'rev-parse', 'HEAD')
 $tree = Invoke-RequiredCommand $git @('-C', $src, 'rev-parse', 'HEAD^{tree}')
 if ($commit -ne $sourceCommit -or $tree -ne $sourceTree) { throw 'The source checkout does not match the pinned package snapshot.' }
 if (Invoke-RequiredCommand $git @('-C', $src, 'status', '--porcelain')) { throw "The source checkout has local changes: $src." }
-if ((Get-FileHash -LiteralPath (Join-Path $src 'Cargo.lock') -Algorithm SHA256).Hash -ne $lockHash) {
+if ((Get-FileHash -LiteralPath (Join-Path $src 'Cargo.lock') -Algorithm SHA256).Hash -notin $lockHashes) {
     throw 'Cargo.lock does not match the build snapshot.'
 }
 

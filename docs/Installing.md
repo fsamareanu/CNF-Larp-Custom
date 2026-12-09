@@ -85,7 +85,7 @@ if ((git -C $src rev-parse HEAD) -ne $sourceCommit -or
     throw 'The source checkout did not match the package snapshot.'
 }
 if ((Get-FileHash -LiteralPath (Join-Path $src 'Cargo.lock') -Algorithm SHA256).Hash -ne
-    'D98AAF90EE0460B96E1BAA9E9834319461323417768EAECE74AFB02BBBC5AECC') {
+    '198DA7688F8E33B8CFBA4FC8DA367D0803025B151CB5588F9F1744B7C86B99DC') {
     throw 'Cargo.lock did not match the build snapshot.'
 }
 
