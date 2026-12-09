@@ -2,11 +2,11 @@
 
 **The automatic installer compiles `larp.exe` from the validated 1.3.0-2 release snapshot by default.** The preview ZIP contains the launcher scripts, settings samples, and replacement shaders. Install runtime DLLs separately using the automatic installer or the supplier downloads below. Use your own compatible game installation with `game_scarlett_master.exe`. The archive and the [pinned integrated source snapshot](https://github.com/fsamareanu/CNF-Larp-Custom/tree/snapshots/source/20261209-110052-521-9eac15c50c77) belong together.
 
-[PowerShell installer](https://raw.githubusercontent.com/fsamareanu/CNF-Larp-Custom/1.3.0-2/scripts/install/Install-CnfLarp.ps1) · [Download full-package.zip](https://raw.githubusercontent.com/fsamareanu/CNF-Larp-Custom/62f418048e3bd3e71d7d5a61d7c50b9cd9e971ce/samples/extra/full-package.zip) · [Manual DLL downloads and SHA-256 checksums](Windows-NVIDIA-Preview-DLL-Notices.md)
+[PowerShell installer](https://raw.githubusercontent.com/fsamareanu/CNF-Larp-Custom/1.3.0-3/scripts/install/Install-CnfLarp.ps1) · [Download full-package.zip](https://raw.githubusercontent.com/fsamareanu/CNF-Larp-Custom/62f418048e3bd3e71d7d5a61d7c50b9cd9e971ce/samples/extra/full-package.zip) · [Manual DLL downloads and SHA-256 checksums](Windows-NVIDIA-Preview-DLL-Notices.md)
 
 ## Automatic installation
 
-Download the installer from this branch and compare its SHA-256 with `A230661C513DDCB7897158259DF62D98ED5420534150E0CFEBFCB48CCD2C7DFA`. Review the script before running it in 64-bit Windows PowerShell. If Windows blocks the reviewed download, unblock that file first.
+Download the installer from this branch and compare its SHA-256 with `5B8FA9A6453F4F0B03B51986CEB21B20E1685780824474F8C76B0A2BD4ED4089`. Review the script before running it in 64-bit Windows PowerShell. If Windows blocks the reviewed download, unblock that file first.
 
 ```powershell
 Get-FileHash -LiteralPath .\Install-CnfLarp.ps1 -Algorithm SHA256
@@ -17,6 +17,8 @@ powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\Install-CnfLarp.
 
 The installer installs missing prerequisites, verifies the package, builds `larp.exe` from the matching release source, installs it in `<InstallDir>\bin\larp.exe`, installs the selected runtime DLLs, and configures the game path. It leaves you at the command prompt after setup.
 
+The installer also builds the openNR DLSS 5 Neural Rendering compatibility DLL by default. It downloads the pinned NVIDIA RTX Remix input and the CUDA assembly tools, builds a pinned openNR revision with Visual Studio and CMake, verifies the result, and installs it in `bin\dlss`. Select DLSS 5 Neural Rendering in F10 to enable it. See the [DLSS 5 Neural Rendering guide](DLSS-Neural-Rendering.md) for compatibility and manual setup.
+
 ### Installer parameters
 
 | Parameter | Behavior | If omitted |
@@ -25,8 +27,9 @@ The installer installs missing prerequisites, verifies the package, builds `larp
 | `-SourceDir <path>` | Uses a new source directory or reuses a clean checkout of the exact pinned snapshot. | Prompts with `%LOCALAPPDATA%\CNF-Larp-source-<snapshot>` as the default. |
 | `-GameDir <path>` | Uses the existing game folder containing `game_scarlett_master.exe`. | Prompts for the folder with no default. |
 | `-PackagePath <zip>` | Uses a local preview ZIP and verifies its published SHA-256. | Downloads and verifies the DLL-free ZIP pinned to the installer. |
-| `-SkipBuild` | Installs the package and selected runtimes without installing build tools, fetching source, compiling, or copying `larp.exe`. Ignores `-SourceDir` and skips the NVIDIA profile step. | Builds and verifies the matching release executable, then installs it under `<InstallDir>\bin\`. |
-| `-SkipDlss` | Skips the DLSS models in both destination folders. | Retrieves NVIDIA DLSS Super Resolution, Ray Reconstruction, and Frame Generation models. |
+| `-SkipBuild` | Skips the LARP checkout and compilation, copying `larp.exe`, and the NVIDIA profile step. Ignores `-SourceDir`. The separate NR build may still require Visual Studio, Git, and CMake. | Builds and verifies the matching release executable, then installs it under `<InstallDir>\bin\`. |
+| `-SkipDlss` | Skips Super Resolution, Ray Reconstruction, and Frame Generation models in both destination folders. | Retrieves the three standard NVIDIA DLSS models. |
+| `-SkipDlssNr` | Skips the openNR downloads, build, and DLL installation. Independent of `-SkipDlss`. | Builds and installs the verified DLSS 5 Neural Rendering compatibility DLL in `bin\dlss`. |
 | `-SkipStreamline` | Skips the Streamline plugins and their local FG model copy. | Retrieves NVIDIA Streamline plugins. Installs the local FG model copy when DLSS is selected as well. |
 | `-SkipAgilitySdk` | Skips copying `D3D12Core.dll`. | Downloads and verifies Microsoft Agility SDK 1.620.2 and installs its x64 core. |
 | `-SkipVcRuntime` | Skips the app-local Visual C++ DLLs. Use the official x64 Redistributable or supply them manually. | Copies the signed x64 runtime from the selected Visual Studio Build Tools. |
@@ -151,6 +154,8 @@ Keep the archive's replacement shaders in `bin\shader-replace`. The executable h
 ## 4. Install the runtime DLLs
 
 Follow the [publisher downloads, file destinations, and checksums](Windows-NVIDIA-Preview-DLL-Notices.md#download-and-copy-manually). Install the dependencies for your selected backend before first launch. The optional MFG Unlocker can be installed any time before you enable it.
+
+For manual DLSS 5 Neural Rendering on supported cards, follow the [DLSS 5 Neural Rendering guide](DLSS-Neural-Rendering.md) to build and verify the openNR runtime, copy it into `bin\dlss`, and enable it in F10.
 
 ## 5. Configure the game path
 

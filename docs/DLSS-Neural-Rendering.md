@@ -1,6 +1,6 @@
 # DLSS Neural Rendering setup — RTX 4090
 
-This guide targets the pinned LARP [PR #3157](https://github.com/larpcity/larp/pull/3157) revision [d51b1ece](https://github.com/larpcity/larp/tree/d51b1ecefe9225f0a6032a61ef4c7ad970173c0b). The RTX 4090 path is unofficial openNR compatibility, not official NVIDIA RTX 50 support. No DLL is bundled or downloaded by the updater.
+This guide covers the optional DLSS 5 Neural Rendering runtime from [LARP PR #3157](https://github.com/larpcity/larp/pull/3157). On RTX 4090, LARP uses the unofficial openNR compatibility runtime. The [automatic installer](Installing.md#automatic-installation) builds and installs the verified compatibility DLL by default. Pass `-SkipDlssNr` to omit it. The steps below are for a manual installation.
 
 ## 1. Prerequisites and downloads
 

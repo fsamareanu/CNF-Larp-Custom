@@ -17,10 +17,12 @@ Existing folder containing game_scarlett_master.exe. If omitted, prompts for the
 Path to a local preview ZIP. If omitted, downloads the package pinned to this installer.
 The installer verifies the same pinned SHA-256 in either case.
 .PARAMETER SkipBuild
-Skip build prerequisites, the source checkout, compilation, and copying larp.exe.
-The package and selected runtimes are still installed. The NVIDIA profile step requires the executable.
+Skip the LARP source checkout, compilation, and copying larp.exe.
+Selected runtimes are still installed. DLSS 5 Neural Rendering may still require native build tools.
 .PARAMETER SkipDlss
-Skip all DLSS models, including the Frame Generation model used by Streamline.
+Skip the standard DLSS Super Resolution, Ray Reconstruction, and Frame Generation models.
+.PARAMETER SkipDlssNr
+Skip building and installing the DLSS 5 Neural Rendering compatibility DLL.
 .PARAMETER SkipStreamline
 Skip NVIDIA Streamline plugins and their local Frame Generation model copy.
 .PARAMETER SkipAgilitySdk
@@ -47,6 +49,7 @@ param(
     [string]$PackagePath,
     [switch]$SkipBuild,
     [switch]$SkipDlss,
+    [switch]$SkipDlssNr,
     [switch]$SkipStreamline,
     [switch]$SkipAgilitySdk,
     [switch]$SkipVcRuntime,
@@ -188,6 +191,88 @@ function Install-RuntimeDependencies {
     }
 }
 
+function Install-DlssNeuralRendering {
+    param([string]$Package, [string]$VsInstallation)
+
+    # Build the Ada/Ampere/Turing compatibility DLL locally from pinned publisher inputs.
+    # Use a short temporary path for MSBuild's nested tracking files.
+    $temp = (Resolve-Path -LiteralPath ([IO.Path]::GetTempPath())).ProviderPath
+    $workName = 'cnf-nr-' + [guid]::NewGuid().ToString('N').Substring(0, 12)
+    $work = Join-Path $temp $workName
+    New-Item -ItemType Directory -Path $work | Out-Null
+    Write-Host "openNR build files: $work"
+    $source = Join-Path $work 'openNR'
+    $revision = '57ca170cb836f549f0e64544f282d535666b0f7d'
+    $git = (Get-Command git.exe -ErrorAction Stop).Source
+    Invoke-RequiredCommand $git @('init', '--quiet', $source)
+    Invoke-RequiredCommand $git @('-C', $source, 'fetch', '--depth', '1', '--no-tags', 'https://github.com/clshortfuse/openNR.git', $revision)
+    Invoke-RequiredCommand $git @('-C', $source, '-c', 'core.autocrlf=false', 'checkout', '--quiet', '--detach', 'FETCH_HEAD')
+    if ((Invoke-RequiredCommand $git @('-C', $source, 'rev-parse', 'HEAD')) -cne $revision) {
+        throw 'openNR checkout did not match the pinned revision.'
+    }
+
+    $nvidiaInput = @{
+        Entry = 'nvngx_dlssnr.dll'
+        Path = 'input/nvngx_dlssnr.dll'
+        Hash = '2BC19BC09A7B89DD44F73E2AC0108FCC586E2154BDD0830F242F4F040E28789F'
+    }
+    $remix = 'https://github.com/NVIDIAGameWorks/RTX-Remix/releases/download/remix-1.6.1/rtx-remix-for-x64-games-release-remix-1.6.1.zip'
+    Install-VerifiedRuntimeFiles $remix '7DD1D44492A609050E44B0E3581CEC31135D1ED88B4A91123B4FAAE91955716A' $work $work @($nvidiaInput)
+    $inputDll = Join-Path $work $nvidiaInput.Path
+    $signature = Get-AuthenticodeSignature -LiteralPath $inputDll
+    if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch '(?:^|,\s*)O=NVIDIA Corporation(?:,|$)') {
+        throw 'The DLSS 5 NR input DLL did not have a valid NVIDIA signature.'
+    }
+
+    $cuda = Join-Path $work 'cuda'
+    $cudaUrl = 'https://developer.download.nvidia.com/compute/cuda/redist'
+    $nvccArchive = 'cuda_nvcc-windows-x86_64-13.4.92-archive'
+    $dumpArchive = 'cuda_cuobjdump-windows-x86_64-13.4.92-archive'
+    $nvccTools = @(
+        @{ Entry = "$nvccArchive/bin/ptxas.exe"; Path = 'cuda/ptxas.exe'; Hash = 'BA758767DA154A6BE6FE798CD906DBC4B69E79AA9138237A9E79FEC782461EF7' }
+        @{ Entry = "$nvccArchive/bin/fatbinary.exe"; Path = 'cuda/fatbinary.exe'; Hash = '385C73160A7977FB6F5FDB2BD130A88D0A7A31102A9EB39D7D623446B5A97F6D' }
+    )
+    $dumpTool = @{ Entry = "$dumpArchive/bin/cuobjdump.exe"; Path = 'cuda/cuobjdump.exe'; Hash = 'FBE2B7BA92D15B514D9E707B6B033BBF3640DE73EB57A5C8F0D1F75CB101614D' }
+    # The CUDA archives are verified as a whole before extracting just the three tools.
+    Install-VerifiedRuntimeFiles "$cudaUrl/cuda_nvcc/windows-x86_64/$nvccArchive.zip" '23950047AA5405993129A982A99924B4E6D5EB9BC312300030F3AFD9B3B49EA4' $work $work $nvccTools
+    Install-VerifiedRuntimeFiles "$cudaUrl/cuda_cuobjdump/windows-x86_64/$dumpArchive.zip" 'CE9B95893719E0B070C6ABEF2ED90FB2438CFBC4F44E561CD72C933B839C616D' $work $work @($dumpTool)
+
+    $cmake = Join-Path $VsInstallation 'Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin/cmake.exe'
+    if (!(Test-Path -LiteralPath $cmake -PathType Leaf)) {
+        if (!(Get-Command cmake.exe -ErrorAction SilentlyContinue)) { Install-Prerequisite 'Kitware.CMake' }
+        $cmake = (Get-Command cmake.exe -ErrorAction Stop).Source
+    }
+    $tools = Join-Path $work 'tools'
+    Invoke-RequiredCommand $cmake @('-S', $source, '-B', $tools, '-G', 'Visual Studio 17 2022', '-A', 'x64',
+        "-DCMAKE_GENERATOR_INSTANCE=$VsInstallation")
+    Invoke-RequiredCommand $cmake @('--build', $tools, '--config', 'Release')
+    $output = Join-Path $work 'output'
+    Push-Location -LiteralPath $source
+    try {
+        Invoke-RequiredCommand (Join-Path $tools 'Release/opennr.exe') @('build', '--profile', 'compat-fp16-310.9.16',
+            '--input', $inputDll, '--output', $output, '--cuda-bin', $cuda, '--cuobjdump-bin', $cuda)
+    } finally { Pop-Location }
+
+    $dll = Join-Path $output 'nvngx_dlssnr.dll'
+    $expected = 'CDFA6C1EC784867182164C7836F324F087B5C9F374D0C9FE46F54999FEABF3ED'
+    if ((Get-FileHash -LiteralPath $dll -Algorithm SHA256).Hash -cne $expected) {
+        throw 'The built openNR DLL did not match the pinned compatibility hash.'
+    }
+    $destination = Join-Path $Package 'bin/dlss/nvngx_dlssnr.dll'
+    [void][IO.Directory]::CreateDirectory((Split-Path -Parent $destination))
+    [IO.File]::Copy($dll, $destination, $false)
+    if ((Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash -cne $expected) {
+        throw 'The staged openNR DLL did not match the pinned compatibility hash.'
+    }
+    $workPath = (Resolve-Path -LiteralPath $work).ProviderPath
+    if ($workPath -ine (Join-Path $temp $workName) -or
+        ((Get-Item -LiteralPath $workPath).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'Unexpected openNR temporary path.'
+    }
+    Remove-Item -LiteralPath $workPath -Recurse -Force
+    Write-Host "Installed verified DLSS 5 Neural Rendering runtime ($expected). Enable it in F10."
+}
+
 
 function Install-Prerequisite {
     param([string]$Id, [string[]]$ExtraArguments = @())
@@ -263,7 +348,7 @@ if (!$PSBoundParameters.ContainsKey('SkipMfgUnlocker')) {
     $downloadMfg = (Read-Host 'Download the optional MFG Unlocker DLL from dashdogy? [Y/n]').Trim() -match '^(y|yes)?$'
 }
 
-if (!$SkipBuild) {
+if (!$SkipBuild -or !$SkipDlssNr) {
     # Install missing native tools and locate the Visual Studio developer shell.
     $vsWhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
     if (!(Get-Command git.exe -ErrorAction SilentlyContinue)) { Install-Prerequisite 'Git.Git' }
@@ -274,7 +359,9 @@ if (!$SkipBuild) {
         $vs = Find-MsvcInstallation $vsWhere
     }
     if (!$vs) { throw 'The Visual Studio C++ build tools were not found. Check Desktop development with C++ in Visual Studio Installer and rerun.' }
+}
 
+if (!$SkipBuild) {
     # Prefer an explicit DXC override, otherwise use the pinned SDK's x64 compiler.
     if (!$env:DXC) {
         $env:DXC = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin\10.0.26100.0\x64\dxc.exe'
@@ -358,6 +445,10 @@ try {
         SkipVcRuntime = $skipLocalVcRuntime; SkipMfgUnlocker = !$downloadMfg
     }
     Install-RuntimeDependencies -Package $package -Staging $staging -VcRedist $env:VCToolsRedistDir @runtimeOptions
+    if (!$SkipDlssNr) {
+        Write-Host 'Building DLSS 5 Neural Rendering from the verified NVIDIA and openNR inputs'
+        Install-DlssNeuralRendering -Package $package -VsInstallation $vs
+    }
     if (!$SkipBuild) {
         $exeInPackage = Join-Path $package 'bin\larp.exe'
         Copy-Item -LiteralPath $built -Destination $exeInPackage
