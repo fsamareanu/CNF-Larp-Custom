@@ -7,7 +7,7 @@ function Save-LarpBuildSnapshot {
         [string[]]$DilihCommits, [string]$Fork205Head, [hashtable]$ExtraForkPrs,
         [string[]]$ExtraForkCommits, [string]$Target, [string[]]$CargoArguments,
         [string]$BuiltExe, [string]$BuiltShaders, [string]$AttemptId, $Validation, $IntegrationAudit,
-        $Previous, [hashtable]$SummaryEvidence = @{}, [string]$DlssRr, $PinnedPerformancePorts
+        $Previous, [hashtable]$SummaryEvidence = @{}, [string]$DlssRr, $PinnedPerformancePorts, $SourceCheckpoint
     )
     $remote = 'https://github.com/fsamareanu/CNF-Larp-Custom.git'
     $updaterRoot = $RepoRoot
@@ -16,9 +16,30 @@ function Save-LarpBuildSnapshot {
     $id = [DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss-fff') + '-' + $SourceCommit.Substring(0, 12)
     $sourceRef = "refs/heads/snapshots/source/$id"
     $metadataRef = "refs/heads/snapshots/build/$id"
-    $prHeads = @(foreach ($number in ($OriginalPrs + $PerformancePrs)) {
-        [ordered]@{ number = $number; commit = (Invoke-Checked git @('-C', $SourceRoot, 'rev-parse', "refs/remotes/origin/pr/$number")).Trim(); phase = $(if ($number -in $OriginalPrs) { 'original' } else { 'performance' }) }
-    })
+    $prHeads = if ($SourceCheckpoint) {
+        if ($SourceCheckpoint.source_commit -cne $SourceCommit -or $SourceCheckpoint.source_tree -cne $tree -or
+            $SourceCheckpoint.upstream -cne $UpstreamCommit -or $SourceCheckpoint.previous_source -cne $Previous.source.commit -or
+            $SourceCheckpoint.previous_validated_snapshot -cne $Previous.snapshot_id) {
+            throw 'Source checkpoint does not match the validated source and previous snapshot.'
+        }
+        $updates = @{}
+        foreach ($pr in $SourceCheckpoint.upstream_pr_updates) {
+            $baseline = @($Previous.pull_requests | Where-Object number -eq $pr.number)
+            if ($baseline.Count -ne 1 -or $baseline[0].commit -cne $pr.previous -or
+                $pr.head -cnotmatch '^[0-9a-f]{40}$' -or $updates.ContainsKey([int]$pr.number)) {
+                throw "Invalid checkpoint PR revision for #$($pr.number)."
+            }
+            $updates[[int]$pr.number] = $pr.head
+        }
+        foreach ($pr in $Previous.pull_requests) {
+            $head = if ($updates.ContainsKey([int]$pr.number)) { $updates[[int]$pr.number] } else { $pr.commit }
+            [ordered]@{ number = $pr.number; commit = $head; phase = $pr.phase }
+        }
+    } else {
+        foreach ($number in ($OriginalPrs + $PerformancePrs)) {
+            [ordered]@{ number = $number; commit = (Invoke-Checked git @('-C', $SourceRoot, 'rev-parse', "refs/remotes/origin/pr/$number")).Trim(); phase = $(if ($number -in $OriginalPrs) { 'original' } else { 'performance' }) }
+        }
+    }
     $forkPrHeads = @(
         [ordered]@{ number = 205; commit = $Fork205Head }
         foreach ($number in @(197, 108)) { [ordered]@{ number = $number; commit = $ExtraForkPrs[$number] } }
@@ -47,6 +68,10 @@ function Save-LarpBuildSnapshot {
         $applicationOrder += 'shader translation cache #2016'
     }
     if ($DlssRr -ceq 'fd57ece24c0cdc07cedf6851964406d573a682c2') { $applicationOrder += 'Rickestrickster enhanced DLSS RR' }
+    if ($SourceCheckpoint) {
+        if ($DlssRr -cne $SourceCheckpoint.ray_reconstruction.head) { throw 'Ray Reconstruction pin differs from the source checkpoint.' }
+        $applicationOrder = @('previous validated source stack', 'ordered source checkpoint commits')
+    }
     $manifest = [ordered]@{
         schema_version = 2
         snapshot_id = $id
@@ -58,11 +83,11 @@ function Save-LarpBuildSnapshot {
         integration_audit = $IntegrationAudit
         updater = [ordered]@{ repository = $remote; commit = $updaterCommit; inputs = $inputs }
         upstream = [ordered]@{ repository = 'https://github.com/larpcity/larp.git'; commit = $UpstreamCommit }
-        pull_requests = $prHeads
+        pull_requests = @($prHeads)
         fork = [ordered]@{
             repository = 'https://github.com/RicerBoy/DropItLikeItsHot.git'
             dlss_rr = $DlssRr
-            dlss_rr_repository = if ($DlssRr -ceq 'fd57ece24c0cdc07cedf6851964406d573a682c2') { 'https://github.com/rickestrickster/larp.git' } else { 'https://github.com/RicerBoy/DropItLikeItsHot.git' }
+            dlss_rr_repository = if ($SourceCheckpoint -or $DlssRr -ceq 'fd57ece24c0cdc07cedf6851964406d573a682c2') { 'https://github.com/rickestrickster/larp.git' } else { 'https://github.com/RicerBoy/DropItLikeItsHot.git' }
             commits = $DilihCommits
             pull_requests = $forkPrHeads
             extra_commits = $ExtraForkCommits
@@ -81,6 +106,7 @@ function Save-LarpBuildSnapshot {
         outputs = $outputs
     }
     if ($PinnedPerformancePorts) { $manifest.pinned_performance_ports = $PinnedPerformancePorts }
+    if ($SourceCheckpoint) { $manifest.source_checkpoint = $SourceCheckpoint }
     $localDir = Join-Path $SourceRoot "target\larp-snapshots\$id"
     New-Item -ItemType Directory -Path $localDir -Force | Out-Null
     $artifacts = Join-Path $localDir 'artifacts'

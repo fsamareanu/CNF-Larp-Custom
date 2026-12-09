@@ -25,6 +25,15 @@ The selected setting help displays the experimental warnings for the three denoi
 
 `LARP_DLSS_RR_TRANSPOSE=1` is an environment-only matrix diagnostic. For basic RR leave the denoisers at default and turn off the four optional guide improvements. Compare the same route, output size and DLSS mode when testing. Unsupported capability or temporarily missing guides use SR for stock-denoised frames. An already altered frame does not enter SR. It reports a failed dispatch, disarms the overrides and resumes stock denoising before subsequent fallback. F10 status reports the active path and logs capability, feature creation, guide settings and fallback. NGX model DLL version is subject to driver reporting.
 
+## 1.3.0 source candidate
+
+The [1.3.0 release beta](https://github.com/rickestrickster/larp/releases/tag/v1.3.0-rr) is pinned to [`ed7eb434`](https://github.com/rickestrickster/larp/commit/ed7eb434aea522679940d969a34c752badd904e8) in the [source checkpoint](Larp-1.3.0-Review.md#source-checkpoint). The settings below describe the candidate. The earlier sections describe the prior validated port.
+
+- Select **DLSS-RR** in F10. Both layouts retain the SR fallback preset and hide DLSS and DLSS5 NR controls when they do not apply. With no explicit upscaler selection, `LARP_DLSS_RR=1` is accepted as a legacy opt-in.
+- RR defaults to Preset F. The beta accepts A–O or numeric 1–15. The shared fallback and plain SR preset defaults to M. The published Beta defaults to capturing specular hit distance and deriving specular motion when its guide inputs are available.
+- RT reflections default to **stock**. The optional F10 blend caps are 0.75 and 0.50, and the environment override accepts 0 to 1. The reflection cap is compiled into the shader variant. Restart after changing the cap. The separate `LARP_DLSS_RR_POST_BLUR` switch belonged to the prior port.
+- The shadow denoiser defaults to **stock**. Set `LARP_DLSS_RR_SHADOW_DENOISER=0` to test bypass. The accepted textual values include `stock` and `bypass`. Validate fallback behavior with the optional non-stock modes before using them.
+
 ## Migration and rollback
 
 Back up `settings.ini` before a live test. The same `dlss-rr` value works in both snapshots. Use the canonical deployment entry point only after approving a validated snapshot. The existing backup retains the prior executable and shader tree. Roll back the deployment with `scripts/deploy/Deploy-ValidatedBuild.ps1 -Rollback`, or replay the historical attempt using its own archived updater and inputs. Do not move the immutable `v1.0` tag or overwrite its snapshot branches.

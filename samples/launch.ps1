@@ -140,7 +140,8 @@ $env:LARP_DLSS_NR_PATH = $env:LARP_DLSS_PATH # #3157: verified openNR nvngx_dlss
 # $env:LARP_DLSS_RR_SPEC_MV = '0'      # Disable analytic specular motion while keeping the hit-distance guide.
 # $env:LARP_DLSS_RR_GUIDE_FILTER = '0' # Disable depth-aware Toksvig normal and roughness filtering.
 # $env:LARP_DLSS_RR_ENV_BRDF = '0'     # Disable view-dependent environment BRDF correction.
-# $env:LARP_DLSS_RR_RT_BLEND = '1'    # Keep the stock temporal history. Lower values are experimental.
+# $env:LARP_DLSS_RR_RT_BLEND = '1'    # Stock temporal history. Lower values are experimental and require a restart.
+# $env:LARP_DLSS_RR_SHADOW_DENOISER = '0' # Bypass the stock shadow filter when troubleshooting the 1.3.0 RR beta.
 $env:LARP_REFLEX_SLEEP = '0'          # Skip pre-tick Reflex sleep; may increase input latency.
 
 # #1012/#1013 painted HUD sections. Uncomment overrides as needed. F9 chooses panel size.

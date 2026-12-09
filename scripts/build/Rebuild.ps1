@@ -57,7 +57,7 @@ if (-not (Test-Path -LiteralPath (Join-Path $RepoRoot '.git'))) {
         throw "Tracked local modifications exist in $RepoRoot. Refusing to overwrite them."
     }
     $branch = Run-Git -C $RepoRoot branch --show-current
-    if ($branch -cnotin @('main', 'larp-rr') -and -not ($PinnedPerformancePorts -and $branch -ceq 'codex/performance-audit-20261209')) {
+    if ($branch -cnotin @('main', 'larp-rr', '1.3.0-1') -and -not ($PinnedPerformancePorts -and $branch -ceq 'codex/performance-audit-20261209')) {
         throw "Unexpected updater branch in $RepoRoot : $branch"
     }
     try { Run-Git -C $RepoRoot pull --ff-only origin $branch }
