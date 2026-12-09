@@ -191,10 +191,8 @@ function Install-RuntimeDependencies {
     }
 }
 
-function Install-DlssNeuralRendering {
-    param([string]$Package, [string]$VsInstallation)
-
-    # Build the Ada/Ampere/Turing compatibility DLL locally from pinned publisher inputs.
+function Initialize-OpenNrSource {
+    # Check out the pinned source before loading the Visual Studio environment.
     # Use a short temporary path for MSBuild's nested tracking files.
     $temp = (Resolve-Path -LiteralPath ([IO.Path]::GetTempPath())).ProviderPath
     $workName = 'cnf-nr-' + [guid]::NewGuid().ToString('N').Substring(0, 12)
@@ -204,13 +202,20 @@ function Install-DlssNeuralRendering {
     $source = Join-Path $work 'openNR'
     $revision = '57ca170cb836f549f0e64544f282d535666b0f7d'
     $git = (Get-Command git.exe -ErrorAction Stop).Source
-    Invoke-RequiredCommand $git @('init', '--quiet', $source)
-    Invoke-RequiredCommand $git @('-C', $source, 'fetch', '--depth', '1', '--no-tags', 'https://github.com/clshortfuse/openNR.git', $revision)
-    Invoke-RequiredCommand $git @('-C', $source, '-c', 'core.autocrlf=false', 'checkout', '--quiet', '--detach', 'FETCH_HEAD')
+    Invoke-RequiredCommand $git @('init', '--quiet', $source) | Out-Host
+    Invoke-RequiredCommand $git @('-C', $source, 'fetch', '--depth', '1', '--no-tags', 'https://github.com/clshortfuse/openNR.git', $revision) | Out-Host
+    Invoke-RequiredCommand $git @('-C', $source, '-c', 'core.autocrlf=false', 'checkout', '--quiet', '--detach', 'FETCH_HEAD') | Out-Host
     if ((Invoke-RequiredCommand $git @('-C', $source, 'rev-parse', 'HEAD')) -cne $revision) {
         throw 'openNR checkout did not match the pinned revision.'
     }
+    return $work
+}
 
+function Install-DlssNeuralRendering {
+    param([string]$Package, [string]$VsInstallation, [string]$Work)
+
+    # Build the Ada/Ampere/Turing compatibility DLL locally from pinned publisher inputs.
+    $source = Join-Path $Work 'openNR'
     $nvidiaInput = @{
         Entry = 'nvngx_dlssnr.dll'
         Path = 'input/nvngx_dlssnr.dll'
@@ -264,8 +269,9 @@ function Install-DlssNeuralRendering {
     if ((Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash -cne $expected) {
         throw 'The staged openNR DLL did not match the pinned compatibility hash.'
     }
-    $workPath = (Resolve-Path -LiteralPath $work).ProviderPath
-    if ($workPath -ine (Join-Path $temp $workName) -or
+    $temp = (Resolve-Path -LiteralPath ([IO.Path]::GetTempPath())).ProviderPath.TrimEnd('\')
+    $workPath = (Resolve-Path -LiteralPath $Work).ProviderPath
+    if ((Split-Path -Parent $workPath) -ine $temp -or (Split-Path -Leaf $workPath) -cnotmatch '^cnf-nr-[a-f0-9]{12}$' -or
         ((Get-Item -LiteralPath $workPath).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
         throw 'Unexpected openNR temporary path.'
     }
@@ -307,17 +313,13 @@ if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { throw 'Run this script in 64-bit 
 
 # Pin the ZIP and its matching source tree together so a fresh install cannot
 # silently combine these runtime files and shaders with a newer upstream build.
-$snapshot = '20261209-110052-521-9eac15c50c77'
-$sourceCommit = '9eac15c50c7723f62cc8beaa21c33e7ea98781e1'
-$sourceTree = 'b7316f413326f2e4503c6371e302ac1365881416'
-$archiveHash = '49FEBCCA5D0C74DFC0EA6885D26D346D2885F584272FD7CB3591C749BF1EFAA7'
-# The Git snapshot stores LF. The original Windows validation checkout used CRLF.
-$lockHashes = @(
-    '198DA7688F8E33B8CFBA4FC8DA367D0803025B151CB5588F9F1744B7C86B99DC'
-    'D98AAF90EE0460B96E1BAA9E9834319461323417768EAECE74AFB02BBBC5AECC'
-)
+$snapshot = '20261209-140256-270-37203b0ad13b'
+$sourceCommit = '37203b0ad13b90537c938c4388794fbf286a061a'
+$sourceTree = '3463b3c9d61d68c00859ca954f3308bbd67070ed'
+$archiveHash = 'CC7A496F39C29904EA9CB5CAAF75896A7A6FBDC79B8EAD0B175D47A1B7F88192'
+$lockHash = '198DA7688F8E33B8CFBA4FC8DA367D0803025B151CB5588F9F1744B7C86B99DC'
 $archiveName = 'full-package.zip'
-$archiveUrl = "https://raw.githubusercontent.com/fsamareanu/CNF-Larp-Custom/62f418048e3bd3e71d7d5a61d7c50b9cd9e971ce/samples/extra/$archiveName"
+$archiveUrl = "https://github.com/fsamareanu/CNF-Larp-Custom/releases/download/v1.3.0-3/$archiveName"
 $remote = 'https://github.com/fsamareanu/CNF-Larp-Custom.git'
 $toolchain = '1.98.1-x86_64-pc-windows-msvc'
 $target = 'x86_64-pc-windows-msvc'
@@ -360,6 +362,7 @@ if (!$SkipBuild -or !$SkipDlssNr) {
     }
     if (!$vs) { throw 'The Visual Studio C++ build tools were not found. Check Desktop development with C++ in Visual Studio Installer and rerun.' }
 }
+if (!$SkipDlssNr) { $nrWork = Initialize-OpenNrSource }
 
 if (!$SkipBuild) {
     # Prefer an explicit DXC override, otherwise use the pinned SDK's x64 compiler.
@@ -397,7 +400,7 @@ if (!$SkipBuild) {
     $tree = Invoke-RequiredCommand $git @('-C', $src, 'rev-parse', 'HEAD^{tree}')
     if ($commit -ne $sourceCommit -or $tree -ne $sourceTree) { throw 'The source checkout does not match the pinned package snapshot.' }
     if (Invoke-RequiredCommand $git @('-C', $src, 'status', '--porcelain')) { throw "The source checkout has local changes: $src." }
-    if ((Get-FileHash -LiteralPath (Join-Path $src 'Cargo.lock') -Algorithm SHA256).Hash -notin $lockHashes) {
+    if ((Get-FileHash -LiteralPath (Join-Path $src 'Cargo.lock') -Algorithm SHA256).Hash -cne $lockHash) {
         throw 'Cargo.lock does not match the build snapshot.'
     }
 
@@ -447,7 +450,7 @@ try {
     Install-RuntimeDependencies -Package $package -Staging $staging -VcRedist $env:VCToolsRedistDir @runtimeOptions
     if (!$SkipDlssNr) {
         Write-Host 'Building DLSS 5 Neural Rendering from the verified NVIDIA and openNR inputs'
-        Install-DlssNeuralRendering -Package $package -VsInstallation $vs
+        Install-DlssNeuralRendering -Package $package -VsInstallation $vs -Work $nrWork
     }
     if (!$SkipBuild) {
         $exeInPackage = Join-Path $package 'bin\larp.exe'

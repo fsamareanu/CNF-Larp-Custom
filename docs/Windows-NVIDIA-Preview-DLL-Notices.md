@@ -32,4 +32,4 @@ For **Visual C++**, install the [official Microsoft x64 Redistributable](https:/
 | `D3D12Core.dll` | `70A6D47D335B4A15180544C01A35B84474522A369DC582D85FE057313A3AEAA0` |
 | `MFGUnlocker.dll` | `AE31D1D40AD47C017E7A61C94B40EE828475EBC544BF4A84711C70B7FA46DB7C` |
 
-The [MFG Unlocker license](https://github.com/dashdogy/MFG-Unlocker/blob/v1.7.3/LICENSE) and [third-party notices](https://github.com/dashdogy/MFG-Unlocker/blob/v1.7.3/NOTICE.md) cover different components. The [matching LARP source snapshot](https://github.com/fsamareanu/CNF-Larp-Custom/tree/snapshots/source/20261209-110052-521-9eac15c50c77) includes LARP's GPL-3.0 license.
+The [MFG Unlocker license](https://github.com/dashdogy/MFG-Unlocker/blob/v1.7.3/LICENSE) and [third-party notices](https://github.com/dashdogy/MFG-Unlocker/blob/v1.7.3/NOTICE.md) cover different components. The [matching LARP source snapshot](https://github.com/fsamareanu/CNF-Larp-Custom/tree/snapshots/source/20261209-140256-270-37203b0ad13b) includes LARP's GPL-3.0 license.

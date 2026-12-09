@@ -1,12 +1,12 @@
 # Install the CNF-Larp-Custom Windows NVIDIA preview
 
-**The automatic installer compiles `larp.exe` from the validated 1.3.0-2 release snapshot by default.** The preview ZIP contains the launcher scripts, settings samples, and replacement shaders. Install runtime DLLs separately using the automatic installer or the supplier downloads below. Use your own compatible game installation with `game_scarlett_master.exe`. The archive and the [pinned integrated source snapshot](https://github.com/fsamareanu/CNF-Larp-Custom/tree/snapshots/source/20261209-110052-521-9eac15c50c77) belong together.
+**The automatic installer compiles `larp.exe` from the validated 1.3.0-3 source snapshot by default.** The preview ZIP contains the launcher scripts, settings samples, and replacement shaders. Install runtime DLLs separately using the automatic installer or the supplier downloads below. Use your own compatible game installation with `game_scarlett_master.exe`. The archive and the [pinned integrated source snapshot](https://github.com/fsamareanu/CNF-Larp-Custom/tree/snapshots/source/20261209-140256-270-37203b0ad13b) belong together.
 
-[PowerShell installer](https://raw.githubusercontent.com/fsamareanu/CNF-Larp-Custom/1.3.0-3/scripts/install/Install-CnfLarp.ps1) · [Download full-package.zip](https://raw.githubusercontent.com/fsamareanu/CNF-Larp-Custom/62f418048e3bd3e71d7d5a61d7c50b9cd9e971ce/samples/extra/full-package.zip) · [Manual DLL downloads and SHA-256 checksums](Windows-NVIDIA-Preview-DLL-Notices.md)
+[PowerShell installer](https://github.com/fsamareanu/CNF-Larp-Custom/releases/download/v1.3.0-3/Install-CnfLarp.ps1) · [Download full-package.zip](https://github.com/fsamareanu/CNF-Larp-Custom/releases/download/v1.3.0-3/full-package.zip) · [Release SHA-256 checksums](https://github.com/fsamareanu/CNF-Larp-Custom/releases/download/v1.3.0-3/SHA256SUMS.txt) · [Manual DLL downloads and SHA-256 checksums](Windows-NVIDIA-Preview-DLL-Notices.md)
 
 ## Automatic installation
 
-Download the installer from this branch and compare its SHA-256 with `5B8FA9A6453F4F0B03B51986CEB21B20E1685780824474F8C76B0A2BD4ED4089`. Review the script before running it in 64-bit Windows PowerShell. If Windows blocks the reviewed download, unblock that file first.
+Download the release installer and compare its SHA-256 with `3424AB1E8E292A036F6C0F7C623124F543804F2C221D1EBDA46EFB00898300A7`. Review the script before running it in 64-bit Windows PowerShell. If Windows blocks the reviewed download, unblock that file first.
 
 ```powershell
 Get-FileHash -LiteralPath .\Install-CnfLarp.ps1 -Algorithm SHA256
@@ -61,13 +61,13 @@ Open PowerShell. Set `$destination` to a new, writable folder anywhere you want 
 $ErrorActionPreference = 'Stop'
 $destination = Join-Path $env:LOCALAPPDATA 'CNF-Larp' # Change to any writable destination.
 $zip = Join-Path $env:TEMP 'full-package.zip'
-$url = 'https://raw.githubusercontent.com/fsamareanu/CNF-Larp-Custom/62f418048e3bd3e71d7d5a61d7c50b9cd9e971ce/samples/extra/full-package.zip'
+$url = 'https://github.com/fsamareanu/CNF-Larp-Custom/releases/download/v1.3.0-3/full-package.zip'
 
 if (Test-Path -LiteralPath $destination) { throw 'Choose a new destination folder.' }
 curl.exe --fail --location --output $zip $url
 if ($LASTEXITCODE -ne 0) { throw 'Preview ZIP download failed.' }
 if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne
-    '49FEBCCA5D0C74DFC0EA6885D26D346D2885F584272FD7CB3591C749BF1EFAA7') {
+    'CC7A496F39C29904EA9CB5CAAF75896A7A6FBDC79B8EAD0B175D47A1B7F88192') {
     throw 'The package SHA-256 did not match.'
 }
 Expand-Archive -LiteralPath $zip -DestinationPath $destination
@@ -91,7 +91,7 @@ Allow the installer to elevate if prompted. After installation, open a new Power
 
 ## 3. Build the matching executable from source
 
-Run this in PowerShell. It loads the x64 C++ toolchain, selects the Rust version recorded in the [build snapshot](https://github.com/fsamareanu/CNF-Larp-Custom/tree/snapshots/build/20261209-110052-521-9eac15c50c77), verifies the source commit and tree, and compiles the Windows release executable. Cargo downloads the dependencies from the checked-in lockfile on the first build. [Visual Studio Developer PowerShell](https://learn.microsoft.com/en-us/visualstudio/ide/reference/command-prompt-powershell)
+Run this in PowerShell. It loads the x64 C++ toolchain, selects the Rust version recorded in the [build snapshot](https://github.com/fsamareanu/CNF-Larp-Custom/tree/snapshots/build/20261209-140256-270-37203b0ad13b), verifies the source commit and tree, and compiles the Windows release executable. Cargo downloads the dependencies from the checked-in lockfile on the first build. [Visual Studio Developer PowerShell](https://learn.microsoft.com/en-us/visualstudio/ide/reference/command-prompt-powershell)
 
 ```powershell
 $ErrorActionPreference = 'Stop'
@@ -112,9 +112,9 @@ $toolchain = '1.98.1-x86_64-pc-windows-msvc'
 rustup toolchain install $toolchain --profile minimal
 if ($LASTEXITCODE -ne 0) { throw 'Rust toolchain installation failed.' }
 
-$snapshot = '20261209-110052-521-9eac15c50c77'
-$sourceCommit = '9eac15c50c7723f62cc8beaa21c33e7ea98781e1'
-$sourceTree = 'b7316f413326f2e4503c6371e302ac1365881416'
+$snapshot = '20261209-140256-270-37203b0ad13b'
+$sourceCommit = '37203b0ad13b90537c938c4388794fbf286a061a'
+$sourceTree = '3463b3c9d61d68c00859ca954f3308bbd67070ed'
 $src = Join-Path $env:LOCALAPPDATA "CNF-Larp-source-$snapshot" # Choose a new source folder if rerunning.
 git clone --config core.autocrlf=false --single-branch --branch "snapshots/source/$snapshot" https://github.com/fsamareanu/CNF-Larp-Custom.git $src
 if ($LASTEXITCODE -ne 0) { throw 'Source checkout failed.' }

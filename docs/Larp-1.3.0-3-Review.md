@@ -1,5 +1,7 @@
 # LARP 1.3.0-3 integration review
 
+The final preview uses snapshot `20261209-140256-270-37203b0ad13b`. It removes both integrated revisions of #1874 after isolating the water-volumetrics pipeline regression. #759 stays pinned at `4b3ff97d`. The entries below record the first candidate. [Final source checkpoint](../configuration/larp-1.3.0-3-without-1874-source.json) · [Final build summary](https://github.com/fsamareanu/CNF-Larp-Custom/blob/snapshots/build/20261209-140256-270-37203b0ad13b/build-summary.txt)
+
 The candidate starts from validated snapshot `20261209-110052-521-9eac15c50c77` and includes LARP main through `9e67deae`. The [source checkpoint](../configuration/larp-1.3.0-3-source.json) records exact pins, compatibility patches, and source identities. The DirectStorage failure-path fix in the new base drains decoded buffers after disk-store startup failure. The DILIH queue ordering, wake policy, staging bounds, per-worker reads, and real-time priority remain in place. [Upstream base](https://github.com/larpcity/larp/commit/9e67deae61b30935407fdf248085f8a98af71c78) · [DirectStorage #3292](https://github.com/larpcity/larp/pull/3292)
 
 | Integration | Review |
