@@ -3257,8 +3257,10 @@ mod tests {
             stage,
             hash: name.to_owned(),
             container: Default::default(),
-            translated: OnceLock::new(),
-            quad: OnceLock::new(),
+            full_hash: [0; 32],
+            making: [const { std::sync::Mutex::new(()) }; 2],
+            failed: std::sync::atomic::AtomicU8::new(0),
+            inline: None,
         })
     }
 
