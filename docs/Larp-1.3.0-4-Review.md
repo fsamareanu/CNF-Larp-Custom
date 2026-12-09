@@ -34,10 +34,10 @@ Run from the CNF repository root. Git fetches only the pinned upstream commit. T
 .\scripts\build\Replay-MinimalSource.ps1
 ```
 
-The default checkout is `build/source-1.3.0-4-v131-pr1049-replay`. To use another empty location, pass `-SourceRoot`. The replay is recorded in the consolidated build log. Use the [Windows build prerequisites](Build-and-Deployment.md#requirements) before compiling this checkout:
+The default checkout is `build/source-1.3.0-4-v131-pr1663-replay`. To use another empty location, pass `-SourceRoot`. The replay is recorded in the consolidated build log. Use the [Windows build prerequisites](Build-and-Deployment.md#requirements) before compiling this checkout:
 
 ```powershell
-Push-Location .\build\source-1.3.0-4-v131-pr1049-replay
+Push-Location .\build\source-1.3.0-4-v131-pr1663-replay
 try {
     cargo test --locked --workspace --target x86_64-pc-windows-msvc
     if ($LASTEXITCODE -ne 0) { throw 'Workspace tests failed.' }
@@ -52,6 +52,12 @@ try {
 ```
 
 ## Validation
+
+### #1663 Native 4K FinalGather candidate
+
+[#1663](https://github.com/larpcity/larp/pull/1663) at d1cff9c4 applies directly on the restored pre-trial source. It splits large one-dimensional FinalGather dispatches while preserving logical group offsets and uses a GPU-counted indirect signature or individual commands as a fallback. The patch adds no runtime switch and changes no replacement shader files.
+
+Attempt 20261209-235406-982 compiled source fb8927410ecda5c18294e724654daf3375da00bb in 45.45 seconds. The independent replay reproduced tree 97a88b917d82760882d5e7228685bd6fdc32ec80. Local deployment verified the installed executable, shader pack, and rollback backup. The executable SHA-256 is BC9D4DC1BFF48622CE4889C98D821B5FA73B5F78B4C5C099A2BE6D6065A728FA. The 174 replacement shaders and 69 sidecars match the preceding candidate. PowerShell syntax and the CLI checks passed. Regression suites remain deferred and the effect on the target scene awaits gameplay verification.
 
 ### Rollback of the plain-DLSS shimmer trial
 
