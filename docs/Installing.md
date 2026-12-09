@@ -1,12 +1,12 @@
 # Install the CNF-Larp-Custom Windows NVIDIA preview
 
-**You must compile `larp.exe` from source.** The preview ZIP contains the launcher scripts, settings samples, and replacement shaders. Install runtime DLLs separately using the automatic installer or the supplier downloads below. Use your own compatible game installation with `game_scarlett_master.exe`. The archive and the [pinned integrated source snapshot](https://github.com/fsamareanu/CNF-Larp-Custom/tree/snapshots/source/20261209-070501-404-b5102f7f0cac) belong together.
+**The automatic installer compiles `larp.exe` from the validated 1.3.0-2 release snapshot by default.** The preview ZIP contains the launcher scripts, settings samples, and replacement shaders. Install runtime DLLs separately using the automatic installer or the supplier downloads below. Use your own compatible game installation with `game_scarlett_master.exe`. The archive and the [pinned integrated source snapshot](https://github.com/fsamareanu/CNF-Larp-Custom/tree/snapshots/source/20261209-110052-521-9eac15c50c77) belong together.
 
 [PowerShell installer](https://raw.githubusercontent.com/fsamareanu/CNF-Larp-Custom/1.3.0-2/scripts/install/Install-CnfLarp.ps1) · [Download full-package.zip](https://raw.githubusercontent.com/fsamareanu/CNF-Larp-Custom/62f418048e3bd3e71d7d5a61d7c50b9cd9e971ce/samples/extra/full-package.zip) · [Manual DLL downloads and SHA-256 checksums](Windows-NVIDIA-Preview-DLL-Notices.md)
 
 ## Automatic installation
 
-Download the installer from this branch and compare its SHA-256 with `908AF93E00CB478C19290EEEEDF17D97287DD77110FDA6A7EB2F52486DAB4FCD`. Review the script before running it in 64-bit Windows PowerShell. If Windows blocks the reviewed download, unblock that file first.
+Download the installer from this branch and compare its SHA-256 with `A230661C513DDCB7897158259DF62D98ED5420534150E0CFEBFCB48CCD2C7DFA`. Review the script before running it in 64-bit Windows PowerShell. If Windows blocks the reviewed download, unblock that file first.
 
 ```powershell
 Get-FileHash -LiteralPath .\Install-CnfLarp.ps1 -Algorithm SHA256
@@ -15,7 +15,7 @@ Unblock-File -LiteralPath .\Install-CnfLarp.ps1
 powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\Install-CnfLarp.ps1
 ```
 
-The installer installs missing prerequisites, verifies the package, builds `larp.exe`, installs the selected runtime DLLs, and configures the game path. It leaves you at the command prompt after setup.
+The installer installs missing prerequisites, verifies the package, builds `larp.exe` from the matching release source, installs it in `<InstallDir>\bin\larp.exe`, installs the selected runtime DLLs, and configures the game path. It leaves you at the command prompt after setup.
 
 ### Installer parameters
 
@@ -25,12 +25,15 @@ The installer installs missing prerequisites, verifies the package, builds `larp
 | `-SourceDir <path>` | Uses a new source directory or reuses a clean checkout of the exact pinned snapshot. | Prompts with `%LOCALAPPDATA%\CNF-Larp-source-<snapshot>` as the default. |
 | `-GameDir <path>` | Uses the existing game folder containing `game_scarlett_master.exe`. | Prompts for the folder with no default. |
 | `-PackagePath <zip>` | Uses a local preview ZIP and verifies its published SHA-256. | Downloads and verifies the DLL-free ZIP pinned to the installer. |
+| `-SkipBuild` | Installs the package and selected runtimes without installing build tools, fetching source, compiling, or copying `larp.exe`. Ignores `-SourceDir` and skips the NVIDIA profile step. | Builds and verifies the matching release executable, then installs it under `<InstallDir>\bin\`. |
 | `-SkipDlss` | Skips the DLSS models in both destination folders. | Retrieves NVIDIA DLSS Super Resolution, Ray Reconstruction, and Frame Generation models. |
 | `-SkipStreamline` | Skips the Streamline plugins and their local FG model copy. | Retrieves NVIDIA Streamline plugins. Installs the local FG model copy when DLSS is selected as well. |
 | `-SkipAgilitySdk` | Skips copying `D3D12Core.dll`. | Downloads and verifies Microsoft Agility SDK 1.620.2 and installs its x64 core. |
 | `-SkipVcRuntime` | Skips the app-local Visual C++ DLLs. Use the official x64 Redistributable or supply them manually. | Copies the signed x64 runtime from the selected Visual Studio Build Tools. |
 | `-SkipMfgUnlocker` | Skips both the DLL download and the prompt. | Prompts to download the verified DLL. Enter accepts the download, and `n` skips it. The launcher leaves the unlocker disabled either way. |
 | `-SkipNvidiaProfile` | Skips both the NVIDIA profile prompt and the administrator operation. | Prompts to set a 2048 MiB shader heap and verify it. Enter requests administrator approval, and `n` skips the change. |
+
+With `-SkipBuild`, copy a matching `larp.exe` into `<InstallDir>\bin\` before launching. If no Visual C++ redist folder is configured in the shell, install the [official Microsoft x64 Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist/) if needed. The installer leaves the system runtime alone.
 
 Each runtime switch skips that category and leaves it for manual installation. When skipping DLSS or Streamline, install the dependencies of the rendering backend you plan to use. The installer creates a new installation directory. Supply paths appropriate for your machine.
 
@@ -85,7 +88,7 @@ Allow the installer to elevate if prompted. After installation, open a new Power
 
 ## 3. Build the matching executable from source
 
-Run this in PowerShell. It loads the x64 C++ toolchain, selects the Rust version recorded in the [build snapshot](https://github.com/fsamareanu/CNF-Larp-Custom/tree/snapshots/build/20261209-070501-404-b5102f7f0cac), verifies the source commit and tree, and compiles the Windows release executable. Cargo downloads the dependencies from the checked-in lockfile on the first build. [Visual Studio Developer PowerShell](https://learn.microsoft.com/en-us/visualstudio/ide/reference/command-prompt-powershell)
+Run this in PowerShell. It loads the x64 C++ toolchain, selects the Rust version recorded in the [build snapshot](https://github.com/fsamareanu/CNF-Larp-Custom/tree/snapshots/build/20261209-110052-521-9eac15c50c77), verifies the source commit and tree, and compiles the Windows release executable. Cargo downloads the dependencies from the checked-in lockfile on the first build. [Visual Studio Developer PowerShell](https://learn.microsoft.com/en-us/visualstudio/ide/reference/command-prompt-powershell)
 
 ```powershell
 $ErrorActionPreference = 'Stop'
@@ -106,9 +109,9 @@ $toolchain = '1.98.1-x86_64-pc-windows-msvc'
 rustup toolchain install $toolchain --profile minimal
 if ($LASTEXITCODE -ne 0) { throw 'Rust toolchain installation failed.' }
 
-$snapshot = '20261209-070501-404-b5102f7f0cac'
-$sourceCommit = 'b5102f7f0cacf4db9e689946b5f32a279bc14c06'
-$sourceTree = 'fcdefc43bf2c8c8965e45fd76667889e360f23c0'
+$snapshot = '20261209-110052-521-9eac15c50c77'
+$sourceCommit = '9eac15c50c7723f62cc8beaa21c33e7ea98781e1'
+$sourceTree = 'b7316f413326f2e4503c6371e302ac1365881416'
 $src = Join-Path $env:LOCALAPPDATA "CNF-Larp-source-$snapshot" # Choose a new source folder if rerunning.
 git clone --config core.autocrlf=false --single-branch --branch "snapshots/source/$snapshot" https://github.com/fsamareanu/CNF-Larp-Custom.git $src
 if ($LASTEXITCODE -ne 0) { throw 'Source checkout failed.' }
