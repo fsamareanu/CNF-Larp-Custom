@@ -8,12 +8,13 @@ The branch starts from LARP `release/v1.3.1` at [`3c47b30bcefad3866e7e940af85f06
 | DLSS 5 Neural Rendering | [#3157](https://github.com/larpcity/larp/pull/3157) including its F10 controls, live status and frame-generation handoff. The warm manifest uses the release rules plus the two NR exclusions. |
 | DLSS Ray Reconstruction and F10 fixes | [Rickestrickster's RR beta](https://github.com/rickestrickster/larp/commit/ed7eb434aea522679940d969a34c752badd904e8) plus the existing F10 visibility, naming and SR fallback controls. The port uses the release's camera validation. |
 | NVIDIA DXCache profile controls | [#4660](https://github.com/larpcity/larp/pull/4660) at [`dc321729`](https://github.com/larpcity/larp/commit/dc32172934cde594549a3f46a4e46f417d1bb0ff). The pinned compatibility diff adjusts the CLI context around v1.3.1's `recommend` command. The NVIDIA profile implementation matches the upstream PR blob. The CLI options are opt-in. |
+| Thick 3D texture layout | [#4123](https://github.com/larpcity/larp/pull/4123) at [`421adca`](https://github.com/oVolkra/larp/commit/421adca892b741efcffffbd23403d11564093b4c) applies directly. Each depth slab holds its own mip chain, fixing the address mismatch diagnosed by garlique in [#3845](https://github.com/larpcity/larp/issues/3845). The adjacent test patch preserves the earlier CNF check that a partially streamed thick volume uses full backing. |
 
 The approved rollback removes [#4584](https://github.com/larpcity/larp/pull/4584) from the active replay and restores the release's shader lowering file byte for byte. The RR port omits the independent synthetic FP16 translator test that asserted the reverted behavior. The original beta diff, the #4584 archive and the previous checkpoint remain available. RR-specific tests remain in the active suite. [Previous checkpoint](https://github.com/fsamareanu/CNF-Larp-Custom/commit/9ecfb7108644e6f4c757262326148b1c161459a7)
 
 The release's own FOV, weather, screen-effects, recommendation and frame-generation controls remain available. The settings merge retains those defaults and handlers alongside the DLSS controls and both F10 layouts. The sample explicitly disables auto-loading the MFG Unlocker until its existing opt-in is set.
 
-The previous memory, scheduling, shader-replacement and game-specific ports remain outside the selection. The #3845 cloud texture fix and #433 present wait are absent. The release base also lacks main's DirectStorage real-time priority, failed-store drain and content-based D3D12 warm-manifest identity changes. The replacement shader directory comes unchanged from the release.
+The previous memory, scheduling, shader-replacement and game-specific ports remain outside the selection. #433 present wait is absent. The release base also lacks main's DirectStorage real-time priority, failed-store drain and content-based D3D12 warm-manifest identity changes. The replacement shader directory comes unchanged from the release.
 
 ## Reproduce the source
 
@@ -23,10 +24,10 @@ Run from the CNF repository root. Git fetches only the pinned upstream commit. T
 .\scripts\build\Replay-MinimalSource.ps1
 ```
 
-The default checkout is `build/source-1.3.0-4-v131-pr4660`. To use another empty location, pass `-SourceRoot`. The replay is recorded in the consolidated build log. Use the [Windows build prerequisites](Build-and-Deployment.md#requirements) before compiling this checkout:
+The default checkout is `build/source-1.3.0-4-v131-pr4123`. To use another empty location, pass `-SourceRoot`. The replay is recorded in the consolidated build log. Use the [Windows build prerequisites](Build-and-Deployment.md#requirements) before compiling this checkout:
 
 ```powershell
-Push-Location .\build\source-1.3.0-4-v131-pr4660
+Push-Location .\build\source-1.3.0-4-v131-pr4123
 try {
     cargo test --locked --workspace --target x86_64-pc-windows-msvc
     if ($LASTEXITCODE -ne 0) { throw 'Workspace tests failed.' }
@@ -41,6 +42,16 @@ try {
 ```
 
 ## Validation
+
+The checkpoint with #4123 reproduced tree `e63b2c24fbc975604702a476e387b2dd74e1042c` on the same v1.3.1 base. The upstream diff changes texture address calculations. The local patch adds only the streaming regression. No launcher or profile switches are required.
+
+Attempt `20261209-194226-091` compiled the Windows release in 61.935 seconds. The executable SHA-256 is `ADD86FA05299A5D058A5992757250EB53FA4B775ED730102AB71BD4A481F991E`. The already-installed 174 replacement shaders and 69 sidecars matched the inventory and were reused for gameplay. All seven focused texture layout and streaming tests passed in attempt `20261209-194909-591`. The full workspace and supplemental suites were skipped at the user's request.
+
+The isolated Series X smoke test reused the warmed cache with DLSS Quality, HDR10 on, and frame generation and Neural Rendering off. Startup warmup reported zero shader-cache misses and zero pipelines created without a cached blob. The longest frame in the interview-to-boat capture window was 579 ms, with a 2.14-second stall earlier in the opening load. The log contained no water-volumetric pipeline errors. The installed executable and settings matched their pre-test checksums.
+
+The hard cloud band visible in the earlier boat close-up was absent in the same shot. The earlier capture used DLSS Ultra Quality. The shoreline and water surface appeared continuous in the sampled shots. Bright areas in the sky, water and boat still looked washed out in the desktop captures. HDR capture conversion and in-game exposure remain to be distinguished. The original nighttime cloud view and temporal ghosting were outside this check.
+
+### #4660 checkpoint
 
 The checkpoint with #4660 reproduced tree `6087c86a65907383ad0281994bdfad6bdd4122a5` on the same v1.3.1 base. Only `apps/larp/src/main.rs` and `apps/larp/src/nvprofile.rs` differ from the previous validated tree. Shader replacements and cache identities are unchanged by this integration.
 
