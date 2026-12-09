@@ -283,16 +283,17 @@ Back up personal launcher changes first. The launcher clears inherited `LARP_*` 
 
 ## Deployment and recovery
 
-Close LARP before deploying or rolling back. Deploy the latest validated published build with matching local artifacts:
+Close LARP before deploying or rolling back. Pass the installation selected for the operation using `-GameRoot`. The current local destination is recorded in the [maintenance runbook](Maintenance-Runbook.md#2-repositories-and-paths). Deploy the latest validated published build with matching local artifacts:
 
 ```powershell
-.\scripts\deploy\Deploy-ValidatedBuild.ps1
+$installRoot = 'D:\Games\Grand Theft Auto VI\Larp'
+.\scripts\deploy\Deploy-ValidatedBuild.ps1 -GameRoot $installRoot
 ```
 
 To deploy a particular build, add `-SnapshotId` with its published snapshot ID. To restore the previous runtime from the latest deployment receipt, run:
 
 ```powershell
-.\scripts\deploy\Deploy-ValidatedBuild.ps1 -Rollback
+.\scripts\deploy\Deploy-ValidatedBuild.ps1 -GameRoot $installRoot -Rollback
 ```
 
 The updater builds a symbol-stripped release executable, verifies the expected shader output, and checks the installed executable's SHA-256 hash. It stages deployment and saves the previous executable and shader directory under `backups/<timestamp>-<revision>/` in the installation root. A deployment failure triggers an attempted automatic rollback.

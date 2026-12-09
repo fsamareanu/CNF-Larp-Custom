@@ -1,6 +1,6 @@
 # Codex command cheat sheet
 
-Run Codex in the local project at **D:\work\larp-updater-source-custom**. The authoritative operating instructions are [AGENTS.md](AGENTS.md).
+Run Codex in the local project at **D:\work\larp-updater-source-custom**. The authoritative operating instructions are [AGENTS.md](../AGENTS.md).
 
 ## 1. Official project commands
 
@@ -86,7 +86,7 @@ Read `build-summary.txt` beside the manifest in the validated snapshot folder. F
 
 | File | Purpose |
 | --- | --- |
-| [AGENTS.md](AGENTS.md) | Permanent Codex instructions |
+| [AGENTS.md](../AGENTS.md) | Permanent Codex instructions |
 | [Gameplay-Analysis.md](Gameplay-Analysis.md) | Mandatory local gameplay diagnosis and GitHub research workflow |
 | [performance-candidates.json](../configuration/performance-candidates.json) | Performance candidate inventory |
 | [Maintenance guide](Maintenance.md) | Integration inventory and validation |
