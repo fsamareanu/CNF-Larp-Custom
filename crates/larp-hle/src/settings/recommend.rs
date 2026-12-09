@@ -471,7 +471,9 @@ fn label(c: &Change) -> String {
     match (c.line.place, c.line.key) {
         (Place::Menu, "console") => t("look.console.label").to_owned(),
         (Place::Menu, key) => t(&format!("look.start.{key}.label")).to_owned(),
-        (Place::Settings, key) => SETTINGS.iter().find(|s| s.key == key).map_or(key, menu::setting_label).to_owned(),
+        (Place::Settings, key) => SETTINGS.iter().find(|s| s.key == key)
+            .map_or(key, |def| menu::setting_label(def, super::VisibleOptions::current()))
+            .to_owned(),
     }
 }
 
