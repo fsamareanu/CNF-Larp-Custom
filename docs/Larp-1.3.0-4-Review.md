@@ -12,7 +12,8 @@ The branch starts from LARP `release/v1.3.1` at [`3c47b30bcefad3866e7e940af85f06
 | Local-shadow denoising | [#3958](https://github.com/larpcity/larp/pull/3958) at `022fc09b` applies first. Four replacements reuse the pre-branch ballot so DXC preserves denoise records. |
 | Local-shadow atlas | [#3096](https://github.com/larpcity/larp/pull/3096) at `c45ddd14` follows #3958 as the complete upstream patch. Its seven replacement shaders and two translated writers use the same packed layout. Use the matching executable and shader pack together. |
 | Local-shadow tile classification | [#3854](https://github.com/larpcity/larp/pull/3854) at `8a09ea13` supplies its lane-pair classifier rule and regression test through a two-file compatibility patch. |
-| Texture flicker troubleshooting | [#2665](https://github.com/larpcity/larp/pull/2665) at `27b2fc3` applies last. The compatibility patch excludes the opt-in switch from warm-manifest identity and retains both DLSS NR exclusions. |
+| Texture flicker troubleshooting | [#2665](https://github.com/larpcity/larp/pull/2665) at `27b2fc3` follows the shadow classifier. The compatibility patch excludes the opt-in switch from warm-manifest identity and retains both DLSS NR exclusions. |
+| Screen-space reflection edges | [#4059](https://github.com/larpcity/larp/pull/4059) at `e9603856` applies directly after #2665. Both reflection ray pre-passes use the whole console wave on wave32 hosts. The pinned base already has the reciprocal correction from #3251. No runtime settings change. |
 
 The current gameplay candidate tests the #3096 atlas with the #3854 classifier and present settling. The two atlas implementations pack the same shadow fields using different visibility representations. The replay selects the complete #3096 atlas as one unit. The previous linear-atlas candidate remains available for comparison. [Previous checkpoint](https://github.com/fsamareanu/CNF-Larp-Custom/commit/1b65f030746fdef6f6c664134db2c068930e990e)
 
@@ -30,10 +31,10 @@ Run from the CNF repository root. Git fetches only the pinned upstream commit. T
 .\scripts\build\Replay-MinimalSource.ps1
 ```
 
-The default checkout is `build/source-1.3.0-4-v131-pr3096-classifier-pr2665-replay`. To use another empty location, pass `-SourceRoot`. The replay is recorded in the consolidated build log. Use the [Windows build prerequisites](Build-and-Deployment.md#requirements) before compiling this checkout:
+The default checkout is `build/source-1.3.0-4-v131-pr4059-replay`. To use another empty location, pass `-SourceRoot`. The replay is recorded in the consolidated build log. Use the [Windows build prerequisites](Build-and-Deployment.md#requirements) before compiling this checkout:
 
 ```powershell
-Push-Location .\build\source-1.3.0-4-v131-pr3096-classifier-pr2665-replay
+Push-Location .\build\source-1.3.0-4-v131-pr4059-replay
 try {
     cargo test --locked --workspace --target x86_64-pc-windows-msvc
     if ($LASTEXITCODE -ne 0) { throw 'Workspace tests failed.' }
@@ -48,6 +49,12 @@ try {
 ```
 
 ## Validation
+
+### #4059 screen-space reflection candidate
+
+Attempt `20261209-213448-284` compiled source `d4bf89b781a8a4c2fe18eb93ba2f1679745b145a` in 56.62 seconds. The independent pinned replay reproduced tree `371a4d6aeaa862fe3ea12e594ec8a15b53f85d9a`. The executable SHA-256 is `DEFD3EEEBE8BE77E3ADC48C5E360EA9B4B46DA07ACABD5E25BB6570F9C0B921B`. The 174 replacement shader files and 69 sidecars matched the previous gameplay candidate byte for byte. The two changed reflection shaders are translated at runtime.
+
+The Windows workspace suite passed 1,330 tests with 54 ignored, including the new wave-wide pre-pass regression among the passes. All 15 supplemental D3D12 and DXC checks passed, covering both submission modes. The candidate remains staged locally for visual verification.
 
 ### #3958, #3096, #3854 classifier and #2665 gameplay candidate
 
