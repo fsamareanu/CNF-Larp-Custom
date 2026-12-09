@@ -2,6 +2,20 @@
 
 **You must compile `larp.exe` from source.** [`full-package.zip`](https://github.com/fsamareanu/CNF-Larp-Custom/blob/8274d0f46621587ac7d359a85be0a25d771264f1/samples/extra/full-package.zip) contains the launcher scripts, Windows NVIDIA runtime DLLs, and replacement shaders. Use your own compatible game installation with `game_scarlett_master.exe`. The archive and the [pinned integrated source snapshot](https://github.com/fsamareanu/CNF-Larp-Custom/tree/snapshots/source/20261209-070501-404-b5102f7f0cac) belong together.
 
+## Automatic installation
+
+From the repository checkout, run the [interactive installer](../scripts/install/Install-CnfLarp.ps1) in 64-bit Windows PowerShell.
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\install\Install-CnfLarp.ps1
+```
+
+The installer asks where to put the package (default `%LOCALAPPDATA%\CNF-Larp`), where to keep the pinned source checkout (default `%LOCALAPPDATA%\CNF-Larp-source-<snapshot>`), and which existing folder contains `game_scarlett_master.exe`. It installs missing prerequisites, verifies the package, builds `larp.exe`, and configures the game path. When prompted, accept the NVIDIA shader-heap step to apply it with administrator privileges, or skip it with `-SkipNvidiaProfile`. The installer leaves you at the command prompt after setup.
+
+You can also download the installer by itself from [GitHub](https://github.com/fsamareanu/CNF-Larp-Custom/blob/1.3.0-1/scripts/install/Install-CnfLarp.ps1), review it, and run it from the download folder. If Windows blocks the reviewed download, run `Unblock-File -LiteralPath .\Install-CnfLarp.ps1` first.
+
+## Manual installation
+
 ## 1. Download and unpack the package
 
 Open PowerShell. Set `$destination` to a new, writable folder anywhere you want to keep the package. The ZIP contains a top-level `full-package` folder. That inner folder is the installation path to use throughout this guide.
