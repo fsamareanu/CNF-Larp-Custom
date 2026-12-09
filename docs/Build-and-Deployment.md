@@ -141,7 +141,7 @@ The defaults reflect the maintainer's workstation. Override them for another ins
 .\scripts\build\Rebuild.ps1 `
     -RepoRoot 'D:\work\larp-updater-source-custom' `
     -SourceRoot 'D:\work\larp-updater-source-custom\build' `
-    -GameRoot 'D:\Games\Grand Theft Auto VI\CNF-Larp'
+    -GameRoot 'D:\Games\YOURGAME\Larp'
 ```
 
 Builds run workspace and supplemental D3D12/DXC regression tests in isolated caches. `-RunTests` is accepted for compatibility. For the combined rebuild and deployment entry point, use `-SkipPrecompile` to skip post-install precompile or `-PrecompileJobs 8` to control its worker count (1–64).
@@ -276,17 +276,17 @@ To explicitly replace your installed launcher with the sample:
 
 ```powershell
 Copy-Item -LiteralPath '.\samples\launch.ps1' `
-    -Destination 'D:\Games\Grand Theft Auto VI\CNF-Larp\bin\launch.ps1' -Force
+    -Destination 'D:\Games\YOURGAME\Larp\bin\launch.ps1' -Force
 ```
 
 Back up personal launcher changes first. The launcher clears inherited `LARP_*` variables, so put intended overrides inside the script after the cleanup block. The preview sample selects Streamline and leaves HDR, MFG Unlocker, and drawn-pipeline retention off by default. Ray Reconstruction is selectable in F10 or through the documented launcher override.
 
 ## Deployment and recovery
 
-Close LARP before deploying or rolling back. Pass the installation selected for the operation using `-GameRoot`. The current local destination is recorded in the [maintenance runbook](Maintenance-Runbook.md#2-repositories-and-paths). Deploy the latest validated published build with matching local artifacts:
+Close LARP before deploying or rolling back. Pass the installation selected for the operation using `-GameRoot`. To avoid repeating the option, put the absolute installation path on one line in `build/local-game-root.txt` in your updater checkout. This file is ignored by Git. Deploy the latest validated published build with matching local artifacts:
 
 ```powershell
-$installRoot = 'D:\Games\Grand Theft Auto VI\Larp'
+$installRoot = 'D:\Games\YOURGAME\Larp'
 .\scripts\deploy\Deploy-ValidatedBuild.ps1 -GameRoot $installRoot
 ```
 
@@ -310,7 +310,7 @@ This is a rolling integration of upstream HEAD and live PR heads, not a pinned s
 
 All underlying LARP development belongs to the [larpcity/larp](https://github.com/larpcity/larp) project and its contributors. Additional fixes and ports originate from [RicerBoy/DropItLikeItsHot](https://github.com/RicerBoy/DropItLikeItsHot) and its contributors. Credit also goes to the individual PR and commit authors linked above.
 
-CNF-Larp-Custom focuses on integration, compatibility, build automation and configuration. Upstream code and third-party components retain their respective licenses and notices. This project is unofficial and is not affiliated with Rockstar Games, NVIDIA or the upstream projects.
+CNF-Larp-Custom focuses on integration, compatibility, build automation and configuration. Upstream code and third-party components retain their respective licenses and notices. This project is unofficial and is not affiliated with the game publisher, NVIDIA or the upstream projects.
 
 ### Enhanced Ray Reconstruction
 

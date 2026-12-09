@@ -10,7 +10,7 @@ The current authorized maintenance branch is `1.3.0-2`. Fast-forward that branch
 - **"Deploy the latest validated build"** directs Codex to run `scripts/deploy/Deploy-ValidatedBuild.ps1`, verify the published manifest and local artifacts, and deploy without rebuilding or refreshing upstream.
 - **"Build and deploy the latest source"** directs Codex to run performance discovery and complete sections A–D, then run `scripts/deploy/Deploy-ValidatedBuild.ps1 -SnapshotId <published-id>` for the validated result.
 - **"Check for performance improvements"** directs Codex to run the performance discovery stage, update the inventory, log the review and report recommendations. End after publishing the inventory. This command authorizes research and inventory maintenance only.
-- **"Analyze the latest gameplay log"** (also "Analyze play.log" and equivalents) directs Codex to read the local `D:\Games\Grand Theft Auto VI\CNF-Larp\logs\play.log` automatically and execute the mandatory [gameplay analysis procedure](Gameplay-Analysis.md) in full. Corroborate material findings against issues, PRs, commits and actual installed source in both upstream repositories, recommend verified fixes or diagnostics, and save a local text report. Analysis alone does not authorize runtime changes, new integrations, builds or deployment.
+- **"Analyze the latest gameplay log"** (also "Analyze play.log" and equivalents) directs Codex to read `logs/play.log` under the current local installation automatically and execute the mandatory [gameplay analysis procedure](Gameplay-Analysis.md) in full. Corroborate material findings against issues, PRs, commits and actual installed source in both upstream repositories, recommend verified fixes or diagnostics, and save a local text report. Analysis alone does not authorize runtime changes, new integrations, builds or deployment.
 - **"Rollback the latest deployment"** directs Codex to run `scripts/deploy/Deploy-ValidatedBuild.ps1 -Rollback`. Verify the current installation against the deployment receipt, authenticate the saved backup checksums, restore and verify the previous runtime, and report its new recovery backup.
 
 Execute these commands autonomously on Windows. They authorize the project changes and GitHub publication required for the requested workflow. Deployment and rollback leave the launcher, options, saves, game data and runtime caches alone. Launch the game only on explicit request.
@@ -79,7 +79,7 @@ Follow the repository instructions throughout the custom checkout. Observe upstr
 - Fork patches: https://github.com/RicerBoy/DropItLikeItsHot.
 - Windows custom repository: D:\work\larp-updater-source-custom.
 - Default source checkout: D:\work\larp-updater-source-custom\build.
-- Authorized local game installation: D:\Games\Grand Theft Auto VI\Larp. Pass this location with `-GameRoot` when invoking the standalone deployer or rollback command.
+- Select the installation with `-GameRoot` or record its absolute path in ignored `build/local-game-root.txt`. For portable examples use `D:\Games\YOURGAME\Larp`.
 - Installed executable: bin\larp.exe under the game installation.
 - Canonical updater: scripts/build/Update-Larp-Custom-DLSS-RR.ps1.
 - Rebuild entry point: scripts/build/Rebuild.ps1.

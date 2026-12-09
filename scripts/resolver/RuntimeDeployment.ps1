@@ -1,5 +1,22 @@
 #Requires -Version 5.1
 
+function Resolve-LarpGameRoot {
+    param([string]$GameRoot, [string]$RepoRoot)
+
+    if ([string]::IsNullOrWhiteSpace($GameRoot)) {
+        $localPath = Join-Path $RepoRoot 'build/local-game-root.txt'
+        if (Test-Path -LiteralPath $localPath -PathType Leaf) {
+            $GameRoot = (Get-Content -LiteralPath $localPath -Raw).Trim()
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace($GameRoot)) {
+        throw 'Specify -GameRoot or set the installation path in build/local-game-root.txt.'
+    }
+    $root = Get-Item -LiteralPath $GameRoot
+    if (!$root.PSIsContainer -or $root.PSProvider.Name -ne 'FileSystem') { throw "Expected an installation folder: $GameRoot" }
+    $root.FullName
+}
+
 function Assert-LarpPhysicalPath {
     param([string]$Path)
     $item = Get-Item -LiteralPath $Path -Force

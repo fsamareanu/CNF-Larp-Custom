@@ -3,7 +3,7 @@
 param(
     [string]$RepoRoot = (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)),
     [string]$SourceRoot = (Join-Path $RepoRoot 'build'),
-    [string]$GameRoot = 'D:\Games\Grand Theft Auto VI\CNF-Larp',
+    [string]$GameRoot,
     [switch]$RunTests,
     [switch]$Resume,
     [switch]$PinnedPerformancePorts,
@@ -73,7 +73,8 @@ if (-not (Test-Path -LiteralPath (Join-Path $RepoRoot '.git'))) {
 }
 $script = Join-Path $RepoRoot 'scripts/build/Update-Larp-Custom-DLSS-RR.ps1'
 if (-not (Test-Path -LiteralPath $script -PathType Leaf)) { throw "Missing updater: $script" }
-$opts = @{ SourceRoot = $SourceRoot; GameRoot = $GameRoot }
+$opts = @{ SourceRoot = $SourceRoot }
+if ($PSBoundParameters.ContainsKey('GameRoot')) { $opts.GameRoot = $GameRoot }
 if ($RunTests) { $opts.RunTests = $true }
 if ($Resume) { $opts.Resume = $true }
 if ($PinnedPerformancePorts) { $opts.PinnedPerformancePorts = $true }

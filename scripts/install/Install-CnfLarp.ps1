@@ -31,7 +31,7 @@ to downloading the DLL. The launcher leaves the unlocker disabled until you enab
 Skip the NVIDIA shader-heap prompt and administrator operation. Without this switch, the prompt
 defaults to setting and verifying a 2048 MiB shader heap.
 .EXAMPLE
-.\Install-CnfLarp.ps1 -GameDir 'D:\Games\GTA6\game' -SkipMfgUnlocker -SkipNvidiaProfile
+.\Install-CnfLarp.ps1 -GameDir 'D:\Games\YOURGAME\game' -SkipMfgUnlocker -SkipNvidiaProfile
 Prompts for the install and source folders, downloads the preview ZIP, and skips both optional steps.
 #>
 #Requires -Version 5.1
@@ -221,14 +221,14 @@ if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { throw 'Run this script in 64-bit 
 $snapshot = '20261209-070501-404-b5102f7f0cac'
 $sourceCommit = 'b5102f7f0cacf4db9e689946b5f32a279bc14c06'
 $sourceTree = 'fcdefc43bf2c8c8965e45fd76667889e360f23c0'
-$archiveHash = 'FA2F11D52862086B4493A1E87AA9D22A1F929E4908FF0983B1327CE73047B23F'
+$archiveHash = '49FEBCCA5D0C74DFC0EA6885D26D346D2885F584272FD7CB3591C749BF1EFAA7'
 # The Git snapshot stores LF. The original Windows validation checkout used CRLF.
 $lockHashes = @(
     '198DA7688F8E33B8CFBA4FC8DA367D0803025B151CB5588F9F1744B7C86B99DC'
     'D98AAF90EE0460B96E1BAA9E9834319461323417768EAECE74AFB02BBBC5AECC'
 )
 $archiveName = 'full-package.zip'
-$archiveUrl = "https://raw.githubusercontent.com/fsamareanu/CNF-Larp-Custom/5bc0300d9b99d46f8e7653ed8e4f189aba9f6e1e/samples/extra/$archiveName"
+$archiveUrl = "https://raw.githubusercontent.com/fsamareanu/CNF-Larp-Custom/62f418048e3bd3e71d7d5a61d7c50b9cd9e971ce/samples/extra/$archiveName"
 $remote = 'https://github.com/fsamareanu/CNF-Larp-Custom.git'
 $toolchain = '1.98.1-x86_64-pc-windows-msvc'
 $target = 'x86_64-pc-windows-msvc'

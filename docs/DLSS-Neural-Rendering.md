@@ -50,7 +50,7 @@ $expected = 'CDFA6C1EC784867182164C7836F324F087B5C9F374D0C9FE46F54999FEABF3ED'
 if ((Get-FileHash $dll -Algorithm SHA256).Hash -ne $expected) {
     throw 'Unexpected NR output hash; do not install'
 }
-$dst = 'D:\Games\Grand Theft Auto VI\CNF-Larp\bin\dlss\nvngx_dlssnr.dll'
+$dst = 'D:\Games\YOURGAME\Larp\bin\dlss\nvngx_dlssnr.dll'
 if (Test-Path -LiteralPath $dst) {
     throw 'NR DLL already exists; inspect and back it up before replacing'
 }

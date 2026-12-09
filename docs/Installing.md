@@ -2,11 +2,11 @@
 
 **You must compile `larp.exe` from source.** The preview ZIP contains the launcher scripts, settings samples, and replacement shaders. Install runtime DLLs separately using the automatic installer or the supplier downloads below. Use your own compatible game installation with `game_scarlett_master.exe`. The archive and the [pinned integrated source snapshot](https://github.com/fsamareanu/CNF-Larp-Custom/tree/snapshots/source/20261209-070501-404-b5102f7f0cac) belong together.
 
-[PowerShell installer](https://raw.githubusercontent.com/fsamareanu/CNF-Larp-Custom/1.3.0-2/scripts/install/Install-CnfLarp.ps1) · [Download full-package.zip](https://raw.githubusercontent.com/fsamareanu/CNF-Larp-Custom/5bc0300d9b99d46f8e7653ed8e4f189aba9f6e1e/samples/extra/full-package.zip) · [Manual DLL downloads and SHA-256 checksums](Windows-NVIDIA-Preview-DLL-Notices.md)
+[PowerShell installer](https://raw.githubusercontent.com/fsamareanu/CNF-Larp-Custom/1.3.0-2/scripts/install/Install-CnfLarp.ps1) · [Download full-package.zip](https://raw.githubusercontent.com/fsamareanu/CNF-Larp-Custom/62f418048e3bd3e71d7d5a61d7c50b9cd9e971ce/samples/extra/full-package.zip) · [Manual DLL downloads and SHA-256 checksums](Windows-NVIDIA-Preview-DLL-Notices.md)
 
 ## Automatic installation
 
-Download the installer from this branch and compare its SHA-256 with `B9AFBAC35A84DC785C11478741D7EF9C62DC9859F645C2D79C9932469412FE8A`. Review the script before running it in 64-bit Windows PowerShell. If Windows blocks the reviewed download, unblock that file first.
+Download the installer from this branch and compare its SHA-256 with `908AF93E00CB478C19290EEEEDF17D97287DD77110FDA6A7EB2F52486DAB4FCD`. Review the script before running it in 64-bit Windows PowerShell. If Windows blocks the reviewed download, unblock that file first.
 
 ```powershell
 Get-FileHash -LiteralPath .\Install-CnfLarp.ps1 -Algorithm SHA256
@@ -38,7 +38,7 @@ Each runtime switch skips that category and leaves it for manual installation. W
 powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\Install-CnfLarp.ps1 `
     -InstallDir 'D:\CNF-Larp' `
     -SourceDir 'D:\Build\CNF-Larp-source' `
-    -GameDir 'D:\Games\GTA6\game' `
+    -GameDir 'D:\Games\YOURGAME\game' `
     -PackagePath 'D:\Downloads\full-package.zip' `
     -SkipMfgUnlocker -SkipNvidiaProfile
 ```
@@ -55,13 +55,13 @@ Open PowerShell. Set `$destination` to a new, writable folder anywhere you want 
 $ErrorActionPreference = 'Stop'
 $destination = Join-Path $env:LOCALAPPDATA 'CNF-Larp' # Change to any writable destination.
 $zip = Join-Path $env:TEMP 'full-package.zip'
-$url = 'https://raw.githubusercontent.com/fsamareanu/CNF-Larp-Custom/5bc0300d9b99d46f8e7653ed8e4f189aba9f6e1e/samples/extra/full-package.zip'
+$url = 'https://raw.githubusercontent.com/fsamareanu/CNF-Larp-Custom/62f418048e3bd3e71d7d5a61d7c50b9cd9e971ce/samples/extra/full-package.zip'
 
 if (Test-Path -LiteralPath $destination) { throw 'Choose a new destination folder.' }
 curl.exe --fail --location --output $zip $url
 if ($LASTEXITCODE -ne 0) { throw 'Preview ZIP download failed.' }
 if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne
-    'FA2F11D52862086B4493A1E87AA9D22A1F929E4908FF0983B1327CE73047B23F') {
+    '49FEBCCA5D0C74DFC0EA6885D26D346D2885F584272FD7CB3591C749BF1EFAA7') {
     throw 'The package SHA-256 did not match.'
 }
 Expand-Archive -LiteralPath $zip -DestinationPath $destination
