@@ -6,7 +6,7 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 $scriptPath = (Get-Item -LiteralPath $PSCommandPath).FullName
 $repoRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $scriptPath))
-if (-not $SourceRoot) { $SourceRoot = Join-Path $repoRoot 'build/source-1.3.0-4' }
+if (-not $SourceRoot) { $SourceRoot = Join-Path $repoRoot 'build/source-1.3.0-4-v131' }
 $source = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($SourceRoot)
 . (Join-Path $repoRoot 'scripts/resolver/BuildLog.ps1')
 if (-not $LarpBuildLogWorker) {
@@ -27,12 +27,13 @@ Enter-LarpBuildStage 'Verify the minimal source checkpoint and patch hashes'
 $checkpoint = Get-Content -LiteralPath (Join-Path $repoRoot 'configuration/larp-1.3.0-4-source.json') -Raw | ConvertFrom-Json
 if ($checkpoint.schema -ne 1 -or $checkpoint.branch -cne '1.3.0-4' -or
     $checkpoint.upstream_repository -cne 'https://github.com/larpcity/larp.git' -or
+    $checkpoint.upstream_ref -cne 'refs/heads/release/v1.3.1' -or
     $checkpoint.upstream -cnotmatch '^[0-9a-f]{40}$' -or $checkpoint.source_tree -cnotmatch '^[0-9a-f]{40}$' -or
     -not $checkpoint.patches.Count) {
     throw 'Invalid minimal source checkpoint.'
 }
 foreach ($port in $checkpoint.patches) {
-    if ($port.patch -cnotmatch '^patches/(?:[\w.-]+/)*compat-[\w.-]+\.patch$' -or
+    if ($port.patch -cnotmatch '^patches/(?:[\w.-]+/)*[\w.-]+\.patch$' -or
         $port.patch -match '(?:^|/)\.\.(?:/|$)' -or $port.tree -cnotmatch '^[0-9a-f]{40}$' -or
         (Get-FileHash -LiteralPath (Join-Path $repoRoot $port.patch)).Hash -cne $port.sha256) {
         throw "Invalid compatibility patch: $($port.id)"
@@ -52,7 +53,7 @@ if (Test-Path -LiteralPath (Join-Path $source '.git')) {
     if ((Test-Path -LiteralPath $source) -and @(Get-ChildItem -LiteralPath $source -Force).Count) {
         throw 'SourceRoot must be empty.'
     }
-    Enter-LarpBuildStage 'Check out the pinned LARP main commit'
+    Enter-LarpBuildStage 'Check out the pinned LARP v1.3.1 release commit'
     [void][IO.Directory]::CreateDirectory($source)
     [void](Invoke-ReplayGit @('init'))
     [void](Invoke-ReplayGit @('config', 'core.autocrlf', 'false'))

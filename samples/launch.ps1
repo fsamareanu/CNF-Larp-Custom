@@ -67,6 +67,9 @@ if ($enableMfgUnlocker) {
     if (!(Test-Path -LiteralPath $mfgDll -PathType Leaf)) { throw "MFG Unlocker DLL not found: $mfgDll" }
     $env:LARP_MFG_UNLOCKER = '1'
     $env:LARP_MFG_UNLOCKER_DLL = $mfgDll
+} else {
+    # v1.3.1 auto-detects an installed unlocker unless explicitly disabled.
+    $env:LARP_MFG_UNLOCKER = '0'
 }
 #We have a fast NVME drive, might just as well use it.
 $env:LARP_DSTORAGE_STAGING_MB = '256'

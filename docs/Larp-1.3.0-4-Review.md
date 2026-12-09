@@ -1,14 +1,16 @@
 # LARP 1.3.0-4 source review
 
-The branch starts from upstream LARP main at [`0dee64454967c7c2bb62bd3186ffdf7b83bb3324`](https://github.com/larpcity/larp/commit/0dee64454967c7c2bb62bd3186ffdf7b83bb3324). The active patch list is [the 1.3.0-4 checkpoint](../configuration/larp-1.3.0-4-source.json). It starts from upstream for each replay. The previous integrated source and existing patch archives remain available for older builds.
+The branch starts from LARP `release/v1.3.1` at [`3c47b30bcefad3866e7e940af85f06a9c01335ea`](https://github.com/larpcity/larp/commit/3c47b30bcefad3866e7e940af85f06a9c01335ea). The [1.3.0-4 checkpoint](../configuration/larp-1.3.0-4-source.json) pins the release commit and patch order. The previous main-based checkpoint and its patch archives remain available in [commit `e52b1a0`](https://github.com/fsamareanu/CNF-Larp-Custom/commit/e52b1a0b913c3c0a0584ff4cdd545c53ac409230).
 
 | Retained functionality | Source and adaptation |
 | --- | --- |
 | Medium and Large F9 panels | [#1012](https://github.com/larpcity/larp/pull/1012) followed by [#1013](https://github.com/larpcity/larp/pull/1013). The Medium panel keeps the NR Picture row and the Large panel keeps the NR indicator. The two F9 fixture helpers retain their prior test-only visibility fix. |
-| DLSS 5 Neural Rendering | [#3157](https://github.com/larpcity/larp/pull/3157) including its F10 controls, live status and frame-generation handoff. The warm manifest retains the upstream diagnostics exclusions and excludes only the two additional NR controls. |
-| DLSS Ray Reconstruction and F10 fixes | [Rickestrickster's RR beta](https://github.com/rickestrickster/larp/commit/ed7eb434aea522679940d969a34c752badd904e8) plus the existing F10 visibility, naming and SR fallback controls. The port uses upstream's camera validation and f16 interpolation fix. The RR shader regression checks the original output independently of optimizer block placement. |
+| DLSS 5 Neural Rendering | [#3157](https://github.com/larpcity/larp/pull/3157) including its F10 controls, live status and frame-generation handoff. The warm manifest uses the release rules plus the two NR exclusions. |
+| DLSS Ray Reconstruction and F10 fixes | [Rickestrickster's RR beta](https://github.com/rickestrickster/larp/commit/ed7eb434aea522679940d969a34c752badd904e8) plus the existing F10 visibility, naming and SR fallback controls. The port uses the release's camera validation and carries the [upstream f16 interpolation fix](https://github.com/larpcity/larp/commit/255bede955fbe5dd31a25559dd8930ee70b7ccdc) as an RR prerequisite. |
 
-The selection excludes the previous memory, scheduling, shader-replacement, streaming and game-specific ports. In particular the #3845 cloud texture fix and the #433 present wait are absent, so prior visual and timing observations are worth retesting on this branch. Upstream's native fixes, including four-class DirectStorage priority, come from the base itself. The replacement shader directory is kept exactly as in upstream.
+The release's own FOV, weather, screen-effects, recommendation and frame-generation controls remain available. The settings merge retains those defaults and handlers alongside the DLSS controls and both F10 layouts. The sample explicitly disables auto-loading the MFG Unlocker until its existing opt-in is set.
+
+The previous memory, scheduling, shader-replacement and game-specific ports remain outside the selection. The #3845 cloud texture fix and #433 present wait are absent. The release base also lacks main's DirectStorage real-time priority, failed-store drain and content-based D3D12 warm-manifest identity changes. The replacement shader directory comes unchanged from the release.
 
 ## Reproduce the source
 
@@ -18,10 +20,10 @@ Run from the CNF repository root. Git fetches only the pinned upstream commit. T
 .\scripts\build\Replay-MinimalSource.ps1
 ```
 
-The default checkout is `build/source-1.3.0-4`. To use another empty location, pass `-SourceRoot`. The replay is recorded in the consolidated build log. Use the [Windows build prerequisites](Build-and-Deployment.md#requirements) before compiling this checkout:
+The default checkout is `build/source-1.3.0-4-v131`. To use another empty location, pass `-SourceRoot`. The replay is recorded in the consolidated build log. Use the [Windows build prerequisites](Build-and-Deployment.md#requirements) before compiling this checkout:
 
 ```powershell
-Push-Location .\build\source-1.3.0-4
+Push-Location .\build\source-1.3.0-4-v131
 try {
     cargo test --locked --workspace --target x86_64-pc-windows-msvc
     if ($LASTEXITCODE -ne 0) { throw 'Workspace tests failed.' }
@@ -37,6 +39,8 @@ try {
 
 ## Validation
 
-The Windows x64 build and tests used source commit `33bf26f4a5900fc3ed540dbbc3c6a5d2a465eff4` and tree `c6790f0a5d2769226ddc248bfdbe0de7ff14eb72`. Attempt `20261209-161145-240` compiled in 94.226 seconds without release warnings. The workspace reported 1,281 passed, zero failed, and 55 ignored. The focused RR optimizer test, NR checks, and F10 visibility tests passed. All 14 distinct supplemental D3D12/DXC checks passed. The existing suite repeated the queue check with the historical async override disabled. This source has no separate async-submit mode.
+The first compile exposed the release recommendation panel's call to the old settings label API. The compatibility port now gives it the current F10 visibility context. The successful retry `20261209-163134-387` used source commit `e42eb7c6578afdc44b4f720fdc18f1cc8eb6b0e3` and tree `4b3977f52eaca7772b8833b2425c3bc1bdf577e5`.
 
-The post-processed executable is 18,973,184 bytes and has SHA-256 `024A1EAD4929620823F1C6BBB8E999A186248E8FFEAD7B99541E1C6975026047`. All 174 compiled shader replacements and 69 sidecars were checksum-verified. In-game rendering, frame timing and memory use remain unverified.
+The Windows x64 release compiled in 99.062 seconds with no release warnings. The workspace reported 1,314 passed, zero failed, and 54 ignored. The focused RR and f16 interpolation tests and the F10 visibility regression passed. All 14 distinct supplemental D3D12/DXC checks passed. The existing suite repeated its queue check with the historical async override disabled. This source has one submission mode.
+
+The post-processed executable is 19,085,824 bytes with SHA-256 `CC21CE94FC13DFC7D52049DBF2D4C1C986005367A3C1AFA26ADE772BE2AF2B3C`. All 174 compiled shader replacements and 69 sidecars were checksum-verified. Gameplay, visual quality, and performance remain unverified.
