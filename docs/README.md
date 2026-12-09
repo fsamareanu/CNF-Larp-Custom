@@ -6,7 +6,7 @@ CNF-Larp-Custom builds a Windows NVIDIA version of [LARP](https://github.com/lar
 
 - [Installation](Installing.md) walks through the Windows NVIDIA preview, the automatic installer, and compiling the required executable from source.
 - [Runtime configuration](Runtime-Configuration.md) explains launcher settings, defaults, and performance trade-offs.
-- [DLL notices](Windows-NVIDIA-Preview-DLL-Notices.md) identifies the preview's bundled runtimes, their sources, and supplier terms.
+- [DLL notices](Windows-NVIDIA-Preview-DLL-Notices.md) lists the publisher downloads, installation paths, checksums, and supplier terms for the runtime DLLs.
 
 ## Build and maintain
 
