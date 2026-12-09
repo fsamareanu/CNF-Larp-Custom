@@ -1,6 +1,8 @@
 # LARP custom migration
 
-The [1.3.0-2 integration review](Larp-1.3.0-2-Review.md) records the pinned upstream base, official v1.3.0 release comparison, source decisions, and regression results for the current branch.
+The [1.3.0-3 integration review](Larp-1.3.0-3-Review.md) records the approved performance changes and refreshed PRs. The [1.3.0-2 integration review](Larp-1.3.0-2-Review.md) records the official v1.3.0 release comparison and the preceding validated source.
+
+The [updated 1.3.0-3 checkpoint](../configuration/larp-1.3.0-3-without-1874-source.json) removes both revisions of #1874 following the D3D12 compute-pipeline regression. Keep #1874 out of subsequent builds on this branch unless a fixed revision is reviewed and approved. The original patch archives and snapshots retain their original pins. The #759 pin remains `4b3ff97d`.
 
 Upstream: https://github.com/larpcity/larp  
 Custom repository: https://github.com/fsamareanu/CNF-Larp-Custom  

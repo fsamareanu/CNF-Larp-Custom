@@ -22,18 +22,36 @@ function Save-LarpBuildSnapshot {
             $SourceCheckpoint.previous_validated_snapshot -cne $Previous.snapshot_id) {
             throw 'Source checkpoint does not match the validated source and previous snapshot.'
         }
+        $removed = @{}
+        foreach ($pr in $SourceCheckpoint.upstream_pr_removals) {
+            $baseline = @($Previous.pull_requests | Where-Object number -eq $pr.number)
+            if ($baseline.Count -ne 1 -or $baseline[0].commit -cne $pr.previous -or $removed.ContainsKey([int]$pr.number)) {
+                throw "Invalid checkpoint PR removal for #$($pr.number)."
+            }
+            $removed[[int]$pr.number] = $true
+        }
         $updates = @{}
         foreach ($pr in $SourceCheckpoint.upstream_pr_updates) {
             $baseline = @($Previous.pull_requests | Where-Object number -eq $pr.number)
             if ($baseline.Count -ne 1 -or $baseline[0].commit -cne $pr.previous -or
-                $pr.head -cnotmatch '^[0-9a-f]{40}$' -or $updates.ContainsKey([int]$pr.number)) {
+                $pr.head -cnotmatch '^[0-9a-f]{40}$' -or $updates.ContainsKey([int]$pr.number) -or $removed.ContainsKey([int]$pr.number)) {
                 throw "Invalid checkpoint PR revision for #$($pr.number)."
             }
             $updates[[int]$pr.number] = $pr.head
         }
         foreach ($pr in $Previous.pull_requests) {
+            if ($removed.ContainsKey([int]$pr.number)) { continue }
             $head = if ($updates.ContainsKey([int]$pr.number)) { $updates[[int]$pr.number] } else { $pr.commit }
             [ordered]@{ number = $pr.number; commit = $head; phase = $pr.phase }
+        }
+        $added = @{}
+        foreach ($pr in $SourceCheckpoint.upstream_pr_additions) {
+            if ($pr.number -le 0 -or $pr.number -in $Previous.pull_requests.number -or
+                $added.ContainsKey([int]$pr.number) -or $pr.head -cnotmatch '^[0-9a-f]{40}$') {
+                throw "Invalid new checkpoint PR revision for #$($pr.number)."
+            }
+            $added[[int]$pr.number] = $true
+            [ordered]@{ number = $pr.number; commit = $pr.head; phase = 'performance' }
         }
     } else {
         foreach ($number in ($OriginalPrs + $PerformancePrs)) {
