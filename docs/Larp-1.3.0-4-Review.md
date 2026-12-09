@@ -34,10 +34,10 @@ Run from the CNF repository root. Git fetches only the pinned upstream commit. T
 .\scripts\build\Replay-MinimalSource.ps1
 ```
 
-The default checkout is `build/source-1.3.0-4-v131-pr3690-replay`. To use another empty location, pass `-SourceRoot`. The replay is recorded in the consolidated build log. Use the [Windows build prerequisites](Build-and-Deployment.md#requirements) before compiling this checkout:
+The default checkout is `build/source-1.3.0-4-v131-pr1049-replay`. To use another empty location, pass `-SourceRoot`. The replay is recorded in the consolidated build log. Use the [Windows build prerequisites](Build-and-Deployment.md#requirements) before compiling this checkout:
 
 ```powershell
-Push-Location .\build\source-1.3.0-4-v131-pr3690-replay
+Push-Location .\build\source-1.3.0-4-v131-pr1049-replay
 try {
     cargo test --locked --workspace --target x86_64-pc-windows-msvc
     if ($LASTEXITCODE -ne 0) { throw 'Workspace tests failed.' }
@@ -52,6 +52,12 @@ try {
 ```
 
 ## Validation
+
+### Rollback of the plain-DLSS shimmer trial
+
+The active replay again ends at the #1049 source tree cce9a11e057bbc3687165198b49de81c6c23bc97. The three trial ports are inactive. #3690 did not resolve the Native artifact at 3840×2160, the opt-in #1558 mask did not bind in the captured gameplay, and the plain-DLSS input guards logged zero corrections. The historical patches and checksums remain available.
+
+The local rollback restored source 5029032e730d21c582d9e976d55019d44cdcd63a and verified executable SHA-256 4702F363BE122300E01B8EEDAAEB1309F32A95875EA1A8B0E8AD59B0CBF1DFF8, 174 replacement shaders, and 69 sidecars against the existing candidate receipt. The outgoing trial runtime and settings were backed up. The installed launcher and the title settings were restored to the pre-trial profile without restarting the game.
 
 ### #3690 Native DLSS dimensions candidate
 
