@@ -16,6 +16,7 @@ The branch starts from LARP `release/v1.3.1` at [`3c47b30bcefad3866e7e940af85f06
 | Screen-space reflection edges | [#4059](https://github.com/larpcity/larp/pull/4059) at `e9603856` applies directly after #2665. Both reflection ray pre-passes use the whole console wave on wave32 hosts. The pinned base already has the reciprocal correction from #3251. No runtime settings change. |
 | DirectStorage priority and store recovery | [#4014](https://github.com/larpcity/larp/pull/4014) restores the fourth request-priority class. [#3292](https://github.com/larpcity/larp/pull/3292) drains pending decoded data and stops writes when the disk store cannot open. |
 | DirectStorage scheduling | [DILIH `ccc88424`](https://github.com/RicerBoy/DropItLikeItsHot/commit/ccc884247e53dfd8da05744179a3b740f9712802) restores oldest-batch scheduling and targeted wakeups. The compatibility patch retains all four priority classes, #3951's pooled reads, staging and bypass limits, mip cancellation cleanup, and #1984's reuse of the submission buffer. |
+| Graphics pipeline lookahead | [#1049](https://github.com/larpcity/larp/pull/1049) at `e3a6c84e` applies directly to the DirectStorage build. The lookahead worker ranks graphics pipelines by first-use wait and prepares previously ranked pipelines in the background on later runs. It remains opt-in. |
 
 The current gameplay candidate tests the #3096 atlas with the #3854 classifier and present settling. The two atlas implementations pack the same shadow fields using different visibility representations. The replay selects the complete #3096 atlas as one unit. The previous linear-atlas candidate remains available for comparison. [Previous checkpoint](https://github.com/fsamareanu/CNF-Larp-Custom/commit/1b65f030746fdef6f6c664134db2c068930e990e)
 
@@ -33,10 +34,10 @@ Run from the CNF repository root. Git fetches only the pinned upstream commit. T
 .\scripts\build\Replay-MinimalSource.ps1
 ```
 
-The default checkout is `build/source-1.3.0-4-v131-dstorage-replay`. To use another empty location, pass `-SourceRoot`. The replay is recorded in the consolidated build log. Use the [Windows build prerequisites](Build-and-Deployment.md#requirements) before compiling this checkout:
+The default checkout is `build/source-1.3.0-4-v131-pr1049-replay`. To use another empty location, pass `-SourceRoot`. The replay is recorded in the consolidated build log. Use the [Windows build prerequisites](Build-and-Deployment.md#requirements) before compiling this checkout:
 
 ```powershell
-Push-Location .\build\source-1.3.0-4-v131-dstorage-replay
+Push-Location .\build\source-1.3.0-4-v131-pr1049-replay
 try {
     cargo test --locked --workspace --target x86_64-pc-windows-msvc
     if ($LASTEXITCODE -ne 0) { throw 'Workspace tests failed.' }
@@ -51,6 +52,12 @@ try {
 ```
 
 ## Validation
+
+### #1049 graphics pipeline lookahead candidate
+
+Attempt `20261209-221947-554` compiled source `5029032e730d21c582d9e976d55019d44cdcd63a` in 91.18 seconds. The independent pinned replay reproduced tree `cce9a11e057bbc3687165198b49de81c6c23bc97`. The executable SHA-256 is `4702F363BE122300E01B8EEDAAEB1309F32A95875EA1A8B0E8AD59B0CBF1DFF8`. All 174 replacement shaders and 69 sidecars match the DirectStorage candidate.
+
+The workspace suite passed 1,352 tests with 54 ignored, including the lookahead activation, residency and commit-headroom regressions. All 15 supplemental D3D12 and DXC checks passed. Deployment verified the runtime, shader pack and rollback backup. The local comparison enables lookahead and disables drawn-pipeline retention in the launcher. Gameplay and first-use frame times remain to be measured.
 
 ### DirectStorage scheduler candidate
 

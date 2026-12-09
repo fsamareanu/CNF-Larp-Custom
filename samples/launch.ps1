@@ -92,6 +92,7 @@ $env:LARP_PIPELINE_WAIT_MS = '16'
 # $env:LARP_PRELOAD_THREADS = '12'       # Override shader compiler worker count (1-32; more workers use more RAM).
 # $env:LARP_PIPELINE_HOLD_PRIORITY = 'normal' # Raise compiler priority during initial menu hold.
 $env:LARP_KEEP_DRAWN_PIPELINES = '0'   # Set to 1 to retain previously drawn graphics pipelines at a memory cost.
+# $env:LARP_PSO_LOOKAHEAD = '1'        # Prepare ranked graphics pipelines on later runs. Requires drawn retention off.
 # $env:LARP_KEEP_GRAPHICS_PIPELINES = '1' # Retain all warmed graphics PSOs; 64 GB+ RAM and ample commit only.
 # $env:LARP_QUAD_VARIANT_WAIT = '1'      # Wait for quad-mask variant instead of drawing with base pipeline.
 # $env:LARP_QUAD_PREWARM = '1'           # Prewarm extra quad variants at startup and world load, using more RAM and commit.
