@@ -58,8 +58,9 @@ const SHADERS_TAG: &[u8; 8] = b"VICPSHD1";
 const CATALOG_BUFFER_CAPACITY: usize = 64 * 1024;
 /// The keys of the pipelines a draw asked a quad mask variant of, a line each.
 const QUADS_FILE: &str = "quad-pipelines.txt";
-/// The keys of the graphics pipelines a draw actually used, a line each.
+/// Graphics draw history and, when enabled, namespaced compute dispatch history.
 const DRAWN_FILE: &str = "drawn-pipelines.txt";
+const COMPUTE_HISTORY: &str = "compute:";
 
 /// The stages a record names, by their number in it.
 const STAGES: [&str; 8] = ["vertex", "pixel", "domain", "hull", "geometry", "compute", "amplification", "mesh"];
@@ -208,6 +209,11 @@ pub(crate) fn note_drawn(key: &str) {
     if noted.drawn.insert(key.to_owned()) {
         noted.fresh_drawn.push(key.to_owned());
     }
+}
+
+/// Keep compute observations distinct from the graphics retention history.
+pub(crate) fn note_dispatched(key: &str) {
+    note_drawn(&format!("{COMPUTE_HISTORY}{key}"));
 }
 
 /// Whether anything waits for a save.
@@ -826,6 +832,21 @@ pub(crate) fn quads() -> HashSet<String> {
 
 /// The keys of the graphics pipelines draws of earlier runs asked for.
 pub(crate) fn drawn() -> HashSet<String> {
+    pipeline_history().into_iter().filter(|key| !key.starts_with(COMPUTE_HISTORY)).collect()
+}
+
+pub(crate) fn dispatched() -> HashSet<String> {
+    pipeline_history()
+        .into_iter()
+        .filter_map(|key| key.strip_prefix(COMPUTE_HISTORY).filter(|key| is_pipeline_key(key)).map(str::to_owned))
+        .collect()
+}
+
+fn is_pipeline_key(key: &str) -> bool {
+    key.len() == 32 && key.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn pipeline_history() -> HashSet<String> {
     super::blobs::dir()
         .and_then(|dir| std::fs::read(dir.join(DRAWN_FILE)).ok())
         .map_or_else(HashSet::new, |bytes| drawn_index(&bytes).0)
@@ -836,7 +857,11 @@ pub(crate) fn drawn() -> HashSet<String> {
 fn drawn_index(bytes: &[u8]) -> (HashSet<String>, usize) {
     let start = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
     let tail = &bytes[start..];
-    let partial = !tail.is_empty() && tail.len() < 32 && tail.iter().all(u8::is_ascii_hexdigit);
+    let partial = !tail.is_empty()
+        && ((tail.len() < 32 && tail.iter().all(u8::is_ascii_hexdigit))
+            || COMPUTE_HISTORY.as_bytes().starts_with(tail)
+            || tail.strip_prefix(COMPUTE_HISTORY.as_bytes())
+                .is_some_and(|key| key.len() < 32 && key.iter().all(u8::is_ascii_hexdigit)));
     let whole = if partial { start } else { bytes.len() };
     let keys = bytes[..whole]
         .split(|&b| b == b'\n')
@@ -846,6 +871,21 @@ fn drawn_index(bytes: &[u8]) -> (HashSet<String>, usize) {
         .map(str::to_owned)
         .collect();
     (keys, whole)
+}
+
+#[cfg(test)]
+#[test]
+fn dispatch_history_keeps_complete_keys_and_discards_torn_suffixes() {
+    let compute = "1234567890abcdef1234567890abcdef";
+    let draw = "abcdef1234567890abcdef1234567890";
+    let bytes = format!("{draw}\n{COMPUTE_HISTORY}{compute}\n");
+    for torn in ["comp", "compute:", "compute:deadbeef"] {
+        let (keys, whole) = drawn_index(format!("{bytes}{torn}").as_bytes());
+        assert_eq!(whole, bytes.len());
+        assert!(keys.contains(draw));
+        assert!(keys.contains(&format!("{COMPUTE_HISTORY}{compute}")));
+        assert_eq!(keys.len(), 2);
+    }
 }
 
 fn read_key_file(dir: &Path, file: &str) -> HashSet<String> {

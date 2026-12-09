@@ -30,7 +30,7 @@
 //! made makes it itself, and a dispatch dropped meanwhile loses what later
 //! passes and frames read ([`Pending::lasting`]).
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -680,6 +680,8 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         if !p.computes() {
             // The next start keeps it resident once made ([`drawn_before`]).
             super::created::note_drawn(&p.key);
+        } else if defer_unused_compute() {
+            super::created::note_dispatched(&p.key);
         }
     }
     if p.made.get().is_none() {
@@ -1558,7 +1560,11 @@ fn queue(p: &Arc<Pending>) {
         return;
     }
     if super::skipped_shader(&p.shaders).is_none() && !p.shaders.is_empty() {
-        start(p, QUEUED);
+        let defer = defer_unused_compute()
+            && p.computes()
+            && !PHASES_DONE.load(Ordering::Relaxed)
+            && unused_in_dispatch_history(dispatch_history(), &p.key);
+        start(p, if defer { DEFERRED } else { QUEUED });
     }
 }
 
@@ -1566,6 +1572,27 @@ fn queue(p: &Arc<Pending>) {
 /// its blob and released, unless it is kept for the world's load.
 fn queue_skips_warmed(warmed: bool, world: bool) -> bool {
     warmed && !world
+}
+
+fn defer_unused_compute() -> bool {
+    static DEFER: OnceLock<bool> = OnceLock::new();
+    *DEFER.get_or_init(|| {
+        let enabled = std::env::var("LARP_PSO_DEFER_UNUSED_COMPUTE").is_ok_and(|value| value.trim() == "1")
+            && !std::env::var_os("LARP_PRELOAD").is_some_and(|value| value != "0");
+        if enabled {
+            tracing::info!("pipelines: LARP_PSO_DEFER_UNUSED_COMPUTE=1, unobserved startup compute pipelines can compile in the background");
+        }
+        enabled
+    })
+}
+
+fn dispatch_history() -> &'static HashSet<String> {
+    static HISTORY: OnceLock<HashSet<String>> = OnceLock::new();
+    HISTORY.get_or_init(super::created::dispatched)
+}
+
+fn unused_in_dispatch_history(history: &HashSet<String>, key: &str) -> bool {
+    !history.is_empty() && !history.contains(key)
 }
 
 /// At the title's creation of a pipeline: the one with its key, queued for
@@ -1899,7 +1926,7 @@ static PHASES_DONE: AtomicBool = AtomicBool::new(false);
 /// fed meanwhile, [`feeder`]).
 static AT_PHASES: AtomicBool = AtomicBool::new(false);
 
-/// Returns when no pipeline is queued or being made: called on the
+/// Returns when required pipelines are finished: called on the
 /// title's thread where the title itself waits for all its pipeline jobs,
 /// at the end of the routine that builds its render phases
 /// (`frame_render_phases_create`).
@@ -2178,11 +2205,15 @@ fn wait_budgeted(p: &Pending, frame: u64, budget: Duration) {
 
 /// Where a pipeline stands with the makers.
 const NOT_QUEUED: u8 = 0;
+/// Optional startup compute work. It does not hold startup unless requested
+/// before a worker claims it.
+const DEFERRED: u8 = 1;
 /// Listed, or created by the title, and asked for by nothing yet.
-const QUEUED: u8 = 1;
+const QUEUED: u8 = 2;
 /// A draw or dispatch asks for it now ([`ready`]): ahead of the queued.
-const REQUESTED: u8 = 2;
-const MAKING: u8 = 3;
+const REQUESTED: u8 = 3;
+const MAKING: u8 = 4;
+const MAKING_DEFERRED: u8 = 5;
 
 /// How far into the graphics lane [`Queue::pop`] looks for a pipeline
 /// whose new shaders no other worker is compiling: a material's variants
@@ -2198,6 +2229,8 @@ struct Queue {
     compute_queued: VecDeque<Arc<Pending>>,
     queued: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
+    deferred: VecDeque<Arc<Pending>>,
+    deferred_running: usize,
     /// Every shader a popped pipeline had ([`Pending::stage_keys`]): the
     /// first pipeline with one has the driver compile it.
     started: BTreeSet<usize>,
@@ -2212,6 +2245,8 @@ impl Queue {
             compute_queued: VecDeque::new(),
             queued: VecDeque::new(),
             requested: VecDeque::new(),
+            deferred: VecDeque::new(),
+            deferred_running: 0,
             started: BTreeSet::new(),
             compiling: Vec::new(),
         }
@@ -2223,7 +2258,8 @@ impl Queue {
     }
 
     /// Queues a pipeline, or puts a queued one among those asked for.
-    /// Returns whether it is new to the queue, or `None` if nothing changed.
+    /// Returns whether it newly counts against the startup hold, or `None`
+    /// if nothing changed.
     fn push(&mut self, p: &Arc<Pending>, priority: u8) -> Option<bool> {
         let prev = p.queue_state.load(Ordering::Relaxed);
         if prev >= priority {
@@ -2232,17 +2268,24 @@ impl Queue {
         p.queue_state.store(priority, Ordering::Relaxed);
         if priority == REQUESTED {
             self.requested.push_back(p.clone());
+        } else if priority == DEFERRED {
+            self.deferred.push_back(p.clone());
         } else if p.computes() {
             self.compute_queued.push_back(p.clone());
         } else {
             self.queued.push_back(p.clone());
         }
-        Some(prev == NOT_QUEUED)
+        Some(priority != DEFERRED && prev < QUEUED)
     }
 
     /// The next pipeline for worker `worker` to make, marked as being made
     /// by it ([`Pending::maker`]) under the queue's lock.
     fn pop(&mut self, worker: usize) -> Option<Arc<Pending>> {
+        let deferred_limit = (WORKERS.load(Ordering::Relaxed) as usize / 4).max(1);
+        self.pop_within(worker, deferred_limit)
+    }
+
+    fn pop_within(&mut self, worker: usize, deferred_limit: usize) -> Option<Arc<Pending>> {
         self.done(worker);
         // A requested entry can have been claimed by a title thread ([`claim`]).
         let requested = std::iter::from_fn(|| self.requested.pop_front())
@@ -2253,13 +2296,24 @@ impl Queue {
                 std::iter::from_fn(|| self.compute_queued.pop_front())
                     .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
             })
-            .or_else(|| self.pop_graphics())?;
+            .or_else(|| self.pop_graphics());
+        let (p, state) = if let Some(p) = p {
+            (p, MAKING)
+        } else {
+            if self.deferred_running >= deferred_limit {
+                return None;
+            }
+            let p = std::iter::from_fn(|| self.deferred.pop_front())
+                .find(|p| p.queue_state.load(Ordering::Relaxed) == DEFERRED)?;
+            self.deferred_running += 1;
+            (p, MAKING_DEFERRED)
+        };
         for key in p.stage_keys() {
             if self.started.insert(key) {
                 self.compiling.push((worker, key));
             }
         }
-        p.queue_state.store(MAKING, Ordering::Relaxed);
+        p.queue_state.store(state, Ordering::Relaxed);
         p.maker.store(worker_id(worker), Ordering::Release);
         Some(p)
     }
@@ -2494,6 +2548,7 @@ fn workers() -> bool {
                         }
                         let asked = Instant::now();
                         let p = next(i);
+                        let deferred = p.queue_state.load(Ordering::Relaxed) == MAKING_DEFERRED;
                         // A draw asked for it before this worker took it: a
                         // title thread may be waiting for it since it was
                         // queued, and found no maker to raise then
@@ -2548,7 +2603,13 @@ fn workers() -> bool {
                         let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
                         WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
                         WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
-                        finished();
+                        if deferred {
+                            let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                            queue.deferred_running -= 1;
+                            AVAILABLE.notify_one();
+                        } else {
+                            finished();
+                        }
                     }
                 });
             if let Err(e) = spawned {
@@ -3251,6 +3312,40 @@ mod tests {
 
     fn drained(queue: &mut Queue) -> Vec<String> {
         std::iter::from_fn(|| queue.pop(0)).map(|p| p.shaders[0].hash.clone()).collect()
+    }
+
+    #[test]
+    fn missing_dispatch_history_keeps_first_run_compute_in_the_hold() {
+        assert!(!unused_in_dispatch_history(&HashSet::new(), "new"));
+        let observed = HashSet::from(["used".to_owned()]);
+        assert!(!unused_in_dispatch_history(&observed, "used"));
+        assert!(unused_in_dispatch_history(&observed, "new"));
+    }
+
+    #[test]
+    fn deferred_compute_is_bounded_and_a_dispatch_promotes_it_into_the_hold() {
+        let [graphics, first, second, requested] = [
+            pending("pixel", "graphics"),
+            pending("compute", "first"),
+            pending("compute", "second"),
+            pending("compute", "requested"),
+        ];
+        let mut queue = Queue::new();
+        for p in [&first, &second, &requested] {
+            assert_eq!(queue.push(p, DEFERRED), Some(false));
+        }
+        assert_eq!(queue.push(&graphics, QUEUED), Some(true));
+        assert_eq!(queue.push(&requested, REQUESTED), Some(true));
+        assert_eq!(queue.push(&requested, REQUESTED), None);
+        assert!(Arc::ptr_eq(&queue.pop_within(0, 1).unwrap(), &requested));
+        assert!(Arc::ptr_eq(&queue.pop_within(1, 1).unwrap(), &graphics));
+        assert!(Arc::ptr_eq(&queue.pop_within(2, 1).unwrap(), &first));
+        assert_eq!(first.queue_state.load(Ordering::Relaxed), MAKING_DEFERRED);
+        assert!(queue.pop_within(3, 1).is_none());
+        queue.deferred_running -= 1;
+        assert!(Arc::ptr_eq(&queue.pop_within(3, 1).unwrap(), &second));
+        queue.deferred_running -= 1;
+        assert!(queue.pop_within(3, 1).is_none());
     }
 
     #[test]
