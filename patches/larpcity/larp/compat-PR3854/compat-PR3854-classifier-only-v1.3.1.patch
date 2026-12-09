@@ -1,0 +1,44 @@
+diff --git a/crates/larp-shader/src/emit/by_hash/whole.rs b/crates/larp-shader/src/emit/by_hash/whole.rs
+index 8cbd799c2a31e501ad87d09cc3703062d70b640d..31b671e7cf34800a6fb0596e9a22a7a52f952833 100644
+--- a/crates/larp-shader/src/emit/by_hash/whole.rs
++++ b/crates/larp-shader/src/emit/by_hash/whole.rs
+@@ -63,6 +63,14 @@
+     // 0x7b90).
+     (0xbc76_c37f_9fa3_672b, Rule::WaveWide),
+     (0x12b0_005a_30bc_18a9, Rule::WaveWide),
++    // shadowmask:CS_RTConstantCostShadowsTileClassificationNormalCones (15 x 9 groups over the
++    // 120 x 68 grid of 16 x 16-pixel tiles, one 64-lane console wave an 8 x 8 block of tiles,
++    // no LDS and no console barriers). After #432 landed, without a rule it falls through to
++    // approximate local waves on 32-lane hosts, leaving 16 x 16-pixel blocks in local-light
++    // shadows. Rule::WaveWide emits 115 exchange barriers (108 inside loops) which can
++    // desynchronize on NVIDIA wave32; Rule::LanePairs runs the 64-lane wave in one 32-lane
++    // host wave with 0 barriers and 0 LDS.
++    (0x2620_6188_6907_2a85, Rule::LanePairs),
+     // CS_ProjDecalResolve_Vectorized (64 x 1 x 1: an 8 x 8 pixel tile). 0x398: s80 is the
+     // number of lanes inside the target (`s_bcnt1_i32_b64` of EXEC after the bounds test).
+     // Each round of the decal loop (0x1c30) takes the lowest decal of every lane's own mask
+diff --git a/crates/larp-shader/tests/tiled_shadows.rs b/crates/larp-shader/tests/tiled_shadows.rs
+index f6fffb57ca37f1553f5ab421284e6270f3ef54e2..2648b533a3ba03c51a6dbfdc8687078f0bd1004e 100644
+--- a/crates/larp-shader/tests/tiled_shadows.rs
++++ b/crates/larp-shader/tests/tiled_shadows.rs
+@@ -51,3 +51,20 @@ fn tiled_shadows_without_cross_lane_code_are_lane_pairs() {
+         );
+     }
+ }
++
++/// `shadowmask:CS_RTConstantCostShadowsTileClassificationNormalCones` (`0x2620_6188_6907_2a85`)
++/// classifies the 120 x 68 grid of 16 x 16-pixel local-shadow tiles in 64-lane console waves
++/// (one 8 x 8 tile block per wave, 0 LDS, 0 barriers). After #432 landed, leaving it unlisted
++/// causes 32-lane hosts to fall through to approximate local waves, producing 16 x 16-pixel
++/// dark tiles; `Rule::LanePairs` keeps the wave exact in a single host wave without the 108
++/// in-loop exchange barriers of `Rule::WaveWide`.
++#[test]
++fn local_shadow_tile_classifier_uses_lane_pairs() {
++    const CLASSIFIER: u64 = 0x2620_6188_6907_2a85;
++    let matches: Vec<Rule> = WHOLE.iter().filter(|e| e.0 == CLASSIFIER).map(|e| e.1).collect();
++    assert_eq!(
++        matches,
++        vec![Rule::LanePairs],
++        "CS_RTConstantCostShadowsTileClassificationNormalCones ({CLASSIFIER:016x}) must have a single Rule::LanePairs entry"
++    );
++}

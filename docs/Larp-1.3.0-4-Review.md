@@ -9,11 +9,12 @@ The branch starts from LARP `release/v1.3.1` at [`3c47b30bcefad3866e7e940af85f06
 | DLSS Ray Reconstruction and F10 fixes | [Rickestrickster's RR beta](https://github.com/rickestrickster/larp/commit/ed7eb434aea522679940d969a34c752badd904e8) plus the existing F10 visibility, naming and SR fallback controls. The port uses the release's camera validation. |
 | NVIDIA DXCache profile controls | [#4660](https://github.com/larpcity/larp/pull/4660) at [`dc321729`](https://github.com/larpcity/larp/commit/dc32172934cde594549a3f46a4e46f417d1bb0ff). The pinned compatibility diff adjusts the CLI context around v1.3.1's `recommend` command. The NVIDIA profile implementation matches the upstream PR blob. The CLI options are opt-in. |
 | Thick 3D texture layout | [#4123](https://github.com/larpcity/larp/pull/4123) at [`421adca`](https://github.com/oVolkra/larp/commit/421adca892b741efcffffbd23403d11564093b4c) applies directly. Each depth slab holds its own mip chain, fixing the address mismatch diagnosed by garlique in [#3845](https://github.com/larpcity/larp/issues/3845). The adjacent test patch preserves the earlier CNF check that a partially streamed thick volume uses full backing. |
-| Local-shadow tile classification and visibility | [#3854](https://github.com/larpcity/larp/pull/3854) at `8a09ea13` uses lane pairs for the classifier and writes linear visibility from the replacement and translated shader paths. |
-| Local-shadow denoising | [#3958](https://github.com/larpcity/larp/pull/3958) at `022fc09b` applies directly after #3854. Four replacements reuse the pre-branch ballot so DXC preserves denoise records. Use the matching executable and shader pack together. |
-| Texture flicker troubleshooting | [#2665](https://github.com/larpcity/larp/pull/2665) at `27b2fc3` follows #3854 and #3958. The compatibility patch excludes the opt-in switch from warm-manifest identity and retains both DLSS NR exclusions. |
+| Local-shadow denoising | [#3958](https://github.com/larpcity/larp/pull/3958) at `022fc09b` applies first. Four replacements reuse the pre-branch ballot so DXC preserves denoise records. |
+| Local-shadow atlas | [#3096](https://github.com/larpcity/larp/pull/3096) at `c45ddd14` follows #3958 as the complete upstream patch. Its seven replacement shaders and two translated writers use the same packed layout. Use the matching executable and shader pack together. |
+| Local-shadow tile classification | [#3854](https://github.com/larpcity/larp/pull/3854) at `8a09ea13` supplies its lane-pair classifier rule and regression test through a two-file compatibility patch. |
+| Texture flicker troubleshooting | [#2665](https://github.com/larpcity/larp/pull/2665) at `27b2fc3` applies last. The compatibility patch excludes the opt-in switch from warm-manifest identity and retains both DLSS NR exclusions. |
 
-The user dropped [#3096](https://github.com/larpcity/larp/pull/3096) from the active stack after its cooler retest. #3854 supplies the atlas implementation for this checkpoint. Both original patch archives and the prior comparison builds remain available. [#3096 comparison checkpoint](https://github.com/fsamareanu/CNF-Larp-Custom/commit/b2977f051587441925a07eae8cb7e869ee5b6337) · [#3854 comparison checkpoint](https://github.com/fsamareanu/CNF-Larp-Custom/commit/1c620661b874bc14fec747e2f64c793b597ec33d)
+The current gameplay candidate tests the #3096 atlas with the #3854 classifier and present settling. The two atlas implementations pack the same shadow fields using different visibility representations. The replay selects the complete #3096 atlas as one unit. The previous linear-atlas candidate remains available for comparison. [Previous checkpoint](https://github.com/fsamareanu/CNF-Larp-Custom/commit/1b65f030746fdef6f6c664134db2c068930e990e)
 
 The approved rollback removes [#4584](https://github.com/larpcity/larp/pull/4584) from the active replay and restores the release's shader lowering file byte for byte. The RR port omits the independent synthetic FP16 translator test that asserted the reverted behavior. The original beta diff, the #4584 archive and the previous checkpoint remain available. RR-specific tests remain in the active suite. [Previous checkpoint](https://github.com/fsamareanu/CNF-Larp-Custom/commit/9ecfb7108644e6f4c757262326148b1c161459a7)
 
@@ -29,10 +30,10 @@ Run from the CNF repository root. Git fetches only the pinned upstream commit. T
 .\scripts\build\Replay-MinimalSource.ps1
 ```
 
-The default checkout is `build/source-1.3.0-4-v131-pr2665-replay`. To use another empty location, pass `-SourceRoot`. The replay is recorded in the consolidated build log. Use the [Windows build prerequisites](Build-and-Deployment.md#requirements) before compiling this checkout:
+The default checkout is `build/source-1.3.0-4-v131-pr3096-classifier-pr2665-replay`. To use another empty location, pass `-SourceRoot`. The replay is recorded in the consolidated build log. Use the [Windows build prerequisites](Build-and-Deployment.md#requirements) before compiling this checkout:
 
 ```powershell
-Push-Location .\build\source-1.3.0-4-v131-pr2665-replay
+Push-Location .\build\source-1.3.0-4-v131-pr3096-classifier-pr2665-replay
 try {
     cargo test --locked --workspace --target x86_64-pc-windows-msvc
     if ($LASTEXITCODE -ne 0) { throw 'Workspace tests failed.' }
@@ -47,6 +48,12 @@ try {
 ```
 
 ## Validation
+
+### #3958, #3096, #3854 classifier and #2665 gameplay candidate
+
+Attempt `20261209-211209-073` compiled source `05256b3f0766892dc34864cf3f99da0d723de963` in 90.84 seconds. The independent pinned replay reproduced tree `d2e342e0fb712869f71e1e5eeec85ff9449295a4`. The executable SHA-256 is `A22FE9DB711A84457284FEDC725B0B398F16129D79DC3AD3D1E1B4257F22AA3B`. All 174 DXIL files and 69 sidecars passed deployment and rollback verification. The DXIL files match the earlier #3096 candidate byte for byte, and the sidecars match after line-ending normalization.
+
+The runtime swap preserved the launcher and its existing present-settling opt-in. Regression suites and offline precompile were skipped for this gameplay candidate. Visual verification is pending.
 
 ### #2665 checkpoint
 
