@@ -70,56 +70,25 @@ if ($enableMfgUnlocker) {
 }
 #We have a fast NVME drive, might just as well use it.
 $env:LARP_DSTORAGE_STAGING_MB = '256'
-# DirectStorage starts older batches first and wakes one worker per read by default.
-# $env:LARP_DSTORAGE_ORDER = 'fair'      # Restore fair scheduling for an A/B test.
-# $env:LARP_DSTORAGE_WAKE = 'all'        # Restore the old wake-all behavior.
-# $env:LARP_HEAP_AHEAD = 'report'        # Count heap activity without preallocating. Use '1' to preallocate.
-# $env:LARP_HEAP_AHEAD_UPLOAD_MB = '1024'  # Retained upload-heap bound when heap preallocation is enabled.
-# $env:LARP_HEAP_AHEAD_UPLOAD_HEAPS = '4'  # Upload heaps to preallocate at startup when enabled.
 # The #2811 stale shader-user-data fix is automatic on NVIDIA graphics pipelines.
 #Pipeline stuff
 $env:LARP_PIPELINE_WAIT_MS = '16'
-$env:LARP_PIPELINE_WAIT_MULTI_DROP = '1'
-$env:LARP_COLOUR_FIRST = '1'
 
-
-# DILIH 1.2.3 troubleshooting and A/B controls
-# $env:LARP_RECORD_SIDE = '1'             # Default. Use 0 to let the title manage recording priorities.
-# $env:LARP_RECORD_SIDE_PARTS = 'priority' # Default. Priority only, with no CPU reserve.
-# $env:LARP_PRIORITY_BOOST = 'keep'       # Default. Use 0 to pass the title's Windows boost request through.
-# $env:LARP_DENORMALS = 'flush'            # Default. Use keep to retain the host's denormal mode.
-# $env:LARP_COPY_SLABS = 'verify'          # Verify sample copies. Use report to count, or 0 to bypass.
-# $env:LARP_ONE_MAKER = 'report'           # Count duplicate makers. Use 0 to disable coordination.
-# $env:LARP_BUFFER_AHEAD = '1'            # Opt-in A/B. Off by default; report measures without preparing.
-# $env:LARP_BUFFER_AHEAD_FRAME_MB = '32'  # Default maximum MiB prepared per frame when enabled.
-# $env:LARP_BUFFER_AHEAD_FRAME_N = '32'   # Default maximum requests prepared per frame.
-# $env:LARP_BUFFER_AHEAD_IDLE_MB = '128'  # Default maximum MiB prepared and still idle.
-# $env:LARP_BUFFER_AHEAD_LEAD_MS = '5'    # Default lead used by buffer-ahead reporting.
-# $env:LARP_WC_KEEP = '0'                 # Bypass WC page reuse for comparison.
-# $env:LARP_WC_KEEP_MB = '64'             # Default retained WC budget and maximum accepted ceiling.
-# $env:LARP_MEMORY_SAVER = 'auto'         # Default. Earlier idle-copy release on hosts with up to 32 GiB RAM.
-# $env:LARP_SHADER_SAVE_ONLY = 'f0c91b4d2578f5bf,eb9a057a81d18c42' # Filter an existing LARP_SHADER_SAVE capture.
 
 # Optional performance / troubleshooting switches.
 # Recommended performance overrides are active; other optional settings remain commented.
 # Default-enabled optimizations are left implicit unless deliberately overridden.
 
 # CPU scheduling and storage.
-# $env:LARP_BG_CORES = 'free'            # Disable background E-core isolation (PR #1983).
-# $env:LARP_TITLE_PRIORITIES = '1'       # Raise low-priority title threads; lower pipeline workers.
-# $env:LARP_PROCESS_PRIORITY = 'above_normal' # Raise the entire process priority.
 # $env:LARP_WAIT_SPIN_US = '50'          # Opt-in short polling before title waits; capped at 200 us.
 # $env:LARP_DSTORAGE_WORKERS = '12'      # Override memory-aware decompression worker count (1-64).
 
 # Pipeline cache / RAM.
 # $env:LARP_PRELOAD_THREADS = '12'       # Override shader compiler worker count (1-32; more workers use more RAM).
 # $env:LARP_PIPELINE_HOLD_PRIORITY = 'normal' # Raise compiler priority during initial menu hold.
-# $env:LARP_PSO_DEFER_UNUSED_COMPUTE = '1' # Defer startup compute PSOs absent from prior dispatch history. May add first-use waits.
-# $env:LARP_TRANSLATION_CACHE_MB = '512' # #2016: 512 MiB target for cached DXIL on this 32 GB PC. 0 keeps translations for the run.
 $env:LARP_KEEP_DRAWN_PIPELINES = '0'   # Set to 1 to retain previously drawn graphics pipelines at a memory cost.
 # $env:LARP_KEEP_GRAPHICS_PIPELINES = '1' # Retain all warmed graphics PSOs; 64 GB+ RAM and ample commit only.
 # $env:LARP_QUAD_VARIANT_WAIT = '1'      # Wait for quad-mask variant instead of drawing with base pipeline.
-# $env:LARP_HOST_NATIVE16 = '0'         # Diagnose native FP16 on a supported GPU while retaining the default shader mask.
 # $env:LARP_QUAD_PREWARM = '1'           # Prewarm extra quad variants at startup and world load, using more RAM and commit.
 
 # Texture streaming / VRAM.
@@ -127,12 +96,7 @@ $env:LARP_KEEP_DRAWN_PIPELINES = '0'   # Set to 1 to retain previously drawn gra
 # $env:LARP_TEXTURE_DETAIL = '1'         # Stream textures one mip level coarser (0 full, 2 two levels down).
 
 # DLSS / Streamline / HDR.
-# #433 workaround. Wait for eligible ahead-present submissions with frame generation off or using Streamline.
-# Successful native NGX frame generation bypasses this wait.
-$env:LARP_PRESENT_WAIT = '1'
-# $env:LARP_DLSS_BIAS_MASK = '1'         # Feed title reactive mask to DLSS; may introduce shimmer.
-$env:LARP_SLFG_CLIP_MATRICES = '1'     # Keep title camera matrices on in this and older Streamline FG builds.
-# $env:LARP_SLFG_NO_CAMERA = '1'       # Troubleshoot Streamline FG with the title camera disabled. Overrides the legacy setting.
+# $env:LARP_SLFG_NO_CAMERA = '1'       # Troubleshoot Streamline FG with the title camera disabled.
 # $env:LARP_DLSS_RR_PRESET = 'default'   # Ray Reconstruction model: default, d, e or f.
 # $env:LARP_REFLEX_SLEEP = '0'          # Skip pre-tick Reflex sleep; may increase input latency.
 
@@ -141,9 +105,11 @@ $env:LARP_SLFG_CLIP_MATRICES = '1'     # Keep title camera matrices on in this a
 # $env:LARP_PIX = '1'                    # Load installed Microsoft PIX capture DLLs before device creation.
 # $env:LARP_PIX_MARKERS = 'log'          # Log decoded markers. Use all to also forward or 0 to disable.
 # $env:LARP_SHADER_REPLACE = '0'         # Use translated shaders to isolate a replacement-shader issue.
-# $env:LARP_SHADER_OPT = '127'           # Diagnose native FP16 by clearing bit 1024 and keeping the other default bits.
 # $env:LARP_D3D12_DRED = '1'             # Collect device-removal details and enable object naming.
 # $env:LARP_DLSS_LOG = '1'               # Include NVIDIA NGX messages in play.log.
+
+# Optional: enable DLSS 5 Neural Rendering at launch once the verified NR DLL is installed.
+# $env:LARP_DLSS_NR = '1'
 
 # Optional: force DLSS Ray Reconstruction instead of selecting it in F10.
 # $env:LARP_UPSCALER = 'dlss-rr'

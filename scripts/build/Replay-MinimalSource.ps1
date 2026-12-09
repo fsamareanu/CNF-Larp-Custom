@@ -1,0 +1,78 @@
+#Requires -Version 5.1
+[CmdletBinding()]
+param([string]$SourceRoot)
+
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $false
+$scriptPath = (Get-Item -LiteralPath $PSCommandPath).FullName
+$repoRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $scriptPath))
+if (-not $SourceRoot) { $SourceRoot = Join-Path $repoRoot 'build/source-1.3.0-4' }
+$source = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($SourceRoot)
+. (Join-Path $repoRoot 'scripts/resolver/BuildLog.ps1')
+if (-not $LarpBuildLogWorker) {
+    Invoke-LarpBuildLogging -ScriptPath $scriptPath -Parameters @{ SourceRoot = $source } -SourceRoot $source
+    return
+}
+
+function Invoke-ReplayGit {
+    param([Parameter(Mandatory)][string[]]$Arguments)
+    $output = Invoke-LarpLoggedCommand git (@('-C', $source) + $Arguments) -CaptureOutput
+    if ($LASTEXITCODE -ne 0) { throw "Git failed: $($Arguments -join ' ')" }
+    $output
+}
+
+$attempt = [DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss-fff')
+Write-Host "Pinned build attempt $attempt"
+Enter-LarpBuildStage 'Verify the minimal source checkpoint and patch hashes'
+$checkpoint = Get-Content -LiteralPath (Join-Path $repoRoot 'configuration/larp-1.3.0-4-source.json') -Raw | ConvertFrom-Json
+if ($checkpoint.schema -ne 1 -or $checkpoint.branch -cne '1.3.0-4' -or
+    $checkpoint.upstream_repository -cne 'https://github.com/larpcity/larp.git' -or
+    $checkpoint.upstream -cnotmatch '^[0-9a-f]{40}$' -or $checkpoint.source_tree -cnotmatch '^[0-9a-f]{40}$' -or
+    -not $checkpoint.patches.Count) {
+    throw 'Invalid minimal source checkpoint.'
+}
+foreach ($port in $checkpoint.patches) {
+    if ($port.patch -cnotmatch '^patches/(?:[\w.-]+/)*compat-[\w.-]+\.patch$' -or
+        $port.patch -match '(?:^|/)\.\.(?:/|$)' -or $port.tree -cnotmatch '^[0-9a-f]{40}$' -or
+        (Get-FileHash -LiteralPath (Join-Path $repoRoot $port.patch)).Hash -cne $port.sha256) {
+        throw "Invalid compatibility patch: $($port.id)"
+    }
+}
+Write-Host "[LARP summary context] Upstream $($checkpoint.upstream). Retained ports: $($checkpoint.patches.id -join ', ')."
+
+if (Test-Path -LiteralPath (Join-Path $source '.git')) {
+    Enter-LarpBuildStage 'Verify an existing minimal source replay'
+    $status = Invoke-ReplayGit @('status', '--porcelain')
+    $tree = Invoke-ReplayGit @('rev-parse', 'HEAD^{tree}')
+    $parents = Invoke-ReplayGit @('show', '-s', '--format=%P', 'HEAD')
+    if ($status -or $tree -cne $checkpoint.source_tree -or $parents -cne $checkpoint.upstream) {
+        throw 'Existing checkout differs from the checkpoint. Choose an empty SourceRoot.'
+    }
+} else {
+    if ((Test-Path -LiteralPath $source) -and @(Get-ChildItem -LiteralPath $source -Force).Count) {
+        throw 'SourceRoot must be empty.'
+    }
+    Enter-LarpBuildStage 'Check out the pinned LARP main commit'
+    [void][IO.Directory]::CreateDirectory($source)
+    [void](Invoke-ReplayGit @('init'))
+    [void](Invoke-ReplayGit @('config', 'core.autocrlf', 'false'))
+    [void](Invoke-ReplayGit @('fetch', '--depth=1', '--no-tags', $checkpoint.upstream_repository, $checkpoint.upstream))
+    [void](Invoke-ReplayGit @('switch', '--detach', $checkpoint.upstream))
+
+    foreach ($port in $checkpoint.patches) {
+        Enter-LarpBuildStage "Apply $($port.id)"
+        $patch = Join-Path $repoRoot $port.patch
+        [void](Invoke-ReplayGit @('apply', '--index', '--whitespace=nowarn', '--', $patch))
+        if ((Invoke-ReplayGit @('write-tree')) -cne $port.tree) { throw "Unexpected tree after $($port.id)." }
+    }
+    Enter-LarpBuildStage 'Verify and record the minimal source tree'
+    if ((Invoke-ReplayGit @('write-tree')) -cne $checkpoint.source_tree) { throw 'Final tree differs from the checkpoint.' }
+    [void](Invoke-ReplayGit @(
+        '-c', 'user.name=LARP Custom Updater', '-c', 'user.email=larp-custom@localhost',
+        'commit', '--no-gpg-sign', '-m', 'Apply the LARP 1.3.0-4 retained DLSS and UI ports'
+    ))
+}
+
+$sourceCommit = Invoke-ReplayGit @('rev-parse', 'HEAD')
+Write-Host "[LARP summary context] Source commit $sourceCommit. Source tree $($checkpoint.source_tree)."
+Write-Host "Verified minimal source at $source"

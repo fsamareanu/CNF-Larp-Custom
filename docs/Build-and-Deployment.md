@@ -20,6 +20,8 @@ The preview sample leaves the DXIL translation cache at its uncapped default. Se
 
 ## How the source stack is assembled
 
+For `1.3.0-4`, use the [minimal source replay](Larp-1.3.0-4-Review.md#reproduce-the-source). It applies an explicit allowlist on the pinned upstream commit. The older updater workflow below remains available for its historical stack.
+
 Each rebuild fetches the current upstream main and selected PR heads. The generated source checkout is separate from this repository and is reconstructed rather than maintained as a permanent divergent source branch.
 
 1. Check out the latest fetched `larpcity/larp` main commit.

@@ -12,6 +12,7 @@ CNF-Larp-Custom builds a Windows NVIDIA version of [LARP](https://github.com/lar
 
 - [Build and deployment](Build-and-Deployment.md) covers build commands, live logging, snapshot reproduction, deployment, and rollback.
 - [Maintenance guide](Maintenance.md) covers the integration stack, patch inventory, validation gates, and performance discovery.
+- [1.3.0-4 source review](Larp-1.3.0-4-Review.md) lists the retained DLSS and UI changes and explains how to reproduce the source.
 - [Input backups](Input-Backup.md) explains how pinned source bundles are stored, verified, and recovered.
 - [Codex instructions](../AGENTS.md) define repository-wide rules. The [maintenance runbook](Maintenance-Runbook.md) records project-specific procedures. The [command cheat sheet](CheatSheet.md) lists shortcuts, and the [gameplay log guide](Gameplay-Analysis.md) explains how to investigate freezes and rendering issues.
 

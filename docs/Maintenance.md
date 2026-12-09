@@ -1,5 +1,7 @@
 # LARP custom migration
 
+The [1.3.0-4 checkpoint](../configuration/larp-1.3.0-4-source.json) is the active selection for that branch. The [1.3.0-4 source review](Larp-1.3.0-4-Review.md) records its retained DLSS and UI ports and the replay command. The integrations below describe earlier snapshots.
+
 The [1.3.0-3 integration review](Larp-1.3.0-3-Review.md) records the approved performance changes and refreshed PRs. The [1.3.0-2 integration review](Larp-1.3.0-2-Review.md) records the official v1.3.0 release comparison and the preceding validated source.
 
 The [updated 1.3.0-3 checkpoint](../configuration/larp-1.3.0-3-without-1874-source.json) removes both revisions of #1874 following the D3D12 compute-pipeline regression. Keep #1874 out of subsequent builds on this branch unless a fixed revision is reviewed and approved. The original patch archives and snapshots retain their original pins. The #759 pin remains `4b3ff97d`.
