@@ -3425,61 +3425,6 @@ mod tests {
         m.optimise(DEAD);
         assert!(!m.usage().native_16bit);
     }
-}
-
-#[cfg(test)]
-mod rr_tests {
-    use super::*;
-
-    #[test]
-    fn bypass_rt_temporal_resolve_replaces_history_fmad_with_current_and_drops_dead_history() {
-        let mut m = Module::default();
-        let void = m.void();
-        let i32t = m.int(32);
-        let f32t = m.float();
-        let main_ty = m.func_ty(void, vec![]);
-        let _main = m.function("main", main_ty, None, true);
-        let bin_ty = m.func_ty(f32t, vec![i32t, f32t, f32t]);
-        let ter_ty = m.func_ty(f32t, vec![i32t, f32t, f32t, f32t]);
-        let sink_ty = m.func_ty(void, vec![f32t, f32t]);
-        let bin_fn = m.function("dx.op.binary.f32", bin_ty, Some(Attr::ReadNone), false);
-        let ter_fn = m.function("dx.op.tertiary.f32", ter_ty, Some(Attr::ReadNone), false);
-        let sink_fn = m.function("dx.op.storeSample", sink_ty, Some(Attr::NoUnwind), false);
-
-        let b = m.new_block();
-        let op_fmax = m.i32(35);
-        let op_fmad = m.i32(46);
-        let c_025 = m.f32(0x3E80_0000);
-        let c_098_i = m.i32(0x3F7A_E148);
-        let raw_w = m.f32(0x3F00_0000);
-        let cur_r = m.f32(0x3F80_0000);
-        let cur_g = m.f32(0x4000_0000);
-        let hist_r = m.f32(0x4040_0000);
-        let hist_g = m.f32(0x4080_0000);
-        let cond = m.bool(true);
-
-        let fmax = m.call(b, bin_fn, vec![op_fmax, c_025, raw_w]);
-        let sel1 = m.select(b, cond, raw_w, fmax);
-        let bc1 = m.cast(b, Cast::Bitcast, sel1, i32t);
-        let sel2 = m.select(b, cond, bc1, c_098_i);
-        let weight = m.cast(b, Cast::Bitcast, sel2, f32t);
-
-        let diff_r = m.bin(b, Bin::Sub, hist_r, cur_r);
-        let diff_g = m.bin(b, Bin::Sub, hist_g, cur_g);
-        let out_r = m.call(b, ter_fn, vec![op_fmad, diff_r, weight, cur_r]);
-        let out_g = m.call(b, ter_fn, vec![op_fmad, weight, diff_g, cur_g]);
-        let _ = m.call(b, sink_fn, vec![out_r, out_g]);
-        m.blocks[b].term = Some(Term::Ret);
-
-        assert_eq!(m.cap_rt_temporal_resolve(0.0), 2);
-        m.optimise(MODULE);
-        assert_eq!(m.blocks[b].body.len(), 1);
-        let only = &m.insts[m.blocks[b].body[0] as usize];
-        match &only.op {
-            Op::Call(_, args) => assert_eq!(args, &[cur_r, cur_g]),
-            other => panic!("unexpected op: {other:?}"),
-        }
-    }
 
     #[test]
     fn simplify_cfg_preserves_dedicated_loop_exit() {
@@ -4173,6 +4118,60 @@ mod rr_tests {
             "failed select-bitcast fold must not leak first-arm f32 constant"
         );
     }
+}
+
+#[cfg(test)]
+mod rr_tests {
+    use super::*;
+
+    #[test]
+    fn bypass_rt_temporal_resolve_replaces_history_fmad_with_current_and_drops_dead_history() {
+        let mut m = Module::default();
+        let void = m.void();
+        let i32t = m.int(32);
+        let f32t = m.float();
+        let main_ty = m.func_ty(void, vec![]);
+        let _main = m.function("main", main_ty, None, true);
+        let bin_ty = m.func_ty(f32t, vec![i32t, f32t, f32t]);
+        let ter_ty = m.func_ty(f32t, vec![i32t, f32t, f32t, f32t]);
+        let sink_ty = m.func_ty(void, vec![f32t, f32t]);
+        let bin_fn = m.function("dx.op.binary.f32", bin_ty, Some(Attr::ReadNone), false);
+        let ter_fn = m.function("dx.op.tertiary.f32", ter_ty, Some(Attr::ReadNone), false);
+        let sink_fn = m.function("dx.op.storeSample", sink_ty, Some(Attr::NoUnwind), false);
+
+        let b = m.new_block();
+        let op_fmax = m.i32(35);
+        let op_fmad = m.i32(46);
+        let c_025 = m.f32(0x3E80_0000);
+        let c_098_i = m.i32(0x3F7A_E148);
+        let raw_w = m.f32(0x3F00_0000);
+        let cur_r = m.f32(0x3F80_0000);
+        let cur_g = m.f32(0x4000_0000);
+        let hist_r = m.f32(0x4040_0000);
+        let hist_g = m.f32(0x4080_0000);
+        let cond = m.bool(true);
+
+        let fmax = m.call(b, bin_fn, vec![op_fmax, c_025, raw_w]);
+        let sel1 = m.select(b, cond, raw_w, fmax);
+        let bc1 = m.cast(b, Cast::Bitcast, sel1, i32t);
+        let sel2 = m.select(b, cond, bc1, c_098_i);
+        let weight = m.cast(b, Cast::Bitcast, sel2, f32t);
+
+        let diff_r = m.bin(b, Bin::Sub, hist_r, cur_r);
+        let diff_g = m.bin(b, Bin::Sub, hist_g, cur_g);
+        let out_r = m.call(b, ter_fn, vec![op_fmad, diff_r, weight, cur_r]);
+        let out_g = m.call(b, ter_fn, vec![op_fmad, weight, diff_g, cur_g]);
+        let _ = m.call(b, sink_fn, vec![out_r, out_g]);
+        m.blocks[b].term = Some(Term::Ret);
+
+        assert_eq!(m.cap_rt_temporal_resolve(0.0), 2);
+        m.optimise(MODULE);
+        assert_eq!(m.blocks[b].body.len(), 1);
+        let only = &m.insts[m.blocks[b].body[0] as usize];
+        match &only.op {
+            Op::Call(_, args) => assert_eq!(args, &[cur_r, cur_g]),
+            other => panic!("unexpected op: {other:?}"),
+        }
     }
 
     #[test]
