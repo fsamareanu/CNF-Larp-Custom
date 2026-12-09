@@ -125,128 +125,29 @@ The updater uses adjacent compatibility files for [Ray Reconstruction](../patche
 | --- | --- | --- | --- |
 | Original 26 items | `3a4c0c7829b8d07d7fb9cdcdf45763f685686468` | `dd8a1687a310e4b65089dceebc900c87c5c613b3` | Windows optimized release compiled and deployed; executable verified stripped. |
 | 27 items including PR #205 | `16a6aa1ff575a852311550f4ecc712c8a19d0101` | `c7be1c80fe9497c44214e1aaa490794536f6a335` | PatchOnly passed; compilation not confirmed by this log. |
-| Current 31 items | Live main at rebuild | Custom updater revision `638027f` | PatchOnly subsequently passed (see latest checkpoint below); Windows build and gameplay validation pending. |
+| 31-item assembly | Live main at rebuild | Custom updater revision `638027f` | PatchOnly subsequently passed (see checkpoint below); Windows build and gameplay validation were pending at this checkpoint. |
 
 These historical checkpoints predate the 38-item replay below. PatchOnly validates source assembly.
 
 ## 5. Rebuild on Windows
 
-In Developer PowerShell for VS 2022, with Rust and Git installed:
-
-    cd D:\work\larp-updater-source-custom
-    git pull --ff-only
-    .\scripts\build\Rebuild.ps1 -Latest -AuditOnly
-    .\scripts\build\Rebuild.ps1 -Resume -AuditReview <review.json> -PatchOnly
-    .\scripts\build\Rebuild.ps1 -Resume -BuildOnly -RunTests
-
-Rebuild.ps1 clones the custom repository if absent, otherwise fast-forward pulls it, then invokes the updater. It refuses to overwrite tracked changes or a non-Git nonempty directory. A fresh build fetches upstream into `build`; a resume replays verified pinned inputs. BuildOnly compiles and tests without deployment. Use `Deploy-ValidatedBuild.ps1` for deployment and rollback.
-
-`-Resume -PatchOnly` replays the active attempt in the nested checkout. `-Latest -AuditOnly` fetches fresh refs and records a new attempt for audit before source assembly.
-
-Builds, audits, deployments and rollbacks stream into `build\logs\latest-build.log`. A retry appends to the live log and the pinned attempt's archive. Per-invocation details are in `build\logs\runs`; per-attempt archives are in `build\logs\attempts`. See the [live monitoring command](README.md#watch-the-live-build-log).
+Follow the [build workflow](Build-and-Deployment.md#quick-start) for prerequisites, the fresh-audit and pinned-resume commands, and deployment. Use the [live monitoring command](Build-and-Deployment.md#watch-the-live-build-log) to follow the consolidated build log and locate per-run and per-attempt logs.
 
 ## 6. Maintenance policy
 
-Refresh upstream and inspect the exact revision before editing. Keep owner/repository-qualified PR patch archives synchronized with reviewed PR revisions. Fetch refs/heads/main from https://github.com/larpcity/larp.git and every selected refs/pull/<number>/head for fresh attempts. Explicit resumes verify and replay the recorded inputs. Abort on fetch or unresolved merge failure. Log the exact revisions. Preserve all existing selected features unless explicitly instructed otherwise. Use the repository root layout described in the README. Commit validated changes and push to `origin/main`, verify the remote SHA and report it. Never force-push or include unrelated user changes, credentials, game files, binaries, build output or diagnostics. The build folder is ignored.
+Follow [AGENTS.md](AGENTS.md) for the authorized working branch, fresh-input audit, pinned replay, validation, and publication. Keep the archive paths and [repository layout](Build-and-Deployment.md#repository-layout) consistent, and update this inventory when selected inputs or their validation status change.
 
-The archived PR diffs describe their respective merge-base-to-head changes; for stacked PRs they can overlap. A patch archive is not evidence of a successful source integration or Windows build.
+The archived PR diffs describe their merge-base-to-head changes and can overlap for stacked PRs. An archive is provenance evidence. The integration audit and build gates verify the assembled source and its behavior.
 
-Review the fork's current main, release and relevant feature branches during maintenance and port applicable changes. The local rebuild currently fetches the selected fork PR heads and original commit objects; exhaustive automatic discovery and adaptation of newer standalone fork changes on every rebuild is still outstanding. Do not claim this is already implemented. Keep this inventory and AGENTS.md updated whenever selected features, source fidelity, omissions, or validation status materially change.
+Review the fork's main, release, and relevant feature branches for updates to selected functionality. The updater fetches selected fork PR heads and original commit objects. Detecting and adapting later standalone changes still requires source review.
 
 ## 7. Sample launcher and optional NVIDIA runtimes
 
-The [sample launch.ps1](../samples/launch.ps1) is based on the latest user-supplied launcher (2026-12-07), with approved tuning: 16 ms graphics pipeline wait budget, multi-drop disabled, colour-first enabled, and above-normal XMA decoder priority. It preserves Series X/S, Intro, game-dir.txt, options.ini, cache/data/log and existing custom settings. DLSS versus DLSS-RR and frame generation are selected in F10, not forced by the sample. It is a sample, not an automatically installed file. The updater never replaces an existing launch.ps1. Streamline uses its normal bin/streamline discovery path; the external MFG DLL path is explicit.
+Use the [Windows installation guide](Installing.md) for the preview ZIP, installer parameters, game path setup, the NVIDIA shader heap, and manual MFG installation. The [preview DLL notices](Windows-NVIDIA-Preview-DLL-Notices.md) identify the bundled runtimes, their sources, and their license notices.
 
-### Install directory layout
+The [preview launcher](../samples/launch.ps1) uses the Streamline backend. HDR, the external MFG Unlocker, and drawn-pipeline retention are off by default. The installer fetches the author's MFG DLL unless skipped, while activation is opt-in in the launcher. Select upscaling and frame generation in F10. See [runtime configuration](Runtime-Configuration.md) for tuning trade-offs.
 
-The examples below assume the existing package at D:\Games\Grand Theft Auto VI\CNF-Larp. For another installation, substitute its path. The sample belongs in the package's bin directory, not in the repository checkout.
-
-    CNF-Larp\
-      game-dir.txt
-      options.ini
-      bin\
-        larp.exe
-        launch.ps1
-        streamline\
-          sl.interposer.dll
-          sl.common.dll
-          sl.dlss_g.dll
-          sl.reflex.dll
-          sl.pcl.dll
-          nvngx_dlssg.dll
-          ... other signed production SDK files ...
-        dlss\
-          nvngx_dlss.dll
-          nvngx_dlssd.dll
-          nvngx_dlssg.dll
-        mfg\
-          MFGUnlocker.dll
-        fsr\
-          ... existing FSR runtime ...
-      cache\
-      data\
-      logs\
-
-### NVIDIA Streamline
-
-1. Close LARP. Back up existing runtime folders before replacing them. Do not delete game data, saves, settings or caches.
-2. Download the Windows x64 production SDK from [NVIDIA's official Streamline releases](https://github.com/NVIDIA-RTX/Streamline/releases). As checked on 2026-12-07, the latest release is [2.14.16 x64 SDK ZIP](https://github.com/NVIDIA-RTX/Streamline/releases/download/v2.14.16/streamline-sdk-v2.14.16.zip). Do not use aarch64, arm64ec, development/debug builds or source-only ZIPs. This version is a verified download choice, not a certified LARP runtime compatibility baseline; retain a known-working version if already installed.
-3. Extract the ZIP to a temporary directory. Use the signed production DLLs under bin/x64 in the extracted SDK. Copy the six required files shown above from that same release into CNF-Larp/bin/streamline; retain applicable license notices. Keep companion production DLLs together if required by the selected runtime. Do not mix sl.* DLL versions. Do not install these DLLs in System32.
-4. For DLSS Super Resolution and RR, keep NVIDIA's signed nvngx_dlss.dll and nvngx_dlssd.dll in bin/dlss; for consistent frame generation keep nvngx_dlssg.dll there too. These can be taken from the SDK's production binaries where provided, or the official [NVIDIA DLSS SDK releases](https://github.com/NVIDIA/DLSS/releases). Do not overwrite a known-working model set without backing it up. Use the same compatible DLSS-G model in both folders to avoid loading different versions through different backends.
-5. Check the downloaded NVIDIA DLL signatures in PowerShell before using them. LARP also verifies the Streamline interposer by default; do not set LARP_STREAMLINE_VERIFY=0 to bypass a failure. See NVIDIA's [programming guide](https://github.com/NVIDIA-RTX/Streamline/blob/main/docs/ProgrammingGuide.md).
-
-Example after extracting the SDK (adjust the extracted path):
-
-    $root = 'D:\Games\Grand Theft Auto VI\CNF-Larp'
-    $sdk = 'D:\Downloads\streamline-sdk-v2.14.16\bin\x64'
-    $sl = Join-Path $root 'bin\streamline'
-    $required = @('sl.interposer.dll','sl.common.dll','sl.dlss_g.dll','sl.reflex.dll','sl.pcl.dll','nvngx_dlssg.dll')
-    foreach ($name in $required) {
-        $file = Join-Path $sdk $name
-        if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing $file" }
-        $signature = Get-AuthenticodeSignature -FilePath $file
-        if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'NVIDIA') {
-            throw "Unexpected signature: $file"
-        }
-    }
-    New-Item -ItemType Directory -Path $sl -Force | Out-Null
-    foreach ($name in $required) {
-        Copy-Item -LiteralPath (Join-Path $sdk $name) -Destination $sl
-    }
-
-### External MFG Unlocker
-
-1. Download the external DLL only from [dashdogy/MFG-Unlocker releases](https://github.com/dashdogy/MFG-Unlocker/releases). As checked on 2026-12-07, [v1.7.3 ZIP](https://github.com/dashdogy/MFG-Unlocker/releases/download/v1.7.3/MFGUnlocker-v1.7.3.zip) is latest; the publisher provides [SHA256SUMS.txt](https://github.com/dashdogy/MFG-Unlocker/releases/download/v1.7.3/SHA256SUMS.txt) for the archive and DLL. Check SHA-256 against those values before loading. This is third-party code, not an NVIDIA DLL.
-2. Extract MFGUnlocker.dll and copy it to CNF-Larp/bin/mfg/MFGUnlocker.dll. LARP explicitly loads this file, so do not rename it to winmm.dll, install an additional proxy next to larp.exe, or place it beside the title's executable. Use only one external copy. The generic mod installation guide describes proxy loading for other games; this LARP integration uses its explicit DLL path.
-3. Enable DLSS frame generation in the game settings. The sample sets LARP_FG_BACKEND=streamline and LARP_MFG_UNLOCKER=1 with LARP_MFG_UNLOCKER_DLL pointing to the external DLL. Backspace opens the external mod menu when it is loaded. Available multipliers depend on GPU, driver and runtime; they are not guaranteed by the sample. RTX 40/50 support and the optional built-in unlocker are described in upstream PR #1558 environment documentation. On RTX 20/30, external NGX detours may interfere with DLSS upscaling; check logs.
-4. If using the built-in unlocker instead, omit the external DLL path and ensure no external auto-discovery copy is present. To disable MFG entirely, remove both the enable variable and explicit DLL path; setting the path alone can enable loading. For troubleshooting, test native NGX without the external mod before changing multiple components at once.
-
-Example after downloading and checking the publisher's checksum (adjust the extracted path):
-
-    $root = 'D:\Games\Grand Theft Auto VI\CNF-Larp'
-    $source = 'D:\Downloads\MFGUnlocker-v1.7.3\MFGUnlocker.dll'
-    Get-FileHash -LiteralPath $source -Algorithm SHA256
-    # Compare to the publisher's SHA256SUMS.txt before copying.
-    $dest = Join-Path $root 'bin\mfg'
-    New-Item -ItemType Directory -Path $dest -Force | Out-Null
-    Copy-Item -LiteralPath $source -Destination (Join-Path $dest 'MFGUnlocker.dll')
-
-### Use the sample
-
-Review the script first. To preserve your working launch.ps1, copy the sample under a different name:
-
-    $root = 'D:\Games\Grand Theft Auto VI\CNF-Larp'
-    Copy-Item -LiteralPath '.\samples\launch.ps1' -Destination (Join-Path $root 'bin\launch-sample.ps1')
-    & (Join-Path $root 'bin\launch-sample.ps1')
-
-The script intentionally clears inherited LARP_* environment variables, so put any desired overrides inside your installed launcher after that reset. It enables HDR and uses the existing game-dir.txt and options.ini. The sample does not force DLSS-RR or frame generation. The approved settings are LARP_PIPELINE_WAIT_MS=16, LARP_PIPELINE_WAIT_MULTI_DROP=0, LARP_COLOUR_FIRST=1 and LARP_XMA_PRIORITY=1. Review settings for your own GPU.
-
-Check logs/play.log for the selected Streamline backend, plugin initialization, MFG DLL load and RR availability. Check the external MFG log/menu if it fails. A successful LARP build alone does not validate any downloaded runtime DLL combination. Preserve your existing working DLLs and record versions/checksums when testing upgrades. No third-party binaries or user game data are stored in this repository.
-
-### Optional performance A/B test (2026-12-07)
-
-The sample's approved pipeline/audio settings are applied after clearing inherited LARP variables. The supplied [sample options.ini](../samples/options.ini) sets frame_rate = 30 and stream_budget = default. Copy it to the installed package root (beside game-dir.txt), not bin/, after backing up any existing options.ini. Choose 2x frame generation separately in F10; the sample INI does not control frame generation. Neither sample file is deployed automatically. Keep DLSS or DLSS-RR selectable in F10. The optional NVIDIA profile command `larp.exe nv-profile --mb 2048` is a separate administrative action, not executed by the launcher; check `nv-profile --help` before using it. On a 32 GiB system with sufficient SSD space, a separate page-file experiment of 32768 MiB initial / 65536 MiB maximum can increase commit headroom; it does not increase physical RAM. Do not install Blackwell-only shader sidecars on Ada merely because a tuning guide recommends them. These settings are test candidates, not benchmark-proven defaults for every system.
-
+Deployment preserves the installed launcher and options. To try the sample on an existing installation, follow the [launcher instructions](Build-and-Deployment.md#launcher-and-configuration). Keep a working copy of your runtime DLLs before experimenting. Use the signed production files from one [NVIDIA Streamline release](https://github.com/NVIDIA-RTX/Streamline/releases) and keep the DLSS-G model consistent between `bin/dlss/` and `bin/streamline/`. Check `logs/play.log` for backend, plugin, and RR diagnostics.
 
 ### 2026-12-07 full-stack PatchOnly checkpoint
 
@@ -274,7 +175,7 @@ On upstream f541e3ec0c7743353ec2cda882b547605320f181 each isolated Windows GPU s
 
 All 38 items passed Windows PatchOnly for attempt `20261207-081703-479`, upstream `018661f509a2e36ab9c48fa058a5b6f511e5bbcd`, and updater `34484cbea6173ee1729dfed74bae4db86facdd86`. The result was `1488bf67c48d8c910addb992c5a4d9247f5a05f0` with tree `2d1df037d831e2828811b3e3d5c6e024559ae942`. The full source diff passed `git diff --check`. Compilation, regression tests, deployment and gameplay remain outstanding for this checkpoint.
 
-The combined rebuild entry point can run installed offline precompile after deployment. Its log is `logs/precompile.log` under the installation root. `-SkipPrecompile` opts out and `-PrecompileJobs N` sets the worker count (1–64). Standalone deployment and rollback leave the caches alone. Offline compilation uses standard environment paths and honors an explicit shell `LARP_PIPELINE_CACHE_DIR`. Precompile status is separate from deployment status.
+The combined rebuild can precompile after deployment and logs it separately to `logs/precompile.log` under the installation root. Offline compilation honors an explicit shell `LARP_PIPELINE_CACHE_DIR`. See the [build options](Build-and-Deployment.md#custom-paths-and-options) for precompile controls.
 
 The table records historical batch inputs. The December 8 approval above controls the omission of #1413 and #1959 in the current stack.
 
@@ -353,7 +254,7 @@ A fresh rebuild writes the recorded summary and pending recommendations to the c
 
 ## Upstream integration audit
 
-After performance discovery, run `Rebuild.ps1 -Latest -AuditOnly` for a fresh attempt on the approved stack. It pins upstream main and selected heads, records GitHub PR state and merge identifiers, checks ancestry, rebase and squash/patch-ID equivalence, and records changed paths, upstream path history and dependencies. The local report is `build/target/larp-integration-audits/<attempt-id>.json`. The historical 38-item inventory remains the provenance and review baseline.
+After performance discovery, use the [fresh-audit command](Build-and-Deployment.md#quick-start). The audit pins upstream main and selected heads, records PR state and merge identifiers, and checks ancestry, rebase and squash/patch-ID equivalence, changed paths, upstream history, and dependencies. The report is `build/target/larp-integration-audits/<attempt-id>.json`. The historical 38-item inventory remains the provenance and review baseline.
 
 For every report row, inspect the actual upstream implementation and tests in the pinned tree. Include configuration defaults and switches, custom behavior, and dependencies. Check independently implemented features and look for reversions. Supply a JSON review containing `schema_version: 1`, the matching `attempt_id` and `upstream` SHA, and an `integrations` array. Each row supplies the audit's `id` and `head`, one `classification`, and an `evidence` object with `implementation`, `configuration`, `dependencies` and `regression_tests` strings citing the reviewed evidence.
 
@@ -364,7 +265,7 @@ For every report row, inspect the actual upstream implementation and tests in th
 | `PARTIALLY_UPSTREAMED` | Supply the same source and test evidence plus a checked-in `patches/.../compat-<stem>/compat-<stem>.patch` path relative to the repository root and `port_sha256`. Apply only the missing behavior. |
 | `REVERTED`, `REVIEW_REQUIRED` | Stop until the missing behavior has a reviewed integration or complete parity is established. |
 
-Resume with `Rebuild.ps1 -Resume -AuditReview <review.json> -PatchOnly`, then `Rebuild.ps1 -Resume -BuildOnly -RunTests`. The resumed build verifies the same inputs, applies the recorded actions and checks the required regression names against passing test output before publication. Preserve original patch archives and edit the documented inventory and reviewed resolver rules together with any retirement. Schema-2 manifests record effective decisions and their evidence. Historical pinned attempts without an audit remain reproducible and are identified as historical in the manifest.
+Use the [assemble and build commands](Build-and-Deployment.md#quick-start) to resume the same audited inputs. The updater applies the recorded decisions and checks the required regression names against passing test output before publication. Preserve original archives and update the inventory and resolver rules with any retirement. Schema-2 manifests record effective decisions and evidence. Earlier pinned attempts remain reproducible and are marked historical.
 
 ## Build summaries
 
@@ -380,7 +281,7 @@ Each logged run also gets `build/logs/runs/<run-id>-build-summary.txt` alongside
 
 The standalone deployer installed snapshot `20261207-113004-808-da077bd4f00d` on 2026-12-07. The executable SHA-256 was `36E4CFCEC46CA27AE87B6AD9E7911E0FD5EE62CBB9AE5EC38AC41BD499DBB0F6`. All 249 installed shader hashes matched the published manifest. The executable and shaders in `backups/20261207-153512-112-deploy-da077bd4f00d` matched the previous deployment manifest, and the backup contains the rollback receipt. The launcher and options retained their original checksums. Standalone deployment left caches alone, and the game was left closed.
 
-`Deploy-ValidatedBuild.ps1` selects the newest validated published manifest and verifies local artifacts against it. Use `-SnapshotId` for a particular build. Schema-1 manifests remain supported when workspace tests were recorded and the compiled artifacts still match. New snapshots retain a local artifact copy under `build/target/larp-snapshots/<snapshot-id>/artifacts`. The entry point reads published refs and never contacts upstream source repositories. It logs verification, deployment and rollback into the consolidated log and applicable attempt archive. `-Rollback` verifies and restores the previous runtime from the latest deployment receipt.
+The [deployment and rollback procedure](Build-and-Deployment.md#deployment-and-recovery) uses published manifests and verifies matching local artifacts. Schema-1 manifests remain supported when workspace tests were recorded and the compiled artifacts match. New snapshots retain an artifact copy under `build/target/larp-snapshots/<snapshot-id>/artifacts`. Verification, deployment and rollback are recorded in the consolidated log and applicable attempt archive.
 
 BuildOnly runs the locked workspace tests and 15 supplemental D3D12/DXC invocations, including the cross-queue regression with default and synchronous submission. They use isolated caches under `build/target/larp-validation` and their detailed logs remain there. The manifest records counts, warnings, exit codes and durations. A registered test failure or zero-test run blocks publication.
 
@@ -390,7 +291,7 @@ Every fresh build and integration change requires a source audit of launcher var
 
 ## Resolver maintainability
 
-The updater runs `resolver/Test-ConflictHandlers.ps1` before integrating and records the results in the centralized build log. Reusable handlers validate conflict boundaries, reviewed stage-2 evolution, additive Rust module declarations and independent test boundaries. The module resolver compares the actual staged three-way conflict and requires a whitespace-only or empty base region before retaining both additions. It rejects changed visibility, shared attributes and duplicate declarations. The independent test handler preserves the merged context and requires each caller's reviewed bodies and behavioral guards. It is used by the #1534 and #1966 resolvers.
+The updater runs [resolver fixtures](../scripts/tests/Test-ConflictHandlers.ps1) before integrating and records the results in the centralized build log. Reusable handlers validate conflict boundaries, reviewed stage-2 evolution, additive Rust module declarations and independent test boundaries. The module resolver compares the actual staged three-way conflict and requires a whitespace-only or empty base region before retaining both additions. It rejects changed visibility, shared attributes and duplicate declarations. The independent test handler preserves the merged context and requires each caller's reviewed bodies and behavioral guards. It is used by the #1534 and #1966 resolvers.
 
 Existing reviewed exact resolutions remain available. Context fallbacks verify base and incoming identities or compare reproduced conflict bodies, then check the requested transformation and staged result. Git rerere can cache textual resolutions, but an automatic replay cannot establish GPU or Rust semantics. The updater disables implicit rerere during integration and uses checked, versioned rules. API changes, partially upstreamed features and other patterns beyond the current handlers follow the maintainability review in [AGENTS.md](AGENTS.md#upstream-resilient-integration-policy).
 
@@ -453,7 +354,7 @@ See [Frozen-Patch-Repair-Notes.md](Frozen-Patch-Repair-Notes.md) for the supplie
 The existing selected HDR encoder port was rechecked on the supplied frozen source with the #1013 overlay and HDR paper-white predecessor sections applied. All three functional hunks pass full-context application; the original regression uses `rgba: None`. Frozen replay adds two focused Rust regressions from `patches/RicerBoy/DropItLikeItsHot/compat-PR205/compat-PR205-tests.rs` and requires strict context. See [repair notes](Frozen-Patch-Repair-Notes.md). The alpha-blended painted HUD uses a separate path. Full native validation pending.
 
 ## Approved DILIH #209 and runtime profile
-Retain #197's existing targeted mip normalization and #205's HDR encoder port. Apply [#209](https://github.com/RicerBoy/DropItLikeItsHot/pull/209) accepted commit `7aebac1c7f7fbd4c235d8017f19ff39de4b8dbf4` as the [frozen-context weather port](../patches/RicerBoy/DropItLikeItsHot/compat-PR209/compat-PR209.patch), with original archive [here](../patches/RicerBoy/DropItLikeItsHot/PR209.patch). Default-on for the exact supported title; `LARP_WEATHER_FIX=0` opts out. The accepted fork commit is added to the frozen extra input list by explicit approval, all other source pins unchanged. Sample launcher enables the new opt-in controls and panel settings; see [Runtime-Configuration.md](Runtime-Configuration.md). Source-context checks passed; native replay, Rust tests and mission/save validation pending.
+Retain #197's existing targeted mip normalization and #205's HDR encoder port. Apply [#209](https://github.com/RicerBoy/DropItLikeItsHot/pull/209) accepted commit `7aebac1c7f7fbd4c235d8017f19ff39de4b8dbf4` as the [frozen-context weather port](../patches/RicerBoy/DropItLikeItsHot/compat-PR209/compat-PR209.patch). The [original patch](../patches/RicerBoy/DropItLikeItsHot/PR209.patch) defaults on for the exact supported title. Set `LARP_WEATHER_FIX=0` to opt out. The accepted fork commit was added to the frozen extra input list with the other pins unchanged. Source-context checks passed at this checkpoint. See [runtime configuration](Runtime-Configuration.md) for tuning history and the [installation guide](Installing.md) for preview defaults.
 
 ### DLSS Neural Rendering installation (RTX 4090)
 

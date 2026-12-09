@@ -1,0 +1,177 @@
+# Install the CNF-Larp-Custom Windows NVIDIA preview
+
+**You must compile `larp.exe` from source.** The preview ZIP contains the launcher scripts, Windows NVIDIA runtime DLLs, and replacement shaders. Use your own compatible game installation with `game_scarlett_master.exe`. The archive and the [pinned integrated source snapshot](https://github.com/fsamareanu/CNF-Larp-Custom/tree/snapshots/source/20261209-070501-404-b5102f7f0cac) belong together.
+
+[Preview release](https://github.com/fsamareanu/CNF-Larp-Custom/releases/tag/v1.3.0-1) · [PowerShell installer](https://github.com/fsamareanu/CNF-Larp-Custom/releases/download/v1.3.0-1/Install-CnfLarp.ps1) · [Preview ZIP](https://github.com/fsamareanu/CNF-Larp-Custom/releases/download/v1.3.0-1/CNF-Larp-Windows-NVIDIA-preview.zip) · [SHA-256 checksums](https://github.com/fsamareanu/CNF-Larp-Custom/releases/download/v1.3.0-1/SHA256SUMS.txt) · [DLL notices](Windows-NVIDIA-Preview-DLL-Notices.md)
+
+## Automatic installation
+
+Download the installer and compare its SHA-256 with the entry in `SHA256SUMS.txt`. Review the script before running it in 64-bit Windows PowerShell. If Windows blocks the reviewed download, unblock that file first.
+
+```powershell
+Get-FileHash -LiteralPath .\Install-CnfLarp.ps1 -Algorithm SHA256
+# After verifying the hash and reviewing the script:
+Unblock-File -LiteralPath .\Install-CnfLarp.ps1
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\Install-CnfLarp.ps1
+```
+
+The installer installs missing prerequisites, verifies the package, builds `larp.exe`, and configures the game path. It leaves you at the command prompt after setup.
+
+### Installer parameters
+
+| Parameter | Behavior | If omitted |
+| --- | --- | --- |
+| `-InstallDir <path>` | Installs into a new folder. The installer refuses to overwrite an existing folder. | Prompts with `%LOCALAPPDATA%\CNF-Larp` as the default. |
+| `-SourceDir <path>` | Uses a new source directory or reuses a clean checkout of the exact pinned snapshot. | Prompts with `%LOCALAPPDATA%\CNF-Larp-source-<snapshot>` as the default. |
+| `-GameDir <path>` | Uses the existing game folder containing `game_scarlett_master.exe`. | Prompts for the folder with no default. |
+| `-PackagePath <zip>` | Uses a local preview ZIP and verifies its published SHA-256. | Downloads and verifies the ZIP from the preview release. |
+| `-SkipMfgUnlocker` | Skips both the DLL download and the prompt. | Prompts to download the verified DLL. Enter accepts the download, and `n` skips it. The launcher leaves the unlocker disabled either way. |
+| `-SkipNvidiaProfile` | Skips both the NVIDIA profile prompt and the administrator operation. | Prompts to set a 2048 MiB shader heap and verify it. Enter requests administrator approval, and `n` skips the change. |
+
+Use a downloaded ZIP and skip both optional steps. Supply paths appropriate for your machine.
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\Install-CnfLarp.ps1 `
+    -InstallDir 'D:\CNF-Larp' `
+    -SourceDir 'D:\Build\CNF-Larp-source' `
+    -GameDir 'D:\Games\GTA6\game' `
+    -PackagePath 'D:\Downloads\CNF-Larp-Windows-NVIDIA-preview.zip' `
+    -SkipMfgUnlocker -SkipNvidiaProfile
+```
+
+To view the same parameters from PowerShell, run `Get-Help .\Install-CnfLarp.ps1 -Detailed`.
+
+## Manual installation
+
+## 1. Download and unpack the package
+
+Open PowerShell. Set `$destination` to a new, writable folder anywhere you want to keep the package. The ZIP contains a top-level `full-package` folder. That inner folder is the installation path to use throughout this guide.
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$destination = Join-Path $env:LOCALAPPDATA 'CNF-Larp' # Change to any writable destination.
+$zip = Join-Path $env:TEMP 'CNF-Larp-Windows-NVIDIA-preview.zip'
+$url = 'https://github.com/fsamareanu/CNF-Larp-Custom/releases/download/v1.3.0-1/CNF-Larp-Windows-NVIDIA-preview.zip'
+
+if (Test-Path -LiteralPath $destination) { throw 'Choose a new destination folder.' }
+curl.exe --fail --location --output $zip $url
+if ($LASTEXITCODE -ne 0) { throw 'Preview ZIP download failed.' }
+if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne
+    '682D7434E6EB42A676BAA2ED8E4D2AAF0CE8C3B8431D131D579BDD5E28E6B937') {
+    throw 'The package SHA-256 did not match.'
+}
+Expand-Archive -LiteralPath $zip -DestinationPath $destination
+$install = Join-Path $destination 'full-package'
+```
+
+The extracted folder contains `configure.cmd`, `series-x.cmd`, `series-s.cmd`, `options.ini`, and `bin\`. Leave the layout intact.
+
+## 2. Install the build prerequisites
+
+On Windows x64, use [Windows Package Manager](https://learn.microsoft.com/en-us/windows/package-manager/winget/) to download and install Git, Rustup, and Visual Studio 2022 Build Tools with C++ and the Windows 11 SDK. Run this block once on a fresh machine. If Visual Studio is already installed, confirm its installer has **Desktop development with C++** and **Windows 11 SDK (10.0.26100.0)** selected. The SDK includes the DirectX Shader Compiler (`dxc.exe`). [Visual Studio installer options](https://learn.microsoft.com/en-us/visualstudio/install/use-command-line-parameters-to-install-visual-studio) · [Microsoft DXC](https://github.com/microsoft/DirectXShaderCompiler)
+
+```powershell
+winget install --exact --id Git.Git --source winget --accept-package-agreements --accept-source-agreements
+winget install --exact --id Rustlang.Rustup --source winget --accept-package-agreements --accept-source-agreements
+$vsOptions = '--wait --passive --norestart --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended --add Microsoft.VisualStudio.Component.Windows11SDK.26100'
+winget install --exact --id Microsoft.VisualStudio.2022.BuildTools --source winget --override $vsOptions --accept-package-agreements --accept-source-agreements
+```
+
+Allow the installer to elevate if prompted. After installation, open a new PowerShell window to pick up the updated PATH. If you already unpacked the ZIP, set `$install` to the same path in the new window and continue. You can also install these prerequisites before downloading the ZIP.
+
+## 3. Build the matching executable from source
+
+Run this in PowerShell. It loads the x64 C++ toolchain, selects the Rust version recorded in the [build snapshot](https://github.com/fsamareanu/CNF-Larp-Custom/tree/snapshots/build/20261209-070501-404-b5102f7f0cac), verifies the source commit and tree, and compiles the Windows release executable. Cargo downloads the dependencies from the checked-in lockfile on the first build. [Visual Studio Developer PowerShell](https://learn.microsoft.com/en-us/visualstudio/ide/reference/command-prompt-powershell)
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$install = Join-Path $env:LOCALAPPDATA 'CNF-Larp\full-package' # Use the inner folder from section 1.
+if (!(Test-Path -LiteralPath (Join-Path $install 'bin\launch.ps1') -PathType Leaf)) {
+    throw 'Point $install at the extracted package folder.'
+}
+
+$vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+$vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+if ($LASTEXITCODE -ne 0 -or !$vs) { throw 'Install the Visual Studio C++ build tools first.' }
+& (Join-Path $vs 'Common7\Tools\Launch-VsDevShell.ps1') -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+Get-Command cl.exe, link.exe, git.exe, rustup.exe -ErrorAction Stop | Out-Null
+
+$env:DXC = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin\10.0.26100.0\x64\dxc.exe'
+if (!(Test-Path -LiteralPath $env:DXC -PathType Leaf)) { throw 'Install Windows SDK 10.0.26100.0 or point DXC at your x64 dxc.exe.' }
+$toolchain = '1.98.1-x86_64-pc-windows-msvc'
+rustup toolchain install $toolchain --profile minimal
+if ($LASTEXITCODE -ne 0) { throw 'Rust toolchain installation failed.' }
+
+$snapshot = '20261209-070501-404-b5102f7f0cac'
+$sourceCommit = 'b5102f7f0cacf4db9e689946b5f32a279bc14c06'
+$sourceTree = 'fcdefc43bf2c8c8965e45fd76667889e360f23c0'
+$src = Join-Path $env:LOCALAPPDATA "CNF-Larp-source-$snapshot" # Choose a new source folder if rerunning.
+git clone --config core.autocrlf=false --single-branch --branch "snapshots/source/$snapshot" https://github.com/fsamareanu/CNF-Larp-Custom.git $src
+if ($LASTEXITCODE -ne 0) { throw 'Source checkout failed.' }
+if ((git -C $src rev-parse HEAD) -ne $sourceCommit -or
+    (git -C $src rev-parse 'HEAD^{tree}') -ne $sourceTree) {
+    throw 'The source checkout did not match the package snapshot.'
+}
+if ((Get-FileHash -LiteralPath (Join-Path $src 'Cargo.lock') -Algorithm SHA256).Hash -ne
+    '198DA7688F8E33B8CFBA4FC8DA367D0803025B151CB5588F9F1744B7C86B99DC') {
+    throw 'Cargo.lock did not match the build snapshot.'
+}
+
+Push-Location $src
+try {
+    $cargoArgs = @(
+        "+$toolchain", 'rustc', '--locked', '--release', '--no-default-features',
+        '--config', 'profile.release.opt-level=3',
+        '--config', 'profile.release.debug=0',
+        '--config', 'profile.release.debug-assertions=false',
+        '--config', 'profile.release.strip=true',
+        '-p', 'larp', '--bin', 'larp', '--target', 'x86_64-pc-windows-msvc',
+        '--target-dir', (Join-Path $src 'target'), '--', '-C', 'link-arg=/DEBUG:NONE'
+    )
+    & cargo @cargoArgs
+    if ($LASTEXITCODE -ne 0) { throw 'LARP compilation failed.' }
+} finally {
+    Pop-Location
+}
+
+$built = Join-Path $src 'target\x86_64-pc-windows-msvc\release\larp.exe'
+Copy-Item -LiteralPath $built -Destination (Join-Path $install 'bin\larp.exe')
+Get-FileHash -LiteralPath (Join-Path $install 'bin\larp.exe') -Algorithm SHA256
+```
+
+Keep the archive's replacement shaders in `bin\shader-replace`. The executable hash above records your local build. It can vary with the native toolchain and executable post-processing. For the full reproduction and verification workflow, see [the snapshot instructions](Build-and-Deployment.md#reproducing-a-successful-build).
+
+## 4. Configure the game path
+
+Run `configure.cmd` from the extracted package. When prompted, enter the folder containing `game_scarlett_master.exe`. The script writes `game-dir.txt` beside `configure.cmd`.
+
+```powershell
+& (Join-Path $install 'configure.cmd')
+```
+
+## 5. Set and verify the NVIDIA shader heap
+
+Open a **separate PowerShell window as Administrator**. Set `$install` to the exact same extracted folder. Run the executable there so the driver profile targets the copy you will launch. The second command reads back the setting and should report `2048 MiB`. [Upstream setup and quick start](https://github.com/larpcity/larp/blob/main/docs/setup-and-quickstart.md)
+
+```powershell
+$install = Join-Path $env:LOCALAPPDATA 'CNF-Larp\full-package' # Use the inner folder from section 1.
+$larpExe = Join-Path $install 'bin\larp.exe'
+& $larpExe nv-profile --mb 2048
+if ($LASTEXITCODE -ne 0) { throw 'NVIDIA profile update failed.' }
+& $larpExe nv-profile
+```
+
+Close the administrator window. Start the Series X or Series S profile from ordinary PowerShell, or double-click the corresponding launcher. Wait for the initial shader and pipeline preparation to finish before playing. [Upstream first-launch guidance](https://github.com/larpcity/larp/blob/main/docs/setup-and-quickstart.md)
+
+```powershell
+& (Join-Path $install 'series-x.cmd')
+# Use series-s.cmd instead for the Series S profile.
+```
+
+## Optional HDR, MFG and pipeline retention
+
+The preview starts with HDR, the external MFG Unlocker, and drawn-pipeline retention disabled. Enable them individually in `bin\launch.ps1`.
+
+- **HDR.** Uncomment `$env:LARP_HDR = '1'` on a compatible display. If you override the paper-white or peak-nit values, use your display's calibration.
+- **MFG Unlocker.** Change `$enableMfgUnlocker` to `$true` after the installer has downloaded the DLL. If you skipped the download or installed manually, download [dashdogy's v1.7.3 ZIP](https://github.com/dashdogy/MFG-Unlocker/releases/tag/v1.7.3). Verify the archive SHA-256 is `004A22747FD00AA0EA906B5D9A6F2F7EF35578631B7F3849DA73CBA811CD1222` and the extracted DLL SHA-256 is `AE31D1D40AD47C017E7A61C94B40EE828475EBC544BF4A84711C70B7FA46DB7C`. Put `MFGUnlocker.dll` in `bin\mfg\` and enable it in the launcher. Frame generation itself is selected in F10. [Author notices](https://github.com/dashdogy/MFG-Unlocker/blob/v1.7.3/NOTICE.md)
+- **Drawn-pipeline retention.** Set `LARP_KEEP_DRAWN_PIPELINES` to `1` to retain previously drawn pipelines. Keep `0` if memory is tight. Retention can shift pipeline creation into startup and increase resident memory.
