@@ -2,6 +2,10 @@
 
 The frozen candidate manifest pins the upstream main, every selected upstream and fork PR head, standalone fork commits and the #433 source commit. The checked-in patch index maps every selected integration (including adapted RR and wheelchair) to a source archive and identifies every reference/port patch by its Git blob ID. These files are source diffs, not complete Git objects. They are preserved even when the integration uses an original native merge. The existing adapted ports, #209 and #3096 directly consume local archives.
 
+## Where bundles are stored
+
+The updater creates and verifies a self-contained Git bundle for each exact set of pinned refs and commits. Local bundles live in the repository's ignored `backups/` directory. Published bundles live under `backups/` on the independent `archive/frozen-inputs` branch. Recovery also checks the older bundle paths on that branch.
+
 ## Automatic behavior
 
 1. A fresh attempt without `-FrozenInputs` fetches live heads normally. An explicit `-FrozenInputs` replay restores the exact revisions in that manifest. If live metadata describes a different PR head, the audit checks the indexed archive and local pinned object and records the evidence source.
@@ -13,7 +17,9 @@ The frozen candidate manifest pins the upstream main, every selected upstream an
 
 ## Permanent repository archive
 
-The workflow Archive frozen LARP Git inputs (.github/workflows/archive-frozen-inputs.yml) runs on relevant changes to main and the December 8 review branch, and can be dispatched manually from the default branch once merged. It executes only Git operations and the checked-in backup helper, not upstream code. It publishes verified bundles to the independent archive/frozen-inputs branch in this custom repository, not to the original remotes. Each bundle's filename is a SHA-256 fingerprint of the exact ref map. Existing bundles are retained. Publication splits every bundle into at most 64 MiB binary chunks under <bundle-name>.parts, with an ordered manifest of sizes and SHA-256 hashes for each part and the entire bundle. Recovery verifies all chunks and the reconstructed bundle before importing its exact Git objects. Legacy single-file bundles remain supported. The workflow tests corruption and missing-part rejection, verifies the reconstructed bundle before pushing, and reads back the published archive for independent verification.
+The [Archive frozen LARP Git inputs workflow](../.github/workflows/archive-frozen-inputs.yml) runs on matching pushes and supports manual dispatch. It publishes verified bundles to this repository's `archive/frozen-inputs` branch. Each bundle's filename is a SHA-256 fingerprint of the exact ref map. Existing bundles are retained.
+
+Publication uses ordered binary parts of at most 64 MiB under `<bundle-name>.parts/`. The `manifest.json` records the sizes and SHA-256 hashes of every part and the reconstructed bundle. Recovery verifies the hashes, refs, and Git objects before importing them. Legacy single-file bundles remain supported. The workflow checks corruption and missing-part rejection and reads back the published archive for verification.
 
 On Windows, create a verified local copy independently:
 

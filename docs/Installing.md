@@ -1,18 +1,45 @@
-# Install CNF-Larp-Custom on Windows
+# Install the CNF-Larp-Custom Windows NVIDIA preview
 
-**You must compile `larp.exe` from source.** [`full-package.zip`](https://github.com/fsamareanu/CNF-Larp-Custom/blob/8274d0f46621587ac7d359a85be0a25d771264f1/samples/extra/full-package.zip) contains the launcher scripts, Windows NVIDIA runtime DLLs, and replacement shaders. Use your own compatible game installation with `game_scarlett_master.exe`. The archive and the [pinned integrated source snapshot](https://github.com/fsamareanu/CNF-Larp-Custom/tree/snapshots/source/20261209-070501-404-b5102f7f0cac) belong together.
+**You must compile `larp.exe` from source.** The preview ZIP contains the launcher scripts, Windows NVIDIA runtime DLLs, and replacement shaders. Use your own compatible game installation with `game_scarlett_master.exe`. The archive and the [pinned integrated source snapshot](https://github.com/fsamareanu/CNF-Larp-Custom/tree/snapshots/source/20261209-070501-404-b5102f7f0cac) belong together.
+
+[Preview release](https://github.com/fsamareanu/CNF-Larp-Custom/releases/tag/v1.3.0-1-windows-nvidia-preview) · [PowerShell installer](https://github.com/fsamareanu/CNF-Larp-Custom/releases/download/v1.3.0-1-windows-nvidia-preview/Install-CnfLarp.ps1) · [Preview ZIP](https://github.com/fsamareanu/CNF-Larp-Custom/releases/download/v1.3.0-1-windows-nvidia-preview/CNF-Larp-Windows-NVIDIA-preview.zip) · [SHA-256 checksums](https://github.com/fsamareanu/CNF-Larp-Custom/releases/download/v1.3.0-1-windows-nvidia-preview/SHA256SUMS.txt) · [DLL notices](Windows-NVIDIA-Preview-DLL-Notices.md)
 
 ## Automatic installation
 
-From the repository checkout, run the [interactive installer](../scripts/install/Install-CnfLarp.ps1) in 64-bit Windows PowerShell.
+Download the installer and compare its SHA-256 with the entry in `SHA256SUMS.txt`. Review the script before running it in 64-bit Windows PowerShell. If Windows blocks the reviewed download, unblock that file first.
 
 ```powershell
-powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\install\Install-CnfLarp.ps1
+Get-FileHash -LiteralPath .\Install-CnfLarp.ps1 -Algorithm SHA256
+# After verifying the hash and reviewing the script:
+Unblock-File -LiteralPath .\Install-CnfLarp.ps1
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\Install-CnfLarp.ps1
 ```
 
-The installer asks where to put the package (default `%LOCALAPPDATA%\CNF-Larp`), where to keep the pinned source checkout (default `%LOCALAPPDATA%\CNF-Larp-source-<snapshot>`), and which existing folder contains `game_scarlett_master.exe`. It installs missing prerequisites, verifies the package, builds `larp.exe`, and configures the game path. When prompted, accept the NVIDIA shader-heap step to apply it with administrator privileges, or skip it with `-SkipNvidiaProfile`. The installer leaves you at the command prompt after setup.
+The installer installs missing prerequisites, verifies the package, builds `larp.exe`, and configures the game path. It leaves you at the command prompt after setup.
 
-You can also download the installer by itself from [GitHub](https://github.com/fsamareanu/CNF-Larp-Custom/blob/1.3.0-1/scripts/install/Install-CnfLarp.ps1), review it, and run it from the download folder. If Windows blocks the reviewed download, run `Unblock-File -LiteralPath .\Install-CnfLarp.ps1` first.
+### Installer parameters
+
+| Parameter | Behavior | If omitted |
+| --- | --- | --- |
+| `-InstallDir <path>` | Installs into a new folder. The installer refuses to overwrite an existing folder. | Prompts with `%LOCALAPPDATA%\CNF-Larp` as the default. |
+| `-SourceDir <path>` | Uses a new source directory or reuses a clean checkout of the exact pinned snapshot. | Prompts with `%LOCALAPPDATA%\CNF-Larp-source-<snapshot>` as the default. |
+| `-GameDir <path>` | Uses the existing game folder containing `game_scarlett_master.exe`. | Prompts for the folder with no default. |
+| `-PackagePath <zip>` | Uses a local preview ZIP and verifies its published SHA-256. | Downloads and verifies the ZIP from the preview release. |
+| `-SkipMfgUnlocker` | Skips both the DLL download and the prompt. | Prompts to download the verified DLL. Enter accepts the download, and `n` skips it. The launcher leaves the unlocker disabled either way. |
+| `-SkipNvidiaProfile` | Skips both the NVIDIA profile prompt and the administrator operation. | Prompts to set a 2048 MiB shader heap and verify it. Enter requests administrator approval, and `n` skips the change. |
+
+Use a downloaded ZIP and skip both optional steps. Supply paths appropriate for your machine.
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\Install-CnfLarp.ps1 `
+    -InstallDir 'D:\CNF-Larp' `
+    -SourceDir 'D:\Build\CNF-Larp-source' `
+    -GameDir 'D:\Games\GTA6\game' `
+    -PackagePath 'D:\Downloads\CNF-Larp-Windows-NVIDIA-preview.zip' `
+    -SkipMfgUnlocker -SkipNvidiaProfile
+```
+
+To view the same parameters from PowerShell, run `Get-Help .\Install-CnfLarp.ps1 -Detailed`.
 
 ## Manual installation
 
@@ -23,13 +50,14 @@ Open PowerShell. Set `$destination` to a new, writable folder anywhere you want 
 ```powershell
 $ErrorActionPreference = 'Stop'
 $destination = Join-Path $env:LOCALAPPDATA 'CNF-Larp' # Change to any writable destination.
-$zip = Join-Path $env:TEMP 'cnf-larp-full-package.zip'
-$url = 'https://raw.githubusercontent.com/fsamareanu/CNF-Larp-Custom/8274d0f46621587ac7d359a85be0a25d771264f1/samples/extra/full-package.zip'
+$zip = Join-Path $env:TEMP 'CNF-Larp-Windows-NVIDIA-preview.zip'
+$url = 'https://github.com/fsamareanu/CNF-Larp-Custom/releases/download/v1.3.0-1-windows-nvidia-preview/CNF-Larp-Windows-NVIDIA-preview.zip'
 
 if (Test-Path -LiteralPath $destination) { throw 'Choose a new destination folder.' }
-Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $zip
+curl.exe --fail --location --output $zip $url
+if ($LASTEXITCODE -ne 0) { throw 'Preview ZIP download failed.' }
 if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne
-    'AF3235E9153632DDCB1D528E46B50A75156E5F533E55D540C80F3952E88D4DE3') {
+    '9BAB7D982CAC0CFBD944135CC8E28EB46412E8B311EE4C827B37158DA79A95DB') {
     throw 'The package SHA-256 did not match.'
 }
 Expand-Archive -LiteralPath $zip -DestinationPath $destination
@@ -111,7 +139,7 @@ Copy-Item -LiteralPath $built -Destination (Join-Path $install 'bin\larp.exe')
 Get-FileHash -LiteralPath (Join-Path $install 'bin\larp.exe') -Algorithm SHA256
 ```
 
-Keep the archive's replacement shaders in `bin\shader-replace`. The executable hash above records your local build. It can vary with the native toolchain and executable post-processing. For the full reproduction and verification workflow, see [the snapshot instructions](README.md#reproducing-a-successful-build).
+Keep the archive's replacement shaders in `bin\shader-replace`. The executable hash above records your local build. It can vary with the native toolchain and executable post-processing. For the full reproduction and verification workflow, see [the snapshot instructions](Build-and-Deployment.md#reproducing-a-successful-build).
 
 ## 4. Configure the game path
 
@@ -139,3 +167,11 @@ Close the administrator window. Start the Series X or Series S profile from ordi
 & (Join-Path $install 'series-x.cmd')
 # Use series-s.cmd instead for the Series S profile.
 ```
+
+## Optional HDR, MFG and pipeline retention
+
+The preview starts with HDR, the external MFG Unlocker, and drawn-pipeline retention disabled. Enable them individually in `bin\launch.ps1`.
+
+- **HDR.** Uncomment `$env:LARP_HDR = '1'` on a compatible display. If you override the paper-white or peak-nit values, use your display's calibration.
+- **MFG Unlocker.** Change `$enableMfgUnlocker` to `$true` after the installer has downloaded the DLL. If you skipped the download or installed manually, download [dashdogy's v1.7.3 ZIP](https://github.com/dashdogy/MFG-Unlocker/releases/tag/v1.7.3). Verify the archive SHA-256 is `004A22747FD00AA0EA906B5D9A6F2F7EF35578631B7F3849DA73CBA811CD1222` and the extracted DLL SHA-256 is `AE31D1D40AD47C017E7A61C94B40EE828475EBC544BF4A84711C70B7FA46DB7C`. Put `MFGUnlocker.dll` in `bin\mfg\` and enable it in the launcher. Frame generation itself is selected in F10. [Author notices](https://github.com/dashdogy/MFG-Unlocker/blob/v1.7.3/NOTICE.md)
+- **Drawn-pipeline retention.** Set `LARP_KEEP_DRAWN_PIPELINES` to `1` to retain previously drawn pipelines. Keep `0` if memory is tight. Retention can shift pipeline creation into startup and increase resident memory.

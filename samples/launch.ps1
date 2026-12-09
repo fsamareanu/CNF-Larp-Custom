@@ -53,17 +53,21 @@ $env:LARP_TRAINER = '1'
 $env:LARP_FG_BACKEND     = 'streamline'
 #Because I'm too lazy to press alt+enter
 $env:LARP_DISPLAY_MODE     = 'borderless'
-#And I reaaaaly like HDR
-$env:LARP_HDR              = '1'
-$env:LARP_HDR_PAPER_WHITE  = '200'     # SDR HUD/UI paper white in HDR10 (nits).
-$env:LARP_HDR_MAX_NITS     = '1200'    # XG27AQDMG peak luminance reported to the title (nits).
+# HDR is opt-in. Uncomment to enable it on a compatible display.
+# $env:LARP_HDR             = '1'
+# $env:LARP_HDR_PAPER_WHITE = '200'    # SDR HUD/UI paper white in HDR10 (nits).
+# $env:LARP_HDR_MAX_NITS    = '1200'   # Set this to your display's calibrated peak luminance.
 
 # Here be dragons
 
-#Unlock Multi Frame Generation for my 4090
-$env:LARP_MFG_UNLOCKER = '1'
-#And we use https://github.com/dashdogy/MFG-Unlocker for it
-$env:LARP_MFG_UNLOCKER_DLL = Join-Path $PSScriptRoot 'mfg\MFGUnlocker.dll'
+# Enable only after installing the optional dashdogy MFG Unlocker DLL.
+$enableMfgUnlocker = $false
+if ($enableMfgUnlocker) {
+    $mfgDll = Join-Path $PSScriptRoot 'mfg\MFGUnlocker.dll'
+    if (!(Test-Path -LiteralPath $mfgDll -PathType Leaf)) { throw "MFG Unlocker DLL not found: $mfgDll" }
+    $env:LARP_MFG_UNLOCKER = '1'
+    $env:LARP_MFG_UNLOCKER_DLL = $mfgDll
+}
 #We have a fast NVME drive, might just as well use it.
 $env:LARP_DSTORAGE_STAGING_MB = '256'
 # DirectStorage starts older batches first and wakes one worker per read by default.
@@ -74,7 +78,7 @@ $env:LARP_DSTORAGE_STAGING_MB = '256'
 # $env:LARP_HEAP_AHEAD_UPLOAD_HEAPS = '4'  # Upload heaps to preallocate at startup when enabled.
 # The #2811 stale shader-user-data fix is automatic on NVIDIA graphics pipelines.
 #Pipeline stuff
-$env:LARP_PIPELINE_WAIT_MS = '8'
+$env:LARP_PIPELINE_WAIT_MS = '16'
 $env:LARP_PIPELINE_WAIT_MULTI_DROP = '1'
 $env:LARP_COLOUR_FIRST = '1'
 
@@ -111,7 +115,7 @@ $env:LARP_COLOUR_FIRST = '1'
 # $env:LARP_PRELOAD_THREADS = '12'       # Override shader compiler worker count (1-32; more workers use more RAM).
 # $env:LARP_PIPELINE_HOLD_PRIORITY = 'normal' # Raise compiler priority during initial menu hold.
 # $env:LARP_TRANSLATION_CACHE_MB = '512' # #2016: 512 MiB target for cached DXIL on this 32 GB PC. 0 keeps translations for the run.
-$env:LARP_KEEP_DRAWN_PIPELINES = '1'   # 0 disables default retention of previously drawn graphics pipelines.
+$env:LARP_KEEP_DRAWN_PIPELINES = '0'   # Set to 1 to retain previously drawn graphics pipelines at a memory cost.
 # $env:LARP_KEEP_GRAPHICS_PIPELINES = '1' # Retain all warmed graphics PSOs; 64 GB+ RAM and ample commit only.
 # $env:LARP_QUAD_VARIANT_WAIT = '1'      # Wait for quad-mask variant instead of drawing with base pipeline.
 # $env:LARP_HOST_NATIVE16 = '0'         # Diagnose native FP16 on a supported GPU while retaining the default shader mask.

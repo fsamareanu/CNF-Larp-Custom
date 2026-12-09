@@ -1,4 +1,3 @@
-#Requires -Version 5.1
 <#
 .SYNOPSIS
 Installs the pinned CNF-Larp-Custom package and builds its executable from source.
@@ -6,12 +5,36 @@ Installs the pinned CNF-Larp-Custom package and builds its executable from sourc
 Prompts for the installation, source checkout, and existing game folders.
 Windows Package Manager installs missing build prerequisites. The NVIDIA
 profile step can request administrator access. The installer never starts the game.
+.PARAMETER InstallDir
+New installation folder. If omitted, prompts with %LOCALAPPDATA%\CNF-Larp as the default.
+The installer refuses to overwrite an existing folder.
+.PARAMETER SourceDir
+Build checkout folder. If omitted, prompts with %LOCALAPPDATA%\CNF-Larp-source-<snapshot> as the default.
+Use a new folder or a clean checkout of the pinned source snapshot.
+.PARAMETER GameDir
+Existing folder containing game_scarlett_master.exe. If omitted, prompts for the folder without a default.
+.PARAMETER PackagePath
+Path to a local preview ZIP. If omitted, downloads the release asset.
+The installer verifies the same pinned SHA-256 in either case.
+.PARAMETER SkipMfgUnlocker
+Skip the optional MFG Unlocker download and its prompt. Without this switch, the prompt defaults
+to downloading the DLL. The launcher leaves the unlocker disabled until you enable it.
+.PARAMETER SkipNvidiaProfile
+Skip the NVIDIA shader-heap prompt and administrator operation. Without this switch, the prompt
+defaults to setting and verifying a 2048 MiB shader heap.
+.EXAMPLE
+.\Install-CnfLarp.ps1 -GameDir 'D:\Games\GTA6\game' -SkipMfgUnlocker -SkipNvidiaProfile
+Prompts for the install and source folders, downloads the preview ZIP, and skips both optional steps.
 #>
+#Requires -Version 5.1
+
 [CmdletBinding()]
 param(
     [string]$InstallDir,
     [string]$SourceDir,
     [string]$GameDir,
+    [string]$PackagePath,
+    [switch]$SkipMfgUnlocker,
     [switch]$SkipNvidiaProfile
 )
 
@@ -46,6 +69,43 @@ function Invoke-RequiredCommand {
     # Windows PowerShell does not turn native exit codes into terminating errors.
     & $FilePath @CommandArguments
     if ($LASTEXITCODE -ne 0) { throw "$FilePath exited with code $LASTEXITCODE." }
+}
+
+function Save-VerifiedDownload {
+    param([string]$Uri, [string]$Destination, [string]$Sha256)
+
+    $curl = (Get-Command curl.exe -ErrorAction Stop).Source
+    Invoke-RequiredCommand $curl @('--fail', '--location', '--retry', '2', '--silent', '--show-error', '--output', $Destination, $Uri)
+    if ((Get-FileHash -LiteralPath $Destination -Algorithm SHA256).Hash -ne $Sha256) {
+        throw "SHA-256 verification failed for $Uri."
+    }
+}
+
+function Install-OptionalMfgUnlocker {
+    param([string]$Package, [string]$Staging)
+
+    # Download directly from the author. Extract only the verified DLL.
+    $archive = Join-Path $Staging 'MFGUnlocker-v1.7.3.zip'
+    $url = 'https://github.com/dashdogy/MFG-Unlocker/releases/download/v1.7.3/MFGUnlocker-v1.7.3.zip'
+    Save-VerifiedDownload $url $archive '004A22747FD00AA0EA906B5D9A6F2F7EF35578631B7F3849DA73CBA811CD1222'
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $mfgDir = Join-Path $Package 'bin\mfg'
+    $dll = Join-Path $mfgDir 'MFGUnlocker.dll'
+    New-Item -ItemType Directory -Path $mfgDir | Out-Null
+    $mfgZip = [IO.Compression.ZipFile]::OpenRead($archive)
+    try {
+        $entry = $mfgZip.GetEntry('MFGUnlocker.dll')
+        if (!$entry) { throw 'The author archive does not contain MFGUnlocker.dll.' }
+        [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $dll)
+    } finally {
+        $mfgZip.Dispose()
+    }
+    if ((Get-FileHash -LiteralPath $dll -Algorithm SHA256).Hash -ne 'AE31D1D40AD47C017E7A61C94B40EE828475EBC544BF4A84711C70B7FA46DB7C') {
+        throw 'MFGUnlocker.dll did not match the pinned checksum.'
+    }
+
+    # Leave the launcher setting off until the user opts in to using the DLL.
+    Remove-Item -LiteralPath $archive
 }
 
 function Install-Prerequisite {
@@ -84,13 +144,14 @@ if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { throw 'Run this script in 64-bit 
 $snapshot = '20261209-070501-404-b5102f7f0cac'
 $sourceCommit = 'b5102f7f0cacf4db9e689946b5f32a279bc14c06'
 $sourceTree = 'fcdefc43bf2c8c8965e45fd76667889e360f23c0'
-$archiveHash = 'AF3235E9153632DDCB1D528E46B50A75156E5F533E55D540C80F3952E88D4DE3'
+$archiveHash = '9BAB7D982CAC0CFBD944135CC8E28EB46412E8B311EE4C827B37158DA79A95DB'
 # The Git snapshot stores LF. The original Windows validation checkout used CRLF.
 $lockHashes = @(
     '198DA7688F8E33B8CFBA4FC8DA367D0803025B151CB5588F9F1744B7C86B99DC'
     'D98AAF90EE0460B96E1BAA9E9834319461323417768EAECE74AFB02BBBC5AECC'
 )
-$archiveUrl = 'https://raw.githubusercontent.com/fsamareanu/CNF-Larp-Custom/8274d0f46621587ac7d359a85be0a25d771264f1/samples/extra/full-package.zip'
+$archiveName = 'CNF-Larp-Windows-NVIDIA-preview.zip'
+$archiveUrl = "https://github.com/fsamareanu/CNF-Larp-Custom/releases/download/v1.3.0-1-windows-nvidia-preview/$archiveName"
 $remote = 'https://github.com/fsamareanu/CNF-Larp-Custom.git'
 $toolchain = '1.98.1-x86_64-pc-windows-msvc'
 $target = 'x86_64-pc-windows-msvc'
@@ -99,6 +160,10 @@ $target = 'x86_64-pc-windows-msvc'
 $install = (Read-InstallPath $InstallDir 'New CNF-Larp installation folder' (Join-Path $env:LOCALAPPDATA 'CNF-Larp')).TrimEnd('\', '/')
 $src = (Read-InstallPath $SourceDir 'Build source checkout folder' (Join-Path $env:LOCALAPPDATA "CNF-Larp-source-$snapshot")).TrimEnd('\', '/')
 $game = Read-InstallPath $GameDir 'Game folder containing game_scarlett_master.exe'
+if ($PackagePath) {
+    $PackagePath = Read-InstallPath $PackagePath 'Local preview ZIP'
+    if (!(Test-Path -LiteralPath $PackagePath -PathType Leaf)) { throw "Preview ZIP not found: $PackagePath." }
+}
 if (!(Test-Path -LiteralPath (Join-Path $game 'game_scarlett_master.exe') -PathType Leaf)) {
     throw "game_scarlett_master.exe was not found in $game."
 }
@@ -109,6 +174,10 @@ if ($src -match '^[A-Za-z]:$' -or $install -eq $src -or
     $src.StartsWith("$install\", [StringComparison]::OrdinalIgnoreCase) -or
     $install.StartsWith("$src\", [StringComparison]::OrdinalIgnoreCase)) {
     throw 'Choose separate installation and source folders that do not contain one another.'
+}
+$downloadMfg = !$SkipMfgUnlocker
+if (!$PSBoundParameters.ContainsKey('SkipMfgUnlocker')) {
+    $downloadMfg = (Read-Host 'Download the optional MFG Unlocker DLL from dashdogy? [Y/n]').Trim() -match '^(y|yes)?$'
 }
 
 # Install missing native tools and locate the Visual Studio developer shell.
@@ -183,14 +252,18 @@ if (!(Test-Path -LiteralPath $built -PathType Leaf)) { throw "The build did not 
 $parent = Split-Path -Parent $install
 $staging = Join-Path $parent ('.cnf-larp-install-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $staging -Force | Out-Null
-$zip = Join-Path $staging 'full-package.zip'
+$zip = Join-Path $staging $archiveName
 try {
-    Write-Host 'Downloading and verifying the launcher package'
-    $curl = (Get-Command curl.exe -ErrorAction Stop).Source
-    Invoke-RequiredCommand $curl @('--fail', '--location', '--retry', '2', '--silent', '--show-error', '--output', $zip, $archiveUrl)
-    if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $archiveHash) { throw 'The package SHA-256 did not match.' }
+    Write-Host 'Verifying the preview package'
+    if ($PackagePath) {
+        Copy-Item -LiteralPath $PackagePath -Destination $zip
+        if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $archiveHash) { throw 'The package SHA-256 did not match.' }
+    } else {
+        Save-VerifiedDownload $archiveUrl $zip $archiveHash
+    }
     Expand-Archive -LiteralPath $zip -DestinationPath $staging
     $package = Join-Path $staging 'full-package'
+    if ($downloadMfg) { Install-OptionalMfgUnlocker $package $staging }
     $exeInPackage = Join-Path $package 'bin\larp.exe'
     Copy-Item -LiteralPath $built -Destination $exeInPackage
     $exeHash = (Get-FileHash -LiteralPath $built -Algorithm SHA256).Hash
