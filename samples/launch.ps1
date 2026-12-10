@@ -108,6 +108,7 @@ $env:LARP_KEEP_DRAWN_PIPELINES = '0'   # Set to 1 to retain previously drawn gra
 # $env:LARP_REFLEX_SLEEP = '0'          # Skip pre-tick Reflex sleep; may increase input latency.
 
 # Diagnostics (leave commented for normal performance testing).
+# $env:LARP_SUBMIT_AHEAD = '1'         # A/B test: prepare queued GPU submissions on a worker. Requires late submission.
 # $env:LARP_GPU_TIMING = '1'             # Serialize GPU submissions to isolate late-submission issues.
 # $env:LARP_SETTLE_AT_PRESENT = '1'      # Wait at each present to troubleshoot texture flicker. Can reduce throughput.
 # $env:LARP_PIX = '1'                    # Load installed Microsoft PIX capture DLLs before device creation.

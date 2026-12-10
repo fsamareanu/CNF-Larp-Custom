@@ -35,10 +35,10 @@ Run from the CNF repository root. Git fetches only the pinned upstream commit. T
 .\scripts\build\Replay-MinimalSource.ps1
 ```
 
-The default checkout is `build/source-1.3.0-4-v131-dlss-presets-compat-replay`. To use another empty location, pass `-SourceRoot`. The replay is recorded in the consolidated build log. Use the [Windows build prerequisites](Build-and-Deployment.md#requirements) before compiling this checkout:
+The default checkout is `build/source-1.3.0-4-v131-submit-ahead-replay`. To use another empty location, pass `-SourceRoot`. The replay is recorded in the consolidated build log. Use the [Windows build prerequisites](Build-and-Deployment.md#requirements) before compiling this checkout:
 
 ```powershell
-Push-Location .\build\source-1.3.0-4-v131-dlss-presets-compat-replay
+Push-Location .\build\source-1.3.0-4-v131-submit-ahead-replay
 try {
     cargo test --locked --workspace --target x86_64-pc-windows-msvc
     if ($LASTEXITCODE -ne 0) { throw 'Workspace tests failed.' }
@@ -53,6 +53,16 @@ try {
 ```
 
 ## Validation
+
+### Optional DILIH submit-ahead worker
+
+The [DILIH 1.3 playtest source](https://github.com/RicerBoy/DropItLikeItsHot/commit/72202dc38e2975e9b0fc1be72680c94d89a34af5) introduced the submission worker in a larger snapshot. The source archive is the unedited Git diff for its worker, queue, fence and module registration files. The adjacent compatibility patch takes the worker and queue ordering into this branch's late-submission path. It leaves DILIH's view-pass changes, submission merge and auto-exposure changes out.
+
+The existing mode stays the default. Enable the worker with `LARP_SUBMIT_AHEAD=1` at startup. A queue submit detaches the host command lists before the title can reset them. CPU worker drains precede present, blocking fence waits, final queue release and suspend. The existing GPU settle behavior remains in place. A worker log reports completed submission requests and host command lists at most once per minute.
+
+Build attempt "20261210-005935-836" compiled in 34.805 seconds. A fresh replay reproduced tree "60e5b787674400d1ecdf9d9158da9a9fbb1480b4". The executable SHA-256 is "B6EF04D55F2CEE1E7E3CF1DF1D7FFCBD0F4C80653AC58DCA859699BEAA9F4934". All 174 shaders and 69 sidecars match the previous candidate. Both CLI smoke checks passed.
+
+The focused queue and fence tests passed (17 unit tests). The D3D12 smoke test on the RTX 4090 passed in two isolated processes with the worker off and on. With the worker on, a genuine command list reached the named worker and the ordered fence values were observed. With the worker off, the worker processed zero submissions and the same fence values were observed. The smoke test uses a pre-signalled queue wait. Full regression and gameplay checks remain pending.
 
 ### Ultra Quality rollback
 

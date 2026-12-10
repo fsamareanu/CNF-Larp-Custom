@@ -1,0 +1,412 @@
+diff --git a/crates/larp-gpu/src/fence.rs b/crates/larp-gpu/src/fence.rs
+index e7e3271..86a3e38 100644
+--- a/crates/larp-gpu/src/fence.rs
++++ b/crates/larp-gpu/src/fence.rs
+@@ -144,6 +144,7 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
+     let fence = fence(this);
+     if event.is_null() {
+         return fence.wait_null_event_with(value, || {
++            crate::submitahead::drain();
+             // With submissions sent to the card and not waited for
+             // (`crate::host::late`) the signal may be behind them: settle
+             // them without holding `fence.waiters` before blocking.
+diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
+index 6caf356..7484ecf 100644
+--- a/crates/larp-gpu/src/lib.rs
++++ b/crates/larp-gpu/src/lib.rs
+@@ -15,6 +15,7 @@
+ //! share, [`console`] which console model the title sees. Planned:
+ //! `present` (swap chain).
+ 
++mod submitahead;
+ mod submitzones;
+ pub mod framewaits;
+ #[cfg(feature = "aftermath")]
+diff --git a/crates/larp-gpu/src/queue.rs b/crates/larp-gpu/src/queue.rs
+index b7ffdcc..1ca1708 100644
+--- a/crates/larp-gpu/src/queue.rs
++++ b/crates/larp-gpu/src/queue.rs
+@@ -289,6 +289,12 @@ fn submit_cut(this: This, lists: &[This]) {
+     let Some(host) = crate::host::host() else {
+         return;
+     };
++    if !lists.is_empty() && crate::submitahead::on() {
++        let ahead = Ahead::take(this, lists);
++        crate::dlssfg::submitted(lists);
++        crate::submitahead::push_lists(ahead);
++        return;
++    }
+     let first = if lock(&queue(this).held).is_empty() {
+         lists
+             .iter()
+@@ -365,6 +371,59 @@ fn submit_cut(this: This, lists: &[This]) {
+     release_held(false, Releaser::Queue);
+ }
+ 
++/// Owns the host lists before the title producer can reset them. Queue state
++/// is examined on the worker after earlier queue calls have run.
++pub(crate) struct Ahead {
++    queue: usize,
++    head: (Vec<crate::list::Detached>, Vec<usize>),
++    tail: crate::list::Parts,
++}
++
++// SAFETY: detaching moves ownership of the host lists, including their D3D12
++// keep-alives, away from the title before it can reset the lists. The existing
++// late-flight queue transfers these same detached lists between threads.
++// The title queue itself stays live until its final release drains the worker.
++unsafe impl Send for Ahead {}
++
++impl Ahead {
++    fn take(this: This, lists: &[This]) -> Self {
++        let cut = lists.iter().position(|&list| crate::list::cut_list(list)).unwrap_or(lists.len());
++        let head = crate::list::detach(&lists[..cut]);
++        let tail = if cut < lists.len() { crate::list::detach_parts(&lists[cut..]) } else { Vec::new() };
++        Self { queue: this as usize, head, tail }
++    }
++
++    pub(crate) fn run(self) -> usize {
++        let this = self.queue as This;
++        let queue = queue(this);
++        let Some(host) = crate::host::host() else { return 0 };
++        let (lists, order) = self.head;
++        let count = order.len() + self.tail.iter().map(|(_, _, order)| order.len()).sum::<usize>();
++        if !lists.is_empty() {
++            let mut held = lock(&queue.held);
++            if held.is_empty() {
++                drop(held);
++                host.execute_late(lists, order, crate::queues::for_kind(queue.kind), [0; 2]);
++            } else {
++                held.push(Held::Run(lists, order, [0; 2]));
++            }
++        }
++        if !self.tail.is_empty() {
++            let mut held = lock(&queue.held);
++            for (waits, taken, order) in self.tail {
++                held.extend(waits.into_iter().map(Held::Value));
++                held.push(Held::Run(taken, order, [0; 2]));
++            }
++            let mut waiting = lock(&WAITING);
++            if !waiting.contains(&self.queue) {
++                waiting.push(self.queue);
++            }
++        }
++        release_held(false, Releaser::Queue);
++        count
++    }
++}
++
+ /// Adds `what()` to what the queue holds, if it holds anything (it waits
+ /// for a fence): whether it was added.
+ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
+@@ -743,6 +802,8 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
+ extern "system" fn release(this: This) -> u32 {
+     let mut held_releasing = false;
+     let count = object::release_boxed_held::<Queue, _>(this, || {
++        // The worker uses this queue until its last submitted call has run.
++        crate::submitahead::drain();
+         let one = releasing(Releaser::Queue);
+         held_releasing = true;
+         let mut waiting = lock(&WAITING);
+@@ -779,6 +840,8 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
+             submit_cut(this, lists);
+             return;
+         }
++        // An operation without a queue still follows the submitted calls.
++        crate::submitahead::drain();
+         let kept = hold(this, || {
+             let (taken, order) = crate::list::detach(lists);
+             Held::Run(taken, order, [0; 2])
+@@ -891,6 +954,7 @@ fn apply_pix_marker_with(
+     if !forward || this.is_null() {
+         return;
+     }
++    crate::submitahead::drain();
+     let q = queue(this);
+     let op = pix_op_from(marker);
+     let mut held = lock(&q.held);
+@@ -960,6 +1024,19 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
+     let _zones = crate::submitzones::enter(crate::submitzones::Place::Signal);
+     let _timed = crate::framewaits::call(crate::framewaits::Call::Signal);
+     crate::framewaits::signalled(fence as usize, value);
++    if !this.is_null() && crate::submitahead::busy() {
++        let queue = this as usize;
++        let fence = crate::fence::FenceRef::retain(fence);
++        crate::submitahead::push_call(move || {
++            signal_now(queue as This, fence.as_this(), value);
++        });
++        return S_OK;
++    }
++    crate::submitahead::drain();
++    signal_now(this, fence, value)
++}
++
++fn signal_now(this: This, fence: This, value: u64) -> HRESULT {
+     // A queue that waits signals after what it holds.
+     if hold(this, || Held::Signal(crate::fence::FenceRef::retain(fence), value)) {
+         return S_OK;
+@@ -985,6 +1062,18 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
+     }
+     let _zones = crate::submitzones::enter(crate::submitzones::Place::Wait);
+     let _timed = crate::framewaits::call(crate::framewaits::Call::Wait);
++    if !this.is_null() && crate::submitahead::busy() {
++        let queue = this as usize;
++        let fence = crate::fence::FenceRef::retain(fence);
++        crate::submitahead::push_call(move || {
++            wait_now(queue as This, fence.as_this(), value);
++        });
++        return S_OK;
++    }
++    wait_now(this, fence, value)
++}
++
++fn wait_now(this: This, fence: This, value: u64) -> HRESULT {
+     if !this.is_null() {
+         let now = crate::fence::value(fence);
+         // Whether the title uses this at all (the first calls).
+@@ -1205,6 +1294,7 @@ extern "system" fn present(
+     // run's log shows when it happens: "a wait for a memory value was not
+     // met at a present" (each wait passed so, the first 16) and "a queue
+     // still held a submission at a present" (once).
++    crate::submitahead::drain();
+     release_held_at_present(crate::host::late());
+     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+     if cfg!(feature = "diagnostics") && frame.is_power_of_two() {
+@@ -1333,6 +1423,7 @@ fn blinks(frame: u64, resource: This, shown: Option<bool>) {
+ /// warning on every exit. The submissions sent to the card are settled so
+ /// the queue is idle, as a suspended one is; arguments are not read.
+ extern "system" fn suspend(_: This) -> HRESULT {
++    crate::submitahead::drain();
+     crate::host::settle_for_suspend();
+     S_OK
+ }
+@@ -1921,6 +2012,70 @@ mod tests {
+         assert_eq!(release_com(gate), 0);
+     }
+ 
++    #[test]
++    #[ignore = "requires a D3D12 adapter and an isolated submission-mode process"]
++    fn real_command_list_runs_with_ordered_queue_fences() {
++        use std::time::Duration;
++
++        crate::host::host().expect("a D3D12 device");
++        let enabled = larp_core::switch::on("LARP_SUBMIT_AHEAD");
++        assert_eq!(crate::submitahead::on(), enabled);
++        let desc = QueueDesc { kind: 0, priority: 0, flags: 0, nodes: 0 };
++        let mut queue = std::ptr::null();
++        let mut allocator = std::ptr::null();
++        let mut list = std::ptr::null();
++        let mut first = std::ptr::null();
++        let mut last = std::ptr::null();
++        let mut ready = std::ptr::null();
++        let null = std::ptr::null();
++        let iid = &PAGEABLE_IIDS[0];
++        assert_eq!(create(null, &desc, &QUEUE_IIDS[0], &mut queue), S_OK);
++        assert_eq!(crate::list::create_allocator(null, 0, iid, &mut allocator), S_OK);
++        let command_list_iid = guid(0x7116d91c, 0xe7e4, 0x47ce, [0xb8, 0xc6, 0xec, 0x81, 0x68, 0xf4, 0x37, 0xe5]);
++        assert_eq!(crate::list::create_list(null, 0, 0, allocator, null, &command_list_iid, &mut list), S_OK);
++        crate::list::host_list(list).expect("a host command list").close();
++        assert_eq!(crate::fence::create(null, 0, 0, &crate::fence::FENCE_IIDS[0], &mut first), S_OK);
++        assert_eq!(crate::fence::create(null, 0, 0, &crate::fence::FENCE_IIDS[0], &mut last), S_OK);
++        assert_eq!(crate::fence::create(null, 1, 0, &crate::fence::FENCE_IIDS[0], &mut ready), S_OK);
++
++        let before = crate::submitahead::completed_submissions();
++        let (resume, pause) = std::sync::mpsc::channel();
++        if enabled {
++            let (report, worker_name) = std::sync::mpsc::channel();
++            crate::submitahead::push_call(move || {
++                report.send(std::thread::current().name().map(str::to_owned)).unwrap();
++                // A timeout lets the test fail cleanly if a later assertion panics.
++                let _ = pause.recv_timeout(Duration::from_secs(10));
++            });
++            assert_eq!(worker_name.recv_timeout(Duration::from_secs(5)).unwrap().as_deref(), Some("larp-submit-ahead"));
++        }
++        execute(queue, 1, &list);
++        assert_eq!(signal(queue, first, 1), S_OK);
++        assert_eq!(wait(queue, ready, 1), S_OK);
++        assert_eq!(signal(queue, last, 7), S_OK);
++        if enabled {
++            assert_eq!(crate::submitahead::completed_submissions(), before);
++            assert_eq!(crate::fence::value(last), 0);
++            resume.send(()).unwrap();
++        }
++        // The pre-signalled wait queues behind the worker call without adding
++        // an unrelated unresolved GPU dependency to this smoke test.
++        assert_eq!(suspend(null), S_OK);
++        assert_eq!(crate::fence::value(first), 1);
++        assert_eq!(crate::fence::value(last), 7);
++        assert_eq!(release(queue), 0);
++        let submitted = crate::submitahead::completed_submissions() - before;
++        assert_eq!(submitted, u64::from(enabled));
++        println!("submit ahead enabled={enabled}; real submissions completed on worker={submitted}");
++
++        for obj in [list, allocator, first, last, ready] {
++            // SAFETY: these live objects expose the IUnknown release slot.
++            let release: extern "system" fn(This) -> u32 =
++                unsafe { std::mem::transmute(*(*obj).table().add(2)) };
++            assert_eq!(release(obj), 0);
++        }
++    }
++
+     /// Suspend returns only once what was sent to the card has landed: with
+     /// a flight being landed, it waits for the landing to end.
+     #[test]
+diff --git a/crates/larp-gpu/src/submitahead.rs b/crates/larp-gpu/src/submitahead.rs
+new file mode 100644
+index 0000000..4f7cca4
+--- /dev/null
++++ b/crates/larp-gpu/src/submitahead.rs
+@@ -0,0 +1,153 @@
++//! DILIH's submission-ahead worker, opt-in on this build.
++//! The caller detaches host lists before returning to the title. A bounded
++//! FIFO runs those lists and ordered queue signals and waits on one CPU thread.
++//! Draining the FIFO orders CPU calls. GPU flights still settle in the host.
++
++use std::cell::Cell;
++use std::collections::VecDeque;
++use std::sync::atomic::AtomicU64;
++use std::sync::atomic::Ordering::{Relaxed, SeqCst};
++use std::sync::{Condvar, Mutex, OnceLock};
++use std::time::Instant;
++
++const MOST_QUEUED: usize = 64;
++
++enum Work {
++    Lists(crate::queue::Ahead),
++    Call(Box<dyn FnOnce() + Send>),
++}
++
++struct Line {
++    queue: VecDeque<Work>,
++    pushed: u64,
++    done: u64,
++}
++
++static LINE: Mutex<Line> = Mutex::new(Line { queue: VecDeque::new(), pushed: 0, done: 0 });
++static GIVEN: Condvar = Condvar::new();
++static RAN: Condvar = Condvar::new();
++static PUSHED: AtomicU64 = AtomicU64::new(0);
++static DONE: AtomicU64 = AtomicU64::new(0);
++static SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
++
++
++thread_local! {
++    static WORKER: Cell<bool> = const { Cell::new(false) };
++}
++
++fn lock() -> std::sync::MutexGuard<'static, Line> {
++    LINE.lock().unwrap_or_else(|error| error.into_inner())
++}
++
++/// Only detach lists after the worker has successfully started.
++pub(crate) fn on() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        if !larp_core::switch::on("LARP_SUBMIT_AHEAD") {
++            return false;
++        }
++        if !crate::host::late() {
++            tracing::warn!("submit ahead (LARP_SUBMIT_AHEAD): requires late submission; using the calling thread");
++            return false;
++        }
++        match std::thread::Builder::new().name("larp-submit-ahead".into()).spawn(worker) {
++            Ok(_) => {
++                tracing::info!("submit ahead (LARP_SUBMIT_AHEAD): worker started");
++                true
++            }
++            Err(error) => {
++                tracing::warn!(%error, "submit ahead (LARP_SUBMIT_AHEAD): worker unavailable; using the calling thread");
++                false
++            }
++        }
++    })
++}
++
++/// Queue signals and waits behind pending worker calls.
++pub(crate) fn busy() -> bool {
++    PUSHED.load(SeqCst) != DONE.load(SeqCst)
++}
++
++fn push(work: Work) {
++    let mut line = lock();
++    while line.queue.len() >= MOST_QUEUED {
++        line = RAN.wait(line).unwrap_or_else(|error| error.into_inner());
++    }
++    line.queue.push_back(work);
++    line.pushed += 1;
++    PUSHED.store(line.pushed, SeqCst);
++    drop(line);
++    GIVEN.notify_one();
++}
++
++pub(crate) fn push_lists(ahead: crate::queue::Ahead) {
++    push(Work::Lists(ahead));
++}
++
++pub(crate) fn push_call(call: impl FnOnce() + Send + 'static) {
++    push(Work::Call(Box::new(call)));
++}
++
++/// Wait for the calls already posted at this synchronization point. The
++/// worker can re-enter parts of the host while handling a call.
++pub(crate) fn drain() {
++    if !busy() || WORKER.get() {
++        return;
++    }
++    let mut line = lock();
++    let target = line.pushed;
++    while line.done < target {
++        line = RAN.wait(line).unwrap_or_else(|error| error.into_inner());
++    }
++}
++
++fn worker() {
++    WORKER.set(true);
++    crate::host::frame_thread();
++    let mut last_report = Instant::now();
++    let mut requests = 0u64;
++    let mut command_lists = 0usize;
++    loop {
++        let work = {
++            let mut line = lock();
++            while line.queue.is_empty() {
++                line = GIVEN.wait(line).unwrap_or_else(|error| error.into_inner());
++            }
++            line.queue.pop_front().expect("work signalled")
++        };
++        // Wake producers as soon as there is room in the bounded FIFO.
++        RAN.notify_all();
++        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match work {
++            Work::Lists(ahead) => {
++                let lists = ahead.run();
++                if lists > 0 {
++                    SUBMISSIONS.fetch_add(1, Relaxed);
++                    requests += 1;
++                    command_lists += lists;
++                }
++            }
++            Work::Call(call) => call(),
++        })).is_err() {
++            // A queuing failure cannot safely be ignored: later calls rely on its ordering.
++            tracing::error!("submit ahead (LARP_SUBMIT_AHEAD): worker call panicked");
++            std::process::abort();
++        }
++        if requests > 0 && last_report.elapsed() >= std::time::Duration::from_secs(60) {
++            tracing::info!(requests, command_lists, "submit ahead (LARP_SUBMIT_AHEAD): larp-submit-ahead processed submissions");
++            requests = 0;
++            command_lists = 0;
++            last_report = Instant::now();
++        }
++        {
++            let mut line = lock();
++            line.done += 1;
++            DONE.store(line.done, SeqCst);
++        }
++        RAN.notify_all();
++    }
++}
++
++#[cfg(test)]
++pub(crate) fn completed_submissions() -> u64 {
++    SUBMISSIONS.load(Relaxed)
++}
