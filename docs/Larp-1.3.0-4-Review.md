@@ -111,6 +111,10 @@ The [playtest pins](../configuration/larp-1.3.0-4-pr5119-playtest.json) identify
 
 The paired test profile sets `LARP_OBJECT_DIRECT=0` at startup to exercise the pooled path. On the RTX 4090, the two trial runs logged world-entry maxima of 427.1 and 347.8 ms, compared with 2,362 ms for the advisor baseline with direct uploads enabled and WPR active. The trial varied both the patch and the direct-upload switch. [GitHub #5119](https://github.com/larpcity/larp/pull/5119) · [GTA Hub #5120](https://git.gtahub.st/gamingwithhomie69/larpcity/pulls/5120)
 
+The [mip-buffer follow-up](../patches/standalone/CNF-Larp-Custom/mip-read-buffer-outside-lock.patch) moves allocation and initial zeroing ahead of the mip-state mutex. Handle validation, the pending-read count, and buffer registration still share one critical section. The storage request retains the buffer through completion or cancellation. The follow-up adds no runtime switches. Apply it after the #5119 compatibility diff for this playtest, or independently on the pinned [clean upstream base](https://github.com/larpcity/larp/commit/a6673da4cfe27900374e45e634e4f6033edf83c5). The playtest pins record both resulting trees and the patch checksum.
+
+All three focused read-destination lifecycle tests passed on the private build and on the clean upstream candidate with the follow-up. The browser-closed warm private run recorded eight frames at or above 50 ms and a worst frame of 82.1 ms in the five minutes after world entry. Another warm run of the same build recorded 17 such frames and an 818.5 ms maximum. World entry took 639.4 ms in the browser-closed run. These runs establish successful playback and show pacing variability. The archive contains the lock-scope change alone, and clean upstream gameplay A/B remains pending.
+
 ## Reproduce the source
 
 Run from the CNF repository root. Git fetches only the pinned upstream commit. The script checks the SHA-256 of every compatibility patch and the Git tree after each application, then verifies an existing replay on subsequent runs.
