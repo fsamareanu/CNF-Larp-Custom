@@ -86,6 +86,25 @@ No exact upstream equivalent was verified in the scanned history for #1012, #101
 
 The resolver refactor passed 32 fixtures. Fresh and repeated checkpoint replays reproduced `e110950862e8691b5f1efcc48caa7813d3c54ab9` across 42 patch steps. The locked native release compiled in 98.5 seconds. The workspace passed 1,414 tests with 59 ignored, and all 15 supplemental D3D12/DXC checks passed, including both submission modes.
 
+## Six approved performance and correctness candidates
+
+The checkpoint retains the same upstream pin and appends these changes in order. The compatibility patches stay beside their source archives.
+
+| Change | Replay and scope |
+| --- | --- |
+| [#4178 `549b0dfc`](https://github.com/larpcity/larp/commit/549b0dfc2fccb95b3f5520853c16c77d468f146c) | Applies directly. Caches published buffer spans, skips unchanged descriptor slots and removes the global `WHOLE` cache lock. |
+| [#5145 `3fe1d518`](https://github.com/larpcity/larp/commit/3fe1d518fb04ec29c7967679f766e3a02a74249d) | Applies directly. Clears retired staged descriptors before slot reuse and reads dimensions from the retained resource. |
+| [#4477 `25234f6`](https://github.com/larpcity/larp/commit/25234f619aeb0dc76e35c80f1aff8dae2df36505) | All code applies directly. The compatibility patch places its environment row in the older guide. The title hook is build-gated and defaults on for supported waits. |
+| [#5122 `cdaa2a7`](https://github.com/larpcity/larp/commit/cdaa2a70332add3f05a44b8e6e2f5f093a271393) | Applies directly after #4178. A GPU-owned writeback advances the reference only for successfully stored bytes. |
+| [Frontier `6d88d320`](https://git.gtahub.st/cuddlyblanket/larp-frontier/commit/6d88d320038b989ce3ade5ed041f7d6666108fbd) | Applies directly. Combines the two console mip biases and clamps the result to the host sampler range. |
+| [DILIH RC4 `69cf023e`](https://github.com/RicerBoy/DropItLikeItsHot/tree/playtest) | Ports compute barrier narrowing, barrier buffering and the buffer-object upload path. The compatibility patch uses the existing submission window and falls back to staging when relevant copies are pending or GPU submissions are in flight. The existing fed-heap worker and fork defaults remain separate. |
+
+The [runtime configuration audit](Runtime-Configuration.md#compute-barriers-fence-waits-and-direct-object-uploads) records the six launcher switches and their interactions. The replay changes no shader sources. Gameplay pacing, visual quality and the frequency of successful direct object writes still need measurement.
+
+The first combined-switch queue smoke failed on both the preceding build and this candidate with `LARP_SUBMIT_AHEAD=1`. The fixture sampled the producer fence immediately after handing the list to the CPU worker. The compatibility patch now drains the worker before reading the fence. The test still holds the GPU producer behind its gate and checks the cross-queue wait before opening it.
+
+A fresh 48-step replay matched tree `358fa2ad98845c3141818210a6d676d02218288d`. The locked Windows release compiled in 30.27 seconds. The workspace passed 1,430 tests with 60 ignored, and all 15 supplemental D3D12/DXC checks passed. Cargo copied incremental cache files where hard-linking failed. The combined-switch queue smoke passed in both submission modes. The executable SHA-256 is `D208649AE8216FD73C4CE97754318AC2CEF68D2052D0194549D751C7B976885F`. All 174 replacement shaders and 69 sidecars matched the previous build by SHA-256.
+
 ## Reproduce the source
 
 Run from the CNF repository root. Git fetches only the pinned upstream commit. The script checks the SHA-256 of every compatibility patch and the Git tree after each application, then verifies an existing replay on subsequent runs.

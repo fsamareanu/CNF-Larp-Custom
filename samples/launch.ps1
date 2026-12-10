@@ -121,6 +121,14 @@ $env:LARP_KEEP_DRAWN_PIPELINES = '0'   # Set to 1 to retain previously drawn gra
 # $env:LARP_FEED_DIRECT = '1'           # Direct fed-heap writes on supported Windows GPU upload heaps.
 # $env:LARP_FP16_FULL = '1'             # Native FP16 lowering on supported hardware. Changes shader and pipeline cache identity.
 
+# Compute barriers, fence waits, and direct object uploads
+$env:LARP_COMPUTE_CHAIN = '1'       # Narrow eligible global barrier waits inside compute-only chains.
+$env:LARP_COMPUTE_CHAIN_TEX = '1'   # Extend narrowing to eligible texture barriers. Also enables the global chain.
+$env:LARP_BARRIER_COALESCE = '1'    # Combine adjacent compatible title barriers before dependent work.
+$env:LARP_SYNC_AFTER_COMPUTE = '1'  # Narrow shading waits before compute and restore graphics waits before graphics work.
+$env:LARP_OBJECT_DIRECT = '1'      # Write idle buffer objects in place on supported GPU upload heaps. Falls back to staging.
+$env:LARP_OPT_FENCE_WAIT = '1'     # Park the supported title fence wait after a short spin. Set 0 to compare the original wait.
+
 # Diagnostics (leave commented for normal performance testing).
 # $env:LARP_SUBMIT_AHEAD = '1'         # A/B test: prepare queued GPU submissions on a worker. Requires late submission.
 # $env:LARP_SUBMIT_AHEAD_LOGGING_ENABLE = '1' # Count requests and command lists on the submit-ahead worker once a minute.

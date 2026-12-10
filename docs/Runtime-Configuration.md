@@ -8,6 +8,23 @@ The [1.3.0-4 source review](Larp-1.3.0-4-Review.md) describes the minimal stack 
 - `LARP_INFLATE=libdeflate` selects the libdeflate 1.27 whole-buffer zlib decoder for DirectStorage. Unset uses the existing zlib-rs path. If libdeflate cannot decode a request, CNF retries it through zlib-rs. Restart to change decoders. No shader cache change is needed.
 - `LARP_TEX_AHEAD=1` creates the upload destination when a storage read lands, ahead of graphics submission. The default is off. This can reduce submission-lock work while moving allocation cost to the storage completion thread.
 
+### Compute barriers, fence waits, and direct object uploads
+
+The sample enables this block explicitly. All changes take effect on restart. #4477 is default-on for the supported title build, with `0` or `off` restoring the original wait. The five RC4 switches default off when unset.
+
+| Switch | Effect and interaction |
+| --- | --- |
+| `LARP_COMPUTE_CHAIN=1` | Narrows eligible global waits within a compute-only chain. Accepts `1` or `on`. |
+| `LARP_COMPUTE_CHAIN_TEX=1` | Enables the global chain and eligible texture-bound waits. Turn both chain switches off to compare without narrowing. Accepts `1` or `on`. |
+| `LARP_BARRIER_COALESCE=1` | Combines adjacent compatible title barriers and flushes them before dependent operations. This is separate from `LARP_COALESCE_SENDS`, which batches graphics helper submissions. Accepts `1` or `on`. |
+| `LARP_SYNC_AFTER_COMPUTE=1` | Narrows eligible shading waits before compute dispatch and restores the graphics-side wait before graphics work. It can buffer eligible barriers with `LARP_BARRIER_COALESCE` off. Accepts `1` or `on`. |
+| `LARP_OBJECT_DIRECT=1` | Uses supported Windows GPU upload heaps for idle buffer objects and keeps staging for contention, pending copies, or in-flight GPU work. `LARP_CARD_MAP=off` or `cvv` blocks this path. `LARP_FEED_DIRECT` handles the separate fed graphics heap, and `LARP_TEX_AHEAD` handles streamed textures. Accepts `1`, `on`, `true`, or `yes`. |
+| `LARP_OPT_FENCE_WAIT=1` | Runs the supported title wait with a short spin followed by `WaitOnAddress`. Unsupported waits use the title's original routine. Use `0` for an A/B comparison. |
+
+There are no required changes to `LARP_SUBMIT_AHEAD`, `LARP_SPLIT_LATE_SUBMISSIONS`, `LARP_COALESCE_SENDS`, `LARP_FP16_FULL`, or `options.ini`. Compare one change at a time with these held fixed. Submission switches can affect CPU timing and the amount of time the GPU is idle, which affects how often object writes can bypass staging. The six candidates do not change the shader translator, replacement shader sources, or pipeline blob identity code. [DILIH RC4](https://github.com/RicerBoy/DropItLikeItsHot/tree/playtest) · [#4477](https://github.com/larpcity/larp/pull/4477)
+
+### Existing runtime controls
+
 - The sample keeps its upstream-supported staging, wait budget, HDR, and retention choices. It omits retired controls such as `LARP_PRESENT_WAIT`, `LARP_TRANSLATION_CACHE_MB`, and `LARP_PIPELINE_WAIT_MULTI_DROP`.
 - The restored DILIH scheduler defaults to `LARP_DSTORAGE_ORDER=oldest` and `LARP_DSTORAGE_WAKE=one`. These start the oldest batch within each request priority and wake at most one worker per newly queued read. Use `fair` for the original within-priority policy or `all` to wake all waiting workers. Both are read at startup. The sample lists these overrides as comments. The priority and cache-store fixes add no switches.
 - [#1049](https://github.com/larpcity/larp/pull/1049) is off by default. To test it, set `LARP_PSO_LOOKAHEAD=1` with `LARP_KEEP_DRAWN_PIPELINES=0`. Full graphics residency or an offline preload run also prevents the worker from starting. A first run can collect rankings in `pso-first-use-v1.txt`. Subsequent runs can prepare up to 1,536 ranked graphics pipelines on a low-priority worker, with replay paused below 4 GiB of Windows commit headroom. The current warm manifest treats changing the lookahead flag as an identity change.
