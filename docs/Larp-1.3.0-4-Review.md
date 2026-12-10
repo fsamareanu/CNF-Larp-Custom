@@ -105,6 +105,12 @@ The first combined-switch queue smoke failed on both the preceding build and thi
 
 A fresh 48-step replay matched tree `358fa2ad98845c3141818210a6d676d02218288d`. The locked Windows release compiled in 30.27 seconds. The workspace passed 1,430 tests with 60 ignored, and all 15 supplemental D3D12/DXC checks passed. Cargo copied incremental cache files where hard-linking failed. The combined-switch queue smoke passed in both submission modes. The executable SHA-256 is `D208649AE8216FD73C4CE97754318AC2CEF68D2052D0194549D751C7B976885F`. All 174 replacement shaders and 69 sidecars matched the previous build by SHA-256.
 
+## #5119 playtest on the GitHub main replay
+
+The [playtest pins](../configuration/larp-1.3.0-4-pr5119-playtest.json) identify the advisor base and its expected tree. Starting from that exact base, apply the [compatibility diff](../patches/larpcity/larp/compat-PR5119/compat-PR5119-e42fa18.patch). It contains the complete adapted change. It pools eligible staged copies of uploaded buffer objects and preserves the direct GPU-upload path and the committed, zeroed fallback. The [upstream diff](../patches/larpcity/larp/PR5119.patch) preserves the original source. The [release-based checkpoint](../configuration/larp-1.3.0-4-source.json) remains separate.
+
+The paired test profile sets `LARP_OBJECT_DIRECT=0` at startup to exercise the pooled path. On the RTX 4090, the two trial runs logged world-entry maxima of 427.1 and 347.8 ms, compared with 2,362 ms for the advisor baseline with direct uploads enabled and WPR active. The trial varied both the patch and the direct-upload switch. [GitHub #5119](https://github.com/larpcity/larp/pull/5119) · [GTA Hub #5120](https://git.gtahub.st/gamingwithhomie69/larpcity/pulls/5120)
+
 ## Reproduce the source
 
 Run from the CNF repository root. Git fetches only the pinned upstream commit. The script checks the SHA-256 of every compatibility patch and the Git tree after each application, then verifies an existing replay on subsequent runs.
