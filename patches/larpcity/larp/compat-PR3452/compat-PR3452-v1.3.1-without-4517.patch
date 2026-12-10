@@ -1,0 +1,75 @@
+diff --git a/crates/larp-game/src/settings.rs b/crates/larp-game/src/settings.rs
+index d17492d..5befbbc 100644
+--- a/crates/larp-game/src/settings.rs
++++ b/crates/larp-game/src/settings.rs
+@@ -684,9 +684,9 @@ pub const SETTINGS: &[Setting] = &[
+         key: "dlss_sr_preset",
+         page: Page::Picture,
+         label: "DLSS SR preset",
+-        about: "Model preset for DLSS SR (Super Resolution).",
++        about: "DLSS Super Resolution model. Auto uses K at DLAA, Ultra Quality, Quality and Balanced, M at Performance, and L at Ultra Performance. The default asks M.",
+         target: Target::DlssSrPreset,
+-        choices: &[c("ngx default", 0.0), c("A", 1.0), c("B", 2.0), c("C", 3.0), c("D", 4.0), c("E", 5.0), c("F", 6.0), c("G", 7.0), c("H", 8.0), c("I", 9.0), c("J", 10.0), c("K", 11.0), c("L", 12.0), c("M", 13.0), c("N", 14.0), c("O", 15.0)],
++        choices: &[c("auto", 255.0), c("ngx default", 0.0), c("A", 1.0), c("B", 2.0), c("C", 3.0), c("D", 4.0), c("E", 5.0), c("F", 6.0), c("G", 7.0), c("H", 8.0), c("I", 9.0), c("J", 10.0), c("K", 11.0), c("L", 12.0), c("M", 13.0), c("N", 14.0), c("O", 15.0)],
+         when: When::Now,
+         env: Some("LARP_DLSS_PRESET"),
+     },
+diff --git a/crates/larp-gpu/src/dlss.rs b/crates/larp-gpu/src/dlss.rs
+index 9f050aa..7af73ad 100644
+--- a/crates/larp-gpu/src/dlss.rs
++++ b/crates/larp-gpu/src/dlss.rs
+@@ -952,13 +952,13 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
+     None
+ }
+ 
+-/// The preset asked (`LARP_DLSS_PRESET`: a letter, number, or auto), else M.
++/// The preset asked (`LARP_DLSS_PRESET`: a letter, number, default, or auto), else M.
+ /// Read once, at NGX's start: a value it does not know is said once.
+ fn preset() -> u32 {
+     let value = std::env::var("LARP_DLSS_PRESET").ok();
+     parse_preset(value.as_deref()).unwrap_or_else(|v| {
+         tracing::warn!(
+-            "LARP_DLSS_PRESET=\"{v}\" is no preset NGX has (A to O, 0 to 15, or auto): preset M is asked"
++            "LARP_DLSS_PRESET=\"{v}\" is no preset NGX has (A to O, 0 to 15, default, or auto): preset M is asked"
+         );
+         PRESET_M
+     })
+@@ -972,6 +972,9 @@ pub fn parse_preset(value: Option<&str>) -> Result<u32, &str> {
+     if v.is_empty() {
+         return Ok(PRESET_M);
+     }
++    if v.eq_ignore_ascii_case("default") {
++        return Ok(0);
++    }
+     if v.eq_ignore_ascii_case("auto") {
+         return Ok(PRESET_AUTO);
+     }
+@@ -998,6 +1001,7 @@ fn resolve_sr_preset(choice: u32, quality: i32) -> u32 {
+ 
+ fn preset_name(preset: u32) -> String {
+     match preset {
++        0 => "default".to_owned(),
+         PRESET_AUTO => "auto".to_owned(),
+         1..=15 => char::from(b'A' + (preset - 1) as u8).to_string(),
+         n => n.to_string(),
+@@ -2161,6 +2165,7 @@ mod tests {
+         assert_eq!(parse_preset(Some(" k ")), Ok(11));
+         assert_eq!(parse_preset(Some("13")), Ok(13));
+         assert_eq!(parse_preset(Some("0")), Ok(0));
++        assert_eq!(parse_preset(Some(" Default ")), Ok(0));
+         assert_eq!(parse_preset(Some("15")), Ok(15));
+         // Refused, with the trimmed value for the warning: the caller asks M.
+         assert_eq!(parse_preset(Some("Z")), Err("Z"));
+diff --git a/docs/environment-variables.md b/docs/environment-variables.md
+index b1823d8..34a640f 100644
+--- a/docs/environment-variables.md
++++ b/docs/environment-variables.md
+@@ -82,7 +82,7 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
+ | `LARP_SL_BUFFERS` | `2..8` | `4` | Back buffers of the swap chain while Streamline owns it (Streamline backend only). |
+ | `LARP_SLFG_NO_CAMERA` | `0`, `1` | `0` | Streamline backend only. `1` gives DLSS-G identity clip-to-clip transforms and a camera at the origin instead of the title's camera, as v1.2.5 to v1.3.0-rc.1 did (#590). For comparing only: with it, a driven car's bumper and wheels can flicker in generated frames (#3838). The log's `Streamline: the first frame with depth and motion vectors tagged` line says `camera=true` when the title's camera is used. |
+ | `LARP_DLSS_PATH` | `<folder>` | unset (`dlss\` beside `larp.exe` if present; the launchers set `bin\dlss`) | The model folder: where NGX looks for DLSS's models (`nvngx_dlss.dll`, and `nvngx_dlssg.dll` for DLSS frame generation) after `larp.exe`'s own folder. Also one of the folders Streamline is looked for in (`LARP_STREAMLINE_DIR`). When Streamline is used, this folder is also passed to Streamline as a plugin/NGX search path, so `nvngx_dlss.dll` can stay here rather than being copied into the Streamline folder (#1080, #1250). |
+-| `LARP_DLSS_PRESET` | `A`..`O` (or `0`..`15`; `0` is NGX's default), `auto` | `M` | The DLSS model preset asked of NGX (its render-preset hint), e.g. `K`, `L` or `M` for the transformer models (with a recent `nvngx_dlss.dll`). NVIDIA's SDK header marks `A`..`I`, `N` and `O` as removed, deprecated or reverting to the DLL's default, so `J`..`M` are the useful ones. A fixed preset applies to every quality mode. Use `auto` for K at DLAA, Ultra Quality, Quality, and Balanced, M at Performance, and L at Ultra Performance. Preset changes preserve warm-manifest reuse. Read once at startup, so a change needs a restart. Unset or blank asks `M`; any other value (an unknown letter, a negative number, a number above `15`) also asks `M`, with one warning in the log naming the value. |
++| `LARP_DLSS_PRESET` | `A`..`O` (or `0`..`15`; `0` is NGX's default), `default`, `auto` | `M` | The DLSS model preset asked of NGX (its render-preset hint), e.g. `K`, `L` or `M` for the transformer models (with a recent `nvngx_dlss.dll`). NVIDIA's SDK header marks `A`..`I`, `N` and `O` as removed, deprecated or reverting to the DLL's default, so `J`..`M` are the useful ones. A fixed preset applies to every quality mode. Use `auto` for K at DLAA, Ultra Quality, Quality, and Balanced, M at Performance, and L at Ultra Performance. Preset changes preserve warm-manifest reuse. The launcher variable takes effect at startup and pins the F10 **DLSS SR preset** row. With no launcher override, F10 changes apply live and also select the SR fallback under DLSS-RR. Unset or blank asks `M`; any other value (an unknown letter, a negative number, a number above `15`) also asks `M`, with one warning in the log naming the value. |
+ | `LARP_FSR_PATH` | `<folder>` | unset (`fsr\` beside `larp.exe`) | Folder holding FSR's `amd_fidelityfx_loader_dx12.dll` for AMD FSR upscaling/frame generation. Unset with no `fsr\` folder beside `larp.exe`, FSR is unavailable. |
+ | `LARP_REFLEX_SLEEP` | `0`, `off`, `false`, `no` to disable | `1` (on) | Controls whether `reflex::tick_begin()` calls the driver's pre-tick Reflex CPU sleep. Setting `0` skips only the pre-tick sleep while keeping Streamline Reflex and PCL frame markers active for DLSS Frame Generation. Not a free throughput switch: skipping the pre-tick sleep can keep ~1 additional frame queued on the host, trading input-to-photon latency for copy/graphics queue overlap (observed under Linux Proton / vkd3d-proton; native Windows untested). |
+ | `LARP_DITTOSR_PATH` | `<folder>` | `dittosr\` beside `larp.exe` | Folder holding DittoSR's `amd_fidelityfx_dx12.dll` (and its `dittosr.ini`): the upscaler `dittosr` and the frame generator `ditto` in the `F10` menu. DittoSR's frame generation is given the frame without the interface and the interface is put back over its frames unmoved (off with `LARP_FG_HUDLESS=0`). |

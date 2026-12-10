@@ -7,6 +7,7 @@ The branch starts from LARP `release/v1.3.1` at [`3c47b30bcefad3866e7e940af85f06
 | Medium and Large F9 panels | [#1012](https://github.com/larpcity/larp/pull/1012) followed by [#1013](https://github.com/larpcity/larp/pull/1013). The Medium panel keeps the NR Picture row and the Large panel keeps the NR indicator. The two F9 fixture helpers retain their prior test-only visibility fix. |
 | DLSS 5 Neural Rendering | [#3157](https://github.com/larpcity/larp/pull/3157) including its F10 controls, live status and frame-generation handoff. The warm manifest uses the release rules plus the two NR exclusions. |
 | DLSS Ray Reconstruction and F10 fixes | [Rickestrickster's RR beta](https://github.com/rickestrickster/larp/commit/ed7eb434aea522679940d969a34c752badd904e8) plus the existing F10 visibility, naming and SR fallback controls. The port uses the release's camera validation. |
+| DLSS Super Resolution presets and Native FinalGather | [#3142](https://github.com/larpcity/larp/pull/3142) and [#3452](https://github.com/larpcity/larp/pull/3452) retain Auto, NGX Default and the live F10 preset row. [#1663](https://github.com/larpcity/larp/pull/1663) keeps the counted FinalGather fix at Native. |
 | NVIDIA DXCache profile controls | [#4660](https://github.com/larpcity/larp/pull/4660) at [`dc321729`](https://github.com/larpcity/larp/commit/dc32172934cde594549a3f46a4e46f417d1bb0ff). The pinned compatibility diff adjusts the CLI context around v1.3.1's `recommend` command. The NVIDIA profile implementation matches the upstream PR blob. The CLI options are opt-in. |
 | Thick 3D texture layout | [#4123](https://github.com/larpcity/larp/pull/4123) at [`421adca`](https://github.com/oVolkra/larp/commit/421adca892b741efcffffbd23403d11564093b4c) applies directly. Each depth slab holds its own mip chain, fixing the address mismatch diagnosed by garlique in [#3845](https://github.com/larpcity/larp/issues/3845). The adjacent test patch preserves the earlier CNF check that a partially streamed thick volume uses full backing. |
 | Local-shadow denoising | [#3958](https://github.com/larpcity/larp/pull/3958) at `022fc09b` applies first. Four replacements reuse the pre-branch ballot so DXC preserves denoise records. |
@@ -34,10 +35,10 @@ Run from the CNF repository root. Git fetches only the pinned upstream commit. T
 .\scripts\build\Replay-MinimalSource.ps1
 ```
 
-The default checkout is `build/source-1.3.0-4-v131-dlss-presets-replay`. To use another empty location, pass `-SourceRoot`. The replay is recorded in the consolidated build log. Use the [Windows build prerequisites](Build-and-Deployment.md#requirements) before compiling this checkout:
+The default checkout is `build/source-1.3.0-4-v131-dlss-presets-compat-replay`. To use another empty location, pass `-SourceRoot`. The replay is recorded in the consolidated build log. Use the [Windows build prerequisites](Build-and-Deployment.md#requirements) before compiling this checkout:
 
 ```powershell
-Push-Location .\build\source-1.3.0-4-v131-dlss-presets-replay
+Push-Location .\build\source-1.3.0-4-v131-dlss-presets-compat-replay
 try {
     cargo test --locked --workspace --target x86_64-pc-windows-msvc
     if ($LASTEXITCODE -ne 0) { throw 'Workspace tests failed.' }
@@ -53,7 +54,13 @@ try {
 
 ## Validation
 
-### DLSS SR preset and Ultra Quality candidate
+### Ultra Quality rollback
+
+The tested #4517 head returned NGX `0xbad00010 (UnsupportedParameter)` on the 0.77 render-scale switch with plain DLSS, FG off, and NR off. The upscaled output was unwritten and subtitles remained visible. The selected stack now keeps that render scale and sends the previous NGX Quality value (2). Native still sends DLAA (5), and the `Auto` and NGX Default choices, RR fallback control and #1663 remain. The original #4517 files and the previous port stay archived. The candidate inventory records when to recheck upstream. [#4517](https://github.com/larpcity/larp/pull/4517)
+
+Attempt `20261210-001439-644` compiled in 43.73 seconds without compiler warnings. The fresh replay reproduced tree `408964bb4affa07939d8cecaa45210da233907e5`. Eight focused DLSS unit tests and both CLI smoke checks passed. The executable SHA-256 is `71FF46C49A9D490B87B2223212B5216EB692D2A5F2BA77B0337CE6D03DBA372B`. All 174 replacement shaders and 69 sidecars matched the preceding candidate. The full regression suite and gameplay retest are pending.
+
+### Earlier DLSS SR preset and Ultra Quality candidate
 
 The source retains #1663. The Native smearing was gone in the user's retest of the #1663 build. The three subsequent ports keep the same v1.3.1 base.
 
@@ -61,7 +68,7 @@ The source retains #1663. The Native smearing was gone in the user's retest of t
 - #3142 at 1ea3a7b9 adds opt-in per-mode preset hints and keeps preset changes out of warm-manifest identity.
 - #3452 at 74eb98b4 exposes Auto and NGX Default through the existing live F10 Super Resolution preset control, including the fallback control under Ray Reconstruction. The launcher override retains the existing precedence. Ultra Performance uses L from #3142.
 
-The original PR diffs are archived verbatim. Three adjacent compatibility patches carry the source changes against the retained CNF stack. No replacement shader sources changed. The fresh replay reproduced the compiled tree. Attempt 20261210-000116-510 built in 66.933 seconds without compiler warnings. The executable SHA-256 is 7EE5C5185255CA66F5C5AB62213534FC5BFC55662E866B6EAF196F682C5CC189. CLI smoke checks and all 174 replacement shaders and 69 sidecars verified. The regression suites and gameplay checks are pending.
+The original PR diffs are archived verbatim. Three adjacent compatibility patches carry the source changes against the retained CNF stack. No replacement shader sources changed. The fresh replay reproduced the compiled tree. Attempt 20261210-000116-510 built in 66.933 seconds without compiler warnings. The executable SHA-256 is 7EE5C5185255CA66F5C5AB62213534FC5BFC55662E866B6EAF196F682C5CC189. CLI smoke checks and all 174 replacement shaders and 69 sidecars verified. The following gameplay check confirmed the live F10 preset changes in Quality and reproduced the Ultra Quality black screen documented above.
 
 ### #1663 Native 4K FinalGather candidate
 
