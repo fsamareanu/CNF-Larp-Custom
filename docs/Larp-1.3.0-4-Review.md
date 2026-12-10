@@ -54,6 +54,16 @@ The sample enables both submission switches and selects Skodar at 2×. See the [
 
 Attempt `20261210-070811-130` compiled the Windows release in 37.48 seconds without warnings. A fresh replay reproduced tree `26a1d0ed989c92343d72e7738c2635e07f8c8173`. Executable SHA-256 is `5AA2AE31CB77FC59BDCC2F2DE3BFB094925237EA7AE9E20D20B2D931150A6239`. All 174 shaders and 69 sidecars match the preceding build byte for byte. The workspace passed 1,408 tests with 59 ignored. All 15 supplemental checks and three real-command-list submission smoke runs passed. PowerShell syntax passed. Skodar gameplay, visuals and combined pacing were outside this validation.
 
+## Fork CPU and rendering ports
+
+- [DILIH culling](https://github.com/RicerBoy/DropItLikeItsHot/commit/fb2de76610d77e8deb15999672075bfc7aebd14b) adds an opt-in pass classifier for compute and pixel shaders that build the depth pyramid, reset culling counts or cull objects. These pipelines bypass the wait budget and the explicit pipeline-skip list. Other passes and shader cache identities keep their existing behavior.
+- [Bandaid libdeflate](https://github.com/dasidk/bandaid/commit/98502da7d22bd9b5ec21bad0709096b7e096f631), unchanged in the [1.0.7 tag](https://github.com/dasidk/bandaid/releases/tag/1.0.7), adds the upstream wrapper and MIT-licensed libdeflate 1.27 sources. The compatibility patch wires the optional decoder into DirectStorage zlib requests and falls back to the existing decoder when libdeflate cannot decode a request. The pooled reads, scheduler ordering, mip cleanup and staging limits remain in place.
+- [Bandaid texture preparation](https://github.com/dasidk/bandaid/blob/efa018bab4da320a0051a82783d78ce48d0bc3f7/crates/larp-gpu/src/mips.rs) optionally creates a texture on the storage completion thread for uploads already prepared. The port runs outside the mip registry lock and preserves the normal submission and cancellation paths.
+- CPU overlap verified in this checkpoint includes the sorted copy-run planner, contiguous copy coalescing within each barrier interval and accounting class, and draw-state deduplication for topology, viewport, scissor, blend, stencil, depth bounds and render targets. The NVIDIA USER_ZERO lowering and the previously ported Ray Reconstruction features are present. Copy batching can be compared with the existing LARP_OPT_COPY_BATCH switch.
+- The remaining Bandaid differences include deferred guest-list translation and execute help, heap and feed preparation, SMT placement, mesh warmup, audio helpers and libopus. FILLED_LEVELS needs an adaptation that runs in release builds, updates views at safe submission boundaries, and rereads newly available mips without bypassing the existing exposure guards. The empty-texture-heap pressure policy also remains a separate candidate.
+
+The fresh replay reproduced source tree `4d461418afaeea32a2cd28e872de1179d79e61c4`. Release compilation of source commit `0d8f669de19a29e567469c85f81235cd0c7efecb` took 37.932 seconds. All 1411 workspace tests and 15 supplemental checks passed. The workspace suite had 59 ignored tests and emitted an incremental-cache hard-link warning. All 174 replacement shaders and 69 sidecars matched the previous candidate by SHA-256. Executable SHA-256 is `22B82C84F97167C769687B178F6AFACAA9D9213C8BAED28C29295A9EA5D053DB`. Gameplay and performance A/B checks have not been run.
+
 ## Reproduce the source
 
 Run from the CNF repository root. Git fetches only the pinned upstream commit. The script checks the SHA-256 of every compatibility patch and the Git tree after each application, then verifies an existing replay on subsequent runs.
@@ -62,10 +72,10 @@ Run from the CNF repository root. Git fetches only the pinned upstream commit. T
 .\scripts\build\Replay-MinimalSource.ps1
 ```
 
-The default checkout is `build/source-1.3.0-4-v131-frame-pacing-replay`. To use another empty location, pass `-SourceRoot`. The replay is recorded in the consolidated build log. Use the [Windows build prerequisites](Build-and-Deployment.md#requirements) before compiling this checkout:
+The default checkout is `build/source-1.3.0-4-v131-bandaid-replay`. To use another empty location, pass `-SourceRoot`. The replay is recorded in the consolidated build log. Use the [Windows build prerequisites](Build-and-Deployment.md#requirements) before compiling this checkout:
 
 ```powershell
-Push-Location .\build\source-1.3.0-4-v131-frame-pacing-replay
+Push-Location .\build\source-1.3.0-4-v131-bandaid-replay
 try {
     cargo test --locked --workspace --target x86_64-pc-windows-msvc
     if ($LASTEXITCODE -ne 0) { throw 'Workspace tests failed.' }

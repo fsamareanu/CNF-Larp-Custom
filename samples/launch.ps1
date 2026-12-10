@@ -83,6 +83,9 @@ $env:LARP_SPLIT_LATE_SUBMISSIONS = '1' # #3326. Send safe groups of a large subm
 $env:LARP_COALESCE_SENDS = '1'         # #2581. Batch graphics helper lists and reduce separate queue submissions.
 $env:LARP_FRAME_GENERATOR = 'skodar'  # #4856. Use Skodar's Streamline frame generation path.
 $env:LARP_FRAME_GENERATION = '2x'      # Start Skodar at 2x on supported NVIDIA hardware with Streamline installed.
+# $env:LARP_CULL_FIRST = '1'         # Wait for critical culling pipelines to avoid stale indirect draw counts.
+# $env:LARP_INFLATE = 'libdeflate'  # Use the whole-buffer zlib decoder for DirectStorage, with zlib-rs fallback.
+# $env:LARP_TEX_AHEAD = '1'         # Prepare uploaded mip textures before the graphics submission.
 # #5104 runs automatically and reclaims finished command allocators away from the submission hot path.
 
 # Optional performance / troubleshooting switches.

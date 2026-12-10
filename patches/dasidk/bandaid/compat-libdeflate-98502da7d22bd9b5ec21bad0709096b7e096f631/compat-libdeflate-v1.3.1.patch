@@ -1,0 +1,103 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 26544f3f164e6cc305d6c25252d864ba9c8294a9..62dd9767a68bdc3b024b42bde86d87ae1156f09d 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -238,6 +238,13 @@ dependencies = [
+  "tracing-subscriber",
+ ]
+ 
++[[package]]
++name = "larp-deflate"
++version = "0.1.0"
++dependencies = [
++ "cc",
++]
++
+ [[package]]
+ name = "larp-formats"
+ version = "0.1.0"
+@@ -280,6 +287,7 @@ version = "0.1.0"
+ dependencies = [
+  "blake3",
+  "larp-core",
++ "larp-deflate",
+  "larp-formats",
+  "larp-game",
+  "larp-gpu",
+diff --git a/crates/larp-hle/Cargo.toml b/crates/larp-hle/Cargo.toml
+index 004299d26d8ce54424ecc4775ffe577db6b2c492..415e813877f948792d74ceebaba5bae85fcaa8b1 100644
+--- a/crates/larp-hle/Cargo.toml
++++ b/crates/larp-hle/Cargo.toml
+@@ -16,6 +16,7 @@ larp-formats.workspace = true
+ larp-game.workspace = true
+ opus-pure.workspace = true
+ zlib-rs.workspace = true
++larp-deflate = { path = "../larp-deflate" }
+ blake3.workspace = true
+ tracing.workspace = true
+ larp-tracy.workspace = true
+diff --git a/crates/larp-hle/src/modules/dstorage.rs b/crates/larp-hle/src/modules/dstorage.rs
+index 5fec1c2cf6417205786b4af52f84344a0805aa47..f668121e17304807ea30ed26e0300a98b0592c87 100644
+--- a/crates/larp-hle/src/modules/dstorage.rs
++++ b/crates/larp-hle/src/modules/dstorage.rs
+@@ -1465,7 +1465,33 @@ fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out
+ /// nothing says that is required.
+ fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+     let _zone = larp_tracy::zone!("dstorage: inflate");
+-    stats::timed(Phase::Inflate, || inflate_into(source, out))
++    stats::timed(Phase::Inflate, || {
++        if use_libdeflate() && let Some(result) = inflate_libdeflate(source, out) {
++            return Ok(result);
++        }
++        // Preserve the existing decoder's handling of empty streams, rejected input
++        // and allocation failure. The fallback overwrites any partial output.
++        inflate_into(source, out)
++    })
++}
++
++fn use_libdeflate() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = std::env::var("LARP_INFLATE").is_ok_and(|value| value.trim() == "libdeflate");
++        if on {
++            tracing::info!("dstorage: libdeflate enabled for whole-buffer zlib (LARP_INFLATE)");
++        }
++        on
++    })
++}
++
++fn inflate_libdeflate(source: &[u8], out: &mut [u8]) -> Option<usize> {
++    thread_local! {
++        static DECODER: std::cell::RefCell<Option<larp_deflate::Decompressor>> =
++            std::cell::RefCell::new(larp_deflate::Decompressor::new());
++    }
++    DECODER.with_borrow_mut(|decoder| decoder.as_mut()?.zlib(source, out).ok())
+ }
+ 
+ fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+@@ -2573,3 +2599,25 @@ mod queue_tests {
+         });
+     }
+ }
++
++#[cfg(test)]
++#[test]
++fn libdeflate_matches_the_existing_zlib_decoder() {
++    for input in [&b""[..], &b"storage payload storage payload"[..]] {
++        let mut compressed = vec![0; zlib_rs::compress_bound(input.len())];
++        let (packed, status) = zlib_rs::compress_slice(&mut compressed, input, Default::default());
++        assert_eq!(status, zlib_rs::ReturnCode::Ok);
++
++        let mut baseline = vec![0; input.len() + 1];
++        let mut optimized = vec![0; input.len() + 1];
++        assert_eq!(inflate_into(packed, &mut baseline).ok(), Some(input.len()));
++        assert_eq!(inflate_libdeflate(packed, &mut optimized), Some(input.len()));
++        assert_eq!(optimized, baseline);
++        assert_eq!(&optimized[..input.len()], input);
++
++        let mut corrupt = packed.to_vec();
++        *corrupt.last_mut().unwrap() ^= 1;
++        assert_eq!(inflate_libdeflate(&corrupt, &mut optimized), None);
++        assert!(inflate_into(&corrupt, &mut baseline).is_err());
++    }
++}

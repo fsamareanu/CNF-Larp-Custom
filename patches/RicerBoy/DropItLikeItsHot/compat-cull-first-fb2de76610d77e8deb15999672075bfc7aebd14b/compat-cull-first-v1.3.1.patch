@@ -1,0 +1,258 @@
+diff --git a/crates/larp-gpu/src/cullfirst.rs b/crates/larp-gpu/src/cullfirst.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..3a07029dd1687195b95c0871a95ddf808047c1c4
+--- /dev/null
++++ b/crates/larp-gpu/src/cullfirst.rs
+@@ -0,0 +1,112 @@
++//! The title's culling on the card never runs without its pipelines
++//! (`LARP_CULL_FIRST`, opt-in; `=0` as before). Ported from DILIH's
++//! `DILIH_CULL_FIRST` (`cullwatch`).
++//!
++//! Each frame the title builds a depth pyramid (`CS_InitDepthPyramid3x3`,
++//! `CS_DepthPyramid2`/`4`, `PS_DownsampleMinDepth`), resets its counts
++//! (`CS_InitBatchCullDispatchArgs`, `CS_BatchCullInitArgs`,
++//! `CS_InitTotalCulledMeshlets`, `CS_ClearCulledMeshletOffsets`,
++//! `CS_AllocBatchCSCullOutput`) and culls (`CS_BatchCullMeshlets` and its
++//! forms, `CS_Prop_`/`Tree_`/`Grass_`/`Slod_`/`Simple_BatchCull`,
++//! `CS_Visibility`, `CS_CullMaskPass`) into the counts its indirect mesh
++//! dispatches read. One of them dropped leaves those draws with another
++//! frame's counts: trees and objects flicker in and out. So a pipeline with
++//! one of these programs is waited for however long it takes to make (as
++//! every pipeline is where the title's watchdog is fed,
++//! `crate::pipeline::make`), and `LARP_SKIP_PIPELINES` does not skip it.
++
++use std::sync::OnceLock;
++
++/// The program name a shader container carries (`group:Name_hash`, ending
++/// in `_Wrapped` in the container), as DILIH reads it.
++pub(crate) fn program_name(container: &[u8]) -> Option<&str> {
++    const END: &[u8] = b"_Wrapped";
++    let at = container.windows(END.len()).position(|w| w == END)?;
++    let start = container[..at]
++        .iter()
++        .rposition(|&b| !(b.is_ascii_alphanumeric() || b == b'_' || b == b':'))
++        .map_or(0, |i| i + 1);
++    (at - start >= 4).then(|| std::str::from_utf8(&container[start..at]).ok()).flatten()
++}
++
++/// A program name without its group (`group:`) and its hash suffix (`_445ed429`).
++fn bare(name: &str) -> &str {
++    let name = name.rsplit(':').next().unwrap_or(name);
++    match name.rsplit_once('_') {
++        Some((head, tail)) if tail.len() == 8 && tail.bytes().all(|b| b.is_ascii_hexdigit()) => head,
++        _ => name,
++    }
++}
++
++/// Whether the program named `name` builds the depth pyramid, resets the
++/// culling's counts or culls (DILIH's `Role::chain`).
++pub(crate) fn in_chain(name: &str) -> bool {
++    let n = bare(name);
++    let has = |s: &str| n.contains(s);
++    has("DepthPyramid")
++        || has("DownsampleMinDepth")
++        || has("HiZ")
++        || has("Hiz")
++        || has("BatchCull")
++        || has("CullMeshlets")
++        || has("CulledMeshlet")
++        || has("BatchCSCull")
++        || has("BatchNoCull")
++        || has("CullMaskPass")
++        || n == "CS_Visibility"
++}
++
++/// Whether a `stage` shader with `container` is part of the culling chain
++/// (compute and pixel programs only, as DILIH).
++pub(crate) fn of_container(stage: &str, container: &[u8]) -> bool {
++    matches!(stage, "compute" | "pixel") && program_name(container).is_some_and(in_chain)
++}
++
++/// `LARP_CULL_FIRST` (opt-in; `=0` off).
++pub(crate) fn on() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = larp_core::switch::on("LARP_CULL_FIRST");
++        tracing::info!(on, "culling: the title's culling chain waits for its pipelines and is never skipped (LARP_CULL_FIRST)");
++        on
++    })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn names_are_read_from_the_container() {
++        assert_eq!(
++            program_name(b"\0\x01billboard_nobump:CS_RaytracingResolve_a56bfb9c_Wrapped\0"),
++            Some("billboard_nobump:CS_RaytracingResolve_a56bfb9c")
++        );
++        assert_eq!(program_name(b"nothing here"), None);
++    }
++
++    #[test]
++    fn the_chain_is_known_by_name() {
++        for n in [
++            "g:CS_InitDepthPyramid3x3_0123abcd",
++            "CS_DepthPyramid4",
++            "PS_DownsampleMinDepth",
++            "CS_InitBatchCullDispatchArgs",
++            "CS_BatchCullInitArgs",
++            "CS_InitTotalCulledMeshlets",
++            "CS_ClearCulledMeshletOffsets",
++            "CS_AllocBatchCSCullOutput",
++            "x:CS_BatchCullMeshlets_Prev_deadbeef",
++            "CS_Tree_BatchCull",
++            "CS_Visibility",
++            "CS_CullMaskPass",
++        ] {
++            assert!(in_chain(n), "{n}");
++        }
++        for n in ["CS_LodBlend", "CS_RaytracingResolve", "PS_Visibility2", "CS_Tonemap_0123abcd"] {
++            assert!(!in_chain(n), "{n}");
++        }
++        assert!(of_container("compute", b"a:CS_Tree_BatchCull_0123abcd_Wrapped"));
++        assert!(!of_container("vertex", b"a:CS_Tree_BatchCull_0123abcd_Wrapped"));
++    }
++}
+diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
+index cf0c0d26d5fd544c8ae4a874d1f919b7fda821d9..5cb514f2fbd15291cf673fd9af8750f570f2ba1a 100644
+--- a/crates/larp-gpu/src/lib.rs
++++ b/crates/larp-gpu/src/lib.rs
+@@ -30,6 +30,7 @@ mod made;
+ mod heaps;
+ mod sparse;
+ pub mod cardmem;
++mod cullfirst;
+ mod hostmem;
+ mod poolheap;
+ mod ownedslab;
+diff --git a/crates/larp-gpu/src/pipeline.rs b/crates/larp-gpu/src/pipeline.rs
+index 283769111b5414914b8966bb588751a584e92e9d..fc677a90a0cf4047626baa7a2608581123649261 100644
+--- a/crates/larp-gpu/src/pipeline.rs
++++ b/crates/larp-gpu/src/pipeline.rs
+@@ -61,6 +61,7 @@ pub(crate) struct Shader {
+     /// The first 8 bytes of its BLAKE3, as logged.
+     pub(crate) hash: String,
+     container: Vec<u8>,
++    cull: bool,
+     translated: OnceLock<Option<Translated>>,
+     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
+     quad: OnceLock<Option<Translated>>,
+@@ -113,6 +114,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
+                 stage,
+                 hash: full.to_hex()[..16].to_owned(),
+                 container: bytes.to_vec(),
++                cull: crate::cullfirst::on() && crate::cullfirst::of_container(stage, bytes),
+                 translated: OnceLock::new(),
+                 quad: OnceLock::new(),
+                 lists: OnceLock::new(),
+@@ -407,6 +409,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
+         // (not a program's hash: nothing is found by it)
+         hash: format!("{}-quad-mask", first.hash),
+         container: Vec::new(),
++        cull: first.cull,
+         translated,
+         quad: OnceLock::new(),
+         lists: OnceLock::new(),
+@@ -665,13 +668,17 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
+         .collect()
+ }
+ 
++fn culling_chain(shaders: &[Arc<Shader>]) -> bool {
++    shaders.iter().any(|shader| shader.cull)
++}
++
+ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
+     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
+     let hashes = HASHES.get_or_init(|| {
+         let value = std::env::var("LARP_SKIP_PIPELINES").unwrap_or_default();
+         parse_skip_hashes(&value)
+     });
+-    if hashes.is_empty() {
++    if hashes.is_empty() || culling_chain(shaders) {
+         return None;
+     }
+     shaders
+diff --git a/crates/larp-gpu/src/pipeline/host.rs b/crates/larp-gpu/src/pipeline/host.rs
+index 1d02a5d7166a0979f3d8886e3dbe3f34970360b6..7b8bbf15ca389eae824685a629783e75ad3f64d0 100644
+--- a/crates/larp-gpu/src/pipeline/host.rs
++++ b/crates/larp-gpu/src/pipeline/host.rs
+@@ -1787,6 +1787,7 @@ mod direct_tests {
+                 stage,
+                 hash: stage.to_owned(),
+                 container: Vec::new(),
++                cull: false,
+                 translated: translated(host),
+                 quad: OnceLock::new(),
+                 lists: translated(lists),
+@@ -1841,6 +1842,7 @@ mod direct_tests {
+             stage: "stage",
+             hash: "stage".to_owned(),
+             container: Vec::new(),
++            cull: false,
+             translated: cell,
+             quad: OnceLock::new(),
+             lists: OnceLock::new(),
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+index fa50f24c2c77efe8f09995b9943eb85ef3c33647..c1713a414588a73de6b1c4e9b33a62dd7eca646e 100644
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -678,6 +678,10 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+     }
+     if p.made.get().is_none() {
+         start(p, REQUESTED);
++        if super::culling_chain(&p.shaders) {
++            wait_for(p, frame);
++            return p.made.get()?.as_ref();
++        }
+         match budgeted_wait(
+             p.lasting(),
+             p.base.is_some(),
+@@ -2760,6 +2764,7 @@ mod tests {
+             stage,
+             hash: name.to_owned(),
+             container: Default::default(),
++            cull: false,
+             translated: OnceLock::new(),
+             quad: OnceLock::new(),
+             lists: OnceLock::new(),
+@@ -2791,6 +2796,7 @@ mod tests {
+             stage,
+             hash: name.to_owned(),
+             container: Default::default(),
++            cull: false,
+             translated: OnceLock::new(),
+             lists: OnceLock::new(),
+             quad: OnceLock::new(),
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
+index 8ff9dd5d16ef107a53fea1a339d14f8a70969c7c..685263a93f107ef962460e8339e17011c4ccd552 100644
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
+@@ -50,7 +50,7 @@ const STALE: &str = "another build's, replaced at the next save";
+ 
+ /// Variables of these names change nothing a blob's name follows from:
+ /// runtime knobs, logging and this switch itself.
+-const RUNTIME_ONLY: [&str; 20] = [
++const RUNTIME_ONLY: [&str; 21] = [
+     "LARP_DLSS_PRESET",
+     "LARP_PRELOAD",
+     "LARP_KEEP_GRAPHICS_PIPELINES",
+@@ -59,6 +59,7 @@ const RUNTIME_ONLY: [&str; 20] = [
+     "LARP_QUAD_PREWARM",
+     "LARP_QUAD_VARIANT_WAIT",
+     "LARP_PIPELINE_WAIT_MS",
++    "LARP_CULL_FIRST",
+     "LARP_PIPELINE_HOLD_PRIORITY",
+     "LARP_PIPELINE_BLOBS_MEMORY_MB",
+     "LARP_WORKER_STACK_MB",
+@@ -659,7 +660,7 @@ mod tests {
+         let vars = [
+             "LARP_PRELOAD", "LARP_PRELOAD_FLUSH_S", "LARP_KEEP_GRAPHICS_PIPELINES", "LARP_KEEP_DRAWN_PIPELINES",
+             "LARP_KEEP_WORLD_LOAD", "LARP_QUAD_PREWARM", "LARP_QUAD_VARIANT_WAIT", "LARP_PIPELINE_BLOBS_MEMORY_MB",
+-            "LARP_PIPELINE_WAIT_MS", "LARP_PIPELINE_HOLD_PRIORITY", "LARP_WORKER_STACK_MB", "LARP_LOG",
++            "LARP_PIPELINE_WAIT_MS", "LARP_CULL_FIRST", "LARP_PIPELINE_HOLD_PRIORITY", "LARP_WORKER_STACK_MB", "LARP_LOG",
+             "LARP_LOG_FILE", "LARP_CARD_TIMES", "LARP_WARM_MANIFEST", "LARP_SETTLE_AT_PRESENT", "LARP_DLSS_PRESET", "larp_log", "PATH", "LARPX",
+             "LARP_SHADER_REPLACE", "VKD3D_CONFIG", "LARP_PRELOADX", "Larp_Pipeline_Blobs",
+             "LARP_DLSS_NR", "LARP_DLSS_NR_PATH", "LARP_SUBMIT_AHEAD_LOGGING_ENABLE",
