@@ -102,6 +102,7 @@ $env:LARP_KEEP_DRAWN_PIPELINES = '0'   # Set to 1 to retain previously drawn gra
 # $env:LARP_TEXTURE_DETAIL = '1'         # Stream textures one mip level coarser (0 full, 2 two levels down).
 
 # DLSS / Streamline / HDR.
+# $env:LARP_DLSS_PRESET = 'auto'        # Pins DLSS SR preset at startup. Unset uses M unless changed in F10.
 # $env:LARP_SLFG_NO_CAMERA = '1'       # Troubleshoot Streamline FG with the title camera disabled.
 # $env:LARP_DLSS_RR_PRESET = 'default'   # Ray Reconstruction model: default, d, e or f.
 # $env:LARP_REFLEX_SLEEP = '0'          # Skip pre-tick Reflex sleep; may increase input latency.

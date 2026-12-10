@@ -34,10 +34,10 @@ Run from the CNF repository root. Git fetches only the pinned upstream commit. T
 .\scripts\build\Replay-MinimalSource.ps1
 ```
 
-The default checkout is `build/source-1.3.0-4-v131-pr1663-replay`. To use another empty location, pass `-SourceRoot`. The replay is recorded in the consolidated build log. Use the [Windows build prerequisites](Build-and-Deployment.md#requirements) before compiling this checkout:
+The default checkout is `build/source-1.3.0-4-v131-dlss-presets-replay`. To use another empty location, pass `-SourceRoot`. The replay is recorded in the consolidated build log. Use the [Windows build prerequisites](Build-and-Deployment.md#requirements) before compiling this checkout:
 
 ```powershell
-Push-Location .\build\source-1.3.0-4-v131-pr1663-replay
+Push-Location .\build\source-1.3.0-4-v131-dlss-presets-replay
 try {
     cargo test --locked --workspace --target x86_64-pc-windows-msvc
     if ($LASTEXITCODE -ne 0) { throw 'Workspace tests failed.' }
@@ -52,6 +52,16 @@ try {
 ```
 
 ## Validation
+
+### DLSS SR preset and Ultra Quality candidate
+
+The source retains #1663. The Native smearing was gone in the user's retest of the #1663 build. The three subsequent ports keep the same v1.3.1 base.
+
+- #4517 at 6828c917 maps scales 0.72 through below 0.98 to NGX Ultra Quality for Super Resolution. The port preserves the existing DLSSD mapping for Ray Reconstruction.
+- #3142 at 1ea3a7b9 adds opt-in per-mode preset hints and keeps preset changes out of warm-manifest identity.
+- #3452 at 74eb98b4 exposes Auto and NGX Default through the existing live F10 Super Resolution preset control, including the fallback control under Ray Reconstruction. The launcher override retains the existing precedence. Ultra Performance uses L from #3142.
+
+The original PR diffs are archived verbatim. Three adjacent compatibility patches carry the source changes against the retained CNF stack. No replacement shader sources changed. The fresh replay reproduced the compiled tree. Attempt 20261210-000116-510 built in 66.933 seconds without compiler warnings. The executable SHA-256 is 7EE5C5185255CA66F5C5AB62213534FC5BFC55662E866B6EAF196F682C5CC189. CLI smoke checks and all 174 replacement shaders and 69 sidecars verified. The regression suites and gameplay checks are pending.
 
 ### #1663 Native 4K FinalGather candidate
 

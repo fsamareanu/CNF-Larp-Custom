@@ -1,0 +1,554 @@
+diff --git a/crates/larp-game/src/settings.rs b/crates/larp-game/src/settings.rs
+index af11e52006..cc0d1375fe 100644
+--- a/crates/larp-game/src/settings.rs
++++ b/crates/larp-game/src/settings.rs
+@@ -48,6 +48,10 @@ pub enum Target {
+     FrameGeneration,
+     /// What generates them (`larp_gpu::dlssfg`): 1 DLSS, 2 FSR.
+     FrameGenerator,
++    /// Which NGX render preset DLSS Super Resolution runs
++    /// (`larp_gpu::dlss`): 0 default, 1..=15 A..O, 255 automatic per
++    /// quality mode.
++    DlssPreset,
+     /// The levels below the title's choice every streamed texture is asked
+     /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 2.
+     TextureDetail,
+@@ -82,6 +86,7 @@ impl Target {
+             Target::Reflex => Some("on"),
+             Target::FrameGeneration => Some("off"),
+             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
++            Target::DlssPreset => Some("M"),
+             Target::TextureDetail => Some("full"),
+             Target::NvapiCvv => Some("off"),
+             Target::Language => Some("auto"),
+@@ -103,6 +108,7 @@ impl Target {
+             | Target::Exposure
+             | Target::FrameGeneration
+             | Target::FrameGenerator
++            | Target::DlssPreset
+             | Target::TextureDetail
+             | Target::NvapiCvv
+             | Target::FirstPerson
+@@ -420,6 +426,22 @@ pub const SETTINGS: &[Setting] = &[
+         when: When::Now,
+         env: Some("LARP_FRAME_GENERATOR"),
+     },
++    Setting {
++        key: "dlss_preset",
++        page: Page::Picture,
++        label: "DLSS model preset",
++        about: "Which NGX model DLSS Super Resolution runs. Auto follows NVIDIA's recommendation: K at DLAA, Quality, Balanced and Ultra Quality, M at Performance and Ultra Performance. K and J are first-generation transformer models; M and L are DLSS 4.5 second-generation transformer models. The default asks M, the same model as LARP_DLSS_PRESET when it is unset. Takes effect at the next start.",
++        target: Target::DlssPreset,
++        choices: &[
++            c("auto", 255.0),
++            c("K", 11.0),
++            c("J", 10.0),
++            c("M", 13.0),
++            c("L", 12.0),
++        ],
++        when: When::Start("the NGX feature is created once with its preset"),
++        env: Some("LARP_DLSS_PRESET"),
++    },
+     Setting {
+         key: "reflex",
+         page: Page::Picture,
+diff --git a/crates/larp-gpu/src/dlss.rs b/crates/larp-gpu/src/dlss.rs
+index ba13aa4f22..d132434a86 100644
+--- a/crates/larp-gpu/src/dlss.rs
++++ b/crates/larp-gpu/src/dlss.rs
+@@ -46,7 +46,7 @@
+ //! virtual functions, whose layout is checked at start ([`Layout`]).
+ 
+ use std::ffi::c_void;
+-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
++use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
+ use std::sync::{Arc, Mutex, OnceLock};
+ 
+ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+@@ -350,6 +350,13 @@ const DLSS_DEPTH_INVERTED: i32 = 1 << 3;
+ const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
+ /// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: the preset requested by default.
+ const PRESET_M: u32 = 13;
++/// The first-generation transformer preset NVIDIA recommends for the
++/// DLAA / Quality / Balanced / Ultra Quality modes.
++const PRESET_K: u32 = 11;
++/// "Let the quality-mode table choose" in [`PRESET`].
++const PRESET_AUTO: u8 = 255;
++/// Nothing asked yet in [`PRESET`]; 255 is taken, so use 254.
++const PRESET_UNSET: u8 = 254;
+ 
+ /// `NVSDK_NGX_SUCCEED`.
+ pub(crate) fn succeeded(result: u32) -> bool {
+@@ -727,7 +734,6 @@ pub(crate) struct Ngx {
+     pub(crate) evaluate: EvaluateFeature,
+     pub(crate) release: ReleaseFeature,
+     pub(crate) layout: Layout,
+-    preset: u32,
+     negate_jitter: bool,
+ }
+ 
+@@ -890,16 +896,48 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
+     None
+ }
+ 
+-/// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else M.
+-/// Read once, at NGX's start: a value it does not know is said once.
++/// What the menu or `LARP_DLSS_PRESET` asked for, as NGX's preset number;
++/// [`PRESET_UNSET`] means neither has said and M is used.
++static PRESET: AtomicU8 = AtomicU8::new(PRESET_UNSET);
++
++/// The preset asked (`LARP_DLSS_PRESET`: a letter, a number, `default` or
++/// `auto`), else M. Read once, at NGX's start: a value it does not know is
++/// said once.
+ fn preset() -> u32 {
++    let asked = PRESET.load(Relaxed);
++    if asked != PRESET_UNSET {
++        return u32::from(asked);
++    }
+     let value = std::env::var("LARP_DLSS_PRESET").ok();
+-    parse_preset(value.as_deref()).unwrap_or_else(|v| {
+-        tracing::warn!(
+-            "LARP_DLSS_PRESET=\"{v}\" is no preset NGX has (A to O, or 0 to 15): preset M is asked"
+-        );
+-        PRESET_M
+-    })
++    let preset = value
++        .as_deref()
++        .and_then(parse_model)
++        .unwrap_or_else(|| {
++            if let Some(v) = value.as_deref().filter(|v| !v.trim().is_empty()) {
++                tracing::warn!(
++                    "LARP_DLSS_PRESET=\"{v}\" is no preset NGX has (A to O, a number 0 to 15, \
++                     `default` or `auto`): preset M is asked"
++                );
++            }
++            PRESET_M
++        });
++    PRESET.store(preset as u8, Relaxed);
++    preset
++}
++
++/// `LARP_DLSS_PRESET`'s value as NGX's preset number, with `auto` kept as
++/// [`PRESET_AUTO`] so the quality mode can choose. `default` is NGX's own
++/// default; letters and numbers are as [`parse_preset`] takes them.
++pub fn parse_model(value: &str) -> Option<u32> {
++    let v = value.trim();
++    if v.is_empty() {
++        return None;
++    }
++    match v.to_ascii_lowercase().as_str() {
++        "default" => Some(0),
++        "auto" => Some(u32::from(PRESET_AUTO)),
++        _ => parse_preset(Some(v)).ok(),
++    }
+ }
+ 
+ /// `LARP_DLSS_PRESET`'s value as NGX's preset number: `A`..`O` are 1..15,
+@@ -923,10 +961,53 @@ fn parse_preset(value: Option<&str>) -> Result<u32, &str> {
+ fn preset_name(preset: u32) -> String {
+     match preset {
+         1..=15 => char::from(b'A' + (preset - 1) as u8).to_string(),
++        0 => "default".to_owned(),
++        255 => "auto".to_owned(),
+         n => n.to_string(),
+     }
+ }
+ 
++/// The preset a feature at `quality` asks for: an explicit preset as it is,
++/// `auto` per NVIDIA's recommendation (M at Performance and Ultra
++/// Performance, K at the other modes). `quality` is [`perf_quality`]'s.
++fn preset_for(quality: i32) -> u32 {
++    let asked = preset();
++    if asked != u32::from(PRESET_AUTO) {
++        return asked;
++    }
++    auto_preset(quality)
++}
++
++/// NVIDIA's recommended model for an [`perf_quality`] value when `auto` is
++/// asked: K for the higher render scales, M for Performance and Ultra
++/// Performance.
++fn auto_preset(quality: i32) -> u32 {
++    match quality {
++        0 | 3 => PRESET_M,
++        _ => PRESET_K,
++    }
++}
++
++/// The menu's DLSS model entry (`Target::DlssPreset`): for the next start,
++/// the NGX feature is created once with it. `None` puts the default (M)
++/// back.
++pub fn ask_model(preset: Option<u32>) {
++    let preset = preset.unwrap_or(PRESET_M);
++    if preset <= 255 {
++        PRESET.store(preset as u8, Relaxed);
++    }
++}
++
++/// What the menu or the environment asks for, for the menu's status line.
++pub fn preset_status() -> String {
++    let asked = preset();
++    if asked == u32::from(PRESET_AUTO) {
++        "auto (K at DLAA/Quality/Balanced/UltraQuality, M at Performance/Ultra Performance)".to_owned()
++    } else {
++        format!("preset {}", preset_name(asked))
++    }
++}
++
+ /// Makes NGX ready on the host device, before the title runs: loads the
+ /// core, initialises it with a project identifier, asks whether DLSS is
+ /// there and checks the parameter maps' layout. Ok: the line to print;
+@@ -1037,7 +1118,6 @@ pub fn prepare() -> Result<String, String> {
+         evaluate,
+         release,
+         layout,
+-        preset,
+         negate_jitter,
+     });
+     Ok(format!(
+@@ -1467,6 +1547,7 @@ fn make_feature(
+     map.set_i32(c"DLSS.Feature.Create.Flags", flags);
+     map.set_i32(c"DLSS.Enable.Output.Subrects", 0);
+     map.set_i32(c"FreeMemOnReleaseFeature", 1);
++    let preset_val = preset_for(quality);
+     for hint in [
+         c"DLSS.Hint.Render.Preset.DLAA",
+         c"DLSS.Hint.Render.Preset.Quality",
+@@ -1475,7 +1556,7 @@ fn make_feature(
+         c"DLSS.Hint.Render.Preset.UltraPerformance",
+         c"DLSS.Hint.Render.Preset.UltraQuality",
+     ] {
+-        map.set_u32(hint, ngx.preset);
++        map.set_u32(hint, preset_val);
+     }
+     let mut handle = std::ptr::null_mut();
+     // (What the feature takes of the card is in no pool of the account:
+@@ -1500,7 +1581,7 @@ fn make_feature(
+         render = format_args!("{}x{}", render[0], render[1]),
+         output = format_args!("{}x{}", output[0], output[1]),
+         perf_quality = quality,
+-        preset = preset_name(ngx.preset),
++        preset = preset_name(preset_val),
+         flags = format_args!("{flags:#x}"),
+         "DLSS: feature made"
+     );
+@@ -1801,7 +1882,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
+ 
+ #[cfg(test)]
+ mod tests {
+-    use super::{History, parse_negate_jitter, parse_preset};
++    use super::{History, auto_preset, parse_model, parse_negate_jitter, parse_preset, preset_name};
+ 
+     const NGX_SUCCESS: u32 = 1;
+     const NGX_FAIL: u32 = 0xBAD0_0000;
+@@ -1880,6 +1961,30 @@ mod tests {
+         assert_eq!(parse_preset(Some("-1")), Err("-1"));
+         assert_eq!(parse_preset(Some("1.5")), Err("1.5"));
+     }
++
++    #[test]
++    fn dlss_models_accept_auto_default_and_the_useful_presets() {
++        assert_eq!(parse_model("auto"), Some(255));
++        assert_eq!(parse_model(" DEFAULT "), Some(0));
++        assert_eq!(parse_model("K"), Some(11));
++        assert_eq!(parse_model(" j "), Some(10));
++        assert_eq!(parse_model("M"), Some(13));
++        assert_eq!(parse_model("L"), Some(12));
++        assert_eq!(parse_model(""), None);
++        assert_eq!(parse_model("Z"), None);
++        assert_eq!(preset_name(255), "auto");
++        assert_eq!(preset_name(0), "default");
++        assert_eq!(preset_name(11), "K");
++    }
++
++    #[test]
++    fn auto_preset_follows_the_quality_mode() {
++        for quality in [5, 2, 1, 4] {
++            assert_eq!(preset_name(auto_preset(quality)), "K", "{quality}");
++        }
++        assert_eq!(preset_name(auto_preset(0)), "M");
++        assert_eq!(preset_name(auto_preset(3)), "M");
++    }
+ }
+ 
+ /// The report's line (diagnostics builds): what was counted since the last.
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
+index 394cd015b5..ce4327c231 100644
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
+@@ -48,7 +48,7 @@ const RECORD: usize = 32;
+ 
+ /// Variables of these names change nothing a blob's name follows from:
+ /// runtime knobs, logging and this switch itself.
+-const RUNTIME_ONLY: [&str; 15] = [
++const RUNTIME_ONLY: [&str; 16] = [
+     "LARP_PRELOAD",
+     "LARP_KEEP_GRAPHICS_PIPELINES",
+     "LARP_KEEP_DRAWN_PIPELINES",
+@@ -64,6 +64,7 @@ const RUNTIME_ONLY: [&str; 15] = [
+     "LARP_TRACY_FINE",
+     "LARP_TRACY_WAIT",
+     "LARP_WARM_MANIFEST",
++    "LARP_DLSS_PRESET",
+ ];
+ /// Nor do those with these prefixes.
+ const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
+@@ -599,7 +600,7 @@ mod tests {
+             "LARP_PRELOAD", "LARP_PRELOAD_FLUSH_S", "LARP_KEEP_GRAPHICS_PIPELINES", "LARP_KEEP_DRAWN_PIPELINES",
+             "LARP_KEEP_WORLD_LOAD", "LARP_QUAD_PREWARM", "LARP_QUAD_VARIANT_WAIT", "LARP_PIPELINE_BLOBS_MEMORY_MB",
+             "LARP_PIPELINE_WAIT_MS", "LARP_PIPELINE_HOLD_PRIORITY", "LARP_WORKER_STACK_MB", "LARP_LOG",
+-            "LARP_LOG_FILE", "LARP_CARD_TIMES", "LARP_WARM_MANIFEST", "larp_log", "PATH", "LARPX",
++            "LARP_LOG_FILE", "LARP_CARD_TIMES", "LARP_WARM_MANIFEST", "LARP_DLSS_PRESET", "larp_log", "PATH", "LARPX",
+             "LARP_SHADER_REPLACE", "VKD3D_CONFIG", "LARP_PRELOADX", "Larp_Pipeline_Blobs",
+         ];
+         let env = blob_env(vars.iter().rev().map(|k| (OsString::from(k), OsString::from("v"))));
+@@ -620,6 +621,19 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn changing_dlss_preset_reuses_the_warm_manifest() {
++        let base = parts();
++        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
++        for value in ["M", "K", "auto", "default"] {
++            let mut recording = base.clone();
++            recording.env.extend(blob_env([(OsString::from("LARP_DLSS_PRESET"), OsString::from(value))].into_iter()));
++            let entries = decode(&bytes, &recording.identity())
++                .unwrap_or_else(|| panic!("LARP_DLSS_PRESET={value} invalidated the manifest"));
++            assert_eq!(entries.get(&name(1)), Some(&name(2)));
++        }
++    }
++
+     /// No runtime knob, by name or prefix, leaves out of the identity a
+     /// variable a blob's name follows from: the translator's switches, the
+     /// shader replacements, or the blobs' own switch.
+diff --git a/crates/larp-hle/src/settings.rs b/crates/larp-hle/src/settings.rs
+index 57fdc551cb..4abd3710bc 100644
+--- a/crates/larp-hle/src/settings.rs
++++ b/crates/larp-hle/src/settings.rs
+@@ -114,6 +114,7 @@ impl Opt {
+                     Target::Upscaler | Target::FrameGenerator => {
+                         larp_core::i18n::text("menu.default.dlss_or_fsr").to_owned()
+                     }
++                    Target::DlssPreset => larp_core::i18n::text("menu.default.dlss_model").to_owned(),
+                     _ => display_choice(self.def.target, ours),
+                 };
+                 format!("{default_word} ({ours_label})")
+@@ -259,6 +260,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
+             "4" if s.target == Target::FrameGenerator => Some(4.0),
+             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
+         },
++        Target::DlssPreset => larp_gpu::dlss::parse_model(text.trim()).map(f64::from),
+         // A strength from 0 to 1, or off.
+         Target::Sharpening => match text.trim() {
+             t if t.eq_ignore_ascii_case("off") => Some(0.0),
+@@ -339,6 +341,7 @@ fn ours(target: Target, value: Option<f64>) {
+         Target::HudPlacement => larp_gpu::hud_layout::ask_placement(value.unwrap_or(0.0)),
+         Target::HudScale => larp_gpu::hud_layout::ask_scale(value.unwrap_or(1.0)),
+         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
++        Target::DlssPreset => larp_gpu::dlss::ask_model(value.map(|v| v as u32)),
+         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
+         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
+         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
+@@ -393,6 +396,7 @@ fn ours_status(target: Target) -> String {
+         Target::Exposure => larp_gpu::planes::exposure_status(),
+         Target::HudPlacement | Target::HudScale => String::new(),
+         Target::FrameGenerator => larp_gpu::dlssfg::status(),
++        Target::DlssPreset => larp_gpu::dlss::preset_status(),
+         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
+         Target::NvapiCvv => larp_gpu::nvapi::status(),
+         Target::Language | Target::FirstPerson | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
+@@ -892,6 +896,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
+             | Target::Exposure
+             | Target::FrameGeneration
+             | Target::FrameGenerator
++            | Target::DlssPreset
+             | Target::TextureDetail
+             | Target::NvapiCvv
+             | Target::FirstPerson
+@@ -938,6 +943,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
+             | Target::Exposure
+             | Target::FrameGeneration
+             | Target::FrameGenerator
++            | Target::DlssPreset
+             | Target::TextureDetail
+             | Target::NvapiCvv
+             | Target::FirstPerson
+diff --git a/docs/environment-variables.md b/docs/environment-variables.md
+index f664bc2062..dc0d290267 100644
+--- a/docs/environment-variables.md
++++ b/docs/environment-variables.md
+@@ -78,7 +78,7 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
+ | `LARP_STREAMLINE_LOG` | `<folder>` | unset | Streamline's own verbose log in that folder (Streamline backend only). |
+ | `LARP_SL_BUFFERS` | `2..8` | `4` | Back buffers of the swap chain while Streamline owns it (Streamline backend only). |
+ | `LARP_DLSS_PATH` | `<folder>` | unset (`dlss\` beside `larp.exe` if present; the launchers set `bin\dlss`) | The model folder: where NGX looks for DLSS's models (`nvngx_dlss.dll`, and `nvngx_dlssg.dll` for DLSS frame generation) after `larp.exe`'s own folder. Also one of the folders Streamline is looked for in (`LARP_STREAMLINE_DIR`). When Streamline is used, this folder is also passed to Streamline as a plugin/NGX search path, so `nvngx_dlss.dll` can stay here rather than being copied into the Streamline folder (#1080, #1250). |
+-| `LARP_DLSS_PRESET` | `A`..`O` (or `0`..`15`; `0` is NGX's default) | `M` | The DLSS model preset asked of NGX (its render-preset hint), e.g. `K`, `L` or `M` for the transformer models (with a recent `nvngx_dlss.dll`). NVIDIA's SDK header marks `A`..`I`, `N` and `O` as removed, deprecated or reverting to the DLL's default, so `J`..`M` are the useful ones. Applies to every quality mode (DLAA to Ultra Performance). Read once at startup, so a change needs a restart. Unset or blank asks `M`; any other value (an unknown letter, a negative number, a number above `15`) also asks `M`, with one warning in the log naming the value. |
++| `LARP_DLSS_PRESET` | `A`..`O` (or `0`..`15`; `0` is NGX's default), `default`, `auto`, or `J`, `K`, `L`, `M` | `M` | The DLSS model preset asked of NGX (its render-preset hint), e.g. `K`, `L` or `M` for the transformer models (with a recent `nvngx_dlss.dll`). `auto` picks NVIDIA's recommended model for each quality mode (K at DLAA, Quality, Balanced and Ultra Quality, M at Performance and Ultra Performance); `default` leaves NGX's own default. NVIDIA's SDK header marks `A`..`I`, `N` and `O` as removed, deprecated or reverting to the DLL's default, so `J`..`M` are the useful ones. Read once at startup, so a change needs a restart. Unset or blank asks `M`; any other value also asks `M`, with one warning in the log naming the value. Also the `F10` **DLSS model preset** row. |
+ | `LARP_FSR_PATH` | `<folder>` | unset (`fsr\` beside `larp.exe`) | Folder holding FSR's `amd_fidelityfx_loader_dx12.dll` for AMD FSR upscaling/frame generation. Unset with no `fsr\` folder beside `larp.exe`, FSR is unavailable. |
+ | `LARP_REFLEX_SLEEP` | `0`, `off`, `false`, `no` to disable | `1` (on) | Controls whether `reflex::tick_begin()` calls the driver's pre-tick Reflex CPU sleep. Setting `0` skips only the pre-tick sleep while keeping Streamline Reflex and PCL frame markers active for DLSS Frame Generation. Not a free throughput switch: skipping the pre-tick sleep can keep ~1 additional frame queued on the host, trading input-to-photon latency for copy/graphics queue overlap (observed under Linux Proton / vkd3d-proton; native Windows untested). |
+ | `LARP_DITTOSR_PATH` | `<folder>` | `dittosr\` beside `larp.exe` | Folder holding DittoSR's `amd_fidelityfx_dx12.dll` (and its `dittosr.ini`): the upscaler `dittosr` and the frame generator `ditto` in the `F10` menu. DittoSR's frame generation is given the frame without the interface and the interface is put back over its frames unmoved (off with `LARP_FG_HUDLESS=0`). |
+diff --git a/locales/de.json b/locales/de.json
+index fd53a26fd4..d76d8a53b9 100644
+--- a/locales/de.json
++++ b/locales/de.json
+@@ -496,6 +496,9 @@
+         "status.taken_next_start": "Wird beim nächsten Start übernommen.",
+         "status.texture_drop_inactive": "nicht aktiv: Stufenwahl des Titels in diesem Build nicht ersetzt",
+         "status.upscaler_missing": "{0} nicht verfügbar: {1}.",
+-        "status.waits_frame_reset": "Wartet auf Frame-Reset des Titels."
++        "status.waits_frame_reset": "Wartet auf Frame-Reset des Titels.",
++        "setting.dlss_preset.label": "DLSS model preset",
++        "setting.dlss_preset.about": "Which NGX model DLSS Super Resolution runs. Auto follows NVIDIA's recommendation: K at DLAA, Quality, Balanced and Ultra Quality, M at Performance and Ultra Performance. K and J are first-generation transformer models; M and L are DLSS 4.5 second-generation transformer models. The default asks M. Takes effect at the next start.",
++        "menu.default.dlss_model": "Default (M)"
+     }
+ }
+diff --git a/locales/en.json b/locales/en.json
+index 3df817aed9..21fcc95909 100644
+--- a/locales/en.json
++++ b/locales/en.json
+@@ -493,6 +493,9 @@
+         "status.taken_next_start": "Taken at the next start.",
+         "status.texture_drop_inactive": "not in effect: the title's band choice is not the layer's on this build",
+         "status.upscaler_missing": "{0} not there: {1}.",
+-        "status.waits_frame_reset": "Waits for the title's frame reset."
++        "status.waits_frame_reset": "Waits for the title's frame reset.",
++        "setting.dlss_preset.label": "DLSS model preset",
++        "setting.dlss_preset.about": "Which NGX model DLSS Super Resolution runs. Auto follows NVIDIA's recommendation: K at DLAA, Quality, Balanced and Ultra Quality, M at Performance and Ultra Performance. K and J are first-generation transformer models; M and L are DLSS 4.5 second-generation transformer models. The default asks M. Takes effect at the next start.",
++        "menu.default.dlss_model": "Default (M)"
+     }
+ }
+diff --git a/locales/es.json b/locales/es.json
+index e95ff44341..5ebfe14722 100644
+--- a/locales/es.json
++++ b/locales/es.json
+@@ -494,6 +494,9 @@
+         "status.taken_next_start": "Se aplica en el próximo inicio.",
+         "status.texture_drop_inactive": "sin efecto: la elección de banda del juego no es la de la capa en esta versión",
+         "status.upscaler_missing": "{0} no está: {1}.",
+-        "status.waits_frame_reset": "Espera al reinicio de fotograma del juego."
++        "status.waits_frame_reset": "Espera al reinicio de fotograma del juego.",
++        "setting.dlss_preset.label": "DLSS model preset",
++        "setting.dlss_preset.about": "Which NGX model DLSS Super Resolution runs. Auto follows NVIDIA's recommendation: K at DLAA, Quality, Balanced and Ultra Quality, M at Performance and Ultra Performance. K and J are first-generation transformer models; M and L are DLSS 4.5 second-generation transformer models. The default asks M. Takes effect at the next start.",
++        "menu.default.dlss_model": "Default (M)"
+     }
+ }
+diff --git a/locales/fr.json b/locales/fr.json
+index e4fd95ddc8..503c11ae33 100644
+--- a/locales/fr.json
++++ b/locales/fr.json
+@@ -496,6 +496,9 @@
+         "status.taken_next_start": "Pris en compte au prochain démarrage.",
+         "status.texture_drop_inactive": "inactif : choix de bande du titre non remplacé dans cette version",
+         "status.upscaler_missing": "{0} indisponible : {1}.",
+-        "status.waits_frame_reset": "En attente de réinitialisation d'image du titre."
++        "status.waits_frame_reset": "En attente de réinitialisation d'image du titre.",
++        "setting.dlss_preset.label": "DLSS model preset",
++        "setting.dlss_preset.about": "Which NGX model DLSS Super Resolution runs. Auto follows NVIDIA's recommendation: K at DLAA, Quality, Balanced and Ultra Quality, M at Performance and Ultra Performance. K and J are first-generation transformer models; M and L are DLSS 4.5 second-generation transformer models. The default asks M. Takes effect at the next start.",
++        "menu.default.dlss_model": "Default (M)"
+     }
+ }
+diff --git a/locales/it.json b/locales/it.json
+index 106b56cd53..96cb44d4ec 100644
+--- a/locales/it.json
++++ b/locales/it.json
+@@ -493,6 +493,9 @@
+         "status.taken_next_start": "Preso al prossimo avvio.",
+         "status.texture_drop_inactive": "non attivo: la scelta della fascia del gioco non è quella del layer in questa versione",
+         "status.upscaler_missing": "{0} non presente: {1}.",
+-        "status.waits_frame_reset": "Attende il reset dei frame del gioco."
++        "status.waits_frame_reset": "Attende il reset dei frame del gioco.",
++        "setting.dlss_preset.label": "DLSS model preset",
++        "setting.dlss_preset.about": "Which NGX model DLSS Super Resolution runs. Auto follows NVIDIA's recommendation: K at DLAA, Quality, Balanced and Ultra Quality, M at Performance and Ultra Performance. K and J are first-generation transformer models; M and L are DLSS 4.5 second-generation transformer models. The default asks M. Takes effect at the next start.",
++        "menu.default.dlss_model": "Default (M)"
+     }
+ }
+diff --git a/locales/pl.json b/locales/pl.json
+index 5972fad0c6..0bfb13050d 100644
+--- a/locales/pl.json
++++ b/locales/pl.json
+@@ -492,6 +492,9 @@
+         "status.taken_next_start": "Zadziała od następnego uruchomienia.",
+         "status.texture_drop_inactive": "nieaktywne: w tej wersji gry wybór pasma tekstur nie jest przejmowany przez warstwę",
+         "status.upscaler_missing": "{0} niedostępny: {1}.",
+-        "status.waits_frame_reset": "Oczekuje na reset klatki gry."
++        "status.waits_frame_reset": "Oczekuje na reset klatki gry.",
++        "setting.dlss_preset.label": "DLSS model preset",
++        "setting.dlss_preset.about": "Which NGX model DLSS Super Resolution runs. Auto follows NVIDIA's recommendation: K at DLAA, Quality, Balanced and Ultra Quality, M at Performance and Ultra Performance. K and J are first-generation transformer models; M and L are DLSS 4.5 second-generation transformer models. The default asks M. Takes effect at the next start.",
++        "menu.default.dlss_model": "Default (M)"
+     }
+ }
+diff --git a/locales/pt-BR.json b/locales/pt-BR.json
+index ee919e8c25..41f5843076 100644
+--- a/locales/pt-BR.json
++++ b/locales/pt-BR.json
+@@ -492,6 +492,9 @@
+         "status.taken_next_start": "Aplicado na próxima inicialização.",
+         "status.texture_drop_inactive": "sem efeito: a escolha de banda do jogo não é a da camada nesta build",
+         "status.upscaler_missing": "{0} ausente: {1}.",
+-        "status.waits_frame_reset": "Aguardando a reinicialização de quadros do jogo."
++        "status.waits_frame_reset": "Aguardando a reinicialização de quadros do jogo.",
++        "setting.dlss_preset.label": "DLSS model preset",
++        "setting.dlss_preset.about": "Which NGX model DLSS Super Resolution runs. Auto follows NVIDIA's recommendation: K at DLAA, Quality, Balanced and Ultra Quality, M at Performance and Ultra Performance. K and J are first-generation transformer models; M and L are DLSS 4.5 second-generation transformer models. The default asks M. Takes effect at the next start.",
++        "menu.default.dlss_model": "Default (M)"
+     }
+ }
+diff --git a/locales/ru.json b/locales/ru.json
+index 518469cb78..8ef718b7e2 100644
+--- a/locales/ru.json
++++ b/locales/ru.json
+@@ -490,6 +490,9 @@
+     "status.taken_next_start": "Применится при следующем запуске.",
+     "status.texture_drop_inactive": "не действует: выбор уровня текстур игры не совпал в этом билде",
+     "status.upscaler_missing": "{0} не найден: {1}.",
+-    "status.waits_frame_reset": "Ожидает сброса кадра игрой."
++    "status.waits_frame_reset": "Ожидает сброса кадра игрой.",
++    "setting.dlss_preset.label": "DLSS model preset",
++    "setting.dlss_preset.about": "Which NGX model DLSS Super Resolution runs. Auto follows NVIDIA's recommendation: K at DLAA, Quality, Balanced and Ultra Quality, M at Performance and Ultra Performance. K and J are first-generation transformer models; M and L are DLSS 4.5 second-generation transformer models. The default asks M. Takes effect at the next start.",
++    "menu.default.dlss_model": "Default (M)"
+   }
+ }
+diff --git a/locales/tr.json b/locales/tr.json
+index 5e6b43f4db..2fe9a588d2 100644
+--- a/locales/tr.json
++++ b/locales/tr.json
+@@ -493,6 +493,9 @@
+         "status.taken_next_start": "Sonraki başlatmada uygulanır.",
+         "status.texture_drop_inactive": "etkin değil: bu sürümde oyunun doku seviye seçimi devralınmadı",
+         "status.upscaler_missing": "{0} kullanılamıyor: {1}.",
+-        "status.waits_frame_reset": "Oyunun kare sıfırlaması bekleniyor."
++        "status.waits_frame_reset": "Oyunun kare sıfırlaması bekleniyor.",
++        "setting.dlss_preset.label": "DLSS model preset",
++        "setting.dlss_preset.about": "Which NGX model DLSS Super Resolution runs. Auto follows NVIDIA's recommendation: K at DLAA, Quality, Balanced and Ultra Quality, M at Performance and Ultra Performance. K and J are first-generation transformer models; M and L are DLSS 4.5 second-generation transformer models. The default asks M. Takes effect at the next start.",
++        "menu.default.dlss_model": "Default (M)"
+     }
+ }
+diff --git a/locales/zh-CN.json b/locales/zh-CN.json
+index 0de2a36e37..5ff11f470f 100644
+--- a/locales/zh-CN.json
++++ b/locales/zh-CN.json
+@@ -496,6 +496,9 @@
+         "status.taken_next_start": "将在下次启动时生效。",
+         "status.texture_drop_inactive": "未生效：当前版本未接管游戏的纹理分级选择",
+         "status.upscaler_missing": "{0} 不可用：{1}。",
+-        "status.waits_frame_reset": "等待游戏帧重置。"
++        "status.waits_frame_reset": "等待游戏帧重置。",
++        "setting.dlss_preset.label": "DLSS 模型预设",
++        "setting.dlss_preset.about": "选择 DLSS 超分辨率使用的 NGX 模型。自动会按当前档位采用 NVIDIA 推荐：DLAA、质量、平衡、超级质量用 K，性能、超级性能用 M。K、J 是第一代 Transformer 模型；M、L 是 DLSS 4.5 第二代 Transformer 模型。默认使用 M。下次启动生效。",
++        "menu.default.dlss_model": "默认（M）"
+     }
+ }
+diff --git a/locales/zh-TW.json b/locales/zh-TW.json
+index 44bf464371..bff7d5fa1e 100644
+--- a/locales/zh-TW.json
++++ b/locales/zh-TW.json
+@@ -495,6 +495,9 @@
+         "status.taken_next_start": "將在下次啟動時生效。",
+         "status.texture_drop_inactive": "未生效：目前版本未接管遊戲的紋理分級選擇",
+         "status.upscaler_missing": "{0} 不可用：{1}。",
+-        "status.waits_frame_reset": "等待遊戲幀重置。"
++        "status.waits_frame_reset": "等待遊戲幀重置。",
++        "setting.dlss_preset.label": "DLSS model preset",
++        "setting.dlss_preset.about": "Which NGX model DLSS Super Resolution runs. Auto follows NVIDIA's recommendation: K at DLAA, Quality, Balanced and Ultra Quality, M at Performance and Ultra Performance. K and J are first-generation transformer models; M and L are DLSS 4.5 second-generation transformer models. The default asks M. Takes effect at the next start.",
++        "menu.default.dlss_model": "Default (M)"
+     }
+ }
