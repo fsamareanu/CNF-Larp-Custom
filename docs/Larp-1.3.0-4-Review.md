@@ -64,6 +64,14 @@ Attempt `20261210-070811-130` compiled the Windows release in 37.48 seconds with
 
 The fresh replay reproduced source tree `4d461418afaeea32a2cd28e872de1179d79e61c4`. Release compilation of source commit `0d8f669de19a29e567469c85f81235cd0c7efecb` took 37.932 seconds. All 1411 workspace tests and 15 supplemental checks passed. The workspace suite had 59 ignored tests and emitted an incremental-cache hard-link warning. All 174 replacement shaders and 69 sidecars matched the previous candidate by SHA-256. Executable SHA-256 is `22B82C84F97167C769687B178F6AFACAA9D9213C8BAED28C29295A9EA5D053DB`. Gameplay and performance A/B checks have not been run.
 
+## Release v1.3.1 runtime follow-ups
+
+- [#4585 at b9dc437](https://github.com/larpcity/larp/commit/b9dc4376f5e3f8d9e3f586f640753ef63eac30ad) raises the title alias pool from 2 GiB to 4 GiB minus one 64 KiB page. The enlargement reserves virtual addresses and does not commit the pool's backing pages. The upstream regression checks that the count survives the title's 32-bit size arithmetic and covers the reported 4K Series X Ultra allocation.
+- [Windows commit telemetry at e1f99ec](https://github.com/larpcity/larp/commit/e1f99ecea31f40a159d7956c0cff6fda261385af) adds process private commit and Windows system commit/limit to the periodic memory log and adds commit figures to session diagnostics. Pipeline memory checks reuse the same system query.
+- Both changes apply as their original patches on the existing pinned base. They add no launcher switches or shader replacements.
+
+The independent replay matched tree `e110950862e8691b5f1efcc48caa7813d3c54ab9`. The locked native release from source commit `e4b01d1c726bcbcbf5cbd783bff417bb4d325841` compiled in 64.744 seconds. The workspace suite passed 1414 tests with 59 ignored, and all 15 supplemental checks passed. The test build reported an incremental-cache hard-link warning and copied the cache files instead. All 174 replacement shaders and 69 sidecars matched the preceding candidate. The executable SHA-256 is `0EC9AA8B84F6FEB0ADE42A8F8039664C08B386373AD7E0837EC409D679A3F300`.
+
 ## Reproduce the source
 
 Run from the CNF repository root. Git fetches only the pinned upstream commit. The script checks the SHA-256 of every compatibility patch and the Git tree after each application, then verifies an existing replay on subsequent runs.
@@ -72,10 +80,10 @@ Run from the CNF repository root. Git fetches only the pinned upstream commit. T
 .\scripts\build\Replay-MinimalSource.ps1
 ```
 
-The default checkout is `build/source-1.3.0-4-v131-bandaid-replay`. To use another empty location, pass `-SourceRoot`. The replay is recorded in the consolidated build log. Use the [Windows build prerequisites](Build-and-Deployment.md#requirements) before compiling this checkout:
+The default checkout is `build/source-1.3.0-4-v131-runtime-refresh-replay`. To use another empty location, pass `-SourceRoot`. The replay is recorded in the consolidated build log. Use the [Windows build prerequisites](Build-and-Deployment.md#requirements) before compiling this checkout:
 
 ```powershell
-Push-Location .\build\source-1.3.0-4-v131-bandaid-replay
+Push-Location .\build\source-1.3.0-4-v131-runtime-refresh-replay
 try {
     cargo test --locked --workspace --target x86_64-pc-windows-msvc
     if ($LASTEXITCODE -ne 0) { throw 'Workspace tests failed.' }

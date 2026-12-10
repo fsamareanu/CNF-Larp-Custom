@@ -1,0 +1,142 @@
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index f92cd2bf209843d3e8129f261ab765cd10211987..93db20577d349b633c95bed3cb2bfee81c7cfed2 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -2332,6 +2332,37 @@ pub(crate) fn private_bytes() -> u64 {
+     c.PagefileUsage as u64
+ }
+ 
++/// The system's commit charge and its limit, in bytes (`CommitTotal` and
++/// `CommitLimit` of the performance information: the commit of every
++/// process together, and what the physical memory and the page files can
++/// back). One call, no walk; `None` when the system does not answer. Said
++/// beside [`private_bytes`] in the memory line, so the system's commit
++/// can be told from the process's own.
++pub(crate) fn system_commit() -> Option<(u64, u64)> {
++    use windows_sys::Win32::System::ProcessStatus::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION};
++    let size = size_of::<PERFORMANCE_INFORMATION>() as u32;
++    let mut info = PERFORMANCE_INFORMATION { cb: size, ..Default::default() };
++    // SAFETY: the buffer and its size describe a writable PERFORMANCE_INFORMATION.
++    if unsafe { K32GetPerformanceInfo(&mut info, size) } == 0 || info.PageSize == 0 || info.CommitLimit == 0 {
++        return None;
++    }
++    let page = info.PageSize as u64;
++    Some(((info.CommitTotal as u64).saturating_mul(page), (info.CommitLimit as u64).saturating_mul(page)))
++}
++
++/// The memory line's commit fields, appended after its other fields (tools
++/// read the line by its fields, so the earlier ones keep their words): the
++/// process's commit (its private bytes), then the system's commit and
++/// limit when the system said them.
++pub(crate) fn commit_fields(process: u64, system: Option<(u64, u64)>) -> String {
++    match system {
++        Some((used, limit)) => {
++            format!("; process commit {} MB; system commit {} of {} MB", process >> 20, used >> 20, limit >> 20)
++        }
++        None => format!("; process commit {} MB; system commit unknown", process >> 20),
++    }
++}
++
+ /// The process's private memory that is in the PC's physical memory (the
+ /// memory lines of the log; a walk of the working set, so off the frame's
+ /// path: [`private_bytes`]). The private bytes are not that on
+@@ -15798,6 +15829,23 @@ mod meter_tests {
+         );
+     }
+ 
++    #[test]
++    fn the_memory_line_ends_with_the_process_commit_then_the_system_commit() {
++        let mb = |n: u64| n << 20;
++        assert_eq!(
++            commit_fields(mb(6_144), Some((mb(21_500), mb(26_169)))),
++            "; process commit 6144 MB; system commit 21500 of 26169 MB"
++        );
++        assert_eq!(commit_fields(mb(6_144), None), "; process commit 6144 MB; system commit unknown");
++    }
++
++    #[test]
++    fn the_process_and_system_commit_are_read() {
++        assert!(private_bytes() > 0);
++        let (used, limit) = system_commit().expect("the system's commit");
++        assert!(used > 0 && used <= limit, "{used} of {limit}");
++    }
++
+     #[test]
+     #[ignore = "requires a D3D12 adapter"]
+     fn the_card_memory_line_follows_the_frame_line_at_info() {
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+index e93b7bfb6859ac8bea5c157bd310a30b9fd629a7..5a00b4f8a9e7637d75fdcfa3db1c611544e5689f 100644
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -577,20 +577,8 @@ struct SystemCommit {
+ 
+ impl SystemCommit {
+     fn sample() -> Option<Self> {
+-        use windows_sys::Win32::System::ProcessStatus::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION};
+-        let size = size_of::<PERFORMANCE_INFORMATION>() as u32;
+-        let mut info = PERFORMANCE_INFORMATION {
+-            cb: size,
+-            ..Default::default()
+-        };
+-        // SAFETY: the buffer and its size describe a writable PERFORMANCE_INFORMATION.
+-        if unsafe { K32GetPerformanceInfo(&mut info, size) } == 0 || info.PageSize == 0 || info.CommitLimit == 0 {
+-            return None;
+-        }
+-        Some(Self {
+-            used: (info.CommitTotal as u64).saturating_mul(info.PageSize as u64),
+-            limit: (info.CommitLimit as u64).saturating_mul(info.PageSize as u64),
+-        })
++        let (used, limit) = crate::host::system_commit()?;
++        Some(Self { used, limit })
+     }
+ 
+     fn headroom(&self) -> u64 {
+diff --git a/crates/larp-gpu/src/sessionwatch.rs b/crates/larp-gpu/src/sessionwatch.rs
+index ef538ae7347eaa7d788283271204394eebf0a6c1..3d3278e75855a137b6d5e809ad21414ebc78f22b 100644
+--- a/crates/larp-gpu/src/sessionwatch.rs
++++ b/crates/larp-gpu/src/sessionwatch.rs
+@@ -377,8 +377,8 @@ fn enabled() -> bool {
+ }
+ 
+ /// The account's figures as they stand: the system's count, the layer's
+-/// pools on the card, its heaps' free space, and what is on the card in no
+-/// pool of the layer's.
++/// pools on the card, its heaps' free space, what is on the card in no
++/// pool of the layer's, and the process's and the system's commit.
+ fn figures() -> Vec<Figure> {
+     use crate::hostmem::Place;
+     let a = crate::hostmem::now();
+@@ -422,6 +422,12 @@ fn figures() -> Vec<Figure> {
+     let [.., heaps, released] = crate::heaps::counts();
+     out.push(Figure::count("heaps of placed buffers held", heaps));
+     out.push(Figure::count("heaps of placed buffers released", released));
++    // Last, so the figures before keep their places: the process's commit
++    // (its private bytes), then the system's, to tell the two apart.
++    out.push(Figure::bytes("the process's commit", crate::host::private_bytes()));
++    if let Some((used, _)) = crate::host::system_commit() {
++        out.push(Figure::bytes("the system's commit", used));
++    }
+     out
+ }
+ 
+diff --git a/crates/larp-gpu/src/shadow.rs b/crates/larp-gpu/src/shadow.rs
+index 26e7888187abba643cd156b07bf54f66ddc78891..b9e7cb54b5aa0eebe44dd14a12b7361e7c7269e4 100644
+--- a/crates/larp-gpu/src/shadow.rs
++++ b/crates/larp-gpu/src/shadow.rs
+@@ -1691,7 +1691,7 @@ pub(crate) fn memory_line() {
+     let waiting = crate::host::retired_waiting();
+     tracing::info!(
+         "memory: process {} MB private and resident; host copies of title memory {} alive {} MB; placed textures kept \
+-         {}; snapshot buffers kept {} MB; submissions started and not finished {}; objects waiting for one to finish {}",
++         {}; snapshot buffers kept {} MB; submissions started and not finished {}; objects waiting for one to finish {}{}",
+         crate::host::private_resident() >> 20,
+         LIVE[0].load(Ordering::Relaxed),
+         LIVE[1].load(Ordering::Relaxed) >> 20,
+@@ -1699,6 +1699,7 @@ pub(crate) fn memory_line() {
+         kept >> 20,
+         started.saturating_sub(finished),
+         waiting,
++        crate::host::commit_fields(crate::host::private_bytes(), crate::host::system_commit()),
+     );
+     tracing::info!(
+         "  windows of title memory outside buffers {} alive {} MB ({} MB mapped in the card's memory), {} of them {} MB \
