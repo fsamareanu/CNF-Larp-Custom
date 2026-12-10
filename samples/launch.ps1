@@ -78,6 +78,13 @@ $env:LARP_DSTORAGE_STAGING_MB = '256'
 $env:LARP_PIPELINE_WAIT_MS = '16'
 
 
+#Frame pacing improvements
+$env:LARP_SPLIT_LATE_SUBMISSIONS = '1' # #3326. Send safe groups of a large submission as CPU preparation completes.
+$env:LARP_COALESCE_SENDS = '1'         # #2581. Batch graphics helper lists and reduce separate queue submissions.
+$env:LARP_FRAME_GENERATOR = 'skodar'  # #4856. Use Skodar's Streamline frame generation path.
+$env:LARP_FRAME_GENERATION = '2x'      # Start Skodar at 2x on supported NVIDIA hardware with Streamline installed.
+# #5104 runs automatically and reclaims finished command allocators away from the submission hot path.
+
 # Optional performance / troubleshooting switches.
 # Recommended performance overrides are active; other optional settings remain commented.
 # Default-enabled optimizations are left implicit unless deliberately overridden.

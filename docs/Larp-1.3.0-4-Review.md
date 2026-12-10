@@ -43,6 +43,17 @@ The active selection excludes #1511, #4297, and the unverified `+0x3de5030` cras
 
 Attempt `20261210-055713-788` compiled the Windows release in 39.05 seconds without compiler warnings. The independent replay reproduced source tree `0c07b79cdd6baf208a661d4c7cdf6036c795be1f`. The executable SHA-256 is `32DF2CD78DFC9F70FFEBCBD80A4EFBFE0BD0F63BAD64BBCA531C9524545DD5AA`. All 174 replacement shaders and 69 sidecars match the preceding candidate byte for byte. The workspace passed 1,392 tests with 59 ignored, the supplemental D3D12/DXC suite passed all 15 checks, and the real command-list smoke test passed with the DILIH worker off and on. Gameplay performance and image quality on the combined stack remain unmeasured.
 
+## Frame pacing integrations
+
+- [#5104](https://github.com/larpcity/larp/pull/5104) acquires reusable finished allocators directly and moves remaining lease and shadow cleanup out of the small-list lock.
+- [#3326](https://github.com/larpcity/larp/pull/3326) splits eligible late submissions into safe groups. The local opt-in extends the planner to detached lists on the DILIH worker, keeps original title-list boundaries and leaves repeated lists or held queue parts on their existing path. It preserves resource sweeping before late submissions.
+- [#2581](https://github.com/larpcity/larp/pull/2581) coalesces pre-submission graphics helper lists. The compatibility patches keep direct-feed documentation and leave uploads from the present-copy path immediate.
+- [#4856](https://github.com/larpcity/larp/pull/4856) adds Skodar as a separate Streamline frame generator. The port keeps current F9/F10 behavior, preserves the upscaler's numeric choices, and lets Neural Rendering share submitted depth and motion guides before Skodar consumes them.
+
+The sample enables both submission switches and selects Skodar at 2×. See the [runtime guide](Runtime-Configuration.md) for the switches.
+
+Attempt `20261210-070811-130` compiled the Windows release in 37.48 seconds without warnings. A fresh replay reproduced tree `26a1d0ed989c92343d72e7738c2635e07f8c8173`. Executable SHA-256 is `5AA2AE31CB77FC59BDCC2F2DE3BFB094925237EA7AE9E20D20B2D931150A6239`. All 174 shaders and 69 sidecars match the preceding build byte for byte. The workspace passed 1,408 tests with 59 ignored. All 15 supplemental checks and three real-command-list submission smoke runs passed. PowerShell syntax passed. Skodar gameplay, visuals and combined pacing were outside this validation.
+
 ## Reproduce the source
 
 Run from the CNF repository root. Git fetches only the pinned upstream commit. The script checks the SHA-256 of every compatibility patch and the Git tree after each application, then verifies an existing replay on subsequent runs.
@@ -51,10 +62,10 @@ Run from the CNF repository root. Git fetches only the pinned upstream commit. T
 .\scripts\build\Replay-MinimalSource.ps1
 ```
 
-The default checkout is `build/source-1.3.0-4-v131-submit-log-replay`. To use another empty location, pass `-SourceRoot`. The replay is recorded in the consolidated build log. Use the [Windows build prerequisites](Build-and-Deployment.md#requirements) before compiling this checkout:
+The default checkout is `build/source-1.3.0-4-v131-frame-pacing-replay`. To use another empty location, pass `-SourceRoot`. The replay is recorded in the consolidated build log. Use the [Windows build prerequisites](Build-and-Deployment.md#requirements) before compiling this checkout:
 
 ```powershell
-Push-Location .\build\source-1.3.0-4-v131-submit-log-replay
+Push-Location .\build\source-1.3.0-4-v131-frame-pacing-replay
 try {
     cargo test --locked --workspace --target x86_64-pc-windows-msvc
     if ($LASTEXITCODE -ne 0) { throw 'Workspace tests failed.' }

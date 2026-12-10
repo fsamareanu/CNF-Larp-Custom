@@ -1,0 +1,127 @@
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index f16601ca9fa6789da5ddd05910190576be082cc4..2bf5e0b98ffe16d9e8310b192d5f01aea56d8dec 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -17721,7 +17721,7 @@ impl Host {
+         let streamline = crate::slfg::live();
+         let nr_wanted = !read_now && crate::dlssnr::active();
+         // Skodar takes the submitted guides in dlssfg::present before the NR pass.
+-        let skodar_inputs = if nr_wanted && crate::dlssfg::wanted().0 == crate::dlssfg::Generator::Skodar {
++        let skodar_inputs = if nr_wanted && crate::dlssfg::skodar_asked() {
+             crate::dlssfg::submitted_inputs_for_nr(true)
+         } else {
+             None
+diff --git a/crates/larp-gpu/src/host/sendprep.rs b/crates/larp-gpu/src/host/sendprep.rs
+index 5d5bf62e4825444e6bef32574ea88bf5a2536239..88a6103da413dac1c871d7fb255a13e7d6343b7e 100644
+--- a/crates/larp-gpu/src/host/sendprep.rs
++++ b/crates/larp-gpu/src/host/sendprep.rs
+@@ -19,7 +19,14 @@
+ //!   (preventing write-after-read into host-readable shadow memory while the
+ //!   prefix is still executing on the GPU).
+ 
++use crate::list::Detached;
+ use crate::object::This;
++use std::sync::OnceLock;
++
++pub(crate) fn enabled() -> bool {
++    static ENABLED: OnceLock<bool> = OnceLock::new();
++    *ENABLED.get_or_init(|| larp_core::switch::on("LARP_SPLIT_LATE_SUBMISSIONS"))
++}
+ 
+ /// Number of target groups for a large submission (2 groups -> single cut at 50%
+ /// weight, balancing CPU/GPU overlap against per-group pre-submission overhead).
+@@ -320,6 +327,40 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) {
+     }
+ }
+ 
++/// The submit-ahead worker already owns its lists. Use the same planner at
++/// original title-list boundaries. Repeated or reordered lists use the single
++/// submission path, as do parts held behind guest waits (handled by the queue).
++pub(crate) fn execute_detached(host: &super::Host, mut lists: Vec<Detached>, order: Vec<usize>, queue: usize) {
++    if !enabled() || lists.len() < 2 || !order.iter().copied().eq(0..lists.len()) {
++        host.execute_late(lists, order, queue, [0; 2]);
++        return;
++    }
++    let groups: Vec<Vec<&super::HostList>> = lists
++        .split_inclusive(Detached::ends_title_list)
++        .map(|group| group.iter().map(Detached::host).collect())
++        .collect();
++    if groups.len() < 2 || !reaches_min_weight(&groups) {
++        host.execute_late(lists, order, queue, [0; 2]);
++        return;
++    }
++    let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
++    let (written, by_copy) = {
++        let line = super::line();
++        (line.written.clone(), line.by_copy.clone())
++    };
++    let sums: Vec<_> = groups.iter().map(|group| summary(group, Some((&written, &by_copy)))).collect();
++    let bounds = plan_bounds(&sums);
++    if bounds.len() == 3 {
++        let split = groups[..bounds[1]].iter().map(Vec::len).sum();
++        let tail = lists.split_off(split);
++        host.execute_late_locked(&mut submitted, lists, (0..split).collect(), queue, [0; 2]);
++        let tail_order = (0..tail.len()).collect();
++        host.execute_late_locked(&mut submitted, tail, tail_order, queue, [0; 2]);
++    } else {
++        host.execute_late_locked(&mut submitted, lists, order, queue, [0; 2]);
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::{K_COPY, K_REFRESH, Summary, page_align, plan_bounds};
+diff --git a/crates/larp-gpu/src/list.rs b/crates/larp-gpu/src/list.rs
+index 9a021f8a7303e01f23dbfa3eebe32f220c9dc187..30786a7618090daf3eaf92d99c08161d95e0c716 100644
+--- a/crates/larp-gpu/src/list.rs
++++ b/crates/larp-gpu/src/list.rs
+@@ -270,6 +270,11 @@ pub(crate) struct Detached {
+ }
+ 
+ impl Detached {
++    // The recording state follows the last detached part of each title list.
++    pub(crate) fn ends_title_list(&self) -> bool {
++        self._state.is_some()
++    }
++
+     pub(crate) fn host(&self) -> &crate::host::HostList {
+         &self.host
+     }
+diff --git a/crates/larp-gpu/src/queue.rs b/crates/larp-gpu/src/queue.rs
+index 8b9d1fa7a2a22867dea5294098e6cbe1bdd7949e..ad2ea93e6f50b94271f21655435be01d02107ef1 100644
+--- a/crates/larp-gpu/src/queue.rs
++++ b/crates/larp-gpu/src/queue.rs
+@@ -324,7 +324,13 @@ fn submit_cut(this: This, lists: &[This]) {
+         // and come back, with their tables' slots, when they are settled.
+         // Large submissions are split into closed groups (`sendprep`) so the
+         // GPU starts executing earlier groups while later groups prepare.
+-        crate::host::sendprep::execute(host, &lists[..first], crate::queues::for_kind(queue(this).kind));
++        let kind = crate::queues::for_kind(queue(this).kind);
++        if crate::host::sendprep::enabled() {
++            crate::host::sendprep::execute(host, &lists[..first], kind);
++        } else {
++            let (taken, order) = crate::list::detach(&lists[..first]);
++            host.execute_late(taken, order, kind, [0; 2]);
++        }
+     } else if first > 0 {
+         let now: Vec<_> = lists[..first]
+             .iter()
+@@ -408,7 +414,7 @@ impl Ahead {
+             let mut held = lock(&queue.held);
+             if held.is_empty() {
+                 drop(held);
+-                host.execute_late(lists, order, crate::queues::for_kind(queue.kind), [0; 2]);
++                crate::host::sendprep::execute_detached(host, lists, order, crate::queues::for_kind(queue.kind));
+             } else {
+                 held.push(Held::Run(lists, order, [0; 2]));
+             }
+diff --git a/docs/environment-variables.md b/docs/environment-variables.md
+index ce47c0c36c0f8d259961f883ba516700614ee337..d3096165b304efc1a9ef418f076764e4c54131d4 100644
+--- a/docs/environment-variables.md
++++ b/docs/environment-variables.md
+@@ -190,4 +190,5 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
+ | `LARP_TEXTURE_AT_CACHE` | `1`, `on`, `true`, `yes` to enable | `0` (off) | Caches up to 16,384 canonicalized `(address, desc)` lookups per thread in `resource::texture_at`. Repeated hits avoid the `PLACED_TEXTURES` mutex at a cost of up to ~1 MiB per recording thread. Tested on RTX 5090 under Linux (Proton / vkd3d-proton) and native Windows D3D12. The Windows run showed no consistent 1% low improvement in a GPU-bound scene. [Windows measurements](https://github.com/gamingwithhomie/larp/pull/1279#issuecomment-7464163000) |
+ | `LARP_COPY_MEMO` | `1`, `on`, `true`, `yes` to enable | `0` (off) | Opt-in per-list 64-slot thread-local weak memo (`Weak<Shadow>`) for repeated `shadow::find` lookups within a command list's `draw::State::bind` scope (invalidated on list close/reset, stage sequence, or frame change, without pinning idle streaming windows above `Arc::strong_count == 1`). Tested only on Linux (Proton / vkd3d-proton) with NVIDIA GeForce RTX 5090; native Windows D3D12, AMD, and Intel are not yet validated. |
+ | `LARP_FEED_DIRECT` | `1`, `on`, `true`, `yes` to enable | `0` (off) | Opt-in: the fed graphics heap's card buffer is placed in a D3D12 `GPU_UPLOAD` heap and mapped once, and each heap announcement only marks the heap's 256-byte blocks it covers; a feeder thread writes the marked blocks straight into the buffer, and each submission writes what is still marked before its lists go, instead of staging the bytes in upload memory and copying them on the copy queue at the next submission. Needs `GPU_UPLOAD` heaps (Windows 11 24H2+ with Resizable BAR); without them, or if the buffer cannot be mapped, the feed copies as before (NVAPI CVV is not used for this). Takes effect on restart. Measured only on Windows 11 with an RTX 4090. |
++| `LARP_SPLIT_LATE_SUBMISSIONS` | `1` to enable, `0` to disable | off | Starts each eligible large late submission in closed groups, overlapping GPU execution and CPU preparation. Read once at runtime. The submit-ahead worker preserves title-list boundaries and leaves held queue parts on their usual path. |
+ | `LARP_COALESCE_SENDS` | `1`, `on`, `true`, `yes` to enable (takes effect on restart) | `0` (off) | Opt-in coalescing of pre-submission `GRAPHICS` helper command lists (`object_send`, `mips_send`, `texture_drain`, and readback uploads in `small_and_heap_send`/`small_send`) onto the front of asynchronous `GRAPHICS` submissions' `ExecuteCommandLists` batches, eliminating separate per-helper `ExecuteCommandLists` round-trips and redundant `sends_signal` fences. Tested on Linux (GE-Proton / vkd3d-proton) with AMD Radeon RX 9070 XT (RADV); not yet validated on native Windows D3D12, NVIDIA, or Intel. |
