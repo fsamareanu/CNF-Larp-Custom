@@ -1,16 +1,26 @@
 #Requires -Version 5.1
 [CmdletBinding()]
-param([string]$SourceRoot)
+param([string]$SourceRoot, [string]$CheckpointPath)
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 $scriptPath = (Get-Item -LiteralPath $PSCommandPath).FullName
 $repoRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $scriptPath))
-if (-not $SourceRoot) { $SourceRoot = Join-Path $repoRoot 'build/source-1.3.0-4-v131-runtime-refresh-replay' }
+$defaultCheckpoint = 'configuration/larp-1.3.0-4-source.json'
+if (-not $CheckpointPath) { $CheckpointPath = $defaultCheckpoint }
+if ($CheckpointPath -cnotmatch '^configuration/(?:[\w.-]+/)*[\w.-]+\.json$' -or
+    $CheckpointPath -match '(?:^|/)\.\.?(?:/|$)') {
+    throw 'CheckpointPath must be a repository-relative JSON path under configuration/.'
+}
+if (-not $SourceRoot) {
+    $directory = if ($CheckpointPath -ceq $defaultCheckpoint) { 'source-1.3.0-4-v131-runtime-refresh-replay' }
+    else { 'replay-' + [IO.Path]::GetFileNameWithoutExtension($CheckpointPath) }
+    $SourceRoot = Join-Path $repoRoot (Join-Path 'build' $directory)
+}
 $source = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($SourceRoot)
 . (Join-Path $repoRoot 'scripts/resolver/BuildLog.ps1')
 if (-not $LarpBuildLogWorker) {
-    Invoke-LarpBuildLogging -ScriptPath $scriptPath -Parameters @{ SourceRoot = $source } -SourceRoot $source
+    Invoke-LarpBuildLogging -ScriptPath $scriptPath -Parameters @{ SourceRoot = $source; CheckpointPath = $CheckpointPath } -SourceRoot $source
     return
 }
 
@@ -24,17 +34,22 @@ function Invoke-ReplayGit {
 $attempt = [DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss-fff')
 Write-Host "Pinned build attempt $attempt"
 Enter-LarpBuildStage 'Verify the minimal source checkpoint and patch hashes'
-$checkpoint = Get-Content -LiteralPath (Join-Path $repoRoot 'configuration/larp-1.3.0-4-source.json') -Raw | ConvertFrom-Json
-if ($checkpoint.schema -ne 1 -or $checkpoint.branch -cne '1.3.0-4' -or
-    $checkpoint.upstream_repository -cne 'https://github.com/larpcity/larp.git' -or
-    $checkpoint.upstream_ref -cne 'refs/heads/release/v1.3.1' -or
+$checkpoint = Get-Content -LiteralPath (Join-Path $repoRoot $CheckpointPath) -Raw | ConvertFrom-Json
+$remote = $null
+if ($checkpoint.schema -ne 1 -or $checkpoint.branch -cnotmatch '^[\w./-]+$' -or
+    -not [uri]::TryCreate([string]$checkpoint.upstream_repository, [UriKind]::Absolute, [ref]$remote) -or
+    $remote.Scheme -cne 'https' -or -not $remote.Host -or $remote.UserInfo -or $remote.Query -or $remote.Fragment -or
+    $checkpoint.upstream_ref -cnotmatch '^refs/heads/[\w./-]+$' -or
     $checkpoint.upstream -cnotmatch '^[0-9a-f]{40}$' -or $checkpoint.source_tree -cnotmatch '^[0-9a-f]{40}$' -or
-    -not $checkpoint.patches.Count) {
-    throw 'Invalid minimal source checkpoint.'
+    -not $checkpoint.patches.Count -or $checkpoint.patches[-1].tree -cne $checkpoint.source_tree) {
+    throw "Invalid minimal source checkpoint: $CheckpointPath"
 }
+$ids = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 foreach ($port in $checkpoint.patches) {
-    if ($port.patch -cnotmatch '^patches/(?:[\w.-]+/)*[\w.-]+\.patch$' -or
-        $port.patch -match '(?:^|/)\.\.(?:/|$)' -or $port.tree -cnotmatch '^[0-9a-f]{40}$' -or
+    if ($port.id -cnotmatch '^[\w.-]+$' -or -not $ids.Add($port.id) -or
+        $port.patch -cnotmatch '^patches/(?:[\w.-]+/)*[\w.-]+\.patch$' -or
+        $port.patch -match '(?:^|/)\.\.?(?:/|$)' -or $port.tree -cnotmatch '^[0-9a-f]{40}$' -or
+        $port.sha256 -cnotmatch '^[0-9A-F]{64}$' -or
         (Get-FileHash -LiteralPath (Join-Path $repoRoot $port.patch)).Hash -cne $port.sha256) {
         throw "Invalid compatibility patch: $($port.id)"
     }
@@ -53,7 +68,7 @@ if (Test-Path -LiteralPath (Join-Path $source '.git')) {
     if ((Test-Path -LiteralPath $source) -and @(Get-ChildItem -LiteralPath $source -Force).Count) {
         throw 'SourceRoot must be empty.'
     }
-    Enter-LarpBuildStage 'Check out the pinned LARP v1.3.1 release commit'
+    Enter-LarpBuildStage "Check out pinned upstream $($checkpoint.upstream_ref)"
     [void][IO.Directory]::CreateDirectory($source)
     [void](Invoke-ReplayGit @('init'))
     [void](Invoke-ReplayGit @('config', 'core.autocrlf', 'false'))
@@ -70,7 +85,7 @@ if (Test-Path -LiteralPath (Join-Path $source '.git')) {
     if ((Invoke-ReplayGit @('write-tree')) -cne $checkpoint.source_tree) { throw 'Final tree differs from the checkpoint.' }
     [void](Invoke-ReplayGit @(
         '-c', 'user.name=LARP Custom Updater', '-c', 'user.email=larp-custom@localhost',
-        'commit', '--no-gpg-sign', '-m', 'Apply the LARP 1.3.0-4 pinned integrations'
+        'commit', '--no-gpg-sign', '-m', "Apply the LARP $($checkpoint.branch) pinned integrations"
     ))
 }
 

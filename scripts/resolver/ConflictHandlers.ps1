@@ -1,12 +1,14 @@
 #Requires -Version 5.1
 
 function Get-LarpConflictBlocks {
-    param([AllowEmptyString()][string]$Text)
-    # Ordinary two-sided Git markers. Reject incomplete, nested, or diff3 regions.
-    $pattern = '(?ms)^<<<<<<<[^\r\n]*\r?\n(.*?)^=======[ \t]*\r?\n(.*?)^>>>>>>>[^\r\n]*(?:\r?\n|\z)'
+    param([AllowEmptyString()][string]$Text, [switch]$Diff3)
+    # Require an explicit format and reject incomplete or nested regions.
+    $base = if ($Diff3) { '^\|{7}[^\r\n]*\r?\n(.*?)' } else { '' }
+    $pattern = '(?ms)^<<<<<<<[^\r\n]*\r?\n(.*?)' + $base + '^=======[ \t]*\r?\n(.*?)^>>>>>>>[^\r\n]*(?:\r?\n|\z)'
     $blocks = [regex]::Matches($Text, $pattern)
     $markers = [regex]::Matches($Text, '(?m)^(?:<{7}|={7}|>{7}|\|{7})(?![<=>|])')
-    if ($markers.Count -ne 3 * $blocks.Count) { return }
+    $markersPerBlock = if ($Diff3) { 4 } else { 3 }
+    if ($markers.Count -ne $markersPerBlock * $blocks.Count) { return }
     foreach ($block in $blocks) { $block }
 }
 
@@ -28,11 +30,8 @@ function Test-LarpReviewedStage2Evolution {
 function Test-LarpAdditiveConflictPreimage {
     param([string]$Text, [string]$Reference)
     $blocks = @(Get-LarpConflictBlocks ($Text.Replace("`r`n", "`n")))
-    $referenceLf = $Reference.Replace("`r`n", "`n")
-    $pattern = '(?ms)^<<<<<<<[^\n]*\n(.*?)^\|{7}[^\n]*\n(.*?)^=======[ \t]*\n(.*?)^>>>>>>>[^\n]*(?:\n|\z)'
-    $referenceBlocks = [regex]::Matches($referenceLf, $pattern)
-    $markers = [regex]::Matches($referenceLf, '(?m)^(?:<{7}|={7}|>{7}|\|{7})(?![<=>|])')
-    if ($blocks.Count -ne 1 -or $referenceBlocks.Count -ne 1 -or $markers.Count -ne 4) { return $false }
+    $referenceBlocks = @(Get-LarpConflictBlocks ($Reference.Replace("`r`n", "`n")) -Diff3)
+    if ($blocks.Count -ne 1 -or $referenceBlocks.Count -ne 1) { return $false }
     $referenceBlock = $referenceBlocks[0]
     return ([string]::IsNullOrWhiteSpace($referenceBlock.Groups[2].Value) -and
         $blocks[0].Groups[1].Value -ceq $referenceBlock.Groups[1].Value -and

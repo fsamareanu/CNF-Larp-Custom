@@ -72,6 +72,20 @@ The fresh replay reproduced source tree `4d461418afaeea32a2cd28e872de1179d79e61c
 
 The independent replay matched tree `e110950862e8691b5f1efcc48caa7813d3c54ab9`. The locked native release from source commit `e4b01d1c726bcbcbf5cbd783bff417bb4d325841` compiled in 64.744 seconds. The workspace suite passed 1414 tests with 59 ignored, and all 15 supplemental checks passed. The test build reported an incremental-cache hard-link warning and copied the cache files instead. All 174 replacement shaders and 69 sidecars matched the preceding candidate. The executable SHA-256 is `0EC9AA8B84F6FEB0ADE42A8F8039664C08B386373AD7E0837EC409D679A3F300`.
 
+## December 10 upstream audit
+
+Compared the active checkpoint against [GitHub main at `ed812c80`](https://github.com/larpcity/larp/commit/ed812c80c43cfad4b65ccb6db0d3e56f50d4a288), [GTA Hub main at `5bceac4d`](https://git.gtahub.st/gamingwithhomie69/larpcity/commit/5bceac4db60226db3bc81ff7d66b9c48ef2d2ec7), and the [v1.3.1 release branch at `e142346e`](https://github.com/larpcity/larp/commit/e142346ef83965c3fccb651859a118b2a3f15e08). Exact ancestry and stable patch IDs identified these matches.
+
+| Integration | Verified match | Disposition on the current pin |
+| --- | --- | --- |
+| [#3292](https://github.com/larpcity/larp/pull/3292) | Both mains at [squash `be926498`](https://github.com/larpcity/larp/commit/be926498685e2067f992b5f5db2f07d06fc45ed2). Failed store initialization drains pending decoded data and disables writes. | Keep until rebasing onto a commit with the fix. |
+| [#4014](https://github.com/larpcity/larp/pull/4014) | Both mains at [squash `f9d8aeef`](https://github.com/larpcity/larp/commit/f9d8aeef342a809195cc261b1c57cee183646c4f). Four priority classes include real-time. | Keep on this base. On a later rebase, verify all four classes with the DILIH scheduler before requesting retirement. |
+| #4585 and Windows commit telemetry | The audited release branch contains [alias pool `b9dc4376`](https://github.com/larpcity/larp/commit/b9dc4376f5e3f8d9e3f586f640753ef63eac30ad) and [logging `e1f99ece`](https://github.com/larpcity/larp/commit/e1f99ecea31f40a159d7956c0cff6fda261385af). | Keep both on the older pinned release commit. |
+
+No exact upstream equivalent was verified in the scanned history for #1012, #1013, #1049, #1509, #1663, #1931, #2581, #2665, #3096, #3142, #3157, #3326, #3452, #3458, #3600, #3854, #3899, #3958, #4059, #4123, #4660, #4856 or #5104. This leaves open the possibility of independent implementations. [#3157](https://github.com/larpcity/larp/pull/3157) has a newer head at `b4efc5552393c778df692ed37b69552d534b5d85`. The active checkpoint keeps its reviewed pin. See the [performance inventory](../configuration/performance-candidates.json) for new candidates and their evidence.
+
+The resolver refactor passed 32 fixtures. Fresh and repeated checkpoint replays reproduced `e110950862e8691b5f1efcc48caa7813d3c54ab9` across 42 patch steps. The locked native release compiled in 98.5 seconds. The workspace passed 1,414 tests with 59 ignored, and all 15 supplemental D3D12/DXC checks passed, including both submission modes.
+
 ## Reproduce the source
 
 Run from the CNF repository root. Git fetches only the pinned upstream commit. The script checks the SHA-256 of every compatibility patch and the Git tree after each application, then verifies an existing replay on subsequent runs.
@@ -80,7 +94,7 @@ Run from the CNF repository root. Git fetches only the pinned upstream commit. T
 .\scripts\build\Replay-MinimalSource.ps1
 ```
 
-The default checkout is `build/source-1.3.0-4-v131-runtime-refresh-replay`. To use another empty location, pass `-SourceRoot`. The replay is recorded in the consolidated build log. Use the [Windows build prerequisites](Build-and-Deployment.md#requirements) before compiling this checkout:
+The default checkout is `build/source-1.3.0-4-v131-runtime-refresh-replay`. To use another empty location, pass `-SourceRoot`. To replay another schema 1 checkpoint, pass `-CheckpointPath configuration/<file>.json`. Its branch, HTTPS upstream remote, ref, pinned commit, ordered patches and expected trees come from that checkpoint. The replay is recorded in the consolidated build log. Use the [Windows build prerequisites](Build-and-Deployment.md#requirements) before compiling this checkout:
 
 ```powershell
 Push-Location .\build\source-1.3.0-4-v131-runtime-refresh-replay
