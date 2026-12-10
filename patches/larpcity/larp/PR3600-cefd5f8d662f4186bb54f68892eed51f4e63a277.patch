@@ -1,0 +1,546 @@
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index acc1c3f7fc30a27604c57a41de3d37543496996d..f0a850d23062098e79126f11c9dbf78fb1059f19 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -3228,6 +3228,27 @@ fn create() -> windows::core::Result<Host> {
+             set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
+         }
+         say_card(adapter.as_ref());
++        let software_adapter = adapter
++            .as_ref()
++            .and_then(|a| a.GetDesc1().ok())
++            .is_some_and(|d| {
++                d.VendorId == 0x1414 || (d.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0
++            });
++        let mut options4 = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
++        let native_fp16 = !software_adapter
++            && device.CheckFeatureSupport(
++                D3D12_FEATURE_D3D12_OPTIONS4,
++                (&raw mut options4).cast(),
++                std::mem::size_of_val(&options4) as u32,
++            ).is_ok()
++            && options4.Native16BitShaderOpsSupported.as_bool();
++        larp_shader::emit::set_host_native_fp16(native_fp16);
++        tracing::info!(
++            supported = native_fp16,
++            enabled = larp_shader::emit::native_fp16_enabled(),
++            software = software_adapter,
++            "host device: native 16-bit shader ops"
++        );
+         tracing::info!("host device: D3D12 device made");
+         Ok(Host {
+             device,
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
+index 085ed3d273455d1b48c88782f86d95255f05ce42..d8b7fe3520823b1ba7097b3c439d173f3a5c652c 100644
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
+@@ -452,6 +452,7 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
+ /// (`view_title_limit`), whether the host runs waves of 32
+ /// (`host_uses_wave32`), the host's float lowering mode
+ /// (`host_float_bits`), whether the host is NVIDIA's (`host_nvidia`),
++/// whether native FP16 lowering is active (`native_fp16_enabled`),
+ /// every switch a translation reads
+ /// (`larp_shader::SWITCHES`) and the clean-up passes (`shader_opt`). This
+ /// hashes the same settings, by the same accessors, the switches by name
+@@ -478,6 +479,7 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
+     // under another mode must not be reused.
+     hash.update(&float_bits.to_le_bytes());
+     hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
++    hash.update(&[u8::from(larp_shader::emit::native_fp16_enabled())]);
+     hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
+     hash.update(&(larp_shader::SWITCHES.len() as u64).to_le_bytes());
+     for name in larp_shader::SWITCHES {
+diff --git a/crates/larp-gpu/src/shader_cache.rs b/crates/larp-gpu/src/shader_cache.rs
+index 40ea284971e2c52abd77bad01b52a91560a829b7..75a6eb62347e6cc62f96a0a286f4c0389029d8f2 100644
+--- a/crates/larp-gpu/src/shader_cache.rs
++++ b/crates/larp-gpu/src/shader_cache.rs
+@@ -89,6 +89,7 @@ fn build() -> &'static [u8; 32] {
+             hash.update(&[0]);
+         }
+         // And which clean-up passes ran over the translated code.
++        hash.update(&[u8::from(larp_shader::emit::native_fp16_enabled())]);
+         hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
+         *hash.finalize().as_bytes()
+     })
+diff --git a/crates/larp-shader/src/emit/bitcode.rs b/crates/larp-shader/src/emit/bitcode.rs
+index fc2bc3a5843bc1e49cdb33b8d25e23c729d53e48..51bed94f4d1766666a041115cc14b0b41a4986e1 100644
+--- a/crates/larp-shader/src/emit/bitcode.rs
++++ b/crates/larp-shader/src/emit/bitcode.rs
+@@ -91,6 +91,7 @@ enum TypeDef {
+     Void,
+     Int(u32),
+     Float,
++    Half,
+     Double,
+     /// Pointee and address space.
+     Ptr(Ty, u32),
+@@ -344,6 +345,10 @@ impl Module {
+         }
+         self.ty(TypeDef::Int(bits))
+     }
++    pub fn half(&mut self) -> Ty {
++        self.ty(TypeDef::Half)
++    }
++
+     pub fn float(&mut self) -> Ty {
+         if let Some(t) = self.ty_f32 {
+             return t;
+@@ -976,6 +981,7 @@ impl Module {
+             match t {
+                 TypeDef::Void => w.record(2, &[]),
+                 TypeDef::Float => w.record(3, &[]),
++                TypeDef::Half => w.record(10, &[]),
+                 TypeDef::Double => w.record(4, &[]),
+                 TypeDef::Int(b) => w.record(7, &[u64::from(*b)]),
+                 TypeDef::Ptr(p, space) => w.record(8, &[u64::from(p.0), u64::from(*space)]),
+diff --git a/crates/larp-shader/src/emit/bitcode/opt.rs b/crates/larp-shader/src/emit/bitcode/opt.rs
+index 1158acdc54ffab5d69db180f7447dd9f071381a1..f88debe891ff7ddbd1e96ce2dd20adb9515b0fea 100644
+--- a/crates/larp-shader/src/emit/bitcode/opt.rs
++++ b/crates/larp-shader/src/emit/bitcode/opt.rs
+@@ -79,6 +79,7 @@ pub(crate) struct Usage {
+     pub wave_ops: bool,
+     /// A 64-bit integer, as a result or an operand.
+     pub int64: bool,
++    pub native_low_precision: bool,
+     /// A typed load of several components from a UAV.
+     pub typed_uav_loads: bool,
+     /// A handle from the view heap.
+@@ -2004,6 +2005,7 @@ impl Module {
+         let mut u = Usage::default();
+         let reached = self.reached();
+         let wide = |ty: Ty| self.types[ty.0 as usize] == TypeDef::Int(64);
++        let half = |ty: Ty| self.types[ty.0 as usize] == TypeDef::Half;
+         let mut call_kind = Vec::with_capacity(self.funcs.len());
+         let mut annotate_id = None;
+         for (idx, f) in self.funcs.iter().enumerate() {
+@@ -2054,7 +2056,12 @@ impl Module {
+             for &i in blk.phis.iter().chain(&blk.body) {
+                 let inst = &self.insts[i as usize];
+                 u.int64 |= wide(inst.ty);
+-                for_each_operand(&inst.op, |v| u.int64 |= wide(self.type_of(v)));
++                u.native_low_precision |= half(inst.ty);
++                for_each_operand(&inst.op, |v| {
++                    let ty = self.type_of(v);
++                    u.int64 |= wide(ty);
++                    u.native_low_precision |= half(ty);
++                });
+                 let Op::Call(f, args) = &inst.op else {
+                     continue;
+                 };
+diff --git a/crates/larp-shader/src/emit/buffer_tests.rs b/crates/larp-shader/src/emit/buffer_tests.rs
+index dc5c59487dc09fdb1c9a5db46157b2f9596a7888..ff291a9152700c2dbe258b2add383ef2e6328a3f 100644
+--- a/crates/larp-shader/src/emit/buffer_tests.rs
++++ b/crates/larp-shader/src/emit/buffer_tests.rs
+@@ -140,6 +140,11 @@ mod gpu {
+         0x7E00_0000 | (vdst as u32) << 17 | (op as u32) << 9 | (src0 as u32 & 0x1FF)
+     }
+ 
++    /// VOP2 with a VGPR for source 1.
++    const fn vop2(op: u8, vdst: u8, vsrc1: u8, src0: u16) -> u32 {
++        (op as u32) << 25 | (vdst as u32) << 17 | (vsrc1 as u32) << 9 | (src0 as u32 & 0x1ff)
++    }
++
+     /// MUBUF `buffer_store_dword vdata, off, s[srsrc:srsrc+3], 0 offset:byte_off`.
+     const fn buffer_store_dword(vdata: u8, srsrc: u8, byte_off: u16) -> [u32; 2] {
+         [
+@@ -1880,4 +1885,143 @@ mod gpu {
+         }
+         assert!(saw_own_positive, "expected at least one wave64>32 on wave32-host case to run own_bits::find");
+     }
++
++    fn build_native_fp16_cs(body: &[u32]) -> HostShader {
++        let old = lower::TEST_NATIVE_FP16.replace(Some(true));
++        let shader = build_valu_cs(body);
++        lower::TEST_NATIVE_FP16.set(old);
++        shader
++    }
++
++    #[test]
++    fn native_fp16_keeps_f32_multiply_add_rounding() {
++        // 1.5 x (1 + 2^-10) - 2^-24 lies below a half-precision midpoint.
++        // FP32 rounds it to the midpoint, so the second round picks 0x3e02.
++        let input = [[0x3e00_3e00, 0x3c01_3c01, 0x8001_8001, 0]];
++        let programs: [(&[u32], u32); 3] = [
++            // v_mov_b32 v0, v3; v_fmac_f16 v0, v1, v2
++            (&[vop1(1, 0, vgpr(3)), vop2(0x36, 0, 2, vgpr(1))], 0x8001_3e02),
++            // v_fma_f16 v0, v1, v2, v3
++            (&[0xd74b_0000, 0x040e_0501], 0x0000_3e02),
++            // v_pk_fma_f16 v0, v1, v2, v3 op_sel_hi:[1,1,1]
++            (&[0xcc0e_4000, 0x1c0e_0501], 0x3e02_3e02),
++        ];
++        for (body, expected) in programs {
++            let shader = build_native_fp16_cs(body);
++            run_cases(&shader, &input, |backend, _, result| {
++                assert_eq!(result, expected, "{backend}, {body:08x?}");
++            });
++        }
++    }
++
++    #[test]
++    fn native_fp16_keeps_conversion_rounding_and_nan_bits() {
++        let nearest = build_native_fp16_cs(&[vop1(0x00a, 0, vgpr(1))]);
++        let toward_zero = build_native_fp16_cs(&[vop2(0x2f, 0, 2, vgpr(1))]);
++        // The shaders read the first two words. The last two carry the expected
++        // nearest-even result and the expected packed toward-zero result.
++        let cases = [
++            [0x3f80_1800, 0xbf80_1800, 0x3c01, 0xbc00_3c00],
++            [0x3300_d959, 0xb300_d959, 0x0001, 0x8000_0000],
++            [0x477f_f000, 0xc77f_f000, 0x7c00, 0xfbff_7bff],
++            [0x7f80_0001, 0xffc0_1234, 0x7e00, 0xfe00_7e00],
++        ];
++        for (shader, expected) in [(&nearest, 2), (&toward_zero, 3)] {
++            run_cases(shader, &cases, |backend, case, result| {
++                assert_eq!(result, case[expected], "{backend}, {case:08x?}");
++            });
++        }
++    }
++
++    #[test]
++    fn native_fp16_arithmetic_matches_widened_edge_cases() {
++        fn build(body: &[u32], native: bool) -> HostShader {
++            let old = lower::TEST_NATIVE_FP16.replace(Some(native));
++            let shader = build_valu_cs(body);
++            lower::TEST_NATIVE_FP16.set(old);
++            shader
++        }
++
++        // Edge-case pairs covering smallest subnormal (0x0001), normal/subnormal
++        // boundary (0x03ff / 0x0400), signed zeros (+/-0), and halfway ties (RNE)
++        // in both normal and subnormal ranges.
++        let scalar_pairs: [(u16, u16); 16] = [
++            (0x0001, 0x0001), // min subnormal + / - / * min subnormal
++            (0x0001, 0x8001), // min subnormal cancellation & sign
++            (0x0001, 0x3c00), // min subnormal with 1.0
++            (0x0001, 0x4000), // min subnormal with 2.0
++            (0x03ff, 0x0001), // max subnormal + min subnormal -> min normal
++            (0x0400, 0x0001), // min normal - min subnormal -> max subnormal
++            (0x0400, 0x3800), // min normal * 0.5 -> subnormal
++            (0x03ff, 0x4000), // max subnormal * 2.0 -> normal
++            (0x0000, 0x0000), // +0 and +0
++            (0x8000, 0x8000), // -0 and -0
++            (0x0000, 0x8000), // +0 and -0
++            (0x8000, 0x3c00), // -0 with 1.0
++            (0x3c00, 0xbc00), // 1.0 + (-1.0) -> +0
++            (0x3c00, 0x1000), // 1.0 + 2^-11 (halfway tie to even -> 0x3c00)
++            (0x3c01, 0x1000), // (1 + ulp) + 2^-11 (halfway tie to even -> 0x3c02)
++            (0x0003, 0x3800), // 3*min_sub * 0.5 (subnormal halfway tie -> 0x0002)
++        ];
++        let scalar_cases: Vec<[u32; 4]> = scalar_pairs
++            .iter()
++            .map(|&(a, b)| [u32::from(a), u32::from(b), 0, 0])
++            .collect();
++        let packed_cases: Vec<[u32; 4]> = scalar_pairs
++            .chunks_exact(2)
++            .map(|chunk| {
++                let a = u32::from(chunk[0].0) | (u32::from(chunk[1].0) << 16);
++                let b = u32::from(chunk[0].1) | (u32::from(chunk[1].1) << 16);
++                [a, b, 0, 0]
++            })
++            .collect();
++
++        // Scalar ops: v_add_f16, v_sub_f16, v_subrev_f16, v_mul_f16
++        let scalar_ops: [(&str, [u32; 1]); 4] = [
++            ("v_add_f16", [vop2(0x32, 0, 2, vgpr(1))]),
++            ("v_sub_f16", [vop2(0x33, 0, 2, vgpr(1))]),
++            ("v_subrev_f16", [vop2(0x34, 0, 2, vgpr(1))]),
++            ("v_mul_f16", [vop2(0x35, 0, 2, vgpr(1))]),
++        ];
++        // Packed ops: v_pk_add_f16, v_pk_mul_f16 (op_sel_hi:[1,1])
++        let packed_ops: [(&str, [u32; 2]); 2] = [
++            ("v_pk_add_f16", [0xcc0f_0000, 0x1802_0501]),
++            ("v_pk_mul_f16", [0xcc10_0000, 0x1802_0501]),
++        ];
++
++        let programs: Vec<(&str, &[u32], &[[u32; 4]])> = scalar_ops
++            .iter()
++            .map(|(n, b)| (*n, b.as_slice(), scalar_cases.as_slice()))
++            .chain(packed_ops.iter().map(|(n, b)| (*n, b.as_slice(), packed_cases.as_slice())))
++            .collect();
++
++        for (name, body, cases) in programs {
++            let widened = build(body, false);
++            let native = build(body, true);
++            let sfi0 = |dxil: &[u8]| {
++                let c = crate::dxbc::Container::parse(dxil).unwrap();
++                let f = c.part(crate::dxbc::FourCC(*b"SFI0")).unwrap();
++                u64::from_le_bytes(f.data.try_into().unwrap())
++            };
++            assert_eq!(sfi0(&widened.dxil) & 0x4_0000, 0, "{name}: widened must not require native fp16");
++            assert_ne!(sfi0(&native.dxil) & 0x4_0000, 0, "{name}: native must require native fp16");
++
++            let mut expected: Vec<(String, [u32; 4], u32)> = Vec::new();
++            run_cases(&widened, cases, |backend, case, result| {
++                expected.push((backend.to_string(), case, result));
++            });
++            let mut idx = 0usize;
++            run_cases(&native, cases, |backend, case, result| {
++                let (ref exp_backend, exp_case, exp_result) = expected[idx];
++                idx += 1;
++                assert_eq!(backend, exp_backend);
++                assert_eq!(case, exp_case);
++                assert_eq!(
++                    result, exp_result,
++                    "{name} on {backend} case={case:08x?}: native={result:#010x} != widened={exp_result:#010x}"
++                );
++            });
++            assert_eq!(idx, expected.len());
++        }
++    }
+ }
+diff --git a/crates/larp-shader/src/emit/lower.rs b/crates/larp-shader/src/emit/lower.rs
+index e7ead9b5897eaeca4386bbab845843eba68e5a7f..e3f717d85c8a8a010afd1532993a086f17510c25 100644
+--- a/crates/larp-shader/src/emit/lower.rs
++++ b/crates/larp-shader/src/emit/lower.rs
+@@ -2275,6 +2275,28 @@ fn lane_constant_masks(st: &Structured) -> bool {
+     false
+ }
+ 
++/// Whether the runtime device reported native 16-bit shader operations.
++static HOST_NATIVE_FP16: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++pub fn set_host_native_fp16(supported: bool) {
++    HOST_NATIVE_FP16.store(supported, std::sync::atomic::Ordering::Relaxed);
++}
++
++#[cfg(test)]
++thread_local! {
++    pub(super) static TEST_NATIVE_FP16: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
++}
++
++pub fn native_fp16_enabled() -> bool {
++    #[cfg(test)]
++    if let Some(enabled) = TEST_NATIVE_FP16.get() {
++        return enabled;
++    }
++    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    HOST_NATIVE_FP16.load(std::sync::atomic::Ordering::Relaxed)
++        && *ASKED.get_or_init(|| std::env::var("LARP_FP16_FULL").is_ok_and(|v| v == "1"))
++}
++
+ /// The widest wave the host GPU runs (0: not known – no host-specific forms); see
+ /// [`set_host_max_wave`].
+ static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+@@ -5278,6 +5300,25 @@ impl<'a> Lower<'a> {
+         self.f16_bits(f, rtz)
+     }
+ 
++    fn native_half_bin(&mut self, op: &str, a: V, b: V) -> V {
++        let c = self.cur;
++        let i16 = self.s.m.int(16);
++        let half = self.s.half();
++        let [a, b] = [a, b].map(|bits| {
++            let bits = self.s.m.cast(c, Cast::Trunc, bits, i16);
++            self.s.m.cast(c, Cast::Bitcast, bits, half)
++        });
++        let result = match op {
++            "add_f16" => self.s.m.bin(c, Bin::Add, a, b),
++            "sub_f16" => self.s.m.bin(c, Bin::Sub, a, b),
++            "subrev_f16" => self.s.m.bin(c, Bin::Sub, b, a),
++            "mul_f16" => self.s.m.bin(c, Bin::Mul, a, b),
++            _ => unreachable!("a native half binary operation"),
++        };
++        let bits = self.s.m.cast(c, Cast::Bitcast, result, i16);
++        self.s.m.cast(c, Cast::ZExt, bits, self.s.t.i32)
++    }
++
+     /// `f` as an f16 in the low bits, rounded toward zero (`rtz`) or to nearest even, on
+     /// the bits: the host's own conversion rounds as it likes (D3D lets `f32tof16` round
+     /// toward zero; NVIDIA's, AMD's and WARP's do). f32 denormals read as zero (they round
+@@ -11868,6 +11909,20 @@ impl<'a> Lower<'a> {
+             let f = self.fsrc(inst, 0)?;
+             return float_result(self, f);
+         }
++        // The f32 FMad path rounds twice. Keep that rounding for f16
++        // multiply-adds, where a native half FMad can cross a tie the other way.
++        if native_fp16_enabled()
++            && self.mode16 == Some(0)
++            && v.omod == 0
++            && !v.clamp
++            && v.abs == 0
++            && v.neg == 0
++            && matches!(name, "v_add_f16" | "v_sub_f16" | "v_subrev_f16" | "v_mul_f16")
++        {
++            let (a, b) = (self.half_src(inst, 0)?, self.half_src(inst, 1)?);
++            let result = self.native_half_bin(&name[2..], a, b);
++            return self.write_half(inst, result, guard);
++        }
+         if float2.contains(&name) {
+             let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
+             let r = match name {
+@@ -12161,11 +12216,17 @@ impl<'a> Lower<'a> {
+         let c = self.cur;
+         let f32t = self.s.t.f32;
+         let mut halves = Vec::new();
++        let native = native_fp16_enabled()
++            && self.mode16 == Some(0)
++            && !v.clamp
++            && v.neg == 0
++            && v.neg_hi == 0
++            && matches!(op, "add_f16" | "mul_f16");
+         for high in [false, true] {
+             let mut xs = Vec::new();
+             for k in 0..n {
+                 let h = self.packed_src(inst, k, high, float)?;
+-                if float {
++                if float && !native {
+                     let mut f = self
+                         .s
+                         .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[h]);
+@@ -12179,7 +12240,9 @@ impl<'a> Lower<'a> {
+                     xs.push(h);
+                 }
+             }
+-            let r = if float {
++            let r = if native {
++                self.native_half_bin(op, xs[0], xs[1])
++            } else if float {
+                 let mut f = match op {
+                     "add_f16" => self.s.m.bin(c, Bin::Add, xs[0], xs[1]),
+                     "mul_f16" => self.s.m.bin(c, Bin::Mul, xs[0], xs[1]),
+@@ -15866,7 +15929,15 @@ mod int_image_load_tests {
+         lower_image_load_cs_with(load, body).dxil
+     }
+ 
++    fn emit_image_load_cs_for_wave(load: [u32; 2], body: &[u32], wave64: bool) -> Vec<u8> {
++        lower_image_load_cs_for_wave(load, body, wave64).dxil
++    }
++
+     fn lower_image_load_cs_with(load: [u32; 2], body: &[u32]) -> super::Lowered {
++        lower_image_load_cs_for_wave(load, body, false)
++    }
++
++    fn lower_image_load_cs_for_wave(load: [u32; 2], body: &[u32], wave64: bool) -> super::Lowered {
+         // s0..s3: root constants -> v1..v4 (v1,v2 = 2D coords, v3 = mip/aux, v4 = aux2)
+         // s4: UAV output table -> s[8:11]
+         // s6: SRV image table  -> s[16:23]
+@@ -15883,7 +15954,7 @@ mod int_image_load_tests {
+ 
+         let native = NativeProgram {
+             stage: HwStage::Cs,
+-            wave64: false,
++            wave64,
+             vgprs: 8,
+             layout: vec![
+                 RootParam {
+@@ -16121,6 +16192,37 @@ mod int_image_load_tests {
+         emit_image_load_cs_with(image_load_2d(5, 1, 16, 1), body)
+     }
+ 
++    #[test]
++    fn native_fp16_add_declares_low_precision() {
++        fn feature_enabled(dxil: &[u8]) -> bool {
++            let container = crate::dxbc::Container::parse(dxil).unwrap();
++            let features = container.part(crate::dxbc::FourCC(*b"SFI0")).unwrap();
++            u64::from_le_bytes(features.data.try_into().unwrap()) & 0x4_0000 != 0
++        }
++
++        let body = [vop1(0x00a, 6, 261), vop2(0x32, 0, 6, 262)];
++        for (wave64, host_wave32) in [(false, true), (true, true), (true, false)] {
++            let emit = || emit_image_load_cs_for_wave(image_load_2d(5, 1, 16, 1), &body, wave64);
++            let old_wave = super::TEST_HOST_WAVE32.replace(Some(host_wave32));
++            let old_fp16 = super::TEST_NATIVE_FP16.replace(Some(false));
++            let software = emit();
++            super::TEST_NATIVE_FP16.set(Some(true));
++            let hardware = emit();
++            super::TEST_NATIVE_FP16.set(old_fp16);
++            super::TEST_HOST_WAVE32.set(old_wave);
++
++            assert!(!feature_enabled(&software));
++            assert!(feature_enabled(&hardware));
++
++            #[cfg(windows)]
++            if let Some(path) = std::env::var_os("LARP_DXIL") {
++                let mut validator = crate::emit::validator::Validator::load(Some(std::path::Path::new(&path)))
++                    .expect("load DXIL validator");
++                validator.validate(&mut hardware.clone()).expect("validate native FP16");
++            }
++        }
++    }
++
+     /// Calls `record` with the enclosing block's id, the code and the operands of
+     /// every record of a DXIL bitcode stream produced by `emit::bitcode::Module`
+     /// (unabbreviated LLVM 3.7 records).
+diff --git a/crates/larp-shader/src/emit/mod.rs b/crates/larp-shader/src/emit/mod.rs
+index 06b8d38cdf5ef93e83cc10fe8022a3d3d2e292eb..55a71b1a75b7004022ce290c1d6c965f85874ff7 100644
+--- a/crates/larp-shader/src/emit/mod.rs
++++ b/crates/larp-shader/src/emit/mod.rs
+@@ -123,7 +123,10 @@ use crate::native::{HwStage, NativeProgram, RootType};
+ use crate::{ShaderError, io, ir, resource, structure};
+ 
+ pub use sampler::StaticSampler;
+-pub use lower::{host_float_bits, host_nvidia, host_uses_wave32, set_host_max_wave, set_host_nvidia};
++pub use lower::{
++    host_float_bits, host_nvidia, host_uses_wave32, native_fp16_enabled, set_host_max_wave,
++    set_host_native_fp16, set_host_nvidia,
++};
+ pub use rect::rect_list_gs;
+ pub use shader::{
+     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
+diff --git a/crates/larp-shader/src/emit/shader.rs b/crates/larp-shader/src/emit/shader.rs
+index fc5b2dd291425da2abd2a456377f1a77228fb3fc..cf56616c40a1b600c2c690c8b8d0897760eb4210 100644
+--- a/crates/larp-shader/src/emit/shader.rs
++++ b/crates/larp-shader/src/emit/shader.rs
+@@ -231,6 +231,8 @@ pub(crate) mod flags {
+     pub const TYPED_UAV_LOADS: u64 = 1 << 13;
+     pub const WAVE_OPS: u64 = 1 << 19;
+     pub const BARYCENTRICS: u64 = 1 << 22;
++    pub const LOW_PRECISION_PRESENT: u64 = 1 << 5;
++    pub const NATIVE_LOW_PRECISION: u64 = 1 << 23;
+     pub const INT64: u64 = 1 << 20;
+     pub const ATOMIC_TYPED64: u64 = 1 << 27;
+     pub const ATOMIC_HEAP64: u64 = 1 << 32;
+@@ -801,6 +803,12 @@ impl Shader {
+         self.op(block, "discard", Attr::NoUnwind, self.t.void, 82, &[kill]);
+     }
+ 
++    /// A native DXIL half, declaring support in the container metadata.
++    pub fn half(&mut self) -> Ty {
++        self.flags |= flags::NATIVE_LOW_PRECISION | flags::LOW_PRECISION_PRESENT;
++        self.m.half()
++    }
++
+     /// The finished container.
+     pub fn finish(mut self) -> Vec<u8> {
+         let ud_size = (self.user_data * 4).next_multiple_of(16);
+@@ -815,6 +823,7 @@ impl Shader {
+             for (flag, used) in [
+                 (flags::WAVE_OPS, used.wave_ops),
+                 (flags::INT64, used.int64),
++                (flags::NATIVE_LOW_PRECISION | flags::LOW_PRECISION_PRESENT, used.native_low_precision),
+                 (flags::TYPED_UAV_LOADS, used.typed_uav_loads),
+                 (flags::RESOURCE_HEAP, used.heap_views),
+                 (flags::SAMPLER_HEAP, used.heap_samplers),
+@@ -1167,6 +1176,9 @@ impl Shader {
+         if self.flags & flags::INT64 != 0 {
+             features |= 0x8000;
+         }
++        if self.flags & flags::NATIVE_LOW_PRECISION != 0 {
++            features |= 0x4_0000;
++        }
+         if self.flags & flags::BARYCENTRICS != 0 {
+             features |= 0x2_0000;
+         }
+diff --git a/crates/larp-shader/src/lib.rs b/crates/larp-shader/src/lib.rs
+index 7641e0fa85837ba81fb764d7cb1b26f47a49faef..bc1259dc9a284672a734f0c3b0c015b6d4894c00 100644
+--- a/crates/larp-shader/src/lib.rs
++++ b/crates/larp-shader/src/lib.rs
+@@ -129,6 +129,7 @@ pub fn aux_sources() -> &'static [&'static str] {
+ /// The switches the translation of a shader reads (`LARP_...`): part of
+ /// what a kept translation was made with.
+ pub const SWITCHES: &[&str] = &[
++    "LARP_FP16_FULL",
+     "LARP_LOOP_REPORT",
+     "LARP_MESH_EDGE_FLAGS",
+     "LARP_SHADER_LOOP_LIMIT",
+diff --git a/docs/environment-variables.md b/docs/environment-variables.md
+index 5604c7db4b25abcf8ee8ad033934773dd8c6bfca..9934b33dcdee914f37fb14d37833504a3551a35a 100644
+--- a/docs/environment-variables.md
++++ b/docs/environment-variables.md
+@@ -154,6 +154,7 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
+ | `LARP_PIX_MARKERS` | `0`, `off`, `false`, `no`, `1`, `on`, `true`, `yes`, `log`, `all` (case and surrounding whitespace ignored; unknown values warn and fall back to default) | auto (forwards when PIX is attached via `LARP_PIX` or PIX launch, off otherwise) | Controls decoding and forwarding of Xbox `SetMarker`/`BeginEvent`/`EndEvent`/`InsertGpuMarker` calls to the host D3D12 list/queue. When unset or empty, `LARP_PIX` (or launching under PIX with `WinPixGpuCapturer.dll` / `WinPixTimingCapturer.dll` attached) forwards markers by default. `1`/`on`/`true`/`yes` forces forwarding without PIX attached (useful for RenderDoc/Nsight or manual profiling), `log` logs marker names via `tracing` without forwarding, `all` both forwards and logs, and `0`/`off`/`false`/`no` disables decoding and forwarding even when PIX is attached. Single-atomic check in release builds when off. |
+ | `LARP_BYTE_VIEWS` | `0` | unset (on where supported) | `0` makes every buffer view by element instead of `ID3D12Device15::TryCreateShaderResourceView` byte-offset views. For bisecting `0x887A0005`. |
+ | `LARP_SHADER_OPT` | Decimal or `0x` hex bitmask | All passes | Selects cleanup passes on translated shaders. Use `0` to disable all passes when isolating a translation problem. |
++| `LARP_FP16_FULL` | `1` to enable, `0` to disable | `0` (off) | Experimental opt-in native SM 6.2 `half` (`f16`) lowering for unmodified GFX10 scalar and packed 16-bit float ops (`v_add_f16`, `v_sub_f16`, `v_subrev_f16`, `v_mul_f16`, `v_pk_add_f16`, `v_pk_mul_f16`) on GPUs reporting `D3D12_OPTIONS4::Native16BitShaderOpsSupported`. Keyed into the shader and pipeline caches. Tested on Windows NVIDIA Ada (Wave32); AMD Wave64 is not yet verified. |
+ | `LARP_SHADER_LOOP_LIMIT` | Positive 32-bit integer, decimal or `0x` hex | Per-stage limits | Diagnostics builds can override the translated loop iteration limit. Unset, invalid, `0` or `1048576` selects the stage defaults (128 for pixel, 256 for vertex or mesh, 4096 for compute). |
+ | `LARP_LOOP_REPORT` | `1` to enable, `0` to disable | Off | In a diagnostics build, logs the shader hash and loop offset when a translated loop hits its iteration limit. Any set value other than the literal `0` enables it. |
+ | `LARP_MESH_EDGE_FLAGS` | `1` to enable | Off | Reads each mesh primitive corner as a 9-bit vertex index plus an edge flag. By default all 10 bits form the index. |

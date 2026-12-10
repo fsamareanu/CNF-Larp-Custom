@@ -1,0 +1,1795 @@
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index 872bf04da2309035e289badb93f3836c9f958557..0420bfdbfa3948b0d6b208d8118c362db037387f 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -494,6 +494,8 @@ pub(crate) struct State {
+     scratch: Scratch,
+     /// Host copies the list's draws found by address ([`Memo`]).
+     memo: Memo,
++    /// Where the host list's root SRVs of table constant views read ([`DirectMemo`]).
++    direct: DirectMemo,
+     /// What the host list's vertex buffers and its index buffer were recorded
+     /// from ([`InputKey`]); none: the next draw that reads them records them.
+     input_vertex: Option<InputKey>,
+@@ -1451,7 +1453,7 @@ fn piece_constants(list: &HostList, address: u64, size: u32) -> Option<Constants
+     if !crate::host::read_title(from as *const u8, into) {
+         return None;
+     }
+-    Some(Constants::At(buffer.to_owned(), offset))
++    Some(Constants::Copied(buffer.to_owned(), offset))
+ }
+ 
+ /// Where a draw reads the constants of a table's constant view
+@@ -1462,7 +1464,13 @@ enum Constants {
+     InHeap(u32),
+     /// At this byte of a buffer of the host's, on 256 bytes with room for
+     /// the view: a raw view is made of them at a slot of the list's own.
+-    At(ID3D12Resource, u64),
++    /// `true`: the bytes are on the card (a host copy), which title memory
++    /// may not have yet; `false`: filled on the CPU.
++    At(ID3D12Resource, u64, bool),
++    /// A point-in-list snapshot (`HostList::card_constants_at` or
++    /// [`piece_constants`]): a later point of the list may write the memory
++    /// and read other bytes, so [`DirectMemo`] never caches it.
++    Copied(ID3D12Resource, u64),
+ }
+ 
+ /// Where a table's constant view of `size` bytes at `address` reads its
+@@ -1504,7 +1512,7 @@ fn table_constants(
+             && let Some(offset) = shadow.offset_in(address).filter(|at| at.is_multiple_of(256))
+         {
+             shadow.refresh(list, address, u64::from(size), Ask::sized(Who::TableCbv, u64::from(size)));
+-            return Some(Constants::At(shadow.buffer.clone(), offset));
++            return Some(Constants::At(shadow.buffer.clone(), offset, true));
+         }
+         #[cfg(feature = "diagnostics")]
+         drawstat::add(drawstat::CONSTANTS_NOT_VIEWED, 1);
+@@ -1541,7 +1549,7 @@ fn table_constants(
+             "no room for the view in the host buffer"
+         } else if let Some(offset) = shadow.offset_in(address).filter(|at| at.is_multiple_of(256)) {
+             crate::host::CARD_CONSTANTS[which].fetch_add(1, Ordering::Relaxed);
+-            return Some(Constants::At(shadow.buffer.clone(), offset));
++            return Some(Constants::At(shadow.buffer.clone(), offset, true));
+         } else {
+             "not on 256 bytes of the host buffer's own bytes"
+         };
+@@ -1559,7 +1567,7 @@ fn table_constants(
+             );
+         }
+         drop(named);
+-        list.card_constants_at(shadow, address, u64::from(size)).map(|(buffer, at)| Constants::At(buffer, at))
++        list.card_constants_at(shadow, address, u64::from(size)).map(|(buffer, at)| Constants::Copied(buffer, at))
+     };
+     if crate::host::late()
+         && crate::host::flights_write(address as usize, address as usize + size as usize)
+@@ -1584,7 +1592,7 @@ fn table_constants(
+     list.defer_fill(to, address as *const u8, size as usize, crate::host::StepFrom::FillTable);
+     #[cfg(feature = "diagnostics")]
+     drawstat::add(drawstat::CONSTANTS_FILLED, 1);
+-    Some(Constants::At(buffer.to_owned(), offset))
++    Some(Constants::At(buffer.to_owned(), offset, false))
+ }
+ 
+ /// Diagnostics: the hash of the program of `pipeline` translated as `t`.
+@@ -2151,6 +2159,113 @@ fn constant_span(old: Option<&[u32]>, new: &[u32]) -> std::ops::Range<usize> {
+         .count();
+     first..new.len() - tail
+ }
++/// The bytes at `offset` of a buffer `width` long that a table's constant view's
++/// root SRV may read in place: for a view of `filled` bytes the CPU filled, what
++/// its raw view in a list read (`raw_at`, each source holds them on 256 bytes);
++/// for bytes on the card (`None`), on to the buffer's end, as the heap view reads.
++/// shortcut: past a card view's 256-byte rounding that reads the buffer's next
++/// bytes where a list read zeros; copy on the card if a title is found to read there.
++fn constants_in_place(width: u64, offset: u64, filled: Option<u32>) -> u64 {
++    let room = width.saturating_sub(offset);
++    filled.map_or(room, |size| room.min(u64::from(size).next_multiple_of(256)))
++}
++
++/// The title bytes (address, size) a root SRV of a table's constant entry reads
++/// that holds `view`, for a shader reading `end` bytes: a constant view's, or a
++/// buffer view's from its first element, as a list's raw read of its slot read
++/// them (`list_entry`), no more than `end`. None for a view of another kind.
++fn direct_bytes(view: &View, end: u32) -> Option<(u64, u32)> {
++    match *view {
++        View::Constant(address, size) => Some((address, size)),
++        _ => crate::descriptor::host::buffer_range(view).map(|(address, len)| (address, len.min(u64::from(end)) as u32)),
++    }
++}
++
++/// Where a host list's root SRVs of table constant views read
++/// ([`State::direct_constants`]), by (address, size, end): resolved once per
++/// list refresh epoch (`HostList::refresh_key`, as `Seen` is); emptied at
++/// another list, the list's reset (its fresh id) or its refreshes emptied (a
++/// title copy, deferred work). A copy on the card is never kept
++/// ([`Constants::Copied`]).
++#[derive(Default)]
++struct DirectMemo {
++    list: (u64, u64),
++    at: crate::host::FastMap<(u64, u32, u32), Option<u64>>,
++}
++
++impl DirectMemo {
++    /// What `list` (its refresh key) resolved `key` to, if it did.
++    fn get(&mut self, list: (u64, u64), key: (u64, u32, u32)) -> Option<Option<u64>> {
++        if self.list != list {
++            self.list = list;
++            self.at.clear();
++        }
++        self.at.get(&key).copied()
++    }
++
++    fn put(&mut self, key: (u64, u32, u32), gpu: Option<u64>) {
++        self.at.insert(key, gpu);
++    }
++}
++
++/// A root SRV of a table's constant view reads in place what the view's raw
++/// view in a list read (`raw_at`): its size rounded up to 256 bytes, within
++/// the buffer; past those, zeros.
++#[test]
++fn direct_constants_read_in_place_what_a_list_read() {
++    // 16 bytes of view filled on the CPU, a shader reading 512: past 256 the list read zeros.
++    assert_eq!(constants_in_place(1 << 20, 0, Some(16)), 256);
++    assert_eq!(constants_in_place(1 << 20, 4096, Some(300)), 512);
++    // The buffer's end comes first.
++    assert_eq!(constants_in_place(4096 + 100, 4096, Some(300)), 100);
++    assert_eq!(constants_in_place(4096, 8192, Some(300)), 0);
++    // Bytes on the card read on to the buffer's end (title memory's could be stale).
++    assert_eq!(constants_in_place(1 << 20, 4096, None), (1 << 20) - 4096);
++    assert_eq!(constants_in_place(4096, 8192, None), 0);
++}
++
++/// A root SRV of a table's constant entry reads a constant view's bytes, or a
++/// buffer view's from its first element as a list's raw read of its slot did,
++/// no more than the shader reads; nothing for a view of another kind.
++#[test]
++fn direct_constants_read_a_buffer_view_at_a_constant_entry_raw() {
++    assert_eq!(direct_bytes(&View::Constant(0x2000, 512), 48), Some((0x2000, 512)));
++    // A raw view of title memory at 0x10000, from element 4 (16 bytes in), 64 elements.
++    let mut desc = [0u32; 16];
++    desc[1] = D3D12_SRV_DIMENSION_BUFFER.0 as u32;
++    (desc[4], desc[6], desc[8]) = (4, 64, D3D12_BUFFER_SRV_FLAG_RAW.0 as u32);
++    desc[10] = 0x10000;
++    let mut resource = [0u32; 14];
++    resource[0] = 1;
++    let view = View::Placed(false, resource, desc);
++    assert_eq!(direct_bytes(&view, 48), Some((0x10010, 48)));
++    assert_eq!(direct_bytes(&view, 1024), Some((0x10010, 256)));
++    assert_eq!(direct_bytes(&View::Sampler([0; 13]), 48), None);
++}
++
++/// A root SRV of a table's constant view is resolved once per host list
++/// refresh epoch (`HostList::refresh_key`), and again for another list, after
++/// the list's reset (a fresh id), or once its refreshes were emptied (a title
++/// copy, deferred work: bytes it read may have moved).
++#[test]
++fn direct_constants_resolve_once_per_host_list() {
++    let mut memo = DirectMemo::default();
++    let key = (0x2000, 512, 48);
++    assert_eq!(memo.get((7, 0), key), None);
++    memo.put(key, Some(0xA000));
++    assert_eq!(memo.get((7, 0), key), Some(Some(0xA000)));
++    assert_eq!(memo.get((7, 0), (0x2000, 512, 64)), None);
++    memo.put((0x3000, 16, 16), None);
++    assert_eq!(memo.get((7, 0), (0x3000, 16, 16)), Some(None));
++    assert_eq!(memo.get((8, 0), key), None);
++    assert_eq!(memo.get((7, 0), key), None);
++    // The same list at a new refresh epoch resolves again.
++    memo.put(key, Some(0xA000));
++    assert_eq!(memo.get((7, 1), key), None);
++    memo.put(key, Some(0xB000));
++    assert_eq!(memo.get((7, 1), key), Some(Some(0xB000)));
++}
++
+ #[cfg(test)]
+ mod constant_span_tests {
+     use super::{State, constant_span};
+@@ -2323,6 +2438,7 @@ impl State {
+             part,
+             scratch,
+             memo,
++            direct,
+             input_vertex,
+             input_index,
+             input_copies,
+@@ -2393,6 +2509,8 @@ impl State {
+         *part = 0;
+         scratch.clear();
+         memo.clear();
++        direct.list = (0, 0);
++        direct.at.clear();
+         *input_vertex = None;
+         *input_index = None;
+         input_copies.reuse();
+@@ -3446,6 +3564,20 @@ impl State {
+                         }
+                         continue;
+                     }
++                    if srv && larp_shader::emit::is_direct_constant_slot(slot) {
++                        // Ours: the constants of a table's constant view the shader reads at
++                        // fixed offsets (`larp_shader::emit::DirectConstant`); none, the buffer
++                        // of zeros, for the null view or no view.
++                        let gpu = plan
++                            .direct
++                            .iter()
++                            .find(|d| d.root_slot == slot)
++                            .and_then(|&d| self.direct_constants(list, compute, d));
++                        if !root_srv_at(&mut self.sent, list, gpu, param, compute) {
++                            return false;
++                        }
++                        continue;
++                    }
+                     if srv && slot == larp_shader::emit::SLOT_STRIDES {
+                         // Ours, not the title's: the shader picks buffers
+                         // from the view heap by an index it computes.
+@@ -3639,6 +3771,107 @@ impl State {
+         true
+     }
+ 
++    /// Where root SRV `d` of a stage reads its table's constant entry
++    /// (`larp_shader::emit::DirectConstant`): the bytes a table's list would
++    /// read there ([`direct_bytes`], [`table_constants`]), `d.end` bytes
++    /// readable, found once per host list refresh epoch ([`DirectMemo`]); none (the buffer of
++    /// zeros) for no view, the null view, a view of no buffer, or no memory for
++    /// the bytes (said once).
++    fn direct_constants(&mut self, list: &HostList, compute: bool, d: larp_shader::emit::DirectConstant) -> Option<u64> {
++        #[cfg(feature = "diagnostics")]
++        use crate::descriptor::host::drawstat;
++        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(d.table_param)) else {
++            return None;
++        };
++        // The entry as a table's list finds it (`stage_lists`, `list_entry`): in the bound
++        // view heap, before its end.
++        let heap = match self.heaps[0] {
++            0 => return None,
++            h => crate::descriptor::heap(h as This),
++        };
++        let host = heap.host()?;
++        heap.index(table)?;
++        if d.entry >= entries_in(heap, table) {
++            return None;
++        }
++        let view = crate::descriptor::view(table + u64::from(d.entry) * 32)?;
++        // Diagnostics: another view's record at an entry read as constants (`list_entry`).
++        #[cfg(feature = "diagnostics")]
++        drawstat::add(drawstat::CONSTANTS_OTHER_RECORD, u64::from(!matches!(view, View::Constant(..))));
++        let Some((address, size)) = direct_bytes(&view, d.end) else {
++            once!("table constant view: its root SRV's entry holds a view of no buffer, it reads zeros");
++            return None;
++        };
++        if address == 0 || size == 0 {
++            #[cfg(feature = "diagnostics")]
++            drawstat::add(drawstat::CONSTANTS_NULL, 1);
++            return None;
++        }
++        let key = (address, size, d.end);
++        if let Some(gpu) = self.direct.get(list.refresh_key(), key) {
++            return gpu;
++        }
++        let at = table_constants(list, host, &mut self.memo, address, size);
++        // A point-in-list snapshot (card copy or piece system copy) is of the bytes where
++        // the list stands: the list's shaders or copies may write them before another bind.
++        let keep = !matches!(at, Some(Constants::Copied(..)));
++        let gpu = at.and_then(|at| self.direct_place(list, d, at, address, size));
++        if gpu.is_none() {
++            once!("table constant view: no memory for its root SRV's bytes, it reads zeros");
++        }
++        if keep {
++            self.direct.put(key, gpu);
++        }
++        gpu
++    }
++
++    /// [`Self::direct_constants`]'s place of `size` bytes at `address`, read at `at`.
++    fn direct_place(
++        &mut self,
++        list: &HostList,
++        d: larp_shader::emit::DirectConstant,
++        at: Constants,
++        address: u64,
++        size: u32,
++    ) -> Option<u64> {
++        let (buffer, offset, filled) = match at {
++            Constants::InHeap(units) => {
++                #[cfg(feature = "diagnostics")]
++                {
++                    list.heap_constants(address, size, self.pipeline);
++                    // As a list's heap view entry is (`crate::constcheck::read_past`).
++                    let pipeline = self.pipeline;
++                    crate::constcheck::read_past((pipeline, d.table_param, d.entry * 8), address, size, d.end, 0, || {
++                        crate::pipeline::host_pipeline(pipeline as This)
++                            .and_then(|p| p.stages.iter().find(|s| s.plan.direct.contains(&d)).map(|s| s.shader.hash.to_string()))
++                            .unwrap_or_else(|| "?".to_owned())
++                    });
++                }
++                // (The heap view is a raw view of the card buffer from its start.)
++                (crate::heapfeed::card_buffer()?.0, u64::from(units) * 16, None)
++            }
++            Constants::At(buffer, offset, card) => (buffer, offset, (!card).then_some(size)),
++            Constants::Copied(buffer, offset) => (buffer, offset, None),
++        };
++        let end = u64::from(d.end);
++        // SAFETY: a live buffer.
++        let (width, gpu) = unsafe { (buffer.GetDesc().Width, buffer.GetGPUVirtualAddress()) };
++        if end <= constants_in_place(width, offset, filled) {
++            return Some(gpu + offset);
++        }
++        // Read past those: its bytes, then zeros, in the list's scratch memory, filled from
++        // title memory as `table_constants` fills at the last (bytes on the card come here
++        // only past their buffer's end).
++        // shortcut: the bytes between the view's size and its 256-byte rounding read zeros
++        // here, the buffer's bytes in a list; fill them too if a title is found to read there.
++        once!("table constant view: its root SRV is read past what a list read in place, it is copied");
++        let (gpu, to) = list.scratch(end)?;
++        // SAFETY: `end` bytes of the list's scratch memory, which it holds until its reset.
++        unsafe { std::ptr::write_bytes(to, 0, end as usize) };
++        list.defer_fill(to, address as *const u8, u64::from(size).min(end) as usize, crate::host::StepFrom::FillTable);
++        Some(gpu)
++    }
++
+     /// The host address a root SRV at `address` is bound at
+     /// ([`root_srv_at`]): of its bytes in a block the list handed out
+     /// (`UploadBlock`: the block's bytes in this host list's upload memory,
+@@ -4421,7 +4654,7 @@ impl State {
+         let mut base: Vec<(String, u64, Option<u64>, Host)> = Vec::new();
+         for (views, what) in [(&stage.root_cbvs, "cbv"), (&stage.root_srvs, "srv"), (&stage.root_uavs, "uav")] {
+             for &(slot, _) in views {
+-                if slot >= larp_shader::emit::sites::SLOT_RTAS {
++                if slot >= larp_shader::emit::sites::SLOT_RTAS || larp_shader::emit::is_direct_constant_slot(slot) {
+                     continue;
+                 }
+                 let name = format!("root{slot} {what}");
+@@ -4890,7 +5123,7 @@ impl State {
+             }
+             for (views, what) in [(&stage.root_cbvs, "cbv"), (&stage.root_srvs, "srv"), (&stage.root_uavs, "uav (written)")] {
+                 for &(slot, _) in views {
+-                    if slot >= larp_shader::emit::sites::SLOT_RTAS {
++                    if slot >= larp_shader::emit::sites::SLOT_RTAS || larp_shader::emit::is_direct_constant_slot(slot) {
+                         continue;
+                     }
+                     match self.roots_ref(compute).get(usize::from(slot)) {
+@@ -6154,7 +6387,7 @@ impl State {
+                     }
+                     constants(larp_shader::emit::CONSTANTS_IN_HEAP | units)
+                 }
+-                Some(Constants::At(buffer, offset)) => {
++                Some(Constants::At(buffer, offset, _) | Constants::Copied(buffer, offset)) => {
+                     let index = self.single(heap_key, host)?;
+                     // (With the room a constant buffer view of them had:
+                     // each source holds them on 256 bytes.)
+diff --git a/crates/larp-gpu/src/pipeline.rs b/crates/larp-gpu/src/pipeline.rs
+index b29fb4ea6fc47cf1f2ef91963c506874740eaec1..6403684e9f6bef7b74a7695ec0c6ff57527035bc 100644
+--- a/crates/larp-gpu/src/pipeline.rs
++++ b/crates/larp-gpu/src/pipeline.rs
+@@ -64,6 +64,9 @@ pub(crate) struct Shader {
+     translated: OnceLock<Option<Translated>>,
+     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
+     quad: OnceLock<Option<Translated>>,
++    /// Its translation that reads every table constant view through the lists
++    /// ([`Shader::lists_translated`]).
++    lists: OnceLock<Option<Translated>>,
+ }
+ 
+ impl std::fmt::Debug for Shader {
+@@ -112,6 +115,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
+                 container: bytes.to_vec(),
+                 translated: OnceLock::new(),
+                 quad: OnceLock::new(),
++                lists: OnceLock::new(),
+             })
+         })
+         .clone()
+@@ -145,7 +149,10 @@ impl Shader {
+             &self.translated,
+             || {
+                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
+-                let mut done = translate(&self.container, false);
++                // A program with a replacement: its views read as the replacement's code reads
++                // them, through the lists (`shader_replace::has`).
++                let lists = crate::shader_replace::has(&self.hash, self.stage);
++                let mut done = translate(&self.container, false, lists);
+                 drop(zone);
+                 // A program that does not translate, with a replacement whose interface is made
+                 // from the console layout (`shader_replace::without_translation`).
+@@ -277,7 +284,7 @@ impl Shader {
+                     return None;
+                 }
+                 let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
+-                let done = translate(&self.container, true);
++                let done = translate(&self.container, true, false);
+                 drop(zone);
+                 match done {
+                     Ok(t) => {
+@@ -305,6 +312,18 @@ impl Shader {
+             },
+         )
+     }
++
++    /// The translation that reads every table constant view through the lists
++    /// (`larp_shader::emit::translate_with_lists`), made on first use: for a
++    /// pipeline whose stages' root SRVs of those views pass the root signature's
++    /// 64 dwords (`host::bindings`).
++    pub(crate) fn lists_translated(&self) -> Option<&Translated> {
++        timed(&self.lists, || {
++            translate(&self.container, false, true)
++                .inspect_err(|e| tracing::warn!(hash = %self.hash, error = %e, "shader: no translation through the lists"))
++                .ok()
++        })
++    }
+ }
+ 
+ /// The time taken to have a shader's translation (or its quad mask
+@@ -380,6 +399,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
+         container: Vec::new(),
+         translated,
+         quad: OnceLock::new(),
++        lists: OnceLock::new(),
+     }))
+ }
+ 
+@@ -397,8 +417,10 @@ fn untranslated(container: &[u8], hash: &str, stage: &str) -> Option<Translated>
+ }
+ 
+ /// The translation of `container`, or with `quad_masked` its quad mask variant
+-/// (`larp_shader::emit::translate_quad_masked`).
+-fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> {
++/// (`larp_shader::emit::translate_quad_masked`), or with `lists` the one that
++/// reads every table constant view through the lists
++/// (`larp_shader::emit::translate_with_lists`).
++fn translate(container: &[u8], quad_masked: bool, lists: bool) -> Result<Translated, String> {
+     use larp_shader::{Container, FourCC};
+     // The translation depends on it (a view index past a capped heap).
+     crate::descriptor::host::probe_view_limit();
+@@ -409,6 +431,8 @@ fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String>
+     };
+     let host = if quad_masked {
+         crate::shader_cache::host_shader_quad_masked(container)?
++    } else if lists {
++        crate::shader_cache::host_shader_with_lists(container)?
+     } else {
+         crate::shader_cache::host_shader(container)?
+     };
+diff --git a/crates/larp-gpu/src/pipeline/host.rs b/crates/larp-gpu/src/pipeline/host.rs
+index c97e8d8b55b3ed2b94f50ac1ddb811921a0ec6f9..4241cf026ed3cad53de798c21d3d792da741d8fd 100644
+--- a/crates/larp-gpu/src/pipeline/host.rs
++++ b/crates/larp-gpu/src/pipeline/host.rs
+@@ -395,6 +395,9 @@ pub(crate) struct Stage {
+     pub(crate) heap_structures: bool,
+     /// The stage runs its program's quad mask variant (`Shader::quad_translated`).
+     pub(crate) quad: bool,
++    /// It runs the translation that reads every table constant view through the
++    /// lists (`Shader::lists_translated`): its pipeline's root SRVs of them passed 64 dwords.
++    pub(crate) lists: bool,
+     /// What a bind reads of the stage's program ([`Plan`]).
+     pub(crate) plan: Plan,
+ }
+@@ -419,6 +422,9 @@ pub(crate) struct Plan {
+     /// The tables whose user-data dword the stage reads or whose entries it
+     /// names, by root parameter in order.
+     pub(crate) tables: Vec<TablePlan>,
++    /// The table constant views it reads through root SRVs of their own
++    /// (`direct_constants`): their entries are in no list of `tables`.
++    pub(crate) direct: Vec<larp_shader::emit::DirectConstant>,
+ }
+ 
+ /// One table of a [`Plan`].
+@@ -468,7 +474,12 @@ impl Plan {
+                 .find(|u| u.root == RootType::Other(sites::USER_RTAS + k as u32))
+                 .map(|u| (u.slot, u.dword));
+         }
+-        let table_used: Vec<_> = t.used.iter().filter(|u| u.root == RootType::Table).copied().collect();
++        // (A constant view read through a root SRV of its own is no list's.)
++        let direct = |u: &larp_shader::UsedResource| {
++            u.kind == larp_shader::ResourceType::Cbv
++                && host.direct_constants.iter().any(|d| (d.table_param, d.entry) == (u.slot, u.table_offset_dwords / 8))
++        };
++        let table_used: Vec<_> = t.used.iter().filter(|u| u.root == RootType::Table && !direct(u)).copied().collect();
+         let mut slots: Vec<u8> = host
+             .user_data
+             .iter()
+@@ -536,6 +547,7 @@ impl Plan {
+             structure_user,
+             table_used,
+             tables,
++            direct: host.direct_constants.clone(),
+         }
+     }
+ 
+@@ -547,8 +559,7 @@ impl Plan {
+ 
+ impl Stage {
+     pub(crate) fn translated(&self) -> &Translated {
+-        if self.quad { self.shader.quad_translated() } else { self.shader.translated() }
+-            .expect("host pipelines are made from translated shaders")
++        translation(&self.shader, self.quad, self.lists).expect("host pipelines are made from translated shaders")
+     }
+ }
+ 
+@@ -689,130 +700,23 @@ impl HostPipeline {
+         if mesh.is_some() && !host()?.mesh_shaders() {
+             return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
+         }
+-        fn translation(s: &Shader, quad: bool) -> Option<&Translated> {
+-            if quad { s.quad_translated() } else { s.translated() }
+-        }
+         for &(s, _, quad) in &stages {
+-            translation(s, quad)?;
++            translation(s, quad, false)?;
+         }
+         let host = host()?;
+ 
+-        // The root signature the translated shaders' bindings define.
+-        let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
+-        // The ranges table parameters point at, alive until the root
+-        // signature is made.
+-        let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
++        let (params, _ranges, bound) = bindings(&stages)?;
++        // The translation each stage runs.
++        let picked: Vec<&Translated> = stages
++            .iter()
++            .zip(&bound)
++            .map(|(&(s, _, quad), b)| translation(s, quad, b.lists))
++            .collect::<Option<_>>()?;
+         let mut samplers = Vec::new();
+-        let mut bound = Vec::new();
+         // Where the driver keeps the static samplers (`super::samplers`).
+         let mut places = Vec::new();
+-        for &(shader, visibility, quad) in &stages {
+-            let translated = translation(shader, quad)?;
++        for (translated, &(_, visibility, _)) in picked.iter().zip(&stages) {
+             let t = &translated.host;
+-            let mut stage = Stage {
+-                shader: shader.clone(),
+-                user_data: None,
+-                root_cbvs: Vec::new(),
+-                root_srvs: Vec::new(),
+-                root_uavs: Vec::new(),
+-                walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
+-                    && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
+-                heap_structures: crate::shader_replace::heap_structures(&shader.hash),
+-                quad,
+-                plan: Plan::of(translated),
+-            };
+-            let dwords = t.user_data_dwords();
+-            if dwords > 0 {
+-                stage.user_data = Some((params.len() as u32, dwords));
+-                params.push(D3D12_ROOT_PARAMETER1 {
+-                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+-                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+-                        Constants: D3D12_ROOT_CONSTANTS {
+-                            ShaderRegister: 0,
+-                            RegisterSpace: USER_DATA_SPACE,
+-                            Num32BitValues: dwords,
+-                        },
+-                    },
+-                    ShaderVisibility: visibility,
+-                });
+-            }
+-            for (slots, kind, out) in [
+-                (
+-                    &t.root_cbvs,
+-                    D3D12_ROOT_PARAMETER_TYPE_CBV,
+-                    &mut stage.root_cbvs,
+-                ),
+-                (
+-                    &t.root_srvs,
+-                    D3D12_ROOT_PARAMETER_TYPE_SRV,
+-                    &mut stage.root_srvs,
+-                ),
+-                (
+-                    &t.root_uavs,
+-                    D3D12_ROOT_PARAMETER_TYPE_UAV,
+-                    &mut stage.root_uavs,
+-                ),
+-            ] {
+-                for &slot in slots {
+-                    let uav = kind == D3D12_ROOT_PARAMETER_TYPE_UAV;
+-                    // A one-view table: the title's root UAVs, a view of
+-                    // the buffer's host copy whose size bounds the shader's
+-                    // writes, and our table lists (`SLOT_TABLES`), which the
+-                    // view of the scratch chunk bounds. Everything else is a
+-                    // root descriptor: the title's root SRVs and constant
+-                    // views, at their bytes in the host copy
+-                    // (`crate::draw`), and ours (the tables of strides and
+-                    // of raw view shifts, the directory of title memory by
+-                    // address and its fault notes, ray tracing's).
+-                    let tabled = if uav {
+-                        !(slot == larp_shader::emit::SLOT_FAULTS
+-                            || slot == larp_shader::emit::sites::SLOT_RT_COUNTS
+-                            || crate::rt::is_positions_slot(slot))
+-                    } else {
+-                        kind == D3D12_ROOT_PARAMETER_TYPE_SRV && slot == larp_shader::emit::SLOT_TABLES
+-                    };
+-                    if tabled {
+-                        ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
+-                            RangeType: if uav {
+-                                D3D12_DESCRIPTOR_RANGE_TYPE_UAV
+-                            } else {
+-                                D3D12_DESCRIPTOR_RANGE_TYPE_SRV
+-                            },
+-                            NumDescriptors: 1,
+-                            BaseShaderRegister: u32::from(slot),
+-                            RegisterSpace: ROOT_CBV_SPACE,
+-                            Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
+-                                | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
+-                            OffsetInDescriptorsFromTableStart: 0,
+-                        }));
+-                        let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
+-                        out.push((slot, params.len() as u32));
+-                        params.push(D3D12_ROOT_PARAMETER1 {
+-                            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+-                            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+-                                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+-                                    NumDescriptorRanges: 1,
+-                                    pDescriptorRanges: range,
+-                                },
+-                            },
+-                            ShaderVisibility: visibility,
+-                        });
+-                        continue;
+-                    }
+-                    out.push((slot, params.len() as u32));
+-                    params.push(D3D12_ROOT_PARAMETER1 {
+-                        ParameterType: kind,
+-                        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+-                            Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+-                                ShaderRegister: u32::from(slot),
+-                                RegisterSpace: ROOT_CBV_SPACE,
+-                                Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+-                            },
+-                        },
+-                        ShaderVisibility: visibility,
+-                    });
+-                }
+-            }
+             places.extend(super::samplers::places(&host.device, &t.static_samplers));
+             for (n, s) in t.static_samplers.iter().enumerate() {
+                 samplers.push(D3D12_STATIC_SAMPLER_DESC {
+@@ -831,7 +735,15 @@ impl HostPipeline {
+                     ShaderVisibility: visibility,
+                 });
+             }
+-            bound.push(stage);
++        }
++        // (Each stage keeps its root SRVs of table constant views within its share,
++        // `larp_shader::emit::DirectConstant`; past 64 `bindings` read them through the lists,
++        // so only stages that passed 64 before they had them still pass.)
++        let dwords = root_dwords(&params);
++        if dwords > 64 {
++            let direct = bound.iter().map(|s| s.plan.direct.len()).sum::<usize>();
++            tracing::warn!(dwords, direct, ?shaders, "host root signature: refused, its stages' bindings pass 64 dwords");
++            return None;
+         }
+         let (root, mut root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
+             Ok(root) => root,
+@@ -843,7 +755,7 @@ impl HostPipeline {
+         // Only names the cached blobs from here on.
+         root_blob.extend(places);
+         let code = |i: usize| {
+-            stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)).map_or(
++            picked.get(i).map_or(
+                 D3D12_SHADER_BYTECODE::default(),
+                 |t| D3D12_SHADER_BYTECODE {
+                     pShaderBytecode: t.host.dxil.as_ptr().cast(),
+@@ -853,7 +765,7 @@ impl HostPipeline {
+         };
+         // The same code as bytes for the pipeline's name on disk, borrowed
+         // (a stage's DXIL runs to hundreds of kilobytes).
+-        let dxil = |i: usize| code_slice(stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)));
++        let dxil = |i: usize| code_slice(picked.get(i).copied());
+         if compute.is_some() {
+             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                 // SAFETY: a borrowed pointer the description never releases.
+@@ -965,8 +877,8 @@ impl HostPipeline {
+         // fall back on what `draw` does for rectangles.
+         let mut rect_gs = None;
+         if g.topology.0 == RECTANGLES {
+-            let ps = stages.get(1).and_then(|&(s, _, quad)| translation(s, quad));
+-            let vs = &stages[0].0.translated()?.host.dxil;
++            let ps = picked.get(1);
++            let vs = &picked[0].host.dxil;
+             match larp_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
+                 Ok(gs) => rect_gs = Some(gs),
+                 Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
+@@ -1353,6 +1265,169 @@ fn code_slice(t: Option<&Translated>) -> &[u8] {
+     t.map_or(&[], |t| &t.host.dxil[..])
+ }
+ 
++/// A stage's translation: its program's quad mask variant, the one that reads
++/// every table constant view through the lists, or its own.
++fn translation(s: &Shader, quad: bool, lists: bool) -> Option<&Translated> {
++    if quad {
++        s.quad_translated()
++    } else if lists {
++        s.lists_translated()
++    } else {
++        s.translated()
++    }
++}
++
++/// The root parameters of `stages`' bindings, the ranges their tables point at
++/// (alive until the root signature is made) and the stages bound. Past 64 dwords
++/// the stages with root SRVs of table constant views read those through the
++/// lists instead, as before they had them: a pipeline that fit then still fits.
++fn bindings(
++    stages: &[(&Arc<Shader>, D3D12_SHADER_VISIBILITY, bool)],
++) -> Option<(Vec<D3D12_ROOT_PARAMETER1>, Vec<Box<D3D12_DESCRIPTOR_RANGE1>>, Vec<Stage>)> {
++    let made = bindings_as(stages, &vec![false; stages.len()])?;
++    let promoted: Vec<bool> = made.2.iter().map(|s| !s.plan.direct.is_empty()).collect();
++    if root_dwords(&made.0) <= 64 || !promoted.contains(&true) {
++        return Some(made);
++    }
++    bindings_as(stages, &promoted).or(Some(made))
++}
++
++/// [`bindings`] with the stages `lists` names reading through the lists.
++fn bindings_as(
++    stages: &[(&Arc<Shader>, D3D12_SHADER_VISIBILITY, bool)],
++    lists: &[bool],
++) -> Option<(Vec<D3D12_ROOT_PARAMETER1>, Vec<Box<D3D12_DESCRIPTOR_RANGE1>>, Vec<Stage>)> {
++    // The root signature the translated shaders' bindings define.
++    let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
++    let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
++    let mut bound = Vec::new();
++    for (&(shader, visibility, quad), &lists) in stages.iter().zip(lists) {
++        let translated = translation(shader, quad, lists)?;
++        let t = &translated.host;
++        let mut stage = Stage {
++            shader: shader.clone(),
++            user_data: None,
++            root_cbvs: Vec::new(),
++            root_srvs: Vec::new(),
++            root_uavs: Vec::new(),
++            walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
++                && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
++            heap_structures: crate::shader_replace::heap_structures(&shader.hash),
++            quad,
++            lists,
++            plan: Plan::of(translated),
++        };
++        let dwords = t.user_data_dwords();
++        if dwords > 0 {
++            stage.user_data = Some((params.len() as u32, dwords));
++            params.push(D3D12_ROOT_PARAMETER1 {
++                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
++                Anonymous: D3D12_ROOT_PARAMETER1_0 {
++                    Constants: D3D12_ROOT_CONSTANTS {
++                        ShaderRegister: 0,
++                        RegisterSpace: USER_DATA_SPACE,
++                        Num32BitValues: dwords,
++                    },
++                },
++                ShaderVisibility: visibility,
++            });
++        }
++        for (slots, kind, out) in [
++            (
++                &t.root_cbvs,
++                D3D12_ROOT_PARAMETER_TYPE_CBV,
++                &mut stage.root_cbvs,
++            ),
++            (
++                &t.root_srvs,
++                D3D12_ROOT_PARAMETER_TYPE_SRV,
++                &mut stage.root_srvs,
++            ),
++            (
++                &t.root_uavs,
++                D3D12_ROOT_PARAMETER_TYPE_UAV,
++                &mut stage.root_uavs,
++            ),
++        ] {
++            for &slot in slots {
++                let uav = kind == D3D12_ROOT_PARAMETER_TYPE_UAV;
++                // A one-view table: the title's root UAVs, a view of
++                // the buffer's host copy whose size bounds the shader's
++                // writes, and our table lists (`SLOT_TABLES`), which the
++                // view of the scratch chunk bounds. Everything else is a
++                // root descriptor: the title's root SRVs and constant
++                // views, at their bytes in the host copy
++                // (`crate::draw`), and ours (the tables of strides and
++                // of raw view shifts, the directory of title memory by
++                // address and its fault notes, ray tracing's).
++                let tabled = if uav {
++                    !(slot == larp_shader::emit::SLOT_FAULTS
++                        || slot == larp_shader::emit::sites::SLOT_RT_COUNTS
++                        || crate::rt::is_positions_slot(slot))
++                } else {
++                    kind == D3D12_ROOT_PARAMETER_TYPE_SRV && slot == larp_shader::emit::SLOT_TABLES
++                };
++                if tabled {
++                    ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
++                        RangeType: if uav {
++                            D3D12_DESCRIPTOR_RANGE_TYPE_UAV
++                        } else {
++                            D3D12_DESCRIPTOR_RANGE_TYPE_SRV
++                        },
++                        NumDescriptors: 1,
++                        BaseShaderRegister: u32::from(slot),
++                        RegisterSpace: ROOT_CBV_SPACE,
++                        Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
++                            | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
++                        OffsetInDescriptorsFromTableStart: 0,
++                    }));
++                    let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
++                    out.push((slot, params.len() as u32));
++                    params.push(D3D12_ROOT_PARAMETER1 {
++                        ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
++                        Anonymous: D3D12_ROOT_PARAMETER1_0 {
++                            DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
++                                NumDescriptorRanges: 1,
++                                pDescriptorRanges: range,
++                            },
++                        },
++                        ShaderVisibility: visibility,
++                    });
++                    continue;
++                }
++                out.push((slot, params.len() as u32));
++                params.push(D3D12_ROOT_PARAMETER1 {
++                    ParameterType: kind,
++                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
++                        Descriptor: D3D12_ROOT_DESCRIPTOR1 {
++                            ShaderRegister: u32::from(slot),
++                            RegisterSpace: ROOT_CBV_SPACE,
++                            Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
++                        },
++                    },
++                    ShaderVisibility: visibility,
++                });
++            }
++        }
++        bound.push(stage);
++    }
++    Some((params, ranges, bound))
++}
++
++/// The dwords `params` take of a root signature (D3D12 allows 64): a table
++/// one, a root view two, root constants their count.
++fn root_dwords(params: &[D3D12_ROOT_PARAMETER1]) -> u32 {
++    params
++        .iter()
++        .map(|p| match p.ParameterType {
++            D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => 1,
++            // SAFETY: the member of the union a parameter of that type has.
++            D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => unsafe { p.Anonymous.Constants.Num32BitValues },
++            _ => 2,
++        })
++        .sum()
++}
++
+ fn root_signature(
+     device: &ID3D12Device,
+     params: &[D3D12_ROOT_PARAMETER1],
+@@ -1610,3 +1685,132 @@ mod quad_mask_tests {
+         assert!(!GraphicsState::default().takes_quad_mask());
+     }
+ }
++
++#[cfg(test)]
++mod direct_tests {
++    use super::*;
++    use larp_shader::emit::{DirectConstant, SLOT_DIRECT_BASE, SLOT_TABLES};
++    use larp_shader::{ResourceType, UsedResource};
++
++    #[test]
++    fn root_dwords_count_constants_tables_and_root_views() {
++        let param = |kind, values| D3D12_ROOT_PARAMETER1 {
++            ParameterType: kind,
++            Anonymous: D3D12_ROOT_PARAMETER1_0 {
++                Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: values },
++            },
++            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
++        };
++        let params = [
++            param(D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, 8),
++            param(D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, 0),
++            param(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
++            param(D3D12_ROOT_PARAMETER_TYPE_CBV, 0),
++            param(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
++        ];
++        assert_eq!(root_dwords(&params), 8 + 1 + 2 + 2 + 2);
++    }
++
++    /// A stage's plan keeps its root SRVs of table constant views, and names
++    /// their entries in no table's list: a table read only so has none.
++    #[test]
++    fn a_plan_lists_no_entry_read_through_a_root_srv_of_its_own() {
++        let used = |slot, dwords, kind| UsedResource {
++            kind,
++            root: larp_shader::RootType::Table,
++            table_offset_dwords: dwords,
++            lower_bound: 0,
++            stride: 0,
++            dwords: 4,
++            user_data: slot,
++            slot,
++        };
++        let mut host = larp_shader::emit::host::stub_ps();
++        let d = DirectConstant { root_slot: SLOT_DIRECT_BASE, table_param: 1, entry: 2, end: 48 };
++        host.root_srvs = vec![SLOT_TABLES, SLOT_DIRECT_BASE];
++        host.direct_constants = vec![d];
++        let t = Translated {
++            host,
++            used: vec![used(1, 0, ResourceType::Srv), used(1, 16, ResourceType::Cbv), used(2, 16, ResourceType::Cbv)],
++            stores: false,
++            stores_by_address: false,
++            stores_images: false,
++            threads: None,
++            replaced: false,
++        };
++        let plan = Plan::of(&t);
++        assert_eq!(plan.direct, [d]);
++        assert!(plan.lists);
++        assert_eq!(plan.tables.iter().map(|t| t.slot).collect::<Vec<_>>(), [1, 2]);
++        assert_eq!(plan.tables[0].named, [Some(ResourceType::Srv)]);
++        assert_eq!(plan.tables[1].named, [None, None, Some(ResourceType::Cbv)]);
++        // Read through its root SRV alone: no table to list.
++        let mut t = t;
++        t.used.retain(|u| u.slot == 1 && u.kind == ResourceType::Cbv);
++        t.host.root_srvs = vec![SLOT_DIRECT_BASE];
++        let plan = Plan::of(&t);
++        assert!(!plan.lists && plan.tables.is_empty() && plan.table_used.is_empty());
++        assert_eq!(plan.direct, [d]);
++    }
++
++    /// A stage of 40 dwords beside one whose root SRVs of table constant views
++    /// take 30 passes 64: that one reads them through the lists instead, as
++    /// before they had root SRVs, and the pipeline fits. One that fits keeps them.
++    #[test]
++    fn stages_past_64_dwords_read_their_constant_views_through_the_lists() {
++        let translated = |host| {
++            let cell = OnceLock::new();
++            let _ = cell.set(Some(Translated {
++                host,
++                used: Vec::new(),
++                stores: false,
++                stores_by_address: false,
++                stores_images: false,
++                threads: None,
++                replaced: false,
++            }));
++            cell
++        };
++        let shader = |stage, host, lists| {
++            Arc::new(Shader {
++                stage,
++                hash: stage.to_owned(),
++                container: Vec::new(),
++                translated: translated(host),
++                quad: OnceLock::new(),
++                lists: translated(lists),
++            })
++        };
++        let user_data = |dwords: u32| {
++            let mut s = larp_shader::emit::host::stub_ps();
++            s.user_data = vec![larp_shader::emit::UserData {
++                index: dwords - 1,
++                slot: 0,
++                root: larp_shader::RootType::Constants,
++                dword: dwords - 1,
++            }];
++            s
++        };
++        let mut promoted = larp_shader::emit::host::stub_ps();
++        promoted.root_srvs = (0..15).map(|k| SLOT_DIRECT_BASE + k).collect();
++        promoted.direct_constants = (0..15)
++            .map(|k| DirectConstant { root_slot: SLOT_DIRECT_BASE + k, table_param: 0, entry: u32::from(k), end: 16 })
++            .collect();
++        let mut lists = larp_shader::emit::host::stub_ps();
++        lists.root_srvs = vec![SLOT_TABLES];
++        let ps = shader("pixel", promoted, lists);
++
++        let vs = shader("vertex", user_data(40), larp_shader::emit::host::stub_ps());
++        let (params, _ranges, bound) =
++            bindings(&[(&vs, D3D12_SHADER_VISIBILITY_VERTEX, false), (&ps, D3D12_SHADER_VISIBILITY_PIXEL, false)]).expect("translated");
++        assert_eq!(root_dwords(&params), 40 + 1);
++        assert_eq!(bound.iter().map(|s| s.lists).collect::<Vec<_>>(), [false, true]);
++        assert!(bound[1].plan.direct.is_empty() && bound[1].translated().host.root_srvs == [SLOT_TABLES]);
++
++        let vs = shader("vertex", user_data(32), larp_shader::emit::host::stub_ps());
++        let (params, _ranges, bound) =
++            bindings(&[(&vs, D3D12_SHADER_VISIBILITY_VERTEX, false), (&ps, D3D12_SHADER_VISIBILITY_PIXEL, false)]).expect("translated");
++        assert_eq!(root_dwords(&params), 32 + 30);
++        assert!(!bound[1].lists && bound[1].plan.direct.len() == 15);
++    }
++}
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+index e6a1dca18636374769382f09f10e71c4b3b1f985..65dff480897754ee146cd4115a58008ec0765460 100644
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -2670,6 +2670,7 @@ mod tests {
+             container: Default::default(),
+             translated: OnceLock::new(),
+             quad: OnceLock::new(),
++            lists: OnceLock::new(),
+         });
+         Arc::new(Pending::new(vec![shader], None))
+     }
+diff --git a/crates/larp-gpu/src/shader_cache.rs b/crates/larp-gpu/src/shader_cache.rs
+index 97f99ca86f6a2f4b2fca0510134859e477df3f32..a75b5fd5b536be4d2803672c8862727453912692 100644
+--- a/crates/larp-gpu/src/shader_cache.rs
++++ b/crates/larp-gpu/src/shader_cache.rs
+@@ -18,7 +18,7 @@ use std::sync::OnceLock;
+ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+ 
+ use larp_pipeline::{Cache, Converter};
+-use larp_shader::emit::{HostShader, StaticSampler, UserData};
++use larp_shader::emit::{DirectConstant, HostShader, StaticSampler, UserData};
+ use larp_shader::resource::RootIndexedView;
+ use larp_shader::{HwStage, RootType};
+ 
+@@ -98,6 +98,15 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
+     translation(container, "shader.dxil", translate)
+ }
+ 
++/// The translation of a console shader container with every table constant
++/// view read through the lists (`larp_shader::emit::translate_with_lists`),
++/// for a program with a replacement (`crate::shader_replace`), whose code
++/// reads them so: an entry of its own, beside the program's translation.
++pub(crate) fn host_shader_with_lists(container: &[u8]) -> Result<HostShader, String> {
++    let translate = |c: &[u8]| larp_shader::emit::translate_with_lists(c).map_err(|e| e.to_string());
++    translation(container, "shader-lists.dxil", translate)
++}
++
+ /// The quad mask variant of a pixel program's translation
+ /// (`larp_shader::emit::translate_quad_masked`), from the cache when there
+ /// is one: an entry of its own, beside the program's translation.
+@@ -141,8 +150,9 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
+         self.id
+     }
+     fn version(&self) -> u32 {
+-        // Version 1 did not distinguish translations made for 32-lane hosts.
+-        2
++        // Version 1 did not distinguish translations made for 32-lane hosts; 2 had no
++        // `direct_constants`.
++        3
+     }
+     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
+         self.ran.store(true, Ordering::Relaxed);
+@@ -315,6 +325,12 @@ fn encode(s: &HostShader) -> Vec<u8> {
+         word(&mut out, u32::from(slot));
+         word(&mut out, entry);
+     }
++    word(&mut out, s.direct_constants.len() as u32);
++    for d in &s.direct_constants {
++        for value in [u32::from(d.root_slot), u32::from(d.table_param), d.entry, d.end] {
++            word(&mut out, value);
++        }
++    }
+     out
+ }
+ 
+@@ -400,6 +416,17 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
+     for _ in 0..n {
+         slot_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
+     }
++    let n = r.word()? as usize;
++    let mut direct_constants = Vec::with_capacity(n.min(256));
++    for _ in 0..n {
++        direct_constants.push(DirectConstant {
++            root_slot: u8::try_from(r.word()?).ok().filter(|&s| larp_shader::emit::is_direct_constant_slot(s))?,
++            table_param: u8::try_from(r.word()?).ok()?,
++            entry: r.word()?,
++            // (The host keeps that many bytes readable: none read is no entry's.)
++            end: r.word().filter(|end| (1..=1 << 16).contains(end))?,
++        });
++    }
+     r.0.is_empty().then_some(HostShader {
+         stage,
+         dxil,
+@@ -415,9 +442,32 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
+         lds_meetings,
+         constant_reads,
+         slot_views,
++        direct_constants,
+     })
+ }
+ 
++/// An entry of a translation with root SRVs of table constant views reads
++/// back as it was written, and one cut short or with a slot that is not one
++/// of theirs does not.
++#[test]
++fn direct_constants_read_back_as_written() {
++    use larp_shader::emit::SLOT_DIRECT_BASE;
++    let mut s = larp_shader::emit::host::stub_ps();
++    s.root_srvs = vec![SLOT_DIRECT_BASE, SLOT_DIRECT_BASE + 1];
++    s.direct_constants = vec![
++        DirectConstant { root_slot: SLOT_DIRECT_BASE, table_param: 3, entry: 7, end: 64 },
++        DirectConstant { root_slot: SLOT_DIRECT_BASE + 1, table_param: 0, entry: 0, end: 1 << 16 },
++    ];
++    let bytes = encode(&s);
++    assert_eq!(decode(&bytes), Some(s.clone()));
++    assert_eq!(decode(&bytes[..bytes.len() - 4]), None);
++    let mut other = s.clone();
++    other.direct_constants[0].root_slot = larp_shader::emit::SLOT_TABLES;
++    assert_eq!(decode(&encode(&other)), None);
++    s.direct_constants.clear();
++    assert_ne!(encode(&s), bytes);
++}
++
+ #[cfg(test)]
+ #[path = "../../larp-shader/tests/page_boundaries/dispatch.rs"]
+ mod page_boundary;
+diff --git a/crates/larp-gpu/src/shader_replace.rs b/crates/larp-gpu/src/shader_replace.rs
+index 0ccf1ac4e9b36581271bf7a914b57fb6b97a057c..97484fb2be080d095a9713ceb22e4b7e3cfb65fc 100644
+--- a/crates/larp-gpu/src/shader_replace.rs
++++ b/crates/larp-gpu/src/shader_replace.rs
+@@ -269,6 +269,14 @@ fn pick_heap_variant(file: &File) -> Option<&File> {
+     Some(file)
+ }
+ 
++/// Whether the folder has a replacement for program `hash` of `stage`, which
++/// [`apply`] may put in place of its translation: its code reads the
++/// translation's table constant views through the lists
++/// (`larp_shader::emit::translate_with_lists`).
++pub(crate) fn has(hash: &str, stage: &str) -> bool {
++    entry(hash, stage).is_some()
++}
++
+ /// The usable file for program `hash` of `stage`.
+ fn file(hash: &str, stage: &str) -> Option<&'static File> {
+     entry(hash, stage).and_then(pick_heap_variant)
+@@ -1123,6 +1131,7 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
+         lds_meetings: [0; 2],
+         constant_reads: Vec::new(),
+         slot_views: Vec::new(),
++        direct_constants: Vec::new(),
+     };
+     for p in &native.layout {
+         match p.root {
+diff --git a/crates/larp-shader/src/emit/buffer_tests.rs b/crates/larp-shader/src/emit/buffer_tests.rs
+index 2f77ec8abad04373dbe984711c76869d8ea61b76..6fabb181d53574424a8f838224f47765cda78c85 100644
+--- a/crates/larp-shader/src/emit/buffer_tests.rs
++++ b/crates/larp-shader/src/emit/buffer_tests.rs
+@@ -206,7 +206,7 @@ mod gpu {
+         extra_uav: Option<u32>,
+         check: impl FnOnce(&lower::Lowered),
+     ) -> HostShader {
+-        build_cs_full(body, heap, [1, 1, 1], false, false, extra_uav, check)
++        build_cs_full(body, heap, [1, 1, 1], false, false, extra_uav.map(|d| (d, ResourceType::Uav)), check)
+     }
+ 
+     fn build_cs_full(
+@@ -215,7 +215,7 @@ mod gpu {
+         threads: [u32; 3],
+         wave64: bool,
+         emitted: bool,
+-        extra_uav: Option<u32>,
++        extra: Option<(u32, ResourceType)>,
+         check: impl FnOnce(&lower::Lowered),
+     ) -> HostShader {
+         let mut words = vec![s_mov_b32(5, 0x80)];
+@@ -264,8 +264,8 @@ mod gpu {
+             }),
+             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+         };
+-        if let Some(table_offset_dwords) = extra_uav {
+-            native.used.push(UsedResource { table_offset_dwords, ..native.used[0] });
++        if let Some((table_offset_dwords, kind)) = extra {
++            native.used.push(UsedResource { table_offset_dwords, kind, ..native.used[0] });
+         }
+         if heap {
+             native.layout.push(RootParam {
+@@ -322,6 +322,7 @@ mod gpu {
+             lds_meetings: l.lds_meetings,
+             constant_reads: l.constant_reads,
+             slot_views: l.slot_views,
++            direct_constants: l.direct_constants,
+         };
+         if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+             let mut copy = shader.dxil.clone();
+@@ -979,6 +980,13 @@ mod gpu {
+     /// `v0` through `s[12:15]`. It exports nothing. Translated as `emit` does, and validated
+     /// where `dxil.dll` is. The heap handles it made.
+     fn mesh_handles_of(body: &[u32]) -> Vec<(bool, bool)> {
++        let handles = mesh_translated(body).1;
++        assert!(!handles.is_empty(), "no heap handle made");
++        handles
++    }
++
++    /// [`mesh_handles_of`]'s program, translated, and the heap handles it made.
++    fn mesh_translated(body: &[u32]) -> (HostShader, Vec<(bool, bool)>) {
+         let mut words = vec![s_mov_b32(9, 0x80)];
+         words.extend_from_slice(&s_load_dwordx4(12, 8));
+         // v_mbcnt_lo_u32_b32 v0, -1, 0
+@@ -1034,8 +1042,7 @@ mod gpu {
+             v.validate(&mut copy).expect("DXIL validation failed");
+         }
+         let handles = super::super::shader::HEAP_HANDLES.with(|h| h.take());
+-        assert!(!handles.is_empty(), "no heap handle made");
+-        handles
++        (shader, handles)
+     }
+ 
+     /// [`per_lane_skip`] in a mesh program (the descriptor `s[12:15]`, loaded again in the
+@@ -1058,6 +1065,127 @@ mod gpu {
+         assert!(all_uniform(&handles), "{handles:?}");
+     }
+ 
++    /// SMEM `op s[dst..], s[base:base+1], offset` with SGPR `soffset` (125: none).
++    const fn smem(op: u8, dst: u8, base: u8, offset: u32, soffset: u8) -> [u32; 2] {
++        [0x3D << 26 | (op as u32) << 18 | (dst as u32) << 6 | (base as u32 >> 1), (soffset as u32) << 25 | (offset & 0x1F_FFFF)]
++    }
++    const S_LOAD_DWORDX4: u8 = 0x02;
++    const S_BUFFER_LOAD_DWORD: u8 = 0x08;
++    const S_BUFFER_LOAD_DWORDX4: u8 = 0x0A;
++    const NO_SOFFSET: u8 = 125;
++
++    /// [`build_cs_full`] (through `emit`) with a constant view at entry 1 of the table: the
++    /// translation and how many heap handles it made (the stored-to view's is one).
++    fn constants_cs(body: &[u32]) -> (HostShader, usize) {
++        let shader = build_cs_full(body, false, [1, 1, 1], false, true, Some((8, ResourceType::Cbv)), |_| {});
++        (shader, super::super::shader::HEAP_HANDLES.with(|h| h.take()).len())
++    }
++
++    /// The root signature dwords of `s`'s bindings, as `larp-gpu`'s host pipeline lays them
++    /// out (a root UAV taken as two).
++    fn root_dwords(s: &HostShader) -> u32 {
++        let srvs: u32 = s.root_srvs.iter().map(|&r| if r == super::super::SLOT_TABLES { 1 } else { 2 }).sum();
++        s.user_data_dwords() + srvs + 2 * (s.root_cbvs.len() + s.root_uavs.len()) as u32
++    }
++
++    /// A table's constant view read only at offsets fixed in the code is read through a root
++    /// SRV of its own at byte 0: no heap handle (no list word) is made for it.
++    #[test]
++    fn a_constant_view_read_at_fixed_offsets_is_a_root_srv_of_its_own() {
++        use super::super::{DirectConstant, SLOT_DIRECT_BASE};
++        // s[12:15] = entry 1's descriptor; s[16:19] = its bytes 16..32; v0 = s17.
++        let mut body = smem(S_LOAD_DWORDX4, 12, 4, 32, NO_SOFFSET).to_vec();
++        body.extend(smem(S_BUFFER_LOAD_DWORDX4, 16, 12, 16, NO_SOFFSET));
++        body.push(vop1(0x001, 0, sgpr(17)));
++        let (shader, handles) = constants_cs(&body);
++        assert_eq!(
++            shader.direct_constants,
++            [DirectConstant { root_slot: SLOT_DIRECT_BASE, table_param: 1, entry: 1, end: 32 }]
++        );
++        assert!(shader.root_srvs.contains(&SLOT_DIRECT_BASE), "{:?}", shader.root_srvs);
++        assert_eq!(handles, 1, "the stored-to view's heap handle alone");
++        // Read through the lists, as a replacement's interface has it.
++        let (lists, handles) = lower::with_lists(|| constants_cs(&body));
++        assert!(lists.direct_constants.is_empty() && !lists.root_srvs.contains(&SLOT_DIRECT_BASE));
++        assert_eq!(handles, 2);
++        // The quad mask variant too: its root SRVs must not push a pipeline that fit past 64
++        // dwords, and its stage cannot fall back to the lists (`larp-gpu`'s `host::bindings`).
++        let (quad, handles) = lower::with_quad_mask(|| constants_cs(&body));
++        assert!(quad.direct_constants.is_empty() && !quad.root_srvs.contains(&SLOT_DIRECT_BASE));
++        assert_eq!(handles, 2);
++    }
++
++    /// A constant view read at an offset the code computes, read as a buffer too, or in a
++    /// table the code also reads at a place it computes stays in the lists.
++    #[test]
++    fn a_constant_view_read_otherwise_stays_in_the_lists() {
++        let load = smem(S_LOAD_DWORDX4, 12, 4, 32, NO_SOFFSET);
++        // At s0, a root constant.
++        let computed = [&load[..], &smem(S_BUFFER_LOAD_DWORDX4, 16, 12, 0, 0), &[vop1(0x001, 0, sgpr(17))]].concat();
++        // At 16, and as a buffer (`buffer_load_dword v0, off, s[12:15], 0`).
++        let as_buffer = [&load[..], &smem(S_BUFFER_LOAD_DWORDX4, 16, 12, 16, NO_SOFFSET), &mubuf(0x0C, 0, 0, 12, false, 0)].concat();
++        // At 16, beside a descriptor of the table at s7 = s0 << 5 (`s_lshl_b32 s7, s0, 5`).
++        let picked = [
++            &load[..],
++            &smem(S_BUFFER_LOAD_DWORDX4, 16, 12, 16, NO_SOFFSET),
++            &[0x8000_0000 | 0x1E << 23 | 7 << 16 | 133 << 8],
++            &smem(S_LOAD_DWORDX4, 20, 4, 0, 7),
++            &smem(S_BUFFER_LOAD_DWORD, 24, 20, 0, NO_SOFFSET),
++            &[vop1(0x001, 0, sgpr(24))],
++        ]
++        .concat();
++        for (what, body) in [("computed", computed), ("as a buffer", as_buffer), ("picked", picked)] {
++            let (shader, handles) = constants_cs(&body);
++            assert!(shader.direct_constants.is_empty(), "{what}: {:?}", shader.direct_constants);
++            assert!(!shader.root_srvs.iter().any(|&s| super::super::is_direct_constant_slot(s)), "{what}");
++            assert!(handles >= 2, "{what}: the view's heap handle too");
++        }
++    }
++
++    /// A view read through a root SRV of its own that the code reads otherwise too (here as a
++    /// buffer, which [`lower`]'s own search would not have taken) is read through the lists at
++    /// the attempt after: the translation stands, with no root SRV of its own.
++    #[test]
++    fn a_root_srv_view_found_read_otherwise_goes_back_to_the_lists() {
++        let mut body = smem(S_LOAD_DWORDX4, 12, 4, 32, NO_SOFFSET).to_vec();
++        body.extend(smem(S_BUFFER_LOAD_DWORDX4, 16, 12, 16, NO_SOFFSET));
++        body.extend(mubuf(0x0C, 0, 0, 12, false, 0));
++        lower::FORCED_DIRECT.set(Some(((1, 1), 32, 1)));
++        let (shader, handles) = constants_cs(&body);
++        assert_eq!(lower::FORCED_DIRECT.take(), None, "taken");
++        assert!(shader.direct_constants.is_empty(), "{:?}", shader.direct_constants);
++        assert!(!shader.root_srvs.iter().any(|&s| super::super::is_direct_constant_slot(s)));
++        assert!(handles >= 2);
++    }
++
++    /// Sixteen constant views, entry 16 read three times and entry 15 twice: a mesh program
++    /// reads as many through root SRVs of their own as keep its bindings within 30 dwords,
++    /// most read first, then by place; a compute program all sixteen, within 56.
++    #[test]
++    fn root_srvs_of_constant_views_keep_within_the_stages_budget() {
++        let views = |table: u8| {
++            let mut body = Vec::new();
++            for entry in 1..=16u32 {
++                body.extend(smem(S_LOAD_DWORDX4, 16, table, 32 * entry, NO_SOFFSET));
++                for k in 0..entry.saturating_sub(13).max(1) {
++                    body.extend(smem(S_BUFFER_LOAD_DWORD, 20 + k as u8, 16, 4 * k, NO_SOFFSET));
++                }
++            }
++            body
++        };
++        let order = |s: &HostShader| s.direct_constants.iter().map(|d| (d.root_slot, d.entry)).collect::<Vec<_>>();
++        let (mesh, _) = mesh_translated(&views(8));
++        let kept = mesh.direct_constants.len();
++        assert!((3..16).contains(&kept), "{:?}", order(&mesh));
++        assert!(root_dwords(&mesh) <= 30, "{} dwords: {:?}", root_dwords(&mesh), order(&mesh));
++        let want: Vec<(u8, u32)> =
++            [16, 15].into_iter().chain(1..).take(kept).enumerate().map(|(k, e)| (128 + k as u8, e)).collect();
++        assert_eq!(order(&mesh), want);
++        let compute = build_cs_full(&views(4), false, [1, 1, 1], false, true, None, |_| {});
++        assert_eq!(compute.direct_constants.len(), 16, "{:?}", order(&compute));
++        assert!(root_dwords(&compute) <= 56, "{} dwords", root_dwords(&compute));
++    }
++
+     /// A wave64 program on a wave32 host, in a group of one console wave and of two: each
+     /// console wave is two host waves, and such programs go through the forms of their own
+     /// (`emit_forms`), so the skip is not taken wave-wide. Each lane keeps its own descriptor
+diff --git a/crates/larp-shader/src/emit/host.rs b/crates/larp-shader/src/emit/host.rs
+index b56d83acce120ccd8946504b4e8c9cf171d988c4..2ce45ca109f8206a04ef17a7fa1df4dd5c0aab80 100644
+--- a/crates/larp-shader/src/emit/host.rs
++++ b/crates/larp-shader/src/emit/host.rs
+@@ -595,5 +595,6 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
+         lds_meetings: [0; 2],
+         constant_reads: Vec::new(),
+         slot_views: Vec::new(),
++        direct_constants: Vec::new(),
+     }
+ }
+diff --git a/crates/larp-shader/src/emit/lower.rs b/crates/larp-shader/src/emit/lower.rs
+index 15802cc1cfbfbae4e41fef57f5deeb6d28023beb..a5f2944b80c9ed9e287c86bb1ae56f11f0de2da5 100644
+--- a/crates/larp-shader/src/emit/lower.rs
++++ b/crates/larp-shader/src/emit/lower.rs
+@@ -74,6 +74,8 @@ pub(crate) struct Lowered {
+     pub constant_reads: Vec<(u8, u32, u32, u32)>,
+     /// See [`super::HostShader::slot_views`].
+     pub slot_views: Vec<(u8, u32)>,
++    /// See [`super::HostShader::direct_constants`].
++    pub direct_constants: Vec<super::DirectConstant>,
+     /// See [`super::HostShader::lds_meetings`].
+     pub lds_meetings: [u32; 2],
+     pub user_data: Vec<UserData>,
+@@ -112,11 +114,33 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
+     let fixed = Fixed::new(parts);
+     let mut bad = HashMap::new();
+     let (mut ask, mut together, mut wavewise) = (HashSet::new(), HashSet::new(), HashSet::new());
++    // The table constant views read as root SRVs, best first: the first `keep`.
++    let mut candidates = if LISTS.get() { Vec::new() } else { direct_candidates(parts, &fixed.scalar) };
++    #[cfg(test)]
++    candidates.splice(0..0, FORCED_DIRECT.take());
++    let mut keep = candidates.len().min(usize::from(super::shader::MAX_DIRECT_SLOTS));
+     loop {
+         // The kills are counted for the attempt that stands, not for each one tried.
+         LIVE_QUADS.set([0; 2]);
+-        match Lower::new(parts, &fixed, &bad, &ask, &together, &wavewise).run() {
+-            Ok(l) => return Ok(l),
++        let direct = Direct::of(&candidates[..keep]);
++        let result = Lower::new(parts, &fixed, &bad, &ask, &together, &wavewise, &direct).run();
++        // A view the code reads otherwise after all: read through the lists, from the start.
++        if let Some(place) = direct.clash.take() {
++            candidates.retain(|c| c.0 != place);
++            keep = keep.min(candidates.len());
++            continue;
++        }
++        match result {
++            Ok(l) => {
++                let over = root_dwords(&l).saturating_sub(direct_budget(parts.native.stage));
++                if over > 0 && !l.direct_constants.is_empty() {
++                    // Each view given up frees two dwords (less if the lists or its table's
++                    // user data come back: then the next attempt gives up more).
++                    keep = keep.saturating_sub((over as usize).div_ceil(2));
++                    continue;
++                }
++                return Ok(l);
++            }
+             Err(Stop::Retry(v, why)) => {
+                 if bad.insert(v, why).is_some() {
+                     return Err(ShaderError::Unsupported {
+@@ -142,6 +166,126 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
+     }
+ }
+ 
++#[cfg(test)]
++thread_local! {
++    /// Tests: a view [`lower`] tries first as if [`direct_candidates`] had found it.
++    pub(super) static FORCED_DIRECT: std::cell::Cell<Option<((u8, u32), u32, u32)>> = const { std::cell::Cell::new(None) };
++}
++
++/// The table constant views an attempt of [`lower`] reads through root SRVs of their own
++/// ([`super::DirectConstant`]), by place (root parameter, entry); and the first one it found
++/// read otherwise ([`Lower::clash`]), which the next attempt reads through the lists.
++struct Direct {
++    places: HashMap<(u8, u32), super::DirectConstant>,
++    clash: std::cell::Cell<Option<(u8, u32)>>,
++}
++
++impl Direct {
++    /// `candidates` ([`direct_candidates`]) at `t<SLOT_DIRECT_BASE + k>` in their order.
++    fn of(candidates: &[((u8, u32), u32, u32)]) -> Direct {
++        let places = candidates
++            .iter()
++            .enumerate()
++            .map(|(k, &((table_param, entry), end, _))| {
++                let root_slot = super::shader::SLOT_DIRECT_BASE + k as u8;
++                ((table_param, entry), super::DirectConstant { root_slot, table_param, entry, end })
++            })
++            .collect();
++        Direct { places, clash: std::cell::Cell::new(None) }
++    }
++}
++
++/// The places (root parameter, entry) of the tables' constant views the program reads only by
++/// scalar buffer loads at offsets fixed in its code below 64 KiB, each from a descriptor loaded
++/// from that fixed place alone (no choice, no lane's own, not read as numbers or as any other
++/// kind of view, nothing of the table read at a place the code computes): with the end of the
++/// bytes read and the count of loads, most loads first (then by place, so a translation is
++/// the same every time). [`lower`] reads the first of them through root SRVs of their own.
++fn direct_candidates(x: &Parts, scalar: &HashMap<Site, Address>) -> Vec<((u8, u32), u32, u32)> {
++    let table = |load: &Site| {
++        let a = *scalar.get(load)?;
++        let rp = x.native.layout.get(a.param).filter(|p| p.root == RootType::Table)?;
++        Some((a, rp))
++    };
++    // The end of what the scalar buffer load at `site` reads, at a fixed offset.
++    let fixed_end = |site: Site| {
++        let inst = &x.p.blocks[site.0].insts[site.1];
++        let count = match inst.name().strip_prefix("s_buffer_load_dword")? {
++            "" => 1,
++            "x2" => 2,
++            "x4" => 4,
++            "x8" => 8,
++            "x16" => 16,
++            _ => return None,
++        };
++        let Fields::Smem { offset, soffset: Operand::Scalar { code: NULL, .. }, .. } = inst.fields else {
++            return None;
++        };
++        let end = u32::try_from(offset).ok()?.checked_add(4 * count)?;
++        (end <= 1 << 16).then_some(end)
++    };
++    // Tables read at a place the code computes, and the places' reads (None: one not so).
++    let mut whole = HashSet::new();
++    let mut places: BTreeMap<(u8, u32), Option<(u32, u32)>> = BTreeMap::new();
++    for d in &x.res.descriptors {
++        for leaf in d.source.leaves() {
++            if let Source::Built { address, .. } = leaf
++                && let Some(rp) = x.native.layout.get(address.param).filter(|p| p.root == RootType::Table)
++            {
++                whole.insert(rp.slot);
++            }
++            let (Source::Loaded { load, first } | Source::Fetched { load, first }) = leaf else {
++                continue;
++            };
++            let Some((a, rp)) = table(load) else {
++                continue;
++            };
++            if a.dynamic.is_some() || x.res.waterfall.loads.contains(load) {
++                whole.insert(rp.slot);
++                continue;
++            }
++            let dword = a.offset / 4 + u32::from(*first);
++            // A view the program reads as raw bytes (`Lower::smem`) by its used-resource entry.
++            let srv = x
++                .native
++                .used
++                .iter()
++                .filter(|u| u.root == RootType::Table && u.user_data == rp.user_data && u.table_offset_dwords <= dword)
++                .max_by_key(|u| u.table_offset_dwords)
++                .is_some_and(|u| u.kind == ResourceType::Srv);
++            let read = (d.role == Role::Resource && matches!(d.source, Source::Loaded { .. }) && !srv)
++                .then(|| fixed_end(d.site))
++                .flatten();
++            let e = places.entry((rp.slot, dword / 8)).or_insert(Some((0, 0)));
++            *e = e.zip(read).map(|((end, n), r)| (end.max(r), n + 1));
++        }
++    }
++    let mut found: Vec<_> = places
++        .into_iter()
++        .filter(|(place, _)| !whole.contains(&place.0))
++        .filter_map(|(place, e)| e.map(|(end, n)| (place, end, n)))
++        .collect();
++    found.sort_by_key(|&(place, _, n)| (std::cmp::Reverse(n), place));
++    found
++}
++
++/// The root signature dwords the host spends on `l`'s bindings (`larp-gpu`'s `HostPipeline`):
++/// its user data, two a root view, one the lists' table; two a root UAV (some are one-view
++/// tables, one).
++fn root_dwords(l: &Lowered) -> u32 {
++    let user = l.user_data.iter().map(|u| u.index + 1).max().unwrap_or(0).next_multiple_of(4);
++    let srvs: u32 = l.root_srvs.iter().map(|&s| if s == super::shader::SLOT_TABLES { 1 } else { 2 }).sum();
++    user + srvs + 2 * (l.root_cbvs.len() + l.root_uavs.len()) as u32
++}
++
++/// The most root signature dwords ([`root_dwords`]) a program may reach with views read
++/// through root SRVs of their own: D3D12 allows 64 to a root signature, which a graphics
++/// pipeline's stages share (a vertex or mesh stage and a pixel stage, 30 each, with room for
++/// the quad mask stage's); a compute one has it alone.
++fn direct_budget(stage: HwStage) -> u32 {
++    if stage == HwStage::Cs { 56 } else { 30 }
++}
++
+ const TWO_PI: f32 = std::f32::consts::TAU;
+ /// `s_sendmsg` id of a mesh or NGG stage's output allocation request.
+ const GS_ALLOC_REQ: u16 = 9;
+@@ -535,6 +679,8 @@ struct Lower<'a> {
+     /// entry of a table ([`super::EVERY_ENTRY`]) where one was made at a
+     /// place the code does not fix. ([`super::HostShader::slot_views`].)
+     slot_entries: std::collections::BTreeSet<(u8, u32)>,
++    /// The constant views read through root SRVs of their own ([`Direct`]).
++    direct: &'a Direct,
+     /// [`Self::places_read_as_halves`], found before the code is lowered.
+     halves_only: std::collections::BTreeSet<(u8, u32)>,
+     samplers: Vec<[u32; 4]>,
+@@ -2401,6 +2547,17 @@ thread_local! {
+     static LANE_PAIRS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+     /// See [`with_quad_mask`].
+     static QUAD_MASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++    /// See [`with_lists`].
++    static LISTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++}
++
++/// Runs `f` with every table's constant view read through the lists
++/// ([`super::translate_with_lists`]): none through a root SRV of its own ([`Direct`]).
++pub(super) fn with_lists<R>(f: impl FnOnce() -> R) -> R {
++    let was = LISTS.replace(true);
++    let r = f();
++    LISTS.set(was);
++    r
+ }
+ 
+ /// Runs `f` with pixel programs lowered as their quad mask variant
+@@ -2408,10 +2565,13 @@ thread_local! {
+ /// whose bit of the [`super::shader::USER_QUAD_MASK`] dword is clear, reads
+ /// `SV_Position` for it (declared if the program does not), and is not
+ /// depth-tested before it runs (a killed pixel must not write depth or
+-/// stencil). Every other translation is as before.
++/// stencil). Every table's constant view is read through the lists
++/// ([`with_lists`]): a quad mask stage has no other translation to fall back
++/// to past the root signature's 64 dwords (`larp-gpu`'s `host::bindings`).
++/// Every other translation is as before.
+ pub(super) fn with_quad_mask<R>(f: impl FnOnce() -> R) -> R {
+     let was = QUAD_MASK.replace(true);
+-    let r = f();
++    let r = with_lists(f);
+     QUAD_MASK.set(was);
+     r
+ }
+@@ -2701,6 +2861,7 @@ impl<'a> Lower<'a> {
+         ask: &'a HashSet<usize>,
+         together: &'a HashSet<usize>,
+         wavewise: &'a HashSet<usize>,
++        direct: &'a Direct,
+     ) -> Self {
+         let p = x.p;
+         let mut s = Shader::new(x.native.stage == HwStage::Ps);
+@@ -3007,6 +3168,7 @@ impl<'a> Lower<'a> {
+             half_accesses: 0,
+             constant_reads: BTreeMap::new(),
+             slot_entries: Default::default(),
++            direct,
+             halves_only: Default::default(),
+             samplers: Vec::new(),
+             descriptors: &fixed.descriptors,
+@@ -3816,7 +3978,10 @@ impl<'a> Lower<'a> {
+         let user_data = self.user_reads.values().copied().collect();
+         self.s.samplers = self.samplers.len() as u32;
+         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
+-        let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
++        let root_srvs: Vec<u8> = self.s.root_srvs.iter().map(|r| r.0).collect();
++        let mut direct_constants: Vec<super::DirectConstant> =
++            self.direct.places.values().filter(|d| root_srvs.contains(&d.root_slot)).copied().collect();
++        direct_constants.sort_by_key(|d| d.root_slot);
+         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
+         let cmp_samplers = self.s.cmp_samplers;
+         let wave_size = self.s.wave_size;
+@@ -3841,6 +4006,7 @@ impl<'a> Lower<'a> {
+             lds_meetings: self.lds_counts,
+             constant_reads: self.constant_reads.iter().map(|(&(slot, dword), &(end, computed))| (slot, dword, end, computed)).collect(),
+             slot_views: std::mem::take(&mut self.slot_entries).into_iter().collect(),
++            direct_constants,
+             dxil,
+             user_data,
+             samplers: self.samplers,
+@@ -8344,8 +8510,9 @@ impl<'a> Lower<'a> {
+         };
+         // A table's constant view: its bytes where they lie
+         // ([`Self::table_constants`]).
+-        if let Some((h, at)) = self.table_constants(src)? {
+-            self.note_constants(src, constant.map(|base| base.saturating_add(4 * count)));
++        let end = constant.map(|base| base.saturating_add(4 * count));
++        if let Some((h, at)) = self.table_constants(src, end)? {
++            self.note_constants(src, end);
+             let mut rows: HashMap<u32, V> = HashMap::new();
+             for k in 0..count {
+                 let x = match constant {
+@@ -9514,7 +9681,12 @@ impl<'a> Lower<'a> {
+     /// bytes, in the raw view of that memory at view-heap slot
+     /// [`super::shader::heap_view_slot`]. Otherwise the dword is the heap
+     /// slot of a raw view that begins at the constants.
+-    fn table_constants(&mut self, src: &Source) -> Result<Option<(V, V)>, Why> {
++    ///
++    /// A view read through a root SRV of its own ([`Direct`]) is at byte 0
++    /// of that: `end`, the end of the bytes this read takes at fixed offsets
++    /// (none at an offset the code computes), is within those the host
++    /// keeps readable there, or the view is read otherwise ([`Self::clash`]).
++    fn table_constants(&mut self, src: &Source, end: Option<u32>) -> Result<Option<(V, V)>, Why> {
+         if !self.through_tables(src, false) {
+             return Ok(None);
+         }
+@@ -9523,6 +9695,13 @@ impl<'a> Lower<'a> {
+         }
+         let (entry, per_lane) = match src {
+             Source::Loaded { load, first } => {
++                if let Some((place, d)) = self.direct_at(*load, *first) {
++                    if !end.is_some_and(|end| end <= d.end) {
++                        return Err(self.clash(place));
++                    }
++                    let h = self.s.root_srv_handle(d.root_slot);
++                    return Ok(Some((h, self.s.m.i32(0))));
++                }
+                 let key = (self.cur, *load, *first);
+                 if let Some(&found) = self.constants.get(&key) {
+                     return Ok(Some(found));
+@@ -9556,6 +9735,28 @@ impl<'a> Lower<'a> {
+         Ok(Some((h, at)))
+     }
+ 
++    /// The root SRV of its own the table's constant view at dword `first`
++    /// of what the scalar load at `load` reads is read through ([`Direct`]),
++    /// with its place (root parameter, entry).
++    fn direct_at(&self, load: Site, first: u8) -> Option<((u8, u32), super::DirectConstant)> {
++        if self.direct.places.is_empty() {
++            return None;
++        }
++        let (slot, dword) = self.table_place(&Source::Loaded { load, first })?;
++        let place = (slot, dword / 8);
++        self.direct.places.get(&place).map(|&d| (place, d))
++    }
++
++    /// A view read through a root SRV of its own ([`Direct`]) the code also
++    /// reads otherwise: noted for [`lower`], which reads it through the
++    /// lists from the start.
++    fn clash(&self, place: (u8, u32)) -> Why {
++        if self.direct.clash.get().is_none() {
++            self.direct.clash.set(Some(place));
++        }
++        "a table's constant view read through a root view of its own and otherwise"
++    }
++
+     /// The 16 bytes of row `row` of the constants at byte `at` of raw
+     /// buffer `h` ([`Self::table_constants`]), as the load's result: four
+     /// floats to read as integers.
+@@ -9987,6 +10188,9 @@ impl<'a> Lower<'a> {
+     /// The heap index of the descriptor at dword `first` of what the scalar
+     /// load at `load` reads, computed in the current block.
+     fn heap_index(&mut self, load: Site, first: u8, sampler: bool) -> Result<V, Why> {
++        if let Some((place, _)) = self.direct_at(load, first) {
++            return Err(self.clash(place));
++        }
+         let a = *self
+             .scalar
+             .get(&load)
+@@ -13904,7 +14108,7 @@ impl<'a> Lower<'a> {
+             };
+             // A table's constant view: its bytes where they lie
+             // ([`Self::table_constants`]).
+-            let placed = self.table_constants(src)?;
++            let placed = self.table_constants(src, None)?;
+             if placed.is_some() {
+                 self.note_constants(src, None);
+             }
+diff --git a/crates/larp-shader/src/emit/lower/perm.rs b/crates/larp-shader/src/emit/lower/perm.rs
+index 7eeac4553bf33c7997b649dd684d0c205796eb9f..bca90f6592caf5537af3522830765df29a3f98c2 100644
+--- a/crates/larp-shader/src/emit/lower/perm.rs
++++ b/crates/larp-shader/src/emit/lower/perm.rs
+@@ -336,6 +336,7 @@ mod tests {
+                 lds_meetings: l.lds_meetings,
+                 constant_reads: l.constant_reads,
+                 slot_views: l.slot_views,
++                direct_constants: l.direct_constants,
+             }
+         }
+ 
+diff --git a/crates/larp-shader/src/emit/mod.rs b/crates/larp-shader/src/emit/mod.rs
+index 819215e10312d7f1c2a3da746ca9db3f6de9f826..c3dadcffe3d45e7a4abc1f2f9c359450dd6b1654 100644
+--- a/crates/larp-shader/src/emit/mod.rs
++++ b/crates/larp-shader/src/emit/mod.rs
+@@ -127,7 +127,7 @@ pub use lower::{host_uses_wave32, set_host_max_wave};
+ pub use rect::rect_list_gs;
+ pub use shader::{
+     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
+-    SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK,
++    SLOT_STRIDES_COUNT, SLOT_TABLES, SLOT_DIRECT_BASE, MAX_DIRECT_SLOTS, is_direct_constant_slot, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK,
+     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
+ };
+ pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
+@@ -291,6 +291,25 @@ pub struct HostShader {
+     /// lie in place of a view ([`BYTES_IN_HEAP`]): the program makes only
+     /// raw handles of it, which take the dword either way, or none.
+     pub slot_views: Vec<(u8, u32)>,
++    /// The tables' constant views the program reads through a root SRV of
++    /// their own ([`SLOT_DIRECT_BASE`]), not through the lists.
++    pub direct_constants: Vec<DirectConstant>,
++}
++
++/// A table's constant view the shader reads only at offsets fixed in its
++/// code, from one fixed place in its table: as root SRV `t<root_slot>` in
++/// [`ROOT_CBV_SPACE`] (no bounds), which the host binds at the view's
++/// constants with at least `end` bytes readable there.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct DirectConstant {
++    /// [`SLOT_DIRECT_BASE`] + k.
++    pub root_slot: u8,
++    /// The table's root parameter.
++    pub table_param: u8,
++    /// The view's entry in the table (its byte offset over 32).
++    pub entry: u32,
++    /// The end of the bytes the shader reads (1..=65536).
++    pub end: u32,
+ }
+ 
+ /// The entry of [`HostShader::slot_views`] that stands for every entry of
+@@ -350,6 +369,14 @@ pub fn translate_quad_masked(container: &[u8]) -> Result<HostShader, ShaderError
+     lower::with_quad_mask(|| translate(container))
+ }
+ 
++/// [`translate`] with every table's constant view read through the lists
++/// ([`SLOT_TABLES`]), none through a root SRV of its own: no
++/// [`HostShader::direct_constants`]. The interface a replacement written for
++/// the translation's (`larp-gpu`'s `shader_replace`) reads its views by.
++pub fn translate_with_lists(container: &[u8]) -> Result<HostShader, ShaderError> {
++    lower::with_lists(|| translate(container))
++}
++
+ /// The pixel stage of the quad mask variant of a pipeline that has none (depth or
+ /// stencil only): it reads the position the first stage writes (`first`, its
+ /// translation's container, at the same row of its signature), kills the pixels
+@@ -390,6 +417,7 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
+         half_accesses: 0,
+         constant_reads: Vec::new(),
+         slot_views: Vec::new(),
++        direct_constants: Vec::new(),
+         lds_meetings: [0; 2],
+     })
+ }
+@@ -1078,6 +1106,7 @@ fn emit_program(
+         lds_meetings: l.lds_meetings,
+         constant_reads: l.constant_reads,
+         slot_views: l.slot_views,
++        direct_constants: l.direct_constants,
+     };
+     Ok((shader, wave_size))
+ }
+diff --git a/crates/larp-shader/src/emit/shader.rs b/crates/larp-shader/src/emit/shader.rs
+index a3375b01fc8ff0b56bdcd2e8ba8a20554deaae8d..54c9a1896db6dbec1eb96e0b66da273b887395d5 100644
+--- a/crates/larp-shader/src/emit/shader.rs
++++ b/crates/larp-shader/src/emit/shader.rs
+@@ -96,6 +96,20 @@ pub const SHIFT_STRUCTURE: u32 = 0x80;
+ /// of them.
+ pub const SLOT_TABLES: u8 = 252;
+ 
++/// `t<SLOT_DIRECT_BASE + k>` in [`ROOT_CBV_SPACE`]: a root SRV the host
++/// binds at the constants of a table's constant view the shader reads only
++/// at offsets fixed in its code ([`super::DirectConstant`]), in place of
++/// that view's dword in the lists ([`SLOT_TABLES`]). Clear of the title's
++/// root parameters (below 64) and of every slot of ours above.
++pub const SLOT_DIRECT_BASE: u8 = 128;
++/// How many [`SLOT_DIRECT_BASE`] slots a shader may take.
++pub const MAX_DIRECT_SLOTS: u8 = 16;
++
++/// Whether root SRV `slot` is a table constant view's ([`SLOT_DIRECT_BASE`]).
++pub const fn is_direct_constant_slot(slot: u8) -> bool {
++    slot >= SLOT_DIRECT_BASE && slot < SLOT_DIRECT_BASE + MAX_DIRECT_SLOTS
++}
++
+ /// The bit of a constant view's dword in a table's list ([`SLOT_TABLES`])
+ /// that says its constants lie in title memory the card reads in place.
+ pub const CONSTANTS_IN_HEAP: u32 = 1 << 31;

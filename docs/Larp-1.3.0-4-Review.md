@@ -27,6 +27,22 @@ The release's own FOV, weather, screen-effects, recommendation and frame-generat
 
 The other previous memory, scheduling, and game-specific ports remain outside the selection. #433 present wait is absent. The pinned release uses its own D3D12 warm-manifest identity. The replacement shader pack is based on the release and includes #3958 and #3096.
 
+## Approved performance integrations
+
+The replay adds the following integrations after the DILIH submission worker. The upstream release pin stays at `3c47b30b`. The sample shows both experimental switches commented out.
+
+| Integration | Pinned change and replay notes |
+| --- | --- |
+| Direct heap feed | [#1931 at `b634db8c`](https://github.com/larpcity/larp/commit/b634db8c35e550166a3941e74c18f673a9cb80f8). The replay resolves the environment guide context. The GPU upload path stays opt-in. |
+| Native FP16 | [#3600 at `cefd5f8d`](https://github.com/larpcity/larp/commit/cefd5f8d662f4186bb54f68892eed51f4e63a277) applies directly. Native 16-bit lowering requires both the opt-in and adapter support. |
+| Shader buffer load coalescing | [#1509 at `6bebddbc`](https://github.com/larpcity/larp/commit/6bebddbcf57df14ac07bb4f69dcf5ff523a4abfd) applies directly. Existing bounds and write exclusions apply. |
+| Warm-manifest relocation | [#3899 at `7cf9543d`](https://github.com/larpcity/larp/commit/7cf9543d1b4af8ab825ba1c6fe71c3f669933f5f) applies directly. Title, replacement-shader, and driver identity checks remain in place. |
+| Constant-table root SRVs | [#3458 at `d8cef2c`](https://github.com/larpcity/larp/commit/d8cef2c15ea141551b86a73998df07d3ecd92011) and the [author's bounds fix](https://github.com/user-attachments/files/36066515/pr-3458-fix.patch). The compatibility diffs preserve `USER_ZERO`, the new direct-constant exports, and the existing ray-query, shader-cache, and pipeline-worker regression fixtures. The bounds fix preserves zero-filled reads beyond the view, including GPU-owned ranges. Its archive SHA-256 is `6CEF36BA10138D3DF853B3833E3A10A42DA7383C7B0B39607AD97C9652A8417F`. |
+
+The active selection excludes #1511, #4297, and the unverified `+0x3de5030` crash guard. The separately posted #3458 descriptor-overflow patch remains pending review.
+
+Attempt `20261210-055713-788` compiled the Windows release in 39.05 seconds without compiler warnings. The independent replay reproduced source tree `0c07b79cdd6baf208a661d4c7cdf6036c795be1f`. The executable SHA-256 is `32DF2CD78DFC9F70FFEBCBD80A4EFBFE0BD0F63BAD64BBCA531C9524545DD5AA`. All 174 replacement shaders and 69 sidecars match the preceding candidate byte for byte. The workspace passed 1,392 tests with 59 ignored, the supplemental D3D12/DXC suite passed all 15 checks, and the real command-list smoke test passed with the DILIH worker off and on. Gameplay performance and image quality on the combined stack remain unmeasured.
+
 ## Reproduce the source
 
 Run from the CNF repository root. Git fetches only the pinned upstream commit. The script checks the SHA-256 of every compatibility patch and the Git tree after each application, then verifies an existing replay on subsequent runs.
@@ -35,10 +51,10 @@ Run from the CNF repository root. Git fetches only the pinned upstream commit. T
 .\scripts\build\Replay-MinimalSource.ps1
 ```
 
-The default checkout is `build/source-1.3.0-4-v131-submit-ahead-replay`. To use another empty location, pass `-SourceRoot`. The replay is recorded in the consolidated build log. Use the [Windows build prerequisites](Build-and-Deployment.md#requirements) before compiling this checkout:
+The default checkout is `build/source-1.3.0-4-v131-perf-replay`. To use another empty location, pass `-SourceRoot`. The replay is recorded in the consolidated build log. Use the [Windows build prerequisites](Build-and-Deployment.md#requirements) before compiling this checkout:
 
 ```powershell
-Push-Location .\build\source-1.3.0-4-v131-submit-ahead-replay
+Push-Location .\build\source-1.3.0-4-v131-perf-replay
 try {
     cargo test --locked --workspace --target x86_64-pc-windows-msvc
     if ($LASTEXITCODE -ne 0) { throw 'Workspace tests failed.' }

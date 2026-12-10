@@ -107,6 +107,10 @@ $env:LARP_KEEP_DRAWN_PIPELINES = '0'   # Set to 1 to retain previously drawn gra
 # $env:LARP_DLSS_RR_PRESET = 'default'   # Ray Reconstruction model: default, d, e or f.
 # $env:LARP_REFLEX_SLEEP = '0'          # Skip pre-tick Reflex sleep; may increase input latency.
 
+# Experimental performance comparisons (opt-in).
+# $env:LARP_FEED_DIRECT = '1'           # Direct fed-heap writes on supported Windows GPU upload heaps.
+# $env:LARP_FP16_FULL = '1'             # Native FP16 lowering on supported hardware. Changes shader and pipeline cache identity.
+
 # Diagnostics (leave commented for normal performance testing).
 # $env:LARP_SUBMIT_AHEAD = '1'         # A/B test: prepare queued GPU submissions on a worker. Requires late submission.
 # $env:LARP_GPU_TIMING = '1'             # Serialize GPU submissions to isolate late-submission issues.
