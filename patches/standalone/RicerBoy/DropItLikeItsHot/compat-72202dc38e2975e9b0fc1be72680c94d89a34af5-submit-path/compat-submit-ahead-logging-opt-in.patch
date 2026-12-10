@@ -1,0 +1,182 @@
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
+index 74a5b5284bf0b810c2abb1490ed7e726b6a4e85c..8ff9dd5d16ef107a53fea1a339d14f8a70969c7c 100644
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
+@@ -50,7 +50,7 @@ const STALE: &str = "another build's, replaced at the next save";
+ 
+ /// Variables of these names change nothing a blob's name follows from:
+ /// runtime knobs, logging and this switch itself.
+-const RUNTIME_ONLY: [&str; 19] = [
++const RUNTIME_ONLY: [&str; 20] = [
+     "LARP_DLSS_PRESET",
+     "LARP_PRELOAD",
+     "LARP_KEEP_GRAPHICS_PIPELINES",
+@@ -68,6 +68,7 @@ const RUNTIME_ONLY: [&str; 19] = [
+     "LARP_TRACY_WAIT",
+     "LARP_WARM_MANIFEST",
+     "LARP_SETTLE_AT_PRESENT",
++    "LARP_SUBMIT_AHEAD_LOGGING_ENABLE",
+     "LARP_DLSS_NR",
+     "LARP_DLSS_NR_PATH",
+ ];
+@@ -661,7 +662,7 @@ mod tests {
+             "LARP_PIPELINE_WAIT_MS", "LARP_PIPELINE_HOLD_PRIORITY", "LARP_WORKER_STACK_MB", "LARP_LOG",
+             "LARP_LOG_FILE", "LARP_CARD_TIMES", "LARP_WARM_MANIFEST", "LARP_SETTLE_AT_PRESENT", "LARP_DLSS_PRESET", "larp_log", "PATH", "LARPX",
+             "LARP_SHADER_REPLACE", "VKD3D_CONFIG", "LARP_PRELOADX", "Larp_Pipeline_Blobs",
+-            "LARP_DLSS_NR", "LARP_DLSS_NR_PATH",
++            "LARP_DLSS_NR", "LARP_DLSS_NR_PATH", "LARP_SUBMIT_AHEAD_LOGGING_ENABLE",
+         ];
+         let env = blob_env(vars.iter().rev().map(|k| (OsString::from(k), OsString::from("v"))));
+         let names: Vec<&[u8]> = env.iter().map(|(k, _)| k.as_slice()).collect();
+diff --git a/crates/larp-gpu/src/queue.rs b/crates/larp-gpu/src/queue.rs
+index 1ca17083d8a7b5797c05b7ee171ff323eafb0606..a680e77f0fc94552e5ded8975905691e0bbae57a 100644
+--- a/crates/larp-gpu/src/queue.rs
++++ b/crates/larp-gpu/src/queue.rs
+@@ -393,12 +393,16 @@ impl Ahead {
+         Self { queue: this as usize, head, tail }
+     }
+ 
+-    pub(crate) fn run(self) -> usize {
++    pub(crate) fn run(self, count_lists: bool) -> usize {
+         let this = self.queue as This;
+         let queue = queue(this);
+         let Some(host) = crate::host::host() else { return 0 };
+         let (lists, order) = self.head;
+-        let count = order.len() + self.tail.iter().map(|(_, _, order)| order.len()).sum::<usize>();
++        let count = if count_lists {
++            order.len() + self.tail.iter().map(|(_, _, order)| order.len()).sum::<usize>()
++        } else {
++            0
++        };
+         if !lists.is_empty() {
+             let mut held = lock(&queue.held);
+             if held.is_empty() {
+diff --git a/crates/larp-gpu/src/submitahead.rs b/crates/larp-gpu/src/submitahead.rs
+index 4f7cca43f4b0f9871b2bbf29ab116699a78afc4b..02b878588cc52ab90a0413981f2b1c5a23c792d5 100644
+--- a/crates/larp-gpu/src/submitahead.rs
++++ b/crates/larp-gpu/src/submitahead.rs
+@@ -6,9 +6,11 @@
+ use std::cell::Cell;
+ use std::collections::VecDeque;
+ use std::sync::atomic::AtomicU64;
+-use std::sync::atomic::Ordering::{Relaxed, SeqCst};
++#[cfg(test)]
++use std::sync::atomic::Ordering::Relaxed;
++use std::sync::atomic::Ordering::SeqCst;
+ use std::sync::{Condvar, Mutex, OnceLock};
+-use std::time::Instant;
++use std::time::{Duration, Instant};
+ 
+ const MOST_QUEUED: usize = 64;
+ 
+@@ -28,6 +30,7 @@ static GIVEN: Condvar = Condvar::new();
+ static RAN: Condvar = Condvar::new();
+ static PUSHED: AtomicU64 = AtomicU64::new(0);
+ static DONE: AtomicU64 = AtomicU64::new(0);
++#[cfg(test)]
+ static SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
+ 
+ 
+@@ -101,12 +104,35 @@ pub(crate) fn drain() {
+     }
+ }
+ 
++struct SubmissionLog {
++    last_report: Instant,
++    requests: u64,
++    command_lists: usize,
++}
++
++impl SubmissionLog {
++    fn new(now: Instant) -> Self {
++        Self { last_report: now, requests: 0, command_lists: 0 }
++    }
++
++    fn record(&mut self, lists: usize, now: Instant) -> Option<(u64, usize)> {
++        self.requests += 1;
++        self.command_lists += lists;
++        if now.duration_since(self.last_report) < Duration::from_secs(60) {
++            return None;
++        }
++        let counts = (self.requests, self.command_lists);
++        *self = Self::new(now);
++        Some(counts)
++    }
++}
++
+ fn worker() {
+     WORKER.set(true);
+     crate::host::frame_thread();
+-    let mut last_report = Instant::now();
+-    let mut requests = 0u64;
+-    let mut command_lists = 0usize;
++    let mut report = larp_core::switch::on("LARP_SUBMIT_AHEAD_LOGGING_ENABLE")
++        .then(|| SubmissionLog::new(Instant::now()));
++    let count_lists = report.is_some() || cfg!(test);
+     loop {
+         let work = {
+             let mut line = lock();
+@@ -119,11 +145,15 @@ fn worker() {
+         RAN.notify_all();
+         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match work {
+             Work::Lists(ahead) => {
+-                let lists = ahead.run();
++                let lists = ahead.run(count_lists);
+                 if lists > 0 {
++                    #[cfg(test)]
+                     SUBMISSIONS.fetch_add(1, Relaxed);
+-                    requests += 1;
+-                    command_lists += lists;
++                    if let Some(report) = &mut report {
++                        if let Some((requests, command_lists)) = report.record(lists, Instant::now()) {
++                            tracing::info!(requests, command_lists, "submit ahead (LARP_SUBMIT_AHEAD): larp-submit-ahead processed submissions");
++                        }
++                    }
+                 }
+             }
+             Work::Call(call) => call(),
+@@ -132,12 +162,6 @@ fn worker() {
+             tracing::error!("submit ahead (LARP_SUBMIT_AHEAD): worker call panicked");
+             std::process::abort();
+         }
+-        if requests > 0 && last_report.elapsed() >= std::time::Duration::from_secs(60) {
+-            tracing::info!(requests, command_lists, "submit ahead (LARP_SUBMIT_AHEAD): larp-submit-ahead processed submissions");
+-            requests = 0;
+-            command_lists = 0;
+-            last_report = Instant::now();
+-        }
+         {
+             let mut line = lock();
+             line.done += 1;
+@@ -151,3 +175,19 @@ fn worker() {
+ pub(crate) fn completed_submissions() -> u64 {
+     SUBMISSIONS.load(Relaxed)
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn submission_log_reports_and_resets_at_minute_boundaries() {
++        let start = Instant::now();
++        let mut log = SubmissionLog::new(start);
++        let at = |seconds| start + Duration::from_secs(seconds);
++        assert_eq!(log.record(3, at(59)), None);
++        assert_eq!(log.record(5, at(60)), Some((2, 8)));
++        assert_eq!(log.record(2, at(119)), None);
++        assert_eq!(log.record(7, at(120)), Some((2, 9)));
++    }
++}
+diff --git a/docs/environment-variables.md b/docs/environment-variables.md
+index be1997b8b8936a3cf99943eb3603d42fb9ec3c19..a6eb58e8436132a0eeaad335efe0b63d57f8adaa 100644
+--- a/docs/environment-variables.md
++++ b/docs/environment-variables.md
+@@ -145,6 +145,7 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
+ | `LARP_DSTORAGE_STAGING_MB` | `<16..512>` (clamped) | `32` (the title's requested size when unset) | DirectStorage staging buffer size in MiB for fast NVMe drives. |
+ | `LARP_STACKS_AT_KILL` | `0`, `1` | `0` | `1` prints every thread's stack when the title's 30 s watchdog kills the run (write to address 0, `+0x23cf683`), to name what the frame loop was stuck in. |
+ | `LARP_TITLE_WATCHDOG` | `0` | unset (left alone) | `0` tells the title's 30 s watchdog to quit (1.0.2.1 only), so a long stall is not ended as a crash at `+0x23cf683`. A real hang then stays a hang. |
++| `LARP_SUBMIT_AHEAD_LOGGING_ENABLE` | `1` to enable, `0` to disable | off | Report requests and real command lists handled by the opt-in submit-ahead worker at most once a minute. Read when the worker starts. Leaving it off skips the logging counters and clock checks. Changing it keeps warm-manifest reuse. |
+ | `LARP_GPU_TIMING` | `0`, `1` (and the other words `LARP_D3D12_DEBUG` takes) | `0` | `1` turns late submission off, in every build: each submission is sent to the card, waited for and copied back before the next one is prepared, which is slower but keeps the title and the card in step (for telling whether a fault needs late submission). In a diagnostics build each list is also run and timed on its own, and slow ones are logged with their commands. `0` and the other off words leave late submission on. |
+ | `LARP_SETTLE_AT_PRESENT` | `0`, `1` (and the other words `LARP_D3D12_DEBUG` takes) | `0` | `1` keeps late submission on within a frame but settles every flight in the air at the end of each present, so the next frame is not prepared while the last one's flights run. A temporary stopgap for the black flickering textures on Windows NVIDIA (#433, #1938) until the translator fix (#2811) lands: it may reduce the flicker (one tester saw it only reduced). Check `play.log` for `late submission: every flight is settled at each present (LARP_SETTLE_AT_PRESENT)` after the start: the bundled launchers clear inherited `LARP_*` variables, so a value set in the shell does not reach larp. |
+ | `LARP_MEMORY_ORPHANS` | `0`, `1` | `0` | Experimental (#468): releases the host copies of buffers the game has freed that only the address table of memory-reading shaders still holds, once idle for 8 frames, instead of keeping them until all 1,023 numbers are in use. Not yet checked in play; the `memory:` lines in the log (once a minute) show what it lets go. |
