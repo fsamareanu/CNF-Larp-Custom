@@ -1,0 +1,535 @@
+From 7b629a72ffe2d285624fbefd470f2c3ef342e28f Mon Sep 17 00:00:00 2001
+From: JiaTonyL33t <a90.ca.su@gmail.com>
+Date: Tue, 8 Dec 2026 19:35:57 -0800
+Subject: [PATCH 1/2] perf(loader): remember a writable region until its slot
+ is taken
+
+The clzero emulation asks Windows once per region whether memory may be
+written and remembers the answer per thread, but it forgot the region
+again after 4096 answers. The title zeroes about 1,500 buffers a frame
+with clzero loops, so a thread asked again some 20 times a second, and
+each VirtualQuery walks the pages of the title's large heap commit: 1 ms
+or more per call, about 180 ms of every second in a heavy cutscene, seen
+as one slow frame in seven.
+
+A remembered region now answers until a fifth region takes its slot.
+The answer never decides what is written: zero() writes only lines of
+the title's own loop, [rax, limit), and when no region is remembered the
+caller writes the same line. The remembered end only decides how many
+lines one exception covers.
+---
+ crates/larp-loader/src/console_insn.rs | 101 +++++++++++++++++--------
+ 1 file changed, 71 insertions(+), 30 deletions(-)
+
+diff --git a/crates/larp-loader/src/console_insn.rs b/crates/larp-loader/src/console_insn.rs
+index 18c44ab7ff..e8077ac59d 100644
+--- a/crates/larp-loader/src/console_insn.rs
++++ b/crates/larp-loader/src/console_insn.rs
+@@ -14,11 +14,20 @@
+ //! all through a frame, one exception per 64-byte line. So that loop is
+ //! recognised and done whole in one exception, and Windows is asked as little
+ //! as possible. Whether memory may be written is asked once per region and
+-//! remembered per thread ([`Regions`]): a `VirtualQuery` walks the pages of
+-//! the region it answers for and takes milliseconds in the title's large
+-//! heaps. Whether the page after the faulting instruction's may be read, once
+-//! per instruction address ([`Answers`]). Nothing on the path of every
+-//! exception allocates or blocks.
++//! remembered per thread ([`Regions`]) until that thread meets a fifth region:
++//! a `VirtualQuery` walks the pages of the region it answers for and takes
++//! milliseconds in the title's large heaps. Whether the page after the
++//! faulting instruction's may be read, once per instruction address
++//! ([`Answers`]). Nothing on the path of every exception allocates or blocks.
++//!
++//! Remembering a region longer changes nothing that is written. The answer
++//! never decides whether a line is zeroed: when it declines (`None`), the
++//! caller (`crash.rs`) writes the same 64 bytes at the line and steps over the
++//! instruction, and a write into a block this layer holds read-only faults in
++//! the handler that opens it, as any write of the title's does. An answer that
++//! has gone stale leads to the write that fallback makes anyway; it only
++//! decides how many lines one exception zeroes, and each line's write is what
++//! decides whether it may be written.
+ //!
+ //! The decoding, the bit-field arithmetic and the loop's arithmetic touch no
+ //! Windows interface; the rest is compiled for Windows only.
+@@ -50,12 +59,10 @@ const WINDOW: usize = 64;
+ /// The most bytes one exception zeroes in a loop; the loop resumes with the
+ /// next exception.
+ const ZERO_BUDGET: u64 = 1 << 30;
+-/// The answers a remembered region gives before it is forgotten, so that a
+-/// region freed or protected meanwhile does not stay writable for long.
+-const REGION_USES: u32 = 4096;
+ /// The answers a remembered next page gives before it is forgotten, so that
+-/// a page freed or protected meanwhile does not stay readable for long: the
+-/// same allowance as a region's.
++/// a page freed or protected meanwhile does not stay readable for long. Unlike
++/// a region's end, this answer lets the decoder itself read the page after the
++/// instruction's, which no write of the title's stands behind.
+ const ANSWER_USES: u32 = 4096;
+ /// The lengths a `clwb` with a memory operand can have.
+ const CLWB_LEN: std::ops::RangeInclusive<u64> = 4..=15;
+@@ -401,37 +408,37 @@ fn zero_loop_run(rax: u64, limit: u64, max: u64) -> Run {
+ /// Writable regions Windows named, remembered by a thread.
+ #[derive(Debug, Clone, Copy)]
+ struct Regions {
+-    /// Start, end, answers left (0: the slot is empty).
+-    slots: [(u64, u64, u32); 4],
++    /// Start and end; equal means the slot is empty.
++    slots: [(u64, u64); 4],
+     /// The slot the next region takes.
+     next: usize,
+ }
+ 
+ impl Regions {
+     const EMPTY: Regions = Regions {
+-        slots: [(0, 0, 0); 4],
++        slots: [(0, 0); 4],
+         next: 0,
+     };
+ 
+-    /// The end of a remembered region that holds `at`; each answer is one of
+-    /// the region's [`REGION_USES`].
+-    fn find(&mut self, at: u64) -> Option<u64> {
+-        let slot = self
+-            .slots
+-            .iter_mut()
+-            .find(|(start, end, uses)| *uses > 0 && *start <= at && at < *end)?;
+-        slot.2 -= 1;
+-        Some(slot.1)
++    /// The end of a remembered region that holds `at`. A region is
++    /// remembered until its slot is taken by another: the answer only decides
++    /// how many lines one exception zeroes, and a line's write itself decides
++    /// whether it may be written (see the module).
++    fn find(&self, at: u64) -> Option<u64> {
++        self.slots
++            .iter()
++            .find(|(start, end)| *start <= at && at < *end)
++            .map(|(_, end)| *end)
+     }
+ 
+     fn remember(&mut self, start: u64, end: u64) {
+         let i = self
+             .slots
+             .iter()
+-            .position(|s| s.2 == 0)
++            .position(|(start, end)| start == end)
+             .unwrap_or(self.next % self.slots.len());
+         if let Some(slot) = self.slots.get_mut(i) {
+-            *slot = (start, end, REGION_USES);
++            *slot = (start, end);
+         }
+         self.next = (i + 1) % self.slots.len();
+     }
+@@ -729,12 +736,7 @@ fn query(at: u64) -> Option<MEMORY_BASIC_INFORMATION> {
+ /// thread remembers no such region.
+ #[cfg(windows)]
+ fn writable_end(at: u64) -> Option<u64> {
+-    let remembered = REGIONS.try_with(|r| {
+-        let mut regions = r.get();
+-        let end = regions.find(at);
+-        r.set(regions);
+-        end
+-    });
++    let remembered = REGIONS.try_with(|r| r.get().find(at));
+     if let Ok(Some(end)) = remembered {
+         return Some(end);
+     }
+@@ -856,4 +858,43 @@ mod tests {
+             assert_eq!(answers.get(0x1_000), Some(!readable));
+         }
+     }
++
++    /// A region remembered once answers every question inside it, however many
++    /// there are: forgetting it after a count is what made the title wait for a
++    /// `VirtualQuery` in a frame now and then.
++    #[test]
++    fn a_remembered_region_answers_ten_thousand_times() {
++        let mut regions = Regions::EMPTY;
++        regions.remember(0x1000, 0x2000);
++        for _ in 0..10_000 {
++            assert_eq!(regions.find(0x1000), Some(0x2000));
++        }
++    }
++
++    /// The answer is the region's own: below its start and at its end the
++    /// thread has remembered nothing and must ask Windows.
++    #[test]
++    fn a_region_answers_only_inside_itself() {
++        let mut regions = Regions::EMPTY;
++        regions.remember(0x1000, 0x2000);
++        assert_eq!(regions.find(0x0fff), None);
++        assert_eq!(regions.find(0x1fff), Some(0x2000));
++        assert_eq!(regions.find(0x2000), None);
++    }
++
++    /// A fifth region takes the oldest slot; the other three still answer.
++    #[test]
++    fn a_fifth_region_takes_the_oldest_slot() {
++        let mut regions = Regions::EMPTY;
++        regions.remember(0x1000, 0x2000);
++        regions.remember(0x3000, 0x4000);
++        regions.remember(0x5000, 0x6000);
++        regions.remember(0x7000, 0x8000);
++        regions.remember(0x9000, 0xa000);
++        assert_eq!(regions.find(0x1000), None);
++        assert_eq!(regions.find(0x3000), Some(0x4000));
++        assert_eq!(regions.find(0x5000), Some(0x6000));
++        assert_eq!(regions.find(0x7000), Some(0x8000));
++        assert_eq!(regions.find(0x9000), Some(0xa000));
++    }
+ }
+
+From 0a8196d3aea2e893f0458f98989fa7be9d409c25 Mon Sep 17 00:00:00 2001
+From: JiaTonyL33t <a90.ca.su@gmail.com>
+Date: Tue, 8 Dec 2026 23:10:09 -0800
+Subject: [PATCH 2/2] test(loader): a region that changes after it is
+ remembered
+
+Runs the title's clzero loop for real (on a host without clzero) through
+the crate's vectored handler, with a stand-in for larp-gpu's write
+handlers registered ahead of it, after the region the thread remembered
+was made read-only, no-access or partly decommitted, or freed and
+allocated smaller at the same base. Each test checks that no byte outside
+the loop's [start, limit) is written and that each changed page faults
+once, inside the handler, and is served; a thread that remembers the
+region does the loop in one exception, one that asks afresh in three
+(batch, one-line fallback, batch).
+
+The same tests pass unchanged on main 9135afc8, where the region is still
+remembered at its second answer.
+---
+ crates/larp-loader/src/crash.rs | 325 ++++++++++++++++++++++++++++++++
+ 1 file changed, 325 insertions(+)
+
+diff --git a/crates/larp-loader/src/crash.rs b/crates/larp-loader/src/crash.rs
+index bae6cfc3a0..6e3a2f1500 100644
+--- a/crates/larp-loader/src/crash.rs
++++ b/crates/larp-loader/src/crash.rs
+@@ -1204,3 +1204,328 @@ mod clwb_loop_tests {
+         assert_eq!(ctx.0.Rax, 0);
+     }
+ }
++
++/// The title's `clzero` zeroing loop run for real, through this crate's
++/// handler, after the region a thread remembered for it has changed: made
++/// read-only, no-access, partly decommitted, or freed and allocated smaller
++/// at the same base. A stand-in for `larp-gpu`'s write handlers (`watch`
++/// opens a page the layer holds read-only, `wcdemand` commits a reserved
++/// one) is registered ahead of this crate's handler, as theirs are.
++///
++/// What they check: the handler zeroes no byte outside the title's loop
++/// (`[start, limit)`), and a line it writes into a page that is no longer
++/// writable faults inside the handler and is served by the stand-in, once
++/// per page, whether the thread still remembers the old region (the batch
++/// in `console_insn::zero` writes it) or asks Windows afresh (the one-line
++/// fallback, `emulate_amd_only`, writes it). For a no-access page nothing
++/// serves that fault in the process; the stand-in counts it and opens the
++/// page only so that the test goes on.
++///
++/// The loop runs natively on a host with `clzero`; the tests then check
++/// nothing of this crate and return at once.
++#[cfg(all(test, target_arch = "x86_64"))]
++mod clzero_region_change_tests {
++    use super::handler;
++    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
++    use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, EXCEPTION_ILLEGAL_INSTRUCTION};
++    use windows_sys::Win32::System::Diagnostics::Debug::{
++        AddVectoredExceptionHandler, EXCEPTION_POINTERS, FlushInstructionCache,
++    };
++    use windows_sys::Win32::System::Memory::{
++        MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_NOACCESS,
++        PAGE_PROTECTION_FLAGS, PAGE_READONLY, PAGE_READWRITE, VirtualAlloc, VirtualFree,
++        VirtualProtect,
++    };
++    use windows_sys::Win32::System::Threading::GetCurrentProcess;
++
++    const PAGE: u64 = 0x1000;
++    const FILL: u8 = 0xab;
++    const CONTINUE_EXECUTION: i32 = -1;
++    const CONTINUE_SEARCH: i32 = 0;
++
++    /// The title's loop as a function of (start, limit):
++    /// `mov rax, rcx; mov rcx, rdx; top: clzero; add rax, 40h; cmp rax, rcx;
++    /// jb top; ret`.
++    const LOOP: [u8; 19] = [
++        0x48, 0x89, 0xc8, 0x48, 0x89, 0xd1, 0x0f, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x40, 0x48,
++        0x39, 0xc8, 0x72, 0xf4, 0xc3,
++    ];
++
++    /// The pages the stand-in serves, `[from, to)`.
++    static GUARDED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
++    /// Faults the stand-in served; the first ones' data and code addresses.
++    static FAULTS: AtomicUsize = AtomicUsize::new(0);
++    static FAULT_AT: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
++    static FAULT_IP: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
++    /// The loop's address, and the `clzero`s that raised an exception there.
++    static CODE: AtomicU64 = AtomicU64::new(0);
++    static EXCEPTIONS: AtomicUsize = AtomicUsize::new(0);
++    /// One test at a time: they share the stand-in's range.
++    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
++
++    /// Takes an access violation in a guarded page: makes the page
++    /// read-write (committing it if it is only reserved) and has the access
++    /// run again. Takes no lock.
++    unsafe extern "system" fn stand_in(info: *mut EXCEPTION_POINTERS) -> i32 {
++        // SAFETY: the system passes the exception being dispatched.
++        let r = unsafe { &*(*info).ExceptionRecord };
++        let code = CODE.load(SeqCst);
++        if r.ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION
++            && (code..code + LOOP.len() as u64).contains(&(r.ExceptionAddress as u64))
++        {
++            EXCEPTIONS.fetch_add(1, SeqCst);
++        }
++        if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION || r.NumberParameters < 2 {
++            return CONTINUE_SEARCH;
++        }
++        let at = r.ExceptionInformation[1] as u64;
++        if at < GUARDED[0].load(SeqCst) || at >= GUARDED[1].load(SeqCst) {
++            return CONTINUE_SEARCH;
++        }
++        let n = FAULTS.fetch_add(1, SeqCst);
++        if let (Some(a), Some(ip)) = (FAULT_AT.get(n), FAULT_IP.get(n)) {
++            a.store(at, SeqCst);
++            ip.store(r.ExceptionAddress as u64, SeqCst);
++        }
++        let page = at & !(PAGE - 1);
++        let mut old = 0;
++        // SAFETY: a page of the test's own allocation.
++        let opened = unsafe {
++            VirtualProtect(page as *const _, PAGE as usize, PAGE_READWRITE, &mut old) != 0
++                || !VirtualAlloc(page as *const _, PAGE as usize, MEM_COMMIT, PAGE_READWRITE)
++                    .is_null()
++        };
++        if opened { CONTINUE_EXECUTION } else { CONTINUE_SEARCH }
++    }
++
++    /// Whether the host runs `clzero` itself (CPUID 8000_0008h, EBX bit 0).
++    fn host_has_clzero() -> bool {
++        use std::arch::x86_64::__cpuid;
++        #[allow(unused_unsafe)]
++        // SAFETY: CPUID exists on every x86-64 processor.
++        unsafe {
++            __cpuid(0x8000_0000).eax >= 0x8000_0008 && __cpuid(0x8000_0008).ebx & 1 != 0
++        }
++    }
++
++    /// The loop's code, written once into an executable page.
++    fn code() -> u64 {
++        static CODE_PAGE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
++        *CODE_PAGE.get_or_init(|| {
++            let at = alloc(1);
++            let mut old = 0;
++            // SAFETY: a fresh page of ours, then made executable.
++            unsafe {
++                std::ptr::copy_nonoverlapping(LOOP.as_ptr(), at as *mut u8, LOOP.len());
++                assert_ne!(
++                    VirtualProtect(at as *const _, PAGE as usize, PAGE_EXECUTE_READ, &mut old),
++                    0
++                );
++                FlushInstructionCache(GetCurrentProcess(), at as *const _, LOOP.len());
++            }
++            CODE.store(at, SeqCst);
++            at
++        })
++    }
++
++    /// The title zeroes `[start, limit)` with its loop, on this thread.
++    fn title_zeroes(start: u64, limit: u64) {
++        // SAFETY: the page holds `LOOP`, a function of two integers that
++        // writes only the lines from `start` below `limit`.
++        let f: extern "system" fn(u64, u64) = unsafe { std::mem::transmute(code() as *const ()) };
++        f(start, limit);
++    }
++
++    /// The same on a thread that remembers no region.
++    fn title_zeroes_on_a_new_thread(start: u64, limit: u64) {
++        std::thread::spawn(move || title_zeroes(start, limit))
++            .join()
++            .expect("the loop's thread");
++    }
++
++    /// Installs the handlers once (this crate's last, the stand-in ahead
++    /// of it); one test at a time, each with no fault counted.
++    fn setup() -> std::sync::MutexGuard<'static, ()> {
++        static ONCE: std::sync::Once = std::sync::Once::new();
++        // SAFETY: registers this crate's handler and the stand-in.
++        ONCE.call_once(|| unsafe {
++            AddVectoredExceptionHandler(0, Some(handler));
++            AddVectoredExceptionHandler(1, Some(stand_in));
++        });
++        let held = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
++        if host_has_clzero() {
++            eprintln!("this host runs clzero itself: nothing of the handler's to check");
++        }
++        guard(0, 0);
++        FAULTS.store(0, SeqCst);
++        held
++    }
++
++    fn guard(from: u64, to: u64) {
++        GUARDED[0].store(from, SeqCst);
++        GUARDED[1].store(to, SeqCst);
++    }
++
++    fn alloc(pages: u64) -> u64 {
++        // SAFETY: a new allocation of the system's choosing.
++        let at = unsafe {
++            VirtualAlloc(std::ptr::null(), (pages * PAGE) as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
++        } as u64;
++        assert_ne!(at, 0);
++        at
++    }
++
++    fn fill(at: u64, len: u64) {
++        // SAFETY: read-write pages of the test's allocation.
++        unsafe { std::ptr::write_bytes(at as *mut u8, FILL, len as usize) };
++    }
++
++    fn all(at: u64, len: u64, byte: u8) -> bool {
++        // SAFETY: readable pages of the test's allocation.
++        unsafe { std::slice::from_raw_parts(at as *const u8, len as usize) }
++            .iter()
++            .all(|&b| b == byte)
++    }
++
++    fn protect(at: u64, pages: u64, protection: PAGE_PROTECTION_FLAGS) {
++        let mut old = 0;
++        // SAFETY: pages of the test's allocation.
++        let done = unsafe { VirtualProtect(at as *const _, (pages * PAGE) as usize, protection, &mut old) };
++        assert_ne!(done, 0);
++    }
++
++    /// The faults served, as (page, raised inside the handler rather than
++    /// by the loop's own code).
++    fn faults() -> Vec<(u64, bool)> {
++        let code = code();
++        (0..FAULTS.load(SeqCst).min(FAULT_AT.len()))
++            .map(|i| {
++                let ip = FAULT_IP[i].load(SeqCst);
++                let page = FAULT_AT[i].load(SeqCst) & !(PAGE - 1);
++                (page, !(code..code + LOOP.len() as u64).contains(&ip))
++            })
++            .collect()
++    }
++
++    /// Four read-write pages, filled, whose region the thread remembers
++    /// after one line of the loop (the third page is then changed).
++    fn remembered() -> u64 {
++        let r = alloc(4);
++        fill(r, 4 * PAGE);
++        title_zeroes(r, r + 64);
++        assert!(all(r, 64, 0) && all(r + 64, 4 * PAGE - 64, FILL));
++        r
++    }
++
++    /// After the third page changed: the loop over `[r + 1000h, r + 3800h)`
++    /// zeroes exactly that, and each changed page faulted once, inside the
++    /// handler, and was served. A thread that remembers the region does the
++    /// loop in one exception (the batch writes into the changed page); one
++    /// that asks afresh takes three: the batch up to the changed page, the
++    /// one-line fallback's write into it, the batch after it.
++    fn zeroes_only_its_range_with_a_fault_per_page(r: u64, new_thread: bool, pages: &[u64]) {
++        let (start, limit) = (r + PAGE, r + 0x3800);
++        EXCEPTIONS.store(0, SeqCst);
++        if new_thread {
++            title_zeroes_on_a_new_thread(start, limit);
++        } else {
++            title_zeroes(start, limit);
++        }
++        assert!(all(r + 64, PAGE - 64, FILL), "before the loop's start");
++        assert!(all(start, limit - start, 0), "the loop's range");
++        assert!(all(limit, r + 4 * PAGE - limit, FILL), "past the loop's limit");
++        let mut seen = faults();
++        seen.sort_unstable();
++        let want: Vec<_> = pages.iter().map(|&p| (r + p * PAGE, true)).collect();
++        assert_eq!(seen, want);
++        assert_eq!(EXCEPTIONS.load(SeqCst), if new_thread { 3 } else { 1 });
++    }
++
++    fn read_only_page(new_thread: bool) {
++        let _held = setup();
++        if host_has_clzero() {
++            return;
++        }
++        let r = remembered();
++        protect(r + 2 * PAGE, 1, PAGE_READONLY);
++        guard(r + 2 * PAGE, r + 3 * PAGE);
++        zeroes_only_its_range_with_a_fault_per_page(r, new_thread, &[2]);
++    }
++
++    fn no_access_page(new_thread: bool) {
++        let _held = setup();
++        if host_has_clzero() {
++            return;
++        }
++        let r = remembered();
++        protect(r + 2 * PAGE, 1, PAGE_NOACCESS);
++        guard(r + 2 * PAGE, r + 3 * PAGE);
++        zeroes_only_its_range_with_a_fault_per_page(r, new_thread, &[2]);
++    }
++
++    fn decommitted_pages(new_thread: bool) {
++        let _held = setup();
++        if host_has_clzero() {
++            return;
++        }
++        let r = remembered();
++        // SAFETY: the third page of the test's allocation.
++        let done = unsafe { VirtualFree((r + 2 * PAGE) as *mut _, PAGE as usize, MEM_DECOMMIT) };
++        assert_ne!(done, 0);
++        guard(r + 2 * PAGE, r + 3 * PAGE);
++        zeroes_only_its_range_with_a_fault_per_page(r, new_thread, &[2]);
++    }
++
++    #[test]
++    fn a_remembered_region_made_read_only_in_part() {
++        read_only_page(false);
++    }
++
++    #[test]
++    fn a_region_made_read_only_in_part_asked_afresh() {
++        read_only_page(true);
++    }
++
++    #[test]
++    fn a_remembered_region_made_no_access_in_part() {
++        no_access_page(false);
++    }
++
++    #[test]
++    fn a_region_made_no_access_in_part_asked_afresh() {
++        no_access_page(true);
++    }
++
++    #[test]
++    fn a_remembered_region_decommitted_in_part() {
++        decommitted_pages(false);
++    }
++
++    #[test]
++    fn a_region_decommitted_in_part_asked_afresh() {
++        decommitted_pages(true);
++    }
++
++    /// Freed and allocated again, half as large, at the same base: a loop
++    /// inside the new region zeroes it and nothing past it (the freed pages
++    /// would fault where nothing serves them, and the process would end).
++    #[test]
++    fn a_remembered_region_freed_and_allocated_smaller_at_its_base() {
++        let _held = setup();
++        if host_has_clzero() {
++            return;
++        }
++        let r = remembered();
++        // SAFETY: the test's allocation, freed and taken again at its base.
++        let again = unsafe {
++            assert_ne!(VirtualFree(r as *mut _, 0, MEM_RELEASE), 0);
++            VirtualAlloc(r as *const _, (2 * PAGE) as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
++        } as u64;
++        assert_eq!(again, r, "the base was taken meanwhile");
++        fill(r, 2 * PAGE);
++        guard(r + 2 * PAGE, r + 4 * PAGE);
++        title_zeroes(r + 64, r + 2 * PAGE);
++        assert!(all(r, 64, FILL) && all(r + 64, 2 * PAGE - 64, 0));
++        assert_eq!(faults(), []);
++    }
++}

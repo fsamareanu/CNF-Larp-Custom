@@ -115,6 +115,12 @@ The [mip-buffer follow-up](../patches/standalone/CNF-Larp-Custom/mip-read-buffer
 
 All three focused read-destination lifecycle tests passed on the private build and on the clean upstream candidate with the follow-up. The browser-closed warm private run recorded eight frames at or above 50 ms and a worst frame of 82.1 ms in the five minutes after world entry. Another warm run of the same build recorded 17 such frames and an 818.5 ms maximum. World entry took 639.4 ms in the browser-closed run. These runs establish successful playback and show pacing variability. The archive contains the lock-scope change alone, and clean upstream gameplay A/B remains pending.
 
+### CLZERO writable-region cache
+
+Apply the [original #4396 patch](../patches/larpcity/larp/PR4396.patch) after the mip-lock follow-up in the GitHub main replay. The [playtest pins](../configuration/larp-1.3.0-4-pr5119-playtest.json) record the GitHub revision, archive checksum and input and output trees. The patch applies directly and keeps each thread's four writable-region entries until eviction. It preserves the decoder's separate next-page readability expiry and introduces no runtime switches or shader changes. Use the GitHub revision for this replay because the GTA Hub mirror carried an older diff when reviewed. [GitHub #4396](https://github.com/larpcity/larp/pull/4396) · [GTA Hub #4397](https://git.gtahub.st/gamingwithhomie69/larpcity/pulls/4397)
+
+The private candidate passed 42 loader tests, including seven Windows protection and reallocation cases, and the pipeline cache-isolation check. With mip reuse and timing enabled in both private builds, queries taking at least 1 ms fell from 925 to zero in the comparable 50-second boat window. World-entry time varied from 438 to 551 ms, and the larger gameplay hitches remained. The archive includes the upstream cache change and its tests. The private mip pool and timing instrumentation remain outside this archive. The archived patch was replayed and its tree verified without compilation.
+
 ## Reproduce the source
 
 Run from the CNF repository root. Git fetches only the pinned upstream commit. The script checks the SHA-256 of every compatibility patch and the Git tree after each application, then verifies an existing replay on subsequent runs.
