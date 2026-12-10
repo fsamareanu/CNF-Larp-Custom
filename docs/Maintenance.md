@@ -248,9 +248,35 @@ Snapshot `20261207-092120-260-7a177b126885` from attempt `20261207-081703-479` w
 
 The backup directory is `backups/20261207-132629-029-7a177b1` under the installation root. Its executable hash is `B98443E05806B1DCB615C6D806635156AC251225A13D093FD9CBC039FF774CF7`. The executable and all 249 backup shader files were verified against the [previous published manifest](https://github.com/fsamareanu/CNF-Larp-Custom/blob/snapshots/build/20261207-064739-771-f1ad99cc88c3/build.lock.json). The legacy rollback receipt and retained artifacts are in the local ignored build workspace. Deployment preserved the launcher, options, saves, game data and caches. Offline precompile and gameplay were left pending.
 
+## LARP upstream host transition
+
+For fresh builds, standalone performance discovery, upstream integration audits, and gameplay diagnosis, check both [GitHub LARP](https://github.com/larpcity/larp) and [GTA Hub LARP](https://git.gtahub.st/gamingwithhomie69/larpcity) while the migration is in progress. Continue checking selected forks.
+
+- Query each host independently for the advertised main, release and relevant feature refs. For PRs and issues, search both trackers by subject, author, symptom or commit. Record both host-qualified URLs and the exact revisions. Match PRs by head SHA or verified patch and source equivalence. Compare titles, authors, descriptions and linked evidence when matching issues.
+- Ticket numbers are local to each host. A number can refer to an unrelated PR on the other host. When revisions differ, inspect the actual tree diff, ancestry and behavior before deciding whether to refresh the port. Record each host's merge state separately.
+- Include both hosts' evidence in the audit, build log and summary when applicable. Record an unavailable host and continue verification where possible. If the approved source cannot be verified, stop that integration for review. Frozen attempts keep their original pins, historical URLs and archive bytes.
+
+On December 10, 2026, GitHub `main` advertised `cf400d3dbeef3a510c3342dcc96fcda33a976cf2` and GTA Hub advertised `5bceac4db60226db3bc81ff7d66b9c48ef2d2ec7`. Both `release/v1.3.1` branch refs pointed to `e142346ef83965c3fccb651859a118b2a3f15e08`. A fresh audit must recheck these refs.
+
+| GitHub | GTA Hub | Verified comparison |
+| --- | --- | --- |
+| [#4517](https://github.com/larpcity/larp/pull/4517) | [#4518](https://git.gtahub.st/gamingwithhomie69/larpcity/pulls/4518) | Identical head `6828c917` and NGX mode-4 diff. Draft on GitHub, closed without merge on GTA Hub. Both main branches still map the 0.77 scale to mode 2. GTA Hub [#4517](https://git.gtahub.st/gamingwithhomie69/larpcity/pulls/4517) is an XMA test change. |
+| [#1663](https://github.com/larpcity/larp/pull/1663) | [#1663](https://git.gtahub.st/gamingwithhomie69/larpcity/pulls/1663) | GitHub `d1cff9c4`, GTA Hub `80d3a5b1`. The checked head trees differ only in comments in `draw.rs`. The current functional port stays pinned. |
+| [#3142](https://github.com/larpcity/larp/pull/3142), [#3452](https://github.com/larpcity/larp/pull/3452) | [#3142](https://git.gtahub.st/gamingwithhomie69/larpcity/pulls/3142), [#3452](https://git.gtahub.st/gamingwithhomie69/larpcity/pulls/3452) | Matching heads `1ea3a7b9` and `74eb98b4`. |
+
+### v1.3.1 prerelease review for 1.3.0-4
+
+The pinned Windows NVIDIA base `3c47b30b` is rc.2. Both hosts advertise the same rc.3-test1 (`d0b5a76`) and final rc.3 (`e142346`) commit trees. The AMD, Intel Arc, and Linux rc.2-to-rc.3 comparisons contain the same functional additions on their own platform bases.
+
+- **High, startup correctness.** The [rc.3 alias-pool fix](https://git.gtahub.st/gamingwithhomie69/larpcity/commit/b9dc4376f5e3f8d9e3f586f640753ef63eac30ad) increases the reserved range from 2 GiB to 4 GiB minus 64 KiB and tests the maximum page count. This targets the Native 4K all-Ultra startup assertion. It has the same patch ID as the test1 copy and is separate from #1663. Prefer the rc.3 revision.
+- **High, diagnostics.** The [rc.3 memory logging commit](https://git.gtahub.st/gamingwithhomie69/larpcity/commit/e1f99ecea31f40a159d7956c0cff6fda261385af) adds private process commit and total system commit to the memory log and session watch. Keep the existing PSO headroom behavior. It has the same patch ID as the test1 copy.
+- **Low, optional input.** The [test1 Ctrl phone fix](https://github.com/larpcity/larp/commit/ac9e081d94eec21d779917250f6d7c242753a41f) is absent from final rc.3. Consider it only if needed.
+
+All three diffs passed a dry apply against the current custom source. The rc.3 comparison shows no shader translator or replacement-shader changes. Upstream reports that the new executable sets up pipelines again on first use. The remaining rc.3 commits cover documentation and upstream mirror CI. No prerelease changes were integrated during this review. [NVIDIA rc.3 notes](https://git.gtahub.st/gamingwithhomie69/larpcity/releases/tag/v1.3.1-rc.3)
+
 ## Performance discovery
 
-Both latest-build commands require discovery before the integration audit. The standalone **Check for performance improvements** command runs the same research and updates the inventory without rebuilding or deploying. Review open and unmerged work, recent PR updates and unintegrated commits, and development, release and feature branches in [larpcity/larp](https://github.com/larpcity/larp) and [RicerBoy/DropItLikeItsHot](https://github.com/RicerBoy/DropItLikeItsHot). Use the actual diffs, reviews, related issues and benchmark conditions. Check whether upstream or the existing custom integrations already supply the feature.
+Both latest-build commands require discovery before the integration audit. The standalone **Check for performance improvements** command runs the same research and updates the inventory without rebuilding or deploying. Review open and unmerged work, recent PR updates and unintegrated commits, and development, release and feature branches at [both LARP upstream hosts](#larp-upstream-host-transition) and in [RicerBoy/DropItLikeItsHot](https://github.com/RicerBoy/DropItLikeItsHot). Use the actual diffs, reviews, related issues and benchmark conditions. Check whether upstream or the existing custom integrations already supply the feature.
 
 The [candidate inventory](../configuration/performance-candidates.json) records one entry per GitHub source URL. Append revisions in review order and preserve earlier decisions. A revision records a full SHA, HIGH/MEDIUM/LOW priority, expected benefit, upstream and custom-stack overlap, dependencies, risks, recommendation, evidence and disposition. Give highest priority to credible gains or fixes on the target hardware, medium priority to narrower or less certain gains, and low priority to weak evidence, significant overlap or unresolved risks. Use `REVIEWED` for a candidate pending a decision, `REJECTED`, `APPROVED`, `INTEGRATED` or `SUPERSEDED` as appropriate. Classify evidence as `MEASURED`, `THEORETICAL` or `UNAVAILABLE`, with source links and benchmark conditions when available. Historical decisions with undocumented heads stay in the historical section until a revision can be verified.
 
