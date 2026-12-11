@@ -232,6 +232,10 @@ pub(super) fn copied() -> f32 {
 /// AMD's (one added to each), and whether Streamline presents the generated frames (our presents
 /// then count only the title's).
 pub(super) fn generation() -> (u32, &'static str, bool, bool) {
+    if crate::dlssfg::running() == Some(crate::dlssfg::Generator::Skodar) {
+        let n = crate::skodar::shown_each();
+        return if n > 1 { (n, "Skodar", false, true) } else { (0, "", false, true) };
+    }
     if crate::slfg::live() {
         let n = crate::slfg::shown_per_frame();
         return if n > 1 { (n, "DLSS", false, true) } else { (0, "", false, true) };
