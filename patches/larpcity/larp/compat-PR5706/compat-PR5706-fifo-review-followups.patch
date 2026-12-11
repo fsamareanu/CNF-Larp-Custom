@@ -1,0 +1,90 @@
+diff --git a/crates/larp-gpu/src/queue.rs b/crates/larp-gpu/src/queue.rs
+index 7cf0b59..7ac94c0 100644
+--- a/crates/larp-gpu/src/queue.rs
++++ b/crates/larp-gpu/src/queue.rs
+@@ -292,6 +292,10 @@ fn submit_cut(this: This, lists: &[This]) {
+     // `LARP_SUBMIT_AHEAD`: detach host lists on the title thread and prepare/submit on the layer thread.
+     if crate::submitahead::on() {
+         let began = std::time::Instant::now();
++        #[cfg(feature = "diagnostics")]
++        crate::capture::op(this as usize, || {
++            format!("SUBMIT queue kind {:?} lists {lists:?} (submit ahead)", queue(this).kind)
++        });
+         let ahead = Ahead::take(this, lists);
+         crate::dlssfg::submitted(lists);
+         crate::submitahead::push_lists(ahead, began);
+@@ -927,7 +931,16 @@ fn emit_pix_op(q: &Queue, op: PixOp) {
+ }
+ 
+ fn apply_pix_marker(this: This, marker: crate::pix::DecodedMarker) {
+-    apply_pix_marker_with(this, marker, crate::pix::forward_enabled(), emit_pix_op);
++    let forward = crate::pix::forward_enabled();
++    if forward && !this.is_null() && crate::submitahead::busy() {
++        // Queue lifetime is protected by the drain in `release`, as for Signal and Wait.
++        let queue = this as usize;
++        crate::submitahead::push_call(move || {
++            apply_pix_marker_with(queue as This, marker, true, emit_pix_op);
++        });
++        return;
++    }
++    apply_pix_marker_with(this, marker, forward, emit_pix_op);
+ }
+ 
+ fn apply_pix_marker_with(
+diff --git a/crates/larp-gpu/src/submitahead.rs b/crates/larp-gpu/src/submitahead.rs
+index f0fd960..b2f6896 100644
+--- a/crates/larp-gpu/src/submitahead.rs
++++ b/crates/larp-gpu/src/submitahead.rs
+@@ -34,17 +34,11 @@ use std::time::Instant;
+ /// Maximum queued calls before the title thread waits for room (counted).
+ const MOST_QUEUED: usize = 64;
+ 
+-/// Whether an opt-in switch value enables the feature (`1`, `on`, `true`).
+-fn opted_value(v: &str) -> bool {
+-    let v = v.trim();
+-    v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
+-}
+-
+ /// Whether `LARP_SUBMIT_AHEAD=1` is active (opt-in, default off).
+ pub(crate) fn on() -> bool {
+     static ON: OnceLock<bool> = OnceLock::new();
+     *ON.get_or_init(|| {
+-        if !std::env::var("LARP_SUBMIT_AHEAD").is_ok_and(|v| opted_value(&v)) {
++        if !larp_core::switch::on("LARP_SUBMIT_AHEAD") {
+             return false;
+         }
+         if !crate::host::late() {
+@@ -176,7 +170,7 @@ pub(crate) fn push_lists(ahead: crate::queue::Ahead, began: Instant) {
+     add(TAKE_US, began.elapsed().as_micros() as u64);
+ }
+ 
+-/// Enqueues a queue `Signal` or `Wait` behind pending calls ([`busy`]).
++/// Enqueues a queue `Signal`, `Wait`, or PIX marker behind pending calls ([`busy`]).
+ pub(crate) fn push_call(call: impl FnOnce() + Send + 'static) {
+     add(OTHER, 1);
+     push(Work::Call(Box::new(call)));
+@@ -297,23 +291,9 @@ pub(crate) fn line(frames: f64) {
+ 
+ #[cfg(test)]
+ mod tests {
+-    use super::{Drain, Work, opted_value, push, wait_all};
++    use super::{Drain, Work, push, wait_all};
+     use std::sync::{Arc, Mutex};
+ 
+-    #[test]
+-    fn opt_in_parsing_accepts_expected_values() {
+-        assert!(opted_value("1"));
+-        assert!(opted_value(" 1 "));
+-        assert!(opted_value("on"));
+-        assert!(opted_value("ON"));
+-        assert!(opted_value("true"));
+-        assert!(!opted_value("0"));
+-        assert!(!opted_value("off"));
+-        assert!(!opted_value("false"));
+-        assert!(!opted_value(""));
+-        assert!(!opted_value("2"));
+-    }
+-
+     /// Calls run in strict FIFO order even past a full line, and `wait_all` waits for completion.
+     #[test]
+     fn calls_run_in_order_and_a_drain_waits_for_them() {

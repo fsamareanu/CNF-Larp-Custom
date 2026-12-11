@@ -292,6 +292,10 @@ fn submit_cut(this: This, lists: &[This]) {
     // `LARP_SUBMIT_AHEAD`: detach host lists on the title thread and prepare/submit on the layer thread.
     if crate::submitahead::on() {
         let began = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        crate::capture::op(this as usize, || {
+            format!("SUBMIT queue kind {:?} lists {lists:?} (submit ahead)", queue(this).kind)
+        });
         let ahead = Ahead::take(this, lists);
         crate::dlssfg::submitted(lists);
         crate::submitahead::push_lists(ahead, began);
@@ -927,7 +931,16 @@ fn emit_pix_op(q: &Queue, op: PixOp) {
 }
 
 fn apply_pix_marker(this: This, marker: crate::pix::DecodedMarker) {
-    apply_pix_marker_with(this, marker, crate::pix::forward_enabled(), emit_pix_op);
+    let forward = crate::pix::forward_enabled();
+    if forward && !this.is_null() && crate::submitahead::busy() {
+        // Queue lifetime is protected by the drain in `release`, as for Signal and Wait.
+        let queue = this as usize;
+        crate::submitahead::push_call(move || {
+            apply_pix_marker_with(queue as This, marker, true, emit_pix_op);
+        });
+        return;
+    }
+    apply_pix_marker_with(this, marker, forward, emit_pix_op);
 }
 
 fn apply_pix_marker_with(
