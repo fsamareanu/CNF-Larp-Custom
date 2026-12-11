@@ -79,6 +79,14 @@ Keep work focused, verified, and lightweight. All AI agents (Claude Code, Codex,
 
 - Use [GitHub LarpCity](https://github.com/larpcity/larp) for active development and [git.larpcity.xyz](https://git.larpcity.xyz/larpcity/larp) for mirror history and host-specific references. Check relevant forks and feature branches. Match candidates by title, revision and source diff because PR numbers and status can differ between hosts.
 
+## Permanent Performance & Automated Testing Goal
+
+- Reduce freezes, hitches and bottlenecks in normal gameplay. Target **54–60 FPS for typical base frames**, **1% lows ≥ 40 FPS**, and **0.1% lows ≥ 30 FPS**. Retain per-frame evidence and compare identical route, settings, hardware, and cache state.
+- Validate input, rendering, pipeline and streaming changes with the [unattended Series X story test](docs/agents/gameplay-performance.md). Use `scripts/tests/Test-GameplayPerformance.ps1` and the existing save in an isolated fixture. The built-in input script continues from the main prompt after input unlock. Let the story play until five minutes after DLSS initializes, then close only the test process. Report missing coverage explicitly.
+- Monitor `play.log` during every automated run. Investigate errors and spurious warnings before marking validation complete. Keep logs actionable, prefer built-in `LARP_INPUT_SCRIPT` to external key injection, and keep changes focused, well-commented and compatible with the current architecture.
+- Capture the game window every 30 seconds and review the images for obvious corruption. Use SDR for these runs. A foreground window is sufficient. Ask the user when the images are ambiguous. Save each run under `build/screenshots/<unique-run-id>` and exempt those screenshots from cleanup.
+- Keep traces and reports in `build/larp-traces`. Keep private fixture data in the sibling `larp-gameplay-fixtures` directory to honor LARP's source-tree guard. Verify that D: stays above 700 GB free and clean up disposable trace and work outputs before creating new ones. Preserve the live settings, saves, caches, reproducible sources and rollback artifacts. Maintain this local `AGENTS.md` in place without replacing it from another repository.
+
 ## Standalone patch history for larp-perf-main
 
 - Read and follow [docs/CODEX-Coding.md](docs/CODEX-Coding.md) every time you write or port code.

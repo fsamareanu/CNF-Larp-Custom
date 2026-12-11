@@ -21,6 +21,9 @@ Use this guide together with the repository and upstream instructions. Check the
 - Test the behavior through the affected entry point. Use typed assertions, deterministic synchronization for concurrency tests, isolation for process-global state, and coverage for failure, retry and fallback. When a feature gate changes a code path, check both the normal and relevant feature-enabled builds.
 - Compare base and head on the same hardware, driver, settings, route and cache state. Alternate runs when practical. Report typical performance, p95/p99, memory and the subsystem cost that the change targets. Keep shader and renderer validation separate by backend or wave size where relevant, and report unavailable hardware or tools explicitly.
 - Review the exact resulting diff for accidental scope changes and formatting churn. Keep private logs and assets out of Git. Document release and regression results with enough detail to reproduce them.
+- Monitor `play.log` during every automated gameplay run and review the saved log. Fix misleading warnings at their source or move expected conditions to the appropriate log level. Preserve actionable warnings, error details, and the raw local log. Report unresolved diagnostics before marking validation complete.
+- Prefer built-in `LARP_INPUT_SCRIPT` over external key injection. Keep the harness focused, document assumptions and non-obvious code, and use the existing input, launch and timing paths.
+- Capture a game-window screenshot every 30 seconds during automated gameplay. Review the sequence for obvious corruption and ask the user to review ambiguous frames. Keep these files in `build/screenshots/<unique-run-id>` outside the cleanup scope.
 
 ## Propose instruction improvements
 
