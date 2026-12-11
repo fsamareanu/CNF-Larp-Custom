@@ -9,6 +9,7 @@ The source inputs below apply to the clean replay at `7635eb8db22783073ef96ad682
 | [#5706 FIFO submission](compat-PR5706/compat-PR5706-submit-ahead.patch) | [GitHub #5706](https://github.com/larpcity/larp/pull/5706), head `b50dda3fb28672366a580b8dd23749a2475da043`. Preserves existing runtime-only registrations. |
 | [#3570 submission hot paths](compat-PR3570/compat-PR3570-submit-hotpaths.patch) | [GitHub #3570](https://github.com/larpcity/larp/pull/3570), head `0a2981fd17adf1dad43aba3348c6f72136eb40d0`. Retains mip trimming, registry publication, arena refill, and unmet-wait batching boundaries. |
 | [Descriptor test API repair](../../standalone/CNF-Larp-Custom/descriptor-test-regions-api.patch) | No production code changes. |
+| [NGX default preset alias](../../standalone/CNF-Larp-Custom/dlss-sr-preset-ngx-default.patch) | Accepts the advertised SR label as preset 0, leaves blank overrides unset, and verifies the RR entry in the settings test. |
 
 Copy the patch files outside the checkout before replaying onto a base that does not include them. Set `$patches` to the copied `patches` directory and apply from the source root.
 
@@ -18,6 +19,7 @@ git apply --3way --index "$patches/larpcity/larp/PR4258-01b7029.patch"
 git apply --index "$patches/larpcity/larp/compat-PR5706/compat-PR5706-submit-ahead.patch"
 git apply --index "$patches/larpcity/larp/compat-PR3570/compat-PR3570-submit-hotpaths.patch"
 git apply --index "$patches/standalone/CNF-Larp-Custom/descriptor-test-regions-api.patch"
+git apply --index "$patches/standalone/CNF-Larp-Custom/dlss-sr-preset-ngx-default.patch"
 ```
 
 `LARP_SUBMIT_AHEAD` defaults to off. Setting it to `1` opts into the FIFO worker when late submission is available. `LARP_GPU_TIMING=1` disables the worker. The remaining patches add no launcher switches.

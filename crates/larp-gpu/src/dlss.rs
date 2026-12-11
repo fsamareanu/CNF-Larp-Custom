@@ -975,6 +975,9 @@ pub fn parse_preset(value: Option<&str>) -> Result<u32, &str> {
     if v.is_empty() {
         return Ok(PRESET_M);
     }
+    if v.eq_ignore_ascii_case("ngx default") {
+        return Ok(0);
+    }
     match v.parse::<u32>() {
         Ok(n @ 0..=15) => Ok(n),
         Ok(_) => Err(v),

@@ -384,6 +384,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "1" | "on" | "true" | "yes" => Some(1.0),
             _ => None,
         },
+        Target::DlssSrPreset if text.trim().is_empty() => None,
         Target::DlssSrPreset => larp_gpu::dlss::parse_preset(Some(&text)).ok().map(f64::from),
         Target::DlssRrPreset => {
             let trimmed = text.trim();
@@ -2039,14 +2040,14 @@ mod tests {
         );
         assert_eq!(
             env_values(by_key("upscaler")),
-            "off, dlss, fsr, dittosr, or 0 to 3"
+            "off, dlss, fsr, dittosr, dlss-rr, or 0 to 4"
         );
         assert_eq!(own_env(by_key("upscaler_mode"), "perf"), None);
         assert_eq!(own_env(by_key("upscaler"), "dlss3"), None);
         // The numbers the lists name are taken too.
         assert_eq!(
-            own_env(by_key("upscaler"), "3"),
-            Some(("3".to_owned(), 3.0))
+            own_env(by_key("upscaler"), "4"),
+            Some(("4".to_owned(), 4.0))
         );
         assert_eq!(
             own_env(by_key("frame_generator"), "4"),
