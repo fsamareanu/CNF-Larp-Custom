@@ -1,0 +1,156 @@
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 8631dbf..09a5a0e 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -18878,16 +18878,7 @@ impl Host {
+         }
+         static KIND: OnceLock<Option<Kind>> = OnceLock::new();
+         let kind = (*KIND.get_or_init(|| {
+-            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+-            // SAFETY: a plain query into a struct of its size.
+-            let asked = unsafe {
+-                self.device.CheckFeatureSupport(
+-                    D3D12_FEATURE_D3D12_OPTIONS16,
+-                    (&raw mut options).cast(),
+-                    size_of_val(&options) as u32,
+-                )
+-            };
+-            if asked.is_ok() && options.GPUUploadHeapSupported.as_bool() {
++            if self.native_gpu_upload() {
+                 tracing::info!(supported = true, way = "GPU_UPLOAD", "card memory the CPU maps");
+                 crate::nvapi::note_status("D3D12 GPU_UPLOAD already active (CVV not needed)");
+                 Some(Kind::GpuUpload)
+@@ -19208,20 +19199,7 @@ impl Host {
+         size: u64,
+         lead: u64,
+     ) -> Option<(ID3D12Resource, ID3D12Heap, *mut u8)> {
+-        static UPLOAD_HEAPS: OnceLock<bool> = OnceLock::new();
+-        let upload_heaps = *UPLOAD_HEAPS.get_or_init(|| {
+-            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+-            // SAFETY: a plain query into a struct of its size.
+-            let asked = unsafe {
+-                self.device.CheckFeatureSupport(
+-                    D3D12_FEATURE_D3D12_OPTIONS16,
+-                    (&raw mut options).cast(),
+-                    size_of_val(&options) as u32,
+-                )
+-            };
+-            asked.is_ok() && options.GPUUploadHeapSupported.as_bool()
+-        });
+-        if !crate::heapfeed::mapped_heap_allowed(upload_heaps) {
++        if !crate::heapfeed::mapped_heap_allowed(self.native_gpu_upload()) {
+             return None;
+         }
+         let desc = D3D12_HEAP_DESC {
+@@ -19289,6 +19267,45 @@ impl Host {
+         }
+     }
+ 
++    fn native_gpu_upload(&self) -> bool {
++        static SUPPORTED: OnceLock<bool> = OnceLock::new();
++        *SUPPORTED.get_or_init(|| {
++            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
++            // SAFETY: a plain query into a struct of its size.
++            let asked = unsafe {
++                self.device.CheckFeatureSupport(
++                    D3D12_FEATURE_D3D12_OPTIONS16,
++                    (&raw mut options).cast(),
++                    size_of_val(&options) as u32,
++                )
++            };
++            asked.is_ok() && options.GPUUploadHeapSupported.as_bool()
++        })
++    }
++
++    pub(crate) fn pooled_object_upload(
++        &self,
++        size: u64,
++    ) -> Option<(ID3D12Resource, *mut u8, crate::ownedslab::Placed)> {
++        if !self.native_gpu_upload() {
++            return None;
++        }
++        let (heap, offset, placement) = crate::ownedslab::place_upload(size)?;
++        let buffer = self.uav_buffer_from(&heap, offset, size)?;
++        if !crate::poolheap::hold(&buffer, &heap) {
++            return None;
++        }
++        let read = D3D12_RANGE::default();
++        let mut data: *mut std::ffi::c_void = std::ptr::null_mut();
++        // SAFETY: the buffer holds the live CPU-visible heap and the CPU writes only.
++        if unsafe { buffer.Map(0, Some(&raw const read), Some(&mut data)) }.is_err() || data.is_null() {
++            return None;
++        }
++        static USED: std::sync::Once = std::sync::Once::new();
++        USED.call_once(|| tracing::info!("direct object uploads: using pooled GPU upload heaps"));
++        Some((buffer, data.cast(), placement))
++    }
++
+     /// A buffer as [`Host::shared_buffer`]'s of `size` bytes placed at byte
+     /// `from` (a multiple of 64 KiB) of `heap`, mapped for CPU access.
+     pub(crate) fn shared_buffer_from(
+diff --git a/crates/larp-gpu/src/ownedslab.rs b/crates/larp-gpu/src/ownedslab.rs
+index 99d4cbb..a03753e 100644
+--- a/crates/larp-gpu/src/ownedslab.rs
++++ b/crates/larp-gpu/src/ownedslab.rs
+@@ -246,6 +246,33 @@ fn make_shared() -> Option<ID3D12Heap> {
+ 
+ /// Per pool: whether a refused heap was logged already, so each pool says so
+ /// once.
++static UPLOAD_COUNTS: Counts = Counts {
++    live: AtomicU64::new(0),
++    kept: AtomicU64::new(0),
++};
++static UPLOAD_SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
++    counts: &UPLOAD_COUNTS,
++    now: None,
++});
++static UPLOAD_SAID: std::sync::Once = std::sync::Once::new();
++
++/// Fresh, non-overlapping ranges in CPU-mapped card memory. The caller
++/// checks native GPU upload support before requesting one.
++pub(crate) fn place_upload(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
++    place_unlocked(&UPLOAD_SLABS, size, || {
++        make_heap(
++            D3D12_HEAP_PROPERTIES {
++                Type: windows::Win32::Graphics::Direct3D12::D3D12_HEAP_TYPE_GPU_UPLOAD,
++                ..Default::default()
++            },
++            crate::residency::Priority::Elevated,
++            &UPLOAD_COUNTS,
++            &UPLOAD_SAID,
++            "small direct buffer-object copies",
++        )
++    })
++}
++
+ static DEFAULT_SAID: std::sync::Once = std::sync::Once::new();
+ static SHARED_SAID: std::sync::Once = std::sync::Once::new();
+ 
+diff --git a/crates/larp-gpu/src/shadow.rs b/crates/larp-gpu/src/shadow.rs
+index abe3549..5d26db5 100644
+--- a/crates/larp-gpu/src/shadow.rs
++++ b/crates/larp-gpu/src/shadow.rs
+@@ -2461,8 +2461,14 @@ impl Shadow {
+         let size = len.next_multiple_of(1 << 16);
+         let host = host()?;
+         // Try the mapped GPU-upload path only for objects whose first upload can run.
++        let mut slab = None;
+         let direct = if !zeroed && crate::bufobj::direct_wanted() {
+-            host.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true)
++            if let Some((buffer, map, placed)) = host.pooled_object_upload(size) {
++                slab = Some(placed);
++                Some((buffer, map))
++            } else {
++                host.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true)
++            }
+         } else {
+             None
+         };
+@@ -2490,6 +2496,7 @@ impl Shadow {
+         shadow.owned = true;
+         shadow.uploaded = Some(object);
+         shadow.object_direct = object_direct;
++        shadow.slab = slab;
+         shadow.unzeroed = !made_zeroed;
+         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
+         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
