@@ -1253,7 +1253,7 @@ unsafe fn jump_over(at: u64, len: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        ANSWER_USES, Answers, MONITORX, MONITORX_PATCHED, MWAITX, MWAITX_PATCHED, Op, SITES, Sites,
+        ANSWER_USES, Answers, MONITORX, MONITORX_PATCHED, MWAITX, MWAITX_PATCHED, Op, Regions, SITES, Sites,
         Span, Splice, classify, retry_undecoded, span, splice, wait_patch,
     };
 
