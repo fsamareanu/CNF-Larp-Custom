@@ -60,12 +60,7 @@ const SPAN: usize = 64 << 10;
 /// upload heaps fall back to the copy queue regardless. Read once.
 pub(crate) fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("LARP_HEAP_DIRECT").is_ok_and(|v| {
-            let v = v.trim();
-            v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
-        })
-    })
+    *ON.get_or_init(|| larp_core::switch::on("LARP_HEAP_DIRECT"))
 }
 
 /// Whether the fed heap may be made in CPU-mapped card memory: requires
