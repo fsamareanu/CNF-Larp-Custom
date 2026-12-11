@@ -35,7 +35,7 @@ pub(super) struct Place {
     ask_reset: bool,
     /// Choosing a value of the row from its list (Enter opened it): the
     /// value the cursor is on.
-    pub(super) choosing: Option<usize>,
+    pub(super) choosing: Option<(Item, usize)>,
     /// The last input came from a pad: its buttons are shown at the foot.
     pub(super) pad: bool,
 }
@@ -139,7 +139,20 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.upscaling",
         &[
-            ("look.section.upscaler", &["upscaler", "scaling_mode", "upscaler_mode", "upscaler_sharpening"]),
+            (
+                "look.section.upscaler",
+                &[
+                    "upscaler",
+                    "scaling_mode",
+                    "upscaler_mode",
+                    "upscaler_sharpening",
+                    "dlss_sr_preset",
+                    "dlss_rr_preset",
+                    "dlss_rr_hit_dist",
+                    "dlss_rr_rt_blend",
+                    "dlss_rr_shadow_denoiser",
+                ],
+            ),
             ("look.section.detail", &["taa", "texture_detail", "+graphics_preset"]),
         ],
     ),
@@ -177,7 +190,7 @@ fn untested_tab(key: &str) -> usize {
 }
 
 /// The tabs with the options there are, every option in one of them.
-fn tabs(s: &State) -> Vec<Tab> {
+fn tabs(s: &State, visible: super::VisibleOptions) -> Vec<Tab> {
     let find = |key: &str| s.opts.iter().position(|o| o.def.key == key);
     let mut placed = vec![false; s.opts.len()];
     let mut tabs: Vec<Tab> = LAYOUT
@@ -223,7 +236,7 @@ fn tabs(s: &State) -> Vec<Tab> {
                             }
                             let o = find(k).filter(|&o| s.opts[o].def.page == Page::Picture)?;
                             placed[o] = true;
-                            Some(Item::Opt(o))
+                            visible.shows(s.opts[o].def).then_some(Item::Opt(o))
                         })
                         .collect(),
                 })
@@ -232,13 +245,13 @@ fn tabs(s: &State) -> Vec<Tab> {
         .collect();
     // Tested options this layout does not name: under "Other" in the first tab.
     let other: Vec<Item> = (0..s.opts.len())
-        .filter(|&o| !placed[o] && s.opts[o].def.page == Page::Picture)
+        .filter(|&o| !placed[o] && s.opts[o].def.page == Page::Picture && visible.shows(s.opts[o].def))
         .map(Item::Opt)
         .collect();
     tabs[0].sections.push(Section { title: "look.section.other", items: other });
     let mut untested: Vec<Vec<Item>> = vec![Vec::new(); UNTESTED_TABS.len()];
     for (o, opt) in s.opts.iter().enumerate() {
-        if opt.def.page == Page::Untested {
+        if opt.def.page == Page::Untested && visible.shows(opt.def) {
             untested[untested_tab(opt.def.key)].push(Item::Opt(o));
         }
     }
@@ -319,7 +332,7 @@ fn set_to(s: &mut State, item: Item, to: usize) {
 
 /// The new look's share of a press: `act`, the actions pressed or repeating.
 pub(super) fn act_on(s: &mut State, act: u32) {
-    let tabs = tabs(s);
+    let tabs = tabs(s, super::VisibleOptions::current());
     let n = tabs.len();
     s.menu.look.row.resize(n, 0);
     s.menu.look.tab = s.menu.look.tab.min(n - 1);
@@ -345,18 +358,18 @@ pub(super) fn act_on(s: &mut State, act: u32) {
         return;
     }
     // Choosing from the row's list: up and down move, Enter takes, back leaves.
-    if let Some(k) = s.menu.look.choosing {
-        let Some((n, _)) = list.get(at).and_then(|i| values_of(s, i)) else {
+    if let Some((item, k)) = s.menu.look.choosing {
+        let Some((n, _)) = values_of(s, &item).filter(|_| list.get(at) == Some(&item)) else {
             s.menu.look.choosing = None;
             return;
         };
         if act & UP != 0 {
-            s.menu.look.choosing = Some((k + n - 1) % n);
+            s.menu.look.choosing = Some((item, (k + n - 1) % n));
         } else if act & DOWN != 0 {
-            s.menu.look.choosing = Some((k + 1) % n);
+            s.menu.look.choosing = Some((item, (k + 1) % n));
         } else if act & CONFIRM != 0 {
             s.menu.look.choosing = None;
-            set_to(s, list[at], k);
+            set_to(s, item, k);
         } else if act & BACK != 0 {
             s.menu.look.choosing = None;
         }
@@ -373,10 +386,11 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     } else if act & RESET_ALL != 0 {
         s.menu.look.ask_reset = true;
     } else if act & CONFIRM != 0
-        && let Some((n, now)) = list.get(at).and_then(|i| values_of(s, i))
+        && let Some(&item) = list.get(at)
+        && let Some((n, now)) = values_of(s, &item)
         && n > 2
     {
-        s.menu.look.choosing = Some(now);
+        s.menu.look.choosing = Some((item, now));
     } else if act & (LEFT | RIGHT | CONFIRM | RESET) != 0 {
         let back = act & LEFT != 0;
         match list.get(at) {
@@ -607,7 +621,8 @@ fn console_name(series_s: bool) -> &'static str {
 
 fn view(s: &mut State) -> View {
     let chinese = larp_core::i18n::language().starts_with("zh");
-    let tabs = tabs(s);
+    let visible = super::VisibleOptions::current();
+    let tabs = tabs(s, visible);
     let tab = s.menu.look.tab.min(tabs.len() - 1);
     let list = rows(&tabs[tab]);
     let at = s.menu.look.row.get(tab).copied().unwrap_or(0).min(list.len().saturating_sub(1));
@@ -730,7 +745,7 @@ fn view(s: &mut State) -> View {
                 }
                 Item::Opt(o) => {
                     let opt = &s.opts[o];
-                    let label = menu::setting_label(opt.def).to_owned();
+                    let label = menu::setting_label(opt.def, visible).to_owned();
                     match &opt.env {
                         Some((text, _)) => Line::Row {
                             label,
@@ -913,7 +928,12 @@ fn view(s: &mut State) -> View {
             if s.manager.is_none() && opt.def.target.in_block() {
                 notes.push(t("menu.status.no_hooks").to_owned());
             }
-            (menu::setting_label(opt.def).to_owned(), menu::setting_about(opt.def).to_owned(), options, notes)
+            (
+                menu::setting_label(opt.def, visible).to_owned(),
+                menu::setting_about(opt.def, visible).to_owned(),
+                options,
+                notes,
+            )
         }
         None => (String::new(), String::new(), Vec::new(), Vec::new()),
     };
@@ -939,7 +959,7 @@ fn view(s: &mut State) -> View {
         help_title: upper(&help_title, chinese),
         help_text,
         options,
-        choosing: s.menu.look.choosing,
+        choosing: s.menu.look.choosing.filter(|(item, _)| list.get(at) == Some(item)).map(|(_, choice)| choice),
         notes,
         foot_note,
         pad: s.menu.look.pad,
@@ -1789,6 +1809,46 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn f10_dlss_controls_follow_upscaler_and_nr_in_both_layouts() {
+        use crate::settings::{Opt, VisibleOptions, file};
+        use larp_game::settings::SETTINGS;
+        use larp_gpu::dlss::{DITTO, DLSS, DLSS_RR, FSR, OWN};
+
+        let s = State {
+            path: Default::default(),
+            file: file::File::parse(""),
+            opts: SETTINGS
+                .iter()
+                .map(|def| Opt { def, wanted: None, running: None, queued: None, title: None, env: None })
+                .collect(),
+            menu: Default::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        for upscaler in [OWN, FSR, DITTO, DLSS, DLSS_RR] {
+            for (nr_ready, nr_enabled) in [(false, false), (true, false), (true, true)] {
+                let visible = VisibleOptions { upscaler, nr_ready, nr_enabled };
+                let classic = menu::on_page(&s, menu::TAB_PICTURE, visible);
+                let modern: Vec<_> = tabs(&s, visible).iter().flat_map(rows).collect();
+                for (i, opt) in s.opts.iter().enumerate().filter(|(_, opt)| opt.def.page == Page::Picture) {
+                    let key = opt.def.key;
+                    let expected = match key {
+                        "dlss_sr_preset" => matches!(upscaler, DLSS | DLSS_RR),
+                        "dlss_nr" => nr_ready,
+                        key if key.starts_with("dlss_rr_") => upscaler == DLSS_RR,
+                        key if key.starts_with("dlss_nr_") => nr_enabled,
+                        _ => true,
+                    };
+                    assert_eq!(classic.contains(&i), expected, "classic {key}, mode {upscaler}");
+                    assert_eq!(modern.contains(&Item::Opt(i)), expected, "modern {key}, mode {upscaler}");
+                    assert_eq!(visible.sr_fallback(opt.def), key == "dlss_sr_preset" && upscaler == DLSS_RR);
+                }
+            }
+        }
+    }
 
     #[test]
     fn untested_tabs() {

@@ -261,6 +261,99 @@ fn idle_lds_reads_of(h: u64) -> bool {
     IDLE_LDS_READS.contains(&h)
 }
 
+/// Opaque RT reflection temporal resolve (`CS_TemporalResolve2_Opaque_FrameStatistics`)
+/// and pre-temporal spatial neighbor filters (`SpatialFilter_Std`, `SpatialFilter`).
+/// Transparent/glass passes (`34992f2b65a789a5` Alpha, `cad2edef5ecea3ba` Transmission)
+/// are intentionally left untouched because glass is not represented in the opaque G-buffer.
+const RT_OPAQUE_TEMPORAL_RESOLVE: u64 = 0x71883e40620a567a;
+const RT_OPAQUE_SPATIAL_FILTER_STD: u64 = 0x63381c3250b287fa;
+const RT_OPAQUE_SPATIAL_FILTER: u64 = 0xff6fdf23ce0b9048;
+
+/// Default temporal history cap for opaque RT reflections when `LARP_DLSS_RR=1`:
+/// `1.0` keeps the title's full virtual-hit-reprojected temporal resolver by
+/// default (paired with `DLSSD.SpecularHitDistance` in Phase 3); override with
+/// `LARP_DLSS_RR_RT_BLEND` (e.g. `0.50` for fast 2-frame blend, or `0.0` for raw 1-frame).
+const DEFAULT_RT_BLEND_CAP: f32 = 1.0;
+
+static ASKED_RT_BLEND_CAP: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(u32::MAX);
+
+/// Configures the optional opaque RT reflection temporal blend cap from
+/// `settings.ini` before shader translation (`None` = keep stock denoiser;
+/// `Some(0.0)` = true 0-history raw 1-frame input paired with `SpatialFilter`
+/// PCG neighbor-blur bypass so DLSS-RR Preset F receives uncorrelated ray samples).
+pub fn set_rt_temporal_blend_cap(cap: Option<f32>) {
+    let bits = match cap {
+        Some(c) if c.is_finite() && c < 0.999 => c.clamp(0.0, 0.99).to_bits(),
+        _ => u32::MAX,
+    };
+    ASKED_RT_BLEND_CAP.store(bits, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn dlss_rr_rt_blend_cap() -> Option<f32> {
+    if std::env::var("LARP_DLSS_RR_RAW_RT")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+    {
+        return None;
+    }
+    if let Ok(raw) = std::env::var("LARP_DLSS_RR_RT_BLEND") {
+        let rr = std::env::var("LARP_DLSS_RR")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+            || ASKED_RT_BLEND_CAP.load(std::sync::atomic::Ordering::Relaxed) != u32::MAX;
+        if rr
+            && let Ok(cap) = raw.trim().parse::<f32>()
+            && cap.is_finite()
+            && cap < 0.999
+        {
+            return Some(cap.clamp(0.0, 0.99));
+        }
+        return None;
+    }
+    let bits = ASKED_RT_BLEND_CAP.load(std::sync::atomic::Ordering::Relaxed);
+    if bits == u32::MAX {
+        let rr = std::env::var("LARP_DLSS_RR")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
+        if rr && DEFAULT_RT_BLEND_CAP < 0.999 {
+            Some(DEFAULT_RT_BLEND_CAP)
+        } else {
+            None
+        }
+    } else {
+        Some(f32::from_bits(bits))
+    }
+}
+
+pub(super) fn rt_temporal_blend_cap(c: &Container) -> Option<f32> {
+    rt_temporal_blend_cap_of(hash(c))
+}
+
+fn rt_temporal_blend_cap_of(h: u64) -> Option<f32> {
+    (h == RT_OPAQUE_TEMPORAL_RESOLVE).then(dlss_rr_rt_blend_cap).flatten()
+}
+
+pub(super) fn rt_spatial_filter_bypass(c: &Container) -> bool {
+    rt_spatial_filter_bypass_of(hash(c))
+}
+
+fn rt_spatial_filter_bypass_of(h: u64) -> bool {
+    if !matches!(h, RT_OPAQUE_SPATIAL_FILTER_STD | RT_OPAQUE_SPATIAL_FILTER) {
+        return false;
+    }
+    if std::env::var("LARP_DLSS_RR_KEEP_SPATIAL")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+    {
+        return false;
+    }
+    // Keep SpatialFilter active in `stock` and `blend` modes so quarter-rate
+    // 0.25-spp reflections start clean during movement; only bypass when
+    // explicit 0.0 raw mode is forced via `LARP_DLSS_RR_RT_BLEND=0`.
+    dlss_rr_rt_blend_cap().is_some_and(|cap| cap <= 0.0)
+}
+
 /// Programs that are one console wave per group and keep wave-uniform data in VGPRs: the
 /// lowering asks [`super::alike`] what every lane of the console wave holds alike and which
 /// blocks the wave reaches together, instead of the plainer `lower::lane_uniform` and
@@ -743,6 +836,15 @@ fn rules_digest_with_scoped(
         f.bytes(scoped_counted);
         any = true;
     }
+    if let Some(cap) = rt_temporal_blend_cap_of(h) {
+        push_tag!(18);
+        f.u32(cap.to_bits());
+        any = true;
+    }
+    if rt_spatial_filter_bypass_of(h) {
+        push_tag!(19);
+        any = true;
+    }
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
 
@@ -1159,7 +1261,9 @@ mod tests {
                     && lowering_of(h1) == lowering_of(h2)
                     && idle_lds_reads_of(h1) == idle_lds_reads_of(h2)
                     && stripped_gone_of(h1) == stripped_gone_of(h2)
-                    && site_digest(h1) == site_digest(h2);
+                    && site_digest(h1) == site_digest(h2)
+                    && rt_temporal_blend_cap_of(h1) == rt_temporal_blend_cap_of(h2)
+                    && rt_spatial_filter_bypass_of(h1) == rt_spatial_filter_bypass_of(h2);
                 assert_eq!(d1 == d2, eq_vals, "digest equality mismatch for {h1:#018x} vs {h2:#018x}");
             }
         }

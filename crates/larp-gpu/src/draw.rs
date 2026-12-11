@@ -3215,6 +3215,11 @@ impl State {
             Some(host.dsv(texture, record.depth_desc().as_ref()))
         });
         self.targets_key = self.targets.iter().fold(self.depth as u64, |key, &t| key.rotate_left(17) ^ t as u64) << 2 | 2;
+        if self.targets.len() == 6 && self.depth != 0 && crate::dlssrr::wanted() {
+            crate::dlssrr::note_mrt(&self.targets, self.depth);
+        } else if self.targets.len() == 1 && self.depth != 0 && crate::dlssrr::wanted() {
+            crate::dlssrr::snapshot_before_transparency(list, self.targets[0], self.depth);
+        }
         // SAFETY: an open list; the views were just made.
         unsafe {
             list.list.OMSetRenderTargets(
@@ -7365,6 +7370,14 @@ impl State {
             ));
             return false;
         }
+        if kind == DISPATCH
+            && p.stages.first().is_some_and(|s| {
+                let h = s.shader.hash.as_str();
+                crate::dlssrr::skip_rt_post_blur(h) || crate::dlssrr::skip_shadow_denoiser(h)
+            })
+        {
+            return true;
+        }
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {
             why("arguments outside title buffers");
@@ -7459,6 +7472,40 @@ impl State {
         if !ran {
             why("prepare failed");
             return false;
+        }
+        if kind == DISPATCH
+            && crate::dlssrr::wanted()
+            && p.stages.first().is_some_and(|s| s.shader.hash == "71883e40620a567a")
+        {
+            let view_at = |slot: usize, dwords: u64| -> Option<crate::descriptor::View> {
+                let Root::Table(base) = *self.roots_ref(true).get(slot)? else { return None };
+                crate::descriptor::view(base + dwords * 4)
+            };
+            let srv_at = |slot: usize, dwords: u64| -> Option<usize> {
+                match view_at(slot, dwords)? {
+                    crate::descriptor::View::Shader(r, _) => Some(r),
+                    _ => None,
+                }
+            };
+            if let (Some(vectors), Some(depth), Some(hit_src)) =
+                (srv_at(0, 528), srv_at(0, 448), srv_at(1, 16))
+            {
+                let rt_nr_src = srv_at(1, 88).unwrap_or(0);
+                let ray_buf = view_at(1, 8).and_then(|v| crate::descriptor::host::buffer_range(&v));
+                let cam_cbv = view_at(1, 152).and_then(|v| match v {
+                    crate::descriptor::View::Constant(addr, len) => Some((addr, u64::from(len))),
+                    other => crate::descriptor::host::buffer_range(&other),
+                });
+                crate::dlssrr::snapshot_hit_distance(
+                    list,
+                    vectors,
+                    depth,
+                    hit_src,
+                    rt_nr_src,
+                    ray_buf,
+                    cam_cbv,
+                );
+            }
         }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {

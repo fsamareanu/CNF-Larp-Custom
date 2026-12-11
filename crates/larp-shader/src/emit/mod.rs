@@ -102,7 +102,7 @@ mod bitcode;
 #[cfg(test)]
 mod buffer_tests;
 pub(crate) mod by_hash;
-pub use by_hash::{code_key, rules_for};
+pub use by_hash::{code_key, rules_for, set_rt_temporal_blend_cap};
 pub mod sites;
 mod container;
 mod counted;
@@ -1052,7 +1052,11 @@ fn emit_program(
         prims,
         mesh_stride,
     };
-    let l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts))?;
+    let l = shader::with_rt_temporal_cap(
+        by_hash::rt_temporal_blend_cap(c),
+        by_hash::rt_spatial_filter_bypass(c),
+        || lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts)),
+    )?;
     let wave_size = l.wave_size;
     let shader = HostShader {
         stage: native.stage,
