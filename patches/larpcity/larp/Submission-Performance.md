@@ -25,6 +25,10 @@ git apply --index "$patches/standalone/CNF-Larp-Custom/windows-profile-sync.patc
 git apply --index "$patches/larpcity/larp/PR3072-03ef5e8.patch"
 git apply --index "$patches/larpcity/larp/PR4969-3d7d7fa.patch"
 git apply --index "$patches/larpcity/larp/compat-PR5104/compat-PR5104-reap-offload.patch"
+git apply --index "$patches/larpcity/larp/PR4404-1bf34e8.patch"
+git apply --index "$patches/larpcity/larp/PR5408-19e1b10.patch"
+git apply --index "$patches/larpcity/larp/PR3291-2b866a5.patch"
+git apply --index "$patches/larpcity/larp/compat-PR5479/compat-PR5479-mip-waves.patch"
 ```
 
 `LARP_SUBMIT_AHEAD` defaults to off. Setting it to `1` opts into the FIFO worker when late submission is available. `LARP_GPU_TIMING=1` disables the worker. The remaining patches add no launcher switches.
@@ -36,3 +40,13 @@ git apply --index "$patches/larpcity/larp/compat-PR5104/compat-PR5104-reap-offlo
 - [#5104](https://github.com/larpcity/larp/pull/5104) at `4142545` offloads finished leases and held resources to the existing reaper. The compatibility patch reconciles the existing release outside the pool lock and leaves FIFO submission and its fences intact. The original diff is kept for provenance.
 
 These changes add no launcher switches or shader-cache inputs. The reaper still uses the existing release setting, budget limit, and inline fallback.
+
+
+## Mip recording, command-list overhead, and pipeline startup
+
+- [#4404](https://github.com/larpcity/larp/pull/4404) at `1bf34e8` indexes mip destinations during large streaming bursts and batches compatible resource transitions.
+- [#5408](https://github.com/larpcity/larp/pull/5408) at `19e1b10` changes list-state access, caches texture lookups per barrier call, and batches sparse unmaps.
+- [#3291](https://github.com/larpcity/larp/pull/3291) at `2b866a5` shares pipeline analysis and skips existing warm blobs while retaining manifest accounting.
+- [#5479](https://github.com/larpcity/larp/pull/5479) at `63ff0f2` detiles eligible mips on the GPU. The compatibility patch schedules these copies as destination writes in #4404's waves. Each dispatch still transitions its own scratch buffer and retains it through submission completion. Unsupported formats and failed GPU preparation use the CPU path.
+
+These changes add no launcher switches and leave translation and pipeline cache identities unchanged. GPU detiling compiles its own compute pass at runtime.

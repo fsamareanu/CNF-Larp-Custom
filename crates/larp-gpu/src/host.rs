@@ -9146,6 +9146,7 @@ impl Host {
         let mut seen_idx: Option<std::collections::HashMap<usize, usize>> = None;
         let mut shows = Vec::new();
         let mut buffers = Vec::new();
+        let mut gpu_holds = Vec::new();
         let mut steps: Vec<MipsStep> = Vec::new();
         let mut step_ops: Vec<usize> = Vec::new();
         for (op_idx, op) in ops.iter().enumerate() {
@@ -9153,6 +9154,15 @@ impl Host {
                 Op::Upload { into, buffer, .. } => {
                     buffers.push(buffer.clone());
                     let Some(i) = find(&mut seen, &mut seen_idx, into) else { continue };
+                    steps.push(MipsStep::Upload(i));
+                    step_ops.push(op_idx);
+                }
+                Op::GpuUpload { into, prepared, .. } => {
+                    let Some(i) = find(&mut seen, &mut seen_idx, into) else { continue };
+                    buffers.push(prepared.raw.clone());
+                    gpu_holds.push((prepared.output.clone(), prepared.scratch_hold()));
+                    // The wave scheduler tracks the destination texture. The dispatch
+                    // and copy below handle the scratch buffer's own transitions.
                     steps.push(MipsStep::Upload(i));
                     step_ops.push(op_idx);
                 }
@@ -9214,6 +9224,28 @@ impl Host {
                                         };
                                         list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
                                     }
+                                }
+                                (&MipsStep::Upload(into), Op::GpuUpload { subresource, prepared, .. }) => {
+                                    // SAFETY: the list is open and gpu_holds retains prepared resources through submission.
+                                    crate::detile_gpu::record(&list, prepared);
+                                    let to = D3D12_TEXTURE_COPY_LOCATION {
+                                        pResource: std::mem::transmute_copy(&seen[into].texture),
+                                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: *subresource },
+                                    };
+                                    let from = D3D12_TEXTURE_COPY_LOCATION {
+                                        pResource: std::mem::transmute_copy(&prepared.output),
+                                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: prepared.footprint },
+                                    };
+                                    list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                                    // The arena can hold another mip in this list or a
+                                    // later submission; each segment starts in common.
+                                    list.ResourceBarrier(&[transition(
+                                        &prepared.output,
+                                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                        D3D12_RESOURCE_STATE_COMMON,
+                                    )]);
                                 }
                                 (&MipsStep::Copy { from: f, into }, Op::Copy { subresources, .. }) => {
                                     for &(source, destination) in subresources {
@@ -9278,6 +9310,17 @@ impl Host {
         self.card_sent(crate::queues::GRAPHICS);
         // Until this submission has finished (it is counted started).
         retire_unique_upload_buffers(buffers);
+        let (gpu_holds, gpu_bytes) = dedup_buffers_by_key(
+            gpu_holds,
+            |(buffer, _)| buffer.as_raw() as usize,
+            |(buffer, _)| {
+                // SAFETY: live D3D12 buffer resource.
+                usize::try_from(unsafe { buffer.GetDesc() }.Width).unwrap_or(usize::MAX)
+            },
+        );
+        if !gpu_holds.is_empty() {
+            retire_release(gpu_bytes, gpu_holds);
+        }
         drop(seen);
         drop(ops);
         let handles: Vec<u64> = shows.into_iter().map(|(handle, _)| handle).collect();
