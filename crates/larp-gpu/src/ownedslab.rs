@@ -19,7 +19,7 @@
 //!
 //! **What heaps keep.** A copy that lives on keeps its whole heap, with the
 //! ranges of copies gone before it. So the bytes of the copies alive
-//! (`Counts::live`) and of the heaps they keep (`Counts::kept`) are
+//! (`Counts::live`) and of the heaps they keep or create (`Counts::kept`) are
 //! counted, and a heap is made only while the heaps kept, with it, stay
 //! within twice the copies alive and [`SLACK`] ([`may_grow`]). Past that a
 //! copy is committed on its own until copies are let go. So the heaps
@@ -44,7 +44,7 @@ const ALIGN: u64 = 1 << 16;
 const SLACK: u64 = 64 << 20;
 
 /// The bytes of copies placed and alive, and of the heaps that hold them
-/// (with the one placed in now).
+/// (including the current heap and pending allocations).
 #[derive(Default)]
 struct Counts {
     live: AtomicU64,
@@ -61,8 +61,9 @@ static SHARED_COUNTS: Counts = Counts {
     kept: AtomicU64::new(0),
 };
 
-/// A heap's share of `Counts::kept`, given back when the last copy in it
-/// and the heap's turn as the one placed in are over.
+/// A reservation in `Counts::kept`. Released if creation fails or the heap
+/// goes unused. Published heaps hold it until their last copy and pool slot
+/// are released.
 struct Book {
     counts: &'static Counts,
 }
@@ -120,84 +121,25 @@ struct Slabs<H> {
 }
 
 impl<H: Clone> Slabs<H> {
-    /// Tries to place `bytes` (already aligned to `ALIGN`) in the current heap.
-    /// Returns `Ok(Some(...))` on hit, `Ok(None)` when `may_grow` forbids a new
-    /// heap (leaving `self.now` intact), or `Err(())` when the caller should
-    /// create a new heap outside the lock.
-    fn try_place_or_need_heap(&mut self, bytes: u64) -> Result<Option<(H, u64, Placed)>, ()> {
-        let counts = self.counts;
-        if let Some(n) = self.now.as_mut()
-            && let Some((at, end)) = fit(n.next, bytes)
-        {
-            n.next = end;
-            counts.live.fetch_add(bytes, Relaxed);
-            let placed = Placed {
-                book: n.book.clone(),
-                bytes,
-            };
-            return Ok(Some((n.heap.clone(), at, placed)));
-        }
-        if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
-            return Ok(None);
-        }
-        Err(())
-    }
-
-    /// Re-checks `self.now` and `may_grow` under lock after an unlocked `make()`,
-    /// installing `heap` only if still needed and within the bound. Returns any
-    /// discarded or replaced heap for drop outside the lock.
-    fn install_and_place(
-        &mut self,
-        bytes: u64,
-        heap: H,
-    ) -> (Option<(H, u64, Placed)>, Option<H>, Option<Now<H>>) {
-        let counts = self.counts;
-        if let Some(n) = self.now.as_mut()
-            && let Some((at, end)) = fit(n.next, bytes)
-        {
-            n.next = end;
-            counts.live.fetch_add(bytes, Relaxed);
-            let placed = Placed {
-                book: n.book.clone(),
-                bytes,
-            };
-            return (Some((n.heap.clone(), at, placed)), Some(heap), None);
-        }
-        if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
-            return (None, Some(heap), None);
-        }
-        let Some((at, end)) = fit(0, bytes) else {
-            return (None, Some(heap), None);
-        };
-        let old_now = self.now.take();
-        counts.kept.fetch_add(HEAP, Relaxed);
-        let book = Arc::new(Book { counts });
-        counts.live.fetch_add(bytes, Relaxed);
+    fn place_current(&mut self, bytes: u64) -> Option<(H, u64, Placed)> {
+        let now = self.now.as_mut()?;
+        let (at, end) = fit(now.next, bytes)?;
+        now.next = end;
+        self.counts.live.fetch_add(bytes, Relaxed);
         let placed = Placed {
-            book: book.clone(),
+            book: now.book.clone(),
             bytes,
         };
-        self.now = Some(Now {
-            heap: heap.clone(),
-            next: end,
-            book,
-        });
-        (Some((heap, at, placed)), None, old_now)
+        Some((now.heap.clone(), at, placed))
     }
 
-    #[cfg(test)]
-    fn place(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Option<(H, u64, Placed)> {
-        if size == 0 || size > LARGEST {
+    fn reserve_growth(&self, bytes: u64) -> Option<Book> {
+        let counts = self.counts;
+        if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
             return None;
         }
-        let bytes = size.next_multiple_of(ALIGN);
-        match self.try_place_or_need_heap(bytes) {
-            Ok(hit) => hit,
-            Err(()) => {
-                let heap = make()?;
-                self.install_and_place(bytes, heap).0
-            }
-        }
+        counts.kept.fetch_add(HEAP, Relaxed);
+        Some(Book { counts })
     }
 }
 
@@ -210,22 +152,42 @@ fn place_unlocked<H: Clone>(
         return None;
     }
     let bytes = size.next_multiple_of(ALIGN);
-    {
-        let mut guard = slabs.lock().unwrap_or_else(|e| e.into_inner());
-        if let Ok(hit) = guard.try_place_or_need_heap(bytes) {
-            return hit;
+    let reservation = {
+        let mut slabs = slabs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(placed) = slabs.place_current(bytes) {
+            return Some(placed);
         }
-    }
-    // Create the 16 MiB heap outside the lock so concurrent placers never
-    // stall on WDDM CreateHeap, then re-check both `now` and `may_grow`.
-    let heap = make()?;
-    let (res, unused, old_now) = {
-        let mut guard = slabs.lock().unwrap_or_else(|e| e.into_inner());
-        guard.install_and_place(bytes, heap)
+        slabs.reserve_growth(bytes)?
     };
-    drop(unused);
+
+    // Charge the heap before calling into WDDM. Failure or a competing
+    // allocation releases the charge after the unused heap is dropped.
+    let heap = make()?;
+    let (placed, old_now) = {
+        let mut slabs = slabs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(placed) = slabs.place_current(bytes) {
+            return Some(placed);
+        }
+        let counts = slabs.counts;
+        let other_kept = counts.kept.load(Relaxed) - HEAP;
+        if !may_grow(counts.live.load(Relaxed), other_kept, bytes) {
+            return None;
+        }
+        let book = Arc::new(reservation);
+        counts.live.fetch_add(bytes, Relaxed);
+        let placed = Placed {
+            book: book.clone(),
+            bytes,
+        };
+        let old_now = slabs.now.replace(Now {
+            heap: heap.clone(),
+            next: bytes,
+            book,
+        });
+        (placed, old_now)
+    };
     drop(old_now);
-    res
+    Some((heap, 0, placed))
 }
 
 static DEFAULT_SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
@@ -315,7 +277,7 @@ fn make_heap(
     crate::host::name(&heap, || label.to_owned());
     tracing::debug!(
         live_mb = counts.live.load(Relaxed) >> 20,
-        kept_mb = (counts.kept.load(Relaxed) + HEAP) >> 20,
+        kept_mb = counts.kept.load(Relaxed) >> 20,
         "host copies: a heap made ({label})"
     );
     Some(heap)
@@ -353,23 +315,23 @@ mod tests {
     #[test]
     fn copies_and_heaps_are_counted_until_let_go() {
         let c = counts();
-        let mut slabs = Slabs::<u32> {
+        let slabs = Mutex::new(Slabs::<u32> {
             counts: c,
             now: None,
-        };
-        let a = slabs.place(1, || Some(1)).unwrap();
-        let b = slabs.place(ALIGN + 1, || unreachable!()).unwrap();
+        });
+        let a = place_unlocked(&slabs, 1, || Some(1)).unwrap();
+        let b = place_unlocked(&slabs, ALIGN + 1, || unreachable!()).unwrap();
         assert_eq!((a.0, a.1, b.0, b.1), (1, 0, 1, ALIGN));
         assert_eq!(
             (c.live.load(Relaxed), c.kept.load(Relaxed)),
             (3 * ALIGN, HEAP)
         );
-        assert!(slabs.place(LARGEST + 1, || unreachable!()).is_none());
+        assert!(place_unlocked(&slabs, LARGEST + 1, || unreachable!()).is_none());
         drop((a, b));
         assert_eq!(c.live.load(Relaxed), 0);
         // The heap placed in now is still kept.
         assert_eq!(c.kept.load(Relaxed), HEAP);
-        slabs.now = None;
+        slabs.lock().unwrap().now = None;
         assert_eq!(c.kept.load(Relaxed), 0);
     }
 
@@ -380,16 +342,16 @@ mod tests {
     /// and the bytes of copies alive and of heaps kept at the end.
     fn churn(life: impl Fn(u32) -> Option<u32>) -> (u32, u32, u64, u64) {
         let c = counts();
-        let mut slabs = Slabs::<u32> {
+        let slabs = Mutex::new(Slabs::<u32> {
             counts: c,
             now: None,
-        };
+        });
         let mut alive: std::collections::BTreeMap<u32, Vec<Placed>> = Default::default();
         let mut forever = Vec::new();
         let (mut placed, mut committed, mut most) = (0, 0, 0);
         for n in 0..200_000u32 {
             alive.remove(&n);
-            match slabs.place(ALIGN, || Some(n)) {
+            match place_unlocked(&slabs, ALIGN, || Some(n)) {
                 Some((_, _, p)) => {
                     placed += 1;
                     match life(n) {
@@ -444,53 +406,61 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_unlocked_create_reuses_winning_heap_and_keeps_now_when_capped() {
+    fn an_unused_heap_releases_its_reservation() {
+        let c = counts();
+        let slabs = Mutex::new(Slabs {
+            counts: c,
+            now: None,
+        });
+        let second = place_unlocked(&slabs, ALIGN, || {
+            assert_eq!(c.kept.load(Relaxed), HEAP);
+            let first = place_unlocked(&slabs, ALIGN, || {
+                assert_eq!(c.kept.load(Relaxed), 2 * HEAP);
+                Some(101)
+            })
+            .unwrap();
+            assert_eq!((first.0, first.1), (101, 0));
+            Some(202)
+        })
+        .unwrap();
+        assert_eq!((second.0, second.1), (101, ALIGN));
+        assert_eq!(c.kept.load(Relaxed), HEAP);
+    }
+
+    #[test]
+    fn a_failed_heap_creation_releases_its_reservation() {
         let c = counts();
         let slabs = Mutex::new(Slabs::<u32> {
             counts: c,
             now: None,
         });
+        assert!(place_unlocked(&slabs, ALIGN, || {
+            assert_eq!(c.kept.load(Relaxed), HEAP);
+            None
+        })
+        .is_none());
+        assert_eq!(c.kept.load(Relaxed), 0);
+    }
 
-        // Two threads miss concurrently and each builds a heap unlocked.
-        let mut g = slabs.lock().unwrap();
-        assert!(g.try_place_or_need_heap(ALIGN).is_err());
-        drop(g);
-
-        let h1 = 101u32;
-        let h2 = 202u32;
-        let mut g = slabs.lock().unwrap();
-        let (first, unused1, _) = g.install_and_place(ALIGN, h1);
-        let first = first.unwrap();
-        assert_eq!((first.0, first.1), (101, 0));
-        assert!(unused1.is_none());
-
-        // Second arrival finds `h1` already installed and places there without
-        // replacing `h1`; `h2` is returned to drop outside the lock.
-        let (second, unused2, _) = g.install_and_place(ALIGN, h2);
-        let second = second.unwrap();
-        assert_eq!((second.0, second.1), (101, ALIGN));
-        assert_eq!(unused2, Some(202));
-        assert_eq!(c.kept.load(Relaxed), HEAP);
-
-        // When `may_grow` becomes false while unlocked, `self.now` is preserved
-        // and the newly created heap is returned unused instead of clearing `now`.
-        let mut g2_slabs = Slabs::<u32> {
+    #[test]
+    fn concurrent_heap_creations_are_charged_before_allocation() {
+        let c = counts();
+        let slabs = Mutex::new(Slabs {
             counts: c,
-            now: Some(Now {
-                heap: 303,
-                next: HEAP,
-                book: Arc::new(Book { counts: c }),
-            }),
-        };
-        c.kept.store(2 * c.live.load(Relaxed) + SLACK, Relaxed);
-        assert!(matches!(g2_slabs.try_place_or_need_heap(ALIGN), Ok(None)));
-        assert_eq!(g2_slabs.now.as_ref().unwrap().heap, 303);
-
-        let (capped, unused3, old3) = g2_slabs.install_and_place(ALIGN, 404);
-        assert!(capped.is_none());
-        assert_eq!(unused3, Some(404));
-        assert!(old3.is_none());
-        assert_eq!(g2_slabs.now.as_ref().unwrap().heap, 303);
+            now: None,
+        });
+        // Re-enter the allocator with earlier CreateHeap calls still in flight.
+        fn place_with_pending(slabs: &Mutex<Slabs<u32>>, pending: u64) {
+            let placed = place_unlocked(slabs, ALIGN, || {
+                assert!(pending < SLACK / HEAP, "allocated beyond the budget");
+                assert_eq!(slabs.lock().unwrap().counts.kept.load(Relaxed), (pending + 1) * HEAP);
+                place_with_pending(slabs, pending + 1);
+                Some(101)
+            });
+            assert_eq!(placed.is_some(), pending < SLACK / HEAP);
+        }
+        place_with_pending(&slabs, 0);
+        assert_eq!(c.kept.load(Relaxed), HEAP);
     }
 
     #[test]
@@ -553,7 +523,7 @@ mod tests {
     }
 
     /// Copies placed in both pools, as `crate::shadow` places them
-    /// (`uploaded_copy`: a device-local unordered-access buffer;
+    /// (`owned_copy`: a device-local unordered-access buffer;
     /// `mirrored`: a mapped `WRITE_BACK` L0 buffer), held by their heaps,
     /// past more than one heap each, then let go out of order: the debug
     /// layer says nothing. Run alone: the host is made with the debug layer

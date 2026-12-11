@@ -2456,8 +2456,6 @@ impl Shadow {
     /// On a card where the small copies are packed (`crate::copyheaps`,
     /// copies up to 192 KiB), a small one goes to those heaps first, as
     /// before: they are made zeroed and a place in them is used once.
-    /// Up to 1 MiB, a fresh owned slab is the next choice after copyheaps.
-    /// Its placements are zeroed and never reused while the heap is live.
     fn uploaded_copy(object: Arc<crate::bufobj::Object>, zeroed: bool) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
@@ -2468,28 +2466,18 @@ impl Shadow {
         } else {
             None
         };
-        let mut slab = None;
         let (buffer, object_direct, made_zeroed) = match direct {
             Some((buffer, map)) => (buffer, Some(Box::new(objdirect::Direct::new(map))), true),
             None => {
                 let committed = || host.uav_buffer(crate::hostmem::Pool::Copies, size);
-                let packed = crate::copyheaps::buffer(size, |heap, offset| host.uav_buffer_from(heap, offset, size));
-                let buffer = packed.or_else(|| {
-                    let (heap, offset, placed) = crate::ownedslab::place(size)?;
-                    let buffer = host
-                        .uav_buffer_from(&heap, offset, size)
-                        .filter(|buffer| crate::poolheap::hold(buffer, &heap))?;
-                    crate::host::note_buffer("unordered access", &buffer, size);
-                    slab = Some(placed);
-                    Some(buffer)
+                let packed = crate::copyheaps::buffer(size, |heap, offset| {
+                    host.uav_buffer_from(heap, offset, size)
                 });
-                let (buffer, made_zeroed) = match buffer {
+                let (buffer, made_zeroed) = match packed {
                     Some(buffer) => (buffer, true),
-                    None => {
-                        // A reused piece needs a zero source only when a view can reach padding.
-                        let zeroed = zeroed || (size != len && host.zeros().is_none());
-                        uploaded_buffer(&host.device, size, zeroed, committed)?
-                    }
+                    None => uploaded_buffer(
+                        &host.device, size, zeroed || host.zeros().is_none(), committed,
+                    )?,
                 };
                 (buffer, None, made_zeroed)
             }
@@ -2501,7 +2489,6 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.uploaded = Some(object);
-        shadow.slab = slab;
         shadow.object_direct = object_direct;
         shadow.unzeroed = !made_zeroed;
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
