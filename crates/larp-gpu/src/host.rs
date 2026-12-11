@@ -10624,7 +10624,9 @@ impl Host {
         if !lists.is_empty() {
             crate::cardzones::sending(self, queue);
             // SAFETY: closed lists and our queue.
-            self.with_queue(queue, |q| unsafe { q.ExecuteCommandLists(lists) });
+            self.with_queue(queue, |q| {
+                crate::indirect_timing::submission(queue, lists.len(), || unsafe { q.ExecuteCommandLists(lists) });
+            });
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -10659,7 +10661,11 @@ impl Host {
         for &end in ends {
             crate::cardzones::sending(self, queue);
             // SAFETY: closed lists and our queue.
-            self.with_queue(queue, |q| unsafe { q.ExecuteCommandLists(&lists[start..end]) });
+            self.with_queue(queue, |q| {
+                crate::indirect_timing::submission(queue, end - start, || unsafe {
+                    q.ExecuteCommandLists(&lists[start..end]);
+                });
+            });
             marks.push(self.signal(submitted, queue)?);
             crate::queues::marked(queue);
             start = end;

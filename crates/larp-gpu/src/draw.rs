@@ -7124,6 +7124,7 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
+        let started = crate::indirect_timing::start();
         // Skip before the argument clamp can mutate the indirect buffer.
         if crate::pipeline::is_skipped(self.pipeline as This) {
             #[cfg(feature = "diagnostics")]
@@ -7302,6 +7303,7 @@ impl State {
         let recorded = self.record_before(list, kind == DISPATCH, || {
             format!("indirect kind {kind} max {max} stride {stride} at {arguments:#x}{}", if parts.is_some() { " in parts" } else { "" })
         });
+        let mut timing = crate::indirect_timing::Call::new(started);
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
@@ -7309,21 +7311,22 @@ impl State {
                 for part in 0..crate::indirect::SPLIT {
                     list.list.SetComputeRoot32BitConstant(*param, part * crate::indirect::PART, *dword);
                     let at = at + u64::from(part) * crate::indirect::PART_BYTES;
-                    list.list.ExecuteIndirect(signature, 1, &bounded, at, None, 0);
+                    timing.host(|| list.list.ExecuteIndirect(signature, 1, &bounded, at, None, 0));
                 }
                 list.list.SetComputeRoot32BitConstant(*param, 0, *dword);
                 self.sent.forget(true, *param);
             } else {
-                list.list.ExecuteIndirect(
+                timing.host(|| list.list.ExecuteIndirect(
                     &signature,
                     max,
                     &bounded,
                     at,
                     counter.as_ref().map(|(s, _)| &s.buffer),
                     counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
-                )
+                ));
             }
         };
+        timing.finish(kind, stride, max, count.is_some(), &p.name, || list.refresh_key());
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]

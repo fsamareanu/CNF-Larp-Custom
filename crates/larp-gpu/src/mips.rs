@@ -427,7 +427,7 @@ struct Buffer {
     check: Option<Box<Check>>,
 }
 
-const MIP_POOL_BYTES: usize = 16 << 20;
+const MIP_POOL_BYTES: usize = 18 << 20;
 const MIP_POOL_MAX_BUFFER: usize = 4 << 20;
 // Two 4 MiB buffers cover the common large reads without draining the small pool.
 const MIP_POOL_LARGE_BYTES: usize = 2 * MIP_POOL_MAX_BUFFER;
@@ -436,10 +436,10 @@ const MIP_POOL_CLASSES: usize = (MIP_POOL_MAX_BUFFER / MIP_POOL_MIN_CLASS).ilog2
 const MIP_POOL_LARGE_CLASS: usize = MIP_POOL_CLASSES - 1;
 const MIP_POOL_2_MIB_CLASS: usize = MIP_POOL_LARGE_CLASS - 1;
 const MIP_POOL_1_MIB_CLASS: usize = MIP_POOL_LARGE_CLASS - 2;
-const MIP_POOL_512_KIB_CLASS: usize = MIP_POOL_LARGE_CLASS - 3;
 const MIP_POOL_PRIORITY_CLASSES: [usize; 3] =
     [MIP_POOL_1_MIB_CLASS, MIP_POOL_2_MIB_CLASS, MIP_POOL_LARGE_CLASS];
-const MIP_POOL_MAX_SLOTS: usize = 5;
+const MIP_POOL_256_KIB_CLASS: usize = MIP_POOL_LARGE_CLASS - 4;
+const MIP_POOL_MAX_SLOTS: usize = 8;
 const MIP_MISS_CLASSES: usize = MIP_POOL_CLASSES + 6;
 
 struct ReserveBuffer {
@@ -472,11 +472,11 @@ impl MipBufferPool {
     }
 
     const fn slots(class: usize) -> usize {
-        // Trade two 512 KiB slots for one additional 1 MiB slot. The 2 MiB
-        // class keeps four slots and now fills at startup before smaller bins.
+        // Keep the four 512 KiB slots and the fifth 1 MiB slot independently.
         match class {
-            MIP_POOL_512_KIB_CLASS | MIP_POOL_LARGE_CLASS => 2,
+            MIP_POOL_LARGE_CLASS => 2,
             MIP_POOL_1_MIB_CLASS => 5,
+            MIP_POOL_256_KIB_CLASS => 8,
             _ => 4,
         }
     }
@@ -671,7 +671,7 @@ mod mip_buffer_pool_tests {
         start_read_reserve();
         let worker = MIP_RESERVE_WORKER.get().and_then(Option::as_ref).expect("reserve worker");
         // A non-startup class must still refill on demand.
-        let class = MIP_POOL_512_KIB_CLASS;
+        let class = MIP_POOL_1_MIB_CLASS - 1;
         let size = MipBufferPool::class_bytes(class);
         request_mip_reserve(worker, class);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
