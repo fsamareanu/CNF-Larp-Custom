@@ -672,6 +672,14 @@ static SITES_FULL: AtomicU64 = AtomicU64::new(0);
 /// Questions to Windows about memory (diagnostics).
 #[cfg(windows)]
 static QUERIES: AtomicU64 = AtomicU64::new(0);
+#[cfg(windows)]
+static CLZERO_QUERY_TIMING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+#[cfg(windows)]
+static CLZERO_QUERY_COUNT: AtomicU64 = AtomicU64::new(0);
+#[cfg(windows)]
+static CLZERO_QUERY_US: AtomicU64 = AtomicU64::new(0);
+#[cfg(windows)]
+static CLZERO_QUERY_MAX_US: AtomicU64 = AtomicU64::new(0);
 /// Bytes the zeroing loops zeroed (diagnostics).
 #[cfg(windows)]
 static ZEROED: AtomicU64 = AtomicU64::new(0);
@@ -1126,7 +1134,26 @@ fn writable_end(at: u64) -> Option<u64> {
     if let Ok(Some(end)) = remembered {
         return Some(end);
     }
-    let info = query(at)?;
+    let timing = *CLZERO_QUERY_TIMING.get_or_init(|| larp_core::switch::on("LARP_LOG_CLZERO_QUERIES"));
+    let started = timing.then(std::time::Instant::now);
+    let info = query(at);
+    if let Some(started) = started {
+        let elapsed_us = started.elapsed().as_micros() as u64;
+        let total_us = CLZERO_QUERY_US.fetch_add(elapsed_us, Relaxed) + elapsed_us;
+        CLZERO_QUERY_MAX_US.fetch_max(elapsed_us, Relaxed);
+        let count = CLZERO_QUERY_COUNT.fetch_add(1, Relaxed) + 1;
+        if elapsed_us >= 1_000 {
+            // SAFETY: this API only returns the current OS thread ID.
+            let thread_id = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+            tracing::info!(thread_id, elapsed_us, region_bytes = info.as_ref().map_or(0, |m| m.RegionSize),
+                "slow CLZERO memory query");
+        }
+        if count == 1 || count.is_multiple_of(256) {
+            tracing::info!(count, total_us, max_us = CLZERO_QUERY_MAX_US.load(Relaxed),
+                "CLZERO memory query totals");
+        }
+    }
+    let info = info?;
     let protect = info.Protect & !(PAGE_NOCACHE | PAGE_WRITECOMBINE);
     if info.State != MEM_COMMIT || (protect != PAGE_READWRITE && protect != PAGE_EXECUTE_READWRITE)
     {

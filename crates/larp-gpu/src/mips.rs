@@ -427,12 +427,259 @@ struct Buffer {
     check: Option<Box<Check>>,
 }
 
-/// A transient buffer's bytes, freed with the last reference to them: the
+const MIP_POOL_BYTES: usize = 16 << 20;
+const MIP_POOL_MAX_BUFFER: usize = 2 << 20;
+const MIP_POOL_MIN_CLASS: usize = 4 << 10;
+const MIP_POOL_CLASSES: usize = (MIP_POOL_MAX_BUFFER / MIP_POOL_MIN_CLASS).ilog2() as usize + 1;
+const MIP_POOL_PER_CLASS: usize = 4;
+const MIP_MISS_CLASSES: usize = MIP_POOL_CLASSES + 6;
+
+struct ReserveBuffer {
+    bytes: Box<[u8]>,
+    ready: bool,
+}
+
+struct MipBufferPool {
+    // Includes the worker's one in-flight buffer.
+    bytes: usize,
+    bins: [[Option<ReserveBuffer>; MIP_POOL_PER_CLASS]; MIP_POOL_CLASSES],
+}
+
+impl MipBufferPool {
+    const fn new() -> Self {
+        Self { bytes: 0, bins: [const { [const { None }; MIP_POOL_PER_CLASS] }; MIP_POOL_CLASSES] }
+    }
+
+    fn class(len: usize) -> usize {
+        let pages = len.saturating_sub(1) / MIP_POOL_MIN_CLASS;
+        (usize::BITS - pages.leading_zeros()) as usize
+    }
+
+    fn class_bytes(class: usize) -> usize {
+        MIP_POOL_MIN_CLASS << class
+    }
+
+    fn take_ready(&mut self, class: usize) -> Option<Box<[u8]>> {
+        let slot = self.bins[class].iter_mut().find(|slot| slot.as_ref().is_some_and(|b| b.ready))?;
+        let buffer = slot.take()?.bytes;
+        self.bytes -= buffer.len();
+        Some(buffer)
+    }
+
+    // Reserve the bytes while the worker prepares them with the pool unlocked.
+    fn claim(&mut self, class: usize) -> Option<PrepareMip> {
+        let bin = &mut self.bins[class];
+        if let Some(slot) = bin.iter_mut().find(|slot| slot.as_ref().is_some_and(|b| !b.ready)) {
+            return slot.take().map(|b| PrepareMip::Clear(b.bytes));
+        }
+        let size = Self::class_bytes(class);
+        if self.bytes + size > MIP_POOL_BYTES || bin.iter().all(Option::is_some) {
+            return None;
+        }
+        self.bytes += size;
+        Some(PrepareMip::Allocate(size))
+    }
+
+    // Return a rejected box to the caller so it is freed with the lock released.
+    fn put(&mut self, class: usize, buffer: ReserveBuffer) -> Option<ReserveBuffer> {
+        let size = buffer.bytes.len();
+        if size != Self::class_bytes(class) || self.bytes + size > MIP_POOL_BYTES {
+            return Some(buffer);
+        }
+        let Some(slot) = self.bins[class].iter_mut().find(|slot| slot.is_none()) else {
+            return Some(buffer);
+        };
+        *slot = Some(buffer);
+        self.bytes += size;
+        None
+    }
+
+    fn publish(&mut self, class: usize, bytes: Box<[u8]>) -> Option<ReserveBuffer> {
+        self.bytes -= bytes.len();
+        self.put(class, ReserveBuffer { bytes, ready: true })
+    }
+}
+
+enum PrepareMip {
+    Allocate(usize),
+    Clear(Box<[u8]>),
+}
+
+impl PrepareMip {
+    fn zero(self) -> Box<[u8]> {
+        let mut bytes = match self {
+            Self::Allocate(size) => vec![0; size].into_boxed_slice(),
+            Self::Clear(bytes) => bytes,
+        };
+        // Touch the pages here even when the allocator supplied demand-zero pages.
+        std::hint::black_box(bytes.as_mut()).fill(0);
+        bytes
+    }
+}
+
+static MIP_BUFFER_POOL: Mutex<MipBufferPool> = Mutex::new(MipBufferPool::new());
+static MIP_RESERVE_WORKER: std::sync::OnceLock<Option<std::thread::Thread>> = std::sync::OnceLock::new();
+static MIP_RESERVE_PENDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub(crate) fn start_read_reserve() {
+    MIP_RESERVE_WORKER.get_or_init(|| {
+        match std::thread::Builder::new().name("larp-mip-reserve".into()).spawn(refill_read_reserve) {
+            Ok(worker) => Some(worker.thread().clone()),
+            Err(error) => {
+                tracing::warn!(%error, "could not start the mip read reserve worker");
+                None
+            }
+        }
+    });
+}
+
+fn request_mip_reserve(worker: &std::thread::Thread, class: usize) {
+    if MIP_RESERVE_PENDING.fetch_or(1 << class, std::sync::atomic::Ordering::Release) == 0 {
+        worker.unpark();
+    }
+}
+
+fn refill_read_reserve() {
+    loop {
+        let pending = MIP_RESERVE_PENDING.swap(0, std::sync::atomic::Ordering::Acquire);
+        if pending == 0 {
+            std::thread::park();
+            continue;
+        }
+        for class in 0..MIP_POOL_CLASSES {
+            if pending & (1 << class) == 0 {
+                continue;
+            }
+            for _ in 0..MIP_POOL_PER_CLASS {
+                let work = MIP_BUFFER_POOL.lock().unwrap_or_else(|e| e.into_inner()).claim(class);
+                let Some(work) = work else { break };
+                let bytes = work.zero();
+                let rejected = MIP_BUFFER_POOL.lock().unwrap_or_else(|e| e.into_inner()).publish(class, bytes);
+                drop(rejected);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum MipReserveResult {
+    Ready,
+    Empty,
+    Contended,
+    Oversized,
+    Unavailable,
+}
+
+static MIP_RESERVE_LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static MIP_RESERVE_STATS: [[AtomicU64; 8]; MIP_MISS_CLASSES] =
+    [const { [const { AtomicU64::new(0) }; 8] }; MIP_MISS_CLASSES];
+
+fn mip_reserve_logging() -> bool {
+    *MIP_RESERVE_LOG.get_or_init(|| larp_core::switch::on("LARP_MIP_RESERVE_LOGGING_ENABLE"))
+}
+
+fn record_mip_request(class: usize, len: usize, result: MipReserveResult, elapsed_us: u64) {
+    let stats = &MIP_RESERVE_STATS[class.min(MIP_MISS_CLASSES - 1)];
+    stats[result as usize].fetch_add(1, Relaxed);
+    if !matches!(result, MipReserveResult::Ready) {
+        stats[5].fetch_add(len as u64, Relaxed);
+        stats[6].fetch_add(elapsed_us, Relaxed);
+        stats[7].fetch_max(elapsed_us, Relaxed);
+    }
+}
+
+fn log_mip_reserve() {
+    for (class, stats) in MIP_RESERVE_STATS.iter().enumerate() {
+        let [hits, empty, contended, oversized, unavailable, miss_bytes, miss_us, max_us] =
+            stats.each_ref().map(|value| value.swap(0, Relaxed));
+        if hits + empty + contended + oversized + unavailable == 0 {
+            continue;
+        }
+        tracing::info!(
+            class_upper_bytes = (class + 1 < MIP_MISS_CLASSES).then(|| MipBufferPool::class_bytes(class)),
+            hits, empty, contended, oversized, unavailable, miss_bytes, miss_us, max_us,
+            "mip read reserve by requested size"
+        );
+    }
+}
+
+#[cfg(test)]
+mod mip_buffer_pool_tests {
+    use super::*;
+
+    #[test]
+    fn distinguishes_size_classes_without_overflow() {
+        assert_eq!(MipBufferPool::class(4096), 0);
+        assert_eq!(MipBufferPool::class(4097), 1);
+        assert_eq!(MipBufferPool::class(MIP_POOL_MAX_BUFFER), MIP_POOL_CLASSES - 1);
+        assert_eq!(MipBufferPool::class(MIP_POOL_MAX_BUFFER + 1), MIP_POOL_CLASSES);
+        assert!(MipBufferPool::class(usize::MAX) >= MIP_MISS_CLASSES);
+    }
+
+    #[test]
+    fn a_dirty_buffer_is_available_only_after_the_worker_clears_it() {
+        let mut pool = MipBufferPool::new();
+        let bytes = vec![0xA5; MIP_POOL_MIN_CLASS].into_boxed_slice();
+        let ptr = bytes.as_ptr();
+        assert!(pool.put(0, ReserveBuffer { bytes, ready: false }).is_none());
+        assert!(pool.take_ready(0).is_none());
+        let work = pool.claim(0).unwrap();
+        assert_eq!(pool.bytes, MIP_POOL_MIN_CLASS);
+        assert!(pool.take_ready(0).is_none());
+        assert!(pool.publish(0, work.zero()).is_none());
+        let bytes = pool.take_ready(0).unwrap();
+        assert_eq!(bytes.as_ptr(), ptr);
+        assert!(bytes.iter().all(|&byte| byte == 0));
+        assert_eq!(pool.bytes, 0);
+    }
+
+    #[test]
+    fn reserve_worker_replenishes_a_requested_class() {
+        start_read_reserve();
+        let worker = MIP_RESERVE_WORKER.get().and_then(Option::as_ref).expect("reserve worker");
+        let class = MIP_POOL_CLASSES - 2;
+        let size = MipBufferPool::class_bytes(class);
+        request_mip_reserve(worker, class);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let bytes = loop {
+            if let Some(bytes) = MIP_BUFFER_POOL.lock().unwrap().take_ready(class) {
+                break bytes;
+            }
+            assert!(std::time::Instant::now() < deadline, "mip reserve never became ready");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert_eq!(bytes.len(), size);
+        assert!(bytes.iter().all(|&byte| byte == 0));
+    }
+
+    #[test]
+    fn budget_includes_worker_allocation_and_rejects_excess_returns() {
+        let mut pool = MipBufferPool::new();
+        let class = MIP_POOL_CLASSES - 1;
+        for _ in 0..MIP_POOL_PER_CLASS {
+            let work = pool.claim(class).unwrap();
+            assert!(pool.publish(class, work.zero()).is_none());
+        }
+        assert!(pool.claim(class).is_none());
+        for class in 0..class {
+            for _ in 0..MIP_POOL_PER_CLASS {
+                let work = pool.claim(class).unwrap();
+                assert!(pool.publish(class, work.zero()).is_none());
+            }
+        }
+        assert_eq!(pool.bytes, MIP_POOL_BYTES - 4 * MIP_POOL_MIN_CLASS);
+        assert!(pool.claim(class).is_none());
+        assert!(pool.put(0, ReserveBuffer { bytes: vec![0; MIP_POOL_MIN_CLASS].into_boxed_slice(), ready: false }).is_some());
+    }
+}
+
+/// A transient buffer's bytes, released with the last reference to them: the
 /// map's, and one per storage request that names memory in them, from the
 /// request's enqueue to its end ([`Hold`]).
 struct Memory {
     at: *mut u8,
     len: usize,
+    allocation_len: usize,
 }
 
 // SAFETY: plain heap memory, written by the storage workers through their
@@ -443,9 +690,33 @@ unsafe impl Sync for Memory {}
 
 impl Memory {
     /// `len` zeroed bytes.
-    fn zeroed(len: usize) -> Arc<Memory> {
-        let at = Box::into_raw(vec![0u8; len].into_boxed_slice()).cast::<u8>();
-        Arc::new(Memory { at, len })
+    fn zeroed(len: usize, detail: bool, summary: bool) -> (Arc<Memory>, Option<std::time::Duration>, MipReserveResult) {
+        let timer = (detail || summary).then(std::time::Instant::now);
+        let class = MipBufferPool::class(len);
+        let (cached, status) = if class >= MIP_POOL_CLASSES {
+            (None, MipReserveResult::Oversized)
+        } else if let Some(worker) = MIP_RESERVE_WORKER.get().and_then(Option::as_ref) {
+            let found = match MIP_BUFFER_POOL.try_lock() {
+                Ok(mut pool) => {
+                    let buffer = pool.take_ready(class);
+                    let status = if buffer.is_some() { MipReserveResult::Ready } else { MipReserveResult::Empty };
+                    (buffer, status)
+                }
+                Err(_) => (None, MipReserveResult::Contended),
+            };
+            request_mip_reserve(worker, class);
+            found
+        } else {
+            (None, MipReserveResult::Unavailable)
+        };
+        let buffer = cached.unwrap_or_else(|| vec![0u8; len].into_boxed_slice());
+        let allocation_len = buffer.len();
+        let at = Box::into_raw(buffer).cast::<u8>();
+        let elapsed = timer.map(|start| start.elapsed());
+        if summary {
+            record_mip_request(class, len, status, elapsed.unwrap_or_default().as_micros() as u64);
+        }
+        (Arc::new(Memory { at, len, allocation_len }), elapsed.filter(|_| detail), status)
     }
 
     /// The bytes, to read.
@@ -461,8 +732,21 @@ impl Memory {
 
 impl Drop for Memory {
     fn drop(&mut self) {
-        // SAFETY: the box `zeroed` made, freed only here.
-        drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.at, self.len)) });
+        // SAFETY: the box came from zeroed and the last Arc is being dropped.
+        let bytes = unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.at, self.allocation_len)) };
+        let class = MipBufferPool::class(self.allocation_len);
+        if class < MIP_POOL_CLASSES
+            && self.allocation_len == MipBufferPool::class_bytes(class)
+            && let Some(worker) = MIP_RESERVE_WORKER.get().and_then(Option::as_ref)
+            && let Ok(mut pool) = MIP_BUFFER_POOL.try_lock()
+        {
+            let rejected = pool.put(class, ReserveBuffer { bytes, ready: false });
+            drop(pool);
+            if rejected.is_none() {
+                request_mip_reserve(worker, class);
+            }
+            drop(rejected);
+        }
     }
 }
 
@@ -728,10 +1012,14 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
     }
     add(READS, 1);
     add(READ_BYTES, len);
+    // Temporary playtest telemetry. Cache the opt-in and emit after releasing MIPS.
+    static LOG_ALLOC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let log_alloc = *LOG_ALLOC.get_or_init(|| larp_core::switch::on("LARP_MIP_ALLOC_LOGGING_ENABLE"));
     // The buffer is private until registered below. Allocate and touch its
     // pages before taking the mutex that the storage workers also need.
-    let memory = Memory::zeroed(len as usize);
+    let (memory, elapsed, reserve) = Memory::zeroed(len as usize, log_alloc, mip_reserve_logging());
     let at = memory.at;
+    let mut texture = None;
     with_mips(|m| {
         let mut check = None;
         let change = match mip_record(m, handle) {
@@ -740,6 +1028,9 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
                 None
             }
             Ok(r) => {
+                if log_alloc {
+                    texture = Some((r.range.content, r.range.texinfo, r.range.class));
+                }
                 if offset.saturating_add(len) > r.range.size {
                     let size = r.range.size;
                     premise(PLACE, || {
@@ -788,8 +1079,25 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
             Buffer { handle, change, offset, memory, landed: BTreeMap::new(), covered: 0, failed: false, check },
         );
         BUFFERS.fetch_add(1, Relaxed);
-        at
-    })
+    });
+    if let Some(elapsed) = elapsed {
+        let (content, texinfo, class) = texture.unwrap_or((None, 0, 0));
+        tracing::info!(
+            texture_path_hash = ?content.map(|id| id.path),
+            texture_index = ?content.map(|id| id.index),
+            texinfo = format_args!("{texinfo:#x}"),
+            texture_class = format_args!("{class:#x}"),
+            handle = format_args!("{handle:#x}"),
+            offset_bytes = offset,
+            requested_bytes = len,
+            reused = matches!(reserve, MipReserveResult::Ready),
+            ?reserve,
+            alloc_and_zero_us = elapsed.as_micros() as u64,
+            thread = ?std::thread::current().id(),
+            "mip read buffer allocation"
+        );
+    }
+    at
 }
 
 /// Every read of the handle's open change has been asked for
@@ -2765,6 +3073,9 @@ pub(crate) fn remade(n: u64) {
 /// premises found wrong since the start, when one of the counts moved since
 /// the line last said them.
 pub(crate) fn line(frames: f64) {
+    if mip_reserve_logging() {
+        log_mip_reserve();
+    }
     #[cfg(feature = "diagnostics")]
     {
         let c: [f64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed) as f64 / frames);

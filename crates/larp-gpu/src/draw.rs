@@ -1851,7 +1851,9 @@ impl<'a> HeapPass<'a> {
         if claimed.fetch_max(stamp, Ordering::AcqRel) >= stamp {
             return None;
         }
-        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = crate::pacing_diag::measure(crate::pacing_diag::Phase::HeapLock, || {
+            lock.lock().unwrap_or_else(|e| e.into_inner())
+        });
         // A strictly newer frame may have claimed and finished while we waited
         // for `lock`; skip the obsolete earlier frame rather than running it
         // after a newer pass.
@@ -4073,6 +4075,7 @@ impl State {
     /// copy. A list refreshes them where it first runs such a shader;
     /// title writes recorded later in the same list are not seen.
     fn heap_buffers(&mut self, list: &HostList) -> Option<u64> {
+        use crate::pacing_diag::{self as pace, Phase};
         let _zone = larp_tracy::zone_fine!("draw: heap buffer views pass");
         let id = list.id();
         if Self::fast_heap_tables()
@@ -4128,7 +4131,8 @@ impl State {
         // copies of its memory changed (`descriptor::stage::changes_in`).
         // At a heap's first pass, and after more releases or changes than
         // their logs keep, it looks at all of them.
-        let mut kept = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut kept = pace::measure(Phase::HeapPicksLock, || HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner()));
+        let selection_started = pace::start();
         let picks = kept
             .get_or_insert_with(Default::default)
             .entry(std::ptr::from_ref(host) as usize)
@@ -4204,6 +4208,8 @@ impl State {
         for (count, n) in HEAP_PASS_WHY.iter().zip(why) {
             count.fetch_add(n, Ordering::Relaxed);
         }
+        pace::finish(Phase::HeapSelect, selection_started);
+        let mirror_started = pace::start();
         // Whether the device was there before the pass: a view that removes
         // it is named below.
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -4292,6 +4298,8 @@ impl State {
             }
             picks.update(index, now);
         }
+        pace::finish(Phase::HeapMirror, mirror_started);
+        let refresh_started = pace::start();
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let views = picks.views;
         let spans = picks.published_spans();
@@ -4310,6 +4318,7 @@ impl State {
             }
             shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
         }
+        pace::finish(Phase::HeapRefresh, refresh_started);
         pass.finish();
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
         HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);

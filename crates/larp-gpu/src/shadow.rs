@@ -2197,29 +2197,32 @@ impl Shadow {
     /// placed in a heap shared with other such copies, in a range never
     /// placed before (`crate::ownedslab`), so it is still zeroed.
     fn owned_copy(start: u64, len: u64, window: bool) -> Option<Shadow> {
+        use crate::pacing_diag::{self as pace, Phase};
         let size = len.next_multiple_of(1 << 16);
-        let pooled = if window { None } else { crate::poolheap::buffer(start as usize, size) }.and_then(|(heap, offset)| {
-            let buffer = host()?.owned_title_buffer(size, Some((&heap, offset))).filter(|buffer| crate::poolheap::hold(buffer, &heap));
-            if buffer.is_none() {
-                crate::poolheap::refused();
-            }
-            buffer
-        });
+        let pooled = if window { None } else { pace::measure(Phase::OwnedAlias, || {
+            crate::poolheap::buffer(start as usize, size).and_then(|(heap, offset)| {
+                let buffer = host()?.owned_title_buffer(size, Some((&heap, offset))).filter(|buffer| crate::poolheap::hold(buffer, &heap));
+                if buffer.is_none() {
+                    crate::poolheap::refused();
+                }
+                buffer
+            })
+        }) };
         // Else placed with other copies (`crate::ownedslab`), zeroed as a
         // committed buffer is.
         let mut slab = None;
-        let pooled = pooled.or_else(|| {
+        let pooled = pooled.or_else(|| pace::measure(Phase::OwnedSlab, || {
             let (heap, offset, placed) = crate::ownedslab::place(size)?;
             let buffer = host()?
                 .owned_title_buffer(size, Some((&heap, offset)))
                 .filter(|buffer| crate::poolheap::hold(buffer, &heap))?;
             slab = Some(placed);
             Some(buffer)
-        });
+        }));
         let buffer = match pooled {
             Some(buffer) => buffer,
             None => crate::copyheaps::buffer(size, |heap, offset| host()?.owned_title_buffer(size, Some((heap, offset))))
-                .or_else(|| host()?.owned_title_buffer(size, None))?,
+                .or_else(|| pace::measure(Phase::OwnedCommitted, || host()?.owned_title_buffer(size, None)))?,
         };
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}, the GPU's"));
         // SAFETY: a live buffer.
@@ -4178,17 +4181,19 @@ fn uploaded_buffer(
     zeroed: bool,
     committed: impl FnOnce() -> Option<ID3D12Resource>,
 ) -> Option<ID3D12Resource> {
+    use crate::pacing_diag::{self as pace, Phase};
+    let committed = || pace::measure(Phase::UploadedCommitted, committed);
     if zeroed {
         return committed();
     }
-    let placed = crate::heaps::buffer(
+    let placed = pace::measure(Phase::UploadedPlaced, || crate::heaps::buffer(
         device,
         crate::heaps::Kind::Card,
         crate::hostmem::Pool::Copies,
         size,
         windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
         windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-    );
+    ));
     match placed {
         Some(buffer) => {
             // As `Host::uav_buffer` notes the committed ones.

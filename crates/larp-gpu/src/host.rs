@@ -2558,6 +2558,7 @@ pub(crate) fn host() -> Option<&'static Host> {
             require_shader_caps(&host.device);
             require_ray_queries(&host.device);
             note_native_16bit(&host.device);
+            crate::mips::start_read_reserve();
             Some(host)
         }
         Err(e) => {
@@ -7486,6 +7487,7 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     LATE_STATS[12].fetch_add(us, Ordering::Relaxed);
     LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
     SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
+    crate::pacing_diag::measured_us(crate::pacing_diag::Phase::CardWait, us);
 }
 
 /// What the thread that lands flights fetches card copies' pieces with
@@ -11055,7 +11057,9 @@ impl Host {
     pub(crate) fn present_swap_chain(&self, swap_chain: &IDXGISwapChain3) -> windows::core::HRESULT {
         with_graphics_lock_for(&self.graphics_queue_lock, crate::queues::GRAPHICS, || {
             // SAFETY: valid swap chain created on `self.queues[GRAPHICS]`.
-            unsafe { swap_chain.Present(0, present_flags()) }
+            crate::pacing_diag::measure(crate::pacing_diag::Phase::Present, || unsafe {
+                swap_chain.Present(0, present_flags())
+            })
         })
     }
 
@@ -11204,7 +11208,9 @@ impl Host {
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Begin);
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
-        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let mut submitted = crate::pacing_diag::measure(crate::pacing_diag::Phase::SubmitLock, || {
+            self.submitted.lock().unwrap_or_else(|e| e.into_inner())
+        });
         #[cfg(feature = "diagnostics")]
         let locked = std::time::Instant::now();
         crate::submitzones::to(crate::submitzones::Place::Plan);
@@ -11665,7 +11671,9 @@ impl Host {
                     writes.push((at, what, bytes, mark));
                 }
             }
-            SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
+            let prepare_us = (prepared - started).saturating_sub(settled).as_micros() as u64;
+            SUBMISSION_US[0].fetch_add(prepare_us, Ordering::Relaxed);
+            crate::pacing_diag::measured_us(crate::pacing_diag::Phase::Preparing, prepare_us);
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
             crate::copystat::submission_ends(lock, before);
@@ -11807,8 +11815,12 @@ impl Host {
         crate::cardzones::layers_unread();
         FINISHED.store(this_submission, Ordering::SeqCst);
         let gpu = prepared.elapsed();
-        SUBMISSION_US[0].fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
-        SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
+        let prepare_us = (prepared - started).as_micros() as u64;
+        let wait_us = gpu.as_micros() as u64;
+        SUBMISSION_US[0].fetch_add(prepare_us, Ordering::Relaxed);
+        SUBMISSION_US[1].fetch_add(wait_us, Ordering::Relaxed);
+        crate::pacing_diag::measured_us(crate::pacing_diag::Phase::Preparing, prepare_us);
+        crate::pacing_diag::measured_us(crate::pacing_diag::Phase::CardWait, wait_us);
         #[cfg(feature = "diagnostics")]
         crate::copystat::card_waited(gpu.as_micros() as u64, || {
             let pipelines: std::collections::BTreeSet<String> = runs
@@ -15309,9 +15321,11 @@ impl Meter {
     /// Counts a frame at `now`, also allowing the meter's interval boundaries
     /// to be tested without depending on how long the test machine takes.
     fn frame_at(&mut self, hwnd: HWND, now: std::time::Instant) {
-        if let Some(before) = self.presented.replace(now) {
-            self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
+        let interval = self.presented.replace(now).map(|before| now - before);
+        if let Some(interval) = interval {
+            self.intervals.push(interval.as_micros().min(u128::from(u32::MAX)) as u32);
         }
+        crate::pacing_diag::frame(interval);
         #[cfg(feature = "diagnostics")]
         tracing::trace!(target: "larp_gpu::frame", token = crate::frame::current(), "present: counted");
         #[cfg(feature = "diagnostics")]

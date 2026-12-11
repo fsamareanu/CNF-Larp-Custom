@@ -1075,13 +1075,10 @@ impl Queue {
 /// queue with the cut in the same lock section. `may` decides under the
 /// lock whether to cut at all (`None` if not).
 ///
-/// `QUEUE` protects the queue only: memory to be made (a new arena, or a
-/// buffer of its own over [`OWN_UPLOAD`]) is made with the lock let go
-/// ([`make_upload`]), so that the drains are not held up by a creation;
-/// then the lock is taken again, `may` decided again, and the cut made
-/// with the new memory, which replaces the arena only if it still lacks
-/// room (another cut may have made one meanwhile; the spare is let go after
-/// the lock).
+/// Arena misses share a separate refill lock. After taking it, retry the
+/// cut in case another caller installed an arena while we waited. The
+/// driver call runs without `QUEUE` held, so drains and cuts that fit
+/// can still proceed. Dedicated uploads do not take the refill lock.
 fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut Queue, Cut) -> R) -> Option<R> {
     let want = {
         let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1094,15 +1091,32 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
             Err(want) => want,
         }
     };
+    let refill = if matches!(want, Want::Arena) {
+        let refill = ARENA_REFILL.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let q = g.get_or_insert_with(Queue::default);
+        if !may(q) {
+            return None;
+        }
+        if let Ok((cut, _)) = q.cut(len, None) {
+            drop(refill);
+            return Some(then(q, cut));
+        }
+        Some(refill)
+    } else {
+        None
+    };
     let made = make_upload(want)?;
     let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let q = g.get_or_insert_with(Queue::default);
     if !may(q) {
         drop(g);
+        drop(refill);
         drop(made);
         return None;
     }
     let (cut, spare) = q.cut(len, Some(made)).ok()?;
+    drop(refill);
     let r = then(q, cut);
     drop(g);
     drop(spare);
@@ -1110,6 +1124,8 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
 }
 
 static QUEUE: Mutex<Option<Queue>> = Mutex::new(None);
+// Only arena misses take this, and never while already holding QUEUE.
+static ARENA_REFILL: Mutex<()> = Mutex::new(());
 
 fn with_queue<R>(f: impl FnOnce(&mut Queue) -> R) -> R {
     let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
