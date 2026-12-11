@@ -63,6 +63,10 @@ $env:LARP_OBJECT_DIRECT = '1'
 # Set to 0 for synchronous title-side preparation. LARP_GPU_TIMING=1 also disables this worker.
 $env:LARP_SUBMIT_AHEAD = '1'
 
+# Pipeline catalogs
+# Windows normally maps catalogs to reduce private commit. Uncomment to use the copying fallback.
+# $env:LARP_CATALOG_MMAP = '0'
+
 # NVIDIA DXCache working-set trim
 # Opt in on native Windows to trim mapped NVIDIA DXCache files after warm-up or after entering the world.
 # Matches paths under NVIDIA\DXCache. It leaves the on-disk cache intact.

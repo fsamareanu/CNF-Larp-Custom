@@ -661,6 +661,19 @@ struct SystemCommit {
     ceiling: u64,
 }
 
+/// Peak private commit and peak working set for the startup catalog log.
+fn peak_memory() -> Option<(u64, u64)> {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut counters = PROCESS_MEMORY_COUNTERS {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: the current process and a correctly sized output structure.
+    let filled = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) } != 0;
+    filled.then_some((counters.PeakPagefileUsage as u64, counters.PeakWorkingSetSize as u64))
+}
+
 /// One page file: its size now, the most Windows may grow it to, and the
 /// free space on its volume (all bytes).
 #[derive(Clone, Copy, Debug)]
@@ -1820,24 +1833,29 @@ fn listed() {
             }
             p
         }));
-        let without_shader = match read {
+        let (without_shader, catalog_bytes, catalog_mapped) = match read {
             Some(Ok(read)) => {
-                let n = read.without_shader;
+                let summary = (read.without_shader, read.catalog_bytes, read.catalog_mapped);
                 super::created::seed(read);
-                n
+                summary
             }
             Some(Err(e)) => {
                 tracing::warn!(error = %e, "pipelines: the listed creations could not be read");
-                0
+                (0, 0, false)
             }
-            None => 0,
+            None => (0, 0, false),
         };
+        let (peak_private, peak_working) = peak_memory().unwrap_or((0, 0));
         tracing::info!(
+            catalog_bytes,
+            catalog_mmap = catalog_mapped,
             listed = queued + without_shader,
             queued,
             quad_mask_variants = variants,
             without_a_stored_shader = without_shader,
             ms = began.elapsed().as_millis() as u64,
+            peak_private_mib = peak_private >> 20,
+            peak_working_mib = peak_working >> 20,
             "pipelines: those of the title's creations in earlier runs are queued"
         );
         LISTED_QUEUED.store(true, Ordering::Relaxed);
