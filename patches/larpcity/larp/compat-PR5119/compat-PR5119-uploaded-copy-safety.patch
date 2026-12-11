@@ -1,0 +1,382 @@
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index d9de876..e544bcc 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -580,6 +580,19 @@ pub(crate) struct CopyUp {
+     pub(crate) len: u64,
+ }
+ 
++/// The bytes of [`Host::zeros`].
++pub(crate) const ZEROS_LEN: u64 = 1 << 16;
++
++/// The copies from [`Host::zeros`] that fill `tail` bytes from offset `len`
++/// of a buffer with zeros: where in the buffer, and how many bytes, each
++/// [`ZEROS_LEN`] at most. None for no tail.
++pub(crate) fn zero_pieces(len: u64, tail: u64) -> impl Iterator<Item = (u64, u64)> {
++    (0..tail.div_ceil(ZEROS_LEN)).map(move |i| {
++        let done = i * ZEROS_LEN;
++        (len + done, (tail - done).min(ZEROS_LEN))
++    })
++}
++
+ /// Disjoint ranges `[from, to)` of one buffer by their start, those that
+ /// touch joined.
+ /// Borrowed equivalent of [`CopyUp`] so callers can submit without cloning
+@@ -933,6 +946,19 @@ mod oversized_generation_tests {
+ mod copy_runs_tests {
+     use super::*;
+ 
++    /// A tail's zeros come in pieces of the zeros' size at most, end to
++    /// end from the upload's end, all of the tail and nothing past it.
++    #[test]
++    fn zero_pieces_cover_the_tail_and_nothing_else() {
++        assert_eq!(zero_pieces(1024, 0).count(), 0);
++        assert_eq!(zero_pieces(1024, 64_512).collect::<Vec<_>>(), [(1024, 64_512)]);
++        assert_eq!(zero_pieces(0, ZEROS_LEN).collect::<Vec<_>>(), [(0, ZEROS_LEN)]);
++        assert_eq!(
++            zero_pieces(100, 2 * ZEROS_LEN + 7).collect::<Vec<_>>(),
++            [(100, ZEROS_LEN), (100 + ZEROS_LEN, ZEROS_LEN), (100 + 2 * ZEROS_LEN, 7)]
++        );
++    }
++
+     #[test]
+     fn repeated_copy_spans_keep_the_last_input_index() {
+         let mut batch = Vec::new();
+@@ -8412,14 +8438,20 @@ impl Host {
+                 });
+             }
+             for send in &up {
++                let class = if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken };
+                 copies.push(CopyRef {
+-                    class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
++                    class,
+                     to: &send.copy.buffer,
+                     from: &send.upload,
+                     offset: send.offset,
+                     at: 0,
+                     len: send.len,
+                 });
++                if send.tail != 0 && let Some(zeros) = self.zeros() {
++                    for (at, len) in zero_pieces(send.len, send.tail) {
++                        copies.push(CopyRef { class, to: &send.copy.buffer, from: zeros, offset: 0, at, len });
++                    }
++                }
+             }
+             if let Some((ref queued, ref buffer)) = heap {
+                 for q in queued {
+@@ -8523,17 +8555,24 @@ impl Host {
+         }
+         let (owned, up): (Vec<_>, Vec<_>) = owned.into_iter().partition(|send| send.copy.readback().is_some());
+         if !up.is_empty() {
+-            let copies: Vec<CopyUp> = up
+-                .iter()
+-                .map(|send| CopyUp {
+-                    class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
++            let mut copies: Vec<CopyUp> = Vec::with_capacity(up.len());
++            for send in &up {
++                let class = if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken };
++                copies.push(CopyUp {
++                    class,
+                     to: send.copy.buffer.clone(),
+                     from: send.upload.clone(),
+                     offset: send.offset,
+                     at: 0,
+                     len: send.len,
+-                })
+-                .collect();
++                });
++                if send.tail != 0 && let Some(zeros) = self.zeros() {
++                    for (at, len) in zero_pieces(send.len, send.tail) {
++                        let (to, from) = (send.copy.buffer.clone(), zeros.clone());
++                        copies.push(CopyUp { class, to, from, offset: 0, at, len });
++                    }
++                }
++            }
+             self.copy_send(number, &copies);
+             // Until this submission has finished (it is counted started),
+             // whose queue runs behind the copies: the copies they go into,
+@@ -18819,6 +18858,21 @@ impl Host {
+         }
+     }
+ 
++    /// [`ZEROS_LEN`] bytes of zeros in the card's memory, for copies to
++    /// take zeros from (`crate::shadow::OwnedSend::tail`): a committed
++    /// buffer as the system made it, which nothing writes. Made at the
++    /// first call, for the run; none if it could not be made then.
++    pub(crate) fn zeros(&self) -> Option<&'static ID3D12Resource> {
++        static ZEROS: OnceLock<Option<ID3D12Resource>> = OnceLock::new();
++        ZEROS
++            .get_or_init(|| {
++                let zeros = self.uav_buffer(Pool::Copies, ZEROS_LEN)?;
++                name(&zeros, || "zeros for copies' tails".to_owned());
++                Some(zeros)
++            })
++            .as_ref()
++    }
++
+     /// A device-local buffer shaders may write (unordered access) and indirect
+     /// execution may read, starting in the common state, counted in `pool`
+     /// (`crate::hostmem`).
+diff --git a/crates/larp-gpu/src/shadow.rs b/crates/larp-gpu/src/shadow.rs
+index c4cce86..4694021 100644
+--- a/crates/larp-gpu/src/shadow.rs
++++ b/crates/larp-gpu/src/shadow.rs
+@@ -150,6 +150,15 @@ pub(crate) struct Shadow {
+     /// Of such a copy, with `LARP_OBJECT_DIRECT`: in card memory the CPU
+     /// maps, written in place at closes ([`objdirect`]); `None` otherwise.
+     object_direct: Option<Box<objdirect::Direct>>,
++    /// Of such a copy: its buffer is a piece of a card heap
++    /// ([`uploaded_buffer`]), which was not made zeroed: it holds what a
++    /// former buffer left there until the object's bytes go up to it.
++    /// Committed, packed, owned-slab and direct-upload buffers start zeroed.
++    unzeroed: bool,
++    /// Of an `unzeroed` copy: zeros for its bytes past the object's (from
++    /// `len` to the buffer's 64 KiB) have gone out with an upload
++    /// ([`OwnedSend::tail`]), the first one.
++    tail_zeroed: AtomicBool,
+     /// Of a taken buffer's copy: a readback object (`crate::copyback`),
+     /// whose ranges the lists declare written are copied back into title
+     /// memory behind their submission.
+@@ -2177,6 +2186,8 @@ impl Shadow {
+             lines: None,
+             uploaded: None,
+             object_direct: None,
++            unzeroed: false,
++            tail_zeroed: AtomicBool::new(false),
+             readback: None,
+             held: Default::default(),
+             slab: None,
+@@ -2431,9 +2442,11 @@ impl Shadow {
+     /// recording threads make thousands of these copies (about 5,900, 1.1 s
+     /// of their time, in one measured run). A piece is not zeroed, which
+     /// this copy does not need: every byte of the object goes up to it
+-    /// ahead of the submission that first uses it ([`first_sends`]). What
+-    /// differs from a committed buffer is the copy's tail past the object
+-    /// to the next 64 KiB. A copy too large for a piece, or one the device
++    /// ahead of the submission that first uses it ([`first_sends`]), and
++    /// with them zeros for the copy's tail past the object to the next
++    /// 64 KiB ([`OwnedSend::tail`]): views reach into it (a typed view's
++    /// slack, a constant view's 256 bytes), and there a committed buffer
++    /// has zeros. A copy too large for a piece, or one the device
+     /// refuses to place, is committed and zeroed, as before, and so is one
+     /// asked for `zeroed`: the copy whose first upload cannot be made
+     /// ([`lookup`]), which nothing else would fill. If that committed buffer
+@@ -2456,8 +2469,8 @@ impl Shadow {
+             None
+         };
+         let mut slab = None;
+-        let (buffer, object_direct) = match direct {
+-            Some((buffer, map)) => (buffer, Some(Box::new(objdirect::Direct::new(map)))),
++        let (buffer, object_direct, made_zeroed) = match direct {
++            Some((buffer, map)) => (buffer, Some(Box::new(objdirect::Direct::new(map))), true),
+             None => {
+                 let committed = || host.uav_buffer(crate::hostmem::Pool::Copies, size);
+                 let packed = crate::copyheaps::buffer(size, |heap, offset| host.uav_buffer_from(heap, offset, size));
+@@ -2470,11 +2483,15 @@ impl Shadow {
+                     slab = Some(placed);
+                     Some(buffer)
+                 });
+-                let buffer = match buffer {
+-                    Some(buffer) => buffer,
+-                    None => uploaded_buffer(&host.device, size, zeroed, committed)?,
++                let (buffer, made_zeroed) = match buffer {
++                    Some(buffer) => (buffer, true),
++                    None => {
++                        // A reused piece needs a zero source only when a view can reach padding.
++                        let zeroed = zeroed || (size != len && host.zeros().is_none());
++                        uploaded_buffer(&host.device, size, zeroed, committed)?
++                    }
+                 };
+-                (buffer, None)
++                (buffer, None, made_zeroed)
+             }
+         };
+         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
+@@ -2486,6 +2503,7 @@ impl Shadow {
+         shadow.uploaded = Some(object);
+         shadow.slab = slab;
+         shadow.object_direct = object_direct;
++        shadow.unzeroed = !made_zeroed;
+         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
+         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
+         Some(shadow)
+@@ -4097,6 +4115,10 @@ pub(crate) struct OwnedSend {
+     pub(crate) upload: ID3D12Resource,
+     pub(crate) offset: u64,
+     pub(crate) len: u64,
++    /// Bytes of `copy` past `len` the caller fills with zeros in the same
++    /// submission (`Host::zeros`): the tail of a copy that was not made
++    /// zeroed, with its first upload. 0 otherwise.
++    pub(crate) tail: u64,
+     /// The upload arena it was cut from (`crate::staging::Piece`); none for
+     /// a buffer of its own, which the caller retires once it is on the queue.
+     arena: Option<usize>,
+@@ -4230,14 +4252,25 @@ fn no_upload(shadow: &Shadow) {
+     }
+ }
+ 
+-/// What stands for a placed copy whose first upload cannot be made
+-/// ([`lookup`]): the copy `zeroed` makes (a committed buffer, zeros), or
+-/// none when it makes none. The placed one is let go either way and is
+-/// never the answer: its piece holds a former buffer's bytes. It is let go
+-/// first, so that its piece is back in its heap before the committed
+-/// buffer is asked for (memory is short on this path).
+-fn in_place_of_unfilled<T>(placed: T, zeroed: impl FnOnce() -> Option<T>, let_go: impl FnOnce(T)) -> Option<T> {
+-    let_go(placed);
++/// What stands for an uploaded copy whose first upload cannot be made
++/// ([`lookup`]). A copy that is not `unzeroed` (a committed or a packed
++/// buffer: zeros) stands for itself, as it always did: nothing is let go
++/// and nothing is made. For an `unzeroed` one (a piece of a card heap) it
++/// is the copy `zeroed` makes (a committed buffer, zeros), or none when it
++/// makes none: the piece is let go either way and is never the answer, as
++/// it holds a former buffer's bytes. It is let go first, so that it is back
++/// in its heap before the committed buffer is asked for (memory is short on
++/// this path).
++fn in_place_of_unfilled<T>(
++    copy: T,
++    unzeroed: bool,
++    zeroed: impl FnOnce() -> Option<T>,
++    let_go: impl FnOnce(T),
++) -> Option<T> {
++    if !unzeroed {
++        return Some(copy);
++    }
++    let_go(copy);
+     zeroed()
+ }
+ 
+@@ -4245,16 +4278,17 @@ fn in_place_of_unfilled<T>(placed: T, zeroed: impl FnOnce() -> Option<T>, let_go
+ /// ([`Shadow::uploaded_copy`]): a piece of one of the layer's card heaps,
+ /// and `committed`'s when it has to be `zeroed` or no piece is to be had
+ /// (a copy past the largest piece, or a device that refuses to place it).
++/// With it, whether it was made zeroed: `committed`'s is, a piece is not.
+ fn uploaded_buffer(
+     device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+     size: u64,
+     zeroed: bool,
+     committed: impl FnOnce() -> Option<ID3D12Resource>,
+-) -> Option<ID3D12Resource> {
++) -> Option<(ID3D12Resource, bool)> {
+     use crate::pacing_diag::{self as pace, Phase};
+     let committed = || pace::measure(Phase::UploadedCommitted, committed);
+     if zeroed {
+-        return committed();
++        return committed().map(|buffer| (buffer, true));
+     }
+     let placed = pace::measure(Phase::UploadedPlaced, || crate::heaps::buffer(
+         device,
+@@ -4268,9 +4302,9 @@ fn uploaded_buffer(
+         Some(buffer) => {
+             // As `Host::uav_buffer` notes the committed ones.
+             crate::host::note_buffer("unordered access, placed", &buffer, size);
+-            Some(buffer)
++            Some((buffer, false))
+         }
+-        None => committed(),
++        None => committed().map(|buffer| (buffer, true)),
+     }
+ }
+ 
+@@ -4333,11 +4367,21 @@ fn owned_upload_held(
+             }
+         }
+     }
+-    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
++    // Once: under `OWNED_SENDS`, with the upload that is ahead of the
++    // copy's first use.
++    let first = shadow.unzeroed && !shadow.tail_zeroed.swap(true, Ordering::Relaxed);
++    let tail = if first { unfilled_tail(shadow.host_shape().0, len) } else { 0 };
++    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, tail, arena });
+     objdirect::queued(shadow);
+     OWNED_WAITING.store(true, Ordering::Release);
+ }
+ 
++/// The bytes of a buffer of `width` bytes that an upload of `len` bytes to
++/// its start leaves as they were.
++fn unfilled_tail(width: u64, len: u64) -> u64 {
++    width.saturating_sub(len)
++}
++
+ /// Whether uploads of taken buffers or buffer objects wait for a
+ /// submission ([`owned_sends`]).
+ pub(crate) fn owned_sends_waiting() -> bool {
+@@ -4996,14 +5040,17 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
+                             Some(made) => upload = Some(made),
+                             None => {
+                                 no_memory = true;
+-                                // Nothing will fill a buffer object's copy:
+-                                // a committed one, zeroed by the system as
+-                                // it always was, takes the placed one's
+-                                // place (not stored yet: no list has it).
+-                                // Without that one there is no copy: a
+-                                // placed copy is never stored unfilled.
++                                // Nothing will fill a buffer object's copy.
++                                // One made zeroed stays, as it always did.
++                                // One that is a piece of a card heap is
++                                // not zeros: a committed one takes its
++                                // place (not stored yet: no list has it),
++                                // and without that one there is no copy: a
++                                // piece is never stored unfilled.
+                                 if let Some(object) = copy.uploaded.clone() {
+-                                    copy = in_place_of_unfilled(copy, || Shadow::uploaded_copy(object, true).map(Arc::new), lost)?;
++                                    let unzeroed = copy.unzeroed;
++                                    let zeroed = || Shadow::uploaded_copy(object, true).map(Arc::new);
++                                    copy = in_place_of_unfilled(copy, unzeroed, zeroed, lost)?;
+                                 }
+                             }
+                         }
+@@ -5400,15 +5447,41 @@ mod tests {
+             made
+         };
+         let let_go = |copy: &'static str| did.borrow_mut().push(copy);
+-        let stored = in_place_of_unfilled("placed", || make(Some("zeroed")), let_go);
++        let stored = in_place_of_unfilled("placed", true, || make(Some("zeroed")), let_go);
+         assert_eq!(stored, Some("zeroed"));
+         assert_eq!(*did.borrow(), ["placed", "zeroed asked for"]);
+         did.borrow_mut().clear();
+-        let stored = in_place_of_unfilled("placed", || make(None), let_go);
++        let stored = in_place_of_unfilled("placed", true, || make(None), let_go);
+         assert_eq!(stored, None, "no committed buffer: no copy, not the placed one");
+         assert_eq!(*did.borrow(), ["placed", "zeroed asked for"]);
+     }
+ 
++    /// What an upload leaves of a copy: the tail past the object's bytes,
++    /// none where the object fills its buffer or (never made so) is longer.
++    #[test]
++    fn the_unfilled_tail_is_the_buffer_past_the_upload() {
++        assert_eq!(unfilled_tail(1 << 16, 1024), (1 << 16) - 1024);
++        assert_eq!(unfilled_tail(3 << 16, (2 << 16) + 1), (1 << 16) - 1);
++        assert_eq!(unfilled_tail(1 << 16, 1 << 16), 0);
++        assert_eq!(unfilled_tail(1 << 16, (1 << 16) + 1), 0);
++    }
++
++    /// A copy made zeroed (committed, or packed) with no first upload stays
++    /// the answer, as before the placed copies: it is not let go and no
++    /// second buffer is asked for, where memory is short already.
++    #[test]
++    fn an_unfilled_zeroed_copy_is_kept_and_nothing_else_is_made() {
++        let did = std::cell::RefCell::new(Vec::new());
++        let make = || {
++            did.borrow_mut().push("zeroed asked for");
++            None
++        };
++        let let_go = |copy: &'static str| did.borrow_mut().push(copy);
++        let stored = in_place_of_unfilled("committed", false, make, let_go);
++        assert_eq!(stored, Some("committed"));
++        assert!(did.borrow().is_empty(), "nothing let go, nothing made: {:?}", did.borrow());
++    }
++
+     /// What [`Shadow::uploaded_copy`] takes its buffer through: a copy that
+     /// fits a piece is placed and nothing is committed for it; only a copy
+     /// past the largest piece (32 MiB) falls to the committed buffer.
+@@ -5430,8 +5503,9 @@ mod tests {
+                 committed = true;
+                 None
+             });
+-            let buffer = buffer.expect("a placed copy");
++            let (buffer, made_zeroed) = buffer.expect("a placed copy");
+             assert!(!committed, "a copy of {size} bytes is placed, not committed");
++            assert!(!made_zeroed, "a piece is not made zeroed");
+             // SAFETY: a live buffer.
+             assert_eq!(unsafe { buffer.GetDesc() }.Width, size);
+             // The copy with no first upload: the committed, zeroed buffer,
