@@ -59,7 +59,6 @@ pub mod dof;
 pub mod mfg;
 pub mod skodar;
 pub mod slfg;
-pub mod rr;
 pub mod ffx;
 pub mod fsr;
 mod fsrfg;
