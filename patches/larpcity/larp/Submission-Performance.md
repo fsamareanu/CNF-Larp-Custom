@@ -22,6 +22,17 @@ git apply --index "$patches/standalone/CNF-Larp-Custom/descriptor-test-regions-a
 git apply --index "$patches/standalone/CNF-Larp-Custom/patch-history-guidance.patch"
 git apply --index "$patches/standalone/CNF-Larp-Custom/dlss-sr-preset-ngx-default.patch"
 git apply --index "$patches/standalone/CNF-Larp-Custom/windows-profile-sync.patch"
+git apply --index "$patches/larpcity/larp/PR3072-03ef5e8.patch"
+git apply --index "$patches/larpcity/larp/PR4969-3d7d7fa.patch"
+git apply --index "$patches/larpcity/larp/compat-PR5104/compat-PR5104-reap-offload.patch"
 ```
 
 `LARP_SUBMIT_AHEAD` defaults to off. Setting it to `1` opts into the FIFO worker when late submission is available. `LARP_GPU_TIMING=1` disables the worker. The remaining patches add no launcher switches.
+
+## Descriptor recording, mip reads, and allocator cleanup
+
+- [#3072](https://github.com/larpcity/larp/pull/3072) at `03ef5e8` skips unused descriptor slots and repeated lookups on the recording path.
+- [#4969](https://github.com/larpcity/larp/pull/4969) at `3d7d7fa` speeds up eligible title reads of unsent mips with AVX2. The existing fallback stays available.
+- [#5104](https://github.com/larpcity/larp/pull/5104) at `4142545` offloads finished leases and held resources to the existing reaper. The compatibility patch reconciles the existing release outside the pool lock and leaves FIFO submission and its fences intact. The original diff is kept for provenance.
+
+These changes add no launcher switches or shader-cache inputs. The reaper still uses the existing release setting, budget limit, and inline fallback.
