@@ -1,10 +1,11 @@
 # Coding and porting for CNF-Larp-Custom
 
-Use this guide together with the repository and upstream instructions. Pin the source and destination heads and check the working tree before changing code.
+Use this guide together with the repository and upstream instructions. Check the working tree and identify the destination head before changing code.
 
 ## Research before proposing a solution
 
 - Read the source PR, patch or commit and the associated discussions before proposing any solution. Check conversation comments, submitted reviews, inline review threads, referenced issues, linked PRs and follow-up commits. For a standalone patch, find the source discussion or record where you looked and what was unavailable.
+- Search for the latest source revision, successor PRs and merged equivalents every time you write or port a change. Confirm the behavior in the latest source before reusing an archive or compatibility patch. Record the exact revision you actually use so the resulting tree can be reproduced.
 - Match GitHub and `git.larpcity.xyz` records by title, revision and source diff. Apply guidance to the current head and the integrated tree. Recheck whether a requested change already landed or whether a later revision invalidated an earlier approval.
 - Identify the reproduction, profiled hotspot or broken invariant. Compare the current code, its callers and sibling paths. Look for upstream overlap before adding a new path or helper. Link the exact source and the review comments that informed the proposal.
 

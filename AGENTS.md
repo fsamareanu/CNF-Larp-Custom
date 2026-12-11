@@ -83,7 +83,7 @@ Keep work focused, verified, and lightweight. All AI agents (Claude Code, Codex,
 
 - Read and follow [docs/CODEX-Coding.md](docs/CODEX-Coding.md) every time you write or port code.
 - Whenever you learn a reusable practice, propose an update to `AGENTS.md` or `docs/CODEX-Coding.md`, as appropriate. Apply the update only after explicit manual approval.
-- Keep upstream patches byte-identical and pin the PR head or source commit. Apply clean inputs as their own commits.
+- Keep upstream patches byte-identical. Refresh source PRs and check upstream parity, then record the exact head or source commit used and apply clean inputs as their own commits.
 - Give each adaptation and local source change a standalone bridge patch that applies to its documented pre-patch tree. Store bridges for upstream patches in the matching `compat-*` directory and carry each bridge and its applied changes in its own commit. Keep the original archive separate where a bridge is required.
 - Use a descriptive commit subject and explain the behavior, compatibility constraints, and replay in the commit body. Link the upstream PRs, exact commits, or relevant issues when available.
 - Record the replay order and verify the final tree using the archived patches. Restructure unpublished local history when necessary and retain the old tip for recovery. Preserve published history, tags, and snapshots.
