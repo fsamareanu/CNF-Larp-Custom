@@ -74,3 +74,11 @@ Keep work focused, verified, and lightweight. All AI agents (Claude Code, Codex,
 
 ## 6. Instruction Files Stay Lean
 - `AGENTS.md` (and `CLAUDE.md`, which imports it) holds only invariants and one-line rules; agents load it whole on every task. Detail goes in one doc per activity under `docs/agents/` (`coding.md`, `reviewing.md`, `testing.md`; later e.g. `debugging.md`, `issues.md`), read only for that activity. A new rule adds one line here and its explanation in the activity's doc, not a new file.
+
+## Standalone patch history for larp-perf-main
+
+- Keep upstream patches byte-identical and pin the PR head or source commit. Apply clean inputs as their own commits.
+- Give each adaptation and local source change a standalone bridge patch that applies to its documented pre-patch tree. Store bridges for upstream patches in the matching `compat-*` directory and carry each bridge and its applied changes in its own commit. Keep the original archive separate where a bridge is required.
+- Use a descriptive commit subject and explain the behavior, compatibility constraints, and replay in the commit body. Link the upstream PRs, exact commits, or relevant issues when available.
+- Record the replay order and verify the final tree using the archived patches. Restructure unpublished local history when necessary and retain the old tip for recovery. Preserve published history, tags, and snapshots.
+- Give new launcher overrides a dedicated commented block. Explain defaults, accepted values, and interactions. Modify installed launchers only when authorized.

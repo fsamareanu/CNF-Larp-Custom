@@ -1,0 +1,23 @@
+# Submission and texture performance replay
+
+The source inputs below apply to the clean replay at `7635eb8db22783073ef96ad682f90cc3e28a20fa`, based on GitHub main `1670208acf3d7b094afb045a5df896767d4304bf`. Each active patch has one source commit. Compatibility patches apply directly and carry the complete adapted change. The upstream archives for #5706 and #3570 are the original diffs for comparison and provenance.
+
+| Active patch | Provenance |
+| --- | --- |
+| [#5119 uploaded-copy safety](compat-PR5119/compat-PR5119-uploaded-copy-safety.patch) | [GitHub #5119](https://github.com/larpcity/larp/pull/5119), follow-ups `45e79eaebee9fb026e15dbb4e22d90d857db4800` and `07547dd766e37ca8b8485a4295666829d5cfaf5d`. Preserves #5400's zeroed slabs and #5707's direct uploads. |
+| [#4258 detiling workers](PR4258-01b7029.patch) | [GitHub #4258](https://github.com/larpcity/larp/pull/4258), head `01b7029f9cd9a7b7302c595b7404639e88e56a3b`. Applies unchanged. |
+| [#5706 FIFO submission](compat-PR5706/compat-PR5706-submit-ahead.patch) | [GitHub #5706](https://github.com/larpcity/larp/pull/5706), head `b50dda3fb28672366a580b8dd23749a2475da043`. Preserves existing runtime-only registrations. |
+| [#3570 submission hot paths](compat-PR3570/compat-PR3570-submit-hotpaths.patch) | [GitHub #3570](https://github.com/larpcity/larp/pull/3570), head `0a2981fd17adf1dad43aba3348c6f72136eb40d0`. Retains mip trimming, registry publication, arena refill, and unmet-wait batching boundaries. |
+| [Descriptor test API repair](../../standalone/CNF-Larp-Custom/descriptor-test-regions-api.patch) | No production code changes. |
+
+Copy the patch files outside the checkout before replaying onto a base that does not include them. Set `$patches` to the copied `patches` directory and apply from the source root.
+
+```powershell
+git apply --index "$patches/larpcity/larp/compat-PR5119/compat-PR5119-uploaded-copy-safety.patch"
+git apply --3way --index "$patches/larpcity/larp/PR4258-01b7029.patch"
+git apply --index "$patches/larpcity/larp/compat-PR5706/compat-PR5706-submit-ahead.patch"
+git apply --index "$patches/larpcity/larp/compat-PR3570/compat-PR3570-submit-hotpaths.patch"
+git apply --index "$patches/standalone/CNF-Larp-Custom/descriptor-test-regions-api.patch"
+```
+
+`LARP_SUBMIT_AHEAD` defaults to off. Setting it to `1` opts into the FIFO worker when late submission is available. `LARP_GPU_TIMING=1` disables the worker. The remaining patches add no launcher switches.
