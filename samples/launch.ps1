@@ -63,6 +63,12 @@ $env:LARP_OBJECT_DIRECT = '1'
 # Set to 0 for synchronous title-side preparation. LARP_GPU_TIMING=1 also disables this worker.
 $env:LARP_SUBMIT_AHEAD = '1'
 
+# Non-sparse geometry memory
+# Smaller committed geometry slabs reduce slack. Default 256 MiB.
+# $env:LARP_GEOMETRY_SLAB_MB = '128'
+# Return fence-settled empty slabs to the driver and retain one spare. Default off.
+# $env:LARP_GEOMETRY_RECLAIM_EMPTY = '1'
+
 # Pipeline catalogs
 # Windows normally maps catalogs to reduce private commit. Uncomment to use the copying fallback.
 # $env:LARP_CATALOG_MMAP = '0'

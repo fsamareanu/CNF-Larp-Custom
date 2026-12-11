@@ -35,6 +35,10 @@ git apply --index "$patches/larpcity/larp/compat-PR3571/compat-PR3571-upload-hea
 git apply --index "$patches/larpcity/larp/compat-PR5510/compat-PR5510-shader-lowering.patch"
 git apply --index "$patches/larpcity/larp/compat-PR4991/compat-PR4991-resident-clzero.patch"
 git apply --index "$patches/larpcity/larp/compat-PR5708/compat-PR5708-driver-cache-quiet.patch"
+git apply --index "$patches/larpcity/larp/compat-PR2253/compat-PR2253-early-copy-queue.patch"
+git apply --index "$patches/larpcity/larp/compat-PR1945/compat-PR1945-mapped-catalogs.patch"
+git apply --index "$patches/larpcity/larp/PR4595-ccd0df8.patch"
+git apply --index "$patches/larpcity/larp/compat-PR4595/compat-PR4595-runtime-settings.patch"
 ```
 
 `LARP_SUBMIT_AHEAD` defaults to off. Setting it to `1` opts into the FIFO worker when late submission is available. `LARP_GPU_TIMING=1` disables the worker. The remaining patches add no launcher switches.
@@ -63,3 +67,7 @@ These changes add no launcher switches and leave translation and pipeline cache 
 - [#5510](https://git.larpcity.xyz/larpcity/larp/pulls/5510) enables shorter half narrowing and eligible NVIDIA wave32 mesh lowering by default. It preserves existing deferred mesh allocation for shaders whose counts are computed in the body. Hoisting uses bit 128 of `LARP_SHADER_OPT`. No launcher changes are needed. The two off switches are `LARP_F16_SHORT=0` and `LARP_MESH_GROUP=0`. Shader translation changes require the new cache identity.
 - [#4991](https://git.larpcity.xyz/larpcity/larp/pulls/4991) tries the resident writable-page query on a region-cache miss. It keeps #4396's region cache and the VirtualQuery fallback, and bounds reuse in a separate resident-run slot. Existing query timing continues to describe VirtualQuery calls.
 - [#5708](https://github.com/larpcity/larp/pull/5708) at `3a76393` adds the opt-in `LARP_DRIVER_CACHE_QUIET=1`. The compatibility patch preserves existing runtime-only registrations and uses the original NVIDIA DXCache path matching. The sample exposes the opt-in as a comment.
+
+- [#2253](https://github.com/larpcity/larp/pull/2253) at `d8a71f4` starts COPY uploads before textures. The port preserves direct-write epoch cuts, sparse tile ordering, graphics readbacks, batching, and FIFO submission. It adds no runtime switch.
+- [#1945](https://github.com/larpcity/larp/pull/1945) at `2fe0eca` maps clean Windows pipeline catalogs by default, with a copy fallback for torn records, mapping failures, or `LARP_CATALOG_MMAP=0`. The catalog format, warm-manifest behavior and shader identity are preserved.
+- [#4595](https://github.com/larpcity/larp/pull/4595) at `ccd0df8` applies unchanged. Its optional non-sparse geometry slab size and fence-settled empty-slab reclaim are documented separately. Both retain upstream defaults.
