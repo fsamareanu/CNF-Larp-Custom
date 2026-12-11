@@ -63,6 +63,11 @@ $env:LARP_OBJECT_DIRECT = '1'
 # Set to 0 for synchronous title-side preparation. LARP_GPU_TIMING=1 also disables this worker.
 $env:LARP_SUBMIT_AHEAD = '1'
 
+# NVIDIA DXCache working-set trim
+# Opt in on native Windows to trim mapped NVIDIA DXCache files after warm-up or after entering the world.
+# Matches paths under NVIDIA\DXCache. It leaves the on-disk cache intact.
+# $env:LARP_DRIVER_CACHE_QUIET = '1'
+
 $logs = Join-Path $here 'logs'
 New-Item -ItemType Directory -Force $env:LARP_CACHE_DIR, $env:LARP_DATA_DIR, $logs | Out-Null
 $log = Join-Path $logs 'play.log'

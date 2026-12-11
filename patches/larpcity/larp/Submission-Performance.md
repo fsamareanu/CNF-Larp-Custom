@@ -34,6 +34,7 @@ git apply --index "$patches/standalone/CNF-Larp-Custom/larpcity-source-host.patc
 git apply --index "$patches/larpcity/larp/compat-PR3571/compat-PR3571-upload-heaps.patch"
 git apply --index "$patches/larpcity/larp/compat-PR5510/compat-PR5510-shader-lowering.patch"
 git apply --index "$patches/larpcity/larp/compat-PR4991/compat-PR4991-resident-clzero.patch"
+git apply --index "$patches/larpcity/larp/compat-PR5708/compat-PR5708-driver-cache-quiet.patch"
 ```
 
 `LARP_SUBMIT_AHEAD` defaults to off. Setting it to `1` opts into the FIFO worker when late submission is available. `LARP_GPU_TIMING=1` disables the worker. The remaining patches add no launcher switches.
@@ -61,3 +62,4 @@ These changes add no launcher switches and leave translation and pipeline cache 
 - [#3571](https://git.larpcity.xyz/larpcity/larp/pulls/3571) retains extra empty system-memory heaps for up to a 60-second idle grace period, serializes slow-path creation by heap kind, and uses 16 MiB texture and piece staging arenas. Card heaps retain their immediate release behavior.
 - [#5510](https://git.larpcity.xyz/larpcity/larp/pulls/5510) enables shorter half narrowing and eligible NVIDIA wave32 mesh lowering by default. It preserves existing deferred mesh allocation for shaders whose counts are computed in the body. Hoisting uses bit 128 of `LARP_SHADER_OPT`. No launcher changes are needed. The two off switches are `LARP_F16_SHORT=0` and `LARP_MESH_GROUP=0`. Shader translation changes require the new cache identity.
 - [#4991](https://git.larpcity.xyz/larpcity/larp/pulls/4991) tries the resident writable-page query on a region-cache miss. It keeps #4396's region cache and the VirtualQuery fallback, and bounds reuse in a separate resident-run slot. Existing query timing continues to describe VirtualQuery calls.
+- [#5708](https://github.com/larpcity/larp/pull/5708) at `3a76393` adds the opt-in `LARP_DRIVER_CACHE_QUIET=1`. The compatibility patch preserves existing runtime-only registrations and uses the original NVIDIA DXCache path matching. The sample exposes the opt-in as a comment.

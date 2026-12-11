@@ -52,7 +52,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// runtime knobs, logging, stall and crash diagnostics, this switch itself
 /// and DLSS 5 Neural Rendering (a pass after the title's frame, on pipelines
 /// of its own, live-toggled).
-const RUNTIME_ONLY: [&str; 23] = [
+const RUNTIME_ONLY: [&str; 24] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -72,6 +72,7 @@ const RUNTIME_ONLY: [&str; 23] = [
     "LARP_STACKS",
     "LARP_STACKS_AT_KILL",
     "LARP_TITLE_WATCHDOG",
+    "LARP_DRIVER_CACHE_QUIET",
     "LARP_HEAP_DIRECT",
     "LARP_OBJECT_DIRECT",
     "LARP_DLSS_NR",

@@ -15,6 +15,7 @@
 //! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
+mod drivercache;
 mod submitzones;
 mod pacing_diag;
 mod indirect_timing;
