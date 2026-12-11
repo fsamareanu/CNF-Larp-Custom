@@ -1,5 +1,7 @@
 # DLSS 5 Neural Rendering (`DLSS-NR`)
 
+The [Windows Series X profile](windows-profile.md) includes the matching F10 settings and an example INI that enables the HDR bridge.
+
 Native, opt-in **DLSS 5 Neural Rendering** (NGX Feature `18`) in `larp`, disabled by default (`dlss_nr = off`) with zero startup or VRAM cost when off.
 
 ## How It Works

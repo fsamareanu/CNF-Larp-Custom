@@ -19,7 +19,9 @@ git apply --3way --index "$patches/larpcity/larp/PR4258-01b7029.patch"
 git apply --index "$patches/larpcity/larp/compat-PR5706/compat-PR5706-submit-ahead.patch"
 git apply --index "$patches/larpcity/larp/compat-PR3570/compat-PR3570-submit-hotpaths.patch"
 git apply --index "$patches/standalone/CNF-Larp-Custom/descriptor-test-regions-api.patch"
+git apply --index "$patches/standalone/CNF-Larp-Custom/patch-history-guidance.patch"
 git apply --index "$patches/standalone/CNF-Larp-Custom/dlss-sr-preset-ngx-default.patch"
+git apply --index "$patches/standalone/CNF-Larp-Custom/windows-profile-sync.patch"
 ```
 
 `LARP_SUBMIT_AHEAD` defaults to off. Setting it to `1` opts into the FIFO worker when late submission is available. `LARP_GPU_TIMING=1` disables the worker. The remaining patches add no launcher switches.

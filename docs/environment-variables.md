@@ -1,5 +1,7 @@
 # CLI Commands & Environment Variables Reference
 
+The [Windows Series X profile](windows-profile.md) lists which opt-ins its sample launcher enables. The defaults below describe the build before the profile applies them.
+
 ---
 
 ## 1. CLI Subcommands (`larp.exe`)
