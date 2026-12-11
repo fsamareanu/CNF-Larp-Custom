@@ -53,6 +53,7 @@ function Get-FrameMetrics([long[]]$Intervals) {
         fps_1_percent_low = [math]::Round($one, 3)
         fps_0_1_percent_low = [math]::Round($tenth, 3)
         percent_in_54_60 = [math]::Round(100.0 * $inBand / $sorted.Count, 3)
+        frames_at_least_40_ms = @($Intervals.Where({ $_ -ge 40000 })).Count
         frames_below_40 = $below40
         frames_below_30 = $below30
         p99_ms = $sorted[[math]::Ceiling($sorted.Count * 0.99) - 1] / 1000.0
@@ -93,6 +94,16 @@ function Test-WarmManifestLoaded([string]$Text) {
     $Text -match '(?m)^\S+\s+INFO\s+larp_gpu::pipeline::manifest: pipeline warm manifest: loaded,'
 }
 
+function Get-BenchmarkLaunchMismatches([string]$Text) {
+    $launch = [regex]::Match($Text, '(?m)^launch\s+[^\r\n]+').Value
+    foreach ($expected in @('LARP_FRAME_RATE=60', 'LARP_UPSCALER=dlss', 'LARP_UPSCALER_SCALE=performance',
+            'LARP_FRAME_GENERATION=off', 'LARP_DLSS_NR=0', 'LARP_HDR=0', 'LARP_DISPLAY_MODE=windowed')) {
+        if ($launch -notmatch ('(?<!\S)' + [regex]::Escape($expected) + '(?!\S)')) {
+            $expected
+        }
+    }
+}
+
 function Test-ReproducedStutter([object[]]$Frames) {
     $slow = @($Frames.Where({ $_.seconds_from_dlss -ge $StutterStartSeconds -and
         $_.seconds_from_dlss -lt $StutterCheckpointSeconds -and $_.interval_us -ge 40000 }))
@@ -107,8 +118,20 @@ if ($ValidateOnly) {
     }
     $steady[0] = 200000
     $bad = Get-FrameMetrics $steady
-    if ($bad.one_percent_target_met -or $bad.tenth_percent_target_met -or $bad.longest_ms -ne 200) {
+    if ($bad.one_percent_target_met -or $bad.tenth_percent_target_met -or
+        $bad.longest_ms -ne 200 -or $bad.frames_at_least_40_ms -ne 1) {
         throw 'The synthetic hitch was not scored correctly.'
+    }
+    $steady[0] = 40000
+    $steady[1] = 39999
+    if ((Get-FrameMetrics $steady).frames_at_least_40_ms -ne 1) {
+        throw 'The spike counter did not include the 40 ms boundary.'
+    }
+    $launch = 'launch    LARP_FRAME_RATE=60 LARP_UPSCALER=dlss LARP_UPSCALER_SCALE=performance LARP_FRAME_GENERATION=off LARP_DLSS_NR=0 LARP_HDR=0 LARP_DISPLAY_MODE=windowed'
+    if (@(Get-BenchmarkLaunchMismatches $launch).Count -ne 0 -or
+        @(Get-BenchmarkLaunchMismatches ($launch.Replace('RATE=60', 'RATE=600')))[0] -ne 'LARP_FRAME_RATE=60' -or
+        @(Get-BenchmarkLaunchMismatches ($launch.Replace('SCALE=performance', 'SCALE=0.40')))[0] -ne 'LARP_UPSCALER_SCALE=performance') {
+        throw 'The recorded benchmark profile was not checked correctly.'
     }
     $date = [DateTimeOffset]::Parse('2026-01-01T00:00:00Z', $Invariant)
     $probe = @('2026-01-01T00:00:02Z INFO base frame intervals us: 10000,20000' |
@@ -456,9 +479,12 @@ for ($run = 1; $run -le $Runs; $run++) {
         if ($text -notmatch 'input script: played on pad slot 0' -or $text -notmatch 'the title has its input') {
             throw 'The log did not confirm scripted input and input unlock.'
         }
-        if ($text -notmatch ('SHA-256\s+' + $buildHash) -or $text -notmatch 'LARP_FRAME_GENERATION=off' -or
-            $text -notmatch 'LARP_HDR=0' -or $text -notmatch 'LARP_DISPLAY_MODE=windowed') {
-            throw 'The log did not confirm the fixture executable and the FG-off, windowed SDR overrides.'
+        if ($text -notmatch ('SHA-256\s+' + $buildHash)) {
+            throw 'The log did not confirm the fixture executable hash.'
+        }
+        $profileMismatches = @(Get-BenchmarkLaunchMismatches $text)
+        if ($profileMismatches.Count) {
+            throw ('The launch log did not confirm: ' + ($profileMismatches -join ', '))
         }
         $frames = @(Get-FrameRows $text $world)
         $frames | Export-Csv (Join-Path $result 'frame-times.csv') -NoTypeInformation -Encoding UTF8
@@ -478,6 +504,7 @@ for ($run = 1; $run -le $Runs; $run++) {
         $errors = @($diagnostics | Where-Object { $_.Groups['level'].Value -eq 'ERROR' } |
             ForEach-Object Value)
         $hardware = @($text -split '\r?\n' | Where-Object { $_ -match '^(larp\s+build|cpu\s+|gpu\s+|launch\s+)' })
+        $dlssFeatures = @($text -split '\r?\n' | Where-Object { $_ -match 'DLSS: feature made' })
         $manifest = @($text -split '\r?\n' | Where-Object { $_ -match 'pipeline warm manifest:' })
         $fullBenchmark = !$StopOnReproducedStutter -and !$ImprovementTest
         $met = $metrics.typical_target_met -and $metrics.one_percent_target_met -and $metrics.tenth_percent_target_met
@@ -498,6 +525,7 @@ for ($run = 1; $run -le $Runs; $run++) {
             improvement_test = $ImprovementTest.IsPresent
             world_entry_max_ms = $entry.Maximum / 1000.0
             runtime_identity = $hardware
+            dlss_features = $dlssFeatures
             warm_manifest = $manifest
             warm_manifest_loaded = Test-WarmManifestLoaded $text
             metrics = $metrics
