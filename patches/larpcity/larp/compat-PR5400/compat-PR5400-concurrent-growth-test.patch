@@ -1,0 +1,54 @@
+diff --git a/crates/larp-gpu/src/ownedslab.rs b/crates/larp-gpu/src/ownedslab.rs
+index e5b7202..99d4cbb 100644
+--- a/crates/larp-gpu/src/ownedslab.rs
++++ b/crates/larp-gpu/src/ownedslab.rs
+@@ -444,22 +444,38 @@ mod tests {
+ 
+     #[test]
+     fn concurrent_heap_creations_are_charged_before_allocation() {
++        use std::sync::Barrier;
++
+         let c = counts();
+         let slabs = Mutex::new(Slabs {
+             counts: c,
+             now: None,
+         });
+-        // Re-enter the allocator with earlier CreateHeap calls still in flight.
+-        fn place_with_pending(slabs: &Mutex<Slabs<u32>>, pending: u64) {
+-            let placed = place_unlocked(slabs, ALIGN, || {
+-                assert!(pending < SLACK / HEAP, "allocated beyond the budget");
+-                assert_eq!(slabs.lock().unwrap().counts.kept.load(Relaxed), (pending + 1) * HEAP);
+-                place_with_pending(slabs, pending + 1);
+-                Some(101)
+-            });
+-            assert_eq!(placed.is_some(), pending < SLACK / HEAP);
+-        }
+-        place_with_pending(&slabs, 0);
++        let permitted = (SLACK / HEAP) as usize;
++        let contenders = permitted + 1;
++        let start = Barrier::new(contenders);
++        let attempted = Barrier::new(contenders);
++        let calls = std::sync::atomic::AtomicUsize::new(0);
++        std::thread::scope(|scope| {
++            for _ in 0..contenders {
++                scope.spawn(|| {
++                    start.wait();
++                    let mut made = false;
++                    place_unlocked(&slabs, ALIGN, || {
++                        made = true;
++                        calls.fetch_add(1, Relaxed);
++                        // Keep every reservation in flight until all contenders
++                        // have either entered the driver or been denied growth.
++                        attempted.wait();
++                        Some(101)
++                    });
++                    if !made {
++                        attempted.wait();
++                    }
++                });
++            }
++        });
++        assert_eq!(calls.load(Relaxed), permitted);
+         assert_eq!(c.kept.load(Relaxed), HEAP);
+     }
+ 
