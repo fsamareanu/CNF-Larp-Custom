@@ -6,6 +6,7 @@ param(
     [Parameter(Mandatory, ParameterSetName = 'Play')][string]$Executable,
     [Parameter(ParameterSetName = 'Play')][string]$ShaderPack,
     [Parameter(ParameterSetName = 'Play')][string]$Fixture,
+    [Parameter(ParameterSetName = 'Play')][ValidatePattern('^[A-Za-z0-9_-]+\.exe$')][string]$FixtureExecutableName = 'larp.exe',
     [Parameter(ParameterSetName = 'Play')][ValidatePattern('^\d{8}T\d{9}Z$')][string]$ResumeBatch,
     [Parameter(ParameterSetName = 'Play')][switch]$StopOnReproducedStutter,
     [Parameter(ParameterSetName = 'Play')][switch]$ImprovementTest,
@@ -104,6 +105,16 @@ function Get-BenchmarkLaunchMismatches([string]$Text) {
     }
 }
 
+function Set-BenchmarkExecutableTarget([string]$Launcher, [string]$ExecutableName) {
+    if ($ExecutableName -ieq 'larp.exe') { return $Launcher }
+    $target = 'Join-Path $bin ''larp.exe'''
+    if ([regex]::Matches($Launcher, [regex]::Escape($target)).Count -ne 1) {
+        throw 'The fixture launcher needs a single LARP executable target.'
+    }
+    # The executable name is validated by the Play parameter and contains no path or quoting.
+    $Launcher.Replace($target, ('Join-Path $bin ''{0}''' -f $ExecutableName))
+}
+
 function Test-ReproducedStutter([object[]]$Frames) {
     $slow = @($Frames.Where({ $_.seconds_from_dlss -ge $StutterStartSeconds -and
         $_.seconds_from_dlss -lt $StutterCheckpointSeconds -and $_.interval_us -ge 40000 }))
@@ -132,6 +143,12 @@ if ($ValidateOnly) {
         @(Get-BenchmarkLaunchMismatches ($launch.Replace('RATE=60', 'RATE=600')))[0] -ne 'LARP_FRAME_RATE=60' -or
         @(Get-BenchmarkLaunchMismatches ($launch.Replace('SCALE=performance', 'SCALE=0.40')))[0] -ne 'LARP_UPSCALER_SCALE=performance') {
         throw 'The recorded benchmark profile was not checked correctly.'
+    }
+    $oldTarget = 'Start-Process -FilePath (Join-Path $bin ''larp.exe'') -NoNewWindow'
+    $newTarget = 'Start-Process -FilePath (Join-Path $bin ''benchmark.exe'') -NoNewWindow'
+    if ((Set-BenchmarkExecutableTarget $oldTarget 'benchmark.exe') -cne $newTarget -or
+        (Set-BenchmarkExecutableTarget $oldTarget 'larp.exe') -cne $oldTarget) {
+        throw 'The benchmark executable alias did not preserve the launcher arguments.'
     }
     $date = [DateTimeOffset]::Parse('2026-01-01T00:00:00Z', $Invariant)
     $probe = @('2026-01-01T00:00:02Z INFO base frame intervals us: 10000,20000' |
@@ -185,7 +202,7 @@ function Get-RunLog([string]$Log) {
 }
 
 function Find-FixtureGame([string]$FixtureExe) {
-    Get-Process -Name larp -ErrorAction SilentlyContinue |
+    Get-Process -Name ([IO.Path]::GetFileNameWithoutExtension($FixtureExe)) -ErrorAction SilentlyContinue |
         Where-Object Path -IEQ $FixtureExe | Select-Object -First 1
 }
 
@@ -273,7 +290,8 @@ New-Item -ItemType Directory -Force -Path $fixtureCache | Out-Null
 if ((Get-Item -LiteralPath $fixtureCache).Attributes -band [IO.FileAttributes]::ReparsePoint) {
     throw 'The fixture cache may not be a junction or symbolic link.'
 }
-if (Get-Process -Name larp -ErrorAction SilentlyContinue) { throw 'Close existing LARP sessions before benchmarking.' }
+$gameProcessNames = @('larp', [IO.Path]::GetFileNameWithoutExtension($FixtureExecutableName))
+if (Get-Process -Name $gameProcessNames -ErrorAction SilentlyContinue) { throw 'Close existing LARP sessions before benchmarking.' }
 
 $route = Join-Path $PSScriptRoot 'series-x-story.input'
 $buildHash = (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash
@@ -285,7 +303,7 @@ $gameRoot = Join-Path $batch 'game'
 $seed = Join-Path $batch 'starting-state'
 $seedLauncher = Join-Path $seed 'launch.ps1'
 $startingLauncher = [IO.File]::ReadAllText($(if ($ResumeBatch) { $seedLauncher } else { $installLauncher }))
-$template = $startingLauncher
+$template = Set-BenchmarkExecutableTarget $startingLauncher $FixtureExecutableName
 $anchor = '(?m)^\$logs = Join-Path \$here ''logs''\r?$'
 if ([regex]::Matches($template, $anchor).Count -ne 1) {
     throw 'The fixture launcher needs the CNF layout with a single logs path declaration.'
@@ -323,7 +341,7 @@ if ($scriptErrors.Count) { throw "Fixture launcher syntax failed: $scriptErrors"
 
 # Replacement shader and Agility DLL paths contribute to the warm manifest identity.
 # Stage one runtime per batch and give each run a fresh copy of the same saved state.
-$fixtureExe = Join-Path $gameRoot 'bin\larp.exe'
+$fixtureExe = Join-Path (Join-Path $gameRoot 'bin') $FixtureExecutableName
 $launcher = Join-Path $gameRoot 'bin\launch.ps1'
 $fixtureRoute = Join-Path $gameRoot 'story.input'
 if ($ResumeBatch) {
@@ -357,7 +375,7 @@ for ($run = 1; $run -le $Runs; $run++) {
     $screenshots = Join-Path $workspace "build\screenshots\$stamp-story-$run"
     New-Item -ItemType Directory -Path $result, $runState, $screenshots -Force | Out-Null
     try {
-        if (Get-Process -Name larp -ErrorAction SilentlyContinue) { throw 'Close existing LARP sessions before benchmarking.' }
+        if (Get-Process -Name $gameProcessNames -ErrorAction SilentlyContinue) { throw 'Close existing LARP sessions before benchmarking.' }
         Copy-FixtureTree (Join-Path $seed 'data') (Join-Path $runState 'data')
         Copy-Item -LiteralPath (Join-Path $seed 'game-dir.txt'), (Join-Path $seed 'options.ini') -Destination $gameRoot -Force
         if ((Get-FileHash -LiteralPath $fixtureExe).Hash -ne $buildHash) { throw 'Fixture executable checksum mismatch.' }
@@ -513,6 +531,7 @@ for ($run = 1; $run -le $Runs; $run++) {
             full_benchmark = $fullBenchmark
             targets_met = if ($fullBenchmark) { $met } else { $null }
             executable_sha256 = $buildHash
+            fixture_executable_name = $FixtureExecutableName
             route_sha256 = $routeHash
             batch = $batchId
             run = $run
