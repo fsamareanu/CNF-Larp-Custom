@@ -75,10 +75,7 @@ const QUIET_AFTER_WORLD: Duration = Duration::from_secs(120);
 fn quiet_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_DRIVER_CACHE_QUIET").is_ok_and(|v| {
-            let v = v.trim();
-            v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
-        });
+        let on = larp_core::switch::on("LARP_DRIVER_CACHE_QUIET");
         if on {
             tracing::info!(
                 "driver shader cache: views taken out at quiet times only, at the menu after the warm-up or 120 s into the world (LARP_DRIVER_CACHE_QUIET=1)"
