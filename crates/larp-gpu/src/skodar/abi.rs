@@ -161,6 +161,7 @@ pub const FEATURE_DLSS_G: u32 = 1000;
 pub const BUFFER_DEPTH: u32 = 0;
 pub const BUFFER_MOTION_VECTORS: u32 = 1;
 pub const BUFFER_HUDLESS_COLOR: u32 = 2;
+pub const BUFFER_BACKBUFFER: u32 = 53;
 pub const BUFFER_SCALING_INPUT_COLOR: u32 = 3;
 pub const BUFFER_SCALING_OUTPUT_COLOR: u32 = 4;
 pub const BUFFER_EXPOSURE: u32 = 13;

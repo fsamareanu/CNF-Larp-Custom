@@ -845,7 +845,7 @@ static PRESENTS: AtomicU64 = AtomicU64::new(0);
 
 /// Where the picture is in a back buffer of `size`: the part `bars` (the
 /// window's aspect viewport) covers, or all of it where there are no bars.
-fn picture_in(bars: Option<D3D12_VIEWPORT>, size: [u32; 2]) -> abi::Extent {
+pub(super) fn picture_in(bars: Option<D3D12_VIEWPORT>, size: [u32; 2]) -> abi::Extent {
     bars.map_or(abi::Extent::sized(size), |v| picture_extent(&v))
 }
 

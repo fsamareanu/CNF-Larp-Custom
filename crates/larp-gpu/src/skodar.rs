@@ -893,7 +893,7 @@ fn camera_of<'a>(f: &'a Frame) -> Option<&'a Camera> {
 
 /// The last tagged frame's render, motion vector and back buffer sizes;
 /// a frame tagged at other sizes starts anew (reset). None after a resize.
-static SIZES: Mutex<Option<[[u32; 2]; 3]>> = Mutex::new(None);
+static SIZES: Mutex<Option<([[u32; 2]; 3], abi::Extent)>> = Mutex::new(None);
 
 /// Whether a frame's numbers are fit to give Streamline: its jitter, motion
 /// vector scale and planes are numbers (the far plane may be infinite: an
@@ -1050,7 +1050,16 @@ pub(crate) fn present(
     });
     let tagged = match frame {
         Some(f) if count > 0 => {
-            let sizes = [f.render, f.vectors_size, size];
+            // As in the regular Streamline backend, describe the picture inside
+            // the proxy swap chain's backbuffer, including any bars.
+            let viewport_picture = crate::slfg::picture_in(crate::planes::aspect_viewport(size), size);
+            let picture = abi::Extent {
+                top: viewport_picture.top,
+                left: viewport_picture.left,
+                width: viewport_picture.width,
+                height: viewport_picture.height,
+            };
+            let sizes = ([f.render, f.vectors_size, size], picture);
             let mut last_sizes = SIZES.lock().unwrap_or_else(|e| e.into_inner());
             let mut constants = constants(f);
             // Other sizes than the last tagged frame's: start anew.
@@ -1078,13 +1087,13 @@ pub(crate) fn present(
                     r,
                     abi::BUFFER_HUDLESS_COLOR,
                     abi::VALID_UNTIL_PRESENT,
-                    abi::Extent::sized(size),
+                    picture,
                 ),
                 None => abi::ResourceTag::new(
                     std::ptr::null_mut(),
                     abi::BUFFER_HUDLESS_COLOR,
                     abi::VALID_UNTIL_PRESENT,
-                    abi::Extent::sized(size),
+                    picture,
                 ),
             };
             let tags = [
@@ -1099,6 +1108,13 @@ pub(crate) fn present(
                     abi::BUFFER_MOTION_VECTORS,
                     abi::VALID_UNTIL_PRESENT,
                     abi::Extent::sized(f.vectors_size),
+                ),
+                // The swap-chain proxy supplies the resource; this tag only supplies its extent.
+                abi::ResourceTag::new(
+                    std::ptr::null_mut(),
+                    abi::BUFFER_BACKBUFFER,
+                    abi::VALID_UNTIL_PRESENT,
+                    picture,
                 ),
                 hudless_tag,
             ];
@@ -1124,7 +1140,7 @@ pub(crate) fn present(
                 info,
                 render = ?f.render,
                 motion_vectors = ?f.vectors_size,
-                picture = ?size,
+                picture = ?picture,
                 near = constants.camera_near,
                 far = constants.camera_far,
                 fov = constants.camera_fov,
@@ -1159,6 +1175,7 @@ pub(crate) fn present(
                     abi::BUFFER_DEPTH,
                     abi::BUFFER_MOTION_VECTORS,
                     abi::BUFFER_HUDLESS_COLOR,
+                    abi::BUFFER_BACKBUFFER,
                 ]
                 .map(|kind| {
                     abi::ResourceTag::new(
