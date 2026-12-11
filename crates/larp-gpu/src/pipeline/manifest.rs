@@ -52,7 +52,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// runtime knobs, logging, stall and crash diagnostics, this switch itself
 /// and DLSS 5 Neural Rendering (a pass after the title's frame, on pipelines
 /// of its own, live-toggled).
-const RUNTIME_ONLY: [&str; 22] = [
+const RUNTIME_ONLY: [&str; 23] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -75,6 +75,7 @@ const RUNTIME_ONLY: [&str; 22] = [
     "LARP_HEAP_DIRECT",
     "LARP_OBJECT_DIRECT",
     "LARP_DLSS_NR",
+    "LARP_SUBMIT_AHEAD",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_DLSS_NR_"];

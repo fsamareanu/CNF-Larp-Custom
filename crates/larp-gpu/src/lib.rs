@@ -18,6 +18,7 @@
 mod submitzones;
 mod pacing_diag;
 mod indirect_timing;
+mod submitahead;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
