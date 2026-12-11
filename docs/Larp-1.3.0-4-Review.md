@@ -133,6 +133,16 @@ The worker fills five 1 MiB buffers and four 2 MiB buffers at startup and servic
 
 The locked Windows release built successfully. All six targeted mip reserve tests passed, including startup refill, budget accounting, and zero-fill before reuse. The optional worker timing changes passed 11 targeted wait tests in the preceding candidate. Full workspace and D3D12/DXC regression suites and the refill gameplay comparison are pending.
 
+### 256 KiB mip reserve playtest
+
+The [256 KiB playtest checkpoint](../configuration/larp-1.3.0-4-mip-reserve-256kib-playtest.json) extends the priority-refill checkpoint with two patches. The [25 MiB patch](../patches/standalone/CNF-Larp-Custom/mip-reserve-indirect-timing.patch) restores four 512 KiB slots while retaining five 1 MiB slots. It also adds opt-in timing for indirect recording and `ExecuteCommandLists` through `CNF_INDIRECT_TIMING=1`. The [26 MiB patch](../patches/standalone/CNF-Larp-Custom/mip-reserve-256kib-slots.patch) increases the 256 KiB class from four to eight slots and raises the shared budget for classes below 4 MiB from 17 to 18 MiB. The 4 MiB class keeps its separate 8 MiB budget. The 26 MiB change adds no runtime switches, shader changes, or cache-key changes. The changed executable identity requires a fresh warm manifest on first use.
+
+```powershell
+.\scripts\build\Replay-MinimalSource.ps1 -CheckpointPath configuration/larp-1.3.0-4-mip-reserve-256kib-playtest.json
+```
+
+The checkpoint replay matched source tree `030abaeae9a9ccdad03081d83ca7e96db3332290`. The locked Windows release built successfully and all six mip-reserve unit tests passed. The full workspace and D3D12/DXC suites remain pending. This checkpoint is optional and the default release replay still uses its existing selection.
+
 ## Reproduce the source
 
 Run from the CNF repository root. Git fetches only the pinned upstream commit. The script checks the SHA-256 of every compatibility patch and the Git tree after each application, then verifies an existing replay on subsequent runs.
