@@ -6,6 +6,9 @@ param(
     [Parameter(Mandatory, ParameterSetName = 'Play')][string]$Executable,
     [Parameter(ParameterSetName = 'Play')][string]$ShaderPack,
     [Parameter(ParameterSetName = 'Play')][string]$Fixture,
+    [Parameter(ParameterSetName = 'Play')][ValidatePattern('^\d{8}T\d{9}Z$')][string]$ResumeBatch,
+    [Parameter(ParameterSetName = 'Play')][switch]$StopOnReproducedStutter,
+    [Parameter(ParameterSetName = 'Play')][switch]$ImprovementTest,
     [Parameter(ParameterSetName = 'Play')][ValidateRange(1, 5)][int]$Runs = 2,
     [Parameter(Mandatory, ParameterSetName = 'Validate')][switch]$ValidateOnly
 )
@@ -17,6 +20,15 @@ $WorldPattern = '(?m)^(?<utc>\d{4}-\d\d-\d\dT[\d:.]+Z)[^\r\n]*?DLSS: feature mad
 $Floor = 700GB
 $RouteSeconds = 300
 $SettleSeconds = 5
+$StutterStartSeconds = 3
+$StutterCheckpointSeconds = 140
+
+if ($ImprovementTest -and $StopOnReproducedStutter) {
+    throw 'Choose either the fixed short improvement test or the extendable reproduction test.'
+}
+if ($ResumeBatch -and (!$Fixture -or $ShaderPack)) {
+    throw 'Resuming requires the original fixture and uses its staged shader pack.'
+}
 
 function Remove-LarpAnsi([string]$Text) {
     $Text -replace '\x1b\[[0-9;]*m', ''
@@ -77,6 +89,16 @@ function Get-WarningKey([string]$Message) {
     return $Message
 }
 
+function Test-WarmManifestLoaded([string]$Text) {
+    $Text -match '(?m)^\S+\s+INFO\s+larp_gpu::pipeline::manifest: pipeline warm manifest: loaded,'
+}
+
+function Test-ReproducedStutter([object[]]$Frames) {
+    $slow = @($Frames.Where({ $_.seconds_from_dlss -ge $StutterStartSeconds -and
+        $_.seconds_from_dlss -lt $StutterCheckpointSeconds -and $_.interval_us -ge 40000 }))
+    $slow.Count -ge 3 -or $slow.Where({ $_.interval_us -ge 80000 }, 'First').Count -gt 0
+}
+
 if ($ValidateOnly) {
     $steady = [long[]](@(18000) * 2000)
     $good = Get-FrameMetrics $steady
@@ -98,7 +120,17 @@ if ($ValidateOnly) {
     if ((Get-WarningKey "$wait queue=0x1234") -ne $wait -or (Get-WarningKey 'unexpected') -ne 'unexpected') {
         throw 'Warning grouping changed an actionable diagnostic.'
     }
-    Write-Host 'Gameplay frame scoring and batch parsing checks passed.'
+    $manifest = '2026-01-01T00:00:02Z INFO larp_gpu::pipeline::manifest: pipeline warm manifest:'
+    if (!(Test-WarmManifestLoaded "$manifest loaded, pipelines with a blob on disk are passed over undescribed entries=42") -or
+        (Test-WarmManifestLoaded "$manifest made under another build, not used, written anew")) {
+        throw 'Manifest reuse was not distinguished from a rebuild.'
+    }
+    $entrySpikes = @([pscustomobject]@{ seconds_from_dlss = 2.9; interval_us = 1500000 })
+    $gameplaySpikes = @([pscustomobject]@{ seconds_from_dlss = 3.1; interval_us = 80000 })
+    if ((Test-ReproducedStutter $entrySpikes) -or !(Test-ReproducedStutter $gameplaySpikes)) {
+        throw 'Early stop confused the entry hitch with a gameplay stutter.'
+    }
+    Write-Host 'Gameplay frame scoring, batch parsing and manifest checks passed.'
     return
 }
 
@@ -224,7 +256,13 @@ $route = Join-Path $PSScriptRoot 'series-x-story.input'
 $buildHash = (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash
 $routeHash = (Get-FileHash -LiteralPath $route -Algorithm SHA256).Hash
 $installLauncher = Join-Path $install 'bin\launch.ps1'
-$template = [IO.File]::ReadAllText($installLauncher)
+$batchId = if ($ResumeBatch) { $ResumeBatch } else { [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssfffZ') }
+$batch = Join-Path $fixturePath "batch-$batchId"
+$gameRoot = Join-Path $batch 'game'
+$seed = Join-Path $batch 'starting-state'
+$seedLauncher = Join-Path $seed 'launch.ps1'
+$startingLauncher = [IO.File]::ReadAllText($(if ($ResumeBatch) { $seedLauncher } else { $installLauncher }))
+$template = $startingLauncher
 $anchor = '(?m)^\$logs = Join-Path \$here ''logs''\r?$'
 if ([regex]::Matches($template, $anchor).Count -ne 1) {
     throw 'The fixture launcher needs the CNF layout with a single logs path declaration.'
@@ -245,45 +283,70 @@ $env:LARP_CARD_TIMES = '0'
 $env:LARP_DRIVER_CACHE_QUIET = '0'
 $env:LARP_MFG_UNLOCKER = '0'
 '@
+$launcherPaths = @'
+$env:LARP_CACHE_DIR = '__CACHE__'
+$fixtureState = '__STATE__'
+$env:LARP_DATA_DIR = Join-Path $fixtureState 'data'
+$logs = Join-Path $fixtureState 'logs'
+'@
 $template = [regex]::Replace($template, $anchor, [Text.RegularExpressions.MatchEvaluator]{
     param($match)
-    $overrides + [Environment]::NewLine + $match.Value
+    $overrides + [Environment]::NewLine + $launcherPaths
 })
 $scriptErrors = $null
 $tokens = $null
 $null = [Management.Automation.Language.Parser]::ParseInput($template, [ref]$tokens, [ref]$scriptErrors)
 if ($scriptErrors.Count) { throw "Fixture launcher syntax failed: $scriptErrors" }
 
+# Replacement shader and Agility DLL paths contribute to the warm manifest identity.
+# Stage one runtime per batch and give each run a fresh copy of the same saved state.
+$fixtureExe = Join-Path $gameRoot 'bin\larp.exe'
+$launcher = Join-Path $gameRoot 'bin\launch.ps1'
+$fixtureRoute = Join-Path $gameRoot 'story.input'
+if ($ResumeBatch) {
+    foreach ($path in @($batch, $gameRoot, (Join-Path $gameRoot 'bin'), $seed, (Join-Path $seed 'data'))) {
+        $directory = Get-Item -LiteralPath $path
+        if (!$directory.PSIsContainer -or ($directory.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "Cannot resume with an invalid fixture directory: $path"
+        }
+    }
+    if ((Get-FileHash -LiteralPath $fixtureRoute).Hash -ne $routeHash) { throw 'The resumed fixture input script has changed.' }
+} else {
+    New-Item -ItemType Directory -Path $gameRoot, $seed | Out-Null
+    Copy-FixtureTree (Join-Path $install 'bin') (Join-Path $gameRoot 'bin') -OmitShaderPack
+    Copy-FixtureTree (Join-Path $install 'data') (Join-Path $seed 'data')
+    $pack = if ($ShaderPack) { $ShaderPack } else { Join-Path $install 'bin\shader-replace' }
+    if (Test-Path -LiteralPath $pack -PathType Container) {
+        Copy-FixtureTree $pack (Join-Path $gameRoot 'bin\shader-replace')
+    }
+    Copy-Item -LiteralPath (Join-Path $install 'game-dir.txt'), (Join-Path $install 'options.ini') -Destination $seed
+    [IO.File]::WriteAllText($seedLauncher, $startingLauncher)
+    Copy-Item -LiteralPath $binary -Destination $fixtureExe -Force
+    Copy-Item -LiteralPath $route -Destination $fixtureRoute
+}
+
 $allPassed = $true
 for ($run = 1; $run -le $Runs; $run++) {
     Assert-FreeSpace $traceRoot 2GB
     $stamp = [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssfffZ')
     $result = Join-Path $traceRoot "$stamp-story-$run"
-    $gameRoot = Join-Path $fixturePath "run-$stamp"
+    $runState = Join-Path $batch "state-$stamp"
     $screenshots = Join-Path $workspace "build\screenshots\$stamp-story-$run"
-    New-Item -ItemType Directory -Path $result, $gameRoot, $screenshots -Force | Out-Null
+    New-Item -ItemType Directory -Path $result, $runState, $screenshots -Force | Out-Null
     try {
-        Copy-FixtureTree (Join-Path $install 'bin') (Join-Path $gameRoot 'bin') -OmitShaderPack
-        Copy-FixtureTree (Join-Path $install 'data') (Join-Path $gameRoot 'data')
-        $pack = if ($ShaderPack) { $ShaderPack } else { Join-Path $install 'bin\shader-replace' }
-        if (Test-Path -LiteralPath $pack -PathType Container) {
-            Copy-FixtureTree $pack (Join-Path $gameRoot 'bin\shader-replace')
-        }
-        Copy-Item -LiteralPath (Join-Path $install 'game-dir.txt'), (Join-Path $install 'options.ini') -Destination $gameRoot
-        $fixtureExe = Join-Path $gameRoot 'bin\larp.exe'
-        $launcher = Join-Path $gameRoot 'bin\launch.ps1'
-        Copy-Item -LiteralPath $binary -Destination $fixtureExe -Force
-        Copy-Item -LiteralPath $route -Destination (Join-Path $gameRoot 'story.input')
+        if (Get-Process -Name larp -ErrorAction SilentlyContinue) { throw 'Close existing LARP sessions before benchmarking.' }
+        Copy-FixtureTree (Join-Path $seed 'data') (Join-Path $runState 'data')
+        Copy-Item -LiteralPath (Join-Path $seed 'game-dir.txt'), (Join-Path $seed 'options.ini') -Destination $gameRoot -Force
         if ((Get-FileHash -LiteralPath $fixtureExe).Hash -ne $buildHash) { throw 'Fixture executable checksum mismatch.' }
-        $template.Replace("Join-Path `$here 'cache'", "'" + $fixtureCache.Replace("'", "''") + "'") |
+        $template.Replace('__CACHE__', $fixtureCache.Replace("'", "''")).Replace('__STATE__', $runState.Replace("'", "''")) |
             Set-Content -LiteralPath $launcher -Encoding UTF8
-        $log = Join-Path $gameRoot 'logs\play.log'
+        $log = Join-Path $runState 'logs\play.log'
         $start = [DateTimeOffset]::UtcNow
-        Write-Host "Run $run/$Runs. Watching the fixture play.log in $gameRoot."
+        Write-Host "Run $run/$Runs. Watching $log."
         $windowsPowerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
         $wrapper = Start-Process -FilePath $windowsPowerShell -ArgumentList (
             '-NoProfile -ExecutionPolicy Bypass -File "{0}"' -f $launcher
-        ) -WorkingDirectory $gameRoot -PassThru -RedirectStandardOutput (Join-Path $result 'launcher.stdout.log') `
+        ) -WorkingDirectory $gameRoot -NoNewWindow -PassThru -RedirectStandardOutput (Join-Path $result 'launcher.stdout.log') `
             -RedirectStandardError (Join-Path $result 'launcher.stderr.log')
         $world = $null
         $lastProgress = $start
@@ -292,9 +355,12 @@ for ($run = 1; $run -le $Runs; $run++) {
         $nextScreenshot = 0
         $nextWarmupScreenshot = $start
         $inputUnlocked = $false
+        $warmManifestLoaded = $false
+        $runSeconds = if ($ImprovementTest) { $StutterCheckpointSeconds } else { $RouteSeconds }
+        $checkpointChecked = !$StopOnReproducedStutter
         $missedScreenshots = [Collections.Generic.List[int]]::new()
-        # Prevent the display from sleeping while this PowerShell thread monitors the game.
-        [void][LarpGameplayWindow]::SetThreadExecutionState([uint32]2147483651)
+        # Keep the machine awake while allowing its displays to follow Windows power policy.
+        [void][LarpGameplayWindow]::SetThreadExecutionState([uint32]2147483649)
         try {
             while (-not $wrapper.HasExited) {
                 Assert-FreeSpace $traceRoot
@@ -307,6 +373,10 @@ for ($run = 1; $run -le $Runs; $run++) {
                     if ($line -match '\sERROR\s' -or $seenWarningKeys.Add($key)) { Write-Host $line }
                 }
                 $seenDiagnostics = $diagnostics.Count
+                if (!$warmManifestLoaded -and (Test-WarmManifestLoaded $text)) {
+                    $warmManifestLoaded = $true
+                    Write-Host 'The pipeline warm manifest loaded.'
+                }
                 if (-not $inputUnlocked -and $text -match 'the title has its input') {
                     $inputUnlocked = $true
                     Write-Host 'Pipeline input hold cleared. The built-in script can now press A.'
@@ -328,20 +398,33 @@ for ($run = 1; $run -le $Runs; $run++) {
                     $marker = [regex]::Match($text, $WorldPattern)
                     if ($marker.Success) {
                         $world = [DateTimeOffset]::Parse($marker.Groups['utc'].Value, $Invariant)
-                        Write-Host 'DLSS initialized. Measuring the unattended story for five minutes.'
+                        Write-Host 'DLSS initialized. Measuring the unattended story.'
                     } elseif (($now - $start).TotalMinutes -ge 15) {
                         throw 'The fixture did not reach the DLSS gameplay checkpoint within 15 minutes.'
                     }
                 }
-                if ($world -and $now -ge $world.AddSeconds($RouteSeconds)) {
+                if ($world -and !$checkpointChecked -and $now -ge $world.AddSeconds($StutterCheckpointSeconds)) {
                     $lastBatch = [regex]::Match($text, $FramePattern, [Text.RegularExpressions.RegexOptions]::RightToLeft)
                     if ($lastBatch.Success -and [DateTimeOffset]::Parse($lastBatch.Groups['utc'].Value, $Invariant) -ge
-                        $world.AddSeconds($RouteSeconds) -and $nextScreenshot -gt $RouteSeconds) { break }
-                    if ($now -gt $world.AddSeconds($RouteSeconds + 30)) {
+                        $world.AddSeconds($StutterCheckpointSeconds)) {
+                        $checkpointChecked = $true
+                        if (Test-ReproducedStutter @(Get-FrameRows $text $world)) {
+                            $runSeconds = $StutterCheckpointSeconds
+                            Write-Host "Post-entry stutter reproduced by $StutterCheckpointSeconds seconds."
+                        } else {
+                            Write-Host "No qualifying post-entry stutter by $StutterCheckpointSeconds seconds. Continuing to five minutes."
+                        }
+                    }
+                }
+                if ($world -and $now -ge $world.AddSeconds($runSeconds)) {
+                    $lastBatch = [regex]::Match($text, $FramePattern, [Text.RegularExpressions.RegexOptions]::RightToLeft)
+                    if ($lastBatch.Success -and [DateTimeOffset]::Parse($lastBatch.Groups['utc'].Value, $Invariant) -ge
+                        $world.AddSeconds($runSeconds) -and $nextScreenshot -gt $runSeconds) { break }
+                    if ($now -gt $world.AddSeconds($runSeconds + 30)) {
                         throw 'Complete frame batches were not emitted through the end of the route.'
                     }
                 }
-                if ($world -and $nextScreenshot -le $RouteSeconds -and $now -ge $world.AddSeconds($nextScreenshot)) {
+                if ($world -and $nextScreenshot -le $runSeconds -and $now -ge $world.AddSeconds($nextScreenshot)) {
                     $relative = $nextScreenshot
                     $image = Join-Path $screenshots ('story-{0:D3}s.jpg' -f $relative)
                     try { $captured = Save-GameScreenshot $fixtureExe $image }
@@ -380,11 +463,12 @@ for ($run = 1; $run -le $Runs; $run++) {
         $frames = @(Get-FrameRows $text $world)
         $frames | Export-Csv (Join-Path $result 'frame-times.csv') -NoTypeInformation -Encoding UTF8
         $bounds = $frames | Measure-Object seconds_from_dlss -Minimum -Maximum
-        if ($bounds.Minimum -gt $SettleSeconds -or $bounds.Maximum -lt $RouteSeconds) {
+        $scoreStart = if ($ImprovementTest -or $StopOnReproducedStutter) { $StutterStartSeconds } else { $SettleSeconds }
+        if ($bounds.Minimum -gt $scoreStart -or $bounds.Maximum -lt $runSeconds) {
             throw 'Frame samples do not span the full gameplay window.'
         }
-        $gameplay = @($frames.Where({ $_.seconds_from_dlss -ge $SettleSeconds -and $_.seconds_from_dlss -lt $RouteSeconds }))
-        $entry = $frames.Where({ $_.seconds_from_dlss -ge 0 -and $_.seconds_from_dlss -lt $SettleSeconds }) |
+        $gameplay = @($frames.Where({ $_.seconds_from_dlss -ge $scoreStart -and $_.seconds_from_dlss -lt $runSeconds }))
+        $entry = $frames.Where({ $_.seconds_from_dlss -ge 0 -and $_.seconds_from_dlss -lt $scoreStart }) |
             Measure-Object interval_us -Maximum
         $metrics = Get-FrameMetrics $gameplay.interval_us
         $diagnostics = [regex]::Matches($text, '(?m)^\S+\s+(?<level>WARN|ERROR)\s+(?<message>[^\r\n]+)')
@@ -395,21 +479,27 @@ for ($run = 1; $run -le $Runs; $run++) {
             ForEach-Object Value)
         $hardware = @($text -split '\r?\n' | Where-Object { $_ -match '^(larp\s+build|cpu\s+|gpu\s+|launch\s+)' })
         $manifest = @($text -split '\r?\n' | Where-Object { $_ -match 'pipeline warm manifest:' })
+        $fullBenchmark = !$StopOnReproducedStutter -and !$ImprovementTest
         $met = $metrics.typical_target_met -and $metrics.one_percent_target_met -and $metrics.tenth_percent_target_met
         [ordered]@{
             completed = $true
-            targets_met = $met
+            full_benchmark = $fullBenchmark
+            targets_met = if ($fullBenchmark) { $met } else { $null }
             executable_sha256 = $buildHash
             route_sha256 = $routeHash
+            batch = $batchId
             run = $run
             dlss_utc = $world.ToString('o')
             output_mode = 'SDR'
             display_mode = 'windowed'
-            measured_from_seconds = $SettleSeconds
-            measured_until_seconds = $RouteSeconds
+            measured_from_seconds = $scoreStart
+            measured_until_seconds = $runSeconds
+            stopped_after_reproduced_stutter = $StopOnReproducedStutter -and $runSeconds -eq $StutterCheckpointSeconds
+            improvement_test = $ImprovementTest.IsPresent
             world_entry_max_ms = $entry.Maximum / 1000.0
             runtime_identity = $hardware
             warm_manifest = $manifest
+            warm_manifest_loaded = Test-WarmManifestLoaded $text
             metrics = $metrics
             warnings = $warnings
             errors = $errors
@@ -417,9 +507,10 @@ for ($run = 1; $run -le $Runs; $run++) {
             missing_screenshots_seconds = $missedScreenshots.ToArray()
             screenshot_review = 'pending'
         } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $result 'result.json') -Encoding UTF8
-        Write-Host ("Run {0}: typical {1} FPS, 1% low {2}, 0.1% low {3}, targets met: {4}. {5}" -f
-            $run, $metrics.typical_fps, $metrics.fps_1_percent_low, $metrics.fps_0_1_percent_low, $met, $result)
-        $allPassed = $allPassed -and $met -and ($errors.Count -eq 0) -and ($missedScreenshots.Count -eq 0)
+        $assessment = if ($fullBenchmark) { "targets met: $met" } else { 'short comparison' }
+        Write-Host ("Run {0}: typical {1} FPS, 1% low {2}, 0.1% low {3}, {4}. {5}" -f
+            $run, $metrics.typical_fps, $metrics.fps_1_percent_low, $metrics.fps_0_1_percent_low, $assessment, $result)
+        $allPassed = $allPassed -and (!$fullBenchmark -or $met) -and ($errors.Count -eq 0) -and ($missedScreenshots.Count -eq 0)
     } catch {
         $allPassed = $false
         [ordered]@{ completed = $false; executable_sha256 = $buildHash; error = $_.Exception.Message } |
