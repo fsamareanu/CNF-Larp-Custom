@@ -163,11 +163,54 @@ extern "system" fn WaitForSingleObjectEx(handle: HANDLE, timeout_ms: u32, alerta
     )
 }
 
+// Timing is registered only for opted-in title imports.
+#[path = "waits_worker_timing.rs"]
+mod worker_timing;
+
+#[unsafe(naked)]
+extern "system" fn timed_wait_single(_handle: HANDLE, _timeout: u32) -> u32 {
+    core::arch::naked_asm!("mov r8, [rsp]", "jmp {from}", from = sym timed_wait_single_from)
+}
+
+extern "system" fn timed_wait_single_from(handle: HANDLE, timeout: u32, caller: usize) -> u32 {
+    worker_timing::wait(handle, timeout, caller, || {
+        WaitForSingleObject(handle, timeout)
+    })
+}
+
+#[unsafe(naked)]
+extern "system" fn timed_wait_single_ex(_handle: HANDLE, _timeout: u32, _alertable: i32) -> u32 {
+    core::arch::naked_asm!("mov r9, [rsp]", "jmp {from}", from = sym timed_wait_single_ex_from)
+}
+
+extern "system" fn timed_wait_single_ex_from(
+    handle: HANDLE,
+    timeout: u32,
+    alertable: i32,
+    caller: usize,
+) -> u32 {
+    worker_timing::wait(handle, timeout, caller, || {
+        WaitForSingleObjectEx(handle, timeout, alertable)
+    })
+}
+
 pub(crate) fn module() -> HleModule {
     let mut exports = vec![hle_export!(Sleep)];
     // Do not install wait hooks at all unless explicitly enabled. The default
     // path therefore adds no per-wait branch or atomic read.
-    if wait_spin_us() != 0 {
+    if worker_timing::enabled() {
+        use worker_timing::{ReleaseSemaphore, WaitForMultipleObjects};
+        exports.push(crate::HleExport {
+            name: "WaitForSingleObject",
+            address: timed_wait_single as *const () as usize,
+        });
+        exports.push(crate::HleExport {
+            name: "WaitForSingleObjectEx",
+            address: timed_wait_single_ex as *const () as usize,
+        });
+        exports.push(hle_export!(ReleaseSemaphore));
+        exports.push(hle_export!(WaitForMultipleObjects));
+    } else if wait_spin_us() != 0 {
         exports.push(hle_export!(WaitForSingleObject));
         exports.push(hle_export!(WaitForSingleObjectEx));
     }

@@ -428,9 +428,12 @@ struct Buffer {
 }
 
 const MIP_POOL_BYTES: usize = 16 << 20;
-const MIP_POOL_MAX_BUFFER: usize = 2 << 20;
+const MIP_POOL_MAX_BUFFER: usize = 4 << 20;
+// Two 4 MiB buffers cover the common large reads without draining the small pool.
+const MIP_POOL_LARGE_BYTES: usize = 2 * MIP_POOL_MAX_BUFFER;
 const MIP_POOL_MIN_CLASS: usize = 4 << 10;
 const MIP_POOL_CLASSES: usize = (MIP_POOL_MAX_BUFFER / MIP_POOL_MIN_CLASS).ilog2() as usize + 1;
+const MIP_POOL_LARGE_CLASS: usize = MIP_POOL_CLASSES - 1;
 const MIP_POOL_PER_CLASS: usize = 4;
 const MIP_MISS_CLASSES: usize = MIP_POOL_CLASSES + 6;
 
@@ -440,14 +443,14 @@ struct ReserveBuffer {
 }
 
 struct MipBufferPool {
-    // Includes the worker's one in-flight buffer.
-    bytes: usize,
+    // Separate small and large budgets, including the worker's in-flight buffer.
+    bytes: [usize; 2],
     bins: [[Option<ReserveBuffer>; MIP_POOL_PER_CLASS]; MIP_POOL_CLASSES],
 }
 
 impl MipBufferPool {
     const fn new() -> Self {
-        Self { bytes: 0, bins: [const { [const { None }; MIP_POOL_PER_CLASS] }; MIP_POOL_CLASSES] }
+        Self { bytes: [0; 2], bins: [const { [const { None }; MIP_POOL_PER_CLASS] }; MIP_POOL_CLASSES] }
     }
 
     fn class(len: usize) -> usize {
@@ -459,10 +462,14 @@ impl MipBufferPool {
         MIP_POOL_MIN_CLASS << class
     }
 
+    fn budget(class: usize) -> (usize, usize) {
+        if class == MIP_POOL_LARGE_CLASS { (1, MIP_POOL_LARGE_BYTES) } else { (0, MIP_POOL_BYTES) }
+    }
+
     fn take_ready(&mut self, class: usize) -> Option<Box<[u8]>> {
         let slot = self.bins[class].iter_mut().find(|slot| slot.as_ref().is_some_and(|b| b.ready))?;
         let buffer = slot.take()?.bytes;
-        self.bytes -= buffer.len();
+        self.bytes[Self::budget(class).0] -= buffer.len();
         Some(buffer)
     }
 
@@ -473,29 +480,31 @@ impl MipBufferPool {
             return slot.take().map(|b| PrepareMip::Clear(b.bytes));
         }
         let size = Self::class_bytes(class);
-        if self.bytes + size > MIP_POOL_BYTES || bin.iter().all(Option::is_some) {
+        let (account, limit) = Self::budget(class);
+        if self.bytes[account] + size > limit || bin.iter().all(Option::is_some) {
             return None;
         }
-        self.bytes += size;
+        self.bytes[account] += size;
         Some(PrepareMip::Allocate(size))
     }
 
     // Return a rejected box to the caller so it is freed with the lock released.
     fn put(&mut self, class: usize, buffer: ReserveBuffer) -> Option<ReserveBuffer> {
         let size = buffer.bytes.len();
-        if size != Self::class_bytes(class) || self.bytes + size > MIP_POOL_BYTES {
+        let (account, limit) = Self::budget(class);
+        if size != Self::class_bytes(class) || self.bytes[account] + size > limit {
             return Some(buffer);
         }
         let Some(slot) = self.bins[class].iter_mut().find(|slot| slot.is_none()) else {
             return Some(buffer);
         };
         *slot = Some(buffer);
-        self.bytes += size;
+        self.bytes[account] += size;
         None
     }
 
     fn publish(&mut self, class: usize, bytes: Box<[u8]>) -> Option<ReserveBuffer> {
-        self.bytes -= bytes.len();
+        self.bytes[Self::budget(class).0] -= bytes.len();
         self.put(class, ReserveBuffer { bytes, ready: true })
     }
 }
@@ -524,7 +533,11 @@ static MIP_RESERVE_PENDING: std::sync::atomic::AtomicUsize = std::sync::atomic::
 pub(crate) fn start_read_reserve() {
     MIP_RESERVE_WORKER.get_or_init(|| {
         match std::thread::Builder::new().name("larp-mip-reserve".into()).spawn(refill_read_reserve) {
-            Ok(worker) => Some(worker.thread().clone()),
+            Ok(worker) => {
+                // Prepare the large buffers during startup, away from the first mip burst.
+                request_mip_reserve(worker.thread(), MIP_POOL_LARGE_CLASS);
+                Some(worker.thread().clone())
+            }
             Err(error) => {
                 tracing::warn!(%error, "could not start the mip read reserve worker");
                 None
@@ -624,13 +637,13 @@ mod mip_buffer_pool_tests {
         assert!(pool.put(0, ReserveBuffer { bytes, ready: false }).is_none());
         assert!(pool.take_ready(0).is_none());
         let work = pool.claim(0).unwrap();
-        assert_eq!(pool.bytes, MIP_POOL_MIN_CLASS);
+        assert_eq!(pool.bytes, [MIP_POOL_MIN_CLASS, 0]);
         assert!(pool.take_ready(0).is_none());
         assert!(pool.publish(0, work.zero()).is_none());
         let bytes = pool.take_ready(0).unwrap();
         assert_eq!(bytes.as_ptr(), ptr);
         assert!(bytes.iter().all(|&byte| byte == 0));
-        assert_eq!(pool.bytes, 0);
+        assert_eq!(pool.bytes, [0, 0]);
     }
 
     #[test]
@@ -655,7 +668,7 @@ mod mip_buffer_pool_tests {
     #[test]
     fn budget_includes_worker_allocation_and_rejects_excess_returns() {
         let mut pool = MipBufferPool::new();
-        let class = MIP_POOL_CLASSES - 1;
+        let class = MIP_POOL_LARGE_CLASS - 1;
         for _ in 0..MIP_POOL_PER_CLASS {
             let work = pool.claim(class).unwrap();
             assert!(pool.publish(class, work.zero()).is_none());
@@ -667,9 +680,37 @@ mod mip_buffer_pool_tests {
                 assert!(pool.publish(class, work.zero()).is_none());
             }
         }
-        assert_eq!(pool.bytes, MIP_POOL_BYTES - 4 * MIP_POOL_MIN_CLASS);
+        assert_eq!(pool.bytes, [MIP_POOL_BYTES - 4 * MIP_POOL_MIN_CLASS, 0]);
         assert!(pool.claim(class).is_none());
         assert!(pool.put(0, ReserveBuffer { bytes: vec![0; MIP_POOL_MIN_CLASS].into_boxed_slice(), ready: false }).is_some());
+    }
+
+    #[test]
+    fn large_mip_reserve_has_its_own_two_buffer_budget() {
+        let mut pool = MipBufferPool::new();
+        let large = MIP_POOL_LARGE_CLASS;
+        assert_eq!(MipBufferPool::class((2 << 20) + 1), large);
+
+        let first = pool.claim(large).unwrap();
+        let second = pool.claim(large).unwrap();
+        assert!(pool.claim(large).is_none());
+        assert_eq!(pool.bytes, [0, MIP_POOL_LARGE_BYTES]);
+        let small = pool.claim(0).unwrap();
+        assert!(pool.publish(large, first.zero()).is_none());
+        assert!(pool.publish(large, second.zero()).is_none());
+        assert!(pool.publish(0, small.zero()).is_none());
+        assert!(pool.claim(large).is_none());
+
+        let mut used = pool.take_ready(large).unwrap();
+        used.fill(0xA5);
+        assert!(pool.put(large, ReserveBuffer { bytes: used, ready: false }).is_none());
+        let clean = pool.take_ready(large).unwrap();
+        assert!(clean.iter().all(|&byte| byte == 0));
+        assert!(pool.take_ready(large).is_none());
+        let recycled = pool.claim(large).unwrap().zero();
+        assert!(pool.publish(large, recycled).is_none());
+        assert!(pool.take_ready(large).unwrap().iter().all(|&byte| byte == 0));
+        assert_eq!(pool.bytes, [MIP_POOL_MIN_CLASS, 0]);
     }
 }
 

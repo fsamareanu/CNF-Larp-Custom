@@ -154,8 +154,10 @@ pub(crate) enum By {
     /// The title's write of the slot's record (a device call that makes or
     /// copies a view), on the thread that writes.
     Write,
-    /// A draw that reads the slot through a table, or a pass for one.
+    /// A draw that reads the slot through a table.
     Draw,
+    /// The heap pass that also updates its cached selection for this slot.
+    HeapPass,
     /// A submission's drain, after the fills it sends ahead of its lists
     /// (`super::mirror_now`).
     Drain,
@@ -1343,7 +1345,7 @@ impl HostHeap {
     /// Records what title slot `index` now holds for shaders that pick
     /// buffers from the heap: its element stride in the table, and whether
     /// it is a buffer view at all.
-    fn note_buffer(&self, index: u32, view: Option<&View>) {
+    fn note_buffer(&self, index: u32, view: Option<&View>, by: By) {
         if self.sampler {
             return;
         }
@@ -1405,7 +1407,9 @@ impl HostHeap {
             }
             buffers.remove(&index)
         };
-        if was {
+        // The heap pass updates its selection from this same slot. Only
+        // other callers need to queue the slot for the next pass.
+        if was && by != By::HeapPass {
             self.changed
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1693,7 +1697,7 @@ impl HostHeap {
     /// makes it null.
     fn make_from(&self, index: u32, handle: u64, by: By, again: bool) -> Option<View> {
         let _zone = larp_tracy::zone_fine!("views: mirror a title slot");
-        let for_draw = by == By::Draw;
+        let for_draw = matches!(by, By::Draw | By::HeapPass);
         // Diagnostics: the title slots device calls write (they must lie
         // below the host's own regions).
         #[cfg(feature = "diagnostics")]
@@ -1834,11 +1838,11 @@ impl HostHeap {
                     std::sync::atomic::Ordering::Relaxed,
                 );
                 self.make_null(index);
-                self.note_buffer(index, None);
+                self.note_buffer(index, None, by);
                 crate::texevents::not_shown(handle);
             } else if for_draw {
                 // Left for later and stale since: out of the sets and the stride table.
-                self.note_buffer(index, None);
+                self.note_buffer(index, None, by);
             } else {
                 // (A slot made null meanwhile whose record names no view now:
                 // a hold of it is over; the title's write ends it, not a bind.)
@@ -1891,7 +1895,7 @@ impl HostHeap {
                     crate::texevents::not_shown(handle);
                 }
             }
-            self.note_buffer(index, Some(&view));
+            self.note_buffer(index, Some(&view), by);
             // A view of a texture object that has no host copy yet waits
             // for it, as buffer views wait for a draw: the slot is made
             // when the texture gets its copy (`super::make_waiting`), or
@@ -5388,6 +5392,28 @@ mod tests {
         assert!(!sampler_in_views(&View::Unordered(0, 0, None), "test"));
     }
 
+    #[test]
+    fn heap_pass_updates_buffer_slots_without_requeuing_them() {
+        let heap = HostHeap::new(false, 64).expect("a host view heap");
+        let mut resource = [0; 14];
+        resource[0] = 1; // Buffer dimension.
+        let mut desc = [0; 16];
+        desc[1] = 1; // Buffer view dimension.
+        let view = View::Placed(false, resource, desc);
+        heap.note_buffer(1, Some(&view), By::HeapPass);
+        assert_eq!(heap.buffer_slots(), vec![1]);
+        assert!(heap.buffer_changes().is_empty());
+
+        std::thread::scope(|scope| scope.spawn(|| heap.note_buffer(1, Some(&view), By::Write)).join().unwrap());
+        heap.note_buffer(2, Some(&view), By::Draw);
+        heap.note_buffer(3, Some(&view), By::Drain);
+        heap.note_buffer(2, None, By::HeapPass);
+        let mut changes = heap.buffer_changes();
+        changes.sort_unstable();
+        assert_eq!(changes, vec![1, 2, 3]);
+        assert_eq!(heap.buffer_slots(), vec![1, 3]);
+    }
+
     /// A sampler's record at a slot of a heap of views, through both ways a
     /// slot is made (`make_held`, a list's single slot; `make_from`, a title
     /// slot mirrored, by each of its callers): no sampler is made there and
@@ -5436,7 +5462,7 @@ mod tests {
             let mut record = [0u32; 8];
             let handle = record.as_mut_ptr() as u64;
             assert!(super::super::write_record(handle, view.clone()));
-            for by in [By::Write, By::Draw, By::Drain] {
+            for by in [By::Write, By::Draw, By::HeapPass, By::Drain] {
                 // (It gives the record's view, whatever the slot got.)
                 let read = heap.make_from(index + 8, handle, by, false);
                 assert!(matches!(read, Some(View::Sampler(_) | View::ConsoleSampler(_))), "{read:?}");
