@@ -8166,13 +8166,13 @@ mod constant_note_tests {
         // The adjacent four bytes belong to the GPU. The preview ends before them.
         assert!(crate::regions::take(address as usize + 16, 4));
         let adjacent = note();
-        assert!(crate::regions::untake(address as usize + 16));
+        assert!(crate::regions::untake(address as usize + 16).is_some());
         assert_eq!(adjacent, preview);
 
         // Only the last float overlaps. Its CPU bytes are still readable.
         assert!(crate::regions::take(address as usize + 12, 4));
         let overlapping = note();
-        assert!(crate::regions::untake(address as usize + 12));
+        assert!(crate::regions::untake(address as usize + 12).is_some());
         assert_eq!(overlapping, label);
         assert_eq!(note(), preview);
         assert_eq!(describe_constant(0, 16), "Constant(0x0, 16)");
