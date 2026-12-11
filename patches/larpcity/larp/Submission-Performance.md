@@ -4,7 +4,7 @@ The source inputs below apply to the clean replay at `7635eb8db22783073ef96ad682
 
 | Active patch | Provenance |
 | --- | --- |
-| [#5119 uploaded-copy safety](compat-PR5119/compat-PR5119-uploaded-copy-safety.patch) | [GitHub #5119](https://github.com/larpcity/larp/pull/5119), follow-ups `45e79eaebee9fb026e15dbb4e22d90d857db4800` and `07547dd766e37ca8b8485a4295666829d5cfaf5d`. Preserves #5400's zeroed slabs and #5707's direct uploads. |
+| [#5119 uploaded-copy safety](compat-PR5119/compat-PR5119-uploaded-copy-safety.patch) | [GitHub #5119](https://github.com/larpcity/larp/pull/5119), [archived diff at `07547dd`](PR5119-07547dd.patch). The subsequent #5400 compatibility patch restores #5119's original staged-copy selection and preserves #5707's direct uploads. |
 | [#4258 detiling workers](PR4258-01b7029.patch) | [GitHub #4258](https://github.com/larpcity/larp/pull/4258), head `01b7029f9cd9a7b7302c595b7404639e88e56a3b`. Applies unchanged. |
 | [#5706 FIFO submission](compat-PR5706/compat-PR5706-submit-ahead.patch) | [GitHub #5706](https://github.com/larpcity/larp/pull/5706), head `b50dda3fb28672366a580b8dd23749a2475da043`. Preserves existing runtime-only registrations. |
 | [#3570 submission hot paths](compat-PR3570/compat-PR3570-submit-hotpaths.patch) | [GitHub #3570](https://github.com/larpcity/larp/pull/3570), head `0a2981fd17adf1dad43aba3348c6f72136eb40d0`. Retains mip trimming, registry publication, arena refill, and unmet-wait batching boundaries. |
@@ -39,6 +39,10 @@ git apply --index "$patches/larpcity/larp/compat-PR2253/compat-PR2253-early-copy
 git apply --index "$patches/larpcity/larp/compat-PR1945/compat-PR1945-mapped-catalogs.patch"
 git apply --index "$patches/larpcity/larp/PR4595-ccd0df8.patch"
 git apply --index "$patches/larpcity/larp/compat-PR4595/compat-PR4595-runtime-settings.patch"
+git apply --index "$patches/larpcity/larp/compat-PR5400/compat-PR5400-owned-slab-reservations.patch"
+git apply --index "$patches/larpcity/larp/PR4123-98afe78.patch"
+git apply --index "$patches/larpcity/larp/PR1998-5345a1c.patch"
+git apply --index "$patches/larpcity/larp/PR5404-754d68f.patch"
 ```
 
 `LARP_SUBMIT_AHEAD` defaults to off. Setting it to `1` opts into the FIFO worker when late submission is available. `LARP_GPU_TIMING=1` disables the worker. The remaining patches add no launcher switches.
@@ -71,3 +75,11 @@ These changes add no launcher switches and leave translation and pipeline cache 
 - [#2253](https://github.com/larpcity/larp/pull/2253) at `d8a71f4` starts COPY uploads before textures. The port preserves direct-write epoch cuts, sparse tile ordering, graphics readbacks, batching, and FIFO submission. It adds no runtime switch.
 - [#1945](https://github.com/larpcity/larp/pull/1945) at `2fe0eca` maps clean Windows pipeline catalogs by default, with a copy fallback for torn records, mapping failures, or `LARP_CATALOG_MMAP=0`. The catalog format, warm-manifest behavior and shader identity are preserved.
 - [#4595](https://github.com/larpcity/larp/pull/4595) at `ccd0df8` applies unchanged. Its optional non-sparse geometry slab size and fence-settled empty-slab reclaim are documented separately. Both retain upstream defaults.
+
+## Copy allocation and rendering fixes
+
+- [#5400](https://github.com/larpcity/larp/pull/5400) at `ce9e21d` retains zeroed slabs for GPU-owned and mirrored buffers. Its [compatibility patch](compat-PR5400/compat-PR5400-owned-slab-reservations.patch) reserves budget for pending heap allocations and returns the charge when allocation fails or the new heap goes unused. Uploaded objects follow #5119, with the existing #5707 direct upload when eligible. The [original diff](PR5400-ce9e21d.patch) is archived for provenance.
+- [#4123](https://github.com/larpcity/larp/pull/4123) at `98afe78` corrects thick texture layouts. [#1998](https://github.com/larpcity/larp/pull/1998) at `5345a1c` corrects texture handling in the GPU backend.
+- [GitHub #5404](https://github.com/larpcity/larp/pull/5404) at `754d68f` reuses card-heap ranges for eligible CopyThrough buffers and falls back to a committed buffer when necessary.
+
+These changes add no runtime settings. The launcher documents where existing direct-upload switches take effect.

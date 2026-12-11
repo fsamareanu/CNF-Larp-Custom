@@ -53,6 +53,8 @@ $env:LARP_MFG_UNLOCKER = '1'
 $env:LARP_HDR = '1'
 
 # Direct GPU uploads
+# When direct object uploads cannot be used, #5119 uses the regular staged copy path and zeroes any padding.
+# #5400's automatic slabs serve GPU-owned and mirrored buffers separately, with no launcher switch.
 # Write safe ranges of the graphics heap directly to CPU-mapped VRAM.
 $env:LARP_HEAP_DIRECT = '1'
 # Write safe buffer-object updates to CPU-mapped VRAM.
