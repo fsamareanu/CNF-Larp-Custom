@@ -164,20 +164,24 @@ struct Slot {
 /// Paints a picture for an output `width` x `height`: its size and its
 /// pixels (RGBA in display values, rows top to bottom; the alpha is how
 /// solid each pixel is over the frame), or none if it does not fit.
-pub type Painter = std::sync::Arc<dyn Fn(u32, u32) -> Option<(u32, u32, Vec<[u8; 4]>)> + Send + Sync>;
+/// The pixels are shared, not copied: the present takes them as they are (a copy of a picture
+/// as wide as the screen costs the frame it is made in).
+pub type Painter = std::sync::Arc<dyn Fn(u32, u32) -> Option<(u32, u32, std::sync::Arc<Vec<[u8; 4]>>)> + Send + Sync>;
 
 /// What a place shows: a panel of text, or a picture painted by its owner.
 #[derive(Clone)]
 enum Content {
     Panel(Panel),
-    Painted(Painter),
+    /// The painter's picture, and whether it comes already squeezed to the output's shape
+    /// ([`squeezed`], on the painter's own thread) rather than here, at the present.
+    Painted(Painter, bool),
 }
 
 static SLOTS: [Slot; 3] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 3];
 /// Whether any panel shows: the one thing the present reads while none does.
 static SHOWN: AtomicBool = AtomicBool::new(false);
-/// Held while a place's flag and [`SHOWN`] change together, so that one
-/// place hiding does not clear [`SHOWN`] while the other is being shown.
+/// Held while a place's panel, its flag and [`SHOWN`] change together, so that one place hiding
+/// does not clear [`SHOWN`] while another is being shown, nor drop a panel just put.
 static CHANGING: Mutex<()> = Mutex::new(());
 static NUMBER: AtomicU64 = AtomicU64::new(0);
 
@@ -188,16 +192,50 @@ fn put(place: Place, panel: Panel) {
 fn put_content(place: Place, panel: Content) {
     let slot = &SLOTS[place as usize];
     let number = NUMBER.fetch_add(1, Ordering::Relaxed) + 1;
-    *slot.panel.lock().unwrap_or_else(|e| e.into_inner()) = Some((number, panel));
-    let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
-    slot.shown.store(true, Ordering::Release);
-    SHOWN.store(true, Ordering::Release);
+    let before;
+    {
+        let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
+        before = slot.panel.lock().unwrap_or_else(|e| e.into_inner()).replace((number, panel));
+        slot.shown.store(true, Ordering::Release);
+        SHOWN.store(true, Ordering::Release);
+    }
+    // (Let go outside the lock: a painted picture's pixels can be large.)
+    drop(before);
 }
 
 fn take_away(place: Place) {
-    let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
-    SLOTS[place as usize].shown.store(false, Ordering::Release);
-    SHOWN.store(SLOTS.iter().any(|s| s.shown.load(Ordering::Acquire)), Ordering::Release);
+    let slot = &SLOTS[place as usize];
+    let before;
+    {
+        let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
+        slot.shown.store(false, Ordering::Release);
+        // What it showed is let go too (a painted picture keeps its pixels: some 10 MB for the
+        // large panel's bars at 4K); showing again puts new content.
+        before = slot.panel.lock().unwrap_or_else(|e| e.into_inner()).take();
+        SHOWN.store(SLOTS.iter().any(|s| s.shown.load(Ordering::Acquire)), Ordering::Release);
+    }
+    // (Only when something was shown: some places are taken away again and again.)
+    if before.is_some() {
+        copy::release(place);
+    }
+    drop(before);
+}
+
+#[cfg(test)]
+#[test]
+fn a_place_hidden_while_shown_again_keeps_its_panel() {
+    let slot = &SLOTS[Place::Top as usize];
+    let blank: Painter = std::sync::Arc::new(|_, _| None);
+    std::thread::scope(|scope| {
+        scope.spawn(|| (0..20_000).for_each(|_| put_content(Place::Top, Content::Painted(blank.clone(), true))));
+        scope.spawn(|| (0..20_000).for_each(|_| take_away(Place::Top)));
+        for _ in 0..20_000 {
+            let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
+            let panel = slot.panel.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(slot.shown.load(Ordering::Acquire), panel.is_some());
+        }
+    });
+    take_away(Place::Top);
 }
 
 /// Shows `panel` in the middle from the next present on, in place of the
@@ -209,7 +247,7 @@ pub fn show(panel: Panel) {
 /// Shows in the middle, from the next present on, the picture `painter`
 /// paints for the output (called again on each show and output change).
 pub fn show_painted(painter: Painter) {
-    put_content(Place::Middle, Content::Painted(painter));
+    put_content(Place::Middle, Content::Painted(painter, false));
 }
 
 /// Shows no panel in the middle from the next present on.
@@ -219,13 +257,7 @@ pub fn hide() {
 
 /// Shows in the corner, from the next present on, the picture `painter` paints.
 pub(crate) fn show_painted_in_corner(painter: Painter) {
-    put_content(Place::Corner, Content::Painted(painter));
-}
-
-/// Shows `panel` in the top left corner from the next present on, in place
-/// of the one shown there.
-pub(crate) fn show_in_corner(panel: Panel) {
-    put(Place::Corner, panel);
+    put_content(Place::Corner, Content::Painted(painter, true));
 }
 
 /// Shows no panel in the corner from the next present on.
@@ -351,7 +383,8 @@ pub(crate) struct Picture {
     pub(crate) pixels: Vec<[u8; 3]>,
     /// A painted picture's own pixels with their alpha: blended over the
     /// frame where the pass for it can be made (`blend`).
-    pub(crate) rgba: Option<Vec<[u8; 4]>>,
+    /// (Without the rows of [`Picture::pixels`] then, made only where the picture is not blended.)
+    pub(crate) rgba: Option<std::sync::Arc<Vec<[u8; 4]>>>,
 }
 
 /// Draws `panel` as `look` has it. An edge is its place before scaling
@@ -628,7 +661,7 @@ fn picture(
             let (picture, inset) = draw(&panel)?;
             Some((number, picture, inset))
         }
-        Content::Painted(paint) => {
+        Content::Painted(paint, ready) => {
             let (width, height, pixels) = paint(output.0, output.1)?;
             if width == 0 || height == 0 || pixels.len() != (width * height) as usize {
                 return None;
@@ -640,7 +673,7 @@ fn picture(
                 Vec::new()
             };
             let picture = Picture { width, height, pixels: rgb, rgba: Some(pixels) };
-            Some((number, squeeze(picture, squeeze_by.0, squeeze_by.1), 0))
+            Some((number, if ready { picture } else { squeeze(picture, squeeze_by.0, squeeze_by.1) }, 0))
         }
     }
 }
@@ -760,13 +793,22 @@ fn squeeze(picture: Picture, fx: f32, fy: f32) -> Picture {
         pixels
     }
     let has_rgb = !picture.pixels.is_empty();
-    let rgba = picture.rgba.as_deref().map(|p| resample(p, (w, h), (nw, nh)));
+    let rgba = picture.rgba.as_deref().map(|p| std::sync::Arc::new(resample(p, (w, h), (nw, nh))));
     let pixels = match &rgba {
         Some(rgba) if has_rgb => rgba.iter().map(|&[r, g, b, _]| [r, g, b]).collect(),
         Some(_) => Vec::new(),
         None => resample(&picture.pixels, (w, h), (nw, nh)),
     };
     Picture { width: nw as u32, height: nh as u32, pixels, rgba }
+}
+
+/// Straight-alpha `pixels`, `width` x `height`, squeezed as the present would for an output
+/// `output` ([`squeeze_of`]): by a painter on its own thread, so that the present does not
+/// (some 10 ms for a bar as wide as the screen).
+pub(crate) fn squeezed(width: u32, height: u32, pixels: std::sync::Arc<Vec<[u8; 4]>>, output: (u32, u32)) -> (u32, u32, std::sync::Arc<Vec<[u8; 4]>>) {
+    let sq = squeeze_of(output.0, output.1);
+    let picture = squeeze(Picture { width, height, pixels: Vec::new(), rgba: Some(pixels) }, sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
+    (picture.width, picture.height, picture.rgba.unwrap_or_default())
 }
 
 /// How much narrower (or lower) a panel is drawn on an output `width` x `height`, so that
@@ -782,7 +824,7 @@ fn squeeze_of(width: u32, height: u32) -> (u32, u32) {
     }
 }
 
-pub(crate) use copy::record;
+pub(crate) use copy::{record, resend};
 
 /// A painted picture blended over the back buffer by each pixel's alpha:
 /// one triangle whose pixel shader reads the picture from an upload
@@ -1082,6 +1124,25 @@ mod copy {
 
     static DRAWN: [Mutex<Option<Drawn>>; 3] = [const { Mutex::new(None) }; 3];
 
+    /// Drop cached upload buffers after the place is hidden.
+    pub(super) fn release(place: Place) {
+        let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
+        if !SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire) {
+            let kept = drawn.take();
+            drop(drawn);
+            drop(kept);
+        }
+    }
+
+    /// A dropped list makes the next recording send the current panel again.
+    pub(crate) fn resend() {
+        for drawn in &DRAWN {
+            if let Some(drawn) = drawn.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                drawn.number = 0;
+            }
+        }
+    }
+
     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
         Some(match format {
             DXGI_FORMAT_R8G8B8A8_UNORM => Texel::Rgba8,
@@ -1266,6 +1327,18 @@ mod copy {
 mod tests {
     use super::{Band, Panel, Row, Span, Tone};
 
+    #[test]
+    fn a_squeezed_picture_takes_the_mean_of_what_it_covers() {
+        let rgba = |px: Vec<[u8; 4]>| super::Picture { width: 2, height: (px.len() / 2) as u32, pixels: Vec::new(), rgba: Some(std::sync::Arc::new(px)) };
+        // Four rows down to two (the width kept): each the mean of two.
+        let p = super::squeeze(rgba(vec![[0, 0, 0, 0], [10, 10, 10, 10], [100, 100, 100, 100], [30, 30, 30, 30], [200; 4], [50; 4], [0; 4], [51; 4]]), 1.0, 0.5);
+        assert_eq!((p.width, p.height), (2, 2));
+        assert_eq!(*p.rgba.unwrap(), vec![[50; 4], [20; 4], [100; 4], [51; 4]]);
+        // Both ways at once: the mean of the four.
+        let p = super::squeeze(rgba(vec![[0; 4], [10; 4], [100; 4], [30; 4]]), 0.5, 0.5);
+        assert_eq!(*p.rgba.unwrap(), vec![[35; 4]]);
+    }
+
     fn row(spans: &[(u16, &str)]) -> Row {
         Row {
             band: Band::Plain,
@@ -1334,7 +1407,7 @@ mod tests {
             .map(|i| [(i * 13 % 256) as u8, (i * 37 % 256) as u8, (i * 71 % 256) as u8, (i * 19 % 256) as u8])
             .collect();
         for (fx, fy) in [(0.75f32, 1.0f32), (1.0, 0.75), (0.73, 0.81), (1.0, 1.0)] {
-            let pic = super::Picture { width: w, height: h, pixels: Vec::new(), rgba: Some(rgba.clone()) };
+            let pic = super::Picture { width: w, height: h, pixels: Vec::new(), rgba: Some(std::sync::Arc::new(rgba.clone())) };
             let out = super::squeeze(pic, fx, fy);
             assert!(out.pixels.is_empty(), "skipped rgb copy must stay empty");
             let nw = ((w as f32 * fx).round() as usize).clamp(1, w as usize);
@@ -1560,7 +1633,7 @@ mod tests {
             let old_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
 
             let new_inputs: Vec<super::Picture> = (0..iters)
-                .map(|_| super::Picture { width: w, height: h, pixels: Vec::new(), rgba: Some(rgba.clone()) })
+                .map(|_| super::Picture { width: w, height: h, pixels: Vec::new(), rgba: Some(std::sync::Arc::new(rgba.clone())) })
                 .collect();
             let t1 = std::time::Instant::now();
             for pic in new_inputs {
