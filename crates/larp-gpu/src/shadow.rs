@@ -5513,6 +5513,30 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires D3D12, a zero source and direct object uploads off; run alone"]
+    fn uploaded_objects_take_the_pr5119_path_through_shadow() {
+        let host = host().expect("a D3D12 host");
+        assert!(host.zeros().is_some(), "requires a GPU zero source");
+        assert!(!crate::bufobj::direct_wanted());
+        // Larger than the small packed-copy cutoff, small enough to have
+        // been intercepted by the former PR 5400 upload slab.
+        let len = (512 << 10) - 1;
+        let object = crate::bufobj::Object::new(
+            0, len, 0, 0, crate::bufobj::Heap::Coherent, false, false,
+        );
+        let staged = Shadow::uploaded_copy(object.clone(), false).expect("a staged copy");
+        assert!(staged.unzeroed);
+        assert!(staged.slab.is_none());
+        assert!(staged.object_direct.is_none());
+        assert_eq!(unfilled_tail(staged.len.next_multiple_of(1 << 16), staged.len), 1);
+
+        let fallback = Shadow::uploaded_copy(object, true).expect("a zeroed copy");
+        assert!(!fallback.unzeroed);
+        assert!(fallback.slab.is_none());
+        assert!(fallback.object_direct.is_none());
+    }
+
+    #[test]
     fn snapshot_pool_caps_at_kept_and_rejects_oversized_single_buffers() {
         let _drain = std::mem::take(&mut *POOL.lock().unwrap_or_else(|e| e.into_inner()));
         // Single buffer > 64 MiB must be refused, not kept.
