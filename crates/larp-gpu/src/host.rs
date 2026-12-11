@@ -17781,6 +17781,7 @@ impl Host {
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
             crate::slfg::resizing();
+            crate::dlssnr::before_resize();
             // Not the window shown in any more: until a swap chain is made
             // for another, the helpers that read it find none.
             SHOWN_IN.store(0, Ordering::Release);
@@ -17841,6 +17842,8 @@ impl Host {
         // Streamline's frame generation (`crate::slfg`): the swap chain is
         // its own and generates at our present; larp's own stays out.
         let streamline = crate::slfg::live();
+        let nr_wanted = !read_now && crate::dlssnr::active();
+        let defer_skodar = !streamline && nr_wanted && crate::dlssfg::skodar_wanted();
         if !streamline
             && crate::dlssfg::present(
                 self,
@@ -17852,19 +17855,18 @@ impl Host {
                 format,
                 read_now,
                 hudless.clone(),
+                defer_skodar,
             )
         {
             p.meter.frame(p.hwnd);
             return Some(false);
         }
-        // DLSS 5 Neural Rendering applies to the frame's colour here whether or
-        // not frame generation is live: with it off larp presents the frame
-        // itself, with Streamline on the enhanced colour is the back buffer
-        // Streamline generates its frames from. Streamline takes the submitted
-        // inputs at `before_present`, so when it is live NR peeks them (a clone
-        // that shares the depth and motion-vector textures) instead of taking.
-        let nr_wanted = !read_now && crate::dlssnr::active();
-        let nr_inputs = if nr_wanted { crate::dlssfg::submitted_inputs_for_nr(streamline) } else { None };
+        // Streamline and deferred Skodar still need the guides at their own present.
+        let nr_inputs = if nr_wanted {
+            crate::dlssfg::submitted_inputs_for_nr(streamline || defer_skodar)
+        } else {
+            None
+        };
         // SAFETY: our swap chain, list and a live source texture.
         unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();
@@ -17910,6 +17912,7 @@ impl Host {
             }
             crate::barriers::record_textures(list, &read);
             let mut nr_source: Option<ID3D12Resource> = None;
+            let mut skodar_colour = None;
             let mut nr_keep: Option<Box<dyn std::any::Any + Send>> = None;
             if nr_wanted {
                 let guides = nr_inputs.as_ref().map(|inp| crate::dlssnr::Guides {
@@ -17936,6 +17939,9 @@ impl Host {
                 if let Some(applied) =
                     crate::dlssnr::apply(self, list, [own.0, own.1], format, bare_in, with_hud_in, guides.as_ref())
                 {
+                    if defer_skodar && (!over.is_empty() || nr_hudless.is_some()) {
+                        skodar_colour = Some(applied.bare.clone());
+                    }
                     nr_source = Some(applied.with_hud.unwrap_or(applied.bare));
                     nr_keep = Some(Box::new((
                         applied.keep_alive,
@@ -17953,13 +17959,14 @@ impl Host {
             }
             // The picture: the first plane, then the others over it. With
             // planes drawn, a saved frame is read from the picture.
-            let drawn = !whole || !over.is_empty();
+            let copy_whole = whole && (!nr_wanted || nr_source.is_some());
+            let drawn = !copy_whole || !over.is_empty();
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
                 list.ResourceBarrier(&[transition(&back, *state, next)]);
                 *state = next;
             };
-            if whole {
+            if copy_whole {
                 to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                 if let Some(ref src) = nr_source {
                     list.ResourceBarrier(&[transition(
@@ -17979,9 +17986,17 @@ impl Host {
             }
             if drawn {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
-                if !whole {
+                if !copy_whole {
                     let src = nr_source.as_ref().unwrap_or(texture);
+                    let compute_read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                    let pixel_read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                    if nr_source.is_some() {
+                        list.ResourceBarrier(&[transition(src, compute_read, pixel_read)]);
+                    }
                     crate::planes::record(self, list, &back, [width, height], format, src, format, false);
+                    if nr_source.is_some() {
+                        list.ResourceBarrier(&[transition(src, pixel_read, compute_read)]);
+                    }
                 }
                 for plane in &over {
                     crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
@@ -18047,6 +18062,12 @@ impl Host {
             {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
+                if defer_skodar {
+                    crate::dlssfg::present_skodar_after_nr(
+                        self, &p.swap_chain, shown, &laid, hudless.as_ref(),
+                        skodar_colour.as_ref(), [width, height], format,
+                    );
+                }
                 if streamline {
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
                 }

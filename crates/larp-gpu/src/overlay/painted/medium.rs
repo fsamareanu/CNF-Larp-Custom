@@ -335,6 +335,10 @@ pub(super) fn paint_at(s: &Snapshot, e: &Extra, k: f32) -> Canvas {
             },
         );
         y += row;
+        if let Some(nr) = &s.neural_rendering {
+            left_pair(&mut c, y, "DLSS 5", nr, "");
+            y += row;
+        }
         // Reflex with the estimated latency (the same estimate as the large panel's).
         let latency = s.latency_ms();
         let reflex = match e.reflex {

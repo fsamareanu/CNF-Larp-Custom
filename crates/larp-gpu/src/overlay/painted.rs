@@ -501,6 +501,7 @@ impl Recorder {
             // 25 ms, over the session, as the part's heading says.)
             stalls: self.stalls,
             upscaler,
+            neural_rendering: crate::dlssnr::perf_line(),
             hw: sensors::Reading::default(),
             hist30: self.frames.iter().map(|f| f.1).collect(),
             hist30_red: self.frames.iter().map(|f| f.2).collect(),

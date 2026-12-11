@@ -70,11 +70,11 @@ struct VisibleOptions {
 
 impl VisibleOptions {
     fn current() -> Self {
-        let nr_ready = false;
+        let nr_ready = larp_gpu::dlssnr::ready();
         Self {
             upscaler: larp_gpu::dlss::menu_upscaler(),
             nr_ready,
-            nr_enabled: false,
+            nr_enabled: nr_ready && larp_gpu::dlssnr::enabled(),
         }
     }
 
@@ -524,6 +524,7 @@ fn env_values(s: &Setting) -> String {
         }
         Target::DlssNrMix => "a number from 0 to 1, or a percentage".to_owned(),
         Target::DlssNrSplit => "off, a number from 0 to 1, or a percentage".to_owned(),
+        Target::DlssNrScale => "a number from 0.25 to 1, or a percentage".to_owned(),
         Target::DlssNrSkinStructure => "follow, auto, or a number from 0 to 1".to_owned(),
         Target::DlssNrPasses => "1 or 2".to_owned(),
         Target::DlssNrPreset

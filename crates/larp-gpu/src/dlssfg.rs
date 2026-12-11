@@ -2702,12 +2702,14 @@ pub(crate) fn present(
     format: DXGI_FORMAT,
     plain: bool,
     hudless: Option<ID3D12Resource>,
+    defer_skodar: bool,
 ) -> bool {
     let target = wanted();
     // Skodar: Streamline's swap chain makes, shows and paces the frames at
     // the caller's own present.
     if target.0 == Generator::Skodar {
-        return present_skodar(host, swap_chain, (shown, over, hudless), window, format, plain, target);
+        return !defer_skodar
+            && present_skodar(host, swap_chain, (shown, over, hudless.as_ref()), window, format, plain, target, None);
     }
     if running() == Some(Generator::Skodar) {
         // Away from Skodar: its generation off, another may take over.
@@ -3127,10 +3129,11 @@ fn skodar_hudless(
     shown: &crate::resource::HostTexture,
     over: &[Over],
     copy: Option<&ID3D12Resource>,
+    enhanced: Option<&ID3D12Resource>,
     window: [u32; 2],
     format: DXGI_FORMAT,
 ) -> Option<ID3D12Resource> {
-    if over.is_empty() && copy.is_none() {
+    if over.is_empty() && copy.is_none() && enhanced.is_none() {
         return None;
     }
     let target = skodar_hudless_texture(window, format)?;
@@ -3147,7 +3150,13 @@ fn skodar_hudless(
         // from its state of rest, left in it.
         unsafe {
             list.ResourceBarrier(&[transition(&target, PICTURE_REST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
-            if !over.is_empty() {
+            if let Some(enhanced) = enhanced {
+                let before = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                let sampled = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                list.ResourceBarrier(&[transition(enhanced, before, sampled)]);
+                drawn = crate::planes::record(host, list, &target, window, format, enhanced, format, false);
+                list.ResourceBarrier(&[transition(enhanced, sampled, before)]);
+            } else if !over.is_empty() {
                 let (read, unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_SHADER_RESOURCE);
                 crate::barriers::record_textures(list, &read);
                 drawn = crate::planes::record(host, list, &target, window, format, &shown.texture, format, false);
@@ -3161,7 +3170,7 @@ fn skodar_hudless(
             list.ResourceBarrier(&[transition(&target, D3D12_RESOURCE_STATE_RENDER_TARGET, PICTURE_REST)]);
         }
     });
-    p.retire(Box::new((target.clone(), copy.cloned())));
+    p.retire(Box::new((target.clone(), copy.cloned(), enhanced.cloned())));
     (ran && drawn).then_some(target)
 }
 
@@ -3194,11 +3203,12 @@ fn skodar_camera(view: &View, before: &View) -> crate::skodar::Camera {
 fn present_skodar(
     host: &Host,
     swap_chain: &IDXGISwapChain3,
-    (shown, over, hudless_copy): (&crate::resource::HostTexture, &[Over], Option<ID3D12Resource>),
+    (shown, over, hudless_copy): (&crate::resource::HostTexture, &[Over], Option<&ID3D12Resource>),
     window: [u32; 2],
     format: DXGI_FORMAT,
     plain: bool,
     (generator, wanted): (Generator, u32),
+    enhanced: Option<&ID3D12Resource>,
 ) -> bool {
     {
         // Our own generator's pictures, if it ran, are let go first.
@@ -3226,7 +3236,7 @@ fn present_skodar(
     let camera = view.as_ref().map(|view| skodar_camera(view, earlier.as_ref().unwrap_or(view)));
     // The colour without the interface, only where frames are generated.
     let hudless = if count > 0 && inputs.is_some() {
-        skodar_hudless(host, swap_chain, shown, over, hudless_copy.as_ref(), window, format)
+        skodar_hudless(host, swap_chain, shown, over, hudless_copy, enhanced, window, format)
     } else {
         None
     };
@@ -3291,6 +3301,28 @@ fn present_skodar(
     false
 }
 
+pub(crate) fn skodar_wanted() -> bool {
+    wanted().0 == Generator::Skodar
+}
+
+/// Tags the frame after the host has submitted the NR resolve to the graphics queue.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn present_skodar_after_nr(
+    host: &Host,
+    swap_chain: &IDXGISwapChain3,
+    shown: &crate::resource::HostTexture,
+    over: &[Over],
+    hudless: Option<&ID3D12Resource>,
+    enhanced: Option<&ID3D12Resource>,
+    window: [u32; 2],
+    format: DXGI_FORMAT,
+) {
+    let target = wanted();
+    if target.0 == Generator::Skodar {
+        present_skodar(host, swap_chain, (shown, over, hudless), window, format, false, target, enhanced);
+    }
+}
+
 /// The swap chain's buffers are about to be made again: nothing of ours
 /// waits to be shown, and no list of ours that names a buffer still runs.
 pub(crate) fn before_resize() {
@@ -3311,7 +3343,6 @@ pub(crate) fn before_resize() {
     p.anew = true;
     p.earlier = None;
     p.wait();
-    crate::dlssnr::before_resize();
 }
 
 /// Whether the steps between shown pictures start when the card has made

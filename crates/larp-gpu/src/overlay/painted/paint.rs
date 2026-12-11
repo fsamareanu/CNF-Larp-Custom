@@ -49,6 +49,7 @@ pub(super) struct Snapshot {
     pub(super) stalls: usize,
     /// What upscales the picture, with its mode where known.
     pub(super) upscaler: String,
+    pub(super) neural_rendering: Option<String>,
     /// The card's and the processor's sensors.
     pub(super) hw: sensors::Reading,
     /// Since the panel was opened: the last 30 s of frame times, the share at or under

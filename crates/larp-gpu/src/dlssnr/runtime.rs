@@ -100,6 +100,7 @@ pub(crate) fn discover_dll(explicit: Option<&Path>, data_dir: Option<&Path>) -> 
         && let Some(exe_dir) = exe.parent()
     {
         candidates.push(exe_dir.join("nvngx_dlssnr.dll"));
+        candidates.push(exe_dir.join("dlss").join("nvngx_dlssnr.dll"));
         candidates.push(exe_dir.join("runtime").join("nvidia-nr").join("nvngx_dlssnr.dll"));
     }
     candidates.into_iter().find(|p| p.is_file())

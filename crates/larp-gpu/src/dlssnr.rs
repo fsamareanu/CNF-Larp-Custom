@@ -131,6 +131,10 @@ pub fn active() -> bool {
     READY.load(Ordering::Relaxed) && !TRIPPED.load(Ordering::Relaxed) && config::enabled_fast()
 }
 
+pub fn enabled() -> bool {
+    config::enabled_fast()
+}
+
 pub fn ready() -> bool {
     READY.load(Ordering::Relaxed)
 }

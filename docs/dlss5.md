@@ -9,6 +9,7 @@ Native, opt-in **DLSS 5 Neural Rendering** (NGX Feature `18`) in `larp`, disable
   - **RTX 50 (official driver):** Uses `_nvngx.dll` directly when `DLSSNR.Available == 1`.
   - **RTX 40 / 30 / 20 (`openNR`):** Loads a user-supplied `nvngx_dlssnr.dll` (built locally from NVIDIA's RTX Remix 1.6.1 `310.9.16.0` DLL via [`clshortfuse/openNR`](https://github.com/clshortfuse/openNR)), verifies its SHA-256 against known golden digests, and patches only that loaded DLL's own `GetModuleFileNameW`/`A` IAT slots with a thread-scoped caller alias during NR calls (no extra forwarder DLL, no process-wide hook).
 - **Streamline frame generation:** with `LARP_FG_BACKEND=streamline` NR runs on the back buffer Streamline generates its frames from, and reads the frame's depth and motion vectors without taking them, so Streamline still gets them that present.
+- **Skodar frame generation:** the host resolves NR before presenting the back buffer. When HUD-less colour is available, Skodar also gets an NR-enhanced copy at the swap-chain size. F10 keeps the enable switch visible when a runtime is available and shows the tuning rows only while NR is enabled. The medium F9 Picture section shows NR timing and scale while active.
 - **Colour defaults:** `style = natural`, `local_tone = 0.0`, `blend_mode = mix` at `mix_amount = 0.6`, so the title's grade is kept; the model's `default` style with local tone `0.5` and a direct resolve is still one setting away (`F10 -> DLSS 5`, `dlss5.ini`).
 - **Safety:** 250 ms rebuild debounce for `310.9.16` create-time parameters, GPU-fence-safe retirement of all textures and NGX handles, and a 3-failure circuit breaker that cleanly disables NR without crashing the title.
 
@@ -35,7 +36,7 @@ Place a locally supplied `nvngx_dlssnr.dll` in any of these locations (searched 
 1. Explicit `LARP_DLSS_NR_PATH` (file or directory) or `dll_path` in `dlss5.ini`
 2. `<LARP_DLSS_PATH>\nvngx_dlssnr.dll`
 3. `<LARP_DATA_DIR>\..\runtime\nvngx_dlssnr.dll` (e.g. `Larp\runtime\nvngx_dlssnr.dll`)
-4. `<larp.exe dir>\nvngx_dlssnr.dll` or `<larp.exe dir>\runtime\nvidia-nr\nvngx_dlssnr.dll`
+4. `<larp.exe dir>\nvngx_dlssnr.dll`, `<larp.exe dir>\dlss\nvngx_dlssnr.dll`, or `<larp.exe dir>\runtime\nvidia-nr\nvngx_dlssnr.dll`
 
 ### Project-Pinned SHA-256 Digests
 - `2BC19BC09A7B89DD44F73E2AC0108FCC586E2154BDD0830F242F4F040E28789F` — NVIDIA official `310.9.16.0` (RTX 50 / Blackwell)
