@@ -75,6 +75,10 @@ Keep work focused, verified, and lightweight. All AI agents (Claude Code, Codex,
 ## 6. Instruction Files Stay Lean
 - `AGENTS.md` (and `CLAUDE.md`, which imports it) holds only invariants and one-line rules; agents load it whole on every task. Detail goes in one doc per activity under `docs/agents/` (`coding.md`, `reviewing.md`, `testing.md`; later e.g. `debugging.md`, `issues.md`), read only for that activity. A new rule adds one line here and its explanation in the activity's doc, not a new file.
 
+## Upstream sources for larp-perf-main
+
+- Use [GitHub LarpCity](https://github.com/larpcity/larp) for active development and [git.larpcity.xyz](https://git.larpcity.xyz/larpcity/larp) for mirror history and host-specific references. Check relevant forks and feature branches. Match candidates by title, revision and source diff because PR numbers and status can differ between hosts.
+
 ## Standalone patch history for larp-perf-main
 
 - Keep upstream patches byte-identical and pin the PR head or source commit. Apply clean inputs as their own commits.

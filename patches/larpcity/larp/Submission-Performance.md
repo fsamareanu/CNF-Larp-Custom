@@ -30,6 +30,7 @@ git apply --index "$patches/larpcity/larp/PR5408-19e1b10.patch"
 git apply --index "$patches/larpcity/larp/PR3291-2b866a5.patch"
 git apply --index "$patches/larpcity/larp/compat-PR5479/compat-PR5479-mip-waves.patch"
 git apply --index "$patches/standalone/CNF-Larp-Custom/updater-cheat-sheet.patch"
+git apply --index "$patches/standalone/CNF-Larp-Custom/larpcity-source-host.patch"
 ```
 
 `LARP_SUBMIT_AHEAD` defaults to off. Setting it to `1` opts into the FIFO worker when late submission is available. `LARP_GPU_TIMING=1` disables the worker. The remaining patches add no launcher switches.
