@@ -1,0 +1,1498 @@
+diff --git a/crates/larp-shader/src/emit/bitcode.rs b/crates/larp-shader/src/emit/bitcode.rs
+index 5cc1686..80e4204 100644
+--- a/crates/larp-shader/src/emit/bitcode.rs
++++ b/crates/larp-shader/src/emit/bitcode.rs
+@@ -9,6 +9,7 @@ use std::collections::HashMap;
+ use std::hash::{BuildHasherDefault, Hasher};
+ 
+ pub mod opt;
++pub(crate) mod hoist;
+ mod pairs;
+ 
+ /// Fast, deterministic non-cryptographic hasher (FxHash) for internal lookup
+@@ -1727,6 +1728,27 @@ impl Module {
+         self.blocks[block].term
+     }
+ 
++    /// The blocks made so far.
++    pub fn block_count(&self) -> usize {
++        self.blocks.len()
++    }
++
++    /// Whether every instruction value the instructions of `block` read is made in `block`
++    /// itself (what an entry block may read: nothing else dominates it).
++    pub fn reads_only_own(&self, block: usize) -> bool {
++        let b = &self.blocks[block];
++        let own: std::collections::HashSet<u32> = b.phis.iter().chain(&b.body).copied().collect();
++        b.body.iter().all(|&i| {
++            let mut ok = true;
++            for_each_operand(&self.insts[i as usize].op, |v| {
++                if let V::Inst(j) = v {
++                    ok &= own.contains(&j);
++                }
++            });
++            ok
++        })
++    }
++
+     pub fn md_str(&mut self, s: &str) -> Md {
+         self.mds.push(MdDef::Str(s.into()));
+         Md(self.mds.len() as u32 - 1)
+diff --git a/crates/larp-shader/src/emit/bitcode/hoist.rs b/crates/larp-shader/src/emit/bitcode/hoist.rs
+new file mode 100644
+index 0000000..8a8fb04
+--- /dev/null
++++ b/crates/larp-shader/src/emit/bitcode/hoist.rs
+@@ -0,0 +1,519 @@
++//! Moves the work every thread of a mesh group does alike out of the pass loop of a mesh
++//! program run in passes of a smaller host group (`lower.rs`, `mesh_group_of`), to the end of
++//! the entry block, so it runs once per group instead of once per pass. A pass bit of
++//! `LARP_SHADER_OPT` (`opt::HOIST`), run after the passes over the module.
++//!
++//! A program that writes memory (a store, an atomic, or any call with an effect but the mesh
++//! outputs) is left as it is: a read moved out of the loop could then see memory before a
++//! store of the same pass or of an earlier one.
++//!
++//! The analysis, over the finished module, by the classes of `opt::Effect`:
++//! - group uniformity: a fixpoint with thread ids varying, the group id not, a phi at the join
++//!   of a branch on a varying condition varying. A wave or quad operation (`Effect::Lanes`) is
++//!   varying whatever its operands, as its result depends on which lanes run it, but for those
++//!   whose result for group-uniform operands does not ([`LANES_ALIKE`]: the first lane's value,
++//!   any or all true, all equal, the lane count), which are as varying as their operands;
++//! - the hoistable closure: group-uniform, not a phi, every instruction operand in the closure,
++//!   and of class `Pure` (arithmetic, handles, inputs, constant buffers, loads of a constant
++//!   table), `Reads` (buffer and texture reads, which no store of the program can change) or
++//!   one of [`LANES_ALIKE`]. The pass counter is a phi, so nothing made of it is in the closure:
++//!   every value of the closure is the same in every pass.
++//!
++//! The whole closure moves, also from under conditions and inner loops: the reads among it are
++//! made speculatively, where the program might not have made them. That is safe to the extent
++//! the reads are: their handles are the program's own (made from its own descriptors, also
++//! moved or in the entry block), a buffer read out of bounds gives 0 in D3D12, and the values
++//! are only used where the program used them.
++
++use std::collections::HashSet;
++
++use super::opt::Effect;
++use super::{Module, Op, Term, V, for_each_operand, successors};
++
++/// dx.op opcodes whose result differs between threads whatever their operands.
++const VARYING: &[i64] = &[78, 79, 93, 95, 96, 110, 111, 121, 122, 123, 136, 165, 166, 167];
++
++/// Wave operations whose result, for group-uniform operands, does not depend on which lanes
++/// run them: `waveGetLaneCount` (112), `waveAnyTrue` (113), `waveAllTrue` (114),
++/// `waveActiveAllEqual` (115), `waveReadLaneFirst` (118).
++const LANES_ALIKE: &[i64] = &[112, 113, 114, 115, 118];
++
++fn opcode(m: &Module, i: usize) -> Option<i64> {
++    let Op::Call(_, args) = &m.insts[i].op else { return None };
++    args.first().and_then(|&a| m.int_value(a))
++}
++
++fn is_const(m: &Module, v: V, x: i64) -> bool {
++    matches!(v, V::Const(_)) && m.int_value(v) == Some(x)
++}
++
++fn inst(v: V) -> Option<usize> {
++    if let V::Inst(i) = v { Some(i as usize) } else { None }
++}
++
++fn ops(m: &Module, i: usize) -> Vec<V> {
++    let mut o = Vec::new();
++    for_each_operand(&m.insts[i].op, |v| o.push(v));
++    o
++}
++
++fn iops(m: &Module, i: usize) -> Vec<usize> {
++    ops(m, i).into_iter().filter_map(inst).collect()
++}
++
++/// Whether `i` is a wave or quad operation whose result depends on which lanes run it, whatever
++/// its operands (`Effect::Lanes` but [`LANES_ALIKE`]).
++fn lanes_vary(m: &Module, effects: &[Effect], i: usize) -> bool {
++    match m.insts[i].op {
++        Op::Call(f, _) => effects[f as usize] == Effect::Lanes && !opcode(m, i).is_some_and(|o| LANES_ALIKE.contains(&o)),
++        _ => false,
++    }
++}
++
++/// Whether `i` writes memory: a store, an atomic, or a call with an effect but the mesh
++/// outputs (`setMeshOutputCounts`, `emitIndices`, `storeVertexOutput`, `storePrimitiveOutput`).
++fn writes(m: &Module, effects: &[Effect], i: usize) -> bool {
++    match m.insts[i].op {
++        Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => true,
++        Op::Call(f, _) => {
++            let name = m.funcs[f as usize].name.as_str();
++            let name = name.strip_prefix("dx.op.").unwrap_or(name);
++            effects[f as usize] == Effect::Writes
++                && !["setMeshOutputCounts", "emitIndices", "storeVertexOutput", "storePrimitiveOutput"]
++                    .iter()
++                    .any(|o| name.starts_with(o))
++        }
++        _ => false,
++    }
++}
++
++/// Whether `i` may be in the closure by its kind (`opt::Effect`): arithmetic, handles,
++/// inputs, constant buffers and constant tables (`Pure`), buffer and texture reads (`Reads`,
++/// but a load of memory other than a constant table), and the wave operations of
++/// [`LANES_ALIKE`].
++fn movable(m: &Module, effects: &[Effect], i: usize) -> bool {
++    match m.class(effects, i as u32) {
++        Effect::Pure => true,
++        Effect::Reads => !matches!(m.insts[i].op, Op::Load(_)),
++        Effect::Lanes => matches!(m.insts[i].op, Op::Call(..)) && !lanes_vary(m, effects, i),
++        Effect::Writes => false,
++    }
++}
++
++/// Reverse postorder from block 0 over `succ`.
++fn rpo(nb: usize, succ: &[Vec<usize>]) -> Vec<usize> {
++    let mut seen = vec![false; nb];
++    let mut post = Vec::new();
++    let mut stack = vec![(0usize, 0usize)];
++    seen[0] = true;
++    while let Some(top) = stack.last_mut() {
++        let (b, k) = *top;
++        top.1 += 1;
++        match succ[b].get(k) {
++            Some(&s) if !seen[s] => {
++                seen[s] = true;
++                stack.push((s, 0));
++            }
++            Some(_) => {}
++            None => {
++                post.push(b);
++                stack.pop();
++            }
++        }
++    }
++    post.reverse();
++    post
++}
++
++/// Immediate dominators (`usize::MAX` outside `order`), Cooper, Harvey and Kennedy over a
++/// graph given by `order` (reverse postorder from its root) and `preds`.
++fn idoms(n: usize, order: &[usize], preds: &dyn Fn(usize) -> Vec<usize>) -> Vec<usize> {
++    let mut num = vec![usize::MAX; n];
++    for (k, &b) in order.iter().enumerate() {
++        num[b] = k;
++    }
++    let mut idom = vec![usize::MAX; n];
++    idom[order[0]] = order[0];
++    let mut changed = true;
++    while changed {
++        changed = false;
++        for &b in order.iter().skip(1) {
++            let mut new = usize::MAX;
++            for p in preds(b) {
++                if p >= n || idom[p] == usize::MAX {
++                    continue;
++                }
++                if new == usize::MAX {
++                    new = p;
++                    continue;
++                }
++                let (mut x, mut y) = (p, new);
++                while x != y {
++                    while num[x] > num[y] {
++                        x = idom[x];
++                    }
++                    while num[y] > num[x] {
++                        y = idom[y];
++                    }
++                }
++                new = x;
++            }
++            if new != usize::MAX && idom[b] != new {
++                idom[b] = new;
++                changed = true;
++            }
++        }
++    }
++    idom
++}
++
++/// Immediate postdominators over `succ` restricted to `order`'s blocks (`nb`: the exit, which
++/// every block without successors goes to).
++fn ipdoms(nb: usize, order: &[usize], succ: &[Vec<usize>], preds: &[Vec<usize>]) -> Vec<usize> {
++    let exit = nb;
++    let rsucc = |x: usize| -> Vec<usize> {
++        if x == exit { order.iter().copied().filter(|&b| succ[b].is_empty()).collect() } else { preds[x].clone() }
++    };
++    // reverse postorder of the reversed graph from the exit
++    let mut seen = vec![false; nb + 1];
++    let mut post = Vec::new();
++    let mut st = vec![(exit, rsucc(exit), 0usize)];
++    seen[exit] = true;
++    while let Some(top) = st.last_mut() {
++        let k = top.2;
++        top.2 += 1;
++        match top.1.get(k).copied() {
++            Some(s) if !seen[s] => {
++                seen[s] = true;
++                let ss = rsucc(s);
++                st.push((s, ss, 0));
++            }
++            Some(_) => {}
++            None => {
++                post.push(top.0);
++                st.pop();
++            }
++        }
++    }
++    post.reverse();
++    let rp = |x: usize| -> Vec<usize> { if x == exit { Vec::new() } else if succ[x].is_empty() { vec![exit] } else { succ[x].clone() } };
++    let mut ip = idoms(nb + 1, &post, &rp);
++    for x in ip.iter_mut() {
++        if *x == usize::MAX {
++            *x = exit;
++        }
++    }
++    ip
++}
++
++/// The program's CFG over reached blocks.
++struct Graph {
++    nb: usize,
++    order: Vec<usize>,
++    succ: Vec<Vec<usize>>,
++    preds: Vec<Vec<usize>>,
++}
++
++fn graph(m: &Module, skip: &dyn Fn(usize, usize) -> bool) -> Graph {
++    let nb = m.blocks.len();
++    let mut succ: Vec<Vec<usize>> = (0..nb).map(|b| successors(m.blocks[b].term).iter().copied().filter(|&s| !skip(b, s)).collect()).collect();
++    let order = rpo(nb, &succ);
++    let mut reach = vec![false; nb];
++    for &b in &order {
++        reach[b] = true;
++    }
++    for (b, s) in succ.iter_mut().enumerate() {
++        if !reach[b] {
++            s.clear();
++        }
++    }
++    let mut preds = vec![Vec::new(); nb];
++    for &b in &order {
++        for &s in &succ[b] {
++            preds[s].push(b);
++        }
++    }
++    Graph { nb, order, succ, preds }
++}
++
++/// Per instruction whether it varies between the threads of the group (a phi at the join of a
++/// branch on a varying condition too, and a wave operation whose result depends on the lanes
++/// that run it, [`lanes_vary`]).
++fn uniformity(m: &Module, effects: &[Effect], g: &Graph, order: &[u32], block_of: &[usize]) -> Vec<bool> {
++    let n = m.insts.len();
++    let nb = g.nb;
++    let ipdom = ipdoms(nb, &g.order, &g.succ, &g.preds);
++    let exit = nb;
++    let mut varying = vec![false; n];
++    let mut join = vec![false; nb];
++    let mut divergent = vec![false; nb];
++    loop {
++        let mut changed = false;
++        for &i in order {
++            let i = i as usize;
++            if varying[i] {
++                continue;
++            }
++            let var = |v: V| matches!(v, V::Inst(j) if varying[j as usize]);
++            let v = match &m.insts[i].op {
++                Op::Phi(inc) => inc.iter().any(|&(v, _)| var(v)) || (join[block_of[i]] && inc.iter().any(|&(v, _)| v != inc[0].0)),
++                Op::AtomicRmw(..) | Op::CmpXchg(..) => true,
++                Op::Call(_, args) => match opcode(m, i) {
++                    Some(o) if VARYING.contains(&o) => true,
++                    _ if lanes_vary(m, effects, i) => true,
++                    Some(94) => false,
++                    _ => args.iter().any(|&a| var(a)),
++                },
++                op => {
++                    let mut any = false;
++                    for_each_operand(op, |v| any |= var(v));
++                    any
++                }
++            };
++            if v {
++                varying[i] = true;
++                changed = true;
++            }
++        }
++        for &b in &g.order {
++            if divergent[b] {
++                continue;
++            }
++            if let Some(Term::CondBr(c, ..)) = m.blocks[b].term
++                && matches!(c, V::Inst(j) if varying[j as usize])
++            {
++                divergent[b] = true;
++                changed = true;
++                let p = ipdom[b];
++                let reach = |from: usize| -> Vec<bool> {
++                    let mut vis = vec![false; nb];
++                    let mut stack = vec![from];
++                    while let Some(x) = stack.pop() {
++                        if x == exit || vis[x] {
++                            continue;
++                        }
++                        vis[x] = true;
++                        if x != p {
++                            stack.extend(g.succ[x].iter().copied());
++                        }
++                    }
++                    vis
++                };
++                let s = g.succ[b].clone();
++                if s.len() == 2 && s[0] != s[1] {
++                    let (r0, r1) = (reach(s[0]), reach(s[1]));
++                    for x in 0..nb {
++                        if r0[x] && r1[x] && (g.preds[x].len() >= 2 || x == p) {
++                            join[x] = true;
++                        }
++                    }
++                    for &x in &s {
++                        if x == p || g.preds[x].len() >= 2 && (r0[x] && r1[x]) {
++                            join[x] = true;
++                        }
++                    }
++                }
++            }
++        }
++        if !changed {
++            break;
++        }
++    }
++    varying
++}
++
++fn blocks_of(m: &Module) -> Vec<usize> {
++    let mut block_of = vec![usize::MAX; m.insts.len()];
++    for (b, blk) in m.blocks.iter().enumerate() {
++        for &i in blk.phis.iter().chain(&blk.body) {
++            block_of[i as usize] = b;
++        }
++    }
++    block_of
++}
++
++/// Moves the closure's instructions out of the pass loop of a grouped mesh program (entry block
++/// `entry`, which falls into the loop's header) to the end of the entry block. Leaves the module
++/// as it was where it does not find that form.
++pub(crate) fn hoist(m: &mut Module, entry: usize) -> Result<(), &'static str> {
++    if entry != 0 {
++        return Err("entry is not block 0");
++    }
++    let Some(Term::Br(header)) = m.blocks[entry].term else { return Err("the entry block does not fall into a header") };
++    if !m.blocks[header]
++        .phis
++        .iter()
++        .any(|&p| matches!(&m.insts[p as usize].op, Op::Phi(inc) if inc.iter().any(|&(v, b)| b == entry && is_const(m, v, 0))))
++    {
++        return Err("no pass counter in the header");
++    }
++
++    let full = graph(m, &|_, _| false);
++    let nb = full.nb;
++    let block_of = blocks_of(m);
++    let mut reached = vec![false; nb];
++    for &b in &full.order {
++        reached[b] = true;
++    }
++    let order: Vec<u32> = full.order.iter().flat_map(|&b| m.blocks[b].phis.iter().chain(&m.blocks[b].body).copied()).collect();
++    let effects = m.effects();
++    if order.iter().any(|&i| writes(m, &effects, i as usize)) {
++        return Err("the program writes memory");
++    }
++    let varying = uniformity(m, &effects, &full, &order, &block_of);
++    let gu = |i: usize| !varying[i];
++    let n = m.insts.len();
++
++    // ---- the closure
++    let mut hoistable = vec![false; n];
++    for &i in &order {
++        let i = i as usize;
++        hoistable[i] = gu(i) && !matches!(m.insts[i].op, Op::Phi(_)) && movable(m, &effects, i);
++    }
++    loop {
++        let mut changed = false;
++        for &i in &order {
++            let i = i as usize;
++            if hoistable[i] && iops(m, i).iter().any(|&j| !hoistable[j]) {
++                hoistable[i] = false;
++                changed = true;
++            }
++        }
++        if !changed {
++            break;
++        }
++    }
++
++    // ---- what moves: the closure outside the entry block, and what it reads stays there
++    let mut sel: Vec<bool> = (0..n).map(|i| hoistable[i] && block_of[i] != usize::MAX && reached[block_of[i]] && block_of[i] != entry).collect();
++    loop {
++        let mut changed = false;
++        for &i in &order {
++            let i = i as usize;
++            if sel[i] && iops(m, i).iter().any(|&j| !sel[j] && block_of[j] != entry) {
++                sel[i] = false;
++                changed = true;
++            }
++        }
++        if !changed {
++            break;
++        }
++    }
++
++    // ---- move
++    let list: Vec<u32> = order.iter().copied().filter(|&i| sel[i as usize]).collect();
++    let set: HashSet<u32> = list.iter().copied().collect();
++    for &b in &full.order {
++        if b != entry {
++            m.blocks[b].body.retain(|i| !set.contains(i));
++        }
++    }
++    m.blocks[entry].body.extend(list);
++    Ok(())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::super::{Attr, Bin, Module, Term, V, pred};
++    use super::hoist;
++
++    /// A mesh program in passes as the lowering leaves it: the entry block (the host thread
++    /// index h) falls into a header whose phi k counts 4 passes; the console thread h + 32 k
++    /// runs `then` where it is below 3 (a thread-dependent guard), and every pass ends at the
++    /// latch. `fill` puts the test's instructions into `then` and gives back the ones to check.
++    fn pass_loop(fill: impl FnOnce(&mut Module, usize) -> Vec<V>) -> (Module, [usize; 3], Vec<V>) {
++        let mut m = Module::default();
++        let void = m.void();
++        let i32t = m.int(32);
++        let main_ty = m.func_ty(void, vec![]);
++        m.ptr(main_ty);
++        let _main = m.function("main", main_ty, None, true);
++        let tid_ty = m.func_ty(i32t, vec![i32t]);
++        m.ptr(tid_ty);
++        let f_tid = m.function("dx.op.flattenedThreadIdInGroup.i32", tid_ty, Some(Attr::ReadNone), false);
++        let (entry, header, then, latch, exit) = (m.new_block(), m.new_block(), m.new_block(), m.new_block(), m.new_block());
++        let op_tid = m.i32(96);
++        let host = m.call(entry, f_tid, vec![op_tid]);
++        m.terminate(entry, Term::Br(header));
++        let k = m.phi(header, i32t);
++        let (k32, k3) = (m.i32(32), m.i32(3));
++        let step = m.bin(header, Bin::Mul, k, k32);
++        let tid = m.bin(header, Bin::Add, host, step);
++        let guard = m.cmp(header, pred::IULT, tid, k3);
++        m.terminate(header, Term::CondBr(guard, then, latch));
++        let checked = fill(&mut m, then);
++        m.terminate(then, Term::Br(latch));
++        let (one, four, zero) = (m.i32(1), m.i32(4), m.i32(0));
++        let k1 = m.bin(latch, Bin::Add, k, one);
++        let more = m.cmp(latch, pred::IULT, k1, four);
++        m.terminate(latch, Term::CondBr(more, header, exit));
++        m.terminate(exit, Term::Ret);
++        m.set_phi(k, vec![(zero, entry), (k1, latch)]);
++        (m, [entry, then, latch], checked)
++    }
++
++    fn wave_op(m: &mut Module, block: usize, name: &str, opcode: u32, arg: V, arg_ty_bits: u32) -> V {
++        let i32t = m.int(32);
++        let at = m.int(arg_ty_bits);
++        let ty = m.func_ty(i32t, vec![i32t, at]);
++        m.ptr(ty);
++        let f = m.function(name, ty, Some(Attr::NoUnwind), false);
++        let op = m.i32(opcode);
++        m.call(block, f, vec![op, arg])
++    }
++
++    fn in_block(m: &Module, block: usize, v: V) -> bool {
++        let V::Inst(i) = v else { return false };
++        m.blocks[block].body.contains(&i)
++    }
++
++    #[test]
++    fn a_lane_dependent_wave_operation_stays_in_the_pass_loop() {
++        // A ballot of `true` under the thread-dependent guard: its result is the mask of the
++        // lanes that run it, which is not the same in every pass; it stays where it is. The
++        // uniform arithmetic beside it moves.
++        let (mut m, [entry, then, _], v) = pass_loop(|m, then| {
++            let t = m.bool(true);
++            let ballot = wave_op(m, then, "dx.op.waveActiveBallot", 116, t, 1);
++            let (a, b) = (m.i32(5), m.i32(7));
++            let sum = m.bin(then, Bin::Add, a, b);
++            vec![ballot, sum]
++        });
++        hoist(&mut m, entry).expect("hoisted");
++        assert!(in_block(&m, then, v[0]), "the ballot moved");
++        assert!(in_block(&m, entry, v[1]), "the uniform sum did not move");
++    }
++
++    #[test]
++    fn a_first_lane_read_of_a_uniform_value_moves() {
++        let (mut m, [entry, _, _], v) = pass_loop(|m, then| {
++            let (a, b) = (m.i32(5), m.i32(7));
++            let sum = m.bin(then, Bin::Add, a, b);
++            let first = wave_op(m, then, "dx.op.waveReadLaneFirst.i32", 118, sum, 32);
++            vec![sum, first]
++        });
++        hoist(&mut m, entry).expect("hoisted");
++        assert!(in_block(&m, entry, v[0]) && in_block(&m, entry, v[1]), "nothing moved");
++    }
++
++    #[test]
++    fn a_program_that_writes_memory_keeps_its_pass_loop() {
++        // A buffer store beside uniform arithmetic: nothing moves, the module is as it was.
++        let (mut m, [entry, then, latch], v) = pass_loop(|m, then| {
++            let void = m.void();
++            let i32t = m.int(32);
++            let ty = m.func_ty(void, vec![i32t, i32t, i32t]);
++            m.ptr(ty);
++            let f = m.function("dx.op.rawBufferStore.i32", ty, Some(Attr::NoUnwind), false);
++            let (op, a, b) = (m.i32(140), m.i32(5), m.i32(7));
++            let sum = m.bin(then, Bin::Add, a, b);
++            m.call(then, f, vec![op, sum, sum]);
++            vec![sum]
++        });
++        let before: Vec<Vec<u32>> = m.blocks.iter().map(|b| b.body.clone()).collect();
++        assert!(hoist(&mut m, entry).is_err());
++        assert!(in_block(&m, then, v[0]));
++        let after: Vec<Vec<u32>> = m.blocks.iter().map(|b| b.body.clone()).collect();
++        assert_eq!(before, after, "blocks {entry}..{latch} changed");
++    }
++}
+\ No newline at end of file
+diff --git a/crates/larp-shader/src/emit/bitcode/opt.rs b/crates/larp-shader/src/emit/bitcode/opt.rs
+index a2ee45c..2899d33 100644
+--- a/crates/larp-shader/src/emit/bitcode/opt.rs
++++ b/crates/larp-shader/src/emit/bitcode/opt.rs
+@@ -36,6 +36,8 @@
+ //!   stays there. Not by the view's kind alone: a program can hold a
+ //!   writable view of memory its read-only views lie in (one of the whole
+ //!   graphics heap, where its constants are).
++//! - [`HOIST`] is not a pass of this module: after them, `bitcode::hoist`
++//!   moves a grouped mesh program's common work out of its pass loop.
+ //!
+ //! Which passes run is `emit::shader_opt()` (`LARP_SHADER_OPT`), part of
+ //! the translation and so of the shader cache's key.
+@@ -68,10 +70,16 @@ pub const FIXED: u32 = 64;
+ /// half has a lane where every lane is in EXEC (`lower.rs`,
+ /// `v_readfirstlane_b32`).
+ pub const FIRST: u32 = 32;
++/// After the passes over the module, in a mesh program run in passes of a
++/// smaller host group (`lower.rs`, `mesh_group_of`): the work every thread of
++/// the group does alike moves out of the pass loop (`bitcode::hoist`; not in a
++/// program that writes memory, and no wave operation whose result depends on
++/// the lanes that run it).
++pub const HOIST: u32 = 128;
+ /// The passes over the module.
+ pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED;
+ /// Every pass.
+-pub const ALL: u32 = MODULE | FIRST;
++pub const ALL: u32 = MODULE | FIRST | HOIST;
+ 
+ /// What the instructions a module writes use, of the features a shader
+ /// declares by flag (the validator's "flags must match usage").
+@@ -1756,7 +1764,7 @@ impl Module {
+     }
+ 
+     /// What kind of instruction `i` is for merging.
+-    fn class(&self, effects: &[Effect], i: u32) -> Effect {
++    pub(super) fn class(&self, effects: &[Effect], i: u32) -> Effect {
+         match &self.insts[i as usize].op {
+             Op::Bin(..)
+             | Op::Cast(..)
+diff --git a/crates/larp-shader/src/emit/buffer_tests.rs b/crates/larp-shader/src/emit/buffer_tests.rs
+index e4a4b3e..4cd92ec 100644
+--- a/crates/larp-shader/src/emit/buffer_tests.rs
++++ b/crates/larp-shader/src/emit/buffer_tests.rs
+@@ -178,6 +178,11 @@ mod gpu {
+         [0x3D << 26 | 0x02 << 18 | (dst as u32) << 6 | (base as u32 >> 1), (soffset as u32) << 25]
+     }
+ 
++    /// VOP2 `op vdst, src0, vsrc1` (`src0`: 0..105 = SGPR, 256..511 = VGPR).
++    const fn vop2(op: u8, vdst: u8, src0: u16, vsrc1: u8) -> u32 {
++        (op as u32) << 25 | (vdst as u32) << 17 | (vsrc1 as u32) << 9 | (src0 as u32 & 0x1FF)
++    }
++
+     /// A one-thread console compute program: 4 dwords of root constants in
+     /// `s0..s3` (copied to `v1..v4`), the descriptor of a raw buffer from a
+     /// table (user data `s4`) in `s[8:11]`; runs `body`, then stores `v0` to
+@@ -873,6 +878,62 @@ mod gpu {
+         }
+     }
+ 
++    /// f32 bit patterns for the f16 narrowing tests: a sweep over all of them, and per sign
++    /// and exponent the mantissas at each bit edge (ties, the denormal and overflow edges).
++    fn f16_cases() -> Vec<u32> {
++        let mut xs: Vec<u32> = (0..=u32::MAX).step_by(65_521).collect();
++        for sign in [0, 0x8000_0000] {
++            for e in 0..=255u32 {
++                for j in 0..23 {
++                    for m in [1u32 << j, (1 << j) - 1, (1 << j) | 1, 3 << j, 0x7F_FFFF >> j, 0x7F_FFFF ^ (1 << j)] {
++                        xs.push(sign | e << 23 | (m & 0x7F_FFFF));
++                    }
++                }
++            }
++        }
++        xs
++    }
++
++    /// `LARP_F16_SHORT`: the short f16 narrowing (the default) gives the bits of the long
++    /// form (`LARP_F16_SHORT=0`) on the hardware and WARP, for every class of f32 and both
++    /// roundings: toward zero (`v_cvt_pkrtz_f16_f32`, two inputs a case) and to nearest even
++    /// (`v_cvt_f16_f32` under MODE's default).
++    #[test]
++    fn f16_short_form_matches_the_long_form() {
++        let xs = f16_cases();
++        let pairs: Vec<[u32; 4]> = xs.chunks(2).map(|p| [p[0], *p.get(1).unwrap_or(&0), 0, 0]).collect();
++        let singles: Vec<[u32; 4]> = xs.iter().map(|&x| [x, 0, 0, 0]).collect();
++        // v_cvt_pkrtz_f16_f32 v0, v1, v2; v_cvt_f16_f32 v0, v1
++        for (what, body, cases) in [
++            ("toward zero", vop2(0x2F, 0, vgpr(1), 2), &pairs),
++            ("to nearest even", vop1(0x0A, 0, vgpr(1)), &singles),
++        ] {
++            let was = lower::TEST_F16_SHORT.replace(Some(false));
++            let long = build_valu_cs(&[body]);
++            lower::TEST_F16_SHORT.set(Some(true));
++            let short = build_valu_cs(&[body]);
++            lower::TEST_F16_SHORT.set(was);
++            assert_ne!(long.dxil, short.dxil, "{what}: the switch changes nothing");
++            let mut want = std::collections::HashMap::new();
++            run_cases(&long, cases, |backend, case, got| {
++                want.insert((backend.to_owned(), case), got);
++            });
++            let (mut bad, mut mismatches, mut checked) = (Vec::new(), 0usize, 0usize);
++            run_cases(&short, cases, |backend, case, got| {
++                let w = want[&(backend.to_owned(), case)];
++                checked += 1;
++                if got != w {
++                    mismatches += 1;
++                }
++                if got != w && bad.len() < 40 {
++                    bad.push(format!("{backend}: {:#010x} {:#010x}: short {got:#010x}, long {w:#010x}", case[0], case[1]));
++                }
++            });
++            assert_eq!(mismatches, 0, "{what}: {mismatches} mismatches:\n{}", bad.join("\n"));
++            eprintln!("{what}: {} cases, {checked} results compared", cases.len());
++        }
++    }
++
+     /// d16 data through a typed view the program picks from the view heap,
+     /// as the face network keeps its tensors (`R16G16B16A16_UINT`): stored
+     /// (`buffer_store_format_d16_xyzw` at element 0 of the unordered view at
+@@ -1530,6 +1591,17 @@ mod gpu {
+     /// `v0` through `s[12:15]`. It exports nothing. Translated as `emit` does, and validated
+     /// where `dxil.dll` is. The heap handles it made.
+     fn mesh_handles_of(body: &[u32]) -> Vec<(bool, bool)> {
++        let shader = mesh_emit(body, 32);
++        assert_eq!(super::super::WIDENED.get(), 0, "a mesh program is not widened");
++        let _ = shader;
++        let handles = super::super::shader::HEAP_HANDLES.with(|h| h.take());
++        assert!(!handles.is_empty(), "no heap handle made");
++        handles
++    }
++
++    /// The mesh program of [`mesh_handles_of`] with a console group of `threads`, translated
++    /// as `emit` does and validated where `dxil.dll` is.
++    fn mesh_emit(body: &[u32], threads: u32) -> HostShader {
+         let mut words = vec![s_mov_b32(9, 0x80)];
+         words.extend_from_slice(&s_load_dwordx4(12, 8));
+         // v_mbcnt_lo_u32_b32 v0, -1, 0
+@@ -1562,7 +1634,7 @@ mod gpu {
+             io: StageIo::Ms(crate::native::MeshIo {
+                 outputs: Vec::new(),
+                 clip_cntl: 0,
+-                threads: 32,
++                threads,
+                 max_vertices: 3,
+                 max_primitives: 1,
+                 topology: 2,
+@@ -1579,16 +1651,89 @@ mod gpu {
+         super::super::WIDENED.set(0);
+         let shader = super::super::emit(&c, &native, &p, &st, &io, &res).expect("emit");
+         assert_eq!(shader.stage, HwStage::Ms);
+-        assert_eq!(super::super::WIDENED.get(), 0, "a mesh program is not widened");
+         if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+             let mut copy = shader.dxil.clone();
+             v.validate(&mut copy).expect("DXIL validation failed");
+         }
+-        let handles = super::super::shader::HEAP_HANDLES.with(|h| h.take());
+-        assert!(!handles.is_empty(), "no heap handle made");
+-        handles
++        shader
+     }
+ 
++    /// The host group a mesh program is declared with (PSV0).
++    fn declared_threads(dxil: &[u8]) -> Option<u32> {
++        let c = crate::dxbc::Container::parse(dxil).expect("container");
++        let psv = c.part(crate::dxbc::FourCC::PSV0).expect("PSV0").data;
++        crate::dxbc::u32_at(psv, 4 + 36).ok()
++    }
++
++    /// Mesh programs in passes (`lower::mesh_group_of`): on an NVIDIA host of 32-lane waves,
++    /// [`mesh_emit`] with a console group of 128 is declared with 32 threads by default, each
++    /// running 4 passes, and validates; `LARP_MESH_GROUP=0` gives the form with 128 threads. A
++    /// console group of 32 keeps its form. On a host of 64-lane waves, and on a host of 32-lane
++    /// waves that is not NVIDIA's, the default is the form of `LARP_MESH_GROUP=0`, byte for byte.
++    #[test]
++    fn a_mesh_group_of_128_runs_in_passes_of_32_host_threads() {
++        let was = (
++            lower::TEST_HOST_WAVE32.replace(Some(true)),
++            lower::TEST_MESH_GROUP.replace(None),
++            lower::TEST_HOST_NVIDIA.replace(Some(true)),
++        );
++        let grouped = mesh_emit(&[], 128).dxil;
++        assert_eq!(declared_threads(&grouped), Some(32));
++        let plain32 = mesh_emit(&[], 32).dxil;
++        lower::TEST_MESH_GROUP.set(Some(false));
++        let off = mesh_emit(&[], 128).dxil;
++        assert_eq!(declared_threads(&off), Some(128));
++        assert_ne!(grouped, off);
++        // a console group of 32: not more threads than the host group
++        assert_eq!(mesh_emit(&[], 32).dxil, plain32);
++        // a host of 64-lane waves: as with the switch off
++        lower::TEST_HOST_WAVE32.set(Some(false));
++        let wide_off = mesh_emit(&[], 128).dxil;
++        lower::TEST_MESH_GROUP.set(None);
++        let wide = mesh_emit(&[], 128).dxil;
++        assert_eq!(wide, wide_off);
++        assert_eq!(declared_threads(&wide), Some(128));
++        // a host of 32-lane waves that is not NVIDIA's: as with the switch off
++        lower::TEST_HOST_WAVE32.set(Some(true));
++        lower::TEST_HOST_NVIDIA.set(Some(false));
++        let other = mesh_emit(&[], 128).dxil;
++        lower::TEST_MESH_GROUP.set(Some(false));
++        assert_eq!(mesh_emit(&[], 128).dxil, other);
++        assert_eq!(declared_threads(&other), Some(128));
++        lower::TEST_HOST_WAVE32.set(was.0);
++        lower::TEST_MESH_GROUP.set(was.1);
++        lower::TEST_HOST_NVIDIA.set(was.2);
++    }
++
++    /// The hoist (`LARP_SHADER_OPT` bit 128, `bitcode::hoist`) leaves a program that writes
++    /// memory as it is: [`mesh_emit`] (console group 128 on an NVIDIA host of 32-lane waves, in
++    /// passes) stores to a buffer, and its translation is byte for byte the same with the bit
++    /// and without; a program not in passes is the same with it or without too. (What it moves
++    /// in a program that writes nothing: `bitcode::hoist`'s tests.)
++    #[test]
++    fn hoisting_leaves_a_program_that_writes_memory_and_one_not_in_passes_as_they_are() {
++        use super::super::TEST_SHADER_OPT;
++        use super::super::bitcode::opt::{ALL, HOIST};
++        let was = (
++            lower::TEST_HOST_WAVE32.replace(Some(true)),
++            lower::TEST_MESH_GROUP.replace(None),
++            lower::TEST_HOST_NVIDIA.replace(Some(true)),
++            TEST_SHADER_OPT.replace(Some(ALL)),
++        );
++        let with_bit = mesh_emit(&[], 128).dxil;
++        assert_eq!(declared_threads(&with_bit), Some(32));
++        TEST_SHADER_OPT.set(Some(ALL & !HOIST));
++        assert_eq!(mesh_emit(&[], 128).dxil, with_bit, "a program that stores was hoisted");
++        // not in passes: the bit does nothing
++        lower::TEST_MESH_GROUP.set(Some(false));
++        let plain = mesh_emit(&[], 128).dxil;
++        TEST_SHADER_OPT.set(Some(ALL));
++        assert_eq!(mesh_emit(&[], 128).dxil, plain);
++        lower::TEST_HOST_WAVE32.set(was.0);
++        lower::TEST_MESH_GROUP.set(was.1);
++        lower::TEST_HOST_NVIDIA.set(was.2);
++        TEST_SHADER_OPT.set(was.3);
++    }
+     /// [`per_lane_skip`] in a mesh program (the descriptor `s[12:15]`, loaded again in the
+     /// region from the table at `s[8:9]`): only compute programs take a skip wave-wide, so each
+     /// lane keeps its own descriptor (non-uniform) and the mesh program still translates.
+diff --git a/crates/larp-shader/src/emit/lower.rs b/crates/larp-shader/src/emit/lower.rs
+index 57bfaa8..1044458 100644
+--- a/crates/larp-shader/src/emit/lower.rs
++++ b/crates/larp-shader/src/emit/lower.rs
+@@ -109,6 +109,9 @@ enum Stop {
+     /// ([`Lower::gone`]).
+     Ask(Vec<usize>, Vec<usize>, Vec<usize>),
+     Fail(ShaderError),
++    /// The mesh program does not run in passes ([`mesh_group_of`]): redo it in
++    /// the form with one host thread for each console thread.
++    Ungroup,
+ }
+ 
+ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
+@@ -116,11 +119,26 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
+     let fixed = Fixed::new(parts);
+     let mut bad = HashMap::new();
+     let (mut ask, mut together, mut wavewise) = (HashSet::new(), HashSet::new(), HashSet::new());
++    // A mesh program in passes (`mesh_group_of`) first; on any failure, or where the
++    // passes would meet, the form with a host thread for each console thread from scratch.
++    let mut group = mesh_group_of(parts);
+     loop {
+         // The kills are counted for the attempt that stands, not for each one tried.
+         LIVE_QUADS.set([0; 2]);
+-        match Lower::new(parts, &fixed, &bad, &ask, &together, &wavewise).run() {
++        let mut lower = Lower::new(parts, &fixed, &bad, &ask, &together, &wavewise);
++        lower.group = group;
++        let result = lower.run();
++        if group.is_some() && matches!(result, Err(Stop::Ungroup | Stop::Fail(_))) {
++            group = None;
++            bad.clear();
++            ask.clear();
++            together.clear();
++            wavewise.clear();
++            continue;
++        }
++        match result {
+             Ok(l) => return Ok(l),
++            Err(Stop::Ungroup) => unreachable!("only with a group"),
+             Err(Stop::Retry(v, why)) => {
+                 if bad.insert(v, why).is_some() {
+                     return Err(ShaderError::Unsupported {
+@@ -698,8 +716,12 @@ struct Lower<'a> {
+     /// Compute code that reads other lanes: thread ids follow the host
+     /// lanes, so lane n is console lane n.
+     console_lanes: bool,
+-    /// Mesh: the thread index in the group (made in the entry block).
++    /// Mesh: the console thread index, made in the pass header when grouped.
+     flat: Option<V>,
++    /// A mesh group lowered as several passes of fewer host threads.
++    group: Option<MeshGroup>,
++    /// The loop over passes, once opened.
++    passes: Option<PassLoop>,
+     /// Mesh: verified deferred `SetMeshOutputCounts` plan (None: static entry prologue).
+     mesh_alloc: Option<MeshAllocPlan>,
+     /// Mesh: dynamic `(out_v, out_p)` passed to `setMeshOutputCounts`, dominating all exports.
+@@ -3420,6 +3442,30 @@ pub(super) fn needs_every_lane(what: &str) -> bool {
+     what.ends_with("where not every lane runs") || what == MASK_ELSEWHERE
+ }
+ 
++/// Whether f16 narrowings take the short form (`Lower::f16_bits_short`), the default;
++/// `LARP_F16_SHORT=0` keeps the integer-shift form. Bit for bit the same result
++/// ([`f16_bits_model`]): the switch is for bisecting.
++fn f16_short() -> bool {
++    #[cfg(test)]
++    if let Some(on) = TEST_F16_SHORT.get() {
++        return on;
++    }
++    fn read() -> bool {
++        std::env::var("LARP_F16_SHORT").map_or(true, |v| v.trim() != "0")
++    }
++    if cfg!(test) {
++        return read();
++    }
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(read)
++}
++
++#[cfg(test)]
++thread_local! {
++    /// For tests on this thread: [`f16_short`] as if `LARP_F16_SHORT` said this.
++    pub(super) static TEST_F16_SHORT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
++}
++
+ thread_local! {
+     /// [`with_split_joins`].
+     static SPLIT_JOINS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+@@ -4521,8 +4567,9 @@ thread_local! {
+     /// For tests on this thread: whether user-data rows add the host's zero
+     /// ([`user_zero_wanted`]), whatever the host and the stage.
+     pub(super) static TEST_USER_ZERO: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+-    /// For tests on this thread: whether the host is NVIDIA's for [`user_zero_wanted`], whatever
+-    /// [`set_host_nvidia`] said (the stage still decides, as on a real host).
++    /// For tests on this thread: whether the host is NVIDIA's for [`user_zero_wanted`] and
++    /// [`mesh_group_of`], whatever [`set_host_nvidia`] said (the stage still decides, as on a
++    /// real host).
+     pub(super) static TEST_HOST_NVIDIA: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+ }
+ 
+@@ -4951,6 +4998,77 @@ fn unsupported(offset: usize, what: Why) -> Stop {
+     Stop::Fail(ShaderError::Unsupported { offset, what })
+ }
+ 
++/// Whether mesh programs may run in passes of a smaller host group ([`mesh_group_of`]), the
++/// default; `LARP_MESH_GROUP=0` keeps one host thread for each console thread.
++fn mesh_group_switch() -> bool {
++    #[cfg(test)]
++    if let Some(on) = TEST_MESH_GROUP.get() {
++        return on;
++    }
++    fn read() -> bool {
++        std::env::var("LARP_MESH_GROUP").map_or(true, |v| v.trim() != "0")
++    }
++    if cfg!(test) {
++        return read();
++    }
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(read)
++}
++
++/// The host group of a mesh program run in passes ([`mesh_group_of`]).
++const MESH_GROUP_THREADS: u32 = 32;
++
++/// A mesh program run in passes ([`mesh_group_of`]): `n` host threads, each running `passes`
++/// console threads.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++struct MeshGroup {
++    n: u32,
++    passes: u32,
++}
++
++/// The pass loop of a grouped mesh program: the entry block falls into `header`, whose phi
++/// `k` counts the passes; every end of the program goes to `latch` (made when the body is
++/// done, [`Lower::close_passes`]).
++#[derive(Debug, Clone, Copy)]
++struct PassLoop {
++    header: usize,
++    k: V,
++}
++
++#[cfg(test)]
++thread_local! {
++    /// For tests on this thread: [`mesh_group_switch`] as if `LARP_MESH_GROUP` said this.
++    pub(super) static TEST_MESH_GROUP: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
++}
++
++/// Whether a mesh program runs in passes of a smaller host group, and how: a mesh program
++/// whose console group has T threads is declared with a host group of n threads
++/// ([`MESH_GROUP_THREADS`]), and each host thread h runs the program T / n times in a loop,
++/// pass k as console thread h + n k (its vertex, its primitive, its lane and wave numbers), so
++/// the mesh output is the same as with T host threads.
++///
++/// Every host wave of w lanes (w divides n) then holds console threads n k + w j .. n k + w j
++/// + w - 1, a wave of the console-sized group too, and its quads are the same four threads: so
++/// host-wave operations see the same lanes. That needs the host's widest wave to be 32
++/// ([`host_uses_wave32`]), and it is taken only on NVIDIA's ([`host_nvidia`]), the hosts it was
++/// measured and checked on; on any other host, and with `LARP_MESH_GROUP=0`, `None`. The passes
++/// cannot share group memory or meet at barriers (one pass of a thread would wait for another
++/// pass of the same thread): programs with LDS are refused here, those that meet, and any whose
++/// grouped lowering fails, after lowering (`Lower::run`), and they keep a host thread for each
++/// console thread.
++fn mesh_group_of(parts: &Parts) -> Option<MeshGroup> {
++    let StageIo::Ms(ms) = &parts.native.io else { return None };
++    let n = MESH_GROUP_THREADS;
++    #[cfg(test)]
++    let nvidia = TEST_HOST_NVIDIA.get().unwrap_or_else(host_nvidia);
++    #[cfg(not(test))]
++    let nvidia = host_nvidia();
++    if !mesh_group_switch() || !nvidia || !host_uses_wave32() || ms.lds_bytes > 0 || ms.threads <= n || ms.threads % n != 0 {
++        return None;
++    }
++    Some(MeshGroup { n, passes: ms.threads / n })
++}
++
+ /// Whether the console runs a pixel program's depth and stencil tests
+ /// before the program (`DB_SHADER_CONTROL` bit 12, DEPTH_BEFORE_SHADER:
+ /// what HLSL's `[earlydepthstencil]` sets), and the host can be told the
+@@ -5370,6 +5488,8 @@ impl<'a> Lower<'a> {
+             halves,
+             wave_base: None,
+             flat: None,
++            group: None,
++            passes: None,
+             mesh_alloc,
+             mesh_counts: None,
+             mbcnt_lo_all: HashMap::new(),
+@@ -6039,6 +6159,15 @@ impl<'a> Lower<'a> {
+         }
+         self.cur = self.s.entry;
+         self.find_sections();
++        if let Some(g) = self.group {
++            // Our deferred mesh allocation may broadcast through LDS and
++            // issue SetMeshOutputCounts from the body. Keep its existing
++            // lowering until it can execute once outside the pass loop.
++            if self.s.mesh.is_none() || self.mesh_alloc.is_some() || self.counters.contains_key(&order[0]) {
++                return Err(Stop::Ungroup);
++            }
++            self.open_passes(g);
++        }
+         if let Some((b, Some(mut idx))) = self.mesh_alloc.as_ref().map(|p| p.alloc_at) {
+             // Never let a whole-wave section skip silently disable M1: advance `idx`
+             // past any skipped section `(start, sec.end)` containing `idx`.
+@@ -6183,6 +6312,18 @@ impl<'a> Lower<'a> {
+         }
+         self.fill_phis()?;
+         self.settle_left()?;
++        if self.passes.is_some() {
++            // (a group barrier: one pass of a thread would wait for another pass of the same
++            // thread; group memory: the passes would share it)
++            if !self.meets.is_empty() || self.s.lds_dwords > 0 {
++                return Err(Stop::Ungroup);
++            }
++            self.close_passes();
++            // (the entry block reads a value of a pass)
++            if !self.s.m.reads_only_own(self.s.entry) {
++                return Err(Stop::Ungroup);
++            }
++        }
+         // A join made after the joins were filled would go out with no edge, which the host's
+         // converter faults on: the program is refused instead.
+         if !(self.pending_masks.is_empty()
+@@ -6321,9 +6462,10 @@ impl<'a> Lower<'a> {
+                 // console's other bits (lane counts) are read by no program.
+                 let f = self.mesh_thread();
+                 let shift = self.s.m.i32(self.wave().trailing_zeros());
+-                let w = self.s.m.bin(self.s.entry, Bin::LShr, f, shift);
++                let at = self.start();
++                let w = self.s.m.bin(at, Bin::LShr, f, shift);
+                 let k24 = self.s.m.i32(24);
+-                return Val::I32(self.s.m.bin(self.s.entry, Bin::Shl, w, k24));
++                return Val::I32(self.s.m.bin(at, Bin::Shl, w, k24));
+             }
+             _ => return Val::Missing("a pixel system input"),
+         };
+@@ -7165,7 +7307,7 @@ impl<'a> Lower<'a> {
+             None => {
+                 let at = match made {
+                     // Program inputs (EXEC on entry).
+-                    None => self.s.entry,
++                    None => self.start(),
+                     Some(b) if b == self.cur_ir => self.cur,
+                     Some(b) => self.tail[b].ok_or("a lane mask written after its use")?,
+                 };
+@@ -7567,6 +7709,10 @@ impl<'a> Lower<'a> {
+     /// to a zero either way); an overflow is infinity to nearest, the largest half toward
+     /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
+     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
++        // The short form (`f16_bits_short`), the same bits; `LARP_F16_SHORT=0`: this one.
++        if f16_short() {
++            return self.f16_bits_short(f, rtz);
++        }
+         let c = self.cur;
+         let x = self.as_int(f);
+         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+@@ -7638,6 +7784,75 @@ impl<'a> Lower<'a> {
+         self.s.m.bin(c, Bin::Or, r, sign)
+     }
+ 
++    /// [`Self::f16_bits`] in about 22 operations, bit for bit the same for every f32 and both
++    /// roundings ([`f16_bits_model`], tested against the integer-shift form for all 2^32 inputs).
++    /// Normal halves round on the bits (the exponent rebased, the dropped 13 bits rounded
++    /// into the kept ones, a carry into the exponent giving the next binade or infinity).
++    /// Denormal halves (|f| below 2^-14) take the f32 adder, which D3D has round to nearest
++    /// even: in `|f| + 0.5` the unit in the last place is 2^-24, the denormal half's step,
++    /// so the sum's low bits are |f| / 2^-24 rounded, up to 0x400 (the least normal half);
++    /// toward zero, `|f| * 2^24` converted to an integer truncates (both exact on f32
++    /// denormals too, flushed or not: they give zero).
++    fn f16_bits_short(&mut self, f: V, rtz: bool) -> V {
++        let c = self.cur;
++        let x = self.as_int(f);
++        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
++        let (k13, k16) = (k(self, 13), k(self, 16));
++        let t = self.s.m.bin(c, Bin::LShr, x, k16);
++        let m = k(self, 0x8000);
++        let sign = self.s.m.bin(c, Bin::And, t, m);
++        let m = k(self, 0x7FFF_FFFF);
++        let a = self.s.m.bin(c, Bin::And, x, m);
++        let bias = k(self, 0x3800_0000);
++        let rebased = self.s.m.bin(c, Bin::Sub, a, bias);
++        let normal = if rtz {
++            self.s.m.bin(c, Bin::LShr, rebased, k13)
++        } else {
++            let one = k(self, 1);
++            let lsb = self.s.m.bin(c, Bin::LShr, rebased, k13);
++            let lsb = self.s.m.bin(c, Bin::And, lsb, one);
++            let half = k(self, 0xFFF);
++            let up = self.s.m.bin(c, Bin::Add, rebased, half);
++            let up = self.s.m.bin(c, Bin::Add, up, lsb);
++            self.s.m.bin(c, Bin::LShr, up, k13)
++        };
++        // Past the largest half, infinity included (its rebased bits shift to 0x23C00).
++        let (inf, big) = (k(self, 0x7C00), k(self, if rtz { 0x7BFF } else { 0x7C00 }));
++        let over = self.s.m.cmp(c, pred::IUGE, normal, inf);
++        let normal = self.s.m.select(c, over, big, normal);
++        let infinity = k(self, 0x7F80_0000);
++        let normal = if rtz {
++            // Infinity is exact: infinity toward zero too.
++            let is_inf = self.s.m.cmp(c, pred::EQ, a, infinity);
++            self.s.m.select(c, is_inf, inf, normal)
++        } else {
++            normal
++        };
++        // Denormal halves, by the f32 unit (see above).
++        let af = self.as_float(a);
++        let den = if rtz {
++            let scale = self.s.m.f32(0x4B80_0000); // 2^24
++            let scaled = self.s.m.bin(c, Bin::Mul, af, scale);
++            self.s.m.cast(c, Cast::FpToUi, scaled, self.s.t.i32)
++        } else {
++            let half = self.s.m.f32(0x3F00_0000); // 0.5
++            let sum = self.s.m.bin(c, Bin::Add, af, half);
++            let sum = self.as_int(sum);
++            let base = k(self, 0x3F00_0000);
++            self.s.m.bin(c, Bin::Sub, sum, base)
++        };
++        let min_normal = k(self, 0x3880_0000);
++        let small = self.s.m.cmp(c, pred::IULT, a, min_normal);
++        let r = self.s.m.select(c, small, den, normal);
++        let is_nan = self.s.m.cmp(c, pred::IUGT, a, infinity);
++        let payload = self.s.m.bin(c, Bin::LShr, a, k13);
++        let (low10, quiet) = (k(self, 0x3FF), k(self, 0x7E00));
++        let payload = self.s.m.bin(c, Bin::And, payload, low10);
++        let nan = self.s.m.bin(c, Bin::Or, payload, quiet);
++        let r = self.s.m.select(c, is_nan, nan, r);
++        self.s.m.bin(c, Bin::Or, r, sign)
++    }
++
+     /// `(a >> off[4:0]) & ((1 << width) - 1)`, sign-extended from the field's
+     /// top bit when `signed`; widths from 32 on take every bit. A signed
+     /// field that runs past bit 31 extends from bit 31, as the hardware
+@@ -8227,7 +8442,7 @@ impl<'a> Lower<'a> {
+         }
+         let made = self.def_block.get(&scc).copied();
+         let at = match made {
+-            None => self.s.entry,
++            None => self.start(),
+             Some(b) if b == self.cur_ir => self.cur,
+             Some(b) => self.tail[b].ok_or("a lane mask written after its use")?,
+         };
+@@ -9315,6 +9530,56 @@ impl<'a> Lower<'a> {
+         f
+     }
+ 
++    /// Where a thread's values of the program's start go (made of its index, or read where
++    /// a program input is made): the entry block, or with passes ([`mesh_group_of`]) the
++    /// pass loop's header, which every pass runs first.
++    fn start(&self) -> usize {
++        self.passes.map_or(self.s.entry, |p| p.header)
++    }
++
++    /// A mesh program in passes ([`mesh_group_of`]): the group declared with `g.n` threads,
++    /// and the pass loop opened: the entry block (the counts, the host thread index h, what every
++    /// thread reads alike) falls into a header whose phi k counts the passes, and the thread's
++    /// console index is h + n k there ([`Self::mesh_thread`]). The prologue's culls and the
++    /// program follow in the loop; [`Self::close_passes`] closes it.
++    fn open_passes(&mut self, g: MeshGroup) {
++        let (e, i32t) = (self.s.entry, self.s.t.i32);
++        let host = self.s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
++        let header = self.s.m.new_block();
++        self.s.m.terminate(e, Term::Br(header));
++        let k = self.s.m.phi(header, i32t);
++        let n = self.s.m.i32(g.n);
++        let step = self.s.m.bin(header, Bin::Mul, k, n);
++        let flat = self.s.m.bin(header, Bin::Add, host, step);
++        self.flat = Some(flat);
++        self.passes = Some(PassLoop { header, k });
++        self.s.mesh_group = Some(g.n);
++        self.cur = header;
++    }
++
++    /// Closes the pass loop: every end of the program (its own, and
++    /// those of loops cut at [`LOOP_LIMIT`] or of a wave gone at a left-out branch) ends the
++    /// pass alone, at a latch that starts the next pass while k + 1 < passes, else ends the
++    /// thread.
++    fn close_passes(&mut self) {
++        let (Some(pl), Some(g)) = (self.passes, self.group) else { return };
++        let (latch, exit) = (self.s.m.new_block(), self.s.m.new_block());
++        for b in 0..self.s.m.block_count() {
++            if b != exit && matches!(self.s.m.term(b), Some(Term::Ret)) {
++                self.s.m.terminate(b, Term::Br(latch));
++            }
++        }
++        let one = self.s.m.i32(1);
++        let k1 = self.s.m.bin(latch, Bin::Add, pl.k, one);
++        let end = self.s.m.i32(g.passes);
++        let more = self.s.m.cmp(latch, pred::IULT, k1, end);
++        self.s.m.terminate(latch, Term::CondBr(more, pl.header, exit));
++        self.s.m.terminate(exit, Term::Ret);
++        let zero = self.s.m.i32(0);
++        let entry = self.s.entry;
++        self.s.m.set_phi(pl.k, vec![(zero, entry), (k1, latch)]);
++    }
++
+     /// The console wave size.
+     fn wave(&self) -> u32 {
+         if self.x.native.wave64 { 64 } else { 32 }
+@@ -9326,7 +9591,8 @@ impl<'a> Lower<'a> {
+             // waves need not match the console's.
+             let f = self.mesh_thread();
+             let m = self.s.m.i32(self.wave() - 1);
+-            return self.s.m.bin(self.s.entry, Bin::And, f, m);
++            let at = self.start();
++            return self.s.m.bin(at, Bin::And, f, m);
+         }
+         self.s.op(
+             self.cur,
+@@ -9426,7 +9692,7 @@ impl<'a> Lower<'a> {
+         } else {
+             match self.def_block.get(&v) {
+                 // (a program input: there on entry)
+-                None => self.s.entry,
++                None => self.start(),
+                 Some(&d) if runs(d) => self.tail[d].unwrap_or(self.cur),
+                 Some(_) => self.cur,
+             }
+@@ -19904,3 +20170,158 @@ mod walked_tests {
+         assert!(!walked.first(Value(1), &[(0, false)]));
+     }
+ }
++
++/// [`Lower::f16_bits_short`]'s operations, in the same order, on the CPU (the f32 adder and
++/// multiplier round to nearest even as D3D has the host's do).
++#[cfg(test)]
++pub(crate) fn f16_bits_model(x: u32, rtz: bool) -> u16 {
++    let sign = (x >> 16) & 0x8000;
++    let a = x & 0x7FFF_FFFF;
++    let rebased = a.wrapping_sub(0x3800_0000);
++    let normal = if rtz {
++        rebased >> 13
++    } else {
++        let lsb = (rebased >> 13) & 1;
++        rebased.wrapping_add(0xFFF).wrapping_add(lsb) >> 13
++    };
++    let mut normal = if normal >= 0x7C00 { if rtz { 0x7BFF } else { 0x7C00 } } else { normal };
++    if rtz && a == 0x7F80_0000 {
++        normal = 0x7C00;
++    }
++    let af = f32::from_bits(a);
++    let den = if rtz {
++        (af * f32::from_bits(0x4B80_0000)) as u32
++    } else {
++        (af + 0.5).to_bits().wrapping_sub(0x3F00_0000)
++    };
++    let r = if a < 0x3880_0000 { den } else { normal };
++    let r = if a > 0x7F80_0000 { ((a >> 13) & 0x3FF) | 0x7E00 } else { r };
++    (r | sign) as u16
++}
++
++#[cfg(test)]
++mod f16_bits_tests {
++    use super::f16_bits_model;
++
++    /// The long form (`LARP_F16_SHORT=0`: integer shifts for the denormal halves), on the CPU:
++    /// the short one must give the same bits for every input.
++    fn before(x: u32, rtz: bool) -> u16 {
++        let sign = (x >> 16) & 0x8000;
++        let a = x & 0x7FFF_FFFF;
++        let rebased = a.wrapping_sub(0x3800_0000);
++        let normal = if rtz {
++            rebased >> 13
++        } else {
++            let lsb = (rebased >> 13) & 1;
++            rebased.wrapping_add(0xFFF).wrapping_add(lsb) >> 13
++        };
++        let normal = if normal >= 0x7C00 { if rtz { 0x7BFF } else { 0x7C00 } } else { normal };
++        let normal = if a == 0x7F80_0000 { 0x7C00 } else { normal };
++        let e = a >> 23;
++        let s = 126u32.wrapping_sub(e);
++        let s = if s > 31 { 31 } else { s };
++        let mant = if e == 0 { 0 } else { (a & 0x7F_FFFF) | 0x80_0000 };
++        let q = mant >> s;
++        let den = if rtz {
++            q
++        } else {
++            let s1 = s.wrapping_sub(1);
++            let half = mant.wrapping_shr(s1) & 1;
++            let below = 1u32.wrapping_shl(s1).wrapping_sub(1);
++            let rest = u32::from(mant & below != 0);
++            q + (half & (rest | (q & 1)))
++        };
++        let r = if a < 0x3880_0000 { den } else { normal };
++        let r = if a > 0x7F80_0000 { ((a >> 13) & 0x3FF) | 0x7E00 } else { r };
++        (r | sign) as u16
++    }
++
++    /// IEEE f32 to f16 in f64 arithmetic: to nearest even or toward zero; f32 denormals are
++    /// zero (as the host may flush them; they round to zero either way), a NaN keeps the top
++    /// of its payload, quieted.
++    fn reference(x: u32, rtz: bool) -> u16 {
++        let sign = ((x >> 16) & 0x8000) as u16;
++        let a = x & 0x7FFF_FFFF;
++        if a > 0x7F80_0000 {
++            return sign | 0x7E00 | ((a >> 13) & 0x3FF) as u16;
++        }
++        if a == 0x7F80_0000 {
++            return sign | 0x7C00;
++        }
++        if a < 0x0080_0000 {
++            return sign;
++        }
++        let v = f64::from(f32::from_bits(a));
++        let round = |q: f64| if rtz { q.trunc() } else { q.round_ties_even() };
++        if v < 2f64.powi(-14) {
++            return sign | round(v * 2f64.powi(24)) as u16;
++        }
++        let mut e = (a >> 23) as i32 - 127;
++        let mut q = round(v / 2f64.powi(e - 10));
++        if q >= 2048.0 {
++            e += 1;
++            q = 1024.0;
++        }
++        if e + 15 >= 31 {
++            return sign | if rtz { 0x7BFF } else { 0x7C00 };
++        }
++        sign | (((e + 15) as u16) << 10) | (q as u16 - 1024)
++    }
++
++    fn check(x: u32) {
++        for rtz in [false, true] {
++            let new = f16_bits_model(x, rtz);
++            assert_eq!(new, before(x, rtz), "{x:#010x} rtz={rtz}: as before");
++            assert_eq!(new, reference(x, rtz), "{x:#010x} rtz={rtz}: IEEE");
++        }
++    }
++
++    /// Every f16 value, the halfway points to its neighbours, one f32 ulp either side of
++    /// both, both signs; zeros, f32 denormals, the least normal half, the overflow edge
++    /// (65504, 65519.99, 65520), the largest f32, infinity, NaNs; and a stride over all f32.
++    #[test]
++    fn narrowing_matches_ieee_and_before() {
++        let value = |h: u32| -> f64 {
++            if h < 0x400 {
++                f64::from(h) * 2f64.powi(-24)
++            } else {
++                f64::from(0x400 | (h & 0x3FF)) * 2f64.powi((h >> 10) as i32 - 25)
++            }
++        };
++        for h in 0u32..0x7C00 {
++            let lo = value(h) as f32;
++            let mid = ((value(h) + value(h + 1)) / 2.0) as f32;
++            for b in [lo.to_bits(), mid.to_bits()] {
++                for x in [b.wrapping_sub(1), b, b + 1] {
++                    check(x);
++                    check(x | 0x8000_0000);
++                }
++            }
++        }
++        for x in [
++            0, 1, 0x007F_FFFF, 0x0080_0000, 0x3300_0000, 0x3300_0001, 0x3380_0000, 0x387F_FFFF,
++            0x3880_0000, 0x477F_E000, 0x477F_EFFF, 0x477F_F000, 0x4780_0000, 0x7F7F_FFFF,
++            0x7F80_0000, 0x7F80_0001, 0x7FC0_0000, 0x7FFF_FFFF, 0x7FBF_E000,
++        ] {
++            check(x);
++            check(x | 0x8000_0000);
++        }
++        let mut x = 0u32;
++        loop {
++            check(x);
++            match x.checked_add(65_521) {
++                Some(n) => x = n,
++                None => break,
++            }
++        }
++    }
++
++    /// All 2^32 inputs (run once with `--release -- --ignored`).
++    #[test]
++    #[ignore]
++    fn narrowing_matches_for_every_f32() {
++        for x in 0..=u32::MAX {
++            check(x);
++        }
++    }
++}
+diff --git a/crates/larp-shader/src/emit/mod.rs b/crates/larp-shader/src/emit/mod.rs
+index d725bf8..1cd3655 100644
+--- a/crates/larp-shader/src/emit/mod.rs
++++ b/crates/larp-shader/src/emit/mod.rs
+@@ -188,14 +188,26 @@ pub fn loop_report() -> bool {
+ ///   which half has a lane (where every lane has one).
+ ///   64 one read for one place of a buffer the program cannot change,
+ ///   over the blocks above it.
++///   128 in a mesh program run in passes of a smaller host group, the work
++///   every thread of the group does alike out of the pass loop.
+ ///
+ /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
+ /// does).
+ pub fn shader_opt() -> u32 {
++    #[cfg(test)]
++    if let Some(passes) = TEST_SHADER_OPT.get() {
++        return passes;
++    }
+     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()))
+ }
+ 
++#[cfg(test)]
++thread_local! {
++    /// For tests on this thread: [`shader_opt`] as if `LARP_SHADER_OPT` said this.
++    pub(crate) static TEST_SHADER_OPT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
++}
++
+ /// `LARP_SHADER_OPT`'s value; every pass when it is unset or
+ /// unreadable.
+ fn parse_shader_opt(value: Option<&str>) -> u32 {
+diff --git a/crates/larp-shader/src/emit/shader.rs b/crates/larp-shader/src/emit/shader.rs
+index a0d3b5c..e15a663 100644
+--- a/crates/larp-shader/src/emit/shader.rs
++++ b/crates/larp-shader/src/emit/shader.rs
+@@ -332,6 +332,9 @@ pub(crate) struct Shader {
+     pub prims: Vec<SigElement>,
+     /// A mesh shader (`threads` is its thread-group size).
+     pub mesh: Option<Mesh>,
++    /// A mesh shader whose console group (`threads`) runs in a host group of this many
++    /// threads, each in several passes (`lower.rs`, `mesh_group_of`): the declared group size.
++    pub mesh_group: Option<u32>,
+     /// A geometry shader (the rectangle stage, `rect.rs`); `pixel` is false.
+     pub geometry: Option<Geometry>,
+     /// Dwords of user data the shader reads (0: no user-data buffer).
+@@ -391,6 +394,9 @@ impl Shader {
+     /// the card until the title's watchdog ended the run).
+     pub fn host_threads(&self) -> Option<[u32; 3]> {
+         let t = self.threads?;
++        if let Some(n) = self.mesh_group {
++            return Some([n, 1, 1]);
++        }
+         Some(if self.flat_group() { [t.iter().product(), 1, 1] } else { t })
+     }
+ 
+@@ -431,6 +437,7 @@ impl Shader {
+             outputs: Vec::new(),
+             prims: Vec::new(),
+             mesh: None,
++            mesh_group: None,
+             geometry: None,
+             user_data: 0,
+             samplers: 0,
+@@ -914,6 +921,15 @@ impl Shader {
+                 }
+             }
+         }
++        // The group's common work out of the pass loop of a mesh program in passes, on the
++        // cleaned-up module (`bitcode::hoist`). Where it does not find the pass loop's form it
++        // leaves the module as it is.
++        if self.mesh.is_some()
++            && self.mesh_group.is_some()
++            && super::shader_opt() & super::bitcode::opt::HOIST != 0
++        {
++            let _ = super::bitcode::hoist::hoist(&mut self.m, self.entry);
++        }
+         let mut resources = None;
+         let mut bindings = Vec::new();
+         let i32c = |s: &mut Self, v: u32| {
+diff --git a/crates/larp-shader/src/lib.rs b/crates/larp-shader/src/lib.rs
+index 7641e0f..c979d74 100644
+--- a/crates/larp-shader/src/lib.rs
++++ b/crates/larp-shader/src/lib.rs
+@@ -71,6 +71,7 @@ pub fn sources() -> &'static [&'static str] {
+         include_str!("dxbc.rs"),
+         include_str!("dxil.rs"),
+         include_str!("emit/bitcode.rs"),
++        include_str!("emit/bitcode/hoist.rs"),
+         include_str!("emit/bitcode/opt.rs"),
+         include_str!("emit/by_hash.rs"),
+         include_str!("emit/container.rs"),
+@@ -133,4 +134,8 @@ pub const SWITCHES: &[&str] = &[
+     "LARP_MESH_EDGE_FLAGS",
+     "LARP_SHADER_LOOP_LIMIT",
+     "LARP_SHADER_OPT",
++    // The f16 narrowing's form (`emit/lower.rs`, `f16_short`).
++    "LARP_F16_SHORT",
++    // Mesh programs in passes of a smaller host group (`emit/lower.rs`, `mesh_group_of`).
++    "LARP_MESH_GROUP",
+ ];
+diff --git a/docs/environment-variables.md b/docs/environment-variables.md
+index 94095c1..c041b5b 100644
+--- a/docs/environment-variables.md
++++ b/docs/environment-variables.md
+@@ -191,10 +191,12 @@ Folder and file variables (`LARP_DATA_DIR`, `LARP_CACHE_DIR`, `LARP_GAME_DIR`, `
+ | `LARP_PIX` | `0`, `1` (and the other words `LARP_D3D12_DEBUG` takes) | `0` | Loads Microsoft PIX's capture libraries (`WinPixGpuCapturer.dll` and `WinPixTimingCapturer.dll` of the newest version under `%ProgramFiles%\Microsoft PIX`) before the device is made, so PIX can attach to the running process. Compiled pipelines kept on disk are kept apart from those of runs without it. |
+ | `LARP_PIX_MARKERS` | `0`, `off`, `false`, `no`, `1`, `on`, `true`, `yes`, `log`, `all` (case and surrounding whitespace ignored; unknown values warn and fall back to default) | auto (forwards when PIX is attached via `LARP_PIX` or PIX launch, off otherwise) | Controls decoding and forwarding of Xbox `SetMarker`/`BeginEvent`/`EndEvent`/`InsertGpuMarker` calls to the host D3D12 list/queue. When unset or empty, `LARP_PIX` (or launching under PIX with `WinPixGpuCapturer.dll` / `WinPixTimingCapturer.dll` attached) forwards markers by default. `1`/`on`/`true`/`yes` forces forwarding without PIX attached (useful for RenderDoc/Nsight or manual profiling), `log` logs marker names via `tracing` without forwarding, `all` both forwards and logs, and `0`/`off`/`false`/`no` disables decoding and forwarding even when PIX is attached. Single-atomic check in release builds when off. |
+ | `LARP_BYTE_VIEWS` | `0` | unset (on where supported) | `0` makes every buffer view by element instead of `ID3D12Device15::TryCreateShaderResourceView` byte-offset views. For bisecting `0x887A0005`. |
+-| `LARP_SHADER_OPT` | Decimal or `0x` hex bitmask | All passes | Selects cleanup passes on translated shaders. Use `0` to disable all passes when isolating a translation problem. |
++| `LARP_SHADER_OPT` | Decimal or `0x` hex bitmask | All passes | Selects cleanup passes on translated shaders. Use `0` to disable all passes when isolating a translation problem. Bit `128` moves the work every thread of a mesh group does alike (group-uniform arithmetic, handles and reads without side effects) out of the pass loop of a mesh program run in passes (`LARP_MESH_GROUP`), so it runs once per group. Wave and quad operations whose result depends on the active lanes stay in the loop, and a program that writes memory (stores, atomics) is left as it is. It does nothing to other programs. |
+ | `LARP_SHADER_LOOP_LIMIT` | Positive 32-bit integer, decimal or `0x` hex | Per-stage limits | Diagnostics builds can override the translated loop iteration limit. Unset, invalid, `0` or `1048576` selects the stage defaults (128 for pixel, 256 for vertex or mesh, 4096 for compute). |
+ | `LARP_LOOP_REPORT` | `1` to enable, `0` to disable | Off | In a diagnostics build, logs the shader hash and loop offset when a translated loop hits its iteration limit. Any set value other than the literal `0` enables it. |
+ | `LARP_MESH_EDGE_FLAGS` | `1` to enable | Off | Reads each mesh primitive corner as a 9-bit vertex index plus an edge flag. By default all 10 bits form the index. |
++| `LARP_MESH_GROUP` | `0` | On for NVIDIA hosts whose widest wave is 32 lanes | A mesh program whose console group is a multiple of 32 threads larger than 32 (64, 96, 128) is declared with a host group of 32 threads, and each host thread runs it in passes (pass k is console thread h + 32 k), so the mesh output is the same. Only on NVIDIA hosts with 32-lane waves, where it was measured; other hosts (AMD, Intel) keep the previous form. Programs that use group memory (LDS) or group barriers keep the previous form too. `0` selects the previous form everywhere. The switch exists for bisecting and is to be removed once the grouped form has run on more cards. Changes the translation (cached separately). |
++| `LARP_F16_SHORT` | `0` | On | Each f32-to-f16 narrowing of a translated shader is emitted in a short form (about 22 operations; denormal halves through the f32 adder or multiplier) instead of the integer-shift form. Bit-identical to the previous form for every f32 input and both roundings (toward zero and to nearest even). `0` selects the previous form. The switch exists for bisecting and can be removed later. Changes the translation (cached separately). |
+ | `LARP_DXIL` | Path to `dxil.dll` | Newest installed x64 Windows SDK validator, then DLL search path | Overrides the validator library used by `larp.exe translate <path> --validate`. |
+ | `LARP_SHADER_REPLACE` | `<folder>`, `0` | `bin\shader-replace` | Folder of replacement shaders; `0` runs every shader as translated (no folder needed). For bisecting `0x887A0005`. |
+ | `LARP_NVIDIA_SHADOW_REPLACE` | `auto`, `1`/`o3`, `od`, `0` | `auto` | Controls `191ecaed66eea3b1` (`CS_ShadowRenderTiledCascades`) on Windows NVIDIA. `auto` uses `-O3` on Ada/Ampere/Turing (`#1201`) and selects the `nvidia-od` `-Od` sidecar on Blackwell `616.00..620.99` to avoid `ptxas` OOM (`#249`/`#1215`); `1`/`o3` forces `-O3`, `od` forces `-Od`, `0` skips the replacement. |

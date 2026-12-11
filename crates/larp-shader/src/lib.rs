@@ -71,6 +71,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("dxbc.rs"),
         include_str!("dxil.rs"),
         include_str!("emit/bitcode.rs"),
+        include_str!("emit/bitcode/hoist.rs"),
         include_str!("emit/bitcode/opt.rs"),
         include_str!("emit/by_hash.rs"),
         include_str!("emit/container.rs"),
@@ -133,4 +134,8 @@ pub const SWITCHES: &[&str] = &[
     "LARP_MESH_EDGE_FLAGS",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
+    // The f16 narrowing's form (`emit/lower.rs`, `f16_short`).
+    "LARP_F16_SHORT",
+    // Mesh programs in passes of a smaller host group (`emit/lower.rs`, `mesh_group_of`).
+    "LARP_MESH_GROUP",
 ];

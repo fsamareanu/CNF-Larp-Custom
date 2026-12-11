@@ -332,6 +332,9 @@ pub(crate) struct Shader {
     pub prims: Vec<SigElement>,
     /// A mesh shader (`threads` is its thread-group size).
     pub mesh: Option<Mesh>,
+    /// A mesh shader whose console group (`threads`) runs in a host group of this many
+    /// threads, each in several passes (`lower.rs`, `mesh_group_of`): the declared group size.
+    pub mesh_group: Option<u32>,
     /// A geometry shader (the rectangle stage, `rect.rs`); `pixel` is false.
     pub geometry: Option<Geometry>,
     /// Dwords of user data the shader reads (0: no user-data buffer).
@@ -391,6 +394,9 @@ impl Shader {
     /// the card until the title's watchdog ended the run).
     pub fn host_threads(&self) -> Option<[u32; 3]> {
         let t = self.threads?;
+        if let Some(n) = self.mesh_group {
+            return Some([n, 1, 1]);
+        }
         Some(if self.flat_group() { [t.iter().product(), 1, 1] } else { t })
     }
 
@@ -431,6 +437,7 @@ impl Shader {
             outputs: Vec::new(),
             prims: Vec::new(),
             mesh: None,
+            mesh_group: None,
             geometry: None,
             user_data: 0,
             samplers: 0,
@@ -913,6 +920,15 @@ impl Shader {
                     self.flags &= !flag;
                 }
             }
+        }
+        // The group's common work out of the pass loop of a mesh program in passes, on the
+        // cleaned-up module (`bitcode::hoist`). Where it does not find the pass loop's form it
+        // leaves the module as it is.
+        if self.mesh.is_some()
+            && self.mesh_group.is_some()
+            && super::shader_opt() & super::bitcode::opt::HOIST != 0
+        {
+            let _ = super::bitcode::hoist::hoist(&mut self.m, self.entry);
         }
         let mut resources = None;
         let mut bindings = Vec::new();
