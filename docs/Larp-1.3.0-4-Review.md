@@ -121,6 +121,18 @@ Apply the [original #4396 patch](../patches/larpcity/larp/PR4396.patch) after th
 
 The private candidate passed 42 loader tests, including seven Windows protection and reallocation cases, and the pipeline cache-isolation check. With mip reuse and timing enabled in both private builds, queries taking at least 1 ms fell from 925 to zero in the comparable 50-second boat window. World-entry time varied from 438 to 551 ms, and the larger gameplay hitches remained. The archive includes the upstream cache change and its tests. The private mip pool and timing instrumentation remain outside this archive. The archived patch was replayed and its tree verified without compilation.
 
+### Priority mip reserve playtest
+
+The [playtest checkpoint](../configuration/larp-1.3.0-4-priority-mip-reserve-playtest.json) replays the installed candidate from GitHub main `0605797f`. It records the advisor base, the existing #5119, mip-lock and #4396 patches, and the previously local reserve, descriptor, and timing changes. The [refill patch](../patches/standalone/CNF-Larp-Custom/mip-reserve-priority-refill.patch) is the final step. The checkpoint is separate from the default release replay.
+
+```powershell
+.\scripts\build\Replay-MinimalSource.ps1 -CheckpointPath configuration/larp-1.3.0-4-priority-mip-reserve-playtest.json
+```
+
+The worker fills five 1 MiB buffers and four 2 MiB buffers at startup and services those bins first when refilling. Two 512 KiB slots were traded for one 1 MiB slot. The two 4 MiB buffers and the 24 MiB resident and in-preparation cap are preserved. This is a system RAM reserve for DirectStorage destinations. The 512 KiB class may see more misses under burst load. The refill adds no runtime switches or shader changes. Existing `LARP_MIP_RESERVE_LOGGING_ENABLE=1` reports the request-size counters. The archived `CNF_TITLE_WORKER_TIMING=1` diagnostic is temporary, defaults to off, and registers title wait and semaphore timing only for an opted-in process.
+
+The locked Windows release built successfully. All six targeted mip reserve tests passed, including startup refill, budget accounting, and zero-fill before reuse. The optional worker timing changes passed 11 targeted wait tests in the preceding candidate. Full workspace and D3D12/DXC regression suites and the refill gameplay comparison are pending.
+
 ## Reproduce the source
 
 Run from the CNF repository root. Git fetches only the pinned upstream commit. The script checks the SHA-256 of every compatibility patch and the Git tree after each application, then verifies an existing replay on subsequent runs.

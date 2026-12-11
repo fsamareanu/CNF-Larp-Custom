@@ -1,0 +1,160 @@
+diff --git a/crates/larp-gpu/src/mips.rs b/crates/larp-gpu/src/mips.rs
+index 6cbcf01d60b3c3fdc29bd335ffeb42af66ffefd0..f006b78942bd686768a4cfae42a3e6764d675195 100644
+--- a/crates/larp-gpu/src/mips.rs
++++ b/crates/larp-gpu/src/mips.rs
+@@ -434,7 +434,12 @@ const MIP_POOL_LARGE_BYTES: usize = 2 * MIP_POOL_MAX_BUFFER;
+ const MIP_POOL_MIN_CLASS: usize = 4 << 10;
+ const MIP_POOL_CLASSES: usize = (MIP_POOL_MAX_BUFFER / MIP_POOL_MIN_CLASS).ilog2() as usize + 1;
+ const MIP_POOL_LARGE_CLASS: usize = MIP_POOL_CLASSES - 1;
+-const MIP_POOL_PER_CLASS: usize = 4;
++const MIP_POOL_2_MIB_CLASS: usize = MIP_POOL_LARGE_CLASS - 1;
++const MIP_POOL_1_MIB_CLASS: usize = MIP_POOL_LARGE_CLASS - 2;
++const MIP_POOL_512_KIB_CLASS: usize = MIP_POOL_LARGE_CLASS - 3;
++const MIP_POOL_PRIORITY_CLASSES: [usize; 3] =
++    [MIP_POOL_1_MIB_CLASS, MIP_POOL_2_MIB_CLASS, MIP_POOL_LARGE_CLASS];
++const MIP_POOL_MAX_SLOTS: usize = 5;
+ const MIP_MISS_CLASSES: usize = MIP_POOL_CLASSES + 6;
+ 
+ struct ReserveBuffer {
+@@ -445,12 +450,12 @@ struct ReserveBuffer {
+ struct MipBufferPool {
+     // Separate small and large budgets, including the worker's in-flight buffer.
+     bytes: [usize; 2],
+-    bins: [[Option<ReserveBuffer>; MIP_POOL_PER_CLASS]; MIP_POOL_CLASSES],
++    bins: [[Option<ReserveBuffer>; MIP_POOL_MAX_SLOTS]; MIP_POOL_CLASSES],
+ }
+ 
+ impl MipBufferPool {
+     const fn new() -> Self {
+-        Self { bytes: [0; 2], bins: [const { [const { None }; MIP_POOL_PER_CLASS] }; MIP_POOL_CLASSES] }
++        Self { bytes: [0; 2], bins: [const { [const { None }; MIP_POOL_MAX_SLOTS] }; MIP_POOL_CLASSES] }
+     }
+ 
+     fn class(len: usize) -> usize {
+@@ -466,6 +471,16 @@ impl MipBufferPool {
+         if class == MIP_POOL_LARGE_CLASS { (1, MIP_POOL_LARGE_BYTES) } else { (0, MIP_POOL_BYTES) }
+     }
+ 
++    const fn slots(class: usize) -> usize {
++        // Trade two 512 KiB slots for one additional 1 MiB slot. The 2 MiB
++        // class keeps four slots and now fills at startup before smaller bins.
++        match class {
++            MIP_POOL_512_KIB_CLASS | MIP_POOL_LARGE_CLASS => 2,
++            MIP_POOL_1_MIB_CLASS => 5,
++            _ => 4,
++        }
++    }
++
+     fn take_ready(&mut self, class: usize) -> Option<Box<[u8]>> {
+         let slot = self.bins[class].iter_mut().find(|slot| slot.as_ref().is_some_and(|b| b.ready))?;
+         let buffer = slot.take()?.bytes;
+@@ -475,7 +490,7 @@ impl MipBufferPool {
+ 
+     // Reserve the bytes while the worker prepares them with the pool unlocked.
+     fn claim(&mut self, class: usize) -> Option<PrepareMip> {
+-        let bin = &mut self.bins[class];
++        let bin = &mut self.bins[class][..Self::slots(class)];
+         if let Some(slot) = bin.iter_mut().find(|slot| slot.as_ref().is_some_and(|b| !b.ready)) {
+             return slot.take().map(|b| PrepareMip::Clear(b.bytes));
+         }
+@@ -495,7 +510,7 @@ impl MipBufferPool {
+         if size != Self::class_bytes(class) || self.bytes[account] + size > limit {
+             return Some(buffer);
+         }
+-        let Some(slot) = self.bins[class].iter_mut().find(|slot| slot.is_none()) else {
++        let Some(slot) = self.bins[class][..Self::slots(class)].iter_mut().find(|slot| slot.is_none()) else {
+             return Some(buffer);
+         };
+         *slot = Some(buffer);
+@@ -534,8 +549,9 @@ pub(crate) fn start_read_reserve() {
+     MIP_RESERVE_WORKER.get_or_init(|| {
+         match std::thread::Builder::new().name("larp-mip-reserve".into()).spawn(refill_read_reserve) {
+             Ok(worker) => {
+-                // Prepare the large buffers during startup, away from the first mip burst.
+-                request_mip_reserve(worker.thread(), MIP_POOL_LARGE_CLASS);
++                // Prepare these bins during startup, away from the first mip burst.
++                let mask = MIP_POOL_PRIORITY_CLASSES.into_iter().fold(0, |mask, class| mask | (1 << class));
++                queue_mip_refill(worker.thread(), mask);
+                 Some(worker.thread().clone())
+             }
+             Err(error) => {
+@@ -547,7 +563,11 @@ pub(crate) fn start_read_reserve() {
+ }
+ 
+ fn request_mip_reserve(worker: &std::thread::Thread, class: usize) {
+-    if MIP_RESERVE_PENDING.fetch_or(1 << class, std::sync::atomic::Ordering::Release) == 0 {
++    queue_mip_refill(worker, 1 << class);
++}
++
++fn queue_mip_refill(worker: &std::thread::Thread, mask: usize) {
++    if MIP_RESERVE_PENDING.fetch_or(mask, std::sync::atomic::Ordering::Release) == 0 {
+         worker.unpark();
+     }
+ }
+@@ -559,11 +579,11 @@ fn refill_read_reserve() {
+             std::thread::park();
+             continue;
+         }
+-        for class in 0..MIP_POOL_CLASSES {
++        for class in MIP_POOL_PRIORITY_CLASSES.into_iter().chain(0..MIP_POOL_1_MIB_CLASS) {
+             if pending & (1 << class) == 0 {
+                 continue;
+             }
+-            for _ in 0..MIP_POOL_PER_CLASS {
++            for _ in 0..MipBufferPool::slots(class) {
+                 let work = MIP_BUFFER_POOL.lock().unwrap_or_else(|e| e.into_inner()).claim(class);
+                 let Some(work) = work else { break };
+                 let bytes = work.zero();
+@@ -650,7 +670,8 @@ mod mip_buffer_pool_tests {
+     fn reserve_worker_replenishes_a_requested_class() {
+         start_read_reserve();
+         let worker = MIP_RESERVE_WORKER.get().and_then(Option::as_ref).expect("reserve worker");
+-        let class = MIP_POOL_CLASSES - 2;
++        // A non-startup class must still refill on demand.
++        let class = MIP_POOL_512_KIB_CLASS;
+         let size = MipBufferPool::class_bytes(class);
+         request_mip_reserve(worker, class);
+         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+@@ -669,13 +690,13 @@ mod mip_buffer_pool_tests {
+     fn budget_includes_worker_allocation_and_rejects_excess_returns() {
+         let mut pool = MipBufferPool::new();
+         let class = MIP_POOL_LARGE_CLASS - 1;
+-        for _ in 0..MIP_POOL_PER_CLASS {
++        for _ in 0..MipBufferPool::slots(class) {
+             let work = pool.claim(class).unwrap();
+             assert!(pool.publish(class, work.zero()).is_none());
+         }
+         assert!(pool.claim(class).is_none());
+         for class in 0..class {
+-            for _ in 0..MIP_POOL_PER_CLASS {
++            for _ in 0..MipBufferPool::slots(class) {
+                 let work = pool.claim(class).unwrap();
+                 assert!(pool.publish(class, work.zero()).is_none());
+             }
+@@ -685,6 +706,26 @@ mod mip_buffer_pool_tests {
+         assert!(pool.put(0, ReserveBuffer { bytes: vec![0; MIP_POOL_MIN_CLASS].into_boxed_slice(), ready: false }).is_some());
+     }
+ 
++    #[test]
++    fn startup_prepares_both_medium_classes_and_preserves_the_large_reserve() {
++        start_read_reserve();
++        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
++        loop {
++            let ready = {
++                let pool = MIP_BUFFER_POOL.lock().unwrap();
++                MIP_POOL_PRIORITY_CLASSES.into_iter().all(|class| {
++                    pool.bins[class].iter().filter(|slot| slot.as_ref().is_some_and(|b| b.ready)).count()
++                        == MipBufferPool::slots(class)
++                })
++            };
++            if ready {
++                break;
++            }
++            assert!(std::time::Instant::now() < deadline, "priority mip reserves never became ready");
++            std::thread::sleep(std::time::Duration::from_millis(5));
++        }
++    }
++
+     #[test]
+     fn large_mip_reserve_has_its_own_two_buffer_budget() {
+         let mut pool = MipBufferPool::new();

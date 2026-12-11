@@ -1,0 +1,578 @@
+diff --git a/crates/larp-gpu/src/descriptor/host.rs b/crates/larp-gpu/src/descriptor/host.rs
+index 156e71dbc61434edd6f7dbe694dc5071d309a5f3..1cb32e53c55b189a5da989e98dba5b2ae529da4a 100644
+--- a/crates/larp-gpu/src/descriptor/host.rs
++++ b/crates/larp-gpu/src/descriptor/host.rs
+@@ -152,8 +152,10 @@ pub(crate) enum By {
+     /// The title's write of the slot's record (a device call that makes or
+     /// copies a view), on the thread that writes.
+     Write,
+-    /// A draw that reads the slot through a table, or a pass for one.
++    /// A draw that reads the slot through a table.
+     Draw,
++    /// The heap pass that also updates its cached selection for this slot.
++    HeapPass,
+     /// A submission's drain, after the fills it sends ahead of its lists
+     /// (`super::mirror_now`).
+     Drain,
+@@ -1343,7 +1345,7 @@ impl HostHeap {
+     /// Records what title slot `index` now holds for shaders that pick
+     /// buffers from the heap: its element stride in the table, and whether
+     /// it is a buffer view at all.
+-    fn note_buffer(&self, index: u32, view: Option<&View>) {
++    fn note_buffer(&self, index: u32, view: Option<&View>, by: By) {
+         if self.sampler {
+             return;
+         }
+@@ -1405,7 +1407,9 @@ impl HostHeap {
+             }
+             buffers.remove(&index)
+         };
+-        if was {
++        // The heap pass updates its selection from this same slot. Only
++        // other callers need to queue the slot for the next pass.
++        if was && by != By::HeapPass {
+             self.changed
+                 .lock()
+                 .unwrap_or_else(|e| e.into_inner())
+@@ -1693,7 +1697,7 @@ impl HostHeap {
+     /// makes it null.
+     fn make_from(&self, index: u32, handle: u64, by: By, again: bool) -> Option<View> {
+         let _zone = larp_tracy::zone_fine!("views: mirror a title slot");
+-        let for_draw = by == By::Draw;
++        let for_draw = matches!(by, By::Draw | By::HeapPass);
+         // Diagnostics: the title slots device calls write (they must lie
+         // below the host's own regions).
+         #[cfg(feature = "diagnostics")]
+@@ -1834,11 +1838,11 @@ impl HostHeap {
+                     std::sync::atomic::Ordering::Relaxed,
+                 );
+                 self.make_null(index);
+-                self.note_buffer(index, None);
++                self.note_buffer(index, None, by);
+                 crate::texevents::not_shown(handle);
+             } else if for_draw {
+                 // Left for later and stale since: out of the sets and the stride table.
+-                self.note_buffer(index, None);
++                self.note_buffer(index, None, by);
+             } else {
+                 // (A slot made null meanwhile whose record names no view now:
+                 // a hold of it is over; the title's write ends it, not a bind.)
+@@ -1891,7 +1895,7 @@ impl HostHeap {
+                     crate::texevents::not_shown(handle);
+                 }
+             }
+-            self.note_buffer(index, Some(&view));
++            self.note_buffer(index, Some(&view), by);
+             // A view of a texture object that has no host copy yet waits
+             // for it, as buffer views wait for a draw: the slot is made
+             // when the texture gets its copy (`super::make_waiting`), or
+@@ -5346,6 +5350,28 @@ mod tests {
+         assert!(!sampler_in_views(&View::Unordered(0, 0, None), "test"));
+     }
+ 
++    #[test]
++    fn heap_pass_updates_buffer_slots_without_requeuing_them() {
++        let heap = HostHeap::new(false, 64).expect("a host view heap");
++        let mut resource = [0; 14];
++        resource[0] = 1; // Buffer dimension.
++        let mut desc = [0; 16];
++        desc[1] = 1; // Buffer view dimension.
++        let view = View::Placed(false, resource, desc);
++        heap.note_buffer(1, Some(&view), By::HeapPass);
++        assert_eq!(heap.buffer_slots(), vec![1]);
++        assert!(heap.buffer_changes().is_empty());
++
++        std::thread::scope(|scope| scope.spawn(|| heap.note_buffer(1, Some(&view), By::Write)).join().unwrap());
++        heap.note_buffer(2, Some(&view), By::Draw);
++        heap.note_buffer(3, Some(&view), By::Drain);
++        heap.note_buffer(2, None, By::HeapPass);
++        let mut changes = heap.buffer_changes();
++        changes.sort_unstable();
++        assert_eq!(changes, vec![1, 2, 3]);
++        assert_eq!(heap.buffer_slots(), vec![1, 3]);
++    }
++
+     /// A sampler's record at a slot of a heap of views, through both ways a
+     /// slot is made (`make_held`, a list's single slot; `make_from`, a title
+     /// slot mirrored, by each of its callers): no sampler is made there and
+@@ -5367,7 +5393,7 @@ mod tests {
+             let mut record = [0u32; 8];
+             let handle = record.as_mut_ptr() as u64;
+             assert!(super::super::write_record(handle, view.clone()));
+-            for by in [By::Write, By::Draw, By::Drain] {
++            for by in [By::Write, By::Draw, By::HeapPass, By::Drain] {
+                 // (It gives the record's view, whatever the slot got.)
+                 let read = heap.make_from(index + 8, handle, by, false);
+                 assert!(matches!(read, Some(View::Sampler(_) | View::ConsoleSampler(_))), "{read:?}");
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index 4fb3834b62bee99c1e0a0c152a8d45fd7d7fb129..a3cfb51f0c551a8871713215693b54a57896dde2 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -4771,7 +4771,7 @@ impl State {
+             let swept = (n >= named)
+                 .then(|| (host.buffer_changed(index), crate::descriptor::stage::seq(), crate::descriptor::ended_count()));
+             let handle = heap.handle(index);
+-            let view = handle.and_then(|handle| host.mirror(index, handle, true));
++            let view = handle.and_then(|handle| host.mirror_by(index, handle, crate::descriptor::host::By::HeapPass));
+             let now = match (&view, handle) {
+                 (Some(view), Some(handle)) => {
+                     // Every 64 views while the device lives (a cheap query).
+diff --git a/crates/larp-gpu/src/mips.rs b/crates/larp-gpu/src/mips.rs
+index f01d7fbbe93881583245a6a98acbe89154ee60e7..6cbcf01d60b3c3fdc29bd335ffeb42af66ffefd0 100644
+--- a/crates/larp-gpu/src/mips.rs
++++ b/crates/larp-gpu/src/mips.rs
+@@ -428,9 +428,12 @@ struct Buffer {
+ }
+ 
+ const MIP_POOL_BYTES: usize = 16 << 20;
+-const MIP_POOL_MAX_BUFFER: usize = 2 << 20;
++const MIP_POOL_MAX_BUFFER: usize = 4 << 20;
++// Two 4 MiB buffers cover the common large reads without draining the small pool.
++const MIP_POOL_LARGE_BYTES: usize = 2 * MIP_POOL_MAX_BUFFER;
+ const MIP_POOL_MIN_CLASS: usize = 4 << 10;
+ const MIP_POOL_CLASSES: usize = (MIP_POOL_MAX_BUFFER / MIP_POOL_MIN_CLASS).ilog2() as usize + 1;
++const MIP_POOL_LARGE_CLASS: usize = MIP_POOL_CLASSES - 1;
+ const MIP_POOL_PER_CLASS: usize = 4;
+ const MIP_MISS_CLASSES: usize = MIP_POOL_CLASSES + 6;
+ 
+@@ -440,14 +443,14 @@ struct ReserveBuffer {
+ }
+ 
+ struct MipBufferPool {
+-    // Includes the worker's one in-flight buffer.
+-    bytes: usize,
++    // Separate small and large budgets, including the worker's in-flight buffer.
++    bytes: [usize; 2],
+     bins: [[Option<ReserveBuffer>; MIP_POOL_PER_CLASS]; MIP_POOL_CLASSES],
+ }
+ 
+ impl MipBufferPool {
+     const fn new() -> Self {
+-        Self { bytes: 0, bins: [const { [const { None }; MIP_POOL_PER_CLASS] }; MIP_POOL_CLASSES] }
++        Self { bytes: [0; 2], bins: [const { [const { None }; MIP_POOL_PER_CLASS] }; MIP_POOL_CLASSES] }
+     }
+ 
+     fn class(len: usize) -> usize {
+@@ -459,10 +462,14 @@ impl MipBufferPool {
+         MIP_POOL_MIN_CLASS << class
+     }
+ 
++    fn budget(class: usize) -> (usize, usize) {
++        if class == MIP_POOL_LARGE_CLASS { (1, MIP_POOL_LARGE_BYTES) } else { (0, MIP_POOL_BYTES) }
++    }
++
+     fn take_ready(&mut self, class: usize) -> Option<Box<[u8]>> {
+         let slot = self.bins[class].iter_mut().find(|slot| slot.as_ref().is_some_and(|b| b.ready))?;
+         let buffer = slot.take()?.bytes;
+-        self.bytes -= buffer.len();
++        self.bytes[Self::budget(class).0] -= buffer.len();
+         Some(buffer)
+     }
+ 
+@@ -473,29 +480,31 @@ impl MipBufferPool {
+             return slot.take().map(|b| PrepareMip::Clear(b.bytes));
+         }
+         let size = Self::class_bytes(class);
+-        if self.bytes + size > MIP_POOL_BYTES || bin.iter().all(Option::is_some) {
++        let (account, limit) = Self::budget(class);
++        if self.bytes[account] + size > limit || bin.iter().all(Option::is_some) {
+             return None;
+         }
+-        self.bytes += size;
++        self.bytes[account] += size;
+         Some(PrepareMip::Allocate(size))
+     }
+ 
+     // Return a rejected box to the caller so it is freed with the lock released.
+     fn put(&mut self, class: usize, buffer: ReserveBuffer) -> Option<ReserveBuffer> {
+         let size = buffer.bytes.len();
+-        if size != Self::class_bytes(class) || self.bytes + size > MIP_POOL_BYTES {
++        let (account, limit) = Self::budget(class);
++        if size != Self::class_bytes(class) || self.bytes[account] + size > limit {
+             return Some(buffer);
+         }
+         let Some(slot) = self.bins[class].iter_mut().find(|slot| slot.is_none()) else {
+             return Some(buffer);
+         };
+         *slot = Some(buffer);
+-        self.bytes += size;
++        self.bytes[account] += size;
+         None
+     }
+ 
+     fn publish(&mut self, class: usize, bytes: Box<[u8]>) -> Option<ReserveBuffer> {
+-        self.bytes -= bytes.len();
++        self.bytes[Self::budget(class).0] -= bytes.len();
+         self.put(class, ReserveBuffer { bytes, ready: true })
+     }
+ }
+@@ -524,7 +533,11 @@ static MIP_RESERVE_PENDING: std::sync::atomic::AtomicUsize = std::sync::atomic::
+ pub(crate) fn start_read_reserve() {
+     MIP_RESERVE_WORKER.get_or_init(|| {
+         match std::thread::Builder::new().name("larp-mip-reserve".into()).spawn(refill_read_reserve) {
+-            Ok(worker) => Some(worker.thread().clone()),
++            Ok(worker) => {
++                // Prepare the large buffers during startup, away from the first mip burst.
++                request_mip_reserve(worker.thread(), MIP_POOL_LARGE_CLASS);
++                Some(worker.thread().clone())
++            }
+             Err(error) => {
+                 tracing::warn!(%error, "could not start the mip read reserve worker");
+                 None
+@@ -624,13 +637,13 @@ mod mip_buffer_pool_tests {
+         assert!(pool.put(0, ReserveBuffer { bytes, ready: false }).is_none());
+         assert!(pool.take_ready(0).is_none());
+         let work = pool.claim(0).unwrap();
+-        assert_eq!(pool.bytes, MIP_POOL_MIN_CLASS);
++        assert_eq!(pool.bytes, [MIP_POOL_MIN_CLASS, 0]);
+         assert!(pool.take_ready(0).is_none());
+         assert!(pool.publish(0, work.zero()).is_none());
+         let bytes = pool.take_ready(0).unwrap();
+         assert_eq!(bytes.as_ptr(), ptr);
+         assert!(bytes.iter().all(|&byte| byte == 0));
+-        assert_eq!(pool.bytes, 0);
++        assert_eq!(pool.bytes, [0, 0]);
+     }
+ 
+     #[test]
+@@ -655,7 +668,7 @@ mod mip_buffer_pool_tests {
+     #[test]
+     fn budget_includes_worker_allocation_and_rejects_excess_returns() {
+         let mut pool = MipBufferPool::new();
+-        let class = MIP_POOL_CLASSES - 1;
++        let class = MIP_POOL_LARGE_CLASS - 1;
+         for _ in 0..MIP_POOL_PER_CLASS {
+             let work = pool.claim(class).unwrap();
+             assert!(pool.publish(class, work.zero()).is_none());
+@@ -667,10 +680,38 @@ mod mip_buffer_pool_tests {
+                 assert!(pool.publish(class, work.zero()).is_none());
+             }
+         }
+-        assert_eq!(pool.bytes, MIP_POOL_BYTES - 4 * MIP_POOL_MIN_CLASS);
++        assert_eq!(pool.bytes, [MIP_POOL_BYTES - 4 * MIP_POOL_MIN_CLASS, 0]);
+         assert!(pool.claim(class).is_none());
+         assert!(pool.put(0, ReserveBuffer { bytes: vec![0; MIP_POOL_MIN_CLASS].into_boxed_slice(), ready: false }).is_some());
+     }
++
++    #[test]
++    fn large_mip_reserve_has_its_own_two_buffer_budget() {
++        let mut pool = MipBufferPool::new();
++        let large = MIP_POOL_LARGE_CLASS;
++        assert_eq!(MipBufferPool::class((2 << 20) + 1), large);
++
++        let first = pool.claim(large).unwrap();
++        let second = pool.claim(large).unwrap();
++        assert!(pool.claim(large).is_none());
++        assert_eq!(pool.bytes, [0, MIP_POOL_LARGE_BYTES]);
++        let small = pool.claim(0).unwrap();
++        assert!(pool.publish(large, first.zero()).is_none());
++        assert!(pool.publish(large, second.zero()).is_none());
++        assert!(pool.publish(0, small.zero()).is_none());
++        assert!(pool.claim(large).is_none());
++
++        let mut used = pool.take_ready(large).unwrap();
++        used.fill(0xA5);
++        assert!(pool.put(large, ReserveBuffer { bytes: used, ready: false }).is_none());
++        let clean = pool.take_ready(large).unwrap();
++        assert!(clean.iter().all(|&byte| byte == 0));
++        assert!(pool.take_ready(large).is_none());
++        let recycled = pool.claim(large).unwrap().zero();
++        assert!(pool.publish(large, recycled).is_none());
++        assert!(pool.take_ready(large).unwrap().iter().all(|&byte| byte == 0));
++        assert_eq!(pool.bytes, [MIP_POOL_MIN_CLASS, 0]);
++    }
+ }
+ 
+ /// A transient buffer's bytes, released with the last reference to them: the
+diff --git a/crates/larp-hle/src/modules/waits.rs b/crates/larp-hle/src/modules/waits.rs
+index 88724a6dc0a31d98e08db1a39a249c76e3ba6e33..45feccc6b3e1445e59ea07369e78ebcd4ada41fd 100644
+--- a/crates/larp-hle/src/modules/waits.rs
++++ b/crates/larp-hle/src/modules/waits.rs
+@@ -163,11 +163,54 @@ extern "system" fn WaitForSingleObjectEx(handle: HANDLE, timeout_ms: u32, alerta
+     )
+ }
+ 
++// Timing is registered only for opted-in title imports.
++#[path = "waits_worker_timing.rs"]
++mod worker_timing;
++
++#[unsafe(naked)]
++extern "system" fn timed_wait_single(_handle: HANDLE, _timeout: u32) -> u32 {
++    core::arch::naked_asm!("mov r8, [rsp]", "jmp {from}", from = sym timed_wait_single_from)
++}
++
++extern "system" fn timed_wait_single_from(handle: HANDLE, timeout: u32, caller: usize) -> u32 {
++    worker_timing::wait(handle, timeout, caller, || {
++        WaitForSingleObject(handle, timeout)
++    })
++}
++
++#[unsafe(naked)]
++extern "system" fn timed_wait_single_ex(_handle: HANDLE, _timeout: u32, _alertable: i32) -> u32 {
++    core::arch::naked_asm!("mov r9, [rsp]", "jmp {from}", from = sym timed_wait_single_ex_from)
++}
++
++extern "system" fn timed_wait_single_ex_from(
++    handle: HANDLE,
++    timeout: u32,
++    alertable: i32,
++    caller: usize,
++) -> u32 {
++    worker_timing::wait(handle, timeout, caller, || {
++        WaitForSingleObjectEx(handle, timeout, alertable)
++    })
++}
++
+ pub(crate) fn module() -> HleModule {
+     let mut exports = vec![hle_export!(Sleep)];
+     // Do not install wait hooks at all unless explicitly enabled. The default
+     // path therefore adds no per-wait branch or atomic read.
+-    if wait_spin_us() != 0 {
++    if worker_timing::enabled() {
++        use worker_timing::{ReleaseSemaphore, WaitForMultipleObjects};
++        exports.push(crate::HleExport {
++            name: "WaitForSingleObject",
++            address: timed_wait_single as *const () as usize,
++        });
++        exports.push(crate::HleExport {
++            name: "WaitForSingleObjectEx",
++            address: timed_wait_single_ex as *const () as usize,
++        });
++        exports.push(hle_export!(ReleaseSemaphore));
++        exports.push(hle_export!(WaitForMultipleObjects));
++    } else if wait_spin_us() != 0 {
+         exports.push(hle_export!(WaitForSingleObject));
+         exports.push(hle_export!(WaitForSingleObjectEx));
+     }
+diff --git a/crates/larp-hle/src/modules/waits_worker_timing.rs b/crates/larp-hle/src/modules/waits_worker_timing.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..ba8fd2fdf765a171a4497d34a34716a5403222ac
+--- /dev/null
++++ b/crates/larp-hle/src/modules/waits_worker_timing.rs
+@@ -0,0 +1,226 @@
++use std::cell::Cell;
++use std::sync::Mutex;
++use std::time::{Duration, Instant};
++
++use windows_sys::Win32::Foundation::{GetLastError, HANDLE, SetLastError, WAIT_OBJECT_0};
++use windows_sys::Win32::System::Diagnostics::Debug::{ReadProcessMemory, RtlCaptureStackBackTrace};
++use windows_sys::Win32::System::Threading::{
++    GetCurrentProcess, GetCurrentThreadId, ReleaseSemaphore as host_release_semaphore,
++    WaitForMultipleObjects as host_wait_multiple,
++};
++
++const SLOW: Duration = Duration::from_millis(20);
++const MAX_WAITERS: usize = 256;
++
++#[derive(Clone, Copy)]
++struct Waiter {
++    handle: usize,
++    tid: u32,
++    start: Instant,
++}
++
++static WAITERS: Mutex<Vec<Waiter>> = Mutex::new(Vec::new());
++thread_local! { static LAST_WAKE: Cell<Option<Instant>> = const { Cell::new(None) }; }
++
++pub(super) fn enabled() -> bool {
++    if std::env::var("CNF_TITLE_WORKER_TIMING").as_deref() != Ok("1") {
++        return false;
++    }
++    WAITERS
++        .lock()
++        .unwrap_or_else(|e| e.into_inner())
++        .reserve(MAX_WAITERS);
++    tracing::info!(
++        threshold_us = SLOW.as_micros() as u64,
++        "title worker timing enabled"
++    );
++    true
++}
++
++fn title_rva(address: usize) -> Option<usize> {
++    let base = crate::runtime::main_image()?;
++    address
++        .checked_sub(base)
++        .filter(|&rva| rva < super::runtime::image_size(base))
++}
++
++fn title_stack() -> [usize; 12] {
++    let mut frames = [std::ptr::null_mut(); 24];
++    // SAFETY: Windows writes at most the number of entries in the local array.
++    let n = unsafe {
++        RtlCaptureStackBackTrace(
++            0,
++            frames.len() as u32,
++            frames.as_mut_ptr(),
++            std::ptr::null_mut(),
++        )
++    };
++    let mut rvas = [0; 12];
++    for (out, rva) in rvas.iter_mut().zip(
++        frames[..usize::from(n)]
++            .iter()
++            .filter_map(|&frame| title_rva(frame as usize)),
++    ) {
++        *out = rva;
++    }
++    rvas
++}
++
++pub(super) fn wait(handle: HANDLE, timeout: u32, caller: usize, call: impl FnOnce() -> u32) -> u32 {
++    wait_for(&[handle as usize], timeout, caller, call)
++}
++
++fn wait_for(handles: &[usize], timeout: u32, caller: usize, call: impl FnOnce() -> u32) -> u32 {
++    if timeout == 0 {
++        return call();
++    }
++    // SAFETY: these calls access only the calling thread's Win32 state.
++    let (original_error, tid) = unsafe { (GetLastError(), GetCurrentThreadId()) };
++    let start = Instant::now();
++    {
++        let mut waiters = WAITERS.lock().unwrap_or_else(|e| e.into_inner());
++        if handles.len() <= MAX_WAITERS - waiters.len() {
++            waiters.extend(handles.iter().map(|&handle| Waiter { handle, tid, start }));
++        }
++    }
++    unsafe { SetLastError(original_error) };
++    let result = call();
++    let error = unsafe { GetLastError() };
++    let end = Instant::now();
++    let elapsed = end.duration_since(start);
++    {
++        let mut waiters = WAITERS.lock().unwrap_or_else(|e| e.into_inner());
++        waiters.retain(|w| w.tid != tid || w.start != start);
++    }
++    if result.wrapping_sub(WAIT_OBJECT_0) < handles.len() as u32 {
++        LAST_WAKE.set(Some(end));
++    }
++    if elapsed >= SLOW {
++        tracing::info!(
++            tid, handles = ?handles, caller_rva = ?title_rva(caller),
++            elapsed_us = elapsed.as_micros() as u64, timeout_ms = timeout, result,
++            title_stack_rvas = ?title_stack(), "title worker wait"
++        );
++    }
++    unsafe { SetLastError(error) };
++    result
++}
++
++#[allow(non_snake_case)]
++pub(super) extern "system" fn WaitForMultipleObjects(
++    count: u32,
++    handles: *const HANDLE,
++    wait_all: i32,
++    timeout: u32,
++) -> u32 {
++    let call = || unsafe { host_wait_multiple(count, handles, wait_all, timeout) };
++    if !(1..=64).contains(&count) || timeout == 0 {
++        return call();
++    }
++    let original_error = unsafe { GetLastError() };
++    let mut snapshot = [0usize; 64];
++    let bytes = count as usize * size_of::<HANDLE>();
++    // SAFETY: the destination is a local array, and Windows validates the title's
++    // pointer. If the diagnostic read fails, the original wait still runs.
++    let read = unsafe {
++        ReadProcessMemory(
++            GetCurrentProcess(),
++            handles.cast(),
++            snapshot.as_mut_ptr().cast(),
++            bytes,
++            std::ptr::null_mut(),
++        )
++    };
++    unsafe { SetLastError(original_error) };
++    if read == 0 {
++        return call();
++    }
++    wait_for(&snapshot[..count as usize], timeout, 0, call)
++}
++
++#[allow(non_snake_case)]
++#[unsafe(naked)]
++pub(super) extern "system" fn ReleaseSemaphore(
++    _handle: HANDLE,
++    _count: i32,
++    _previous: *mut i32,
++) -> i32 {
++    core::arch::naked_asm!("mov r9, [rsp]", "jmp {from}", from = sym release_from)
++}
++
++extern "system" fn release_from(
++    handle: HANDLE,
++    count: i32,
++    previous: *mut i32,
++    caller: usize,
++) -> i32 {
++    let original_error = unsafe { GetLastError() };
++    let now = Instant::now();
++    let signal = {
++        let waiters = WAITERS.lock().unwrap_or_else(|e| e.into_inner());
++        waiters
++            .iter()
++            .filter(|waiter| {
++                waiter.handle == handle as usize
++                    && now.saturating_duration_since(waiter.start) >= SLOW
++            })
++            .min_by_key(|waiter| waiter.start)
++            .copied()
++    };
++    // SAFETY: pass the title's arguments directly to the original Windows API.
++    unsafe { SetLastError(original_error) };
++    let result = unsafe { host_release_semaphore(handle, count, previous) };
++    let error = unsafe { GetLastError() };
++    if let Some(waiter) = signal.filter(|_| result != 0) {
++        // Time since this thread's last observed wake includes any subsequent
++        // CPU work and waits. The scheduler trace separates those components.
++        let since_wake_us = LAST_WAKE
++            .get()
++            .map(|wake| now.saturating_duration_since(wake).as_micros() as u64);
++        tracing::info!(
++            tid = unsafe { GetCurrentThreadId() }, waiter_tid = waiter.tid, handle = waiter.handle,
++            caller_rva = ?title_rva(caller), waited_before_signal_us = now.duration_since(waiter.start).as_micros() as u64,
++            since_wake_us = ?since_wake_us, release_count = count, title_stack_rvas = ?title_stack(),
++            "title worker semaphore signal"
++        );
++    }
++    unsafe { SetLastError(error) };
++    result
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_FAILED};
++    use windows_sys::Win32::System::Threading::CreateSemaphoreW;
++
++    #[test]
++    fn timing_preserves_semaphore_and_wait_results() {
++        // SAFETY: the test owns both handles and closes them after the waits.
++        unsafe {
++            let first = CreateSemaphoreW(std::ptr::null(), 0, 1, std::ptr::null());
++            let second = CreateSemaphoreW(std::ptr::null(), 0, 1, std::ptr::null());
++            assert!(!first.is_null() && !second.is_null());
++            let handles = [first, second];
++            let mut previous = -1;
++            assert_ne!(ReleaseSemaphore(second, 1, &mut previous), 0);
++            assert_eq!(previous, 0);
++            assert_eq!(
++                WaitForMultipleObjects(2, handles.as_ptr(), 0, 10),
++                WAIT_OBJECT_0 + 1
++            );
++            assert_eq!(WaitForMultipleObjects(2, handles.as_ptr(), 0, 0), 258);
++            assert_ne!(CloseHandle(first), 0);
++            assert_ne!(CloseHandle(second), 0);
++
++            let invalid = [std::ptr::null_mut()];
++            let baseline = host_wait_multiple(1, invalid.as_ptr(), 0, 10);
++            let baseline_error = GetLastError();
++            let actual = WaitForMultipleObjects(1, invalid.as_ptr(), 0, 10);
++            let actual_error = GetLastError();
++            assert_eq!(baseline, WAIT_FAILED);
++            assert_eq!(actual, baseline);
++            assert_eq!(actual_error, baseline_error);
++        }
++    }
++}
