@@ -31,4 +31,22 @@ Each run saves `result.json`, `frame-times.csv` and its logs under `build/larp-t
 
 Keep the original picture quality and 60 FPS cap fixed in all comparisons. The harness checks the recorded launch switches and saves actual DLSS feature identities, including render size, output size and preset, in `dlss_features`. Compare those identities between runs. In addition to the primary five-minute FPS and frame-band gates, compare `frames_over_40_ms` over identical windows. Target at least 10% fewer spikes than the warm baseline. The inclusive `frames_at_least_40_ms` remains in the output for historical comparisons. Target at least 2 ms lower median frame latency using matched per-frame latency measurements on both runs. Record the latency source and endpoints. Report latency as unverified if the data is absent or the methods differ. Present duration and FPS alone do not establish a latency improvement.
 
+## Performance improvement reports
+
+After each measured improvement, use the same side-by-side A/B format. Title the report with the GPU, output resolution, upscaler and preset, route and common scored window. State the frame cap, frame generation, cache state and build identities. Use the matched baseline and candidate from the same route and scoring window. Include all usual metrics, and label each unavailable measurement as “Not captured.” Do not infer peak VRAM from adapter capacity, latency from FPS or time inside Present, or image fidelity from timestamps.
+
+| Metric | Matched baseline | Candidate |
+| --- | --- | --- |
+| Frames strictly over 40 ms, with change vs baseline | — | — |
+| 0.1% low and 1% low FPS | — | — |
+| Typical and mean base FPS | — | — |
+| Share of frames in the 54–60 FPS band | — | — |
+| Median frame time and median window P95 when sampled | — | — |
+| Overall P95, P99, and P99.9 frame time | — | — |
+| Worst scored frame and separate world-entry hitch | — | — |
+| Median and P95 frame latency, with measurement endpoints | — | — |
+| Peak VRAM used, with collection method | — | — |
+
+Summarize the target verdict, visual checks, any log errors or new warnings, and whether the candidate was retained. Link the measured artifacts when sharing them is appropriate.
+
 See the [warm-cache checkpoint](performance-checkpoints/series-x-warm-cache.md) for current matched measurements and aggregate plots.
