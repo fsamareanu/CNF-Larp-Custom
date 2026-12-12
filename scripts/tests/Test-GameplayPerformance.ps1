@@ -55,6 +55,7 @@ function Get-FrameMetrics([long[]]$Intervals) {
         fps_0_1_percent_low = [math]::Round($tenth, 3)
         percent_in_54_60 = [math]::Round(100.0 * $inBand / $sorted.Count, 3)
         frames_at_least_40_ms = @($Intervals.Where({ $_ -ge 40000 })).Count
+        frames_over_40_ms = @($Intervals.Where({ $_ -gt 40000 })).Count
         frames_below_40 = $below40
         frames_below_30 = $below30
         p99_ms = $sorted[[math]::Ceiling($sorted.Count * 0.99) - 1] / 1000.0
@@ -135,8 +136,10 @@ if ($ValidateOnly) {
     }
     $steady[0] = 40000
     $steady[1] = 39999
-    if ((Get-FrameMetrics $steady).frames_at_least_40_ms -ne 1) {
-        throw 'The spike counter did not include the 40 ms boundary.'
+    $steady[2] = 40001
+    $boundary = Get-FrameMetrics $steady
+    if ($boundary.frames_at_least_40_ms -ne 2 -or $boundary.frames_over_40_ms -ne 1) {
+        throw 'The spike counters did not distinguish the 40 ms boundary.'
     }
     $launch = 'launch    LARP_FRAME_RATE=60 LARP_UPSCALER=dlss LARP_UPSCALER_SCALE=performance LARP_FRAME_GENERATION=off LARP_DLSS_NR=0 LARP_HDR=0 LARP_DISPLAY_MODE=windowed'
     if (@(Get-BenchmarkLaunchMismatches $launch).Count -ne 0 -or
