@@ -47,6 +47,8 @@ After each measured improvement, use the same side-by-side A/B format. Title the
 | Median and P95 frame latency, with measurement endpoints | — | — |
 | Peak VRAM used, with collection method | — | — |
 
+For candidate selection, tolerate at most a 0.1% relative regression in one performance metric when every other goal metric improves by more than 1% in its better direction. Evaluate this from unrounded samples and matched runs. Keep the full target thresholds when scoring completion.
+
 Summarize the target verdict, visual checks, any log errors or new warnings, and whether the candidate was retained. Link the measured artifacts when sharing them is appropriate.
 
 See the [warm-cache checkpoint](performance-checkpoints/series-x-warm-cache.md) for current matched measurements and aggregate plots.
