@@ -64,7 +64,11 @@ game files or saved progress are supplied. The build never starts the game.
 
 For a disposable test fixture only, run
 `./scripts/Enable-Input.ps1 -Runtime ./build/runtime` before launch to generate
-the unattended input sequence. It can advance menus and should stay out of
+the unattended input sequence. The helper appends its absolute path to
+`user.env`. Run it after placing the fixture in its final location.
+Keep all `LARP_*` overrides in `user.env` beside `options.ini`, one
+`NAME=value` per line. Leave the shipped launcher unchanged.
+The input sequence can advance menus and should stay out of
 a live installation. No machine-specific driver profile is selected.
 
 Keep generated source, extracted files, local patches, tables and binaries
