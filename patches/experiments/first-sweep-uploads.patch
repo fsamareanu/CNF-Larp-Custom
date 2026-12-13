@@ -1,0 +1,118 @@
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index ca8b28319464f24d7005d89e434eaf448fd2e31c..a7766a0b526c2dc9ed0af2ea1e8380d6afbf3dd0 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -4023,6 +4023,9 @@ impl State {
+         // Only the result of the history lookup proves a gap. Writers may
+         // advance either log between reading its sequence and acquiring it.
+         let first = picks.passes == 0;
++        if first {
++            crate::shadow::fresh_upload::begin_sweep();
++        }
+         let changes_lost = !first && changes.is_none();
+         let entries_lost = !first && entries.is_none();
+         let change_count = seq.saturating_sub(picks.seq);
+diff --git a/crates/larp-gpu/src/shadow/fresh_upload.rs b/crates/larp-gpu/src/shadow/fresh_upload.rs
+index dd2834fc35f6b986a4a9da35b83d83f3bc6cca4c..97e5f7e84376a135452f9f2dc3641e28f841d18b 100644
+--- a/crates/larp-gpu/src/shadow/fresh_upload.rs
++++ b/crates/larp-gpu/src/shadow/fresh_upload.rs
+@@ -3,7 +3,7 @@
+ //! initial writes, publication and retirement stay with Shadow::uploaded_copy.
+ use std::sync::{
+     Mutex, Once, OnceLock,
+-    atomic::{AtomicU64, Ordering::Relaxed},
++    atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+     mpsc,
+ };
+ use std::time::Duration;
+@@ -15,6 +15,37 @@ type Fresh = (ID3D12Resource, Box<Direct>);
+ const SIZE: u64 = 64 << 10;
+ // 659 creations at world entry. Include the producer's one pending send.
+ const LIMIT: usize = 768;
++// The first full sweep consumed up to 1,773 uploads. Save a one-shot
++// overflow before that pass, then drain it without replenishing it.
++const ENTRY: usize = 1024;
++static STARTED: AtomicBool = AtomicBool::new(false);
++static EXTRA: Mutex<Vec<Fresh>> = Mutex::new(Vec::new());
++
++pub(crate) fn begin_sweep() {
++    STARTED.store(true, Relaxed);
++}
++
++fn offer<T>(tx: &mpsc::SyncSender<T>, extra: &Mutex<Vec<T>>, started: &AtomicBool, item: T) -> bool {
++    use mpsc::TrySendError;
++    if started.load(Relaxed) {
++        return tx.send(item).is_ok();
++    }
++    match tx.try_send(item) {
++        Ok(()) => true,
++        Err(TrySendError::Disconnected(_)) => false,
++        Err(TrySendError::Full(item)) => {
++            if let Ok(mut pending) = extra.lock() {
++                if pending.len() < ENTRY && !started.load(Relaxed) {
++                    pending.push(item);
++                    return true;
++                }
++            }
++            // Only the producer can block, outside the overflow mutex.
++            tx.send(item).is_ok()
++        }
++    }
++}
++
+ static READY: OnceLock<Mutex<mpsc::Receiver<Fresh>>> = OnceLock::new();
+ static HITS: AtomicU64 = AtomicU64::new(0);
+ static MISSES: AtomicU64 = AtomicU64::new(0);
+@@ -55,7 +86,7 @@ pub(crate) fn start() {
+                     }
+                     // No queue or descriptor lock while calling into the driver.
+                     let Some(fresh) = make(SIZE) else { break };
+-                    if tx.send(fresh).is_err() {
++                    if !offer(&tx, &EXTRA, &STARTED, fresh) {
+                         break;
+                     }
+                     // Spread replenishment over several frames during streaming.
+@@ -78,8 +109,17 @@ fn pop<T>(rx: &Mutex<mpsc::Receiver<T>>, size: u64) -> Option<T> {
+ }
+ 
+ pub(super) fn take(size: u64) -> Option<Fresh> {
+-    let item = pop(READY.get()?, size);
+-    if size == SIZE && crate::submitzones::log_slow() {
++    let ready = READY.get()?;
++    if size != SIZE {
++        return None;
++    }
++    let item = if STARTED.load(Relaxed) {
++        EXTRA.try_lock().ok().and_then(|mut pending| pending.pop())
++    } else {
++        None
++    }
++    .or_else(|| pop(ready, size));
++    if crate::submitzones::log_slow() {
+         let counter = if item.is_some() { &HITS } else { &MISSES };
+         counter.fetch_add(1, Relaxed);
+     }
+@@ -96,6 +136,23 @@ pub(super) fn line() {
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    #[test]
++    fn overflow_is_one_shot_and_the_worker_stops_on_disconnect() {
++        let (tx, rx) = mpsc::sync_channel(1);
++        let started = AtomicBool::new(false);
++        let extra = Mutex::new(Vec::new());
++        assert!(offer(&tx, &extra, &started, 1));
++        assert!(offer(&tx, &extra, &started, 2));
++        started.store(true, Relaxed);
++        assert_eq!(extra.lock().unwrap().pop(), Some(2));
++        assert_eq!(rx.try_recv(), Ok(1));
++        assert!(offer(&tx, &extra, &started, 3));
++        assert_eq!(rx.try_recv(), Ok(3));
++        drop(rx);
++        assert!(!offer(&tx, &extra, &started, 4));
++        assert!(extra.lock().unwrap().is_empty());
++    }
++
+     #[test]
+     fn exact_size_once_and_never_wait_for_another_consumer() {
+         let (tx, rx) = mpsc::sync_channel(1);

@@ -11,7 +11,9 @@ LARP_SUBMIT_TIMES=1
 LARP_LOG_SLOW_SUBMIT=1
 ```
 
-Look for `fresh 64 KiB uploads since startup` in `play.log` with frame summaries enabled. Hits and misses are cumulative counts for eligible 64 KiB direct object requests. Compare differences across the same interval. A miss uses normal allocation, including when another consumer holds the queue. Other sizes bypass the reserve. A missing line does not establish zero misses. The reserve holds at most 768 unused resources including one pending send. Used resources follow ordinary retirement and never reenter the reserve.
+Look for `fresh 64 KiB uploads since startup` in `play.log` with frame summaries enabled. Hits and misses are cumulative counts for eligible 64 KiB direct object requests. Compare differences across the same interval. A miss uses normal allocation, including when another consumer holds the queue. Other sizes bypass the reserve. A missing line does not establish zero misses. The base reserve holds at most 768 unused resources including one pending send. Used resources follow ordinary retirement and never reenter the reserve.
+
+For the first-sweep experiment, build the control with `-FreshObjectUploads` and the candidate with `-FirstSweepUploads`. The candidate can hold an additional 1,024 mapped buffers (64 MiB) before the first sweep. Any remaining extra buffers drain on subsequent eligible requests. Only the base reserve refills after the first sweep starts. The two builds use identical counters. Compare the change in misses across entry, first full pass duration and time between presents. Score later gameplay separately to check for displaced stalls.
 
 ## Capture a slow frame
 
