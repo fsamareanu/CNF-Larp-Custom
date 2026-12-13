@@ -26,8 +26,14 @@ local copies supply `-LarpZip` and `-DilihZip`. Both archives must match the
 SHA-256 values in [the lock file](configuration/stack.json). Network access
 to the source repositories and Cargo dependencies is still needed.
 
-The eight Git patches appear in `build/patches`. Each is generated with Git,
-hashed and applied with `git apply --index`. The final staged tree must be
+The eight ordinary Git patches are checked into `patches/`. The builder verifies
+their SHA-256, checks applicability and runs `git apply --index` in order.
+It never generates a diff to apply during the build. For excluded files (including
+shader deletions, title-specific code, packaging, licenses and vendor content),
+`external` lists exact path hashes and the action per stage. Git restores only
+those paths from the locked donor or removes them when absent there. The
+original unfiltered diff hashes are recorded for provenance. Each intermediate
+tree is verified. The final staged tree must be
 `17ed4c1d53f6e6154d10b5fa9620f57eafe24336`. Check it with
 `git -C build/source write-tree`. HEAD remains at the base commit. A clean
 Git diff against the donor outside the three exclusions is mandatory.
@@ -41,7 +47,9 @@ third-party payloads, local saves or proprietary shader sources.
 The output is `build/runtime/bin/larp.exe`. The normal x64 build uses the
 donor release profile. Only the locally compiled program goes into the runtime.
 The packaging script verifies 134 DXIL programs and 69 sidecars from the
-official 1.4 package. It reads three checksum-identified compressed blocks
+official 1.4 package. It adds the one missing default-heap water compute shader from v1.3.1, giving
+135 compiled shaders plus 69 sidecars. Overlaps retain DILIH's version.
+It reads three checksum-identified compressed blocks
 from the verified release locally and writes five data files through the
 supported pipeline cache layout. Keep those five files when refreshing the
 cache, or rebuild the package. The release names a different private build
@@ -62,3 +70,30 @@ a live installation. No machine-specific driver profile is selected.
 Keep generated source, extracted files, local patches, tables and binaries
 private. Follow each upstream license and asset policy. The output manifest
 in `build/SHA256SUMS.txt` describes the package before configuring or running it.
+
+## Shader source inspection
+
+From a Visual Studio x64 developer PowerShell with the Windows SDK tools
+on PATH, run the following after building.
+
+```powershell
+pwsh -NoProfile -File scripts/Export-Variants.ps1 -Runtime ./build/runtime -Output ./variants
+```
+
+The local `variants/source` directory contains 49 textual DXIL assembly files.
+These can be reassembled with the included C++ source and the Windows SDK.
+They retain the compiled instructions and bindings. The original high-level
+HLSL, comments and variable names cannot be recovered exactly. The checker
+validates each new container and compares the disassembled text, allowing
+only a different shader hash comment. It never replaces runtime shaders.
+Keep the local dumps and verification outputs outside Git under the
+[donor's asset rules](https://github.com/RicerBoy/DropItLikeItsHot/blob/v1.4/docs/asset-policy.md).
+No binary payloads are committed.
+
+## Attribution
+
+The patch series is derived from the two revisions linked above, under
+GPL-3.0-or-later. Credit to CNF, the LarpCity contributors, RicerBoy and
+DropItLikeItsHot contributors, Marvisak and the VIctory contributors.
+See [upstream credits](https://github.com/RicerBoy/DropItLikeItsHot/blob/v1.4/CREDITS.md)
+and the license notices preserved by the build.
