@@ -100,4 +100,8 @@ Keep work focused, verified, and lightweight. All AI agents (Claude Code, Codex,
 - Give each adaptation and local source change a standalone bridge patch that applies to its documented pre-patch tree. Store bridges for upstream patches in the matching `compat-*` directory and carry each bridge and its applied changes in its own commit. Keep the original archive separate where a bridge is required.
 - Use a descriptive commit subject and explain the behavior, compatibility constraints, and replay in the commit body. Link the upstream PRs, exact commits, or relevant issues when available.
 - Record the replay order and verify the final tree using the archived patches. Restructure unpublished local history when necessary and retain the old tip for recovery. Preserve published history, tags, and snapshots.
-- Give new launcher overrides a dedicated commented block. Explain defaults, accepted values, and interactions. Modify installed launchers only when authorized.
+
+## Runtime configuration and rebase checks
+
+- Follow the target release’s configuration guide. For Series X/S, put all custom `LARP_*` values, including `LARP_INPUT_SCRIPT`, in the fixture’s or installation’s `user.env` beside `options.ini`. Use one literal `NAME=value` per line and separate comment lines. Keep defaults implicit. Reserve `user.ps1` for necessary launcher logic. Preserve the shipped launcher and change live settings only with explicit approval.
+- On every rebase, recheck upstream `docs/environment-variables.md` and the shipped launcher for supported names, defaults, file locations, parsing and precedence. Check samples and generated fixtures for obsolete, duplicate or shadowed overrides. Verify effective values, executable identity and cache isolation before scoring. Record discrepancies and resolve them before accepting the rebase.
