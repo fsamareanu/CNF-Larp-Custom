@@ -101,3 +101,25 @@ GPL-3.0-or-later. Credit to CNF, the LarpCity contributors, RicerBoy and
 DropItLikeItsHot contributors, Marvisak and the VIctory contributors.
 See [upstream credits](https://github.com/RicerBoy/DropItLikeItsHot/blob/v1.4/CREDITS.md)
 and the license notices preserved by the build.
+## Optional early-frame recorder
+
+The standard build excludes these diagnostic patches. From the repository root in PowerShell 7.4 or later, choose a fresh output directory.
+
+```powershell
+$out = Join-Path $PWD 'build/recorder'
+./Build.ps1 -Output $out -SourceOnly
+./scripts/Apply-Recorder.ps1 -Source "$out/source"
+./scripts/Compile.ps1 -Source "$out/source" -Output $out
+node scripts/Analyze-Handoff.cjs test
+```
+
+Use an isolated fixture with matching shader replacements. Create a fresh capture directory and put the following in its launcher profile’s user.env beside options.ini. Replace the example path with an absolute path to a new file.
+
+```text
+LARP_HANDOFF_CAPTURE=D:\captures\run01\handoff.csv
+LARP_WAIT_PROFILE=1
+```
+
+The recorder captures the first 15 seconds after DLSS initialization and exports once after about 16 seconds. Allow the export to finish. Existing files are never overwritten. Run `node scripts/Analyze-Handoff.cjs D:\captures\run01` to verify the capture and write handoff-frames.json. Keep outputs private.
+
+The analyzer checks the 3–14.5 second interval and prints the longest frame ending at 8.25–8.50 seconds for the recurring early hitch. Inspect the JSON for other frames. Times are microseconds. Thread cycles indicate work, not elapsed time. Overlapping waits and calls are counted once. Unexplained time may include uninstrumented work or descheduling. Recording spans inferred from same-thread resets and closes and fence correlations are clues, not proof of causality. This is a diagnostic sample, separate from performance scoring.
