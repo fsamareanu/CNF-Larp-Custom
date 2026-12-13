@@ -1,5 +1,8 @@
 //! Offline diagnostics. Compile with rustc --edition 2024 -O scripts/recorder_inspect.rs.
 //! Input may be a capture CSV, its directory or the matching merged play.log.
+mod recorder_binds;
+mod recorder_objects;
+mod recorder_queue;
 mod recorder_wakes;
 use std::{
     collections::BTreeMap,
@@ -13,7 +16,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const HEADER: &str = "us,frame,tid,cycles,kind,a,b,c";
 const SLOW: u64 = 35_000;
 const PHASES: &str = "Lock Plan Blocked Sweep Begin AskOnce Steps Preludes Flush Snapshots PiecesSend TextureSend SmallSend CardBefore Execute After Sync Queue Join Most Land Release Present Signal Wait FrameWait TexMips TexDrain TexDue TexLinger SmallTake SmallTiles SmallCopies SmallPaint SmallScatter SmallRest TakeOwned TakeHeap MipsTrim MipsRemake";
-const GROUPS: &str = "cpu scheduler locks submission gpu recording memory descriptors shaders storage presentation wakes";
+const GROUPS: &str = "cpu scheduler locks submission gpu recording memory descriptors shaders storage presentation wakes pipelinebind listlinks";
 fn ms(us: u64) -> f64 {
     us as f64 / 1000.0
 }
@@ -49,6 +52,9 @@ fn known(k: &str) -> &'static str {
         "relay" => "relay",
         "finished" => "finished",
         "phase" => "phase",
+        "batch" => "batch",
+        "queued" => "queued",
+        "ticketlist" => "ticketlist",
         "execute" => "execute",
         "mip" => "mip",
         "ready" => "ready",
@@ -104,6 +110,8 @@ fn parse(s: &str) -> Result<Event> {
 
 #[derive(Default)]
 struct Frame {
+    binds: recorder_binds::Binds,
+    drain: Option<Event>,
     audit: recorder_wakes::Audit,
     id: u64,
     lo: u64,
@@ -288,6 +296,8 @@ fn measure(prev: Event, ret: Event, events: &[Event]) -> Frame {
             }
             "execute" => f.lists += e.a,
             "finished" => f.jobs.push(e),
+            "bind" => f.binds.add(e),
+            "drain" if e.tid == f.tid && f.drain.is_none_or(|d| e.a > d.a) => f.drain = Some(e),
             "phase" => {
                 let key = PHASES
                     .split_whitespace()
@@ -443,12 +453,13 @@ impl Stream {
         Ok(())
     }
 }
-fn collect(input: impl BufRead) -> Result<(Vec<Frame>, Event)> {
+fn collect(input: impl BufRead) -> Result<(Vec<Frame>, Event, recorder_queue::Ledger)> {
     let mut lines = input.lines();
     if lines.next().transpose()?.as_deref() != Some(HEADER) {
         return Err("unexpected CSV header".into());
     }
     let mut stream = Stream::default();
+    let mut ledger = recorder_queue::Ledger::default();
     let mut items = Vec::new();
     let (mut footer, mut count, mut max) = (None, 0, 0);
     for line in lines {
@@ -462,6 +473,7 @@ fn collect(input: impl BufRead) -> Result<(Vec<Frame>, Event)> {
         }
         count += 1;
         max = max.max(e.at);
+        ledger.note(e);
         items.push(e);
         if count % 32768 == 0 {
             stream.flush(&mut items, max.saturating_sub(500000))?;
@@ -482,7 +494,7 @@ fn collect(input: impl BufRead) -> Result<(Vec<Frame>, Event)> {
     if stream.rows.is_empty() {
         return Err("no complete Present intervals".into());
     }
-    Ok((stream.rows, footer))
+    Ok((stream.rows, footer, ledger))
 }
 fn locate(input: &Path) -> Result<PathBuf> {
     if input.is_file() && input.extension().is_some_and(|x| x == "csv") {
@@ -614,7 +626,7 @@ fn run() -> Result<()> {
             .join("logs/play.log"),
     };
     let csv = std::path::absolute(locate(&input)?)?;
-    let (all, footer) = collect(BufReader::with_capacity(1 << 20, File::open(&csv)?))?;
+    let (all, footer, ledger) = collect(BufReader::with_capacity(1 << 20, File::open(&csv)?))?;
     let start = skip.checked_mul(1000).ok_or("skip too large")?;
     let rows = &all[all.partition_point(|f| f.lo < start)..];
     let rows = &rows[..rows.partition_point(|f| f.hi <= end.saturating_mul(1000))];
@@ -632,7 +644,7 @@ fn run() -> Result<()> {
     if let Some(f) = selected {
         context(&csv, &dir, f)?;
     }
-    render(&dir, rows, footer, focus)?;
+    render(&dir, rows, footer, focus, &ledger)?;
     println!("Report saved in {}", dir.display());
     Ok(())
 }
@@ -727,7 +739,7 @@ fn detail(out: &mut impl Write, f: &Frame, peer: Option<&Frame>) -> io::Result<(
     )?;
     writeln!(
         out,
-        "<p>At {:.3} s · Present thread {} · {} lists · {} draws · {} dispatches</p>",
+        "<p>At {:.3} s · <a href='objects.html#thread'>Present thread {}</a> · <a href='objects.html#recording'>{} lists · {} draws · {} dispatches</a></p>",
         f.hi as f64 / 1e6,
         f.tid,
         f.lists,
@@ -767,18 +779,18 @@ fn detail(out: &mut impl Write, f: &Frame, peer: Option<&Frame>) -> io::Result<(
         if c.longest > 0 {
             write!(
                 out,
-                "<p>Longest nested wait · thread {} · {:.2} ms inside the title wait. ",
+                "<p>Longest nested wait · <a href='objects.html#thread'>thread {}</a> · {:.2} ms inside the title wait. ",
                 c.worker,
                 ms(c.longest)
             )?;
             if let Some(s) = c.downstream {
                 write!(
                     out,
-                    "Possible upstream signal · {} on thread {} for handle {}.",
+                    "Possible upstream signal · <a href='objects.html#signal'>{}</a> on <a href='objects.html#thread'>thread {}</a> for <a href='objects.html#handle'>handle {}</a>.",
                     s.kind, s.tid, s.a
                 )?;
                 if s.kind != "set" {
-                    write!(out, " Caller +0x{:X}.", s.b)?;
+                    write!(out, " Caller <a href='objects.html#site'>+0x{:X}</a>.", s.b)?;
                 }
             } else {
                 write!(out, "No unique upstream signal observed.")?;
@@ -788,24 +800,25 @@ fn detail(out: &mut impl Write, f: &Frame, peer: Option<&Frame>) -> io::Result<(
     }
     writeln!(
         out,
-        "<div class='grid'><section><h3>Present thread · exclusive ms</h3><table><tr><th>Activity</th><th>Frame</th><th>Peer</th></tr>"
+        "<div class='grid'><section><h3>Present thread · exclusive ms</h3><table><tr><th>Activity</th><th>Frame</th><th><a href='objects.html#peer'>Peer</a></th></tr>"
     )?;
     for (k, n) in ranked(f) {
         let refval = peer.map_or_else(|| "—".into(), |p| format!("{:.2}", ms(p.part(k))));
         writeln!(
             out,
-            "<tr><td>{k}</td><td>{:.2}</td><td>{refval}</td></tr>",
+            "<tr><td>{}</td><td>{:.2}</td><td>{refval}</td></tr>",
+            recorder_objects::term(k),
             ms(n)
         )?;
     }
     writeln!(
         out,
-        "</table></section><section><h3>Longest handle wait</h3>"
+        "</table></section><section><h3><a href='objects.html#handle'>Longest handle wait</a></h3>"
     )?;
     if let Some(w) = f.wait {
         writeln!(
             out,
-            "<p>Thread {} · handle {} · {:.2} ms · result 0x{:X}</p>",
+            "<p><a href='objects.html#thread'>Thread {}</a> · <a href='objects.html#handle'>handle {}</a> · {:.2} ms · result 0x{:X}</p>",
             w.tid,
             w.b,
             ms(w.a),
@@ -818,7 +831,7 @@ fn detail(out: &mut impl Write, f: &Frame, peer: Option<&Frame>) -> io::Result<(
             };
             writeln!(
                 out,
-                "<p>Wait caller +0x{:X} · timeout {timeout} · alertable {}</p>",
+                "<p>Wait caller <a href='objects.html#site'>+0x{:X}</a> · timeout {timeout} · alertable {}</p>",
                 site.a,
                 site.c >> 32 != 0
             )?;
@@ -837,7 +850,7 @@ fn detail(out: &mut impl Write, f: &Frame, peer: Option<&Frame>) -> io::Result<(
         } else if let Some(s) = f.wake {
             writeln!(
                 out,
-                "<p>Candidate {} on thread {} began {:.3} ms before return. Handle match only.</p>",
+                "<p>Candidate <a href='objects.html#signal'>{}</a> on <a href='objects.html#thread'>thread {}</a> began {:.3} ms before return. Handle match only.</p>",
                 s.kind,
                 s.tid,
                 ms(w.at - s.at)
@@ -845,7 +858,7 @@ fn detail(out: &mut impl Write, f: &Frame, peer: Option<&Frame>) -> io::Result<(
             if s.kind != "set" {
                 writeln!(
                     out,
-                    "<p>Signal caller +0x{:X} · call duration {:.3} ms</p>",
+                    "<p>Signal caller <a href='objects.html#site'>+0x{:X}</a> · call duration {:.3} ms</p>",
                     s.b,
                     ms(s.c)
                 )?;
@@ -867,7 +880,7 @@ fn detail(out: &mut impl Write, f: &Frame, peer: Option<&Frame>) -> io::Result<(
         if let Some(&(n, t, k, _)) = f.overlap.first() {
             writeln!(
                 out,
-                "<p class='hint'>The longest overlap was {k} on thread {t} at {:.2} ms. Compare the busiest thread for each activity below. Concurrent work alone cannot establish causation.</p>",
+                "<p class='hint'>The longest overlap was <a href='objects.html#activity'>{k}</a> on <a href='objects.html#thread'>thread {t}</a> at {:.2} ms. Compare the busiest thread for each activity below. Concurrent work alone cannot establish causation.</p>",
                 ms(n)
             )?;
             writeln!(
@@ -881,7 +894,7 @@ fn detail(out: &mut impl Write, f: &Frame, peer: Option<&Frame>) -> io::Result<(
                 }
                 writeln!(
                     out,
-                    "<tr><td>{tid} / {key}</td><td>{calls}</td><td>{:.2}</td></tr>",
+                    "<tr><td><a href='objects.html#thread'>{tid}</a> / <a href='objects.html#activity'>{key}</a></td><td>{calls}</td><td>{:.2}</td></tr>",
                     ms(*us)
                 )?
             }
@@ -897,12 +910,16 @@ fn detail(out: &mut impl Write, f: &Frame, peer: Option<&Frame>) -> io::Result<(
     let mut stages: Vec<_> = f.stages.iter().collect();
     stages.sort_by_key(|x| std::cmp::Reverse(*x.1));
     for (k, n) in stages.into_iter().take(8) {
-        writeln!(out, "<div>{k} · {:.3}</div>", *n as f64 / 1e6)?
+        writeln!(
+            out,
+            "<div><a href='objects.html#stage'>{k}</a> · {:.3}</div>",
+            *n as f64 / 1e6
+        )?
     }
     if let Some(e) = f.jobs.iter().max_by_key(|e| e.a) {
         writeln!(
             out,
-            "<p>Longest job · ticket {} on thread {} ran {:.2} ms after {:.2} ms queued.</p>",
+            "<p>Longest job · <a href='objects.html#ticket'>ticket {}</a> on <a href='objects.html#thread'>thread {}</a> ran {:.2} ms after {:.2} ms queued.</p>",
             e.b,
             e.tid,
             ms(e.a),
@@ -911,7 +928,12 @@ fn detail(out: &mut impl Write, f: &Frame, peer: Option<&Frame>) -> io::Result<(
     }
     writeln!(out, "<h3>Longest observed calls</h3>")?;
     for (k, (n, tid)) in &f.peaks {
-        writeln!(out, "<div>{k} · {:.3} ms · thread {tid}</div>", ms(*n))?
+        writeln!(
+            out,
+            "<div>{} · {:.3} ms · <a href='objects.html#thread'>thread {tid}</a></div>",
+            recorder_objects::term(k),
+            ms(*n)
+        )?
     }
     let (mut total, mut bytes, mut time) = (0, 0u128, 0);
     for (&size, &(n, us)) in &f.sizes {
@@ -921,7 +943,7 @@ fn detail(out: &mut impl Write, f: &Frame, peer: Option<&Frame>) -> io::Result<(
     }
     writeln!(
         out,
-        "</section><section><h3>Mip allocations</h3><p>{total} requests · {:.2} MiB · {:.2} worker ms · {} ready hits</p>",
+        "</section><section><h3><a href='objects.html#memory'>Mip allocations</a></h3><p>{total} requests · {:.2} MiB · {:.2} worker ms · {} ready hits</p>",
         bytes as f64 / 1048576.,
         ms(time),
         f.ready
@@ -929,18 +951,22 @@ fn detail(out: &mut impl Write, f: &Frame, peer: Option<&Frame>) -> io::Result<(
     let mut sizes: Vec<_> = f.sizes.iter().collect();
     sizes.sort_by_key(|x| std::cmp::Reverse(x.1.1));
     for (size, (n, us)) in sizes.into_iter().take(8) {
-        writeln!(out, "<div>{size} B × {n} · {:.2} ms</div>", ms(*us))?
+        writeln!(
+            out,
+            "<div><a href='objects.html#memory'>{size} B</a> × {n} · {:.2} ms</div>",
+            ms(*us)
+        )?
     }
     writeln!(
         out,
-        "<h3>CPU samples</h3><p>Thread · module + offset · first caller · hits</p>"
+        "<h3><a href='objects.html#cpu'>CPU samples</a></h3><p>Thread · module + offset · first caller · hits</p>"
     )?;
     let mut samples: Vec<_> = f.samples.iter().collect();
     samples.sort_by_key(|x| std::cmp::Reverse(*x.1));
     for ((tid, loc, caller), n) in samples.into_iter().take(8) {
         writeln!(
             out,
-            "<div>{tid} · {}+0x{:x} · 0x{caller:x} · {n}</div>",
+            "<div><a href='objects.html#thread'>{tid}</a> · <a href='objects.html#site'>{}+0x{:x} · 0x{caller:x}</a> · {n}</div>",
             loc >> 32,
             *loc as u32
         )?
@@ -948,7 +974,14 @@ fn detail(out: &mut impl Write, f: &Frame, peer: Option<&Frame>) -> io::Result<(
     writeln!(out, "</section></div></details></article>")
 }
 
-fn render(dir: &Path, rows: &[Frame], foot: Event, focus: Option<u64>) -> Result<()> {
+fn render(
+    dir: &Path,
+    rows: &[Frame],
+    foot: Event,
+    focus: Option<u64>,
+    ledger: &recorder_queue::Ledger,
+) -> Result<()> {
+    recorder_objects::write_page(dir, rows)?;
     let mut out = BufWriter::new(File::create_new(dir.join("index.html"))?);
     let mut csv = BufWriter::new(File::create_new(dir.join("frames.csv"))?);
     let mut spikes = BufWriter::new(File::create_new(dir.join("spikes.csv"))?);
@@ -992,12 +1025,12 @@ fn render(dir: &Path, rows: &[Frame], foot: Event, focus: Option<u64>) -> Result
     let groups = GROUPS
         .split_whitespace()
         .enumerate()
-        .filter_map(|(i, g)| (foot.c & (1 << i) != 0).then_some(g))
+        .filter_map(|(i, g)| (foot.c & (1 << i) != 0).then_some(recorder_objects::term(g)))
         .collect::<Vec<_>>()
         .join(", ");
     writeln!(
         out,
-        "{}<h1>Frame pacing</h1><p>{summary}</p><strong>{counts}</strong><p>{:.2}–{:.2} seconds from capture start · {} events · zero drops</p><p>Groups · {groups}</p>",
+        "{}<h1>Frame pacing</h1><a href='objects.html'>What do these measurements mean?</a><p><a href='objects.html#percentile'>{summary}</a></p><strong>{counts}</strong><p>{:.2}–{:.2} seconds from capture start · {} events · zero drops</p><p>Groups · {groups}</p>",
         include_str!("recorder_header.html"),
         first as f64 / 1e6,
         last as f64 / 1e6,
@@ -1011,7 +1044,7 @@ fn render(dir: &Path, rows: &[Frame], foot: Event, focus: Option<u64>) -> Result
         if matches!(signal.kind, "semaphore" | "mutex" | "eventset") {
             writeln!(
                 out,
-                "<h2>Worst frame handoff on other frames</h2><p>Longest wait at +0x{:X} with one candidate {} from +0x{:X} on thread {}. Compare frequency and duration before inferring a cause.</p>",
+                "<h2>Worst frame handoff on other frames</h2><p>Longest wait at <a href='objects.html#site'>+0x{:X}</a> with one candidate <a href='objects.html#signal'>{}</a> from <a href='objects.html#site'>+0x{:X}</a> on <a href='objects.html#thread'>thread {}</a>. Compare frequency and duration before inferring a cause.</p>",
                 site.a, signal.kind, signal.b, signal.tid
             )?;
             for slow in [false, true] {
@@ -1041,6 +1074,8 @@ fn render(dir: &Path, rows: &[Frame], foot: Event, focus: Option<u64>) -> Result
         .and_then(|id| rows.iter().find(|f| f.id == id))
         .unwrap_or(worst);
     let handoff = |out: &mut BufWriter<File>, f: &Frame| {
+        recorder_binds::show(out, f)?;
+        ledger.show(out, f)?;
         recorder_wakes::show(
             out,
             f,
@@ -1061,7 +1096,7 @@ fn render(dir: &Path, rows: &[Frame], foot: Event, focus: Option<u64>) -> Result
         let mut page = BufWriter::new(File::create_new(dir.join("handoff.html"))?);
         writeln!(
             page,
-            "{}<a href='index.html#f{}'>← Frame report</a><p>At {:.3} s · {:.2} ms between Present returns</p>",
+            "{}<a href='objects.html'>Object guide</a> · <a href='index.html#f{}'>← Frame report</a><p>At {:.3} s · {:.2} ms between Present returns</p>",
             include_str!("recorder_header.html"),
             target.id,
             ms(target.hi) / 1000.,
@@ -1141,7 +1176,7 @@ fn render(dir: &Path, rows: &[Frame], foot: Event, focus: Option<u64>) -> Result
     }
     writeln!(
         out,
-        "</svg><p>{pairs} consecutive pairs exceeded 90 ms. The table includes slow frames, pair endings and the selected frame.</p><table><tr><th>Frame</th><th>Seconds</th><th>Total ms</th><th>Largest span</th><th>Wait ms</th><th>Drain ms</th><th>DXGI ms</th><th>Evidence against nearby frame</th></tr>"
+        "</svg><p>{pairs} consecutive pairs exceeded 90 ms. The table includes slow frames, pair endings and the selected frame.</p><table><tr><th><a href='objects.html#frame'>Frame</a></th><th>Seconds</th><th>Total ms</th><th>Largest span</th><th><a href='objects.html#wait'>Wait ms</a></th><th><a href='objects.html#drain'>Drain ms</a></th><th><a href='objects.html#presentation'>DXGI ms</a></th><th>Evidence against nearby frame</th></tr>"
     )?;
     picks.sort_by_key(|f| std::cmp::Reverse(f.us()));
     for f in &picks {
@@ -1152,7 +1187,7 @@ fn render(dir: &Path, rows: &[Frame], foot: Event, focus: Option<u64>) -> Result
             f.id,
             f.hi as f64 / 1e6,
             ms(f.us()),
-            ranked(f)[0].0,
+            recorder_objects::term(ranked(f)[0].0),
             ms(f.part("wait")),
             ms(f.part("drain")),
             ms(f.part("DXGI")),
@@ -1362,11 +1397,105 @@ mod tests {
         for bad in ["2,1", "1,0"] {
             assert!(collect(format!("{data}0,0,0,0,complete,{bad},0").as_bytes()).is_err());
         }
-        let (rows, _) = collect(format!("{data}0,0,0,0,complete,2,0,2047").as_bytes()).unwrap();
+        let (rows, _, _) = collect(format!("{data}0,0,0,0,complete,2,0,2047").as_bytes()).unwrap();
         assert_eq!(rows[0].us(), 99);
     }
     #[test]
     fn html_never_accepts_raw_event_names() {
         assert!(parse("1,2,3,4,<script>,0,0,0").is_err());
+    }
+}
+#[cfg(test)]
+mod link_tests {
+    use super::*;
+    #[test]
+    fn generated_object_links_resolve() {
+        let prev = Event {
+            tid: 1,
+            ..Default::default()
+        };
+        let ret = Event {
+            tid: 1,
+            frame: 42,
+            at: 50000,
+            ..Default::default()
+        };
+        let events = [
+            Event {
+                tid: 2,
+                kind: "bind",
+                at: 18000,
+                a: 400,
+                b: 0,
+                c: 250,
+                ..prev
+            },
+            Event {
+                tid: 2,
+                kind: "eventset",
+                at: 20000,
+                a: 8,
+                b: 0x125,
+                ..prev
+            },
+            Event {
+                kind: "wait",
+                at: 20006,
+                a: 10000,
+                b: 8,
+                ..prev
+            },
+            Event {
+                kind: "site",
+                at: 20006,
+                a: 0x234,
+                b: 8,
+                ..prev
+            },
+            Event {
+                kind: "drain",
+                at: 42000,
+                a: 2000,
+                b: 7,
+                ..prev
+            },
+        ];
+        let mut f = measure(prev, ret, &events);
+        f.audit.trace(f.tid, f.lo, f.hi, 0, &events);
+        let root = fresh(&env::temp_dir()).unwrap();
+        let mut ledger = recorder_queue::Ledger::default();
+        ledger.note(Event {
+            kind: "batch",
+            a: 7,
+            b: 1,
+            c: 2,
+            ..ret
+        });
+        render(&root, &[f], Event { c: 16383, ..ret }, None, &ledger).unwrap();
+        let pages = ["index.html", "handoff.html", "objects.html"];
+        for path in pages {
+            let page = fs::read_to_string(root.join(path)).unwrap();
+            for href in page
+                .split("href='")
+                .skip(1)
+                .map(|s| s.split_once('\'').unwrap().0)
+            {
+                let (name, id) = href.split_once('#').unwrap_or((href, ""));
+                let name = if name.is_empty() { path } else { name };
+                assert!(pages.contains(&name), "{href}");
+                if !id.is_empty() {
+                    let target = fs::read_to_string(root.join(name)).unwrap();
+                    assert!(
+                        target.contains(&format!("id='{id}'"))
+                            || target.contains(&format!("id=\"{id}\"")),
+                        "{href}"
+                    );
+                }
+            }
+        }
+        for path in pages.into_iter().chain(["frames.csv", "spikes.csv"]) {
+            fs::remove_file(root.join(path)).unwrap();
+        }
+        fs::remove_dir(root).unwrap();
     }
 }

@@ -149,6 +149,8 @@ Names are case insensitive. Spaces and duplicates are allowed. Use all or none a
 | locks | Submission acquisition, mip ownership spans of at least 10 µs and descriptor pass wait and hold times |
 | submission | Queue tickets, drains, batch size, list count, residence and exclusive worker stage totals in ns |
 | gpu | Title fence values, relay waits and raw GPU tick ranges on landed lists via card timing |
+| `pipelinebind` | Slow binds with SetPipelineState duration in µs, included in all |
+| `listlinks` | Submission timing plus FIFO ticket, command-list identity and slot, included in all |
 | recording | List reset and close, recording thread draw and dispatch totals, binds of at least 100 µs |
 | memory | Mip allocations including zeroing, reuse, retirement and available RAM and commit samples |
 | descriptors | Heap changes, selection, resolution, publication and pass substeps |
@@ -157,6 +159,21 @@ Names are case insensitive. Spaces and duplicates are allowed. Use all or none a
 | presentation | Host entry, DXGI, Reflex, cap waits and timed calls |
 
 Use LARP_HANDOFF_DELAY_MS for an optional delay up to 3,600,000 ms after the first DLSS initialization. LARP_HANDOFF_SECONDS accepts 1–600 seconds and defaults to 15. The CSV clock starts at the requested window. For a full route use 146 seconds with no delay. The experimental LARP_MIP_READ_RESERVE remains off by default.
+
+### Trace a bind and its submission in one pass
+
+Use a private recorder build. In `user.env` beside `options.ini`, replace duplicate entries and keep each value on its own line. This example captures the 20 seconds starting 113 seconds after the first DLSS initialization. The optional timestamped log and frame intervals support the unattended scorer.
+
+```text
+LARP_LOG=minimal
+LARP_LOG_FRAME_INTERVALS=1
+LARP_HANDOFF_CAPTURE=./captures/handoff.csv
+LARP_HANDOFF_DELAY_MS=113000
+LARP_HANDOFF_SECONDS=20
+LARP_RECORDER_FEATURES=wakes,submission,recording,pipelinebind,listlinks,presentation
+```
+
+Remove the capture path to stop recording. With a capture path, a blank or missing selector enables all groups. Check `play.log` for the chosen groups and unique capture directory. From the package root run `bin\recorder\recorder-inspect.exe logs\play.log --skip-ms 0 --end-ms 20000`. Times in the report start at the delayed capture. Confirm zero drops and open `index.html` in Edge. Keep `objects.html` and any `handoff.html` beside it. Use Back to return from the linked explanations. Raw captures and generated reports stay private.
 
 ### Inspect a capture in Rust
 

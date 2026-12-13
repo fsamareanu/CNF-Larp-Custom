@@ -20,9 +20,57 @@ struct Link {
     signal: Option<Event>,
     end: u64,
     handle: u64,
+    work: [usize; 3],
     status: &'static str,
 }
 impl Audit {
+    pub(super) fn describe(&self, frame: u64, objects: &mut super::recorder_objects::Index) {
+        for l in &self.links {
+            let mut add =
+                |kind, id, detail| objects.entry((kind, id)).or_default().push((frame, detail));
+            let who = format!(
+                "thread {} waited {:.3} ms on handle {}",
+                l.tid,
+                ms(l.duration),
+                l.handle
+            );
+            add("thread", l.tid.to_string(), who.clone());
+            add("handle", l.handle.to_string(), who.clone());
+            if let Some(site) = l.site {
+                add("site", format!("0x{site:x}"), who.clone());
+            }
+            if let Some(s) = l.signal {
+                let send = format!(
+                    "{} on thread {} for handle {}, {} µs before thread {} returned. Before release, {} recorded waits, {} slow binds and {} list closes in the overlap.",
+                    s.kind,
+                    s.tid,
+                    s.a,
+                    l.end - s.at,
+                    l.tid,
+                    l.work[0],
+                    l.work[1],
+                    l.work[2]
+                );
+                add("thread", s.tid.to_string(), send.clone());
+                add("handle", s.a.to_string(), send.clone());
+                add("site", format!("0x{:x}", s.b), send);
+            }
+        }
+    }
+    // The call itself has no start timestamp. Only attribute overlap to the containing bind.
+    pub(super) fn bind_overlap(&self, e: Event) -> Option<u64> {
+        self.links
+            .iter()
+            .filter_map(|link| {
+                let s = link.signal?;
+                if s.tid != e.tid {
+                    return None;
+                }
+                let start = (link.end - link.duration).max(e.at.saturating_sub(e.a));
+                Some(s.at.min(e.at).saturating_sub(start))
+            })
+            .max()
+    }
     pub(super) fn has_links(&self) -> bool {
         !self.links.is_empty()
     }
@@ -92,7 +140,22 @@ impl Audit {
             } else {
                 (None, "No unique release")
             };
+            let mut work = [0; 3];
+            if let Some(sender) = signal {
+                for e in slice
+                    .iter()
+                    .filter(|e| e.tid == sender.tid && e.at <= sender.at)
+                {
+                    match e.kind {
+                        "wait" => work[0] += 1,
+                        "bind" => work[1] += 1,
+                        "closed" => work[2] += 1,
+                        _ => {}
+                    }
+                }
+            }
             self.links.push(Link {
+                work,
                 depth,
                 tid,
                 site,
@@ -143,8 +206,8 @@ pub(super) fn show(
             out,
             "<p>Longest matched wait <strong>{:.2} ms</strong> on thread {}. Thread {} began its release <strong>{gap} µs</strong> before return.</p>",
             ms(l.duration),
-            l.tid,
-            s.tid
+            super::recorder_objects::link("thread", l.tid),
+            super::recorder_objects::link("thread", s.tid)
         )?;
     }
     if let Some(p) = peer.or(fallback) {
@@ -167,7 +230,7 @@ pub(super) fn show(
         if n > 0 && p.us() > 0 {
             writeln!(
                 out,
-                "<p>Observed CPU cycles on {n} of {} signaling threads · {:.1}M over {:.2} ms here vs {:.1}M over {:.2} ms in frame {}. Cycles per ms · {:.2}M vs {:.2}M. Only the span between recorded events on each common thread is covered.</p>",
+                "<p>Observed <a href='objects.html#cpu'>CPU cycles</a> on {n} of {} signaling threads · {:.1}M over {:.2} ms here vs {:.1}M over {:.2} ms in frame {}. Cycles per ms · {:.2}M vs {:.2}M. Only the span between recorded events on each common thread is covered.</p>",
                 workers.len(),
                 sum as f64 / 1e6,
                 ms(f.us()),
@@ -181,29 +244,29 @@ pub(super) fn show(
     }
     writeln!(
         out,
-        "<p>Waits ≥1 ms, up to four levels deep. Indented rows overlap their parent. A single observed same-handle release suggests a dependency. The gap includes the signal call and scheduling. It cannot prove a race.</p><table><tr><th>Waiter · site</th><th>Handle</th><th>Wait</th><th>Possible sender · site</th><th>Release to return</th></tr>"
+        "<p>Waits ≥1 ms, up to four levels deep. Indented rows overlap their parent. A single observed same-handle release suggests a dependency. The gap includes the signal call and scheduling. It cannot prove a race.</p><table><tr><th><a href='objects.html#thread'>Waiter</a> · <a href='objects.html#site'>site</a></th><th><a href='objects.html#handle'>Handle</a></th><th><a href='objects.html#wait'>Wait</a></th><th><a href='objects.html#wakes'>Possible sender · site</a></th><th><a href='objects.html#signal'>Release to return</a></th></tr>"
     )?;
     for l in &a.links {
         let site = l
             .site
-            .map(|s| format!("0x{s:x}"))
+            .map(|s| super::recorder_objects::link("site", format!("0x{s:x}")))
             .unwrap_or_else(|| "unknown".to_string());
         write!(
             out,
             "<tr><td style='padding-left:{}em'>{}{} · {site}</td><td>{}</td><td>{:.2} ms</td>",
             l.depth * 2 + 1,
             if l.depth > 0 { "↳ " } else { "" },
-            l.tid,
-            l.handle,
+            super::recorder_objects::link("thread", l.tid),
+            super::recorder_objects::link("handle", l.handle),
             ms(l.duration)
         )?;
         if let Some(s) = l.signal {
             writeln!(
                 out,
-                "<td>{} · {} 0x{:x}</td><td>{} µs</td></tr>",
-                s.tid,
-                s.kind,
-                s.b,
+                "<td>{} · {} {}</td><td>{} µs</td></tr>",
+                super::recorder_objects::link("thread", s.tid),
+                super::recorder_objects::term(s.kind),
+                super::recorder_objects::link("site", format!("0x{:x}", s.b)),
                 l.end - s.at
             )?;
         } else {
@@ -286,6 +349,16 @@ mod tests {
         assert_eq!(a.links[1].duration, 17005);
         assert_eq!(a.links[1].signal.unwrap().tid, 3);
         assert_eq!(a.links[1].end - s.at, 5);
+        assert_eq!(
+            a.bind_overlap(Event {
+                tid: 3,
+                at: 22050,
+                a: 550,
+                ..Default::default()
+            }),
+            Some(500)
+        );
+        assert_eq!(a.bind_overlap(Event { tid: 4, ..s }), None);
         let b = Audit::build(&f, &[Event { at: 4500, ..s }, s, w, release, top]);
         assert!(b.links[1].signal.is_none());
         for e in [Event { c: 258, ..top }, Event { a: 25000, ..top }] {

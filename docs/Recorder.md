@@ -40,10 +40,31 @@ Use one `LARP_RECORDER_FEATURES` line. A missing or blank value selects `all`. U
 | `locks` | Submission, mip and descriptor lock timing |
 | `presentation` | Presentation entry, pacing, Reflex, cap waits and DXGI markers |
 | `gpu` | GPU timeline and fence relay activity |
+| `pipelinebind` | Slow binds with SetPipelineState duration in µs, included in all |
+| `listlinks` | Submission timing plus FIFO ticket, command-list identity and slot, included in all |
 | `recording` | Command recording, binding and command counts |
 | `descriptors` | Selection, resolution, heap and publication work |
 | `shaders` | Pipeline identifiers, blob use and creation time |
 | `storage` | Queue, read, unpack and landing times |
+
+### Trace a bind and its submission in one pass
+
+Use a private recorder build. In `user.env` beside `options.ini`, replace duplicate entries and keep each value on its own line. This example captures the 20 seconds starting 113 seconds after the first DLSS initialization. The optional timestamped log and frame intervals support the unattended scorer.
+
+```text
+LARP_LOG=minimal
+LARP_LOG_FRAME_INTERVALS=1
+LARP_HANDOFF_CAPTURE=./captures/handoff.csv
+LARP_HANDOFF_DELAY_MS=113000
+LARP_HANDOFF_SECONDS=20
+LARP_RECORDER_FEATURES=wakes,submission,recording,pipelinebind,listlinks,presentation
+```
+
+Remove the capture path to stop recording. With a capture path, a blank or missing selector enables all groups. Check `play.log` for the chosen groups and unique capture directory. From the package root run `bin\recorder\recorder-inspect.exe logs\play.log --skip-ms 0 --end-ms 20000`. Times in the report start at the delayed capture. Confirm zero drops and open `index.html` in Edge. Keep `objects.html` and any `handoff.html` beside it. Use Back to return from the linked explanations. Raw captures and generated reports stay private.
+
+- **Pipeline binding** separates CPU wall time inside SetPipelineState from other work in slow binds, including time descheduled. Unchanged means no call. Unknown means missing or invalid timing. The overlap column covers the enclosing bind, never an inferred GPU stall. Only binds of at least 100 µs are recorded. The extra timer runs on changed pipelines only with `pipelinebind` selected. In `bind` rows, a is total µs, b is 0 for graphics or 1 for compute, and c is 0 for unknown, 1 for unchanged or 2 plus call µs.
+- **Submission queue** joins the longest drain on the Present thread to the covering batch even when the completion record arrives later. Check earlier batches for work that kept a fast target queued. Up to 32 preceding overlapping batches are shown. Run overlap is an estimate from completion time and duration. Stage time is for the whole batch. Most means the limit on outstanding lists. The timeline cannot identify a single guilty list in a merged batch. A `ticketlist` row stores FIFO ticket, process-local list identity and zero-based submission slot. Recording scales with submitted lists. Missing identities can mean an older capture, a capture boundary or a synchronous path.
+- **Worker handoff** links thread IDs, call sites and handles to observed waits, releases and overlapping work. Counts on these pages only cover retained records. A caller offset needs matching symbols for a function name. No title job name is inferred. A worker can finish several jobs inside one interval.
 
 ## Automatic slowdown explanations
 
