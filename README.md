@@ -113,15 +113,14 @@ $out = Join-Path $PWD 'build/recorder'
 node scripts/Analyze-Handoff.cjs test
 ```
 
-Use an isolated fixture with matching shader replacements. Create a fresh capture directory and put the following in its launcher profile’s user.env beside options.ini. The shipped launcher sets the package root as its working directory. Create captures/run01 there before starting. Use a new relative folder for each run.
+Use an isolated fixture with matching shader replacements. Put the following in its launcher profile’s user.env beside options.ini. The shipped launcher sets the package root as its working directory. Leave the same relative template in place across launches. The recorder creates the parent and reserves a unique run directory before starting either producer.
 
 ```text
-LARP_HANDOFF_CAPTURE=./captures/run01/handoff.csv
+LARP_HANDOFF_CAPTURE=./captures/handoff.csv
 LARP_RECORDER_FEATURES=all
-LARP_CPU_SAMPLE_OUT=./captures/run01/cpu-clock.txt
 ```
 
-The recorder runs only with a nonempty capture path. It creates a new CSV, streams through a bounded queue of 262,144 events, and writes a completion row. Keep all output private. Use a fresh directory for each capture. Check the log for the selected groups and allow at least one extra second for the writer to finish.
+The recorder runs only with a nonempty capture path. It creates a new CSV, streams through a bounded queue of 262,144 events, and writes a completion row. Keep all output private. Look for `Recorder capture folder:` in play.log. Each launch atomically reserves `captures/run-<epoch-ms>-<pid>-<counter>/`. The CSV and cpu-clock.txt use exclusive creation in this directory. The recorder owns the profile destination while active. Standalone CPU sampling still honors LARP_CPU_SAMPLE_OUT. Check the log for the selected groups and allow at least one extra second for the writer to finish.
 
 The default selection is all groups. To limit collection, replace the features line in the isolated user.env with one of these examples.
 
@@ -153,8 +152,11 @@ Use LARP_HANDOFF_DELAY_MS for an optional delay up to 3,600,000 ms after the fir
 
 ```powershell
 $package = (Resolve-Path ./build/fixture).Path  # Adjust to your isolated package.
+$entry = Select-String -LiteralPath (Join-Path $package 'logs/play.log') -SimpleMatch 'Recorder capture folder: ' | Select-Object -Last 1
+if (!$entry) { throw 'No recorder folder in this log' }
+$dir = ($entry.Line -split 'Recorder capture folder: ', 2)[1].Trim()
 node scripts/Recorder-Report.cjs test
-node scripts/Recorder-Report.cjs "$package/captures/run01/handoff.csv"
+node scripts/Recorder-Report.cjs (Join-Path $dir 'handoff.csv')
 ```
 
 Read recorder-report.json beside the CSV. It examines complete return intervals from 3 to 140 seconds of the recorded window. The report marks intervals over 35 ms, pairs over 90 ms and runs of at least three frames over 25 ms. It merges overlapping five-second context ranges. Check firstUs and lastUs for clipped context. It ranks positive differences in title-thread spans against a nearby frame at or below 25 ms with similar list, draw and dispatch counts when available. Missing groups limit matching. Other workers may overlap. A nearby signal is a candidate wake, and GPU ticks are reported at readback. Only kernel tracing can establish precise scheduling or paging causes. Use base-frame logs for scoring.
@@ -164,26 +166,24 @@ When eligible, spike-mips.dat models the slow frame with the most mip allocation
 For the legacy 15-second early capture use the following command.
 
 ```powershell
-node scripts/Analyze-Handoff.cjs "$package/captures/run01"
+node scripts/Analyze-Handoff.cjs $dir
 ```
 
 The analyzer checks the 3–14.5 second interval and prints the longest frame ending at 8.25–8.50 seconds for the recurring early hitch. Inspect the JSON for other frames. Times are microseconds. Thread cycles indicate work, not elapsed time. Overlapping waits and calls are counted once. Unexplained time may include uninstrumented work or descheduling. Recording spans inferred from same-thread resets and closes and fence correlations are clues, not proof of causality. This is a diagnostic sample, separate from performance scoring.
 
 ### Correlating sampled work and allocation bursts
 
-Use the optional recorder above. For CPU samples, add the following overrides only to the isolated profile. Choose a new directory and create the empty start file when the first DLSS initialization appears in the log. For allocation timing alone use LARP_RECORDER_FEATURES=memory,locks and omit the sampler overrides.
+Use the optional recorder above. For CPU samples, add the following overrides only to the isolated profile. Sampling starts automatically at the capture window unless an external LARP_CPU_SAMPLE_START trigger is configured. For allocation timing alone use LARP_RECORDER_FEATURES=memory,locks and omit the sampler overrides.
 
 ```text
 LARP_CPU_SAMPLE=500
 LARP_CPU_SAMPLE_SECONDS=16
-LARP_CPU_SAMPLE_START=./captures/run01/cpu-clock.start
-LARP_CPU_SAMPLE_OUT=./captures/run01/cpu-clock.txt
 ```
 
 Run the following in order from the repository root. Use a new output directory for each run. Keep profiles, derived workloads and measurements private.
 
 ```powershell
-$dir = Join-Path $package "captures/run01"
+# Use $dir from the log lookup above.
 node scripts/Analyze-Handoff.cjs $dir
 node scripts/Join-Worker.cjs $dir
 node scripts/Make-MipCase.cjs $dir
