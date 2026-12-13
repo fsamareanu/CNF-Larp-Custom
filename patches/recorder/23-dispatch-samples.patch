@@ -1,0 +1,142 @@
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index ca8b28319464f24d7005d89e434eaf448fd2e31c..8a6b1379cbe38c54a1ed1efde54efce6e1fb24e5 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -4571,6 +4571,7 @@ impl State {
+         self.note_program(list, "dispatch");
+         #[cfg(feature = "diagnostics")]
+         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
++        let issue = crate::handoff::issue_sample();
+         match group_base(p) {
+             Some((param, dword)) if x > crate::indirect::PART => {
+                 // More than the host runs in one dimension: in parts.
+@@ -4590,6 +4591,11 @@ impl State {
+             // SAFETY: an open list with everything set.
+             _ => unsafe { list.list.Dispatch(x, y, z) },
+         }
++        if let Some(start) = issue {
++            let end = std::time::Instant::now();
++            crate::handoff::mark_at(end, "dispatchprobe", end.duration_since(start).as_nanos() as u64,
++                u64::from(x), p.pso.as_raw() as u64);
++        }
+         // (`LARP_AMBIENT_BAND`, `LARP_AMBIENT_BAND_LOG`) the bounce light band's passes after its two programs.
+         if crate::ambient::active() && crate::ambient::after_dispatch(list, p, || self.record_views(p, true)) {
+             self.after_foreign(list);
+diff --git a/crates/larp-gpu/src/handoff.rs b/crates/larp-gpu/src/handoff.rs
+index b805de83f051afba9589114283f0e5af3df4cec2..2e64cf36215558aca61edd906b61b08d4e989b51 100644
+--- a/crates/larp-gpu/src/handoff.rs
++++ b/crates/larp-gpu/src/handoff.rs
+@@ -7,7 +7,7 @@ use std::sync::{
+     mpsc::{Receiver, SyncSender, sync_channel},
+ };
+ use std::time::{Duration, Instant};
+-const GROUPS: [&str; 15] = [
++const GROUPS: [&str; 16] = [
+     "cpu",
+     "scheduler",
+     "locks",
+@@ -23,6 +23,7 @@ const GROUPS: [&str; 15] = [
+     "pipelinebind",
+     "listlinks",
+     "bindphases",
++    "dispatchsample",
+ ];
+ const ALL: usize = (1 << GROUPS.len()) - 1;
+ fn parse(s: &str) -> Result<usize, &str> {
+@@ -72,6 +73,7 @@ fn selected(kind: &str, bits: usize) -> bool {
+         "site" | "eventset" | "semaphore" | "mutex" => 11,
+         "miplock" | "submitlock" | "heaplock" | "mipsowner" => 2,
+         "queued" | "drain" | "finished" | "batch" | "phase" | "execute" => return bits & ((1 << 3) | (1 << 13)) != 0,
++        "bindprobe" | "dispatchprobe" => 15,
+         "ticketlist" => 13,
+         "signal" | "reach" | "relay" | "gpu" => 4,
+         "reset" | "closed" | "commands" => 5,
+@@ -113,7 +115,25 @@ pub(crate) enum BindPhase {
+     Views = 9,
+     Uavs = 10,
+ }
++// Sample ordinary compute binds below the slow-event threshold. Separate
++// counters avoid pairing a failed bind with a later dispatch. No global RMW.
++thread_local! {
++    static BIND_STEP: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
++    static ISSUE_STEP: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
++}
++fn due(step: &std::cell::Cell<u8>) -> bool {
++    let pick = step.get() == 0;
++    step.set(if pick { 60 } else { step.get() - 1 });
++    pick
++}
++
++#[inline]
++pub(crate) fn issue_sample() -> Option<Instant> {
++    (requested("dispatchprobe") && ISSUE_STEP.with(due) && active()).then(Instant::now)
++}
++
+ struct Breakdown {
++    sampled: bool,
+     since: Instant,
+     phase: BindPhase,
+     peak: (BindPhase, Duration),
+@@ -130,10 +150,12 @@ impl Breakdown {
+ }
+ pub(crate) struct Bind(Option<Instant>, bool, u64, Option<Breakdown>);
+ pub(crate) fn slow_bind(compute: bool, pipeline: u64) -> Bind {
+-    let start = recording("bind").then(Instant::now);
++    let sampled = compute && requested("bindprobe") && BIND_STEP.with(due);
++    let start = ((sampled || requested("bind")) && active()).then(Instant::now);
+     let bits = if start.is_some() { mask() } else { 0 };
+-    let detail = bits & ((1 << 12) | (1 << 14)) != 0;
+-    let parts = start.filter(|_| bits & (1 << 14) != 0).map(|since| Breakdown {
++    let detail = sampled || bits & ((1 << 12) | (1 << 14)) != 0;
++    let parts = start.filter(|_| sampled || bits & (1 << 14) != 0).map(|since| Breakdown {
++        sampled,
+         since,
+         phase: BindPhase::Setup,
+         peak: (BindPhase::Setup, Duration::ZERO),
+@@ -167,10 +189,18 @@ impl Drop for Bind {
+         if let Some(start) = self.0 {
+             let now = Instant::now();
+             let us = now.duration_since(start).as_micros() as u64;
++            if let Some(parts) = &mut self.3 {
++                parts.finish(now);
++                if parts.sampled {
++                    let (phase, peak) = parts.peak;
++                    // Nanoseconds in the low 56 bits, phase ID in the high byte.
++                    let packed = ((phase as u64) << 56) | (peak.as_nanos().min((1 << 56) - 1) as u64);
++                    mark_at(now, "bindprobe", now.duration_since(start).as_nanos() as u64, packed, parts.pipeline);
++                }
++            }
+             if us >= 100 {
+                 mark_at(now, "bind", us, self.1 as u64, self.2);
+                 if let Some(parts) = &mut self.3 {
+-                    parts.finish(now);
+                     let (phase, duration) = parts.peak;
+                     mark_at(now, "bindpeak", phase as u64, duration.as_micros() as u64, parts.pipeline);
+                 }
+@@ -509,7 +539,7 @@ mod tests {
+         assert!(!selected("bindpeak", parse("recording,pipelinebind").unwrap()));
+         let since = Instant::now();
+         let mut detail = Breakdown {
+-            since, phase: BindPhase::Tables, peak: (BindPhase::Setup, Duration::ZERO), pipeline: 42,
++            sampled: false, since, phase: BindPhase::Tables, peak: (BindPhase::Setup, Duration::ZERO), pipeline: 42,
+         };
+         detail.finish(since + Duration::from_micros(750));
+         detail.phase = BindPhase::Views;
+@@ -517,6 +547,17 @@ mod tests {
+         assert_eq!(detail.peak, (BindPhase::Tables, Duration::from_micros(750)));
+     }
+     #[test]
++    fn sparse_compute_probes_are_independent() {
++        let step = std::cell::Cell::new(0);
++        let picks: Vec<_> = (0..124).filter(|_| due(&step)).collect();
++        assert_eq!(picks, [0, 61, 122]);
++        for kind in ["bindprobe", "dispatchprobe"] {
++            assert!(selected(kind, parse("dispatchsample").unwrap()));
++            assert!(selected(kind, ALL));
++            assert!(!selected(kind, parse("recording,bindphases").unwrap()));
++        }
++    }
++    #[test]
+     fn selectors() {
+         assert_eq!(parse(""), Ok(ALL));
+         assert_eq!(parse("ALL"), Ok(ALL));

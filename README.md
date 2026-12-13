@@ -155,6 +155,7 @@ Names are case insensitive. Spaces and duplicates are allowed. Use all or none a
 | locks | Submission acquisition, mip ownership spans of at least 10 µs and descriptor pass wait and hold times |
 | submission | Queue tickets, drains, batch size, list count, residence and exclusive worker stage totals in ns. The offline report shows measured and uncovered time per batch in ms. |
 | gpu | Title fence values, relay waits and raw GPU tick ranges on landed lists via card timing |
+| `dispatchsample` | Samples compute binding and dispatch issue time separately, including calls below 100 µs. |
 | `bindphases` | Includes pipeline call timing and the longest contiguous section of each slow bind. Included in all. |
 | `pipelinebind` | Slow binds with SetPipelineState duration in µs, included in all |
 | `listlinks` | Submission timing plus FIFO ticket, command-list identity and slot, included in all |
@@ -279,3 +280,9 @@ With `submission` selected in the existing `LARP_RECORDER_FEATURES` line in the 
 In the private package, add `bindphases` to the single `LARP_RECORDER_FEATURES` line in `user.env` beside `options.ini`. For example, use `LARP_RECORDER_FEATURES=wakes,submission,presentation,recording,listlinks,bindphases`. A blank selector or `all` includes it when capture is enabled. Check the selection and capture path in `play.log` and confirm zero drops. Select a frame and open a worker or its `bind` activity. A pipeline ID opens that pipeline’s observations within the frame. The ID is local to the process and can be reused.
 
 This selector adds clock reads at section boundaries while capturing. Each bind lasting at least 100 µs gets one `bindpeak` row matched by thread and end timestamp. Fields a, b and c are the section number, elapsed microseconds and pipeline identity. In order from 0 through 10 the sections are initial setup, descriptor heaps, root signature, pipeline state, pipeline retention and depth bias, shader stage setup, descriptor tables and samplers, memory preparation, root constants, root views and acceleration structures, and unordered access views. The longest single section includes any descheduling. It can include SetPipelineState. Do not add it to the call or bind total. Missing or ambiguous matches show “No value recorded for this metric”. Omit `bindphases` from an explicit selector for lower overhead.
+
+### Compute bursts
+
+In the private fixture’s `user.env` beside `options.ini`, keep the existing capture path and use one selector line, for example `LARP_RECORDER_FEATURES=wakes,recording,presentation,dispatchsample`. The default `all` includes this group. Omit `dispatchsample` from an explicit list to turn it off. Verify the selector in `play.log` and open **Compute dispatch samples** in the Rust report’s `handoff.html`.
+
+Each recording thread samples one in 61 compute binds and independently one in 61 dispatch issue blocks. The counters can be at different positions. A bind can fail before dispatch. The issue block includes group-base lookup, splitting and DirectX calls. The median times measure CPU wall time in nanoseconds, including clock overhead. The leading section is the most frequent longest contiguous section among sampled binds. These frame-wide observations may span multiple lists. Periodic workloads can bias the sample. Do not multiply by 61 to infer total time or interpret the timings as GPU execution.

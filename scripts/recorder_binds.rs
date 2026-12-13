@@ -4,6 +4,7 @@ use std::io::{self, Write};
 
 #[derive(Default)]
 pub(super) struct Binds {
+    pub(super) probes: Vec<Event>,
     count: usize,
     peaks: std::collections::BTreeMap<(u64, u64), Option<Event>>,
     unknown: usize,
@@ -73,7 +74,94 @@ impl Binds {
         }
     }
 }
+fn dominant(e: Event) -> Option<(&'static str, u64)> {
+    let peak = e.b & ((1 << 56) - 1);
+    let name = NAMES.get((e.b >> 56) as usize)?;
+    (peak <= e.a).then_some((*name, peak))
+}
+
+pub(super) fn probe_text(f: &Frame, e: Event) -> String {
+    let pipeline = f.object("pipeline", e.c);
+    if e.kind == "dispatchprobe" {
+        return format!(
+            "Dispatch recording · {} ns · X groups {} · pipeline {pipeline}",
+            e.a, e.b
+        );
+    }
+    let peak = dominant(e)
+        .map(|(name, ns)| format!("{name} {ns} ns"))
+        .unwrap_or_else(|| "No value recorded for this metric".to_string());
+    format!(
+        "Compute bind · {} ns · longest section {peak} · pipeline {pipeline}",
+        e.a
+    )
+}
+
+fn median(values: &mut [u64]) -> String {
+    if values.is_empty() {
+        return "—".to_string();
+    }
+    values.sort_unstable();
+    let n = values.len();
+    let a = values[(n - 1) / 2];
+    let b = values[n / 2];
+    (a + (b - a) / 2).to_string()
+}
+
+fn show_samples(out: &mut impl Write, f: &Frame) -> io::Result<()> {
+    use std::collections::BTreeMap;
+    let mut threads = BTreeMap::<u64, Vec<Event>>::new();
+    for &e in &f.binds.probes {
+        threads.entry(e.tid).or_default().push(e);
+    }
+    if threads.is_empty() {
+        return Ok(());
+    }
+    writeln!(
+        out,
+        "<h3>Compute dispatch samples · frame {}</h3><p>One in 61 calls per thread, sampled separately. Times are CPU wall time in nanoseconds, including timer overhead. The leading section won the most sampled binds. Counts cover this frame and may span multiple lists. These are samples, not frame totals.</p><table><tr><th>Worker</th><th>Binds</th><th>Median bind (ns)</th><th>Leading section · wins</th><th>Most sampled bind pipeline · count</th><th>Dispatches</th><th>Median issue (ns)</th></tr>",
+        f.id
+    )?;
+    let mut rows: Vec<_> = threads.into_iter().collect();
+    rows.sort_by_key(|(_, v)| std::cmp::Reverse(v.len()));
+    for (tid, events) in rows {
+        let mut phases = BTreeMap::new();
+        let mut psos = BTreeMap::new();
+        let (mut binds, mut issues) = (vec![], vec![]);
+        for e in events {
+            if e.kind == "dispatchprobe" {
+                issues.push(e.a);
+                continue;
+            }
+            binds.push(e.a);
+            *psos.entry(e.c).or_insert(0usize) += 1;
+            if let Some((phase, _)) = dominant(e) {
+                *phases.entry(phase).or_insert(0usize) += 1;
+            }
+        }
+        let peak = phases
+            .into_iter()
+            .max_by_key(|p| p.1)
+            .map_or_else(|| "—".into(), |(n, k)| format!("{n} · {k}"));
+        let pso = psos.into_iter().max_by_key(|p| p.1).map_or_else(
+            || "—".into(),
+            |(p, k)| format!("{} · {k}", f.object("pipeline", p)),
+        );
+        writeln!(
+            out,
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{peak}</td><td>{pso}</td><td>{}</td><td>{}</td></tr>",
+            f.object("thread", tid),
+            binds.len(),
+            median(&mut binds),
+            issues.len(),
+            median(&mut issues)
+        )?;
+    }
+    writeln!(out, "</table>")
+}
+
 pub(super) fn show(out: &mut impl Write, f: &Frame) -> io::Result<()> {
+    show_samples(out, f)?;
     let b = &f.binds;
     let Some(long) = b.longest else { return Ok(()) };
     writeln!(
@@ -206,5 +294,31 @@ mod tests {
         assert!(html.contains("Unchanged"));
         assert!(html.contains("0.300 ms"));
         assert!(html.contains("0.200 ms"));
+    }
+    #[test]
+    fn compute_samples_are_not_slow_binds_and_link_to_evidence() {
+        let packed = (6u64 << 56) | 720;
+        let data = format!(
+            "{}\n100,4,1,0,returned,0,0,0\n3000,5,3,0,bindprobe,900,{packed},1234\n4000,5,3,0,dispatchprobe,200,7,1234\n60000,5,1,0,returned,0,0,0\n0,0,0,0,complete,4,0,32768\n",
+            super::super::HEADER
+        );
+        let (rows, _, _) = super::super::collect(data.as_bytes()).unwrap();
+        let f = &rows[0];
+        assert_eq!(f.binds.count, 0);
+        let mut page = vec![];
+        show(&mut page, f).unwrap();
+        let html = String::from_utf8(page).unwrap();
+        assert!(html.contains("Descriptor tables and samplers · 1"));
+        assert!(html.contains("frame-5.html#pipeline-1234"));
+        assert!(html.contains(">200</td>"));
+        assert!(
+            dominant(Event {
+                a: 700,
+                b: packed,
+                ..Default::default()
+            })
+            .is_none()
+        );
+        assert_eq!(median(&mut [9, 3]), "6");
     }
 }

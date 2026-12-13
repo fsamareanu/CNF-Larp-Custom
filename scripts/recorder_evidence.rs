@@ -82,6 +82,7 @@ fn describe(f: &Frame, e: Event) -> String {
     let link = |k, n| f.object(k, n);
     match e.kind {
         "bindpeak" => super::recorder_binds::explain(f, e),
+        "bindprobe" | "dispatchprobe" => super::recorder_binds::probe_text(f, e),
         "bind" => {
             let action = if b == 1 { "Compute" } else { "Graphics" };
             let split = match c {
@@ -195,7 +196,7 @@ fn page(
     let mut index = std::collections::BTreeMap::<Key, Vec<usize>>::new();
     for (i, &e) in events.iter().enumerate() {
         index.entry((e.kind, e.tid)).or_default().push(i);
-        if e.kind == "bindpeak" {
+        if matches!(e.kind, "bindpeak" | "bindprobe" | "dispatchprobe") {
             index.entry(("pipeline", e.c)).or_default().push(i);
         }
         if e.kind == "phase" {
