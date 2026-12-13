@@ -1,5 +1,7 @@
 ## Runtime configuration and rebase checks
 
+- Prefer Rust for recorder and troubleshooting tools. Keep binaries under `bin/recorder` beside `bin/larp.exe`, patches under `patches/recorder`, and captures in unique private run directories. Keep recorder builds isolated from live installations.
+
 - Follow the target release’s configuration guide. For Series X/S, put all custom `LARP_*` values, including `LARP_INPUT_SCRIPT`, in the fixture’s or installation’s `user.env` beside `options.ini`. Use one literal `NAME=value` per line and separate comment lines. Keep defaults implicit. Reserve `user.ps1` for necessary launcher logic. Preserve the shipped launcher and change live settings only with explicit approval.
 - On every rebase, recheck upstream `docs/environment-variables.md` and the shipped launcher for supported names, defaults, file locations, parsing and precedence. Check samples and generated fixtures for obsolete, duplicate or shadowed overrides. Verify effective values, executable identity and cache isolation before scoring. Record discrepancies and resolve them before accepting the rebase.
 

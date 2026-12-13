@@ -110,14 +110,15 @@ $out = Join-Path $PWD 'build/recorder'
 ./Build.ps1 -Output $out -SourceOnly
 ./scripts/Apply-Recorder.ps1 -Source "$out/source"
 ./scripts/Compile.ps1 -Source "$out/source" -Output $out
-node scripts/Analyze-Handoff.cjs test
+& "$out/bin/recorder/recorder-inspect.exe" --help
 ```
 
-Use an isolated fixture with matching shader replacements. Put the following in its launcher profile’s user.env beside options.ini. The shipped launcher sets the package root as its working directory. Leave the same relative template in place across launches. The recorder creates the parent and reserves a unique run directory before starting either producer.
+The diagnostic compile stages `bin/larp.exe` and `bin/recorder/recorder-inspect.exe` under the output directory. Use that bin layout in a private fixture with matching shader replacements. Keep the regular build and live installation separate. Source patches stay in the repository. Put the following in the fixture’s user.env beside options.ini. The shipped launcher sets the package root as its working directory. Leave the same relative template in place across launches. The recorder creates the parent and reserves a unique run directory before starting either producer.
 
 ```text
 LARP_HANDOFF_CAPTURE=./captures/handoff.csv
 LARP_RECORDER_FEATURES=all
+LARP_HANDOFF_SECONDS=146
 ```
 
 The recorder runs only with a nonempty capture path. It creates a new CSV, streams through a bounded queue of 262,144 events, and writes a completion row. Keep all output private. Look for `Recorder capture folder:` in play.log. Each launch atomically reserves `captures/run-<epoch-ms>-<pid>-<counter>/`. The CSV and cpu-clock.txt use exclusive creation in this directory. The recorder owns the profile destination while active. Standalone CPU sampling still honors LARP_CPU_SAMPLE_OUT. Check the log for the selected groups and allow at least one extra second for the writer to finish.
@@ -149,6 +150,33 @@ Names are case insensitive. Spaces and duplicates are allowed. Use all or none a
 | presentation | Host entry, DXGI, Reflex, cap waits and timed calls |
 
 Use LARP_HANDOFF_DELAY_MS for an optional delay up to 3,600,000 ms after the first DLSS initialization. LARP_HANDOFF_SECONDS accepts 1–600 seconds and defaults to 15. The CSV clock starts at the requested window. For a full route use 146 seconds with no delay. The experimental LARP_MIP_READ_RESERVE remains off by default.
+
+### Inspect a capture in Rust
+
+Run from the private package root after the log merges. With no path argument the tool finds logs/play.log relative to its own executable and reads the last recorder folder line. For an archived run pass the CSV, directory or matching play.log. Relative input paths resolve from the current working directory.
+
+```bat
+bin\recorder\recorder-inspect.exe --end-ms 140000
+bin\recorder\recorder-inspect.exe logs\play.log --end-ms 140000 --frame 18959
+```
+
+Replace the example frame ID with one in the first report. Each invocation creates a new analysis folder inside the capture directory. Open **index.html** in Microsoft Edge. It works offline without JavaScript. Select a graph marker or table link to see the Present thread, comparable healthy frame, wait handle and overlapping workers. Expand the evidence panel for queue tickets, preparation stages, allocation sizes and sampled callers. Start with the longest measured span. A worker active at the same time is a lead. Confirm dependencies before changing it.
+
+- **frames.csv** covers complete intervals between Present returns. **spikes.csv** filters intervals strictly over 35 ms. These intervals can differ slightly from base-frame logging. Use the latter for scoring.
+- **--frame** also writes **context.csv** with raw events up to five seconds before and after that frame, clipped to available data. This excerpt has no completion footer and cannot be scored as a complete recording.
+- The default window excludes the first three seconds and keeps the rest. Use **--skip-ms 0** for startup or a delayed window. Use **--end-ms 140000** for the short route. Reports distinguish observed waits from unexplained time. Missing groups, absent signals and work crossing interval boundaries can limit attribution.
+
+The inspector uses only the Rust standard library and embeds scripts/recorder_header.html at compile time. To rebuild the inspector independently from the repository root, substitute the private package location for build/fixture. The target bin/recorder directory must exist.
+
+```bat
+rustc --edition 2024 -O scripts/recorder_inspect.rs -o build/fixture/bin/recorder/recorder-inspect.exe
+rustc --edition 2024 --test scripts/recorder_inspect.rs -o build/fixture/bin/recorder/recorder-tests.exe
+build\fixture\bin\recorder\recorder-tests.exe
+```
+
+### Optional legacy analysis and synthetic replay
+
+The earlier Node.js reports below provide the JSON export and replay input. Use a separate copy for each invocation because these older tools reuse fixed output names.
 
 ```powershell
 $package = (Resolve-Path ./build/fixture).Path  # Adjust to your isolated package.

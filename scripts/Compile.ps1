@@ -1,6 +1,7 @@
 param([string]$Source,[string]$Output,[switch]$Test)
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
+$Output = [IO.Path]::GetFullPath($Output, $PWD.Path)
 Push-Location $Source
 try {
     # Keep inherited developer inputs out of this build. Restore them even on failure.
@@ -14,6 +15,17 @@ try {
     $env:CARGO_TARGET_DIR = Join-Path $Output 'target'
     rustc -Vv | Tee-Object "$Output/toolchain.txt"
     cargo build --release --locked -p larp --bin larp 2>&1 | Tee-Object "$Output/compile.log"
+    # Only stage the private tool for a source tree with the recorder applied.
+    if (Test-Path -LiteralPath 'crates/larp-gpu/src/capture_dir.rs') {
+        $tools = Join-Path $Output 'bin/recorder'
+        [IO.Directory]::CreateDirectory($tools) | Out-Null
+        rustc --edition 2024 -O "$PSScriptRoot/recorder_inspect.rs" -o "$tools/recorder-inspect.exe"
+        Copy-Item -LiteralPath "$Output/target/release/larp.exe" -Destination "$Output/bin/larp.exe"
+        if ($Test) {
+            rustc --edition 2024 --test "$PSScriptRoot/recorder_inspect.rs" -o "$tools/recorder-tests.exe"
+            & "$tools/recorder-tests.exe"
+        }
+    }
     if ($Test) {
         cargo test --workspace --locked --release 2>&1 | Tee-Object "$Output/tests.log"
     }
