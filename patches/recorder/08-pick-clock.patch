@@ -1,0 +1,233 @@
+diff --git a/crates/larp-gpu/src/descriptor/host.rs b/crates/larp-gpu/src/descriptor/host.rs
+index daaa222be29c7f2e6a8f6e49b591b0e1bdfc46d5..f5bf34eec87f57b5c9becd0ae4ae3e900d596949 100644
+--- a/crates/larp-gpu/src/descriptor/host.rs
++++ b/crates/larp-gpu/src/descriptor/host.rs
+@@ -1681,7 +1681,7 @@ impl HostHeap {
+     pub(crate) fn remake(&self, index: u32, handle: u64, by: By) {
+         #[cfg(feature = "diagnostics")]
+         super::RECORDS[super::REMADE].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+-        let _ = self.make_from(index, handle, by, true);
++        let _ = self.make_from(index, handle, by, true, None);
+     }
+ 
+     /// [`HostHeap::mirror_by`] for a draw (`for_draw`), else as at the
+@@ -1695,7 +1695,15 @@ impl HostHeap {
+     /// views are made only for draws ([`By::Draw`]), which also copy their
+     /// data: a host copy of a buffer is made on first use.
+     pub(crate) fn mirror_by(&self, index: u32, handle: u64, by: By) -> Option<View> {
+-        self.make_from(index, handle, by, false)
++        self.make_from(index, handle, by, false, None)
++    }
++
++    pub(crate) fn pass_mirror(&self, index: u32, handle: u64, times: &mut Option<PassTimes>) -> Option<View> {
++        let Some(times) = times else { return self.mirror(index, handle, true) };
++        let start = std::time::Instant::now();
++        let view = self.make_from(index, handle, By::Draw, false, Some(times));
++        times.add(0, start);
++        view
+     }
+ 
+     /// [`HostHeap::mirror_by`]; `again`: the record is taken for changed
+@@ -1713,7 +1721,7 @@ impl HostHeap {
+     /// another texture now (kept on it by a hold, `crate::texevents::hold`):
+     /// any making of the record makes the slot, and a record of no view
+     /// makes it null.
+-    fn make_from(&self, index: u32, handle: u64, by: By, again: bool) -> Option<View> {
++    fn make_from(&self, index: u32, handle: u64, by: By, again: bool, mut times: Option<&mut PassTimes>) -> Option<View> {
+         let _zone = larp_tracy::zone_fine!("views: mirror a title slot");
+         let for_draw = by == By::Draw;
+         // Diagnostics: the title slots device calls write (they must lie
+@@ -1743,6 +1751,7 @@ impl HostHeap {
+         // `LARP_BUFFER_AHEAD`: a draw's making, for its buffer fetches' account. Off: none.
+         let _drawing = if for_draw { crate::bufahead::drawing() } else { None };
+         let stripe = &self.made_locks[self.stripes.at(index)].0;
++        let stripe_start = times.as_ref().map(|_| std::time::Instant::now());
+         #[cfg(not(feature = "diagnostics"))]
+         let _made_guard = stripe.lock().unwrap_or_else(|e| e.into_inner());
+         // For a draw, the wait is timed only when another thread holds
+@@ -1760,11 +1769,18 @@ impl HostHeap {
+                 stripe.lock().unwrap_or_else(|e| e.into_inner())
+             })
+         };
++        if let (Some(clock), Some(start)) = (times.as_deref_mut(), stripe_start) {
++            clock.add(1, start);
++        }
++        let lookup = times.as_ref().map(|_| std::time::Instant::now());
+         let prev_made = self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed);
+         let [tag, i, generation] = super::read_record::<3>(handle);
+         // Generations start at 1, so a made slot's key is never 0.
+         let key = u64::from(generation) << 32 | u64::from(i);
+         let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
++        if let (Some(clock), Some(start)) = (times.as_deref_mut(), lookup) {
++            clock.add(2, start);
++        }
+         // A slot the title freed while it showed a texture of
+         // `crate::texevents`' registry keeps showing it until the title's
+         // pool has it back, for the lists that may pick it by an index from
+@@ -2008,7 +2024,12 @@ impl HostHeap {
+             } else if !self.sampler && sampler_in_views(&view, "a title slot mirrored") {
+                 None
+             } else {
+-                make(&view, self.cpu(index))
++                let start = times.as_ref().map(|_| std::time::Instant::now());
++                let answer = make(&view, self.cpu(index));
++                if let (Some(clock), Some(start)) = (times, start) {
++                    clock.add(3, start);
++                }
++                answer
+             };
+             let mut skip_keep_none = false;
+             let mut stand_in: Option<&'static ID3D12Resource> = None;
+@@ -2389,6 +2410,54 @@ pub(crate) fn buffer_copy_watched(
+     Some((found, watch))
+ }
+ 
++/// Per-pass totals, never logged under descriptor locks. Stripe, lookup and
++/// creation are nested in mirror. The watched-copy lookup follows mirror.
++#[derive(Default)]
++pub(crate) struct PassTimes {
++    ns: [u64; 5],
++    peaks: [u64; 5],
++    calls: [u32; 5],
++}
++
++impl PassTimes {
++    pub(crate) fn start() -> Option<Self> {
++        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++        (crate::submitzones::log_slow()
++            && *ON.get_or_init(|| larp_core::switch::on("LARP_LOG_PICK_TIMES")))
++            .then(Self::default)
++    }
++
++    fn add(&mut self, kind: usize, start: std::time::Instant) {
++        let ns = start.elapsed().as_nanos() as u64;
++        self.ns[kind] += ns;
++        self.calls[kind] += 1;
++        self.peaks[kind] = self.peaks[kind].max(ns);
++    }
++
++    pub(crate) fn report(&self, path: &str, ticket: u64, held_us: u64, post_us: u64) {
++        if held_us < 2_000 {
++            return;
++        }
++        let [mirror, stripe, lookup, make, watched] = self.ns.map(|ns| ns / 1000);
++        tracing::info!(target: "larp_gpu::host::meter",
++            frame = crate::frame::current(), path, ticket, post_us, thread = ?std::thread::current().id(),
++            name = std::thread::current().name().unwrap_or("unnamed"), held_us,
++            mirror_us = mirror, stripe_us = stripe, lookup_us = lookup, make_us = make,
++            watched_us = watched, calls = ?self.calls, max_us = ?self.peaks.map(|ns| ns / 1000),
++            "descriptor lock owner");
++    }
++}
++
++pub(crate) fn pass_copy(view: &View, times: &mut Option<PassTimes>)
++    -> Option<(Option<((crate::shadow::Found, u64, u64), (u64, u64))>, (u64, u64))>
++{
++    let Some(times) = times else { return buffer_copy_watched(view) };
++    let start = std::time::Instant::now();
++    let answer = buffer_copy_watched(view);
++    times.add(4, start);
++    answer
++}
++
+ /// [`buffer_range`] of an unordered access view of memory at `base`.
+ fn unordered_range(base: u64, words: &[u32; 10]) -> Option<(u64, u64)> {
+     let desc = uav_desc(words);
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index 112891cf2d2d32767b5b2c18dce4f517143993fa..f9dc37f60ff89f37abb2c672e900c836b7107db3 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -1812,6 +1812,10 @@ impl Picked {
+ /// passes, slots, spans and copies.
+ static HEAP_PICKS: std::sync::Mutex<Option<std::collections::HashMap<usize, Picks>>> = std::sync::Mutex::new(None);
+ 
++// Sequence the successful pass and catch-up acquisitions while the lock is held.
++// A gap means an unreported acquisition, so do not infer ownership across it.
++static PICK_SEQUENCE: AtomicU64 = AtomicU64::new(0);
++
+ /// A title descriptor heap's `HostHeap` is destroyed (`crate::descriptor::Heap`'s drop):
+ /// its buffer views' picks go.
+ pub(crate) fn forget_heap(host: &crate::descriptor::host::HostHeap) {
+@@ -3986,9 +3990,11 @@ impl State {
+         // At a heap's first pass, and after more releases or changes than
+         // their logs keep, it looks at all of them.
+         let trace = crate::submitzones::log_slow();
++        let mut times = crate::descriptor::host::PassTimes::start();
+         let mark = || if trace { started.elapsed().as_micros() as u64 } else { 0 };
+         let mut kept = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+         let locked = mark();
++        let ticket = times.as_ref().map_or(0, |_| PICK_SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1);
+         let picks = kept
+             .get_or_insert_with(Default::default)
+             .entry(std::ptr::from_ref(host) as usize)
+@@ -4089,7 +4095,7 @@ impl State {
+             let swept = (n >= named)
+                 .then(|| (host.buffer_changed(index), crate::descriptor::stage::seq(), crate::descriptor::ended_count()));
+             let handle = heap.handle(index);
+-            let view = handle.and_then(|handle| host.mirror(index, handle, true));
++            let view = handle.and_then(|handle| host.pass_mirror(index, handle, &mut times));
+             let now = match (&view, handle) {
+                 (Some(view), Some(handle)) => {
+                     // Every 64 views while the device lives (a cheap query).
+@@ -4109,7 +4115,7 @@ impl State {
+                     }
+                     // The copy the slot shows (`buffer_copy`), not the one
+                     // the view's range alone would find.
+-                    crate::descriptor::host::buffer_copy_watched(view).map(|(found, watch)| {
++                    crate::descriptor::host::pass_copy(view, &mut times).map(|(found, watch)| {
+                         let copy = found.map(|((shadow, address, len), _)| {
+                             #[cfg(feature = "diagnostics")]
+                             if host.shows(index, &shadow.buffer) == Some(false) {
+@@ -4180,6 +4186,9 @@ impl State {
+         let resolved = mark();
+         let report = |released: u64| {
+             let total = mark();
++            if let Some(stats) = &times {
++                stats.report("pass", ticket, released - locked, total - released);
++            }
+             if trace && (all || total >= 5_000 || frame % 240 == 0) {
+                 tracing::info!(target: "larp_gpu::host::meter",
+                     frame, current = crate::frame::current(), first, full = all, changes_lost, entries_lost,
+@@ -4273,7 +4282,8 @@ impl State {
+         wait: bool,
+     ) -> Option<usize> {
+         let _zone = larp_tracy::zone_fine!("draw: heap buffer views catch-up");
+-        let start = (wait && crate::submitzones::log_slow()).then(std::time::Instant::now);
++        let mut times = crate::descriptor::host::PassTimes::start();
++        let start = ((wait || times.is_some()) && crate::submitzones::log_slow()).then(std::time::Instant::now);
+         let mark = || start.map_or(0, |t| t.elapsed().as_micros() as u64);
+         let mut kept = if wait {
+             HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner())
+@@ -4284,6 +4294,7 @@ impl State {
+                 Err(std::sync::TryLockError::WouldBlock) => return None,
+             }
+         };
++        let ticket = times.as_ref().map_or(0, |_| PICK_SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1);
+         let picks = kept.as_mut()?.get_mut(&(std::ptr::from_ref(host) as usize))?;
+         if picks.passes == 0 {
+             return None;
+@@ -4301,8 +4312,8 @@ impl State {
+         for &index in &slots {
+             drop(picks.take(index));
+             let Some(handle) = heap.handle(index) else { continue };
+-            let Some(view) = host.mirror(index, handle, true) else { continue };
+-            let Some((found, watch)) = crate::descriptor::host::buffer_copy_watched(&view) else { continue };
++            let Some(view) = host.pass_mirror(index, handle, &mut times) else { continue };
++            let Some((found, watch)) = crate::descriptor::host::pass_copy(&view, &mut times) else { continue };
+             let copy = found.map(|((shadow, address, len), _)| (shadow.shared(), address, address + len));
+             if let Some((shadow, from, to)) = &copy {
+                 asks.push((shadow.clone(), *from, *to));
+@@ -4320,9 +4331,12 @@ impl State {
+             shadow.refresh(list, from, to - from, Ask::sized(Who::HeapViews, to - from));
+         }
+         let end = mark();
++        if let Some(stats) = &times {
++            stats.report(if wait { "submit" } else { "record" }, ticket, mirrored - locked, end - mirrored);
++        }
+         if end >= 3_000 {
+             tracing::info!(target: "larp_gpu::host::meter",
+-                frame = crate::frame::current(), slots = slots.len(), copies, requested,
++                frame = crate::frame::current(), wait, ticket, slots = slots.len(), copies, requested,
+                 lock_us = locked, changes_us = sorted - locked, mirror_us = mirrored - sorted,
+                 refresh_us = end - mirrored, "slow submission catchup");
+         }
