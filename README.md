@@ -101,7 +101,7 @@ GPL-3.0-or-later. Credit to CNF, the LarpCity contributors, RicerBoy and
 DropItLikeItsHot contributors, Marvisak and the VIctory contributors.
 See [upstream credits](https://github.com/RicerBoy/DropItLikeItsHot/blob/v1.4/CREDITS.md)
 and the license notices preserved by the build.
-## Optional early-frame recorder
+## Optional flight recorder
 
 The standard build excludes these diagnostic patches. From the repository root in PowerShell 7.4 or later, choose a fresh output directory.
 
@@ -117,16 +117,60 @@ Use an isolated fixture with matching shader replacements. Create a fresh captur
 
 ```text
 LARP_HANDOFF_CAPTURE=D:\captures\run01\handoff.csv
-LARP_WAIT_PROFILE=1
+LARP_RECORDER_FEATURES=all
+LARP_CPU_SAMPLE_OUT=D:\captures\run01\cpu-clock.txt
 ```
 
-The recorder captures the first 15 seconds after DLSS initialization and exports once after about 16 seconds. Allow the export to finish. Existing files are never overwritten. Run `node scripts/Analyze-Handoff.cjs D:\captures\run01` to verify the capture and write handoff-frames.json. Keep outputs private.
+The recorder runs only with a nonempty capture path. It creates a new CSV, streams through a bounded queue of 262,144 events, and writes a completion row. Keep all output private. Use a fresh directory for each capture. Check the log for the selected groups and allow at least one extra second for the writer to finish.
+
+The default selection is all groups. To limit collection, replace the features line in the isolated user.env with one of these examples.
+
+```text
+LARP_RECORDER_FEATURES=submission,locks,descriptors
+```
+
+```text
+LARP_RECORDER_FEATURES=cpu,scheduler,gpu,presentation
+```
+
+Names are case insensitive. Spaces and duplicates are allowed. Use all or none alone. An unknown group or empty list element disables the recorder with a warning. Present and return markers remain for every nonempty selection. Independent profiling switches can still enable their own logs. CPU samples require the cpu group with a capture path. The scheduler group adds per-sample work counters when combined with cpu.
+
+| Group | Observations |
+| --- | --- |
+| cpu | Sampled thread ID, module offset and up to four caller offsets. Default 250 Hz. |
+| scheduler | Observed waits of at least 100 µs, fence event requests, sets, sleeps and sampled thread work |
+| locks | Submission acquisition, mip ownership spans of at least 10 µs and descriptor pass wait and hold times |
+| submission | Queue tickets, drains, batch size, list count, residence and exclusive worker stage totals in ns |
+| gpu | Title fence values, relay waits and raw GPU tick ranges on landed lists via card timing |
+| recording | List reset and close, recording thread draw and dispatch totals, binds of at least 100 µs |
+| memory | Mip allocations including zeroing, reuse, retirement and available RAM and commit samples |
+| descriptors | Heap changes, selection, resolution, publication and pass substeps |
+| shaders | Stable cache-key hashes, creation attempts with or without blobs and total pipeline time |
+| storage | Lane and sequence, queue delay, request sizes, reads, unpacking and landing. A delay of u64::MAX indicates missing enqueue timing. |
+| presentation | Host entry, DXGI, Reflex, cap waits and timed calls |
+
+Use LARP_HANDOFF_DELAY_MS for an optional delay up to 3,600,000 ms after the first DLSS initialization. LARP_HANDOFF_SECONDS accepts 1–600 seconds and defaults to 15. The CSV clock starts at the requested window. For a full route use 146 seconds with no delay. The experimental LARP_MIP_READ_RESERVE remains off by default.
+
+```powershell
+node scripts/Recorder-Report.cjs test
+node scripts/Recorder-Report.cjs D:\captures\run01\handoff.csv
+```
+
+Read recorder-report.json beside the CSV. It examines complete return intervals from 3 to 140 seconds of the recorded window. The report marks intervals over 35 ms, pairs over 90 ms and runs of at least three frames over 25 ms. It merges overlapping five-second context ranges. Check firstUs and lastUs for clipped context. It ranks positive differences in title-thread spans against a nearby frame at or below 25 ms with similar list, draw and dispatch counts when available. Missing groups limit matching. Other workers may overlap. A nearby signal is a candidate wake, and GPU ticks are reported at readback. Only kernel tracing can establish precise scheduling or paging causes. Use base-frame logs for scoring.
+
+When eligible, spike-mips.dat models the slow frame with the most mip allocation time and five seconds of context on each side. Use it in place of mip-workload.dat with the CPU replay below. Keep the raw CSV for full event detail. Failed or incomplete exports cannot be scored.
+
+For the legacy 15-second early capture use the following command.
+
+```powershell
+node scripts/Analyze-Handoff.cjs D:\captures\run01
+```
 
 The analyzer checks the 3–14.5 second interval and prints the longest frame ending at 8.25–8.50 seconds for the recurring early hitch. Inspect the JSON for other frames. Times are microseconds. Thread cycles indicate work, not elapsed time. Overlapping waits and calls are counted once. Unexplained time may include uninstrumented work or descheduling. Recording spans inferred from same-thread resets and closes and fence correlations are clues, not proof of causality. This is a diagnostic sample, separate from performance scoring.
 
 ### Correlating sampled work and allocation bursts
 
-Use the optional recorder above. For CPU samples, add the following overrides only to the isolated profile. Choose a new directory and create the empty start file when the first DLSS initialization appears in the log. Omit these four overrides for allocation timing without CPU sampling.
+Use the optional recorder above. For CPU samples, add the following overrides only to the isolated profile. Choose a new directory and create the empty start file when the first DLSS initialization appears in the log. For allocation timing alone use LARP_RECORDER_FEATURES=memory,locks and omit the sampler overrides.
 
 ```text
 LARP_CPU_SAMPLE=500

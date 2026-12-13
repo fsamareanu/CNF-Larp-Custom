@@ -10,7 +10,8 @@ function parse(text) {
   assert.equal(footer[4], "complete", "incomplete export");
   assert.equal(+footer[5], lines.length, "truncated export");
   assert.equal(+footer[6], 0, "recorder overflow");
-  return lines.map(line => {
+  // These rows carry full-width hashes or packed offsets unused in this report.
+  return lines.filter(line => !/,(stack|blob|pso|compile|request),/.test(line)).map(line => {
     const [us,frame,tid,cycles,kind,a,b,c] = line.split(",");
     const r = {us:+us, frame:+frame, tid:+tid, cycles:+cycles, kind, a:+a,b:+b,c:+c};
     for (const [k,v] of Object.entries(r)) if (k!=="kind") assert(Number.isSafeInteger(v) && v>=0, line);
