@@ -1,5 +1,6 @@
 //! Offline diagnostics. Compile with rustc --edition 2024 -O scripts/recorder_inspect.rs.
 //! Input may be a capture CSV, its directory or the matching merged play.log.
+mod recorder_wakes;
 use std::{
     collections::BTreeMap,
     env,
@@ -19,6 +20,7 @@ fn ms(us: u64) -> f64 {
 
 #[derive(Clone, Copy, Default)]
 struct Event {
+    cycles: u64,
     at: u64,
     frame: u64,
     tid: u64,
@@ -79,12 +81,13 @@ fn parse(s: &str) -> Result<Event> {
     let at = field()?.parse()?;
     let frame = field()?.parse()?;
     let tid = field()?.parse()?;
-    let _cycles = field()?.parse::<u64>()?;
+    let cycles = field()?.parse::<u64>()?;
     let k = field()?;
     if k.is_empty() || !k.bytes().all(|x| x.is_ascii_lowercase()) {
         return Err("invalid event name".into());
     }
     let e = Event {
+        cycles,
         at,
         frame,
         tid,
@@ -101,6 +104,7 @@ fn parse(s: &str) -> Result<Event> {
 
 #[derive(Default)]
 struct Frame {
+    audit: recorder_wakes::Audit,
     id: u64,
     lo: u64,
     hi: u64,
@@ -392,6 +396,9 @@ fn measure(prev: Event, ret: Event, events: &[Event]) -> Frame {
             .collect();
         f.overlap.sort_unstable_by(|a, b| b.0.cmp(&a.0));
     }
+    if prev.tid == ret.tid {
+        f.audit = recorder_wakes::Audit::counters(events);
+    }
     f
 }
 
@@ -400,6 +407,7 @@ fn measure(prev: Event, ret: Event, events: &[Event]) -> Frame {
 struct Stream {
     prev: Option<Event>,
     last: u64,
+    prior: Vec<Event>,
     current: Vec<Event>,
     rows: Vec<Frame>,
 }
@@ -414,7 +422,15 @@ impl Stream {
             self.last = e.at;
             if e.kind == "returned" {
                 if let Some(p) = self.prev.replace(e) {
-                    self.rows.push(measure(p, e, &self.current));
+                    let mut f = measure(p, e, &self.current);
+                    // A producer can already be waiting when the parent frame starts.
+                    if f.us() > SLOW && p.tid == e.tid {
+                        let floor = self.rows.last().map_or(f.lo, |last| last.lo);
+                        self.prior.extend_from_slice(&self.current);
+                        f.audit.trace(f.tid, f.lo, f.hi, floor, &self.prior);
+                    }
+                    self.rows.push(f);
+                    std::mem::swap(&mut self.current, &mut self.prior);
                 }
                 self.current.clear();
             } else if self.prev.is_some() && e.kind != "other" {
@@ -1021,6 +1037,40 @@ fn render(dir: &Path, rows: &[Frame], foot: Event, focus: Option<u64>) -> Result
             }
         }
     }
+    let target = focus
+        .and_then(|id| rows.iter().find(|f| f.id == id))
+        .unwrap_or(worst);
+    let handoff = |out: &mut BufWriter<File>, f: &Frame| {
+        recorder_wakes::show(
+            out,
+            f,
+            peer(f, rows),
+            rows[..rows.partition_point(|r| r.hi <= f.lo)]
+                .iter()
+                .rev()
+                .take_while(|r| f.lo - r.hi <= 500000)
+                .find(|r| r.us() <= 25000),
+        )
+    };
+    if target.audit.has_links() {
+        writeln!(
+            out,
+            "<p><a href='handoff.html'>Open worker handoff for frame {}</a></p>",
+            target.id
+        )?;
+        let mut page = BufWriter::new(File::create_new(dir.join("handoff.html"))?);
+        writeln!(
+            page,
+            "{}<a href='index.html#f{}'>← Frame report</a><p>At {:.3} s · {:.2} ms between Present returns</p>",
+            include_str!("recorder_header.html"),
+            target.id,
+            ms(target.hi) / 1000.,
+            ms(target.us())
+        )?;
+        handoff(&mut page, target)?;
+        writeln!(page, "</main></body></html>")?;
+        page.flush()?;
+    }
     let height = ms(worst.us()).max(50.) * 1.1;
     let x = |f: &Frame| 50. + 1080. * (f.hi - first) as f64 / duration as f64;
     let y = |n: f64| 220. - 200. * n / height;
@@ -1114,7 +1164,8 @@ fn render(dir: &Path, rows: &[Frame], foot: Event, focus: Option<u64>) -> Result
         "</table><p>Peers are within five seconds, at most 25 ms, with a combined relative difference of at most 50% in list, draw and dispatch counts. Zero counters may mean the group was disabled. Unknown time includes unmeasured work or descheduling.</p>"
     )?;
     for f in picks {
-        detail(&mut out, f, peer(f, rows))?
+        detail(&mut out, f, peer(f, rows))?;
+        handoff(&mut out, f)?;
     }
     writeln!(out, "</main></body></html>")?;
     out.flush()?;

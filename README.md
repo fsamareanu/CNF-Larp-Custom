@@ -164,6 +164,8 @@ For automatic slowdown explanations, use `LARP_RECORDER_FEATURES=wakes,submissio
 
 With `wakes` selected, the HTML report compares the worst frame’s uniquely matched title signal with frames up to and over 35 ms. Check the median matched wait in each group before treating a common handoff as a cause. Detailed signal tracing can substantially increase CSV size.
 
+Open **Worker handoff** in `index.html` or the standalone `handoff.html` for the worst frame (or the one selected with `--frame`). It appears for intervals over 35 ms with recorded waits of at least 1 ms on the same Present thread. The Rust inspector uses the existing `wakes` data without new runtime settings. Read indented waits as overlapping time. A short release-to-return gap in microseconds points to work before the release. A match alone cannot prove a race.
+
 Run from the private package root after the log merges. With no path argument the tool finds logs/play.log relative to its own executable and reads the last recorder folder line. For an archived run pass the CSV, directory or matching play.log. Relative input paths resolve from the current working directory.
 
 ```bat

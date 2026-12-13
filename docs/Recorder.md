@@ -55,6 +55,16 @@ The largest increase in exclusive time identifies where the delay appeared. It c
 
 A likely worker delay requires the added observed time to cover at least half the increase in title waits after allowing for unmatched peer waits. Missing events, incomplete coverage, reused handles and scheduling delays limit that inference. No match means unknown. A signal does not prove which job caused the delay. The analysis uses the saved CSV and adds no runtime instrumentation.
 
+### Follow worker handoffs
+
+Open **Worker handoff** in `index.html` or the standalone `handoff.html` for the worst frame (or the one selected with `--frame`). It appears for intervals over 35 ms with recorded waits of at least 1 ms on the same Present thread. The Rust inspector uses the existing `wakes` data without new runtime settings. Read indented waits as overlapping time. A short release-to-return gap in microseconds points to work before the release. A match alone cannot prove a race.
+
+For example, run `bin\recorder\recorder-inspect.exe captures\run-example\handoff.csv --frame 25106` from the private package root, replacing the path and frame number. Verify that the report lists `wakes` and zero drops. Keep `submission` and `recording` for workload comparisons. Without workload counters, matching zeroes can be misleading.
+
+The table follows up to four levels and 48 waits in chronological order. Wait durations in ms are clipped to the parent and frame. Release to return measures µs from the start of a successful signaling call to the wait return, including any scheduling delay. Caller offsets are for this build. Only a successful wait with a unique observed matching release from another thread can lead to a sender. The preceding interval is retained to check for competing releases. Unresolved rows can reflect missing hooks, earlier waits, multiple signals or timeouts. Do not sum nested rows.
+
+Observed CPU cycles in millions cover the first to last retained counter reading on each common signaling thread. Compare cycles per ms when frame lengths differ. Gaps between events, frequency changes and missing threads limit this estimate. If a workload peer is unavailable, the inspector may show the last interval of at most 25 ms within the preceding half second as context only. No job name or synchronization bug can be inferred from a handle alone.
+
 ## Read the longest handle wait
 
 If the worst interval has one matching imported signal and a wait site, the report groups intervals up to and over 35 ms. The numerator counts frames whose longest wait has the same caller, signal type, signal caller and signaling thread. The denominator includes every frame in that group. The median covers only those matching waits, in milliseconds. Compare within one capture because thread IDs can change across launches.
