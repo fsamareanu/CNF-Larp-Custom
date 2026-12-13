@@ -1,0 +1,92 @@
+diff --git a/crates/larp-gpu/src/handoff.rs b/crates/larp-gpu/src/handoff.rs
+index b2a0d798b83e56a85d2c39de9e1dc300badbf57c..d36d4e630b8a291ca554de22e013371a8f86586c 100644
+--- a/crates/larp-gpu/src/handoff.rs
++++ b/crates/larp-gpu/src/handoff.rs
+@@ -1,4 +1,4 @@
+-//! Bounded one-shot trace for the early handoff. Each thread reserves a
++//! Bounded one-shot trace for a handoff window. Each thread reserves a
+ //! private chunk. Only chunk acquisition touches the shared cursor. Never
+ //! flush, format, or acquire a collector lock on a measured thread.
+ use std::cell::Cell;
+@@ -74,6 +74,7 @@ impl Bank {
+ 
+ static BANK: OnceLock<Bank> = OnceLock::new();
+ static START: OnceLock<Instant> = OnceLock::new();
++static DELAY: OnceLock<Duration> = OnceLock::new();
+ thread_local! { static CURSOR: Cell<usize> = const { Cell::new(0) }; }
+ 
+ pub(crate) fn prepare() {
+@@ -85,6 +86,13 @@ pub(crate) fn prepare() {
+         if path.is_empty() {
+             return;
+         }
++        DELAY.get_or_init(|| {
++            let ms = std::env::var("LARP_HANDOFF_DELAY_MS")
++                .ok()
++                .and_then(|s| s.trim().parse::<u64>().ok())
++                .unwrap_or(0);
++            Duration::from_millis(ms.min(3_600_000))
++        });
+         let task = std::thread::Builder::new()
+             .name("handoff-export".into())
+             .spawn(move || {
+@@ -95,9 +103,8 @@ pub(crate) fn prepare() {
+                     }
+                     std::thread::sleep(Duration::from_millis(100));
+                 };
+-                std::thread::sleep(
+-                    (WINDOW + Duration::from_secs(1)).saturating_sub(start.elapsed()),
+-                );
++                let export = start + WINDOW + Duration::from_secs(1);
++                std::thread::sleep(export.saturating_duration_since(Instant::now()));
+                 let saved =
+                     std::fs::File::create_new(path).and_then(|f| bank.save(&mut BufWriter::new(f)));
+                 if let Err(error) = saved {
+@@ -112,20 +119,26 @@ pub(crate) fn prepare() {
+ 
+ pub(crate) fn begin() {
+     if BANK.get().is_some() {
+-        START.get_or_init(Instant::now);
++        START.get_or_init(|| Instant::now() + DELAY.get().copied().unwrap_or_default());
+     }
+ }
+ 
++fn in_window(start: Instant, now: Instant) -> Option<Duration> {
++    now.checked_duration_since(start)
++        .filter(|&age| age < WINDOW)
++}
++
+ pub(crate) fn active() -> bool {
+-    START.get().is_some_and(|t| t.elapsed() < WINDOW)
++    START
++        .get()
++        .is_some_and(|&start| in_window(start, Instant::now()).is_some())
+ }
+ 
+ pub(crate) fn mark(kind: &'static str, a: u64, b: u64, c: u64) {
+     let Some(start) = START.get() else { return };
+-    let elapsed = start.elapsed();
+-    if elapsed >= WINDOW {
++    let Some(elapsed) = in_window(*start, Instant::now()) else {
+         return;
+-    }
++    };
+     let Some(bank) = BANK.get() else { return };
+     use windows_sys::Win32::System::{
+         Threading::{GetCurrentThread, GetCurrentThreadId},
+@@ -159,6 +172,15 @@ pub(crate) fn mark(kind: &'static str, a: u64, b: u64, c: u64) {
+ mod tests {
+     use super::*;
+     #[test]
++    fn delayed_window_includes_start_and_excludes_end() {
++        let now = Instant::now();
++        let start = now + Duration::from_millis(113_000);
++        assert_eq!(in_window(start, now), None);
++        assert_eq!(in_window(start, start), Some(Duration::ZERO));
++        assert!(in_window(start, start + WINDOW - Duration::from_micros(1)).is_some());
++        assert_eq!(in_window(start, start + WINDOW), None);
++    }
++    #[test]
+     fn parallel_chunks_and_overflow() {
+         let bank = Bank::new(4 * CHUNK);
+         std::thread::scope(|s| {
