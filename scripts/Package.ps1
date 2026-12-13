@@ -23,12 +23,22 @@ try {
         if (!$entry) { throw "Missing $file" }
         [IO.Compression.ZipFileExtensions]::ExtractToFile($entry,(Join-Path $runtime $file))
     }
+    # Keep the default view-heap variant only. DILIH takes precedence on collisions.
+    $water = '1aa247ed3653b616.compute.dxil'
+    $extra = $zip.GetEntry("Larp/bin/shader-replace/$water")
+    if (!$extra) { throw 'Missing default water shader' }
+    $waterPath = Join-Path $bin "shader-replace/$water"
+    if (Test-Path -LiteralPath $waterPath) { throw 'Unexpected donor overlap' }
+    [IO.Compression.ZipFileExtensions]::ExtractToFile($extra,$waterPath)
+    if ((Get-FileHash -LiteralPath $waterPath).Hash -ne '390FFEC10220D516BFD2AA332AD335EF0F5F6582A26103CC7EA283ABB41088C7') {
+        throw 'Wrong water shader variant'
+    }
 } finally { $zip.Dispose() }
 Copy-Item "$Output/target/release/larp.exe" -Destination $bin
 # Supply the release tables using the runtime's supported cache-folder override.
 node "$PSScriptRoot/Tables.cjs" "$release/bin/larp.exe" $tables
-if ((Get-ChildItem "$bin/shader-replace" -File -Filter '*.dxil').Count -ne 134) { throw 'Incomplete shader set' }
-$shaderFiles = Get-ChildItem "$bin/shader-replace" -File | Sort-Object Name
+if ((Get-ChildItem "$bin/shader-replace" -File -Filter '*.dxil').Count -ne 135) { throw 'Incomplete shader set' }
+$shaderFiles = Get-ChildItem "$bin/shader-replace" -File | Where-Object Name -ne $water | Sort-Object Name
 $hashes = ($shaderFiles | Get-FileHash).Hash -join ','
 $digest = [Security.Cryptography.SHA256]::HashData([Text.Encoding]::ASCII.GetBytes($hashes))
 if ($shaderFiles.Count -ne 203 -or [Convert]::ToHexString($digest) -ne '95EBB1E3ADEDBC0D7B13348A172DCF809103EE4A661100B664793A4859D81FC2') {
