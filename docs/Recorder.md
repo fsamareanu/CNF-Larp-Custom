@@ -35,7 +35,7 @@ Use one `LARP_RECORDER_FEATURES` line. A missing or blank value selects `all`. U
 | `wakes` | Single-object waits of at least 100 µs, wait caller and result, fence notifications and successful imported event, semaphore and mutex signals |
 | `scheduler` | Waits, sleeps, fence requests and sets, plus thread work counters with CPU sampling. Add `wakes` for caller and signal details. |
 | `cpu` | Sampled thread and stack offsets. Sampling can perturb timing. |
-| `submission` | Queue tickets, drains, list counts and exclusive worker stage times in ns |
+| `submission` | Queue tickets, drains, list counts and exclusive worker stage times in ns. The offline report shows measured and uncovered time per batch in ms. |
 | `memory` | Mip allocations, reserve hits, retirements and memory pressure |
 | `locks` | Submission, mip and descriptor lock timing |
 | `presentation` | Presentation entry, pacing, Reflex, cap waits and DXGI markers |
@@ -119,6 +119,10 @@ Pair `site` with `wait` by timestamp, thread and handle. Signal rows use call en
 Keep the complete analysis directory together. Open `index.html` in Edge and select a highlighted frame. Click a thread, handle, call site, command list or submission ticket to open its activity in that frame in `frame-<number>.html`. Choose a linked activity such as `wait` to see its records on the selected thread. Use the explicit object guide for definitions. “No value recorded for this metric” signals missing data. Recorded zeroes remain visible. Use Back to follow a chain in reverse.
 
 The timeline uses milliseconds from the preceding Present return. Select the longest bind to jump to the corresponding event. Reset and close boundaries suggest which list was being recorded. The same address can be reused. A matching signal is a candidate wake, and a batch duration covers all its tickets. Missing observations are unknown. The inspector reads the saved CSV again offline and requires no additional runtime flags.
+
+### Check submission timing coverage
+
+With `submission` selected in the existing `LARP_RECORDER_FEATURES` line in the private fixture’s `user.env` beside `options.ini` (also enabled by `all`), open a frame’s submission queue and expand the earlier batches. Verify zero drops. Compare the full worker run with the sum of its exclusive stage times. The report converts nanoseconds to milliseconds and shows the difference as time outside recorded stages. This can include descriptor preparation, waiting, scheduling or missing events. A large difference alone cannot distinguish them. Only overlap is clipped to the drain. Missing stage rows leave coverage unknown.
 
 ### Find the longest section of a slow bind
 

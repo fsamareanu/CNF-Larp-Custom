@@ -147,7 +147,7 @@ Names are case insensitive. Spaces and duplicates are allowed. Use all or none a
 | scheduler | Observed waits of at least 100 µs, fence event requests, sets, sleeps and sampled thread work |
 | wakes | Single-object waits of at least 100 µs, caller offsets, timeout, alertability, result, fence requests and sets, and successful title imports of SetEvent, ReleaseSemaphore and ReleaseMutex. Included in all. Works without scheduler. |
 | locks | Submission acquisition, mip ownership spans of at least 10 µs and descriptor pass wait and hold times |
-| submission | Queue tickets, drains, batch size, list count, residence and exclusive worker stage totals in ns |
+| submission | Queue tickets, drains, batch size, list count, residence and exclusive worker stage totals in ns. The offline report shows measured and uncovered time per batch in ms. |
 | gpu | Title fence values, relay waits and raw GPU tick ranges on landed lists via card timing |
 | `bindphases` | Includes pipeline call timing and the longest contiguous section of each slow bind. Included in all. |
 | `pipelinebind` | Slow binds with SetPipelineState duration in µs, included in all |
@@ -261,6 +261,10 @@ Make-MipCase targets the largest cumulative allocation time in a worker span sta
 Keep the complete analysis directory together. Open `index.html` in Edge and select a highlighted frame. Click a thread, handle, call site, command list or submission ticket to open its activity in that frame in `frame-<number>.html`. Choose a linked activity such as `wait` to see its records on the selected thread. Use the explicit object guide for definitions. “No value recorded for this metric” signals missing data. Recorded zeroes remain visible. Use Back to follow a chain in reverse.
 
 The timeline uses milliseconds from the preceding Present return. Select the longest bind to jump to the corresponding event. Reset and close boundaries suggest which list was being recorded. The same address can be reused. A matching signal is a candidate wake, and a batch duration covers all its tickets. Missing observations are unknown. The inspector reads the saved CSV again offline and requires no additional runtime flags.
+
+### Check submission timing coverage
+
+With `submission` selected in the existing `LARP_RECORDER_FEATURES` line in the private fixture’s `user.env` beside `options.ini` (also enabled by `all`), open a frame’s submission queue and expand the earlier batches. Verify zero drops. Compare the full worker run with the sum of its exclusive stage times. The report converts nanoseconds to milliseconds and shows the difference as time outside recorded stages. This can include descriptor preparation, waiting, scheduling or missing events. A large difference alone cannot distinguish them. Only overlap is clipped to the drain. Missing stage rows leave coverage unknown.
 
 ### Find the longest section of a slow bind
 

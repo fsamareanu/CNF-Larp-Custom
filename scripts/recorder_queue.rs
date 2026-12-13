@@ -11,11 +11,30 @@ pub(super) struct Ledger {
     batches: BTreeMap<u64, Event>,
     finishes: BTreeMap<u64, Event>,
     phases: BTreeMap<u64, Event>,
+    stage_ns: BTreeMap<u64, u64>,
     queue: BTreeMap<u64, u64>,
     lists: BTreeMap<u64, Vec<(u64, u64)>>,
 }
 
 impl Ledger {
+    // submitzones switches a single active clock. Its exclusive stage totals
+    // cover the whole batch, even when only the tail overlaps a drain.
+    fn coverage(&self, ticket: u64, run_us: u64) -> String {
+        let Some(&ns) = self.stage_ns.get(&ticket) else {
+            return "No value recorded for this metric".into();
+        };
+        let run_ns = run_us.saturating_mul(1000);
+        // Worker runtime is truncated to microseconds.
+        if ns > run_ns.saturating_add(999) {
+            return "Stage totals exceed runtime. Check capture integrity.".into();
+        }
+        format!(
+            "{:.3} ms measured · {:.3} ms outside recorded stages",
+            ns as f64 / 1e6,
+            run_ns.saturating_sub(ns) as f64 / 1e6
+        )
+    }
+
     pub(super) fn summary(&self, out: &mut impl Write, f: &Frame, id: u64) -> io::Result<()> {
         if let Some(batch) = self.covering(id) {
             writeln!(
@@ -33,6 +52,7 @@ impl Ledger {
                     ms(done.c),
                     ms(done.a)
                 )?;
+                writeln!(out, "<p>{}</p>", self.coverage(batch.a, done.a))?;
             }
         }
         Ok(())
@@ -49,6 +69,8 @@ impl Ledger {
                 self.queue.insert(e.a, e.b);
             }
             "phase" => {
+                let total = self.stage_ns.entry(e.a).or_default();
+                *total = total.saturating_add(e.c);
                 if self.phases.get(&e.a).is_none_or(|old| old.c < e.c) {
                     self.phases.insert(e.a, e);
                 }
@@ -108,7 +130,7 @@ impl Ledger {
         if !preceding.is_empty() {
             writeln!(
                 out,
-                "<p>Earlier work during this drain · last {} overlapping batches. Estimated overlap uses the completion timestamp. Stage time covers the full batch.</p><table><tr><th>Last ticket</th><th>Lists</th><th>Run</th><th>Overlap</th><th>Largest stage</th></tr>",
+                "<p>Earlier work during this drain · last {} overlapping batches. Estimated overlap uses the completion timestamp. Stage time covers the full batch. Time outside recorded stages can include waits, uninstrumented work or missing events.</p><table><tr><th>Last ticket</th><th>Lists</th><th>Run</th><th>Overlap</th><th>Largest stage</th><th>Full batch coverage</th></tr>",
                 preceding.len()
             )?;
             for (ticket, done, overlap) in preceding.into_iter().rev() {
@@ -148,10 +170,11 @@ impl Ledger {
                 }
                 writeln!(
                     out,
-                    "<tr><td>{}</td><td>{lists}</td><td>{:.3} ms</td><td>{:.3} ms</td><td>{stage}</td></tr>",
+                    "<tr><td>{}</td><td>{lists}</td><td>{:.3} ms</td><td>{:.3} ms</td><td>{stage}</td><td>{}</td></tr>",
                     f.object("ticket", ticket),
                     ms(done.a),
-                    ms(overlap)
+                    ms(overlap),
+                    self.coverage(ticket, done.a)
                 )?;
             }
             writeln!(out, "</table>")?;
@@ -172,6 +195,7 @@ impl Ledger {
                 ms(done.c),
                 ms(done.a)
             )?;
+            writeln!(out, "<p>{}</p>", self.coverage(b.a, done.a))?;
         }
         if let Some(stage) = self.phases.get(&b.a) {
             let name = PHASES
@@ -232,6 +256,7 @@ mod tests {
             ("batch", 4, 1, 32),
             ("finished", 7400, 4, 900),
             ("phase", 4, 19, 7000000),
+            ("phase", 4, 20, 150000),
         ] {
             l.note(Event {
                 kind,
@@ -258,7 +283,16 @@ mod tests {
         .unwrap();
         let html = String::from_utf8(bytes).unwrap();
         assert!(html.contains("Most · 7.000 ms"));
+        assert!(html.contains("7.150 ms measured · 0.250 ms outside recorded stages"));
         assert!(html.contains("2.000 ms"));
+    }
+    #[test]
+    fn coverage_handles_missing_data_and_truncated_runtime() {
+        let mut l = Ledger::default();
+        assert!(l.coverage(7, 12).contains("No value recorded"));
+        l.stage_ns.insert(7, 12999);
+        assert!(l.coverage(7, 12).contains("0.000 ms outside"));
+        assert!(l.coverage(7, 11).contains("exceed runtime"));
     }
     #[test]
     fn merged_batch_has_an_exact_lower_bound() {
