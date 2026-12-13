@@ -119,6 +119,20 @@ For the private 64 KiB object upload experiment, append `-FreshObjectUploads` to
 
 To compare ray-tracing table construction on a fresh private tree, use `-RayTracingTables` for the candidate and `-FirstSweepUploads` for the control. The candidate includes the first-sweep experiment and applies the adaptations of [#768](https://github.com/larpcity/larp/pull/768) and [#6124](https://github.com/larpcity/larp/pull/6124), in order. It builds the persistent arrays directly and holds each shared backing buffer once. Per-structure ranges remain separate. No new runtime settings or shader cache changes are required.
 
+### Private mip read experiment
+
+On fresh private source trees use one of these options with `scripts/Apply-Recorder.ps1`. Each includes the preceding stack. The regular build and recorder without these options are unchanged.
+
+| Option | Behavior |
+|---|---|
+| `-RayTracingTables` | Matched control with the existing upload and table experiments. |
+| `-MipLock` | Adapt only the mip portion of [LarpCity #6276](https://github.com/larpcity/larp/pull/6276). Allocate and zero before acquiring the mip lock. Keep the lock timer immediately before acquisition. Ownership, publication and GPU slab handling stay unchanged. |
+| `-MipReserve` | Include the lock change and enable the existing background pool of zeroed CPU read buffers by default in this experiment only. |
+
+The pool has a 96 MiB ceiling including loans. It serves 128–704 KiB requests using 192, 384 and 704 KiB slots. Busy or empty bins fall back to ordinary allocation. The worker trims idle storage after five seconds without demand or when available physical RAM falls below 2 GiB. For the paired run leave `LARP_MIP_READ_RESERVE` unset in both fixtures. To explicitly disable the pool in a private candidate, put `LARP_MIP_READ_RESERVE=0` in `user.env` beside `options.ini`. No shader cache keys change.
+
+Use the same `memory,locks,submission,presentation,wakes` recorder features on both arms. Match `ready` to `mip` by allocation ID. Compare total allocation time, title waits and frame intervals across the same route. The allocation moves outside the lock, so a smaller lock total alone cannot demonstrate faster frames. The archived PR patch is reference material only. Replay the adapted patch under `compat-pr-6276` rather than applying the full PR.
+
 For a matched startup comparison, use **-FirstSweepUploads** instead of **-FreshObjectUploads** on a fresh recorder tree. It includes the 48 MiB reserve and prepares up to 64 MiB more for the first full descriptor sweep. The worker never refills that extra storage after the sweep starts. Both experiments use the same counters and require no additional runtime settings.
 
 The diagnostic compile stages `bin/larp.exe` and `bin/recorder/recorder-inspect.exe` under the output directory. Use that bin layout in a private fixture with matching shader replacements. Keep the regular build and live installation separate. Source patches stay in the repository. Put the following in the fixture’s user.env beside options.ini. The shipped launcher sets the package root as its working directory. Leave the same relative template in place across launches. The recorder creates the parent and reserves a unique run directory before starting either producer.
