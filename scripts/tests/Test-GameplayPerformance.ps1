@@ -4,6 +4,7 @@ param(
     [Parameter(Mandatory, ParameterSetName = 'Play')][string]$WorkspaceRoot,
     [Parameter(Mandatory, ParameterSetName = 'Play')][string]$InstallRoot,
     [Parameter(Mandatory, ParameterSetName = 'Play')][string]$Executable,
+    [Parameter(Mandatory, ParameterSetName = 'Play')][string]$InputScript,
     [Parameter(ParameterSetName = 'Play')][string]$ShaderPack,
     [Parameter(ParameterSetName = 'Play')][string]$Fixture,
     [Parameter(ParameterSetName = 'Play')][ValidatePattern('^[A-Za-z0-9_-]+\.exe$')][string]$FixtureExecutableName = 'larp.exe',
@@ -136,7 +137,18 @@ function Test-ReproducedStutter([object[]]$Frames) {
     $slow.Count -ge 3 -or $slow.Where({ $_.interval_us -ge 80000 }, 'First').Count -gt 0
 }
 
+function Get-BenchmarkGpuFault([string]$Text) {
+    $pattern = '(?im)^\S+\s+ERROR\b[^\r\n]*(?:host GPU device removed|DXGI_ERROR_DEVICE_(?:REMOVED|HUNG|RESET)|\b0x887A000[567]\b)[^\r\n]*'
+    $fault = [regex]::Match($Text, $pattern)
+    if ($fault.Success) { $fault.Value }
+}
+
 if ($ValidateOnly) {
+    $fault = '2026-01-01T00:00:01Z ERROR larp_gpu::host: device stopped (0x887A0006)'
+    if ((Get-BenchmarkGpuFault $fault) -cne $fault -or
+        (Get-BenchmarkGpuFault ($fault.Replace('ERROR', 'INFO')))) {
+        throw 'GPU fault detection did not distinguish a device error from an informational message.'
+    }
     $steady = [long[]](@(18000) * 2000)
     $good = Get-FrameMetrics $steady
     if (-not ($good.typical_target_met -and $good.one_percent_target_met -and $good.tenth_percent_target_met)) {
@@ -319,7 +331,8 @@ if ((Get-Item -LiteralPath $fixtureCache).Attributes -band [IO.FileAttributes]::
 $gameProcessNames = @('larp', [IO.Path]::GetFileNameWithoutExtension($FixtureExecutableName))
 if (Get-Process -Name $gameProcessNames -ErrorAction SilentlyContinue) { throw 'Close existing LARP sessions before benchmarking.' }
 
-$route = Join-Path $PSScriptRoot 'series-x-story.input'
+$route = (Resolve-Path -LiteralPath $InputScript).ProviderPath
+if (!(Test-Path -LiteralPath $route -PathType Leaf)) { throw 'The benchmark input script must be a file.' }
 $buildHash = (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash
 $routeHash = (Get-FileHash -LiteralPath $route -Algorithm SHA256).Hash
 $installLauncher = Join-Path $install 'bin\launch.ps1'
@@ -336,7 +349,7 @@ if ([regex]::Matches($template, $anchor).Count -ne 1) {
 }
 $overrides = @'
 # Automated gameplay fixture. The installed launcher and user settings remain outside this tree.
-$env:LARP_INPUT_SCRIPT = Join-Path $here 'story.input'
+$env:LARP_INPUT_SCRIPT = Join-Path $here 'benchmark.input'
 $env:LARP_LOG = 'info'
 $env:LARP_LOG_FRAME_INTERVALS = '1'
 $env:LARP_UPSCALER = 'dlss'
@@ -369,7 +382,7 @@ if ($scriptErrors.Count) { throw "Fixture launcher syntax failed: $scriptErrors"
 # Stage one runtime per batch and give each run a fresh copy of the same saved state.
 $fixtureExe = Join-Path (Join-Path $gameRoot 'bin') $FixtureExecutableName
 $launcher = Join-Path $gameRoot 'bin\launch.ps1'
-$fixtureRoute = Join-Path $gameRoot 'story.input'
+$fixtureRoute = Join-Path $gameRoot 'benchmark.input'
 if ($ResumeBatch) {
     foreach ($path in @($batch, $gameRoot, (Join-Path $gameRoot 'bin'), $seed, (Join-Path $seed 'data'))) {
         $directory = Get-Item -LiteralPath $path
@@ -400,6 +413,8 @@ for ($run = 1; $run -le $Runs; $run++) {
     $runState = Join-Path $batch "state-$stamp"
     $screenshots = Join-Path $workspace "build\screenshots\$stamp-story-$run"
     New-Item -ItemType Directory -Path $result, $runState, $screenshots -Force | Out-Null
+    $gpuFault = $null
+    $log = Join-Path $runState 'logs\play.log'
     try {
         if (Get-Process -Name $gameProcessNames -ErrorAction SilentlyContinue) { throw 'Close existing LARP sessions before benchmarking.' }
         Copy-FixtureTree (Join-Path $seed 'data') (Join-Path $runState 'data')
@@ -407,7 +422,6 @@ for ($run = 1; $run -le $Runs; $run++) {
         if ((Get-FileHash -LiteralPath $fixtureExe).Hash -ne $buildHash) { throw 'Fixture executable checksum mismatch.' }
         $template.Replace('__CACHE__', $fixtureCache.Replace("'", "''")).Replace('__STATE__', $runState.Replace("'", "''")) |
             Set-Content -LiteralPath $launcher -Encoding UTF8
-        $log = Join-Path $runState 'logs\play.log'
         $start = [DateTimeOffset]::UtcNow
         Write-Host "Run $run/$Runs. Watching $log."
         $windowsPowerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
@@ -438,6 +452,8 @@ for ($run = 1; $run -le $Runs; $run++) {
                     $line = $diagnostics[$i].Value
                     $key = Get-WarningKey ($line -replace '^\S+\s+', '')
                     if ($line -match '\sERROR\s' -or $seenWarningKeys.Add($key)) { Write-Host $line }
+                    $gpuFault = Get-BenchmarkGpuFault $line
+                    if ($gpuFault) { throw 'GPU device fault detected. Stopping the batch before another run.' }
                 }
                 $seenDiagnostics = $diagnostics.Count
                 if (!$world) {
@@ -526,6 +542,8 @@ for ($run = 1; $run -le $Runs; $run++) {
             }
         }
         $text = Get-RunLog $log
+        $gpuFault = Get-BenchmarkGpuFault $text
+        if ($gpuFault) { throw 'GPU device fault detected. Stopping the batch before another run.' }
         if ($text -notmatch 'input script: played on pad slot 0' -or $text -notmatch 'the title has its input') {
             throw 'The log did not confirm scripted input and input unlock.'
         }
@@ -592,9 +610,14 @@ for ($run = 1; $run -le $Runs; $run++) {
         $allPassed = $allPassed -and (!$fullBenchmark -or $met) -and ($errors.Count -eq 0) -and ($missedScreenshots.Count -eq 0)
     } catch {
         $allPassed = $false
-        [ordered]@{ completed = $false; executable_sha256 = $buildHash; error = $_.Exception.Message } |
+        if (!$gpuFault) { $gpuFault = Get-BenchmarkGpuFault (Get-RunLog $log) }
+        [ordered]@{ completed = $false; executable_sha256 = $buildHash; error = $_.Exception.Message; gpu_fault = $gpuFault } |
             ConvertTo-Json | Set-Content -LiteralPath (Join-Path $result 'result.json') -Encoding UTF8
         Write-Warning "Run $run could not be validated. $_ ($result)"
+        if ($gpuFault) {
+            Write-Warning $gpuFault
+            break
+        }
     }
 }
 if (-not $allPassed) { exit 1 }
