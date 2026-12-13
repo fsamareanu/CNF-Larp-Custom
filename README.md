@@ -160,6 +160,8 @@ Use LARP_HANDOFF_DELAY_MS for an optional delay up to 3,600,000 ms after the fir
 
 ### Inspect a capture in Rust
 
+For automatic slowdown explanations, use `LARP_RECORDER_FEATURES=wakes,submission,memory,presentation` in the private package’s `user.env` beside `options.ini`. Open **What slowed this frame?** in the HTML report. The Rust tool compares exclusive time with a nearby frame and follows candidate signals one worker further. Existing captures with these groups can be reanalyzed offline. See [how to interpret the comparison](docs/Recorder.md#automatic-slowdown-explanations).
+
 With `wakes` selected, the HTML report compares the worst frame’s uniquely matched title signal with frames up to and over 35 ms. Check the median matched wait in each group before treating a common handoff as a cause. Detailed signal tracing can substantially increase CSV size.
 
 Run from the private package root after the log merges. With no path argument the tool finds logs/play.log relative to its own executable and reads the last recorder folder line. For an archived run pass the CSV, directory or matching play.log. Relative input paths resolve from the current working directory.

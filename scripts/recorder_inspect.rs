@@ -112,6 +112,7 @@ struct Frame {
     wake: Option<Event>,
     candidates: usize,
     previous_job: Option<Event>,
+    chain: Chain,
     lists: u64,
     draws: u64,
     dispatches: u64,
@@ -160,6 +161,91 @@ fn partition(lo: u64, hi: u64, spans: &[Span]) -> BTreeMap<&'static str, u64> {
         *totals.entry(kind).or_default() += edge[1] - edge[0];
     }
     totals
+}
+
+#[derive(Default)]
+struct Chain {
+    matched: u64,
+    blocked: u64,
+    mip: u64,
+    longest: u64,
+    worker: u64,
+    downstream: Option<Event>,
+}
+
+// A release on a matching handle is evidence for a possible handoff only.
+// Re-arming a fence invalidates prior candidates. Never choose among ties.
+fn candidate(events: &[Event], wait: Event, lo: u64) -> Option<Event> {
+    if wait.c != 0 {
+        return None;
+    }
+    let mut found = None;
+    for &e in events.iter().rev() {
+        if e.at < lo {
+            break;
+        }
+        if e.at > wait.at || e.a != wait.b {
+            continue;
+        }
+        if e.kind == "ask" {
+            break;
+        }
+        if e.tid != wait.tid && matches!(e.kind, "set" | "eventset" | "semaphore" | "mutex") {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(e);
+        }
+    }
+    found
+}
+
+fn follow_waits(f: &Frame, events: &[Event]) -> Chain {
+    let mut chain = Chain::default();
+    let mut last = f.lo;
+    for &wait in events.iter().filter(|e| e.tid == f.tid && e.kind == "wait") {
+        let lo = wait.at.saturating_sub(wait.a).max(last);
+        last = wait.at;
+        if lo >= wait.at {
+            continue;
+        }
+        let start = events.partition_point(|e| e.at < lo);
+        let end = events.partition_point(|e| e.at <= wait.at);
+        let window = &events[start..end];
+        let Some(signal) = candidate(window, wait, lo) else {
+            continue;
+        };
+        if signal.kind == "set" {
+            continue;
+        }
+        chain.matched += wait.at - lo;
+        let mut cursor = lo;
+        for &e in window
+            .iter()
+            .filter(|e| e.tid == signal.tid && e.at <= signal.at)
+        {
+            let duration = match e.kind {
+                "wait" => e.a,
+                "mip" => e.c,
+                _ => continue,
+            };
+            // Clip nested intervals to the title wait before its release.
+            let begin = e.at.saturating_sub(duration).max(cursor);
+            let overlap = e.at.saturating_sub(begin);
+            cursor = e.at;
+            if e.kind == "mip" {
+                chain.mip += overlap;
+            } else {
+                chain.blocked += overlap;
+                if overlap > chain.longest {
+                    chain.longest = overlap;
+                    chain.worker = e.tid;
+                    chain.downstream = candidate(window, e, begin);
+                }
+            }
+        }
+    }
+    chain
 }
 
 fn measure(prev: Event, ret: Event, events: &[Event]) -> Frame {
@@ -230,6 +316,9 @@ fn measure(prev: Event, ret: Event, events: &[Event]) -> Frame {
         }
     }
     f.title = partition(prev.at, ret.at, &spans);
+    if prev.tid == ret.tid && events.iter().any(|e| e.kind == "site") {
+        f.chain = follow_waits(&f, events);
+    }
     if let Some(wait) = f.wait {
         let start = wait.at.saturating_sub(wait.a).max(f.lo);
         let mut groups = BTreeMap::new();
@@ -560,6 +649,57 @@ fn lead(f: &Frame) -> String {
     };
     format!("{k} occupied {:.2} ms of the interval. {tip}", ms(d))
 }
+fn diagnosis(f: &Frame, peer: Option<&Frame>) -> String {
+    let Some(p) = peer else {
+        return "No nearby comparison. The largest measured span alone cannot establish a cause."
+            .into();
+    };
+    if f.us() <= p.us() {
+        return "No slowdown relative to the nearby frame.".into();
+    }
+    let Some((kind, extra)) = f
+        .title
+        .iter()
+        .map(|(&k, &n)| (k, n.saturating_sub(p.part(k))))
+        .max_by_key(|&(_, extra)| extra)
+    else {
+        return "No timing evidence.".into();
+    };
+    if kind == "unknown" || extra == 0 {
+        return "The largest increase is unmeasured. No reliable attribution.".into();
+    }
+    let mut text = format!(
+        "Frame time increased by {:.2} ms versus frame {}. The largest increase was {} (+{:.2} ms).",
+        ms(f.us() - p.us()),
+        p.id,
+        kind,
+        ms(extra)
+    );
+    if kind != "wait" {
+        return text;
+    }
+    let c = &f.chain;
+    if c.matched == 0 || p.chain.matched == 0 {
+        text.push_str(" Insufficient matching signals to explain the wait. Check wakes coverage.");
+        return text;
+    }
+    // Do not count missing signal coverage in the comparison as a speedup.
+    let missing = p.part("wait").saturating_sub(p.chain.matched);
+    let blocked = c.blocked.saturating_sub(p.chain.blocked);
+    let mip = c.mip.saturating_sub(p.chain.mip);
+    if blocked.max(mip).saturating_sub(missing) < extra.div_ceil(2) {
+        text.push_str(" Recorded worker activity does not explain most of the extra wait.");
+    } else if blocked >= mip {
+        text.push_str(&format!(" Likely delayed handoff. The signaling workers themselves spent {:.2} ms more waiting during the title waits.", ms(blocked)));
+    } else {
+        text.push_str(&format!(
+            " Mip allocation on signaling workers overlapped {:.2} ms more of the title waits.",
+            ms(mip)
+        ));
+    }
+    text
+}
+
 fn detail(out: &mut impl Write, f: &Frame, peer: Option<&Frame>) -> io::Result<()> {
     writeln!(
         out,
@@ -593,6 +733,42 @@ fn detail(out: &mut impl Write, f: &Frame, peer: Option<&Frame>) -> io::Result<(
             out,
             "<p>No comparable healthy interval within five seconds.</p>"
         )?
+    }
+    writeln!(
+        out,
+        "<h3>What slowed this frame?</h3><p>{}</p>",
+        diagnosis(f, peer)
+    )?;
+    let c = &f.chain;
+    if c.matched > 0 {
+        writeln!(
+            out,
+            "<p>Title waits with a unique candidate release covered {:.2} ms. Within them, signaling workers waited {:.2} ms and spent {:.2} ms allocating mips. These times overlap the title waits.</p>",
+            ms(c.matched),
+            ms(c.blocked),
+            ms(c.mip)
+        )?;
+        if c.longest > 0 {
+            write!(
+                out,
+                "<p>Longest nested wait · thread {} · {:.2} ms inside the title wait. ",
+                c.worker,
+                ms(c.longest)
+            )?;
+            if let Some(s) = c.downstream {
+                write!(
+                    out,
+                    "Possible upstream signal · {} on thread {} for handle {}.",
+                    s.kind, s.tid, s.a
+                )?;
+                if s.kind != "set" {
+                    write!(out, " Caller +0x{:X}.", s.b)?;
+                }
+            } else {
+                write!(out, "No unique upstream signal observed.")?;
+            }
+            writeln!(out, " Handle timing alone cannot confirm a dependency.</p>")?;
+        }
     }
     writeln!(
         out,
@@ -915,13 +1091,13 @@ fn render(dir: &Path, rows: &[Frame], foot: Event, focus: Option<u64>) -> Result
     }
     writeln!(
         out,
-        "</svg><p>{pairs} consecutive pairs exceeded 90 ms. The table includes slow frames, pair endings and the selected frame.</p><table><tr><th>Frame</th><th>Seconds</th><th>Total ms</th><th>Largest span</th><th>Wait ms</th><th>Drain ms</th><th>DXGI ms</th></tr>"
+        "</svg><p>{pairs} consecutive pairs exceeded 90 ms. The table includes slow frames, pair endings and the selected frame.</p><table><tr><th>Frame</th><th>Seconds</th><th>Total ms</th><th>Largest span</th><th>Wait ms</th><th>Drain ms</th><th>DXGI ms</th><th>Evidence against nearby frame</th></tr>"
     )?;
     picks.sort_by_key(|f| std::cmp::Reverse(f.us()));
     for f in &picks {
         writeln!(
             out,
-            "<tr><td><a href='#f{}'>{}</a></td><td>{:.3}</td><td>{:.2}</td><td>{}</td><td>{:.2}</td><td>{:.2}</td><td>{:.2}</td></tr>",
+            "<tr><td><a href='#f{}'>{}</a></td><td>{:.3}</td><td>{:.2}</td><td>{}</td><td>{:.2}</td><td>{:.2}</td><td>{:.2}</td><td>{}</td></tr>",
             f.id,
             f.id,
             f.hi as f64 / 1e6,
@@ -929,7 +1105,8 @@ fn render(dir: &Path, rows: &[Frame], foot: Event, focus: Option<u64>) -> Result
             ranked(f)[0].0,
             ms(f.part("wait")),
             ms(f.part("drain")),
-            ms(f.part("DXGI"))
+            ms(f.part("DXGI")),
+            diagnosis(f, peer(f, rows))
         )?;
     }
     writeln!(
@@ -949,6 +1126,75 @@ fn render(dir: &Path, rows: &[Frame], foot: Event, focus: Option<u64>) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn nested_wait_is_clipped_and_ambiguous_signals_stay_unknown() {
+        let prev = Event {
+            tid: 1,
+            ..Default::default()
+        };
+        let ret = Event { at: 50000, ..prev };
+        let mut events = vec![
+            Event {
+                at: 37000,
+                tid: 3,
+                kind: "eventset",
+                a: 9,
+                ..prev
+            },
+            Event {
+                at: 38000,
+                tid: 2,
+                kind: "wait",
+                a: 37000,
+                b: 9,
+                ..prev
+            },
+            Event {
+                at: 39000,
+                tid: 2,
+                kind: "mip",
+                c: 1000,
+                ..prev
+            },
+            Event {
+                at: 40000,
+                tid: 2,
+                kind: "semaphore",
+                a: 7,
+                ..prev
+            },
+            Event {
+                at: 41000,
+                kind: "wait",
+                a: 36000,
+                b: 7,
+                ..prev
+            },
+            Event {
+                at: 41000,
+                kind: "site",
+                b: 7,
+                ..prev
+            },
+        ];
+        let f = measure(prev, ret, &events);
+        assert_eq!(f.chain.blocked, 33000);
+        assert_eq!(f.chain.mip, 1000);
+        assert_eq!(f.chain.downstream.unwrap().tid, 3);
+        let mut p = Frame {
+            hi: 20000,
+            ..Default::default()
+        };
+        p.title.insert("wait", 10000);
+        assert!(diagnosis(&f, Some(&p)).contains("Insufficient"));
+        p.chain.matched = 10000;
+        assert!(diagnosis(&f, Some(&p)).contains("delayed handoff"));
+        assert!(diagnosis(&f, None).contains("No nearby"));
+        events.insert(0, events[0]);
+        assert!(measure(prev, ret, &events).chain.downstream.is_none());
+        events.insert(4, events[4]);
+        assert_eq!(measure(prev, ret, &events).chain.matched, 0);
+    }
     #[test]
     fn wake_needs_a_unique_signal_and_successful_wait() {
         let prev = Event {

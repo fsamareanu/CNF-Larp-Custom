@@ -45,6 +45,16 @@ Use one `LARP_RECORDER_FEATURES` line. A missing or blank value selects `all`. U
 | `shaders` | Pipeline identifiers, blob use and creation time |
 | `storage` | Queue, read, unpack and landing times |
 
+## Automatic slowdown explanations
+
+Use the `user.env` example above. No additional switch is required. Rerun the Rust inspector on an existing capture to refresh the HTML. Select a frame number and read **What slowed this frame?**.
+
+The tool compares the interval with a different frame within five seconds that took at most 25 ms. It prefers comparable list, draw and dispatch counts, allowing up to 50% combined relative difference. Zero counts can reflect disabled metrics. A peer is an approximation. Without one the report withholds the comparison.
+
+The largest increase in exclusive time identifies where the delay appeared. It can exceed the net change if another stage got faster. For waits with one matching imported signal, the tool checks what the signaling thread did during the title wait up to the signal. It counts recorded waits and mip allocation spans once and clips them to that overlap. It also looks for a matching signal for the longest nested wait.
+
+A likely worker delay requires the added observed time to cover at least half the increase in title waits after allowing for unmatched peer waits. Missing events, incomplete coverage, reused handles and scheduling delays limit that inference. No match means unknown. A signal does not prove which job caused the delay. The analysis uses the saved CSV and adds no runtime instrumentation.
+
 ## Read the longest handle wait
 
 If the worst interval has one matching imported signal and a wait site, the report groups intervals up to and over 35 ms. The numerator counts frames whose longest wait has the same caller, signal type, signal caller and signaling thread. The denominator includes every frame in that group. The median covers only those matching waits, in milliseconds. Compare within one capture because thread IDs can change across launches.
