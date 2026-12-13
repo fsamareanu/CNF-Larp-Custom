@@ -12,7 +12,68 @@ pub(super) struct Audit {
     truncated: bool,
     floor: u64,
 }
+// Counts run from one close to the next on a recording thread. A reset
+// alone cannot exclude counts accumulated before capture started.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Batch {
+    draws: u64,
+    dispatches: u64,
+    span: u64,
+    overlap: u64,
+}
+impl Batch {
+    fn text(self) -> String {
+        format!(
+            "Largest complete batch · Draws {} · Dispatches {} · Reset to close {:.3} ms, including {:.3} ms during this wait.",
+            self.draws,
+            self.dispatches,
+            ms(self.span),
+            ms(self.overlap)
+        )
+    }
+}
+
+fn largest_batch(events: &[Event], sender: Event, start: u64) -> Option<Batch> {
+    let mut previous = false;
+    let mut reset = None;
+    let mut ambiguous = false;
+    let mut best: Option<Batch> = None;
+    for e in events.iter().filter(|e| e.tid == sender.tid) {
+        if e.at > sender.at {
+            break;
+        }
+        match e.kind {
+            "reset" => {
+                ambiguous |= reset.replace(*e).is_some();
+            }
+            "commands" => {
+                if let Some(r) = reset.take()
+                    && previous
+                    && !ambiguous
+                    && r.a == e.a
+                    && e.at > start
+                    && e.at > r.at
+                    && e.b.saturating_add(e.c)
+                        > best.map_or(0, |b| b.draws.saturating_add(b.dispatches))
+                {
+                    best = Some(Batch {
+                        draws: e.b,
+                        dispatches: e.c,
+                        span: e.at - r.at,
+                        overlap: e.at - r.at.max(start),
+                    });
+                }
+                previous = true;
+                ambiguous = false;
+            }
+            _ => {}
+        }
+    }
+    best
+}
+
 struct Link {
+    batch: Option<Batch>,
     depth: usize,
     tid: u64,
     site: Option<u64>,
@@ -71,7 +132,7 @@ impl Audit {
                 add("site", format!("0x{site:x}"), who.clone());
             }
             if let Some(s) = l.signal {
-                let send = format!(
+                let mut send = format!(
                     "{} on thread {} for handle {}, {} µs before thread {} returned. Before release, {} recorded waits, {} slow binds and {} list closes in the overlap.",
                     s.kind,
                     s.tid,
@@ -82,6 +143,10 @@ impl Audit {
                     l.work[1],
                     l.work[2]
                 );
+                if let Some(batch) = l.batch {
+                    send.push(' ');
+                    send.push_str(&batch.text());
+                }
                 add("thread", s.tid.to_string(), send.clone());
                 add("handle", s.a.to_string(), send.clone());
                 add("site", format!("0x{:x}", s.b), send);
@@ -186,6 +251,7 @@ impl Audit {
                 }
             }
             self.links.push(Link {
+                batch: signal.and_then(|s| largest_batch(&events[..to], s, start)),
                 work,
                 depth,
                 tid,
@@ -294,10 +360,13 @@ pub(super) fn show(
         if let Some(s) = l.signal {
             writeln!(
                 out,
-                "<td>{} · {} {}</td><td>{} µs</td></tr>",
+                "<td>{} · {} {}{}</td><td>{} µs</td></tr>",
                 f.object("thread", s.tid),
                 f.activity(s.kind, s.tid),
                 f.object("site", s.b),
+                l.batch
+                    .map(|b| format!("<br>{}", b.text()))
+                    .unwrap_or_default(),
                 l.end - s.at
             )?;
         } else {
@@ -396,6 +465,60 @@ mod tests {
             assert!(Audit::build(&f, &[release, e]).links[0].signal.is_none());
         }
     }
+    #[test]
+    fn sender_batch_needs_a_prior_close_and_reports_only_the_wait_overlap() {
+        let end = Event {
+            at: 90,
+            tid: 5,
+            kind: "commands",
+            a: 7,
+            b: 1,
+            c: 900,
+            ..Default::default()
+        };
+        let r = Event {
+            at: 30,
+            kind: "reset",
+            ..end
+        };
+        let prior = Event { at: 2, ..end };
+        let signal = Event {
+            at: 100,
+            kind: "eventset",
+            ..end
+        };
+        assert_eq!(largest_batch(&[r, end], signal, 60), None);
+        assert_eq!(largest_batch(&[prior, r, r, end], signal, 60), None);
+        assert_eq!(
+            largest_batch(&[prior, r, Event { a: 8, ..end }], signal, 60),
+            None
+        );
+        assert_eq!(largest_batch(&[prior, r, end], signal, 95), None);
+        assert_eq!(
+            largest_batch(&[prior, r, end], Event { at: 80, ..signal }, 60),
+            None
+        );
+        let next = Event { at: 92, ..r };
+        let small = Event {
+            at: 98,
+            c: 2,
+            ..end
+        };
+        assert_eq!(
+            largest_batch(
+                &[prior, r, Event { tid: 6, ..r }, end, next, small],
+                signal,
+                60
+            ),
+            Some(Batch {
+                draws: 1,
+                dispatches: 900,
+                span: 60,
+                overlap: 30
+            })
+        );
+    }
+
     #[test]
     fn counters_are_per_thread_and_never_wrap() {
         let e = Event {
