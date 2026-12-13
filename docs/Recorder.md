@@ -2,6 +2,17 @@
 
 Use a private [recorder build](../README.md#optional-flight-recorder) with matching replacement shaders. Keep your regular installation separate. All paths below start at the private package root, the folder that contains `options.ini` and the `bin` directory.
 
+## Fresh object upload experiment
+
+Use the optional `-FreshObjectUploads` build described in the [README](../README.md#optional-flight-recorder). For the counters, set both lines in the private fixture’s `user.env` beside `options.ini` and keep them identical in the control. They enable diagnostic logging and can affect timing.
+
+```text
+LARP_SUBMIT_TIMES=1
+LARP_LOG_SLOW_SUBMIT=1
+```
+
+Look for `fresh 64 KiB uploads since startup` in `play.log` with frame summaries enabled. Hits and misses are cumulative counts for eligible 64 KiB direct object requests. Compare differences across the same interval. A miss uses normal allocation, including when another consumer holds the queue. Other sizes bypass the reserve. A missing line does not establish zero misses. The reserve holds at most 768 unused resources including one pending send. Used resources follow ordinary retirement and never reenter the reserve.
+
 ## Capture a slow frame
 
 1. Create or edit **`user.env` beside `options.ini`**. Use one literal assignment per line. Replace any previous assignments for these names. Keep comments on separate lines. Leave the shipped launcher unchanged.

@@ -115,6 +115,8 @@ $out = Join-Path $PWD 'build/recorder'
 & "$out/bin/recorder/recorder-inspect.exe" --help
 ```
 
+For the private 64 KiB object upload experiment, append `-FreshObjectUploads` to the **Apply-Recorder.ps1** invocation above on a fresh source tree. Omit it for the matched control. The standard build and the recorder alone retain their existing behavior. The experiment prepares up to 48 MiB of single-use resources for direct object uploads on native Windows NVIDIA systems with GPU upload heaps and at least 12 GiB of reported memory budget. See the [counter instructions](docs/Recorder.md#fresh-object-upload-experiment).
+
 The diagnostic compile stages `bin/larp.exe` and `bin/recorder/recorder-inspect.exe` under the output directory. Use that bin layout in a private fixture with matching shader replacements. Keep the regular build and live installation separate. Source patches stay in the repository. Put the following in the fixture’s user.env beside options.ini. The shipped launcher sets the package root as its working directory. Leave the same relative template in place across launches. The recorder creates the parent and reserves a unique run directory before starting either producer.
 
 ```text

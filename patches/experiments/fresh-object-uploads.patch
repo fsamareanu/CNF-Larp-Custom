@@ -1,0 +1,165 @@
+diff --git a/crates/larp-gpu/src/frame.rs b/crates/larp-gpu/src/frame.rs
+index 4c920b1ed3931dcd2c6f16b68ca9e5f8db5d226b..6ebd6ce28a320ed9bd28cd68e126e6347f1955d1 100644
+--- a/crates/larp-gpu/src/frame.rs
++++ b/crates/larp-gpu/src/frame.rs
+@@ -311,6 +311,7 @@ pub(crate) extern "system" fn wait(
+         crate::handoff::prepare();
+         crate::cpusample::start();
+         crate::mips::read_reserve::start();
++        crate::shadow::fresh_upload::start();
+         crate::reflex::submit_begin();
+         if !token.is_null() {
+             // SAFETY: checked non-null; the title passes its token.
+diff --git a/crates/larp-gpu/src/shadow.rs b/crates/larp-gpu/src/shadow.rs
+index 3f93a0ade0d671fb6d4c58522d27f2f43cfbccc2..9bb0c8590586bfdb19828c50936158949b276fa8 100644
+--- a/crates/larp-gpu/src/shadow.rs
++++ b/crates/larp-gpu/src/shadow.rs
+@@ -56,10 +56,12 @@ use crate::watch::PAGE;
+ mod pagesend;
+ /// `LARP_OBJECT_DIRECT` (on unless `=0`): buffer objects written in place.
+ mod objdirect;
++pub(crate) mod fresh_upload;
+ 
+ /// `LARP_OBJECT_DIRECT`'s line with the frame line, when in use.
+ pub(crate) fn object_direct_line(frames: f64) {
+     objdirect::line(frames);
++    fresh_upload::line();
+ }
+ 
+ /// Diagnostics, `LARP_OBJECT_DIRECT`: at a submission, the next copies
+@@ -2397,14 +2399,14 @@ impl Shadow {
+         // written in place at closes ([`objdirect`]); else, or where it cannot
+         // be made, as before.
+         let direct = if crate::bufobj::direct_wanted() {
+-            host()?.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true)
++            fresh_upload::take(size).or_else(|| fresh_upload::make(size))
+         } else {
+             None
+         };
+         // `LARP_COPY_SLABS=verify|1`: a standing card piece, else committed.
+         let slab = if direct.is_none() { crate::copyslab::take_card(size) } else { None };
+         let (buffer, card_made, object_direct) = match (direct, &slab) {
+-            (Some((buffer, map)), _) => (buffer, None, Some(Box::new(objdirect::Direct::new(map)))),
++            (Some((buffer, direct)), _) => (buffer, None, Some(direct)),
+             (None, Some(s)) => (s.resource().clone(), None, None),
+             (None, None) => {
+                 let at = crate::copyslab::card_counting().then(std::time::Instant::now);
+diff --git a/crates/larp-gpu/src/shadow/fresh_upload.rs b/crates/larp-gpu/src/shadow/fresh_upload.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..dd2834fc35f6b986a4a9da35b83d83f3bc6cca4c
+--- /dev/null
++++ b/crates/larp-gpu/src/shadow/fresh_upload.rs
+@@ -0,0 +1,113 @@
++//! Prepare unused GPU_UPLOAD resources before a descriptor sweep needs them.
++//! Only the blank resource and its mapping cross threads. Object identity,
++//! initial writes, publication and retirement stay with Shadow::uploaded_copy.
++use std::sync::{
++    Mutex, Once, OnceLock,
++    atomic::{AtomicU64, Ordering::Relaxed},
++    mpsc,
++};
++use std::time::Duration;
++use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
++
++use super::{host, objdirect::Direct};
++
++type Fresh = (ID3D12Resource, Box<Direct>);
++const SIZE: u64 = 64 << 10;
++// 659 creations at world entry. Include the producer's one pending send.
++const LIMIT: usize = 768;
++static READY: OnceLock<Mutex<mpsc::Receiver<Fresh>>> = OnceLock::new();
++static HITS: AtomicU64 = AtomicU64::new(0);
++static MISSES: AtomicU64 = AtomicU64::new(0);
++
++pub(super) fn make(size: u64) -> Option<Fresh> {
++    let (buffer, map) = host()?.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true)?;
++    Some((buffer, Box::new(Direct::new(map))))
++}
++
++pub(crate) fn start() {
++    static START: Once = Once::new();
++    if START.is_completed() {
++        return;
++    }
++    let Some(h) = host() else { return };
++    START.call_once(|| {
++        if !crate::bufobj::direct_wanted()
++            || crate::host::on_wine()
++            || !h.is_discrete_nvidia()
++            || !crate::hostcaps::of(&h.device).upload_heaps
++            || matches!(
++                std::env::var("LARP_CARD_MAP").unwrap_or_default().trim(),
++                "off" | "cvv"
++            )
++        {
++            return;
++        }
++        let (tx, rx) = mpsc::sync_channel(LIMIT - 1);
++        let worker = std::thread::Builder::new()
++            .name("larp-fresh-upload".into())
++            .spawn(move || {
++                loop {
++                    if !crate::cardmem::figures().is_some_and(|f| f.budget >= 12 << 30)
++                        || !crate::cardmem::may_place(SIZE)
++                    {
++                        std::thread::sleep(Duration::from_millis(250));
++                        continue;
++                    }
++                    // No queue or descriptor lock while calling into the driver.
++                    let Some(fresh) = make(SIZE) else { break };
++                    if tx.send(fresh).is_err() {
++                        break;
++                    }
++                    // Spread replenishment over several frames during streaming.
++                    std::thread::sleep(Duration::from_millis(1));
++                }
++            });
++        if worker.is_ok() {
++            let _ = READY.set(Mutex::new(rx));
++        } else {
++            tracing::warn!("fresh upload worker unavailable, using synchronous allocation");
++        }
++    });
++}
++
++fn pop<T>(rx: &Mutex<mpsc::Receiver<T>>, size: u64) -> Option<T> {
++    if size != SIZE {
++        return None;
++    }
++    rx.try_lock().ok()?.try_recv().ok()
++}
++
++pub(super) fn take(size: u64) -> Option<Fresh> {
++    let item = pop(READY.get()?, size);
++    if size == SIZE && crate::submitzones::log_slow() {
++        let counter = if item.is_some() { &HITS } else { &MISSES };
++        counter.fetch_add(1, Relaxed);
++    }
++    item
++}
++
++pub(super) fn line() {
++    if crate::submitzones::log_slow() && READY.get().is_some() {
++        tracing::info!(target: "larp_gpu::host::meter", hits=HITS.load(Relaxed),
++            misses=MISSES.load(Relaxed), "fresh 64 KiB uploads since startup");
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn exact_size_once_and_never_wait_for_another_consumer() {
++        let (tx, rx) = mpsc::sync_channel(1);
++        let rx = Mutex::new(rx);
++        tx.send(42).unwrap();
++        assert_eq!(pop(&rx, SIZE * 2), None);
++        let guard = rx.lock().unwrap();
++        assert_eq!(pop(&rx, SIZE), None);
++        drop(guard);
++        assert_eq!(pop(&rx, SIZE), Some(42));
++        assert_eq!(pop(&rx, SIZE), None);
++        drop(tx);
++        assert_eq!(pop(&rx, SIZE), None);
++    }
++}
