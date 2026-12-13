@@ -94,6 +94,7 @@ Keep work focused, verified, and lightweight. All AI agents (Claude Code, Codex,
 ## Standalone patch history for larp-perf-main
 
 - Read and follow [docs/CODEX-Coding.md](docs/CODEX-Coding.md) every time you write or port code.
+- On each rebase, carry forward the last known-good performance stack. Verify which fixes upstream now provides, then replay and validate the remaining changes. Use clean upstream as the matched control and the rebased stack as the starting point for further experiments.
 - Whenever you learn a reusable practice, propose an update to `AGENTS.md` or `docs/CODEX-Coding.md`, as appropriate. Apply the update only after explicit manual approval.
 - Keep upstream patches byte-identical. Refresh source PRs and check upstream parity, then record the exact head or source commit used and apply clean inputs as their own commits.
 - Give each adaptation and local source change a standalone bridge patch that applies to its documented pre-patch tree. Store bridges for upstream patches in the matching `compat-*` directory and carry each bridge and its applied changes in its own commit. Keep the original archive separate where a bridge is required.
