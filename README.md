@@ -169,6 +169,7 @@ Names are case insensitive. Spaces and duplicates are allowed. Use all or none a
 | locks | Submission acquisition, mip ownership spans of at least 10 µs and descriptor pass wait and hold times |
 | submission | Queue tickets, drains, batch size, list count, residence and exclusive worker stage totals in ns. The offline report shows measured and uncovered time per batch in ms. |
 | gpu | Title fence values, relay waits and raw GPU tick ranges on landed lists via card timing |
+| `quiet` | With `cpu`, sample recently active workers once after 12 ms without observed cycle progress. |
 | `dispatchsample` | Samples compute binding and dispatch issue time separately, including calls below 100 µs. |
 | `bindphases` | Includes pipeline call timing and the longest contiguous section of each slow bind. Included in all. |
 | `pipelinebind` | Slow binds with SetPipelineState duration in µs, included in all |
@@ -306,3 +307,16 @@ Each recording thread samples one in 61 compute binds and independently one in 6
 In the private fixture’s `user.env` beside `options.ini`, include `descriptors` in `LARP_RECORDER_FEATURES` (also included by default in `all`). For a focused trace use `LARP_RECORDER_FEATURES=descriptors,presentation,locks` with the recorder enabled. A timed descriptor pass reports its longest individual section if it lasts at least 1 ms. Look for `descriptor mirror peak` in `play.log` or `mirrorpeak` in the capture. Existing `LARP_LOG_SLOW_SUBMIT=1` with `LARP_LOG_PICK_TIMES=1` also enables pass timing outside the capture window.
 
 The Rust report identifies the reporting thread, descriptor slot and section. The pass ticket is local to descriptor timing. The timestamp is when the pass reports after unlocking. The section duration includes scheduling delays and is nested in mirror time. Do not add it to the pass total or infer contention from elapsed time alone. No peak can mean the threshold was not reached or recording was inactive. CSV fields are ticket, section in the high 32 bits with slot in the low 32 bits, and elapsed nanoseconds.
+
+## Workers with unchanged cycle counts
+
+In the isolated Series X fixture, edit the single selector line in `user.env` beside `options.ini`. Keep the existing capture path, or use the following example.
+
+```ini
+LARP_HANDOFF_CAPTURE=./captures/handoff.csv
+LARP_RECORDER_FEATURES=cpu,quiet,wakes,scheduler
+```
+
+`quiet` requires `cpu`. Both are included in `all` when recording is enabled. Omit `quiet` from an explicit list to avoid the extra observations. The sampler checks unnamed workers started in the runtime image. After observed activity followed by at least 12 ms of unchanged cycle readings it attempts one snapshot, then waits for new activity. Capturing a context briefly suspends the worker and can change timing. Use the same selection in both comparison runs.
+
+Verify the selector in the handoff selection line in `play.log`. In the Rust report open a slow frame and follow a worker link to its timeline. A `quiet` row contains the observed thread ID, module index and relative offset packed into the high and low 32 bits, and first runtime caller. `quietstack` carries the same ID, the next two caller offsets packed together and the final offset. The row writer is the sampler. Missing offsets are zero. A missing snapshot is inconclusive. These rows are excluded from CPU-work totals. A flat counter alone cannot distinguish a wait from an idle or unscheduled thread. Check overlapping wait and signal records before attributing a stall.

@@ -46,7 +46,7 @@ impl Frame {
 fn matches(e: Event, (kind, id): Key) -> bool {
     match kind {
         "thread" => {
-            if e.kind == "sample" {
+            if matches!(e.kind, "sample" | "quiet" | "quietstack") {
                 e.a == id
             } else {
                 e.tid == id
@@ -82,6 +82,16 @@ fn describe(f: &Frame, e: Event) -> String {
     let link = |k, n| f.object(k, n);
     match e.kind {
         "mirrorpeak" => super::mirror_text(e),
+        "quiet" => super::quiet_text(e),
+        "quietstack" => {
+            let offsets = [b >> 32, b & 0xffff_ffff, c].into_iter()
+                .filter(|v| *v != 0).map(|v| format!("0x{v:x}")).collect::<Vec<_>>();
+            if offsets.is_empty() {
+                "No additional LARP callers recorded".into()
+            } else {
+                format!("Additional LARP callers · {}", offsets.join(" → "))
+            }
+        }
         "bindpeak" => super::recorder_binds::explain(f, e),
         "bindprobe" | "dispatchprobe" => super::recorder_binds::probe_text(f, e),
         "bind" => {
@@ -332,7 +342,7 @@ fn page(
             )?;
             for &i in ids {
                 let e = events[i];
-                let tid = if e.kind == "sample" { e.a } else { e.tid };
+                let tid = if matches!(e.kind, "sample" | "quiet" | "quietstack") { e.a } else { e.tid };
                 let who = if kind == "thread" {
                     tid.to_string()
                 } else {
@@ -423,6 +433,20 @@ pub(super) fn write(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn quiet_samples_belong_to_the_observed_thread() {
+        for kind in ["quiet", "quietstack"] {
+            let e = super::super::parse(&format!("19000,2,99,0,{kind},42,4294967303,0")).unwrap();
+            assert_eq!(e.kind, kind);
+            assert!(matches(e, ("thread", 42)));
+            assert!(!matches(e, ("thread", 99)));
+            if kind == "quiet" {
+                let text = super::super::quiet_text(e);
+                assert!(text.contains("module 1 + 0x7") && text.contains("no recorded caller"));
+            }
+        }
+    }
+
     #[test]
     fn reused_list_and_worker_are_scoped_to_selected_frame() {
         let root = super::super::fresh(&std::env::temp_dir()).unwrap();

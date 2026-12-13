@@ -17,7 +17,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const HEADER: &str = "us,frame,tid,cycles,kind,a,b,c";
 const SLOW: u64 = 35_000;
 const PHASES: &str = "Lock Plan Blocked Sweep Begin AskOnce Steps Preludes Flush Snapshots PiecesSend TextureSend SmallSend CardBefore Execute After Sync Queue Join Most Land Release Present Signal Wait FrameWait TexMips TexDrain TexDue TexLinger SmallTake SmallTiles SmallCopies SmallPaint SmallScatter SmallRest TakeOwned TakeHeap MipsTrim MipsRemake";
-const GROUPS: &str = "cpu scheduler locks submission gpu recording memory descriptors shaders storage presentation wakes pipelinebind listlinks bindphases dispatchsample";
+const GROUPS: &str = "cpu scheduler locks submission gpu recording memory descriptors shaders storage presentation wakes pipelinebind listlinks bindphases dispatchsample quiet";
 fn ms(us: u64) -> f64 {
     us as f64 / 1000.0
 }
@@ -76,6 +76,8 @@ fn known(k: &str) -> &'static str {
         "compile" => "compile",
         "blob" => "blob",
         "sample" => "sample",
+        "quiet" => "quiet",
+        "quietstack" => "quietstack",
         "reset" => "reset",
         "closed" => "closed",
         "commands" => "commands",
@@ -122,6 +124,16 @@ fn mirror_peak_preserves_slot_and_section() {
     assert!(mirror_text(Event { b: u64::MAX, ..e }).contains("Unrecognized"));
 }
 
+fn quiet_text(e: Event) -> String {
+    let location = if e.b >> 32 == u16::MAX as u64 {
+        "unknown module".to_owned()
+    } else {
+        format!("module {} + 0x{:x}", e.b >> 32, e.b as u32)
+    };
+    let caller = if e.c == 0 { "no recorded caller".to_owned() } else { format!("LARP offset 0x{:x}", e.c) };
+    format!("Quiet snapshot · {location} · {caller}")
+}
+
 fn parse(s: &str) -> Result<Event> {
     let mut it = s.split(',');
     let mut field = || it.next().ok_or("missing CSV field");
@@ -153,6 +165,7 @@ fn parse(s: &str) -> Result<Event> {
 struct Frame {
     targets: recorder_evidence::Targets,
     mirrors: Vec<Event>,
+    quiet: Vec<Event>,
     binds: recorder_binds::Binds,
     drain: Option<Event>,
     audit: recorder_wakes::Audit,
@@ -341,6 +354,7 @@ fn measure(prev: Event, ret: Event, events: &[Event]) -> Frame {
             "finished" => f.jobs.push(e),
             "bind" => f.binds.add(e),
             "mirrorpeak" => f.mirrors.push(e),
+            "quiet" => f.quiet.push(e),
             "bindpeak" => f.binds.peak(e),
             "bindprobe" | "dispatchprobe" => f.binds.probes.push(e),
             "drain" if e.tid == f.tid && f.drain.is_none_or(|d| e.a > d.a) => f.drain = Some(e),
@@ -1024,6 +1038,13 @@ fn detail(out: &mut impl Write, f: &Frame, peer: Option<&Frame>) -> io::Result<(
             f.object("size", *size),
             ms(*us)
         )?
+    }
+    if !f.quiet.is_empty() {
+        writeln!(out, "<h3>Workers with unchanged cycle counts</h3><p>Snapshots after at least 12 ms without observed progress. A worker may be waiting, idle or ready to run. Open its thread for the event timeline. These observations are excluded from CPU sample counts.</p>")?;
+        for e in &f.quiet {
+            writeln!(out, "<div>{} · +{:.3} ms · {}</div>", f.object("thread", e.a),
+                ms(e.at.saturating_sub(f.lo)), quiet_text(*e))?;
+        }
     }
     writeln!(
         out,

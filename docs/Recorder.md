@@ -53,6 +53,7 @@ Use one `LARP_RECORDER_FEATURES` line. A missing or blank value selects `all`. U
 | `locks` | Submission, mip and descriptor lock timing |
 | `presentation` | Presentation entry, pacing, Reflex, cap waits and DXGI markers |
 | `gpu` | GPU timeline and fence relay activity |
+| `quiet` | With `cpu`, sample recently active workers once after 12 ms without observed cycle progress. |
 | `dispatchsample` | Samples compute binding and dispatch issue time separately, including calls below 100 µs. |
 | `bindphases` | Includes pipeline call timing and the longest contiguous section of each slow bind. Included in all. |
 | `pipelinebind` | Slow binds with SetPipelineState duration in µs, included in all |
@@ -172,3 +173,16 @@ The Rust report identifies the reporting thread, descriptor slot and section. Th
 | 10 | Create or resolve view |
 | 11 | Publish descriptor metadata |
 | 12 | Retain or retire resource and return |
+
+## Workers with unchanged cycle counts
+
+In the isolated Series X fixture, edit the single selector line in `user.env` beside `options.ini`. Keep the existing capture path, or use the following example.
+
+```ini
+LARP_HANDOFF_CAPTURE=./captures/handoff.csv
+LARP_RECORDER_FEATURES=cpu,quiet,wakes,scheduler
+```
+
+`quiet` requires `cpu`. Both are included in `all` when recording is enabled. Omit `quiet` from an explicit list to avoid the extra observations. The sampler checks unnamed workers started in the runtime image. After observed activity followed by at least 12 ms of unchanged cycle readings it attempts one snapshot, then waits for new activity. Capturing a context briefly suspends the worker and can change timing. Use the same selection in both comparison runs.
+
+Verify the selector in the handoff selection line in `play.log`. In the Rust report open a slow frame and follow a worker link to its timeline. A `quiet` row contains the observed thread ID, module index and relative offset packed into the high and low 32 bits, and first runtime caller. `quietstack` carries the same ID, the next two caller offsets packed together and the final offset. The row writer is the sampler. Missing offsets are zero. A missing snapshot is inconclusive. These rows are excluded from CPU-work totals. A flat counter alone cannot distinguish a wait from an idle or unscheduled thread. Check overlapping wait and signal records before attributing a stall.
