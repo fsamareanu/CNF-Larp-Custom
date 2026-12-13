@@ -5,11 +5,11 @@ param([Parameter(Mandatory)][string]$Source, [switch]$FreshObjectUploads, [switc
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $base = '17ed4c1d53f6e6154d10b5fa9620f57eafe24336'
-$expected = '96fb58365ca241cdaf5880031bf2cdfd653bde64'
+$expected = '498c160fbcaa2bd4a5fad32f01e570f8b1303f79'
 if ((git -C $Source write-tree) -cne $base) { throw 'Unexpected source index' }
 git -C $Source diff --quiet
 $files = @(Get-ChildItem "$PSScriptRoot/../patches/recorder" -File -Filter '*.patch' | Sort-Object Name)
-if ($files.Count -ne 23) { throw 'Incomplete recorder stack' }
+if ($files.Count -ne 24) { throw 'Incomplete recorder stack' }
 foreach ($file in $files) {
     git -C $Source apply --index --whitespace=nowarn $file.FullName
     Write-Host "Applied $($file.Name)"
@@ -18,20 +18,20 @@ if ((git -C $Source write-tree) -cne $expected) { throw 'Recorder tree mismatch'
 if ($RayTracingTables) { $FirstSweepUploads = $true }
 if ($FreshObjectUploads -or $FirstSweepUploads) {
     git -C $Source apply --index "$PSScriptRoot/../patches/experiments/fresh-object-uploads.patch"
-    $expected = 'f6672c6e2ed017bc01f10e2eb4b23049beb6e4f2'
+    $expected = 'ed075b42a25dc606d68f4ec4b988ce2e67704e53'
     if ((git -C $Source write-tree) -cne $expected) { throw 'Fresh upload tree mismatch' }
 }
 if ($FirstSweepUploads) {
     git -C $Source apply --index "$PSScriptRoot/../patches/experiments/first-sweep-uploads.patch"
-    $expected = '7c5b94da66452d7d92e62b15fce0852b9f0b07af'
+    $expected = '8409c81c603b623f3e5b7afdcf7f17911d7c3cae'
     if ((git -C $Source write-tree) -cne $expected) { throw 'First sweep upload tree mismatch' }
 }
 if ($RayTracingTables) {
     git -C $Source apply --index "$PSScriptRoot/../patches/experiments/compat-pr-768/live.patch"
-    $expected = '78d1bc9679e3f1e9082fa317b2f319c6f1de7ce6'
+    $expected = '548a00bd0b95ecaad7c22d260beb0190b4aa08b2'
     if ((git -C $Source write-tree) -cne $expected) { throw 'Live table tree mismatch' }
     git -C $Source apply --index "$PSScriptRoot/../patches/experiments/compat-pr-6124/live.patch"
-    $expected = '3b999a8cbc45654e468fc8abc607326bbab72671'
+    $expected = '90c57c3eb3131d9d8608a206b79d9e81961d110b'
     if ((git -C $Source write-tree) -cne $expected) { throw 'Shared buffer tree mismatch' }
 }
 git -C $Source diff --quiet

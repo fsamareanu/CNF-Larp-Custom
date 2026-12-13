@@ -66,6 +66,7 @@ fn known(k: &str) -> &'static str {
         "submitlock" => "submitlock",
         "bind" => "bind",
         "bindpeak" => "bindpeak",
+        "mirrorpeak" => "mirrorpeak",
         "bindprobe" => "bindprobe",
         "dispatchprobe" => "dispatchprobe",
         "storage" => "storage",
@@ -87,6 +88,40 @@ fn known(k: &str) -> &'static str {
         _ => "other",
     }
 }
+fn mirror_text(e: Event) -> String {
+    let section = match e.b >> 32 {
+        0 => "Enter, lock stripe and read record",
+        1 => "Check held or unchanged slot",
+        2 => "Inspect previous slot before clearing",
+        3 => "Write null descriptor and retire old reference",
+        4 => "Remove buffer tracking",
+        5 => "Forget texture registry entry and return",
+        6 => "Clear stale buffer tracking and return",
+        7 => "Check texture registry and holds",
+        8 => "Update buffer tracking",
+        9 => "Prepare deferred view",
+        10 => "Create or resolve view",
+        11 => "Publish descriptor metadata",
+        12 => "Retain or retire resource and return",
+        _ => "Unrecognized mirror section",
+    };
+    format!(
+        "Descriptor pass {} · slot {} · {section} · {:.3} ms",
+        e.a, e.b as u32, e.c as f64 / 1_000_000.0
+    )
+}
+
+#[test]
+fn mirror_peak_preserves_slot_and_section() {
+    let e = parse("3000,21,32,0,mirrorpeak,37615,12884901895,29934000").unwrap();
+    assert_eq!(e.kind, "mirrorpeak");
+    assert_eq!(
+        mirror_text(e),
+        "Descriptor pass 37615 · slot 7 · Write null descriptor and retire old reference · 29.934 ms"
+    );
+    assert!(mirror_text(Event { b: u64::MAX, ..e }).contains("Unrecognized"));
+}
+
 fn parse(s: &str) -> Result<Event> {
     let mut it = s.split(',');
     let mut field = || it.next().ok_or("missing CSV field");
@@ -117,6 +152,7 @@ fn parse(s: &str) -> Result<Event> {
 #[derive(Default)]
 struct Frame {
     targets: recorder_evidence::Targets,
+    mirrors: Vec<Event>,
     binds: recorder_binds::Binds,
     drain: Option<Event>,
     audit: recorder_wakes::Audit,
@@ -304,6 +340,7 @@ fn measure(prev: Event, ret: Event, events: &[Event]) -> Frame {
             "execute" => f.lists += e.a,
             "finished" => f.jobs.push(e),
             "bind" => f.binds.add(e),
+            "mirrorpeak" => f.mirrors.push(e),
             "bindpeak" => f.binds.peak(e),
             "bindprobe" | "dispatchprobe" => f.binds.probes.push(e),
             "drain" if e.tid == f.tid && f.drain.is_none_or(|d| e.a > d.a) => f.drain = Some(e),
@@ -1114,6 +1151,12 @@ fn render(
         .and_then(|id| rows.iter().find(|f| f.id == id))
         .unwrap_or(worst);
     let handoff = |out: &mut BufWriter<File>, f: &Frame| {
+        if !f.mirrors.is_empty() {
+            writeln!(out, "<h3>Slow descriptor mirrors</h3><p>Reported after unlocking. Wall time includes scheduling and overlaps the pass.</p>")?;
+            for &e in &f.mirrors {
+                writeln!(out, "<p>Thread {} · {}</p>", f.object("thread", e.tid), mirror_text(e))?;
+            }
+        }
         recorder_binds::show(out, f)?;
         ledger.show(out, f)?;
         recorder_wakes::show(

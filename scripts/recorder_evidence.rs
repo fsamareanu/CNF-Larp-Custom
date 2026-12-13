@@ -81,6 +81,7 @@ fn describe(f: &Frame, e: Event) -> String {
     let (a, b, c) = (e.a, e.b, e.c);
     let link = |k, n| f.object(k, n);
     match e.kind {
+        "mirrorpeak" => super::mirror_text(e),
         "bindpeak" => super::recorder_binds::explain(f, e),
         "bindprobe" | "dispatchprobe" => super::recorder_binds::probe_text(f, e),
         "bind" => {
