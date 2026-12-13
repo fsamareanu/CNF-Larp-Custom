@@ -30,6 +30,7 @@ impl Frame {
         self.targets.0.borrow_mut().insert((kind, id));
         let label = match kind {
             "list" => format!("{id:x}"),
+            "pipeline" => format!("0x{id:X}"),
             "stage" => PHASES
                 .split_whitespace()
                 .nth(id as usize)
@@ -80,18 +81,23 @@ fn describe(f: &Frame, e: Event) -> String {
     let (a, b, c) = (e.a, e.b, e.c);
     let link = |k, n| f.object(k, n);
     match e.kind {
+        "bindpeak" => super::recorder_binds::explain(f, e),
         "bind" => {
             let action = if b == 1 { "Compute" } else { "Graphics" };
             let split = match c {
                 1 => "pipeline unchanged".into(),
                 n if n >= 2 && n - 2 <= a => format!(
-                    "SetPipelineState {:.3} ms · other work or scheduling {:.3} ms",
+                    "SetPipelineState {:.3} ms · outside this call {:.3} ms",
                     ms(n - 2),
                     ms(a - (n - 2))
                 ),
                 _ => "pipeline call timing unavailable".into(),
             };
-            format!("{action} bind · <strong>{:.3} ms</strong> · {split}", ms(a))
+            format!(
+                "{action} bind · <strong>{:.3} ms</strong> · {split}<br>Longest section · {}",
+                ms(a),
+                super::recorder_binds::label(f, e)
+            )
         }
         "wait" => format!(
             "Waited {:.3} ms on handle {} · result 0x{c:x}",
@@ -189,6 +195,9 @@ fn page(
     let mut index = std::collections::BTreeMap::<Key, Vec<usize>>::new();
     for (i, &e) in events.iter().enumerate() {
         index.entry((e.kind, e.tid)).or_default().push(i);
+        if e.kind == "bindpeak" {
+            index.entry(("pipeline", e.c)).or_default().push(i);
+        }
         if e.kind == "phase" {
             index.entry(("stage", e.b)).or_default().push(i);
         }
@@ -218,6 +227,7 @@ fn page(
         let ids = index.get(&key).map(Vec::as_slice).unwrap_or_default();
         let label = match kind {
             "thread" => format!("Thread {id}"),
+            "pipeline" => format!("Pipeline 0x{id:X} · longest sections of slow binds"),
             "list" => format!("Command list 0x{id:X}"),
             "site" => format!("Call site 0x{id:X}"),
             "ticket" => format!("Submission ticket {id}"),
@@ -282,6 +292,7 @@ fn page(
                     ms(e.at - f.lo),
                     row
                 )?;
+
                 let reset = rows()
                     .filter(|r| r.at <= begin && matches!(r.kind, "reset" | "closed"))
                     .last();

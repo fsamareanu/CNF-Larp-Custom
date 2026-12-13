@@ -17,7 +17,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const HEADER: &str = "us,frame,tid,cycles,kind,a,b,c";
 const SLOW: u64 = 35_000;
 const PHASES: &str = "Lock Plan Blocked Sweep Begin AskOnce Steps Preludes Flush Snapshots PiecesSend TextureSend SmallSend CardBefore Execute After Sync Queue Join Most Land Release Present Signal Wait FrameWait TexMips TexDrain TexDue TexLinger SmallTake SmallTiles SmallCopies SmallPaint SmallScatter SmallRest TakeOwned TakeHeap MipsTrim MipsRemake";
-const GROUPS: &str = "cpu scheduler locks submission gpu recording memory descriptors shaders storage presentation wakes pipelinebind listlinks";
+const GROUPS: &str = "cpu scheduler locks submission gpu recording memory descriptors shaders storage presentation wakes pipelinebind listlinks bindphases";
 fn ms(us: u64) -> f64 {
     us as f64 / 1000.0
 }
@@ -65,6 +65,7 @@ fn known(k: &str) -> &'static str {
         "publish" => "publish",
         "submitlock" => "submitlock",
         "bind" => "bind",
+        "bindpeak" => "bindpeak",
         "storage" => "storage",
         "read" => "read",
         "unpack" => "unpack",
@@ -301,6 +302,7 @@ fn measure(prev: Event, ret: Event, events: &[Event]) -> Frame {
             "execute" => f.lists += e.a,
             "finished" => f.jobs.push(e),
             "bind" => f.binds.add(e),
+            "bindpeak" => f.binds.peak(e),
             "drain" if e.tid == f.tid && f.drain.is_none_or(|d| e.a > d.a) => f.drain = Some(e),
             "phase" => {
                 let key = PHASES
