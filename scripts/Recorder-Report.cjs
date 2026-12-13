@@ -9,7 +9,7 @@ const phases = ("Lock Plan Blocked Sweep Begin AskOnce Steps Preludes Flush Snap
   "SmallSend CardBefore Execute After Sync Queue Join Most Land Release Present Signal Wait FrameWait " +
   "TexMips TexDrain TexDue TexLinger SmallTake SmallTiles SmallCopies SmallPaint SmallScatter SmallRest " +
   "TakeOwned TakeHeap MipsTrim MipsRemake").split(" ");
-const timed = new Set("call wait sleep drain relay submitlock cap reflex dxgi bind closed compile blob".split(" "));
+const timed = new Set("call wait sleep drain relay submitlock cap reflex bind closed compile blob".split(" "));
 function coverage(spans, lo, hi) {
   const sums = {};
   let cursor = lo;
@@ -40,6 +40,11 @@ function frame(prev, ret, events) {
   for(const e of events) {
     const {us,kind,tid,a,b,c}=e;
     if (tid===ret.tid && prev.tid===tid) {
+      // The dxgi event precedes Present. Its payload is the preceding pacing time.
+      if(kind==="dxgi") {
+        spans.push({kind:"dxgi",start:us,end:hi});
+        spans.push({kind:"pacing",start:us-a,end:us});
+      }
       if(kind==="present") firstPresent??=us;
       if(timed.has(kind)) spans.push({kind,start:us-a,end:us});
       if(kind==="wait") wakes.push({handle:b,waitUs:a,signal:e.signal});
@@ -192,6 +197,8 @@ if(process.argv[2]==="test"){
     {call:4,wait:4,unknown:1});
   const rows=[20,48,46,22].map((n,i)=>({us:n*1000,lo:i*1e5,hi:i*1e5+n*1000,
     frame:i,lists:1,draws:2,dispatches:0,titleUs:{unknown:n*1000}}));
+  const timedFrame=frame({us:1,tid:5},{us:100,tid:5},[{us:80,tid:5,kind:"dxgi",a:2}]);
+  assert.deepEqual(timedFrame.titleUs,{unknown:77,pacing:2,dxgi:20});
   const r=report(rows);
   assert.equal(r.slow,2);
   assert.equal(r.pairs.length,1);
