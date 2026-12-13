@@ -123,3 +123,31 @@ LARP_WAIT_PROFILE=1
 The recorder captures the first 15 seconds after DLSS initialization and exports once after about 16 seconds. Allow the export to finish. Existing files are never overwritten. Run `node scripts/Analyze-Handoff.cjs D:\captures\run01` to verify the capture and write handoff-frames.json. Keep outputs private.
 
 The analyzer checks the 3–14.5 second interval and prints the longest frame ending at 8.25–8.50 seconds for the recurring early hitch. Inspect the JSON for other frames. Times are microseconds. Thread cycles indicate work, not elapsed time. Overlapping waits and calls are counted once. Unexplained time may include uninstrumented work or descheduling. Recording spans inferred from same-thread resets and closes and fence correlations are clues, not proof of causality. This is a diagnostic sample, separate from performance scoring.
+
+### Correlating sampled work and allocation bursts
+
+Use the optional recorder above. For CPU samples, add the following overrides only to the isolated profile. Choose a new directory and create the empty start file when the first DLSS initialization appears in the log. Omit these four overrides for allocation timing without CPU sampling.
+
+```text
+LARP_CPU_SAMPLE=500
+LARP_CPU_SAMPLE_SECONDS=16
+LARP_CPU_SAMPLE_START=D:\captures\run01\cpu-clock.start
+LARP_CPU_SAMPLE_OUT=D:\captures\run01\cpu-clock.txt
+```
+
+Run the following in order from the repository root. Use a new output directory for each run. Keep profiles, derived workloads and measurements private.
+
+```powershell
+$dir = 'D:\captures\run01'
+node scripts/Analyze-Handoff.cjs $dir
+node scripts/Join-Worker.cjs $dir
+node scripts/Make-MipCase.cjs $dir
+rustc --edition 2024 -O scripts/replay_mips.rs -o "$dir/replay_mips.exe"
+foreach ($budget in 0,96,96,0) {
+    & "$dir/replay_mips.exe" "$dir/mip-workload.dat" $budget
+}
+```
+
+Join-Worker identifies the most frequent recording thread resetting a list within 500 microseconds of first submission. It requires over 80% coverage and skips ambiguous intervals. Inspect worker-spans.json for sample locations. A sample is timestamped after the sampled thread resumes. Treat this as approximate correlation. The mip events record request size, allocation duration, lock acquisition time and final retirement under a local sequence ID.
+
+Make-MipCase targets the largest cumulative allocation time in a worker span starting 8.0–8.9 seconds after DLSS. It keeps five seconds on both sides plus allocations still live at the start. The CPU replay preserves allocation order and lifetimes without delays. The nonzero budget models ideal foreknowledge of the burst and pre-touches ready buffers. It does not model storage writes, GPU work, concurrent refill or game frame time. Compare against zero budget and charge preparation separately. Columns are budget MiB, stock bytes, preparation microseconds, requests, hits, target allocation nanoseconds and worst request nanoseconds. The replay rejects over 1 GiB in live allocations or over 128 MiB in ready stock.
