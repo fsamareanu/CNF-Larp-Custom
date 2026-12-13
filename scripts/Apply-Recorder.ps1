@@ -5,11 +5,11 @@ param([Parameter(Mandatory)][string]$Source)
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $base = '17ed4c1d53f6e6154d10b5fa9620f57eafe24336'
-$expected = 'c6466e8e5455b08990f427ad7ec89ae25915bafd'
+$expected = '082c650c09febfbeeeaaa6467696e8fe16ff793c'
 if ((git -C $Source write-tree) -cne $base) { throw 'Unexpected source index' }
 git -C $Source diff --quiet
 $files = @(Get-ChildItem "$PSScriptRoot/../patches/recorder" -File -Filter '*.patch' | Sort-Object Name)
-if ($files.Count -ne 19) { throw 'Incomplete recorder stack' }
+if ($files.Count -ne 20) { throw 'Incomplete recorder stack' }
 foreach ($file in $files) {
     git -C $Source apply --index --whitespace=nowarn $file.FullName
     Write-Host "Applied $($file.Name)"

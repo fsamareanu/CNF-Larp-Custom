@@ -1,0 +1,257 @@
+diff --git a/crates/larp-gpu/src/handoff.rs b/crates/larp-gpu/src/handoff.rs
+index 49af213b610974a1d58588621ecc88ca6d24f92b..fd25ba6721b99161a4c0c20f77bf52652b75c718 100644
+--- a/crates/larp-gpu/src/handoff.rs
++++ b/crates/larp-gpu/src/handoff.rs
+@@ -7,7 +7,7 @@ use std::sync::{
+     mpsc::{Receiver, SyncSender, sync_channel},
+ };
+ use std::time::{Duration, Instant};
+-const GROUPS: [&str; 11] = [
++const GROUPS: [&str; 12] = [
+     "cpu",
+     "scheduler",
+     "locks",
+@@ -19,6 +19,7 @@ const GROUPS: [&str; 11] = [
+     "shaders",
+     "storage",
+     "presentation",
++    "wakes",
+ ];
+ const ALL: usize = (1 << GROUPS.len()) - 1;
+ fn parse(s: &str) -> Result<usize, &str> {
+@@ -63,7 +64,9 @@ fn mask() -> usize {
+ fn selected(kind: &str, bits: usize) -> bool {
+     let group = match kind {
+         "sample" | "stack" => 0,
+-        "ask" | "set" | "wait" | "sleep" | "thread" => 1,
++        "ask" | "set" | "wait" => return bits & ((1 << 1) | (1 << 11)) != 0,
++        "sleep" | "thread" => 1,
++        "site" | "eventset" | "semaphore" | "mutex" => 11,
+         "miplock" | "submitlock" | "heaplock" | "mipsowner" => 2,
+         "queued" | "drain" | "finished" | "batch" | "phase" | "execute" => 3,
+         "signal" | "reach" | "relay" | "gpu" => 4,
+@@ -80,7 +83,7 @@ fn selected(kind: &str, bits: usize) -> bool {
+     bits & (1 << group) != 0
+ }
+ 
+-pub(crate) fn requested(kind: &str) -> bool {
++pub fn requested(kind: &str) -> bool {
+     selected(kind, mask())
+ }
+ pub fn recording(kind: &str) -> bool {
+@@ -355,7 +358,21 @@ pub fn mark(kind: &'static str, a: u64, b: u64, c: u64) {
+     if !requested(kind) {
+         return;
+     }
+-    let Some(elapsed) = in_window(*start, Instant::now()) else {
++    record_at(*start, Instant::now(), kind, a, b, c);
++}
++
++/// Timestamp a successful signal at entry, since its waiter can return
++/// before the signaling thread next runs. Cycles are sampled at emission.
++pub fn mark_at(at: Instant, kind: &'static str, a: u64, b: u64, c: u64) {
++    if let Some(&start) = START.get()
++        && requested(kind)
++    {
++        record_at(start, at, kind, a, b, c);
++    }
++}
++
++fn record_at(start: Instant, at: Instant, kind: &'static str, a: u64, b: u64, c: u64) {
++    let Some(elapsed) = in_window(start, at) else {
+         return;
+     };
+     let Some(bank) = BANK.get() else { return };
+@@ -400,13 +417,22 @@ mod tests {
+         assert_eq!(parse(""), Ok(ALL));
+         assert_eq!(parse("ALL"), Ok(ALL));
+         assert_eq!(parse("none"), Ok(0));
++        let wakes = parse("wakes").unwrap();
++        let scheduler = parse("scheduler").unwrap();
++        for kind in ["wait", "ask", "set"] {
++            assert!(selected(kind, wakes) && selected(kind, scheduler));
++        }
++        for kind in ["site", "eventset", "semaphore", "mutex"] {
++            assert!(selected(kind, wakes) && selected(kind, ALL));
++            assert!(!selected(kind, scheduler) && !selected(kind, 0));
++        }
+         assert!(parse("cpu,unknown").is_err());
+         let bits = parse(" GPU, submission,gpu ").unwrap();
+         assert!(selected("phase", bits) && selected("signal", bits) && selected("returned", bits));
+         assert!(!selected("sample", bits) && !selected("wait", bits));
+         for (i, k) in [
+-            "sample", "wait", "miplock", "phase", "relay", "closed", "ready", "pick", "pso",
+-            "read", "dxgi",
++            "sample", "sleep", "miplock", "phase", "relay", "closed", "ready", "pick", "pso",
++            "read", "dxgi", "site",
+         ]
+         .iter()
+         .enumerate()
+diff --git a/crates/larp-gpu/src/waitprof.rs b/crates/larp-gpu/src/waitprof.rs
+index e531d25ab802128e6ad334ffb25690318b59b54e..319d982fe0d7ca9259f2808a3d9e05074be94bda 100644
+--- a/crates/larp-gpu/src/waitprof.rs
++++ b/crates/larp-gpu/src/waitprof.rs
+@@ -237,17 +237,31 @@ pub(crate) fn polled(caller: usize) {
+ 
+ /// The title waits on `handle` from `place` (an offset in its image), and
+ /// `wait` makes the wait.
+-pub fn title_wait(place: usize, handle: usize, wait: impl FnOnce() -> u32) -> u32 {
++pub fn title_wait(
++    place: usize,
++    handle: usize,
++    timeout_ms: u32,
++    alertable: bool,
++    wait: impl FnOnce() -> u32,
++) -> u32 {
+     if !on() {
+         return wait();
+     }
+     let began = now();
+     let result = wait();
+-    let ns = now() - began;
+-    if ns >= 100_000 {
+-        crate::handoff::mark("wait", ns / 1000, handle as u64, u64::from(result));
++    // Preserve the host error across profiling, including WAIT_FAILED.
++    // SAFETY: these functions access only the current thread's error slot.
++    let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
++    let end = Instant::now();
++    let ns = ns_at(end) - began;
++    if ns >= 100_000 && crate::handoff::recording("wait") {
++        let flags = u64::from(timeout_ms) | (u64::from(alertable) << 32);
++        crate::handoff::mark_at(end, "wait", ns / 1000, handle as u64, u64::from(result));
++        crate::handoff::mark_at(end, "site", place as u64, handle as u64, flags);
+     }
+     note_wait(place, handle, ns);
++    // SAFETY: restore this thread's saved host error.
++    unsafe { windows_sys::Win32::Foundation::SetLastError(error) };
+     result
+ }
+ 
+diff --git a/crates/larp-hle/src/modules/waits.rs b/crates/larp-hle/src/modules/waits.rs
+index 767768c4bfeb44fd255147ae6e3ba32ffd88faa3..1320385fa081085202bd535e8bb5fabf852a0f36 100644
+--- a/crates/larp-hle/src/modules/waits.rs
++++ b/crates/larp-hle/src/modules/waits.rs
+@@ -163,7 +163,7 @@ extern "system" fn WaitForSingleObject(_handle: HANDLE, _timeout_ms: u32) -> u32
+ 
+ /// [`WaitForSingleObject`] called from `caller`.
+ extern "system" fn wait_from(handle: HANDLE, timeout_ms: u32, caller: usize) -> u32 {
+-    larp_gpu::waitprof::title_wait(place_of(caller), handle as usize, || {
++    larp_gpu::waitprof::title_wait(place_of(caller), handle as usize, timeout_ms, false, || {
+         wait_with_spin(timeout_ms, wait_spin_us(), |timeout| unsafe {
+             host_wait_for_single_object(handle, timeout)
+         })
+@@ -178,13 +178,69 @@ extern "system" fn WaitForSingleObjectEx(_handle: HANDLE, _timeout_ms: u32, _ale
+ 
+ /// [`WaitForSingleObjectEx`] called from `caller`.
+ extern "system" fn wait_ex_from(handle: HANDLE, timeout_ms: u32, alertable: i32, caller: usize) -> u32 {
+-    larp_gpu::waitprof::title_wait(place_of(caller), handle as usize, || {
++    larp_gpu::waitprof::title_wait(place_of(caller), handle as usize, timeout_ms, alertable != 0, || {
+         wait_ex_with_spin(timeout_ms, wait_spin_us(), alertable, |timeout, alertable| unsafe {
+             host_wait_for_single_object_ex(handle, timeout, alertable)
+         })
+     })
+ }
+ 
++// Follow the wait hooks' Windows x64 ABI. Pass the saved return address
++// in the next unused argument register, preserving the original arguments.
++#[unsafe(naked)]
++extern "system" fn SetEvent(_handle: HANDLE) -> i32 {
++    core::arch::naked_asm!("mov rdx, [rsp]", "jmp {from}", from = sym set_from)
++}
++
++#[unsafe(naked)]
++extern "system" fn ReleaseMutex(_handle: HANDLE) -> i32 {
++    core::arch::naked_asm!("mov rdx, [rsp]", "jmp {from}", from = sym mutex_from)
++}
++
++#[unsafe(naked)]
++extern "system" fn ReleaseSemaphore(_handle: HANDLE, _count: i32, _prev: *mut i32) -> i32 {
++    core::arch::naked_asm!("mov r9, [rsp]", "jmp {from}", from = sym semaphore_from)
++}
++
++fn signal(kind: &'static str, handle: HANDLE, caller: usize, call: impl FnOnce() -> i32) -> i32 {
++    if !larp_gpu::handoff::recording(kind) {
++        return call();
++    }
++    let at = Instant::now();
++    let result = call();
++    if result != 0 {
++        // SAFETY: preserve the successful call's thread-local last error.
++        let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
++        let us = at.elapsed().as_micros() as u64;
++        larp_gpu::handoff::mark_at(at, kind, handle as u64, place_of(caller) as u64, us);
++        // SAFETY: restore only the current thread's error slot.
++        unsafe { windows_sys::Win32::Foundation::SetLastError(error) };
++    }
++    result
++}
++
++extern "system" fn set_from(handle: HANDLE, caller: usize) -> i32 {
++    // SAFETY: forward the original handle unchanged. Windows validates it.
++    signal("eventset", handle, caller, || unsafe {
++        windows_sys::Win32::System::Threading::SetEvent(handle)
++    })
++}
++
++extern "system" fn mutex_from(handle: HANDLE, caller: usize) -> i32 {
++    // SAFETY: ownership and handle checks remain with Windows.
++    signal("mutex", handle, caller, || unsafe {
++        windows_sys::Win32::System::Threading::ReleaseMutex(handle)
++    })
++}
++
++extern "system" fn semaphore_from(handle: HANDLE, count: i32, prev: *mut i32, caller: usize) -> i32 {
++    // SAFETY: synchronously forward the caller's optional output pointer
++    // exactly once. Neither the recorder nor the wrapper dereferences it.
++    signal("semaphore", handle, caller, || unsafe {
++        windows_sys::Win32::System::Threading::ReleaseSemaphore(handle, count, prev)
++    })
++}
++
+ pub(crate) fn module() -> HleModule {
+     let mut exports = vec![hle_export!(Sleep)];
+     // Do not install wait hooks at all unless explicitly enabled. The default
+@@ -194,6 +250,12 @@ pub(crate) fn module() -> HleModule {
+         exports.push(hle_export!(WaitForSingleObjectEx));
+     }
+ 
++    if larp_gpu::handoff::requested("site") {
++        exports.push(hle_export!(SetEvent));
++        exports.push(hle_export!(ReleaseSemaphore));
++        exports.push(hle_export!(ReleaseMutex));
++    }
++
+     HleModule {
+         name: "waits",
+         dlls: &["kernel32.dll", "kernelbase.dll", "api-ms-win-core-synch-*"],
+@@ -209,6 +271,30 @@ mod tests {
+         CreateEventW, CreateMutexW, ReleaseMutex, SetEvent,
+     };
+ 
++    #[test]
++    fn signal_hooks_forward_handles_and_outputs() {
++        use windows_sys::Win32::System::Threading::CreateSemaphoreW;
++        // SAFETY: unnamed test objects with valid outputs and no other users.
++        unsafe {
++            let event = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
++            let sem = CreateSemaphoreW(std::ptr::null(), 0, 2, std::ptr::null());
++            let mutex = CreateMutexW(std::ptr::null(), 1, std::ptr::null());
++            assert!(!event.is_null() && !sem.is_null() && !mutex.is_null());
++            assert_ne!(super::SetEvent(event), 0);
++            assert_eq!(host_wait_for_single_object(event, 0), WAIT_OBJECT_0);
++            assert_eq!(host_wait_for_single_object(event, 0), WAIT_TIMEOUT);
++            let mut old = -1;
++            assert_ne!(super::ReleaseSemaphore(sem, 2, &mut old), 0);
++            assert_eq!(old, 0);
++            assert_eq!(super::ReleaseSemaphore(sem, 1, std::ptr::null_mut()), 0);
++            assert_ne!(super::ReleaseMutex(mutex), 0);
++            assert_eq!(super::ReleaseMutex(mutex), 0);
++            for h in [event, sem, mutex] {
++                assert_ne!(CloseHandle(h), 0);
++            }
++        }
++    }
++
+     #[test]
+     fn spin_setting_is_off_by_default_and_bounded() {
+         assert_eq!(parse_wait_spin_us(None), 0);

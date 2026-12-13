@@ -1,0 +1,73 @@
+# Flight recorder manual
+
+Use a private [recorder build](../README.md#optional-flight-recorder) with matching replacement shaders. Keep your regular installation separate. All paths below start at the private package root, the folder that contains `options.ini` and the `bin` directory.
+
+## Capture a slow frame
+
+1. Create or edit **`user.env` beside `options.ini`**. Use one literal assignment per line. Replace any previous assignments for these names. Keep comments on separate lines. Leave the shipped launcher unchanged.
+2. For a 140-second route with a little extra coverage, use the following settings.
+
+```text
+LARP_HANDOFF_CAPTURE=./captures/handoff.csv
+LARP_HANDOFF_SECONDS=146
+LARP_RECORDER_FEATURES=wakes,submission,memory,presentation
+```
+
+3. Launch the private Series X package as usual. The clock starts at the first DLSS initialization. Allow at least another second after collection ends for export. Close normally and check `logs/play.log` for `handoff recorder selection` and `Recorder capture folder:`.
+4. Each launch creates a unique `captures/run-<epoch-ms>-<pid>-<counter>/` directory. Keep the CSV, any CPU profile and matching log private. Check the final CSV row for `complete`, the event count, dropped count and selected group mask. Reject incomplete captures and captures with drops.
+5. From the package root, run the Rust tool. It uses the logged directory by default. The second example selects a specific archived frame. Replace the example directory and number.
+
+```bat
+bin\recorder\recorder-inspect.exe --skip-ms 3000 --end-ms 140000
+bin\recorder\recorder-inspect.exe captures\run-123456789-1234-000\handoff.csv --frame 19243
+```
+
+Open the printed analysis directory’s `index.html` in Microsoft Edge. Use `frames.csv` for every measured interval and `spikes.csv` for outliers. Report times are relative to capture start. Set `--skip-ms 0` to include entry where two Present returns are available. Keep the initial hitch separate from recurring gameplay frames.
+
+## Select metrics
+
+Without a nonempty `LARP_HANDOFF_CAPTURE` the recorder stays off. The default duration is 15 seconds, bounded to 1–600 seconds. Optional `LARP_HANDOFF_DELAY_MS` delays the start by 0–3,600,000 ms. It defaults to zero.
+
+Use one `LARP_RECORDER_FEATURES` line. A missing or blank value selects `all`. Use `none` alone to disable recording, or remove the capture path. Independent profilers may still run. An invalid name or empty comma-separated element disables recording and logs a warning. Every enabled selection includes Present and return anchors.
+
+| Name | What it records |
+| --- | --- |
+| `wakes` | Single-object waits of at least 100 µs, wait caller and result, fence notifications and successful imported event, semaphore and mutex signals |
+| `scheduler` | Waits, sleeps, fence requests and sets, plus thread work counters with CPU sampling. Add `wakes` for caller and signal details. |
+| `cpu` | Sampled thread and stack offsets. Sampling can perturb timing. |
+| `submission` | Queue tickets, drains, list counts and exclusive worker stage times in ns |
+| `memory` | Mip allocations, reserve hits, retirements and memory pressure |
+| `locks` | Submission, mip and descriptor lock timing |
+| `presentation` | Presentation entry, pacing, Reflex, cap waits and DXGI markers |
+| `gpu` | GPU timeline and fence relay activity |
+| `recording` | Command recording, binding and command counts |
+| `descriptors` | Selection, resolution, heap and publication work |
+| `shaders` | Pipeline identifiers, blob use and creation time |
+| `storage` | Queue, read, unpack and landing times |
+
+## Read the longest handle wait
+
+If the worst interval has one matching imported signal and a wait site, the report groups intervals up to and over 35 ms. The numerator counts frames whose longest wait has the same caller, signal type, signal caller and signaling thread. The denominator includes every frame in that group. The median covers only those matching waits, in milliseconds. Compare within one capture because thread IDs can change across launches.
+
+Signal-heavy runs can produce millions of rows. Allow space for the CSV and check drops before comparing. Use `scheduler` without `wakes` when only aggregate wait timing is needed.
+
+The report measures intervals between Present returns. Select the frame and inspect the title thread’s wait, drain and DXGI times in ms. Worker activity can overlap those spans. Adding worker times to frame time double-counts work.
+
+- A successful wait has result `0x0`. A single matching signal is a candidate. Check its thread, caller and last observed completion. That completion may be unrelated.
+- Multiple matches are ambiguous. No match means the wake source is unknown. An earlier signal, a reused handle, another API or a native call outside the observed title imports can prevent reliable attribution.
+- `0x102` indicates timeout, `0xC0` an alertable I/O completion and `0xFFFFFFFF` failure. The report skips signal attribution for nonzero results. Older captures may lack caller and signal details.
+- Compare the same time window with collection off. Sampling and event collection can alter scheduling. Never infer a performance gain from one recorded frame.
+
+### Raw wake rows
+
+CSV timestamps are microseconds from capture start. Sort by timestamp because threads export in batches. The cycle column is sampled at emission. Use timestamps for duration.
+
+| Kind | a | b | c |
+| --- | --- | --- | --- |
+| `wait` | Elapsed µs | Handle | Windows wait result |
+| `site` | Caller offset | Handle | Low 32 bits hold timeout in ms, with 4294967295 for infinite. Bit 32 indicates alertable. |
+| `eventset`, `semaphore`, `mutex` | Handle | Caller offset | Successful call duration in µs |
+| `ask` | Fence event handle | Requested value | Current value |
+| `set` | Fence event handle | Relay delay in µs when available | Reserved |
+
+Pair `site` with `wait` by timestamp, thread and handle. Signal rows use call entry time and are emitted after success. The report checks same-handle candidates within the observed wait and frame. It cannot establish the Windows scheduler’s exact wake dependency.

@@ -103,6 +103,8 @@ See [upstream credits](https://github.com/RicerBoy/DropItLikeItsHot/blob/v1.4/CR
 and the license notices preserved by the build.
 ## Optional flight recorder
 
+See the [recorder manual](docs/Recorder.md) for setup, event fields, examples and how to interpret the longest wait. For wait attribution, put `LARP_RECORDER_FEATURES=wakes,submission,memory,presentation` in the private package’s `user.env` beside `options.ini` with the capture path and duration below.
+
 The standard build excludes these diagnostic patches. From the repository root in PowerShell 7.4 or later, choose a fresh output directory.
 
 ```powershell
@@ -133,12 +135,17 @@ LARP_RECORDER_FEATURES=submission,locks,descriptors
 LARP_RECORDER_FEATURES=cpu,scheduler,gpu,presentation
 ```
 
-Names are case insensitive. Spaces and duplicates are allowed. Use all or none alone. An unknown group or empty list element disables the recorder with a warning. Present and return markers remain for every nonempty selection. Independent profiling switches can still enable their own logs. CPU samples require the cpu group with a capture path. The scheduler group adds per-sample work counters when combined with cpu.
+```text
+LARP_RECORDER_FEATURES=wakes,submission,memory,presentation
+```
+
+Names are case insensitive. Spaces and duplicates are allowed. Use all or none alone. An unknown group or empty list element disables the recorder with a warning. Present and return markers remain for every nonempty selection. Independent profiling switches can still enable their own logs. CPU samples require the cpu group with a capture path. The scheduler group adds per-sample work counters when combined with cpu. The wakes group timestamps successful signals at call entry and records their duration and caller. The HTML report uses handle and time overlap within the frame to identify candidates. A handle match cannot establish causality. Native calls outside the imported functions and signals before the frame may be absent.
 
 | Group | Observations |
 | --- | --- |
 | cpu | Sampled thread ID, module offset and up to four caller offsets. Default 250 Hz. |
 | scheduler | Observed waits of at least 100 µs, fence event requests, sets, sleeps and sampled thread work |
+| wakes | Single-object waits of at least 100 µs, caller offsets, timeout, alertability, result, fence requests and sets, and successful title imports of SetEvent, ReleaseSemaphore and ReleaseMutex. Included in all. Works without scheduler. |
 | locks | Submission acquisition, mip ownership spans of at least 10 µs and descriptor pass wait and hold times |
 | submission | Queue tickets, drains, batch size, list count, residence and exclusive worker stage totals in ns |
 | gpu | Title fence values, relay waits and raw GPU tick ranges on landed lists via card timing |
@@ -152,6 +159,8 @@ Names are case insensitive. Spaces and duplicates are allowed. Use all or none a
 Use LARP_HANDOFF_DELAY_MS for an optional delay up to 3,600,000 ms after the first DLSS initialization. LARP_HANDOFF_SECONDS accepts 1–600 seconds and defaults to 15. The CSV clock starts at the requested window. For a full route use 146 seconds with no delay. The experimental LARP_MIP_READ_RESERVE remains off by default.
 
 ### Inspect a capture in Rust
+
+With `wakes` selected, the HTML report compares the worst frame’s uniquely matched title signal with frames up to and over 35 ms. Check the median matched wait in each group before treating a common handoff as a cause. Detailed signal tracing can substantially increase CSV size.
 
 Run from the private package root after the log merges. With no path argument the tool finds logs/play.log relative to its own executable and reads the last recorder folder line. For an archived run pass the CSV, directory or matching play.log. Relative input paths resolve from the current working directory.
 

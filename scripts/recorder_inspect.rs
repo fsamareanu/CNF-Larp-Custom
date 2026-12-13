@@ -12,8 +12,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const HEADER: &str = "us,frame,tid,cycles,kind,a,b,c";
 const SLOW: u64 = 35_000;
 const PHASES: &str = "Lock Plan Blocked Sweep Begin AskOnce Steps Preludes Flush Snapshots PiecesSend TextureSend SmallSend CardBefore Execute After Sync Queue Join Most Land Release Present Signal Wait FrameWait TexMips TexDrain TexDue TexLinger SmallTake SmallTiles SmallCopies SmallPaint SmallScatter SmallRest TakeOwned TakeHeap MipsTrim MipsRemake";
-const GROUPS: &str =
-    "cpu scheduler locks submission gpu recording memory descriptors shaders storage presentation";
+const GROUPS: &str = "cpu scheduler locks submission gpu recording memory descriptors shaders storage presentation wakes";
 fn ms(us: u64) -> f64 {
     us as f64 / 1000.0
 }
@@ -38,6 +37,10 @@ fn known(k: &str) -> &'static str {
         "reflex" => "reflex",
         "cap" => "cap",
         "wait" => "wait",
+        "site" => "site",
+        "eventset" => "eventset",
+        "semaphore" => "semaphore",
+        "mutex" => "mutex",
         "call" => "call",
         "sleep" => "sleep",
         "drain" => "drain",
@@ -105,7 +108,10 @@ struct Frame {
     before: Option<u64>,
     title: BTreeMap<&'static str, u64>,
     wait: Option<Event>,
+    site: Option<Event>,
     wake: Option<Event>,
+    candidates: usize,
+    previous_job: Option<Event>,
     lists: u64,
     draws: u64,
     dispatches: u64,
@@ -231,11 +237,22 @@ fn measure(prev: Event, ret: Event, events: &[Event]) -> Frame {
             if e.at < start {
                 continue;
             }
-            if e.at <= wait.at && e.kind == "ask" && e.a == wait.b {
-                f.wake = None
+            if e.kind == "site" && e.at == wait.at && e.tid == wait.tid && e.b == wait.b {
+                f.site = Some(*e);
             }
-            if e.at <= wait.at && e.kind == "set" && e.a == wait.b {
-                f.wake = Some(*e)
+            // A timeout, failed wait or APC is never a signal match.
+            if wait.c == 0 && e.at <= wait.at && e.a == wait.b {
+                match e.kind {
+                    "ask" => {
+                        f.wake = None;
+                        f.candidates = 0;
+                    }
+                    "set" | "eventset" | "semaphore" | "mutex" if e.tid != wait.tid => {
+                        f.candidates += 1;
+                        f.wake = (f.candidates == 1).then_some(*e);
+                    }
+                    _ => {}
+                }
             }
             if e.tid == f.tid {
                 continue;
@@ -255,6 +272,29 @@ fn measure(prev: Event, ret: Event, events: &[Event]) -> Frame {
             *sum += stop - begin;
             *last = stop;
             *n += 1;
+        }
+        if let Some(s) = f.wake {
+            f.previous_job = events
+                .iter()
+                .rev()
+                .find(|e| {
+                    e.tid == s.tid
+                        && e.at >= start
+                        && e.at <= s.at
+                        && matches!(
+                            e.kind,
+                            "mip"
+                                | "finished"
+                                | "unpack"
+                                | "read"
+                                | "landing"
+                                | "compile"
+                                | "blob"
+                                | "bind"
+                                | "relay"
+                        )
+                })
+                .copied();
         }
         f.overlap = groups
             .into_iter()
@@ -571,14 +611,61 @@ fn detail(out: &mut impl Write, f: &Frame, peer: Option<&Frame>) -> io::Result<(
         "</table></section><section><h3>Longest handle wait</h3>"
     )?;
     if let Some(w) = f.wait {
-        writeln!(out, "<p>Handle {} · {:.2} ms</p>", w.b, ms(w.a))?;
-        if let Some(s) = f.wake {
+        writeln!(
+            out,
+            "<p>Thread {} · handle {} · {:.2} ms · result 0x{:X}</p>",
+            w.tid,
+            w.b,
+            ms(w.a),
+            w.c
+        )?;
+        if let Some(site) = f.site {
+            let timeout = match site.c as u32 {
+                u32::MAX => "infinite".to_string(),
+                v => format!("{v} ms"),
+            };
             writeln!(
                 out,
-                "<p>Candidate signal on thread {} occurred {:.3} ms before return.</p>",
+                "<p>Wait caller +0x{:X} · timeout {timeout} · alertable {}</p>",
+                site.a,
+                site.c >> 32 != 0
+            )?;
+        }
+        if w.c != 0 {
+            writeln!(
+                out,
+                "<p>Wait did not return WAIT_OBJECT_0. No signal attributed.</p>"
+            )?;
+        } else if f.candidates > 1 {
+            writeln!(
+                out,
+                "<p>Ambiguous wake. {} signals matched this handle during the wait.</p>",
+                f.candidates
+            )?;
+        } else if let Some(s) = f.wake {
+            writeln!(
+                out,
+                "<p>Candidate {} on thread {} began {:.3} ms before return. Handle match only.</p>",
+                s.kind,
                 s.tid,
                 ms(w.at - s.at)
-            )?
+            )?;
+            if s.kind != "set" {
+                writeln!(
+                    out,
+                    "<p>Signal caller +0x{:X} · call duration {:.3} ms</p>",
+                    s.b,
+                    ms(s.c)
+                )?;
+            }
+            if let Some(job) = f.previous_job {
+                writeln!(
+                    out,
+                    "<p>Last observed completion on this thread during the wait was {} at {:.3} ms before the signal. Dependency unverified.</p>",
+                    job.kind,
+                    ms(s.at - job.at)
+                )?;
+            }
         } else {
             writeln!(
                 out,
@@ -728,6 +815,36 @@ fn render(dir: &Path, rows: &[Frame], foot: Event, focus: Option<u64>) -> Result
         out,
         "<p>Intervals between Present returns. Select a highlighted point or a frame number. Missing groups limit attribution. Worker times overlap and must not be summed.</p>"
     )?;
+    if let (Some(site), Some(signal)) = (worst.site, worst.wake) {
+        if matches!(signal.kind, "semaphore" | "mutex" | "eventset") {
+            writeln!(
+                out,
+                "<h2>Worst frame handoff on other frames</h2><p>Longest wait at +0x{:X} with one candidate {} from +0x{:X} on thread {}. Compare frequency and duration before inferring a cause.</p>",
+                site.a, signal.kind, signal.b, signal.tid
+            )?;
+            for slow in [false, true] {
+                let group = rows.iter().filter(|f| (f.us() > 35000) == slow);
+                let total = group.clone().count();
+                let mut waits = group
+                    .filter_map(|f| {
+                        let s = f.wake?;
+                        (f.site?.a == site.a
+                            && (s.kind, s.b, s.tid) == (signal.kind, signal.b, signal.tid))
+                            .then_some(f.wait?.a)
+                    })
+                    .collect::<Vec<_>>();
+                waits.sort_unstable();
+                let label = if slow { "Over 35 ms" } else { "Up to 35 ms" };
+                write!(out, "<p>{label} · {} of {total} frames", waits.len())?;
+                if !waits.is_empty() {
+                    let n = waits.len();
+                    let median = (ms(waits[(n - 1) / 2]) + ms(waits[n / 2])) / 2.0;
+                    write!(out, " · median matched wait {median:.3} ms")?;
+                }
+                writeln!(out, "</p>")?;
+            }
+        }
+    }
     let height = ms(worst.us()).max(50.) * 1.1;
     let x = |f: &Frame| 50. + 1080. * (f.hi - first) as f64 / duration as f64;
     let y = |n: f64| 220. - 200. * n / height;
@@ -832,6 +949,65 @@ fn render(dir: &Path, rows: &[Frame], foot: Event, focus: Option<u64>) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn wake_needs_a_unique_signal_and_successful_wait() {
+        let prev = Event {
+            tid: 1,
+            ..Default::default()
+        };
+        let ret = Event { at: 60000, ..prev };
+        let job = Event {
+            at: 43000,
+            tid: 2,
+            kind: "mip",
+            ..prev
+        };
+        let signal = Event {
+            at: 44000,
+            tid: 2,
+            kind: "semaphore",
+            a: 7,
+            b: 0xabc,
+            ..prev
+        };
+        let wait = Event {
+            at: 45000,
+            kind: "wait",
+            a: 40000,
+            b: 7,
+            ..prev
+        };
+        let site = Event {
+            kind: "site",
+            a: 0xdef,
+            c: u32::MAX as u64,
+            ..wait
+        };
+        let one = measure(prev, ret, &[job, signal, wait, site]);
+        assert_eq!(one.site.unwrap().a, 0xdef);
+        assert_eq!(one.wake.unwrap().b, 0xabc);
+        assert_eq!(one.previous_job.unwrap().kind, "mip");
+        let mut html = Vec::new();
+        detail(&mut html, &one, None).unwrap();
+        let text = String::from_utf8(html).unwrap();
+        assert!(text.contains("0xDEF") && text.contains("0xABC") && text.contains("infinite"));
+        let two = measure(prev, ret, &[signal, signal, wait]);
+        assert!(two.wake.is_none() && two.candidates == 2);
+        for c in [258, 192, u32::MAX as u64] {
+            assert!(
+                measure(prev, ret, &[signal, Event { c, ..wait }])
+                    .wake
+                    .is_none()
+            );
+        }
+        for other in [
+            Event { a: 8, ..signal },
+            Event { tid: 1, ..signal },
+            Event { at: 4000, ..signal },
+        ] {
+            assert!(measure(prev, ret, &[other, wait]).wake.is_none());
+        }
+    }
     #[test]
     fn overlap_and_present() {
         let prev = Event {
