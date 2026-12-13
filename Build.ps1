@@ -15,8 +15,8 @@ $drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($Output))
 if ($drive.Name -like 'D:*' -and $drive.AvailableFreeSpace -lt 730GB) { throw 'Reserve 700 GiB plus build space on D:' }
 $lock = Get-Content "$PSScriptRoot/configuration/stack.json" -Raw | ConvertFrom-Json
 $src = Join-Path $Output 'source'
-$patches = Join-Path $Output 'patches'
-New-Item -ItemType Directory -Path $src,$patches | Out-Null
+$patches = Join-Path $PSScriptRoot 'patches'
+New-Item -ItemType Directory -Path $src | Out-Null
 function Assert-Equal($Actual, $Expected, $Label) {
     if ($Actual -cne $Expected) { throw "$Label mismatch: $Actual expected $Expected" }
 }
@@ -31,10 +31,6 @@ function Get-Archive($Info, $Local, $Name) {
 }
 git init -q $src
 git -C $src config core.autocrlf true
-git -C $src config diff.algorithm myers
-git -C $src config diff.context 3
-git -C $src config diff.mnemonicPrefix false
-git -C $src config diff.noprefix false
 foreach ($source in $lock.base,$lock.dilih) {
     git -C $src fetch --no-tags --depth=1 $source.url "refs/tags/$($source.tag)"
     Assert-Equal (git -C $src rev-parse 'FETCH_HEAD^{commit}') $source.commit $source.tag
@@ -43,24 +39,35 @@ foreach ($source in $lock.base,$lock.dilih) {
 $base = $lock.base.commit
 $donor = $lock.dilih.commit
 git -C $src checkout -q --detach $base
-# Export upstream deltas locally. Never publish source archives or shader deletions.
+# The source tags supply excluded material without copying it into this repository.
+# Match only paths fixed by the lock file. Removed paths must be absent in the donor.
+$paths = @{}
+foreach ($rev in $base,$donor) {
+    foreach ($name in (git -C $src ls-tree -r --name-only $rev)) {
+        $key = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($name)))
+        if (!$paths.ContainsKey($key)) { $paths[$key] = @{Name=$name;Donor=$false} }
+        if ($rev -eq $donor) { $paths[$key].Donor = $true }
+    }
+}
 foreach ($stage in $lock.series) {
     $file = Join-Path $patches "$($stage.name).patch"
-    $paths = @($stage.paths)
-    $opts = @('--no-renames','--no-ext-diff','--no-textconv','--binary','--full-index',"--output=$file")
-    if ($stage.name -eq '08-exact') {
-        # Include removals. DILIH wins every overlap except repository administration.
-        git -C $src diff @opts (git -C $src write-tree) $donor -- @paths
-    } else {
-        git -C $src diff @opts --diff-filter=AM $base $donor -- @paths
-    }
     Assert-Equal (Get-FileHash -LiteralPath $file).Hash $stage.sha256 $stage.name
+    git -C $src apply --index --check --whitespace=nowarn $file
     git -C $src apply --index --whitespace=nowarn $file
+    if ($stage.external.Count) {
+        $names = foreach ($item in $stage.external) {
+            $entry = $paths[$item.pathHash]
+            if (!$entry -or $item.action -notin 'restore','delete') { throw "Invalid external path in $($stage.name)" }
+            Assert-Equal $entry.Donor ($item.action -eq 'restore') $stage.name
+            $entry.Name
+        }
+        git -C $src --literal-pathspecs restore --source=$donor --worktree --staged -- @names
+    }
     Assert-Equal (git -C $src write-tree) $stage.tree $stage.name
     Write-Host "$($stage.name) verified $($stage.tree)"
 }
-git -C $src diff --cached --exit-code $donor -- . ':!AGENTS.md' ':!.github' ':!.githooks'
-git -C $src diff --exit-code
+git -C $src diff --cached --quiet $donor -- . ':!AGENTS.md' ':!.github' ':!.githooks'
+git -C $src diff --quiet
 Get-ChildItem $patches -Filter '*.patch' | Get-FileHash | ConvertTo-Json | Set-Content "$Output/replay.json"
 if ($SourceOnly) { return }
 if (!$IsWindows) { throw 'The native build requires Windows x64.' }
