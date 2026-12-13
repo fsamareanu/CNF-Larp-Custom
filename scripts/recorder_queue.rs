@@ -16,6 +16,27 @@ pub(super) struct Ledger {
 }
 
 impl Ledger {
+    pub(super) fn summary(&self, out: &mut impl Write, f: &Frame, id: u64) -> io::Result<()> {
+        if let Some(batch) = self.covering(id) {
+            writeln!(
+                out,
+                "<p>Batch {}–{} · {} lists · worker {}</p>",
+                batch.a - batch.b + 1,
+                batch.a,
+                batch.c,
+                f.object("thread", batch.tid)
+            )?;
+            if let Some(done) = self.finishes.get(&batch.a) {
+                writeln!(
+                    out,
+                    "<p>First ticket queued {:.3} ms · whole batch ran {:.3} ms. These are batch timings, not individual list timings.</p>",
+                    ms(done.c),
+                    ms(done.a)
+                )?;
+            }
+        }
+        Ok(())
+    }
     pub(super) fn note(&mut self, e: Event) {
         match e.kind {
             "batch" => {
@@ -53,9 +74,9 @@ impl Ledger {
         };
         writeln!(
             out,
-            "<h3>Submission queue</h3><p><a href='objects.html#drain'>{reason} drain</a> · {:.3} ms waiting through <a href='objects.html#ticket'>ticket {}</a>. Earlier batches may account for part of the wait.</p>",
+            "<h3>Submission queue</h3><p>{reason} drain · {:.3} ms waiting through ticket {}. Earlier batches may account for part of the wait.</p>",
             ms(d.a),
-            d.b
+            f.object("ticket", d.b)
         )?;
         let Some(b) = self.covering(d.b) else {
             return writeln!(
@@ -87,7 +108,7 @@ impl Ledger {
         if !preceding.is_empty() {
             writeln!(
                 out,
-                "<p>Earlier work during this drain · last {} overlapping batches. Estimated overlap uses the completion timestamp. Stage time covers the full batch.</p><table><tr><th><a href='objects.html#ticket'>Last ticket</a></th><th><a href='objects.html#list'>Lists</a></th><th>Run</th><th>Overlap</th><th><a href='objects.html#stage'>Largest stage</a></th></tr>",
+                "<p>Earlier work during this drain · last {} overlapping batches. Estimated overlap uses the completion timestamp. Stage time covers the full batch.</p><table><tr><th>Last ticket</th><th>Lists</th><th>Run</th><th>Overlap</th><th>Largest stage</th></tr>",
                 preceding.len()
             )?;
             for (ticket, done, overlap) in preceding.into_iter().rev() {
@@ -111,19 +132,24 @@ impl Ledger {
                     let mut names = vec![];
                     for (id, v) in self.lists.range(ticket - batch.b + 1..=ticket) {
                         for (slot, list) in v.iter().take(128 - names.len()) {
-                            names.push(format!("ticket {id} slot {slot} · list {list:x}"));
+                            names.push(format!(
+                                "ticket {} slot {slot} · list {}",
+                                f.object("ticket", *id),
+                                f.object("list", *list)
+                            ));
                         }
                     }
                     if !names.is_empty() {
                         lists = format!(
-                            "<details><summary>{lists}</summary><a href='objects.html#list'>Captured identities (up to 128)</a><br>{}</details>",
+                            "<details><summary>{lists}</summary>Captured identities (up to 128)<br>{}</details>",
                             names.join("<br>")
                         );
                     }
                 }
                 writeln!(
                     out,
-                    "<tr><td><a href='objects.html#ticket'>{ticket}</a></td><td>{lists}</td><td>{:.3} ms</td><td>{:.3} ms</td><td><a href='objects.html#stage'>{stage}</a></td></tr>",
+                    "<tr><td>{}</td><td>{lists}</td><td>{:.3} ms</td><td>{:.3} ms</td><td>{stage}</td></tr>",
+                    f.object("ticket", ticket),
                     ms(done.a),
                     ms(overlap)
                 )?;
@@ -133,8 +159,11 @@ impl Ledger {
 
         writeln!(
             out,
-            "<p>Batch {}–{} · {} lists · <a href='objects.html#thread'>worker {}</a>.</p>",
-            first, b.a, b.c, b.tid
+            "<p>Batch {}–{} · {} lists · worker {}.</p>",
+            f.object("ticket", first),
+            f.object("ticket", b.a),
+            b.c,
+            f.object("thread", b.tid)
         )?;
         if let Some(done) = self.finishes.get(&b.a) {
             writeln!(
@@ -151,7 +180,7 @@ impl Ledger {
                 .unwrap_or("Unknown");
             writeln!(
                 out,
-                "<p>Largest worker stage · <a href='objects.html#stage'>{name}</a> · {:.3} ms</p>",
+                "<p>Largest worker stage · {name} · {:.3} ms</p>",
                 stage.c as f64 / 1e6
             )?;
         }
@@ -160,7 +189,11 @@ impl Ledger {
         for (ticket, lists) in self.lists.range(first..=b.a) {
             count += lists.len();
             for &(slot, id) in lists.iter().take(12 - names.len()) {
-                names.push(format!("ticket {ticket} slot {slot} · list {id:x}"));
+                names.push(format!(
+                    "ticket {} slot {slot} · list {}",
+                    f.object("ticket", *ticket),
+                    f.object("list", id)
+                ));
             }
         }
         if let Some(n) = self.queue.get(&d.b) {
@@ -172,11 +205,11 @@ impl Ledger {
         if count > 0 {
             writeln!(
                 out,
-                "<details><summary>{count} list links · first {} shown</summary><p><a href='objects.html#list'>List identities</a> are scoped to this submission.</p>",
+                "<details><summary>{count} list links · first {} shown</summary><p>List identities are scoped to this submission.</p>",
                 names.len()
             )?;
             for name in names {
-                writeln!(out, "<div><a href='objects.html#list'>{name}</a></div>")?;
+                writeln!(out, "<div>{name}</div>")?;
             }
             writeln!(out, "</details>")?;
         } else if b.c != 0 {
@@ -275,7 +308,7 @@ mod tests {
         )
         .unwrap();
         let html = String::from_utf8(bytes).unwrap();
-        for s in ["ticket 9 slot 0 · list ff", "0.350 ms", "2.100 ms"] {
+        for s in ["#ticket-9", "#list-255", "0.350 ms", "2.100 ms"] {
             assert!(html.contains(s));
         }
     }

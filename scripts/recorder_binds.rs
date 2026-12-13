@@ -47,7 +47,7 @@ pub(super) fn show(out: &mut impl Write, f: &Frame) -> io::Result<()> {
     }
     writeln!(
         out,
-        "<table><tr><th>Observation</th><th><a href='objects.html#thread'>Worker</a></th><th><a href='objects.html#bind'>Bind</a></th><th><a href='objects.html#pipelinebind'>SetPipelineState</a></th><th><a href='objects.html#bind'>Other bind work</a></th><th><a href='objects.html#wakes'>Wait overlap*</a></th></tr>"
+        "<table><tr><th>Observation</th><th>Worker</th><th>Bind</th><th>SetPipelineState</th><th>Other bind work</th><th>Wait overlap*</th></tr>"
     )?;
     for (label, e) in [
         ("Longest bind", Some(long)),
@@ -70,8 +70,8 @@ pub(super) fn show(out: &mut impl Write, f: &Frame) -> io::Result<()> {
         let overlap = overlap.map_or_else(|| "Unverified".into(), |us| format!("{:.3} ms", ms(us)));
         writeln!(
             out,
-            "<tr><td>{label} · {kind}</td><td><a href='objects.html#thread'>{}</a></td><td>{:.3} ms</td><td>{call}</td><td>{rest}</td><td>{overlap}</td></tr>",
-            e.tid,
+            "<tr><td>{label} · {kind}</td><td>{}</td><td>{:.3} ms</td><td>{call}</td><td>{rest}</td><td>{overlap}</td></tr>",
+            f.object("thread", e.tid),
             ms(e.a)
         )?;
     }

@@ -173,7 +173,7 @@ LARP_HANDOFF_SECONDS=20
 LARP_RECORDER_FEATURES=wakes,submission,recording,pipelinebind,listlinks,presentation
 ```
 
-Remove the capture path to stop recording. With a capture path, a blank or missing selector enables all groups. Check `play.log` for the chosen groups and unique capture directory. From the package root run `bin\recorder\recorder-inspect.exe logs\play.log --skip-ms 0 --end-ms 20000`. Times in the report start at the delayed capture. Confirm zero drops and open `index.html` in Edge. Keep `objects.html` and any `handoff.html` beside it. Use Back to return from the linked explanations. Raw captures and generated reports stay private.
+Remove the capture path to stop recording. With a capture path, a blank or missing selector enables all groups. Check `play.log` for the chosen groups and unique capture directory. From the package root run `bin\recorder\recorder-inspect.exe logs\play.log --skip-ms 0 --end-ms 20000`. Times in the report start at the delayed capture. Confirm zero drops and open `index.html` in Edge. Keep the generated frame pages, `objects.html` and any `handoff.html` beside it. Use Back to return from the linked explanations. Raw captures and generated reports stay private.
 
 ### Inspect a capture in Rust
 
@@ -254,3 +254,9 @@ foreach ($budget in 0,96,96,0) {
 Join-Worker identifies the most frequent recording thread resetting a list within 500 microseconds of first submission. It requires over 80% coverage and skips ambiguous intervals. Inspect worker-spans.json for sample locations. A sample is timestamped after the sampled thread resumes. Treat this as approximate correlation. The mip events record request size, allocation duration, lock acquisition time and final retirement under a local sequence ID.
 
 Make-MipCase targets the largest cumulative allocation time in a worker span starting 8.0–8.9 seconds after DLSS. It keeps five seconds on both sides plus allocations still live at the start. The CPU replay preserves allocation order and lifetimes without delays. The nonzero budget models ideal foreknowledge of the burst and pre-touches ready buffers. It does not model storage writes, GPU work, concurrent refill or game frame time. Compare against zero budget and charge preparation separately. Columns are budget MiB, stock bytes, preparation microseconds, requests, hits, target allocation nanoseconds and worst request nanoseconds. The replay rejects over 1 GiB in live allocations or over 128 MiB in ready stock.
+
+### Follow recorded objects
+
+Keep the complete analysis directory together. Open `index.html` in Edge and select a highlighted frame. Click a thread, handle, call site, command list or submission ticket to open its activity in that frame in `frame-<number>.html`. Choose a linked activity such as `wait` to see its records on the selected thread. Use the explicit object guide for definitions. “No value recorded for this metric” signals missing data. Recorded zeroes remain visible. Use Back to follow a chain in reverse.
+
+The timeline uses milliseconds from the preceding Present return. Select the longest bind to jump to the corresponding event. Reset and close boundaries suggest which list was being recorded. The same address can be reused. A matching signal is a candidate wake, and a batch duration covers all its tickets. Missing observations are unknown. The inspector reads the saved CSV again offline and requires no additional runtime flags.

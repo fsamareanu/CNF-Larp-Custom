@@ -24,6 +24,37 @@ struct Link {
     status: &'static str,
 }
 impl Audit {
+    pub(super) fn related(
+        &self,
+        w: &mut impl Write,
+        f: &Frame,
+        kind: &str,
+        id: u64,
+    ) -> io::Result<()> {
+        for l in &self.links {
+            let Some(s) = l.signal else { continue };
+            let relevant = match kind {
+                "thread" => l.tid == id || s.tid == id,
+                "wait" => l.tid == id,
+                "handle" => l.handle == id,
+                "site" => l.site == Some(id) || s.b == id,
+                _ => false,
+            };
+            if relevant {
+                writeln!(
+                    w,
+                    "<p>Possible wake · Thread {} waited <strong>{:.3} ms</strong> on handle {}. Thread {} began its {} signal {} µs before return.</p>",
+                    f.object("thread", l.tid),
+                    ms(l.duration),
+                    f.object("handle", l.handle),
+                    f.object("thread", s.tid),
+                    s.kind,
+                    l.end - s.at
+                )?;
+            }
+        }
+        Ok(())
+    }
     pub(super) fn describe(&self, frame: u64, objects: &mut super::recorder_objects::Index) {
         for l in &self.links {
             let mut add =
@@ -206,8 +237,8 @@ pub(super) fn show(
             out,
             "<p>Longest matched wait <strong>{:.2} ms</strong> on thread {}. Thread {} began its release <strong>{gap} µs</strong> before return.</p>",
             ms(l.duration),
-            super::recorder_objects::link("thread", l.tid),
-            super::recorder_objects::link("thread", s.tid)
+            f.object("thread", l.tid),
+            f.object("thread", s.tid)
         )?;
     }
     if let Some(p) = peer.or(fallback) {
@@ -230,7 +261,7 @@ pub(super) fn show(
         if n > 0 && p.us() > 0 {
             writeln!(
                 out,
-                "<p>Observed <a href='objects.html#cpu'>CPU cycles</a> on {n} of {} signaling threads · {:.1}M over {:.2} ms here vs {:.1}M over {:.2} ms in frame {}. Cycles per ms · {:.2}M vs {:.2}M. Only the span between recorded events on each common thread is covered.</p>",
+                "<p>Observed CPU cycles on {n} of {} signaling threads · {:.1}M over {:.2} ms here vs {:.1}M over {:.2} ms in frame {}. Cycles per ms · {:.2}M vs {:.2}M. Only the span between recorded events on each common thread is covered.</p>",
                 workers.len(),
                 sum as f64 / 1e6,
                 ms(f.us()),
@@ -244,29 +275,29 @@ pub(super) fn show(
     }
     writeln!(
         out,
-        "<p>Waits ≥1 ms, up to four levels deep. Indented rows overlap their parent. A single observed same-handle release suggests a dependency. The gap includes the signal call and scheduling. It cannot prove a race.</p><table><tr><th><a href='objects.html#thread'>Waiter</a> · <a href='objects.html#site'>site</a></th><th><a href='objects.html#handle'>Handle</a></th><th><a href='objects.html#wait'>Wait</a></th><th><a href='objects.html#wakes'>Possible sender · site</a></th><th><a href='objects.html#signal'>Release to return</a></th></tr>"
+        "<p>Waits ≥1 ms, up to four levels deep. Indented rows overlap their parent. A single observed same-handle release suggests a dependency. The gap includes the signal call and scheduling. It cannot prove a race.</p><table><tr><th>Waiter · site</th><th>Handle</th><th>Wait</th><th>Possible sender · site</th><th>Release to return</th></tr>"
     )?;
     for l in &a.links {
         let site = l
             .site
-            .map(|s| super::recorder_objects::link("site", format!("0x{s:x}")))
+            .map(|s| f.object("site", s))
             .unwrap_or_else(|| "unknown".to_string());
         write!(
             out,
             "<tr><td style='padding-left:{}em'>{}{} · {site}</td><td>{}</td><td>{:.2} ms</td>",
             l.depth * 2 + 1,
             if l.depth > 0 { "↳ " } else { "" },
-            super::recorder_objects::link("thread", l.tid),
-            super::recorder_objects::link("handle", l.handle),
+            f.object("thread", l.tid),
+            f.object("handle", l.handle),
             ms(l.duration)
         )?;
         if let Some(s) = l.signal {
             writeln!(
                 out,
                 "<td>{} · {} {}</td><td>{} µs</td></tr>",
-                super::recorder_objects::link("thread", s.tid),
-                super::recorder_objects::term(s.kind),
-                super::recorder_objects::link("site", format!("0x{:x}", s.b)),
+                f.object("thread", s.tid),
+                f.activity(s.kind, s.tid),
+                f.object("site", s.b),
                 l.end - s.at
             )?;
         } else {

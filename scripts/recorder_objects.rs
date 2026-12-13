@@ -226,6 +226,3 @@ pub(super) fn write_page(dir: &Path, rows: &[Frame]) -> io::Result<()> {
     out.flush()
 }
 pub(super) type Index = std::collections::BTreeMap<(&'static str, String), Vec<(u64, String)>>;
-pub(super) fn link(kind: &'static str, id: impl std::fmt::Display) -> String {
-    format!("<a href='objects.html#{kind}-{id}'>{id}</a>")
-}
