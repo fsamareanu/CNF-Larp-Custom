@@ -121,7 +121,7 @@ LARP_RECORDER_FEATURES=all
 LARP_HANDOFF_SECONDS=146
 ```
 
-The recorder runs only with a nonempty capture path. It creates a new CSV, streams through a bounded queue of 262,144 events, and writes a completion row. Keep all output private. Look for `Recorder capture folder:` in play.log. Each launch atomically reserves `captures/run-<epoch-ms>-<pid>-<counter>/`. The CSV and cpu-clock.txt use exclusive creation in this directory. The recorder owns the profile destination while active. Standalone CPU sampling still honors LARP_CPU_SAMPLE_OUT. Check the log for the selected groups and allow at least one extra second for the writer to finish.
+The recorder runs only with a nonempty capture path. It creates a new CSV, buffers up to 262,144 queued events, and writes a completion row. The first 128 producer threads each have 1,024 slots. Busy or full buffers and additional threads use the shared 131,072 slots. The writer swaps batches before formatting. Use timestamps to order rows and check the completion row for drops. Keep all output private. Look for `Recorder capture folder:` in play.log. Each launch atomically reserves `captures/run-<epoch-ms>-<pid>-<counter>/`. The CSV and cpu-clock.txt use exclusive creation in this directory. The recorder owns the profile destination while active. Standalone CPU sampling still honors LARP_CPU_SAMPLE_OUT. Check the log for the selected groups and allow at least one extra second for the writer to finish.
 
 The default selection is all groups. To limit collection, replace the features line in the isolated user.env with one of these examples.
 

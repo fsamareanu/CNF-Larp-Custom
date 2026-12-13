@@ -1,0 +1,271 @@
+diff --git a/crates/larp-gpu/src/handoff.rs b/crates/larp-gpu/src/handoff.rs
+index a7be99c415641f554dac21932fe0f850ce19cae5..49af213b610974a1d58588621ecc88ca6d24f92b 100644
+--- a/crates/larp-gpu/src/handoff.rs
++++ b/crates/larp-gpu/src/handoff.rs
+@@ -3,7 +3,7 @@
+ use std::io::{BufWriter, Write};
+ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+ use std::sync::{
+-    OnceLock,
++    Mutex, OnceLock,
+     mpsc::{Receiver, SyncSender, sync_channel},
+ };
+ use std::time::{Duration, Instant};
+@@ -131,15 +131,30 @@ struct Event {
+     c: u64,
+ }
+ 
++// One bank per process. Keep hot producers on separate cache lines. The
++// exporter owns the buffers even after short-lived producer threads exit.
++const LANES: usize = 128;
++const BLOCK: usize = 1024;
++#[repr(align(64))]
++struct Lane(Mutex<Vec<Event>>);
++
+ struct Bank {
++    lanes: Vec<Lane>,
++    next_lane: AtomicUsize,
+     sender: SyncSender<Event>,
+     lost: AtomicUsize,
+ }
+ impl Bank {
+     fn new(n: usize) -> (Self, Receiver<Event>) {
+-        let (sender, rx) = sync_channel(n);
++        // Reserve at least half the queue for bursts and overflow threads.
++        let count = LANES.min(n / (2 * BLOCK));
++        let (sender, rx) = sync_channel(n - count * BLOCK);
+         (
+             Self {
++                lanes: (0..count)
++                    .map(|_| Lane(Mutex::new(Vec::with_capacity(BLOCK))))
++                    .collect(),
++                next_lane: AtomicUsize::new(0),
+                 sender,
+                 lost: AtomicUsize::new(0),
+             },
+@@ -147,15 +162,41 @@ impl Bank {
+         )
+     }
+     fn put(&self, event: Event) {
++        thread_local! {
++            static INDEX: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
++        }
++        let index = INDEX.get().unwrap_or_else(|| {
++            let i = self.next_lane.fetch_add(1, Relaxed);
++            INDEX.set(Some(i));
++            i
++        });
++        if let Some(lane) = self.lanes.get(index)
++            && let Ok(mut buffer) = lane.0.try_lock()
++            && buffer.len() < BLOCK
++        {
++            buffer.push(event);
++            return;
++        }
++        // Never wait for an exporter, including one descheduled mid-swap.
+         if self.sender.try_send(event).is_err() {
+             self.lost.fetch_add(1, Relaxed);
+         }
+     }
+     fn save(&self, rx: Receiver<Event>, out: &mut impl Write, end: Instant) -> std::io::Result<()> {
++        self.save_until(rx, out, || Instant::now() >= end)
++    }
++    fn save_until(
++        &self,
++        rx: Receiver<Event>,
++        out: &mut impl Write,
++        finished: impl Fn() -> bool,
++    ) -> std::io::Result<()> {
+         writeln!(out, "us,frame,tid,cycles,kind,a,b,c")?;
+         let mut count = 0u64;
+         let mut next = Instant::now();
++        let mut scratch = Vec::with_capacity(BLOCK);
+         loop {
++            let last = finished();
+             if Instant::now() >= next && recording("pressure") {
+                 use windows_sys::Win32::System::SystemInformation::{
+                     GlobalMemoryStatusEx, MEMORYSTATUSEX,
+@@ -173,25 +214,38 @@ impl Bank {
+                 }
+                 next = Instant::now() + Duration::from_millis(250);
+             }
+-            for e in rx.try_iter().take(32768) {
++            let mut write_event = |e: Event| -> std::io::Result<()> {
+                 writeln!(
+                     out,
+                     "{},{},{},{},{},{},{},{}",
+                     e.at, e.frame, e.tid, e.cycles, e.kind, e.a, e.b, e.c
+                 )?;
+                 count += 1;
+-            }
+-            if Instant::now() >= end {
+-                // Close only after draining the tail.
+-                if let Ok(e) = rx.try_recv() {
+-                    writeln!(
+-                        out,
+-                        "{},{},{},{},{},{},{},{}",
+-                        e.at, e.frame, e.tid, e.cycles, e.kind, e.a, e.b, e.c
+-                    )?;
+-                    count += 1;
+-                    continue;
++                Ok(())
++            };
++            for lane in &self.lanes {
++                {
++                    let mut buffer = if last {
++                        lane.0.lock().unwrap_or_else(|e| e.into_inner())
++                    } else if let Ok(buffer) = lane.0.try_lock() {
++                        buffer
++                    } else {
++                        continue;
++                    };
++                    if buffer.is_empty() {
++                        continue;
++                    }
++                    std::mem::swap(&mut *buffer, &mut scratch);
++                }
++                // Only the writer touches scratch during formatting and I/O.
++                for event in scratch.drain(..) {
++                    write_event(event)?;
+                 }
++            }
++            for event in rx.try_iter().take(if last { usize::MAX } else { 32768 }) {
++                write_event(event)?;
++            }
++            if last {
+                 break;
+             }
+             std::thread::sleep(Duration::from_millis(10));
+@@ -362,6 +416,124 @@ mod tests {
+         }
+     }
+     #[test]
++    fn blocked_export_does_not_block_producers_or_lose_the_tail() {
++        // Pause midway through the first row, after the writer has detached
++        // a batch. The original producer must be able to reuse the same lane.
++        struct Sink {
++            bytes: Vec<u8>,
++            ready: SyncSender<()>,
++            resume: Receiver<()>,
++            paused: bool,
++        }
++        impl Write for Sink {
++            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
++                if !self.paused && self.bytes.contains(&b'\n') {
++                    self.paused = true;
++                    self.ready.send(()).unwrap();
++                    self.resume.recv_timeout(Duration::from_secs(5)).unwrap();
++                }
++                self.bytes.extend_from_slice(bytes);
++                Ok(bytes.len())
++            }
++            fn flush(&mut self) -> std::io::Result<()> {
++                Ok(())
++            }
++        }
++        let (bank, rx) = Bank::new(16 * BLOCK);
++        let (ready, writing) = sync_channel(1);
++        let (resume, wait) = sync_channel(1);
++        let mut sink = Sink {
++            bytes: Vec::new(),
++            ready,
++            resume: wait,
++            paused: false,
++        };
++        let emit = |id| {
++            bank.put(Event {
++                at: id,
++                frame: 1,
++                cycles: 2,
++                tid: 3,
++                kind: "test",
++                a: 0,
++                b: 0,
++                c: 0,
++            })
++        };
++        let done = std::sync::atomic::AtomicBool::new(false);
++        std::thread::scope(|s| {
++            let flag = &done;
++            s.spawn(move || {
++                emit(0);
++                writing.recv_timeout(Duration::from_secs(5)).unwrap();
++                // Include a burst large enough to use the shared fallback.
++                for id in 1..=BLOCK as u64 + 1 {
++                    emit(id);
++                }
++                std::thread::scope(|workers| {
++                    for i in 0..6 {
++                        workers.spawn(move || {
++                            for j in 0..37 {
++                                emit(BLOCK as u64 + 2 + i * 37 + j);
++                            }
++                        });
++                    }
++                });
++                flag.store(true, std::sync::atomic::Ordering::Release);
++                resume.send(()).unwrap();
++            });
++            bank.save_until(rx, &mut sink, || {
++                done.load(std::sync::atomic::Ordering::Acquire)
++            })
++            .unwrap();
++        });
++        let count = BLOCK + 2 + 6 * 37;
++        let csv = String::from_utf8(sink.bytes).unwrap();
++        assert!(
++            csv.lines()
++                .last()
++                .unwrap()
++                .contains(&format!("complete,{count},0,"))
++        );
++        let mut ids = csv
++            .lines()
++            .skip(1)
++            .take(count)
++            .map(|row| row.split(',').next().unwrap().parse::<usize>().unwrap())
++            .collect::<Vec<_>>();
++        ids.sort_unstable();
++        assert_eq!(ids, (0..count).collect::<Vec<_>>());
++    }
++    #[test]
++    fn partial_lane_and_busy_lane_survive_producer_exit() {
++        let (bank, rx) = Bank::new(2 * BLOCK);
++        let event = |i| Event {
++            at: i,
++            tid: 7,
++            frame: 2,
++            cycles: 3,
++            kind: "test",
++            a: 0,
++            b: 0,
++            c: 0,
++        };
++        std::thread::scope(|s| {
++            s.spawn(|| {
++                bank.put(event(1));
++                let locked = bank.lanes[0].0.lock().unwrap();
++                assert_eq!(locked.len(), 1);
++                bank.put(event(2));
++                assert_eq!(locked.len(), 1);
++            });
++        });
++        let mut bytes = Vec::new();
++        bank.save(rx, &mut bytes, Instant::now()).unwrap();
++        let csv = String::from_utf8(bytes).unwrap();
++        assert!(csv.contains("\n1,2,7,3,test,"));
++        assert!(csv.contains("\n2,2,7,3,test,"));
++        assert!(csv.contains("complete,2,0,"));
++    }
++    #[test]
+     fn parallel_chunks_and_overflow() {
+         const CHUNK: usize = 1024;
+         let (bank, rx) = Bank::new(4 * CHUNK);
+@@ -385,6 +557,7 @@ mod tests {
+             }
+         });
+         assert_eq!(bank.lost.load(Relaxed), 0);
++        // All lanes are full, including the shared overflow queue.
+         bank.put(Event {
+             tid: 5,
+             at: 0,
