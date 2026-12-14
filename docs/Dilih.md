@@ -1534,3 +1534,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Skodar presentation and camera history
 
 [Patch 324](../patches/DILIH/compat-main/324-skodar-present.patch) adapts [DILIH's skodar presentation and camera history](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/dlssfg.rs). Use a single interposer owner at startup and carry its queue and factory through swap-chain creation. Skodar tags the camera, motion, depth and HUD-free picture and leaves presentation to the host. Keep the last eight sets of tagged resources alive, reset history on resize and use the shared recovery controller. Includes a camera regression. The explicit host Streamline backend takes precedence. No shader or pipeline cache change.
+
+### Skodar startup selection in settings and F10
+
+[Patch 325](../patches/DILIH/compat-main/325-skodar-settings.patch) adapts [DILIH's skodar startup selection in settings and f10](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/settings.rs). Select Skodar before startup with frame_generator = skodar or LARP_FRAME_GENERATOR=skodar in user.env. Accept 5 and the older streamline spelling only for this selector. Keep LARP_FG_BACKEND=streamline distinct. Includes settings regressions and localized startup guidance. No shader or pipeline cache change.

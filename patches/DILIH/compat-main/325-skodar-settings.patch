@@ -1,0 +1,266 @@
+diff --git a/crates/larp-game/src/settings.rs b/crates/larp-game/src/settings.rs
+index dcb9b1ad549c2961baa35344c1f58425629126f3..27af8718caa4c0a328641a06ecbf7f7b2ecbf78c 100644
+--- a/crates/larp-game/src/settings.rs
++++ b/crates/larp-game/src/settings.rs
+@@ -71,9 +71,9 @@ pub enum Target {
+     HudPlacement,
+     HudScale,
+     /// The pictures frame generation makes to each of the title's frames
+-    /// (`larp_gpu::dlssfg`): 0 none, 1 to 5.
++    /// (`larp_gpu::dlssfg`): 0 none, 1 to 3.
+     FrameGeneration,
+-    /// What generates them (`larp_gpu::dlssfg`): 1 DLSS, 2 FSR.
++    /// What generates them (`larp_gpu::dlssfg`): 1 DLSS, 2 FSR, 3 MVFG, 4 DittoSR, 5 Skodar.
+     FrameGenerator,
+     /// The levels below the title's choice every streamed texture is asked
+     /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 2.
+@@ -153,7 +153,7 @@ impl Target {
+             Target::Reflex => Some("on"),
+             Target::AntiLag2 => Some("off"),
+             Target::FrameGeneration => Some("off"),
+-            Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
++            Target::FrameGenerator => Some("Skodar where the card runs it, else DLSS, else FSR"),
+             Target::TextureDetail => Some("full"),
+             Target::VramLimit => Some("off: the system's budget"),
+             Target::KeptTextures => Some("a 24th of the target (128 MB to 1 GB)"),
+@@ -798,9 +798,9 @@ pub const SETTINGS: &[Setting] = &[
+         key: "frame_generator",
+         page: Page::Picture,
+         label: "Frame generator",
+-        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation, AMD FSR's, MVFG, the layer's own (any card, up to 4x), or DittoSR's (its ini's frame_gen=1). Each works with each upscaler.",
++        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation, AMD FSR's, MVFG, the layer's own (any card, up to 4x), or DittoSR's (its ini's frame_gen=1). Skodar uses NVIDIA Streamline for generation and pacing. Choose it before startup.",
+         target: Target::FrameGenerator,
+-        choices: &[c("dlss", 1.0), c("fsr", 2.0), c("mvfg", 3.0), c("ditto", 4.0)],
++        choices: &[c("dlss", 1.0), c("fsr", 2.0), c("mvfg", 3.0), c("ditto", 4.0), c("skodar", 5.0)],
+         when: When::Now,
+         env: Some("LARP_FRAME_GENERATOR"),
+     },
+diff --git a/crates/larp-hle/src/settings.rs b/crates/larp-hle/src/settings.rs
+index 1851994c32f13706b72e5cab338c9c60a90c5497..929e611c4873c28eb57888ec6fec81f4d46534b4 100644
+--- a/crates/larp-hle/src/settings.rs
++++ b/crates/larp-hle/src/settings.rs
+@@ -129,7 +129,8 @@ impl Opt {
+             None if let Some(ours) = self.def.target.layer_default() => {
+                 let default_word = larp_core::i18n::text("menu.value.default");
+                 let ours_label = match self.def.target {
+-                    Target::Upscaler | Target::FrameGenerator => {
++                    Target::FrameGenerator => "Skodar / DLSS / FSR".to_owned(),
++                    Target::Upscaler => {
+                         larp_core::i18n::text("menu.default.dlss_or_fsr").to_owned()
+                     }
+                     _ => display_choice(self.def.target, ours),
+@@ -286,6 +287,30 @@ fn upscaler_auto_exposure_reads_off_and_on_from_the_file() {
+     assert_eq!(parse(s, "maybe"), None);
+ }
+ 
++#[cfg(test)]
++#[test]
++fn the_frame_generators_old_values_keep_their_generators() {
++    // Players see "Skodar" and "DLSS"; settings.ini keeps `skodar` (5) and `dlss` (1), as before.
++    let s = SETTINGS.iter().find(|s| s.key == "frame_generator").unwrap();
++    let value = |text: &str| parse(s, text).flatten().map(|i| s.choices[i].value);
++    assert_eq!(value("skodar"), Some(5.0));
++    assert_eq!(value("Skodar"), Some(5.0));
++    assert_eq!(value("dlss"), Some(1.0));
++    assert_eq!(value("fsr"), Some(2.0));
++    assert_eq!(value("5"), Some(5.0));
++    assert_eq!(parse(s, "default"), Some(None));
++    for text in ["skodar", "5", "Streamline"] {
++        let mut rejected = Vec::new();
++        let (_, n) = env_with(s, "LARP_FRAME_GENERATOR", &|_| Some(text.to_owned()), &mut rejected).unwrap();
++        assert_eq!(n, 5.0);
++        assert!(rejected.is_empty());
++    }
++    assert_eq!(value("streamline"), Some(5.0));
++    let upscaler = SETTINGS.iter().find(|s| s.target == Target::Upscaler).unwrap();
++    assert_eq!(parse(upscaler, "5"), None);
++    assert_eq!(parse(upscaler, "streamline"), None);
++}
++
+ /// The choice of `s` whose text is `value` (any case) or whose number it
+ /// is; `Some(None)` for `default`, `None` if it is neither.
+ fn parse(s: &Setting, value: &str) -> Option<Pick> {
+@@ -294,6 +319,8 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
+     }
+     let lookup = if matches!(s.target, Target::OutputSize { .. }) {
+         output_size_alias(value)
++    } else if s.target == Target::FrameGenerator && value.eq_ignore_ascii_case("streamline") {
++        "skodar"
+     } else {
+         value
+     };
+@@ -376,6 +403,9 @@ fn env_with(
+             "2" => Some(2.0),
+             "3" => Some(3.0),
+             "4" => Some(4.0),
++            "5" if s.target == Target::FrameGenerator => Some(5.0),
++            // The larp-framegen build's name for Skodar.
++            t if s.target == Target::FrameGenerator && t.eq_ignore_ascii_case("streamline") => Some(5.0),
+             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
+         },
+         Target::Monitor => match text.trim() {
+@@ -521,7 +551,7 @@ fn env_values(s: &Setting) -> String {
+         Target::UpscalerScale | Target::OwnScale => format!("{}, or a number from 0.33 to 1", names()),
+         Target::Field { .. } => "a whole number from 1 to 1000".to_owned(),
+         Target::Upscaler => format!("{}, or 0 to 4", names()),
+-        Target::FrameGenerator => format!("{}, or 1 to 4", names()),
++        Target::FrameGenerator => format!("{}, streamline, or 1 to 5", names()),
+         Target::Monitor => format!("{}, or a display device name", names()),
+         Target::FrameCap => format!("{}, or any number from 30 to 360", names()),
+         Target::RtTuning(RtKnob::Clarity) => format!("{}, rr_passthrough, rr, or 0 to 5", names()),
+diff --git a/locales/de.json b/locales/de.json
+index ac9f136e9848b15a4967498132d4ced554426007..ab0bce94c9fedb35368001bec5d3b205fb28ab98 100644
+--- a/locales/de.json
++++ b/locales/de.json
+@@ -488,7 +488,7 @@
+         "setting.fov_third_vehicle.label": "Sichtfeld: Verfolger, Fahrzeug",
+         "setting.frame_generation.about": "Zwischenbilder pro vom Titel gerendertem Bild: eins bis drei (2x bis 4x; FSR und DittoSR erzeugen jeweils eins). Benötigt DLSS-, FSR- oder DittoSR-Upscaling.",
+         "setting.frame_generation.label": "Frame-Generierung",
+-        "setting.frame_generator.about": "Erzeuger für Zwischenbilder: NVIDIA DLSS oder AMD FSR. Beide funktionieren mit jedem Upscaler.",
++        "setting.frame_generator.about": "Erzeuger für Zwischenbilder: NVIDIA DLSS oder AMD FSR. Beide funktionieren mit jedem Upscaler. Skodar nutzt NVIDIA Streamline. Vor dem Start auswählen.",
+         "setting.frame_generator.label": "Frame-Generator",
+         "setting.frame_cap.about": "Begrenzt die Ausgabe inklusive erzeugter Bilder. Automatisch bleibt knapp unter der Bildwiederholrate.",
+         "setting.frame_cap.label": "Bildratenlimit der Ausgabe",
+diff --git a/locales/en.json b/locales/en.json
+index 17f0364b94b59e56d235d1be4cfac729c3983aab..9c5d0d36baad3c72206f878a7a02d5fa952ca243 100644
+--- a/locales/en.json
++++ b/locales/en.json
+@@ -485,7 +485,7 @@
+         "setting.fov_third_vehicle.label": "FOV: third person, vehicle",
+         "setting.frame_generation.about": "Pictures generated between the title's frames: one to three to each (2x to 4x; FSR and DittoSR make one). Cards under 10 GiB are held to 2x by default. Needs DLSS, FSR or DittoSR upscaling.",
+         "setting.frame_generation.label": "Frame generation",
+-        "setting.frame_generator.about": "What generates the pictures between the title's frames: NVIDIA DLSS frame generation, AMD FSR's, MVFG, the layer's own (any card, up to 4x), or DittoSR's (its ini's frame_gen=1). Each works with each upscaler.",
++        "setting.frame_generator.about": "What generates the pictures between the title's frames: NVIDIA DLSS frame generation, AMD FSR's, MVFG, the layer's own (any card, up to 4x), or DittoSR's (its ini's frame_gen=1). Skodar uses NVIDIA Streamline for generation and pacing. Choose it before startup.",
+         "setting.frame_generator.label": "Frame generator",
+         "setting.frame_cap.about": "Limit displayed FPS including generated frames. Auto stays just below the refresh rate.",
+         "setting.frame_cap.label": "Pictures-shown cap",
+diff --git a/locales/es.json b/locales/es.json
+index bb0b863426a60a44d17e0cd4fee2d79e2f0c7e95..3d53d820e69063389571e5d361f011f7a84c0287 100644
+--- a/locales/es.json
++++ b/locales/es.json
+@@ -486,7 +486,7 @@
+         "setting.fov_third_vehicle.label": "FOV: tercera persona, vehículo",
+         "setting.frame_generation.about": "Genera de uno a tres fotogramas adicionales por cada fotograma del juego (de 2× a 4×). FSR y DittoSR solo generan uno (2×). Requiere DLSS, FSR o DittoSR como escalador.",
+         "setting.frame_generation.label": "Generación de fotogramas",
+-        "setting.frame_generator.about": "Elige DLSS de NVIDIA, FSR de AMD, MVFG de LARP (hasta 4× en cualquier GPU) o DittoSR (con frame_gen=1 en su archivo .ini). Puedes combinar cualquier generador con cualquier escalador compatible.",
++        "setting.frame_generator.about": "Elige DLSS de NVIDIA, FSR de AMD, MVFG de LARP (hasta 4× en cualquier GPU) o DittoSR (con frame_gen=1 en su archivo .ini). Puedes combinar cualquier generador con cualquier escalador compatible. Skodar usa NVIDIA Streamline. Selecciónalo antes de iniciar.",
+         "setting.frame_generator.label": "Generador de fotogramas",
+         "setting.frame_cap.about": "Incluye fotogramas generados. Auto limita justo por debajo de la frecuencia de refresco.",
+         "setting.frame_cap.label": "Límite de FPS mostrados",
+diff --git a/locales/fr.json b/locales/fr.json
+index 6f7317e274eab05bfffbd65a27335094eb643925..f910357e3f4f61c18cf43b03592c2fc7ffde5059 100644
+--- a/locales/fr.json
++++ b/locales/fr.json
+@@ -488,7 +488,7 @@
+         "setting.fov_third_vehicle.label": "FOV : troisième personne, véhicule",
+         "setting.frame_generation.about": "Images générées entre chaque image du titre : 1 à 3 (2x à 4x ; FSR en génère 1). Nécessite DLSS ou FSR.",
+         "setting.frame_generation.label": "Génération d'images",
+-        "setting.frame_generator.about": "Générateur d'images intermédiaires : NVIDIA DLSS ou AMD FSR. Compatible avec les deux upscalers.",
++        "setting.frame_generator.about": "Générateur d'images intermédiaires : NVIDIA DLSS ou AMD FSR. Compatible avec les deux upscalers. Skodar utilise NVIDIA Streamline. Sélectionnez-le avant le démarrage.",
+         "setting.frame_generator.label": "Générateur d'images",
+         "setting.frame_cap.about": "Inclut les images générées. Auto reste juste sous la fréquence de rafraîchissement.",
+         "setting.frame_cap.label": "Limite des images affichées",
+diff --git a/locales/it.json b/locales/it.json
+index 876b843c34e6fe63d039ea337bb88b8e6ef6c9b2..6d271bae3b2f16a19bc6d3e6e1f72a05b5f4a015 100644
+--- a/locales/it.json
++++ b/locales/it.json
+@@ -485,7 +485,7 @@
+         "setting.fov_third_vehicle.label": "FOV: terza persona, veicolo",
+         "setting.frame_generation.about": "Immagini generate tra i frame del gioco: da una a tre per ognuno (da 2x a 4x; FSR e DittoSR ne fanno una). Richiede upscaling DLSS, FSR o DittoSR.",
+         "setting.frame_generation.label": "Generazione di frame",
+-        "setting.frame_generator.about": "Cosa genera le immagini tra i frame del gioco: la generazione di frame NVIDIA DLSS, quella di AMD FSR, MVFG, quella del layer (qualsiasi scheda, fino a 4x) o quella di DittoSR (frame_gen=1 nel suo ini). Ognuna funziona con ogni upscaler.",
++        "setting.frame_generator.about": "Cosa genera le immagini tra i frame del gioco: la generazione di frame NVIDIA DLSS, quella di AMD FSR, MVFG, quella del layer (qualsiasi scheda, fino a 4x) o quella di DittoSR (frame_gen=1 nel suo ini). Ognuna funziona con ogni upscaler. Skodar usa NVIDIA Streamline. Selezionalo prima di avviare.",
+         "setting.frame_generator.label": "Generatore di frame",
+         "setting.frame_cap.about": "Include i fotogrammi generati. Auto resta appena sotto la frequenza di aggiornamento.",
+         "setting.frame_cap.label": "Limite FPS visualizzati",
+diff --git a/locales/pending/fa.json b/locales/pending/fa.json
+index 36fc4c40ca5324b4abf842b68beb4eb6c74ba28e..f17e646efa50678ecb87281512077afeb61e73e5 100644
+--- a/locales/pending/fa.json
++++ b/locales/pending/fa.json
+@@ -336,7 +336,7 @@
+     "setting.fov_third_vehicle.label": "میدان دید سوم‌شخص در وسیلهٔ نقلیه",
+     "setting.frame_generation.about": "فریم‌هایی که میان فریم‌های بازی ساخته می‌شوند: یک تا سه فریم برای هر فریم (2x تا 4x؛ FSR و DittoSR یک فریم می‌سازند). به افزایش وضوح DLSS، FSR یا DittoSR نیاز دارد.",
+     "setting.frame_generation.label": "تولید فریم",
+-    "setting.frame_generator.about": "سازندهٔ فریم‌های میان فریم‌های بازی: تولید فریم NVIDIA DLSS، تولید فریم AMD FSR، ابزار MVFG خود لایه (برای هر کارت، تا 4x) یا DittoSR (با frame_gen=1 در فایل ini آن). هر کدام با هر ابزار افزایش وضوح کار می‌کنند.",
++    "setting.frame_generator.about": "سازندهٔ فریم‌های میان فریم‌های بازی: تولید فریم NVIDIA DLSS، تولید فریم AMD FSR، ابزار MVFG خود لایه (برای هر کارت، تا 4x) یا DittoSR (با frame_gen=1 در فایل ini آن). هر کدام با هر ابزار افزایش وضوح کار می‌کنند. Skodar از NVIDIA Streamline استفاده می‌کند. پیش از اجرا آن را انتخاب کنید.",
+     "setting.frame_generator.label": "سازندهٔ فریم",
+     "setting.frame_rate.about": "نرخ فریم هدف بازی در ثانیه؛ فاصلهٔ زمانی درخواستی بین فریم‌ها و کوچک‌ترین گام ساعت بازی را تعیین می‌کند.",
+     "setting.frame_rate.label": "سقف نرخ فریم",
+diff --git a/locales/pl.json b/locales/pl.json
+index d8dc549fdc4c198ec0c09c8e1eb14d37d4efdb0f..38aaa28dfe7ef36d47e1533e9dd00f019b610b53 100644
+--- a/locales/pl.json
++++ b/locales/pl.json
+@@ -484,7 +484,7 @@
+         "setting.fov_third_vehicle.label": "FOV: trzecia osoba, pojazd",
+         "setting.frame_generation.about": "Klatki generowane między klatkami gry: od jednej do trzech na każdą (2x do 4x; FSR i DittoSR generują jedną). Wymaga skalowania DLSS, FSR lub DittoSR.",
+         "setting.frame_generation.label": "Generowanie klatek",
+-        "setting.frame_generator.about": "Co generuje klatki między klatkami gry: generowanie klatek NVIDIA DLSS, AMD FSR, MVFG, własne generowanie warstwy (dowolna karta, do 4x) lub DittoSR (frame_gen=1 w jego pliku ini). Każde działa z każdym skalerem.",
++        "setting.frame_generator.about": "Co generuje klatki między klatkami gry: generowanie klatek NVIDIA DLSS, AMD FSR, MVFG, własne generowanie warstwy (dowolna karta, do 4x) lub DittoSR (frame_gen=1 w jego pliku ini). Każde działa z każdym skalerem. Skodar korzysta z NVIDIA Streamline. Wybierz go przed uruchomieniem.",
+         "setting.frame_generator.label": "Generator klatek",
+         "setting.frame_cap.about": "Uwzględnia generowane klatki. Auto utrzymuje liczbę klatek nieco poniżej częstotliwości odświeżania.",
+         "setting.frame_cap.label": "Limit wyświetlanych klatek",
+diff --git a/locales/pt-BR.json b/locales/pt-BR.json
+index f25aeec62ac329de99f457a2fb7ae4143ea70d39..2eeb797f5cdd849c4ae4f1d747b1e283b291c6c3 100644
+--- a/locales/pt-BR.json
++++ b/locales/pt-BR.json
+@@ -484,7 +484,7 @@
+         "setting.fov_third_vehicle.label": "FOV: terceira pessoa, veículo",
+         "setting.frame_generation.about": "Quadros gerados entre os quadros do jogo: de um a três para cada quadro (2x a 4x; FSR e DittoSR criam um). Requer upscaling DLSS, FSR ou DittoSR.",
+         "setting.frame_generation.label": "Geração de quadros",
+-        "setting.frame_generator.about": "O que gera os quadros entre os quadros do jogo: geração de quadros NVIDIA DLSS, a do AMD FSR, MVFG, a própria da camada (qualquer placa, até 4x) ou a do DittoSR (frame_gen=1 no ini dele). Todas funcionam com qualquer upscaler.",
++        "setting.frame_generator.about": "O que gera os quadros entre os quadros do jogo: geração de quadros NVIDIA DLSS, a do AMD FSR, MVFG, a própria da camada (qualquer placa, até 4x) ou a do DittoSR (frame_gen=1 no ini dele). Todas funcionam com qualquer upscaler. Skodar usa NVIDIA Streamline. Selecione antes de iniciar.",
+         "setting.frame_generator.label": "Gerador de quadros",
+         "setting.frame_cap.about": "Inclui os quadros gerados. Auto fica logo abaixo da taxa de atualização.",
+         "setting.frame_cap.label": "Limite de FPS exibidos",
+diff --git a/locales/ru.json b/locales/ru.json
+index c18091b66750562793c64fb297f707de8c99820a..dac967a3d41e0f70c5556060a78e7847f8caf7ac 100644
+--- a/locales/ru.json
++++ b/locales/ru.json
+@@ -482,7 +482,7 @@
+     "setting.fov_third_vehicle.label": "Обзор: от 3-го лица, транспорт",
+     "setting.frame_generation.about": "Дополнительные кадры между реальными: от 1 до 3 на каждый кадр (от 2x до 4x; FSR и DittoSR делают 1), или auto (минимум 2x): максимум в пределах частоты обновления экрана (иначе лимита игры или 60 Гц), подстраиваясь под частоту кадров игры. Требует DLSS, FSR или DittoSR.",
+     "setting.frame_generation.label": "Генерация кадров",
+-    "setting.frame_generator.about": "Выбирает генератор кадров: DLSS FG, FSR, MVFG (до 4× на любой видеокарте) или DittoSR (frame_gen=1 в его .ini). Выбор генератора не привязан к апскейлеру.",
++    "setting.frame_generator.about": "Выбирает генератор кадров: DLSS FG, FSR, MVFG (до 4× на любой видеокарте) или DittoSR (frame_gen=1 в его .ini). Выбор генератора не привязан к апскейлеру. Skodar использует NVIDIA Streamline. Выберите его перед запуском.",
+     "setting.frame_generator.label": "Генератор кадров",
+     "setting.frame_cap.about": "Учитывает сгенерированные кадры. Авто удерживает частоту чуть ниже частоты обновления.",
+     "setting.frame_cap.label": "Предел частоты вывода",
+diff --git a/locales/tr.json b/locales/tr.json
+index d08eb4e0a1cac21af24f2e397e2b00aec0e48315..5154a7ecbb7b46da3f2dc86ca57d3ae948059991 100644
+--- a/locales/tr.json
++++ b/locales/tr.json
+@@ -485,7 +485,7 @@
+         "setting.fov_third_vehicle.label": "FOV: üçüncü şahıs, araç",
+         "setting.frame_generation.about": "Oyun kareleri arasına eklenen kare sayısı: her kare için 1 ila 3 (2x–4x; FSR ve DittoSR 1 kare üretir). DLSS, FSR veya DittoSR ölçekleme gerekir.",
+         "setting.frame_generation.label": "Kare üretimi",
+-        "setting.frame_generator.about": "Oyun kareleri arasına ara kare üreten yöntem: NVIDIA DLSS kare üretimi, AMD FSR, katmanın kendi üreteci MVFG (her kartta 4x'e kadar) veya DittoSR (kendi ini dosyasındaki frame_gen=1). Hepsi her ölçekleyiciyle çalışır.",
++        "setting.frame_generator.about": "Oyun kareleri arasına ara kare üreten yöntem: NVIDIA DLSS kare üretimi, AMD FSR, katmanın kendi üreteci MVFG (her kartta 4x'e kadar) veya DittoSR (kendi ini dosyasındaki frame_gen=1). Hepsi her ölçekleyiciyle çalışır. Skodar NVIDIA Streamline kullanır. Başlatmadan önce seçin.",
+         "setting.frame_generator.label": "Kare üreteci",
+         "setting.frame_cap.about": "Üretilen kareleri de kapsar. Otomatik, yenileme hızının hemen altında kalır.",
+         "setting.frame_cap.label": "Gösterilen FPS sınırı",
+diff --git a/locales/zh-CN.json b/locales/zh-CN.json
+index 7a08c85d8c91408c05660486bc007271d05514fc..b26d58d77c40776be43ea0152475027ca817aefe 100644
+--- a/locales/zh-CN.json
++++ b/locales/zh-CN.json
+@@ -488,7 +488,7 @@
+         "setting.fov_third_vehicle.label": "视野：第三人称，载具",
+         "setting.frame_generation.about": "在游戏帧之间生成 1 到 3 帧（2x 到 4x；FSR 和 DittoSR 只生成 1 帧）。需开启 DLSS、FSR 或 DittoSR 超分。",
+         "setting.frame_generation.label": "帧生成",
+-        "setting.frame_generator.about": "选择生成中间帧的技术：NVIDIA DLSS 帧生成、AMD FSR、MVFG（兼容层自带，任意显卡，最高 4x）或 DittoSR（在其 ini 中设置 frame_gen=1）。每种都可与任意超分搭配。",
++        "setting.frame_generator.about": "选择生成中间帧的技术：NVIDIA DLSS 帧生成、AMD FSR、MVFG（兼容层自带，任意显卡，最高 4x）或 DittoSR（在其 ini 中设置 frame_gen=1）。每种都可与任意超分搭配。 Skodar 使用 NVIDIA Streamline，请在启动前选择。",
+         "setting.frame_generator.label": "帧生成器",
+         "setting.frame_cap.about": "包括生成帧。自动模式将帧率限制在略低于刷新率的水平。",
+         "setting.frame_cap.label": "显示帧率上限",
+diff --git a/locales/zh-TW.json b/locales/zh-TW.json
+index b3800801e15e428827ce28e92d535dbb167d2077..9f89a997ae37c378bae9118deb1d11a1fc23fa8a 100644
+--- a/locales/zh-TW.json
++++ b/locales/zh-TW.json
+@@ -487,7 +487,7 @@
+         "setting.fov_third_vehicle.label": "視野：第三人稱，載具",
+         "setting.frame_generation.about": "在遊戲幀之間生成 1 到 3 幀（2x 到 4x；FSR 和 DittoSR 只生成 1 幀）。需開啟 DLSS、FSR 或 DittoSR 超分。",
+         "setting.frame_generation.label": "幀生成",
+-        "setting.frame_generator.about": "選擇生成中間幀的技術：NVIDIA DLSS 幀生成、AMD FSR、MVFG（相容層內建，任意顯示卡，最高 4x）或 DittoSR（在其 ini 中設定 frame_gen=1）。每種都可與任意超分搭配。",
++        "setting.frame_generator.about": "選擇生成中間幀的技術：NVIDIA DLSS 幀生成、AMD FSR、MVFG（相容層內建，任意顯示卡，最高 4x）或 DittoSR（在其 ini 中設定 frame_gen=1）。每種都可與任意超分搭配。 Skodar 使用 NVIDIA Streamline，請在啟動前選擇。",
+         "setting.frame_generator.label": "幀生成器",
+         "setting.frame_cap.about": "包括生成的影格。自動模式將幀率限制在略低於更新率的水平。",
+         "setting.frame_cap.label": "顯示幀率上限",
