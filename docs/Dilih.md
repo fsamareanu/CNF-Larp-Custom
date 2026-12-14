@@ -1642,3 +1642,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Shape DILIH actuator feedback outside the mixer lock
 
 [Patch 351](../patches/DILIH/compat-main/351-haptic-shaping.patch) adapts [DILIH's shape dilih actuator feedback outside the mixer lock](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/modules/gameinput/haptics.rs). Apply DILIH quiet-sound lift, plane turbulence, hit softening and menu fade after draining the ring. Keep the existing bounded live gain range and soften both actuator peaks. Extra effects default off. No shader or pipeline cache change.
+
+### Send DILIH DualSense actuator audio over Bluetooth
+
+[Patch 352](../patches/DILIH/compat-main/352-bluetooth-haptics.patch) adapts [DILIH's send dilih dualsense actuator audio over bluetooth](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/modules/gameinput/bt_haptics.rs). Use bounded nonblocking mixer copies, 3 kHz stereo reports and USB priority. Both transports respect the live master switch. LARP_DS_BT_HAPTICS_BUFFER accepts 16–255 (default 48). LARP_DS_BT_HAPTICS_GAIN_DB adds up to ±20 dB (default 0). No shader or pipeline cache change.
