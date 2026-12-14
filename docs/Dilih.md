@@ -1646,3 +1646,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Send DILIH DualSense actuator audio over Bluetooth
 
 [Patch 352](../patches/DILIH/compat-main/352-bluetooth-haptics.patch) adapts [DILIH's send dilih dualsense actuator audio over bluetooth](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/modules/gameinput/bt_haptics.rs). Use bounded nonblocking mixer copies, 3 kHz stereo reports and USB priority. Both transports respect the live master switch. LARP_DS_BT_HAPTICS_BUFFER accepts 16–255 (default 48). LARP_DS_BT_HAPTICS_GAIN_DB adds up to ±20 dB (default 0). No shader or pipeline cache change.
+
+### Wire the DILIH DualSense controls into the F10 settings
+
+[Patch 353](../patches/DILIH/compat-main/353-dualsense-controls.patch) adapts [DILIH's wire the dilih dualsense controls into the f10 settings](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-game/src/settings.rs). Expose 21 live options for motors, actuator shaping, Bluetooth, trigger response, vehicle classes, menu quieting and diagnostics. Retain the single host haptics_gain row for DILIH volume choices and named or numeric trigger strength. Set LARP_DS_DIAG=1 in user.env for state lines and F8 markers. Optional Debug pictures saves local stamped PNGs when logging is on. No shader or pipeline cache change.
