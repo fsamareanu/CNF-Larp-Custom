@@ -1834,3 +1834,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Keep inactive choices saved without scheduling ineffective resets
 
 [Patch 399](../patches/DILIH/compat-main/399-dependent-settings.patch) adapts [DILIH's keep inactive choices saved without scheduling ineffective resets](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/settings/coherent.rs). Use the DILIH dependency rules in both F10 views. Dim unavailable settings and explain which prerequisite is missing. Check the separate host tone mapper peak and startup controller settings. Preserve existing choices, bulk resets and scripted measurements. No changes to runtime defaults. No shader or pipeline cache change.
+
+### Offer supported graphics options in both F10 editors
+
+[Patch 400](../patches/DILIH/compat-main/400-menu-device-choices.patch) adapts [DILIH's offer supported graphics options in both f10 editors](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/settings/coherent.rs). Filter DLSS, RR, Reflex and frame generators using existing host capability probes. Preserve DittoSR at value 3 and check RR at 4. Resolve positions back to original indices on selection. Leave stored and environment values untouched when displaying the menu. No unlock overrides. No shader or pipeline cache change.

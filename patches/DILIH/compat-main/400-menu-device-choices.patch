@@ -1,0 +1,242 @@
+diff --git a/crates/larp-hle/src/settings/coherent.rs b/crates/larp-hle/src/settings/coherent.rs
+index 353dbdce16ca4c7bca77cb9daaf2bc3860e3b404..baa4b5dfd380cd51531c6d994b477127e5926553 100644
+--- a/crates/larp-hle/src/settings/coherent.rs
++++ b/crates/larp-hle/src/settings/coherent.rs
+@@ -109,6 +109,39 @@ pub(super) fn idle(key: &str, asked: &dyn Fn(&str) -> Option<f64>, hdr: Hdr) ->
+     }
+ }
+ 
++/// What the card runs, for [`offered`] (`larp_gpu::vendor`).
++#[derive(Clone, Copy)]
++pub(super) struct Card {
++    /// Reflex: an NVIDIA card.
++    pub nvidia: bool,
++    /// DLSS and DLSS Ray Reconstruction: an RTX card.
++    pub dlss: bool,
++    /// DLSS frame generation: NGX says it is there (RTX 40/50; RTX 20/30 with the MFG Unlocker).
++    pub dlss_fg: bool,
++    /// Skodar: Streamline takes the card (RTX 40/50).
++    pub skodar: bool,
++}
++
++/// Whether the menu offers `value` of option `key`: not what the card cannot run (`card`). Frame
++/// generation is offered with the upscaler off too (the game's TAA gives it its inputs).
++pub(super) fn offered(key: &str, value: f64, card: Card) -> bool {
++    match key {
++        // DLSS 1, dlss-rr 4. DittoSR occupies 3 in this table.
++        "upscaler" => card.dlss || !(value == 1.0 || value == 4.0),
++        // DLSS 1, Skodar 5.
++        "frame_generator" if value == 1.0 => card.dlss_fg,
++        "frame_generator" if value == 5.0 => card.skodar,
++        "reflex" => card.nvidia || value == 0.0,
++        _ => true,
++    }
++}
++
++/// Entries are indices in the original settings table. Filtering changes
++/// only their position in F10, never the values saved to the file.
++pub(super) fn visible(def: &larp_game::settings::Setting, card: Option<Card>) -> impl Iterator<Item = usize> + '_ {
++    (0..def.choices.len()).filter(move |&i| card.is_none_or(|c| offered(def.key, def.choices[i].value, c)))
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -263,4 +296,52 @@ mod tests {
+             assert!(keys.contains(&key), "{key} is not an option");
+         }
+     }
++
++    #[test]
++    fn the_menu_offers_only_what_the_card_runs() {
++        let rtx_40_50 = Card { nvidia: true, dlss: true, dlss_fg: true, skodar: true };
++        let rtx_20_30 = Card { dlss_fg: false, skodar: false, ..rtx_40_50 };
++        // RTX 20/30 with the MFG Unlocker: NGX says DLSS frame generation is there; Streamline still
++        // refuses Skodar (#247), and the layer's 3x/4x unlock is not for it.
++        let unlocked_20_30 = Card { dlss_fg: true, ..rtx_20_30 };
++        assert!(offered("frame_generator", 1.0, unlocked_20_30));
++        assert!(!offered("frame_generator", 5.0, unlocked_20_30));
++        let gtx = Card { dlss: false, ..rtx_20_30 };
++        let amd = Card { nvidia: false, ..gtx };
++        assert!(offered("upscaler", 1.0, rtx_40_50));
++        assert!(offered("upscaler", 4.0, rtx_20_30));
++        assert!(!offered("upscaler", 1.0, gtx));
++        assert!(!offered("upscaler", 4.0, gtx));
++        assert!(!offered("upscaler", 1.0, amd));
++        assert!(offered("upscaler", 2.0, amd));
++        assert!(offered("upscaler", 3.0, amd));
++        assert!(offered("frame_generator", 1.0, rtx_40_50));
++        assert!(offered("frame_generator", 5.0, rtx_40_50));
++        for card in [rtx_20_30, gtx, amd] {
++            assert!(!offered("frame_generator", 1.0, card));
++            assert!(!offered("frame_generator", 5.0, card));
++            assert!(offered("frame_generator", 2.0, card));
++            assert!(offered("frame_generator", 3.0, card));
++        }
++        assert!(offered("reflex", 2.0, gtx));
++        assert!(!offered("reflex", 2.0, amd));
++        assert!(offered("reflex", 0.0, amd));
++        // Upscaler off or not, frame generation is offered, every count on every card (MVFG makes up to
++        // 4x anywhere; what a generator cannot make, the menu's line says).
++        for card in [rtx_40_50, rtx_20_30, gtx, amd] {
++            for count in [0.0, 1.0, 2.0, 3.0] {
++                assert!(offered("frame_generation", count, card));
++            }
++        }
++        assert!(offered("taa", 1.0, amd));
++    }
++
++    #[test]
++    fn filtering_keeps_the_host_upscaler_indices() {
++        let def = larp_game::settings::SETTINGS.iter().find(|s| s.key == "upscaler").unwrap();
++        let amd = Card { nvidia: false, dlss: false, dlss_fg: false, skodar: false };
++        let names = visible(def, Some(amd)).map(|i| def.choices[i].text).collect::<Vec<_>>();
++        assert_eq!(names, ["off", "fsr", "dittosr"]);
++        assert_eq!(visible(def, None).count(), def.choices.len());
++    }
+ }
+diff --git a/crates/larp-hle/src/settings/look.rs b/crates/larp-hle/src/settings/look.rs
+index cc88767667b1b69a65030cb9289701ec4a78c79b..9b829d14174448091e6c9a9007fc3c6702b6cb0b 100644
+--- a/crates/larp-hle/src/settings/look.rs
++++ b/crates/larp-hle/src/settings/look.rs
+@@ -300,7 +300,7 @@ fn t(key: &str) -> &str {
+ fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
+     match *item {
+         Item::Opt(o) if s.opts[o].env.is_none() && !unused(s, &s.opts[o]) => {
+-            Some((s.opts[o].def.choices.len() + 1, menu::index(s.opts[o].wanted)))
++            Some(menu::positions(&s.opts[o]))
+         }
+         Item::Style => Some((2, usize::from(menu::classic(s)))),
+         Item::Text => Some((TEXTS.len(), TEXTS.iter().position(|t| t.0 == text_size(s).0).unwrap_or(0))),
+@@ -322,8 +322,10 @@ fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
+ fn set_to(s: &mut State, item: Item, to: usize) {
+     match item {
+         Item::Opt(o) => {
+-            if menu::index(s.opts[o].wanted) != to {
+-                menu::change(s, o, menu::pick(to));
++            if let Some(pick) = menu::pick(&s.opts[o], to)
++                && s.opts[o].wanted != pick
++            {
++                menu::change(s, o, pick);
+             }
+         }
+         Item::Style => {
+@@ -528,10 +530,11 @@ pub(super) fn act_on(s: &mut State, act: u32) {
+                 None if let Some(reason) = menu::idle(s, s.opts[o].def.key) => s.menu.note = Some(reason.why.to_owned()),
+                 None if act & RESET != 0 => menu::change(s, o, None),
+                 None => {
+-                    let count = s.opts[o].def.choices.len() + 1;
+-                    let now = menu::index(s.opts[o].wanted);
++                    let (count, now) = menu::positions(&s.opts[o]);
+                     let next = if back { (now + count - 1) % count } else { (now + 1) % count };
+-                    menu::change(s, o, menu::pick(next));
++                    if let Some(to) = menu::pick(&s.opts[o], next) {
++                        menu::change(s, o, to);
++                    }
+                 }
+             },
+             None => {}
+@@ -852,7 +855,7 @@ fn view(s: &mut State) -> View {
+                         },
+                         None => {
+                             let values: Vec<String> = std::iter::once(opt.display_text(None))
+-                                .chain((0..opt.def.choices.len()).map(|i| opt.display_text(Some(i))))
++                                .chain(menu::visible(opt).map(|i| opt.display_text(Some(i))))
+                                 .collect();
+                             let texts: Vec<&str> = opt.def.choices.iter().map(|c| c.text).collect();
+                             let control = match opt.wanted {
+@@ -1000,7 +1003,7 @@ fn view(s: &mut State) -> View {
+                 _ => whose.to_owned(),
+             };
+             let mut options = vec![(with_size(s, opt, None, default_text), opt.wanted.is_none())];
+-            options.extend((0..opt.def.choices.len()).map(|i| (with_size(s, opt, Some(i), opt.display_text(Some(i))), opt.wanted == Some(i))));
++            options.extend(menu::visible(opt).map(|i| (with_size(s, opt, Some(i), opt.display_text(Some(i))), opt.wanted == Some(i))));
+             let mut notes = Vec::new();
+             if matches!(opt.def.key, "scaling_mode" | "upscaler_mode") {
+                 let (w, h) = output_size(s);
+diff --git a/crates/larp-hle/src/settings/menu.rs b/crates/larp-hle/src/settings/menu.rs
+index 9f58b55b89cd0abbed2f9931dc90e26c6b49ba09..fa7eabcda962bd1e8cd4c54634bf8831d729619e 100644
+--- a/crates/larp-hle/src/settings/menu.rs
++++ b/crates/larp-hle/src/settings/menu.rs
+@@ -303,13 +303,39 @@ fn special(o: usize) -> bool {
+     o >= RECOMMEND_ROW
+ }
+ 
+-/// Where `pick` stands in an option's picks: the default first.
+-pub(super) fn index(pick: Pick) -> usize {
+-    pick.map_or(0, |i| i + 1)
++/// Restrict the menu only. Avoid probing unrelated options or starting a
++/// runtime while drawing the menu.
++pub(super) fn visible(opt: &super::Opt) -> impl Iterator<Item = usize> + '_ {
++    use larp_gpu::vendor;
++    let key = opt.def.key;
++    let card = matches!(key, "upscaler" | "frame_generator" | "reflex").then(|| super::coherent::Card {
++        nvidia: vendor::nvidia_features(),
++        dlss: key == "upscaler" && vendor::dlss_card(),
++        dlss_fg: key == "frame_generator" && vendor::dlss_fg_card(),
++        skodar: key == "frame_generator" && vendor::skodar_card(),
++    });
++    super::coherent::visible(opt.def, card)
+ }
+ 
+-pub(super) fn pick(index: usize) -> Pick {
+-    index.checked_sub(1)
++/// Number of choices and current menu position. Default is always first.
++pub(super) fn positions(opt: &super::Opt) -> (usize, usize) {
++    let mut at = 0;
++    let mut count = 1;
++    for i in visible(opt) {
++        if Some(i) == opt.wanted {
++            at = count;
++        }
++        count += 1;
++    }
++    (count, at)
++}
++
++/// A stale menu position cannot clear a saved choice.
++pub(super) fn pick(opt: &super::Opt, position: usize) -> Option<Pick> {
++    match position {
++        0 => Some(None),
++        n => visible(opt).nth(n - 1).map(Some),
++    }
+ }
+ 
+ /// Whether the menu is shown (the map's mouse stays out of the way while it is).
+@@ -706,14 +732,16 @@ fn act_on(s: &mut State, act: u32) {
+         return;
+     }
+     if let Some(e) = s.menu.edit.filter(|_| !special(o)) {
+-        let n = s.opts[o].def.choices.len() + 1;
++        let n = positions(&s.opts[o]).0;
+         if act & (UP | LEFT) != 0 {
+             s.menu.edit = Some((e + n - 1) % n);
+         } else if act & (DOWN | RIGHT) != 0 {
+             s.menu.edit = Some((e + 1) % n);
+         } else if act & CONFIRM != 0 {
+             s.menu.edit = None;
+-            change(s, o, pick(e));
++            if let Some(to) = pick(&s.opts[o], e) {
++                change(s, o, to);
++            }
+         } else if act & BACK != 0 {
+             s.menu.edit = None;
+         }
+@@ -733,7 +761,7 @@ fn act_on(s: &mut State, act: u32) {
+                 s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&var]));
+             }
+             None if let Some(reason) = idle(s, s.opts[o].def.key) => s.menu.note = Some(reason.why.to_owned()),
+-            None => s.menu.edit = Some(index(s.opts[o].wanted)),
++            None => s.menu.edit = Some(positions(&s.opts[o]).1),
+         }
+     } else if act & BACK != 0 {
+         close(s);
+@@ -1557,7 +1585,7 @@ fn show_classic(s: &State) {
+             (None, Some(e)) => {
+                 spans.push(span(
+                     VALUE_AT,
+-                    format!("< {} >", opt.display_text(pick(e))),
++                    format!("< {} >", opt.display_text(pick(opt, e).unwrap_or(opt.wanted))),
+                     Tone::Value,
+                 ));
+                 let (w, t) = when_text(opt.when(s.live));
