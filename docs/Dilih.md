@@ -1838,3 +1838,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Offer supported graphics options in both F10 editors
 
 [Patch 400](../patches/DILIH/compat-main/400-menu-device-choices.patch) adapts [DILIH's offer supported graphics options in both f10 editors](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/settings/coherent.rs). Filter DLSS, RR, Reflex and frame generators using existing host capability probes. Preserve DittoSR at value 3 and check RR at 4. Resolve positions back to original indices on selection. Leave stored and environment values untouched when displaying the menu. No unlock overrides. No shader or pipeline cache change.
+
+### Filter downscaled presentation planes without changing cinematic bars
+
+[Patch 401](../patches/DILIH/compat-main/401-plane-filter.patch) adapts [DILIH's filter downscaled presentation planes without changing cinematic bars](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/planes.rs). Average four bilinear samples only when shrinking a plane. LARP_PLANE_FILTER=0 selects a single sample. Preserve the host viewport, both edge tests, exposure and HDR flags. Use one return to avoid FXC warning X4000 and branch explicitly to retain the one-sample path. These presentation shaders compile at runtime. No shader or pipeline cache change.
