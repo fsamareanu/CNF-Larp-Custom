@@ -1658,3 +1658,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Forward SDL trigger effects and quiet motors on focus loss
 
 [Patch 355](../patches/DILIH/compat-main/355-sdl-effects.patch) adapts [DILIH's forward sdl trigger effects and quiet motors on focus loss](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/modules/gameinput/sdl.rs). Send DualSense light and trigger reports through SDL when it owns the pad. Retain independent LarpCity slots for Xbox trigger levels and resume the latest rumble after focus returns. LARP_RUMBLE=off or 0 silences the motors. Wait up to 150 ms for SDL shutdown and report HID and SDL effect changes once. No shader or pipeline cache change.
+
+### List controllers and optionally test feedback without starting the title
+
+[Patch 356](../patches/DILIH/compat-main/356-pads-command.patch) adapts [DILIH's list controllers and optionally test feedback without starting the title](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/modules/gameinput/sdl.rs). Expose larp pads with SDL USB and Bluetooth enumeration and XInput and HID fallback. Only --test exercises motors and light bars. Use the existing reusable pad snapshot and preserve the host hotplug implementation. No shader or pipeline cache change.
