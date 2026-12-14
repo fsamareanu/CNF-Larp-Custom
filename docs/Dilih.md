@@ -1574,3 +1574,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Optional bounded instance lookup
 
 [Patch 334](../patches/DILIH/compat-main/334-view-finish-guard.patch) adapts [DILIH's optional bounded instance lookup](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/apps/larp/src/heap_events/view_guard.rs). Port the cnf-extras view guard via DILIH. LARP_VIEW_FINISH_GUARD=report records apparent misses and still runs the original fill. Value 1 skips a twice-missing instance for one view and frame, which can affect visibility. Disabled by default and restricted to the verified image and matching entry. Includes a synthetic lookup regression. No shader or pipeline cache change.
+
+### Record-set hook panic handling
+
+[Patch 335](../patches/DILIH/compat-main/335-hook-panic-policy.patch) adapts [DILIH's record-set hook panic handling](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/hookguard.rs). Carry the cnf-extras Rust panic policy for the record-set guard only. LARP_HOOK_CATCH=report records the panic and propagates it as by default. Value 1 allows fallback only where the original behavior remains available. Requires unwind support. Never catch calls into the title. No shader or pipeline cache change.
