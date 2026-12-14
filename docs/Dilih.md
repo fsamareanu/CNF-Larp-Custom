@@ -1750,3 +1750,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Honor the saved Exit Game choice before registering the receiver
 
 [Patch 378](../patches/DILIH/compat-main/378-exit-choice.patch) adapts [DILIH's honor the saved exit game choice before registering the receiver](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-game/src/settings.rs). The F10 Picture setting exit_game defaults on for the recognized build. Apply it on the next start after settings load, before any title thread runs. An explicit LARP_EXIT_GAME wins. Preserve the shared receiver and transactional pause setup from [#3282](https://github.com/larpcity/larp/pull/3282). No shader or pipeline cache change.
+
+### Group title and interface languages together in the display layout
+
+[Patch 379](../patches/DILIH/compat-main/379-display-language.patch) adapts [DILIH's group title and interface languages together in the display layout](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/modules/language.rs). Place the title language beside the interface language in the modern F10 layout. Test explicit placement for both new startup controls so they cannot silently move to Other. No shader or pipeline cache change.
