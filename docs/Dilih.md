@@ -1590,3 +1590,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### View table microbenchmark
 
 [Patch 338](../patches/DILIH/compat-main/338-view-table-bench.patch) adapts [DILIH's view table microbenchmark](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/descriptor/viewbench.rs). Keep the DILIH ignored release timing for descriptor churn. Exercise host generation reads, second-chance eviction state and retirement of dual-resource views without live resources. Include a regression for stale references after reuse. Test only. No shader or pipeline cache change.
+
+### Optional session power request
+
+[Patch 339](../patches/DILIH/compat-main/339-keep-awake.patch) adapts [DILIH's optional session power request](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/keepawake.rs). LARP_KEEP_AWAKE=1 requests display and system availability until the run returns. Off by default. Keep the fallback on its owning thread and restore its previous execution state. The Windows power request test requires explicit opt-in. No benchmark display controls added. No shader or pipeline cache change.
