@@ -1598,3 +1598,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Game text and subtitle locale
 
 [Patch 340](../patches/DILIH/compat-main/340-title-locale.patch) adapts [DILIH's game text and subtitle locale](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/modules/language.rs). LARP_GAME_LANGUAGE takes precedence over game_language in settings.ini and F10 Picture on the next launch. Both the kernel locale query and XPackage use the same choice. Auto follows Windows. The layer UI language remains separate. From skuza-oss/vodka #231 and #137 via DILIH. No shader or pipeline cache change.
+
+### Optional GPU tile-sort validation
+
+[Patch 341](../patches/DILIH/compat-main/341-ray-tile-sort-test.patch) adapts [DILIH's optional gpu tile-sort validation](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/raytiles.rs). Port the ignored DILIH sort regression with the existing host transition helper. Requires a D3D12 adapter and LARP_RAY_TILES_DXIL pointing to a separately supplied compiled sort shader. Tests float and integer views, repeated lengths and denormals. No runtime code or shader payload. No shader or pipeline cache change.
