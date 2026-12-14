@@ -1,0 +1,2185 @@
+diff --git a/crates/larp-gpu/src/cpusample.rs b/crates/larp-gpu/src/cpusample.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..dac27c64f28f297b558997c7e10b275eab5ad432
+--- /dev/null
++++ b/crates/larp-gpu/src/cpusample.rs
+@@ -0,0 +1,731 @@
++//! (`LARP_CPU_SAMPLE=<times a second>`, off by default) Which functions the process's processor
++//! time goes to, thread by thread, without a system profiler (which needs an administrator).
++//! Ported from DropItLikeItsHot's sampler (`DILIH_CPU_SAMPLE`); the file's format is the same
++//! but for its first line and the title's offsets.
++//!
++//! # Switches
++//!
++//! - `LARP_CPU_SAMPLE=250`: looks a second (10 to 2000; `1` is 250; `0` or unset: off).
++//! - `LARP_CPU_SAMPLE_FROM=120`: seconds after the process started the window begins.
++//! - `LARP_CPU_SAMPLE_SECONDS=60`: its length.
++//! - `LARP_CPU_SAMPLE_START=<file>`: the window begins when this file appears (checked four times
++//!   a second), in place of `LARP_CPU_SAMPLE_FROM`: for runs nobody plays, whose loading takes as
++//!   long as it takes; the script that runs them makes the file when the scene is up (Nipeno, PR #289).
++//! - `LARP_CPU_SAMPLE_OUT=<file>`: where the file goes. Unset:
++//!   `cpu-sample\cpu-sample-<unix time>.txt` in `LARP_CACHE_DIR` (or `%LOCALAPPDATA%\dilih-stable\cache`).
++//!
++//! One window a run. At its end a summary goes to the log and the counts to the file, which
++//! `cargo xtask cpu-report` reads (the log's "LARP_CPU_SAMPLE: written to" line names it). Off,
++//! it costs one relaxed load a frame. It does not start beside `LARP_STACKS`, and the stall
++//! report's stack dump goes between its looks ([`alone`]): two threads that stop each other could
++//! both stay stopped.
++//!
++//! # What is sampled
++//!
++//! At each look every thread whose cycle count (`QueryThreadCycleTime`) moved since the last look
++//! is asked twice in a row: if the count moves between the two questions it is on a processor now,
++//! and only then it is sampled. So a thread that worked and now waits is not charged to its wait,
++//! while work inside a system call is charged to the call. A thread's samples are spread over its
++//! processor time of the window: cycles, turned into milliseconds by the rate all threads together
++//! show against `GetThreadTimes`.
++//!
++//! Of a sample: the module, the place in it, and the first [`CALLERS`] functions of ours above it
++//! (time in a library or the driver is thereby known by the function of ours that called it). The
++//! walk reads a copy of the top [`COPIED`] bytes of the stack ([`unwind`]).
++//!
++//! Threads are grouped by name (larp names its own; a trailing number becomes `*`). The title's
++//! threads have none: they are grouped by where they began, as `<image>+<offset>`.
++//!
++//! **The title's code is not read**: of a place in the title's images (`larp-image-*.dll`, the
++//! prepared copies in the cache) only the image's name and the offset from its base are recorded,
++//! which is arithmetic on the instruction pointer; no byte of them is read (code, headers or
++//! unwind tables), and a walk ends there. Modules from any other folder (the game's) are the same,
++//! but for their stack, which is walked up to them.
++//!
++//! # Why stopping threads cannot hang the process
++//!
++//! A stopped thread may hold any lock: a heap's, the loader's, one of ours, the driver's. The
++//! sampler would wait for ever for one of them, so between `SuspendThread` and `ResumeThread`
++//! ([`take`]) it does nothing but these:
++//!
++//! - **Four kinds of system call**: suspend, read the context, read memory, resume. Their
++//!   `kernelbase` parts are thin: no heap, no loader, no lock; the last error is thread-local.
++//! - **No allocation, no logging, no formatting, no panic**: the buffers are made beforehand, the
++//!   arithmetic wraps, nothing is indexed, the title's ranges are gone through by iterator.
++//! - **No fault that a handler sees**: the stack and the thread's block are read with
++//!   `ReadProcessMemory`, which fails where a plain read would fault; vectored handlers may take
++//!   locks.
++//! - **No `RtlLookupFunctionEntry`**, which takes the lock of the loader's function table: the walk
++//!   is done after the thread runs again, with tables read beforehand.
++//!
++//! In the kernel: a thread is suspended by an asynchronous procedure call, which is held back while
++//! the thread holds the kernel's own locks, so a stopped thread holds none that the sampler's system
++//! calls need. `GetThreadContext` waits for a call of that kind too, and gives the registers of user
++//! mode. One thread is stopped at a time, for some tens of microseconds.
++//!
++//! # What it costs and gets wrong
++//!
++//! The sampler runs above normal priority, so it gets a processor when all are busy. Its own time
++//! is in the file and the log line (the self-test: some tens of ms a second at 1000 looks a
++//! second over a dozen threads). A thread pushed off its processor at the moment of the look is
++//! passed over for that look; a thread that lives less than a second may be missed.
++//!
++//! # The file
++//!
++//! Text, a record a line, after `larp-cpu-sample 1`: `exe <path>`; `symbols <id>` (the `.pdb`'s,
++//! with its age); `window from _ seconds _ frames _ hz _ rounds _ own_ms _`; `module <n> <kind>
++//! <base> <size> <stamp> <name>` (hex; kind `o` this executable, `t` the title (base and size 0),
++//! `n` named system library, `p` plain, `c` closed); `thread <n> <id> <ms> <samples>
++//! <group>|<name>`; `s <thread> <count> <module> <offset> <module our function called> <end> <our
++//! functions...>` (module `-`: none; offset: exact in this executable, the title and closed
++//! modules, the function's start in named libraries, else 0; end `t` the title's code, `m` enough,
++//! `x` lost). Offsets are from the module's base, so where the run's modules lay does not matter.
++
++mod modules;
++mod tally;
++#[cfg(test)]
++mod tests;
++mod unwind;
++
++use std::collections::HashSet;
++use std::path::PathBuf;
++use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
++use std::time::{Duration, Instant};
++
++use windows_sys::Win32::Foundation::{
++    CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
++};
++use windows_sys::Win32::System::Diagnostics::Debug::{
++    CONTEXT, CONTEXT_CONTROL_AMD64, CONTEXT_INTEGER_AMD64, GetThreadContext,
++};
++use windows_sys::Win32::System::Diagnostics::ToolHelp::{
++    CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
++};
++use windows_sys::Win32::System::Threading::{
++    GetCurrentProcess, GetCurrentProcessId, GetCurrentThread, GetCurrentThreadId, GetProcessTimes,
++    GetThreadDescription, GetThreadTimes, OpenThread, ResumeThread, SetThreadPriority,
++    SuspendThread, THREAD_GET_CONTEXT, THREAD_PRIORITY_HIGHEST, THREAD_QUERY_INFORMATION,
++    THREAD_SUSPEND_RESUME,
++};
++use windows_sys::Win32::System::WindowsProgramming::QueryThreadCycleTime;
++
++use modules::{Kind, Modules, peek, peek_into};
++use tally::{CALLERS, End, NOWHERE, Stack, Tally, ThreadLine};
++use unwind::Place;
++
++/// Bytes of the stack copied, at most.
++const COPIED: usize = 32 << 10;
++/// Frames walked, at most.
++const FRAMES: usize = 48;
++
++/// What was asked for.
++#[derive(Clone, Debug, PartialEq)]
++struct Asked {
++    hz: f64,
++    from: Duration,
++    length: Duration,
++    /// `LARP_CPU_SAMPLE_START`: a file whose appearance begins the window.
++    start: Option<std::path::PathBuf>,
++}
++
++fn asked(get: &dyn Fn(&str) -> Option<String>) -> Option<Asked> {
++    let number = |name: &str| {
++        get(name)
++            .and_then(|v| v.trim().parse::<f64>().ok())
++            .filter(|v| v.is_finite() && *v >= 0.0)
++    };
++    let hz = number("LARP_CPU_SAMPLE").filter(|hz| *hz > 0.0)?;
++    let seconds =
++        |name: &str, usual: f64| Duration::from_secs_f64(number(name).unwrap_or(usual).min(1e6));
++    Some(Asked {
++        hz: if hz == 1.0 {
++            250.0
++        } else {
++            hz.clamp(10.0, 2000.0)
++        },
++        from: seconds("LARP_CPU_SAMPLE_FROM", 120.0),
++        length: seconds("LARP_CPU_SAMPLE_SECONDS", 60.0).max(Duration::from_secs(1)),
++        start: get("LARP_CPU_SAMPLE_START").filter(|p| !p.trim().is_empty()).map(std::path::PathBuf::from),
++    })
++}
++
++/// Who stops other threads now: 0 no one, 1 the sampler (one look), 2 [`alone`]'s caller. Two
++/// threads that stop each other could both stay stopped.
++static STOPPING: AtomicU8 = AtomicU8::new(0);
++
++/// Runs `f`, which stops other threads (a stack dump), between the sampler's looks.
++pub(crate) fn alone(f: fn()) {
++    while STOPPING
++        .compare_exchange(0, 2, Ordering::SeqCst, Ordering::SeqCst)
++        .is_err()
++    {
++        std::thread::sleep(Duration::from_millis(1));
++    }
++    f();
++    STOPPING.store(0, Ordering::SeqCst);
++}
++
++/// Called as each frame begins: the first call starts the sampler, if it is asked for.
++pub(crate) fn start() {
++    static STARTED: AtomicBool = AtomicBool::new(false);
++    if STARTED.load(Ordering::Relaxed) || STARTED.swap(true, Ordering::Relaxed) {
++        return;
++    }
++    let Some(asked) = asked(&|name| std::env::var(name).ok()) else {
++        return;
++    };
++    if std::env::var_os("LARP_STACKS").is_some_and(|v| !v.is_empty()) {
++        tracing::warn!(
++            "LARP_CPU_SAMPLE: not started beside LARP_STACKS (two samplers could stop each other)"
++        );
++        return;
++    }
++    if let Err(e) = std::thread::Builder::new()
++        .name("larp-cpu-sample".into())
++        .spawn(move || run(asked))
++    {
++        tracing::warn!("LARP_CPU_SAMPLE: the sampling thread could not start: {e}");
++    }
++}
++
++fn run(asked: Asked) {
++    match &asked.start {
++        Some(file) => {
++            tracing::info!("LARP_CPU_SAMPLE: waits for {} to begin", file.display());
++            while !file.exists() {
++                std::thread::sleep(Duration::from_millis(250));
++            }
++        }
++        None => std::thread::sleep(asked.from.saturating_sub(age())),
++    }
++    let from = age().as_secs_f64();
++    tracing::warn!(
++        "LARP_CPU_SAMPLE: sampling begins, {from:.0} s after the start, {} times a second for {:?}",
++        asked.hz,
++        asked.length
++    );
++    let (mut tally, modules) = collect(asked.hz, asked.length, &crate::frame::current);
++    tally.from = from;
++    let file = out();
++    let written = file
++        .parent()
++        .map_or(Ok(()), std::fs::create_dir_all)
++        .and_then(|()| std::fs::write(&file, tally.text(&modules.all)));
++    tracing::warn!(
++        "LARP_CPU_SAMPLE: CPU ms a frame by thread group and module ({} frames in {:.1} s; {} samples in {} looks; the \
++         sampler itself {:.0} ms a second): {}",
++        tally.frames,
++        tally.seconds,
++        tally
++            .threads
++            .iter()
++            .map(|t| u64::from(t.samples))
++            .sum::<u64>(),
++        tally.rounds,
++        tally.own_ms / tally.seconds.max(1e-3),
++        tally.summary(&modules.all).join(" | ")
++    );
++    match written {
++        Ok(()) => tracing::warn!("LARP_CPU_SAMPLE: written to {}", file.display()),
++        Err(e) => tracing::warn!(
++            "LARP_CPU_SAMPLE: {} could not be written: {e}",
++            file.display()
++        ),
++    }
++}
++
++/// Where the file goes (the module's doc).
++fn out() -> PathBuf {
++    let var = |name: &str| {
++        std::env::var_os(name)
++            .filter(|v| !v.is_empty())
++            .map(PathBuf::from)
++    };
++    if let Some(file) = var("LARP_CPU_SAMPLE_OUT") {
++        return file;
++    }
++    let cache = var("LARP_CACHE_DIR")
++        .or_else(|| var("LOCALAPPDATA").map(|l| l.join(larp_core::config::USER_DIR).join("cache")))
++        .unwrap_or_else(std::env::temp_dir);
++    let now = std::time::SystemTime::now()
++        .duration_since(std::time::UNIX_EPOCH)
++        .map_or(0, |d| d.as_secs());
++    cache
++        .join("cpu-sample")
++        .join(format!("cpu-sample-{now}.txt"))
++}
++
++/// A thread's description.
++pub(crate) fn name(handle: HANDLE) -> String {
++    let mut text: windows_sys::core::PWSTR = std::ptr::null_mut();
++    // SAFETY: an open handle; the text is freed below.
++    if unsafe { GetThreadDescription(handle, &mut text) } < 0 || text.is_null() {
++        return String::new();
++    }
++    // SAFETY: a NUL-terminated wide string the call allocated with LocalAlloc.
++    unsafe {
++        let mut n = 0;
++        while *text.add(n) != 0 {
++            n += 1;
++        }
++        let name = String::from_utf16_lossy(std::slice::from_raw_parts(text, n));
++        LocalFree(text.cast());
++        name
++    }
++}
++
++/// The process's thread ids now.
++pub(crate) fn thread_ids() -> Vec<u32> {
++    // SAFETY: a plain snapshot, closed below.
++    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
++    if snapshot == INVALID_HANDLE_VALUE {
++        return Vec::new();
++    }
++    // SAFETY: a plain query.
++    let pid = unsafe { GetCurrentProcessId() };
++    let mut ids = Vec::new();
++    // SAFETY: plain data, sized as the calls ask.
++    let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
++    entry.dwSize = size_of::<THREADENTRY32>() as u32;
++    // SAFETY: the snapshot and a sized entry.
++    let mut more = unsafe { Thread32First(snapshot, &mut entry) } != 0;
++    while more {
++        if entry.th32OwnerProcessID == pid {
++            ids.push(entry.th32ThreadID);
++        }
++        // SAFETY: as above.
++        more = unsafe { Thread32Next(snapshot, &mut entry) } != 0;
++    }
++    // SAFETY: our snapshot.
++    unsafe { CloseHandle(snapshot) };
++    ids
++}
++
++/// A thread's group: its name, a trailing number as `*` (`larp-pipelines-3`: `larp-pipelines-*`);
++/// unnamed, where it began (`start`: the module and the offset in it).
++fn group(name: &str, start: Option<(&modules::Module, u64)>) -> String {
++    if !name.is_empty() {
++        let stem = name.trim_end_matches(|c: char| c.is_ascii_digit());
++        return if stem.len() < name.len() && !stem.is_empty() {
++            format!("{stem}*")
++        } else {
++            name.to_owned()
++        };
++    }
++    match start {
++        Some((m, at)) if m.kind == Kind::Title => {
++            format!("title thread begun at {}+{:#x}", m.name, at - m.base)
++        }
++        Some((m, _)) if m.kind == Kind::Ours => "unnamed of ours".to_owned(),
++        Some((m, _)) => format!("unnamed, begun in {}", m.name),
++        None => "unnamed".to_owned(),
++    }
++}
++
++fn ticks(t: FILETIME) -> u64 {
++    u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime)
++}
++
++const NO_TIME: FILETIME = FILETIME {
++    dwLowDateTime: 0,
++    dwHighDateTime: 0,
++};
++
++/// Since this process started.
++fn age() -> Duration {
++    let [mut created, mut exited, mut kernel, mut user] = [NO_TIME; 4];
++    let mut now = NO_TIME;
++    // SAFETY: five out pointers.
++    unsafe {
++        GetProcessTimes(
++            GetCurrentProcess(),
++            &mut created,
++            &mut exited,
++            &mut kernel,
++            &mut user,
++        );
++        windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime(&mut now);
++    }
++    Duration::from_micros(ticks(now).saturating_sub(ticks(created)) / 10)
++}
++
++/// A thread's processor time (100 ns).
++fn cpu(handle: HANDLE) -> u64 {
++    let [mut created, mut exited, mut kernel, mut user] = [NO_TIME; 4];
++    // SAFETY: a thread's handle and four out pointers.
++    unsafe { GetThreadTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) };
++    ticks(kernel) + ticks(user)
++}
++
++fn cycles(handle: HANDLE) -> u64 {
++    let mut n = 0;
++    // SAFETY: a thread's handle and an out pointer.
++    unsafe { QueryThreadCycleTime(handle, &mut n) };
++    n
++}
++
++/// A thread's block in memory (its stack's ends are in it), and where it began.
++fn block_and_start(handle: HANDLE) -> (u64, u64) {
++    use windows_sys::Wdk::System::Threading::{
++        NtQueryInformationThread, ThreadBasicInformation, ThreadQuerySetWin32StartAddress,
++    };
++    // THREAD_BASIC_INFORMATION: the second of its six words is the block's address.
++    let (mut basic, mut start) = ([0u64; 6], 0u64);
++    let none = std::ptr::null_mut;
++    // SAFETY: buffers of the sizes given.
++    unsafe {
++        NtQueryInformationThread(
++            handle,
++            ThreadBasicInformation,
++            basic.as_mut_ptr().cast(),
++            48,
++            none(),
++        );
++        NtQueryInformationThread(
++            handle,
++            ThreadQuerySetWin32StartAddress,
++            (&raw mut start).cast(),
++            8,
++            none(),
++        );
++    }
++    (basic[1], start)
++}
++
++/// A thread that is looked at.
++struct Known {
++    id: u32,
++    handle: HANDLE,
++    name: String,
++    block: u64,
++    /// Where it began, and the module that is in.
++    start: u64,
++    start_module: Option<usize>,
++    /// Its cycles and processor time when the window began (0 for a thread begun later).
++    first: u64,
++    first_cpu: u64,
++    last: u64,
++    samples: u32,
++}
++
++impl Drop for Known {
++    fn drop(&mut self) {
++        // SAFETY: opened by `look_for_threads`.
++        unsafe { CloseHandle(self.handle) };
++    }
++}
++
++/// Opens the threads that are new (`first`: the window begins, so what they used is not its).
++fn look_for_threads(known: &mut Vec<Known>, modules: &Modules, first: bool) {
++    // SAFETY: a plain query.
++    let me = unsafe { GetCurrentThreadId() };
++    let have: HashSet<u32> = known.iter().map(|k| k.id).collect();
++    for k in known.iter_mut().filter(|k| k.name.is_empty()) {
++        // (A thread names itself once it runs.)
++        k.name = name(k.handle);
++    }
++    for id in thread_ids() {
++        if id == me || have.contains(&id) || known.len() >= usize::from(u16::MAX) {
++            continue;
++        }
++        // SAFETY: a thread of this process; the handle is closed with the entry. It stays open
++        // for the window, so the id is not given to another thread.
++        let handle = unsafe {
++            OpenThread(
++                THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION,
++                0,
++                id,
++            )
++        };
++        if handle.is_null() {
++            continue;
++        }
++        let (block, start) = block_and_start(handle);
++        let now = cycles(handle);
++        known.push(Known {
++            id,
++            handle,
++            name: name(handle),
++            block,
++            start,
++            start_module: modules.find(start),
++            first: if first { now } else { 0 },
++            first_cpu: if first { cpu(handle) } else { 0 },
++            last: now,
++            samples: 0,
++        });
++    }
++}
++
++/// `GetThreadContext` wants a 16-byte aligned context.
++#[repr(C, align(16))]
++struct Aligned(CONTEXT);
++
++/// What is read of a stopped thread. Made once, before anything is stopped.
++struct Shot {
++    context: Aligned,
++    /// The stack from `rsp` on, `copied` bytes of it.
++    stack: [u64; COPIED / 8],
++    copied: usize,
++}
++
++impl Shot {
++    fn new() -> Box<Shot> {
++        // SAFETY: plain data, for which zero is a value.
++        unsafe { Box::new(std::mem::zeroed()) }
++    }
++
++    fn place(&self) -> Place {
++        let c = &self.context.0;
++        Place {
++            rip: c.Rip,
++            regs: [
++                c.Rax, c.Rcx, c.Rdx, c.Rbx, c.Rsp, c.Rbp, c.Rsi, c.Rdi, c.R8, c.R9, c.R10, c.R11,
++                c.R12, c.R13, c.R14, c.R15,
++            ],
++        }
++    }
++
++    /// The 8 bytes of the stack at an address, if they were copied.
++    fn word(&self, address: u64) -> Option<u64> {
++        let at = address.checked_sub(self.context.0.Rsp)? as usize;
++        if !at.is_multiple_of(8) || at.checked_add(8)? > self.copied {
++            return None;
++        }
++        self.stack.get(at / 8).copied()
++    }
++}
++
++/// Stops a thread, copies its registers and the top of its stack, and lets it go on. In the title's
++/// own code (`title`: its images' ranges) the stack is not read. False: nothing was read.
++///
++/// While the thread is stopped nothing may allocate, lock, log, fault or panic: the module's doc.
++fn take(thread: HANDLE, block: u64, title: &[(u64, u64)], shot: &mut Shot) -> bool {
++    shot.copied = 0;
++    shot.context.0.ContextFlags = CONTEXT_CONTROL_AMD64 | CONTEXT_INTEGER_AMD64;
++    let mut ends = [0u64; 2];
++    // SAFETY: a handle opened for this; the buffers are of the sizes given; every suspend that
++    // worked is followed by its resume, and nothing between them can leave the function.
++    unsafe {
++        if SuspendThread(thread) == u32::MAX {
++            return false;
++        }
++        let known = GetThreadContext(thread, &mut shot.context.0) != 0;
++        if known {
++            let (rip, rsp) = (shot.context.0.Rip, shot.context.0.Rsp);
++            if !title.iter().any(|t| t.0 <= rip && rip < t.1) {
++                // The stack's ends: 8 and 16 bytes into the thread's block.
++                let got = peek(block.wrapping_add(8), ends.as_mut_ptr().cast(), 16);
++                let [top, bottom] = ends;
++                let inside = got == 16 && bottom <= rsp && rsp < top;
++                // (On a stack of its own making, a fiber's say: to the end of the page.)
++                let end = if inside {
++                    top
++                } else {
++                    (rsp | 0xfff).wrapping_add(1)
++                };
++                let bytes = (end.wrapping_sub(rsp) as usize).min(COPIED) & !7;
++                shot.copied = peek(rsp, shot.stack.as_mut_ptr().cast(), bytes);
++            }
++        }
++        ResumeThread(thread);
++        known
++    }
++}
++
++/// A shot as it is counted.
++fn stack_of(shot: &Shot, modules: &mut Modules) -> Stack {
++    let mut place = shot.place();
++    let mut out = Stack {
++        module: NOWHERE,
++        called: NOWHERE,
++        end: End::Lost,
++        ..Stack::default()
++    };
++    let word = |a: u64| shot.word(a);
++    let mut callers = 0;
++    let mut outside = true;
++    let mut below = NOWHERE;
++    for frame in 0..FRAMES {
++        // A return address may be the first byte of the next function: the call is before it.
++        let at = if frame == 0 {
++            place.rip
++        } else {
++            place.rip.wrapping_sub(1)
++        };
++        let index = modules.find(at);
++        let Some(module) = index.and_then(|i| modules.all.get_mut(i)) else {
++            // Code without a module, a small jump to a function of ours most likely: the caller is
++            // on top of the stack. Further out, the walk is lost.
++            if frame > 0 || !unwind::step(&mut place, None, 0, &word) {
++                return out;
++            }
++            continue;
++        };
++        if matches!(module.kind, Kind::Title | Kind::Closed) {
++            if frame == 0 {
++                // (Arithmetic on the instruction pointer: nothing of the module is read.)
++                out.module = index.map_or(NOWHERE, |m| m as u16);
++                out.rva = (at - module.base) as u32;
++            }
++            if module.kind == Kind::Title {
++                out.end = End::Title;
++            }
++            return out;
++        }
++        let index = index.map_or(NOWHERE, |m| m as u16);
++        let rva = (at - module.base) as u32;
++        let function = module.function(rva);
++        let start = function.map_or(rva, |f| f[0]);
++        if frame == 0 {
++            outside = module.kind != Kind::Ours;
++            out.module = index;
++            out.rva = match module.kind {
++                Kind::Ours => rva,
++                Kind::Named => start,
++                _ => 0,
++            };
++        } else if module.kind == Kind::Ours {
++            let innermost = callers == 0 && outside;
++            if innermost {
++                out.called = below;
++            }
++            if let Some(c) = out.callers.get_mut(callers) {
++                *c = if innermost { rva } else { start };
++            }
++            callers += 1;
++            if callers == CALLERS {
++                out.end = End::Enough;
++                return out;
++            }
++        }
++        below = index;
++        let Some([begin, end, information]) = function else {
++            // A function that leaves the stack alone.
++            if !unwind::step(&mut place, None, 0, &word) {
++                return out;
++            }
++            continue;
++        };
++        if frame == 0 {
++            let mut code = [0u8; 48];
++            let range = module.base + u64::from(begin)..module.base + u64::from(end);
++            let leaves = |by: i64| !range.contains(&at.wrapping_add_signed(by));
++            if peek_into(at, &mut code) && unwind::epilogue(&mut place, &code, &word, &leaves) {
++                continue;
++            }
++        }
++        // How far into the function (its prologue may not be done).
++        let offset = rva - begin + u32::from(frame > 0);
++        let Some(steps) = module.unwind(information) else {
++            return out;
++        };
++        if !unwind::step(&mut place, Some(&steps), offset, &word) {
++            return out;
++        }
++    }
++    out
++}
++
++/// Samples this process's threads, but the caller's, for `length`.
++fn collect(hz: f64, length: Duration, frames: &dyn Fn() -> u64) -> (Tally, Modules) {
++    // SAFETY: this thread's own priority (the module's doc says why).
++    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
++    let mut modules = Modules::new();
++    let mut known: Vec<Known> = Vec::new();
++    let mut shot = Shot::new();
++    let mut tally = Tally {
++        hz,
++        ..Tally::default()
++    };
++    // SAFETY: this thread's own handle.
++    let own = cpu(unsafe { GetCurrentThread() });
++    look_for_threads(&mut known, &modules, true);
++    let (began, first_frame) = (Instant::now(), frames());
++    let mut looked = began;
++    // A plain generator of numbers: looks at even times could keep step with the frame.
++    let mut random = 0x9e37_79b9_7f4a_7c15u64;
++    while began.elapsed() < length {
++        random ^= random << 13;
++        random ^= random >> 7;
++        random ^= random << 17;
++        // From three quarters to five quarters of the interval.
++        std::thread::sleep(Duration::from_secs_f64(
++            (0.75 + (random >> 48) as f64 / 131_072.0) / hz,
++        ));
++        if looked.elapsed() >= Duration::from_secs(1) {
++            modules.refresh();
++            look_for_threads(&mut known, &modules, false);
++            looked = Instant::now();
++        }
++        if STOPPING
++            .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
++            .is_err()
++        {
++            continue;
++        }
++        tally.rounds += 1;
++        // Beginning with another thread each time: the last ones are seen a little later.
++        let n = known.len().max(1);
++        let turn = random as usize % n;
++        for i in 0..known.len() {
++            let index = (i + turn) % n;
++            let k = &mut known[index];
++            let before = cycles(k.handle);
++            if before == k.last {
++                continue;
++            }
++            k.last = cycles(k.handle);
++            if k.last == before || !take(k.handle, k.block, &modules.title, &mut shot) {
++                continue;
++            }
++            k.samples += 1;
++            *tally
++                .counts
++                .entry((index as u16, stack_of(&shot, &mut modules)))
++                .or_default() += 1;
++        }
++        STOPPING.store(0, Ordering::SeqCst);
++    }
++    tally.seconds = began.elapsed().as_secs_f64();
++    tally.frames = frames().saturating_sub(first_frame);
++    // SAFETY: this thread's own handle.
++    tally.own_ms = cpu(unsafe { GetCurrentThread() }).saturating_sub(own) as f64 / 1e4;
++    look_for_threads(&mut known, &modules, false);
++    let used: Vec<u64> = known
++        .iter()
++        .map(|k| cycles(k.handle).saturating_sub(k.first))
++        .collect();
++    let times: u64 = known
++        .iter()
++        .map(|k| cpu(k.handle).saturating_sub(k.first_cpu))
++        .sum();
++    // Milliseconds a cycle, by all threads together: one thread's time moves in steps of 15.6 ms.
++    let rate = times as f64 / 1e4 / used.iter().sum::<u64>().max(1) as f64;
++    tally.threads = known
++        .iter()
++        .zip(&used)
++        .map(|(k, cycles)| {
++            let start = k
++                .start_module
++                .and_then(|m| modules.all.get(m))
++                .map(|m| (m, k.start));
++            let group = group(&k.name, start);
++            ThreadLine {
++                id: k.id,
++                name: k.name.clone(),
++                group,
++                ms: *cycles as f64 * rate,
++                samples: k.samples,
++            }
++        })
++        .collect();
++    tally.exe = std::env::current_exe()
++        .map(|e| e.display().to_string())
++        .unwrap_or_default();
++    let ours = modules.all.iter().find(|m| m.kind == Kind::Ours);
++    tally.symbols = ours
++        .and_then(|m| modules::symbol_id(m.base))
++        .unwrap_or_default();
++    (tally, modules)
++}
+diff --git a/crates/larp-gpu/src/cpusample/modules.rs b/crates/larp-gpu/src/cpusample/modules.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..b15831f0c235b9947c1cdee4c4b0b7be0a0e8993
+--- /dev/null
++++ b/crates/larp-gpu/src/cpusample/modules.rs
+@@ -0,0 +1,402 @@
++//! The process's modules: which one an address is in, and the unwind tables of those that are
++//! looked into. The title's are ranges and nothing more: no byte of them is read.
++
++use std::collections::HashMap;
++use std::sync::Arc;
++
++use super::unwind::{self, Unwind};
++
++/// What is done with a module's addresses.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(super) enum Kind {
++    /// This executable: addresses are recorded, to be named by the report.
++    Ours,
++    /// The title's images: the name and offsets alone are recorded. Nothing of them is read.
++    Title,
++    /// A library of Windows' with names the report can give: the function's start is recorded.
++    Named,
++    /// Any other library of Windows', the driver's, ours: the module alone is recorded; walked through.
++    Plain,
++    /// Anything from elsewhere (the game's folder): the name and offsets alone; not read, so a walk
++    /// ends there.
++    Closed,
++}
++
++impl Kind {
++    pub(super) fn letter(self) -> char {
++        match self {
++            Kind::Ours => 'o',
++            Kind::Title => 't',
++            Kind::Named => 'n',
++            Kind::Plain => 'p',
++            Kind::Closed => 'c',
++        }
++    }
++}
++
++#[derive(Debug)]
++pub(super) struct Module {
++    pub name: String,
++    pub kind: Kind,
++    pub base: u64,
++    pub size: u32,
++    /// The header's time stamp (0 for those that are not looked into).
++    pub stamp: u32,
++    /// `.pdata`: (first byte, byte after the last, unwind information), sorted.
++    functions: Vec<[u32; 3]>,
++    /// Unwind information read so far, by its offset.
++    known: HashMap<u32, Option<Arc<Unwind>>>,
++}
++
++/// A read of this process's memory that fails where nothing is readable, instead of faulting (a
++/// fault would go to the write guards' handler, which takes locks). The bytes read.
++pub(super) fn peek(address: u64, buffer: *mut u8, bytes: usize) -> usize {
++    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
++    use windows_sys::Win32::System::Threading::GetCurrentProcess;
++    let mut got = 0usize;
++    // SAFETY: the caller's buffer holds `bytes`; the source may be anything.
++    unsafe {
++        ReadProcessMemory(
++            GetCurrentProcess(),
++            address as *const _,
++            buffer.cast(),
++            bytes,
++            &mut got,
++        )
++    };
++    got
++}
++
++pub(super) fn peek_into(address: u64, buffer: &mut [u8]) -> bool {
++    peek(address, buffer.as_mut_ptr(), buffer.len()) == buffer.len()
++}
++
++/// Windows' libraries whose exported names say something (`ntdll!NtGetWriteWatch`).
++const NAMED: [&str; 8] = [
++    "ntdll.dll",
++    "kernel32.dll",
++    "kernelbase.dll",
++    "win32u.dll",
++    "ucrtbase.dll",
++    "vcruntime140.dll",
++    "vcruntime140_1.dll",
++    "msvcp140.dll",
++];
++
++/// What the prepared copies of the title's images are called (`larp_loader::prepare`).
++const TITLE: &str = "larp-image";
++
++/// The folders whose modules may be walked through, the first with the title's images.
++pub(super) struct Folders {
++    title: Option<String>,
++    open: Vec<String>,
++}
++
++fn folder(path: &str) -> String {
++    path.rsplit_once(['\\', '/'])
++        .map_or("", |p| p.0)
++        .to_ascii_lowercase()
++}
++
++impl Folders {
++    fn of_this_process(all: &[(u64, u32, String)]) -> Folders {
++        // (Streamline's default folder is beside the executable, which is open.)
++        let set = [
++            "SystemRoot",
++            "ProgramFiles",
++            "ProgramFiles(x86)",
++            "ProgramData",
++            "LARP_STREAMLINE_DIR",
++        ];
++        let mut open: Vec<String> = set
++            .iter()
++            .filter_map(|v| std::env::var(v).ok())
++            .chain(
++                std::env::current_exe()
++                    .ok()
++                    .and_then(|e| e.parent().map(|p| p.to_string_lossy().into_owned())),
++            )
++            .map(|f| f.trim_end_matches(['\\', '/']).to_ascii_lowercase())
++            .filter(|f| !f.is_empty())
++            .collect();
++        open.sort();
++        open.dedup();
++        let title = all
++            .iter()
++            .map(|m| &m.2)
++            .find(|p| file(p).to_ascii_lowercase().starts_with(TITLE))
++            .map(|p| folder(p));
++        Folders { title, open }
++    }
++
++    #[cfg(test)]
++    pub(super) fn new(title: Option<&str>, open: &[&str]) -> Folders {
++        Folders {
++            title: title.map(str::to_owned),
++            open: open.iter().map(|s| (*s).to_owned()).collect(),
++        }
++    }
++
++    /// What is done with the module at `path` (`exe`: it is this executable).
++    pub(super) fn kind(&self, path: &str, exe: bool) -> Kind {
++        let (name, at) = (file(path).to_ascii_lowercase(), folder(path));
++        if exe {
++            Kind::Ours
++        } else if name.starts_with(TITLE) || self.title.as_ref() == Some(&at) {
++            Kind::Title
++        } else if self.open.iter().any(|f| {
++            at.strip_prefix(f.as_str())
++                .is_some_and(|rest| rest.is_empty() || rest.starts_with('\\'))
++        }) {
++            if NAMED.contains(&name.as_str()) {
++                Kind::Named
++            } else {
++                Kind::Plain
++            }
++        } else {
++            Kind::Closed
++        }
++    }
++}
++
++fn file(path: &str) -> &str {
++    path.rsplit(['\\', '/']).next().unwrap_or(path)
++}
++
++/// Modules ever seen (an index stays its module's), and the ranges of those loaded now.
++pub(super) struct Modules {
++    pub all: Vec<Module>,
++    /// (first byte, byte after the last, index), sorted.
++    live: Vec<(u64, u64, usize)>,
++    /// The title's ranges.
++    pub title: Vec<(u64, u64)>,
++}
++
++impl Modules {
++    pub(super) fn new() -> Modules {
++        let mut m = Modules {
++            all: Vec::new(),
++            live: Vec::new(),
++            title: Vec::new(),
++        };
++        m.refresh();
++        m
++    }
++
++    #[cfg(test)]
++    pub(super) fn of(ranges: &[(u64, u32, &str, Kind)]) -> Modules {
++        let mut m = Modules {
++            all: Vec::new(),
++            live: Vec::new(),
++            title: Vec::new(),
++        };
++        for &(base, size, name, kind) in ranges {
++            m.live.push((base, base + u64::from(size), m.all.len()));
++            let name = name.to_owned();
++            m.all.push(Module {
++                name,
++                kind,
++                base,
++                size,
++                stamp: 0,
++                functions: Vec::new(),
++                known: HashMap::new(),
++            });
++        }
++        m.live.sort_unstable();
++        m
++    }
++
++    /// The modules loaded now (those of before keep their index and tables).
++    pub(super) fn refresh(&mut self) {
++        let list = loaded();
++        if list.is_empty() {
++            // (The list was being changed: the next look has it.)
++            return;
++        }
++        let mut live = Vec::with_capacity(list.len());
++        let mut folders = None;
++        let exe = list.first().map_or(0, |m| m.0);
++        for (base, size, path) in &list {
++            let same = self.live.iter().find(|l| {
++                l.0 == *base && self.all[l.2].size == *size && self.all[l.2].name == file(path)
++            });
++            let index = same.map_or_else(
++                || {
++                    let kind = folders
++                        .get_or_insert_with(|| Folders::of_this_process(&list))
++                        .kind(path, *base == exe);
++                    self.all
++                        .push(Module::read(file(path).to_owned(), kind, *base, *size));
++                    self.all.len() - 1
++                },
++                |l| l.2,
++            );
++            live.push((*base, *base + u64::from(*size), index));
++        }
++        live.sort_unstable();
++        self.title = live
++            .iter()
++            .filter(|l| self.all[l.2].kind == Kind::Title)
++            .map(|l| (l.0, l.1))
++            .collect();
++        self.live = live;
++    }
++
++    /// The module `address` is in.
++    pub(super) fn find(&self, address: u64) -> Option<usize> {
++        let at = self
++            .live
++            .partition_point(|l| l.0 <= address)
++            .checked_sub(1)?;
++        let l = self.live.get(at)?;
++        (address < l.1).then_some(l.2)
++    }
++}
++
++impl Module {
++    fn read(name: String, kind: Kind, base: u64, size: u32) -> Module {
++        let mut m = Module {
++            name,
++            kind,
++            base,
++            size,
++            stamp: 0,
++            functions: Vec::new(),
++            known: HashMap::new(),
++        };
++        if matches!(kind, Kind::Title | Kind::Closed) {
++            return m;
++        }
++        let Some((stamp, [_, (rva, bytes), _])) = headers(base) else {
++            return m;
++        };
++        m.stamp = stamp;
++        if bytes <= size && rva <= size - bytes {
++            let mut raw = vec![0u8; bytes as usize / 12 * 12];
++            if peek_into(base + u64::from(rva), &mut raw) {
++                let long =
++                    |b: &[u8], i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
++                m.functions = raw
++                    .chunks_exact(12)
++                    .map(|b| [long(b, 0), long(b, 4), long(b, 8)])
++                    .collect();
++                m.functions.sort_unstable();
++            }
++        }
++        m
++    }
++
++    /// The function (or piece of one) at an offset: its `.pdata` entry.
++    pub(super) fn function(&self, rva: u32) -> Option<[u32; 3]> {
++        let at = self
++            .functions
++            .partition_point(|f| f[0] <= rva)
++            .checked_sub(1)?;
++        self.functions.get(at).copied().filter(|f| rva < f[1])
++    }
++
++    /// The unwind information at an offset of the module.
++    pub(super) fn unwind(&mut self, info: u32) -> Option<Arc<Unwind>> {
++        let (base, size) = (self.base, self.size);
++        self.known
++            .entry(info)
++            .or_insert_with(|| {
++                let read = |rva: u32, b: &mut [u8]| {
++                    (u64::from(rva) + b.len() as u64) <= u64::from(size)
++                        && peek_into(base + u64::from(rva), b)
++                };
++                unwind::parse(&read, info).map(Arc::new)
++            })
++            .clone()
++    }
++}
++
++/// From a module's headers: its time stamp and the (offset, bytes) of its exports, `.pdata` and
++/// debug directory.
++fn headers(base: u64) -> Option<(u32, [(u32, u32); 3])> {
++    let long = |at: u64| {
++        let mut b = [0u8; 4];
++        peek_into(base + at, &mut b).then(|| u32::from_le_bytes(b))
++    };
++    let nt = u64::from(long(0x3c)?);
++    let directory = |i: u64| Some((long(nt + 24 + 112 + i * 8)?, long(nt + 24 + 116 + i * 8)?));
++    (long(nt)? == 0x4550).then_some(())?;
++    Some((long(nt + 8)?, [directory(0)?, directory(3)?, directory(6)?]))
++}
++
++/// What names the symbol file of the module at `base`: the 16 bytes of its id and its age, in hex.
++/// The linker writes both into the executable and the `.pdb`.
++pub(super) fn symbol_id(base: u64) -> Option<String> {
++    let (_, [.., (rva, bytes)]) = headers(base)?;
++    for i in 0..bytes / 28 {
++        let mut entry = [0u8; 28];
++        peek_into(base + u64::from(rva + i * 28), &mut entry).then_some(())?;
++        let long = |at: usize| {
++            u32::from_le_bytes([entry[at], entry[at + 1], entry[at + 2], entry[at + 3]])
++        };
++        let mut view = [0u8; 24];
++        if long(12) == 2
++            && peek_into(base + u64::from(long(20)), &mut view)
++            && view.starts_with(b"RSDS")
++        {
++            return Some(view[4..].iter().map(|b| format!("{b:02x}")).collect());
++        }
++    }
++    None
++}
++
++/// (base, bytes, path) of every module, the executable first.
++fn loaded() -> Vec<(u64, u32, String)> {
++    use windows_sys::Win32::System::ProcessStatus::{
++        K32EnumProcessModules, K32GetModuleFileNameExW, K32GetModuleInformation, MODULEINFO,
++    };
++    use windows_sys::Win32::System::Threading::GetCurrentProcess;
++    let mut handles = vec![std::ptr::null_mut(); 1024];
++    let mut bytes = 0u32;
++    // SAFETY: a buffer of the length given. (These three read the loader's lists as from another
++    // process: no loader lock, and a list being changed gives an error or misses an entry.)
++    let ok = unsafe {
++        K32EnumProcessModules(
++            GetCurrentProcess(),
++            handles.as_mut_ptr(),
++            size_of_val(&handles[..]) as u32,
++            &mut bytes,
++        )
++    };
++    if ok == 0 {
++        return Vec::new();
++    }
++    handles.truncate(bytes as usize / size_of::<usize>());
++    handles
++        .into_iter()
++        .filter_map(|h| {
++            // SAFETY: plain data, filled below.
++            let mut info: MODULEINFO = unsafe { std::mem::zeroed() };
++            let mut name = [0u16; 1024];
++            // SAFETY: a structure and a buffer of their sizes.
++            let n = unsafe {
++                if K32GetModuleInformation(
++                    GetCurrentProcess(),
++                    h,
++                    &mut info,
++                    size_of::<MODULEINFO>() as u32,
++                ) == 0
++                {
++                    return None;
++                }
++                K32GetModuleFileNameExW(
++                    GetCurrentProcess(),
++                    h,
++                    name.as_mut_ptr(),
++                    name.len() as u32,
++                )
++            };
++            Some((
++                h as u64,
++                info.SizeOfImage,
++                String::from_utf16_lossy(&name[..n as usize]),
++            ))
++        })
++        .collect()
++}
+diff --git a/crates/larp-gpu/src/cpusample/tally.rs b/crates/larp-gpu/src/cpusample/tally.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..f98c9c96e04e451e30c0aa11c133dbb138b1c663
+--- /dev/null
++++ b/crates/larp-gpu/src/cpusample/tally.rs
+@@ -0,0 +1,236 @@
++//! The samples counted by place, and what is made of them: the file and the log's summary.
++
++use std::collections::HashMap;
++use std::fmt::Write as _;
++
++use super::modules::{Kind, Module};
++
++/// No module (generated code, or a library unloaded since).
++pub(super) const NOWHERE: u16 = u16::MAX;
++/// Functions of ours kept above the innermost frame.
++pub(super) const CALLERS: usize = 4;
++
++/// How a walk ended.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
++pub(super) enum End {
++    /// At the title's code.
++    Title,
++    /// Enough functions of ours.
++    #[default]
++    Enough,
++    /// Nowhere: the thread's start, a stack deeper than the copy, code without a module.
++    Lost,
++}
++
++impl End {
++    fn letter(self) -> char {
++        match self {
++            End::Title => 't',
++            End::Enough => 'm',
++            End::Lost => 'x',
++        }
++    }
++}
++
++/// Where a sample was.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
++pub(super) struct Stack {
++    /// The executing instruction's module and the offset in it: exact in this executable, the
++    /// function's start in the libraries with names, the exact offset in the title's and closed
++    /// modules (no byte of them is read for it), 0 in every other.
++    pub module: u16,
++    pub rva: u32,
++    /// Outside this executable: the module our innermost function called.
++    pub called: u16,
++    /// Functions of ours above, innermost first (0: none): the first is the exact place of the
++    /// call when the sample is outside this executable, the others are their functions' starts.
++    pub callers: [u32; CALLERS],
++    pub end: End,
++}
++
++/// A thread, as the file has it.
++#[derive(Clone, Debug, Default)]
++pub(super) struct ThreadLine {
++    pub id: u32,
++    pub name: String,
++    pub group: String,
++    /// Processor time over the window.
++    pub ms: f64,
++    pub samples: u32,
++}
++
++/// Everything a window gave.
++#[derive(Default)]
++pub(super) struct Tally {
++    pub counts: HashMap<(u16, Stack), u32>,
++    pub threads: Vec<ThreadLine>,
++    /// Seconds since the process started when the window began, and its length.
++    pub from: f64,
++    pub seconds: f64,
++    pub frames: u64,
++    pub hz: f64,
++    pub rounds: u64,
++    /// Processor time of the sampling thread itself (in no group).
++    pub own_ms: f64,
++    pub exe: String,
++    pub symbols: String,
++}
++
++/// The kinds of place of the log's summary.
++pub(super) const PLACES: [&str; 7] = [
++    "larp.exe",
++    "the title",
++    "ntdll/kernel32",
++    "d3d12/dxgi",
++    "NVIDIA driver",
++    "other",
++    "no module",
++];
++
++/// A module's place in [`PLACES`].
++pub(super) fn place(module: Option<(&str, Kind)>) -> usize {
++    let Some((name, kind)) = module else { return 6 };
++    let name = name.to_ascii_lowercase();
++    match kind {
++        Kind::Ours => 0,
++        Kind::Title => 1,
++        Kind::Named => 2,
++        _ if name.starts_with("d3d12")
++            || name.starts_with("dxgi")
++            || name.starts_with("dstorage") =>
++        {
++            3
++        }
++        _ if name.starts_with("nv") => 4,
++        _ => 5,
++    }
++}
++
++impl Tally {
++    /// Milliseconds one sample of a thread stands for.
++    fn weight(&self, thread: u16) -> f64 {
++        self.threads
++            .get(usize::from(thread))
++            .map_or(0.0, |t| t.ms / f64::from(t.samples.max(1)))
++    }
++
++    /// The summary's lines: the frame's CPU by group, each split by [`PLACES`]; of what is outside
++    /// this executable, how much functions of ours called.
++    pub(super) fn summary(&self, modules: &[Module]) -> Vec<String> {
++        #[derive(Default)]
++        struct Row {
++            ms: f64,
++            threads: usize,
++            places: [f64; 7],
++            called: f64,
++        }
++        let mut rows: HashMap<&str, Row> = HashMap::new();
++        for t in self.threads.iter().filter(|t| t.ms > 0.0) {
++            let row = rows.entry(&t.group).or_default();
++            (row.ms, row.threads) = (row.ms + t.ms, row.threads + 1);
++        }
++        for ((thread, stack), n) in &self.counts {
++            let Some(t) = self.threads.get(usize::from(*thread)) else {
++                continue;
++            };
++            let ms = self.weight(*thread) * f64::from(*n);
++            let at = place(
++                modules
++                    .get(usize::from(stack.module))
++                    .map(|m| (m.name.as_str(), m.kind)),
++            );
++            let row = rows.entry(&t.group).or_default();
++            row.places[at] += ms;
++            if at != 0 && stack.callers[0] != 0 {
++                row.called += ms;
++            }
++        }
++        let frames = self.frames.max(1) as f64;
++        let mut rows: Vec<_> = rows.into_iter().collect();
++        rows.sort_by(|a, b| b.1.ms.total_cmp(&a.1.ms));
++        rows.iter()
++            .map(|(group, r)| {
++                let split: Vec<String> = PLACES
++                    .iter()
++                    .zip(r.places)
++                    .filter(|p| p.1 > 0.0)
++                    .map(|(p, ms)| format!("{p} {:.1}", ms / frames))
++                    .collect();
++                format!(
++                    "{group} ({} threads) {:.1}: {}; outside larp.exe but called by it {:.1}",
++                    r.threads,
++                    r.ms / frames,
++                    split.join(", "),
++                    r.called / frames
++                )
++            })
++            .collect()
++    }
++
++    /// The file (`cargo xtask cpu-report` reads it; the fields are described in the module's doc).
++    pub(super) fn text(&self, modules: &[Module]) -> String {
++        let mut out = String::from("larp-cpu-sample 1\n");
++        let _ = writeln!(out, "exe {}", self.exe);
++        let _ = writeln!(out, "symbols {}", self.symbols);
++        let _ = writeln!(
++            out,
++            "window from {:.1} seconds {:.3} frames {} hz {} rounds {} own_ms {:.1}",
++            self.from, self.seconds, self.frames, self.hz, self.rounds, self.own_ms
++        );
++        let used: std::collections::HashSet<u16> = self
++            .counts
++            .keys()
++            .flat_map(|(_, s)| [s.module, s.called])
++            .collect();
++        for (i, m) in modules
++            .iter()
++            .enumerate()
++            .filter(|(i, _)| used.contains(&(*i as u16)))
++        {
++            // (Of the title's images not where they lay: only offsets in them are recorded.)
++            let (base, size) = if m.kind == Kind::Title {
++                (0, 0)
++            } else {
++                (m.base, m.size)
++            };
++            let name = m.name.as_str();
++            let _ = writeln!(
++                out,
++                "module {i} {} {base:x} {size:x} {:x} {name}",
++                m.kind.letter(),
++                m.stamp
++            );
++        }
++        for (i, t) in self
++            .threads
++            .iter()
++            .enumerate()
++            .filter(|(_, t)| t.ms > 0.0 || t.samples > 0)
++        {
++            let name = t.name.replace(['\n', '\r'], " ");
++            let _ = writeln!(
++                out,
++                "thread {i} {} {:.3} {} {}|{name}",
++                t.id, t.ms, t.samples, t.group
++            );
++        }
++        let mut lines: Vec<_> = self.counts.iter().collect();
++        lines.sort_by_key(|((t, s), n)| (*t, std::cmp::Reverse(**n), s.module, s.rva, s.callers));
++        let module = |m: u16| {
++            if m == NOWHERE {
++                "-".to_owned()
++            } else {
++                m.to_string()
++            }
++        };
++        for ((thread, s), n) in lines {
++            let (at, called, end) = (module(s.module), module(s.called), s.end.letter());
++            let _ = write!(out, "s {thread} {n} {at} {:x} {called} {end}", s.rva);
++            for c in s.callers.iter().take_while(|c| **c != 0) {
++                let _ = write!(out, " {c:x}");
++            }
++            out.push('\n');
++        }
++        out
++    }
++}
+diff --git a/crates/larp-gpu/src/cpusample/tests.rs b/crates/larp-gpu/src/cpusample/tests.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..417bc9c977ac6393c31c1e6129d2d64f52a589b4
+--- /dev/null
++++ b/crates/larp-gpu/src/cpusample/tests.rs
+@@ -0,0 +1,538 @@
++use std::sync::Arc;
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
++use std::time::Duration;
++
++use super::modules::{Folders, Kind, Modules, peek_into, symbol_id};
++use super::tally::{NOWHERE, PLACES, Stack, Tally, ThreadLine, place};
++use super::unwind::{self, Place, RSP};
++use super::*;
++
++#[test]
++fn the_switches_are_read() {
++    let of = |set: &[(&str, &str)]| {
++        asked(&|name| set.iter().find(|s| s.0 == name).map(|s| s.1.to_owned()))
++            .map(|a| (a.hz, a.from.as_secs(), a.length.as_secs()))
++    };
++    assert_eq!(of(&[]), None);
++    assert_eq!(of(&[("LARP_CPU_SAMPLE", "0")]), None);
++    assert_eq!(of(&[("LARP_CPU_SAMPLE", "x")]), None);
++    assert_eq!(of(&[("LARP_CPU_SAMPLE", "1")]), Some((250.0, 120, 60)));
++    assert_eq!(of(&[("LARP_CPU_SAMPLE", "99999")]), Some((2000.0, 120, 60)));
++    let all = [
++        ("LARP_CPU_SAMPLE", "500"),
++        ("LARP_CPU_SAMPLE_FROM", "90"),
++        ("LARP_CPU_SAMPLE_SECONDS", "30"),
++    ];
++    assert_eq!(of(&all), Some((500.0, 90, 30)));
++    let start = |set: &[(&str, &str)]| {
++        asked(&|name| set.iter().find(|s| s.0 == name).map(|s| s.1.to_owned())).and_then(|a| a.start)
++    };
++    assert_eq!(start(&[("LARP_CPU_SAMPLE", "250")]), None);
++    assert_eq!(start(&[("LARP_CPU_SAMPLE", "250"), ("LARP_CPU_SAMPLE_START", " ")]), None);
++    assert_eq!(
++        start(&[("LARP_CPU_SAMPLE", "250"), ("LARP_CPU_SAMPLE_START", "E:\\runs\\go")]),
++        Some(std::path::PathBuf::from("E:\\runs\\go"))
++    );
++    // Without LARP_CPU_SAMPLE nothing is asked for, whatever START says.
++    assert_eq!(start(&[("LARP_CPU_SAMPLE_START", "go")]), None);
++}
++
++#[test]
++fn an_address_is_in_one_module_or_none() {
++    let m = Modules::of(&[
++        (0x5000, 0x1000, "ntdll.dll", Kind::Named),
++        (0x1000, 0x2000, "larp.exe", Kind::Ours),
++        (0x3000, 0x800, "larp-image-1.dll", Kind::Title),
++    ]);
++    let name = |a| m.find(a).map(|i| m.all[i].name.as_str());
++    assert_eq!(name(0xfff), None);
++    assert_eq!(name(0x1000), Some("larp.exe"));
++    assert_eq!(name(0x2fff), Some("larp.exe"));
++    assert_eq!(name(0x3000), Some("larp-image-1.dll"));
++    assert_eq!(name(0x3800), None);
++    assert_eq!(name(0x5fff), Some("ntdll.dll"));
++    assert_eq!(name(0x6000), None);
++    assert_eq!(name(u64::MAX), None);
++}
++
++#[test]
++fn what_is_looked_into_goes_by_folder() {
++    let f = Folders::new(Some(r"c:\cache\images"), &[r"c:\windows", r"c:\larp"]);
++    assert_eq!(f.kind(r"C:\larp\larp.exe", true), Kind::Ours);
++    assert_eq!(
++        f.kind(r"C:\cache\images\larp-image-0011.dll", false),
++        Kind::Title
++    );
++    assert_eq!(
++        f.kind(r"C:\Cache\Images\middleware.dll", false),
++        Kind::Title
++    );
++    assert_eq!(f.kind(r"D:\larp-image-0011.dll", false), Kind::Title);
++    assert_eq!(f.kind(r"C:\Windows\System32\ntdll.dll", false), Kind::Named);
++    assert_eq!(
++        f.kind(r"C:\Windows\System32\DriverStore\nv\nvwgf2umx.dll", false),
++        Kind::Plain
++    );
++    assert_eq!(f.kind(r"C:\larp\other.dll", false), Kind::Plain);
++    // Not a folder that only begins like one of them; and the title's own folder.
++    assert_eq!(f.kind(r"C:\windowsapps\x.dll", false), Kind::Closed);
++    assert_eq!(f.kind(r"E:\some\where\x.dll", false), Kind::Closed);
++}
++
++fn line(group: &str, ms: f64, samples: u32) -> ThreadLine {
++    ThreadLine {
++        id: 7,
++        name: group.to_owned(),
++        group: group.to_owned(),
++        ms,
++        samples,
++    }
++}
++
++/// Two threads, a window of 100 frames.
++fn synthetic() -> (Tally, Modules) {
++    let modules = Modules::of(&[
++        (0x1000, 0x2000, "larp.exe", Kind::Ours),
++        (0x7000_0000, 0x100, "larp-image-00112233.dll", Kind::Title),
++        (0x5000, 0x1000, "ntdll.dll", Kind::Named),
++        (0x9000, 0x1000, "nvwgf2umx.dll", Kind::Plain),
++    ]);
++    let mut t = Tally {
++        frames: 100,
++        seconds: 5.0,
++        hz: 250.0,
++        ..Tally::default()
++    };
++    t.threads = vec![
++        line("title other", 1000.0, 10),
++        line("list translation (larp-list)", 400.0, 4),
++        line("idle", 0.0, 0),
++    ];
++    let called = |module, callers| Stack {
++        module,
++        called: 2,
++        callers,
++        ..Stack::default()
++    };
++    let at = |module, rva| Stack {
++        module,
++        rva,
++        called: NOWHERE,
++        end: End::Title,
++        ..Stack::default()
++    };
++    t.counts.insert((0, at(1, 0x40)), 6);
++    t.counts.insert((0, at(0, 0x10)), 2);
++    t.counts.insert((0, at(2, 0)), 1);
++    t.counts.insert((0, called(3, [0x20, 0x30, 0, 0])), 1);
++    t.counts.insert((1, at(0, 0x11)), 3);
++    t.counts.insert((1, at(NOWHERE, 0)), 1);
++    (t, modules)
++}
++
++#[test]
++fn the_summary_splits_each_groups_time_by_place() {
++    let (t, modules) = synthetic();
++    assert_eq!(
++        t.summary(&modules.all),
++        [
++            "title other (1 threads) 10.0: larp.exe 2.0, the title 6.0, ntdll/kernel32 1.0, NVIDIA driver 1.0; outside larp.exe but called by it 1.0",
++            "list translation (larp-list) (1 threads) 4.0: larp.exe 3.0, no module 1.0; outside larp.exe but called by it 0.0",
++        ]
++    );
++    assert_eq!(
++        PLACES[place(Some(("D3D12Core.dll", Kind::Plain)))],
++        "d3d12/dxgi"
++    );
++    assert_eq!(
++        PLACES[place(Some(("nvwgf2umx.dll", Kind::Plain)))],
++        "NVIDIA driver"
++    );
++}
++
++#[test]
++fn the_file_has_the_titles_offsets_but_not_where_it_lay() {
++    let (t, modules) = synthetic();
++    let text = t.text(&modules.all);
++    assert!(text.starts_with("larp-cpu-sample 1\n"));
++    assert!(
++        text.contains("\nmodule 1 t 0 0 0 larp-image-00112233.dll\n"),
++        "{text}"
++    );
++    assert!(!text.contains("70000000"), "{text}");
++    assert!(
++        text.contains("\nmodule 0 o 1000 2000 0 larp.exe\n"),
++        "{text}"
++    );
++    assert!(
++        text.contains("\nthread 0 7 1000.000 10 title other|title other\n"),
++        "{text}"
++    );
++    assert!(!text.contains("\nthread 2 "), "{text}");
++    assert!(text.contains("\ns 0 6 1 40 - t\n"), "{text}");
++    assert!(text.contains("\ns 0 1 3 0 2 m 20 30\n"), "{text}");
++    assert!(text.contains("\ns 1 1 - 0 - t\n"), "{text}");
++}
++
++/// In the title's images neither the stack nor the code is looked at: only the offset is counted.
++#[test]
++fn a_place_in_the_title_is_counted_by_its_offset_alone() {
++    let mut modules = Modules::of(&[(0x7000_0000, 0x1000, "larp-image-1.dll", Kind::Title)]);
++    let mut shot = Shot::new();
++    shot.context.0.Rip = 0x7000_0123;
++    let s = stack_of(&shot, &mut modules);
++    assert_eq!(
++        (s.module, s.rva, s.callers, s.end),
++        (0, 0x123, [0; CALLERS], End::Title)
++    );
++}
++
++#[test]
++fn threads_are_grouped_by_name_or_where_they_began() {
++    let m = Modules::of(&[
++        (0x1000, 0x2000, "larp.exe", Kind::Ours),
++        (0x7000_0000, 0x1000, "larp-image-1.dll", Kind::Title),
++        (0x5000, 0x1000, "ntdll.dll", Kind::Named),
++    ]);
++    let at = |i: usize, address: u64| Some((&m.all[i], address));
++    assert_eq!(group("larp-pipelines-12", None), "larp-pipelines-*");
++    assert_eq!(group("dstorage 3", None), "dstorage *");
++    assert_eq!(group("larp-window", at(0, 0x1100)), "larp-window");
++    assert_eq!(group("title-main", at(0, 0x1100)), "title-main");
++    assert_eq!(
++        group("", at(1, 0x7000_0123)),
++        "title thread begun at larp-image-1.dll+0x123"
++    );
++    assert_eq!(group("", at(0, 0x1100)), "unnamed of ours");
++    assert_eq!(group("", at(2, 0x5100)), "unnamed, begun in ntdll.dll");
++    assert_eq!(group("", None), "unnamed");
++}
++
++#[test]
++fn unwind_information_is_read_and_followed() {
++    // push rbx; push rdi; sub rsp, 0x28: last step first.
++    let image: Vec<u8> = vec![1, 6, 3, 0, 6, 0x42, 2, 0x70, 1, 0x30, 0, 0];
++    let read = |rva: u32, b: &mut [u8]| {
++        image
++            .get(rva as usize..rva as usize + b.len())
++            .map(|f| b.copy_from_slice(f))
++            .is_some()
++    };
++    let u = unwind::parse(&read, 0).unwrap();
++    assert_eq!(unwind::parse(&read, 11), None);
++    let stack = |a: u64| (0x100..0x200).contains(&a).then_some(a);
++    let mut regs = [0; 16];
++    regs[RSP] = 0x100;
++    let begin = Place { rip: 1, regs };
++    // In the body: past 0x28 bytes, rdi, rbx and the return address.
++    let mut p = begin;
++    assert!(unwind::step(&mut p, Some(&u), 50, &stack));
++    assert_eq!(
++        (p.rip, p.regs[7], p.regs[3], p.regs[RSP]),
++        (0x138, 0x128, 0x130, 0x140)
++    );
++    // After the first push alone.
++    let mut p = begin;
++    assert!(unwind::step(&mut p, Some(&u), 1, &stack));
++    assert_eq!(
++        (p.rip, p.regs[7], p.regs[3], p.regs[RSP]),
++        (0x108, 0, 0x100, 0x110)
++    );
++    // A function without any: the return address is on top.
++    let mut p = begin;
++    assert!(unwind::step(&mut p, None, 0, &stack));
++    assert_eq!((p.rip, p.regs[RSP]), (0x100, 0x108));
++    // Beyond the copy it ends.
++    let mut p = begin;
++    p.regs[RSP] = 0x1f8;
++    assert!(!unwind::step(&mut p, Some(&u), 50, &stack));
++    // The same function's end: add rsp, 0x28; pop rdi; pop rbx; ret, and from its middle.
++    let code = [0x48, 0x83, 0xc4, 0x28, 0x5f, 0x5b, 0xc3, 0xcc];
++    let mut p = begin;
++    assert!(unwind::epilogue(&mut p, &code, &stack, &|_| false));
++    assert_eq!((p.rip, p.regs[RSP]), (0x138, 0x140));
++    let mut p = begin;
++    assert!(unwind::epilogue(&mut p, &code[5..], &stack, &|_| false));
++    assert_eq!((p.rip, p.regs[3], p.regs[RSP]), (0x108, 0x100, 0x110));
++    // Not an epilogue: untouched.
++    let mut p = begin;
++    assert!(!unwind::epilogue(
++        &mut p,
++        &[0x48, 0x89, 0x5c, 0x24, 8],
++        &stack,
++        &|_| true
++    ));
++    assert_eq!(p, begin);
++}
++
++/// The walk here against Windows' own (`RtlVirtualUnwind`), frame by frame, from inside a callback
++/// of Windows (kernel32, which lists locales), so system libraries' tables are walked too.
++#[test]
++fn the_walk_agrees_with_windows() {
++    use windows_sys::Win32::System::Diagnostics::Debug::{
++        RtlCaptureContext, RtlLookupFunctionEntry, RtlVirtualUnwind, UNW_FLAG_NHANDLER,
++    };
++    #[inline(never)]
++    fn check() -> usize {
++        let mut modules = Modules::new();
++        let mut shot = Shot::new();
++        let mut theirs = Shot::new();
++        // SAFETY: an aligned context.
++        unsafe { RtlCaptureContext(&mut theirs.context.0) };
++        let rsp = theirs.context.0.Rsp;
++        shot.context.0 = theirs.context.0;
++        let mut block = 0u64;
++        // SAFETY: the thread's block's own first words: its stack's top is the second.
++        unsafe { std::arch::asm!("mov {}, gs:[8]", out(reg) block) };
++        let bytes = ((block - rsp) as usize).min(COPIED) & !7;
++        shot.copied = peek(rsp, shot.stack.as_mut_ptr().cast(), bytes);
++        assert_eq!(shot.copied, bytes);
++        let mut ours = shot.place();
++        let word = |a: u64| shot.word(a);
++        let mut frames = 0;
++        loop {
++            let c = &mut theirs.context.0;
++            let mut base = 0;
++            // SAFETY: a walk up this thread's own stack.
++            let entry = unsafe { RtlLookupFunctionEntry(c.Rip, &mut base, std::ptr::null_mut()) };
++            let module = modules.find(ours.rip).expect("a module");
++            let m = &mut modules.all[module];
++            let rva = (ours.rip - m.base) as u32;
++            match m.function(rva) {
++                None => {
++                    assert!(entry.is_null(), "frame {frames} {}+{rva:#x}", m.name);
++                    return frames;
++                }
++                Some(f) => {
++                    let u = m.unwind(f[2]).expect("its unwind information");
++                    if !unwind::step(&mut ours, Some(&u), rva - f[0], &word) || ours.rip == 0 {
++                        return frames;
++                    }
++                }
++            }
++            let (mut data, mut frame) = (std::ptr::null_mut(), 0);
++            // SAFETY: as above, with the entry just found.
++            unsafe {
++                RtlVirtualUnwind(
++                    UNW_FLAG_NHANDLER,
++                    base,
++                    c.Rip,
++                    entry,
++                    c,
++                    &mut data,
++                    &mut frame,
++                    std::ptr::null_mut(),
++                )
++            };
++            assert_eq!(
++                (ours.rip, ours.regs[RSP]),
++                (c.Rip, c.Rsp),
++                "frame {frames}, {}+{rva:#x}",
++                m.name
++            );
++            assert_eq!(
++                (ours.regs[3], ours.regs[5], ours.regs[6], ours.regs[7]),
++                (c.Rbx, c.Rbp, c.Rsi, c.Rdi)
++            );
++            assert_eq!(ours.regs[12..], [c.R12, c.R13, c.R14, c.R15]);
++            frames += 1;
++        }
++    }
++    unsafe extern "system" {
++        // (It calls back for each locale.)
++        fn EnumSystemLocalesEx(
++            f: unsafe extern "system" fn(*const u16, u32, isize) -> i32,
++            flags: u32,
++            with: isize,
++            reserved: isize,
++        ) -> i32;
++    }
++    unsafe extern "system" fn back(_: *const u16, _: u32, with: isize) -> i32 {
++        // SAFETY: the counter below.
++        unsafe { *(with as *mut usize) = check() };
++        0
++    }
++    let direct = check();
++    let mut inside = 0usize;
++    // SAFETY: a callback of the kind asked for, which ends the enumeration at once.
++    unsafe { EnumSystemLocalesEx(back, 0, (&raw mut inside) as isize, 0) };
++    assert!(direct >= 5, "{direct}");
++    assert!(inside > direct, "{inside} {direct}");
++}
++
++#[inline(never)]
++fn busy_in_larp(stop: &AtomicBool, count: &AtomicU64) {
++    let mut x = 1u64;
++    while !stop.load(Ordering::Relaxed) {
++        for _ in 0..1000 {
++            x = std::hint::black_box(x.wrapping_mul(31).wrapping_add(7));
++        }
++        count.fetch_add(x | 1, Ordering::Relaxed);
++    }
++}
++
++#[inline(never)]
++fn outer_of_busy(stop: &AtomicBool, count: &AtomicU64) {
++    busy_in_larp(stop, count);
++    std::hint::black_box(());
++}
++
++#[inline(never)]
++fn asks_the_system(stop: &AtomicBool) {
++    while !stop.load(Ordering::Relaxed) {
++        let mut b = [0u8; 64];
++        std::hint::black_box(peek_into(&raw const b as u64, &mut b));
++    }
++}
++
++/// This process's own busy thread is found, with the function above it, and a thread's system
++/// calls with the function that made them, while other threads allocate, load libraries and begin
++/// and end threads all the time (each of them stopped again and again holding those locks). A
++/// deadlock would hang the test.
++#[test]
++fn busy_threads_are_found_while_others_allocate() {
++    let stop = Arc::new(AtomicBool::new(false));
++    let count = Arc::new(AtomicU64::new(0));
++    let start = |name: &str, f: Box<dyn FnOnce(&AtomicBool, &AtomicU64) + Send>| {
++        let (stop, count) = (stop.clone(), count.clone());
++        std::thread::Builder::new()
++            .name(name.into())
++            .spawn(move || f(&stop, &count))
++            .unwrap()
++    };
++    let mut threads = vec![
++        start("larp-list-0", Box::new(outer_of_busy)),
++        start("larp-submit", Box::new(|stop, _| asks_the_system(stop))),
++        start(
++            "larp-waits",
++            Box::new(|stop, _| {
++                while !stop.load(Ordering::Relaxed) {
++                    std::thread::sleep(Duration::from_millis(1));
++                }
++            }),
++        ),
++        start(
++            "larp-loads",
++            Box::new(|stop, _| {
++                use windows_sys::Win32::Foundation::FreeLibrary;
++                use windows_sys::Win32::System::LibraryLoader::LoadLibraryA;
++                while !stop.load(Ordering::Relaxed) {
++                    // SAFETY: a small library of Windows', loaded and let go.
++                    unsafe { FreeLibrary(LoadLibraryA(c"version.dll".as_ptr().cast())) };
++                    std::thread::spawn(|| drop(vec![1u8; 100_000]))
++                        .join()
++                        .unwrap();
++                }
++            }),
++        ),
++    ];
++    for i in 0..4 {
++        threads.push(start(
++            &format!("allocates-{i}"),
++            Box::new(|stop, _| {
++                let mut kept = Vec::new();
++                while !stop.load(Ordering::Relaxed) {
++                    for n in 1..200usize {
++                        kept.push(vec![n as u8; n * 97]);
++                    }
++                    kept.clear();
++                }
++            }),
++        ));
++    }
++    std::thread::sleep(Duration::from_millis(50));
++    let (tally, modules) = std::thread::spawn(|| collect(1000.0, Duration::from_secs(3), &|| 0))
++        .join()
++        .unwrap();
++    stop.store(true, Ordering::Relaxed);
++    threads.into_iter().for_each(|t| t.join().unwrap());
++
++    let exe = modules
++        .all
++        .iter()
++        .position(|m| m.kind == Kind::Ours)
++        .unwrap();
++    let m = &modules.all[exe];
++    let start_of = |f: usize| {
++        m.function((f as u64 - m.base) as u32)
++            .expect("a function with unwind information")[0]
++    };
++    let of = |name: &str| tally.threads.iter().position(|t| t.name == name).unwrap() as u16;
++    let seen = |thread: u16, f: &dyn Fn(&Stack) -> bool| -> u32 {
++        tally
++            .counts
++            .iter()
++            .filter(|((t, s), _)| *t == thread && f(s))
++            .map(|(_, n)| n)
++            .sum()
++    };
++    let all = |thread: u16| seen(thread, &|_| true);
++
++    let t = of("larp-list-0");
++    let (busy, outer) = (
++        start_of(busy_in_larp as *const () as usize),
++        start_of(outer_of_busy as *const () as usize),
++    );
++    // (In a build without optimisation the arithmetic is a function of its own, above which it is.)
++    let in_busy = seen(t, &|s| {
++        let mut chain = vec![m.function(s.rva).map_or(0, |f| f[0])];
++        chain.extend(s.callers);
++        usize::from(s.module) == exe && chain.windows(2).any(|c| c == [busy, outer])
++    });
++    println!(
++        "busy: {in_busy} of {} samples, {:.0} ms",
++        all(t),
++        tally.threads[usize::from(t)].ms
++    );
++    assert!(all(t) > 100, "{}", all(t));
++    assert!(in_busy * 100 >= all(t) * 90, "{in_busy} of {}", all(t));
++    assert_eq!(tally.threads[usize::from(t)].group, "larp-list-*");
++    assert!(tally.threads[usize::from(t)].ms > 500.0);
++
++    let t = of("larp-submit");
++    let asks = start_of(asks_the_system as *const () as usize);
++    let called = seen(t, &|s| {
++        modules
++            .all
++            .get(usize::from(s.module))
++            .is_some_and(|m| m.kind == Kind::Named)
++            && s.callers
++                .iter()
++                .any(|c| *c != 0 && m.function(*c).is_some_and(|f| f[0] == asks))
++    });
++    println!("system calls: {called} of {} samples", all(t));
++    assert!(called * 100 >= all(t) * 60, "{called} of {}", all(t));
++
++    let t = of("larp-waits");
++    println!(
++        "waiting: {} samples of {} looks; the sampler {:.0} ms",
++        all(t),
++        tally.rounds,
++        tally.own_ms
++    );
++    assert!(
++        u64::from(all(t)) * 10 < tally.rounds,
++        "{} of {}",
++        all(t),
++        tally.rounds
++    );
++    for name in ["larp-loads", "allocates-0", "allocates-3"] {
++        assert!(all(of(name)) > 10, "{name}: {}", all(of(name)));
++    }
++    let lost: u32 = tally
++        .counts
++        .iter()
++        .filter(|((_, s), _)| s.end == End::Lost && s.callers[0] == 0)
++        .map(|(_, n)| n)
++        .sum();
++    println!(
++        "without a function of ours and lost: {lost} of {}",
++        tally.counts.values().sum::<u32>()
++    );
++    assert_eq!(symbol_id(m.base).map(|s| s.len()), Some(40));
++    let text = tally.text(&modules.all);
++    if let Some(file) = std::env::var_os("LARP_TEST_CPU_SAMPLE_FILE") {
++        std::fs::write(file, &text).unwrap();
++    }
++    assert!(text.contains("|larp-list-0\n"));
++}
+diff --git a/crates/larp-gpu/src/cpusample/unwind.rs b/crates/larp-gpu/src/cpusample/unwind.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..5193ab492d16efb994583a4a0021dcf3262814b1
+--- /dev/null
++++ b/crates/larp-gpu/src/cpusample/unwind.rs
+@@ -0,0 +1,248 @@
++//! Walking a copied stack with a module's own unwind tables (the x64 `.pdata` and `.xdata` the
++//! compilers write). Windows' `RtlLookupFunctionEntry` and `RtlVirtualUnwind` are not used: the
++//! first takes a lock the sampled thread may hold (a library being loaded), the second reads the
++//! stack itself, which has moved on by the time the thread runs again. Here every read is
++//! checked: a walk that goes wrong ends, it cannot fault.
++
++/// `rsp`'s place among the registers.
++pub(super) const RSP: usize = 4;
++
++/// A thread's place: the instruction pointer and the general registers (rax, rcx, rdx, rbx, rsp,
++/// rbp, rsi, rdi, r8 to r15).
++#[derive(Clone, Copy, Debug, Default, PartialEq)]
++pub(super) struct Place {
++    pub rip: u64,
++    pub regs: [u64; 16],
++}
++
++#[derive(Clone, Copy, Debug, PartialEq)]
++enum Op {
++    Push(u8),
++    Alloc(u32),
++    /// The frame register is set from `rsp` (plus the frame offset).
++    SetFrame,
++    Save(u8, u32),
++    /// A machine frame (an interrupt or exception), with an error code or not.
++    Machine(bool),
++}
++
++/// What a function's prologue did, last step first.
++#[derive(Clone, Debug, Default, PartialEq)]
++pub(super) struct Unwind {
++    frame_reg: u8,
++    frame_off: u32,
++    /// (offset in the prologue after the step, the step); offset 0 for the steps of the functions
++    /// this one is a piece of (they are always done).
++    steps: Vec<(u8, Op)>,
++}
++
++const CHAINED: u8 = 4;
++
++/// The unwind information at `rva`; `read` fills a buffer from an offset in the module and says
++/// whether it could.
++pub(super) fn parse(read: &dyn Fn(u32, &mut [u8]) -> bool, rva: u32) -> Option<Unwind> {
++    let mut out = Unwind::default();
++    let mut at = rva;
++    // (A piece of a function names the function; a chain is a few long.)
++    for depth in 0..8 {
++        if at & 1 != 0 {
++            // Another function's entry: its third value is where the information is.
++            let mut entry = [0u8; 12];
++            if !read(at & !1, &mut entry) {
++                return None;
++            }
++            at = u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]);
++            continue;
++        }
++        let mut head = [0u8; 4];
++        if !read(at, &mut head) {
++            return None;
++        }
++        let (version, flags, count) = (head[0] & 7, head[0] >> 3, usize::from(head[2]));
++        if version == 0 || version > 2 {
++            return None;
++        }
++        let mut bytes = [0u8; 512];
++        let codes = &mut bytes[..count * 2];
++        if count > 0 && !read(at + 4, codes) {
++            return None;
++        }
++        if depth == 0 {
++            (out.frame_reg, out.frame_off) = (head[3] & 15, u32::from(head[3] >> 4) * 16);
++        }
++        let slot = |i: usize| {
++            codes
++                .get(i * 2..i * 2 + 2)
++                .map(|b| u32::from(u16::from_le_bytes([b[0], b[1]])))
++        };
++        let mut i = 0;
++        while i < count {
++            let (off, op, info) = (codes[i * 2], codes[i * 2 + 1] & 15, codes[i * 2 + 1] >> 4);
++            let off = if depth == 0 { off } else { 0 };
++            let wide = || Some(slot(i + 1)? | slot(i + 2)? << 16);
++            let (step, slots) = match op {
++                0 => (Some(Op::Push(info)), 1),
++                1 if info == 0 => (Some(Op::Alloc(slot(i + 1)?.wrapping_mul(8))), 2),
++                1 => (Some(Op::Alloc(wide()?)), 3),
++                2 => (Some(Op::Alloc(u32::from(info) * 8 + 8)), 1),
++                3 => (Some(Op::SetFrame), 1),
++                4 => (Some(Op::Save(info, slot(i + 1)?.wrapping_mul(8))), 2),
++                5 => (Some(Op::Save(info, wide()?)), 3),
++                // (Version 2: where the epilogues are. Version 1 had them for vector registers.)
++                6 => (None, if version == 2 { 1 } else { 2 }),
++                7 => (None, 3),
++                // Vector registers: none of what is followed here.
++                8 => (None, 2),
++                9 => (None, 3),
++                10 => (Some(Op::Machine(info != 0)), 1),
++                _ => return None,
++            };
++            out.steps.extend(step.map(|s| (off, s)));
++            i += slots;
++        }
++        if flags & CHAINED == 0 {
++            return Some(out);
++        }
++        // The entry of the function this is a piece of follows the codes (an even number of them).
++        let mut entry = [0u8; 12];
++        if !read(at + 4 + (count.div_ceil(2) * 4) as u32, &mut entry) {
++            return None;
++        }
++        at = u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]);
++    }
++    None
++}
++
++/// One frame out: `place`, `offset` bytes into the function (or piece) `unwind` is of, becomes its
++/// caller's place. `unwind` none: a function that leaves the stack alone. False if a value needed
++/// is not in the copy.
++pub(super) fn step(
++    place: &mut Place,
++    unwind: Option<&Unwind>,
++    offset: u32,
++    stack: &dyn Fn(u64) -> Option<u64>,
++) -> bool {
++    let before = place.regs[RSP];
++    if let Some(u) = unwind {
++        let done = |off: u8| offset >= u32::from(off);
++        // Saved registers lie from the frame register, once it is set, else from rsp.
++        let framed = u.frame_reg != 0 && u.steps.iter().all(|s| s.1 != Op::SetFrame || done(s.0));
++        let fixed =
++            |p: &Place| p.regs[usize::from(u.frame_reg)].wrapping_sub(u64::from(u.frame_off));
++        let base = if framed { fixed(place) } else { before };
++        for &(off, op) in &u.steps {
++            if !done(off) {
++                continue;
++            }
++            match op {
++                Op::Push(reg) => {
++                    let Some(v) = stack(place.regs[RSP]) else {
++                        return false;
++                    };
++                    place.regs[usize::from(reg & 15)] = v;
++                    place.regs[RSP] = place.regs[RSP].wrapping_add(8);
++                }
++                Op::Alloc(bytes) => {
++                    place.regs[RSP] = place.regs[RSP].wrapping_add(u64::from(bytes))
++                }
++                Op::SetFrame => place.regs[RSP] = fixed(place),
++                Op::Save(reg, at) => {
++                    let Some(v) = stack(base.wrapping_add(u64::from(at))) else {
++                        return false;
++                    };
++                    place.regs[usize::from(reg & 15)] = v;
++                }
++                Op::Machine(code) => {
++                    let at = place.regs[RSP].wrapping_add(if code { 8 } else { 0 });
++                    let (Some(rip), Some(rsp)) = (stack(at), stack(at.wrapping_add(24))) else {
++                        return false;
++                    };
++                    (place.rip, place.regs[RSP]) = (rip, rsp);
++                    return rsp > before;
++                }
++            }
++        }
++    }
++    ret(place, stack) && place.regs[RSP] > before
++}
++
++fn ret(place: &mut Place, stack: &dyn Fn(u64) -> Option<u64>) -> bool {
++    let Some(rip) = stack(place.regs[RSP]) else {
++        return false;
++    };
++    place.rip = rip;
++    place.regs[RSP] = place.regs[RSP].wrapping_add(8);
++    true
++}
++
++/// The innermost frame may be in its epilogue, whose steps the unwind information of version 1
++/// does not tell: `code` (the bytes from the instruction on) is read as `add rsp, n` or `lea rsp,
++/// [reg+n]` (or neither), `pop`s, and a return or a jump out. True: it was one, and `place` is the
++/// caller's. `outside`: whether a jump by that many bytes from `code`'s start leaves the function.
++pub(super) fn epilogue(
++    place: &mut Place,
++    code: &[u8],
++    stack: &dyn Fn(u64) -> Option<u64>,
++    outside: &dyn Fn(i64) -> bool,
++) -> bool {
++    let long = |at: usize| {
++        code.get(at..at + 4)
++            .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
++    };
++    let mut p = *place;
++    let mut at = 0;
++    match *code {
++        [0x48, 0x83, 0xc4, n, ..] => {
++            p.regs[RSP] = p.regs[RSP].wrapping_add_signed(i64::from(n as i8));
++            at = 4;
++        }
++        [0x48, 0x81, 0xc4, ..] => {
++            let Some(n) = long(3) else { return false };
++            p.regs[RSP] = p.regs[RSP].wrapping_add_signed(i64::from(n));
++            at = 7;
++        }
++        // lea rsp, [reg+disp]: no SIB byte, and rsp as the target.
++        [rex @ (0x48 | 0x49), 0x8d, modrm, n, ..]
++            if modrm & 0x38 == 0x20 && modrm & 7 != 4 && matches!(modrm >> 6, 1 | 2) =>
++        {
++            let reg = usize::from(modrm & 7 | (rex & 1) << 3);
++            let (n, len) = if modrm >> 6 == 1 {
++                (i64::from(n as i8), 4)
++            } else {
++                (i64::from(long(3).unwrap_or(0)), 7)
++            };
++            p.regs[RSP] = p.regs[reg].wrapping_add_signed(n);
++            at = len;
++        }
++        _ => {}
++    }
++    let mut pops = at > 0;
++    loop {
++        let (reg, len) = match code.get(at..) {
++            Some([0x41, b @ 0x58..=0x5f, ..]) => (b - 0x58 + 8, 2),
++            Some([b @ 0x58..=0x5f, ..]) if *b != 0x5c => (b - 0x58, 1),
++            _ => break,
++        };
++        let Some(v) = stack(p.regs[RSP]) else {
++            return false;
++        };
++        p.regs[usize::from(reg)] = v;
++        p.regs[RSP] = p.regs[RSP].wrapping_add(8);
++        at += len;
++        pops = true;
++    }
++    let ends = match code.get(at..) {
++        Some([0xc3 | 0xc2, ..] | [0xf3, 0xc3, ..]) => true,
++        // (A jump out alone may be any jump: only after the stack was given back.)
++        Some([0xe9, ..]) => {
++            pops && long(at + 1).is_some_and(|n| outside(at as i64 + 5 + i64::from(n)))
++        }
++        Some([0x48, 0xff, 0x25, ..] | [0xff, 0x25, ..] | [0x48, 0xff, 0xe0, ..]) => pops,
++        _ => false,
++    };
++    if !ends || !ret(&mut p, stack) {
++        return false;
++    }
++    *place = p;
++    true
++}
