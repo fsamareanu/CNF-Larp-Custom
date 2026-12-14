@@ -1378,3 +1378,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Skip per-announcement clock reads in the single-lock feed
 
 [Patch 285](../patches/DILIH/compat-main/285-heapfeed-trim.patch) adapts [DILIH's skip per-announcement clock reads in the single-lock feed](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/heapfeed.rs). Port dsvk/bandaid via DILIH. `LARP_TRIM` defaults on. `LARP_TRIM=0` restores timing around each single-lock announcement. Keep sharded and drain timing in either mode and label what the diagnostic line actually measures. Upload contents and ordering are unchanged. No shader or pipeline cache change.
+
+### Limit retained command list container capacity
+
+[Patch 286](../patches/DILIH/compat-main/286-list-retention-limit.patch) adapts [DILIH's limit retained command list container capacity](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/host.rs). Follow [DILIH #202](https://github.com/RicerBoy/DropItLikeItsHot/pull/202) for `LARP_LIST_KEEP_KB`. The default drops from 256 to 64 KiB per reusable container. Set 256 to compare or 0 to discard nonempty capacity. Larger allocations can recur during recording. Retain [#2416](https://github.com/larpcity/larp/pull/2416) TLS cleanup and reentrancy. Isolate sizing tests from external limits and check overflow saturation. No shader or pipeline cache change.
