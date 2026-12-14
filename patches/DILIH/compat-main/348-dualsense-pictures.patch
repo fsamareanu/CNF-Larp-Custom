@@ -1,0 +1,236 @@
+diff --git a/crates/larp-gpu/src/capture.rs b/crates/larp-gpu/src/capture.rs
+index caf753ca6072797450a63f7e336e2f3f0ac7f795..a6e9dbbba599053d3ac0efab4f2512163ac87fe2 100644
+--- a/crates/larp-gpu/src/capture.rs
++++ b/crates/larp-gpu/src/capture.rs
+@@ -283,6 +283,14 @@ pub(crate) fn frame_drew(frame: u64, drawn: u64) {
+ 
+ /// Whether frame `n` is saved.
+ pub(crate) fn wanted(n: u64) -> bool {
++    folder_wants(n) || snapshot_due(n)
++}
++
++mod snapshots;
++pub use snapshots::{set_snapshots, snapshot};
++use snapshots::{snapshot_due, snapshot_folder};
++
++fn folder_wants(n: u64) -> bool {
+     // Before the world, with `LARP_CAPTURE_WORLD`: every 16th frame too
+     // (small pictures of menus, loading screens and title cards).
+     let before_world = world_on() && n.is_multiple_of(16) && WORLD.load(std::sync::atomic::Ordering::Relaxed) == u64::MAX;
+@@ -303,6 +311,14 @@ pub(crate) fn wanted(n: u64) -> bool {
+ 
+ /// Saves 8-bit RGBA or BGRA rows (`pitch` bytes apart) as frame `n`.
+ pub(crate) fn save(n: u64, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
++    if snapshot_due(n)
++        && let Some(dir) = snapshot_folder()
++    {
++        snapshots::save_in(dir, n, CaptureFrame { width, height, pitch, bgra, rows });
++        if !folder_wants(n) {
++            return;
++        }
++    }
+     save_as(&format!("frame-{n}"), width, height, pitch, bgra, rows);
+ }
+ 
+@@ -518,6 +534,14 @@ fn png_rows(
+     full: bool,
+ ) -> Option<(u32, u32, Vec<u8>)> {
+     let (w, h, step) = saved_size(width, height, full)?;
++    sampled_rows(CaptureFrame { width, height, pitch, bgra, rows }, (w, h, step))
++}
++
++fn sampled_rows(
++    frame: CaptureFrame<'_>,
++    (w, h, step): (u32, u32, usize),
++) -> Option<(u32, u32, Vec<u8>)> {
++    let CaptureFrame { width, height, pitch, bgra, rows } = frame;
+     let raw_len = raw_byte_len(w, h)?;
+     if !rows_cover_capture(width, height, pitch, w, h, step, rows.len()) {
+         return None;
+@@ -575,12 +599,7 @@ fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows:
+             budget: &WRITER_BUDGET,
+         },
+         png_rows,
+-        |write| {
+-            std::thread::Builder::new()
+-                .name("capture".into())
+-                .spawn(write)
+-                .map(|_| ())
+-        },
++        spawn_writer,
+     );
+ }
+ 
+@@ -640,6 +659,23 @@ fn save_as_with<'a>(
+     ) else {
+         return false;
+     };
++    write_png(folder, name, (w, h, raw), permit, spawn)
++}
++
++fn spawn_writer(write: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
++    std::thread::Builder::new()
++        .name("capture".into())
++        .spawn(write)
++        .map(|_| ())
++}
++
++fn write_png<'a>(
++    folder: &std::path::Path,
++    name: &str,
++    (w, h, raw): (u32, u32, Vec<u8>),
++    permit: WriterPermit<'a>,
++    spawn: impl FnOnce(Box<dyn FnOnce() + Send + 'a>) -> std::io::Result<()>,
++) -> bool {
+     let path = folder.join(format!("{name}.png"));
+     let write = Box::new(move || {
+         let _permit = permit;
+diff --git a/crates/larp-gpu/src/capture/snapshots.rs b/crates/larp-gpu/src/capture/snapshots.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..6bdefc77ba10d98b873b134b80647d6626aad09f
+--- /dev/null
++++ b/crates/larp-gpu/src/capture/snapshots.rs
+@@ -0,0 +1,143 @@
++//! Optional DualSense pictures share the capture writer budget with regular frames.
++use super::{CaptureFrame, WRITER_BUDGET, folder, raw_byte_len, sampled_rows, spawn_writer, write_png};
++use std::path::{Path, PathBuf};
++
++/// The frame of the last DualSense snapshot ([`snapshot`]).
++static SNAP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
++
++/// Whether snapshots are wanted without `LARP_CAPTURE` (`ds_debug_pictures`, off by default): then they go
++/// to `ds-shots` in the data folder.
++static SNAPSHOTS_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++pub fn set_snapshots(on: bool) {
++    SNAPSHOTS_ON.store(on, std::sync::atomic::Ordering::Relaxed);
++}
++
++/// Where snapshots go: `LARP_CAPTURE`'s folder, else (with `ds_debug_pictures` on) `<data folder>/ds-shots`.
++pub(super) fn snapshot_folder() -> Option<&'static PathBuf> {
++    if let Some(f) = folder() {
++        return Some(f);
++    }
++    if !SNAPSHOTS_ON.load(std::sync::atomic::Ordering::Relaxed) {
++        return None;
++    }
++    static DATA: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
++    DATA.get_or_init(|| larp_core::config::Config::load().ok().map(|c| c.data_dir.join("ds-shots"))).as_ref()
++}
++
++pub(super) fn snapshot_due(n: u64) -> bool {
++    SNAP.load(std::sync::atomic::Ordering::Relaxed) == n && snapshot_folder().is_some()
++}
++
++/// A small picture of what is on screen for the DualSense diagnosis (`ds_debug_log` with
++/// `ds_debug_pictures` or `LARP_CAPTURE=<folder>`; StrangerIX): the frame three presents on is saved as
++/// `ds-<frame>.png` at a quarter size, stamped with the time and frame; its frame number, `None` without a
++/// folder.
++pub fn snapshot() -> Option<u64> {
++    let folder = snapshot_folder()?;
++    std::fs::create_dir_all(folder).ok()?;
++    let frame = crate::queue::presented() + 3;
++    SNAP.store(frame, std::sync::atomic::Ordering::Relaxed);
++    Some(frame)
++}
++
++/// A 3x5 font for the snapshot's stamp (rows top first, bit 2 left).
++fn glyph(c: char) -> [u8; 5] {
++    match c {
++        '0' => [7, 5, 5, 5, 7],
++        '1' => [2, 6, 2, 2, 7],
++        '2' => [7, 1, 7, 4, 7],
++        '3' => [7, 1, 7, 1, 7],
++        '4' => [5, 5, 7, 1, 1],
++        '5' => [7, 4, 7, 1, 7],
++        '6' => [7, 4, 7, 5, 7],
++        '7' => [7, 1, 1, 2, 2],
++        '8' => [7, 5, 7, 5, 7],
++        '9' => [7, 5, 7, 1, 7],
++        ':' => [0, 2, 0, 2, 0],
++        '.' => [0, 0, 0, 0, 2],
++        '#' => [5, 7, 5, 7, 5],
++        'U' => [5, 5, 5, 5, 7],
++        'T' => [7, 2, 2, 2, 2],
++        'C' => [7, 4, 4, 4, 7],
++        _ => [0; 5],
++    }
++}
++
++/// Writes `text` into the top left of PNG rows `raw` (a filter byte, then RGB, per row of `w` pixels):
++/// white at 3 pixels a font dot on black.
++fn stamp(raw: &mut [u8], w: u32, h: u32, text: &str) {
++    const DOT: usize = 3;
++    let (w, h) = (w as usize, h as usize);
++    let cols = text.chars().count() * 4 + 1;
++    let (box_w, box_h) = ((cols * DOT).min(w), (7 * DOT).min(h));
++    let row = w * 3 + 1;
++    let mut put = |x: usize, y: usize, v: u8| {
++        if x < w && y < h {
++            let at = y * row + 1 + x * 3;
++            raw[at..at + 3].fill(v);
++        }
++    };
++    for y in 0..box_h {
++        for x in 0..box_w {
++            put(x, y, 0);
++        }
++    }
++    for (i, c) in text.chars().enumerate() {
++        for (gy, bits) in glyph(c).iter().enumerate() {
++            for gx in 0..3 {
++                if bits & (4 >> gx) != 0 {
++                    for dy in 0..DOT {
++                        for dx in 0..DOT {
++                            put((1 + i * 4 + gx) * DOT + dx, (1 + gy) * DOT + dy, 255);
++                        }
++                    }
++                }
++            }
++        }
++    }
++}
++
++/// The time now as the log writes it (UTC), `HH:MM:SS.mmm`.
++fn utc_now() -> String {
++    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
++    let s = t.as_secs() % 86_400;
++    format!("{:02}:{:02}:{:02}.{:03}", s / 3600, s / 60 % 60, s % 60, t.subsec_millis())
++}
++
++pub(super) fn save_in(dir: &Path, n: u64, frame: CaptureFrame<'_>) {
++    let size = ((frame.width / 4).max(1), (frame.height / 4).max(1), 4);
++    let Some(bytes) = raw_byte_len(size.0, size.1) else { return };
++    let Some(permit) = WRITER_BUDGET.try_reserve(bytes) else {
++        tracing::warn!(frame = n, "capture: writer saturated; skipping DualSense picture");
++        return;
++    };
++    let Some((w, h, mut raw)) = sampled_rows(frame, size) else { return };
++    stamp(&mut raw, w, h, &format!("{} UTC #{n}", utc_now()));
++    write_png(dir, &format!("ds-{n}"), (w, h, raw), permit, spawn_writer);
++}
++
++#[cfg(test)]
++mod snapshot_tests {
++    #[test]
++    fn quarter_size_keeps_bgra_order_and_checks_the_last_pixel() {
++        let data = (0..64).collect::<Vec<u8>>();
++        let frame = |rows| super::CaptureFrame { width: 8, height: 2, pitch: 32, bgra: true, rows };
++        let size = (2, 1, 4);
++        let (_, _, raw) = super::sampled_rows(frame(&data), size).unwrap();
++        assert_eq!(raw, [0, 2, 1, 0, 18, 17, 16]);
++        assert!(super::sampled_rows(frame(&data[..18]), size).is_none());
++    }
++
++    #[test]
++    fn the_stamp_writes_white_dots_on_black_in_the_corner() {
++        let (w, h) = (40u32, 30u32);
++        let mut raw = vec![7u8; (w as usize * 3 + 1) * h as usize];
++        super::stamp(&mut raw, w, h, "1");
++        let px = |x: usize, y: usize| raw[y * (w as usize * 3 + 1) + 1 + x * 3];
++        // The box is black, the "1"'s top middle dot (font column 1, row 0) white, outside untouched.
++        assert_eq!(px(0, 0), 0);
++        assert_eq!(px(2 * 3, 3), 255);
++        assert_eq!(px(39, 29), 7);
++    }
++}

@@ -1626,3 +1626,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Vehicle-aware adaptive trigger shaping
 
 [Patch 347](../patches/DILIH/compat-main/347-trigger-shaping.patch) adapts [DILIH's vehicle-aware adaptive trigger shaping](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/modules/gameinput/ps5_trigger.rs). Carry StrangerIX resistance, vibration, comfort, class and brake shaping from DILIH. Retain decoded effects for live updates. LARP_DS_TRIGGER_STRENGTH accepts donor percentages (10 to 100) alongside host strong, medium, weak and off. Bare 0 still releases. Keep test and demo behavior and apply only one intensity scale. No shader or pipeline cache change.
+
+### Bound DILIH DualSense diagnostic pictures
+
+[Patch 348](../patches/DILIH/compat-main/348-dualsense-pictures.patch) adapts [DILIH's bound dilih dualsense diagnostic pictures](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/capture.rs). Schedule a stamped quarter-size PNG three presents ahead for optional DualSense diagnostics. Use the existing writer budget, checked row access and capture folder, falling back to ds-shots in the data directory only when pictures are explicitly enabled. No shader or pipeline cache change.
