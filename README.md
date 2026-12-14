@@ -128,6 +128,9 @@ On fresh private source trees use one of these options with `scripts/Apply-Recor
 | `-RayTracingTables` | Matched control with the existing upload and table experiments. |
 | `-MipLock` | Adapt only the mip portion of [LarpCity #6276](https://github.com/larpcity/larp/pull/6276). Allocate and zero before acquiring the mip lock. Keep the lock timer immediately before acquisition. Ownership, publication and GPU slab handling stay unchanged. |
 | `-MipReserve` | Include the lock change and enable the existing background pool of zeroed CPU read buffers by default in this experiment only. |
+| `-RampSnapshot` | Include `-MipReserve` and retain eligible immutable level-zero RGBA8 pixels for the CPU colour-ramp reader after GPU submission. |
+
+Compare `-RampSnapshot` against `-MipReserve` with identical settings and independent copies of the warm seed. The private experiment detiles single-slice, 2D RGBA8 candidates at placement, up to 1 MiB per image and 32 MiB of retained pixel reservations. It discards the snapshot when a resource object can change the texture. Other readers and misses keep the normal readback path. Check placement overhead, CPU memory and visual output as well as the frame tail. No new runtime setting or shader cache change is required.
 
 The pool has a 96 MiB ceiling including loans. It serves 128–704 KiB requests using 192, 384 and 704 KiB slots. Busy or empty bins fall back to ordinary allocation. The worker trims idle storage after five seconds without demand or when available physical RAM falls below 2 GiB. For the paired run leave `LARP_MIP_READ_RESERVE` unset in both fixtures. To explicitly disable the pool in a private candidate, put `LARP_MIP_READ_RESERVE=0` in `user.env` beside `options.ini`. No shader cache keys change.
 
