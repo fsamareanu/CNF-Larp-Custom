@@ -1386,3 +1386,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Allow host module resolution outside the cache lock
 
 [Patch 287](../patches/DILIH/compat-main/287-host-load-unlocked.patch) adapts [DILIH's allow host module resolution outside the cache lock](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/host.rs). `LARP_HOST_LOAD_UNLOCKED=1` opts into DILIH c719d0cf2 lock ordering to avoid an inversion with Windows loader callbacks. Retain [LarpCity #2027](https://github.com/larpcity/larp/pull/2027) bare-name checks and the shared System32 loader. Recheck publication after loading. Concurrent misses can acquire additional process-lifetime module references. Includes reentrant resolution, cache-hit and retry coverage. No shader or pipeline cache change.
+
+### Start GPU queue clocks on demand
+
+[Patch 288](../patches/DILIH/compat-main/288-card-clock-demand.patch) adapts [DILIH's start gpu queue clocks on demand](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/host.rs). Follow [DILIH #363](https://github.com/RicerBoy/DropItLikeItsHot/pull/363). Skip clock fences, signals and watcher threads until a panel, card timing, GPU recording, Tracy or debug logging requests them. `LARP_CARD_CLOCK=always` restores first-send timing. Once active the clock stays active. Preserve LarpCity’s unknown busy share when no samples exist. Includes a fresh-process override test. No shader or pipeline cache change.
