@@ -103,6 +103,14 @@ See [upstream credits](https://github.com/RicerBoy/DropItLikeItsHot/blob/v1.4/CR
 and the license notices preserved by the build.
 ## Optional flight recorder
 
+The [standalone Windows x64 Rust crate](crates/larp-recorder/) contains the writer, bounded producer buffers, selector parser, CPU sampler and capture-directory allocator. You can run its tests without compiling LARP, loading a save or registering a GPU profile.
+
+```powershell
+cargo test --locked --manifest-path crates/Cargo.toml -p larp-recorder
+```
+
+`Apply-Recorder.ps1` applies [one recorder patch](patches/recorder/compat-standalone/integration.patch) directly after the LarpCity and DILIH layers. Optional performance patches follow it. Add `-Baseline` for the selected private stack through partial #1780 (modular tree `741b5dbeb1fb5a07173a35642f74c106d0038e2c`). To reproduce the **exact pre-extraction source** of the recorder-off comparison, use `-Baseline -LegacyRecorder` (tree `692379004740509b92e091519c4b6d7e8178ac2d`). The standard build without this script has no recorder dependency. Leaving `LARP_HANDOFF_CAPTURE` unset disables collection in private builds. A disabled private binary still contains the probes.
+
 See the [recorder manual](docs/Recorder.md) for setup, event fields, examples and how to interpret the longest wait. For wait attribution, put `LARP_RECORDER_FEATURES=wakes,submission,memory,presentation` in the private package’s `user.env` beside `options.ini` with the capture path and duration below.
 
 The standard build excludes these diagnostic patches. From the repository root in PowerShell 7.4 or later, choose a fresh output directory.

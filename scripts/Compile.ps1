@@ -16,7 +16,8 @@ try {
     rustc -Vv | Tee-Object "$Output/toolchain.txt"
     cargo build --release --locked -p larp --bin larp 2>&1 | Tee-Object "$Output/compile.log"
     # Only stage the private tool for a source tree with the recorder applied.
-    if (Test-Path -LiteralPath 'crates/larp-gpu/src/capture_dir.rs') {
+    if ((Test-Path -LiteralPath 'crates/larp-recorder/Cargo.toml') -or
+        (Test-Path -LiteralPath 'crates/larp-gpu/src/capture_dir.rs')) {
         $tools = Join-Path $Output 'bin/recorder'
         [IO.Directory]::CreateDirectory($tools) | Out-Null
         rustc --edition 2024 -O "$PSScriptRoot/recorder_inspect.rs" -o "$tools/recorder-inspect.exe"

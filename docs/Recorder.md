@@ -2,6 +2,37 @@
 
 Use a private [recorder build](../README.md#optional-flight-recorder) with matching replacement shaders. Keep your regular installation separate. All paths below start at the private package root, the folder that contains `options.ini` and the `bin` directory.
 
+## Standalone recorder and LARP adapter
+
+The [crate](../crates/larp-recorder/src/lib.rs) needs a Windows x64 Rust toolchain and the locked dependencies in [the recorder workspace](../crates/Cargo.toml). It has no renderer or game dependency. `prepare(frame_callback, user_dir)` registers the first host once. Supply a nonblocking function returning the current frame number and a static directory name for CPU profiles. Call `begin()` at the capture origin. The GPU adapter uses frame start for registration and the existing DLSS initialization hook for the origin. The HLE and GPU probes still record the actual operations, including lock, wait and submission spans. The crate does not intercept unrelated processes.
+
+`-Baseline` includes the selected [#1780](https://github.com/larpcity/larp/pull/1780) preparation changes. Use `-ComputePriming` for its control. Use the same recorder variant and selectors in both arms. Add `-LegacyRecorder` on a fresh source tree to replay the previous in-tree recorder. No deployment is required. The Rust inspector still goes to `bin/recorder`, and the CSV, unique capture folder, log announcement and HTML formats are unchanged.
+
+### Test without the game
+
+Run the following from the project root. The example uses synthetic events and a child shell so the four environment values cannot leak into a game launch. It reports a unique CSV path. Treat its intervals as a format check only.
+
+```powershell
+cargo test --locked --manifest-path crates/Cargo.toml -p larp-recorder
+pwsh -NoProfile -Command {
+    $env:LARP_HANDOFF_CAPTURE = './build/samples/handoff.csv'
+    $env:LARP_HANDOFF_SECONDS = '1'
+    $env:LARP_HANDOFF_DELAY_MS = '0'
+    $env:LARP_RECORDER_FEATURES = 'presentation'
+    cargo run --locked --manifest-path crates/Cargo.toml -p larp-recorder --example capture
+}
+```
+
+Pass the printed path to `bin/recorder/recorder-inspect.exe` with `--skip-ms 0`. Expect three measured intervals and one deliberately slow interval. For real captures use the private package's `user.env` beside `options.ini`, as described below. Omit the capture line to switch recording off.
+
+### Maintaining the adapter
+
+The [integration patch](../patches/recorder/compat-standalone/integration.patch) applies directly to the LarpCity v1.3.1 plus DILIH v1.4 tree `17ed4c1d53f6e6154d10b5fa9620f57eafe24336`. It produces `40f57b15792130d639c805cca6a845457fb38346` before optional performance patches. The [fresh upload adaptation](../patches/experiments/compat-fresh-object-uploads/modular.patch) only refreshes context beside the recorder startup call. The 29 original patches are archived byte-for-byte under `patches/recorder/legacy` for `-LegacyRecorder`.
+
+**Scope and cost.** This is a private diagnostic for `goal:frame-pacing-perf`. Reproduce slow submissions with the same route and selectors in both arms. The standalone example tests the report pipeline independently. The combined diff includes the existing probes in 31 host Rust files (1,349 additions and 88 deletions excluding moved CPU sampler files). Extraction alone changes seven lines across two host Rust files. It reuses Windows sampling and its unsafe FFI behind a safe frame callback. Disabled probes still check collection state. Enabled spans, sampling and asynchronous output can perturb timing. No new runtime setting or performance gain is claimed for extraction. Cache impact is **NONE**. Pipeline probes time existing lookups without changing blob names or identity.
+
+Maintain the standalone sources first. Regenerate the full-index Git diff from the input tree above to the recorder-only tree with rename detection. Exclude performance patches. Verify every stage with `scripts/Apply-Recorder.ps1 -Baseline` and the historical path with `-Baseline -LegacyRecorder`, each from fresh sources. The script compares the staged manifest and every runtime Rust source against the standalone workspace, allowing only line-ending differences. The standalone example and contract test stay outside the LARP workspace. Keep all new selectors documented here and in the README.
+
 ## Fresh object upload experiment
 
 Use the optional `-FreshObjectUploads` build described in the [README](../README.md#optional-flight-recorder). For the counters, set both lines in the private fixture’s `user.env` beside `options.ini` and keep them identical in the control. They enable diagnostic logging and can affect timing.
