@@ -1482,3 +1482,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Share bound table views between temporal passes and diagnostics
 
 [Patch 311](../patches/DILIH/compat-main/311-shared-table-views.patch) adapts [DILIH's share bound table views between temporal passes and diagnostics](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/descriptor.rs). Move the existing diagnostic table view and texture lookup to the descriptor module for use by the title TAA and ambient passes in release builds. Preserve the same lookup and list bounds. No extra dispatch-time scan unless a consumer requests it. No shader or pipeline cache change.
+
+### Supply generation inputs and sharpening from the title temporal pass
+
+[Patch 312](../patches/DILIH/compat-main/312-title-temporal-consumers.patch) adapts [DILIH's supply generation inputs and sharpening from the title temporal pass](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/gametaa.rs). Identify the resolve once at shader creation. Pass the recording list directly, select depth and vectors, and skip sharpening when the output becomes history. LARP_GAME_TAA_VIEWS accepts output, vectors and depth slot/entry overrides. Use the settings menu to select title TAA with generation prepared. Explicit LARP_UPSCALER=off skips startup preparation in both sources. The fixed DLSS benchmark does not use the title pass. No shader or pipeline cache change.
