@@ -1542,3 +1542,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Optional Reflex sleep suppression during generation
 
 [Patch 326](../patches/DILIH/compat-main/326-reflex-fg-sleep.patch) adapts [DILIH's optional reflex sleep suppression during generation](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/reflex.rs). LARP_REFLEX_FG_NOSLEEP=1 skips sleep only while generated_each is positive. Keep the Reflex mode and markers, honor LARP_REFLEX_SLEEP=0 unconditionally and leave both settings implicit by default. The tradeoff can be an additional frame of input latency. From nerr-kodachrome patch 7 via DILIH. No shader or pipeline cache change.
+
+### Generated-frame pacing history
+
+[Patch 327](../patches/DILIH/compat-main/327-generation-interval.patch) adapts [DILIH's generated-frame pacing history](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/dlssfg.rs). Use the DILIH 4–100 ms sample bounds for the default 50/50 interval. LARP_FG_PACE_SMOOTH=1 instead weights history at 75 percent, bounds the new sample to 8–67 ms and limits generator input timing to 4–100 ms. Frame generation only. From SomeRandomGame via DILIH. No shader or pipeline cache change.
