@@ -1558,3 +1558,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Release VRAM accounting
 
 [Patch 330](../patches/DILIH/compat-main/330-vram-line.patch) adapts [DILIH's release vram accounting](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/hostmem.rs). LARP_VRAM_LINE=1 prints memory accounting at info level even under budget. Keep the host budget source, 30-second rate limit and existing over-budget reporting. Disabled by default. No shader or pipeline cache change.
+
+### Periodic host object accounting
+
+[Patch 331](../patches/DILIH/compat-main/331-host-object-accounting.patch) adapts [DILIH's periodic host object accounting](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/host.rs). LARP_OBJECTS_LINE sets the reporting period in seconds, 60 by default or 0 to disable. Reuse the host retirement entry and allocator counters. Sample cumulative creation and retirement totals without locking the retirement queues or resetting per-frame statistics. No shader or pipeline cache change.
