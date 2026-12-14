@@ -1754,3 +1754,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Group title and interface languages together in the display layout
 
 [Patch 379](../patches/DILIH/compat-main/379-display-language.patch) adapts [DILIH's group title and interface languages together in the display layout](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/modules/language.rs). Place the title language beside the interface language in the modern F10 layout. Test explicit placement for both new startup controls so they cannot silently move to Other. No shader or pipeline cache change.
+
+### Restore the camera selector and guard the first View press
+
+[Patch 380](../patches/DILIH/compat-main/380-camera-selector.patch) adapts [DILIH's restore the camera selector and guard the first view press](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/firstperson.rs). Carry the startup choice from F7 and settings into the DILIH camera selector. Restore the saved view on switch-off and during vehicle transitions. Keep the native view-state writer as fallback only if the selector cannot be installed. LARP_FIRST_PERSON_LOG=1 records mode changes and nearby camera state. Leave it unset during comparison runs. No shader or pipeline cache change.
