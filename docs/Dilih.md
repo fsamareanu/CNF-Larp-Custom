@@ -1566,3 +1566,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Correlate long presents with recent layer work
 
 [Patch 332](../patches/DILIH/compat-main/332-hitch-notes.patch) adapts [DILIH's correlate long presents with recent layer work](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/hitch.rs). LARP_HITCH_MS sets the interval threshold, default 50 ms or 0 to disable. Report up to five gaps per second then summarize the rest. Associate pipeline waits of at least 20 ms, feature creation and reuse with the present window. A coincident event alone does not establish causation. Keep future notes for the next window and distinguish failed creation. From larp-frontier via DILIH. No shader or pipeline cache change.
+
+### World-aware frame and cache summaries
+
+[Patch 333](../patches/DILIH/compat-main/333-heartbeat.patch) adapts [DILIH's world-aware frame and cache summaries](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/heartbeat.rs). Report the first minute in the world separately, then five-minute windows of base frames with the slowest hundredth, gaps over 50 ms, memory and a startup settings fingerprint. Count translation failures from both shader cache entry points. These summaries supplement the recorder and do not change the benchmark window. No shader or pipeline cache change.
