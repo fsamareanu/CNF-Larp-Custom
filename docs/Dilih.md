@@ -1478,3 +1478,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Align localized frame generation descriptions with the effective ceiling
 
 [Patch 310](../patches/DILIH/compat-main/310-generation-localized-limits.patch) adapts [DILIH's align localized frame generation descriptions with the effective ceiling](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/dlssfg.rs). Correct the localized rate descriptions for the DILIH four-times ceiling, including the startup option and generator selector. Retain existing translation keys. No shader or pipeline cache change.
+
+### Share bound table views between temporal passes and diagnostics
+
+[Patch 311](../patches/DILIH/compat-main/311-shared-table-views.patch) adapts [DILIH's share bound table views between temporal passes and diagnostics](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/descriptor.rs). Move the existing diagnostic table view and texture lookup to the descriptor module for use by the title TAA and ambient passes in release builds. Preserve the same lookup and list bounds. No extra dispatch-time scan unless a consumer requests it. No shader or pipeline cache change.
