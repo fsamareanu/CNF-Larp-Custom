@@ -1554,3 +1554,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Optional periodic frame reset
 
 [Patch 329](../patches/DILIH/compat-main/329-periodic-frame-reset.patch) adapts [DILIH's optional periodic frame reset](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/periodic_reset.rs). LARP_FRAME_RESET_MINUTES=1..600 requests the normal frame reset on a timer for diagnosing blocky shadows. Any reset restarts the interval. Disabled by default because rebuilding render targets can itself hitch. Retains scale and upscaler change requests. No shader or pipeline cache change.
+
+### Release VRAM accounting
+
+[Patch 330](../patches/DILIH/compat-main/330-vram-line.patch) adapts [DILIH's release vram accounting](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/hostmem.rs). LARP_VRAM_LINE=1 prints memory accounting at info level even under budget. Keep the host budget source, 30-second rate limit and existing over-budget reporting. Disabled by default. No shader or pipeline cache change.
