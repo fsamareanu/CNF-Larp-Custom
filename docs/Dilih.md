@@ -1450,3 +1450,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Separate DLAA and upscaling defaults by GPU family
 
 [Patch 303](../patches/DILIH/compat-main/303-dlss-card-presets.patch) adapts [DILIH's separate dlaa and upscaling defaults by gpu family](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/dlss.rs). Apply DILIH preset E on RTX 20/30, M for upscaling and K for DLAA elsewhere. Explicit LARP_DLSS_PRESET values still control both, including M on the comparison fixture. Retain [upstream validation and architecture detection](https://github.com/larpcity/larp/pull/6611) and keep Ray Reconstruction hints independent. The upstream RTX 3080 native result for E versus K was within run variance. No shader or pipeline cache change.
+
+### Apply DILIH frame generation limits to NGX and Streamline
+
+[Patch 304](../patches/DILIH/compat-main/304-generation-card-limits.patch) adapts [DILIH's apply dilih frame generation limits to ngx and streamline](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/dlssfg.rs). Match DILIH 2x through 4x options. Hold RTX 20/30 DLSS to 2x, warn when RTX 40 exceeds 2x and accept LARP_FG_UNLOCK_CAP=2 to cap it. Below 10 GiB cap all generators at 2x unless LARP_FG_SMALL_CARD_ANY=1 is explicitly set for testing. Reapply after late provider loads. The comparison fixture keeps frame generation off. No shader or pipeline cache change.
