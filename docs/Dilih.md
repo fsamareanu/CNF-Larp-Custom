@@ -1614,3 +1614,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Shared controller discovery and quieter idle scans
 
 [Patch 344](../patches/DILIH/compat-main/344-shared-hid-watch.patch) adapts [DILIH's shared controller discovery and quieter idle scans](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/modules/gameinput/hidwatch.rs). Share one second of HID discovery, invalidate on Windows device changes, slow unchanged polling after 30 seconds and skip audio endpoint enumeration without a USB DualSense. Keep LarpCity #1651 reconnect and shutdown wake sequencing and per-device fallback. No new setting. The earlier donor timings are not measurements on this port. No shader or pipeline cache change.
+
+### Lower latency for USB haptics
+
+[Patch 345](../patches/DILIH/compat-main/345-usb-haptics-latency.patch) adapts [DILIH's lower latency for usb haptics](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/modules/gameinput/haptics.rs). Use the StrangerIX timing from DILIH. Ask WASAPI for 20 ms and fill up to LARP_HAPTICS_MS (10 by default, clamped to 4 through 40 and capped by the endpoint). Keep two additional mixer blocks in the software backlog. Preserve host ring copies and endpoint selection. No shader or pipeline cache change.
