@@ -1,0 +1,252 @@
+diff --git a/crates/larp-gpu/src/dlssfg.rs b/crates/larp-gpu/src/dlssfg.rs
+index 34288a3e90a034bd8d93cc9972af697dd14da715..a56087b820c22b35d00f7dd96937fa36d1256df2 100644
+--- a/crates/larp-gpu/src/dlssfg.rs
++++ b/crates/larp-gpu/src/dlssfg.rs
+@@ -2753,11 +2753,18 @@ impl Presenting {
+                 }
+                 if !whole || !pictures.over.is_empty() {
+                     to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+-                    if !whole {
+-                        crate::planes::record(host, list, &back, size, format, source, DXGI_FORMAT(pictures.made_for.2), false);
+-                    }
+-                    for (plane, viewed) in &pictures.over {
+-                        crate::planes::record(host, list, &back, size, format, plane, *viewed, true);
++                    let base = (source, DXGI_FORMAT(pictures.made_for.2));
++                    let one = match pictures.over.as_slice() {
++                        [(plane, viewed)] => Some((plane, *viewed)),
++                        _ => None,
++                    };
++                    if whole || !one.is_some_and(|p| crate::planes::fused(host, list, &back, size, format, base, p)) {
++                        if !whole {
++                            crate::planes::record(host, list, &back, size, format, base.0, base.1, false);
++                        }
++                        for (plane, viewed) in &pictures.over {
++                            crate::planes::record(host, list, &back, size, format, plane, *viewed, true);
++                        }
+                     }
+                 }
+                 if crate::overlay::shown() {
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 969a57d1c620b1c912ac85b2ce7c3d7dd088ec1e..234df6c786dd2532c279b7ba8b05bc04b15441dc 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -22277,11 +22277,15 @@ impl Host {
+             }
+             if drawn {
+                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+-                if !whole {
+-                    crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
+-                }
+-                for plane in &over {
+-                    crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
++                let size = [width, height];
++                let one = (over.len() == 1).then(|| (&over[0].0.texture, over[0].1));
++                if whole || !one.is_some_and(|p| crate::planes::fused(self, list, &back, size, format, (texture, format), p)) {
++                    if !whole {
++                        crate::planes::record(self, list, &back, size, format, texture, format, false);
++                    }
++                    for plane in &over {
++                        crate::planes::record(self, list, &back, size, format, &plane.0.texture, plane.1, true);
++                    }
+                 }
+             }
+             let capture = crate::capture::wanted(frame)
+diff --git a/crates/larp-gpu/src/perf_flags.rs b/crates/larp-gpu/src/perf_flags.rs
+index 5493d1596e520569ad31339e60d93f69ae27ab0a..8264696a45f963ee3f9971d3d800058d1bf79f83 100644
+--- a/crates/larp-gpu/src/perf_flags.rs
++++ b/crates/larp-gpu/src/perf_flags.rs
+@@ -22,6 +22,12 @@ pub(crate) fn env_opt_in(cell: &OnceLock<bool>, var: &str, label: &str) -> bool
+     })
+ }
+ 
++/// `LARP_FUSED_COMPOSITE=1`: a stretched base plane and one interface plane in one draw (`crate::planes`).
++pub(crate) fn fused_composite() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    env_opt_in(&ON, "LARP_FUSED_COMPOSITE", "base plane and interface plane in one draw")
++}
++
+ /// `LARP_FG_PACE_SMOOTH=1`: frame generation's interval 3/4 history, 1/4 the last step, held to 8-67 ms.
+ pub(crate) fn fg_pace_smooth() -> bool {
+     static ON: OnceLock<bool> = OnceLock::new();
+diff --git a/crates/larp-gpu/src/planes.rs b/crates/larp-gpu/src/planes.rs
+index a5a99471b94029a7dcb4657338ac417aa2c91d0d..7c58daa092f8eafb359afcceaf4bb4719483e879 100644
+--- a/crates/larp-gpu/src/planes.rs
++++ b/crates/larp-gpu/src/planes.rs
+@@ -34,6 +34,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
+ 
+ const SOURCE: &str = r#"
+ Texture2D<float4> plane : register(t0);
++Texture2D<float4> over : register(t1);
+ SamplerState stretch : register(s0);
+ cbuffer Params : register(b0) {
+     float exposure_mul;
+@@ -126,6 +127,16 @@ float4 texel(Corner c) : SV_Target {
+     }
+     return col;
+ }
++// (`LARP_FUSED_COMPOSITE`) An SDR base plane as `texel` draws it, and one interface plane blended over it.
++float4 composite(Corner c) : SV_Target {
++    float4 col = fetch(plane, c.uv);
++    if (exposure_mul != 1.0) {
++        float3 lin = pow(max(col.rgb, 0.0), 2.2) * exposure_mul;
++        col.rgb = pow(saturate(lin), 1.0 / 2.2);
++    }
++    float4 ui = fetch(over, c.uv);
++    return ui + col * (1.0 - ui.a);
++}
+ "#;
+ 
+ /// Live exposure offset in EV (`LARP_EXPOSURE`, -2.0 to +2.0, 0.0 = off), stored as f32 bits.
+@@ -182,6 +193,7 @@ const VIEWS: u32 = 64;
+ /// signature, and a pipeline for each back buffer format, blending or not
+ /// (`None`: the host refused).
+ struct Pass {
++    fused: bool,
+     views: ID3D12DescriptorHeap,
+     cpu: usize,
+     gpu: u64,
+@@ -198,7 +210,7 @@ unsafe impl Sync for Pass {}
+ 
+ fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
+     static PASS: OnceLock<Option<Pass>> = OnceLock::new();
+-    PASS.get_or_init(|| match Pass::new(device) {
++    PASS.get_or_init(|| match Pass::new(device, false) {
+         Ok(pass) => Some(pass),
+         Err(e) => {
+             tracing::warn!(error = %e, "present planes: nothing to draw them with, only the first is shown, if it has the window's size");
+@@ -209,11 +221,12 @@ fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
+ }
+ 
+ impl Pass {
+-    fn new(device: &ID3D12Device) -> windows::core::Result<Pass> {
++    fn new(device: &ID3D12Device, fused: bool) -> windows::core::Result<Pass> {
++        let per_draw = if fused { 2 } else { 1 };
+         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+         let range = D3D12_DESCRIPTOR_RANGE {
+             RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+-            NumDescriptors: 1,
++            NumDescriptors: per_draw,
+             BaseShaderRegister: 0,
+             RegisterSpace: 0,
+             OffsetInDescriptorsFromTableStart: D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
+@@ -268,7 +281,7 @@ impl Pass {
+             let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
+             let views: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                 Type: kind,
+-                NumDescriptors: VIEWS,
++                NumDescriptors: VIEWS * per_draw,
+                 Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                 NodeMask: 0,
+             })?;
+@@ -276,6 +289,7 @@ impl Pass {
+                 cpu: views.GetCPUDescriptorHandleForHeapStart().ptr,
+                 gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
+                 step: device.GetDescriptorHandleIncrementSize(kind),
++                fused,
+                 views,
+                 next: AtomicU32::new(0),
+                 root,
+@@ -305,7 +319,8 @@ impl Pass {
+     fn make(&self, device: &ID3D12Device, format: DXGI_FORMAT, blend: bool) -> windows::core::Result<ID3D12PipelineState> {
+         use windows::core::s;
+         let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1"))?;
+-        let ps = crate::host::compile(SOURCE, s!("texel"), s!("ps_5_1"))?;
++        let entry = if self.fused { s!("composite") } else { s!("texel") };
++        let ps = crate::host::compile(SOURCE, entry, s!("ps_5_1"))?;
+         let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
+         let mut blending = D3D12_BLEND_DESC::default();
+         blending.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
+@@ -536,6 +551,85 @@ pub(crate) fn record(
+     true
+ }
+ 
++/// `LARP_FUSED_COMPOSITE=1` (off by default; after NoneNameDev/SomeRandomGame,
++/// GPL-3.0-or-later): `base` stretched over all of `back` and `plane` blended
++/// over it in one draw, as [`record`] of each would leave it, where they cover
++/// the same place: no HDR output, no letterbox, the interface plane not put in
++/// a 16:9 place of its own. False, with nothing recorded, otherwise: the
++/// caller draws them one by one. Saves a full-screen pass where the base is
++/// drawn (not copied whole).
++#[allow(clippy::too_many_arguments)]
++pub(crate) fn fused(
++    host: &crate::host::Host,
++    list: &ID3D12GraphicsCommandList,
++    back: &ID3D12Resource,
++    size: [u32; 2],
++    format: DXGI_FORMAT,
++    base: (&ID3D12Resource, DXGI_FORMAT),
++    plane: (&ID3D12Resource, DXGI_FORMAT),
++) -> bool {
++    if !crate::perf_flags::fused_composite() || crate::hdr::hdr_active() || aspect_viewport(size).is_some() {
++        return false;
++    }
++    // SAFETY: a plain query of a live texture.
++    let source = unsafe { plane.0.GetDesc() };
++    if maps_interface(true, crate::hud_layout::active(), larp_core::NATIVE_OUTPUT.get().copied(), size)
++        && interface_u_scale(size, [source.Width, u64::from(source.Height)]) != 0.0
++    {
++        return false;
++    }
++    // Single-plane draws retain their original one-descriptor root and ring.
++    // A failed composite must leave the ordinary pair of draws available.
++    static FUSED: OnceLock<Option<Pass>> = OnceLock::new();
++    let Some(pass) = FUSED.get_or_init(|| match Pass::new(&host.device, true) {
++        Ok(pass) => Some(pass),
++        Err(e) => {
++            tracing::warn!(error = %e, "present planes: using separate draws");
++            None
++        }
++    }) else { return false };
++    let Some(pipeline) = pass.pipeline(&host.device, format, false) else { return false };
++    let slot = pass.next.fetch_add(1, Ordering::Relaxed) % VIEWS * 2;
++    let view = |format| D3D12_SHADER_RESOURCE_VIEW_DESC {
++        Format: format,
++        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
++        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
++        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
++            Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
++        },
++    };
++    let cpu = |n: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + n) * pass.step) as usize };
++    let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) };
++    let target = host.rtv(0, Some(back), None);
++    // SAFETY: an open list; a pair of slots of our heap; live resources and
++    // objects (the pass's own live as long as the process).
++    unsafe {
++        host.device.CreateShaderResourceView(base.0, Some(&view(base.1)), cpu(0));
++        crate::shows::wrote(cpu(0), Some(base.0), "as a fused pass's view of the base plane");
++        host.device.CreateShaderResourceView(plane.0, Some(&view(plane.1)), cpu(1));
++        crate::shows::wrote(cpu(1), Some(plane.0), "as a fused pass's view of the interface plane");
++        list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
++        list.SetGraphicsRootSignature(&pass.root);
++        list.SetPipelineState(&pipeline);
++        list.SetGraphicsRootDescriptorTable(0, gpu);
++        let constants = [exposure_ev().exp2().to_bits(), crate::hdr::paper_white().to_bits(), area_filter(), 0];
++        list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
++        list.OMSetRenderTargets(1, Some(&target), false, None);
++        list.RSSetViewports(&[D3D12_VIEWPORT {
++            TopLeftX: 0.0,
++            TopLeftY: 0.0,
++            Width: size[0] as f32,
++            Height: size[1] as f32,
++            MinDepth: 0.0,
++            MaxDepth: 1.0,
++        }]);
++        list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: size[0] as i32, bottom: size[1] as i32 }]);
++        list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
++        list.DrawInstanced(3, 1, 0, 0);
++    }
++    true
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -545,6 +639,7 @@ mod tests {
+         use windows::core::s;
+         crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1")).unwrap();
+         crate::host::compile(SOURCE, s!("texel"), s!("ps_5_1")).unwrap();
++        crate::host::compile(SOURCE, s!("composite"), s!("ps_5_1")).unwrap();
+     }
+ 
+     fn near(a: [f32; 4], b: [f32; 4]) -> bool {

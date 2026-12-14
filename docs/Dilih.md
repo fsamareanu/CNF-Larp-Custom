@@ -1842,3 +1842,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Filter downscaled presentation planes without changing cinematic bars
 
 [Patch 401](../patches/DILIH/compat-main/401-plane-filter.patch) adapts [DILIH's filter downscaled presentation planes without changing cinematic bars](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/planes.rs). Average four bilinear samples only when shrinking a plane. LARP_PLANE_FILTER=0 selects a single sample. Preserve the host viewport, both edge tests, exposure and HDR flags. Use one return to avoid FXC warning X4000 and branch explicitly to retain the one-sample path. These presentation shaders compile at runtime. No shader or pipeline cache change.
+
+### Combine a stretched SDR base and one interface plane on request
+
+[Patch 402](../patches/DILIH/compat-main/402-fused-composite.patch) adapts [DILIH's combine a stretched sdr base and one interface plane on request](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/planes.rs). Port DILIH’s opt-in composite after NoneNameDev/SomeRandomGame. LARP_FUSED_COMPOSITE=1 allows a single draw in normal and generated presentation. Keep single-plane roots and descriptor capacity unchanged. Use separate draws for whole copies, mapped UI, letterboxing, HDR or pipeline failure. The fused shader skips intermediate target rounding. Compare its output on hardware before enabling. No shader or pipeline cache change.
