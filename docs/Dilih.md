@@ -1698,3 +1698,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Keep brief key and mouse taps during F10 rebinding
 
 [Patch 365](../patches/DILIH/compat-main/365-binding-capture.patch) adapts [DILIH's keep brief key and mouse taps during f10 rebinding](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/settings/binds.rs). Observe window messages without consuming them. DILIH credits suren1013 for the capture change in PR 342. Retain the LARP_BIND_CAPTURE=old fallback. Keep edits in the selected bindings file and preserve comments and action contexts. No shader or pipeline cache change.
+
+### Use the active keyboard bindings in both F10 layouts
+
+[Patch 366](../patches/DILIH/compat-main/366-controls-page.patch) adapts [DILIH's use the active keyboard bindings in both f10 layouts](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/settings/controls.rs). When LARP_MNK_BINDINGS loads, show the DILIH controls page in the existing host panel. In the modern layout choose Controls then Keyboard and mouse. Sensitivity and turn limits change immediately. Rebound keys take effect at next start. Retain the host controls without a bindings file. No shader or pipeline cache change.
