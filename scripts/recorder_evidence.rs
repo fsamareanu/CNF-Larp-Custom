@@ -65,6 +65,7 @@ fn matches(e: Event, (kind, id): Key) -> bool {
         },
         "list" => match e.kind {
             "closed" | "ticketlist" => e.b == id,
+            "rtbatch" | "rtcalls" | "rtpeak" => e.c == id,
             "reset" | "commands" => e.a == id,
             _ => false,
         },
@@ -93,6 +94,9 @@ fn describe(f: &Frame, e: Event) -> String {
             }
         }
         "psouse" => super::recorder_binds::use_text(f, e),
+        "rtbatch" | "rtcalls" | "rtpeak" => format!(
+            "{} · title list {}", super::recorder_rt::detail(e), link("list", c)
+        ),
         "bindpeak" => super::recorder_binds::explain(f, e),
         "bindprobe" | "dispatchprobe" => super::recorder_binds::probe_text(f, e),
         "bind" => {

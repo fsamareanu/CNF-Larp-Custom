@@ -4,6 +4,7 @@ mod recorder_binds;
 mod recorder_evidence;
 mod recorder_objects;
 mod recorder_queue;
+mod recorder_rt;
 mod recorder_wakes;
 use std::{
     collections::BTreeMap,
@@ -17,7 +18,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const HEADER: &str = "us,frame,tid,cycles,kind,a,b,c";
 const SLOW: u64 = 35_000;
 const PHASES: &str = "Lock Plan Blocked Sweep Begin AskOnce Steps Preludes Flush Snapshots PiecesSend TextureSend SmallSend CardBefore Execute After Sync Queue Join Most Land Release Present Signal Wait FrameWait TexMips TexDrain TexDue TexLinger SmallTake SmallTiles SmallCopies SmallPaint SmallScatter SmallRest TakeOwned TakeHeap MipsTrim MipsRemake";
-const GROUPS: &str = "cpu scheduler locks submission gpu recording memory descriptors shaders storage presentation wakes pipelinebind listlinks bindphases dispatchsample quiet psouse";
+const GROUPS: &str = "cpu scheduler locks submission gpu recording memory descriptors shaders storage presentation wakes pipelinebind listlinks bindphases dispatchsample quiet psouse rtbuild";
 fn ms(us: u64) -> f64 {
     us as f64 / 1000.0
 }
@@ -66,6 +67,9 @@ fn known(k: &str) -> &'static str {
         "submitlock" => "submitlock",
         "bind" => "bind",
         "psouse" => "psouse",
+        "rtbatch" => "rtbatch",
+        "rtcalls" => "rtcalls",
+        "rtpeak" => "rtpeak",
         "bindpeak" => "bindpeak",
         "mirrorpeak" => "mirrorpeak",
         "bindprobe" => "bindprobe",
@@ -166,6 +170,7 @@ fn parse(s: &str) -> Result<Event> {
 struct Frame {
     targets: recorder_evidence::Targets,
     mirrors: Vec<Event>,
+    rt: Vec<Event>,
     quiet: Vec<Event>,
     binds: recorder_binds::Binds,
     drain: Option<Event>,
@@ -357,6 +362,7 @@ fn measure(prev: Event, ret: Event, events: &[Event]) -> Frame {
             "mirrorpeak" => f.mirrors.push(e),
             "quiet" => f.quiet.push(e),
             "psouse" => f.binds.uses.push(e),
+            "rtbatch" | "rtcalls" | "rtpeak" => f.rt.push(e),
             "bindpeak" => f.binds.peak(e),
             "bindprobe" | "dispatchprobe" => f.binds.probes.push(e),
             "drain" if e.tid == f.tid && f.drain.is_none_or(|d| e.a > d.a) => f.drain = Some(e),
@@ -1181,6 +1187,7 @@ fn render(
             }
         }
         recorder_binds::show(out, f)?;
+        recorder_rt::show(out, f)?;
         ledger.show(out, f)?;
         recorder_wakes::show(
             out,

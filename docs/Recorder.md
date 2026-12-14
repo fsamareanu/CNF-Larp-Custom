@@ -53,6 +53,7 @@ Use one `LARP_RECORDER_FEATURES` line. A missing or blank value selects `all`. U
 | `locks` | Submission, mip and descriptor lock timing |
 | `presentation` | Presentation entry, pacing, Reflex, cap waits and DXGI markers |
 | `gpu` | GPU timeline and fence relay activity |
+| `rtbuild` | CPU time before and inside ray-tracing builds, slowest call and title list. |
 | `psouse` | Prior and overlapping calls on a host pipeline wrapper for SetPipelineState calls ≥100 µs. |
 | `quiet` | With `cpu`, sample recently active workers once after 12 ms without observed cycle progress. |
 | `dispatchsample` | Samples compute binding and dispatch issue time separately, including calls below 100 µs. |
@@ -195,3 +196,18 @@ In the private package, edit `user.env` beside `options.ini`. Keep the capture p
 Verify `psouse` in the selection line in `play.log`. Open **Slow SetPipelineState calls** in the Rust HTML report. For each call lasting at least 100 µs, follow the worker and pipeline links to inspect activity in that frame. History includes fast calls and calls before the delayed window. A first call means the first instrumented draw or dispatch binding on that host wrapper. Shared native PSOs can have several wrappers. Overlap means an earlier call on that wrapper was still active at entry. Neither observation proves shader compilation or lock contention.
 
 The `psouse` event carries call duration in µs, the prior count in the low 48 bits and active count in the high 16 bits of the second field, and the native pipeline address in the third field. Durations are nested within bind timing. Do not add them to the parent. Older captures have no use history.
+
+## Ray-tracing recording time
+
+In the private fixture, edit `user.env` beside `options.ini`. To capture slow CPU recording batches and their command lists, use one copy of each line.
+
+```text
+LARP_HANDOFF_CAPTURE=./captures/handoff.csv
+LARP_RECORDER_FEATURES=rtbuild,recording,listlinks,wakes,presentation
+```
+
+Recording is off without a capture path. With a path, the default selection and `all` include `rtbuild`. Omit it from an explicit selection to avoid its per-call clock reads. Verify the selection and unique capture path in `play.log`. Run `bin\recorder\recorder-inspect.exe logs\play.log` and open **Ray-tracing recording** on a slow frame. Follow the worker and title list links to see other activity on that frame.
+
+The report includes batches taking at least 0.1 ms, attributed to the frame in which recording finished. Compare time before the first build with time spent inside Direct3D build calls. A long batch with short calls can include input preparation, barriers, post-build work or time off CPU. A long call can also include descheduling. These wall times cannot establish GPU execution time or driver fault. Do not add nested or concurrent durations.
+
+Rows share the end timestamp, recording thread and originating title list in field C. Field A is nanoseconds. For `rtbatch`, A covers `record_jobs` only, excluding earlier copy refreshes and the following callback. B is the time to the first call in nanoseconds or `u64::MAX` when none ran. For `rtcalls`, A sums the calls and B counts them. For `rtpeak`, A is the longest call. B stores the top-level bit at 63, build flags at 32–62 and instance or geometry count at 0–31. No peak row is emitted for zero calls. Missing rows remain unknown.
