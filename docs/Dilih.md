@@ -1678,3 +1678,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Record the native input timeline alongside Present
 
 [Patch 360](../patches/DILIH/compat-main/360-mouse-trace.patch) adapts [DILIH's record the native input timeline alongside present](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/mousetrace.rs). LARP_MOUSE_TRACE=1 enables the separate 17-column CSV. Connect the existing raw mouse and swap-chain events here. The native camera port supplies feed and look events. Use process-specific names and exclusive creation to protect prior captures. No shader or pipeline cache change.
+
+### Stage the native camera and menu input modules
+
+[Patch 361](../patches/DILIH/compat-main/361-native-look-prerequisites.patch) adapts [DILIH's stage the native camera and menu input modules](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/mouselook.rs). Retain DILIH native.rs, mouselook.rs, menumouse.rs and the native-truekeys MIT license byte for byte. Supply existing mouse and F10 state at the integration boundary. This prerequisite does not install a second camera hook. Activation belongs with the native input routing change. No shader or pipeline cache change.
