@@ -1594,3 +1594,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Optional session power request
 
 [Patch 339](../patches/DILIH/compat-main/339-keep-awake.patch) adapts [DILIH's optional session power request](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/keepawake.rs). LARP_KEEP_AWAKE=1 requests display and system availability until the run returns. Off by default. Keep the fallback on its owning thread and restore its previous execution state. The Windows power request test requires explicit opt-in. No benchmark display controls added. No shader or pipeline cache change.
+
+### Game text and subtitle locale
+
+[Patch 340](../patches/DILIH/compat-main/340-title-locale.patch) adapts [DILIH's game text and subtitle locale](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/modules/language.rs). LARP_GAME_LANGUAGE takes precedence over game_language in settings.ini and F10 Picture on the next launch. Both the kernel locale query and XPackage use the same choice. Auto follows Windows. The layer UI language remains separate. From skuza-oss/vodka #231 and #137 via DILIH. No shader or pipeline cache change.
