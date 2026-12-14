@@ -1,11 +1,12 @@
 //! Offline diagnostics. Compile with rustc --edition 2024 -O scripts/recorder_inspect.rs.
 //! Input may be a capture CSV, its directory or the matching merged play.log.
 mod recorder_binds;
+mod recorder_json;
 mod recorder_evidence;
 mod recorder_objects;
 mod recorder_queue;
-mod recorder_rt;
 mod recorder_recycle;
+mod recorder_rt;
 mod recorder_wakes;
 use std::{
     collections::BTreeMap,
@@ -37,69 +38,135 @@ struct Event {
 }
 
 // Never insert strings supplied by the capture into the HTML.
+// One wire vocabulary for all hosts. Interpret fields only for known events.
+// Keep actor names and paths out of the decoder.
+const METRICS: &[&str] = &[
+    "ask",
+    "batch",
+    "bind",
+    "bindpeak",
+    "bindprobe",
+    "blob",
+    "call",
+    "cap",
+    "closed",
+    "commands",
+    "compile",
+    "dispatchprobe",
+    "drain",
+    "dxgi",
+    "eventset",
+    "execute",
+    "finished",
+    "gpu",
+    "heap",
+    "heaplock",
+    "host",
+    "landing",
+    "mip",
+    "miplock",
+    "mipsowner",
+    "mirrorpeak",
+    "mutex",
+    "phase",
+    "pick",
+    "present",
+    "pressure",
+    "pso",
+    "psouse",
+    "publish",
+    "queued",
+    "quiet",
+    "quietstack",
+    "reach",
+    "read",
+    "ready",
+    "recycle",
+    "reflex",
+    "relay",
+    "request",
+    "reset",
+    "resolve",
+    "retire",
+    "returned",
+    "rtbatch",
+    "rtcalls",
+    "rtfinish",
+    "rtinputs",
+    "rtpeak",
+    "rtprep",
+    "rtrefresh",
+    "rtsize",
+    "sample",
+    "semaphore",
+    "set",
+    "signal",
+    "site",
+    "sleep",
+    "stack",
+    "storage",
+    "submitlock",
+    "thread",
+    "ticketlist",
+    "unpack",
+    "wait",
+];
 fn known(k: &str) -> &'static str {
-    match k {
-        "returned" => "returned",
-        "present" => "present",
-        "dxgi" => "dxgi",
-        "reflex" => "reflex",
-        "cap" => "cap",
-        "wait" => "wait",
-        "site" => "site",
-        "eventset" => "eventset",
-        "semaphore" => "semaphore",
-        "mutex" => "mutex",
-        "call" => "call",
-        "sleep" => "sleep",
-        "drain" => "drain",
-        "relay" => "relay",
-        "finished" => "finished",
-        "phase" => "phase",
-        "batch" => "batch",
-        "queued" => "queued",
-        "ticketlist" => "ticketlist",
-        "execute" => "execute",
-        "mip" => "mip",
-        "ready" => "ready",
-        "mipsowner" => "mipsowner",
-        "heaplock" => "heaplock",
-        "pick" => "pick",
-        "publish" => "publish",
-        "submitlock" => "submitlock",
-        "bind" => "bind",
-        "psouse" => "psouse",
-        "recycle" => "recycle",
-        "rtprep" => "rtprep",
-        "rtinputs" => "rtinputs",
-        "rtsize" => "rtsize",
-        "rtrefresh" => "rtrefresh",
-        "rtfinish" => "rtfinish",
-        "rtbatch" => "rtbatch",
-        "rtcalls" => "rtcalls",
-        "rtpeak" => "rtpeak",
-        "bindpeak" => "bindpeak",
-        "mirrorpeak" => "mirrorpeak",
-        "bindprobe" => "bindprobe",
-        "dispatchprobe" => "dispatchprobe",
-        "storage" => "storage",
-        "read" => "read",
-        "unpack" => "unpack",
-        "landing" => "landing",
-        "compile" => "compile",
-        "blob" => "blob",
-        "sample" => "sample",
-        "quiet" => "quiet",
-        "quietstack" => "quietstack",
-        "reset" => "reset",
-        "closed" => "closed",
-        "commands" => "commands",
-        "pressure" => "pressure",
-        "signal" => "signal",
-        "reach" => "reach",
-        "set" => "set",
-        "ask" => "ask",
-        "complete" => "complete",
-        _ => "other",
+    if k == "complete" {
+        return "complete";
+    }
+    METRICS.binary_search(&k).map_or("other", |i| METRICS[i])
+}
+
+#[derive(Default)]
+struct Coverage {
+    counts: BTreeMap<&'static str, u64>,
+    extensions: BTreeMap<String, u64>,
+    overflow: u64,
+}
+impl Coverage {
+    fn note(&mut self, kind: &'static str, raw: &str) {
+        if kind != "other" {
+            *self.counts.entry(kind).or_default() += 1;
+        } else if let Some(n) = self.extensions.get_mut(raw) {
+            *n += 1;
+        } else if self.extensions.len() < 128
+            && raw.len() <= 64
+            && raw.bytes().all(|b| b.is_ascii_lowercase())
+        {
+            self.extensions.insert(raw.to_owned(), 1);
+        } else {
+            self.overflow += 1;
+        }
+    }
+    fn measured(&self, kind: &str, value: impl std::fmt::Display, missing: &str) -> String {
+        if self.counts.contains_key(kind) { value.to_string() } else { missing.to_owned() }
+    }
+    fn write(&self, out: &mut impl Write) -> io::Result<()> {
+        writeln!(
+            out,
+            "<details><summary>Capture coverage · {} of {} event types observed</summary><p>Counts cover the whole file, before time filters. Missing rows may reflect inactive probes, filters or work that never occurred. Counts are not durations.</p><table><tr><th>Metric</th><th>Events</th></tr>",
+            self.counts.len(),
+            METRICS.len()
+        )?;
+        for k in METRICS {
+            let count = self.counts.get(k).map_or_else(
+                || "No value recorded for this metric".to_string(),
+                u64::to_string,
+            );
+            writeln!(out, "<tr><td>{k}</td><td>{count}</td></tr>")?;
+        }
+        for (name, n) in &self.extensions {
+            writeln!(out, "<tr><td>{name} (unclassified)</td><td>{n}</td></tr>")?;
+        }
+        if self.overflow != 0 {
+            writeln!(
+                out,
+                "<tr><td>Other unclassified events</td><td>{}</td></tr>",
+                self.overflow
+            )?;
+        }
+        writeln!(out, "</table></details>")
     }
 }
 fn mirror_text(e: Event) -> String {
@@ -543,13 +610,20 @@ fn collect(input: impl BufRead) -> Result<(Vec<Frame>, Event, recorder_queue::Le
         if footer.is_some() {
             return Err("trailing data after footer".into());
         }
-        let e = parse(&line?).map_err(|err| format!("line {}: {err}", count + 2))?;
+        let line = line?;
+        let e = parse(&line).map_err(|err| format!("line {}: {err}", count + 2))?;
         if e.kind == "complete" {
             footer = Some(e);
             continue;
         }
         count += 1;
         max = max.max(e.at);
+        let raw = if e.kind == "other" {
+            line.split(',').nth(4).unwrap_or_default()
+        } else {
+            e.kind
+        };
+        ledger.coverage.note(e.kind, raw);
         ledger.note(e);
         items.push(e);
         if count % 32768 == 0 {
@@ -685,7 +759,7 @@ fn run() -> Result<()> {
             }
             Some("--help" | "-h") => {
                 println!(
-                    "recorder-inspect [CSV|directory|play.log] [--skip-ms 3000] [--end-ms 140000] [--frame ID]"
+                    "recorder-inspect [CSV|directory|play.log] [--skip-ms 3000] [--end-ms 140000] [--frame ID] — writes index.html, CSV, report.json and analysis-prompt.md"
                 );
                 return Ok(());
             }
@@ -1148,6 +1222,9 @@ fn render(
         last as f64 / 1e6,
         foot.a
     )?;
+    recorder_json::write(dir, rows, foot, &ledger.coverage, focus, &times)?;
+    writeln!(out, "<p><a href='report.json'>Machine-readable report</a> · <a href='analysis-prompt.md'>Agent analysis prompt</a></p>")?;
+    ledger.coverage.write(&mut out)?;
     writeln!(
         out,
         "<p>Intervals between Present returns. Select a highlighted point or a frame number. Missing groups limit attribution. Worker times overlap and must not be summed.</p>"
@@ -1190,9 +1267,17 @@ fn render(
         .unwrap_or(worst);
     let handoff = |out: &mut BufWriter<File>, f: &Frame| {
         if !f.mirrors.is_empty() {
-            writeln!(out, "<h3>Slow descriptor mirrors</h3><p>Reported after unlocking. Wall time includes scheduling and overlaps the pass.</p>")?;
+            writeln!(
+                out,
+                "<h3>Slow descriptor mirrors</h3><p>Reported after unlocking. Wall time includes scheduling and overlaps the pass.</p>"
+            )?;
             for &e in &f.mirrors {
-                writeln!(out, "<p>Thread {} · {}</p>", f.object("thread", e.tid), mirror_text(e))?;
+                writeln!(
+                    out,
+                    "<p>Thread {} · {}</p>",
+                    f.object("thread", e.tid),
+                    mirror_text(e)
+                )?;
             }
         }
         recorder_binds::show(out, f)?;
@@ -1262,18 +1347,18 @@ fn render(
     let mut pairs = 0;
     for (i, f) in rows.iter().enumerate() {
         let line = format!(
-            "{},{:.6},{:.3},{},{:.3},{:.3},{:.3},{:.3},{},{},{},{}",
+            "{},{:.6},{:.3},{},{},{},{},{:.3},{},{},{},{}",
             f.id,
             f.hi as f64 / 1e6,
             ms(f.us()),
             f.tid,
-            ms(f.part("wait")),
-            ms(f.part("drain")),
-            ms(f.part("DXGI")),
+            ledger.coverage.measured("wait", format_args!("{:.3}", ms(f.part("wait"))), ""),
+            ledger.coverage.measured("drain", format_args!("{:.3}", ms(f.part("drain"))), ""),
+            ledger.coverage.measured("dxgi", format_args!("{:.3}", ms(f.part("DXGI"))), ""),
             ms(f.part("unknown")),
-            f.lists,
-            f.draws,
-            f.dispatches,
+            ledger.coverage.measured("execute", f.lists, ""),
+            ledger.coverage.measured("commands", f.draws, ""),
+            ledger.coverage.measured("commands", f.dispatches, ""),
             ranked(f)[0].0
         );
         writeln!(csv, "{line}")?;
@@ -1305,15 +1390,15 @@ fn render(
     for f in &picks {
         writeln!(
             out,
-            "<tr><td><a href='#f{}'>{}</a></td><td>{:.3}</td><td>{:.2}</td><td>{}</td><td>{:.2}</td><td>{:.2}</td><td>{:.2}</td><td>{}</td></tr>",
+            "<tr><td><a href='#f{}'>{}</a></td><td>{:.3}</td><td>{:.2}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
             f.id,
             f.id,
             f.hi as f64 / 1e6,
             ms(f.us()),
             f.activity(ranked(f)[0].0, f.tid),
-            ms(f.part("wait")),
-            ms(f.part("drain")),
-            ms(f.part("DXGI")),
+            ledger.coverage.measured("wait", format_args!("{:.2}", ms(f.part("wait"))), "No value recorded for this metric"),
+            ledger.coverage.measured("drain", format_args!("{:.2}", ms(f.part("drain"))), "No value recorded for this metric"),
+            ledger.coverage.measured("dxgi", format_args!("{:.2}", ms(f.part("DXGI"))), "No value recorded for this metric"),
             diagnosis(f, peer(f, rows))
         )?;
     }
@@ -1525,6 +1610,30 @@ mod tests {
         assert_eq!(rows[0].us(), 99);
     }
     #[test]
+    fn coverage_is_independent_of_host_and_distinguishes_absence() {
+        assert!(METRICS.windows(2).all(|pair| pair[0] < pair[1]));
+        let mut c = Coverage::default();
+        for key in [
+            "stack", "thread", "miplock", "gpu", "retire", "resolve", "heap", "pso", "request",
+            "host", "future",
+        ] {
+            let e = parse(&format!("1,2,3,4,{key},0,0,0")).unwrap();
+            c.note(e.kind, key);
+        }
+        let mut page = Vec::new();
+        c.write(&mut page).unwrap();
+        let page = String::from_utf8(page).unwrap();
+        assert_eq!(c.counts.len(), 10);
+        assert_eq!(c.measured("gpu", 0, "missing"), "0");
+        assert_eq!(c.measured("relay", 0, "missing"), "missing");
+        assert!(page.contains("future (unclassified)"));
+        assert!(page.contains("<td>gpu</td><td>1</td>"));
+        assert!(page.contains("<td>relay</td><td>No value recorded"));
+        for key in METRICS {
+            assert!(page.contains(&format!("<td>{key}</td>")));
+        }
+    }
+    #[test]
     fn html_never_accepts_raw_event_names() {
         assert!(parse("1,2,3,4,<script>,0,0,0").is_err());
     }
@@ -1611,6 +1720,7 @@ mod link_tests {
                 );
             }
             if path == "index.html" {
+                assert!(page.contains("href='report.json'") && page.contains("href='analysis-prompt.md'"));
                 assert!(page.contains("frame-42.html#wait-1'>wait</a>"));
                 assert!(page.contains("No value recorded for this metric"));
             }
@@ -1621,6 +1731,12 @@ mod link_tests {
             {
                 let (name, id) = href.split_once('#').unwrap_or((href, ""));
                 let name = if name.is_empty() { path } else { name };
+                if matches!(name, "report.json" | "analysis-prompt.md") {
+                    assert!(id.is_empty());
+                    let body = fs::read_to_string(root.join(name)).unwrap();
+                    assert!(body.contains("larp.recorder.v1"));
+                    continue;
+                }
                 assert!(pages.contains(&name), "{href}");
                 if !id.is_empty() {
                     let target = fs::read_to_string(root.join(name)).unwrap();
@@ -1632,7 +1748,7 @@ mod link_tests {
                 }
             }
         }
-        for path in pages.into_iter().chain(["frames.csv", "spikes.csv"]) {
+        for path in pages.into_iter().chain(["frames.csv", "spikes.csv", "report.json", "analysis-prompt.md"]) {
             fs::remove_file(root.join(path)).unwrap();
         }
         fs::remove_dir(root).unwrap();

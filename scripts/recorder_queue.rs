@@ -8,6 +8,7 @@ use std::{
 
 #[derive(Default)]
 pub(super) struct Ledger {
+    pub(super) coverage: super::Coverage,
     batches: BTreeMap<u64, Event>,
     finishes: BTreeMap<u64, Event>,
     phases: BTreeMap<u64, Event>,

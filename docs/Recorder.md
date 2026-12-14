@@ -2,7 +2,25 @@
 
 Use a private [recorder build](../README.md#optional-flight-recorder) with matching replacement shaders. Keep your regular installation separate. All paths below start at the private package root, the folder that contains `options.ini` and the `bin` directory.
 
-## Standalone recorder and LARP adapter
+## Recorder-first replay
+
+[01-recorder.patch](../patches/recorder/first/01-recorder.patch) targets [LarpCity v1.3.1](https://github.com/larpcity/larp/tree/01a5913403c77f5f86823079791e963f92998daf). It has no dependency on DILIH. This 17-file diff adds 1,056 lines and removes four, including the Rust library and its tests. It uses the existing frame counter, starts on DLSS creation and records presentation, queue execution, GPU timestamps, selected locks, waits, fences, Reflex, pipeline creation, allocator recycling and mip allocation. Collection is opt-in. Existing Windows FFI reads thread cycles and memory state. The recorder does not change shader translation, cache keys or pipeline identity. No performance gain is claimed.
+
+Use the [README commands](../README.md#optional-flight-recorder) with a fresh output path. The optional RecorderSampler series adds [02](../patches/recorder/first/02-dilih-cpu-sampler.patch), the original CPU sampler and tests from [ParkerMcI, DILIH v1.4](https://github.com/RicerBoy/DropItLikeItsHot/tree/c5f92c0f9d79d53ee811366598148e6f41538a87/crates/larp-gpu/src), followed by [03](../patches/recorder/first/03-sampler-adapter.patch), which moves it into the recorder and serializes stack dumps with sampling. See also the [earlier sampler work](https://github.com/RicerBoy/DropItLikeItsHot/commit/fb2de76610d77e8deb15999672075bfc7aebd14b) and the source credits to Nipeno for trigger-file support. GPL-3.0-or-later. The standalone workspace below includes the optional sampler. Recorder alone has no CPU stack provider.
+
+The same Rust inspector and tests serve every series. Build only the inspector with `./scripts/Build-Recorder.ps1 -Output $out -Test`. Use `./scripts/Test-Recorder.ps1 -Output $out` on staged sources for library tests, the [host contract](../crates/larp-recorder/tests/host.rs), a [synthetic capture](../crates/larp-recorder/examples/capture.rs) and report checks. The synthetic delay checks attribution and output formats only. Keep generated files private. No game launch is needed.
+
+## Machine analysis
+
+Run `bin/recorder/recorder-inspect.exe <capture.csv> --skip-ms 0` to include startup. The default skips 3,000 ms. Optionally supply `--end-ms` and `--frame`. The fresh analysis folder includes the following files alongside HTML and CSV.
+
+- **report.json** uses schema `larp.recorder.v1`. The capture section records requested groups and whole-file event counts. The summary and frames use only complete intervals in the selected window. Times ending in _us are microseconds and _ns are nanoseconds. FPS uses elapsed time. Percentiles are nearest rank. Spike counts are strictly above each threshold.
+- **analysis-prompt.md** is a local copy of the [agent instructions](../scripts/recorder_prompt.md). Give both files to an agent. Check data before sharing. The JSON includes local thread and frame IDs but omits raw pointers, input paths and arbitrary log text.
+
+All hosts use the same 69 named events. Missing whole-file evidence appears as null in JSON, a blank summary CSV cell and “No value recorded for this metric” in HTML. Counts and coverage do not establish that a probe ran on every frame. A zero represents no recorded contribution for a channel observed elsewhere in the file. Unrecognized names are counted separately without inferred semantics. Title spans partition the interval. Parallel activity, stage clocks, wake candidates and nested work can overlap. Never sum them to infer a root cause. Use the frame IDs to inspect evidence in HTML.
+
+## Combined recorder compatibility path
+
 
 The [crate](../crates/larp-recorder/src/lib.rs) needs a Windows x64 Rust toolchain and the locked dependencies in [the recorder workspace](../crates/Cargo.toml). It has no renderer or game dependency. `prepare(frame_callback, user_dir)` registers the first host once. Supply a nonblocking function returning the current frame number and a static directory name for CPU profiles. Call `begin()` at the capture origin. The GPU adapter uses frame start for registration and the existing DLSS initialization hook for the origin. The HLE and GPU probes still record the actual operations, including lock, wait and submission spans. The crate does not intercept unrelated processes.
 
