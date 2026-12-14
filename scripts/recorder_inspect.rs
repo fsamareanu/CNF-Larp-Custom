@@ -19,7 +19,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const HEADER: &str = "us,frame,tid,cycles,kind,a,b,c";
 const SLOW: u64 = 35_000;
 const PHASES: &str = "Lock Plan Blocked Sweep Begin AskOnce Steps Preludes Flush Snapshots PiecesSend TextureSend SmallSend CardBefore Execute After Sync Queue Join Most Land Release Present Signal Wait FrameWait TexMips TexDrain TexDue TexLinger SmallTake SmallTiles SmallCopies SmallPaint SmallScatter SmallRest TakeOwned TakeHeap MipsTrim MipsRemake";
-const GROUPS: &str = "cpu scheduler locks submission gpu recording memory descriptors shaders storage presentation wakes pipelinebind listlinks bindphases dispatchsample quiet psouse rtbuild recycle";
+const GROUPS: &str = "cpu scheduler locks submission gpu recording memory descriptors shaders storage presentation wakes pipelinebind listlinks bindphases dispatchsample quiet psouse rtbuild recycle rtprep";
 fn ms(us: u64) -> f64 {
     us as f64 / 1000.0
 }
@@ -69,6 +69,11 @@ fn known(k: &str) -> &'static str {
         "bind" => "bind",
         "psouse" => "psouse",
         "recycle" => "recycle",
+        "rtprep" => "rtprep",
+        "rtinputs" => "rtinputs",
+        "rtsize" => "rtsize",
+        "rtrefresh" => "rtrefresh",
+        "rtfinish" => "rtfinish",
         "rtbatch" => "rtbatch",
         "rtcalls" => "rtcalls",
         "rtpeak" => "rtpeak",
@@ -366,7 +371,7 @@ fn measure(prev: Event, ret: Event, events: &[Event]) -> Frame {
             "quiet" => f.quiet.push(e),
             "psouse" => f.binds.uses.push(e),
             "recycle" => f.recycle.push(e),
-            "rtbatch" | "rtcalls" | "rtpeak" => f.rt.push(e),
+            "rtbatch" | "rtcalls" | "rtpeak" | "rtprep" | "rtinputs" | "rtsize" | "rtrefresh" | "rtfinish" => f.rt.push(e),
             "bindpeak" => f.binds.peak(e),
             "bindprobe" | "dispatchprobe" => f.binds.probes.push(e),
             "drain" if e.tid == f.tid && f.drain.is_none_or(|d| e.a > d.a) => f.drain = Some(e),

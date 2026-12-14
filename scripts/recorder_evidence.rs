@@ -65,7 +65,7 @@ fn matches(e: Event, (kind, id): Key) -> bool {
         },
         "list" => match e.kind {
             "closed" | "ticketlist" => e.b == id,
-            "rtbatch" | "rtcalls" | "rtpeak" => e.c == id,
+            "rtbatch" | "rtcalls" | "rtpeak" | "rtprep" | "rtinputs" | "rtsize" | "rtrefresh" | "rtfinish" => e.c == id,
             "reset" | "commands" => e.a == id,
             _ => false,
         },
@@ -95,7 +95,7 @@ fn describe(f: &Frame, e: Event) -> String {
         }
         "recycle" => super::recorder_recycle::detail(e),
         "psouse" => super::recorder_binds::use_text(f, e),
-        "rtbatch" | "rtcalls" | "rtpeak" => format!(
+        "rtbatch" | "rtcalls" | "rtpeak" | "rtprep" | "rtinputs" | "rtsize" | "rtrefresh" | "rtfinish" => format!(
             "{} · title list {}", super::recorder_rt::detail(e), link("list", c)
         ),
         "bindpeak" => super::recorder_binds::explain(f, e),

@@ -173,6 +173,7 @@ Names are case insensitive. Spaces and duplicates are allowed. Use all or none a
 | submission | Queue tickets, drains, batch size, list count, residence and exclusive worker stage totals in ns. The offline report shows measured and uncovered time per batch in ms. |
 | gpu | Title fence values, relay waits and raw GPU tick ranges on landed lists via card timing |
 | `recycle` | List reuse, recycling, allocator resets and pool acquisition times. |
+| `rtprep` | Input translation, sizing, placement, refresh and callback timing. |
 | `rtbuild` | CPU time before and inside ray-tracing builds, slowest call and title list. |
 | `psouse` | Prior and overlapping calls on a host pipeline wrapper for SetPipelineState calls ≥100 µs. |
 | `quiet` | With `cpu`, sample recently active workers once after 12 ms without observed cycle progress. |
@@ -364,3 +365,18 @@ Without a capture path the recorder stays off. With a path, the default and `all
 Rows cover operations lasting at least 100 µs and are attributed at completion. A negative start means the work began before the frame. The first four operations split elapsed time into pool acquisition and the remaining scope, which includes unlocking. A long return only matters to a borrower if it delayed that borrower. Look for overlapping acquisition on the same pool. These wall times include scheduling delays and nested operations. Do not sum them or infer the lock owner from overlap alone.
 
 In CSV `recycle` rows, A is elapsed nanoseconds, B is acquisition nanoseconds for pool operations (zero otherwise), C is the operation number. In order from 0 to 14 these are draw-state take, idle-list take, draw-state return, idle-list return, batch recycle, state clear, upload release, host release and scratch accounting, host clear, lease return, deferred cleanup, allocator reset and return, allocator open and list reset, host-list creation and reopen. The detailed return, state, upload and scratch scopes cover the batched list-reuse path. Batch and borrower timing also work on the fallback path.
+
+## Ray-tracing preparation
+
+In the private package's `user.env` beside `options.ini`, set one selection line. For example
+
+```ini
+LARP_HANDOFF_CAPTURE=./captures/handoff.csv
+LARP_RECORDER_FEATURES=rtprep,rtbuild,recording,listlinks,wakes,presentation
+```
+
+A capture path enables the recorder. The default selection and `all` include `rtprep`. Omit it from an explicit selection to skip its per-input clocks. Confirm the group and unique capture folder in `play.log`, run `bin\recorder\recorder-inspect.exe logs\play.log` and open **Ray-tracing preparation** for the slow frame. Follow the worker and list links and check the wake chain before attributing a delay. Timings include descheduling and clock overhead.
+
+All five CSV events identify the title list in C. `rtprep` reports preparation nanoseconds in A and accepted jobs in B. At the same timestamp, `rtinputs` reports input translation nanoseconds and attempts including failures. `rtsize` reports sizing nanoseconds in A and placement including scratch selection in B. Both are nested within preparation. Rehydration does no ordinary placement. The remaining time includes description reads, cache handling and bookkeeping.
+
+`rtrefresh` reports elapsed nanoseconds and the number of copy ranges before recording. `rtfinish` measures the callback after recording in nanoseconds, with B equal to 1 for rehydration and 0 for ordinary builds. These surround `rtbuild`, whose separate 100 µs threshold still applies. Missing rows can occur at window boundaries or on early exits.
