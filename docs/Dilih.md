@@ -1814,3 +1814,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Read panel theme and accent as live settings
 
 [Patch 394](../patches/DILIH/compat-main/394-panel-theme.patch) adapts [DILIH's read panel theme and accent as live settings](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/settings.rs). Use the DILIH ui_theme and ui_accent rows. LARP_THEME and LARP_ACCENT in user.env override the initial value without locking the row. Defaults are dark and orange. Invalid choices retain the file value. Include both indices in the overlay picture and worker request identity. Checked precedence, choice order, settings metadata, palette contrast and all 11 locale catalogues. These settings are outside the title block. No shader or pipeline cache change.
+
+### Show process and system CPU load in the performance panel
+
+[Patch 395](../patches/DILIH/compat-main/395-panel-cpu.patch) adapts [DILIH's show process and system cpu load in the performance panel](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/overlay/perf.rs). Sample process and system times only during the 250 ms panel refresh. Exclude missing readings and use checked deltas. Show both shares of total CPU capacity and a stacked meter with the active accent. Verified the Windows calls, normalization and non-monotonic counters in isolation. No shader or pipeline cache change.
