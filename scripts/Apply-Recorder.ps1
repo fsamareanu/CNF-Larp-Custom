@@ -6,7 +6,11 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $base = '17ed4c1d53f6e6154d10b5fa9620f57eafe24336'
 $expected = 'f8361a1e7cbe3b96eefe4832936f0a24a248fc5b'
-if ((git -C $Source write-tree) -cne $base) { throw 'Unexpected source index' }
+$order = Get-Content "$PSScriptRoot/../configuration/recorder.json" -Raw | ConvertFrom-Json
+$inputTree = git -C $Source write-tree
+$first = $inputTree -ceq $order.stages.'08-exact'
+if (!$first -and $inputTree -cne $base) { throw 'Unexpected source index' }
+if ($first -and $LegacyRecorder) { throw 'Legacy replay requires the original donor tree' }
 git -C $Source diff --quiet
 # Each stage has a legacy and modular tree. Verify both paths at the same boundaries.
 $targets = @{}
@@ -30,7 +34,12 @@ if ($LegacyRecorder) {
             'c5c3a495702bd719c5f7c06a540d9db63ff90b25' = '31aff5f5879eacbe92ce6c683e176c1c45831758'
             '692379004740509b92e091519c4b6d7e8178ac2d' = '741b5dbeb1fb5a07173a35642f74c106d0038e2c'
     }
-    git -C $Source apply --index "$PSScriptRoot/../patches/recorder/compat-standalone/integration.patch"
+    $skip = @()
+    if ($first) {
+        # These sources are already installed by the recorder series.
+        $skip = '--exclude=crates/larp-recorder/*','--exclude=crates/larp-gpu/src/cpusample*'
+    }
+    git -C $Source apply --index @skip "$PSScriptRoot/../patches/recorder/compat-standalone/integration.patch"
     # The checked-in Rust workspace is the editable reference. Reject a stale
     # bridge before compiling, even when the old patch still applies cleanly.
     $reference = (Resolve-Path "$PSScriptRoot/../crates/larp-recorder").Path

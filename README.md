@@ -103,6 +103,28 @@ See [upstream credits](https://github.com/RicerBoy/DropItLikeItsHot/blob/v1.4/CR
 and the license notices preserved by the build.
 ## Optional flight recorder
 
+Choose a fresh output directory per series. The private series leave the installation alone. Use PowerShell 7.4 or later.
+
+| Build.ps1 -Series | Source order | Details |
+|---|---|---|
+| Recorder | v1.3.1 → recorder | [Recorder, inspector and tests](docs/Recorder.md). No DILIH fetch. |
+| RecorderSampler | Recorder → optional CPU sampler and adapter | [Sampler attribution](docs/Recorder.md#recorder-first-replay) |
+| RecorderDilih | RecorderSampler → remaining DILIH → host probes | [DILIH replay](docs/Dilih.md) |
+| Baseline | RecorderDilih → selected performance patches through partial #1780 | [Performance replay](docs/Performance.md) |
+| Dilih (default) | v1.3.1 → DILIH only | Original packaging path, no recorder |
+
+```powershell
+$out = Join-Path $PWD 'build/recorder'
+./Build.ps1 -Series Recorder -SourceOnly -Output $out
+./scripts/Test-Recorder.ps1 -Output $out
+./scripts/Compile.ps1 -Source "$out/source" -Output $out
+& "$out/bin/recorder/recorder-inspect.exe" --help
+```
+
+Each inspector run writes **report.json** and **analysis-prompt.md** next to index.html. Give the JSON and prompt to an agent for analysis. No upload or model call is performed. [Fields, missing values and validation](docs/Recorder.md#machine-analysis).
+
+### Standalone development
+
 The [standalone Windows x64 Rust crate](crates/larp-recorder/) contains the writer, bounded producer buffers, selector parser, CPU sampler and capture-directory allocator. You can run its tests without compiling LARP, loading a save or registering a GPU profile.
 
 ```powershell
@@ -113,10 +135,10 @@ cargo test --locked --manifest-path crates/Cargo.toml -p larp-recorder
 
 See the [recorder manual](docs/Recorder.md) for setup, event fields, examples and how to interpret the longest wait. For wait attribution, put `LARP_RECORDER_FEATURES=wakes,submission,memory,presentation` in the private package’s `user.env` beside `options.ini` with the capture path and duration below.
 
-The standard build excludes these diagnostic patches. From the repository root in PowerShell 7.4 or later, choose a fresh output directory.
+For historical experiments that start from the donor overlay, the following compatibility entry point remains available. Use a different fresh output directory.
 
 ```powershell
-$out = Join-Path $PWD 'build/recorder'
+$out = Join-Path $PWD 'build/legacy-order'
 ./Build.ps1 -Output $out -SourceOnly
 ./scripts/Apply-Recorder.ps1 -Source "$out/source"
 ./scripts/Compile.ps1 -Source "$out/source" -Output $out

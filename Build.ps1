@@ -4,6 +4,9 @@ param(
     [string]$Output = (Join-Path $PSScriptRoot 'build'),
     [string]$LarpZip,
     [string]$DilihZip,
+    [ValidateSet('Dilih','Recorder','RecorderSampler','RecorderDilih','Baseline')]
+    [string]$Series = 'Dilih',
+    [string]$SourceMirror,
     [switch]$SourceOnly,
     [switch]$Test
 )
@@ -31,14 +34,42 @@ function Get-Archive($Info, $Local, $Name) {
 }
 git init -q $src
 git -C $src config core.autocrlf true
-foreach ($source in $lock.base,$lock.dilih) {
-    git -C $src fetch --no-tags --depth=1 $source.url "refs/tags/$($source.tag)"
+$private = $Series -ne 'Dilih'
+$early = $Series -in 'Recorder','RecorderSampler'
+if ($private) { $order = Get-Content "$PSScriptRoot/configuration/recorder.json" -Raw | ConvertFrom-Json }
+$sources = @($lock.base)
+if (!$early) { $sources += $lock.dilih }
+foreach ($source in $sources) {
+    if ($SourceMirror) {
+        git -C $src fetch --no-tags --depth=1 $SourceMirror $source.commit
+    } else {
+        git -C $src fetch --no-tags --depth=1 $source.url "refs/tags/$($source.tag)"
+    }
     Assert-Equal (git -C $src rev-parse 'FETCH_HEAD^{commit}') $source.commit $source.tag
     git -C $src update-ref "refs/tags/$($source.tag)" $source.commit
 }
 $base = $lock.base.commit
 $donor = $lock.dilih.commit
 git -C $src checkout -q --detach $base
+if ($private) {
+    Assert-Equal $base $order.vanilla 'Recorder input'
+    function Add-RecorderPatch($Name, $Expected) {
+        $file = Join-Path $patches "recorder/first/$Name.patch"
+        git -C $src apply --index --whitespace=error $file
+        Assert-Equal (git -C $src write-tree) $Expected $Name
+        Write-Host "$Name verified $Expected"
+    }
+    Add-RecorderPatch '01-recorder' $order.recorder
+    if ($Series -ne 'Recorder') {
+        Add-RecorderPatch '02-dilih-cpu-sampler' $order.sampler
+        Add-RecorderPatch '03-sampler-adapter' $order.sampledRecorder
+    }
+    if ($early) {
+        git -C $src diff --quiet
+        if (!$SourceOnly) { & "$PSScriptRoot/scripts/Compile.ps1" -Source $src -Output $Output -Test:$Test }
+        return
+    }
+}
 # The source tags supply excluded material without copying it into this repository.
 # Match only paths fixed by the lock file. Removed paths must be absent in the donor.
 $paths = @{}
@@ -52,19 +83,43 @@ foreach ($rev in $base,$donor) {
 foreach ($stage in $lock.series) {
     $file = Join-Path $patches "$($stage.name).patch"
     Assert-Equal (Get-FileHash -LiteralPath $file).Hash $stage.sha256 $stage.name
-    git -C $src apply --index --check --whitespace=nowarn $file
-    git -C $src apply --index --whitespace=nowarn $file
+    $skip = @()
+    if ($private) {
+        # DILIH reorganizes the host. Take its locked versions of shared files
+        # and attach the matching probes below. The recorder crate stays intact.
+        $shared = @($order.overlap | Where-Object {
+            ($stage.name -eq '01-workspace' -and $_ -eq 'Cargo.lock') -or
+            ($stage.name -eq '03-gpu' -and $_ -like 'crates/larp-gpu/*')
+        })
+        if ($shared.Count) {
+            $skip = @($shared | ForEach-Object { "--exclude=$_" })
+            git -C $src --literal-pathspecs restore --source=$donor --worktree --staged -- @shared
+        }
+        if ($stage.name -eq '03-gpu') {
+            $skip += '--exclude=crates/larp-gpu/src/cpusample.rs','--exclude=crates/larp-gpu/src/cpusample/*'
+        }
+    }
+    git -C $src apply --index --check --whitespace=nowarn @skip $file
+    git -C $src apply --index --whitespace=nowarn @skip $file
     if ($stage.external.Count) {
         $names = foreach ($item in $stage.external) {
             $entry = $paths[$item.pathHash]
             if (!$entry -or $item.action -notin 'restore','delete') { throw "Invalid external path in $($stage.name)" }
             Assert-Equal $entry.Donor ($item.action -eq 'restore') $stage.name
+            # The exact sampler tests already live in the extracted crate.
+            if ($private -and $entry.Name -eq 'crates/larp-gpu/src/cpusample/tests.rs') { continue }
             $entry.Name
         }
-        git -C $src --literal-pathspecs restore --source=$donor --worktree --staged -- @names
+        if ($names) { git -C $src --literal-pathspecs restore --source=$donor --worktree --staged -- @names }
     }
-    Assert-Equal (git -C $src write-tree) $stage.tree $stage.name
-    Write-Host "$($stage.name) verified $($stage.tree)"
+    $expected = if ($private) { $order.stages.($stage.name) } else { $stage.tree }
+    Assert-Equal (git -C $src write-tree) $expected $stage.name
+    Write-Host "$($stage.name) verified $expected"
+}
+if ($private) {
+    & "$PSScriptRoot/scripts/Apply-Recorder.ps1" -Source $src -Baseline:($Series -eq 'Baseline')
+    if (!$SourceOnly) { & "$PSScriptRoot/scripts/Compile.ps1" -Source $src -Output $Output -Test:$Test }
+    return
 }
 git -C $src diff --cached --quiet $donor -- . ':!AGENTS.md' ':!.github' ':!.githooks'
 git -C $src diff --quiet

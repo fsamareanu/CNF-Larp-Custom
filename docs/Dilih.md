@@ -1,0 +1,9 @@
+# DILIH host integration
+
+The standard build takes [LarpCity v1.3.1](https://github.com/larpcity/larp/tree/01a5913403c77f5f86823079791e963f92998daf) through eight verified [DILIH v1.4](https://github.com/RicerBoy/DropItLikeItsHot/tree/c5f92c0f9d79d53ee811366598148e6f41538a87) stages. Credits and licensing are in the [README](../README.md#attribution). The locked [series](../configuration/stack.json) includes external source paths by hash. The default does not build the recorder.
+
+For the private path use `./Build.ps1 -Series RecorderDilih -SourceOnly -Output build/with-dilih`. The [recorder and optional sampler](Recorder.md#recorder-first-replay) land first. The sampler already owns its tests. The workspace and GPU stages take the 14 shared host files listed in [the recorder lock](../configuration/recorder.json) from the verified donor revision. This replaces vanilla call sites as the host implementation changes. The recorder crate stays intact. The GPU stage excludes the duplicate sampler. Each intermediate tree must match the lock.
+
+The [host integration](../patches/recorder/compat-standalone/integration.patch) then applies only the host portions, skipping the already installed crate and sampler moves. It binds to the donor's runtime directory and adds detailed submit-worker, wait and wake, descriptor, storage, mip, ray-tracing and recycling events. The resulting tree must equal `40f57b15792130d639c805cca6a845457fb38346`. The same offline report supports either build. Compare only observed metrics.
+
+On these pinned sources the diagnostics feature fails with duplicate dropped functions and NoteText errors. The asset-policy test rejects the existing CODEOWNERS and guardrail test files. Both failures reproduce without the recorder. Keep checks enabled and investigate separately.
