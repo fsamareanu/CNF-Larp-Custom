@@ -1,0 +1,60 @@
+diff --git a/crates/larp-gpu/src/heapfeed.rs b/crates/larp-gpu/src/heapfeed.rs
+index 0967e30ad59df7ab3a4b60f511668558500cf90c..61ac88051077ca9a5f285b5777264b676b7c49ff 100644
+--- a/crates/larp-gpu/src/heapfeed.rs
++++ b/crates/larp-gpu/src/heapfeed.rs
+@@ -654,6 +654,15 @@ pub(crate) fn try_early(bytes: u64, send: impl FnOnce()) {
+     }
+ }
+ 
++/// `LARP_TRIM` (on by default; `LARP_TRIM=0` turns it off; from dsvk/bandaid,
++/// GPL-3.0-or-later): the two clock reads of every announcement's section of
++/// the feed's lock (8,500 a frame on the title's threads, inside the lock)
++/// are left out; drain and sharded-lane timers remain independent.
++fn trim() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| !std::env::var("LARP_TRIM").is_ok_and(|v| v.trim() == "0"))
++}
++
+ /// Since the last frame line: per [`Event`], copies queued and their bytes;
+ /// then ranges refused (in the card's own memory) and their bytes; ranges
+ /// dropped before the card buffer was made and their bytes; reads of title
+@@ -1218,9 +1227,10 @@ pub fn written(address: usize, len: usize, event: Event) {
+     let mut later = Vec::new();
+     // Whether this announcement is counted among those refused in part.
+     let mut refused = false;
++    let time_announcements = !trim();
+     loop {
+         let mut feed = feed();
+-        let held = std::time::Instant::now();
++        let held = time_announcements.then(std::time::Instant::now);
+         let Some(heap) = &feed.heap else {
+             drop(feed);
+             drop(made);
+@@ -1274,7 +1284,9 @@ pub fn written(address: usize, len: usize, event: Event) {
+         }
+         let epoch = (!in_place.is_empty()).then(|| direct::writing(in_place.len()));
+         drop(feed);
+-        count(HELD_US, held.elapsed().as_micros() as u64);
++        if let Some(held) = held {
++            count(HELD_US, held.elapsed().as_micros() as u64);
++        }
+         if let Some(epoch) = epoch {
+             direct::finish(start, &mut in_place, epoch);
+         }
+@@ -2260,7 +2272,7 @@ pub(crate) fn line(frames: f64) {
+          enqueue {:.1} ({:.2}), the material constants {:.1} \
+          ({:.2}), the record pool {:.1} ({:.2}), views' instance lists {:.1} ({:.2}), writes of ours {:.1} ({:.2}); ranges refused in the card's own \
+          memory {:.2} ({:.3} MB), dropped before \
+-         the card buffer was made {:.2} ({:.3} MB); the feed's lock held by announcements {:.0} microseconds; reads of \
++         the card buffer was made {:.2} ({:.3} MB); feed lock held by {} {:.0} microseconds; reads of \
+          title memory that faulted {:.2}",
+         w.0,
+         w.1,
+@@ -2284,6 +2296,7 @@ pub(crate) fn line(frames: f64) {
+         mb(c[REFUSED + 1]),
+         n(c[DROPPED]),
+         mb(c[DROPPED + 1]),
++        if lanes::count_in_use() == 1 && trim() { "drains only" } else { "announcements and drains" },
+         n(c[HELD_US]),
+         n(c[FAULTED]),
+     );
