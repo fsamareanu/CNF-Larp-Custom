@@ -1,0 +1,412 @@
+diff --git a/crates/larp-gpu/src/heapfeed.rs b/crates/larp-gpu/src/heapfeed.rs
+index 486ec5d219b8dfac25f430247755bd32022fcfb5..0967e30ad59df7ab3a4b60f511668558500cf90c 100644
+--- a/crates/larp-gpu/src/heapfeed.rs
++++ b/crates/larp-gpu/src/heapfeed.rs
+@@ -60,6 +60,7 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+ mod air;
+ pub(crate) mod direct;
+ mod lanes;
++mod takewait;
+ 
+ use crate::host::{CopyClass, CopyRef};
+ use crate::shadow::Shadow;
+@@ -488,9 +489,45 @@ fn retain_unflushed_writes(writes: &mut Vec<SmallWrite>, first_unflushed: usize)
+     writes.drain(..first_unflushed);
+ }
+ 
+-/// What the feed holds, under one lock: an announcement takes its bytes and
+-/// queues its copy under it, so the copies are queued in the order the
+-/// bytes were taken, whatever threads announce.
++/// `LARP_HEAPFEED_UNLOCKED=1` (on by default; GIMZZY's guide fixes): a
++/// large write reserves its own staging slice under the lock and fills it
++/// after letting it go. A send preserves queue order and waits for all fills
++/// ([`wait_taking`]). The last copy queued of a byte is still taken after the
++/// last announcement of it. The one lock only (not with `LARP_HEAPFEED_SHARDS`).
++fn unlocked() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = !std::env::var("LARP_HEAPFEED_UNLOCKED").is_ok_and(|v| v.trim() == "0");
++        if on {
++            tracing::info!("LARP_HEAPFEED_UNLOCKED=1: large staged writes taken after the feed's lock is let go");
++        }
++        on
++    })
++}
++
++/// Copies queued with [`unlocked`] whose bytes are not taken yet, by
++/// `epoch & 1`.
++static TAKING: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
++
++/// Waits until the copies of `epoch` hold their bytes: a short spin, then yields.
++fn wait_taking(taking: &AtomicU64) {
++    if takewait::on() {
++        return takewait::wait(taking);
++    }
++    for _ in 0..2_000 {
++        if taking.load(Ordering::Acquire) == 0 {
++            return;
++        }
++        std::hint::spin_loop();
++    }
++    while taking.load(Ordering::Acquire) != 0 {
++        std::thread::yield_now();
++    }
++}
++
++/// The feed lock orders reservations. Small writes still snapshot to shared
++/// scratch under the lock. A large upload can fill its disjoint mapped slice
++/// outside the lock, but its epoch must finish before a send uses it.
+ ///
+ /// The lock protects what the feed holds; the host's calls that make memory
+ /// (upload memory, `crate::staging`) are made with no lock held, since every
+@@ -498,6 +535,7 @@ fn retain_unflushed_writes(writes: &mut Vec<SmallWrite>, first_unflushed: usize)
+ /// not yet made, the announcement lets the lock go, has it made, takes the
+ /// lock again and goes on from that range ([`written`], [`fill`]).
+ struct Feed {
++    epoch: usize,
+     heap: Option<Heap>,
+     queued: Vec<Queued>,
+     pending_small: Vec<SmallWrite>,
+@@ -527,6 +565,7 @@ static FEED: Mutex<Feed> = Mutex::new(empty_feed());
+ 
+ const fn empty_feed() -> Feed {
+     Feed {
++        epoch: 0,
+         heap: None,
+         queued: Vec::new(),
+         pending_small: Vec::new(),
+@@ -651,8 +690,8 @@ fn take(src: usize, dst: *mut u8, len: usize) {
+         return;
+     }
+     count(FAULTED, 1);
+-    // SAFETY: dst spans len mapped bytes. The feed lock protects staging
+-    // writes. Direct writes own every affected stripe until finish releases it.
++    // SAFETY: dst spans len mapped bytes. Staged writes own an exclusive
++    // slice until their epoch completes. Direct writes own their stripes.
+     let into = unsafe { std::slice::from_raw_parts_mut(dst, len) };
+     if !crate::host::read_title(src as *const u8, into) {
+         into.fill(0);
+@@ -832,13 +871,20 @@ impl Feed {
+         }
+     }
+ 
+-    /// Title bytes `[from, to)` of the heap into upload memory, and their
+-    /// copy queued, in this one section of the feed's lock. `made`: upload
++    /// Reserve and queue under the feed lock. Only the one-lock announcement
++    /// path can defer a dedicated slice to `later`. `made`: upload
+     /// memory made for this range's [`Want`] with the lock let go, taken
+     /// first; what of it is not used stays there for the caller to drop
+     /// with the lock let go. `Err`: the range needs upload memory not yet
+     /// made, and nothing was taken or queued.
+-    fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
++    fn queue(
++        &mut self,
++        start: usize,
++        from: usize,
++        to: usize,
++        made: &mut Option<Made>,
++        later: Option<&mut Vec<(usize, *mut u8, usize)>>,
++    ) -> Result<(), Want> {
+         let byte_len = to - from;
+         debug_assert!(byte_len > 0);
+         if coalesce_on() && byte_len <= SMALL_MAX {
+@@ -897,7 +943,11 @@ impl Feed {
+             self.push_queued(buffer, offset, arena, (from - start) as u64, len);
+             return Ok(());
+         }
+-        take(from, data, byte_len);
++        if let Some(later) = later {
++            later.push((from, data, byte_len));
++        } else {
++            take(from, data, byte_len);
++        }
+         self.push_queued(buffer, offset, arena, (from - start) as u64, len);
+         Ok(())
+     }
+@@ -935,7 +985,7 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
+         }
+         // Hold every lane from the first snapshot through publication of RANGE.
+         let mut lanes = lanes::hold_all();
+-        if let Err(want) = feed.queue(start, start, end, &mut made) {
++        if let Err(want) = feed.queue(start, start, end, &mut made, None) {
+             #[cfg(feature = "diagnostics")]
+             {
+                 feed.model = None;
+@@ -1161,6 +1211,11 @@ pub fn written(address: usize, len: usize, event: Event) {
+     let mut at = address;
+     let mut made: Option<Made> = None;
+     let mut in_place = Vec::new();
++    #[cfg(feature = "diagnostics")]
++    let defer = !check_on() && unlocked();
++    #[cfg(not(feature = "diagnostics"))]
++    let defer = unlocked();
++    let mut later = Vec::new();
+     // Whether this announcement is counted among those refused in part.
+     let mut refused = false;
+     loop {
+@@ -1183,7 +1238,8 @@ pub fn written(address: usize, len: usize, event: Event) {
+                 let result = if feed.put_direct(start, a, b, &mut in_place) {
+                     Ok(())
+                 } else {
+-                    feed.queue(start, a, b, &mut made).inspect(|_| direct::queued(a - start, b - start))
++                    feed.queue(start, a, b, &mut made, defer.then_some(&mut later))
++                        .inspect(|_| direct::queued(a - start, b - start))
+                 };
+                 match result {
+                     Ok(()) => {
+@@ -1212,12 +1268,27 @@ pub fn written(address: usize, len: usize, event: Event) {
+                 count(REFUSED + 1, (passed - kept) as u64);
+             }
+         }
++        let taking = &TAKING[feed.epoch & 1];
++        if !later.is_empty() {
++            taking.fetch_add(later.len() as u64, Ordering::Release);
++        }
+         let epoch = (!in_place.is_empty()).then(|| direct::writing(in_place.len()));
+         drop(feed);
+         count(HELD_US, held.elapsed().as_micros() as u64);
+         if let Some(epoch) = epoch {
+             direct::finish(start, &mut in_place, epoch);
+         }
++        if !later.is_empty() {
++            let pieces = later.len() as u64;
++            for (from, data, len) in later.drain(..) {
++                take(from, data, len);
++            }
++            if takewait::on() {
++                takewait::taken(taking, pieces);
++            } else {
++                taking.fetch_sub(pieces, Ordering::Release);
++            }
++        }
+         // Made for a range that came out otherwise: dropped unlocked.
+         drop(made.take());
+         let Some((want, a)) = wanted else {
+@@ -2343,6 +2414,11 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
+     };
+     QUEUED_BYTES.store(0, Ordering::Relaxed);
+     QUEUED.store(!guard.pending_small.is_empty(), Ordering::Release);
++    // Normal and early sends serialize under the submission lock. Advance
++    // the epoch under the feed lock so later writes cannot extend this wait.
++    let taking = &TAKING[guard.epoch & 1];
++    guard.epoch = guard.epoch.wrapping_add(1);
++    let pending = taking.load(Ordering::Acquire) != 0;
+     let out = if guard.queued.is_empty() {
+         None
+     } else {
+@@ -2356,13 +2432,22 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
+         for w in &guard.pending_small {
+             direct::queued(w.at as usize, w.at as usize + w.len as usize);
+         }
+-        take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| guard.staging.taken(arena, number));
++        if !pending {
++            take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| guard.staging.taken(arena, number));
++        }
+         guard.heap.as_ref().map(|h| (queued, h.shadow.buffer.clone()))
+     };
+     drop(guard);
+     count(HELD_US, held.elapsed().as_micros() as u64);
+     drop(made);
+     if let Some((queued, _)) = &out {
++        if pending {
++            // Keep each arena piece reserved until its writer releases it.
++            // Dedicated resources remain alive in the detached queue.
++            wait_taking(taking);
++            let mut guard = feed();
++            take_queued_pieces(queued, |q| (q.arena, q.pieces), |arena| guard.staging.taken(arena, number));
++        }
+         direct::before_send(queued);
+     }
+     out
+@@ -2410,6 +2495,80 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
+     }
+ }
+ 
++/// [`unlocked`]'s order, on a model of the feed: copies queued under a lock
++/// and their bytes taken after it, a sender that waits for its epoch's bytes
++/// ([`wait_taking`]); the card ends as title memory.
++#[cfg(test)]
++#[test]
++fn bytes_taken_after_the_lock_end_as_title_memory() {
++    use std::sync::atomic::AtomicU8;
++    static TEST_TAKING: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
++    type Copy = (usize, Arc<Mutex<Vec<u8>>>);
++    const BYTES: usize = 4096;
++    let mem: Arc<Vec<AtomicU8>> = Arc::new((0..BYTES).map(|_| AtomicU8::new(0)).collect());
++    let feed: Arc<Mutex<(usize, Vec<Copy>)>> = Arc::new(Mutex::new((0, Vec::new())));
++    let card = Arc::new(Mutex::new(vec![0u8; BYTES]));
++    let send = |feed: &Mutex<(usize, Vec<Copy>)>, card: &mut [u8]| {
++        let (epoch, queued) = {
++            let mut f = feed.lock().unwrap();
++            f.0 += 1;
++            (f.0 - 1, std::mem::take(&mut f.1))
++        };
++        wait_taking(&TEST_TAKING[epoch & 1]);
++        for (at, bytes) in queued {
++            let bytes = bytes.lock().unwrap();
++            card[at..at + bytes.len()].copy_from_slice(&bytes);
++        }
++    };
++    let done = Arc::new(AtomicBool::new(false));
++    let sender = {
++        let (feed, card, done) = (feed.clone(), card.clone(), done.clone());
++        std::thread::spawn(move || {
++            while !done.load(Ordering::Acquire) {
++                send(&feed, &mut card.lock().unwrap());
++                std::thread::yield_now();
++            }
++        })
++    };
++    let writers: Vec<_> = (0..6u64)
++        .map(|t| {
++            let (feed, mem) = (feed.clone(), mem.clone());
++            std::thread::spawn(move || {
++                let mut x = 0x9E37_79B9_7F4A_7C15u64 ^ (t + 1);
++                for i in 0..400u64 {
++                    x ^= x << 13;
++                    x ^= x >> 7;
++                    x ^= x << 17;
++                    let from = (x % BYTES as u64) as usize;
++                    let to = (from + 1 + (x >> 32) as usize % 600).min(BYTES);
++                    for a in from..to {
++                        mem[a].store((t * 37 + i) as u8 | 1, Ordering::Relaxed);
++                    }
++                    let slot = Arc::new(Mutex::new(Vec::new()));
++                    let epoch = {
++                        let mut f = feed.lock().unwrap();
++                        f.1.push((from, slot.clone()));
++                        TEST_TAKING[f.0 & 1].fetch_add(1, Ordering::Release);
++                        f.0
++                    };
++                    *slot.lock().unwrap() = (from..to).map(|a| mem[a].load(Ordering::Relaxed)).collect();
++                    takewait::taken(&TEST_TAKING[epoch & 1], 1);
++                }
++            })
++        })
++        .collect();
++    for w in writers {
++        w.join().unwrap();
++    }
++    done.store(true, Ordering::Release);
++    sender.join().unwrap();
++    let mut card = card.lock().unwrap();
++    send(&feed, &mut card);
++    for (a, byte) in card.iter().enumerate() {
++        assert_eq!(*byte, mem[a].load(Ordering::Relaxed), "byte {a}");
++    }
++}
++
+ #[cfg(test)]
+ mod coalesce_tests {
+     use super::*;
+diff --git a/crates/larp-gpu/src/heapfeed/lanes.rs b/crates/larp-gpu/src/heapfeed/lanes.rs
+index cef76b4c5e8fabd85eccb373715d3b294d2e4732..cca921128f7efedac16805262550975b54eff4b4 100644
+--- a/crates/larp-gpu/src/heapfeed/lanes.rs
++++ b/crates/larp-gpu/src/heapfeed/lanes.rs
+@@ -158,7 +158,7 @@ impl Store for Feed {
+     }
+ 
+     fn put(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
+-        self.queue(start, from, to, made)
++        self.queue(start, from, to, made, None)
+     }
+ }
+ 
+diff --git a/crates/larp-gpu/src/heapfeed/takewait.rs b/crates/larp-gpu/src/heapfeed/takewait.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..5a9166e653b499570cccacfb619b3773e929a5fa
+--- /dev/null
++++ b/crates/larp-gpu/src/heapfeed/takewait.rs
+@@ -0,0 +1,92 @@
++//! `LARP_HEAPFEED_WAIT=block` (off; with `LARP_HEAPFEED_UNLOCKED=1`): a send
++//! that waits for an epoch's copies to take their bytes spins 64 times, then
++//! sleeps on a condition variable that the last copy taken wakes, instead of
++//! spinning 2,000 times and then yielding in a loop. On Windows a yield
++//! hands the processor only to threads of the same or higher priority, so a
++//! raised submitting thread could keep yielding while the lower-priority
++//! title thread that holds the bytes waits for a processor.
++//!
++//! After LarpCeption (github.com/larpalpatin/LarpCeption, GPL-3.0; commit
++//! c884a22, `crates/larp-gpu/src/heapfeed.rs` `wait_in_flight`).
++
++use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::{Condvar, Mutex, OnceLock};
++use std::time::Duration;
++
++/// Whether `LARP_HEAPFEED_WAIT=block` (asked once).
++pub(super) fn on() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = std::env::var("LARP_HEAPFEED_WAIT").is_ok_and(|v| v.trim() == "block");
++        if on {
++            tracing::info!("LARP_HEAPFEED_WAIT=block: a send waiting for the fed heap's bytes sleeps until they are taken");
++        }
++        on
++    })
++}
++
++/// Threads asleep in [`wait`].
++static WAITERS: AtomicU64 = AtomicU64::new(0);
++static LOCK: Mutex<()> = Mutex::new(());
++static WOKEN: Condvar = Condvar::new();
++
++/// `n` copies counted in `taking` hold their bytes; the last wakes the waiters.
++pub(super) fn taken(taking: &AtomicU64, n: u64) {
++    // SeqCst with the waiters' count in `wait`: one of the two sees the other.
++    if taking.fetch_sub(n, Ordering::SeqCst) == n && WAITERS.load(Ordering::SeqCst) != 0 {
++        let _held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
++        WOKEN.notify_all();
++    }
++}
++
++/// Until `taking` is 0: a short spin, then asleep.
++pub(super) fn wait(taking: &AtomicU64) {
++    for _ in 0..64 {
++        if taking.load(Ordering::Acquire) == 0 {
++            return;
++        }
++        std::hint::spin_loop();
++    }
++    WAITERS.fetch_add(1, Ordering::SeqCst);
++    let mut held = LOCK.lock().unwrap_or_else(|e| e.into_inner());
++    while taking.load(Ordering::SeqCst) != 0 {
++        // A bound on the sleep as well, should a wake be missed.
++        held = WOKEN
++            .wait_timeout(held, Duration::from_millis(2))
++            .unwrap_or_else(|e| e.into_inner())
++            .0;
++    }
++    drop(held);
++    WAITERS.fetch_sub(1, Ordering::SeqCst);
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::sync::Arc;
++
++    #[test]
++    fn waiter_wakes_when_the_last_copy_is_taken() {
++        let taking = Arc::new(AtomicU64::new(0));
++        for round in 0..200u64 {
++            let n = 1 + round % 7;
++            taking.fetch_add(n, Ordering::SeqCst);
++            let workers: Vec<_> = (0..n)
++                .map(|k| {
++                    let taking = taking.clone();
++                    std::thread::spawn(move || {
++                        if (round + k) % 3 == 0 {
++                            std::thread::sleep(Duration::from_micros(200));
++                        }
++                        taken(&taking, 1);
++                    })
++                })
++                .collect();
++            wait(&taking);
++            assert_eq!(taking.load(Ordering::SeqCst), 0, "round {round}");
++            for w in workers {
++                w.join().unwrap();
++            }
++        }
++    }
++}
