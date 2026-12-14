@@ -1562,3 +1562,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Periodic host object accounting
 
 [Patch 331](../patches/DILIH/compat-main/331-host-object-accounting.patch) adapts [DILIH's periodic host object accounting](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/host.rs). LARP_OBJECTS_LINE sets the reporting period in seconds, 60 by default or 0 to disable. Reuse the host retirement entry and allocator counters. Sample cumulative creation and retirement totals without locking the retirement queues or resetting per-frame statistics. No shader or pipeline cache change.
+
+### Correlate long presents with recent layer work
+
+[Patch 332](../patches/DILIH/compat-main/332-hitch-notes.patch) adapts [DILIH's correlate long presents with recent layer work](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/hitch.rs). LARP_HITCH_MS sets the interval threshold, default 50 ms or 0 to disable. Report up to five gaps per second then summarize the rest. Associate pipeline waits of at least 20 ms, feature creation and reuse with the present window. A coincident event alone does not establish causation. Keep future notes for the next window and distinguish failed creation. From larp-frontier via DILIH. No shader or pipeline cache change.
