@@ -1602,3 +1602,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Optional GPU tile-sort validation
 
 [Patch 341](../patches/DILIH/compat-main/341-ray-tile-sort-test.patch) adapts [DILIH's optional gpu tile-sort validation](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/raytiles.rs). Port the ignored DILIH sort regression with the existing host transition helper. Requires a D3D12 adapter and LARP_RAY_TILES_DXIL pointing to a separately supplied compiled sort shader. Tests float and integer views, repeated lengths and denormals. No runtime code or shader payload. No shader or pipeline cache change.
+
+### Lap and distance frame samples
+
+[Patch 342](../patches/DILIH/compat-main/342-drive-frame-meter.patch) adapts [DILIH's lap and distance frame samples](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/abplace.rs). Provide the DILIH drive benchmark with a bounded two-million-row CSV buffer, recording base frame intervals only during an active lap. One relaxed load per interval when dormant. This does not activate the drive benchmark or change the test route. No shader or pipeline cache change.
