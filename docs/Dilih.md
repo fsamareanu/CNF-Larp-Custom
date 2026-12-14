@@ -1662,3 +1662,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### List controllers and optionally test feedback without starting the title
 
 [Patch 356](../patches/DILIH/compat-main/356-pads-command.patch) adapts [DILIH's list controllers and optionally test feedback without starting the title](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/modules/gameinput/sdl.rs). Expose larp pads with SDL USB and Bluetooth enumeration and XInput and HID fallback. Only --test exercises motors and light bars. Use the existing reusable pad snapshot and preserve the host hotplug implementation. No shader or pipeline cache change.
+
+### Quarantine held menu keys only after sustained menu use
+
+[Patch 357](../patches/DILIH/compat-main/357-key-quarantine.patch) adapts [DILIH's quarantine held menu keys only after sustained menu use](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/modules/gameinput/keyhold.rs). Port the DILIH revision of [suren1013 #342](https://github.com/RicerBoy/DropItLikeItsHot/pull/342). LARP_KEY_QUARANTINE=1 opts in. Use the verified host menu and map query, respect the current movement and sprint bindings and leave vehicle transitions alone. No shader or pipeline cache change.
