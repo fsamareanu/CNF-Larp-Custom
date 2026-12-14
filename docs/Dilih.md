@@ -1798,3 +1798,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Make the object detail distance hold opt-in
 
 [Patch 390](../patches/DILIH/compat-main/390-lod-hold.patch) adapts [DILIH's make the object detail distance hold opt-in](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/apps/larp/src/hooks.rs). The host already includes [deebsy #1937](https://github.com/larpcity/larp/pull/1937). Match DILIH 1.4 by letting title initialization set the final scale unless LARP_LOD_HOLD=1 in user.env. Preserve the host live update and fallback thread. Isolated startup tests checked unknown builds, unset, 0, on and 1. Verify the effective scale before drawing conclusions from frame times. No shader or pipeline cache change.
+
+### Honor the overlay switch across panel and menu entry points
+
+[Patch 391](../patches/DILIH/compat-main/391-overlay-master.patch) adapts [DILIH's honor the overlay switch across panel and menu entry points](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/overlay.rs). LARP_OVERLAY=0 or off in user.env disables overlay drawing, including pipeline progress. Prevent a hidden first-start prompt, F10 or a pause request from taking input. The pause resource still serves Exit Game. This does not release the pipeline input hold. Verified text and painted panels, top notification tokens and all three slots with five switch values. No shader or pipeline cache change.
