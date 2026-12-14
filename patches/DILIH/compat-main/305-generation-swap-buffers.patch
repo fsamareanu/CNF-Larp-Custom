@@ -1,0 +1,78 @@
+diff --git a/crates/larp-gpu/src/dlssfg.rs b/crates/larp-gpu/src/dlssfg.rs
+index 398a09933ab9bf8554b9d30e207e112080a64f50..afe79beb129bfa2d80abd0675853db11c7550e27 100644
+--- a/crates/larp-gpu/src/dlssfg.rs
++++ b/crates/larp-gpu/src/dlssfg.rs
+@@ -205,6 +205,34 @@ static ASKED_GENERATOR: AtomicU32 = AtomicU32::new(0);
+ /// `nvngx_dlssg.dll` loads on Ada/Blackwell are never frozen at 2x.)
+ static OFFERED: [OnceLock<Result<u32, String>>; 4] = [const { OnceLock::new() }; 4];
+ 
++/// The swap chain's back buffers for frame generation that shows up to
++/// `most` generated frames and the title's own for each of its frames:
++/// two where it is one (2x) or none, else one more than the frames shown
++/// per frame of the title (3x: 4, 4x: 5), so that presents at even steps
++/// do not wait on a buffer the screen still holds.
++fn buffers_for(most: u32) -> u32 {
++    if most > 1 { most + 2 } else { 2 }
++}
++
++/// Size once from the startup offer, even if generation is first enabled in the menu.
++/// The host separately accounts for the configured minimum and Wine UMA.
++pub(crate) fn offered_buffers() -> u32 {
++    let generator = if ASKED_GENERATOR.load(Relaxed) == 3 { Generator::Mvfg } else { Generator::Dlss };
++    let most = OFFERED[generator.index()].get().and_then(|r| r.as_ref().ok().copied()).unwrap_or(1);
++    buffers_for(most.min(MOST_GENERATED))
++}
++
++#[cfg(test)]
++#[test]
++fn swap_chain_has_a_buffer_for_each_shown_picture() {
++    // 2x (and no frame generation): the two buffers as before.
++    assert_eq!(buffers_for(0), 2);
++    assert_eq!(buffers_for(1), 2);
++    // 3x and 4x: the frames shown per frame of the title, and one more.
++    assert_eq!(buffers_for(2), 4);
++    assert_eq!(buffers_for(3), 5);
++}
++
+ /// Read the startup probe without calling NGX or taking its lock from the settings menu.
+ pub(crate) fn ngx_available() -> bool {
+     OFFERED[Generator::Dlss.index()].get().is_some_and(Result::is_ok)
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 2fb1925fd165fad19909b4ff3f76fa127d4bd10d..90bce035998d58c7247e52092f6ead716b75b1b4 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -17957,7 +17957,7 @@ fn buffers() -> u32 {
+         asked,
+         on_wine() && is_uma_if_ready(),
+         frame_generation_wanted(),
+-    )
++    ).max(crate::dlssfg::offered_buffers())
+ }
+ 
+ /// Whether frame generation runs or the settings ask for it.
+@@ -18183,6 +18183,7 @@ struct Presenter {
+     /// before the underlying swap-chain COM reference is released.
+     fsr_proxy: Option<crate::fsrfg::Proxy>,
+     swap_chain: IDXGISwapChain3,
++    buffers: u32,
+     width: u32,
+     height: u32,
+     format: DXGI_FORMAT,
+@@ -22068,7 +22069,8 @@ impl Host {
+             if let Some(proxy) = p.fsr_proxy.as_mut() {
+                 proxy.disable(p.swap_chain.as_raw());
+             }
+-            let count = buffers();
++            // Reuse the original count even when a different generator is now selected.
++            let count = p.buffers;
+             // SAFETY: no back buffer is held; every submission was waited for.
+             let resized = unsafe {
+                 p.swap_chain
+@@ -22439,6 +22441,7 @@ impl Host {
+             Ok(Presenter {
+                 fsr_proxy,
+                 swap_chain,
++                buffers: desc.BufferCount,
+                 width,
+                 height,
+                 format,

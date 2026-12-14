@@ -1454,3 +1454,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Apply DILIH frame generation limits to NGX and Streamline
 
 [Patch 304](../patches/DILIH/compat-main/304-generation-card-limits.patch) adapts [DILIH's apply dilih frame generation limits to ngx and streamline](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/dlssfg.rs). Match DILIH 2x through 4x options. Hold RTX 20/30 DLSS to 2x, warn when RTX 40 exceeds 2x and accept LARP_FG_UNLOCK_CAP=2 to cap it. Below 10 GiB cap all generators at 2x unless LARP_FG_SMALL_CARD_ANY=1 is explicitly set for testing. Reapply after late provider loads. The comparison fixture keeps frame generation off. No shader or pipeline cache change.
+
+### Reserve presentation buffers from the startup offer
+
+[Patch 305](../patches/DILIH/compat-main/305-generation-swap-buffers.patch) adapts [DILIH's reserve presentation buffers from the startup offer](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/dlssfg.rs). Use the DLSS or selected MVFG startup offer to size the host swap chain, retaining that count on resize. As in DILIH this can reserve extra buffers even with FG initially off. Keep LARP_SWAP_BUFFERS as a minimum, Wine UMA handling and the separate Streamline proxy count. No shader or pipeline cache change.
