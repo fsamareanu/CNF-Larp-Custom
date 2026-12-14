@@ -172,6 +172,7 @@ Names are case insensitive. Spaces and duplicates are allowed. Use all or none a
 | locks | Submission acquisition, mip ownership spans of at least 10 µs and descriptor pass wait and hold times |
 | submission | Queue tickets, drains, batch size, list count, residence and exclusive worker stage totals in ns. The offline report shows measured and uncovered time per batch in ms. |
 | gpu | Title fence values, relay waits and raw GPU tick ranges on landed lists via card timing |
+| `psouse` | Prior and overlapping calls on a host pipeline wrapper for SetPipelineState calls ≥100 µs. |
 | `quiet` | With `cpu`, sample recently active workers once after 12 ms without observed cycle progress. |
 | `dispatchsample` | Samples compute binding and dispatch issue time separately, including calls below 100 µs. |
 | `bindphases` | Includes pipeline call timing and the longest contiguous section of each slow bind. Included in all. |
@@ -323,3 +324,11 @@ LARP_RECORDER_FEATURES=cpu,quiet,wakes,scheduler
 `quiet` requires `cpu`. Both are included in `all` when recording is enabled. Omit `quiet` from an explicit list to avoid the extra observations. The sampler checks unnamed workers started in the runtime image. After observed activity followed by at least 12 ms of unchanged cycle readings it attempts one snapshot, then waits for new activity. Capturing a context briefly suspends the worker and can change timing. Use the same selection in both comparison runs.
 
 Verify the selector in the handoff selection line in `play.log`. In the Rust report open a slow frame and follow a worker link to its timeline. A `quiet` row contains the observed thread ID, module index and relative offset packed into the high and low 32 bits, and first runtime caller. `quietstack` carries the same ID, the next two caller offsets packed together and the final offset. The row writer is the sampler. Missing offsets are zero. A missing snapshot is inconclusive. These rows are excluded from CPU-work totals. A flat counter alone cannot distinguish a wait from an idle or unscheduled thread. Check overlapping wait and signal records before attributing a stall.
+
+### Pipeline use history
+
+In the private package, edit `user.env` beside `options.ini`. Keep the capture path and window settings above. Set one selector line, for example `LARP_RECORDER_FEATURES=psouse,bindphases,wakes,recording,listlinks,presentation`. The recorder stays off without a capture path. With a path, the default `all` includes `psouse`. Omit it from an explicit list to avoid the two atomic counter updates per pipeline change.
+
+Verify `psouse` in the selection line in `play.log`. Open **Slow SetPipelineState calls** in the Rust HTML report. For each call lasting at least 100 µs, follow the worker and pipeline links to inspect activity in that frame. History includes fast calls and calls before the delayed window. A first call means the first instrumented draw or dispatch binding on that host wrapper. Shared native PSOs can have several wrappers. Overlap means an earlier call on that wrapper was still active at entry. Neither observation proves shader compilation or lock contention.
+
+The `psouse` event carries call duration in µs, the prior count in the low 48 bits and active count in the high 16 bits of the second field, and the native pipeline address in the third field. Durations are nested within bind timing. Do not add them to the parent. Older captures have no use history.

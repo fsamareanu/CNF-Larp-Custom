@@ -5,6 +5,7 @@ use std::io::{self, Write};
 #[derive(Default)]
 pub(super) struct Binds {
     pub(super) probes: Vec<Event>,
+    pub(super) uses: Vec<Event>,
     count: usize,
     peaks: std::collections::BTreeMap<(u64, u64), Option<Event>>,
     unknown: usize,
@@ -160,7 +161,32 @@ fn show_samples(out: &mut impl Write, f: &Frame) -> io::Result<()> {
     writeln!(out, "</table>")
 }
 
+pub(super) fn use_text(f: &Frame, e: Event) -> String {
+    let earlier = e.b & ((1 << 48) - 1);
+    let active = e.b >> 48;
+    let status = match (earlier, active) {
+        (0, 0) => "First call".into(),
+        (n, 0) => format!("Reuse after {n} calls"),
+        (n, k) if k <= n => format!("Overlap at entry · {k} of {n} prior calls still active"),
+        _ => "Invalid call count".into(),
+    };
+    format!(
+        "{status} · {:.3} ms · pipeline {}",
+        ms(e.a),
+        f.object("pipeline", e.c)
+    )
+}
+
 pub(super) fn show(out: &mut impl Write, f: &Frame) -> io::Result<()> {
+    if !f.binds.uses.is_empty() {
+        writeln!(out, "<h3>Slow SetPipelineState calls</h3><p>Calls ≥100 µs. History starts before the capture window and belongs to each host wrapper. Shared pipeline objects can have multiple wrappers. First use does not establish driver compilation.</p>")?;
+        writeln!(out, "<table><tr><th>End in frame</th><th>Worker</th><th>Use history and call time</th></tr>")?;
+        for &e in &f.binds.uses {
+            writeln!(out, "<tr><td>{:.3} ms</td><td>{}</td><td>{}</td></tr>",
+                ms(e.at.saturating_sub(f.lo)), f.object("thread", e.tid), use_text(f, e))?;
+        }
+        writeln!(out, "</table>")?;
+    }
     show_samples(out, f)?;
     let b = &f.binds;
     let Some(long) = b.longest else { return Ok(()) };
@@ -294,6 +320,22 @@ mod tests {
         assert!(html.contains("Unchanged"));
         assert!(html.contains("0.300 ms"));
         assert!(html.contains("0.200 ms"));
+    }
+    #[test]
+    fn use_history_is_independent_of_bind_sampling() {
+        let data = format!(
+            "{}\n1,1,7,0,returned,0,0,0\n4000,2,8,0,psouse,1234,0,321\n5000,2,7,0,psouse,802,281474976710657,321\n7000,2,7,0,psouse,700,2,321\n50000,2,7,0,returned,0,0,0\n0,0,0,0,complete,5,0,131072\n",
+            super::super::HEADER
+        );
+        let (rows, _, _) = super::super::collect(data.as_bytes()).unwrap();
+        assert_eq!(rows[0].binds.count, 0);
+        let mut page = vec![];
+        show(&mut page, &rows[0]).unwrap();
+        let html = String::from_utf8(page).unwrap();
+        assert!(html.contains("First call · 1.234 ms"));
+        assert!(html.contains("Overlap at entry · 1 of 1"));
+        assert!(html.contains("Reuse after 2 calls"));
+        assert!(html.contains(&rows[0].object("pipeline", 321)));
     }
     #[test]
     fn compute_samples_are_not_slow_binds_and_link_to_evidence() {

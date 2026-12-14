@@ -92,6 +92,7 @@ fn describe(f: &Frame, e: Event) -> String {
                 format!("Additional LARP callers · {}", offsets.join(" → "))
             }
         }
+        "psouse" => super::recorder_binds::use_text(f, e),
         "bindpeak" => super::recorder_binds::explain(f, e),
         "bindprobe" | "dispatchprobe" => super::recorder_binds::probe_text(f, e),
         "bind" => {
@@ -207,7 +208,7 @@ fn page(
     let mut index = std::collections::BTreeMap::<Key, Vec<usize>>::new();
     for (i, &e) in events.iter().enumerate() {
         index.entry((e.kind, e.tid)).or_default().push(i);
-        if matches!(e.kind, "bindpeak" | "bindprobe" | "dispatchprobe") {
+        if matches!(e.kind, "psouse" | "bindpeak" | "bindprobe" | "dispatchprobe") {
             index.entry(("pipeline", e.c)).or_default().push(i);
         }
         if e.kind == "phase" {
