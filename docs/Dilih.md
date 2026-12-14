@@ -1390,3 +1390,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Start GPU queue clocks on demand
 
 [Patch 288](../patches/DILIH/compat-main/288-card-clock-demand.patch) adapts [DILIH's start gpu queue clocks on demand](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/host.rs). Follow [DILIH #363](https://github.com/RicerBoy/DropItLikeItsHot/pull/363). Skip clock fences, signals and watcher threads until a panel, card timing, GPU recording, Tracy or debug logging requests them. `LARP_CARD_CLOCK=always` restores first-send timing. Once active the clock stays active. Preserve LarpCity’s unknown busy share when no samples exist. Includes a fresh-process override test. No shader or pipeline cache change.
+
+### Rank GPU work by pipeline and target
+
+[Patch 289](../patches/DILIH/compat-main/289-gpu-profiler.patch) adapts [DILIH's rank gpu work by pipeline and target](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/gpuprof.rs). Set `LARP_GPU_PROF=1` to collect GPU timestamps and rank up to 300 rows per ten-second window. Disabled by default. Includes draw target dimensions and formats, dispatch counts and group sizes, and shader tags. Cached resource labels are approximate. Card timing summaries share the reporting window when enabled together. Retains recorder handoff timing. No shader or pipeline cache change.
