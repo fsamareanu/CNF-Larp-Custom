@@ -1830,3 +1830,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Resolve custom sizes and list display modes at startup
 
 [Patch 398](../patches/DILIH/compat-main/398-output-modes.patch) adapts [DILIH's resolve custom sizes and list display modes at startup](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/settings/resolution.rs). Port DILIH display enumeration, auto, shorthand and bounded custom sizes. Preserve the host 3840x1200 preset, saved default, variable precedence and startup mode safety checks. LARP_EXTRA_RESOLUTIONS=1 adds six optional presets. Explicit 3840x2160 remains a title mode. Runtime verification of custom modes is pending. No shader or pipeline cache change.
+
+### Keep inactive choices saved without scheduling ineffective resets
+
+[Patch 399](../patches/DILIH/compat-main/399-dependent-settings.patch) adapts [DILIH's keep inactive choices saved without scheduling ineffective resets](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/settings/coherent.rs). Use the DILIH dependency rules in both F10 views. Dim unavailable settings and explain which prerequisite is missing. Check the separate host tone mapper peak and startup controller settings. Preserve existing choices, bulk resets and scripted measurements. No changes to runtime defaults. No shader or pipeline cache change.
