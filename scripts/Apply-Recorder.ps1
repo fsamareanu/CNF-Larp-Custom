@@ -1,7 +1,7 @@
 #Requires -Version 7.4
 # Apply only to a fresh, isolated SourceOnly build. Never alter an installed copy.
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$Source, [switch]$FreshObjectUploads, [switch]$FirstSweepUploads, [switch]$RayTracingTables, [switch]$MipLock, [switch]$MipReserve, [switch]$RampSnapshot)
+param([Parameter(Mandatory)][string]$Source, [switch]$FreshObjectUploads, [switch]$FirstSweepUploads, [switch]$RayTracingTables, [switch]$MipLock, [switch]$MipReserve, [switch]$RampSnapshot, [Alias("Baseline")][switch]$ComputePriming)
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $base = '17ed4c1d53f6e6154d10b5fa9620f57eafe24336'
@@ -15,6 +15,7 @@ foreach ($file in $files) {
     Write-Host "Applied $($file.Name)"
 }
 if ((git -C $Source write-tree) -cne $expected) { throw 'Recorder tree mismatch' }
+if ($ComputePriming) { $RampSnapshot = $true }
 if ($RampSnapshot) { $MipReserve = $true }
 if ($MipReserve) { $MipLock = $true }
 if ($MipLock) { $RayTracingTables = $true }
@@ -51,6 +52,11 @@ if ($RampSnapshot) {
     git -C $Source apply --index "$PSScriptRoot/../patches/experiments/ramp-snapshot.patch"
     $expected = '269fa403fdf400031d8bc88469e64534df88928c'
     if ((git -C $Source write-tree) -cne $expected) { throw 'Colour ramp snapshot tree mismatch' }
+}
+if ($ComputePriming) {
+    git -C $Source apply --index "$PSScriptRoot/../patches/experiments/compute-priming.patch"
+    $expected = 'c5c3a495702bd719c5f7c06a540d9db63ff90b25'
+    if ((git -C $Source write-tree) -cne $expected) { throw 'Compute priming tree mismatch' }
 }
 git -C $Source diff --quiet
 Write-Host "Verified $expected"

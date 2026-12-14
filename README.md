@@ -129,6 +129,9 @@ On fresh private source trees use one of these options with `scripts/Apply-Recor
 | `-MipLock` | Adapt only the mip portion of [LarpCity #6276](https://github.com/larpcity/larp/pull/6276). Allocate and zero before acquiring the mip lock. Keep the lock timer immediately before acquisition. Ownership, publication and GPU slab handling stay unchanged. |
 | `-MipReserve` | Include the lock change and enable the existing background pool of zeroed CPU read buffers by default in this experiment only. |
 | `-RampSnapshot` | Include `-MipReserve` and retain eligible immutable level-zero RGBA8 pixels for the CPU colour-ramp reader after GPU submission. |
+| `-Baseline` (alias for `-ComputePriming`) | Include `-RampSnapshot` and prime unrequested compute pipelines on discrete NVIDIA GPUs before world entry. |
+
+Use `-Baseline` for new private comparisons. The worker binds the compute pipeline on its own command list and closes it without submitting it. Normal recording still binds the pipeline. No new runtime settings are needed. Use `-RampSnapshot` to isolate the effect of priming. The first comparison showed fewer slow compute binds but more gameplay frames over 35 ms. Track both in follow-up runs.
 
 Compare `-RampSnapshot` against `-MipReserve` with identical settings and independent copies of the warm seed. The private experiment detiles single-slice, 2D RGBA8 candidates at placement, up to 1 MiB per image and 32 MiB of retained pixel reservations. It discards the snapshot when a resource object can change the texture. Other readers and misses keep the normal readback path. Check placement overhead, CPU memory and visual output as well as the frame tail. No new runtime setting or shader cache change is required.
 
