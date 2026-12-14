@@ -1,0 +1,256 @@
+diff --git a/crates/larp-gpu/src/shader_cache.rs b/crates/larp-gpu/src/shader_cache.rs
+index e093ee3de0c826436bc7f1874d5b66ae4d256cdc..5a882b3b0238184a41d73bf9251fb6d5174cd937 100644
+--- a/crates/larp-gpu/src/shader_cache.rs
++++ b/crates/larp-gpu/src/shader_cache.rs
+@@ -127,6 +127,8 @@ struct SettingsKeyInputs<'a> {
+     host_is_intel: bool,
+     /// The forms for an Intel card under Windows (`larp_shader::emit::intel_forms`): 0 where none is on.
+     intel_forms: u8,
++    /// Effective AMD carry and comparison forms, including the native driver defaults.
++    integer_forms: u8,
+     extra_switches: &'a BTreeMap<&'a str, Vec<u8>>,
+ }
+ 
+@@ -236,6 +238,9 @@ fn hash_settings(hash: &mut blake3::Hasher, settings: &SettingsKeyInputs<'_>) {
+     if settings.intel_forms != 0 {
+         hash_tagged(hash, b"opt", b"intel_forms", &[settings.intel_forms]);
+     }
++    if settings.integer_forms != 0 {
++        hash_tagged(hash, b"opt", b"integer_forms", &[settings.integer_forms]);
++    }
+ 
+     for (&name, value) in settings.extra_switches {
+         hash_tagged(hash, b"switch", name.as_bytes(), value.as_slice());
+@@ -295,6 +300,8 @@ fn with_current_settings<R>(f: impl FnOnce(&SettingsKeyInputs<'_>) -> R) -> R {
+         barycentrics_emulated: larp_shader::emit::barycentrics_emulated(),
+         host_is_intel: larp_shader::emit::host_is_intel(),
+         intel_forms: larp_shader::emit::intel_forms(),
++        integer_forms: u8::from(larp_shader::emit::mad64_carry_dwords())
++            | (u8::from(larp_shader::emit::i64_compare_dwords()) << 1),
+         extra_switches: &extra_switches,
+     };
+     f(&settings)
+diff --git a/crates/larp-gpu/src/shader_cache/tests.rs b/crates/larp-gpu/src/shader_cache/tests.rs
+index 127220b2845c055aaf0b9ad71d042266427e69ee..53c3eef78cec1c53520bbd6b0cc018d8b4d0c3b7 100644
+--- a/crates/larp-gpu/src/shader_cache/tests.rs
++++ b/crates/larp-gpu/src/shader_cache/tests.rs
+@@ -98,6 +98,7 @@ fn base_settings() -> SettingsKeyInputs<'static> {
+         barycentrics_emulated: false,
+         host_is_intel: false,
+         intel_forms: 0,
++        integer_forms: 0,
+         extra_switches: &EMPTY_SWITCHES,
+     }
+ }
+@@ -1646,6 +1647,8 @@ fn resolved_host_settings_change_both_keys() {
+     check(SettingsKeyInputs { barycentrics_emulated: true, ..base.settings });
+     check(SettingsKeyInputs { host_is_intel: true, ..base.settings });
+     check(SettingsKeyInputs { intel_forms: 1, ..base.settings });
++    check(SettingsKeyInputs { integer_forms: 1, ..base.settings });
++    check(SettingsKeyInputs { integer_forms: 2, ..base.settings });
+ }
+ 
+ #[allow(dead_code)]
+diff --git a/crates/larp-shader/src/emit/lower.rs b/crates/larp-shader/src/emit/lower.rs
+index d71ea9737b43c957705964eab31dd381ac7a922c..2e402b3622adf6af71a8aed8d83cde2517ca355d 100644
+--- a/crates/larp-shader/src/emit/lower.rs
++++ b/crates/larp-shader/src/emit/lower.rs
+@@ -16355,11 +16355,21 @@ impl<'a> Lower<'a> {
+                 let b = self.s.m.cast(c, Cast::ZExt, b, i64t);
+                 let product = self.s.m.bin(c, Bin::Mul, a, b);
+                 let r = self.s.m.bin(c, Bin::Add, product, x);
+-                let carry = self.s.m.cmp(c, pred::IULT, r, x);
+                 let Some(Operand::Vector { reg, .. }) = v.dst else {
+                     return Err("a 64-bit result");
+                 };
+                 let (lo, hi) = self.split64(r);
++                let carry = if super::mad64_carry_dwords() {
++                    // dword by dword, high first (AMD's compiler: `super::mad64_carry_dwords`)
++                    let (xlo, xhi) = self.split64(x);
++                    let hi_lt = self.s.m.cmp(c, pred::IULT, hi, xhi);
++                    let hi_eq = self.s.m.cmp(c, pred::EQ, hi, xhi);
++                    let lo_lt = self.s.m.cmp(c, pred::IULT, lo, xlo);
++                    let lo_lt = self.s.m.bin(c, Bin::And, hi_eq, lo_lt);
++                    self.s.m.bin(c, Bin::Or, hi_lt, lo_lt)
++                } else {
++                    self.s.m.cmp(c, pred::IULT, r, x)
++                };
+                 self.write(inst, Reg::V(reg), lo, guard);
+                 self.write(inst, Reg::V(reg + 1), hi, guard);
+                 if let Some(Operand::Scalar { code, .. }) = v.carry
+@@ -17368,6 +17378,38 @@ impl<'a> Lower<'a> {
+         }
+     }
+ 
++    /// Operand `k` of a 64-bit instruction as its low and high dwords (i32),
++    /// as [`Self::src64`] reads it: register pairs, inline constants and
++    /// other literals and the null register zero-extended.
++    fn src64_dwords(&mut self, inst: &Inst, k: usize) -> Result<(V, V), Why> {
++        let Fields::Valu(v) = &inst.fields else {
++            unreachable!()
++        };
++        if v.abs >> k & 1 != 0 || v.neg >> k & 1 != 0 || v.sdwa.is_some() || v.dpp.is_some() {
++            return Err("64-bit operand modifiers");
++        }
++        let op = *v.src.get(k).ok_or("a missing operand")?;
++        let pair = |l: &mut Self, r: Reg, r1: Reg| -> Result<(V, V), Why> {
++            let lo = l.i32_of(inst.read(r).ok_or("an unread operand")?)?;
++            let hi = l.i32_of(inst.read(r1).ok_or("an unread operand")?)?;
++            Ok((lo, hi))
++        };
++        match op {
++            Operand::Vector { reg, .. } => pair(self, Reg::V(reg), Reg::V(reg + 1)),
++            Operand::Scalar { code, .. } if code != NULL => {
++                pair(self, Reg::S(code), Reg::S(code + 1))
++            }
++            Operand::Const(k) if inline64(k).is_some() => {
++                let x = inline64(k).expect("checked");
++                Ok((self.s.m.i32(x as u32), self.s.m.i32((x >> 32) as u32)))
++            }
++            _ => {
++                let x = self.operand(inst, &op)?;
++                Ok((x, self.s.m.i32(0)))
++            }
++        }
++    }
++
+     /// Reads an IEEE-754 binary64 operand as `(lo, hi)` 32-bit words, applying
+     /// `abs` and `neg` input modifiers on operand `k`.
+     fn f64_pair(&mut self, inst: &Inst, k: usize) -> Result<(V, V), Why> {
+@@ -18724,7 +18766,7 @@ impl<'a> Lower<'a> {
+                     self.s.m.cmp(c, p, a, b)
+                 }
+             }
+-            "u64" | "i64" => {
++            "u64" | "i64" if !super::i64_compare_dwords() => {
+                 let (a, b) = (self.src64(inst, 0)?, self.src64(inst, 1)?);
+                 let signed = ty == "i64";
+                 let p = match op {
+@@ -18742,6 +18784,48 @@ impl<'a> Lower<'a> {
+                 };
+                 self.s.m.cmp(c, p, a, b)
+             }
++            "u64" | "i64" => {
++                // On the two dwords, not as i64 (`LARP_I64_COMPARE_DWORDS`): AMD's D3D12 shader compiler
++                // orders 64-bit integers as if their dwords were swapped
++                // when the operands share a dword (an RX 9070 and a gfx1036
++                // iGPU both do this; equality is unaffected), where WARP and
++                // NVIDIA compare them right. The high dwords decide, signed
++                // for i64; equal ones leave it to the low dwords, unsigned.
++                let (alo, ahi) = self.src64_dwords(inst, 0)?;
++                let (blo, bhi) = self.src64_dwords(inst, 1)?;
++                let signed = ty == "i64";
++                match op {
++                    "eq" | "ne" | "lg" => {
++                        let lo = self.s.m.cmp(c, pred::EQ, alo, blo);
++                        let hi = self.s.m.cmp(c, pred::EQ, ahi, bhi);
++                        let eq = self.s.m.bin(c, Bin::And, lo, hi);
++                        if op == "eq" {
++                            eq
++                        } else {
++                            let yes = self.s.m.bool(true);
++                            self.s.m.bin(c, Bin::Xor, eq, yes)
++                        }
++                    }
++                    "lt" | "le" | "gt" | "ge" => {
++                        let (hi_p, lo_p) = match (op, signed) {
++                            ("lt", true) => (pred::SLT, pred::IULT),
++                            ("le", true) => (pred::SLT, pred::IULE),
++                            ("gt", true) => (pred::SGT, pred::IUGT),
++                            ("ge", true) => (pred::SGT, pred::IUGE),
++                            ("lt", false) => (pred::IULT, pred::IULT),
++                            ("le", false) => (pred::IULT, pred::IULE),
++                            ("gt", false) => (pred::IUGT, pred::IUGT),
++                            _ => (pred::IUGT, pred::IUGE),
++                        };
++                        let hi = self.s.m.cmp(c, hi_p, ahi, bhi);
++                        let hi_eq = self.s.m.cmp(c, pred::EQ, ahi, bhi);
++                        let lo = self.s.m.cmp(c, lo_p, alo, blo);
++                        let lo = self.s.m.bin(c, Bin::And, hi_eq, lo);
++                        self.s.m.bin(c, Bin::Or, hi, lo)
++                    }
++                    _ => return Err("a 64-bit compare"),
++                }
++            }
+             "u32" | "i32" | "u16" | "i16" => {
+                 let (a, b) = if ty.ends_with("16") {
+                     let (mut a, mut b) = (self.half_int_src(inst, 0)?, self.half_int_src(inst, 1)?);
+diff --git a/crates/larp-shader/src/emit/mod.rs b/crates/larp-shader/src/emit/mod.rs
+index 3c946e6cf5ec4739c78cc862c20cc9888d7fdf6e..e70f608c503a97c3b10f9cf85e8471b1331275ef 100644
+--- a/crates/larp-shader/src/emit/mod.rs
++++ b/crates/larp-shader/src/emit/mod.rs
+@@ -370,6 +370,54 @@ pub fn join_edges() -> bool {
+     *ON.get_or_init(|| windows_switch("LARP_JOIN_EDGES"))
+ }
+ 
++/// What the environment says of switch `name` (`1` / `0`, else nothing), kept in `asked`.
++fn asked_switch(asked: &std::sync::OnceLock<Option<bool>>, name: &str) -> Option<bool> {
++    *asked.get_or_init(|| match std::env::var(name).ok().as_deref().map(str::trim) {
++        Some("1") => Some(true),
++        Some("0") => Some(false),
++        _ => None,
++    })
++}
++
++/// Only native Windows AMD drivers need these two integer workarounds.
++fn amd_default(asked: Option<bool>, amd: bool, wine: bool) -> bool {
++    asked.unwrap_or(amd && !wine)
++}
++
++fn amd_switch(asked: &std::sync::OnceLock<Option<bool>>, name: &str) -> bool {
++    amd_default(asked_switch(asked, name), lower::host_is_amd(), on_wine())
++}
++
++/// `LARP_MAD64_CARRY_DWORDS`: the carry out of `v_mad_u64_u32` (`r < c` unsigned, `r` the low
++/// 64 bits of `a * b + c`) compared dword by dword, high first. As one 64-bit compare AMD's
++/// D3D12 compiler answered wrong where the addend shares a register with the second factor
++/// (124 of 324 cases on an RX 7900 XT; WARP is right either way). Exact on every host; on by
++/// default on AMD cards ([`amd_default`]). Ported from DILIH 79c0c93f9.
++pub fn mad64_carry_dwords() -> bool {
++    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
++    amd_switch(&ASKED, "LARP_MAD64_CARRY_DWORDS")
++}
++
++/// `LARP_I64_COMPARE_DWORDS`: `v_cmp_*_u64`/`_i64` compared dword by dword (the high dwords
++/// decide, equal ones leave it to the low dwords, unsigned), not as one 64-bit compare, which
++/// AMD's D3D12 compiler orders as if the dwords were swapped when the operands share a dword
++/// (an RX 9070, a gfx1036 iGPU and an R9700; WARP and NVIDIA are right). Exact on every host;
++/// on by default on AMD cards ([`amd_default`]). Ported from tomasoft/larp 1c7f13e89 (Tom
++/// Stefanou, after Victory-Nvidia-optimized).
++pub fn i64_compare_dwords() -> bool {
++    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
++    amd_switch(&ASKED, "LARP_I64_COMPARE_DWORDS")
++}
++
++#[test]
++fn amd_integer_workarounds_follow_the_adapter_unless_overridden() {
++    assert!(amd_default(None, true, false));
++    assert!(!amd_default(None, true, true));
++    assert!(!amd_default(None, false, false));
++    assert!(amd_default(Some(true), false, false));
++    assert!(!amd_default(Some(false), true, false));
++}
++
+ #[cfg(test)]
+ thread_local! {
+     /// The passes [`shader_opt`] gives on this thread, over the switches (tests).
+diff --git a/crates/larp-shader/src/lib.rs b/crates/larp-shader/src/lib.rs
+index 2e6f237790d060a585297460e2cff148c29c388a..267e3d43404293f1149ea0c01fff414ed2699d6a 100644
+--- a/crates/larp-shader/src/lib.rs
++++ b/crates/larp-shader/src/lib.rs
+@@ -200,6 +200,7 @@ pub const SWITCHES: &[&str] = &[
+     "LARP_GROUP_SYNC",
+     "LARP_HEAP_FIRST_LANE",
+     "LARP_HOST_WAVE",
++    "LARP_I64_COMPARE_DWORDS",
+     "LARP_INTERP_HIGH_HALF",
+     "LARP_ISA_EXACT",
+     "LARP_JOIN_EDGES",
+@@ -209,6 +210,7 @@ pub const SWITCHES: &[&str] = &[
+     "LARP_LEGACY_NEUTRAL",
+     "LARP_LOOP_EXIT",
+     "LARP_LOOP_REPORT",
++    "LARP_MAD64_CARRY_DWORDS",
+     "LARP_MESH_EDGE_FLAGS",
+     "LARP_MESH_EXACT",
+     "LARP_MINMAX_NONZERO",

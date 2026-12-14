@@ -1165,3 +1165,23 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Shader feature flags after optimization
 
 [Patch 233](../patches/DILIH/compat-main/233-shader-usage-flags.patch) adapts [DILIH's shader feature flags after optimization](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-shader/src/emit/shader.rs). Set the wave operation declaration whenever the cooperative scan introduces wave instructions. This is required independently of LARP_SHADER_FLAGS_EXACT=1, which also removes unused rasterizer ordering declarations and adds missing wave flags for other passes. Port the optional flag checks from LarpCeption f23fa82 via DILIH and distinguish ordered views from coherent views in a regression test. Translator source changes invalidate shader translations and may require a warm-manifest rebuild.
+
+### Optional cold shader benchmark identity
+
+[Patch 234](../patches/DILIH/compat-main/234-dxil-salt.patch) adapts [DILIH's optional cold shader benchmark identity](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-shader/src/emit/shader.rs). DILIH's LARP_DXIL_SALT changes llvm.ident for deliberate cold-cache measurements. Unset, blank and 0 retain the normal identity. Use a fresh value per cold run and leave it unset for warm gameplay. The existing settings key tracks the raw switch. Translator source changes invalidate shader translations and may require a warm-manifest rebuild.
+
+### Split 64-bit carry and comparison on AMD
+
+[Patch 235](../patches/DILIH/compat-main/235-amd-integer-forms.patch) adapts [DILIH's split 64-bit carry and comparison on amd](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-shader/src/emit/lower/valu.rs). Use DILIH's high-word-first multiply carry and signed or unsigned integer comparison on native Windows AMD drivers. LARP_MAD64_CARRY_DWORDS and LARP_I64_COMPARE_DWORDS accept 1 to force or 0 to disable. Preserve LarpCity inline64 decoding and include both effective choices in shader identity. Credit DILIH 79c0c93f9 and Tom Stefanou's tomasoft/larp 1c7f13e89. Translator source changes invalidate shader translations and may require a warm-manifest rebuild.
+
+### Optional wave32 tile-list allocation
+
+[Patch 236](../patches/DILIH/compat-main/236-tile-allocation.patch) adapts [DILIH's optional wave32 tile-list allocation](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-shader/src/tile_alloc.rs). Keep the CNF DelusionFix module from DILIH #239 unchanged, including its positive and negative fixtures. LARP_TILE_ALLOC_PATCH=1 rewrites the matching pair of allocations in wave64 compute programs on wave32 hosts. Off by default pending visual validation. Translator source changes invalidate shader translations and may require a warm-manifest rebuild.
+
+### Optional NaN store counters and targeted cleanup
+
+[Patch 237](../patches/DILIH/compat-main/237-nan-diagnostics.patch) adapts [DILIH's optional nan store counters and targeted cleanup](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-shader/src/emit/lower/nancount.rs). Port both DILIH modules and tests. LARP_NAN_COUNT=1 allocates an 8 MiB mapped counter table at root UAV 247 and reports approximate NaN store counts every five seconds. Counts may collide. A failed allocation prevents instrumented draws. LARP_NAN_SCRUB accepts auto or comma-separated program hashes or names and changes selected shader outputs. Leave both unset for performance comparisons. Reuse the image-store operands in place. Translator source changes invalidate shader translations and may require a warm-manifest rebuild.
+
+### Bypass preparation for empty calls
+
+[Patch 238](../patches/DILIH/compat-main/238-skip-empty-work.patch) adapts [DILIH's bypass preparation for empty calls](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/draw/emptywork.rs). DILIH's Atlas Loom C52, gated by LARP_SKIP_EMPTY_WORK=1 (default off). Skip zero-dimensional dispatches, empty draws and zero indirect maxima before mutating state. Use LarpCity's MaskedOut outcome for skipped indirect work to avoid counting drops or updating occlusion. Positive maxima still go through normal preparation, including a GPU-provided count. No shader or pipeline cache change.
