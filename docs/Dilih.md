@@ -1,6 +1,6 @@
 # DILIH host integration
 
-The standard build takes [LarpCity v1.3.1](https://github.com/larpcity/larp/tree/01a5913403c77f5f86823079791e963f92998daf) through eight verified [DILIH v1.4](https://github.com/RicerBoy/DropItLikeItsHot/tree/c5f92c0f9d79d53ee811366598148e6f41538a87) stages. Credits and licensing are in the [README](../README.md#attribution). The locked [series](../configuration/stack.json) includes external source paths by hash. The default does not build the recorder.
+The standard build takes [LarpCity v1.3.1](https://github.com/larpcity/larp/tree/01a5913403c77f5f86823079791e963f92998daf) through [eight verified patches](../patches/DILIH) from [DILIH v1.4](https://github.com/RicerBoy/DropItLikeItsHot/tree/c5f92c0f9d79d53ee811366598148e6f41538a87) stages. Credits and licensing are in the [README](../README.md#attribution). The locked [series](../configuration/stack.json) includes external source paths by hash. The default does not build the recorder.
 
 For the private path use `./Build.ps1 -Series RecorderDilih -SourceOnly -Output build/with-dilih`. The [recorder and optional sampler](Recorder.md#recorder-first-replay) land first. The sampler already owns its tests. The workspace and GPU stages take the 14 shared host files listed in [the recorder lock](../configuration/recorder.json) from the verified donor revision. This replaces vanilla call sites as the host implementation changes. The recorder crate stays intact. The GPU stage excludes the duplicate sampler. Each intermediate tree must match the lock.
 

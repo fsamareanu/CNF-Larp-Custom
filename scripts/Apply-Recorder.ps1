@@ -54,6 +54,20 @@ if ($LegacyRecorder) {
         }
     }
 }
+$production = Get-Content "$PSScriptRoot/../configuration/production.json" -Raw | ConvertFrom-Json -AsHashtable
+function Add-ProductionPatch([string]$Name, [switch]$Original) {
+    $item = $production[$Name]
+    if (!$item -or $item.commit -cnotmatch '^[0-9a-f]{40}$') { throw "Invalid production revision for $Name" }
+    $folder = if ($item.pr) { "$($item.source)-$($item.pr)/$($item.commit)" } else { $item.commit }
+    $root = "$PSScriptRoot/../patches/prod/$folder"
+    $file = "$root/$Name.patch"
+    if ((Get-FileHash -LiteralPath $file).Hash -ne $item.sha256) { throw "Original patch mismatch for $Name" }
+    if ($item.adapter -and !$Original) {
+        $file = "$root/$($item.adapter)"
+        if ((Get-FileHash -LiteralPath $file).Hash -ne $item.adapterSha256) { throw "Adapter mismatch for $Name" }
+    }
+    git -C $Source apply --index $file
+}
 function Assert-Stage([string]$tree, [string]$stage) {
     if (!$LegacyRecorder) {
         if (!$targets.ContainsKey($tree)) { throw "Unknown recorder stage $stage" }
@@ -70,46 +84,45 @@ if ($MipLock) { $RayTracingTables = $true }
 if ($RayTracingTables) { $FirstSweepUploads = $true }
 if ($FreshObjectUploads -or $FirstSweepUploads) {
     # The modular recorder replaced two adjacent startup calls with one.
-    $uploads = if ($LegacyRecorder) { 'fresh-object-uploads.patch' } else { 'compat-fresh-object-uploads/modular.patch' }
-    git -C $Source apply --index "$PSScriptRoot/../patches/experiments/$uploads"
+    Add-ProductionPatch 'fresh-object-uploads' -Original:$LegacyRecorder
     $expected = '4cd8e9e8f6a0495d8367dd8d538c22cd8300fa5e'
     Assert-Stage $expected 'Fresh upload'
 }
 if ($FirstSweepUploads) {
-    git -C $Source apply --index "$PSScriptRoot/../patches/experiments/first-sweep-uploads.patch"
+    Add-ProductionPatch 'first-sweep-uploads'
     $expected = '253e36a2e2534b3d127c167d7082111892524aa1'
     Assert-Stage $expected 'First sweep upload'
 }
 if ($RayTracingTables) {
-    git -C $Source apply --index "$PSScriptRoot/../patches/experiments/compat-pr-768/live.patch"
+    Add-ProductionPatch 'pr-768'
     $expected = '0ff84a606ce82918e64be09ec390cbdc324782d9'
     Assert-Stage $expected 'Live table'
-    git -C $Source apply --index "$PSScriptRoot/../patches/experiments/compat-pr-6124/live.patch"
+    Add-ProductionPatch 'pr-6124'
     $expected = 'cb5af7884087f4818a03808ceb1ae8629149481b'
     Assert-Stage $expected 'Shared buffer'
 }
 if ($MipLock) {
-    git -C $Source apply --index "$PSScriptRoot/../patches/experiments/compat-pr-6276/mip-lock.patch"
+    Add-ProductionPatch 'pr-6276'
     $expected = '0097e22a2c88ff33450e526b83a30e95a1e11e1d'
     Assert-Stage $expected 'Mip read allocation'
 }
 if ($MipReserve) {
-    git -C $Source apply --index "$PSScriptRoot/../patches/experiments/mip-reserve.patch"
+    Add-ProductionPatch 'mip-reserve'
     $expected = 'd7097324afea0dc26f53eae72cfbd6769b9e09b6'
     Assert-Stage $expected 'Mip reserve'
 }
 if ($RampSnapshot) {
-    git -C $Source apply --index "$PSScriptRoot/../patches/experiments/ramp-snapshot.patch"
+    Add-ProductionPatch 'ramp-snapshot'
     $expected = '269fa403fdf400031d8bc88469e64534df88928c'
     Assert-Stage $expected 'Colour ramp snapshot'
 }
 if ($ComputePriming) {
-    git -C $Source apply --index "$PSScriptRoot/../patches/experiments/compute-priming.patch"
+    Add-ProductionPatch 'compute-priming'
     $expected = 'c5c3a495702bd719c5f7c06a540d9db63ff90b25'
     Assert-Stage $expected 'Compute priming'
 }
 if ($Baseline) {
-    git -C $Source apply --index "$PSScriptRoot/../patches/experiments/compat-pr-1780/preparation.patch"
+    Add-ProductionPatch 'pr-1780'
     $expected = '692379004740509b92e091519c4b6d7e8178ac2d'
     Assert-Stage $expected 'RT preparation'
 }

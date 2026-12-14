@@ -26,7 +26,7 @@ local copies supply `-LarpZip` and `-DilihZip`. Both archives must match the
 SHA-256 values in [the lock file](configuration/stack.json). Network access
 to the source repositories and Cargo dependencies is still needed.
 
-The eight ordinary Git patches are checked into `patches/`. The builder verifies
+The eight ordinary Git patches are checked into [patches/DILIH](patches/DILIH). The builder verifies
 their SHA-256, checks applicability and runs `git apply --index` in order.
 It never generates a diff to apply during the build. For excluded files (including
 shader deletions, title-specific code, packaging, licenses and vendor content),
@@ -133,7 +133,7 @@ The [standalone Windows x64 Rust crate](crates/larp-recorder/) contains the writ
 cargo test --locked --manifest-path crates/Cargo.toml -p larp-recorder
 ```
 
-`Apply-Recorder.ps1` applies [one recorder patch](patches/recorder/compat-standalone/integration.patch) directly after the LarpCity and DILIH layers. Optional performance patches follow it. Add `-Baseline` for the selected private stack through partial #1780 (modular tree `741b5dbeb1fb5a07173a35642f74c106d0038e2c`). To reproduce the **exact pre-extraction source** of the recorder-off comparison, use `-Baseline -LegacyRecorder` (tree `692379004740509b92e091519c4b6d7e8178ac2d`). The standard build without this script has no recorder dependency. Leaving `LARP_HANDOFF_CAPTURE` unset disables collection in private builds. A disabled private binary still contains the probes.
+`Apply-Recorder.ps1` applies [one recorder patch](patches/recorder/compat-standalone/integration.patch) directly after the LarpCity and DILIH layers. The [production patches](patches/prod) follow it in the [documented order](docs/Performance.md). The [production manifest](configuration/production.json) identifies each source revision and checksums. Add `-Baseline` for the selected private stack through partial #1780 (modular tree `741b5dbeb1fb5a07173a35642f74c106d0038e2c`). To reproduce the **exact pre-extraction source** of the recorder-off comparison, use `-Baseline -LegacyRecorder` (tree `692379004740509b92e091519c4b6d7e8178ac2d`). The standard build without this script has no recorder dependency. Leaving `LARP_HANDOFF_CAPTURE` unset disables collection in private builds. A disabled private binary still contains the probes.
 
 See the [recorder manual](docs/Recorder.md) for setup, event fields, examples and how to interpret the longest wait. For wait attribution, put `LARP_RECORDER_FEATURES=wakes,submission,memory,presentation` in the private package’s `user.env` beside `options.ini` with the capture path and duration below.
 
@@ -164,11 +164,11 @@ On fresh private source trees use one of these options with `scripts/Apply-Recor
 | `-ComputePriming` | Include `-RampSnapshot` and prime unrequested compute pipelines on discrete NVIDIA GPUs before world entry. |
 | `-Baseline` | Include `-ComputePriming` and the tested subset of [#1780](https://github.com/larpcity/larp/pull/1780). |
 
-The selected baseline adds coalesced BVH reads with short refusal paths, geometry capacity reservation, in-place prebuild sizing and sorted scratch lookup. The [original patch](patches/experiments/pr-1780.patch) is archival. The [bridge](patches/experiments/compat-pr-1780/preparation.patch) preserves descriptor revalidation, compaction flags and position-fetch reporting. No new settings or shader changes. One recorder-off comparison measured 13 versus 10 frames over 35 ms and 3 versus 1 over 50 ms. Worst frame time rose from 56.72 to 56.96 ms. This is a selected baseline, pending reversed-order confirmation.
+The selected baseline adds coalesced BVH reads with short refusal paths, geometry capacity reservation, in-place prebuild sizing and sorted scratch lookup. The [original patch](patches/prod/larpcity-1780/b444b4c174536a71ea990d7f39eac0a00da49c5c/pr-1780.patch) is archival. The [bridge](patches/prod/larpcity-1780/b444b4c174536a71ea990d7f39eac0a00da49c5c/compat-pr-1780/preparation.patch) preserves descriptor revalidation, compaction flags and position-fetch reporting. No new settings or shader changes. One recorder-off comparison measured 13 versus 10 frames over 35 ms and 3 versus 1 over 50 ms. Worst frame time rose from 56.72 to 56.96 ms. This is a selected baseline, pending reversed-order confirmation.
 
 Use `-Baseline` for new private comparisons. The worker binds the compute pipeline on its own command list and closes it without submitting it. Normal recording still binds the pipeline. No new runtime settings are needed. Use `-RampSnapshot` to isolate the effect of priming. The first comparison showed fewer slow compute binds but more gameplay frames over 35 ms. Track both in follow-up runs.
 
-**Previous private comparison (2026-12-14).** The `-ComputePriming` source tree is `c5c3a495702bd719c5f7c06a540d9db63ff90b25`. Keep the #768/#6124 ray-tracing tables, #6276 mip allocation with the 96 MiB reserve, and the colour-ramp snapshot together. Both this baseline and its matched control include the upload changes and compute priming. Neither includes graphics priming. The control tree `8b3d750308cbb78e89cc6ffbc44ad23cc5c190aa` is reproducible by applying `patches/experiments/compute-priming.patch` directly after `-FirstSweepUploads`.
+**Previous private comparison (2026-12-14).** The `-ComputePriming` source tree is `c5c3a495702bd719c5f7c06a540d9db63ff90b25`. Keep the #768/#6124 ray-tracing tables, #6276 mip allocation with the 96 MiB reserve, and the colour-ramp snapshot together. Both this baseline and its matched control include the upload changes and compute priming. Neither includes graphics priming. The control tree `8b3d750308cbb78e89cc6ffbc44ad23cc5c190aa` is reproducible by applying `patches/prod/dd431ad02ffd992807f3553d381924a4c725132a/compute-priming.patch` directly after `-FirstSweepUploads`.
 
 One warm pair, control first, measured base frames from 3 to 140 seconds at 3840×2160 with DLSS Performance M and frame generation off. The baseline reduced frames over 50 ms from 7 to 1, frames over 40 ms from 13 to 9 and total excess time beyond 35 ms from 197.630 to 114.559 ms. Frames over 35 ms rose from 18 to 19. The 1% and 0.1% lows rose from 29.46 and 18.73 FPS to 30.53 and 21.46 FPS. In the reversed pair, the baseline ran first.
 

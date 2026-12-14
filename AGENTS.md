@@ -6,7 +6,7 @@
 
 - Whenever recorder metrics change, update both README.md and docs/Recorder.md in the same change. Document the exact user.env location, selectors, defaults, examples, units, verification steps and interpretation limits. Check the Rust report and its tests against the documented behavior.
 
-- Prefer Rust for recorder and troubleshooting tools. Keep binaries under `bin/recorder` beside `bin/larp.exe`, patches under `patches/recorder`, and captures in unique private run directories. Keep recorder builds isolated from live installations.
+- Prefer Rust for recorder and troubleshooting tools. Keep binaries under `bin/recorder` beside `bin/larp.exe`, recorder-owned patches under `patches/recorder`, and captures in unique private run directories. Keep recorder builds isolated from live installations.
 
 - Follow the target release’s configuration guide. For Series X/S, put all custom `LARP_*` values, including `LARP_INPUT_SCRIPT`, in the fixture’s or installation’s `user.env` beside `options.ini`. Use one literal `NAME=value` per line and separate comment lines. Keep defaults implicit. Reserve `user.ps1` for necessary launcher logic. Preserve the shipped launcher and change live settings only with explicit approval.
 - On every rebase, recheck upstream `docs/environment-variables.md` and the shipped launcher for supported names, defaults, file locations, parsing and precedence. Check samples and generated fixtures for obsolete, duplicate or shadowed overrides. Verify effective values, executable identity and cache isolation before scoring. Record discrepancies and resolve them before accepting the rebase.
@@ -16,3 +16,8 @@
 - Benchmark base frames with frame generation off. Preserve image quality and the agreed pacing profile. Exclude only the first three seconds after the first DLSS initialization and report that initial hitch separately. Count all later transitions and reloads.
 - Prioritize eliminating gameplay frames over 100 ms, then over 66.67 ms. Improve 0.1% and 1% lows next, then reduce total excess time beyond 35 ms (aim for 15%) and counts over 50, 40 and 35 ms. Track worst frames, clusters and the worst rolling second. Compare matched runs in both orders.
 - Target P99 at most 25 ms, P95 at most 20 ms and P95 absolute consecutive-frame change at most 3 ms. Retain the five-minute targets of typical 54–60 FPS, at least 90% of base intervals in band, 1% low ≥40 FPS and 0.1% low ≥30 FPS. Distinguish presentation intervals from display timing and input latency.
+
+## Baseline promotion
+
+- Keep DILIH overlays in `patches/DILIH/` and its optional recorder sampler pair in `patches/DILIH/recorder/`. Preserve the recorder-first replay order.
+- On acceptance move each experiment and its matching `compat-*` adaptation together into `patches/prod/<source>-<PR>/<full-commit-id>/` or `patches/prod/<full-commit-id>/` without a PR. Preserve original bytes, register hashes in `configuration/production.json`, update the replay script and guide, and verify intermediate and final source trees. See [Performance](docs/Performance.md).

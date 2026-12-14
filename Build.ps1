@@ -54,15 +54,15 @@ git -C $src checkout -q --detach $base
 if ($private) {
     Assert-Equal $base $order.vanilla 'Recorder input'
     function Add-RecorderPatch($Name, $Expected) {
-        $file = Join-Path $patches "recorder/first/$Name.patch"
+        $file = Join-Path $patches "$Name.patch"
         git -C $src apply --index --whitespace=error $file
         Assert-Equal (git -C $src write-tree) $Expected $Name
         Write-Host "$Name verified $Expected"
     }
-    Add-RecorderPatch '01-recorder' $order.recorder
+    Add-RecorderPatch 'recorder/first/01-recorder' $order.recorder
     if ($Series -ne 'Recorder') {
-        Add-RecorderPatch '02-dilih-cpu-sampler' $order.sampler
-        Add-RecorderPatch '03-sampler-adapter' $order.sampledRecorder
+        Add-RecorderPatch 'DILIH/recorder/02-dilih-cpu-sampler' $order.sampler
+        Add-RecorderPatch 'DILIH/recorder/03-sampler-adapter' $order.sampledRecorder
     }
     if ($early) {
         git -C $src diff --quiet
@@ -81,7 +81,7 @@ foreach ($rev in $base,$donor) {
     }
 }
 foreach ($stage in $lock.series) {
-    $file = Join-Path $patches "$($stage.name).patch"
+    $file = Join-Path $patches "DILIH/$($stage.name).patch"
     Assert-Equal (Get-FileHash -LiteralPath $file).Hash $stage.sha256 $stage.name
     $skip = @()
     if ($private) {
@@ -123,7 +123,7 @@ if ($private) {
 }
 git -C $src diff --cached --quiet $donor -- . ':!AGENTS.md' ':!.github' ':!.githooks'
 git -C $src diff --quiet
-Get-ChildItem $patches -Filter '*.patch' | Get-FileHash | ConvertTo-Json | Set-Content "$Output/replay.json"
+Get-ChildItem (Join-Path $patches 'DILIH') -File -Filter '*.patch' | Get-FileHash | ConvertTo-Json | Set-Content "$Output/replay.json"
 if ($SourceOnly) { return }
 if (!$IsWindows) { throw 'The native build requires Windows x64.' }
 $baseZip = Get-Archive $lock.base $LarpZip 'larp'
