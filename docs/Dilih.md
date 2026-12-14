@@ -1522,3 +1522,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Share the host Streamline loader with Skodar
 
 [Patch 321](../patches/DILIH/compat-main/321-skodar-backend.patch) adapts [DILIH's share the host streamline loader with skodar](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/skodar.rs). Stage DILIH’s Darner-derived Skodar implementation as a separate backend under `slfg`. Reuse the host ABI, loader, signature verification, wide strings and device limits. Preserve the project identifier shared with NGX. The Darner state-warning test and Skodar count and retry tests are included. The backend is connected in subsequent patches. No vendor runtime is bundled. Isolated tests used the Windows bindings and mocked loader services. No shader or pipeline cache change.
+
+### Route Reflex markers and sleep through Skodar
+
+[Patch 322](../patches/DILIH/compat-main/322-skodar-reflex.patch) adapts [DILIH's route reflex markers and sleep through skodar](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/reflex.rs). When Skodar provides the Reflex backend, send it the requested mode and its own markers even in Off mode. Keep the host `LARP_REFLEX_SLEEP=0` switch independent of marker delivery. No change to the native NVAPI or original Streamline dispatch when Skodar is unavailable. Mocked dispatch tests exercised Off, On and Boost with and without sleep. No shader or pipeline cache change.
