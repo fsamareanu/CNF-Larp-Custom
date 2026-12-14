@@ -1722,3 +1722,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Keep requested weather and clock changes on the weather update thread
 
 [Patch 371](../patches/DILIH/compat-main/371-weather-picker.patch) adapts [DILIH's keep requested weather and clock changes on the weather update thread](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/apps/larp/src/weather_pick.rs). Integrate the DILIH weather picker in larp-hle alongside the existing weather watchdog. Verify the image hash and extent before installing its separate call-site hook. Protect intentional holds and use checked host reads for the optional table dump. Leave the clock and weather under title control by default. No shader or pipeline cache change.
+
+### Coordinate the world camera multiplier with per-view FOV
+
+[Patch 372](../patches/DILIH/compat-main/372-world-fov.patch) adapts [DILIH's coordinate the world camera multiplier with per-view fov](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/apps/larp/src/fov.rs). Use the DILIH multiplier at the two verified camera sites. A neutral multiplier or unavailable perspective hook preserves the host per-view adjustments. Never multiply a view twice. LARP_FOV_PROBE=1 enables the optional perspective log. Keep it off for scoring. No shader or pipeline cache change.
