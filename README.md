@@ -172,6 +172,7 @@ Names are case insensitive. Spaces and duplicates are allowed. Use all or none a
 | locks | Submission acquisition, mip ownership spans of at least 10 µs and descriptor pass wait and hold times |
 | submission | Queue tickets, drains, batch size, list count, residence and exclusive worker stage totals in ns. The offline report shows measured and uncovered time per batch in ms. |
 | gpu | Title fence values, relay waits and raw GPU tick ranges on landed lists via card timing |
+| `recycle` | List reuse, recycling, allocator resets and pool acquisition times. |
 | `rtbuild` | CPU time before and inside ray-tracing builds, slowest call and title list. |
 | `psouse` | Prior and overlapping calls on a host pipeline wrapper for SetPipelineState calls ≥100 µs. |
 | `quiet` | With `cpu`, sample recently active workers once after 12 ms without observed cycle progress. |
@@ -348,3 +349,18 @@ Recording is off without a capture path. With a path, the default selection and 
 The report includes batches taking at least 0.1 ms, attributed to the frame in which recording finished. Compare time before the first build with time spent inside Direct3D build calls. A long batch with short calls can include input preparation, barriers, post-build work or time off CPU. A long call can also include descheduling. These wall times cannot establish GPU execution time or driver fault. Do not add nested or concurrent durations.
 
 Rows share the end timestamp, recording thread and originating title list in field C. Field A is nanoseconds. For `rtbatch`, A covers `record_jobs` only, excluding earlier copy refreshes and the following callback. B is the time to the first call in nanoseconds or `u64::MAX` when none ran. For `rtcalls`, A sums the calls and B counts them. For `rtpeak`, A is the longest call. B stores the top-level bit at 63, build flags at 32–62 and instance or geometry count at 0–31. No peak row is emitted for zero calls. Missing rows remain unknown.
+
+## Command-list recycling
+
+In the private package's `user.env` beside `options.ini`, use a focused selection such as
+
+```ini
+LARP_HANDOFF_CAPTURE=./captures/handoff.csv
+LARP_RECORDER_FEATURES=recycle,recording,submission,wakes,presentation
+```
+
+Without a capture path the recorder stays off. With a path, the default and `all` include `recycle`. Omit it from an explicit selection to skip lifecycle clock reads. Check the selected groups and unique run folder in `play.log`. Run `bin\recorder\recorder-inspect.exe logs\play.log` and open **Command-list recycling** on a slow frame. Each worker link opens that thread's activity.
+
+Rows cover operations lasting at least 100 µs and are attributed at completion. A negative start means the work began before the frame. The first four operations split elapsed time into pool acquisition and the remaining scope, which includes unlocking. A long return only matters to a borrower if it delayed that borrower. Look for overlapping acquisition on the same pool. These wall times include scheduling delays and nested operations. Do not sum them or infer the lock owner from overlap alone.
+
+In CSV `recycle` rows, A is elapsed nanoseconds, B is acquisition nanoseconds for pool operations (zero otherwise), C is the operation number. In order from 0 to 14 these are draw-state take, idle-list take, draw-state return, idle-list return, batch recycle, state clear, upload release, host release and scratch accounting, host clear, lease return, deferred cleanup, allocator reset and return, allocator open and list reset, host-list creation and reopen. The detailed return, state, upload and scratch scopes cover the batched list-reuse path. Batch and borrower timing also work on the fallback path.

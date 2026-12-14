@@ -93,6 +93,7 @@ fn describe(f: &Frame, e: Event) -> String {
                 format!("Additional LARP callers · {}", offsets.join(" → "))
             }
         }
+        "recycle" => super::recorder_recycle::detail(e),
         "psouse" => super::recorder_binds::use_text(f, e),
         "rtbatch" | "rtcalls" | "rtpeak" => format!(
             "{} · title list {}", super::recorder_rt::detail(e), link("list", c)
