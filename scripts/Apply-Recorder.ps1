@@ -15,7 +15,7 @@ git -C $Source diff --quiet
 # Each stage has a legacy and modular tree. Verify both paths at the same boundaries.
 $targets = @{}
 if ($LegacyRecorder) {
-    $files = @(Get-ChildItem "$PSScriptRoot/../patches/recorder/legacy" -File -Filter '*.patch' | Sort-Object Name)
+    $files = @(Get-ChildItem "$PSScriptRoot/../patches/legacy/recorder" -File -Filter '*.patch' | Sort-Object Name)
     if ($files.Count -ne 29) { throw 'Incomplete recorder stack' }
     foreach ($file in $files) {
         git -C $Source apply --index --whitespace=nowarn $file.FullName

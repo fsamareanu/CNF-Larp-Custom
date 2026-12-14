@@ -21,3 +21,4 @@
 
 - Keep DILIH overlays in `patches/DILIH/` and its optional recorder sampler pair in `patches/DILIH/recorder/`. Preserve the recorder-first replay order.
 - On acceptance move each experiment and its matching `compat-*` adaptation together into `patches/prod/<source>-<PR>/<full-commit-id>/` or `patches/prod/<full-commit-id>/` without a PR. Preserve original bytes, register hashes in `configuration/production.json`, update the replay script and guide, and verify intermediate and final source trees. See [Performance](docs/Performance.md).
+- Archive superseded series under patches/legacy/<series>/ and keep historical replay separate from active patches.
