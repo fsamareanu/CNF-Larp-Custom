@@ -1,0 +1,418 @@
+diff --git a/crates/larp-gpu/src/dlssfg.rs b/crates/larp-gpu/src/dlssfg.rs
+index 6c8a4240d74bde63d96bab2fbe2b5cfbac134858..9d45acb4fb8f44cebbab795dd837c975fe9ae88b 100644
+--- a/crates/larp-gpu/src/dlssfg.rs
++++ b/crates/larp-gpu/src/dlssfg.rs
+@@ -3672,6 +3672,19 @@ pub(crate) fn present(
+     // frame's composite is never taken for a later one's.
+     let hudless = crate::hudless::presented(&shown.texture);
+     let target = wanted();
++    // Skodar: Streamline's swap chain makes, shows and paces the frames at
++    // the caller's own present.
++    if target.0 == Generator::Skodar {
++        return present_skodar(host, swap_chain, (shown, over, hudless), window, format, plain, target);
++    }
++    if running() == Some(Generator::Skodar) {
++        // Away from Skodar: its generation off, another may take over.
++        crate::skodar::present(crate::reflex::presenting(), None, window, crate::host::buffers(), 0);
++        *held(&SKODAR_EARLIER) = None;
++        GENERATED_EACH.store(0, Relaxed);
++        RUNNING.store(0, Relaxed);
++        tracing::info!("Skodar frame generation: off");
++    }
+     if target.1 == 0 {
+         if let Some(proxy) = proxy.as_deref_mut() {
+             proxy.disable(swap_chain.as_raw());
+@@ -4178,9 +4191,304 @@ pub(crate) fn present(
+     true
+ }
+ 
++/// Presents a pair of copies is kept for after Skodar gave it to
++/// Streamline ([`SKODAR_KEPT`]).
++const SKODAR_KEEP: usize = 8;
++
++/// The copies given to Streamline by Skodar at each of the last
++/// [`SKODAR_KEEP`] presents, newest last (none where a present gave none).
++/// Streamline's frame generation reads its tags (valid until the present)
++/// on the card after the present, in work of its own no list of ours waits
++/// for: a pair let go at once may be freed while that work still reads it
++/// (when the title makes its depth and motion vectors again and the copies
++/// are made again). Kept this many presents, a pair is let go only after
++/// the card is done with it.
++static SKODAR_KEPT: Mutex<VecDeque<Option<Box<dyn std::any::Any + Send>>>> = Mutex::new(VecDeque::new());
++
++/// Skodar: the camera of the last frame given to Streamline (for how the
++/// camera moved to the next); our lists for the colour without the
++/// interface; and the textures it is drawn into, taken in turn (as the input
++/// copies: Streamline reads them after the present) with the size and format
++/// they were made for.
++static SKODAR_EARLIER: Mutex<Option<View>> = Mutex::new(None);
++static SKODAR_SIDE: Mutex<Option<Presenting>> = Mutex::new(None);
++static SKODAR_HUDLESS: Mutex<Option<(Vec<ID3D12Resource>, usize, [u32; 2], i32)>> = Mutex::new(None);
++
++/// The next of Skodar's textures for the colour without the interface, of
++/// `window`'s size and `format`, render targets in [`PICTURE_REST`] between
++/// uses. Made again when either changes; the ones before stay held where
++/// they were given ([`SKODAR_KEPT`]).
++fn skodar_hudless_texture(window: [u32; 2], format: DXGI_FORMAT) -> Option<ID3D12Resource> {
++    let mut slot = held(&SKODAR_HUDLESS);
++    if slot.as_ref().is_none_or(|(_, _, w, f)| *w != window || *f != format.0) {
++        let desc = D3D12_RESOURCE_DESC {
++            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
++            Width: u64::from(window[0]),
++            Height: window[1],
++            DepthOrArraySize: 1,
++            MipLevels: 1,
++            Format: format,
++            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
++            ..Default::default()
++        };
++        let made = (0..COPY_SETS).map(|_| texture(&desc, PICTURE_REST)).collect::<Option<Vec<_>>>()?;
++        *slot = Some((made, 0, window, format.0));
++    }
++    let (textures, next, _, _) = slot.as_mut()?;
++    let at = *next % textures.len();
++    *next = at + 1;
++    Some(textures[at].clone())
++}
++
++/// The colour without the interface for Skodar, drawn at the back buffer's
++/// size into the next of its textures on a list of ours that runs before the
++/// present: the title's picture where its interface lies over it in planes
++/// of the present (`over`), else the copy the layer took before the title's
++/// interface composite (`crate::hudless`); none where there is neither.
++#[allow(clippy::too_many_arguments)]
++fn skodar_hudless(
++    host: &Host,
++    swap_chain: &IDXGISwapChain3,
++    shown: &crate::resource::HostTexture,
++    over: &[Over],
++    copy: Option<&ID3D12Resource>,
++    window: [u32; 2],
++    format: DXGI_FORMAT,
++) -> Option<ID3D12Resource> {
++    if over.is_empty() && copy.is_none() {
++        return None;
++    }
++    let target = skodar_hudless_texture(window, format)?;
++    let mut side = held(&SKODAR_SIDE);
++    if side.is_none() {
++        *side = match Presenting::new(host, swap_chain, (window, format)) {
++            Ok(made) => Some(made),
++            Err(why) => {
++                static SAID: AtomicBool = AtomicBool::new(false);
++                if !SAID.swap(true, Relaxed) {
++                    tracing::warn!("Skodar: cannot prepare colour without the interface: {why}");
++                }
++                return None;
++            }
++        };
++    }
++    let p = side.as_mut()?;
++    let mut drawn = false;
++    let ran = p.run(host, CARD_KEPT, |list, _| {
++        // SAFETY: an open list of ours; the title's picture read where its
++        // layout holds a shader's read or bracketed to where one does; the
++        // layer's copy read from its state of rest and put back; our texture
++        // from its state of rest, left in it.
++        unsafe {
++            list.ResourceBarrier(&[transition(&target, PICTURE_REST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
++            if !over.is_empty() {
++                let (read, unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_SHADER_RESOURCE);
++                crate::barriers::record_textures(list, &read);
++                drawn = crate::planes::record(host, list, &target, window, format, &shown.texture, format, false);
++                crate::barriers::record_textures(list, &unread);
++            } else if let Some(copy) = copy {
++                let viewed = copy.GetDesc().Format;
++                list.ResourceBarrier(&[transition(copy, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)]);
++                drawn = crate::planes::record(host, list, &target, window, format, copy, viewed, false);
++                list.ResourceBarrier(&[transition(copy, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
++            }
++            list.ResourceBarrier(&[transition(&target, D3D12_RESOURCE_STATE_RENDER_TARGET, PICTURE_REST)]);
++        }
++    });
++    p.retire(Box::new((target.clone(), copy.cloned())));
++    (ran && drawn).then_some(target)
++}
++
++/// The title's camera for Skodar ([`crate::skodar::Camera`]) from its view
++/// this frame and the frame before's (the same where there was none).
++fn skodar_camera(view: &View, before: &View) -> crate::skodar::Camera {
++    let [right, up, forward, position] = view.axes();
++    crate::skodar::Camera {
++        view_to_clip: single(&view.to_clip),
++        clip_to_view: single(&view.from_clip),
++        clip_to_prev_clip: single(&view.clip_to_clip_of(before)),
++        prev_clip_to_clip: single(&before.clip_to_clip_of(view)),
++        position,
++        up,
++        right,
++        forward,
++        near: view.near,
++        far: view.far,
++        fov: view.fov,
++        aspect: view.aspect,
++    }
++}
++
++/// [`present`] with Skodar: the frame's depth and motion vectors are tagged
++/// (with the title's camera and the colour without the interface, where
++/// there are) and Streamline's swap chain makes and paces the generated
++/// frames at the host's own present; ours shows nothing. Always false: the
++/// caller presents, through Streamline's proxy. (The larp-framegen build's.)
++#[allow(clippy::too_many_arguments)]
++fn present_skodar(
++    host: &Host,
++    swap_chain: &IDXGISwapChain3,
++    (shown, over, hudless_copy): (&crate::resource::HostTexture, &[Over], Option<ID3D12Resource>),
++    window: [u32; 2],
++    format: DXGI_FORMAT,
++    plain: bool,
++    (generator, wanted): (Generator, u32),
++) -> bool {
++    {
++        // Our own generator's pictures, if it ran, are let go first.
++        let mut presenting = held(&PRESENTING);
++        if presenting.is_some() {
++            switch(&mut presenting, host, swap_chain, (window, format), (generator, 0));
++        }
++    }
++    let _zone = larp_tracy::zone!("frame generation: Skodar present");
++    TITLE_FRAMES.fetch_add(1, Relaxed);
++    let inputs = held(&SUBMITTED).take();
++    let count = if plain { 0 } else { wanted };
++    if count > 0 && inputs.is_none() {
++        NO_INPUTS.fetch_add(1, Relaxed);
++    }
++    if plain && wanted > 0 {
++        STEPPED_ASIDE.fetch_add(1, Relaxed);
++    }
++    if inputs.as_ref().is_some_and(|i| i.reset) {
++        RESETS.fetch_add(1, Relaxed);
++    }
++    let mut earlier = held(&SKODAR_EARLIER);
++    // The title's camera, as its viewport record gives it for the dispatch.
++    let view = inputs
++        .as_ref()
++        .and_then(|i| i.camera.as_ref().and_then(|camera| View::of(camera, i)));
++    let camera = view.as_ref().map(|view| skodar_camera(view, earlier.as_ref().unwrap_or(view)));
++    // The colour without the interface, only where frames are generated.
++    let hudless = if count > 0 && inputs.is_some() {
++        skodar_hudless(host, swap_chain, shown, over, hudless_copy.as_ref(), window, format)
++    } else {
++        None
++    };
++    let frame = inputs.as_ref().map(|i| crate::skodar::Frame {
++        depth: &i.copies.depth,
++        vectors: &i.copies.vectors,
++        render: i.render,
++        vectors_size: i.vectors_size,
++        vectors_scale: i.vectors_scale,
++        jitter: i.jitter,
++        // With the title's camera, also where there is no frame before to
++        // move from.
++        reset: i.reset || (camera.is_some() && earlier.is_none()),
++        planes: i.planes,
++        fov: i.fov,
++        depth_inverted: i.depth_inverted,
++        vectors_jittered: i.vectors_jittered,
++        camera,
++        hudless: hudless.as_ref().map(|t| (t, PICTURE_REST.0 as u32)),
++    });
++    let on = crate::skodar::present(crate::reflex::presenting(), frame.as_ref(), window, crate::host::buffers(), count);
++    // The camera generated from, for the next frame; none after a frame not
++    // generated to (the next starts anew).
++    *earlier = if on { view } else { None };
++    drop(earlier);
++    // What Streamline was given outlives its work on the card
++    // ([`SKODAR_KEPT`]).
++    {
++        let mut kept = held(&SKODAR_KEPT);
++        kept.push_back(inputs.as_ref().map(|i| Box::new((i.copies.clone(), hudless.clone())) as Box<dyn std::any::Any + Send>));
++        while kept.len() > SKODAR_KEEP {
++            kept.pop_front();
++        }
++    }
++    // Asked for and Streamline there: the count stands from now, so the
++    // next frames' depth and motion vectors are copied ([`dispatched`]);
++    // Streamline turns on at the first present that tags them.
++    let each = if on {
++        count.min(crate::skodar::generating().max(1))
++    } else if wanted > 0 && crate::skodar::ready() {
++        wanted
++    } else {
++        0
++    };
++    let index = generator.index();
++    if on {
++        GENERATED[index].fetch_add(u64::from(each), Relaxed);
++    } else if count > 0 && inputs.is_some() {
++        FAILED[index].fetch_add(1, Relaxed);
++    }
++    let before = GENERATED_EACH.swap(each, Relaxed);
++    RUNNING.store(if each > 0 { index as u32 + 1 } else { 0 }, Relaxed);
++    if before != each {
++        tracing::info!(generated_each = each, streamline_on = on, "Skodar frame generation: {each} generated to each frame of the title");
++        warn_past_card(Generator::Skodar, each);
++    }
++    if crate::fgresume::on() && wanted > 0 && !plain && crate::skodar::ready() {
++        // Streamline's count shown for the present before (0: not read yet).
++        let generated = match (inputs.is_some(), on, crate::skodar::shown_each()) {
++            (false, _, _) => None,
++            (true, false, _) => Some(false),
++            (true, true, 0) => None,
++            (true, true, shown) => Some(shown >= 2),
++        };
++        let step = held(&SKODAR_REARM).see(Instant::now(), inputs.is_some(), generated, crate::skodar::out_of_vram());
++        match step {
++            crate::fgresume::Step::Nothing => {}
++            crate::fgresume::Step::Resumed { after, presents, rearms } => {
++                crate::fgresume::say_resumed(generator.name(), after, presents, rearms);
++            }
++            crate::fgresume::Step::Rearm { tries, memory } => {
++                let given_back = if memory { crate::heaps::trim_for_watch() } else { 0 };
++                tracing::info!(
++                    tries,
++                    memory,
++                    given_back,
++                    "Skodar frame generation: no generated frames in the world; re-armed"
++                );
++                crate::skodar::rearm(window, crate::host::buffers());
++                *held(&SKODAR_EARLIER) = None;
++            }
++        }
++    }
++    false
++}
++
++/// Skodar's way back after a pause ([`crate::fgresume::Rearm`]).
++static SKODAR_REARM: Mutex<crate::fgresume::Rearm> = Mutex::new(crate::fgresume::Rearm::new());
++
++#[cfg(test)]
++#[test]
++fn skodar_uses_the_previous_camera_and_resets_to_identity() {
++    let view = |x| {
++        let camera = Camera {
++            matrix: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [x, 0.0, 0.0, 1.0]],
++            near: 0.1,
++            far: 100.0,
++            fov_degrees: 90.0,
++            aspect: 1.0,
++        };
++        View::of_dispatch(&camera, [0.1, 100.0], 90.0_f32.to_radians(), true).unwrap()
++    };
++    let now = view(2.0);
++    let moved = skodar_camera(&now, &view(0.0));
++    assert_eq!(moved.position, [2.0, 0.0, 0.0]);
++    assert_eq!(moved.clip_to_prev_clip[3][0], -moved.prev_clip_to_clip[3][0]);
++    assert_ne!(moved.clip_to_prev_clip[3][0], 0.0);
++    let reset = skodar_camera(&now, &now);
++    for (i, row) in reset.clip_to_prev_clip.iter().enumerate() {
++        for (j, value) in row.iter().enumerate() {
++            assert!((value - if i == j { 1.0 } else { 0.0 }).abs() < 1e-5);
++        }
++    }
++}
++
+ /// The swap chain's buffers are about to be made again: nothing of ours
+ /// waits to be shown, and no list of ours that names a buffer still runs.
+ pub(crate) fn before_resize() {
++    crate::skodar::resizing();
++    // Skodar starts anew after the resize; its lists for the colour without
++    // the interface have run.
++    *held(&SKODAR_EARLIER) = None;
++    if let Some(p) = held(&SKODAR_SIDE).as_ref() {
++        p.wait();
++    }
+     MIDFRAME_TARGET.store(0, Release);
+     let mut presenting = held(&PRESENTING);
+     let Some(p) = presenting.as_mut() else { return };
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 2e203796a016df65c8a061876c70086d9531efd4..58da7d3393181336848dce4c9f12278886c0318c 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -4863,11 +4863,11 @@ fn create() -> windows::core::Result<Host> {
+                 tracing::warn!("device-removed data asked (LARP_D3D12_DRED) but this D3D12 gave no settings for it");
+             }
+         }
+-        // Streamline, only on explicit opt-in (`LARP_FG_BACKEND=streamline`):
+-        // loaded before the device. Unset, nothing of it is loaded or run.
++        // Only one backend may load the interposer, before the device.
+         if crate::slfg::backend_streamline() {
+             crate::slfg::init();
+         }
++        crate::skodar::init(); // Checks the host backend before loading anything.
+         tracing::info!(build = build_name(), "LarpCity (github.com/larpcity/larp): larp build {}", build_name());
+         let native = !on_wine();
+         // Under Wine, vkd3d-proton's dxil-spirv reads the translated code: one
+@@ -4927,7 +4927,8 @@ fn create() -> windows::core::Result<Host> {
+             .flatten();
+         // With Streamline's frame generation the direct queue is made through
+         // its device proxy (the native queue behind it is ours to submit on).
+-        let queue: ID3D12CommandQueue = match crate::slfg::device_made(&device) {
++        let proxy_queue = crate::slfg::device_made(&device).or_else(|| crate::skodar::device_made(&device));
++        let queue: ID3D12CommandQueue = match proxy_queue {
+             Some(queue) => queue,
+             None => step(
+                 "creating the direct queue",
+@@ -17979,7 +17980,7 @@ const BUFFERS: u32 = 2;
+ /// chain, else [`swap_buffers`] of `LARP_SWAP_BUFFERS` and of frame
+ /// generation as the settings ask for it (`settings.ini`, the menu or
+ /// `LARP_FRAME_GENERATION`) or run it.
+-fn buffers() -> u32 {
++pub(crate) fn buffers() -> u32 {
+     if crate::slfg::ready() {
+         return crate::slfg::buffers();
+     }
+@@ -22292,7 +22293,8 @@ impl Host {
+             }
+             {
+                 let _zone = larp_tracy::zone!("swap chain Present");
+-                crate::framecap::pace(streamline && crate::dlssfg::running().is_some(), true);
++                let generated = (streamline || crate::skodar::ready()) && crate::dlssfg::running().is_some();
++                crate::framecap::pace(generated, true);
+                 let called = std::time::Instant::now();
+                 if streamline {
+                     crate::slfg::before_present(crate::reflex::presenting(), [width, height], read_now);
+@@ -22306,6 +22308,7 @@ impl Host {
+                 if flown != 0 {
+                     present_ahead(flown, air, called.elapsed());
+                 }
++                crate::skodar::presented();
+             }
+             // The meter counts the title's frames, whatever the swap chain
+             // said of this one: its per-second sums are of the work done
+@@ -22408,17 +22411,30 @@ impl Host {
+             };
+             // With Streamline's frame generation: through its factory proxy
+             // and on its queue proxy, so the swap chain is its proxy.
+-            let proxied = crate::slfg::swap_chain_factory(&factory).map(|(proxy, queue)| {
++            let skodar = crate::skodar::reflex_ready();
++            let proxy = if skodar {
++                crate::skodar::swap_chain_factory(&factory)
++            } else {
++                crate::slfg::swap_chain_factory(&factory)
++            };
++            let made = |ok, error: Option<&windows::core::Error>| {
++                if skodar {
++                    crate::skodar::swap_chain_made(ok, error);
++                } else {
++                    crate::slfg::swap_chain_made(ok, error);
++                }
++            };
++            let proxied = proxy.map(|(proxy, queue)| {
+                 proxy.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None).and_then(|s| s.cast::<IDXGISwapChain3>())
+             });
+             let queue = &self.queues[crate::queues::GRAPHICS];
+             let (swap_chain, fsr_proxy) = match proxied {
+                 Some(Ok(swap_chain)) => {
+-                    crate::slfg::swap_chain_made(true, None);
++                    made(true, None);
+                     (swap_chain, None)
+                 }
+                 Some(Err(e)) => {
+-                    crate::slfg::swap_chain_made(false, Some(&e));
++                    made(false, Some(&e));
+                     (
+                         factory
+                             .CreateSwapChainForHwnd(queue, hwnd, &desc, None, None)?

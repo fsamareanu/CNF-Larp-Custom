@@ -1530,3 +1530,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Skodar generator selection and limits
 
 [Patch 323](../patches/DILIH/compat-main/323-skodar-selection.patch) adapts [DILIH's skodar generator selection and limits](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/dlssfg.rs). Add Skodar as generator 5 with a three-buffer request when ready. Refresh its limit after proxy creation, keep card limits and distinguish missing runtimes from failed active generators. Preserve the original four settings numbers. Includes selection tests. No shader or pipeline cache change.
+
+### Skodar presentation and camera history
+
+[Patch 324](../patches/DILIH/compat-main/324-skodar-present.patch) adapts [DILIH's skodar presentation and camera history](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/dlssfg.rs). Use a single interposer owner at startup and carry its queue and factory through swap-chain creation. Skodar tags the camera, motion, depth and HUD-free picture and leaves presentation to the host. Keep the last eight sets of tagged resources alive, reset history on resize and use the shared recovery controller. Includes a camera regression. The explicit host Streamline backend takes precedence. No shader or pipeline cache change.
