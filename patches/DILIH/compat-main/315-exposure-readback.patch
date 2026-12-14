@@ -1,0 +1,923 @@
+diff --git a/crates/larp-gpu/src/copyback.rs b/crates/larp-gpu/src/copyback.rs
+index 91300d64105566a5533b80b7ed0edd2defc341b6..5ee3bc828ac1c44ea170902ce3d27a8374d28e1a 100644
+--- a/crates/larp-gpu/src/copyback.rs
++++ b/crates/larp-gpu/src/copyback.rs
+@@ -15,12 +15,12 @@
+ //!   block), whose Map is answered with the buffer's address in place of
+ //!   the texture's memory.
+ //!
+-//! A read never waits for a copy. The title reads the Mapped targets a
+-//! frame after recording their write, with no fence (the exposure targets
+-//! and the byte grids alternate between two targets, so what it reads on
+-//! the console is the previous write of the same target), and a wait at
+-//! the Map would hold the recording thread until the card finished the
+-//! frame before.
++//! By default a read never waits for a copy. The title reads the mapped
++//! targets a frame after recording their write, with no fence. Exposure
++//! targets and byte grids alternate between two targets. On the console
++//! the read gets the previous write of the same target. For small float
++//! targets alone, `LARP_EXPOSURE_READ_SYNC` can wait briefly for that
++//! write or hold the last value without waiting (see [`exposure`]).
+ //!
+ //! In diagnostics builds the title's read points
+ //! judge the buffer they read: a read Map, the water's samplers and the
+@@ -51,6 +51,7 @@ use windows::Win32::Graphics::Direct3D12::*;
+ use crate::host::{Host, HostList};
+ 
+ pub mod buffers;
++pub(crate) mod exposure;
+ pub(crate) mod readbacks;
+ 
+ macro_rules! once {
+@@ -69,7 +70,7 @@ pub(crate) fn writes(state: u32) -> bool {
+ 
+ /// A copy into a texture's readback buffer recorded behind a submission,
+ /// sent in that frame: counted once the submission has run ([`ran`]).
+-pub(crate) struct Back(Arc<buffers::Kept>, u64);
++pub(crate) struct Back(Arc<buffers::Kept>, u64, u64);
+ 
+ /// Whether an `Arc` in `items[index]` is the first occurrence of that allocation.
+ fn first_pointer<T>(items: &[T], index: usize, pointer: impl Fn(&T) -> usize) -> bool {
+@@ -193,12 +194,14 @@ pub(crate) fn mapped(
+         );
+         return None;
+     }
+-    match buffers::texture_buffer(resource as usize, buffers::Case::ReadMap) {
+-        Ok(address) => {
++    match buffers::read_map(resource as usize) {
++        Ok((buffer, answer)) => {
+             add(MAP_BUFFER, 1);
+             #[cfg(feature = "diagnostics")]
+-            buffers::judge_read(address);
+-            Some(address as *mut u8)
++            buffers::judge_read(buffer);
++            #[cfg(not(feature = "diagnostics"))]
++            let _ = buffer;
++            Some(answer as *mut u8)
+         }
+         Err(why) => {
+             add(MAP_REFUSED, 1);
+@@ -268,10 +271,11 @@ pub(crate) fn behind(
+         to.extend(there);
+         from.extend(back);
+     }
++    let mut seqs = Vec::new();
+     let list = last.record_behind(|list| {
+         // The textures are live (the runs and the work hold them).
+         crate::barriers::record_textures(list, &to);
+-        buffers::record(list, &kept);
++        buffers::record(list, &kept, number, &mut seqs);
+         crate::barriers::record_textures(list, &from);
+         readbacks::record(list, &buffer_copies);
+     });
+@@ -283,19 +287,27 @@ pub(crate) fn behind(
+     readbacks::recorded(last, buffer_copies, frame);
+     buffers::sent(&kept, frame);
+     if !kept.is_empty() {
+-        last.defer_texture_backs(kept.into_iter().map(|(k, _)| Back(k, frame)).collect());
++        let seqs = seqs.into_iter().chain(std::iter::repeat(0));
++        last.defer_texture_backs(kept.into_iter().zip(seqs).map(|((k, _), seq)| Back(k, frame, seq)).collect());
+     }
+     Some(Behind { list, sources: scope })
+ }
+ 
+ /// The copies into textures' readback buffers of a submission that has
+-/// run: counted (`buffers::ran`); nothing else is done with them.
++/// run: counted (`buffers::ran`), an exposure value target's noted as run.
+ pub(crate) fn ran(backs: Vec<Back>) {
+-    for Back(k, sent) in backs {
+-        buffers::ran(&k, sent);
++    for Back(k, sent, seq) in backs {
++        buffers::ran(&k, sent, seq);
+     }
+ }
+ 
++/// Submission `number` went to host queue `queue` with the queue's fence
++/// value `fence` signalled behind it (`crate::host`, a submission sent
++/// ahead): the exposure value targets' copies behind it can be waited for.
++pub(crate) fn signalled(number: u64, queue: usize, fence: u64) {
++    buffers::signalled(number, queue, fence);
++}
++
+ // ----- The check -----
+ 
+ #[cfg(feature = "diagnostics")]
+diff --git a/crates/larp-gpu/src/copyback/buffers.rs b/crates/larp-gpu/src/copyback/buffers.rs
+index 6f416b3263af883ab042635d685ea3a5d4088756..ce55ab40d94fd0a11b747d41eb0cc3e1223aa25d 100644
+--- a/crates/larp-gpu/src/copyback/buffers.rs
++++ b/crates/larp-gpu/src/copyback/buffers.rs
+@@ -196,6 +196,9 @@ pub(crate) struct Kept {
+     /// The frame the check last judged a read of it in, plus one.
+     #[cfg(feature = "diagnostics")]
+     checked: AtomicU64,
++    /// An exposure value target's copies, followed with
++    /// `LARP_EXPOSURE_READ_SYNC` or `LARP_EXPOSURE_READ_LOG` (`super::exposure`).
++    expo: Option<super::exposure::Expo>,
+ }
+ 
+ /// An item's block.
+@@ -225,6 +228,10 @@ struct Kepts {
+ 
+ static KEPT: LazyLock<RwLock<Kepts>> = LazyLock::new(RwLock::default);
+ 
++/// The exposure value targets' buffers (`Kept::expo`): told the fence of
++/// each submission sent ([`signalled`]).
++static EXPOS: Mutex<Vec<Arc<Kept>>> = Mutex::new(Vec::new());
++
+ fn kept() -> std::sync::RwLockReadGuard<'static, Kepts> {
+     KEPT.read().unwrap_or_else(|e| e.into_inner())
+ }
+@@ -373,7 +380,33 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
+              (console: plain, row pitch): its readers find texels elsewhere than the console's"
+         );
+     }
+-    let block = Block::make(total).ok_or("no read-back buffer")?;
++    // An exposure value target, followed (`super::exposure`): with the
++    // switch its buffer holds a slot per copy, 512 bytes apart (a placed
++    // footprint's alignment).
++    let expo = (case == Case::ReadMap
++        && super::exposure::tracked()
++        && super::exposure::is_target(d.Format.0, d.Width, d.Height, d.DepthOrArraySize))
++    .then(|| {
++        let ring = super::exposure::mode() != super::exposure::Mode::Off;
++        let stride = total.next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT));
++        tracing::info!(
++            resource,
++            format = d.Format.0,
++            width = d.Width,
++            height = d.Height,
++            slots = if ring { super::exposure::RING } else { 1 },
++            "exposure reads: a read-Mapped texture taken as an exposure value target"
++        );
++        super::exposure::Expo::new(ring, stride, total as usize)
++    });
++    let bytes = match &expo {
++        Some(_) if super::exposure::mode() != super::exposure::Mode::Off => {
++            total.next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT)) * super::exposure::RING
++        }
++        _ => total,
++    };
++    let block = Block::make(bytes).ok_or("no read-back buffer")?;
++    let followed = expo.is_some();
+     let k = Arc::new(Kept {
+         case,
+         buffer: block.buffer,
+@@ -384,6 +417,7 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
+         ran_sent: AtomicU64::new(0),
+         #[cfg(feature = "diagnostics")]
+         checked: AtomicU64::new(0),
++        expo,
+     });
+     let data = k.data;
+     {
+@@ -401,14 +435,17 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
+         if before.is_some() {
+             kepts.first.push((k.clone(), copy));
+         }
++        if followed {
++            EXPOS.lock().unwrap_or_else(|e| e.into_inner()).push(k.clone());
++        }
+     }
+     add(MADE_BY + case as usize, 1);
+-    add(MADE_BYTES_BY + case as usize, total);
++    add(MADE_BYTES_BY + case as usize, bytes);
+     tracing::debug!(
+         resource,
+         ?case,
+         ?desc,
+-        bytes = total,
++        bytes,
+         row_pitch = footprint.Footprint.RowPitch,
+         "readback buffers: made for a texture the card writes and the CPU reads"
+     );
+@@ -430,6 +467,9 @@ pub(crate) fn forget(resource: usize) {
+         kepts.first.retain(|(f, _)| !Arc::ptr_eq(f, &k));
+         k
+     };
++    if k.expo.is_some() {
++        EXPOS.lock().unwrap_or_else(|e| e.into_inner()).retain(|e| !Arc::ptr_eq(e, &k));
++    }
+     release(Block { buffer: k.buffer.clone(), data: k.data, size: k.size });
+ }
+ 
+@@ -463,11 +503,26 @@ pub(super) fn written(runs: &[&HostList]) -> Vec<(Arc<Kept>, Arc<HostTexture>)>
+     work
+ }
+ 
+-/// Records the copies of `work` ([`written`]) into `list`: each host
+-/// texture's subresource 0 into its buffer. The textures are in the copy
+-/// source state (`super::behind`'s barriers).
+-pub(super) fn record(list: &ID3D12GraphicsCommandList, work: &[(Arc<Kept>, Arc<HostTexture>)]) {
+-    for (k, copy) in work {
++/// Records the copies of `work` ([`written`]) into `list`, behind
++/// submission `number`: each host texture's subresource 0 into its buffer
++/// (an exposure value target's into its next slot). The textures are in the
++/// copy source state (`super::behind`'s barriers). Each copy's write number
++/// goes into `seqs`, in order (0: not followed).
++pub(super) fn record(
++    list: &ID3D12GraphicsCommandList,
++    work: &[(Arc<Kept>, Arc<HostTexture>)],
++    number: u64,
++    seqs: &mut Vec<u64>,
++) {
++    for (index, (k, copy)) in work.iter().enumerate() {
++        let mut footprint = k.footprint;
++        if let Some(expo) = &k.expo {
++            let (seq, offset) = expo.recorded(number);
++            footprint.Offset += offset;
++            // Only allocate sequence storage when following exposure copies.
++            seqs.resize(index, 0);
++            seqs.push(seq);
++        }
+         // SAFETY: an open list; the buffer and the texture are live (the
+         // map and the work hold them; a released buffer is retired past
+         // this submission).
+@@ -475,7 +530,7 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, work: &[(Arc<Kept>, Arc<H
+             let dst = D3D12_TEXTURE_COPY_LOCATION {
+                 pResource: std::mem::transmute_copy(&k.buffer),
+                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: k.footprint },
++                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+             };
+             let src = D3D12_TEXTURE_COPY_LOCATION {
+                 pResource: std::mem::transmute_copy(&copy.texture),
+@@ -509,8 +564,11 @@ pub(super) fn not_recorded(work: &[(Arc<Kept>, Arc<HostTexture>)]) {
+ }
+ 
+ /// A copy sent in `frame` has run (its submission's lists have): counted,
+-/// nothing else to do.
+-pub(super) fn ran(k: &Kept, frame: u64) {
++/// and an exposure value target's write `seq` noted as run.
++pub(super) fn ran(k: &Kept, frame: u64, seq: u64) {
++    if let Some(e) = &k.expo {
++        e.ran(seq);
++    }
+     k.in_air.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+     k.ran_sent.store(frame + 1, Relaxed);
+     let waited = crate::frame::current().saturating_sub(frame);
+@@ -519,6 +577,35 @@ pub(super) fn ran(k: &Kept, frame: u64) {
+     EVER[LATENCY_MOST].fetch_max(waited, Relaxed);
+ }
+ 
++/// Submission `number` was sent to host queue `queue` with its fence's
++/// value `fence` behind it: the exposure value targets' copies recorded
++/// behind it can be waited for (`super::exposure`).
++pub(super) fn signalled(number: u64, queue: usize, fence: u64) {
++    if !super::exposure::tracked() {
++        return;
++    }
++    for k in EXPOS.lock().unwrap_or_else(|e| e.into_inner()).iter() {
++        if let Some(e) = &k.expo {
++            e.signalled(number, queue, fence);
++        }
++    }
++}
++
++/// A read Map of texture `resource` (`super::mapped`): its buffer's
++/// address ([`texture_buffer`]), and the address to answer with: the
++/// buffer's, or for an exposure value target the copy its read gets
++/// (`super::exposure`).
++pub(super) fn read_map(resource: usize) -> Result<(usize, usize), &'static str> {
++    let data = texture_buffer(resource, Case::ReadMap)?;
++    if !super::exposure::tracked() {
++        return Ok((data, data));
++    }
++    let k = kept().by_resource.get(&resource).cloned();
++    match k.as_ref().and_then(|k| k.expo.as_ref().map(|e| (k, e))) {
++        Some((k, e)) => Ok((k.data, e.read(k.data))),
++        None => Ok((data, data)),
++    }
++}
+ // ----- An item's block -----
+ 
+ /// Whether texture `resource` is one the card writes, as an item's block
+diff --git a/crates/larp-gpu/src/copyback/exposure.rs b/crates/larp-gpu/src/copyback/exposure.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..0cdd04a8558711f27711998094d81702acc1d06b
+--- /dev/null
++++ b/crates/larp-gpu/src/copyback/exposure.rs
+@@ -0,0 +1,562 @@
++//! The exposure value targets' reads (`LARP_EXPOSURE_READ_SYNC`, off by
++//! default; `LARP_EXPOSURE_READ_LOG=1` counts them without changing them).
++//!
++//! The title's auto-exposure is a loop through the CPU: the card writes the
++//! scene's measured light into small float targets (1x1 and the like), and
++//! the title Maps one with a read lock a frame after recording its write,
++//! with no fence, alternating between two targets, so on the console it
++//! reads the previous write of the same target: a fixed delay. Here a read
++//! Map is answered with the texture's readback buffer (`super::buffers`),
++//! which holds whichever copy has run: the newest write's when the card has
++//! finished it, else an older one (the same target's, two frames older a
++//! step), zeros before the first. A loop whose delay changes from read to
++//! read overshoots: the picture dims and brightens in turn, most at night.
++//!
++//! With the switch, each such target ([`is_target`]) has [`RING`] slots in
++//! its buffer, one copy each, and the read gets a copy of the layer's
++//! choosing ([`choose`]) through a buffer of its own (`present`, the copy's
++//! bytes copied in at the Map):
++//! - `=1` (wait): the newest write's copy (the console's read); if it has
++//!   not run, its fence is waited for up to [`WAIT_MOST`] (said once if that
++//!   runs out), then the newest copy that has run, never an older one than
++//!   the last read got.
++//! - `=hold`: never waits; if the newest write's copy has not run, the last
++//!   read's value again, at most [`HOLD_MOST`] reads in a row (then the
++//!   newest copy that has run, not older than the last): a hold that never
++//!   ends would freeze the exposure while the card runs a frame behind.
++//!
++//! Either way (and with the log alone) a line every 5 s counts the reads by
++//! what they got.
++
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++use std::sync::{Mutex, OnceLock};
++use std::time::{Duration, Instant};
++
++/// Copies kept per target with the switch: a slot is read only while no
++/// later copy was recorded into it (`newest - n < RING`).
++pub(super) const RING: u64 = 8;
++/// The longest a read waits for its copy (`=1`).
++pub(super) const WAIT_MOST: Duration = Duration::from_millis(4);
++/// Reads in a row `=hold` gives the last value again.
++pub(super) const HOLD_MOST: u32 = 2;
++
++/// What the switch asks for.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum Mode {
++    /// Off: the buffer the copies land in, as before.
++    Off,
++    /// `=1`: the newest write's copy, waited for a short while.
++    Wait,
++    /// `=hold`: the newest write's copy if it has run, else the last value.
++    Hold,
++}
++
++/// `LARP_EXPOSURE_READ_SYNC`'s value: `1`, `on`, `true` or `wait`; `hold`;
++/// anything else off.
++fn parse(value: Option<&str>) -> Mode {
++    match value.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
++        Some("1" | "on" | "true" | "wait") => Mode::Wait,
++        Some("hold") => Mode::Hold,
++        _ => Mode::Off,
++    }
++}
++
++pub(super) fn mode() -> Mode {
++    static MODE: OnceLock<Mode> = OnceLock::new();
++    *MODE.get_or_init(|| {
++        let mode = parse(std::env::var("LARP_EXPOSURE_READ_SYNC").ok().as_deref());
++        match mode {
++            Mode::Off => {}
++            Mode::Wait => tracing::info!(
++                "exposure reads (LARP_EXPOSURE_READ_SYNC=1): a read of an exposure value target gets the copy of the \
++                 newest write, waited for up to {} ms",
++                WAIT_MOST.as_millis()
++            ),
++            Mode::Hold => tracing::info!(
++                "exposure reads (LARP_EXPOSURE_READ_SYNC=hold): a read of an exposure value target gets the copy of \
++                 the newest write if it has run, else the last value again (at most {HOLD_MOST} reads in a row)"
++            ),
++        }
++        mode
++    })
++}
++
++/// Whether the reads are counted: with the switch, or `LARP_EXPOSURE_READ_LOG=1`.
++fn log_on() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        let asked = std::env::var("LARP_EXPOSURE_READ_LOG")
++            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
++        if asked && mode() == Mode::Off {
++            tracing::info!("exposure reads (LARP_EXPOSURE_READ_LOG=1): counted, a line every 5 s; not changed");
++        }
++        asked || mode() != Mode::Off
++    })
++}
++
++/// Whether the exposure targets' copies are followed at all: with the
++/// switch or the log. Off, nothing of this module runs.
++pub(super) fn tracked() -> bool {
++    log_on()
++}
++
++/// Whether a texture read through a read Map is an exposure value target:
++/// a float colour format (or its typeless family) and at most 16 texels in
++/// one slice. The trail map's byte grids and the 1k block are neither.
++pub(super) fn is_target(format: i32, width: u64, height: u32, slices: u16) -> bool {
++    // DXGI: R32G32B32A32 typeless/float 1-2, R16G16B16A16 typeless/float
++    // 9-10, R32G32 15-16, R11G11B10 float 26, R16G16 33-34, R32 39/41, R16
++    // 53-54.
++    let float = matches!(format, 1 | 2 | 9 | 10 | 15 | 16 | 26 | 33 | 34 | 39 | 41 | 53 | 54);
++    float && slices <= 1 && width.saturating_mul(u64::from(height)) <= 16
++}
++
++// ----- The choice -----
++
++/// What a read gets ([`choose`]).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum Pick {
++    /// The copy of write `n` (1 the first).
++    Copy(u64),
++    /// Wait for write `n`'s copy, then choose again (`Ask::waited`).
++    Wait(u64),
++    /// The last read's value again.
++    Hold,
++    /// No copy has run (zeros).
++    Nothing,
++}
++
++/// What [`choose`] knows of a target.
++#[derive(Clone, Copy, Debug)]
++pub(crate) struct Ask {
++    pub(crate) mode: Mode,
++    /// The newest write whose copy was recorded behind a submission (0:
++    /// none).
++    pub(crate) newest: u64,
++    /// The write the last read got.
++    pub(crate) given: Option<u64>,
++    /// Reads in a row that held.
++    pub(crate) held: u32,
++    /// The wait for the newest write's copy is over.
++    pub(crate) waited: bool,
++}
++
++/// Which copy a read gets, given which have run (`landed(n)`; a write older
++/// than the slots are kept for counts as run). Off: the buffer the copies
++/// land in, in order, holds the newest that has run. With the switch, a
++/// slot is read only while no later copy has been recorded into it, and
++/// never one older than the last read got.
++pub(crate) fn choose(ask: Ask, landed: impl Fn(u64) -> bool) -> Pick {
++    let newest = ask.newest;
++    if newest == 0 {
++        return Pick::Nothing;
++    }
++    let window = if ask.mode == Mode::Off { RING + 1 } else { RING };
++    let newest_landed = (newest.saturating_sub(window - 1).max(1)..=newest).rev().find(|&n| landed(n));
++    let fallback = || match newest_landed {
++        Some(n) if ask.given.is_none_or(|g| n >= g) => Pick::Copy(n),
++        _ if ask.given.is_some() => Pick::Hold,
++        _ => Pick::Nothing,
++    };
++    match ask.mode {
++        Mode::Off => newest_landed.map_or(Pick::Nothing, Pick::Copy),
++        Mode::Wait if landed(newest) => Pick::Copy(newest),
++        Mode::Wait if !ask.waited => Pick::Wait(newest),
++        Mode::Wait => fallback(),
++        Mode::Hold if landed(newest) => Pick::Copy(newest),
++        Mode::Hold if ask.given.is_some() && ask.held < HOLD_MOST => Pick::Hold,
++        Mode::Hold => fallback(),
++    }
++}
++
++// ----- A target -----
++
++/// A copy recorded into a slot.
++#[derive(Clone, Copy, Default)]
++struct Slot {
++    /// Its write (0: none).
++    seq: u64,
++    /// The frame it was recorded in.
++    frame: u64,
++    /// The submission it was recorded behind, and the fence value (host
++    /// queue, value) signalled behind it once known.
++    submission: u64,
++    fence: Option<(usize, u64)>,
++    /// It has run.
++    landed: bool,
++}
++
++struct State {
++    newest: u64,
++    slots: [Slot; RING as usize],
++    given: Option<u64>,
++    held: u32,
++    /// What the read is answered with (the switch on): the chosen copy's
++    /// bytes.
++    present: Box<[u8]>,
++}
++
++impl State {
++    fn slot(&self, n: u64) -> Option<&Slot> {
++        let s = &self.slots[(n % RING) as usize];
++        (n != 0 && s.seq == n).then_some(s)
++    }
++
++    /// Whether write `n`'s copy has run: one older than the slots kept has.
++    fn landed(&self, n: u64) -> bool {
++        match self.slot(n) {
++            Some(s) => s.landed,
++            None => n != 0 && n <= self.newest,
++        }
++    }
++
++    fn ask(&self, mode: Mode, waited: bool) -> Ask {
++        Ask { mode, newest: self.newest, given: self.given, held: self.held, waited }
++    }
++
++    /// Notes the copies the card has finished (by their fences).
++    fn refresh(&mut self, host: Option<&crate::host::Host>) {
++        let Some(host) = host else { return };
++        for s in &mut self.slots {
++            if s.seq != 0
++                && !s.landed
++                && let Some((queue, value)) = s.fence
++                && host.card_reached(queue, value, Duration::ZERO)
++            {
++                s.landed = true;
++            }
++        }
++    }
++}
++
++/// An exposure value target's copies (`super::buffers::Kept`).
++pub(super) struct Expo {
++    /// The buffer holds [`RING`] slots `stride` bytes apart (the switch on),
++    /// each `len` bytes; else one, as for any other texture.
++    ring: bool,
++    stride: u64,
++    len: usize,
++    state: Mutex<State>,
++}
++
++impl Expo {
++    pub(super) fn new(ring: bool, stride: u64, len: usize) -> Expo {
++        Expo {
++            ring,
++            stride,
++            len,
++            state: Mutex::new(State {
++                newest: 0,
++                slots: [Slot::default(); RING as usize],
++                given: None,
++                held: 0,
++                present: vec![0u8; if ring { len } else { 0 }].into_boxed_slice(),
++            }),
++        }
++    }
++
++    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
++        self.state.lock().unwrap_or_else(|e| e.into_inner())
++    }
++
++    /// A copy of the texture is recorded behind submission `number`: its
++    /// write, and the offset of its slot in the buffer.
++    pub(super) fn recorded(&self, number: u64) -> (u64, u64) {
++        let mut st = self.lock();
++        st.newest += 1;
++        let seq = st.newest;
++        let at = (seq % RING) as usize;
++        st.slots[at] = Slot { seq, frame: crate::frame::current(), submission: number, fence: None, landed: false };
++        (seq, if self.ring { at as u64 * self.stride } else { 0 })
++    }
++
++    /// Submission `number` was sent with host queue `queue`'s fence value
++    /// `fence` signalled behind it.
++    pub(super) fn signalled(&self, number: u64, queue: usize, fence: u64) {
++        let mut st = self.lock();
++        for s in &mut st.slots {
++            if s.seq != 0 && s.submission == number && s.fence.is_none() {
++                s.fence = Some((queue, fence));
++            }
++        }
++    }
++
++    /// Write `seq`'s copy has run (its submission landed).
++    pub(super) fn ran(&self, seq: u64) {
++        let mut st = self.lock();
++        let at = (seq % RING) as usize;
++        if seq != 0 && st.slots[at].seq == seq {
++            st.slots[at].landed = true;
++        }
++    }
++
++    /// A read Map of the texture, whose buffer starts at `data`: the
++    /// address to answer with, counted.
++    pub(super) fn read(&self, data: usize) -> usize {
++        let mode = mode();
++        let host = crate::host::host();
++        let mut st = self.lock();
++        st.refresh(host);
++        let mut pick = choose(st.ask(mode, false), |n| st.landed(n));
++        if let Pick::Wait(n) = pick {
++            let fence = st.slot(n).and_then(|s| s.fence);
++            drop(st);
++            let started = Instant::now();
++            let reached = match (fence, host) {
++                (Some((queue, value)), Some(host)) => host.card_reached(queue, value, WAIT_MOST),
++                _ => {
++                    add(NO_FENCE, 1);
++                    false
++                }
++            };
++            add(WAITS, 1);
++            add(WAIT_US, started.elapsed().as_micros() as u64);
++            if !reached && fence.is_some() {
++                add(CAPPED, 1);
++                static ONCE: std::sync::Once = std::sync::Once::new();
++                ONCE.call_once(|| {
++                    tracing::warn!(
++                        ms = WAIT_MOST.as_millis() as u64,
++                        "exposure reads: the newest write's copy had not run after the wait; the newest copy that has \
++                         run is given (said once; the 5 s line counts them)"
++                    )
++                });
++            }
++            st = self.lock();
++            if reached && let Some(at) = st.slot(n).map(|s| (s.seq % RING) as usize) {
++                st.slots[at].landed = true;
++            }
++            st.refresh(host);
++            pick = choose(st.ask(mode, true), |n| st.landed(n));
++        }
++        let got = match pick {
++            Pick::Copy(n) => {
++                if self.ring {
++                    let from = data + (n % RING) as usize * self.stride as usize;
++                    // SAFETY: the buffer is mapped for its life and holds
++                    // RING slots of `len` bytes; slot `n`'s copy has run and
++                    // no later copy was recorded into it (`choose`), and
++                    // none can be while the lock is held.
++                    let bytes = unsafe { std::slice::from_raw_parts(from as *const u8, self.len) };
++                    st.present.copy_from_slice(bytes);
++                }
++                st.given = Some(n);
++                st.held = 0;
++                Some(n)
++            }
++            Pick::Hold => {
++                st.held += 1;
++                add(HELD, 1);
++                st.given
++            }
++            Pick::Wait(_) | Pick::Nothing => None,
++        };
++        count(&st, got);
++        let answer = if self.ring { st.present.as_ptr() as usize } else { data };
++        drop(st);
++        report();
++        answer
++    }
++}
++
++// ----- Counts and the line -----
++
++const READS: usize = 0;
++const MATCHING: usize = 1;
++const OLDER_1: usize = 2;
++const OLDER_2: usize = 3;
++const NEVER: usize = 4;
++const HELD: usize = 5;
++const WAITS: usize = 6;
++const WAIT_US: usize = 7;
++const CAPPED: usize = 8;
++const NO_FENCE: usize = 9;
++/// Reads while the title's submissions were still queued for the submit
++/// thread (`crate::submitahead`): the newest write may not be sent yet.
++const QUEUED: usize = 10;
++/// Frames from the recording of the copy given to the read: 0, 1, 2, 3, 4+.
++const FRAMES: usize = 11;
++const N: usize = FRAMES + 5;
++
++static EVER: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
++
++fn add(i: usize, n: u64) {
++    EVER[i].fetch_add(n, Relaxed);
++}
++
++/// Counts a read that got write `got`'s copy (`None`: zeros).
++fn count(st: &State, got: Option<u64>) {
++    add(READS, 1);
++    if crate::submitahead::busy() {
++        add(QUEUED, 1);
++    }
++    let Some(n) = got else {
++        add(NEVER, 1);
++        return;
++    };
++    add(
++        match st.newest.saturating_sub(n) {
++            0 => MATCHING,
++            1 => OLDER_1,
++            _ => OLDER_2,
++        },
++        1,
++    );
++    let frames = st.slot(n).map_or(4, |s| crate::frame::current().saturating_sub(s.frame).min(4));
++    add(FRAMES + frames as usize, 1);
++}
++
++/// Every 5 s, the line.
++fn report() {
++    static LAST: Mutex<Option<(Instant, [u64; N])>> = Mutex::new(None);
++    let now = Instant::now();
++    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
++    let ever: [u64; N] = std::array::from_fn(|i| EVER[i].load(Relaxed));
++    let Some((since, before)) = last.as_ref() else {
++        *last = Some((now, [0; N]));
++        return;
++    };
++    if now.duration_since(*since) < Duration::from_secs(5) {
++        return;
++    }
++    let d: [u64; N] = std::array::from_fn(|i| ever[i] - before[i]);
++    *last = Some((now, ever));
++    drop(last);
++    let mode = match mode() {
++        Mode::Off => "off",
++        Mode::Wait => "1 (wait)",
++        Mode::Hold => "hold",
++    };
++    tracing::info!(
++        "exposure reads (LARP_EXPOSURE_READ_SYNC={mode}), last 5 s: {} reads; got the newest write {}, 1 write older \
++         {}, 2+ older {}, never written (zeros) {}; held the last value {}; waits {} ({:.1} ms, ran out {}, no fence \
++         to wait on {}); frames since the copy given was recorded 0/1/2/3/4+: {}/{}/{}/{}/{}; while submissions were \
++         queued for the submit thread {}",
++        d[READS],
++        d[MATCHING],
++        d[OLDER_1],
++        d[OLDER_2],
++        d[NEVER],
++        d[HELD],
++        d[WAITS],
++        d[WAIT_US] as f64 / 1000.0,
++        d[CAPPED],
++        d[NO_FENCE],
++        d[FRAMES],
++        d[FRAMES + 1],
++        d[FRAMES + 2],
++        d[FRAMES + 3],
++        d[FRAMES + 4],
++        d[QUEUED],
++    );
++}
++
++#[cfg(test)]
++mod tests {
++    use super::{Ask, HOLD_MOST, Mode, Pick, RING, choose, is_target, parse};
++
++    fn ask(mode: Mode, newest: u64, given: Option<u64>) -> Ask {
++        Ask { mode, newest, given, held: 0, waited: false }
++    }
++
++    /// Writes up to `upto` have run, later ones not.
++    fn upto(upto: u64) -> impl Fn(u64) -> bool {
++        move |n| n <= upto
++    }
++
++    #[test]
++    fn the_switch_reads() {
++        assert_eq!(parse(None), Mode::Off);
++        assert_eq!(parse(Some("0")), Mode::Off);
++        assert_eq!(parse(Some("1")), Mode::Wait);
++        assert_eq!(parse(Some(" On ")), Mode::Wait);
++        assert_eq!(parse(Some("wait")), Mode::Wait);
++        assert_eq!(parse(Some("HOLD")), Mode::Hold);
++        assert_eq!(parse(Some("2")), Mode::Off);
++    }
++
++    #[test]
++    fn only_small_float_targets_are_exposure_targets() {
++        assert!(is_target(10, 1, 1, 1), "1x1 RGBA16F");
++        assert!(is_target(2, 1, 1, 1), "1x1 RGBA32F");
++        assert!(is_target(41, 4, 4, 1), "4x4 R32F");
++        assert!(!is_target(61, 1, 1, 1), "R8 (a byte grid)");
++        assert!(!is_target(28, 1, 1, 1), "RGBA8");
++        assert!(!is_target(10, 32, 32, 1), "a bigger float target");
++        assert!(!is_target(41, 1024, 1, 1), "a 1k row");
++        assert!(!is_target(10, 1, 1, 6), "slices");
++    }
++
++    #[test]
++    fn off_gets_the_newest_copy_that_ran() {
++        // The newest write's copy has run: the console's read.
++        assert_eq!(choose(ask(Mode::Off, 5, None), upto(5)), Pick::Copy(5));
++        // It has not: the one before, a write (two frames) older.
++        assert_eq!(choose(ask(Mode::Off, 5, None), upto(4)), Pick::Copy(4));
++        assert_eq!(choose(ask(Mode::Off, 5, None), upto(3)), Pick::Copy(3));
++        // None has run: zeros.
++        assert_eq!(choose(ask(Mode::Off, 3, None), upto(0)), Pick::Nothing);
++        assert_eq!(choose(ask(Mode::Off, 0, None), upto(0)), Pick::Nothing);
++        // Off never waits nor holds.
++        assert_eq!(choose(ask(Mode::Off, 5, Some(5)), upto(4)), Pick::Copy(4));
++    }
++
++    #[test]
++    fn wait_gets_the_newest_write_or_waits_for_it() {
++        assert_eq!(choose(ask(Mode::Wait, 5, Some(4)), upto(5)), Pick::Copy(5));
++        assert_eq!(choose(ask(Mode::Wait, 5, Some(4)), upto(4)), Pick::Wait(5));
++        assert_eq!(choose(ask(Mode::Wait, 0, None), upto(0)), Pick::Nothing);
++        // The wait ran out: the newest copy that has run.
++        let waited = Ask { waited: true, ..ask(Mode::Wait, 5, Some(3)) };
++        assert_eq!(choose(waited, upto(4)), Pick::Copy(4));
++        // It landed during the wait.
++        assert_eq!(choose(waited, upto(5)), Pick::Copy(5));
++        // Never older than the last read: the copies ran out of order.
++        let waited = Ask { waited: true, ..ask(Mode::Wait, 6, Some(5)) };
++        assert_eq!(choose(waited, |n| n <= 4), Pick::Hold);
++        // Nothing has run and nothing was given: zeros.
++        let waited = Ask { waited: true, ..ask(Mode::Wait, 2, None) };
++        assert_eq!(choose(waited, upto(0)), Pick::Nothing);
++    }
++
++    #[test]
++    fn a_late_completion_cannot_publish_a_reused_slot() {
++        let expo = super::Expo::new(true, 512, 4);
++        for n in 1..=RING + 1 {
++            assert_eq!(expo.recorded(n), (n, n % RING * 512));
++        }
++        expo.ran(1);
++        assert!(!expo.lock().landed(RING + 1));
++        expo.ran(RING + 1);
++        assert!(expo.lock().landed(RING + 1));
++    }
++
++    #[test]
++    fn a_slot_taken_by_a_later_copy_is_not_read() {
++        // Write 3's slot was taken by write 3 + RING.
++        let newest = 3 + RING;
++        let waited = Ask { waited: true, ..ask(Mode::Wait, newest, Some(3)) };
++        assert_eq!(choose(waited, |n| n == 3), Pick::Hold);
++        let waited = Ask { waited: true, ..ask(Mode::Wait, newest, None) };
++        assert_eq!(choose(waited, |n| n == 3), Pick::Nothing);
++        // The oldest slot still its own is read.
++        assert_eq!(choose(waited, |n| n == 4), Pick::Copy(4));
++    }
++
++    #[test]
++    fn hold_gives_the_last_value_while_the_newest_has_not_run() {
++        assert_eq!(choose(ask(Mode::Hold, 5, Some(4)), upto(5)), Pick::Copy(5));
++        assert_eq!(choose(ask(Mode::Hold, 5, Some(3)), upto(4)), Pick::Hold, "not write 4: no newer one out of turn");
++        assert_eq!(choose(ask(Mode::Hold, 5, Some(3)), upto(3)), Pick::Hold);
++        // Never waits.
++        assert!(!matches!(choose(ask(Mode::Hold, 5, Some(3)), upto(4)), Pick::Wait(_)));
++        // Nothing given yet: the newest that has run, or zeros.
++        assert_eq!(choose(ask(Mode::Hold, 5, None), upto(4)), Pick::Copy(4));
++        assert_eq!(choose(ask(Mode::Hold, 5, None), upto(0)), Pick::Nothing);
++        // After HOLD_MOST holds in a row: the newest that has run, never older.
++        let long = Ask { held: HOLD_MOST, ..ask(Mode::Hold, 7, Some(4)) };
++        assert_eq!(choose(long, upto(6)), Pick::Copy(6));
++        assert_eq!(choose(long, upto(4)), Pick::Copy(4));
++        assert_eq!(choose(long, upto(3)), Pick::Hold);
++    }
++}
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 90bce035998d58c7247e52092f6ead716b75b1b4..85de8b88c8c7c2d37d117fa4e482afeeab414980 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -13192,6 +13192,49 @@ impl Host {
+         );
+     }
+ 
++    /// Whether host queue `queue`'s fence has reached `value`, waited for at
++    /// most `most` (none: a look): `crate::copyback`'s exposure reads.
++    pub(crate) fn card_reached(&self, queue: usize, value: u64, most: std::time::Duration) -> bool {
++        thread_local! {
++            /// This thread's event for the waits.
++            // SAFETY: a plain event of our own, kept for the thread's life.
++            static EVENT: Option<HANDLE> = unsafe { CreateEventW(None, false, false, None) }.ok();
++        }
++        let fence = &self.fences[queue.min(1)];
++        // SAFETY: a plain query.
++        let reached = || {
++            let completed = unsafe { fence.GetCompletedValue() };
++            completed != u64::MAX && completed >= value
++        };
++        if reached() {
++            return true;
++        }
++        if most.is_zero() {
++            return false;
++        }
++        let until = std::time::Instant::now() + most;
++        EVENT.with(|event| {
++            let Some(event) = *event else { return false };
++            // SAFETY: our fence and this thread's event.
++            if unsafe { fence.SetEventOnCompletion(value, event) }.is_err() {
++                return false;
++            }
++            // (The event may have been set by an earlier wait's value: the
++            // fence is looked at again after each wake.)
++            loop {
++                if reached() {
++                    return true;
++                }
++                let left = until.saturating_duration_since(std::time::Instant::now());
++                if left.is_zero() {
++                    return false;
++                }
++                // SAFETY: this thread's event.
++                unsafe { WaitForSingleObject(event, left.as_millis().clamp(1, 1000) as u32) };
++            }
++        })
++    }
++
+     /// Signals host queue `queue`'s fence behind what was sent to it: the
+     /// value (`submitted` is the submission lock's).
+     fn signal(&self, submitted: &mut [u64; 2], queue: usize) -> windows::core::Result<u64> {
+@@ -14488,6 +14531,7 @@ impl Host {
+                 Ok(sent) => sent,
+                 Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
+             };
++            crate::copyback::signalled(this_submission, queue, fence);
+             let mut closed: Vec<Closed> = Vec::new();
+             let mut backs: Vec<(usize, usize)> = Vec::new();
+             let mut writes: Vec<(usize, crate::queue::Written, usize, u64)> = Vec::new();
