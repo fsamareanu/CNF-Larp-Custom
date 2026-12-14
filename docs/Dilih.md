@@ -1782,3 +1782,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Separate on-demand capture length from scheduled frames
 
 [Patch 386](../patches/DILIH/compat-main/386-capture-run.patch) adapts [DILIH's separate on-demand capture length from scheduled frames](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/capture.rs). Set LARP_CAPTURE_RUN in user.env to capture that many frames from the capture key. Zero or invalid values select one. When unset, a single number in LARP_CAPTURE_FRAMES still doubles as the run length. Scheduled frame lists are unchanged. No shader or pipeline cache change.
+
+### Keep a configurable number of changed readings per device
+
+[Patch 387](../patches/DILIH/compat-main/387-input-history.patch) adapts [DILIH's keep a configurable number of changed readings per device](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/modules/gameinput.rs). DILIH retains 32 readings by default. Set LARP_INPUT_HISTORY in user.env to 8–4096 to bound the history per device. A longer history lets the title query older presses across long frames. Invalid values retain 32. Checked both limits, invalid inputs and eviction. No shader or pipeline cache change.
