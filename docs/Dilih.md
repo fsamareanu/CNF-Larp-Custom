@@ -1458,3 +1458,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Reserve presentation buffers from the startup offer
 
 [Patch 305](../patches/DILIH/compat-main/305-generation-swap-buffers.patch) adapts [DILIH's reserve presentation buffers from the startup offer](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/dlssfg.rs). Use the DLSS or selected MVFG startup offer to size the host swap chain, retaining that count on resize. As in DILIH this can reserve extra buffers even with FG initially off. Keep LARP_SWAP_BUFFERS as a minimum, Wine UMA handling and the separate Streamline proxy count. No shader or pipeline cache change.
+
+### Rotate depth and motion-vector copies for frame generation
+
+[Patch 306](../patches/DILIH/compat-main/306-generation-input-rotation.patch) adapts [DILIH's rotate depth and motion-vector copies for frame generation](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/dlssfg.rs). Use four pairs in turn instead of immediately reusing one. The optional live LARP_FG_COPIES_FREE_ONLY=1 prefers unheld pairs up to six, then warns once and reuses in turn when all are held. This follows DILIH and Vodka 0.5.2 and is not a GPU fence guarantee. Keep in-flight references on resize. Use stack storage for the bounded selection scan. No shader or pipeline cache change.
