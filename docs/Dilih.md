@@ -1634,3 +1634,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Restore DILIH DualSense event and state diagnostics
 
 [Patch 349](../patches/DILIH/compat-main/349-dualsense-diagnostics.patch) adapts [DILIH's restore dilih dualsense event and state diagnostics](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/modules/gameinput/playstation.rs). Keep logging dormant until the controller settings enable it. Track trigger changes, motor levels, vehicle context and F8 markers with optional snapshot frame numbers. Clear the reported pulls on a disconnected wireless adapter. No shader or pipeline cache change.
+
+### Apply DILIH motor shares and quiet menu policy
+
+[Patch 350](../patches/DILIH/compat-main/350-dualsense-motors.patch) adapts [DILIH's apply dilih motor shares and quiet menu policy](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/modules/gameinput/playstation.rs). Reuse the LarpCity mousehook HUD checks and map state for the DILIH mouselook menu query. Scale held speeds once per report, saturate boosts, release feedback in menus and publish stick input for haptic shaping. No shader or pipeline cache change.
