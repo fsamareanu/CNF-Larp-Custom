@@ -1730,3 +1730,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Wire nine world controls into F10 and environment parsing
 
 [Patch 373](../patches/DILIH/compat-main/373-world-controls.patch) adapts [DILIH's wire nine world controls into f10 and environment parsing](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/settings.rs). Keep all settings unset in comparisons. LARP_WEATHER_SEASON, LARP_WEATHER_SET, LARP_WEATHER_HOLD, LARP_TIME_OF_DAY and LARP_DAY_LENGTH control weather and clock. LARP_FIELD_OF_VIEW and LARP_HIDE_CURSOR affect the viewport. LARP_CROWD_DENSITY and LARP_TRAFFIC_DENSITY accept 25% through 100%. Only a reduced startup density installs hooks. Include catalog entries and reject malformed times without slicing through UTF-8. No shader or pipeline cache change.
+
+### Group the world controls and expose weather release in F10
+
+[Patch 374](../patches/DILIH/compat-main/374-world-tab.patch) adapts [DILIH's group the world controls and expose weather release in f10](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/settings/menu.rs). Use the LarpCity tab renderer for the DILIH World page. Release weather gives the current cycle back to the title immediately. A fixed environment value is preserved for the next start. Include the layout regression and messages in each locale. No shader or pipeline cache change.
