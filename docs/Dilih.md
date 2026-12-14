@@ -1526,3 +1526,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Route Reflex markers and sleep through Skodar
 
 [Patch 322](../patches/DILIH/compat-main/322-skodar-reflex.patch) adapts [DILIH's route reflex markers and sleep through skodar](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/reflex.rs). When Skodar provides the Reflex backend, send it the requested mode and its own markers even in Off mode. Keep the host `LARP_REFLEX_SLEEP=0` switch independent of marker delivery. No change to the native NVAPI or original Streamline dispatch when Skodar is unavailable. Mocked dispatch tests exercised Off, On and Boost with and without sleep. No shader or pipeline cache change.
+
+### Skodar generator selection and limits
+
+[Patch 323](../patches/DILIH/compat-main/323-skodar-selection.patch) adapts [DILIH's skodar generator selection and limits](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/dlssfg.rs). Add Skodar as generator 5 with a three-buffer request when ready. Refresh its limit after proxy creation, keep card limits and distinguish missing runtimes from failed active generators. Preserve the original four settings numbers. Includes selection tests. No shader or pipeline cache change.
