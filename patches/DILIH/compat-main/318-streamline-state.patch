@@ -1,0 +1,80 @@
+diff --git a/crates/larp-gpu/src/slfg.rs b/crates/larp-gpu/src/slfg.rs
+index 26e2335f2562e6faed2c614563ffa47c85cb2c95..b4f6bc295f71300d4f276fd3ad640c79f2ed86bc 100644
+--- a/crates/larp-gpu/src/slfg.rs
++++ b/crates/larp-gpu/src/slfg.rs
+@@ -1028,6 +1028,35 @@ fn kept_limit(swapchain_buffers: u32) -> usize {
+     (swapchain_buffers as usize).saturating_add(2)
+ }
+ 
++/// Whether `slDLSSGSetOptions` took the options with `result`: 0, or with
++/// `resume` (`LARP_FG_RESUME`) the out-of-VRAM warning, which takes them
++/// too. Before, the warning left them not given, and they were given again
++/// at every present.
++fn options_taken(result: i32, resume: bool) -> bool {
++    result == 0 || (resume && result == crate::fgresume::OUT_OF_VRAM)
++}
++
++/// Only accept a warning if the API populated the state. Its maximum
++/// starts at zero, which would otherwise look like a silent generator.
++fn state_filled(result: i32, maximum: u32, resume: bool) -> bool {
++    result == abi::RESULT_OK || (result == abi::RESULT_WARN_OUT_OF_VRAM && maximum != 0 && resume)
++}
++
++#[test]
++fn memory_warning_does_not_publish_empty_state() {
++    let warning = abi::RESULT_WARN_OUT_OF_VRAM;
++    assert_eq!(warning, crate::fgresume::OUT_OF_VRAM);
++    for resume in [false, true] {
++        assert!(options_taken(0, resume));
++        assert!(state_filled(0, 0, resume));
++        assert_eq!(options_taken(warning, resume), resume);
++        assert_eq!(state_filled(warning, 1, resume), resume);
++        assert!(!state_filled(warning, 0, resume));
++        assert!(!options_taken(24, resume));
++        assert!(!state_filled(24, 1, resume));
++    }
++}
++
+ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size: [u32; 2]) {
+     let Some(set_options) = functions.dlssg_set_options else { return };
+     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
+@@ -1042,7 +1071,11 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
+         // SAFETY: a structure to fill, options informing the estimate.
+         let code = functions.dlssg_get_state.map_or(-1, |get| unsafe { get(&viewport, &mut s, &options) });
+         crate::mfg::try_unlock_loaded_providers();
+-        let native_most = if code == 0 { s.num_frames_to_generate_max.clamp(1, 5) } else { 1 };
++        let native_most = if state_filled(code, s.num_frames_to_generate_max, crate::fgresume::on()) {
++            s.num_frames_to_generate_max.clamp(1, 5)
++        } else {
++            1
++        };
+         state.native_most = native_most;
+         state.most = crate::dlssfg::dlss_limit(native_most);
+         tracing::info!(most = state.most, native_most, code, "Streamline: DLSS Frame Generation: most frames generated to each on this card");
+@@ -1074,7 +1107,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
+     let was_on = state.on;
+     let code = try_set(on, generated);
+     tracing::info!(on, times = if on { generated + 1 } else { 1 }, code, result = abi::result_name(code), "Streamline: DLSS Frame Generation switched");
+-    if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
++    if options_taken(code, crate::fgresume::on()) {
+         if on && !was_on {
+             crate::mfg::try_unlock_loaded_providers();
+         }
+@@ -1113,7 +1146,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
+                 result = abi::result_name(code),
+                 "Streamline: slDLSSGSetOptions stepped down generated frames"
+             );
+-            if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
++            if options_taken(code, crate::fgresume::on()) {
+                 state.on = true;
+                 state.generated = fallback;
+                 state.most = state.most.min(fallback);
+@@ -1163,7 +1196,7 @@ pub(crate) fn after_present() {
+     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
+     // SAFETY: a structure to fill, no options.
+     let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
+-    if code != 0 {
++    if !state_filled(code, state.num_frames_to_generate_max, crate::fgresume::on()) {
+         apply_after_present_state(&FG_PER, None);
+         return;
+     }
