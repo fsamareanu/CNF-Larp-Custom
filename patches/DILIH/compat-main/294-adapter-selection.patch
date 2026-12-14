@@ -1,0 +1,116 @@
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 17c43e026bff6d6d76a69b808218c23ec1863e0c..45712bab5a47b72ca928b410e851c2d687e8a047 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -5234,17 +5234,57 @@ fn the_card_line_names_the_card_its_driver_and_its_memory() {
+     );
+ }
+ 
+-/// Selects the first high-performance hardware D3D12 adapter that supports
++/// Whether the adapter named `name`, at index `index` of DXGI's list, is the
++/// one `asked` names (`LARP_D3D12_ADAPTER`): its index as a number, else a
++/// part of its name in any case.
++fn adapter_named(asked: &str, index: u32, name: &str) -> bool {
++    match asked.parse::<u32>() {
++        Ok(wanted) => wanted == index,
++        Err(_) => !asked.is_empty() && name.to_lowercase().contains(&asked.to_lowercase()),
++    }
++}
++
++#[cfg(test)]
++mod adapter_tests;
++
++/// Use DXGI enumeration indices here, independent of the preference ordering.
++fn requested_adapter(factory: &IDXGIFactory6) -> Option<IDXGIAdapter1> {
++    let asked = std::env::var("LARP_D3D12_ADAPTER").ok()?;
++    let asked = asked.trim();
++    if asked.is_empty() {
++        return None;
++    }
++    for index in 0.. {
++        // SAFETY: the factory and the returned adapter remain live for each query.
++        let Ok(adapter) = (unsafe { factory.EnumAdapters1(index) }) else { break };
++        // SAFETY: a query on the live adapter.
++        let Ok(desc) = (unsafe { adapter.GetDesc1() }) else { continue };
++        if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
++            continue;
++        }
++        let name = String::from_utf16_lossy(&desc.Description);
++        if adapter_named(asked, index, name.trim_end_matches('\0')) {
++            return Some(adapter);
++        }
++    }
++    tracing::warn!(asked, "LARP_D3D12_ADAPTER names no hardware adapter; using GPU preference");
++    None
++}
++
++/// Unless an adapter was requested, selects the first high-performance hardware D3D12 adapter that supports
+ /// enhanced barriers (`#852`), so hybrid-GPU laptops do not stall on an iGPU
+ /// that lacks `D3D12_OPTIONS12.EnhancedBarriersSupported`. Falls back to the
+ /// default adapter if `IDXGIFactory6` enumeration yields none.
+ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
+     let mut last_err: Option<windows::core::Error> = None;
+     if let Ok(factory) = unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) } {
++        let mut requested = requested_adapter(&factory);
++        let explicit = requested.is_some();
+         let mut idx = 0u32;
+-        while let Ok(adapter) = unsafe {
+-            factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(idx, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
+-        } {
++        while let Some(adapter) = requested.take().or_else(|| {
++            // SAFETY: a live factory and a valid GPU preference.
++            unsafe { factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(idx, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE) }.ok()
++        }) {
+             idx += 1;
+             let desc = unsafe { adapter.GetDesc1() }.ok();
+             if let Some(ref d) = desc
+@@ -5274,6 +5314,15 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
+                             // SAFETY: live D3D12 device.
+                             crate::mfg::set_device_adapter(unsafe { dev.GetAdapterLuid() });
+                         }
++                        if explicit {
++                            tracing::info!(
++                                adapter = %name,
++                                vendor = format_args!("{vendor:#06x}"),
++                                vram_mb,
++                                "host device: selected adapter by LARP_D3D12_ADAPTER"
++                            );
++                            return Ok(dev);
++                        }
+                         tracing::info!(
+                             adapter = %name,
+                             vendor = format_args!("{vendor:#06x}"),
+@@ -5291,6 +5340,7 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
+                             error = %e,
+                             "host device: skipping adapter without enhanced barriers"
+                         );
++                        if explicit { return Err(e); }
+                         last_err = Some(e);
+                     }
+                 },
+@@ -5302,6 +5352,7 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
+                         error = %e,
+                         "host device: skipping adapter (D3D12CreateDevice failed)"
+                     );
++                    if explicit { return Err(e); }
+                     last_err = Some(e);
+                 }
+             }
+diff --git a/crates/larp-gpu/src/host/adapter_tests.rs b/crates/larp-gpu/src/host/adapter_tests.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..382f78d6b976e52b33682d7b2a9faef3494df54a
+--- /dev/null
++++ b/crates/larp-gpu/src/host/adapter_tests.rs
+@@ -0,0 +1,12 @@
++#[test]
++fn an_asked_adapter_is_found_by_index_or_name() {
++    use super::adapter_named;
++    let discrete = "NVIDIA GeForce RTX 4060 Laptop GPU";
++    let igpu = "Intel(R) UHD Graphics";
++    assert!(adapter_named("1", 1, discrete));
++    assert!(!adapter_named("1", 0, igpu));
++    assert!(adapter_named("rtx", 1, discrete));
++    assert!(!adapter_named("rtx", 0, igpu));
++    assert!(adapter_named("intel", 0, igpu));
++    assert!(!adapter_named("", 0, igpu));
++}

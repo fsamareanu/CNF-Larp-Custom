@@ -1410,3 +1410,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Allow a process execution speed request under Windows
 
 [Patch 293](../patches/DILIH/compat-main/293-process-qos.patch) adapts [DILIH's allow a process execution speed request under windows](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/runtime.rs). Port the dsvk/bandaid process option from DILIH. `LARP_QOS=high` asks Windows to disable execution speed throttling for the current process. The log records the request only. Unset or other values preserve the existing timer behavior. No affinity or system-wide changes. No shader or pipeline cache change.
+
+### Select a hardware adapter by DXGI index or name
+
+[Patch 294](../patches/DILIH/compat-main/294-adapter-selection.patch) adapts [DILIH's select a hardware adapter by dxgi index or name](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/host.rs). Use `LARP_D3D12_ADAPTER` for a zero-based DXGI enumeration index or case-insensitive name substring. A matched adapter must pass device creation and enhanced-barrier checks. Missing or unmatched selections preserve [#852](https://github.com/larpcity/larp/issues/852) and its high-performance selection log. Keep vendor tracking and frame-generation adapter identity. Changing adapters selects that device’s own pipeline blobs. No shader or pipeline cache change.
