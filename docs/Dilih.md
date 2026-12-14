@@ -1622,3 +1622,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Controller vehicle context
 
 [Patch 346](../patches/DILIH/compat-main/346-vehicle-haptics-state.patch) adapts [DILIH's controller vehicle context](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-loader/src/vehicle_notch.rs). Publish the last vehicle class and observation time together for 300 ms and carry the live adaptive limiter switch (default on) from StrangerIX via DILIH. Keep the checked LarpCity #2304 call installation and #5682 throttle tests. No shader or pipeline cache change.
+
+### Vehicle-aware adaptive trigger shaping
+
+[Patch 347](../patches/DILIH/compat-main/347-trigger-shaping.patch) adapts [DILIH's vehicle-aware adaptive trigger shaping](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/modules/gameinput/ps5_trigger.rs). Carry StrangerIX resistance, vibration, comfort, class and brake shaping from DILIH. Retain decoded effects for live updates. LARP_DS_TRIGGER_STRENGTH accepts donor percentages (10 to 100) alongside host strong, medium, weak and off. Bare 0 still releases. Keep test and demo behavior and apply only one intensity scale. No shader or pipeline cache change.
