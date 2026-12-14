@@ -1,0 +1,262 @@
+diff --git a/crates/larp-shader/src/emit/bitcode/opt.rs b/crates/larp-shader/src/emit/bitcode/opt.rs
+index a01fb4390ce0f482632e501b7d62ee8c3e6e9a10..8d1f7b6132b44b8bf3211674cc62afc5a83dc5aa 100644
+--- a/crates/larp-shader/src/emit/bitcode/opt.rs
++++ b/crates/larp-shader/src/emit/bitcode/opt.rs
+@@ -154,8 +154,16 @@ pub const VODKA: u32 = WATERFALL
+ /// clamp (`UMin`) whose operand's bound is within it: that is `LARP_CLAMP_RANGE`
+ /// (held back: device removed at load). Off by default (`LARP_DXIL_EXACT=1`).
+ pub const EXACT: u32 = 1024;
++/// More of [`FOLD`]'s identities: `x - x` and `x ^ x` are 0, the constants
++/// of two adds, ands, ors, xors or logical shifts in a row are one, and
++/// `select(c, k, 0) != 0` (`k` not 0) is `c`. Off by default
++/// (`LARP_DXIL_OPT=1`; from NoneNameDev/SomeRandomGame f15bdec).
++/// Use bit 23 here because LarpCity reserves bit 9 for GUARDED.
++pub const FOLD_MORE: u32 = 1 << 23;
++/// The passes `LARP_DXIL_OPT=1` adds to the default.
++pub const DXIL_OPT: u32 = LICM | FOLD_MORE;
+ /// The passes over the module (including opt-in [`HOIST`], [`LICM`] and [`GUARDED`]).
+-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | HOIST | LICM | GUARDED | EXACT | VODKA;
++pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | HOIST | LICM | GUARDED | EXACT | FOLD_MORE | VODKA;
+ /// The base mask before the independent VODKA and D2 switches.
+ pub const DEFAULT: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | FIRST;
+ /// Every recognized pass bit, including opt-in [`HOIST`], [`LICM`] and [`GUARDED`].
+@@ -1760,6 +1768,86 @@ impl Module {
+         }
+     }
+ 
++    /// Extra folds are opt-in and only see what the base simplifier left.
++    fn simplify_more(&mut self, i: u32, changed: &mut bool) -> Option<V> {
++        let ty = self.insts[i as usize].ty;
++        match self.insts[i as usize].op {
++            Op::Bin(op, a, b) => {
++                let bits = self.int_bits(ty)?;
++                if matches!(op, Bin::Sub | Bin::Xor) && a == b && !self.is_undef(a) {
++                    return Some(self.k(ty, bits, 0));
++                }
++                let ka = self.int_k(a).map(|k| k.1);
++                let kb = self.int_k(b).map(|k| k.1);
++                self.gather_constants(i, op, a, b, ka, kb, bits, changed)
++            }
++            Op::Cmp(pred::NE, V::Inst(z), b) if self.int_k(b).is_some_and(|k| k.1 == 0) => {
++                if let Op::Select(c, t, f) = self.insts[z as usize].op
++                    && self.type_of(c) == ty
++                    && self.int_k(t).is_some_and(|k| k.1 != 0)
++                    && self.int_k(f).is_some_and(|k| k.1 == 0)
++                {
++                    return Some(c);
++                }
++                None
++            }
++            _ => None,
++        }
++    }
++
++    /// [`FOLD_MORE`]: `(x op k1) op k2` made `x op (k1 op k2)` in place for
++    /// a wrapping add, and, or, xor (either side constant), and two logical
++    /// shifts of the same way one shift (0 for the width or more). Returns a
++    /// value for `i` only where the shifts leave none of `x`.
++    #[allow(clippy::too_many_arguments)]
++    fn gather_constants(
++        &mut self,
++        i: u32,
++        op: Bin,
++        a: V,
++        b: V,
++        ka: Option<u64>,
++        kb: Option<u64>,
++        bits: u32,
++        changed: &mut bool,
++    ) -> Option<V> {
++        let ty = self.insts[i as usize].ty;
++        let all = mask(bits);
++        let (var, k2) = match (ka, kb) {
++            (None, Some(k2)) => (a, k2),
++            (Some(k2), None) if !matches!(op, Bin::Shl | Bin::LShr) => (b, k2),
++            _ => return None,
++        };
++        let V::Inst(j) = var else { return None };
++        let Op::Bin(inner, x, y) = self.insts[j as usize].op else { return None };
++        if inner != op || self.int_bits(self.insts[j as usize].ty) != Some(bits) {
++            return None;
++        }
++        let (base, k1) = match (self.int_k(x), self.int_k(y)) {
++            (None, Some((_, k1))) => (x, k1),
++            (Some((_, k1)), None) if !matches!(op, Bin::Shl | Bin::LShr) => (y, k1),
++            _ => return None,
++        };
++        let k = match op {
++            Bin::Add => k1.wrapping_add(k2) & all,
++            Bin::And => k1 & k2,
++            Bin::Or => k1 | k2,
++            Bin::Xor => k1 ^ k2,
++            Bin::Shl | Bin::LShr => {
++                let total = k1.saturating_add(k2);
++                if total >= u64::from(bits) {
++                    return Some(self.k(ty, bits, 0));
++                }
++                total
++            }
++            _ => return None,
++        };
++        let k = self.k(ty, bits, k);
++        self.insts[i as usize].op = Op::Bin(op, base, k);
++        *changed = true;
++        None
++    }
++
+     /// [`EXACT`]'s folds of instruction `i`, as [`Self::simplify`]: the value it is known
+     /// to have, or simpler operands for it (`changed`).
+     fn simplify_exact(&mut self, i: u32, changed: &mut bool) -> Option<V> {
+@@ -4168,6 +4256,8 @@ impl Module {
+                 }
+                 if passes & FOLD != 0
+                     && let Some(v) = self.simplify(i, &mut changed).or_else(|| {
++                        if passes & FOLD_MORE != 0 { self.simplify_more(i, &mut changed) } else { None }
++                    }).or_else(|| {
+                         if passes & EXACT != 0 { self.simplify_exact(i, &mut changed) } else { None }
+                     })
+                 {
+@@ -6206,7 +6296,7 @@ mod tests {
+     /// go one way) writes the module a tree made anew for every round writes.
+     #[test]
+     fn a_tree_kept_across_rounds_writes_what_a_fresh_tree_writes() {
+-        compare_tree_reuse(ALL & !(EXACT | VODKA));
++        compare_tree_reuse(ALL & !(EXACT | FOLD_MORE | VODKA));
+         compare_tree_reuse(ALL);
+     }
+ 
+@@ -10255,7 +10345,7 @@ mod tests {
+         assert_eq!((DEAD | FOLD | REUSE | FACTS | LOADS | FIRST | FIXED) & HOIST, 0);
+         assert_eq!(MODULE & HOIST, HOIST);
+         assert_eq!(DEFAULT, 127);
+-        assert_eq!(ALL & !(EXACT | VODKA), 1023);
++        assert_eq!(ALL & !(EXACT | FOLD_MORE | VODKA), 1023);
+         assert_eq!(crate::emit::parse_shader_opt(None), DEFAULT);
+         assert_eq!(crate::emit::parse_shader_opt(Some("invalid")), DEFAULT);
+         assert_eq!(crate::emit::parse_shader_opt(Some("127")), DEFAULT);
+@@ -11468,14 +11558,14 @@ mod tests {
+     fn guarded_demand_opt_in_default_mask_is_127() {
+         assert_eq!(GUARDED, 512);
+         assert_eq!(DEFAULT, 127);
+-        assert_eq!(MODULE & !(EXACT | VODKA), 991);
+-        assert_eq!(ALL & !(EXACT | VODKA), 1023);
++        assert_eq!(MODULE & !(EXACT | FOLD_MORE | VODKA), 991);
++        assert_eq!(ALL & !(EXACT | FOLD_MORE | VODKA), 1023);
+         assert_eq!(crate::emit::parse_shader_opt(None), DEFAULT);
+         assert_eq!(crate::emit::parse_shader_opt(Some("invalid")), DEFAULT);
+         assert_eq!(crate::emit::parse_shader_opt(Some("127")) & GUARDED, 0);
+         assert_eq!(crate::emit::parse_shader_opt(Some("512")), GUARDED);
+         assert_eq!(crate::emit::parse_shader_opt(Some("639")), DEFAULT | GUARDED);
+-        assert_eq!(crate::emit::parse_shader_opt(Some("1023")), ALL & !(EXACT | VODKA));
++        assert_eq!(crate::emit::parse_shader_opt(Some("1023")), ALL & !(EXACT | FOLD_MORE | VODKA));
+     }
+ 
+     #[test]
+@@ -11624,14 +11714,14 @@ mod tests {
+     #[test]
+     fn licm_bit_off_leaves_loops_as_main_does() {
+         assert_eq!(LICM, 256);
+-        assert_eq!(MODULE & !(EXACT | VODKA), 991);
++        assert_eq!(MODULE & !(EXACT | FOLD_MORE | VODKA), 991);
+         assert_eq!(DEFAULT, 127);
+-        assert_eq!(ALL & !(EXACT | VODKA), 1023);
+-        assert_eq!(ALL & !(HOIST | LICM | GUARDED | EXACT | VODKA), 127);
++        assert_eq!(ALL & !(EXACT | FOLD_MORE | VODKA), 1023);
++        assert_eq!(ALL & !(HOIST | LICM | GUARDED | EXACT | FOLD_MORE | VODKA), 127);
+         assert_eq!(crate::emit::parse_shader_opt(Some("127")) & LICM, 0);
+         assert_eq!(crate::emit::parse_shader_opt(Some("256")), LICM);
+         assert_eq!(crate::emit::parse_shader_opt(Some("383")), DEFAULT | LICM);
+-        assert_eq!(crate::emit::parse_shader_opt(Some("1023")), ALL & !(EXACT | VODKA));
++        assert_eq!(crate::emit::parse_shader_opt(Some("1023")), ALL & !(EXACT | FOLD_MORE | VODKA));
+         assert_eq!(crate::emit::parse_shader_opt(None), DEFAULT);
+         assert_eq!(crate::emit::parse_shader_opt(Some("invalid")), DEFAULT);
+ 
+@@ -12898,3 +12988,60 @@ mod exact_tests {
+         }
+     }
+ }
++
++#[cfg(test)]
++mod extra_fold_tests {
++    use super::*;
++
++    /// A module with a source and a sink of an i32 (`dx.op.src` without
++    /// effects, `dx.op.sink` with), for [`LICM`] and [`FOLD_MORE`].
++    fn src_sink() -> (Module, Ty, Ty, V, V) {
++        let mut m = Module::default();
++        let i32t = m.int(32);
++        let void = m.void();
++        let sink_ty = m.func_ty(void, vec![i32t]);
++        let src_ty = m.func_ty(i32t, vec![]);
++        let sink = m.function("dx.op.sink", sink_ty, None, false);
++        let src = m.function("dx.op.src", src_ty, Some(Attr::ReadNone), false);
++        (m, i32t, void, src, sink)
++    }
++
++    fn id(v: V) -> u32 {
++        let V::Inst(i) = v else { panic!("{v:?}") };
++        i
++    }
++
++    #[test]
++    fn extra_fold_bits_do_not_enable_guarded_demand() {
++        assert_eq!(DXIL_OPT & (DEFAULT | GUARDED | EXACT | VODKA), 0);
++        assert_eq!(crate::emit::parse_shader_opt(Some("512")), GUARDED);
++        assert_eq!(crate::emit::parse_shader_opt(Some("0x800000")), FOLD_MORE);
++    }
++
++    #[test]
++    fn fold_more_gathers_constants_and_drops_a_select_tested_again() {
++        let (mut m, i32t, _, src, sink) = src_sink();
++        let V::Func(src) = src else { unreachable!() };
++        let b = m.new_block();
++        let x = m.push(b, i32t, Op::Call(src, vec![]));
++        let (c0, c1, c4, c8, c20) = (m.i32(0), m.i32(1), m.i32(4), m.i32(8), m.i32(20));
++        let a1 = m.bin(b, Bin::Add, x, c4);
++        let a2 = m.bin(b, Bin::Add, a1, c8);
++        let s1 = m.bin(b, Bin::Shl, x, c20);
++        let s2 = m.bin(b, Bin::Shl, s1, c20);
++        let xz = m.bin(b, Bin::Xor, x, x);
++        let cmp0 = m.cmp(b, pred::NE, x, c0);
++        let sel = m.select(b, cmp0, c1, c0);
++        let cmp1 = m.cmp(b, pred::NE, sel, c0);
++        let out = m.select(b, cmp1, a2, xz);
++        let out = m.bin(b, Bin::Or, out, s2);
++        m.call(b, sink, vec![out]);
++        m.terminate(b, Term::Ret);
++        m.optimise(DEFAULT | FOLD_MORE);
++        for v in [a1, xz, sel, cmp1, s1, s2] {
++            assert!(!m.blocks[b].body.contains(&id(v)), "{v:?} left");
++        }
++        let Op::Bin(Bin::Add, base, k) = m.insts[id(a2) as usize].op else { panic!() };
++        assert_eq!((base, m.int_k(k).map(|k| k.1)), (x, Some(12)));
++    }
++}
+diff --git a/crates/larp-shader/src/emit/mod.rs b/crates/larp-shader/src/emit/mod.rs
+index 56e7daeaca803d2c4dac7d6558900597dc601eda..3c946e6cf5ec4739c78cc862c20cc9888d7fdf6e 100644
+--- a/crates/larp-shader/src/emit/mod.rs
++++ b/crates/larp-shader/src/emit/mod.rs
+@@ -471,6 +471,11 @@ pub fn shader_opt() -> u32 {
+     *PASSES.get_or_init(|| {
+         let base = parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref());
+         let asked = selected_passes(base, std::env::var("LARP_VODKA_PASSES").ok().as_deref());
++        let asked = if std::env::var("LARP_DXIL_OPT").is_ok_and(|v| v.trim() == "1") {
++            asked | bitcode::opt::DXIL_OPT
++        } else {
++            asked
++        };
+         if dxil_exact_on() { asked | bitcode::opt::EXACT } else { asked }
+     })
+ }
+diff --git a/crates/larp-shader/src/lib.rs b/crates/larp-shader/src/lib.rs
+index 8734676b56faf8e65038e88fa0fb8a35167dab3c..7a70e05bf98eb4cd46aac6b250c0187cdb70b82d 100644
+--- a/crates/larp-shader/src/lib.rs
++++ b/crates/larp-shader/src/lib.rs
+@@ -190,6 +190,7 @@ pub const SWITCHES: &[&str] = &[
+     "LARP_CVT_SATURATE",
+     "LARP_DEFER_DISCARDS",
+     "LARP_DXIL_EXACT",
++    "LARP_DXIL_OPT",
+     "LARP_EXCHANGE_OPT",
+     "LARP_F16_HOST_ROUND",
+     "LARP_F16_NATIVE",

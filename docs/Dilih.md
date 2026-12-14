@@ -1137,3 +1137,31 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Opt-in exact DXIL folds
 
 [Patch 226](../patches/DILIH/compat-main/226-dxil-exact-folds.patch) adapts [DILIH's opt-in exact dxil folds](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-shader/src/emit/bitcode/opt.rs). Adapt uwutaube’s [#272](https://github.com/larpcity/larp/pull/272) as carried by DILIH. LARP_DXIL_EXACT=1 adds bit 1024 for integer and bit packing identities after the base FOLD pass. Off by default. Keep the donor exclusion of clamp elimination following a device removal at load. Reuse the range proof from the Vodka series and carry the donor arithmetic and determinism tests. Translator source changes invalidate shader translations and may require a warm-manifest rebuild.
+
+### Exact instruction selection for integer operations
+
+[Patch 227](../patches/DILIH/compat-main/227-dxil-exact-integers.patch) adapts [DILIH's exact instruction selection for integer operations](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-shader/src/emit/lower/valu.rs). Complete the integer lowering paths of DILIH’s [#272](https://github.com/larpcity/larp/pull/272) port. With LARP_DXIL_EXACT=1 use DXIL integer min and max for signed and unsigned 16-bit, packed and 32-bit operations and mask unsigned 24-bit products. Keep signed 24-bit shifts and the original compare and select paths when disabled. Translator source changes invalidate shader translations and may require a warm-manifest rebuild.
+
+### Exact half-precision conversions
+
+[Patch 228](../patches/DILIH/compat-main/228-dxil-exact-halves.patch) adapts [DILIH's exact half-precision conversions](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-shader/src/emit/lower.rs). Carry GIMZZY’s half conversion selection via DILIH and [#272](https://github.com/larpcity/larp/pull/272). Reuse the existing rounding mode and short converter. Skip rounding only for already representable results without a scale modifier. Keep the host rounding and fast FP switches independent. With LARP_DXIL_EXACT=1 omit redundant masks on packed floating point results. Translator source changes invalidate shader translations and may require a warm-manifest rebuild.
+
+### Optional legacy multiply policies
+
+[Patch 229](../patches/DILIH/compat-main/229-legacy-products.patch) adapts [DILIH's optional legacy multiply policies](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-shader/src/emit/levers.rs). Carry DILIH’s optional legacy product forms and zero-case tests. LARP_LEGACY_MUL=fast clears NaN products. LARP_LEGACY_NEUTRAL=1 reduces zero checks and LARP_LEGACY_FINITE=1 assumes finite reads and intermediate values. All three default off. The finite assumption can cause visible speckling. Preserve LarpCity’s ordinary proof-based path and the existing fast FP exclusions. Translator source changes invalidate shader translations and may require a warm-manifest rebuild.
+
+### Diagnostic reciprocal correction switch
+
+[Patch 230](../patches/DILIH/compat-main/230-rounded-reciprocal.patch) adapts [DILIH's diagnostic reciprocal correction switch](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-shader/src/emit/lower/rcp.rs). LarpCity already merged [#3251](https://github.com/larpcity/larp/pull/3251). Retain its exponent cutoff of 251 and single arithmetic step before rounding. LARP_RCP_ROUNDED=0 bypasses the correction for comparison and may restore tiled reflection artifacts. Defaults on. The integer divide estimate stays untouched. Translator source changes invalidate shader translations and may require a warm-manifest rebuild.
+
+### Ray start bias and diagnostic clamp control
+
+[Patch 231](../patches/DILIH/compat-main/231-ray-bounds.patch) adapts [DILIH's ray start bias and diagnostic clamp control](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-shader/src/emit/lower/tminbias.rs). Keep the default [#3586](https://github.com/larpcity/larp/pull/3586) guard. LARP_RT_TMIN_CLAMP=0 is diagnostic only and can allow invalid negative ray starts. LARP_RT_TMIN_BIAS is off unless set to 1 (relative 1e-6 and 0.002 metres) or relative[,metres]. Apply it to both query forms after validation. Compare the endpoint encodings to preserve subnormal bounds. Includes DILIH parser and distance tests with additional subnormal cases. Translator source changes invalidate shader translations and may require a warm-manifest rebuild.
+
+### Additional DXIL arithmetic simplification
+
+[Patch 232](../patches/DILIH/compat-main/232-extra-dxil-folds.patch) adapts [DILIH's additional dxil arithmetic simplification](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-shader/src/emit/bitcode/opt.rs). Port DILIH’s extra identities from [SomeRandomGame](https://github.com/NoneNameDev/SomeRandomGame/commit/f15bdec). LARP_DXIL_OPT=1 combines those folds with LarpCity’s existing loop invariant code motion. Defaults off. Preserve LARP_SHADER_OPT bit 512 for guarded demand and use 0x800000 for the additional folds. Test both bit assignments and the donor constant gathering example. Translator source changes invalidate shader translations and may require a warm-manifest rebuild.
+
+### Shader feature flags after optimization
+
+[Patch 233](../patches/DILIH/compat-main/233-shader-usage-flags.patch) adapts [DILIH's shader feature flags after optimization](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-shader/src/emit/shader.rs). Set the wave operation declaration whenever the cooperative scan introduces wave instructions. This is required independently of LARP_SHADER_FLAGS_EXACT=1, which also removes unused rasterizer ordering declarations and adds missing wave flags for other passes. Port the optional flag checks from LarpCeption f23fa82 via DILIH and distinguish ordered views from coherent views in a regression test. Translator source changes invalidate shader translations and may require a warm-manifest rebuild.
