@@ -1550,3 +1550,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Frame generation motion diagnostics
 
 [Patch 328](../patches/DILIH/compat-main/328-generation-motion-flags.patch) adapts [DILIH's frame generation motion diagnostics](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/dlssfg.rs). Optional GIMZZY motion flags via DILIH for NGX and the host Streamline backend. LARP_SLFG_CAMERA, LARP_SLFG_DILATED and LARP_SLFG_JITTERED accept 0 or 1 at startup. Leave unset to retain normal camera, dilation and per-frame jitter flags. Skodar has separate constants. No shader or pipeline cache change.
+
+### Optional periodic frame reset
+
+[Patch 329](../patches/DILIH/compat-main/329-periodic-frame-reset.patch) adapts [DILIH's optional periodic frame reset](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/periodic_reset.rs). LARP_FRAME_RESET_MINUTES=1..600 requests the normal frame reset on a timer for diagnosing blocky shadows. Any reset restarts the interval. Disabled by default because rebuilding render targets can itself hitch. Retains scale and upscaler change requests. No shader or pipeline cache change.
