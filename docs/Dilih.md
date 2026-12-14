@@ -1538,3 +1538,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Skodar startup selection in settings and F10
 
 [Patch 325](../patches/DILIH/compat-main/325-skodar-settings.patch) adapts [DILIH's skodar startup selection in settings and f10](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/settings.rs). Select Skodar before startup with frame_generator = skodar or LARP_FRAME_GENERATOR=skodar in user.env. Accept 5 and the older streamline spelling only for this selector. Keep LARP_FG_BACKEND=streamline distinct. Includes settings regressions and localized startup guidance. No shader or pipeline cache change.
+
+### Optional Reflex sleep suppression during generation
+
+[Patch 326](../patches/DILIH/compat-main/326-reflex-fg-sleep.patch) adapts [DILIH's optional reflex sleep suppression during generation](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/reflex.rs). LARP_REFLEX_FG_NOSLEEP=1 skips sleep only while generated_each is positive. Keep the Reflex mode and markers, honor LARP_REFLEX_SLEEP=0 unconditionally and leave both settings implicit by default. The tradeoff can be an additional frame of input latency. From nerr-kodachrome patch 7 via DILIH. No shader or pipeline cache change.
