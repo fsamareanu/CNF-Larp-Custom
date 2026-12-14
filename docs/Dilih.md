@@ -1638,3 +1638,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Apply DILIH motor shares and quiet menu policy
 
 [Patch 350](../patches/DILIH/compat-main/350-dualsense-motors.patch) adapts [DILIH's apply dilih motor shares and quiet menu policy](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/modules/gameinput/playstation.rs). Reuse the LarpCity mousehook HUD checks and map state for the DILIH mouselook menu query. Scale held speeds once per report, saturate boosts, release feedback in menus and publish stick input for haptic shaping. No shader or pipeline cache change.
+
+### Shape DILIH actuator feedback outside the mixer lock
+
+[Patch 351](../patches/DILIH/compat-main/351-haptic-shaping.patch) adapts [DILIH's shape dilih actuator feedback outside the mixer lock](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/modules/gameinput/haptics.rs). Apply DILIH quiet-sound lift, plane turbulence, hit softening and menu fade after draining the ring. Keep the existing bounded live gain range and soften both actuator peaks. Extra effects default off. No shader or pipeline cache change.
