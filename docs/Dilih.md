@@ -1570,3 +1570,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### World-aware frame and cache summaries
 
 [Patch 333](../patches/DILIH/compat-main/333-heartbeat.patch) adapts [DILIH's world-aware frame and cache summaries](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/heartbeat.rs). Report the first minute in the world separately, then five-minute windows of base frames with the slowest hundredth, gaps over 50 ms, memory and a startup settings fingerprint. Count translation failures from both shader cache entry points. These summaries supplement the recorder and do not change the benchmark window. No shader or pipeline cache change.
+
+### Optional bounded instance lookup
+
+[Patch 334](../patches/DILIH/compat-main/334-view-finish-guard.patch) adapts [DILIH's optional bounded instance lookup](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/apps/larp/src/heap_events/view_guard.rs). Port the cnf-extras view guard via DILIH. LARP_VIEW_FINISH_GUARD=report records apparent misses and still runs the original fill. Value 1 skips a twice-missing instance for one view and frame, which can affect visibility. Disabled by default and restricted to the verified image and matching entry. Includes a synthetic lookup regression. No shader or pipeline cache change.
