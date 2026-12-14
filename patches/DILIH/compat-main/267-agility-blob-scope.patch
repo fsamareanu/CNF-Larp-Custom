@@ -1,0 +1,108 @@
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 6ea9671abc04ad03e3ecb200e7d4afd494860f50..b6c93741bd720f5601426931bb2ee8562c23d7d2 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -4599,7 +4599,7 @@ pub(crate) fn is_uma_if_ready() -> bool {
+ }
+ 
+ /// Native driver blob compatibility for the adapter selected by D3D12.
+-pub(crate) fn windows_pipeline_identity(adapter: &IDXGIAdapter3, pix: bool) -> Option<WindowsIdentity> {
++pub(crate) fn windows_pipeline_identity(device: &ID3D12Device, adapter: &IDXGIAdapter3, pix: bool) -> Option<WindowsIdentity> {
+     // SAFETY: the live adapter fills a descriptor with value fields.
+     let desc = unsafe { adapter.GetDesc1() }.ok()?;
+     // The LUID addresses this adapter in the current boot. Windows returns a
+@@ -4628,7 +4628,9 @@ pub(crate) fn windows_pipeline_identity(adapter: &IDXGIAdapter3, pix: bool) -> O
+     let driver = unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }
+         .inspect_err(|error| tracing::debug!(%error, "host adapter: no driver package version"))
+         .ok()? as u64;
+-    adapter_identity(&desc, &identity_name, driver, pix)
++    // SAFETY: read the configuration of the device that will consume these blobs.
++    let sdk = device.cast::<ID3D12DeviceConfiguration>().map_or(0, |c| unsafe { c.GetDesc().SDKVersion });
++    adapter_identity(&desc, &identity_name, driver, pix).map(|identity| WindowsIdentity { sdk, ..identity })
+ }
+ 
+ // A display-less adapter still has a stable DXGI description. Prefix it so
+@@ -4670,7 +4672,7 @@ fn adapter_identity(desc: &DXGI_ADAPTER_DESC1, name: &[u16], driver: u64, pix: b
+         let unit = u8::try_from(unit).map_or(unit, |ascii| u16::from(ascii.to_ascii_lowercase()));
+         hash.update(&unit.to_le_bytes());
+     }
+-    Some(WindowsIdentity { adapter: *hash.finalize().as_bytes(), driver, pix })
++    Some(WindowsIdentity { adapter: *hash.finalize().as_bytes(), driver, pix, sdk: 0 })
+ }
+ 
+ #[cfg(test)]
+@@ -5005,7 +5007,7 @@ fn create() -> windows::core::Result<Host> {
+             );
+         }
+         if native {
+-            set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
++            set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(&device, adapter, pix)));
+         }
+         let (uma, cache_coherent_uma, uma_source) = {
+             let mut arch1 = D3D12_FEATURE_DATA_ARCHITECTURE1::default();
+diff --git a/crates/larp-gpu/src/pipeline/blobs.rs b/crates/larp-gpu/src/pipeline/blobs.rs
+index 4163ac5eb83ed4d2e49e49a6d888c4ba85038d26..c1eb0af9c60e05809101b7fa9993010c5c5baa14 100644
+--- a/crates/larp-gpu/src/pipeline/blobs.rs
++++ b/crates/larp-gpu/src/pipeline/blobs.rs
+@@ -87,6 +87,13 @@ pub(crate) struct WindowsIdentity {
+     pub(crate) adapter: [u8; 32],
+     pub(crate) driver: u64,
+     pub(crate) pix: bool,
++    /// The D3D12 runtime's SDK version (`ID3D12DeviceConfiguration`): a
++    /// blob made under one runtime is refused by another with
++    /// D3D12_ERROR_DRIVER_VERSION_MISMATCH (measured: Agility 620 and the
++    /// SM 6.10 preview 722 of `LARP_RT_POSITION_FETCH=1` refuse each
++    /// other's), so runs with and without that switch replaced each
++    /// other's entries in one folder and compiled anew at every switch.
++    pub(crate) sdk: u32,
+ }
+ 
+ static WINDOWS_IDENTITY: OnceLock<Option<WindowsIdentity>> = OnceLock::new();
+@@ -186,7 +193,9 @@ impl Store {
+             Scope::NativeWindows(Some(identity)) => {
+                 let adapter = blake3::Hash::from_bytes(identity.adapter);
+                 let mode = if identity.pix { "pix" } else { "plain" };
+-                Some(root.join(format!("blobs-windows-v1-{adapter}-{:016x}-{mode}", identity.driver)))
++                // Keep existing native Agility 620 installations warm.
++                let sdk = if identity.sdk == 620 { String::new() } else { format!("-sdk{}", identity.sdk) };
++                Some(root.join(format!("blobs-windows-v1-{adapter}-{:016x}-{mode}{sdk}", identity.driver)))
+             }
+             Scope::NativeWindows(None) => None,
+             Scope::Wine { pix: true, .. } => Some(root.join("blobs-pix")),
+diff --git a/crates/larp-gpu/src/pipeline/blobs/hardware_test.rs b/crates/larp-gpu/src/pipeline/blobs/hardware_test.rs
+index ec7042aa09ecc5d67fcafebac788d7fd6ceba448..dc6656b7cbb749d52aa9e075bd0f19c340dd65d2 100644
+--- a/crates/larp-gpu/src/pipeline/blobs/hardware_test.rs
++++ b/crates/larp-gpu/src/pipeline/blobs/hardware_test.rs
+@@ -315,7 +315,7 @@ fn native_windows_compute_blob_dispatch() {
+     );
+     let description = String::from_utf16_lossy(&desc.Description);
+     eprintln!("D3D12 adapter: {}", description.trim_end_matches('\0'));
+-    let identity = host::windows_pipeline_identity(&adapter, false)
++    let identity = host::windows_pipeline_identity(&device, &adapter, false)
+         .expect("hardware adapter and driver identity");
+     eprintln!("D3D12 driver version: {:016x}", identity.driver);
+     let stamp = SystemTime::now()
+diff --git a/crates/larp-gpu/src/pipeline/blobs/tests.rs b/crates/larp-gpu/src/pipeline/blobs/tests.rs
+index f53f658e4748143a1b720a3bdc69475d5d375da0..e07d413e68b17ca5e6c65f9a1e2b4b6a0a5c2852 100644
+--- a/crates/larp-gpu/src/pipeline/blobs/tests.rs
++++ b/crates/larp-gpu/src/pipeline/blobs/tests.rs
+@@ -10,6 +10,7 @@ const A: WindowsIdentity = WindowsIdentity {
+     adapter: [0xA1; 32],
+     driver: 10,
+     pix: false,
++    sdk: 620,
+ };
+ const BLOB_A: &[u8] = b"driver blob made by A";
+ const BLOB_B: &[u8] = b"driver blob made by B";
+@@ -265,6 +266,11 @@ fn pix_change_preserves_both_blob_sets() {
+     a_b_a(WindowsIdentity { pix: true, ..A });
+ }
+ 
++#[test]
++fn runtime_change_preserves_both_blob_sets() {
++    a_b_a(WindowsIdentity { sdk: 722, ..A });
++}
++
+ #[test]
+ fn legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory() {
+     let scratch = Scratch::new();

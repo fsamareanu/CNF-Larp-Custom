@@ -1,0 +1,483 @@
+diff --git a/crates/larp-gpu/src/copystat.rs b/crates/larp-gpu/src/copystat.rs
+index f1fb99eb1de2f69d0966750041a63f780f562058..9d68d725bf7d98664cdf2b0fdb7765d0e3772e47 100644
+--- a/crates/larp-gpu/src/copystat.rs
++++ b/crates/larp-gpu/src/copystat.rs
+@@ -1469,6 +1469,7 @@ pub(crate) fn log(frames: f64) {
+     crate::dlssfg::report(frames);
+     crate::slfg::line(frames);
+     crate::rt::report(frames);
++    crate::posfetch::report(frames);
+     crate::loopreport::report();
+     crate::postfx::report(frames);
+     crate::query::report(frames);
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index b6c93741bd720f5601426931bb2ee8562c23d7d2..b804d350144bd8699415c15202b56c058a418aa8 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -4737,6 +4737,8 @@ fn headless_adapters_are_named_by_their_description() {
+ }
+ 
+ fn create() -> windows::core::Result<Host> {
++    // Before any D3D12 call: the preview runtime for position fetch (`LARP_RT_POSITION_FETCH`).
++    crate::posfetch::before_device();
+     // Before the device: vkd3d-proton reads its options when it is made.
+     crate::pipeline::prepare_host();
+     // And PIX's capture libraries hook its making.
+@@ -4817,6 +4819,7 @@ fn create() -> windows::core::Result<Host> {
+             crate::pix::mark_attached();
+         }
+         let device = create_host_device()?;
++        crate::posfetch::after_device(&device);
+         // Before anything else has a static sampler.
+         crate::pipeline::samplers::prime(&device);
+         crate::tdr::log();
+diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
+index 06b926d18bee2ddc666439c03a35417400e1a475..78885b3e6ae4778aa206a06b7f990ef26783aec9 100644
+--- a/crates/larp-gpu/src/lib.rs
++++ b/crates/larp-gpu/src/lib.rs
+@@ -191,6 +191,7 @@ mod sampler;
+ mod sessionwatch;
+ pub mod shader_cache;
+ pub mod shader_replace;
++mod posfetch;
+ mod postfx;
+ pub mod sharpen;
+ mod memory;
+diff --git a/crates/larp-gpu/src/posfetch.rs b/crates/larp-gpu/src/posfetch.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..5756e97bed921808d60929f905e9f5936b61e5c4
+--- /dev/null
++++ b/crates/larp-gpu/src/posfetch.rs
+@@ -0,0 +1,269 @@
++//! (`LARP_RT_POSITION_FETCH=1`, dev only, off by default) Replacement shaders read the hit
++//! triangle's positions from the bottom level (`RayQuery::CommittedTriangleObjectPositions`,
++//! shader model 6.10 preview) in place of the layer's copies of them (`crate::rt`, `Range`).
++//! Ported from DropItLikeItsHot's prototype (`dilih-gpu` `hwrt/posfetch.rs`).
++//!
++//! Before the device ([`before_device`]): the preview runtime (Agility SDK 1.722.0-preview's
++//! `D3D12Core.dll`, copied to `<exe dir>\D3D12-sm610\` from [`sdk_dir`] the first time) through
++//! `ID3D12SDKConfiguration::SetSDKVersion`, in place of the 620 runtime `apps/larp`'s exports
++//! name, then the experimental features `D3D12ExperimentalShaderModels` and
++//! `D3D12RaytracingPreview`. Both need Windows Developer Mode. After it ([`after_device`]): the
++//! card must say shader model 6.10 and ray tracing tier 1.1, or the switch is dropped (one line
++//! says why) and the run goes on as without it (on the preview runtime, which is in by then).
++//!
++//! On: every bottom level is built with `ALLOW_DATA_ACCESS` ([`blas_flag`]; its cost in
++//! structure bytes from the prebuild sizes, [`note_prebuild`]); the replacements come from the
++//! 6.10 folder first (`crate::shader_replace`, built from `LARP_SHADERS_610_DIR`); and, where
++//! every replacement that reads the copies has a 6.10 variant there ([`set_covered`]), the
++//! bottom levels' copies are not written ([`skip_copies`], [`skipped`]).
++
++use std::path::PathBuf;
++use std::sync::Mutex;
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
++
++use windows::Win32::Graphics::Direct3D12::*;
++use windows::core::{GUID, Interface};
++
++/// The Agility SDK the preview features need (`D3D12_PREVIEW_SDK_VERSION` of 1.722.0-preview).
++const SDK_VERSION: u32 = 722;
++/// Where, from the executable, its `D3D12Core.dll` is loaded (the path must be relative).
++const SDK_SUBDIR: &str = "D3D12-sm610";
++/// `D3D12RaytracingPreview` (`d3d12.h` of 1.722.0-preview; not in the `windows` crate).
++const RAYTRACING_PREVIEW: GUID = GUID::from_u128(0xb56e238b_e886_46d8_9be1_341030314509);
++/// `D3D_SHADER_MODEL_6_10`.
++const SM_6_10: i32 = 0x6a;
++/// `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_DATA_ACCESS` (1.722.0-preview).
++pub(crate) const ALLOW_DATA_ACCESS: u32 = 0x100;
++
++static ON: AtomicBool = AtomicBool::new(false);
++/// Every replacement that reads the copies has a 6.10 variant (`crate::shader_replace::open`).
++static COVERED: AtomicBool = AtomicBool::new(false);
++/// Why [`before_device`] could not set up (said by [`after_device`]).
++static SETUP: Mutex<Option<String>> = Mutex::new(None);
++/// Bottom levels measured, their prebuild bytes with and without [`ALLOW_DATA_ACCESS`].
++static MEASURED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
++/// The builds measured at most: the second prebuild query costs CPU on the build path.
++const MEASURE_MOST: u64 = 4096;
++/// After this many, the cost is said once.
++const SAY_AT: u64 = 512;
++/// Copies not written since the last report: copies, bytes, triangles.
++static SKIPPED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
++
++/// `LARP_RT_POSITION_FETCH=1`.
++pub(crate) fn asked() -> bool {
++    std::env::var("LARP_RT_POSITION_FETCH").is_ok_and(|v| v.trim() == "1")
++}
++
++/// Where the preview package's runtime is: `LARP_SM610_SDK`, else
++/// `%LOCALAPPDATA%\dilih\sm610-preview\agility\build\native\bin\x64` (DropItLikeItsHot's
++/// `scripts/get-sm610-preview.ps1` unpacks it there).
++fn sdk_dir() -> Option<PathBuf> {
++    std::env::var_os("LARP_SM610_SDK").map(PathBuf::from).or_else(|| {
++        std::env::var_os("LOCALAPPDATA").map(|l| PathBuf::from(l).join(r"dilih\sm610-preview\agility\build\native\bin\x64"))
++    })
++}
++
++/// The preview runtime next to the executable, copied there if missing.
++// shortcut: a copy already there is kept as is; delete `<exe dir>\D3D12-sm610` after fetching a newer preview.
++fn place_runtime() -> Result<(), String> {
++    let exe = std::env::current_exe().map_err(|e| format!("no executable path: {e}"))?;
++    let to = exe.parent().ok_or("no executable folder")?.join(SDK_SUBDIR);
++    for dll in ["D3D12Core.dll", "d3d12SDKLayers.dll"] {
++        if to.join(dll).exists() {
++            continue;
++        }
++        let from = sdk_dir().ok_or("no LARP_SM610_SDK or LOCALAPPDATA")?.join(dll);
++        std::fs::create_dir_all(&to).map_err(|e| format!("{}: {e}", to.display()))?;
++        std::fs::copy(&from, to.join(dll)).map_err(|e| format!("{}: {e} (the preview package: LARP_SM610_SDK)", from.display()))?;
++    }
++    Ok(())
++}
++
++/// First thing, before any D3D12 device of the process (`crate::host` `create`): with the
++/// switch, the preview runtime and the experimental features. Without it nothing is touched.
++pub(crate) fn before_device() {
++    if !asked() {
++        return;
++    }
++    let setup = (|| -> Result<(), String> {
++        place_runtime()?;
++        // SAFETY: global D3D12 configuration before any device exists.
++        unsafe {
++            let mut config: Option<ID3D12SDKConfiguration> = None;
++            D3D12GetInterface(&CLSID_D3D12SDKConfiguration, &mut config).map_err(|e| format!("no SDK configuration: {e}"))?;
++            let config = config.ok_or("no SDK configuration")?;
++            let path = format!(".\\{SDK_SUBDIR}\\\0");
++            config
++                .SetSDKVersion(SDK_VERSION, windows::core::PCSTR(path.as_ptr()))
++                .map_err(|e| format!("SetSDKVersion({SDK_VERSION}) refused (Developer Mode off?): {e}"))?;
++            let features = [D3D12ExperimentalShaderModels, RAYTRACING_PREVIEW];
++            D3D12EnableExperimentalFeatures(features.len() as u32, features.as_ptr(), None, None)
++                .map_err(|e| format!("experimental features refused (Developer Mode off, or the driver has none): {e}"))?;
++        }
++        Ok(())
++    })();
++    *SETUP.lock().unwrap_or_else(|e| e.into_inner()) = setup.err();
++}
++
++/// With the device made: whether the switch holds, said in one line either way.
++pub(crate) fn after_device(device: &ID3D12Device) {
++    if !asked() {
++        return;
++    }
++    let setup = SETUP.lock().unwrap_or_else(|e| e.into_inner()).take();
++    // SAFETY: feature queries with correctly sized outputs.
++    let (sdk, experimental, sm, tier) = unsafe {
++        let desc = device.cast::<ID3D12DeviceConfiguration>().map(|c| c.GetDesc()).unwrap_or_default();
++        let mut sm = D3D12_FEATURE_DATA_SHADER_MODEL { HighestShaderModel: D3D_SHADER_MODEL(SM_6_10) };
++        if device.CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, (&raw mut sm).cast(), size_of_val(&sm) as u32).is_err() {
++            sm.HighestShaderModel = D3D_SHADER_MODEL(0);
++        }
++        let mut o5 = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
++        let _ = device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, (&raw mut o5).cast(), size_of_val(&o5) as u32);
++        (desc.SDKVersion, desc.NumEnabledExperimentalFeatures, sm.HighestShaderModel.0, o5.RaytracingTier.0)
++    };
++    let why = verdict(setup.as_deref(), sdk, sm, tier);
++    ON.store(why.is_none(), Relaxed);
++    let sm = format!("{}.{}", sm >> 4, sm & 0xf);
++    match why {
++        None => tracing::info!(
++            sdk,
++            experimental,
++            sm,
++            tier,
++            "ray tracing position fetch: on (LARP_RT_POSITION_FETCH=1, preview runtime): bottom levels with \
++             ALLOW_DATA_ACCESS, replacements from the 6.10 folder"
++        ),
++        Some(why) => larp_core::sense::fixed(
++            "LARP_RT_POSITION_FETCH",
++            "1",
++            &format!("not supported here: {why}; SDK {sdk}, shader model {sm}, RT tier {tier}, {experimental} experimental features"),
++            "off (the copies of positions, the 6.6 replacements)",
++        ),
++    }
++}
++
++/// `None` when position fetch can run; else why not.
++fn verdict(setup: Option<&str>, sdk: u32, sm: i32, tier: i32) -> Option<String> {
++    if let Some(e) = setup {
++        return Some(e.to_owned());
++    }
++    if sdk < SDK_VERSION {
++        return Some(format!("the device runs D3D12 SDK {sdk}, not the preview {SDK_VERSION}"));
++    }
++    if sm < SM_6_10 {
++        return Some(format!("no shader model 6.10 (highest {sm:#x}): driver or experimental shader models"));
++    }
++    (tier < D3D12_RAYTRACING_TIER_1_1.0).then(|| format!("ray tracing tier {tier} below 1.1"))
++}
++
++/// Whether the switch holds on this device ([`after_device`]).
++pub(crate) fn on() -> bool {
++    ON.load(Relaxed)
++}
++
++/// What a bottom level's build flags gain: [`ALLOW_DATA_ACCESS`] when on, else nothing.
++pub(crate) fn blas_flag() -> u32 {
++    if on() { ALLOW_DATA_ACCESS } else { 0 }
++}
++
++/// Said by `crate::shader_replace::open`: whether every replacement that reads the copies of
++/// positions has a 6.10 variant.
++pub(crate) fn set_covered(covered: bool) {
++    COVERED.store(covered, Relaxed);
++}
++
++/// Whether the bottom levels' copies of positions are left out: on, and no replacement in use
++/// reads them.
++pub(crate) fn skip_copies() -> bool {
++    on() && COVERED.load(Relaxed)
++}
++
++/// A bottom level's copy of `bytes` with `triangles` not written ([`skip_copies`]).
++pub(crate) fn skipped(bytes: u64, triangles: u64) {
++    SKIPPED[0].fetch_add(1, Relaxed);
++    SKIPPED[1].fetch_add(bytes, Relaxed);
++    SKIPPED[2].fetch_add(triangles, Relaxed);
++}
++
++/// When on, a bottom level's prebuild `info` (asked with [`ALLOW_DATA_ACCESS`]) against the same
++/// inputs without it, for the first [`MEASURE_MOST`] builds; said once at [`SAY_AT`].
++pub(crate) fn note_prebuild(
++    device: &ID3D12Device5,
++    inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
++    info: &D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO,
++) {
++    if !on() || MEASURED[0].load(Relaxed) >= MEASURE_MOST {
++        return;
++    }
++    let mut plain = *inputs;
++    plain.Flags.0 &= !(ALLOW_DATA_ACCESS as i32);
++    let mut without = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
++    // SAFETY: the caller's valid inputs, one flag less.
++    unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(&plain, &mut without) };
++    MEASURED[1].fetch_add(info.ResultDataMaxSizeInBytes, Relaxed);
++    MEASURED[2].fetch_add(without.ResultDataMaxSizeInBytes, Relaxed);
++    if MEASURED[0].fetch_add(1, Relaxed) + 1 == SAY_AT {
++        tracing::info!(cost = %cost(), "ray tracing position fetch: BLAS size with ALLOW_DATA_ACCESS");
++    }
++}
++
++fn cost() -> String {
++    cost_text(MEASURED[0].load(Relaxed), MEASURED[1].load(Relaxed), MEASURED[2].load(Relaxed))
++}
++
++fn cost_text(n: u64, with: u64, without: u64) -> String {
++    let mib = |b: u64| b as f64 / f64::from(1 << 20);
++    let pct = if without == 0 { 0.0 } else { (with as f64 / without as f64 - 1.0) * 100.0 };
++    format!("{n} BLAS (prebuild max): {:.1} MiB with, {:.1} without, {:+.1} MiB ({pct:+.1}%)", mib(with), mib(without), mib(with) - mib(without))
++}
++
++/// The report line (`crate::host`, every few seconds): what the copies left out saved per frame, and the
++/// BLAS cost so far.
++pub(crate) fn report(frames: f64) {
++    if !on() {
++        return;
++    }
++    let [copies, bytes, triangles] = SKIPPED.each_ref().map(|v| v.swap(0, Relaxed) as f64 / frames);
++    tracing::info!(
++        "  ray tracing position fetch: copies of positions not written per frame {copies:.2} ({:.2} MB, {triangles:.0} \
++         triangles){}; {}",
++        bytes / f64::from(1 << 20),
++        if skip_copies() { "" } else { " (copies kept: a replacement in use has no 6.10 variant)" },
++        cost(),
++    );
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn off_without_the_switch() {
++        // Never attempt preview SDK setup from a unit test.
++        assert!(!on());
++        assert_eq!(blas_flag(), 0);
++        assert!(!skip_copies());
++    }
++
++    #[test]
++    fn falls_back_with_a_reason() {
++        assert_eq!(verdict(None, 722, SM_6_10, 11), None);
++        assert!(verdict(Some("SetSDKVersion refused"), 722, SM_6_10, 11).is_some_and(|w| w.contains("SetSDKVersion")));
++        assert!(verdict(None, 620, SM_6_10, 11).is_some_and(|w| w.contains("620")));
++        assert!(verdict(None, 722, 0x69, 11).is_some_and(|w| w.contains("6.10")));
++        assert!(verdict(None, 722, SM_6_10, 10).is_some_and(|w| w.contains("tier")));
++    }
++
++    #[test]
++    fn the_cost_line_reads() {
++        assert_eq!(cost_text(2, 3 << 20, 2 << 20), "2 BLAS (prebuild max): 3.0 MiB with, 2.0 without, +1.0 MiB (+50.0%)");
++        assert!(cost_text(0, 0, 0).contains("+0.0%"));
++    }
++
++    /// The flag sits clear of the D3D12 build flags the title's descriptions carry (0x3f).
++    #[test]
++    fn the_data_access_flag_is_its_own_bit() {
++        assert_eq!(ALLOW_DATA_ACCESS & 0x3f, 0);
++    }
++}
+diff --git a/crates/larp-gpu/src/rt.rs b/crates/larp-gpu/src/rt.rs
+index 7f014e50ea649e9b1b3f5878c34d0a620198f6d5..409cedff7f228cfb84edaed04f70a6e973f659fc 100644
+--- a/crates/larp-gpu/src/rt.rs
++++ b/crates/larp-gpu/src/rt.rs
+@@ -3086,6 +3086,9 @@ fn size_job(ready: &Ready, job: &mut Job) {
+     let inputs = host_inputs(job.top, job.flags & !0x20, job.count, &geometries, instances);
+     // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
+     unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
++    if !job.top {
++        crate::posfetch::note_prebuild(&ready.device, &inputs, &job.info);
++    }
+ }
+ 
+ thread_local! {
+@@ -3244,7 +3247,10 @@ fn host_inputs(
+         } else {
+             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL
+         },
+-        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(fast_trace_flags(fast_trace(), top, flags) as i32),
++        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(
++            (fast_trace_flags(fast_trace(), top, flags) | if top { 0 } else { crate::posfetch::blas_flag() })
++                as i32,
++        ),
+         NumDescs: if top { count } else { geometries.len() as u32 },
+         DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+         Anonymous: if top {
+@@ -4199,6 +4205,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
+                     .filter(|r| r.len >= len);
+                 let range = if triangles == 0 {
+                     None
++                } else if crate::posfetch::skip_copies() {
++                    // (the replacements read the triangle from the structure itself)
++                    crate::posfetch::skipped(len, triangles);
++                    None
+                 } else if slim::skip_positions() {
+                     slim::positions_skipped(len);
+                     None
+diff --git a/crates/larp-gpu/src/shader_replace.rs b/crates/larp-gpu/src/shader_replace.rs
+index 117b36d9ea8649a99da6031ff5d0f039293d3108..c02f72256ad990ff9946f3093a2522c76c1ed8cb 100644
+--- a/crates/larp-gpu/src/shader_replace.rs
++++ b/crates/larp-gpu/src/shader_replace.rs
+@@ -183,12 +183,39 @@ struct File {
+ static FOLDER: OnceLock<Result<HashMap<(ReplacementHash, &'static str), File>, String>> =
+     OnceLock::new();
+ 
++type PreviewFiles = HashMap<(ReplacementHash, &'static str), File>;
++static PREVIEW: OnceLock<PreviewFiles> = OnceLock::new();
++
++fn preview_files() -> Option<&'static PreviewFiles> {
++    PREVIEW.get().filter(|_| crate::posfetch::on())
++}
++
++// A matching name alone cannot prove coverage. A nested heap or vendor
++// variant that still reads the pool also needs the original position copies.
++fn positions_covered(base: &PreviewFiles, preview: &PreviewFiles) -> bool {
++    !preview.is_empty()
++        && !preview.values().any(variant_reads_positions)
++        && base.iter().all(|(key, file)| !variant_reads_positions(file) || preview.contains_key(key))
++}
++
++/// The 6.10 variants' folder: the folder's name with `-610` (the build's
++/// `target\shader-replace-610`, from `LARP_SHADERS_610_DIR`).
++fn variants_folder(dir: &Path) -> PathBuf {
++    let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
++    dir.with_file_name(format!("{name}-610"))
++}
++
+ /// Until a replacement folder has opened successfully the pool must stay usable.
+ /// The selected files and their variants are fixed for the process.
+ pub(crate) fn positions_read() -> bool {
+     static READ: OnceLock<bool> = OnceLock::new();
+     let Some(Ok(files)) = FOLDER.get() else { return true };
+-    *READ.get_or_init(|| files.values().any(variant_reads_positions))
++    // Also cover preview files loaded before the device verdict. A later
++    // device probe must never expose a pool reader after slim skipped copies.
++    *READ.get_or_init(|| {
++        files.values().any(variant_reads_positions)
++            || PREVIEW.get().is_some_and(|preview| preview.values().any(variant_reads_positions))
++    })
+ }
+ 
+ fn variant_reads_positions(file: &File) -> bool {
+@@ -206,10 +233,9 @@ static UNTRANSLATED: AtomicU64 = AtomicU64::new(0);
+ /// Active replacements that cannot be used with the wide descriptor heap
+ /// (called from `descriptor::host` when probing the view limit).
+ pub(super) fn missing_wide_variants() -> usize {
+-    FOLDER
+-        .get()
+-        .and_then(|folder| folder.as_ref().ok())
+-        .map_or(0, |files| files.values().filter(|file| file.wide.is_none()).count())
++    let missing = |files: &PreviewFiles| files.values().filter(|file| file.wide.is_none()).count();
++    FOLDER.get().and_then(|folder| folder.as_ref().ok()).map_or(0, missing)
++        + preview_files().map_or(0, missing)
+ }
+ 
+ /// Programs replaced without a translation (an interface from the layout and the file).
+@@ -361,7 +387,11 @@ fn needs_wide_lighting_variant(hash: &str) -> bool {
+ fn entry(hash: &str, stage: &str) -> Option<&'static File> {
+     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
+     let hash = ReplacementHash::parse(hash)?;
+-    files().get(&(hash, stage)).map(|file| host_build(file, committed_guard()))
++    let key = (hash, stage);
++    preview_files()
++        .and_then(|preview| preview.get(&key))
++        .or_else(|| files().get(&key))
++        .map(|file| host_build(file, committed_guard()))
+ }
+ 
+ /// Whether this host takes the replacements' builds with the ray queries' `Committed*`
+@@ -453,7 +483,22 @@ pub fn open(built: &str) -> Result<(), String> {
+                 }
+                 None => (folder()?, built),
+             };
+-            read(&dir, expected).map(compact)
++            let base = compact(read(&dir, expected)?);
++            if crate::posfetch::asked() {
++                let preview = PREVIEW.get_or_init(|| {
++                    match read(&variants_folder(&dir), "") {
++                        Ok(files) => compact(files),
++                        Err(why) => {
++                            tracing::warn!(%why, "no position-fetch variants. Build with LARP_SHADERS_610_DIR");
++                            HashMap::new()
++                        }
++                    }
++                });
++                let covered = positions_covered(&base, preview);
++                crate::posfetch::set_covered(covered);
++                tracing::info!(variants = preview.len(), covered, "position-fetch replacements");
++            }
++            Ok(base)
+         })
+         .as_ref()
+         .map(|_| ())
+@@ -2390,6 +2435,29 @@ mod entry_identity_tests {
+         assert!(super::variant_reads_positions(&file));
+     }
+ 
++    #[test]
++    fn preview_must_cover_every_position_reader() {
++        let key = (super::ReplacementHash(1), "compute");
++        let mut reader = empty();
++        let pool = u32::from(crate::rt::SLOT_POOL);
++        reader.bindings.push(super::Binding {
++            kind: 7,
++            space: super::ROOT_CBV_SPACE,
++            lower: pool,
++            upper: pool,
++            structure: false,
++        });
++        let mut base = super::PreviewFiles::from([(key, reader)]);
++        let mut preview = super::PreviewFiles::new();
++        assert!(!super::positions_covered(&base, &preview));
++        preview.insert((key.0, "pixel"), empty());
++        assert!(!super::positions_covered(&base, &preview));
++        preview.insert(key, empty());
++        assert!(super::positions_covered(&base, &preview));
++        preview.get_mut(&key).unwrap().wide = Some(Box::new(base.remove(&key).unwrap()));
++        assert!(!super::positions_covered(&base, &preview));
++    }
++
+     #[test]
+     fn entry_identity_covers_file_variants_and_metadata() {
+         let base = file_identity(&empty());

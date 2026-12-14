@@ -1286,3 +1286,27 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Scope the in-flight compare barrier to flags
 
 [Patch 262](../patches/DILIH/compat-main/262-scoped-differs-barrier.patch) adapts [DILIH's scope the in-flight compare barrier to flags](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/host/scopedbarrier.rs). Atlas Loom C69B via DILIH. `LARP_SCOPED_DIFFERS_BARRIER=1` orders the compare output read by the fetch. Preserve the global barrier before the compare and the default global barrier between dispatches. Release the optional resource reference after recording. Validate on hardware before enabling by default. No shader or pipeline cache change.
+
+### Reuse packed index block storage per thread
+
+[Patch 263](../patches/DILIH/compat-main/263-packed-index-scratch.patch) adapts [DILIH's reuse packed index block storage per thread](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/bvh.rs). Read the header in one call and reuse DILIH’s per-thread record storage. Preserve [#2282](https://github.com/larpcity/larp/pull/2282) unconditionally, including all 131,071 possible blocks and conservative sizing after an unreadable record range. No 4,096-block truncation switch. A nested read gets private storage. Added a nested-read test alongside the existing size tests. No shader or pipeline cache change.
+
+### Reuse ray tracing work buffers after list reset
+
+[Patch 264](../patches/DILIH/compat-main/264-rt-lean.patch) adapts [DILIH's reuse ray tracing work buffers after list reset](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/rt.rs). DILIH 1.4.1 credits LarpCeption 7dbdce8 and a521335. LARP_RT_LEAN defaults on. Size the live table from its predecessor and retain LarpCity’s existing unique buffer holds and per-entry ranges. Pool decoded inputs, instance arrays and build scratch only after the owning list resets. Keep at most 32 spares totaling 64 MiB, bypassing requests over 32 MiB. Set LARP_RT_LEAN=0 for exact table sizing and fresh allocations. Includes switch and best-fit tests. No shader or pipeline cache change.
+
+### Export position-fetch shader sources
+
+[Patch 265](../patches/DILIH/compat-main/265-posfetch-export.patch) adapts [DILIH's export position-fetch shader sources](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/xtask/src/posfetch.rs). The host lacks DILIH’s xtask. Use `cargo run --locked -p larp --example posfetch610 -- <source-replace> <empty-output-replace>` to generate local developer sources. Reject unsupported reads, overflowing offsets and nonempty destinations. Preserve the three donor rewrite tests. The generated files stay outside Git. No shader or pipeline cache change.
+
+### Build optional SM 6.10 replacements separately
+
+[Patch 266](../patches/DILIH/compat-main/266-sm610-build.patch) adapts [DILIH's build optional sm 6.10 replacements separately](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/apps/larp/build.rs). Set `LARP_SHADERS_610_DIR` to the parent of the exported `replace` folder and `DXC_610` to the preview compiler executable. Build both heap layouts as applicable under `target/shader-replace-610`. Keep ordinary DXC, the SM 6.6 inventory and optional visual variants separate. This only adds optional build artifacts. Runtime selection and cache isolation follow separately.
+
+### Separate native pipeline blobs by D3D12 runtime
+
+[Patch 267](../patches/DILIH/compat-main/267-agility-blob-scope.patch) adapts [DILIH's separate native pipeline blobs by d3d12 runtime](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/pipeline/blobs.rs). Use the device’s actual SDK version along with adapter, driver and PIX mode. Keep the existing Agility 620 directory. Other SDKs use separate cold directories, including SDK 722 and unknown SDK 0. Wine and translated shader identities are unchanged. Add the donor 620→722→620 isolation regression and pass the hardware test’s real device through the same path.
+
+### Read hit positions from the bottom level on preview devices
+
+[Patch 268](../patches/DILIH/compat-main/268-position-fetch.patch) adapts [DILIH's read hit positions from the bottom level on preview devices](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/posfetch.rs). Developer opt-in only. `LARP_RT_POSITION_FETCH=1` requests Agility 1.722.0-preview and experimental shader models in Windows Developer Mode. `LARP_SM610_SDK` can name the local directory containing D3D12Core.dll and d3d12SDKLayers.dll. Missing files are copied beside the executable into `D3D12-sm610` on request only. No SDK or shader files are included. Read the sibling `shader-replace-610` folder only when requested. Use it only after the driver reports SM 6.10 and RT tier 1.1. Keep position copies if any required variant is absent or a nested variant still reads them. A failed capability check keeps ordinary replacements, although the selected runtime may already be preview. Includes fallback, cost, flag and coverage tests. The existing per-entry key covers selected replacement bytes. Patch 267 isolates native runtime blobs.

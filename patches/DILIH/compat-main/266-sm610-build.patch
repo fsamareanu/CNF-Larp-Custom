@@ -1,0 +1,85 @@
+diff --git a/apps/larp/build.rs b/apps/larp/build.rs
+index a0ed65e174d2d22b47743b6fdf4efa4bad5d230c..531140170d83b544f2b0222219307265402a0a0c 100644
+--- a/apps/larp/build.rs
++++ b/apps/larp/build.rs
+@@ -246,11 +246,34 @@ const INTEL_DEFINE: &str = "LARP_COMMITTED_GUARD";
+ /// The define of a replacement's build with the diagnostic RT counters (`rt-counts/`).
+ const RT_COUNTS_DEFINE: &str = "LARP_RT_COUNTS=1";
+ 
++/// The preview dxc for shader model 6.10: `DXC_610`, else where DropItLikeItsHot's
++/// `scripts/get-sm610-preview.ps1` unpacks it.
++fn dxc_610() -> PathBuf {
++    if let Some(named) = std::env::var_os("DXC_610").filter(|d| !d.is_empty()) {
++        return named.into();
++    }
++    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default();
++    local.join(r"dilih\sm610-preview\dxc\build\native\bin\x64\dxc.exe")
++}
++
+ fn replacements() -> Vec<String> {
+     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+-    let shaders = repo.join("shaders");
++    let target = repo.join("target");
++    let built = replacement_set(repo.join("shaders"), target.join("shader-replace"), dxc(), false);
++    println!("cargo:rerun-if-env-changed=LARP_SHADERS_610_DIR");
++    println!("cargo:rerun-if-env-changed=DXC_610");
++    if let Some(variants) = std::env::var_os("LARP_SHADERS_610_DIR").filter(|d| !d.is_empty()) {
++        let compiler = dxc_610();
++        assert!(compiler.is_file(), "set DXC_610 to a preview compiler: {}", compiler.display());
++        let preview = replacement_set(variants.into(), target.join("shader-replace-610"), compiler, true);
++        assert!(!preview.is_empty(), "no position-fetch sources under LARP_SHADERS_610_DIR/replace");
++    }
++    // The preview never changes the inventory required by the ordinary executable.
++    built
++}
++
++fn replacement_set(shaders: PathBuf, out: PathBuf, compiler: PathBuf, preview: bool) -> Vec<String> {
+     let sources = shaders.join("replace");
+-    let out = repo.join("target").join("shader-replace");
+     println!("cargo:rerun-if-changed={}", shaders.display());
+     println!("cargo:rerun-if-changed={}", out.display());
+     println!("cargo:rerun-if-env-changed=DXC");
+@@ -261,7 +284,6 @@ fn replacements() -> Vec<String> {
+     // watches `PATH` then); `DXC` itself is watched above. One that is no
+     // file cannot be watched: say so, since its outputs are not rebuilt when
+     // it is replaced.
+-    let compiler = dxc();
+     if compiler.is_file() {
+         println!("cargo:rerun-if-changed={}", compiler.display());
+     } else {
+@@ -287,7 +309,7 @@ fn replacements() -> Vec<String> {
+         }
+     }
+     println!("cargo:rerun-if-env-changed=LARP_SHADERS_DIR");
+-    let variants = std::env::var_os("LARP_SHADERS_DIR")
++    let variants = (!preview).then(|| std::env::var_os("LARP_SHADERS_DIR")).flatten()
+         .filter(|d| !d.is_empty())
+         .map(PathBuf::from)
+         .unwrap_or_else(|| shaders.clone());
+@@ -299,7 +321,7 @@ fn replacements() -> Vec<String> {
+         println!("cargo:rerun-if-changed={}", variants.display());
+         shader_inputs(&variants.join("replace"), &mut include);
+     }
+-    for suffix in shader_sources::VARIANTS {
++    for suffix in shader_sources::VARIANTS.into_iter().filter(|_| !preview) {
+         let folder = variants.join(format!("replace-{suffix}"));
+         if !folder.try_exists().unwrap_or_else(|e| panic!("{}: {e}", folder.display())) {
+             continue;
+@@ -348,6 +370,17 @@ fn replacements() -> Vec<String> {
+             }
+             continue;
+         };
++        let profile = if preview {
++            match profile {
++                "cs_6_6" => "cs_6_10",
++                "ps_6_6" => "ps_6_10",
++                "vs_6_6" => "vs_6_10",
++                "ms_6_6" => "ms_6_10",
++                _ => unreachable!("known replacement stage"),
++            }
++        } else {
++            profile
++        };
+         let from = modified(path);
+         if kind != "hlsl" {
+             // A `.views`/`.interface` is data for the `.hlsl` of the same
