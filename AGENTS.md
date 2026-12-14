@@ -1,3 +1,7 @@
+## Source patch review
+
+- For every patch on LarpHome/LarpCity v1.3.1, read the target source's AGENTS.md, PR template and asset policy first. Keep one focused change per patch. Record the motivating reproduction, goal, overlap, hot-path and unsafe costs, setting lifecycle, cache impact and actual checks. Report inherited failures separately and never weaken a guardrail to pass a test.
+
 ## Runtime configuration and rebase checks
 
 - Whenever recorder metrics change, update both README.md and docs/Recorder.md in the same change. Document the exact user.env location, selectors, defaults, examples, units, verification steps and interpretation limits. Check the Rust report and its tests against the documented behavior.
