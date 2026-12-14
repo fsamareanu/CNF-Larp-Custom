@@ -1,0 +1,57 @@
+diff --git a/crates/larp-shader/src/emit/sites.rs b/crates/larp-shader/src/emit/sites.rs
+index ad228a8d073f3c78e0ce3996e7e4fcbdd1027dd2..badbd67d4fa57bbd228ba69b131cd39802acac5e 100644
+--- a/crates/larp-shader/src/emit/sites.rs
++++ b/crates/larp-shader/src/emit/sites.rs
+@@ -72,7 +72,7 @@ pub fn substituted(c: &crate::Container, native: &crate::NativeProgram, p: &Prog
+ 
+ /// [`substituted`] for a container whose [`super::by_hash::hash`] is `hash`.
+ pub(super) fn substituted_hashed(hash: u64, native: &crate::NativeProgram, p: &Program) -> Option<Program> {
+-    if !listed(hash) {
++    if !listed(hash) || !host_ray_queries() {
+         return None;
+     }
+     plan::substituted(hash, native, p)
+@@ -84,6 +84,32 @@ pub fn counted() -> bool {
+     cfg!(feature = "diagnostics")
+ }
+ 
++/// Whether listed walks become host ray queries ([`substituted`]): unless `LARP_SOFTWARE_RT=1`,
++/// which keeps the console's own structure walks, run in software through the emulated node test
++/// (`emit::intersect`), on any card. Off by default: on a card without inline ray queries (no
++/// DXR 1.1: GTX 10/16, RX 5000, Vega) the host refuses the programs with queries, as in 1.2.4.2,
++/// and software walks there are untested. After gleb4456's LARP-no-rtx-fix, via larp-frontier
++/// v2026.12.08-exp2. Part of each listed program's cache key ([`feed`]), so only those translate
++/// again when it changes.
++pub fn host_ray_queries() -> bool {
++    static SOFTWARE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    !*SOFTWARE.get_or_init(|| software_rt(std::env::var("LARP_SOFTWARE_RT").ok().as_deref()))
++}
++
++fn software_rt(value: Option<&str>) -> bool {
++    matches!(value.map(str::trim), Some("1" | "on"))
++}
++
++#[cfg(test)]
++#[test]
++fn software_walks_require_explicit_opt_in() {
++    for value in [None, Some(""), Some("0"), Some("off"), Some("ON"), Some("true")] {
++        assert!(!software_rt(value));
++    }
++    assert!(software_rt(Some("1 ")));
++    assert!(software_rt(Some(" on")));
++}
++
+ /// D3D12 ray flags.
+ const FORCE_OPAQUE: u32 = 0x1;
+ const FORCE_NON_OPAQUE: u32 = 0x2;
+@@ -444,6 +470,10 @@ fn first_ordinal(hash: u64) -> u32 {
+ /// entries before it (a release build reads an ordinal only to find the site again). Whether the
+ /// program is listed.
+ pub(super) fn feed(hash: u64, f: &mut super::by_hash::Feed) -> bool {
++    // Walks kept (no host ray queries): translated as a program not listed.
++    if !host_ray_queries() {
++        return false;
++    }
+     let Some(Entry { hash: _, sites }) = TABLE.iter().find(|e| e.hash == hash) else {
+         return false;
+     };
