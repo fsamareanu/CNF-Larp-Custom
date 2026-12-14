@@ -1654,3 +1654,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Route PlayStation pads through native HID alongside SDL
 
 [Patch 354](../patches/DILIH/compat-main/354-sdl-hid-routing.patch) adapts [DILIH's route playstation pads through native hid alongside sdl](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/modules/gameinput/sdl.rs). Default to DILIH HID ownership with SDL loaded. LARP_DS_HID=0 leaves PlayStation controllers to SDL. Preserve stable LarpCity rumble slots and hotplug identity including Nintendo prompts. No shader or pipeline cache change.
+
+### Forward SDL trigger effects and quiet motors on focus loss
+
+[Patch 355](../patches/DILIH/compat-main/355-sdl-effects.patch) adapts [DILIH's forward sdl trigger effects and quiet motors on focus loss](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/modules/gameinput/sdl.rs). Send DualSense light and trigger reports through SDL when it owns the pad. Retain independent LarpCity slots for Xbox trigger levels and resume the latest rumble after focus returns. LARP_RUMBLE=off or 0 silences the motors. Wait up to 150 ms for SDL shutdown and report HID and SDL effect changes once. No shader or pipeline cache change.
