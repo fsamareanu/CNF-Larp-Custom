@@ -1466,3 +1466,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Gate the experimental title TAA bypass on a working external upscaler
 
 [Patch 307](../patches/DILIH/compat-main/307-external-taa-bypass.patch) adapts [DILIH's gate the experimental title taa bypass on a working external upscaler](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/settings.rs). Port DelusionFix v1.6.0 via DILIH. LARP_BYPASS_GAME_TAA=1 only overrides an implicit positive TAA setting with a usable external upscaler. Respect explicit picks and queued resets. Default off. Switching back to the title upscaler after bypass may leave TAA off until restart. No shader or pipeline cache change.
+
+### Reset only for the active upscaler scale
+
+[Patch 308](../patches/DILIH/compat-main/308-upscaler-reset-key.patch) adapts [DILIH's reset only for the active upscaler scale](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/dlss.rs). Use the active scale in the reset key to avoid resetting the title when only an inactive upscaling mode changes. Keep the host ratio hooks and exact integer comparison for the distinct default and explicit two-thirds output sizes. Provide the effective title scale for the TAA path. No shader or pipeline cache change.
