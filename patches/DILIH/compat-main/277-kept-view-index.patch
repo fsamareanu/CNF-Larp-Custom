@@ -1,0 +1,253 @@
+diff --git a/crates/larp-gpu/src/descriptor/stage.rs b/crates/larp-gpu/src/descriptor/stage.rs
+index 3f428771f1067b51450f63ececbf889b456e00ab..8b2e80e7c51ab6f5ca7c01f04fb75467d2b72154 100644
+--- a/crates/larp-gpu/src/descriptor/stage.rs
++++ b/crates/larp-gpu/src/descriptor/stage.rs
+@@ -901,6 +901,9 @@ struct Entry {
+     /// Of an entry of [`PLACED_TABLE`]: the generation it is given out at
+     /// (0: never given), moved when it ends ([`left`]).
+     generation: AtomicU32,
++    /// In a [`LISTED`] list (`LARP_KEPT_LIST_SWEEP=1`): set by `put_kept`,
++    /// cleared when the sweep lets it go, both under `kept`.
++    listed: AtomicBool,
+ }
+ const PAGE: usize = 1 << 12;
+ const PAGES: usize = 1 << 10;
+@@ -926,6 +929,25 @@ static TABLE: Table = Table([const { OnceLock::new() }; PAGES]);
+ /// views of placed textures and of mip handles, views of the pieces of
+ /// streamed buffers), by the number their records carry ([`named`]).
+ static PLACED_TABLE: Table = Table([const { OnceLock::new() }; PAGES]);
++
++/// With `LARP_KEPT_LIST_SWEEP=1`, the entries that hold a kept view, by
++/// table (0 [`TABLE`], 1 [`PLACED_TABLE`]): [`sweep`] walks these instead
++/// of rotating through a quarter of the allocated pages.
++static LISTED: [Mutex<Vec<u32>>; 2] = [const { Mutex::new(Vec::new()) }; 2];
++
++/// `LARP_KEPT_LIST_SWEEP=1` (off by default, read once): [`sweep`] walks
++/// [`LISTED`]. Ported from GIMZZY's guide fixes (2026-12-07).
++fn kept_list_sweep() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = larp_core::switch::on("LARP_KEPT_LIST_SWEEP");
++        if on {
++            tracing::info!("LARP_KEPT_LIST_SWEEP=1: the kept-view sweep walks a list of entries with views (GIMZZY)");
++        }
++        on
++    })
++}
++
+ /// The flag of [`Entry::key`] in the generation's kind bits (0 for a
+ /// table entry): the view is of a texture.
+ const TEXTURE: u32 = 1 << 31;
+@@ -1535,8 +1557,17 @@ fn kept_answering(e: &Entry, key: u64, generation: u32, words: Option<u64>) -> O
+ /// Puts `kept`, made under entry `e`'s lock (`held`), in the entry under
+ /// key `new`: its place first, then the key, so a bind that reads the key
+ /// finds the place. The view it replaces, if any: it answers no more once
+-/// this returns, and the caller retires it ([`retire`]).
+-fn put_kept(e: &Entry, held: &mut Option<Arc<Kept>>, kept: &Arc<Kept>, new: u64, now: u64) -> Option<Arc<Kept>> {
++/// this returns, and the caller retires it ([`retire`]). `list` and `i`:
++/// its table ([`LISTED`]) and index.
++fn put_kept(
++    e: &Entry,
++    held: &mut Option<Arc<Kept>>,
++    kept: &Arc<Kept>,
++    new: u64,
++    now: u64,
++    list: usize,
++    i: u32,
++) -> Option<Arc<Kept>> {
+     let old = held.replace(kept.clone());
+     e.view.store(Arc::as_ptr(kept).cast_mut(), Release);
+     e.used.store(now, Relaxed);
+@@ -1544,6 +1575,9 @@ fn put_kept(e: &Entry, held: &mut Option<Arc<Kept>>, kept: &Arc<Kept>, new: u64,
+     if was != 0 && was != new {
+         moved_now();
+     }
++    if kept_list_sweep() && !e.listed.swap(true, Relaxed) {
++        LISTED[list].lock().unwrap_or_else(|e| e.into_inner()).push(i);
++    }
+     old
+ }
+ 
+@@ -1606,7 +1640,7 @@ fn take_kept(i: u32, generation: u32) -> Got {
+             Some((start, end)) => ranged.insert(i, generation, start, end),
+             None => ranged.remove(i),
+         };
+-        put_kept(e, &mut held, &kept, new, now)
++        put_kept(e, &mut held, &kept, new, now, 0, i)
+     };
+     drop(held);
+     if let Some(old) = old {
+@@ -1686,7 +1720,7 @@ fn take_entry(r: &Record, make: bool) -> Got {
+             Some((start, end)) => ranged.insert(i, generation, start, end),
+             None => ranged.remove(i),
+         };
+-        put_kept(e, &mut held, &kept, new, now)
++        put_kept(e, &mut held, &kept, new, now, 1, i)
+     };
+     drop(held);
+     if let Some(old) = old {
+@@ -2267,6 +2301,70 @@ fn range(view: &View) -> Option<(u64, u64)> {
+     }
+ }
+ 
++/// Whether to revisit the entry next time. A listed entry forgotten
++/// between sweeps also has to leave the list under its making lock.
++fn sweep_entry<const TRACK: bool>(
++    i: u32,
++    e: &Entry,
++    ranged: &Mutex<Option<Ranged<u32, u32>>>,
++    let_go: N,
++    now: u64,
++    retired: &mut Vec<Ended>,
++) -> bool {
++    let used = e.used.load(Relaxed);
++    if used == 0 && !TRACK {
++        return true;
++    }
++    let key = e.key.load(Acquire);
++    // A maker may have published a new key since we read a cleared use stamp.
++    if key != 0 && (used == 0 || used + IDLE_FRAMES >= now || e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_err()) {
++        return true;
++    }
++    if key != 0 {
++        moved_now();
++    }
++    // (Busy: a making; looked at again next time.)
++    let Ok(mut held) = e.kept.try_lock() else { return true };
++    if e.key.load(Acquire) != 0 {
++        return true;
++    }
++    e.used.store(0, Relaxed);
++    // Its key cleared, then its place: it answers no more, and
++    // ends.
++    e.view.store(std::ptr::null_mut(), Release);
++    if let Some(kept) = held.take() {
++        count(let_go);
++        if kept.range.is_some()
++            && let Some(ranged) = ranged.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
++        {
++            ranged.remove(i);
++        }
++        retired.push(Ended::Kept(kept));
++    }
++    if TRACK {
++        e.listed.store(false, Relaxed);
++    }
++    false
++}
++
++/// Do not hold the index lock when visiting entries. A maker holds
++/// its entry lock when adding a new index, including a reinsert after
++/// sweep_entry has cleared the membership bit.
++fn sweep_listed(
++    listed: &Mutex<Vec<u32>>,
++    table: &Table,
++    ranged: &Mutex<Option<Ranged<u32, u32>>>,
++    let_go: N,
++    now: u64,
++    retired: &mut Vec<Ended>,
++) {
++    let mut ids = std::mem::take(&mut *listed.lock().unwrap_or_else(|e| e.into_inner()));
++    ids.retain(|&i| table.made(i).is_some_and(|e| sweep_entry::<true>(i, e, ranged, let_go, now, retired)));
++    let mut added = listed.lock().unwrap_or_else(|e| e.into_inner());
++    ids.append(&mut added);
++    *added = ids;
++}
++
+ /// Sweeps up to `ceil(allocated / 4)` allocated pages of `table` starting at
+ /// `*cursor` (wrapping around `0..PAGES`), collecting expired `Ended::Kept`
+ /// entries into `retired` outside `e.kept` locks while synchronizing
+@@ -2292,35 +2390,7 @@ fn sweep_table_incremental(
+         next_cursor = (p + 1) % PAGES;
+         let Some(page) = table.0[p].get() else { continue };
+         for (n, e) in page.iter().enumerate() {
+-            let used = e.used.load(Relaxed);
+-            if used == 0 {
+-                continue;
+-            }
+-            let key = e.key.load(Acquire);
+-            if key != 0 && (used + IDLE_FRAMES >= now || e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_err()) {
+-                continue;
+-            }
+-            if key != 0 {
+-                moved_now();
+-            }
+-            // (Busy: a making; looked at again next time.)
+-            let Ok(mut held) = e.kept.try_lock() else { continue };
+-            if e.key.load(Acquire) != 0 {
+-                continue;
+-            }
+-            e.used.store(0, Relaxed);
+-            // Its key cleared, then its place: it answers no more, and
+-            // ends.
+-            e.view.store(std::ptr::null_mut(), Release);
+-            if let Some(kept) = held.take() {
+-                count(let_go);
+-                if kept.range.is_some()
+-                    && let Some(ranged) = ranged.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+-                {
+-                    ranged.remove((p * PAGE + n) as u32);
+-                }
+-                retired.push(Ended::Kept(kept));
+-            }
++            sweep_entry::<false>((p * PAGE + n) as u32, e, ranged, let_go, now, retired);
+         }
+         swept += 1;
+         if swept >= budget {
+@@ -2364,11 +2434,16 @@ pub(crate) fn sweep() {
+     }
+     let now = frame + 1;
+     let mut retired: Vec<Ended> = Vec::new();
+-    for (table, ranged, let_go, cursor) in [
+-        (&TABLE, &RANGED, N::LetGo, &TABLE_CURSOR),
+-        (&PLACED_TABLE, &RANGED_ENTRIES, N::LetGoPlaced, &PLACED_CURSOR),
++    let listed = kept_list_sweep();
++    for (table, ranged, let_go, cursor, ids) in [
++        (&TABLE, &RANGED, N::LetGo, &TABLE_CURSOR, &LISTED[0]),
++        (&PLACED_TABLE, &RANGED_ENTRIES, N::LetGoPlaced, &PLACED_CURSOR, &LISTED[1]),
+     ] {
+-        sweep_table_incremental(table, ranged, let_go, cursor, now, &mut retired);
++        if listed {
++            sweep_listed(ids, table, ranged, let_go, now, &mut retired);
++        } else {
++            sweep_table_incremental(table, ranged, let_go, cursor, now, &mut retired);
++        }
+     }
+     for shared in &SHARED {
+         // (Retired and let go after the locks, batched with table sweeps.)
+@@ -2962,6 +3037,35 @@ mod tests {
+         e.key.store(key_val, Release);
+     }
+ 
++    #[test]
++    fn listed_sweep_retries_a_busy_entry_and_drops_a_released_index() {
++        let table = Table([const { OnceLock::new() }; PAGES]);
++        let ranged = Mutex::new(None);
++        let listed = Mutex::new(vec![1, 2, 3]);
++        let mut retired = Vec::new();
++        for i in 1..=4 {
++            put_entry(&table, &ranged, i, if i == 2 { 100 } else { 1 }, 1u64 << 32, None);
++            table.made(i).unwrap().listed.store(i != 4, Relaxed);
++        }
++        let busy = table.made(1).unwrap();
++        let guard = busy.kept.lock().unwrap();
++        sweep_listed(&listed, &table, &ranged, N::LetGo, 100, &mut retired);
++        assert_eq!(*listed.lock().unwrap(), [1, 2]);
++        assert_eq!(retired.len(), 1);
++        assert!(!table.made(3).unwrap().listed.load(Relaxed));
++        // The fourth slot is on the same page but was never listed.
++        assert!(table.made(4).unwrap().kept.lock().unwrap().is_some());
++        drop(guard);
++        // A forgotten entry has no remaining use or key to expire.
++        let released = table.made(2).unwrap();
++        assert!(forgot_in(&table, &ranged, 2, 1).is_some());
++        sweep_listed(&listed, &table, &ranged, N::LetGo, 101, &mut retired);
++        assert!(listed.lock().unwrap().is_empty());
++        assert!(!busy.listed.load(Relaxed));
++        assert!(!released.listed.load(Relaxed));
++        assert_eq!(retired.len(), 2);
++    }
++
+     #[test]
+     fn sweep_incremental_cursor_sweeps_quarter_and_wraps_cleanly() {
+         let table = Table([const { OnceLock::new() }; PAGES]);

@@ -1342,3 +1342,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Bound descriptor lifetime test subprocesses
 
 [Patch 276](../patches/DILIH/compat-main/276-descriptor-test-deadline.patch) follows [the LarpCity #6491 review](https://github.com/larpcity/larp/pull/6491) for the preceding DILIH adaptation. Reuse the host’s 20-second timeout and concurrent pipe drains for the first-bind regression from [#2640](https://github.com/larpcity/larp/pull/2640). Child settings stay local to each test. No runtime change. No shader or pipeline cache change.
+
+### Sweep an index of kept staging entries
+
+[Patch 277](../patches/DILIH/compat-main/277-kept-view-index.patch) adapts [DILIH's sweep an index of kept staging entries](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/descriptor/stage.rs). LARP_KEPT_LIST_SWEEP=1 enables the GIMZZY active-entry lists for ordinary and placed views. By default the host retains its incremental page sweep. Both paths share the host’s range retirement and batched releases, including [#6491](https://github.com/larpcity/larp/pull/6491). An entry busy at sweep time stays listed. Its next making can insert it again after retirement. This switch is independent of the title-slot sweep. No shader or pipeline cache change.
