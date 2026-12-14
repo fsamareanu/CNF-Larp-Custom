@@ -1402,3 +1402,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Attribute barriers and list closing separately from draws
 
 [Patch 291](../patches/DILIH/compat-main/291-card-title-marks.patch) adapts [DILIH's attribute barriers and list closing separately from draws](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/list.rs). Preserve Nipeno’s ten non-draw markers and both list-close markers from DILIH when card timing is active. Separate barrier, transfer, clear, resolve, deferred fill and texture restoration costs from preceding shader stretches. Keep existing profiler and recorder hooks. No new switch. No shader or pipeline cache change.
+
+### Make console cache writeback optional on the fed heap
+
+[Patch 292](../patches/DILIH/compat-main/292-writeback-skip.patch) adapts [DILIH's make console cache writeback optional on the fed heap](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/apps/larp/src/heap_events.rs). DILIH’s port of [LarpCeption c884a22](https://github.com/larpalpatin/LarpCeption/commit/c884a225cdab2f5ba8c9a623c6b15b9cd7d00c87). `LARP_WRITEBACK_SKIP=1` skips the cache-line loop after publishing the range and updating job marks. Disabled by default. When heap feeding is off the original function always runs. No shader or pipeline cache change.
