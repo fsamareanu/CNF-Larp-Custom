@@ -1826,3 +1826,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Render the settings view through the DILIH F10 panel
 
 [Patch 397](../patches/DILIH/compat-main/397-overlay-menu.patch) adapts [DILIH's render the settings view through the dilih f10 panel](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/overlay/menu.rs). Render the English settings view with DILIH artwork and live host actions. Read cached controller state for prompts. Retain native rendering for translated menus, reset confirmation, custom scaling and opacity. Check CPU rendering at 1080p, 1440p and 4K with the separate preview test. No shader or pipeline cache change.
+
+### Resolve custom sizes and list display modes at startup
+
+[Patch 398](../patches/DILIH/compat-main/398-output-modes.patch) adapts [DILIH's resolve custom sizes and list display modes at startup](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/settings/resolution.rs). Port DILIH display enumeration, auto, shorthand and bounded custom sizes. Preserve the host 3840x1200 preset, saved default, variable precedence and startup mode safety checks. LARP_EXTRA_RESOLUTIONS=1 adds six optional presets. Explicit 3840x2160 remains a title mode. Runtime verification of custom modes is pending. No shader or pipeline cache change.
