@@ -1786,3 +1786,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Keep a configurable number of changed readings per device
 
 [Patch 387](../patches/DILIH/compat-main/387-input-history.patch) adapts [DILIH's keep a configurable number of changed readings per device](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/modules/gameinput.rs). DILIH retains 32 readings by default. Set LARP_INPUT_HISTORY in user.env to 8–4096 to bound the history per device. A longer history lets the title query older presses across long frames. Invalid values retain 32. Checked both limits, invalid inputs and eviction. No shader or pipeline cache change.
+
+### Allow a separate first-person keyboard shortcut
+
+[Patch 388](../patches/DILIH/compat-main/388-camera-key.patch) adapts [DILIH's allow a separate first-person keyboard shortcut](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/modules/gameinput.rs). Set LARP_FIRST_PERSON_KEY in user.env to F1–F12, a letter, a digit, or off. Defaults to F7. Capture and pass recording still take their keys first. Keep raw key delivery and controller actions unchanged. Checked default, reassigned, disabled and invalid keys through the poll function. No shader or pipeline cache change.
