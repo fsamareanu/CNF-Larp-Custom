@@ -1674,3 +1674,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Restore controller pointer and rumble preferences
 
 [Patch 359](../patches/DILIH/compat-main/359-pad-pointer.patch) adapts [DILIH's restore controller pointer and rumble preferences](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/modules/gameinput/padcursor.rs). Use the existing window thread and foreground client checks in all input modes. Tolerate two pixels of jitter and restore the pointer on keyboard or mouse use. LARP_PAD_HIDES_CURSOR=0 opts out. Persist both this choice and LARP_RUMBLE via the F10 startup settings. No shader or pipeline cache change.
+
+### Record the native input timeline alongside Present
+
+[Patch 360](../patches/DILIH/compat-main/360-mouse-trace.patch) adapts [DILIH's record the native input timeline alongside present](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/mousetrace.rs). LARP_MOUSE_TRACE=1 enables the separate 17-column CSV. Connect the existing raw mouse and swap-chain events here. The native camera port supplies feed and look events. Use process-specific names and exclusive creation to protect prior captures. No shader or pipeline cache change.

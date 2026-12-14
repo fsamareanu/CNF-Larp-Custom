@@ -1,0 +1,211 @@
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index bfaa50edf806d99f9ce9c0bb075e29bcf423859c..969a57d1c620b1c912ac85b2ce7c3d7dd088ec1e 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -22351,6 +22351,7 @@ impl Host {
+                 crate::handoff::mark("dxgi", called.elapsed().as_micros() as u64, 0, 0);
+                 presented(self.present_swap_chain(&p.swap_chain));
+                 crate::handoff::mark("returned", 0, 0, 0);
++                crate::mousetrace::present();
+                 if streamline {
+                     crate::slfg::after_present([width, height]);
+                 }
+diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
+index feb7c5a4ba2f36a69980839dcf01d2b6991d8c92..d4e903019a786f11ed9069abe6f5316c60632e6b 100644
+--- a/crates/larp-gpu/src/lib.rs
++++ b/crates/larp-gpu/src/lib.rs
+@@ -68,6 +68,7 @@ pub mod cache_prune;
+ pub mod cardmem;
+ pub mod abplace;
+ pub mod heartbeat;
++pub mod mousetrace;
+ mod hitch;
+ mod hostmem;
+ mod heapcount;
+diff --git a/crates/larp-gpu/src/mousetrace.rs b/crates/larp-gpu/src/mousetrace.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..1faf5eb84dae377cf8ba45d7df630e8c7ff1160f
+--- /dev/null
++++ b/crates/larp-gpu/src/mousetrace.rs
+@@ -0,0 +1,169 @@
++//! `LARP_MOUSE_TRACE=1`: a CSV of the mouse's path from the device to the screen, to find where the
++//! camera's jitter comes from (`logs\mouse-trace-<time>.csv`, beside `bin\`). Off by default; while
++//! off every call is one relaxed load.
++//!
++//! Rows, by `kind`:
++//! - `feed`: the native camera's feed at the game's input tick: the raw input events and counts that came
++//!   since the last feed, the counts fed to the game (0 when aimed in: the look turns 1:1), aimed or not.
++//! - `look`: the game's look ran: the turn it made (degrees, heading and pitch) before and after the turn
++//!   cap, whether the cap cut it, and the counts the 1:1 aimed path took (`direct`).
++//! - `present`: a present: the time since the last one, the frames generated to each of the title's.
++//!
++//! What to read: ticks fed 0 counts beside ticks fed double (events and ticks beating), a smooth feed
++//! but an uneven `look` turn (the game smoothing or dropping input), or an even turn but uneven
++//! presents (pacing).
++
++use std::io::Write;
++use std::sync::Mutex;
++use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::Relaxed};
++use std::time::Instant;
++
++static ON: AtomicU32 = AtomicU32::new(2); // 2: not read yet
++static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
++static ROWS: Mutex<Vec<String>> = Mutex::new(Vec::new());
++static WRITER: AtomicBool = AtomicBool::new(false);
++static RAW_EVENTS: AtomicU64 = AtomicU64::new(0);
++static RAW_X: AtomicI64 = AtomicI64::new(0);
++static RAW_Y: AtomicI64 = AtomicI64::new(0);
++static LAST_PRESENT_NS: AtomicU64 = AtomicU64::new(0);
++
++/// Whether the trace is on (`LARP_MOUSE_TRACE=1`).
++#[inline]
++pub fn on() -> bool {
++    match ON.load(Relaxed) {
++        0 => false,
++        1 => true,
++        _ => {
++            let on = std::env::var("LARP_MOUSE_TRACE").is_ok_and(|v| v.trim() == "1");
++            ON.store(u32::from(on), Relaxed);
++            if on {
++                START.get_or_init(Instant::now);
++                start_writer();
++            }
++            on
++        }
++    }
++}
++
++fn ms() -> f64 {
++    START.get_or_init(Instant::now).elapsed().as_secs_f64() * 1000.0
++}
++
++fn push(row: String) {
++    let mut rows = ROWS.lock().unwrap_or_else(|e| e.into_inner());
++    // A writer that stopped keeps at most a minute or so of rows.
++    if rows.len() < 400_000 {
++        rows.push(row);
++    }
++}
++
++/// A raw input mouse event (relative counts).
++#[inline]
++pub fn raw(dx: i32, dy: i32) {
++    if !on() {
++        return;
++    }
++    RAW_EVENTS.fetch_add(1, Relaxed);
++    RAW_X.fetch_add(i64::from(dx), Relaxed);
++    RAW_Y.fetch_add(i64::from(dy), Relaxed);
++}
++
++/// The native camera's feed at the game's input tick.
++#[inline]
++pub fn feed(fed_dx: i32, fed_dy: i32, aimed: bool) {
++    if !on() {
++        return;
++    }
++    let ev = RAW_EVENTS.swap(0, Relaxed);
++    let (rx, ry) = (RAW_X.swap(0, Relaxed), RAW_Y.swap(0, Relaxed));
++    push(feed_row(ev, rx, ry, fed_dx, fed_dy, aimed));
++}
++
++fn feed_row(ev: u64, rx: i64, ry: i64, fed_dx: i32, fed_dy: i32, aimed: bool) -> String {
++    format!("{:.3},feed,{ev},{rx},{ry},{fed_dx},{fed_dy},{},,,,,,,,,", ms(), u8::from(aimed))
++}
++
++/// The game's look ran: its turn (radians) before and after the cap, and the 1:1 aimed counts.
++#[inline]
++pub fn look(before: (f32, f32), after: (f32, f32), capped: bool, direct: Option<(i32, i32)>) {
++    if !on() {
++        return;
++    }
++    push(look_row(before, after, capped, direct));
++}
++
++fn look_row(before: (f32, f32), after: (f32, f32), capped: bool, direct: Option<(i32, i32)>) -> String {
++    let (ddx, ddy) = direct.unwrap_or((0, 0));
++    format!(
++        "{:.3},look,,,,,,{},{:.4},{:.4},{:.4},{:.4},{},{ddx},{ddy},,",
++        ms(),
++        u8::from(direct.is_some()),
++        before.0.to_degrees(),
++        before.1.to_degrees(),
++        after.0.to_degrees(),
++        after.1.to_degrees(),
++        u8::from(capped),
++    )
++}
++
++/// A present.
++#[inline]
++pub fn present() {
++    if !on() {
++        return;
++    }
++    let now = START.get_or_init(Instant::now).elapsed().as_nanos() as u64;
++    let last = LAST_PRESENT_NS.swap(now, Relaxed);
++    let gap = if last == 0 { 0.0 } else { now.saturating_sub(last) as f64 / 1e6 };
++    push(present_row(now, gap, crate::dlssfg::generated_each()));
++}
++
++fn present_row(now: u64, gap: f64, generated: u32) -> String {
++    format!("{:.3},present,,,,,,,,,,,,,,{gap:.3},{generated}", now as f64 / 1e6)
++}
++
++fn start_writer() {
++    if WRITER.swap(true, Relaxed) {
++        return;
++    }
++    let dir = std::env::current_exe()
++        .ok()
++        .and_then(|e| e.parent().and_then(|b| b.parent()).map(|r| r.join("logs")))
++        .unwrap_or_else(|| std::path::PathBuf::from("logs"));
++    let _ = std::fs::create_dir_all(&dir);
++    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
++    let path = dir.join(format!("mouse-trace-{stamp}-{}.csv", std::process::id()));
++    let _ = std::thread::Builder::new().name("larp-mouse-trace".into()).spawn(move || {
++        let Ok(file) = std::fs::File::create_new(&path) else {
++            tracing::warn!(path = %path.display(), "mouse trace (LARP_MOUSE_TRACE=1): the file could not be made");
++            return;
++        };
++        tracing::info!(path = %path.display(), "mouse trace (LARP_MOUSE_TRACE=1): writing the mouse's path a row an event");
++        let mut out = std::io::BufWriter::new(file);
++        let _ = writeln!(
++            out,
++            "t_ms,kind,raw_events,raw_dx,raw_dy,fed_dx,fed_dy,aimed,turn_h_deg,turn_p_deg,out_h_deg,out_p_deg,cut,direct_dx,direct_dy,present_gap_ms,generated_each"
++        );
++        loop {
++            std::thread::sleep(std::time::Duration::from_millis(500));
++            let rows = std::mem::take(&mut *ROWS.lock().unwrap_or_else(|e| e.into_inner()));
++            for r in rows {
++                let _ = writeln!(out, "{r}");
++            }
++            let _ = out.flush();
++        }
++    });
++}
++
++#[test]
++fn mouse_rows_keep_the_same_columns() {
++    let feed = feed_row(2, 4, -1, 4, -1, false);
++    let look = look_row((0., 0.), (1., 0.), true, Some((4, -1)));
++    let present = present_row(10_000_000, 9.5, 0);
++    for row in [&feed, &look, &present] {
++        assert_eq!(row.split(',').count(), 17, "{row}");
++    }
++    assert!(feed.contains(",feed,2,4,-1,4,-1,0,"));
++    assert!(look.ends_with(",1,4,-1,,"));
++    assert!(present.ends_with(",9.500,0"));
++}
+diff --git a/crates/larp-hle/src/modules/gameinput/mouse.rs b/crates/larp-hle/src/modules/gameinput/mouse.rs
+index 732eb31cda872ba54b5fee75e206465a6137ea20..163b28d26a362cc45553667bb4ab27f9468bcf05 100644
+--- a/crates/larp-hle/src/modules/gameinput/mouse.rs
++++ b/crates/larp-hle/src/modules/gameinput/mouse.rs
+@@ -3667,6 +3667,7 @@ pub fn handle_window_message(
+                     note_kbm_activity();
+                 }
+                 add_raw_motion(dx, dy);
++                larp_gpu::mousetrace::raw(dx, dy);
+                 if dx != 0 || dy != 0 {
+                     crate::vehicle::note_mouse_motion();
+                 }
