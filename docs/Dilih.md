@@ -1446,3 +1446,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Gate NVIDIA features by selected adapter
 
 [Patch 302](../patches/DILIH/compat-main/302-vendor-features.patch) adapts [DILIH's gate nvidia features by selected adapter](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/vendor.rs). Use the existing host adapter query, driver summary, wave controls and cached NGX probe for DILIH device and memory classification. Decline DLSS before loading NGX on known non-NVIDIA Windows adapters. Preserve Wine and unknown adapter probing, plus the Pascal simulation guard. No shader or pipeline cache change.
+
+### Separate DLAA and upscaling defaults by GPU family
+
+[Patch 303](../patches/DILIH/compat-main/303-dlss-card-presets.patch) adapts [DILIH's separate dlaa and upscaling defaults by gpu family](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/dlss.rs). Apply DILIH preset E on RTX 20/30, M for upscaling and K for DLAA elsewhere. Explicit LARP_DLSS_PRESET values still control both, including M on the comparison fixture. Retain [upstream validation and architecture detection](https://github.com/larpcity/larp/pull/6611) and keep Ray Reconstruction hints independent. The upstream RTX 3080 native result for E versus K was within run variance. No shader or pipeline cache change.
