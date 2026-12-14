@@ -1,0 +1,102 @@
+diff --git a/apps/larp/src/hooks.rs b/apps/larp/src/hooks.rs
+index a36514719747353f8c52d6f55853ca84f467fe6b..74cf348b08b80ebf86b299136b59ea2448873014 100644
+--- a/apps/larp/src/hooks.rs
++++ b/apps/larp/src/hooks.rs
+@@ -16,7 +16,7 @@ static TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+ 
+ /// Installs the native fence wait on the supported retail build unless disabled via LARP_OPT_FENCE_WAIT=0.
+ pub fn fence_wait(blake3_hex: &str, base: usize) {
+-    if !larp_hle::opt_fence_wait() {
++    if !larp_hle::opt_fence_wait() || (fence_wait_ms().is_none() && !larp_core::live::enabled()) {
+         return;
+     }
+     let Some(hook) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.fence_wait) else {
+@@ -49,6 +49,23 @@ struct FenceDesc {
+ /// wakeups on every 16-35 ms GPU-bound frame.
+ const FENCE_WAIT_TIMEOUT_MS: u32 = 25;
+ 
++/// LarpCity normally sleeps until the signal wakes the thread, with a
++/// 25 ms safety timeout (#5602). An explicit DILIH override requests
++/// its original 1 ms polling interval or the title's own wait.
++fn fence_timeout(live: Option<i64>, configured: Option<bool>) -> Option<u32> {
++    match live.map(|v| v != 0).or(configured) {
++        None => Some(FENCE_WAIT_TIMEOUT_MS),
++        Some(true) => Some(1),
++        Some(false) => None,
++    }
++}
++
++fn fence_wait_ms() -> Option<u32> {
++    static CONFIGURED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
++    let configured = CONFIGURED.get_or_init(|| larp_core::switch::asked("LARP_FENCE_WAITONADDRESS"));
++    fence_timeout(larp_core::live::FENCE_WAITONADDRESS.get(), *configured)
++}
++
+ fn fence_reached(observed: u64, expected: u64) -> bool {
+     observed.wrapping_sub(expected) & 0x0080_0000_0000_0000 == 0
+ }
+@@ -61,6 +78,10 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
+         let original: Original = unsafe { std::mem::transmute(FENCE_WAIT_ORIG.load(Ordering::Acquire)) };
+         original(obj, expected, desc, mode);
+     };
++    // Resolve once per wait. A live change must not strand an existing sleeper.
++    let Some(timeout_ms) = fence_wait_ms() else {
++        return fallback();
++    };
+     if obj.is_null() || desc.is_null() {
+         return fallback();
+     }
+@@ -103,7 +124,7 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
+     loop {
+         // SAFETY: `addr` is an aligned live fence qword and `observed` is a local u64.
+         let woken = unsafe {
+-            larp_hle::wait_on_address(addr as *const c_void, (&raw const observed).cast(), 8, FENCE_WAIT_TIMEOUT_MS)
++            larp_hle::wait_on_address(addr as *const c_void, (&raw const observed).cast(), 8, timeout_ms)
+         };
+         observed = value.load(Ordering::Acquire);
+         if observed == u64::MAX {
+@@ -120,6 +141,7 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
+                     timeout_hits = TIMEOUT_HITS.load(Ordering::Relaxed),
+                     timeouts = TIMEOUTS.load(Ordering::Relaxed),
+                     fallbacks = FALLBACKS.load(Ordering::Relaxed),
++                    timeout_ms,
+                     "hook: title fence wait counters"
+                 );
+             }
+@@ -4072,6 +4094,16 @@ mod tests {
+         assert!(!fence_reached(0x0080_0000_0000_0000, 0));
+     }
+ 
++    #[test]
++    fn fence_wait_override_is_scoped_to_the_next_wait() {
++        use super::fence_timeout;
++        assert_eq!(fence_timeout(None, None), Some(FENCE_WAIT_TIMEOUT_MS));
++        assert_eq!(fence_timeout(None, Some(true)), Some(1));
++        assert_eq!(fence_timeout(None, Some(false)), None);
++        assert_eq!(fence_timeout(Some(0), Some(true)), None);
++        assert_eq!(fence_timeout(Some(1), Some(false)), Some(1));
++    }
++
+     #[test]
+     fn fence_wait_timeout_avoids_1ms_timer_polling_and_stays_bounded() {
+         const {
+diff --git a/crates/larp-core/src/live.rs b/crates/larp-core/src/live.rs
+index 625ef3e2b5cc437fcb089f1a8366787ee3290234..1255be8393b59db53fbb55f66288f7ad601dc8b4 100644
+--- a/crates/larp-core/src/live.rs
++++ b/crates/larp-core/src/live.rs
+@@ -120,6 +120,7 @@ pub static TEX_AHEAD: Switch = Switch::on("LARP_TEX_AHEAD");
+ pub static TEX_EARLY: Switch = Switch::new("LARP_TEX_EARLY", 0, tex_early);
+ pub static RT_UPDATE_NO_SIZE: Switch = Switch::off("LARP_RT_UPDATE_NO_SIZE");
+ pub static DESC_SWEEP_OUTSIDE: Switch = Switch::off("LARP_DESC_SWEEP_OUTSIDE");
++pub static FENCE_WAITONADDRESS: Switch = Switch::on("LARP_FENCE_WAITONADDRESS");
+ 
+ /// Every live switch.
+ pub static ALL: &[&Switch] = &[
+@@ -130,6 +131,7 @@ pub static ALL: &[&Switch] = &[
+     &TEX_EARLY,
+     &RT_UPDATE_NO_SIZE,
+     &DESC_SWEEP_OUTSIDE,
++    &FENCE_WAITONADDRESS,
+ ];
+ 
+ /// The file was read with a change not yet in force.

@@ -1185,3 +1185,23 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Bypass preparation for empty calls
 
 [Patch 238](../patches/DILIH/compat-main/238-skip-empty-work.patch) adapts [DILIH's bypass preparation for empty calls](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/draw/emptywork.rs). DILIH's Atlas Loom C52, gated by LARP_SKIP_EMPTY_WORK=1 (default off). Skip zero-dimensional dispatches, empty draws and zero indirect maxima before mutating state. Use LarpCity's MaskedOut outcome for skipped indirect work to avoid counting drops or updating occlusion. Positive maxima still go through normal preparation, including a GPU-provided count. No shader or pipeline cache change.
+
+### Title fence wait selection
+
+[Patch 239](../patches/DILIH/compat-main/239-title-fence-timeout.patch) adapts [DILIH's title fence wait selection](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/apps/larp/src/fencewait.rs). Reuse LarpCity's [#4477](https://github.com/larpcity/larp/pull/4477) address wait and [#5602](https://github.com/larpcity/larp/pull/5602) 25 ms safety timeout by default. LARP_FENCE_WAITONADDRESS=1 selects DILIH’s 1 ms timeout and 0 selects title waiting. The live file takes precedence on the next wait. LARP_OPT_FENCE_WAIT=0 prevents installation entirely. Wake after publishing the value regardless of live state so existing sleepers can finish. No shader or pipeline cache change.
+
+### Optional title and relay wait profiling
+
+[Patch 240](../patches/DILIH/compat-main/240-wait-profile.patch) adapts [DILIH's optional title and relay wait profiling](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/waitprof.rs). LARP_WAIT_PROFILE=1 enables DILIH’s five-second summaries of title polling, event waits, sleep loops and fence signals from the relay. Default off. Retain LarpCity’s null-event condition variable, event lock order and alertable wait handling. Only WAIT_OBJECT_0 consumes a recorded answer. Correlation by handle and time is diagnostic evidence and cannot prove causality. Profiling adds locks and timing overhead. No shader or pipeline cache change.
+
+### Retire resources by completed submission
+
+[Patch 241](../patches/DILIH/compat-main/241-retirement-buckets.patch) adapts [DILIH's retire resources by completed submission](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/host/retirebuckets.rs). Adapt Atlas C11 via DILIH (Darner #274). LARP_RETIRE_BUCKETS=1 groups stamped objects by submission, drains completed buckets in ascending order with FIFO ties and retains up to 64 empty vectors per queue. Off by default. Preserve LarpCity registration tokens, locked completion rechecks, reaper charges, synchronous completion actions and destruction outside locks. Includes queue ordering and capacity coverage. No shader or pipeline cache change.
+
+### Opt-in EXECZ scalar-load rewrite
+
+[Patch 242](../patches/DILIH/compat-main/242-exec-load-skips.patch) adapts [DILIH's opt-in execz scalar-load rewrite](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-shader/src/ir.rs). Carry DILIH’s earlier [#2978](https://github.com/larpcity/larp/pull/2978) implementation. The author subsequently replaced that approach after artifact reports. LARP_EXEC_LOAD_SKIPS=1 explicitly attempts eligible wave64 compute programs, including terrain. Unset or any other value keeps LarpCity’s normal translation even on wave32. Preserve per-program rules, require a matching EXEC save and restore and reject live scalar overlap. No new multiplication policy. Check terrain and shadow edges before enabling. Translator source changes invalidate shader translations and may require a warm-manifest rebuild.
+
+### Report card waits and enforce an optional deadline
+
+[Patch 243](../patches/DILIH/compat-main/243-cardwait.patch) adapts [DILIH's report card waits and enforce an optional deadline](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/host/cardwait.rs). Keep the host’s device-removal and failed-wait checks in every mode. LARP_CARD_WAIT=report collects minute and exit summaries for card waits and synchronous release submissions. Only LARP_CARD_WAIT=1 ends the run on a timeout after LARP_CARD_WAIT_BOUND_S seconds (30 by default, 0 disables the deadline). Unset leaves the existing waits in place. Includes a deadline policy test. No shader or pipeline cache change.
