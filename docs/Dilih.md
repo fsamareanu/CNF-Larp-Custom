@@ -1666,3 +1666,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Quarantine held menu keys only after sustained menu use
 
 [Patch 357](../patches/DILIH/compat-main/357-key-quarantine.patch) adapts [DILIH's quarantine held menu keys only after sustained menu use](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/modules/gameinput/keyhold.rs). Port the DILIH revision of [suren1013 #342](https://github.com/RicerBoy/DropItLikeItsHot/pull/342). LARP_KEY_QUARANTINE=1 opts in. Use the verified host menu and map query, respect the current movement and sprint bindings and leave vehicle transitions alone. No shader or pipeline cache change.
+
+### Offer a controller hold for first-person view
+
+[Patch 358](../patches/DILIH/compat-main/358-view-button-hold.patch) adapts [DILIH's offer a controller hold for first-person view](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/modules/gameinput/viewhold.rs). LARP_PAD_FIRST_PERSON_HOLD=1 or the live F10 option enables a 500 ms View hold. Keep short taps, independent host slots, menu chords and keyboard input intact. Disconnect clears pending gestures. Off by default. No shader or pipeline cache change.

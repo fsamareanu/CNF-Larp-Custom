@@ -1,0 +1,601 @@
+diff --git a/crates/larp-game/src/settings.rs b/crates/larp-game/src/settings.rs
+index 4e46742f18aa7cded4959111f50f34b80cdf22f1..aaba5d8ab11e3fdfa38f081a8c232945face3fd2 100644
+--- a/crates/larp-game/src/settings.rs
++++ b/crates/larp-game/src/settings.rs
+@@ -92,6 +92,8 @@ pub enum Target {
+     /// The title's first-person view (`larp_hle::firstperson`): 0 off,
+     /// 1 on.
+     FirstPerson,
++    /// Hold the controller camera button to toggle first person.
++    PadViewHold,
+     /// The title's vignette (`larp_hle::screenfx`): 0 left out, 1 as the
+     /// title draws it.
+     Vignette,
+@@ -218,7 +220,7 @@ impl Target {
+                 DsKnob::BrakeClick | DsKnob::DebugLog | DsKnob::DebugPictures => "off",
+             }),
+             Target::Language | Target::GameLanguage => Some("auto"),
+-            Target::FirstPerson => Some("off"),
++            Target::FirstPerson | Target::PadViewHold => Some("off"),
+             Target::Vignette | Target::FilmGrain | Target::LensFlares => Some("on"),
+             Target::Fov(_) => Some("the title's own"),
+             Target::WeatherFix => Some("off"),
+@@ -257,6 +259,7 @@ impl Target {
+             | Target::WeatherFix
+             | Target::NvapiCvv
+             | Target::FirstPerson
++            | Target::PadViewHold
+             | Target::Vignette
+             | Target::FilmGrain
+             | Target::LensFlares
+@@ -1197,6 +1200,16 @@ pub const SETTINGS: &[Setting] = &[
+         when: When::Start("host GPU upload buffers are chosen once at device startup"),
+         env: Some("LARP_CVV"),
+     },
++    Setting {
++        key: "pad_first_person_hold",
++        page: Page::Picture,
++        label: "Hold View for first person",
++        about: "Off by default. On: hold the controller's camera button (View on Xbox, Create or the touchpad press on PlayStation) half a second to switch first person on and off, as F7 does: the controller's way into first person. Its taps still cycle the third-person views, given to the game when the button comes up. In menus, the map and pause the button is the game's as ever. The keyboard is not affected.",
++        target: Target::PadViewHold,
++        choices: SWITCH,
++        when: When::Now,
++        env: Some("LARP_PAD_FIRST_PERSON_HOLD"),
++    },
+     Setting {
+         key: "first_person",
+         page: Page::Picture,
+diff --git a/crates/larp-hle/src/modules/gameinput.rs b/crates/larp-hle/src/modules/gameinput.rs
+index 9f10a72002cfd1df7e0e6e3f89f643566b6c94cd..11681548722aa03b21a8be26b0485f93b55506a1 100644
+--- a/crates/larp-hle/src/modules/gameinput.rs
++++ b/crates/larp-hle/src/modules/gameinput.rs
+@@ -32,6 +32,8 @@ mod bt_haptics;
+ mod hidwatch;
+ pub(crate) mod keyhold;
+ mod taps;
++mod viewhold;
++pub(crate) use viewhold::set as set_view_hold;
+ mod playstation;
+ mod ps5_trigger;
+ mod script;
+@@ -724,9 +726,12 @@ fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32,
+ /// The settings menu's share of a poll (`crate::settings`): the actions
+ /// held on the host's pads and keyboard. While the menu takes the input
+ /// the title gets pads at rest and no keys.
+-fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
++fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState], toggle: bool) -> bool {
+     use crate::settings as menu;
+-    let (held, pad_buttons, raw_vks) = menu_poll_state(pads, keys);
++    let (mut held, pad_buttons, raw_vks) = menu_poll_state(pads, keys);
++    if toggle {
++        held |= menu::FIRST_PERSON;
++    }
+     let pad_pressed = pads.iter().flatten().any(PadState::pressed);
+     if pad_pressed || !keys.is_empty() {
+         menu::from_pad(pad_pressed && keys.is_empty());
+@@ -1162,7 +1167,7 @@ impl Hub {
+     /// Reads the host once; device callbacks run on the calling thread.
+     fn poll(&self) {
+         stats::poll_begins();
+-        let (pads, keys) = {
++        let (mut pads, keys) = {
+             let asked = Instant::now();
+             let mut source = lock(&self.source);
+             let wait = asked.elapsed();
+@@ -1186,7 +1191,8 @@ impl Hub {
+         let keys = perf_key(keys);
+         // Neutralise mapped mouse buttons as well as host keys/pads while
+         // the settings overlay or pipeline prewarm owns input.
+-        let blocked = menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
++        let toggle = viewhold::poll(&mut pads);
++        let blocked = menu_input(&pads, &keys, toggle) || larp_gpu::pipeline::holding_input();
+         let events = self.state().poll(&self.devices, pads, keys, blocked);
+         stats::polled();
+         self.deliver(events);
+diff --git a/crates/larp-hle/src/modules/gameinput/viewhold.rs b/crates/larp-hle/src/modules/gameinput/viewhold.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..c0499a7d99408658e50bacfd723f03a9bbd4d93b
+--- /dev/null
++++ b/crates/larp-hle/src/modules/gameinput/viewhold.rs
+@@ -0,0 +1,278 @@
++//! `pad_first_person_hold` (`LARP_PAD_FIRST_PERSON_HOLD`, off by default; owner, 1.3): the
++//! pad's camera button, View (Xbox View or Back, PlayStation Create or the touchpad press, all
++//! the one `VIEW` bit), held [`HOLD`] switches larp's first person as F7 does
++//! (`crate::firstperson`, by the same `crate::settings::FIRST_PERSON` action, so the switch-off's
++//! View guard holds too), whether or not the game's View cycle has First Person in it
++//! (`LARP_VIEW_FIRST_PERSON`): with it out, this is the controller's way into first person. The
++//! game does not see that press. A shorter press still steps the game's camera: the button is held back from the game while it is down and given as a short
++//! press of [`TAP`] when it comes up. In the game's menus, the map, pause and the F10 menu
++//! (`crate::mousehook::menu_or_paused`, [`crate::settings::menu_open`]) a press goes through untouched, as with the
++//! option off.
++//! Process each controller independently before mapping the keyboard.
++
++use std::sync::Mutex;
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::time::{Duration, Instant};
++
++use super::{PadState, VIEW};
++
++/// How long View is held to switch first person.
++pub(crate) const HOLD: Duration = Duration::from_millis(500);
++/// How long the short press given to the game for a tap stays down: two frames at 30 fps.
++pub(crate) const TAP: Duration = Duration::from_millis(70);
++
++static ON: AtomicBool = AtomicBool::new(false);
++
++/// The option's value (`crate::settings`), live.
++pub(crate) fn set(on: bool) {
++    if ON.swap(on, Ordering::Relaxed) != on {
++        tracing::info!(
++            "input: holding the pad's View button {} first person (pad_first_person_hold {})",
++            if on { "switches" } else { "no longer switches" },
++            if on { "on" } else { "off" }
++        );
++    }
++}
++
++fn on() -> bool {
++    ON.load(Ordering::Relaxed)
++}
++
++/// Where a press of View stands.
++#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
++enum Press {
++    #[default]
++    Up,
++    /// The game's: given as it is until it comes up (the option off, or a menu at the press).
++    Passing,
++    /// Held back since then, the hold not yet long enough.
++    Waiting(Instant),
++    /// The hold switched first person; nothing more of this press is the game's.
++    Taken,
++    /// A tap given to the game, down until then.
++    Tap(Instant),
++}
++
++/// The View button's presses: what the game gets of them and when a hold switches first person.
++/// Pure; the times are the caller's.
++#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
++pub(crate) struct ViewHold {
++    press: Press,
++}
++
++/// One poll's answer.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(crate) struct Step {
++    /// View is down on the pad the game gets.
++    pub view: bool,
++    /// First person is switched now (once a hold).
++    pub toggle: bool,
++}
++
++const GIVE: Step = Step { view: true, toggle: false };
++const HOLD_BACK: Step = Step { view: false, toggle: false };
++
++impl ViewHold {
++    pub(crate) const fn new() -> Self {
++        Self { press: Press::Up }
++    }
++
++    /// A poll at `now`: View `down` on the host pads, the option `on`, a menu of the game's or
++    /// larp's open (`menu`, looked at when a press starts).
++    pub(crate) fn step(&mut self, down: bool, on: bool, menu: bool, now: Instant) -> Step {
++        match self.press {
++            Press::Tap(until) if now < until => GIVE,
++            // The tap is over: one poll up, so a press held after it is a new one to the game.
++            Press::Tap(_) => {
++                self.press = Press::Up;
++                HOLD_BACK
++            }
++            Press::Up if !down => HOLD_BACK,
++            Press::Up if !on || menu => {
++                self.press = Press::Passing;
++                GIVE
++            }
++            Press::Up => {
++                self.press = Press::Waiting(now);
++                HOLD_BACK
++            }
++            Press::Passing => {
++                if !down {
++                    self.press = Press::Up;
++                }
++                Step { view: down, toggle: false }
++            }
++            Press::Waiting(_) if !down => {
++                self.press = Press::Tap(now + TAP);
++                GIVE
++            }
++            Press::Waiting(at) if now.saturating_duration_since(at) >= HOLD => {
++                self.press = Press::Taken;
++                Step { view: false, toggle: true }
++            }
++            Press::Waiting(_) => HOLD_BACK,
++            Press::Taken => {
++                if !down {
++                    self.press = Press::Up;
++                }
++                HOLD_BACK
++            }
++        }
++    }
++}
++
++static STATE: Mutex<[ViewHold; super::PADS]> = Mutex::new([ViewHold::new(); super::PADS]);
++
++/// Track presses per slot. Give the settings chords priority and clear an
++/// interrupted hold on disconnect so it cannot become a tap on a new pad.
++pub(super) fn poll(pads: &mut [Option<PadState>; super::PADS]) -> bool {
++    let on = on();
++    let mut states = STATE.lock().unwrap_or_else(|e| e.into_inner());
++    if !on && states.iter().all(|s| s.press == Press::Up) {
++        return false;
++    }
++    let now = Instant::now();
++    let mut toggle = false;
++    for (state, pad) in states.iter_mut().zip(pads) {
++        let Some(pad) = pad else {
++            *state = ViewHold::new();
++            continue;
++        };
++        let down = pad.buttons & VIEW != 0;
++        let bumpers = super::LEFT_SHOULDER | super::RIGHT_SHOULDER;
++        if down && (pad.buttons & super::MENU != 0 || pad.buttons & bumpers == bumpers) {
++            state.press = Press::Passing;
++        }
++        let menu = on && down && state.press == Press::Up
++            && (crate::settings::menu_open() || crate::mousehook::menu_or_paused(false).is_some());
++        let step = state.step(down, on, menu, now);
++        if step.view {
++            pad.buttons |= VIEW;
++        } else {
++            pad.buttons &= !VIEW;
++        }
++        toggle |= step.toggle;
++    }
++    toggle
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn disconnect_cancels_pending_tap_and_settings_chords_take_priority() {
++        set(true);
++        let mut pads = [None; super::super::PADS];
++        pads[0] = Some(PadState { buttons: VIEW, ..Default::default() });
++        assert!(!poll(&mut pads));
++        assert_eq!(pads[0].unwrap().buttons, 0);
++        pads[0] = None;
++        assert!(!poll(&mut pads));
++        pads[0] = Some(PadState::default());
++        let chord = VIEW | super::super::MENU;
++        pads[1] = Some(PadState { buttons: chord, ..Default::default() });
++        assert!(!poll(&mut pads));
++        assert_eq!(pads[0].unwrap().buttons, 0);
++        assert_eq!(pads[1].unwrap().buttons, chord);
++        set(false);
++        poll(&mut [None; super::super::PADS]);
++    }
++
++    const MS: Duration = Duration::from_millis(1);
++    const POLL: Duration = Duration::from_millis(8);
++
++    /// Polls every 8 ms from `t` while View is `down` for `held`, then up for `after`: the polls
++    /// the game had View down in, and the switches.
++    fn press(h: &mut ViewHold, t: &mut Instant, held: Duration, after: Duration, on: bool, menu: bool) -> (Vec<bool>, u32) {
++        let (mut seen, mut toggles) = (Vec::new(), 0);
++        let start = *t;
++        while t.duration_since(start) < held + after {
++            let down = t.duration_since(start) < held;
++            let s = h.step(down, on, menu, *t);
++            seen.push(s.view);
++            toggles += u32::from(s.toggle);
++            *t += POLL;
++        }
++        (seen, toggles)
++    }
++
++    /// The game's presses in a run of polls: each rise of View.
++    fn presses(seen: &[bool]) -> usize {
++        seen.iter().zip(std::iter::once(&false).chain(seen)).filter(|(now, was)| **now && !**was).count()
++    }
++
++    fn down_for(seen: &[bool]) -> Duration {
++        POLL * seen.iter().filter(|v| **v).count() as u32
++    }
++
++    #[test]
++    fn a_tap_under_half_a_second_gives_the_game_one_short_press_and_no_switch() {
++        for held in [16 * MS, 120 * MS, 480 * MS] {
++            let (mut h, mut t) = (ViewHold::new(), Instant::now());
++            let (seen, toggles) = press(&mut h, &mut t, held, 300 * MS, true, false);
++            assert_eq!((presses(&seen), toggles), (1, 0), "held {held:?}");
++            let down = down_for(&seen);
++            assert!((64 * MS..=80 * MS).contains(&down), "about two frames down, held {held:?}: {down:?}");
++            // Nothing of it while the button is down: the press is the game's at the release.
++            let held_polls = held.as_millis().div_ceil(8) as usize;
++            assert!(seen[..held_polls].iter().all(|v| !v), "held back while down, held {held:?}");
++            assert_eq!(h.press, Press::Up);
++        }
++    }
++
++    #[test]
++    fn a_hold_switches_once_and_gives_the_game_no_press() {
++        let (mut h, mut t) = (ViewHold::new(), Instant::now());
++        let (seen, toggles) = press(&mut h, &mut t, 1500 * MS, 300 * MS, true, false);
++        assert_eq!((presses(&seen), toggles), (0, 1));
++        // Switched at half a second, not at the release.
++        let (mut h, mut t) = (ViewHold::new(), Instant::now());
++        let (_, before) = press(&mut h, &mut t, 504 * MS, Duration::ZERO, true, false);
++        assert_eq!(before, 0);
++        assert_eq!(h.step(true, true, false, t), Step { view: false, toggle: true });
++        assert_eq!(h.step(true, true, false, t + POLL), HOLD_BACK);
++        assert_eq!(h.step(false, true, false, t + POLL * 2), HOLD_BACK);
++        // A second hold switches again (back to third person by the same path as F7).
++        let (seen, toggles) = press(&mut h, &mut t, 700 * MS, 100 * MS, true, false);
++        assert_eq!((presses(&seen), toggles), (0, 1));
++    }
++
++    #[test]
++    fn with_the_option_off_view_passes_straight_through() {
++        let (mut h, mut t) = (ViewHold::new(), Instant::now());
++        for held in [16 * MS, 200 * MS, 1500 * MS] {
++            let (seen, toggles) = press(&mut h, &mut t, held, 100 * MS, false, false);
++            assert_eq!(toggles, 0);
++            let polls = held.as_millis().div_ceil(8) as usize;
++            assert!(seen[..polls].iter().all(|v| *v) && seen[polls..].iter().all(|v| !v), "no delay, held {held:?}");
++        }
++    }
++
++    #[test]
++    fn in_a_menu_view_passes_straight_through() {
++        let (mut h, mut t) = (ViewHold::new(), Instant::now());
++        for held in [16 * MS, 200 * MS, 1500 * MS] {
++            let (seen, toggles) = press(&mut h, &mut t, held, 100 * MS, true, true);
++            assert_eq!(toggles, 0);
++            let polls = held.as_millis().div_ceil(8) as usize;
++            assert!(seen[..polls].iter().all(|v| *v) && seen[polls..].iter().all(|v| !v), "no delay, held {held:?}");
++        }
++        // A press that started in a menu stays the game's when the menu closes under it.
++        let (mut h, t) = (ViewHold::new(), Instant::now());
++        assert_eq!(h.step(true, true, true, t), GIVE);
++        assert_eq!(h.step(true, true, false, t + 600 * MS), GIVE);
++        assert_eq!(h.step(false, true, false, t + 700 * MS), HOLD_BACK);
++    }
++
++    #[test]
++    fn a_press_held_through_the_end_of_a_tap_is_a_new_press() {
++        let (mut h, t) = (ViewHold::new(), Instant::now());
++        assert_eq!(h.step(true, true, false, t), HOLD_BACK);
++        assert_eq!(h.step(false, true, false, t + 100 * MS), GIVE);
++        assert_eq!(h.step(true, true, false, t + 140 * MS), GIVE, "the tap runs its course");
++        assert_eq!(h.step(true, true, false, t + 180 * MS), HOLD_BACK, "a poll up after it");
++        assert_eq!(h.step(true, true, false, t + 188 * MS), HOLD_BACK, "the new press is held back");
++        assert_eq!(h.step(true, true, false, t + 700 * MS), Step { view: false, toggle: true });
++    }
++}
+diff --git a/crates/larp-hle/src/settings.rs b/crates/larp-hle/src/settings.rs
+index 3090d5582388c948413a3984f57480ece537e36b..12f2edbf593e148e083285d3617474adf05c5cae 100644
+--- a/crates/larp-hle/src/settings.rs
++++ b/crates/larp-hle/src/settings.rs
+@@ -515,7 +515,7 @@ fn env_with(
+         Target::KeptAutoCap => switch_value(&text),
+         // The levels down, 0 to 2 (0 or 1 for a switch), or one of the
+         // option's own values.
+-        Target::TextureDetail | Target::FirstPerson => match text.trim() {
++        Target::TextureDetail | Target::FirstPerson | Target::PadViewHold => match text.trim() {
+             "0" => Some(0.0),
+             "1" => Some(1.0),
+             "2" if s.target == Target::TextureDetail => Some(2.0),
+@@ -637,7 +637,7 @@ fn env_values(s: &Setting) -> String {
+         Target::VramLimit => format!("{}, or 50 to 90 with an optional %", names()),
+         Target::KeptTextures => format!("{}, auto, or a whole number of MiB", names()),
+         Target::KeptAutoCap => "on, off, 1, 0, true, false, yes, no".to_owned(),
+-        Target::FirstPerson => format!("{}, or 0 or 1", names()),
++        Target::FirstPerson | Target::PadViewHold => format!("{}, or 0 or 1", names()),
+         Target::NvapiCvv
+         | Target::HdrOutput
+         | Target::Vignette
+@@ -721,6 +721,7 @@ fn ours(target: Target, value: Option<f64>) {
+         Target::KeptAutoCap => larp_gpu::mips::ask_auto_cap(value != Some(0.0)),
+         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
+         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
++        Target::PadViewHold => crate::modules::gameinput::set_view_hold(value == Some(1.0)),
+         Target::Vignette => crate::screenfx::set(crate::screenfx::Effect::Vignette, value == Some(0.0)),
+         Target::FilmGrain => crate::screenfx::set(crate::screenfx::Effect::FilmGrain, value == Some(0.0)),
+         Target::LensFlares => crate::screenfx::set(crate::screenfx::Effect::LensFlares, value == Some(0.0)),
+@@ -798,6 +799,7 @@ fn ours_status(target: Target) -> String {
+         Target::GameLanguage
+         | Target::Language
+         | Target::FirstPerson
++        | Target::PadViewHold
+         | Target::Vignette
+         | Target::FilmGrain
+         | Target::LensFlares
+@@ -1518,6 +1520,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
+             | Target::WeatherFix
+             | Target::NvapiCvv
+             | Target::FirstPerson
++            | Target::PadViewHold
+             | Target::Vignette
+             | Target::FilmGrain
+             | Target::LensFlares
+@@ -1585,6 +1588,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
+             | Target::WeatherFix
+             | Target::NvapiCvv
+             | Target::FirstPerson
++            | Target::PadViewHold
+             | Target::Vignette
+             | Target::FilmGrain
+             | Target::LensFlares
+diff --git a/crates/larp-hle/src/settings/look.rs b/crates/larp-hle/src/settings/look.rs
+index 8b149446b2b8aa5a4fd47dc85144d848a0ba8ca4..c5eb6a19b0e0400f6cb610701e5e17b489275bf1 100644
+--- a/crates/larp-hle/src/settings/look.rs
++++ b/crates/larp-hle/src/settings/look.rs
+@@ -100,7 +100,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
+             ("look.section.mouse", &["+sensitivity", "+invert_y", "+wheel_invert"]),
+             ("look.section.camera", &["first_person", "+vehicle_auto_center"]),
+             ("look.section.vehicle", &["*keyboard_driving"]),
+-            ("look.section.pad", &["+controls", "+prompts"]),
++            ("look.section.pad", &["+controls", "+prompts", "pad_first_person_hold"]),
+         ],
+     ),
+     (
+diff --git a/locales/de.json b/locales/de.json
+index 0cf54104b988e92618744afd2249a2ec55278a8e..8c2cdfb9f8cfbb2652886f5d287cebc407b1b6c2 100644
+--- a/locales/de.json
++++ b/locales/de.json
+@@ -550,6 +550,8 @@
+         "look.section.ds_debug": "Diagnose",
+         "setting.ds_bt_haptics.label": "Bluetooth-Haptik",
+         "setting.ds_bt_haptics.about": "Feedback · Bluetooth-Haptik (Bluetooth · 3000 Hz). Standard = ein.",
++        "setting.pad_first_person_hold.label": "View für Ego-Perspektive halten",
++        "setting.pad_first_person_hold.about": "View 0,5 s halten zum Umschalten. Kurz drücken wechselt die Kamera.",
+         "setting.ds_menu_quiet.label": "Ruhe in Menüs",
+         "setting.ds_menu_quiet.about": "Feedback · Ruhe in Menüs (L2/R2 + HID). Standard = ein.",
+         "setting.ds_strength.label": "Stärke",
+diff --git a/locales/en.json b/locales/en.json
+index a25ac6fae0edce4a1884016d2e29c4d1f69ddc79..6cc5ebc248616e78566780b499cc99bfb5f98b76 100644
+--- a/locales/en.json
++++ b/locales/en.json
+@@ -547,6 +547,8 @@
+         "look.section.ds_debug": "Diagnostics",
+         "setting.ds_bt_haptics.label": "Bluetooth haptics",
+         "setting.ds_bt_haptics.about": "With Haptics on, a DualSense on Bluetooth gets the haptic effects too, sent as a PS5 sends them (sound samples in the pad's own reports, 3000 a second), with the same volume, boost, softening, strength and comfort. A test, on by default (off: the motors only): say how it feels. Over USB the audio device plays them as before.",
++        "setting.pad_first_person_hold.label": "Hold View for first person",
++        "setting.pad_first_person_hold.about": "Hold View for half a second to toggle first person. Tap to cycle cameras. Menus and keyboard input are unchanged.",
+         "setting.ds_menu_quiet.label": "Quiet menus",
+         "setting.ds_menu_quiet.about": "No trigger effect, motor rumble or haptics on a PlayStation pad while the game shows its pause menu, map, a loading screen, a shop or the weapon wheel, as on the PS5. Off keeps them. Example: on, a weapon drawn under the weapon wheel does not rumble.",
+         "setting.ds_strength.label": "Strength",
+diff --git a/locales/es.json b/locales/es.json
+index 36c7681d2b31c9b67e6e7365f32af75bafa99a89..749dac8650894f43394bf1a14dcd823e6b8ed8dc 100644
+--- a/locales/es.json
++++ b/locales/es.json
+@@ -548,6 +548,8 @@
+         "look.section.ds_debug": "Diagnóstico",
+         "setting.ds_bt_haptics.label": "Háptica por Bluetooth",
+         "setting.ds_bt_haptics.about": "Respuesta · Háptica por Bluetooth (Bluetooth · 3000 Hz). Por defecto = sí.",
++        "setting.pad_first_person_hold.label": "Mantener Vista para primera persona",
++        "setting.pad_first_person_hold.about": "Mantén Vista medio segundo para alternar la primera persona. Un toque cambia de cámara.",
+         "setting.ds_menu_quiet.label": "Silencio en menús",
+         "setting.ds_menu_quiet.about": "Respuesta · Silencio en menús (L2/R2 + HID). Por defecto = sí.",
+         "setting.ds_strength.label": "Intensidad",
+diff --git a/locales/fr.json b/locales/fr.json
+index c5083119f05640d9f64fcf810278709c71cda3b2..91ea8f56e30a74fa773a752199607b46d87b3b9b 100644
+--- a/locales/fr.json
++++ b/locales/fr.json
+@@ -550,6 +550,8 @@
+         "look.section.ds_debug": "Diagnostic",
+         "setting.ds_bt_haptics.label": "Haptique Bluetooth",
+         "setting.ds_bt_haptics.about": "Retour haptique · Haptique Bluetooth (Bluetooth · 3000 Hz). défaut = activé.",
++        "setting.pad_first_person_hold.label": "Maintenir Affichage pour la vue subjective",
++        "setting.pad_first_person_hold.about": "Maintenez Affichage une demi-seconde pour basculer en vue subjective. Un appui bref change de caméra.",
+         "setting.ds_menu_quiet.label": "Silence dans les menus",
+         "setting.ds_menu_quiet.about": "Retour haptique · Silence dans les menus (L2/R2 + HID). défaut = activé.",
+         "setting.ds_strength.label": "Intensité",
+diff --git a/locales/it.json b/locales/it.json
+index 8fcfb3abf37d4a6b277e9fa7617a6506e379c756..3f978e8119762814475cd7ae3e750568341db671 100644
+--- a/locales/it.json
++++ b/locales/it.json
+@@ -547,6 +547,8 @@
+         "look.section.ds_debug": "Diagnostica",
+         "setting.ds_bt_haptics.label": "Aptica Bluetooth",
+         "setting.ds_bt_haptics.about": "Feedback · Aptica Bluetooth (Bluetooth · 3000 Hz). predefinito = attivato.",
++        "setting.pad_first_person_hold.label": "Tieni premuto Visualizza per la prima persona",
++        "setting.pad_first_person_hold.about": "Tieni premuto Visualizza per mezzo secondo per alternare la prima persona. Un tocco cambia telecamera.",
+         "setting.ds_menu_quiet.label": "Silenzio nei menu",
+         "setting.ds_menu_quiet.about": "Feedback · Silenzio nei menu (L2/R2 + HID). predefinito = attivato.",
+         "setting.ds_strength.label": "Intensità",
+diff --git a/locales/pending/fa.json b/locales/pending/fa.json
+index c23402fde35f90f6a98e4cd378f10a5a4dad720a..77d4280c56ca8cb56c3c2a5102c45b99bbb1859f 100644
+--- a/locales/pending/fa.json
++++ b/locales/pending/fa.json
+@@ -392,6 +392,8 @@
+     "look.section.ds_debug": "عیب‌یابی",
+     "setting.ds_bt_haptics.label": "بازخورد بلوتوث",
+     "setting.ds_bt_haptics.about": "بازخورد · بازخورد بلوتوث (Bluetooth · 3000 Hz). پیش‌فرض = روشن.",
++    "setting.pad_first_person_hold.label": "نگه داشتن View برای دید اول شخص",
++    "setting.pad_first_person_hold.about": "برای تغییر دید اول شخص، دکمه View را نیم ثانیه نگه دارید. فشار کوتاه دوربین را عوض می‌کند.",
+     "setting.ds_menu_quiet.label": "سکوت در منوها",
+     "setting.ds_menu_quiet.about": "بازخورد · سکوت در منوها (L2/R2 + HID). پیش‌فرض = روشن.",
+     "setting.ds_strength.label": "شدت",
+diff --git a/locales/pl.json b/locales/pl.json
+index bd457a8db7e78c1972ede5a9097912ba05c0e42c..2f627bb029465e40e5edd6aae8489c6a9fdaadcb 100644
+--- a/locales/pl.json
++++ b/locales/pl.json
+@@ -546,6 +546,8 @@
+         "look.section.ds_debug": "Diagnostyka",
+         "setting.ds_bt_haptics.label": "Haptyka Bluetooth",
+         "setting.ds_bt_haptics.about": "Wibracje · Haptyka Bluetooth (Bluetooth · 3000 Hz). domyślne = wł..",
++        "setting.pad_first_person_hold.label": "Przytrzymaj Widok, aby zmienić perspektywę",
++        "setting.pad_first_person_hold.about": "Przytrzymaj Widok przez pół sekundy, aby przełączyć widok z pierwszej osoby. Krótkie naciśnięcie zmienia kamerę.",
+         "setting.ds_menu_quiet.label": "Cisza w menu",
+         "setting.ds_menu_quiet.about": "Wibracje · Cisza w menu (L2/R2 + HID). domyślne = wł..",
+         "setting.ds_strength.label": "Siła",
+diff --git a/locales/pt-BR.json b/locales/pt-BR.json
+index 66318773487b23f794ff347129cad439539af18a..411c5200afdcfaa4f603bb15b9629738127cd030 100644
+--- a/locales/pt-BR.json
++++ b/locales/pt-BR.json
+@@ -546,6 +546,8 @@
+         "look.section.ds_debug": "Diagnóstico",
+         "setting.ds_bt_haptics.label": "Háptica Bluetooth",
+         "setting.ds_bt_haptics.about": "Resposta · Háptica Bluetooth (Bluetooth · 3000 Hz). padrão = ativado.",
++        "setting.pad_first_person_hold.label": "Segure Exibir para a primeira pessoa",
++        "setting.pad_first_person_hold.about": "Segure Exibir por meio segundo para alternar a primeira pessoa. Um toque muda a câmera.",
+         "setting.ds_menu_quiet.label": "Silêncio nos menus",
+         "setting.ds_menu_quiet.about": "Resposta · Silêncio nos menus (L2/R2 + HID). padrão = ativado.",
+         "setting.ds_strength.label": "Intensidade",
+diff --git a/locales/ru.json b/locales/ru.json
+index 1595d0d8a123a064dc5ba91ee24b4d84f5111842..19f984ea2d2f72d5d364b3c5d4518c4a4db2d7ed 100644
+--- a/locales/ru.json
++++ b/locales/ru.json
+@@ -544,6 +544,8 @@
+     "look.section.ds_debug": "Диагностика",
+     "setting.ds_bt_haptics.label": "Отклик по Bluetooth",
+     "setting.ds_bt_haptics.about": "Вибрация · Отклик по Bluetooth (Bluetooth · 3000 Hz). по умолч. = вкл.",
++    "setting.pad_first_person_hold.label": "Удерживать «Вид» для вида от первого лица",
++    "setting.pad_first_person_hold.about": "Удерживайте кнопку «Вид» полсекунды для переключения вида от первого лица. Короткое нажатие меняет камеру.",
+     "setting.ds_menu_quiet.label": "Тишина в меню",
+     "setting.ds_menu_quiet.about": "Вибрация · Тишина в меню (L2/R2 + HID). по умолч. = вкл.",
+     "setting.ds_strength.label": "Сила",
+diff --git a/locales/tr.json b/locales/tr.json
+index 571ccb7b4f383f9938f44aea83d545889fec5941..8e1d87ca7d2326fccb59dec223df0cfcb07a73b6 100644
+--- a/locales/tr.json
++++ b/locales/tr.json
+@@ -547,6 +547,8 @@
+         "look.section.ds_debug": "Tanılama",
+         "setting.ds_bt_haptics.label": "Bluetooth dokunsal tepki",
+         "setting.ds_bt_haptics.about": "Geri bildirim · Bluetooth dokunsal tepki (Bluetooth · 3000 Hz). varsayılan = açık.",
++        "setting.pad_first_person_hold.label": "Birinci şahıs için Görünüm tuşunu basılı tut",
++        "setting.pad_first_person_hold.about": "Birinci şahıs görünümünü açıp kapatmak için Görünüm tuşunu yarım saniye basılı tut. Kısa basış kamerayı değiştirir.",
+         "setting.ds_menu_quiet.label": "Menülerde sessizlik",
+         "setting.ds_menu_quiet.about": "Geri bildirim · Menülerde sessizlik (L2/R2 + HID). varsayılan = açık.",
+         "setting.ds_strength.label": "Güç",
+diff --git a/locales/zh-CN.json b/locales/zh-CN.json
+index c6b04b54494cbd37f1250e2b1e48c3540c5fbfd6..0485659010648c86cdef1992e7cce117c888e891 100644
+--- a/locales/zh-CN.json
++++ b/locales/zh-CN.json
+@@ -550,6 +550,8 @@
+         "look.section.ds_debug": "诊断",
+         "setting.ds_bt_haptics.label": "蓝牙触觉反馈",
+         "setting.ds_bt_haptics.about": "触觉反馈 · 蓝牙触觉反馈 (Bluetooth · 3000 Hz). 默认 = 开.",
++        "setting.pad_first_person_hold.label": "长按视图键切换第一人称",
++        "setting.pad_first_person_hold.about": "长按视图键半秒切换第一人称，轻按切换镜头。",
+         "setting.ds_menu_quiet.label": "菜单静默",
+         "setting.ds_menu_quiet.about": "触觉反馈 · 菜单静默 (L2/R2 + HID). 默认 = 开.",
+         "setting.ds_strength.label": "强度",
+diff --git a/locales/zh-TW.json b/locales/zh-TW.json
+index d7a220a191a90d346df0680bee36270f39bc4f96..7a72e534098387b421fa423548022ff2820604d9 100644
+--- a/locales/zh-TW.json
++++ b/locales/zh-TW.json
+@@ -549,6 +549,8 @@
+         "look.section.ds_debug": "診斷",
+         "setting.ds_bt_haptics.label": "藍牙觸覺回饋",
+         "setting.ds_bt_haptics.about": "觸覺回饋 · 藍牙觸覺回饋 (Bluetooth · 3000 Hz). 預設 = 開.",
++        "setting.pad_first_person_hold.label": "長按檢視鍵切換第一人稱",
++        "setting.pad_first_person_hold.about": "長按檢視鍵半秒切換第一人稱，輕按切換鏡頭。",
+         "setting.ds_menu_quiet.label": "選單靜音",
+         "setting.ds_menu_quiet.about": "觸覺回饋 · 選單靜音 (L2/R2 + HID). 預設 = 開.",
+         "setting.ds_strength.label": "強度",
