@@ -1,0 +1,1285 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index d5001c370d604aad5ef91f1bfa8962f2931ad618..1f3cff3328f368148241161991a74cbb2b79349c 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -154,6 +154,15 @@ version = "0.4.2"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "3d52eff69cd5e647efe296129160853a42795992097e8af39800e1060caeea9b"
+ 
++[[package]]
++name = "core_maths"
++version = "0.1.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "77745e017f5edba1a9c1d854f6f3a52dac8a12dd5af5d2f54aecf61e43d80d30"
++dependencies = [
++ "libm",
++]
++
+ [[package]]
+ name = "cpufeatures"
+ version = "0.3.1"
+@@ -175,6 +184,15 @@ version = "0.1.15"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
+ 
++[[package]]
++name = "fontdue"
++version = "0.9.5"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "e796cb6894e6418daacea84b28dd4f98d3b32c74d5bb452ba1ecfbf5ad8e84ca"
++dependencies = [
++ "ttf-parser",
++]
++
+ [[package]]
+ name = "generator"
+ version = "0.8.11"
+@@ -273,6 +291,7 @@ dependencies = [
+  "anyhow",
+  "blake3",
+  "cc",
++ "fontdue",
+  "larp-core",
+  "larp-formats",
+  "larp-gpu",
+@@ -400,6 +419,12 @@ dependencies = [
+  "libdeflate-sys",
+ ]
+ 
++[[package]]
++name = "libm"
++version = "0.2.16"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
++
+ [[package]]
+ name = "libmimalloc-sys"
+ version = "0.1.49"
+@@ -710,6 +735,15 @@ dependencies = [
+  "windows-targets",
+ ]
+ 
++[[package]]
++name = "ttf-parser"
++version = "0.25.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31"
++dependencies = [
++ "core_maths",
++]
++
+ [[package]]
+ name = "unicode-ident"
+ version = "1.0.27"
+diff --git a/Cargo.toml b/Cargo.toml
+index 200ad7b95615bc70bb63d0e131cac3fc30dc378f..5c614da37a255cc8148eab1fc1c957469e82af56 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -32,6 +32,8 @@ object = { version = "0.41.0", default-features = false, features = ["read_core"
+ windows-sys = "0.61.2"
+ windows = "0.62.2"
+ blake3 = "1.8.7"
++# Font rasterising for the overlay's menu and panels (MIT OR Apache-2.0 OR Zlib; licence texts in package/bin/licenses/fontdue).
++fontdue = { version = "0.9.5", default-features = false, features = ["simd"] }
+ memchr = "2.8.3"
+ # x86-64 instruction decoding, for the loader's search of title code (MIT).
+ iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info"] }
+diff --git a/crates/larp-gpu/Cargo.toml b/crates/larp-gpu/Cargo.toml
+index db6e8488da24edfd9fb9b523aa5f2c2297fd930c..672b74b9dea528a565b78558333bdd1836f2422e 100644
+--- a/crates/larp-gpu/Cargo.toml
++++ b/crates/larp-gpu/Cargo.toml
+@@ -10,6 +10,7 @@ publish.workspace = true
+ [dependencies]
+ larp-recorder = { path = "../larp-recorder" }
+ blake3.workspace = true
++fontdue.workspace = true
+ zlib-rs.workspace = true
+ tracing.workspace = true
+ larp-core.workspace = true
+diff --git a/crates/larp-gpu/src/overlay.rs b/crates/larp-gpu/src/overlay.rs
+index c944362fa452a28428a8d217dc4c0aa13209b077..95bc81d4c54e104fa3731a55f3728ce2256314a8 100644
+--- a/crates/larp-gpu/src/overlay.rs
++++ b/crates/larp-gpu/src/overlay.rs
+@@ -14,7 +14,12 @@
+ //! shown, the present reads one flag and nothing else is done; nothing runs
+ //! on the recording threads.
+ 
++mod draw;
+ mod font;
++mod grid;
++mod logo;
++mod text;
++pub mod theme;
+ pub mod perf;
+ mod painted;
+ pub mod panels;
+@@ -1200,7 +1205,21 @@ mod copy {
+         let can_blend = super::blend::ready(host, format);
+         let system_font = use_system_font(larp_core::i18n::language());
+         let draw = move |panel: &Panel| {
+-            let (picture, inset) = draw_place(place, panel, (width, height), corner_scale(height), system_font)?;
++            let corner = corner_scale(height);
++            if !system_font && place != Place::Middle {
++                let palette = super::theme::palette();
++                let opacity = if place == Place::Top { palette.opacity } else { palette.see_through };
++                if let Some((p, inset)) = super::grid::fit(panel, corner, opacity, (width, height), CORNER_INSET) {
++                    let pixels = if can_blend {
++                        Vec::new()
++                    } else {
++                        p.pixels.iter().map(|&[r, g, b, _]| [r, g, b]).collect()
++                    };
++                    let picture = Picture { width: p.width, height: p.height, pixels, rgba: Some(p.pixels) };
++                    return Some((squeeze(picture, fx, fy), inset));
++                }
++            }
++            let (picture, inset) = draw_place(place, panel, (width, height), corner, system_font)?;
+             Some((squeeze(picture, fx, fy), inset))
+         };
+         let threaded = place != Place::Middle && super::thread::on();
+@@ -1232,7 +1251,7 @@ mod copy {
+                 };
+                 d.buffer = Some((slot, footprint));
+                 d.number = number;
+-                d.inset = 0;
++                d.inset = inset;
+                 d.blend = true;
+                 return blended(host, list, back, format, width, height, d, place);
+             }
+@@ -1309,7 +1328,8 @@ mod copy {
+         }
+         let at = match place {
+             Place::Corner => super::panels::place((f.Width, f.Height), (width, height), (14 * height).div_ceil(941)),
+-            _ => ((width - f.Width) / 2, (height - f.Height) / 2),
++            Place::Top => ((width - f.Width) / 2, d.inset.min(height - f.Height)),
++            Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
+         };
+         super::blend::draw(host, list, back, format, (width, height), &slot.resource, f.RowPitch, at, (f.Width, f.Height))
+             .then(|| Held(Arc::clone(slot)))
+diff --git a/crates/larp-gpu/src/overlay/draw.rs b/crates/larp-gpu/src/overlay/draw.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..c28bcab2adc104c8098e53b0ecc8f3337ae9f520
+--- /dev/null
++++ b/crates/larp-gpu/src/overlay/draw.rs
+@@ -0,0 +1,210 @@
++//! What the overlay's panels are drawn with: a picture of premultiplied
++//! RGBA pixels (display values, as the swap chain's 8- and 10-bit buffers
++//! hold them) and the DILIH look's pieces: fills, the cut corners, shapes
++//! (the drop mark, arrows, the PlayStation symbols) and text.
++
++use super::text::{self, Face};
++
++pub(crate) use super::logo::{EMBER, GRAPHITE, mark};
++/// The DILIH look's other colours ("DILIH Heat"; ember and graphite are the logo's, `logo.rs`).
++pub(crate) const PINK: [u8; 3] = [0xFF, 0x3D, 0x8B];
++pub(crate) const BONE: [u8; 3] = [0xF4, 0xEF, 0xEA];
++pub(crate) const ASH: [u8; 3] = [0xB9, 0xB0, 0xB7];
++/// Descriptions and prompt labels: between bone and ash.
++pub(crate) const SOFT: [u8; 3] = [0xD9, 0xD2, 0xD7];
++pub(crate) const DIVIDER: [u8; 3] = [0x2E, 0x29, 0x30];
++
++/// A panel drawn: `width` x `height` premultiplied RGBA pixels, rows top to bottom.
++#[derive(Debug, Clone, PartialEq)]
++pub(crate) struct Picture {
++    pub(crate) width: u32,
++    pub(crate) height: u32,
++    pub(crate) pixels: Vec<[u8; 4]>,
++}
++
++impl Picture {
++    /// A picture with nothing in it (see-through).
++    #[cfg(test)]
++    pub(crate) fn new(width: u32, height: u32) -> Picture {
++        Picture { width, height, pixels: vec![[0; 4]; (width * height) as usize] }
++    }
++
++    /// A picture all `colour` at `alpha` (a panel's ground), made at once.
++    pub(crate) fn filled(width: u32, height: u32, colour: [u8; 3], alpha: f32) -> Picture {
++        let c = colour.map(|v| (f32::from(v) * alpha).round() as u8);
++        let pixel = [c[0], c[1], c[2], (255.0 * alpha).round() as u8];
++        Picture { width, height, pixels: vec![pixel; (width * height) as usize] }
++    }
++
++    /// `colour` at `alpha` (0 to 1) laid over pixel `at`.
++    fn over_at(&mut self, at: usize, colour: [u8; 3], alpha: f32) {
++        let p = &mut self.pixels[at];
++        let keep = 1.0 - alpha;
++        for n in 0..3 {
++            p[n] = (f32::from(colour[n]) * alpha + f32::from(p[n]) * keep).round().min(255.0) as u8;
++        }
++        p[3] = (255.0 * alpha + f32::from(p[3]) * keep).round().min(255.0) as u8;
++    }
++
++    /// `colour` at `alpha` over the pixels from (x0, y0) to (x1, y1), each rounded to a pixel.
++    pub(crate) fn fill(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, colour: [u8; 3], alpha: f32) {
++        let clamp = |v: f32, max: u32| (v.round().max(0.0) as u32).min(max);
++        let (x0, x1) = (clamp(x0, self.width), clamp(x1, self.width));
++        let (y0, y1) = (clamp(y0, self.height), clamp(y1, self.height));
++        for y in y0..y1 {
++            for x in x0..x1 {
++                self.over_at((y * self.width + x) as usize, colour, alpha);
++            }
++        }
++    }
++
++    /// `colour` at `alpha` over what `inside` holds in the box from (x0, y0)
++    /// to (x1, y1), each pixel by how many of its 4 x 4 samples are inside.
++    pub(crate) fn shape(&mut self, [x0, y0, x1, y1]: [f32; 4], colour: [u8; 3], alpha: f32, inside: impl Fn(f32, f32) -> bool) {
++        let clamp = |v: f32, max: u32| (v.max(0.0) as u32).min(max);
++        for y in clamp(y0.floor(), self.height)..clamp(y1.ceil(), self.height) {
++            for x in clamp(x0.floor(), self.width)..clamp(x1.ceil(), self.width) {
++                let mut n = 0;
++                for sy in 0..4 {
++                    for sx in 0..4 {
++                        n += u32::from(inside(x as f32 + (sx as f32 + 0.5) / 4.0, y as f32 + (sy as f32 + 0.5) / 4.0));
++                    }
++                }
++                if n > 0 {
++                    self.over_at((y * self.width + x) as usize, colour, alpha * n as f32 / 16.0);
++                }
++            }
++        }
++    }
++
++    /// A filled polygon (even-odd), points in pixels.
++    pub(crate) fn polygon(&mut self, points: &[(f32, f32)], colour: [u8; 3], alpha: f32) {
++        if points.len() < 3 {
++            return;
++        }
++        let (mut b0, mut b1) = ((f32::MAX, f32::MAX), (f32::MIN, f32::MIN));
++        for &(x, y) in points {
++            b0 = (b0.0.min(x), b0.1.min(y));
++            b1 = (b1.0.max(x), b1.1.max(y));
++        }
++        self.shape([b0.0, b0.1, b1.0, b1.1], colour, alpha, |x, y| inside(points, x, y));
++    }
++
++    /// The top-right and bottom-left corners cut off at 45 degrees, `cut`
++    /// pixels along each side: what is past the line is taken away (its
++    /// edge smoothed over a pixel).
++    pub(crate) fn cut_corners(&mut self, cut: f32) {
++        let (w, h) = (self.width as f32, self.height as f32);
++        let (wi, hi, c) = (i64::from(self.width), i64::from(self.height), cut.ceil() as i64 + 2);
++        for y in 0..self.height {
++            let yi = i64::from(y);
++            // Only the pixels near the two cut lines can lose any of themselves.
++            let right = (yi + wi - c).clamp(0, wi)..wi;
++            let left = 0..(yi + c - hi).clamp(0, right.start);
++            for x in right.chain(left).map(|x| x as u32) {
++                let k = corner_cover(w, h, cut, x as f32 + 0.5, y as f32 + 0.5);
++                if k < 1.0 {
++                    let p = &mut self.pixels[(y * self.width + x) as usize];
++                    *p = p.map(|v| (f32::from(v) * k).round() as u8);
++                }
++            }
++        }
++    }
++
++    /// `text` of `face` at `px` pixels to the em, its baseline at `baseline`,
++    /// starting at `x`, `spacing` ems between characters; returns where it ends.
++    #[allow(clippy::too_many_arguments)]
++    pub(crate) fn text(&mut self, face: Face, px: f32, x: f32, baseline: f32, text: &str, colour: [u8; 3], spacing: f32) -> f32 {
++        let mut pen = x;
++        let mut last: Option<char> = None;
++        for c in text.chars() {
++            if let Some(p) = last {
++                pen += text::kern(face, px, p, c) + spacing * px;
++            }
++            last = Some(c);
++            let Some(g) = text::glyph(face, px, c) else { continue };
++            let left = pen.round() as i32 + g.left;
++            let top = baseline.round() as i32 - g.bottom - g.height as i32;
++            for gy in 0..g.height {
++                let y = top + gy as i32;
++                if y < 0 || y >= self.height as i32 {
++                    continue;
++                }
++                for gx in 0..g.width {
++                    let xx = left + gx as i32;
++                    let cover = g.coverage[gy * g.width + gx];
++                    if cover == 0 || xx < 0 || xx >= self.width as i32 {
++                        continue;
++                    }
++                    self.over_at((y as u32 * self.width + xx as u32) as usize, colour, f32::from(cover) / 255.0);
++                }
++            }
++            pen += g.advance;
++        }
++        pen
++    }
++}
++
++/// How much of the point (x, y) a panel `w` x `h` with its top-right and
++/// bottom-left corners cut `cut` along each side keeps: 1 inside, 0 cut away,
++/// between over the pixel at the cut's line.
++pub(crate) fn corner_cover(w: f32, h: f32, cut: f32, x: f32, y: f32) -> f32 {
++    // Past the line x - y = w - cut (top right), or y - x = h - cut (bottom left), by its distance.
++    let over = ((x - y) - (w - cut)).max((y - x) - (h - cut)) / std::f32::consts::SQRT_2;
++    (0.5 - over).clamp(0.0, 1.0)
++}
++
++/// Whether (x, y) is inside the polygon (even-odd).
++fn inside(points: &[(f32, f32)], x: f32, y: f32) -> bool {
++    let mut odd = false;
++    let mut j = points.len() - 1;
++    for i in 0..points.len() {
++        let ((xi, yi), (xj, yj)) = (points[i], points[j]);
++        if (yi > y) != (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi {
++            odd = !odd;
++        }
++        j = i;
++    }
++    odd
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn corners_are_cut_at_45_degrees_top_right_and_bottom_left() {
++        let (w, h, c) = (200.0, 100.0, 22.0);
++        // The kept corners and the middle are whole.
++        assert_eq!(corner_cover(w, h, c, 0.5, 0.5), 1.0);
++        assert_eq!(corner_cover(w, h, c, w - 0.5, h - 0.5), 1.0);
++        assert_eq!(corner_cover(w, h, c, 100.0, 50.0), 1.0);
++        // The cut corners' pixels are gone.
++        assert_eq!(corner_cover(w, h, c, w - 0.5, 0.5), 0.0);
++        assert_eq!(corner_cover(w, h, c, 0.5, h - 0.5), 0.0);
++        // On the line, half; a pixel in from it along the top edge, whole.
++        assert!((corner_cover(w, h, c, w - c + 0.0, 0.0) - 0.5).abs() < 1e-4);
++        assert_eq!(corner_cover(w, h, c, w - c - 1.0, 0.5), 1.0);
++        assert_eq!(corner_cover(w, h, c, 0.5, h - c - 1.0), 1.0);
++    }
++
++    #[test]
++    fn a_cut_picture_is_see_through_where_cut() {
++        let mut p = Picture::new(64, 32);
++        p.fill(0.0, 0.0, 64.0, 32.0, GRAPHITE, 0.92);
++        p.cut_corners(10.0);
++        assert_eq!(p.pixels[63][3], 0);
++        assert_eq!(p.pixels[(31 * 64) as usize][3], 0);
++        assert_eq!(p.pixels[0][3], (0.92f32 * 255.0).round() as u8);
++        // Premultiplied: no channel above alpha.
++        assert!(p.pixels.iter().all(|px| px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3]));
++    }
++
++    #[test]
++    fn the_mark_is_a_drop_with_a_hollow_inside_it() {
++        let (outer, hollow) = mark();
++        assert!(inside(&outer, 13.0, 25.0) && inside(&outer, 13.0, 4.0) && !inside(&outer, 1.0, 1.0));
++        assert!(inside(&hollow, 13.0, 23.0) && !inside(&hollow, 13.0, 10.0));
++        assert!(hollow.iter().all(|&(x, y)| inside(&outer, x, y)));
++    }
++}
+diff --git a/crates/larp-gpu/src/overlay/grid.rs b/crates/larp-gpu/src/overlay/grid.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..fd0e8172ad09ecf3ef4c5c0ff0058c8708ad90e6
+--- /dev/null
++++ b/crates/larp-gpu/src/overlay/grid.rs
+@@ -0,0 +1,264 @@
++use super::{Band, Panel, Tone, draw::Picture, text::{self, Face}, theme::Palette};
++
++/// A cell of the grid before scaling (the monospaced face's advance).
++const CELL_W: u32 = 12;
++/// Rows' heights before scaling.
++const TITLE_H: u32 = 34;
++const RULE_H: u32 = 12;
++/// The heat line on a small panel's top, and its cut corners, before scaling.
++const HEAT: f32 = 2.0;
++const CUT: f32 = 20.0;
++
++/// How a small panel is drawn: the scale of its pixels, its spacing before
++/// scaling and how opaque its graphite is.
++#[derive(Debug, Clone, Copy, PartialEq)]
++struct Look {
++    /// Pixels of the picture for one before scaling; need not be whole.
++    scale: f32,
++    /// Around the rows, and between the panel's sides and its text.
++    margin: u32,
++    /// A plain row's height.
++    row: u32,
++    /// The graphite's opacity: 0.72 see-through, 1 solid.
++    opacity: f32,
++    /// Its colours (the theme's).
++    palette: Palette,
++}
++
++impl Look {
++    fn small(scale: f32, opacity: f32) -> Look {
++        Look { scale, margin: 12, row: 22, opacity, palette: Palette::DARK }
++    }
++
++    /// The look in `palette`'s colours.
++    fn with(self, palette: Palette) -> Look {
++        Look { palette, ..self }
++    }
++
++    /// A length before scaling, in the picture's pixels.
++    fn px(&self, v: u32) -> u32 {
++        (v as f32 * self.scale).round() as u32
++    }
++}
++
++/// The colour of text of `tone` in `p`'s theme.
++fn tone(p: &Palette, tone: Tone) -> [u8; 3] {
++    match tone {
++        Tone::Heading | Tone::Value | Tone::Now => p.text,
++        Tone::Text => p.soft,
++        Tone::Dim => p.dim,
++        Tone::Fixed => p.warn,
++        Tone::Later => p.accent,
++        Tone::Rgb(colour) => p.ink(colour),
++    }
++}
++
++/// The colour of a bar of `tone` (a colour of its own as it is, ember the accent).
++fn bar_tone(p: &Palette, t: Tone) -> [u8; 3] {
++    match t {
++        Tone::Rgb(colour) => p.paint(colour),
++        t => tone(p, t),
++    }
++}
++
++fn row_height(band: &Band, look: &Look) -> u32 {
++    match band {
++        Band::Title => TITLE_H,
++        Band::Rule => RULE_H,
++        Band::Bars(_) | Band::Head => 2 * look.row,
++        Band::Meter { thick, .. } => u32::from(*thick) + 3,
++        Band::Plain | Band::Selected => look.row,
++    }
++}
++
++/// Where the first row starts before scaling: a title row against the
++/// top, any other a margin below it.
++fn top(panel: &Panel, look: &Look) -> u32 {
++    if panel.rows.first().is_some_and(|r| r.band == Band::Title) { 2 } else { look.margin }
++}
++
++/// The panel's size in pixels before scaling.
++fn size(panel: &Panel, look: &Look) -> (u32, u32) {
++    let width = 2 * look.margin + u32::from(panel.columns) * CELL_W;
++    let height = top(panel, look) + look.margin + panel.rows.iter().map(|r| row_height(&r.band, look)).sum::<u32>();
++    (width, height)
++}
++
++/// Draws `panel` as `look` has it; `None` without fonts. An edge is its
++/// place before scaling times the look's scale, rounded to a pixel; the
++/// text is rasterised at the scaled size.
++fn raster(panel: &Panel, look: Look) -> Option<Picture> {
++    if !text::ready() {
++        return None;
++    }
++    let (w, h) = size(panel, &look);
++    let px = |v: u32| look.px(v) as f32;
++    let (width, height) = (look.px(w).max(1), look.px(h).max(1));
++    let one = look.scale.round().max(1.0);
++    let pal = look.palette;
++    let mut p = Picture::filled(width, height, pal.ground, look.opacity);
++    let fw = width as f32;
++    // The monospaced face at the size whose advance is a cell.
++    let em = {
++        let at = 100.0;
++        let advance = text::glyph(Face::Mono, at, '0').map_or(0.6 * at, |g| g.advance);
++        CELL_W as f32 * look.scale * at / advance.max(1.0)
++    };
++    let mut y = top(panel, &look);
++    for row in &panel.rows {
++        let rh = row_height(&row.band, &look);
++        let (y0, y1) = (px(y), px(y + rh));
++        match &row.band {
++            Band::Title => p.fill(0.0, y0, fw, y1, pal.band, 1.0),
++            Band::Selected => {
++                p.fill(0.0, y0, fw, y1, pal.accent, 0.10);
++                p.fill(0.0, y0, px(3), y1, pal.accent, 1.0);
++            }
++            Band::Rule => {
++                let line = px(y + rh / 2);
++                p.fill(px(look.margin), line, fw - px(look.margin), line + one, pal.divider, 1.0);
++            }
++            Band::Bars(bars) => {
++                // A baseline, and the bars standing on it in slots of three
++                // (two of bar, one of gap) before scaling.
++                let (left, right) = (look.margin, w - look.margin);
++                let base = y + rh - 1;
++                p.fill(px(left), px(base), px(right), y1, pal.divider, 1.0);
++                let shown = bars.len().min(((right - left) / 3) as usize);
++                let mut x = right - shown as u32 * 3;
++                for &(tall, tone_of) in &bars[bars.len() - shown..] {
++                    let bar = (u32::from(tall) * (rh - 2) / 255).max(u32::from(tall > 0));
++                    p.fill(px(x), px(base - bar), px(x + 2), px(base), bar_tone(&pal, tone_of), 1.0);
++                    x += 3;
++                }
++                y += rh;
++                continue;
++            }
++            Band::Meter { parts, mark, thick } => {
++                let (left, right) = (px(look.margin), px(w - look.margin));
++                let (top, bottom) = (px(y + 1), px(y + 1 + u32::from(*thick)).max(px(y + 1) + 1.0));
++                p.fill(left, top, right, bottom, pal.divider, 1.0);
++                let along = |at: u64| left + (at as f32 * (right - left) / f32::from(u16::MAX)).round();
++                let mut at = 0u64;
++                for &(len, colour) in parts {
++                    let next = (at + u64::from(len)).min(u64::from(u16::MAX));
++                    p.fill(along(at), top, along(next), bottom, pal.paint(colour), 1.0);
++                    at = next;
++                }
++                if let Some(mark) = mark {
++                    let x = along(u64::from(*mark)).min(right - one);
++                    p.fill(x, y0, x + one, y1, pal.text, 1.0);
++                }
++                y += rh;
++                continue;
++            }
++            Band::Plain | Band::Head => {}
++        }
++        // Glyphs stand on a baseline in the middle of their row; in a head
++        // row the first span's are twice the size and the others stand on
++        // its baseline.
++        let head = row.band == Band::Head;
++        let big = if head { 2.0 * em } else { em };
++        let baseline = (y0 + y1) / 2.0 + text::cap(Face::Mono, big) / 2.0;
++        for (n, span) in row.spans.iter().enumerate() {
++            let k = if head && n == 0 { 2 } else { 1 };
++            let glyph_em = if k == 2 { 2.0 * em } else { em };
++            for (i, c) in span.text.chars().enumerate() {
++                let column = u32::from(span.column) + i as u32 * k;
++                if column + k > u32::from(panel.columns) {
++                    break;
++                }
++                if c != ' ' {
++                    let x = px(look.margin) + (column * CELL_W) as f32 * look.scale;
++                    p.text(Face::Mono, glyph_em, x, baseline, &c.to_string(), tone(&pal, span.tone), 0.0);
++                }
++            }
++        }
++        y += rh;
++    }
++    // The heat line on top, then the cut corners.
++    p.fill(0.0, 0.0, fw, (HEAT * look.scale).round().max(1.0), pal.accent, 1.0);
++    p.cut_corners(CUT * look.scale);
++    Some(p)
++}
++
++/// Fit the panel before allocating a pixel buffer. Keep the system-font
++/// renderer as the fallback when a donor font or its substitute is absent.
++pub(super) fn fit(panel: &Panel, scale: f32, opacity: f32, output: (u32, u32), margin: u32) -> Option<(Picture, u32)> {
++    let look = Look::small(scale, opacity).with(super::theme::palette());
++    let (w, h) = size(panel, &look);
++    (look.px(w + 2 * margin) <= output.0 && look.px(h + 2 * margin) <= output.1).then_some(())?;
++    Some((raster(panel, look)?, look.px(margin)))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use super::super::{Row, Span, draw::EMBER, theme};
++
++    #[test]
++    fn a_small_panel_is_sized_from_its_grid_and_scale() {
++        let panel = Panel {
++            columns: 30,
++            rows: vec![Row { band: Band::Head, spans: Vec::new() }, Row { band: Band::Plain, spans: Vec::new() }],
++        };
++        let look = Look::small(1.0, 0.72);
++        assert_eq!(size(&panel, &look), (2 * 12 + 30 * 12, 12 + 12 + 44 + 22));
++        // 200% doubles every edge.
++        let big = Look::small(2.0, 0.72);
++        let (w, h) = size(&panel, &big);
++        assert_eq!((big.px(w), big.px(h)), (2 * look.px(w), 2 * look.px(h)));
++    }
++
++    #[test]
++    fn small_panels_draw_see_through_with_a_heat_line_where_fonts_are() {
++        if !text::ready() {
++            return;
++        }
++        let panel = Panel {
++            columns: 20,
++            rows: vec![Row {
++                band: Band::Head,
++                spans: vec![Span { column: 0, text: "34".into(), tone: Tone::Heading }, Span { column: 5, text: "fps".into(), tone: Tone::Dim }],
++            }],
++        };
++        for opacity in [0.72, 1.0] {
++            let p = raster(&panel, Look::small(1.5, opacity)).unwrap();
++            assert_eq!(p.pixels[0], [255, 91, 31, 255], "heat line at the top left");
++            let mid = p.pixels[(p.width - 4 + (p.height - 4) * p.width) as usize];
++            assert_eq!(mid[3], (opacity * 255.0).round() as u8);
++            assert_eq!(p.pixels[(p.width - 1) as usize][3], 0, "top right corner cut");
++        }
++    }
++
++    #[test]
++    fn a_small_panel_takes_the_themes_colours_and_dark_orange_draws_as_before() {
++        use theme::{Accent, Theme};
++        if !text::ready() {
++            return;
++        }
++        let panel = Panel {
++            columns: 20,
++            rows: vec![
++                Row { band: Band::Title, spans: vec![Span { column: 0, text: "Shaders".into(), tone: Tone::Heading }] },
++                Row { band: Band::Meter { parts: vec![(30000, EMBER)], mark: None, thick: 4 }, spans: Vec::new() },
++                Row { band: Band::Plain, spans: vec![Span { column: 0, text: "12 of 40".into(), tone: Tone::Value }] },
++            ],
++        };
++        let look = Look::small(1.5, 0.92);
++        let before = raster(&panel, look).unwrap();
++        assert_eq!(raster(&panel, look.with(Palette::of(Theme::Dark, Accent::Orange))).unwrap(), before, "Dark + orange is the look before themes");
++        let light = Palette::of(Theme::Light, Accent::Blue);
++        let p = raster(&panel, look.with(light)).unwrap();
++        assert_ne!(p, before);
++        let [r, g, b] = light.accent;
++        assert_eq!(p.pixels[0], [r, g, b, 255], "the heat line in the accent");
++        // The ground: Light's grey at the opacity (premultiplied), near the bottom right inside the panel.
++        let ground = p.pixels[(p.width - 4 + (p.height - 4) * p.width) as usize];
++        let want = light.ground.map(|v| (f32::from(v) * 0.92).round() as u8);
++        assert_eq!(ground, [want[0], want[1], want[2], (0.92f32 * 255.0).round() as u8]);
++        // The meter's ember part is drawn in the accent; no ember is left.
++        assert!(p.pixels.iter().any(|c| c[..3] == light.accent));
++        assert!(!p.pixels.iter().any(|c| c[..3] == EMBER));
++    }
++}
+diff --git a/crates/larp-gpu/src/overlay/logo.rs b/crates/larp-gpu/src/overlay/logo.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..07acf184f53b50949be7577ae715fdf2c33468eb
+--- /dev/null
++++ b/crates/larp-gpu/src/overlay/logo.rs
+@@ -0,0 +1,35 @@
++//! The DILIH logo, in one place: its two colours and the drop mark. The overlay draws it in the
++//! menu's header (`draw.rs`, `menu.rs`); `apps/larp/build.rs` makes the program's icon of it
++//! (`apps/larp/src/icon.rs`), including this file by its path, so it uses std alone.
++
++/// The DILIH look's ground and accent ("DILIH Heat").
++pub(crate) const GRAPHITE: [u8; 3] = [0x12, 0x10, 0x14];
++pub(crate) const EMBER: [u8; 3] = [0xFF, 0x5B, 0x1F];
++
++/// The drop mark (the mockup's SVG, a 26 x 32 box): a drop, and the flame-shaped
++/// hollow in it, as polygons in that box's units.
++pub(crate) fn mark() -> (Vec<(f32, f32)>, Vec<(f32, f32)>) {
++    // M13 1 C13 1 2 13 2 20 a11 11 0 0 0 22 0 C24 13 13 1 13 1 Z (and the hollow: centre 13,22, radius 5).
++    fn drop(top: f32, side: f32, ctrl_y: f32, cy: f32, r: f32) -> Vec<(f32, f32)> {
++        let cubic = |p: [(f32, f32); 4], t: f32| {
++            let u = 1.0 - t;
++            let k = [u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t];
++            (k.iter().zip(p).map(|(k, p)| k * p.0).sum::<f32>(), k.iter().zip(p).map(|(k, p)| k * p.1).sum::<f32>())
++        };
++        let mut pts = Vec::new();
++        let (l, rr) = (13.0 - r, 13.0 + r);
++        for i in 0..=12 {
++            pts.push(cubic([(13.0, top), (13.0, top), (side, ctrl_y), (l, cy)], i as f32 / 12.0));
++        }
++        // The lower half circle from the left side to the right, through the bottom.
++        for i in 1..16 {
++            let a = std::f32::consts::PI * i as f32 / 16.0;
++            pts.push((13.0 - r * a.cos(), cy + r * a.sin()));
++        }
++        for i in 0..=12 {
++            pts.push(cubic([(rr, cy), (26.0 - side, ctrl_y), (13.0, top), (13.0, top)], i as f32 / 12.0));
++        }
++        pts
++    }
++    (drop(1.0, 2.0, 13.0, 20.0, 11.0), drop(13.0, 8.0, 19.0, 22.0, 5.0))
++}
+diff --git a/crates/larp-gpu/src/overlay/text.rs b/crates/larp-gpu/src/overlay/text.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..a878987596c8a6f532cd0596fd47e737f0a594e8
+--- /dev/null
++++ b/crates/larp-gpu/src/overlay/text.rs
+@@ -0,0 +1,209 @@
++//! The overlay's fonts, rasterised with fontdue at the size a panel is drawn
++//! at: Chakra Petch (titles, tabs, values), Inter (descriptions) and
++//! JetBrains Mono (the performance panel's numbers), all SIL OFL 1.1, read
++//! from `fonts\` beside larp.exe (the package's `bin\fonts`, put there by
++//! `scripts\get-runtime.ps1` and `scripts\package-testers.ps1`) or from
++//! `LARP_FONTS_DIR`. A face that is not there is stood in for by Windows'
++//! own (Segoe UI Semibold, Segoe UI, Consolas Bold); with none of them
++//! the host grid renderer remains available.
++//!
++//! Glyphs are kept once rasterised (a panel is drawn again only when its
++//! content changes, at the same few sizes).
++
++use std::collections::HashMap;
++use std::path::PathBuf;
++use std::sync::{Mutex, OnceLock};
++
++/// A face of the overlay.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
++pub(crate) enum Face {
++    /// Chakra Petch SemiBold: titles, tabs, values, prompts.
++    Title = 0,
++    /// Inter: labels and descriptions.
++    Body = 1,
++    /// JetBrains Mono Bold: the performance panel.
++    Mono = 2,
++}
++
++/// Each face's file, and the Windows font that stands in for it.
++const FILES: [(&str, &str); 3] =
++    [("ChakraPetch-SemiBold.ttf", "seguisb.ttf"), ("InterVariable.ttf", "segoeui.ttf"), ("JetBrainsMono-Bold.ttf", "consolab.ttf")];
++
++struct Fonts {
++    faces: [fontdue::Font; 3],
++}
++
++/// The fonts, read the first time; `None` if a face has neither its file nor its stand-in.
++fn fonts() -> Option<&'static Fonts> {
++    static FONTS: OnceLock<Option<Fonts>> = OnceLock::new();
++    FONTS
++        .get_or_init(|| {
++            let mut dirs: Vec<PathBuf> = std::env::var_os("LARP_FONTS_DIR").map(PathBuf::from).into_iter().collect();
++            if let Some(exe) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("fonts"))) {
++                dirs.push(exe);
++            }
++            let windows = std::env::var_os("WINDIR").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from).join("Fonts");
++            let mut used = Vec::new();
++            let mut faces = Vec::new();
++            for (file, stand_in) in FILES {
++                let found = dirs.iter().map(|d| d.join(file)).chain([windows.join(stand_in)]).find_map(|path| {
++                    let bytes = std::fs::read(&path).ok()?;
++                    let font = fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default()).ok()?;
++                    Some((font, path))
++                });
++                let Some((font, path)) = found else {
++                    tracing::warn!("overlay: no {file} (fonts\\ beside larp.exe or LARP_FONTS_DIR) and no {stand_in}: the menu and panels are not drawn");
++                    return None;
++                };
++                used.push(path.display().to_string());
++                faces.push(font);
++            }
++            println!("overlay        fonts: {}", used.join(", "));
++            let faces: [fontdue::Font; 3] = faces.try_into().ok()?;
++            Some(Fonts { faces })
++        })
++        .as_ref()
++}
++
++/// Whether the fonts are there (read now if not yet).
++pub(crate) fn ready() -> bool {
++    fonts().is_some()
++}
++
++/// A glyph rasterised: where its bitmap stands from the pen (x right, y up
++/// from the baseline to the bitmap's bottom), its size, its coverage and
++/// the pen's advance.
++pub(crate) struct Glyph {
++    pub(crate) left: i32,
++    pub(crate) bottom: i32,
++    pub(crate) width: usize,
++    pub(crate) height: usize,
++    pub(crate) advance: f32,
++    pub(crate) coverage: Vec<u8>,
++}
++
++type Key = (Face, u32, char);
++static GLYPHS: Mutex<Option<HashMap<Key, std::sync::Arc<Glyph>>>> = Mutex::new(None);
++/// Glyphs kept at most; past it the cache starts again (an output of another size).
++const KEPT: usize = 4096;
++
++/// `c` of `face` at `px` pixels to the em.
++pub(crate) fn glyph(face: Face, px: f32, c: char) -> Option<std::sync::Arc<Glyph>> {
++    let fonts = fonts()?;
++    let key = (face, px.to_bits(), c);
++    let mut cache = GLYPHS.lock().unwrap_or_else(|e| e.into_inner());
++    let cache = cache.get_or_insert_with(HashMap::new);
++    if let Some(g) = cache.get(&key) {
++        return Some(g.clone());
++    }
++    if cache.len() >= KEPT {
++        cache.clear();
++    }
++    let (m, coverage) = fonts.faces[face as usize].rasterize(c, px);
++    let g = std::sync::Arc::new(Glyph {
++        left: m.xmin,
++        bottom: m.ymin,
++        width: m.width,
++        height: m.height,
++        advance: m.advance_width,
++        coverage,
++    });
++    cache.insert(key, g.clone());
++    Some(g)
++}
++
++/// The kerning between `a` and `b`, pixels.
++pub(crate) fn kern(face: Face, px: f32, a: char, b: char) -> f32 {
++    fonts().and_then(|f| f.faces[face as usize].horizontal_kern(a, b, px)).unwrap_or(0.0)
++}
++
++/// The height of a capital (of `H`) at `px`, for setting text in the middle of a box.
++pub(crate) fn cap(face: Face, px: f32) -> f32 {
++    glyph(face, px, 'H').map_or(px * 0.7, |g| (g.height as i32 + g.bottom) as f32)
++}
++
++/// How wide `text` is set at `px`, with `spacing` ems after each character but the last.
++pub(crate) fn width(face: Face, px: f32, text: &str, spacing: f32) -> f32 {
++    let mut w = 0.0;
++    let mut last: Option<char> = None;
++    for c in text.chars() {
++        if let Some(p) = last {
++            w += kern(face, px, p, c) + spacing * px;
++        }
++        w += glyph(face, px, c).map_or(0.0, |g| g.advance);
++        last = Some(c);
++    }
++    w
++}
++
++/// `text` cut to `max` pixels wide, with an ellipsis where it was cut.
++pub(crate) fn fit(face: Face, px: f32, text: &str, spacing: f32, max: f32) -> String {
++    if width(face, px, text, spacing) <= max {
++        return text.to_owned();
++    }
++    let mut chars: Vec<char> = text.chars().collect();
++    while !chars.is_empty() {
++        chars.pop();
++        let cut: String = chars.iter().collect::<String>().trim_end().to_owned() + "\u{2026}";
++        if width(face, px, &cut, spacing) <= max {
++            return cut;
++        }
++    }
++    String::new()
++}
++
++/// The words of `text` in lines no wider than `max` pixels; at most `lines`
++/// of them, the last ending in an ellipsis if text was left out.
++pub(crate) fn wrap(face: Face, px: f32, text: &str, max: f32, lines: usize) -> Vec<String> {
++    let mut out: Vec<String> = Vec::new();
++    if lines == 0 {
++        return out;
++    }
++    for word in text.split_whitespace() {
++        let fits = out.last().is_some_and(|l| width(face, px, &format!("{l} {word}"), 0.0) <= max);
++        if fits {
++            let l = out.last_mut().expect("fits only with a line");
++            l.push(' ');
++            l.push_str(word);
++        } else if out.len() == lines {
++            // Full: the last line ends in an ellipsis where the text goes on.
++            let last = out.last_mut().expect("lines > 0");
++            let cut = fit(face, px, &format!("{last} {word}"), 0.0, max);
++            *last = if cut.ends_with('\u{2026}') { cut } else { fit(face, px, &format!("{last}\u{2026}"), 0.0, max) };
++            return out;
++        } else {
++            out.push(fit(face, px, word, 0.0, max));
++        }
++    }
++    out
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn wrapped_lines_stay_inside_and_the_last_ends_in_an_ellipsis() {
++        if !ready() {
++            return; // no fonts on this machine
++        }
++        let lines = wrap(Face::Body, 20.0, &"word ".repeat(200), 300.0, 3);
++        assert_eq!(lines.len(), 3);
++        assert!(lines.iter().all(|l| width(Face::Body, 20.0, l, 0.0) <= 300.0));
++        assert!(lines[2].ends_with('\u{2026}'));
++        assert_eq!(wrap(Face::Body, 20.0, "two words", 300.0, 3), vec!["two words".to_owned()]);
++        assert_eq!(fit(Face::Title, 16.0, "short", 0.0, 500.0), "short");
++        assert!(width(Face::Title, 16.0, &fit(Face::Title, 16.0, &"long ".repeat(50), 0.0, 120.0), 0.0) <= 120.0);
++    }
++
++    #[test]
++    fn glyphs_are_rasterised_at_the_output_s_size() {
++        if !ready() {
++            return;
++        }
++        // 16 units at 1080p (x1.2) and at 4K (x2.4): twice the pixels, not a scaled bitmap.
++        let (a, b) = (glyph(Face::Title, 16.0 * 1.2, 'H').unwrap(), glyph(Face::Title, 16.0 * 2.4, 'H').unwrap());
++        assert!(b.height + 2 >= 2 * a.height && b.height <= 2 * a.height + 2);
++        assert!(b.coverage.contains(&255));
++    }
++}
+diff --git a/crates/larp-gpu/src/overlay/theme.rs b/crates/larp-gpu/src/overlay/theme.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..97df14c7182acd1a9c5135791db72998f60cc97d
+--- /dev/null
++++ b/crates/larp-gpu/src/overlay/theme.rs
+@@ -0,0 +1,366 @@
++//! The overlay's colour themes (1.4): every colour the panels are drawn with (the F10 menu, the
++//! performance panel, the pipelines' progress and the notices at the top), as one [`Palette`] per
++//! theme and accent. The launcher's Theme rows give the same presets (`launcher\Ui.cs`, `Theme`):
++//! settings.ini's `ui_theme` and `ui_accent`, `LARP_THEME` and `LARP_ACCENT` at the start, and
++//! F10's Menu theme and Menu accent rows change it while the game runs.
++//!
++//! Dark with the orange accent is the look before themes, colour for colour and with the same
++//! opacities: a player who picks nothing sees no change. Light is a light grey rather than white,
++//! and more opaque, so that its dark text stays readable over a bright scene; High contrast is
++//! black, white and yellow (its accent is always yellow); OLED black has a pure black ground.
++
++use std::sync::atomic::{AtomicU8, Ordering};
++
++use super::draw::{ASH, BONE, DIVIDER, EMBER, GRAPHITE, PINK, SOFT};
++
++/// A preset of the panels' colours.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum Theme {
++    Dark,
++    Light,
++    Contrast,
++    Oled,
++}
++
++/// The themes, in settings.ini's order (`ui_theme`'s values 0 to 3).
++pub const THEMES: [Theme; 4] = [Theme::Dark, Theme::Light, Theme::Contrast, Theme::Oled];
++
++impl Theme {
++    /// Its name in settings.ini, `LARP_THEME` and the launcher.
++    pub const fn name(self) -> &'static str {
++        match self {
++            Theme::Dark => "dark",
++            Theme::Light => "light",
++            Theme::Contrast => "contrast",
++            Theme::Oled => "oled",
++        }
++    }
++}
++
++/// The accent colour: the selected row's bar, the arrows, the heat line, the prompts' keys.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum Accent {
++    Orange,
++    Blue,
++    Green,
++    Purple,
++    Red,
++    Pink,
++}
++
++/// The accents, in settings.ini's order (`ui_accent`'s values 0 to 5).
++pub const ACCENTS: [Accent; 6] = [Accent::Orange, Accent::Blue, Accent::Green, Accent::Purple, Accent::Red, Accent::Pink];
++
++impl Accent {
++    /// Its name in settings.ini, `LARP_ACCENT` and the launcher.
++    pub const fn name(self) -> &'static str {
++        match self {
++            Accent::Orange => "orange",
++            Accent::Blue => "blue",
++            Accent::Green => "green",
++            Accent::Purple => "purple",
++            Accent::Red => "red",
++            Accent::Pink => "pink",
++        }
++    }
++
++    /// On a dark ground (Dark, OLED black): orange is the logo's ember.
++    const fn on_dark(self) -> [u8; 3] {
++        match self {
++            Accent::Orange => EMBER,
++            Accent::Blue => [0x4D, 0xA3, 0xFF],
++            Accent::Green => [0x3D, 0xD6, 0x8C],
++            Accent::Purple => [0xB3, 0x8C, 0xFF],
++            Accent::Red => [0xFF, 0x4D, 0x4D],
++            Accent::Pink => PINK,
++        }
++    }
++
++    /// On Light's grey: each a darker shade, readable as text there.
++    const fn on_light(self) -> [u8; 3] {
++        match self {
++            Accent::Orange => [0xA8, 0x36, 0x00],
++            Accent::Blue => [0x00, 0x55, 0xBE],
++            Accent::Green => [0x00, 0x6E, 0x36],
++            Accent::Purple => [0x6A, 0x3A, 0xC8],
++            Accent::Red => [0xB4, 0x16, 0x20],
++            Accent::Pink => [0xB0, 0x0E, 0x5E],
++        }
++    }
++}
++
++/// The colours a panel is drawn with, and how opaque its ground is.
++#[derive(Debug, Clone, Copy, PartialEq)]
++pub(crate) struct Palette {
++    /// The panels' ground (Dark's graphite).
++    pub(crate) ground: [u8; 3],
++    /// A small panel's title row.
++    pub(crate) band: [u8; 3],
++    /// Hairlines, and the track under a meter or the frames' graph.
++    pub(crate) divider: [u8; 3],
++    /// Titles, labels and values (Dark's bone).
++    pub(crate) text: [u8; 3],
++    /// Descriptions and the prompts' words.
++    pub(crate) soft: [u8; 3],
++    /// Hints, greyed-out rows, the version (Dark's ash).
++    pub(crate) dim: [u8; 3],
++    /// The accent (Dark's ember).
++    pub(crate) accent: [u8; 3],
++    /// A value to heed, a warning, the RESTART tag (Dark's heat pink).
++    pub(crate) warn: [u8; 3],
++    /// The opacity of the menu's and the top panel's ground (Dark's 92%).
++    pub(crate) opacity: f32,
++    /// The performance panel's see-through ground (Dark's 72%; solid is solid in every theme).
++    pub(crate) see_through: f32,
++    /// A light ground: a panel's own colours used as text (the memory pools' names) are darkened.
++    pub(crate) light: bool,
++}
++
++impl Palette {
++    /// The look before themes.
++    pub(crate) const DARK: Palette = Palette {
++        ground: GRAPHITE,
++        band: [0x1E, 0x1A, 0x20],
++        divider: DIVIDER,
++        text: BONE,
++        soft: SOFT,
++        dim: ASH,
++        accent: EMBER,
++        warn: PINK,
++        opacity: 0.92,
++        see_through: 0.72,
++        light: false,
++    };
++
++    /// `theme`'s colours with `accent`.
++    pub(crate) const fn of(theme: Theme, accent: Accent) -> Palette {
++        // With the pink accent a warning is amber, so the two stay apart.
++        let pink = matches!(accent, Accent::Pink);
++        match theme {
++            Theme::Dark => Palette { accent: accent.on_dark(), warn: if pink { [0xFF, 0xB0, 0x3D] } else { PINK }, ..Palette::DARK },
++            Theme::Oled => Palette {
++                ground: [0x00, 0x00, 0x00],
++                band: [0x14, 0x12, 0x16],
++                divider: [0x2A, 0x26, 0x2C],
++                accent: accent.on_dark(),
++                warn: if pink { [0xFF, 0xB0, 0x3D] } else { PINK },
++                ..Palette::DARK
++            },
++            Theme::Light => Palette {
++                ground: [0xE6, 0xE2, 0xE5],
++                band: [0xD4, 0xCF, 0xD3],
++                divider: [0xBF, 0xB8, 0xBE],
++                text: [0x17, 0x14, 0x19],
++                soft: [0x2C, 0x27, 0x2E],
++                dim: [0x55, 0x4E, 0x57],
++                accent: accent.on_light(),
++                warn: if pink { [0x8A, 0x4B, 0x00] } else { [0xA8, 0x0C, 0x4A] },
++                opacity: 0.96,
++                see_through: 0.90,
++                light: true,
++            },
++            Theme::Contrast => Palette {
++                ground: [0x00, 0x00, 0x00],
++                band: [0x24, 0x24, 0x24],
++                divider: [0x90, 0x90, 0x90],
++                text: [0xFF, 0xFF, 0xFF],
++                soft: [0xFF, 0xFF, 0xFF],
++                dim: [0xE0, 0xE0, 0xE0],
++                accent: [0xFF, 0xE0, 0x00],
++                warn: [0xFF, 0x80, 0xC0],
++                opacity: 0.96,
++                see_through: 0.90,
++                light: false,
++            },
++        }
++    }
++
++    /// A colour of a panel's content as drawn: ember (the pipelines' bar, the frames' graph, the
++    /// processor's meter) is the accent; any other stays.
++    pub(crate) fn paint(&self, colour: [u8; 3]) -> [u8; 3] {
++        if colour == EMBER { self.accent } else { colour }
++    }
++
++    /// A colour of a panel's own used for text ([`paint`](Self::paint)): darker on a light ground.
++    pub(crate) fn ink(&self, colour: [u8; 3]) -> [u8; 3] {
++        let c = self.paint(colour);
++        if self.light { c.map(|v| (f32::from(v) * 0.45).round() as u8) } else { c }
++    }
++
++    /// The performance panel's opacity for its Background setting's (`perf::Style::opacity`).
++    pub(crate) fn small_opacity(&self, style: f32) -> f32 {
++        if style >= 1.0 { 1.0 } else { self.see_through }
++    }
++}
++
++static THEME: AtomicU8 = AtomicU8::new(0);
++static ACCENT: AtomicU8 = AtomicU8::new(0);
++
++/// The panels' theme from the next drawing on: `THEMES[index]` (another index: Dark).
++pub fn ask_theme(index: u32) {
++    THEME.store(if (index as usize) < THEMES.len() { index as u8 } else { 0 }, Ordering::Relaxed);
++}
++
++/// The panels' accent from the next drawing on: `ACCENTS[index]` (another index: orange).
++pub fn ask_accent(index: u32) {
++    ACCENT.store(if (index as usize) < ACCENTS.len() { index as u8 } else { 0 }, Ordering::Relaxed);
++}
++
++/// The theme and accent asked for.
++pub fn current() -> (Theme, Accent) {
++    (THEMES[usize::from(THEME.load(Ordering::Relaxed)).min(THEMES.len() - 1)], ACCENTS[usize::from(ACCENT.load(Ordering::Relaxed)).min(ACCENTS.len() - 1)])
++}
++
++/// The palette asked for.
++pub(crate) fn palette() -> Palette {
++    let (theme, accent) = current();
++    Palette::of(theme, accent)
++}
++
++/// The theme and accent as a number, a part of what a drawn panel was drawn for: another one
++/// draws every panel again.
++pub(crate) fn word() -> u32 {
++    u32::from(THEME.load(Ordering::Relaxed)) | u32::from(ACCENT.load(Ordering::Relaxed)) << 2
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// WCAG 2's contrast ratio of two colours (1 to 21).
++    fn contrast(a: [u8; 3], b: [u8; 3]) -> f64 {
++        fn luminance(c: [u8; 3]) -> f64 {
++            let lin = |v: u8| {
++                let v = f64::from(v) / 255.0;
++                if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
++            };
++            0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2])
++        }
++        let (la, lb) = (luminance(a), luminance(b));
++        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
++    }
++
++    /// `ground` at `alpha` over `scene`: what text on a see-through panel stands on.
++    fn over(ground: [u8; 3], alpha: f32, scene: [u8; 3]) -> [u8; 3] {
++        [0, 1, 2].map(|n| (f32::from(ground[n]) * alpha + f32::from(scene[n]) * (1.0 - alpha)).round() as u8)
++    }
++
++    const BLACK: [u8; 3] = [0, 0, 0];
++    const GREY: [u8; 3] = [128, 128, 128];
++    const WHITE: [u8; 3] = [255, 255, 255];
++
++    #[test]
++    fn dark_and_orange_is_the_look_before_themes() {
++        let p = Palette::of(Theme::Dark, Accent::Orange);
++        assert_eq!(p, Palette::DARK);
++        assert_eq!(
++            (p.ground, p.band, p.divider, p.text, p.soft, p.dim, p.accent, p.warn),
++            (
++                [0x12, 0x10, 0x14],
++                [0x1E, 0x1A, 0x20],
++                [0x2E, 0x29, 0x30],
++                [0xF4, 0xEF, 0xEA],
++                [0xD9, 0xD2, 0xD7],
++                [0xB9, 0xB0, 0xB7],
++                [0xFF, 0x5B, 0x1F],
++                [0xFF, 0x3D, 0x8B]
++            )
++        );
++        assert_eq!((p.opacity, p.see_through, p.small_opacity(0.72), p.small_opacity(1.0)), (0.92, 0.72, 0.72, 1.0));
++        // Nothing of a panel's own colours changes: ember stays ember, the pools' colours stay.
++        assert_eq!((p.paint(EMBER), p.ink(EMBER), p.ink([132, 204, 148])), (EMBER, EMBER, [132, 204, 148]));
++    }
++
++    #[test]
++    fn the_settings_order_and_names_match_the_launchers() {
++        let themes: Vec<_> = THEMES.iter().map(|t| t.name()).collect();
++        assert_eq!(themes, ["dark", "light", "contrast", "oled"]);
++        let accents: Vec<_> = ACCENTS.iter().map(|a| a.name()).collect();
++        assert_eq!(accents, ["orange", "blue", "green", "purple", "red", "pink"]);
++    }
++
++    #[test]
++    fn the_contrast_ratio_is_wcags() {
++        assert!((contrast(BLACK, WHITE) - 21.0).abs() < 1e-9);
++        assert!((contrast(WHITE, WHITE) - 1.0).abs() < 1e-9);
++        // #767676 on white is the classic 4.54:1.
++        assert!((contrast([0x76, 0x76, 0x76], WHITE) - 4.54).abs() < 0.01);
++        assert_eq!(over([0, 0, 0], 0.5, [255, 255, 255]), [128, 128, 128]);
++    }
++
++    /// The golden table: each theme's colours and opacities (Dark's above). A change here is a change
++    /// of the look; update the table, the launcher's (`launcher\Ui.cs`) and the CHANGELOG together.
++    #[test]
++    fn the_palettes_are_the_tables() {
++        let row = |p: Palette| (p.ground, p.band, p.divider, p.text, p.soft, p.dim, p.warn, p.opacity, p.see_through, p.light);
++        assert_eq!(
++            row(Palette::of(Theme::Oled, Accent::Orange)),
++            ([0, 0, 0], [0x14, 0x12, 0x16], [0x2A, 0x26, 0x2C], BONE, SOFT, ASH, PINK, 0.92, 0.72, false)
++        );
++        assert_eq!(
++            row(Palette::of(Theme::Light, Accent::Orange)),
++            ([0xE6, 0xE2, 0xE5], [0xD4, 0xCF, 0xD3], [0xBF, 0xB8, 0xBE], [0x17, 0x14, 0x19], [0x2C, 0x27, 0x2E], [0x55, 0x4E, 0x57], [0xA8, 0x0C, 0x4A], 0.96, 0.90, true)
++        );
++        assert_eq!(
++            row(Palette::of(Theme::Contrast, Accent::Orange)),
++            ([0, 0, 0], [0x24, 0x24, 0x24], [0x90, 0x90, 0x90], WHITE, WHITE, [0xE0, 0xE0, 0xE0], [0xFF, 0x80, 0xC0], 0.96, 0.90, false)
++        );
++        let accents = |theme: Theme| ACCENTS.map(|a| Palette::of(theme, a).accent);
++        assert_eq!(accents(Theme::Dark), [EMBER, [0x4D, 0xA3, 0xFF], [0x3D, 0xD6, 0x8C], [0xB3, 0x8C, 0xFF], [0xFF, 0x4D, 0x4D], PINK]);
++        assert_eq!(accents(Theme::Oled), accents(Theme::Dark));
++        assert_eq!(accents(Theme::Light), [[0xA8, 0x36, 0x00], [0x00, 0x55, 0xBE], [0x00, 0x6E, 0x36], [0x6A, 0x3A, 0xC8], [0xB4, 0x16, 0x20], [0xB0, 0x0E, 0x5E]]);
++        assert!(accents(Theme::Contrast).iter().all(|&a| a == [0xFF, 0xE0, 0x00]), "high contrast's accent is always yellow");
++        // Light is not white, and more opaque than Dark.
++        let light = Palette::of(Theme::Light, Accent::Orange);
++        assert!(light.ground.iter().all(|&v| v < 0xF0) && light.opacity > Palette::DARK.opacity && light.see_through > Palette::DARK.see_through);
++    }
++
++    /// Body text (titles, labels, values, descriptions, hints) and the accent and warning colours (headings,
++    /// the value being chosen, the prompts' keys, the status line) stay at 4.5:1 or more over a black,
++    /// mid-grey or white scene on the menu's and top panel's ground, in every theme and accent; on the
++    /// performance panel's see-through ground the text stays at 4.5:1 and the accent and warning colours
++    /// (its graph, a value to heed) at 3:1, over every scene but white in Dark and OLED black (Dark's 72%
++    /// graphite is the look before themes; its bone text is still 6.7:1 over white, its ash 3.6:1). The
++    /// figures are printed (`cargo test -p larp-gpu --lib theme -- --nocapture`).
++    #[test]
++    fn text_is_readable_in_every_theme() {
++        for theme in THEMES {
++            for accent in ACCENTS {
++                let p = Palette::of(theme, accent);
++                let see_through_white = !matches!(theme, Theme::Dark | Theme::Oled);
++                let mut said = Vec::new();
++                for (name, colour) in [("text", p.text), ("soft", p.soft), ("dim", p.dim), ("accent", p.accent), ("warn", p.warn)] {
++                    let mut worst = f64::MAX;
++                    for (alpha, scenes) in [(p.opacity, &[BLACK, GREY, WHITE][..]), (p.see_through, if see_through_white { &[BLACK, GREY, WHITE][..] } else { &[BLACK, GREY][..] })] {
++                        for &scene in scenes {
++                            let ratio = contrast(colour, over(p.ground, alpha, scene));
++                            worst = worst.min(ratio);
++                            // On the performance panel the accent and the warning colour are the frames'
++                            // graph, the heat line and a value to heed: 3:1 there (WCAG's for graphics),
++                            // 4.5:1 on the menu's ground, where they are text.
++                            let graphic = matches!(name, "accent" | "warn") && alpha == p.see_through && alpha < p.opacity;
++                            let need = if graphic { 3.0 } else { 4.5 };
++                            assert!(ratio >= need, "{} {}: {name} {ratio:.2}:1 at {alpha} over {scene:?}", theme.name(), accent.name());
++                        }
++                    }
++                    said.push(format!("{name} {worst:.2}"));
++                }
++                println!("{:8} {:6} solid text {:.2}, soft {:.2}, dim {:.2}, accent {:.2}; worst: {}", theme.name(), accent.name(),
++                    contrast(p.text, p.ground), contrast(p.soft, p.ground), contrast(p.dim, p.ground), contrast(p.accent, p.ground), said.join(", "));
++            }
++        }
++    }
++
++    #[test]
++    fn a_theme_asked_changes_the_palette_and_the_word() {
++        ask_theme(1);
++        ask_accent(5);
++        assert_eq!(current(), (Theme::Light, Accent::Pink));
++        assert_eq!(palette(), Palette::of(Theme::Light, Accent::Pink));
++        assert_eq!(word(), 1 | 5 << 2);
++        ask_theme(9);
++        ask_accent(9);
++        assert_eq!(current(), (Theme::Dark, Accent::Orange));
++        assert_eq!(word(), 0);
++    }
++}
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
+index e101d94f7d2e9260b2decc55bb48e906b7aca342..1ebaf62930d2429ff1c67d18c47b6d29e1b1f596 100644
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
+@@ -65,6 +65,9 @@ const RUNTIME_ONLY: &[&str] = &[
+     "LARP_LOD_HOLD",
+     "LARP_OVERLAY",
+     "LARP_OVERLAY_THREAD",
++    "LARP_FONTS_DIR",
++    "LARP_THEME",
++    "LARP_ACCENT",
+     "LARP_PRELOAD",
+     "LARP_FRAME_PACING", "LARP_FRAME_CAP", "LARP_MONITOR",
+     "LARP_PRECISE_WAIT",
