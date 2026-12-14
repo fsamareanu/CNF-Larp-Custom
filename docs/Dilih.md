@@ -1630,3 +1630,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Bound DILIH DualSense diagnostic pictures
 
 [Patch 348](../patches/DILIH/compat-main/348-dualsense-pictures.patch) adapts [DILIH's bound dilih dualsense diagnostic pictures](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/capture.rs). Schedule a stamped quarter-size PNG three presents ahead for optional DualSense diagnostics. Use the existing writer budget, checked row access and capture folder, falling back to ds-shots in the data directory only when pictures are explicitly enabled. No shader or pipeline cache change.
+
+### Restore DILIH DualSense event and state diagnostics
+
+[Patch 349](../patches/DILIH/compat-main/349-dualsense-diagnostics.patch) adapts [DILIH's restore dilih dualsense event and state diagnostics](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/modules/gameinput/playstation.rs). Keep logging dormant until the controller settings enable it. Track trigger changes, motor levels, vehicle context and F8 markers with optional snapshot frame numbers. Clear the reported pulls on a disconnected wireless adapter. No shader or pipeline cache change.

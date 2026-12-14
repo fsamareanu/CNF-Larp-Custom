@@ -1,0 +1,242 @@
+diff --git a/crates/larp-hle/src/modules/gameinput.rs b/crates/larp-hle/src/modules/gameinput.rs
+index 8fc1d485183cb61420fbf1100b78849bf1f2e0e1..c66d0e8046d0d27fc6b7dcc490ebbd4353bd7ceb 100644
+--- a/crates/larp-hle/src/modules/gameinput.rs
++++ b/crates/larp-hle/src/modules/gameinput.rs
+@@ -1726,6 +1726,7 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
+     };
+     if playstation::enabled() {
+         playstation::set_levels(left_trigger, right_trigger);
++        playstation::diag_rumble([low, high, left_trigger, right_trigger]);
+     }
+     let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
+     // The call returns at once, as the API's does: the levels are left for
+diff --git a/crates/larp-hle/src/modules/gameinput/playstation.rs b/crates/larp-hle/src/modules/gameinput/playstation.rs
+index 2e2b9f7014181b88973d18667b99dfdfddc02764..ded93b368cca2b099abf8ace9f65fddce1b016b5 100644
+--- a/crates/larp-hle/src/modules/gameinput/playstation.rs
++++ b/crates/larp-hle/src/modules/gameinput/playstation.rs
+@@ -696,14 +696,21 @@ unsafe extern "system" fn apply_hook(
+     result
+ }
+ 
+-/// Logs each effect kind and target the first time the title sends it.
++/// Logs each effect kind and target the first time the title sends it (with `ds_debug_log`).
+ #[cfg(windows)]
+ fn note_target(ty: i32, target: u32) {
+     static SEEN: std::sync::Mutex<Vec<(i32, u32)>> = std::sync::Mutex::new(Vec::new());
++    if !diag() {
++        return;
++    }
+     let mut seen = SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+     if seen.len() < 64 && !seen.contains(&(ty, target)) {
+         seen.push((ty, target));
+-        tracing::info!(kind = ty, target, "adaptive triggers: first effect of this kind for this target (0/1 motors, 2 L2, 3 R2, 4 light bar)");
++        tracing::info!(
++            kind = ty,
++            target,
++            "DualSense: first effect of this kind for this target (0/1 motors, 2 L2, 3 R2, 4 light bar)"
++        );
+     }
+ }
+ 
+@@ -778,11 +785,177 @@ unsafe fn capture(base: usize, list: *const std::ffi::c_void) {
+         };
+         // A release is no effect: the pad loop sends the pad its release.
+         let effect = (effect != super::ps5_trigger::Trigger::Off).then_some(effect);
++        if diag() && found[side] != effect {
++            tracing::info!(
++                trigger = if side == 0 { "L2" } else { "R2" },
++                kind = ty,
++                ?effect,
++                vehicle_class = ?larp_loader::vehicle_notch::vehicle(),
++                "DualSense: the title's trigger effect"
++            );
++        }
+         found[side] = effect;
+     }
+     *TITLE_EFFECTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = found;
+ }
+ 
++/// `ds_debug_log` (`LARP_DS_DIAG=1`; StrangerIX): the title's trigger effects, its motor and trigger
++/// rumble, the vehicle class, the haptics' levels and a state line are logged, and F8 drops a numbered
++/// mark in the log.
++static DIAG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++pub(super) fn diag() -> bool {
++    DIAG.load(std::sync::atomic::Ordering::Relaxed)
++}
++
++pub(super) fn set_diag(on: bool) {
++    DIAG.store(on, std::sync::atomic::Ordering::Relaxed);
++    #[cfg(windows)]
++    static MARKER: std::sync::Once = std::sync::Once::new();
++    if on {
++        #[cfg(windows)]
++        MARKER.call_once(|| {
++            start_marker();
++            tracing::info!("DualSense diagnosis on (ds_debug_log): press F8 to mark the log");
++        });
++    }
++}
++
++/// The title's screen [`menu_quiet`] last saw: `None` in play.
++static WHY: std::sync::Mutex<Option<&'static str>> = std::sync::Mutex::new(None);
++
++/// F8 marks with `ds_debug_log`: a thread that watches the key (read only, nothing is sent).
++#[cfg(windows)]
++fn start_marker() {
++    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
++    let _ = std::thread::Builder::new().name("larp-ds-marker".into()).spawn(|| {
++        let mut held = false;
++        let mut n = 0u32;
++        while !RELEASING.load(std::sync::atomic::Ordering::Acquire) {
++            // SAFETY: plain query of a virtual key (VK_F8).
++            let now = unsafe { GetAsyncKeyState(0x77) } < 0;
++            if now && !held && diag() {
++                n += 1;
++                let picture = larp_gpu::capture::snapshot().map(|f| format!("ds-{f}.png"));
++                tracing::info!(mark = n, vehicle_class = ?larp_loader::vehicle_notch::vehicle(), ?picture, "DualSense diagnosis: MARK (F8)");
++            }
++            held = now;
++            std::thread::sleep(std::time::Duration::from_millis(30));
++        }
++    });
++}
++
++/// With `ds_debug_log`: the title's rumble levels (motors and triggers) as they change, by more than 0.05
++/// or to or from rest.
++pub(super) fn diag_rumble(levels: [f32; 4]) {
++    if !diag() {
++        return;
++    }
++    static LAST: std::sync::Mutex<[f32; 4]> = std::sync::Mutex::new([0.0; 4]);
++    let mut last = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
++    let moved = levels.iter().zip(last.iter()).any(|(&a, &b)| (a - b).abs() > 0.05 || ((a == 0.0) != (b == 0.0)));
++    if !moved {
++        return;
++    }
++    *last = levels;
++    tracing::info!(
++        low = levels[0],
++        high = levels[1],
++        left_trigger = levels[2],
++        right_trigger = levels[3],
++        vehicle_class = ?larp_loader::vehicle_notch::vehicle(),
++        "DualSense diagnosis: the title's rumble"
++    );
++}
++
++/// With `ds_debug_log` (StrangerIX): every quarter second at most, a line with where the player is (screen,
++/// vehicle class), how far each trigger is pulled, the effect bytes each trigger was sent and the motors,
++/// when any of these moved or a trigger is held (then each second); and with `ds_debug_pictures` (or
++/// `LARP_CAPTURE=<folder>`) a small picture of the screen (`ds-<frame>.png`, named in the line) when the
++/// place changes, when the effects change on foot (a weapon drawn; at most each 4 s) and every 12 s in play.
++pub(super) fn diag_state(pulls: (f32, f32), sent: Triggers, motors: (u16, u16)) {
++    use std::time::{Duration, Instant};
++    struct Seen {
++        at: Instant,
++        logged: Instant,
++        place: String,
++        pulls: (u8, u8),
++        sent: Triggers,
++        motors: (u8, u8),
++        snap: Instant,
++        effect_snap: Instant,
++    }
++    static SEEN: std::sync::Mutex<Option<Seen>> = std::sync::Mutex::new(None);
++    if !diag() {
++        return;
++    }
++    let now = Instant::now();
++    let mut guard = SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
++    let long_ago = now.checked_sub(Duration::from_secs(60)).unwrap_or(now);
++    let seen = guard.get_or_insert_with(|| Seen {
++        at: long_ago,
++        logged: long_ago,
++        place: String::new(),
++        pulls: (0, 0),
++        sent: Triggers::default(),
++        motors: (0, 0),
++        snap: long_ago,
++        effect_snap: long_ago,
++    });
++    if now.duration_since(seen.at) < Duration::from_millis(250) {
++        return;
++    }
++    seen.at = now;
++    let screen = *WHY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
++    let vehicle = larp_loader::vehicle_notch::vehicle();
++    let place = match (screen, vehicle) {
++        (Some(s), _) => format!("menu:{s}"),
++        (None, Some(c)) => format!("vehicle:{c}"),
++        (None, None) => "foot".to_owned(),
++    };
++    // In tenths, so the line moves only on a real change.
++    let tenths = |v: f32| (v.clamp(0.0, 1.0) * 10.0).round() as u8;
++    let pulls = (tenths(pulls.0), tenths(pulls.1));
++    let motors = ((u32::from(motors.0) * 10 / 65535) as u8, (u32::from(motors.1) * 10 / 65535) as u8);
++    let moved_place = place != seen.place;
++    let changed = moved_place || pulls != seen.pulls || sent != seen.sent || motors != seen.motors;
++    let held = pulls.0 > 0 || pulls.1 > 0;
++    if !changed && !(held && now.duration_since(seen.logged) >= Duration::from_secs(1)) {
++        return;
++    }
++    let reason = if moved_place {
++        Some("place")
++    } else if screen.is_none() && vehicle.is_none() && sent != seen.sent && now.duration_since(seen.effect_snap) >= Duration::from_secs(4) {
++        seen.effect_snap = now;
++        Some("effect")
++    } else if screen.is_none() && now.duration_since(seen.snap) >= Duration::from_secs(12) {
++        Some("every 12 s")
++    } else {
++        None
++    };
++    let picture = reason.and_then(|_| larp_gpu::capture::snapshot());
++    if picture.is_some() {
++        seen.snap = now;
++    }
++    let hex = |b: &[u8; 11]| b[..7].iter().map(|x| format!("{x:02x}")).collect::<String>();
++    tracing::info!(
++        place = place.as_str(),
++        l2 = pulls.0,
++        r2 = pulls.1,
++        l2_fx = hex(&sent.left).as_str(),
++        r2_fx = hex(&sent.right).as_str(),
++        motors = format_args!("{}/{}", motors.0, motors.1),
++        picture = ?picture.map(|f| format!("ds-{f}.png")),
++        why = reason.unwrap_or(""),
++        "DualSense diagnosis: state"
++    );
++    seen.logged = now;
++    seen.place = place;
++    seen.pulls = pulls;
++    seen.sent = sent;
++    seen.motors = motors;
++}
++
+ /// The D-pad hat (low nibble of the first button byte): 0 up, clockwise in
+ /// eighths, 8 and above centred.
+ fn hat(value: u8) -> u32 {
+@@ -1805,6 +1978,7 @@ mod host {
+         // The speeds and effects the pad was sent last (a new connection's
+         // motors are still) and the ones the title wants.
+         let (mut sent, mut wanted) = ((0, 0), (0, 0));
++        let mut pulls = (0f32, 0f32);
+         // A pad keeps the last trigger effect it was sent (a run that ended,
+         // or crashed, with one set leaves it stiff); as if one were set, so
+         // the first report releases both triggers.
+@@ -1825,6 +1999,7 @@ mod host {
+                 break 'pad "no event";
+             }
+             let wanted_triggers = triggers();
++            super::diag_state(pulls, wanted_triggers, wanted);
+             let lightbar = lightbar();
+             let need_lightbar = lightbar.is_some() && lightbar != sent_lightbar;
+             if (wanted != sent || wanted_triggers != sent_triggers || need_lightbar)
+@@ -1970,6 +2145,7 @@ mod host {
+             if let Some(state) = state
+                 && let Some(asked) = set(state, pulse_update)
+             {
++                pulls = state.map_or((0.0, 0.0), |pad| (pad.left_trigger, pad.right_trigger));
+                 wanted = asked;
+             }
+         };
