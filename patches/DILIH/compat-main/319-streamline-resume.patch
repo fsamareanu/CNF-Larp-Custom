@@ -1,0 +1,323 @@
+diff --git a/crates/larp-gpu/src/dlssfg.rs b/crates/larp-gpu/src/dlssfg.rs
+index dd4472f20d971f211965603c7cdbd586f6c70c4a..5f52d3116b353cba34655396a620563a9628e02f 100644
+--- a/crates/larp-gpu/src/dlssfg.rs
++++ b/crates/larp-gpu/src/dlssfg.rs
+@@ -5040,20 +5040,28 @@ fn streamline_rejections_are_named_in_check_order() {
+ 
+ /// The inputs of the frame last submitted, taken (each frame's once), for
+ /// Streamline's frame generation. Consume the frame even with generation off.
+-pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
+-    let frame = streamline_frame(enabled);
+-    if frame.is_none() {
+-        // No frame given: the next one has no earlier camera.
+-        *held(&SL_EARLIER) = None;
++pub(crate) fn for_streamline(enabled: bool, read_now: bool) -> (bool, Result<ForStreamline, crate::fgresume::Why>) {
++    use crate::fgresume::Why;
++    let inputs = held(&SUBMITTED).take();
++    let world = inputs.is_some();
++    let frame = match inputs {
++        _ if read_now => Err(Why::ReadBack),
++        None => Err(Why::NoWorld),
++        Some(_) if !enabled => Err(Why::Failed),
++        Some(inputs) => streamline_frame(inputs),
++    };
++    if frame.is_err() {
++        reset_streamline_camera();
+     }
+-    frame
++    (world, frame)
+ }
+ 
+-fn streamline_frame(enabled: bool) -> Option<ForStreamline> {
+-    let inputs = held(&SUBMITTED).take()?;
+-    if !enabled {
+-        return None;
+-    }
++pub(crate) fn reset_streamline_camera() {
++    *held(&SL_EARLIER) = None;
++}
++
++fn streamline_frame(inputs: Inputs) -> Result<ForStreamline, crate::fgresume::Why> {
++    use crate::fgresume::Why;
+     let projection = match streamline_rejection(
+         inputs.render,
+         inputs.vectors_size,
+@@ -5087,13 +5095,13 @@ fn streamline_frame(enabled: bool) -> Option<ForStreamline> {
+             if why == StreamlineRejected::Projection {
+                 NO_CAMERA.fetch_add(1, Relaxed);
+             }
+-            return None;
++            return Err(if why == StreamlineRejected::Projection { Why::NoCamera } else { Why::Failed });
+         }
+     };
+     let view = if streamline_without_camera() { None } else { inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) };
+     let (camera, anew) = streamline_camera(held(&SL_EARLIER).replace(view), view);
+     TITLE_FRAMES.fetch_add(1, Relaxed);
+-    Some(ForStreamline {
++    Ok(ForStreamline {
+         depth: inputs.copies.depth.clone(),
+         vectors: inputs.copies.vectors.clone(),
+         render: inputs.render,
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 85de8b88c8c7c2d37d117fa4e482afeeab414980..8295f05c1917d0f465484f8b16934ee69bceb5dd 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -22292,13 +22292,13 @@ impl Host {
+                 crate::framecap::pace(streamline && crate::dlssfg::running().is_some(), true);
+                 let called = std::time::Instant::now();
+                 if streamline {
+-                    crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
++                    crate::slfg::before_present(crate::reflex::presenting(), [width, height], read_now);
+                 }
+                 crate::handoff::mark("dxgi", called.elapsed().as_micros() as u64, 0, 0);
+                 presented(self.present_swap_chain(&p.swap_chain));
+                 crate::handoff::mark("returned", 0, 0, 0);
+                 if streamline {
+-                    crate::slfg::after_present();
++                    crate::slfg::after_present([width, height]);
+                 }
+                 if flown != 0 {
+                     present_ahead(flown, air, called.elapsed());
+diff --git a/crates/larp-gpu/src/slfg.rs b/crates/larp-gpu/src/slfg.rs
+index b4f6bc295f71300d4f276fd3ad640c79f2ed86bc..5ba1724c4f4b844cf0c6e276c5b3e1db2a68de61 100644
+--- a/crates/larp-gpu/src/slfg.rs
++++ b/crates/larp-gpu/src/slfg.rs
+@@ -43,6 +43,9 @@
+ #![allow(clippy::not_unsafe_ptr_arg_deref)]
+ 
+ pub(crate) mod abi;
++mod recovery;
++
++use crate::fgresume::Why;
+ 
+ use std::ffi::{CStr, c_char, c_void};
+ use std::path::{Path, PathBuf};
+@@ -860,6 +863,9 @@ struct State {
+     kept: Vec<Box<dyn std::any::Any + Send>>,
+     /// Render, motion-vector and output sizes of the last usable present.
+     previous_sizes: Option<[[u32; 2]; 3]>,
++    wanted: bool,
++    options_result: i32,
++    recovery: recovery::Recovery,
+ }
+ 
+ static STATE: Mutex<Option<State>> = Mutex::new(None);
+@@ -928,7 +934,7 @@ fn picture_extent(v: &D3D12_VIEWPORT) -> abi::Extent {
+ /// `size` (the back buffer's): the frame's constants and tags, and frame
+ /// generation switched as the layer's setting asks. Call only on a swap
+ /// chain that is Streamline's ([`live`]).
+-pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
++pub(crate) fn before_present(frame: u64, size: [u32; 2], read_now: bool) {
+     if !live() {
+         return;
+     }
+@@ -937,18 +943,30 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
+     let wanted = crate::dlssfg::asked_count();
+     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+     let state = state.get_or_insert_with(State::default);
+-    let inputs = crate::dlssfg::for_streamline(wanted != 0 && frame != 0);
++    let (world, inputs) = crate::dlssfg::for_streamline(wanted != 0 && frame != 0, read_now);
++    let rejected = inputs.as_ref().err().copied();
++    let inputs = inputs.ok();
++    if wanted == 0 && state.wanted {
++        state.recovery = recovery::Recovery::default();
++    }
++    state.wanted = wanted != 0;
+     let previous_sizes = state.previous_sizes.take();
+     if frame == 0 {
+         // Reflex is not active: no frame number, no markers, no generation.
+         if wanted != 0 {
+             once!(warn, "Streamline: a present without a Reflex frame number (Reflex refused?): frame generation needs Reflex");
+         }
++        if wanted != 0 {
++            state.recovery.skipped(rejected.unwrap_or(Why::Failed), world);
++        }
+         switch(functions, state, false, wanted, size);
+         return;
+     }
+     let Some(token) = frame_token(sl, index(frame)) else {
+         once!(warn, frame, "Streamline: no frame token");
++        if wanted != 0 {
++            state.recovery.skipped(rejected.unwrap_or(Why::Failed), world);
++        }
+         switch(functions, state, false, wanted, size);
+         return;
+     };
+@@ -1019,6 +1037,9 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
+     switch(functions, state, tagged, wanted, size);
+     if tagged && state.on {
+         state.previous_sizes = sizes;
++    } else if wanted != 0 {
++        let why = if tagged { Why::Refused(state.options_result) } else { rejected.unwrap_or(Why::Failed) };
++        state.recovery.skipped(why, world);
+     }
+ }
+ 
+@@ -1106,6 +1127,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
+     };
+     let was_on = state.on;
+     let code = try_set(on, generated);
++    state.options_result = code;
+     tracing::info!(on, times = if on { generated + 1 } else { 1 }, code, result = abi::result_name(code), "Streamline: DLSS Frame Generation switched");
+     if options_taken(code, crate::fgresume::on()) {
+         if on && !was_on {
+@@ -1139,6 +1161,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
+         }
+         for fallback in fallbacks {
+             let code = try_set(true, fallback);
++            state.options_result = code;
+             tracing::warn!(
+                 requested_times = generated + 1,
+                 fallback_times = fallback + 1,
+@@ -1178,7 +1201,7 @@ fn shown_per_frame_from(is_live: bool, fg_per: &AtomicU32) -> u32 {
+ }
+ 
+ /// After the present: what DLSS-G says it showed.
+-pub(crate) fn after_present() {
++pub(crate) fn after_present(size: [u32; 2]) {
+     if !live() {
+         apply_after_present_state(&FG_PER, None);
+         return;
+@@ -1197,6 +1220,10 @@ pub(crate) fn after_present() {
+     // SAFETY: a structure to fill, no options.
+     let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
+     if !state_filled(code, state.num_frames_to_generate_max, crate::fgresume::on()) {
++        let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
++        if let Some(s) = guard.as_mut().filter(|s| s.previous_sizes.is_some()) {
++            s.recovery.skipped(Why::NoState(code), true);
++        }
+         apply_after_present_state(&FG_PER, None);
+         return;
+     }
+@@ -1219,6 +1246,25 @@ pub(crate) fn after_present() {
+             "Streamline: DLSS Frame Generation status changed (0 ok, 1 output too small, 2 Reflex not seen, 4 HDR format, 8 constants invalid, 16 back buffer index not asked)"
+         );
+     }
++    // OptiScaler's proxy may generate frames that DLSS-G cannot count.
++    if crate::mfg::optiscaler().is_some() {
++        return;
++    }
++    let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
++    let Some(s) = guard.as_mut().filter(|s| s.on && s.previous_sizes.is_some()) else { return };
++    let resume = crate::fgresume::on();
++    if let Some(tries) = s.recovery.presented(state.num_frames_actually_presented, s.options_result, resume) {
++        let memory = resume && [code, s.options_result].contains(&abi::RESULT_WARN_OUT_OF_VRAM);
++        let given_back = if memory { crate::heaps::trim_for_watch() } else { 0 };
++        if resume {
++            crate::dlssfg::reset_streamline_camera();
++            s.previous_sizes = None;
++        }
++        if let Some(functions) = FUNCTIONS.get() {
++            switch(functions, s, false, 0, size);
++        }
++        tracing::warn!(tries, given_back, off = !s.on, "Streamline: no generated frames, requested a restart on the next present");
++    }
+ }
+ 
+ /// Before the swap chain's buffers are made again: frame generation off
+diff --git a/crates/larp-gpu/src/slfg/recovery.rs b/crates/larp-gpu/src/slfg/recovery.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..9d846d098124887ffe10b523232fb833cdeb0e7e
+--- /dev/null
++++ b/crates/larp-gpu/src/slfg/recovery.rs
+@@ -0,0 +1,100 @@
++//! Streamline recovery after DILIH's pause and memory warning handling.
++//! Only count world frames with a usable presentation count. An external
++//! generator's frames are not reflected in that count.
++
++use crate::fgresume::{Said, Watch, Why};
++use std::time::Instant;
++
++#[derive(Default)]
++pub(super) struct Recovery {
++    watch: Watch,
++    stuck: u32,
++    tries: u32,
++}
++
++impl Recovery {
++    pub(super) fn skipped(&mut self, why: Why, world: bool) {
++        self.observe(Some(why), world, crate::fgresume::on());
++    }
++
++    fn observe(&mut self, why: Option<Why>, world: bool, resume: bool) {
++        match self.watch.see(Instant::now(), why, world) {
++            Said::Nothing => {}
++            Said::Paused(why) => {
++                if resume && why == Why::NoWorld {
++                    self.stuck = 0;
++                    self.tries = 0;
++                }
++                tracing::info!("DLSS frame generation: paused ({}); the title's frames are presented as they are", why.says());
++            }
++            Said::Resumed { after, presents } => {
++                tracing::info!(
++                    "DLSS frame generation: resumed after {:.1} s ({presents} presents without generated frames)",
++                    after.as_secs_f64()
++                );
++            }
++            Said::StillOff { why, world } => {
++                let [no_world, no_camera, read_back, failed, refused, no_state, one_frame] = self.watch.counts();
++                tracing::warn!(
++                    no_world, no_camera, read_back, failed, refused, no_state, one_frame,
++                    "DLSS frame generation: still off after {:.0} s of world frames ({}); presents without generated \
++                     frames by reason since it last generated",
++                    world.as_secs_f64(),
++                    why.says()
++                );
++            }
++        }
++    }
++
++    /// The first three retries are 90 frames apart. Later retries wait ten
++    /// times as long and only run with recovery enabled.
++    pub(super) fn presented(&mut self, frames: u32, options: i32, resume: bool) -> Option<u32> {
++        if frames >= 2 {
++            self.observe(None, true, resume);
++            self.stuck = 0;
++            self.tries = 0;
++            return None;
++        }
++        let why = if options == 0 { Why::OneFrame } else { Why::Refused(options) };
++        self.observe(Some(why), true, resume);
++        if self.tries >= 3 && !resume {
++            return None;
++        }
++        self.stuck += 1;
++        if self.stuck < if self.tries < 3 { 90 } else { 900 } {
++            return None;
++        }
++        self.stuck = 0;
++        self.tries += 1;
++        Some(self.tries)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn repeated_stalls_back_off_and_success_renews_the_budget() {
++        for resume in [false, true] {
++            let mut r = Recovery::default();
++            let retries: Vec<_> = (1..=1170)
++                .filter_map(|i| r.presented(1, 0, resume).map(|_| i))
++                .collect();
++            assert_eq!(retries, if resume { vec![90, 180, 270, 1170] } else { vec![90, 180, 270] });
++            assert_eq!(r.presented(2, 0, resume), None);
++            assert_eq!((r.stuck, r.tries), (0, 0));
++        }
++    }
++
++    #[test]
++    fn returning_from_a_map_gets_a_fresh_budget_with_resume() {
++        for resume in [false, true] {
++            let mut r = Recovery { tries: 3, stuck: 5, ..Recovery::default() };
++            for _ in 0..10 {
++                r.observe(Some(Why::NoWorld), false, resume);
++            }
++            assert_eq!((r.stuck, r.tries), if resume { (0, 0) } else { (5, 3) });
++        }
++    }
++}
