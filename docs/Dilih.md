@@ -1418,3 +1418,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Offer Windows file caching for read-only title handles
 
 [Patch 295](../patches/DILIH/compat-main/295-buffered-file-reads.patch) adapts [DILIH's offer windows file caching for read-only title handles](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/modules/files/opens.rs). Port GIMZZY via larp-frontier and DILIH, including the flag and access tests. `LARP_FILES_BUFFERED=1` or `on` permits cached reads and requests sequential access unless random access is specified. Default off. Preserve DirectStorage flags, writable handles, caller-owned extended parameters and upstream’s mounted-drive mask. No shader or pipeline cache change.
+
+### Index heap buffer watch ranges for changed slots
+
+[Patch 296](../patches/DILIH/compat-main/296-watch-index.patch) adapts [DILIH's index heap buffer watch ranges for changed slots](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/draw/watches.rs). Port the Nerr range index and tests from DILIH. `LARP_WATCH_INDEX=1` selects ordered lookups for ranges up to 1 MiB and checks longer ranges separately. Disabled by default. Name each watch only once across disjoint changes. The existing `LARP_FAST_HEAP_PASS=1` index still takes precedence and maintains its own slots. No shader or pipeline cache change.
