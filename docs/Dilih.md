@@ -1726,3 +1726,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Coordinate the world camera multiplier with per-view FOV
 
 [Patch 372](../patches/DILIH/compat-main/372-world-fov.patch) adapts [DILIH's coordinate the world camera multiplier with per-view fov](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/apps/larp/src/fov.rs). Use the DILIH multiplier at the two verified camera sites. A neutral multiplier or unavailable perspective hook preserves the host per-view adjustments. Never multiply a view twice. LARP_FOV_PROBE=1 enables the optional perspective log. Keep it off for scoring. No shader or pipeline cache change.
+
+### Wire nine world controls into F10 and environment parsing
+
+[Patch 373](../patches/DILIH/compat-main/373-world-controls.patch) adapts [DILIH's wire nine world controls into f10 and environment parsing](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/settings.rs). Keep all settings unset in comparisons. LARP_WEATHER_SEASON, LARP_WEATHER_SET, LARP_WEATHER_HOLD, LARP_TIME_OF_DAY and LARP_DAY_LENGTH control weather and clock. LARP_FIELD_OF_VIEW and LARP_HIDE_CURSOR affect the viewport. LARP_CROWD_DENSITY and LARP_TRAFFIC_DENSITY accept 25% through 100%. Only a reduced startup density installs hooks. Include catalog entries and reject malformed times without slicing through UTF-8. No shader or pipeline cache change.
