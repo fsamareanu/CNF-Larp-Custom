@@ -1205,3 +1205,23 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Report card waits and enforce an optional deadline
 
 [Patch 243](../patches/DILIH/compat-main/243-cardwait.patch) adapts [DILIH's report card waits and enforce an optional deadline](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/host/cardwait.rs). Keep the host’s device-removal and failed-wait checks in every mode. LARP_CARD_WAIT=report collects minute and exit summaries for card waits and synchronous release submissions. Only LARP_CARD_WAIT=1 ends the run on a timeout after LARP_CARD_WAIT_BOUND_S seconds (30 by default, 0 disables the deadline). Unset leaves the existing waits in place. Includes a deadline policy test. No shader or pipeline cache change.
+
+### Time submission stages and preparation work
+
+[Patch 244](../patches/DILIH/compat-main/244-submission-times.patch) adapts [DILIH's time submission stages and preparation work](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/preptimes.rs). LARP_SUBMIT_TIMES=1 reports stage time and submission size each second. LARP_PREP_TIMES=1 summarizes stage and step costs every 30 seconds. Both default off. Keep LarpCity’s batched source checks and count each table fill within the timed batch. Measure slot publication in the host prelude that actually performs it. Include DILIH’s preparation tests and check that the report enumerates every stage once. No shader or pipeline cache change.
+
+### Prepare eligible fills when a list closes
+
+[Patch 245](../patches/DILIH/compat-main/245-prep-at-close.patch) adapts [DILIH's prepare eligible fills when a list closes](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/fillclose.rs). LARP_PREP_AT_CLOSE=1 moves eligible root views, footprints, list-owned uploads and transient rectangle reads to the recording thread. Preserve submission ordering for other reads and buffer copies. The default keeps LarpCity’s compact table batch, including its watch-lock fallback. Cover reset, execution without close, ownership and exactly-once consumption. No shader or pipeline cache change.
+
+### Separate submission memory-map phases
+
+[Patch 246](../patches/DILIH/compat-main/246-vmcall-phases.patch) adapts [DILIH's separate submission memory-map phases](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/vmcalls.rs). In diagnostics builds, attribute virtual memory calls separately to texture uploads, copy queue recording, command execution and post-submit work. Reuse the existing stage transitions. No extra clock or configuration is required. No shader or pipeline cache change.
+
+### Defer uncached quad-mask variants during play
+
+[Patch 247](../patches/DILIH/compat-main/247-scratch-async.patch) adapts [DILIH's defer uncached quad-mask variants during play](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/pipeline/make.rs). LARP_SCRATCH_ASYNC=1 restricts in-play quad-mask creation to usable cached blobs. A miss leaves the base pipeline drawing whole for the session, which may change dithered edges. First use records the variant for the next warmup. Default off. Preserve the manifest race retry, recorder spans, resident builds and existing driver counters. Scope the policy to one worker call even on unwind. Include fake-driver and nesting tests. Changed pipeline sources refresh the warm manifest. Existing native blob and shader identities stay valid.
+
+### Report pipeline costs after world entry
+
+[Patch 248](../patches/DILIH/compat-main/248-playstat.patch) adapts [DILIH's report pipeline costs after world entry](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/pipeline/make/playstat.rs). With LARP_CACHE_LISTS_ON_UPDATE=keep or trim, report entry and cumulative activity at 1, 3, 5 and 10 minutes. Use the host’s primary unready count rather than claiming a dropped draw. Include all three title wait scopes in the 20 ms count. Preserve LarpCity’s newest-frame budget and worker ownership checks, which already cover the donor budget fix and worker boost. No additional scheduler lock or priority override. Changed pipeline sources refresh the warm manifest. Existing native blob and shader identities stay valid.
