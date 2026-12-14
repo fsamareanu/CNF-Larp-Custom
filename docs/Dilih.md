@@ -1738,3 +1738,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Expose the DILIH CPU feature query and running build identity
 
 [Patch 375](../patches/DILIH/compat-main/375-cpu-level.patch) adapts [DILIH's expose the dilih cpu feature query and running build identity](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/apps/larp/src/cpu_level.rs). larp cpu-level prints base or v3. Query the standard executable before choosing an optional x86-64-v3 build. LARP_CPU_BUILD is reported for the launcher, it does not change executable instructions at runtime. No rebuild profile or launch settings changed here. No shader or pipeline cache change.
+
+### Stop missing instance lookups at a true empty slot when requested
+
+[Patch 376](../patches/DILIH/compat-main/376-tint-probe.patch) adapts [DILIH's stop missing instance lookups at a true empty slot when requested](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/apps/larp/src/tintfix.rs). LARP_TINT_FIX=1 enables the DILIH variant of [dot-mike’s lookup fix](https://github.com/larpcity/larp/pull/553). It checks the image and both sites before starting title threads. Only 0x80 ends a miss, so deleted slots do not hide a later key. The view finish guard remains independent. Disabled by default. The original author could no longer reproduce the freeze. No shader or pipeline cache change.
