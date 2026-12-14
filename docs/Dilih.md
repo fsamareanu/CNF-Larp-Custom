@@ -1734,3 +1734,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Group the world controls and expose weather release in F10
 
 [Patch 374](../patches/DILIH/compat-main/374-world-tab.patch) adapts [DILIH's group the world controls and expose weather release in f10](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/settings/menu.rs). Use the LarpCity tab renderer for the DILIH World page. Release weather gives the current cycle back to the title immediately. A fixed environment value is preserved for the next start. Include the layout regression and messages in each locale. No shader or pipeline cache change.
+
+### Expose the DILIH CPU feature query and running build identity
+
+[Patch 375](../patches/DILIH/compat-main/375-cpu-level.patch) adapts [DILIH's expose the dilih cpu feature query and running build identity](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/apps/larp/src/cpu_level.rs). larp cpu-level prints base or v3. Query the standard executable before choosing an optional x86-64-v3 build. LARP_CPU_BUILD is reported for the launcher, it does not change executable instructions at runtime. No rebuild profile or launch settings changed here. No shader or pipeline cache change.
