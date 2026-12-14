@@ -2,6 +2,7 @@
 //! Input may be a capture CSV, its directory or the matching merged play.log.
 mod recorder_binds;
 mod recorder_json;
+mod recorder_output;
 mod recorder_evidence;
 mod recorder_objects;
 mod recorder_queue;
@@ -14,7 +15,7 @@ use std::{
     fs::{self, File},
     io::{self, BufRead, BufReader, BufWriter, Write},
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+
 };
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const HEADER: &str = "us,frame,tid,cycles,kind,a,b,c";
@@ -682,21 +683,6 @@ fn locate(input: &Path) -> Result<PathBuf> {
     }
     Ok(files.remove(0))
 }
-fn fresh(dir: &Path) -> io::Result<PathBuf> {
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
-    for i in 0..1024 {
-        let p = dir.join(format!("analysis-{stamp}-{i:03}"));
-        match fs::create_dir(&p) {
-            Ok(()) => return Ok(p),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Err(io::Error::from(io::ErrorKind::AlreadyExists))
-}
 fn peer<'a>(x: &Frame, rows: &'a [Frame]) -> Option<&'a Frame> {
     rows.iter()
         .filter(|y| {
@@ -730,11 +716,15 @@ fn context(csv: &Path, dir: &Path, f: &Frame) -> Result<()> {
 fn run() -> Result<()> {
     let mut args = env::args_os().skip(1);
     let mut file = None;
+    let mut output = None;
     let mut focus = None;
     let mut skip = 3000u64;
     let mut end = u64::MAX;
     while let Some(arg) = args.next() {
         match arg.to_str() {
+            Some("--output-dir") => {
+                output = Some(PathBuf::from(args.next().ok_or("expected report directory")?));
+            }
             Some("--frame") => {
                 focus = Some(
                     args.next()
@@ -759,7 +749,7 @@ fn run() -> Result<()> {
             }
             Some("--help" | "-h") => {
                 println!(
-                    "recorder-inspect [CSV|directory|play.log] [--skip-ms 3000] [--end-ms 140000] [--frame ID] — writes index.html, CSV, report.json and analysis-prompt.md"
+                    "recorder-inspect [CSV|directory|play.log] [--skip-ms 3000] [--end-ms 140000] [--frame ID] [--output-dir DIR] — default capture/reports or LARP_RECORDER_REPORT_DIR, writes index.html, CSV, report.json and analysis-prompt.md"
                 );
                 return Ok(());
             }
@@ -791,7 +781,7 @@ fn run() -> Result<()> {
                 .ok_or("frame outside window")
         })
         .transpose()?;
-    let dir = fresh(csv.parent().ok_or("missing parent")?)?;
+    let dir = recorder_output::create(&csv, output)?;
     if let Some(f) = selected {
         context(&csv, &dir, f)?;
     }
@@ -1695,7 +1685,7 @@ mod link_tests {
         ];
         let mut f = measure(prev, ret, &events);
         f.audit.trace(f.tid, f.lo, f.hi, 0, &events);
-        let root = fresh(&env::temp_dir()).unwrap();
+        let root = recorder_output::reserve(&env::temp_dir(), Path::new("test.csv")).unwrap();
         let mut ledger = recorder_queue::Ledger::default();
         ledger.note(Event {
             kind: "batch",

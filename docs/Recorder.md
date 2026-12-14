@@ -10,6 +10,29 @@ Use the [README commands](../README.md#optional-flight-recorder) with a fresh ou
 
 The same Rust inspector and tests serve every series. Build only the inspector with `./scripts/Build-Recorder.ps1 -Output $out -Test`. Use `./scripts/Test-Recorder.ps1 -Output $out` on staged sources for library tests, the [host contract](../crates/larp-recorder/tests/host.rs), a [synthetic capture](../crates/larp-recorder/examples/capture.rs) and report checks. The synthetic delay checks attribution and output formats only. Keep generated files private. No game launch is needed.
 
+## Output paths
+
+Raw recording requires an explicit template. In `user.env` beside `options.ini`, set the following.
+
+```ini
+LARP_HANDOFF_CAPTURE=./capture/raw/handoff.csv
+# Optional report destination. Leave unset for capture/reports.
+# LARP_RECORDER_REPORT_DIR=./my-reports
+```
+
+With the package root as the launcher working directory, two launches might produce these paths.
+
+```text
+capture/raw/run-1797230051309-33476-000/handoff.csv
+capture/raw/run-1797230052977-14264-000/handoff.csv
+capture/reports/run-1797230051309-33476-000/index.html
+capture/reports/run-1797230052977-14264-000/index.html
+```
+
+Each raw run atomically reserves a new folder. Use the actual path printed in the log. The inspector reuses that folder name under the report root and advances the sequence on collision. For a loose CSV without a run ID it generates an ID from the export time and process. Existing captures remain valid.
+
+Report location precedence, highest first, is `--output-dir DIR`, the process environment variable `LARP_RECORDER_REPORT_DIR`, the last literal assignment to that key in the package's `user.env`, then `capture/reports`. The inspector reads only this setting without executing the launcher. Use an unquoted literal in the file. Relative switch values resolve from the package root for `bin/recorder/recorder-inspect.exe`. A standalone executable outside that layout uses its own directory as the root and ignores unrelated configuration files. CLI paths resolve from the caller's current directory. Missing directories are created. This is an offline output preference only. It never changes sampling or raw output.
+
 ## Machine analysis
 
 Run `bin/recorder/recorder-inspect.exe <capture.csv> --skip-ms 0` to include startup. The default skips 3,000 ms. Optionally supply `--end-ms` and `--frame`. The fresh analysis folder includes the following files alongside HTML and CSV.
@@ -70,18 +93,18 @@ For the first-sweep experiment, build the control with `-FreshObjectUploads` and
 2. For a 140-second route with a little extra coverage, use the following settings.
 
 ```text
-LARP_HANDOFF_CAPTURE=./captures/handoff.csv
+LARP_HANDOFF_CAPTURE=./capture/raw/handoff.csv
 LARP_HANDOFF_SECONDS=146
 LARP_RECORDER_FEATURES=wakes,submission,memory,presentation
 ```
 
 3. Launch the private Series X package as usual. The clock starts at the first DLSS initialization. Allow at least another second after collection ends for export. Close normally and check `logs/play.log` for `handoff recorder selection` and `Recorder capture folder:`.
-4. Each launch creates a unique `captures/run-<epoch-ms>-<pid>-<counter>/` directory. Keep the CSV, any CPU profile and matching log private. Check the final CSV row for `complete`, the event count, dropped count and selected group mask. Reject incomplete captures and captures with drops.
+4. Each launch creates a unique `capture/raw/run-<epoch-ms>-<pid>-<counter>/` directory. Keep the CSV, any CPU profile and matching log private. Check the final CSV row for `complete`, the event count, dropped count and selected group mask. Reject incomplete captures and captures with drops.
 5. From the package root, run the Rust tool. It uses the logged directory by default. The second example selects a specific archived frame. Replace the example directory and number.
 
 ```bat
 bin\recorder\recorder-inspect.exe --skip-ms 3000 --end-ms 140000
-bin\recorder\recorder-inspect.exe captures\run-123456789-1234-000\handoff.csv --frame 19243
+bin\recorder\recorder-inspect.exe capture\raw\run-123456789-1234-000\handoff.csv --frame 19243
 ```
 
 Open the printed analysis directory’s `index.html` in Microsoft Edge. Use `frames.csv` for every measured interval and `spikes.csv` for outliers. Report times are relative to capture start. Set `--skip-ms 0` to include entry where two Present returns are available. Keep the initial hitch separate from recurring gameplay frames.
@@ -123,7 +146,7 @@ Use a private recorder build. In `user.env` beside `options.ini`, replace duplic
 ```text
 LARP_LOG=minimal
 LARP_LOG_FRAME_INTERVALS=1
-LARP_HANDOFF_CAPTURE=./captures/handoff.csv
+LARP_HANDOFF_CAPTURE=./capture/raw/handoff.csv
 LARP_HANDOFF_DELAY_MS=113000
 LARP_HANDOFF_SECONDS=20
 LARP_RECORDER_FEATURES=wakes,submission,recording,pipelinebind,bindphases,listlinks,presentation
@@ -150,7 +173,7 @@ A likely worker delay requires the added observed time to cover at least half th
 
 Open **Worker handoff** in `index.html` or the standalone `handoff.html` for the worst frame (or the one selected with `--frame`). It appears for intervals over 35 ms with recorded waits of at least 1 ms on the same Present thread. The Rust inspector uses the existing `wakes` data without new runtime settings. Read indented waits as overlapping time. A short release-to-return gap in microseconds points to work before the release. A match alone cannot prove a race.
 
-For example, run `bin\recorder\recorder-inspect.exe captures\run-example\handoff.csv --frame 25106` from the private package root, replacing the path and frame number. Verify that the report lists `wakes` and zero drops. Keep `submission` and `recording` for workload comparisons. Without workload counters, matching zeroes can be misleading.
+For example, run `bin\recorder\recorder-inspect.exe capture\raw\run-example\handoff.csv --frame 25106` from the private package root, replacing the path and frame number. Verify that the report lists `wakes` and zero drops. Keep `submission` and `recording` for workload comparisons. Without workload counters, matching zeroes can be misleading.
 
 The table follows up to four levels and 48 waits in chronological order. Wait durations in ms are clipped to the parent and frame. Release to return measures µs from the start of a successful signaling call to the wait return, including any scheduling delay. Caller offsets are for this build. Only a successful wait with a unique observed matching release from another thread can lead to a sender. The preceding interval is retained to check for competing releases. Unresolved rows can reflect missing hooks, earlier waits, multiple signals or timeouts. Do not sum nested rows.
 
@@ -232,7 +255,7 @@ The Rust report identifies the reporting thread, descriptor slot and section. Th
 In the isolated Series X fixture, edit the single selector line in `user.env` beside `options.ini`. Keep the existing capture path, or use the following example.
 
 ```ini
-LARP_HANDOFF_CAPTURE=./captures/handoff.csv
+LARP_HANDOFF_CAPTURE=./capture/raw/handoff.csv
 LARP_RECORDER_FEATURES=cpu,quiet,wakes,scheduler
 ```
 
@@ -253,7 +276,7 @@ The `psouse` event carries call duration in µs, the prior count in the low 48 b
 In the private fixture, edit `user.env` beside `options.ini`. To capture slow CPU recording batches and their command lists, use one copy of each line.
 
 ```text
-LARP_HANDOFF_CAPTURE=./captures/handoff.csv
+LARP_HANDOFF_CAPTURE=./capture/raw/handoff.csv
 LARP_RECORDER_FEATURES=rtbuild,recording,listlinks,wakes,presentation
 ```
 
@@ -268,7 +291,7 @@ Rows share the end timestamp, recording thread and originating title list in fie
 In the private package's `user.env` beside `options.ini`, use a focused selection such as
 
 ```ini
-LARP_HANDOFF_CAPTURE=./captures/handoff.csv
+LARP_HANDOFF_CAPTURE=./capture/raw/handoff.csv
 LARP_RECORDER_FEATURES=recycle,recording,submission,wakes,presentation
 ```
 
@@ -283,7 +306,7 @@ In CSV `recycle` rows, A is elapsed nanoseconds, B is acquisition nanoseconds fo
 In the private package's `user.env` beside `options.ini`, set one selection line. For example
 
 ```ini
-LARP_HANDOFF_CAPTURE=./captures/handoff.csv
+LARP_HANDOFF_CAPTURE=./capture/raw/handoff.csv
 LARP_RECORDER_FEATURES=rtprep,rtbuild,recording,listlinks,wakes,presentation
 ```
 

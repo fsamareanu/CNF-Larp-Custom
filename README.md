@@ -121,6 +121,8 @@ $out = Join-Path $PWD 'build/recorder'
 & "$out/bin/recorder/recorder-inspect.exe" --help
 ```
 
+Raw recording is off by default. In the private package's `user.env`, set `LARP_HANDOFF_CAPTURE=./capture/raw/handoff.csv`. The CSV filename is a template. The recorder inserts a unique run folder every time. By default, reports go to `capture/reports/run-<epoch-ms>-<pid>-<sequence>/` under the package root. To change just the report root, set `LARP_RECORDER_REPORT_DIR=./my-reports` in the same file or pass `--output-dir DIR` to the inspector. [Output paths and precedence](docs/Recorder.md#output-paths).
+
 Each inspector run writes **report.json** and **analysis-prompt.md** next to index.html. Give the JSON and prompt to an agent for analysis. No upload or model call is performed. [Fields, missing values and validation](docs/Recorder.md#machine-analysis).
 
 ### Standalone development
@@ -183,12 +185,12 @@ For a matched startup comparison, use **-FirstSweepUploads** instead of **-Fresh
 The diagnostic compile stages `bin/larp.exe` and `bin/recorder/recorder-inspect.exe` under the output directory. Use that bin layout in a private fixture with matching shader replacements. Keep the regular build and live installation separate. Source patches stay in the repository. Put the following in the fixture’s user.env beside options.ini. The shipped launcher sets the package root as its working directory. Leave the same relative template in place across launches. The recorder creates the parent and reserves a unique run directory before starting either producer.
 
 ```text
-LARP_HANDOFF_CAPTURE=./captures/handoff.csv
+LARP_HANDOFF_CAPTURE=./capture/raw/handoff.csv
 LARP_RECORDER_FEATURES=all
 LARP_HANDOFF_SECONDS=146
 ```
 
-The recorder runs only with a nonempty capture path. It creates a new CSV, buffers up to 262,144 queued events, and writes a completion row. The first 128 producer threads each have 1,024 slots. Busy or full buffers and additional threads use the shared 131,072 slots. The writer swaps batches before formatting. Use timestamps to order rows and check the completion row for drops. Keep all output private. Look for `Recorder capture folder:` in play.log. Each launch atomically reserves `captures/run-<epoch-ms>-<pid>-<counter>/`. The CSV and cpu-clock.txt use exclusive creation in this directory. The recorder owns the profile destination while active. Standalone CPU sampling still honors LARP_CPU_SAMPLE_OUT. Check the log for the selected groups and allow at least one extra second for the writer to finish.
+The recorder runs only with a nonempty capture path. It creates a new CSV, buffers up to 262,144 queued events, and writes a completion row. The first 128 producer threads each have 1,024 slots. Busy or full buffers and additional threads use the shared 131,072 slots. The writer swaps batches before formatting. Use timestamps to order rows and check the completion row for drops. Keep all output private. Look for `Recorder capture folder:` in play.log. Each launch atomically reserves `capture/raw/run-<epoch-ms>-<pid>-<counter>/`. The CSV and cpu-clock.txt use exclusive creation in this directory. The recorder owns the profile destination while active. Standalone CPU sampling still honors LARP_CPU_SAMPLE_OUT. Check the log for the selected groups and allow at least one extra second for the writer to finish.
 
 The default selection is all groups. To limit collection, replace the features line in the isolated user.env with one of these examples.
 
@@ -239,7 +241,7 @@ Use a private recorder build. In `user.env` beside `options.ini`, replace duplic
 ```text
 LARP_LOG=minimal
 LARP_LOG_FRAME_INTERVALS=1
-LARP_HANDOFF_CAPTURE=./captures/handoff.csv
+LARP_HANDOFF_CAPTURE=./capture/raw/handoff.csv
 LARP_HANDOFF_DELAY_MS=113000
 LARP_HANDOFF_SECONDS=20
 LARP_RECORDER_FEATURES=wakes,submission,recording,pipelinebind,bindphases,listlinks,presentation
@@ -264,7 +266,7 @@ bin\recorder\recorder-inspect.exe --end-ms 140000
 bin\recorder\recorder-inspect.exe logs\play.log --end-ms 140000 --frame 18959
 ```
 
-Replace the example frame ID with one in the first report. Each invocation creates a new analysis folder inside the capture directory. Open **index.html** in Microsoft Edge. It works offline without JavaScript. Select a graph marker or table link to see the Present thread, comparable healthy frame, wait handle and overlapping workers. Expand the evidence panel for queue tickets, preparation stages, allocation sizes and sampled callers. Start with the longest measured span. A worker active at the same time is a lead. Confirm dependencies before changing it.
+Replace the example frame ID with one in the first report. Each invocation creates a fresh report in the configured report root, defaulting to `capture/reports/`. Open **index.html** in Microsoft Edge. It works offline without JavaScript. Select a graph marker or table link to see the Present thread, comparable healthy frame, wait handle and overlapping workers. Expand the evidence panel for queue tickets, preparation stages, allocation sizes and sampled callers. Start with the longest measured span. A worker active at the same time is a lead. Confirm dependencies before changing it.
 
 - **frames.csv** covers complete intervals between Present returns. **spikes.csv** filters intervals strictly over 35 ms. These intervals can differ slightly from base-frame logging. Use the latter for scoring.
 - **--frame** also writes **context.csv** with raw events up to five seconds before and after that frame, clipped to available data. This excerpt has no completion footer and cannot be scored as a complete recording.
@@ -362,7 +364,7 @@ The Rust report identifies the reporting thread, descriptor slot and section. Th
 In the isolated Series X fixture, edit the single selector line in `user.env` beside `options.ini`. Keep the existing capture path, or use the following example.
 
 ```ini
-LARP_HANDOFF_CAPTURE=./captures/handoff.csv
+LARP_HANDOFF_CAPTURE=./capture/raw/handoff.csv
 LARP_RECORDER_FEATURES=cpu,quiet,wakes,scheduler
 ```
 
@@ -383,7 +385,7 @@ The `psouse` event carries call duration in µs, the prior count in the low 48 b
 In the private fixture, edit `user.env` beside `options.ini`. To capture slow CPU recording batches and their command lists, use one copy of each line.
 
 ```text
-LARP_HANDOFF_CAPTURE=./captures/handoff.csv
+LARP_HANDOFF_CAPTURE=./capture/raw/handoff.csv
 LARP_RECORDER_FEATURES=rtbuild,recording,listlinks,wakes,presentation
 ```
 
@@ -398,7 +400,7 @@ Rows share the end timestamp, recording thread and originating title list in fie
 In the private package's `user.env` beside `options.ini`, use a focused selection such as
 
 ```ini
-LARP_HANDOFF_CAPTURE=./captures/handoff.csv
+LARP_HANDOFF_CAPTURE=./capture/raw/handoff.csv
 LARP_RECORDER_FEATURES=recycle,recording,submission,wakes,presentation
 ```
 
@@ -413,7 +415,7 @@ In CSV `recycle` rows, A is elapsed nanoseconds, B is acquisition nanoseconds fo
 In the private package's `user.env` beside `options.ini`, set one selection line. For example
 
 ```ini
-LARP_HANDOFF_CAPTURE=./captures/handoff.csv
+LARP_HANDOFF_CAPTURE=./capture/raw/handoff.csv
 LARP_RECORDER_FEATURES=rtprep,rtbuild,recording,listlinks,wakes,presentation
 ```
 

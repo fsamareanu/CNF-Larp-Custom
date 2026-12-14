@@ -455,7 +455,7 @@ mod tests {
 
     #[test]
     fn reused_list_and_worker_are_scoped_to_selected_frame() {
-        let root = super::super::fresh(&std::env::temp_dir()).unwrap();
+        let root = super::super::recorder_output::reserve(&std::env::temp_dir(), std::path::Path::new("test.csv")).unwrap();
         let csv = root.join("events.csv");
         std::fs::write(&csv,format!("{}\n41000,2,7,1,closed,3,255,0\n40500,2,7,2,bind,250,1,3\n42000,2,9,3,ticketlist,55,255,4\n1000,1,8,1,reset,255,0,0\n",super::super::HEADER)).unwrap();
         let early = Frame {
