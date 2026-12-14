@@ -1414,3 +1414,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Select a hardware adapter by DXGI index or name
 
 [Patch 294](../patches/DILIH/compat-main/294-adapter-selection.patch) adapts [DILIH's select a hardware adapter by dxgi index or name](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/host.rs). Use `LARP_D3D12_ADAPTER` for a zero-based DXGI enumeration index or case-insensitive name substring. A matched adapter must pass device creation and enhanced-barrier checks. Missing or unmatched selections preserve [#852](https://github.com/larpcity/larp/issues/852) and its high-performance selection log. Keep vendor tracking and frame-generation adapter identity. Changing adapters selects that device’s own pipeline blobs. No shader or pipeline cache change.
+
+### Offer Windows file caching for read-only title handles
+
+[Patch 295](../patches/DILIH/compat-main/295-buffered-file-reads.patch) adapts [DILIH's offer windows file caching for read-only title handles](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/modules/files/opens.rs). Port GIMZZY via larp-frontier and DILIH, including the flag and access tests. `LARP_FILES_BUFFERED=1` or `on` permits cached reads and requests sequential access unless random access is specified. Default off. Preserve DirectStorage flags, writable handles, caller-owned extended parameters and upstream’s mounted-drive mask. No shader or pipeline cache change.
