@@ -1,5 +1,7 @@
 ## Source patch review
 
+- Always match the original source formatting in patches and adaptations, including indentation, line breaks, method chains and wrapping. Review the applied diff against the donor. Keep upstream archives byte-identical and avoid unrelated reformatting.
+
 - For every patch on LarpHome/LarpCity v1.3.1, read the target source's AGENTS.md, PR template and asset policy first. Keep one focused change per patch. Record the motivating reproduction, goal, overlap, hot-path and unsafe costs, setting lifecycle, cache impact and actual checks. Report inherited failures separately and never weaken a guardrail to pass a test.
 
 ## Runtime configuration and rebase checks

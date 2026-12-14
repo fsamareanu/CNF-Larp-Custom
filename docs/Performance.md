@@ -8,7 +8,7 @@ Run `./Build.ps1 -Series Baseline -SourceOnly -Output build/baseline` from a cle
 4. Colour ramp snapshots and compute priming.
 5. The [#1780](https://github.com/larpcity/larp/pull/1780) preparation subset only. Descriptor epoch changes remain excluded.
 
-Expected tree `741b5dbeb1fb5a07173a35642f74c106d0038e2c`. Compare with `git -C build/baseline/source write-tree`. The [README](../README.md#optional-flight-recorder) covers individual controls and historical measurements. A matching tree proves source replay, not frame pacing.
+Expected tree `f51a79d9539a2f003d18ab2eedf9e9397ed6aaa3`. Compare with `git -C build/baseline/source write-tree`. The [README](../README.md#optional-flight-recorder) covers individual controls and historical measurements. A matching tree proves source replay, not frame pacing.
 ## Promoting an experiment
 
 Move the original and its matching `compat-*` directory together under [patches/prod](../patches/prod). For a PR use `<source>-<PR>/<full-PR-head-SHA>/`. For a change without a PR use `<full-commit-SHA>/` from the source commit or the local commit that first added the patch. Keep each original byte-identical. The source label identifies the repository at capture time. For [#6276](https://github.com/larpcity/larp/pull/6276) the PR head was `f486899a736a308f4f26eaf7739c4facb4f6bb2b` and the exported patch names `d5b5b22575222cdbe7d023258f50bb2151a3e250`.

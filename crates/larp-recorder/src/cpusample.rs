@@ -227,7 +227,8 @@ fn run(asked: Asked) {
         use std::io::Write;
         std::fs::File::create_new(&file).and_then(|mut f| f.write_all(tally.text(&modules.all).as_bytes()))
     } else {
-        file.parent()
+        file
+            .parent()
             .map_or(Ok(()), std::fs::create_dir_all)
             .and_then(|()| std::fs::write(&file, tally.text(&modules.all)))
     };
@@ -778,7 +779,10 @@ fn collect(hz: f64, length: Duration, frames: &dyn Fn() -> u64) -> (Tally, Modul
                     crate::handoff::mark("thread", u64::from(k.id), before, cpu(k.handle));
                 }
             }
-            *tally.counts.entry((index as u16, stack)).or_default() += 1;
+            *tally
+                .counts
+                .entry((index as u16, stack))
+                .or_default() += 1;
         }
         STOPPING.store(0, Ordering::SeqCst);
     }
