@@ -1706,3 +1706,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Trace stick and trigger delivery across independent pad slots
 
 [Patch 367](../patches/DILIH/compat-main/367-pad-delivery-log.patch) adapts [DILIH's trace stick and trigger delivery across independent pad slots](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/modules/gameinput.rs). LARP_INPUT_LOG=1 opts into one-second trigger peaks and ten-second stick reports including held virtual key codes when stand-in axes change. Compare the actual delivered slots with the physical inputs and native sources. Warn only on lost motion. Keep both diagnostics off by default. No shader or pipeline cache change.
+
+### Run timed F10 changes without persisting measurements
+
+[Patch 368](../patches/DILIH/compat-main/368-settings-script.patch) adapts [DILIH's run timed f10 changes without persisting measurements](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/settings/script.rs). LARP_SETTINGS_SCRIPT names a text file of seconds with an s suffix, setting key and value per line. LARP_SETTINGS_SCRIPT_AFTER optionally names a start marker file. Both are unset by default. Respect fixed environment values and avoid updating the settings file even on a later unrelated save. Do not use for fixed-setting comparisons. No shader or pipeline cache change.
