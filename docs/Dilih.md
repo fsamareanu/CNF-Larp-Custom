@@ -1422,3 +1422,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Index heap buffer watch ranges for changed slots
 
 [Patch 296](../patches/DILIH/compat-main/296-watch-index.patch) adapts [DILIH's index heap buffer watch ranges for changed slots](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/draw/watches.rs). Port the Nerr range index and tests from DILIH. `LARP_WATCH_INDEX=1` selects ordered lookups for ranges up to 1 MiB and checks longer ranges separately. Disabled by default. Name each watch only once across disjoint changes. The existing `LARP_FAST_HEAP_PASS=1` index still takes precedence and maintains its own slots. No shader or pipeline cache change.
+
+### Protect shared shaders and active pipeline sets during pruning
+
+[Patch 297](../patches/DILIH/compat-main/297-inactive-blob-policy.patch) adapts [DILIH's protect shared shaders and active pipeline sets during pruning](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-pipeline/src/prune.rs). Adapt cleanup to the shared LarpCity layout. Never delete shader shards, directories, unmarked sets or the newest sets. Readers share a marker lock. Cleanup requires an exclusive lock, a recognized driver folder and a matching blob name, header and length. Inactive sets and their entries must both be idle for 60 days or seven days under pressure from the 24 GiB soft cap. Retain unknown files and reparse points. Shader and pipeline keys stay unchanged.
