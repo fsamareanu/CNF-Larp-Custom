@@ -1406,3 +1406,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Make console cache writeback optional on the fed heap
 
 [Patch 292](../patches/DILIH/compat-main/292-writeback-skip.patch) adapts [DILIH's make console cache writeback optional on the fed heap](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/apps/larp/src/heap_events.rs). DILIH’s port of [LarpCeption c884a22](https://github.com/larpalpatin/LarpCeption/commit/c884a225cdab2f5ba8c9a623c6b15b9cd7d00c87). `LARP_WRITEBACK_SKIP=1` skips the cache-line loop after publishing the range and updating job marks. Disabled by default. When heap feeding is off the original function always runs. No shader or pipeline cache change.
+
+### Allow a process execution speed request under Windows
+
+[Patch 293](../patches/DILIH/compat-main/293-process-qos.patch) adapts [DILIH's allow a process execution speed request under windows](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/runtime.rs). Port the dsvk/bandaid process option from DILIH. `LARP_QOS=high` asks Windows to disable execution speed throttling for the current process. The log records the request only. Unset or other values preserve the existing timer behavior. No affinity or system-wide changes. No shader or pipeline cache change.
