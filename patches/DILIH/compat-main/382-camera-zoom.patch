@@ -1,0 +1,594 @@
+diff --git a/apps/larp/src/hooks.rs b/apps/larp/src/hooks.rs
+index a01115d083025fe7479f5372709c0bc9a32b4dd4..ceb0f155967de8581242de3c4deaae700541cd7d 100644
+--- a/apps/larp/src/hooks.rs
++++ b/apps/larp/src/hooks.rs
+@@ -3940,6 +3940,8 @@ pub fn first_person(blake3_hex: &str, base: usize) {
+         tracing::warn!("hook: none for this build (first-person view): the first-person option does nothing");
+         return;
+     };
++    // SAFETY: the table is keyed by the image hash and no title thread runs yet.
++    unsafe { larp_hle::firstperson::zoom::install_fov(base, p.finalize.rva, p.finalize.entry, p.vfov_at, p.fov_mult_at, p.zoom_x_at) };
+     FIRST_PERSON_BASE.store(base, Ordering::Release);
+     FIRST_PERSON_STATE.store(base + p.view_state, Ordering::Release);
+     FIRST_PERSON_MODE_AT.store(p.view_mode_at, Ordering::Release);
+diff --git a/crates/larp-game/src/hooks.rs b/crates/larp-game/src/hooks.rs
+index 5b5222b0a778950700a71b1f861e277b92ed1622..51e8c2eb71086b5bc8913a135a87eb72abc8454e 100644
+--- a/crates/larp-game/src/hooks.rs
++++ b/crates/larp-game/src/hooks.rs
+@@ -2431,6 +2431,11 @@ const HOOKS: &[Hooks] = &[Hooks {
+         select: Function { rva: 0x83_17A0, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] },
+         view_state: 0x507_3C20,
+         view_mode_at: 0x98,
++        // push rsi; push rbx; sub rsp, 0x98 (larpcity/larp #1871 by reqlay).
++        finalize: Function { rva: 0x420_C260, entry: &[0x56, 0x53, 0x48, 0x81, 0xEC, 0x98, 0x00, 0x00, 0x00], rip_relative: &[] },
++        vfov_at: 0x70,
++        fov_mult_at: 0x4464,
++        zoom_x_at: 0x1B20,
+         // Call to `title+0x20B9640` inside `view_state::Update`, immediately before the native 1P toggle block.
+         view_state_pre_toggle_call: 0x422_42BA,
+         view_state_pre_toggle_target: 0x20B_9640,
+@@ -2553,6 +2558,15 @@ pub struct FirstPerson {
+     /// that holds the view mode, a u32 at `view_mode_at` in it.
+     pub view_state: usize,
+     pub view_mode_at: usize,
++    /// The first-person camera's finalize routine (`rcx` the camera), which
++    /// writes its vertical field of view, an f32 in degrees at `vfov_at`
++    /// (`first_person_fov`, larpcity/larp #1871 by reqlay).
++    pub finalize: Function,
++    pub vfov_at: usize,
++    /// The camera's field-of-view multiplier, an f32 (about 1 at hip fire).
++    pub fov_mult_at: usize,
++    /// Its horizontal zoom look scale, an f32 (about 1 unzoomed).
++    pub zoom_x_at: usize,
+     /// RVA of the `call` inside `view_state::Update` immediately preceding the native 1P toggle block.
+     pub view_state_pre_toggle_call: usize,
+     /// RVA of the callee targeted by `view_state_pre_toggle_call` (`rcx` is `view_state *this`).
+diff --git a/crates/larp-game/src/settings.rs b/crates/larp-game/src/settings.rs
+index 7e646d35cf72efcb1cbb25ef104c02f1a7560444..1dcbe675dc62994a7907c37fc17872d3f84decf5 100644
+--- a/crates/larp-game/src/settings.rs
++++ b/crates/larp-game/src/settings.rs
+@@ -108,6 +108,8 @@ pub enum Target {
+     /// The gameplay camera's horizontal field of view at 16:9 in one view,
+     /// degrees (`larp_hle::fov`).
+     Fov(FovView),
++    /// DILIH zoom-preserving first-person camera adjustment.
++    FirstPersonFov,
+     /// The title's stuck weather put right (`larp_hle::weather`): 0 off,
+     /// 1 on.
+     WeatherFix,
+@@ -227,6 +229,7 @@ impl Target {
+             Target::FirstPerson | Target::PadViewHold => Some("off"),
+             Target::ExitGame => Some("on"),
+             Target::Vignette | Target::FilmGrain | Target::LensFlares => Some("on"),
++            Target::FirstPersonFov => Some("game"),
+             Target::Fov(_) => Some("the title's own"),
+             Target::World(World::Weather | World::Season) => Some("the game's"),
+             Target::World(World::WeatherHold) => Some("30 min"),
+@@ -279,6 +282,7 @@ impl Target {
+             | Target::LensFlares
+             | Target::Fov(_)
+             | Target::DualSense(_)
++            | Target::FirstPersonFov
+             | Target::Language | Target::GameLanguage => false,
+         }
+     }
+@@ -670,6 +674,29 @@ pub const SETTINGS: &[Setting] = &[
+         when: When::Now,
+         env: Some("LARP_LANGUAGE"),
+     },
++    Setting {
++        key: "first_person_fov",
++        page: Page::Picture,
++        label: "First-person field of view",
++        about: "The first-person camera's horizontal field of view, in degrees at 16:9 (wider screens see more at the sides); aiming and sprinting zoom keep their share of it. game leaves the game's own. Game build 1.0.2.1 only (larpcity/larp #1871 by reqlay).",
++        target: Target::FirstPersonFov,
++        choices: &[
++            c("game", 0.0),
++            c("70", 70.0),
++            c("75", 75.0),
++            c("80", 80.0),
++            c("85", 85.0),
++            c("90", 90.0),
++            c("95", 95.0),
++            c("100", 100.0),
++            c("105", 105.0),
++            c("110", 110.0),
++            c("115", 115.0),
++            c("120", 120.0),
++        ],
++        when: When::Now,
++        env: Some("LARP_FIRST_PERSON_FOV"),
++    },
+     Setting {
+         key: "exit_game",
+         page: Page::Picture,
+diff --git a/crates/larp-hle/src/firstperson.rs b/crates/larp-hle/src/firstperson.rs
+index ee4ea2cdbd6c5da53f67a2681c71f9bb293a0601..b5d75ea3e7cbad24f06e6c72c8668426bc173544 100644
+--- a/crates/larp-hle/src/firstperson.rs
++++ b/crates/larp-hle/src/firstperson.rs
+@@ -16,6 +16,7 @@ use larp_game::hooks::{FirstPerson as FirstPersonHooks, ViewStateLayout};
+ use larp_loader::callhook::{self, Regs};
+ 
+ pub mod selector;
++pub mod zoom;
+ 
+ static SELECTOR: AtomicBool = AtomicBool::new(false);
+ 
+diff --git a/crates/larp-hle/src/firstperson/selector.rs b/crates/larp-hle/src/firstperson/selector.rs
+index b726a782f8b52e8059fc6c71577cf7f78b4429a6..b157e3fb818f4aa34b76d94320361b5fd45058ce 100644
+--- a/crates/larp-hle/src/firstperson/selector.rs
++++ b/crates/larp-hle/src/firstperson/selector.rs
+@@ -37,11 +37,18 @@ pub(crate) fn test_view() -> std::sync::MutexGuard<'static, ()> {
+     HELD.store(false, Ordering::Relaxed);
+     SAVED.store(0, Ordering::Relaxed);
+     OFF_PENDING.store(false, Ordering::Relaxed);
++    FIRST_VIEW.store(false, Ordering::Relaxed);
+     *guard() = Guard::new();
+     serial
+ }
+ 
+ const FIRST_PERSON: u32 = 2;
++static FIRST_VIEW: AtomicBool = AtomicBool::new(false);
++
++/// The effective mode, including a native View press without the F7 hold.
++pub(crate) fn in_first_person() -> bool {
++    FIRST_VIEW.load(Ordering::Relaxed)
++}
+ 
+ static ON: AtomicBool = AtomicBool::new(false);
+ /// The mode is ours, and what the title's was.
+@@ -354,6 +361,11 @@ pub unsafe fn selecting(mode: *mut u32) {
+             unsafe { mode.write_unaligned(back) };
+         }
+     }
++    // SAFETY: the same live mode, after this tick's selector and guard.
++    let first = unsafe { mode.read_unaligned() } == FIRST_PERSON;
++    if first != in_first_person() {
++        FIRST_VIEW.store(first, Ordering::Relaxed);
++    }
+ }
+ 
+ /// How long the title's own view is kept after the player's vehicle state changed.
+@@ -385,6 +397,7 @@ mod tests {
+         // SAFETY: a u32 of the test's own.
+         let select = |mode: &mut u32| unsafe {
+             selecting(mode);
++            assert_eq!(in_first_person(), *mode == FIRST_PERSON);
+             *mode
+         };
+         let mut mode = THIRD_PERSON;
+diff --git a/crates/larp-hle/src/firstperson/zoom.rs b/crates/larp-hle/src/firstperson/zoom.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..557b92d94acd03704f2dce404f5bc4d77bc2c8f4
+--- /dev/null
++++ b/crates/larp-hle/src/firstperson/zoom.rs
+@@ -0,0 +1,174 @@
++//! The first-person field of view (`first_person_fov`; larpcity/larp #1871
++//! by reqlay, GPL-3.0-or-later): a hook on the first-person camera's
++//! finalize routine ([`install_fov`]) writes the vertical field of view at
++//! `cam + vfov_at` after the title has, from a horizontal one at 16:9
++//! (Hor+), keeping the share aiming and sprinting take of it. Ported
++//! without the PR's separate vehicle field of view: one value on foot and
++//! at the wheel.
++
++use std::cell::RefCell;
++use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
++use larp_loader::callhook::{self, Regs};
++
++static INSTALLED: AtomicBool = AtomicBool::new(false);
++
++/// An explicit camera adjustment replaces the host first-person viewport factor.
++pub(crate) fn active() -> bool {
++    INSTALLED.load(Ordering::Acquire) && fov().is_some()
++}
++
++const MIN_HFOV_DEG: f32 = 70.0;
++const MAX_HFOV_DEG: f32 = 120.0;
++
++/// The horizontal field of view asked for, 16:9 degrees (0: the title's).
++static TARGET_HFOV_BITS: AtomicU32 = AtomicU32::new(0);
++/// The unzoomed hip-fire vertical field of view last seen (0: none yet).
++static HIPFIRE_VFOV_BITS: AtomicU32 = AtomicU32::new(0);
++static FP_AFTER: AtomicUsize = AtomicUsize::new(0);
++static FP_VFOV_AT: AtomicUsize = AtomicUsize::new(0);
++static FP_FOV_MULT_AT: AtomicUsize = AtomicUsize::new(0);
++static FP_ZOOM_X_AT: AtomicUsize = AtomicUsize::new(0);
++
++thread_local! {
++    /// Finalize calls under way on this thread: `(real_ret, camera)`.
++    static FP_CALLS: RefCell<Vec<(u64, u64)>> = const { RefCell::new(Vec::new()) };
++}
++
++/// The `first_person_fov` option (`crate::settings`): a horizontal field of
++/// view in 16:9 degrees, 70 to 120; anything else the title's own.
++pub fn set_fov(hfov_deg: Option<f32>) {
++    let v = hfov_deg.filter(|v| (MIN_HFOV_DEG..=MAX_HFOV_DEG).contains(v)).unwrap_or(0.0);
++    TARGET_HFOV_BITS.store(v.to_bits(), Ordering::Release);
++}
++
++/// The field of view asked for, `None` for the title's own.
++pub fn fov() -> Option<f32> {
++    let v = f32::from_bits(TARGET_HFOV_BITS.load(Ordering::Acquire));
++    (MIN_HFOV_DEG..=MAX_HFOV_DEG).contains(&v).then_some(v)
++}
++
++/// A 16:9 horizontal field of view as the vertical one (degrees).
++fn hfov_16_9_to_vfov(hfov_deg: f32) -> f32 {
++    let tan_v = (hfov_deg * 0.5).to_radians().tan() * (9.0 / 16.0);
++    (2.0 * tan_v.atan()).to_degrees()
++}
++
++/// A vertical field of view with `tan(vfov / 2)` times `scale`.
++fn scale_vfov(vfov_deg: f32, scale: f32) -> f32 {
++    let scaled = ((vfov_deg * 0.5).to_radians().tan() * scale).atan() * 2.0;
++    scaled.to_degrees().clamp(1.0, 145.0)
++}
++
++/// The vertical field of view to write in place of the title's `orig_vfov`:
++/// the target's, zoomed as the title zoomed its own against its hip-fire
++/// `hipfire_vfov` (aiming down to 1/16, a sprint's widening up to +35%).
++fn compute_fp_vfov(orig_vfov: f32, hipfire_vfov: f32, target_hfov: Option<f32>) -> f32 {
++    let Some(hfov) = target_hfov else {
++        return orig_vfov;
++    };
++    let hip = if hipfire_vfov > 10.0 { hipfire_vfov } else { orig_vfov };
++    let orig_tan = (orig_vfov.clamp(1.0, 130.0) * 0.5).to_radians().tan();
++    let hip_tan = (hip.clamp(20.0, 110.0) * 0.5).to_radians().tan();
++    let tan_scale = (orig_tan / hip_tan.max(1e-4)).clamp(1.0 / 16.0, 1.35);
++    scale_vfov(hfov_16_9_to_vfov(hfov), tan_scale)
++}
++
++fn ptr_ok(addr: u64) -> bool {
++    (0x10000..0x0000_7FFF_FFFF_0000).contains(&addr)
++}
++
++unsafe extern "C" fn fp_finalize_entered(regs: *mut Regs) {
++    // SAFETY: `callhook`'s saved registers and return slot.
++    let regs = unsafe { &mut *regs };
++    if fov().is_none() || !ptr_ok(regs.rcx) {
++        return;
++    }
++    FP_CALLS.with(|c| c.borrow_mut().push((regs.ret, regs.rcx)));
++    regs.ret = FP_AFTER.load(Ordering::Acquire) as u64;
++}
++
++unsafe extern "C" fn fp_finalize_returned(_rax: u64, slot: *mut u64) {
++    let Some((ret, cam)) = FP_CALLS.with(|c| c.borrow_mut().pop()) else {
++        std::process::abort();
++    };
++    // SAFETY: the stub's return-address slot.
++    unsafe { *slot = ret };
++    let Some(target) = fov() else { return };
++    let (vfov_at, mult_at, zoom_at) =
++        (FP_VFOV_AT.load(Ordering::Acquire), FP_FOV_MULT_AT.load(Ordering::Acquire), FP_ZOOM_X_AT.load(Ordering::Acquire));
++    // SAFETY: `cam` is the live first-person camera whose finalize just wrote `cam + vfov_at`.
++    unsafe {
++        let p = cam as *mut u8;
++        let field = p.add(vfov_at).cast::<f32>();
++        let orig = field.read_unaligned();
++        if !orig.is_finite() || !(1.0..=130.0).contains(&orig) {
++            return;
++        }
++        let mult = p.add(mult_at).cast::<f32>().read_unaligned();
++        let zoom_x = p.add(zoom_at).cast::<f32>().read_unaligned();
++        // Unzoomed hip fire: the base the title's own zoom is measured against.
++        if mult.is_finite() && (mult - 1.0).abs() < 0.03 && (!zoom_x.is_finite() || zoom_x >= 0.96) && orig >= 35.0 {
++            HIPFIRE_VFOV_BITS.store(orig.clamp(35.0, 95.0).to_bits(), Ordering::Relaxed);
++        }
++        let hip = f32::from_bits(HIPFIRE_VFOV_BITS.load(Ordering::Relaxed));
++        field.write_unaligned(compute_fp_vfov(orig, hip, Some(target)));
++    }
++}
++
++/// Hooks the first-person camera's finalize routine at `base + rva` (its
++/// prologue `entry` checked) for [`set_fov`]; it does nothing while the
++/// option is the title's own.
++///
++/// # Safety
++/// `base` is the mapped title image the table is for, and no title thread runs yet.
++pub unsafe fn install_fov(base: usize, rva: usize, entry: &[u8], vfov_at: usize, fov_mult_at: usize, zoom_x_at: usize) {
++    let Ok(stub) = callhook::after_stub(fp_finalize_returned) else {
++        tracing::warn!("first-person field of view: no return stub; the option does nothing");
++        return;
++    };
++    FP_VFOV_AT.store(vfov_at, Ordering::Release);
++    FP_FOV_MULT_AT.store(fov_mult_at, Ordering::Release);
++    FP_ZOOM_X_AT.store(zoom_x_at, Ordering::Release);
++    FP_AFTER.store(stub, Ordering::Release);
++    // SAFETY: the caller's promise; `hook_entry` checks the prologue.
++    match unsafe { callhook::hook_entry(base + rva, entry, fp_finalize_entered) } {
++        Ok(()) => {
++            INSTALLED.store(true, Ordering::Release);
++            tracing::debug!("hook: the first-person camera's finalize at title+{rva:#x} (first_person_fov)");
++        }
++        Err(e) => tracing::warn!("hook: the first-person camera's finalize at title+{rva:#x} not placed: {e}; first_person_fov does nothing"),
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn converts_16_9_horizontal_fov_and_keeps_aiming_and_sprint_zoom() {
++        let v70 = hfov_16_9_to_vfov(70.0);
++        assert!((v70 - 42.98).abs() < 0.05);
++        assert!((hfov_16_9_to_vfov(90.0) - 58.7155).abs() < 0.05);
++        assert!((hfov_16_9_to_vfov(120.0) - 88.497).abs() < 0.05);
++        assert_eq!(compute_fp_vfov(v70, v70, None), v70);
++        // No hip fire seen yet: the title's value is the base, not a narrower one.
++        assert!((compute_fp_vfov(v70, 0.0, Some(95.0)) - hfov_16_9_to_vfov(95.0)).abs() < 0.05);
++        // Hip fire maps 1:1 to the target.
++        assert!((compute_fp_vfov(v70, v70, Some(110.0)) - hfov_16_9_to_vfov(110.0)).abs() < 0.05);
++        // Aiming (half the tangent) and a sprint (+10%) keep their share.
++        let ads = compute_fp_vfov(scale_vfov(v70, 0.5), v70, Some(110.0));
++        assert!((ads - scale_vfov(hfov_16_9_to_vfov(110.0), 0.5)).abs() < 0.1);
++        let sprint = compute_fp_vfov(scale_vfov(v70, 1.1), v70, Some(100.0));
++        assert!((sprint - scale_vfov(hfov_16_9_to_vfov(100.0), 1.1)).abs() < 0.1);
++    }
++
++    #[test]
++    fn the_option_takes_70_to_120_else_the_titles_own() {
++        set_fov(Some(90.0));
++        assert_eq!(fov(), Some(90.0));
++        set_fov(Some(60.0));
++        assert_eq!(fov(), None);
++        set_fov(None);
++        assert_eq!(fov(), None);
++    }
++}
+diff --git a/crates/larp-hle/src/fov.rs b/crates/larp-hle/src/fov.rs
+index 67751043397c87945f872663fd419b4360267a50..0e8f94b415da6ee3c6c214896c28d2c4f8ea4755 100644
+--- a/crates/larp-hle/src/fov.rs
++++ b/crates/larp-hle/src/fov.rs
+@@ -128,7 +128,17 @@ fn current_view(held: Option<FovView>) -> Option<FovView> {
+     if vehicle::is_cinematic_camera_active() {
+         return None;
+     }
+-    Some(view_of(crate::firstperson::on(), vehicle::seat()))
++    let first = if crate::firstperson::selector_active() {
++        crate::firstperson::selector::in_first_person()
++    } else {
++        crate::firstperson::on()
++    };
++    // Finalize has already adjusted this camera. Treat it as a cut so a
++    // third-person adjustment cannot bleed into the zoomed first frame.
++    if first && crate::firstperson::zoom::active() {
++        return None;
++    }
++    Some(view_of(first, vehicle::seat()))
+ }
+ 
+ fn adjusted(fov: f32) -> f32 {
+diff --git a/crates/larp-hle/src/settings.rs b/crates/larp-hle/src/settings.rs
+index e63de8dfd97f4b3eaa4fc1a53c06147bf71495e7..a0a857a37134fa031af4375e4125f0efc444d369 100644
+--- a/crates/larp-hle/src/settings.rs
++++ b/crates/larp-hle/src/settings.rs
+@@ -592,7 +592,7 @@ fn env_with(
+             t => t.parse::<f64>().ok().filter(|v| (-2.0..=2.0).contains(v)),
+         },
+         // One of the option's own values, by its text.
+-        Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Fov(_) | Target::DrawScale => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
++        Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Fov(_) | Target::FirstPersonFov | Target::DrawScale => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
+         // to each frame, 3 two, 4 three.
+         Target::FrameGeneration => match text.trim() {
+@@ -728,7 +728,7 @@ fn env_values(s: &Setting) -> String {
+         Target::Exposure => "off, or a number from -2 to 2".to_owned(),
+         Target::DualSense(_) => names(),
+         Target::World(_) => names(),
+-        Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Fov(_) | Target::DrawScale => names(),
++        Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Fov(_) | Target::FirstPersonFov | Target::DrawScale => names(),
+         Target::FrameGeneration => format!("{}, or 0 to 4", names()),
+         Target::OutputSize { .. } => {
+             format!("{}, 4k, 2160p, 1440p, 1080p, 936p, 720p", names())
+@@ -826,6 +826,7 @@ fn ours(target: Target, value: Option<f64>) {
+         Target::Vignette => crate::screenfx::set(crate::screenfx::Effect::Vignette, value == Some(0.0)),
+         Target::FilmGrain => crate::screenfx::set(crate::screenfx::Effect::FilmGrain, value == Some(0.0)),
+         Target::LensFlares => crate::screenfx::set(crate::screenfx::Effect::LensFlares, value == Some(0.0)),
++        Target::FirstPersonFov => crate::firstperson::zoom::set_fov(value.map(|v| v as f32)),
+         Target::Fov(view) => crate::fov::set(view, value.map(|v| v as f32)),
+         Target::World(w) => match w {
+             World::Weather => crate::world::ask_weather(value),
+@@ -926,6 +927,7 @@ fn ours_status(target: Target) -> String {
+         | Target::HdrOutput
+         | Target::HdrPaperWhite
+         | Target::HdrPeakNits
++        | Target::FirstPersonFov
+         | Target::Fov(_)
+         | Target::Field { .. }
+         | Target::OutputSize { .. }
+@@ -1660,6 +1662,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
+             | Target::HdrPaperWhite
+             | Target::HdrTonemap { .. }
+             | Target::HdrPeakNits
++            | Target::FirstPersonFov
+             | Target::Fov(_)
+             | Target::RtTuning(_)
+             | Target::DualSense(_)
+@@ -1730,6 +1733,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
+             | Target::HdrPaperWhite
+             | Target::HdrTonemap { .. }
+             | Target::HdrPeakNits
++            | Target::FirstPersonFov
+             | Target::Fov(_)
+             | Target::RtTuning(_)
+             | Target::DualSense(_)
+diff --git a/crates/larp-hle/src/settings/look.rs b/crates/larp-hle/src/settings/look.rs
+index 87f5bd7cc92eca4ceee013861edbd5b5480b0314..d4be1867dadf458510fa1916f610de4fcd6b84fc 100644
+--- a/crates/larp-hle/src/settings/look.rs
++++ b/crates/larp-hle/src/settings/look.rs
+@@ -89,7 +89,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
+             ("look.section.hdr", &["hdr", "hdr_paper_white", "hdr_peak_nits",
+                 "hdr_tonemap", "hdr_tonemap_peak_nits", "hdr_game_nits", "hdr_black_floor", "hdr_highlights", "hdr_shadows", "hdr_contrast", "hdr_saturation", "hdr_vignette"]),
+             ("look.section.effects", &["vignette", "film_grain", "lens_flares"]),
+-            ("look.section.fov", &["fov_third_on_foot", "fov_third_vehicle", "fov_first_on_foot", "fov_first_vehicle"]),
++            ("look.section.fov", &["fov_third_on_foot", "fov_third_vehicle", "fov_first_on_foot", "fov_first_vehicle", "first_person_fov"]),
+             ("look.section.language", &["language", "game_language"]),
+             ("look.section.weather", &["weather_fix"]),
+             ("look.section.output", &["+stretch", "exit_game"]),
+@@ -2137,7 +2137,7 @@ pub(super) mod tests {
+         for key in [
+             "hdr", "hdr_paper_white", "hdr_peak_nits", "hdr_tonemap", "hdr_tonemap_peak_nits", "hdr_game_nits",
+             "hdr_black_floor", "hdr_highlights", "hdr_shadows", "hdr_contrast", "hdr_saturation", "hdr_vignette",
+-            "vignette", "film_grain", "lens_flares", "motion_blur", "game_language", "exit_game",
++            "vignette", "film_grain", "lens_flares", "motion_blur", "game_language", "exit_game", "first_person_fov",
+         ] {
+             assert!(larp_game::settings::SETTINGS.iter().any(|s| s.key == key), "{key} is no option");
+             assert!(
+diff --git a/locales/de.json b/locales/de.json
+index c4faa3b87d339cf7404c0f6d01d748e8e7ade9de..b32457655cffbdfcadff0ecc095e274f706e5869 100644
+--- a/locales/de.json
++++ b/locales/de.json
+@@ -619,6 +619,8 @@
+         "setting.ds_debug_pictures.about": "Diagnose · Diagnosebilder (F8 · ds-shots/*.png). Standard = aus.",
+         "setting.exit_game.about": "Spiel beenden anzeigen, wenn Speichern möglich ist. Gilt ab dem nächsten Start.",
+         "setting.exit_game.label": "Spiel beenden im Pausenmenü",
++        "setting.first_person_fov.about": "Horizontale Grad bei 16:9. Zoom beim Zielen und Sprinten bleibt erhalten. Ersetzt beide Ego-Werte.",
++        "setting.first_person_fov.label": "Sichtfeld in der Ego-Perspektive",
+         "setting.game_language.about": "Sprache für Texte und Untertitel nach dem Neustart. Automatisch verwendet die Windows-Sprache.",
+         "setting.game_language.label": "Spielsprache",
+         "setting.language.about": "Anzeigesprache für Menü, Leistungs-Overlay und Berater. Wirkt sofort.",
+diff --git a/locales/en.json b/locales/en.json
+index 28c99cbae4878d6829ed03751e9da29cf22b884c..e40ff5ed7fbe97440d2fc54bddfcf431fcb261a9 100644
+--- a/locales/en.json
++++ b/locales/en.json
+@@ -616,6 +616,8 @@
+         "setting.ds_debug_pictures.about": "With the debug log on: small time-stamped screenshots in data\\ds-shots on place changes, weapon draws, F8 and every 12 s, named in the log. Stays on this PC. Example: on for one short drive, then off.",
+         "setting.exit_game.about": "Show Exit Game when saving is available. Takes effect on next launch.",
+         "setting.exit_game.label": "Exit Game in the pause menu",
++        "setting.first_person_fov.about": "Horizontal degrees at 16:9, preserving aim and sprint zoom. Overrides both first-person rows when set.",
++        "setting.first_person_fov.label": "First-person field of view",
+         "setting.game_language.about": "Language for game text and subtitles on next launch. Auto uses the Windows language.",
+         "setting.game_language.label": "Game language",
+         "setting.language.about": "Display language for the menu, performance overlay and advisor. Takes effect immediately.",
+diff --git a/locales/es.json b/locales/es.json
+index 678156020028cc42ec8d656ad3429c4f570a4765..28749842aafe0fdc8d55e6796f8e2d2dd8d26135 100644
+--- a/locales/es.json
++++ b/locales/es.json
+@@ -617,6 +617,8 @@
+         "setting.ds_debug_pictures.about": "Diagnóstico · Capturas de diagnóstico (F8 · ds-shots/*.png). Por defecto = no.",
+         "setting.exit_game.about": "Muestra Salir del juego cuando se pueda guardar. Se aplica al reiniciar.",
+         "setting.exit_game.label": "Salir del juego en el menú de pausa",
++        "setting.first_person_fov.about": "Grados horizontales a 16:9. Conserva el zoom al apuntar y correr. Sustituye ambos ajustes de primera persona.",
++        "setting.first_person_fov.label": "Campo de visión en primera persona",
+         "setting.game_language.about": "Idioma de los textos y subtítulos al reiniciar. El modo automático usa el idioma de Windows.",
+         "setting.game_language.label": "Idioma del juego",
+         "setting.language.about": "Idioma del menú, del panel de rendimiento y del asesor. Se aplica al momento.",
+diff --git a/locales/fr.json b/locales/fr.json
+index b0a9a8969431d7c564b2ce35b25bbc6e4ec2c1cb..bf05e5cf7f606f379b5e7629884a25fa412db934 100644
+--- a/locales/fr.json
++++ b/locales/fr.json
+@@ -619,6 +619,8 @@
+         "setting.ds_debug_pictures.about": "Diagnostic · Captures de diagnostic (F8 · ds-shots/*.png). défaut = désactivé.",
+         "setting.exit_game.about": "Afficher Quitter le jeu quand la sauvegarde est possible. Au prochain démarrage.",
+         "setting.exit_game.label": "Quitter le jeu dans le menu pause",
++        "setting.first_person_fov.about": "Degrés horizontaux en 16:9. Conserve le zoom de visée et de sprint. Remplace les deux réglages à la première personne.",
++        "setting.first_person_fov.label": "Champ de vision à la première personne",
+         "setting.game_language.about": "Langue des textes et sous-titres au prochain lancement. Le mode automatique utilise la langue de Windows.",
+         "setting.game_language.label": "Langue du jeu",
+         "setting.language.about": "Langue d'affichage du menu, de l'overlay de performance et du conseiller. Effet immédiat.",
+diff --git a/locales/it.json b/locales/it.json
+index 0d43e6b48c8ffa23d623b5f05fdf8e3de316f549..232cc43d7c6c4a57c8b2af7245ba87eabb67103e 100644
+--- a/locales/it.json
++++ b/locales/it.json
+@@ -616,6 +616,8 @@
+         "setting.ds_debug_pictures.about": "Diagnostica · Immagini diagnostiche (F8 · ds-shots/*.png). predefinito = disattivato.",
+         "setting.exit_game.about": "Mostra Esci dal gioco quando si può salvare. Si applica al prossimo avvio.",
+         "setting.exit_game.label": "Esci dal gioco nel menu di pausa",
++        "setting.first_person_fov.about": "Gradi orizzontali a 16:9. Mantiene lo zoom in mira e in corsa. Sostituisce i due valori in prima persona.",
++        "setting.first_person_fov.label": "Campo visivo in prima persona",
+         "setting.game_language.about": "Lingua dei testi e dei sottotitoli al prossimo avvio. La modalità automatica usa la lingua di Windows.",
+         "setting.game_language.label": "Lingua di gioco",
+         "setting.language.about": "Lingua di visualizzazione per il menu, l'overlay prestazioni e l'advisor. Ha effetto subito.",
+diff --git a/locales/pending/fa.json b/locales/pending/fa.json
+index 5c8c8c6e7600047c79df344470f2d327f67e3f45..f5c7b2b2cfec83ea0aad75f7245f5036760a8383 100644
+--- a/locales/pending/fa.json
++++ b/locales/pending/fa.json
+@@ -461,6 +461,8 @@
+     "setting.ds_debug_pictures.about": "عیب‌یابی · تصاویر عیب‌یابی (F8 · ds-shots/*.png). پیش‌فرض = خاموش.",
+     "setting.exit_game.about": "هنگام امکان ذخیره، گزینه خروج از بازی را نشان بده. از اجرای بعدی اعمال می‌شود.",
+     "setting.exit_game.label": "خروج از بازی در منوی مکث",
++    "setting.first_person_fov.about": "درجه افقی در ۱۶:۹، با حفظ بزرگنمایی هنگام نشانه‌گیری و دویدن. جایگزین هر دو تنظیم اول شخص می‌شود.",
++    "setting.first_person_fov.label": "میدان دید اول شخص",
+     "setting.game_language.about": "زبان متن و زیرنویس در اجرای بعدی. حالت خودکار از زبان ویندوز استفاده می‌کند.",
+     "setting.game_language.label": "زبان بازی",
+     "setting.language.about": "زبان نمایش منو، پنل عملکرد و راهنما. بلافاصله اعمال می‌شود.",
+diff --git a/locales/pl.json b/locales/pl.json
+index 7eaced781d2f9073a96fac673e477e33801e8955..689caab59c86b119c90114157879083eb511cf3b 100644
+--- a/locales/pl.json
++++ b/locales/pl.json
+@@ -615,6 +615,8 @@
+         "setting.ds_debug_pictures.about": "Diagnostyka · Zrzuty diagnostyczne (F8 · ds-shots/*.png). domyślne = wył..",
+         "setting.exit_game.about": "Pokazuj opcję wyjścia z gry, gdy można zapisać grę. Zmiana od następnego uruchomienia.",
+         "setting.exit_game.label": "Wyjście z gry w menu pauzy",
++        "setting.first_person_fov.about": "Stopnie w poziomie przy 16:9. Zachowuje zoom przy celowaniu i sprincie. Zastępuje oba ustawienia pierwszej osoby.",
++        "setting.first_person_fov.label": "Pole widzenia z pierwszej osoby",
+         "setting.game_language.about": "Język tekstów i napisów po ponownym uruchomieniu. Tryb automatyczny używa języka systemu Windows.",
+         "setting.game_language.label": "Język gry",
+         "setting.language.about": "Język menu, panelu wydajności i doradcy. Działa natychmiast.",
+diff --git a/locales/pt-BR.json b/locales/pt-BR.json
+index 4e81a4fa0802377fd0726400af3ed68edce881f1..cbdd5ae3a104fe73f269e417bb148bfbb2325298 100644
+--- a/locales/pt-BR.json
++++ b/locales/pt-BR.json
+@@ -615,6 +615,8 @@
+         "setting.ds_debug_pictures.about": "Diagnóstico · Capturas de diagnóstico (F8 · ds-shots/*.png). padrão = desativado.",
+         "setting.exit_game.about": "Mostrar Sair do jogo quando for possível salvar. Vale a partir da próxima inicialização.",
+         "setting.exit_game.label": "Sair do jogo no menu de pausa",
++        "setting.first_person_fov.about": "Graus horizontais em 16:9. Mantém o zoom ao mirar e correr. Substitui os dois ajustes de primeira pessoa.",
++        "setting.first_person_fov.label": "Campo de visão em primeira pessoa",
+         "setting.game_language.about": "Idioma dos textos e das legendas na próxima inicialização. O modo automático usa o idioma do Windows.",
+         "setting.game_language.label": "Idioma do jogo",
+         "setting.language.about": "Idioma de exibição do menu, da sobreposição de desempenho e do advisor. Entra em vigor imediatamente.",
+diff --git a/locales/ru.json b/locales/ru.json
+index d98df33bdf22c30fd3e9dbef272dfd8928c7ee63..75b0221def77a4d5b13810d5aa30077b88bf7d1b 100644
+--- a/locales/ru.json
++++ b/locales/ru.json
+@@ -613,6 +613,8 @@
+     "setting.ds_debug_pictures.about": "Диагностика · Снимки для диагностики (F8 · ds-shots/*.png). по умолч. = выкл.",
+     "setting.exit_game.about": "Показывать выход из игры, когда доступно сохранение. После перезапуска.",
+     "setting.exit_game.label": "Выход из игры в меню паузы",
++    "setting.first_person_fov.about": "Градусы по горизонтали при 16:9. Сохраняет масштаб при прицеливании и беге. Заменяет оба параметра от первого лица.",
++    "setting.first_person_fov.label": "Угол обзора от первого лица",
+     "setting.game_language.about": "Язык текста и субтитров при следующем запуске. Автоматический режим использует язык Windows.",
+     "setting.game_language.label": "Язык игры",
+     "setting.language.about": "Язык интерфейса меню, оверлея производительности и советника. Применяется сразу.",
+diff --git a/locales/tr.json b/locales/tr.json
+index 77e84de25a94261ffea127173d22e5135ba27ddc..9498b6008a089e533f2444d267106c9f18dad79a 100644
+--- a/locales/tr.json
++++ b/locales/tr.json
+@@ -616,6 +616,8 @@
+         "setting.ds_debug_pictures.about": "Tanılama · Tanılama görüntüleri (F8 · ds-shots/*.png). varsayılan = kapalı.",
+         "setting.exit_game.about": "Kaydetme mümkün olduğunda oyundan çıkış seçeneğini göster. Sonraki açılışta uygulanır.",
+         "setting.exit_game.label": "Duraklatma menüsünde oyundan çıkış",
++        "setting.first_person_fov.about": "16:9 yatay derece. Nişan ve koşu yakınlaştırmasını korur. Her iki birinci şahıs ayarının yerine geçer.",
++        "setting.first_person_fov.label": "Birinci şahıs görüş alanı",
+         "setting.game_language.about": "Bir sonraki açılışta metin ve altyazı dili. Otomatik seçenek Windows dilini kullanır.",
+         "setting.game_language.label": "Oyun dili",
+         "setting.language.about": "Menü, performans paneli ve danışman dili. Hemen etkili olur.",
+diff --git a/locales/zh-CN.json b/locales/zh-CN.json
+index c0101d49db6e55dd4c2f3c03c6dced84536011f4..100e1dead33e831ee8d94674197f96187d62f331 100644
+--- a/locales/zh-CN.json
++++ b/locales/zh-CN.json
+@@ -619,6 +619,8 @@
+         "setting.ds_debug_pictures.about": "诊断 · 诊断截图 (F8 · ds-shots/*.png). 默认 = 关.",
+         "setting.exit_game.about": "允许保存时显示退出游戏。下次启动时生效。",
+         "setting.exit_game.label": "暂停菜单中的退出游戏",
++        "setting.first_person_fov.about": "16:9 水平角度，保留瞄准和奔跑时的缩放。设置后覆盖两项第一人称视野设置。",
++        "setting.first_person_fov.label": "第一人称视野",
+         "setting.game_language.about": "下次启动时使用的游戏文本和字幕语言。自动模式使用 Windows 语言。",
+         "setting.game_language.label": "游戏语言",
+         "setting.language.about": "菜单、性能面板与诊断提示的显示语言。修改后立即生效。",
+diff --git a/locales/zh-TW.json b/locales/zh-TW.json
+index 0689a9d1a11dd6f2e128e959909744554faca55b..5801b680f702429124e9db8fe6c05ed4f768ebc1 100644
+--- a/locales/zh-TW.json
++++ b/locales/zh-TW.json
+@@ -618,6 +618,8 @@
+         "setting.ds_debug_pictures.about": "診斷 · 診斷截圖 (F8 · ds-shots/*.png). 預設 = 關.",
+         "setting.exit_game.about": "可以儲存時顯示離開遊戲。下次啟動時生效。",
+         "setting.exit_game.label": "暫停選單中的離開遊戲",
++        "setting.first_person_fov.about": "16:9 水平角度，保留瞄準及奔跑時的縮放。設定後會取代兩項第一人稱視野設定。",
++        "setting.first_person_fov.label": "第一人稱視野",
+         "setting.game_language.about": "下次啟動時使用的遊戲文字和字幕語言。自動模式使用 Windows 語言。",
+         "setting.game_language.label": "遊戲語言",
+         "setting.language.about": "選單、效能面板與診斷提示的顯示語言。修改後立即生效。",
