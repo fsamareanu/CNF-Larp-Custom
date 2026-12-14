@@ -1618,3 +1618,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Lower latency for USB haptics
 
 [Patch 345](../patches/DILIH/compat-main/345-usb-haptics-latency.patch) adapts [DILIH's lower latency for usb haptics](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/modules/gameinput/haptics.rs). Use the StrangerIX timing from DILIH. Ask WASAPI for 20 ms and fill up to LARP_HAPTICS_MS (10 by default, clamped to 4 through 40 and capped by the endpoint). Keep two additional mixer blocks in the software backlog. Preserve host ring copies and endpoint selection. No shader or pipeline cache change.
+
+### Controller vehicle context
+
+[Patch 346](../patches/DILIH/compat-main/346-vehicle-haptics-state.patch) adapts [DILIH's controller vehicle context](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-loader/src/vehicle_notch.rs). Publish the last vehicle class and observation time together for 300 ms and carry the live adaptive limiter switch (default on) from StrangerIX via DILIH. Keep the checked LarpCity #2304 call installation and #5682 throttle tests. No shader or pipeline cache change.

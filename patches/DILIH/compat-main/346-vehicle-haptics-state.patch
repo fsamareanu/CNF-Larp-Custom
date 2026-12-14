@@ -1,0 +1,84 @@
+diff --git a/crates/larp-loader/src/vehicle_notch.rs b/crates/larp-loader/src/vehicle_notch.rs
+index a5745b8cf5f6b0e299db12b57700a7f432dac21c..ec8b51a3787127a7d2128d025a544e2c548111eb 100644
+--- a/crates/larp-loader/src/vehicle_notch.rs
++++ b/crates/larp-loader/src/vehicle_notch.rs
+@@ -22,7 +22,7 @@
+ //! accelerate action; here it is the pad's right trigger after its dead zone
+ //! (pad +0x4c), the trigger the notch is shown on.
+ 
+-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+ 
+ /// The producer's call in its caller `0x140d1ab40`, and the producer.
+ const CALL_SITE: usize = 0xd1_ab6a;
+@@ -69,6 +69,36 @@ pub fn set_active(on: bool) {
+     ACTIVE.store(on, Ordering::Relaxed);
+ }
+ 
++/// The PS5's "Adaptive Speed Limiter" (F10's `ds_speed_limiter`, on by default; StrangerIX): off,
++/// the notch's source is turned off as the Xbox build leaves it.
++static LIMITER: AtomicBool = AtomicBool::new(true);
++
++/// Turns the speed limiter (the notch) on or off, live.
++pub fn set_speed_limiter(on: bool) {
++    LIMITER.store(on, Ordering::Relaxed);
++}
++
++/// Pair class and timestamp in one snapshot for the separate haptics thread.
++static SEEN: AtomicU64 = AtomicU64::new(0);
++static START: std::sync::LazyLock<std::time::Instant> = std::sync::LazyLock::new(std::time::Instant::now);
++
++fn now_ms() -> u64 {
++    START.elapsed().as_millis() as u64 + 1
++}
++
++fn recent(seen: u64, now: u64) -> Option<u8> {
++    let at = seen >> 8;
++    (at != 0 && now.saturating_sub(at) < 300).then_some(seen as u8)
++}
++
++/// The class of the vehicle the player is in (vehicle+250: 0 car, 1 plane, 5 bicycle, 7 motorbike,
++/// 9 boat), when the title's per-frame vehicle producer saw one in the last 300 ms while the notch
++/// is active; `None` on foot (StrangerIX).
++pub fn vehicle() -> Option<u8> {
++    let seen = SEEN.load(Ordering::Relaxed);
++    if seen == 0 { None } else { recent(seen, now_ms()) }
++}
++
+ /// Records the pad object the title hands its effect handler.
+ pub fn set_pad(pad: usize) {
+     PAD.store(pad, Ordering::Relaxed);
+@@ -151,6 +181,7 @@ unsafe fn notch(owner: usize, player: usize) {
+             return;
+         }
+         let class = *((vehicle + 250) as *const u8);
++        SEEN.store((now_ms() << 8) | u64::from(class), Ordering::Relaxed);
+         if class == 8 {
+             return;
+         }
+@@ -170,7 +201,7 @@ unsafe fn notch(owner: usize, player: usize) {
+         };
+         let throttle = throttle();
+         let mut recorded = f32::from_bits(RECORDED.load(Ordering::Relaxed));
+-        let apply = decide(class, gate && flagged, geared, throttle, &mut recorded);
++        let apply = decide(class, gate && flagged, geared, throttle, &mut recorded) && LIMITER.load(Ordering::Relaxed);
+         RECORDED.store(recorded.to_bits(), Ordering::Relaxed);
+ 
+         let registry = owner + 704;
+@@ -280,6 +311,16 @@ pub unsafe fn install(base: usize, size: usize, log: bool, active: bool) {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn vehicle_class_expires_at_three_hundred_ms() {
++        assert_eq!(recent(0, 1), None);
++        for class in [0, 1, 7, 9, 255] {
++            let seen = (45 << 8) | u64::from(class);
++            assert_eq!(recent(seen, 344), Some(class));
++            assert_eq!(recent(seen, 345), None);
++        }
++    }
++
+     #[test]
+     fn decisions() {
+         let mut r = -1.0;
