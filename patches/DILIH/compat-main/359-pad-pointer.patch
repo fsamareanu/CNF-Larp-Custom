@@ -1,0 +1,394 @@
+diff --git a/apps/larp/src/run.rs b/apps/larp/src/run.rs
+index a502fa12fd61c42631d31be40af810b084672fbe..8133bbf3b19b1c89da6dbcf1acdcc079fb7e4531 100644
+--- a/apps/larp/src/run.rs
++++ b/apps/larp/src/run.rs
+@@ -1116,7 +1116,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
+     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
+     let settings = storage.with_file_name("settings.ini");
+     let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
+-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 18] = [
++    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 20] = [
+         ("controls", "LARP_CONTROLS", |v| match v {
+             "mnk" => Some("mnk"),
+             "pad" => Some("pad"),
+@@ -1129,6 +1129,14 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
+             "keys" => Some("keys"),
+             _ => None,
+         }),
++        ("pad_rumble", "LARP_RUMBLE", |v| match v {
++            "off" | "0" => Some("0"),
++            _ => None,
++        }),
++        ("pad_hides_cursor", "LARP_PAD_HIDES_CURSOR", |v| match v {
++            "off" | "0" => Some("0"),
++            _ => None,
++        }),
+         ("ds_triggers", "LARP_DS_TRIGGERS", |v| match v {
+             "0" => Some("0"),
+             "1" => Some("1"),
+diff --git a/crates/larp-hle/src/modules/gameinput/mouse.rs b/crates/larp-hle/src/modules/gameinput/mouse.rs
+index 0a9a7d64a75b8101e907a4c89b64350b3f163788..732eb31cda872ba54b5fee75e206465a6137ea20 100644
+--- a/crates/larp-hle/src/modules/gameinput/mouse.rs
++++ b/crates/larp-hle/src/modules/gameinput/mouse.rs
+@@ -3307,8 +3307,13 @@ pub fn handle_window_message(
+             MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+             set_capture(hwnd, false);
+         }
+-        return message == pad_cursor::SETTINGS_OPENED
+-            || pad_cursor::hide_client_cursor(hwnd, message, lparam);
++        if message == pad_cursor::SETTINGS_OPENED {
++            if crate::settings::is_open() {
++                pad_cursor::restore_for_settings(hwnd);
++            }
++            return true;
++        }
++        return false;
+     }
+     if target != 0
+         && !matches!(message, wm::WM_INPUT | wm::WM_DESTROY | wm::WM_NCDESTROY)
+diff --git a/crates/larp-hle/src/modules/gameinput/mouse/pad_cursor.rs b/crates/larp-hle/src/modules/gameinput/mouse/pad_cursor.rs
+index fb6617abef5fd69f0ecf6402cdc5d33b6f264eee..ea2a2a88fcfcb48c7177bcfe2643523e1bee9359 100644
+--- a/crates/larp-hle/src/modules/gameinput/mouse/pad_cursor.rs
++++ b/crates/larp-hle/src/modules/gameinput/mouse/pad_cursor.rs
+@@ -1,12 +1,38 @@
+-//! Auto mode hides the stationary Windows pointer on a physical pad gesture.
++//! A pad gesture hides the stationary Windows pointer over the foreground client.
+ //! The window thread owns the cursor. Mouse movement or opening Settings
+ //! resumes normal Windows handling.
+ use std::cell::Cell;
++use std::sync::OnceLock;
++use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+ 
+ use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
+ use windows_sys::Win32::Graphics::Gdi::{PtInRect, ScreenToClient};
+ use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+ 
++// From CNF via cuddlyblanket/larp-frontier 9f414d87d and DILIH.
++// Pad-only mode has no raw input target. Remember its window independently
++// so showing a controller prompt never enables keyboard or mouse capture.
++static WINDOW: AtomicUsize = AtomicUsize::new(0);
++const MOVE_PX: u32 = 3;
++
++/// Whether `text` (the variable's or settings.ini's) leaves it on: on unless
++/// `off` / `0` (nothing or `default`: on).
++fn asked(text: Option<&str>) -> bool {
++    !text.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
++}
++
++fn on() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        let env = std::env::var("LARP_PAD_HIDES_CURSOR").ok();
++        let on = asked(env.as_deref());
++        if on {
++            tracing::info!("input: the cursor hides over the focused window while a pad plays (pad_hides_cursor)");
++        }
++        on
++    })
++}
++
+ const REFRESH: u32 = wm::WM_APP + 0x50;
+ pub(super) const SETTINGS_OPENED: u32 = wm::WM_APP + 0x51;
+ type Anchor = (usize, i32, i32);
+@@ -42,10 +68,11 @@ fn over_client(hwnd: HWND, p: POINT) -> bool {
+ }
+ 
+ fn auto_target() -> Option<HWND> {
+-    if super::controls_mode() != super::ControlsMode::Auto || !super::mnk_enabled() {
++    if !on() {
+         return None;
+     }
+-    let hwnd = super::raw_input_hwnd() as HWND;
++    let raw = super::raw_input_hwnd();
++    let hwnd = if raw == 0 { WINDOW.load(Relaxed) } else { raw } as HWND;
+     is_foreground(hwnd).then_some(hwnd)
+ }
+ 
+@@ -93,7 +120,9 @@ pub(super) fn restore_for_settings(hwnd: HWND) {
+ }
+ 
+ fn still_at(anchor: &Cell<Option<Anchor>>, current: Option<Anchor>) -> bool {
+-    if anchor.get() != current {
++    if !matches!((anchor.get(), current), (Some((owner, x, y)), Some((window, a, b)))
++        if owner == window && x.abs_diff(a) < MOVE_PX && y.abs_diff(b) < MOVE_PX)
++    {
+         anchor.set(None);
+     }
+     anchor.get().is_some()
+@@ -102,8 +131,8 @@ fn still_at(anchor: &Cell<Option<Anchor>>, current: Option<Anchor>) -> bool {
+ fn apply_gesture(hwnd: HWND, x: i32, y: i32) {
+     // Discard a stale request if focus, input mode or the pointer changed in transit.
+     if is_foreground(hwnd)
++        && on()
+         && !crate::settings::is_open()
+-        && super::mnk_enabled()
+         && let Some(p) = position()
+         && (p.x, p.y) == (x, y)
+         && over_client(hwnd, p)
+@@ -122,6 +151,11 @@ pub(super) fn hide_client_cursor(hwnd: HWND, message: u32, lparam: isize) -> boo
+ }
+ 
+ pub(super) fn handle(hwnd: HWND, message: u32, wparam: usize, lparam: isize) -> bool {
++    if matches!(message, wm::WM_DESTROY | wm::WM_NCDESTROY) {
++        let _ = WINDOW.compare_exchange(hwnd as usize, 0, Relaxed, Relaxed);
++    } else if !hwnd.is_null() && WINDOW.load(Relaxed) != hwnd as usize && is_foreground(hwnd) {
++        WINDOW.store(hwnd as usize, Relaxed);
++    }
+     if message == REFRESH {
+         apply_gesture(hwnd, wparam as i32, lparam as i32);
+         return true;
+@@ -157,13 +191,24 @@ pub(super) fn handle(hwnd: HWND, message: u32, wparam: usize, lparam: isize) ->
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn on_unless_turned_off() {
++        assert!(asked(None));
++        assert!(asked(Some("default")));
++        assert!(!asked(Some("off")));
++        assert!(!asked(Some(" 0 ")));
++        assert!(asked(Some(" On ")));
++        assert!(asked(Some("1")));
++    }
++
+     #[test]
+     fn a_stationary_refresh_keeps_the_cursor_hidden_until_the_mouse_moves() {
+         let start = Some((1, -125, 56));
+         let anchor = Cell::new(start);
+         assert!(still_at(&anchor, start));
+         assert!(still_at(&anchor, start));
+-        assert!(!still_at(&anchor, Some((1, -124, 56))));
++        assert!(still_at(&anchor, Some((1, -124, 56))));
++        assert!(!still_at(&anchor, Some((1, -122, 56))));
+         assert!(!still_at(&anchor, start));
+         anchor.set(start);
+         assert!(!still_at(&anchor, None));
+diff --git a/crates/larp-hle/src/settings/extra.rs b/crates/larp-hle/src/settings/extra.rs
+index f55d0caab153d2b27c5b13afe71f18a2fb56e3e6..7ad35749389ff923b18224e9c039b56297bdcc22 100644
+--- a/crates/larp-hle/src/settings/extra.rs
++++ b/crates/larp-hle/src/settings/extra.rs
+@@ -67,6 +67,18 @@ pub(super) const STARTS: &[Start] = &[
+         values: &[("auto", "menu.choice.auto"), ("xbox", "Xbox"), ("playstation", "PlayStation"), ("nintendo", "Nintendo"), ("keys", "look.prompts.keys")],
+         first: Some("LARP_PROMPTS"),
+     },
++    Start {
++        key: "pad_rumble",
++        store: Store::Menu,
++        values: &[("on", "menu.choice.on"), ("off", "menu.choice.off")],
++        first: Some("LARP_RUMBLE"),
++    },
++    Start {
++        key: "pad_hides_cursor",
++        store: Store::Menu,
++        values: &[("on", "menu.choice.on"), ("off", "menu.choice.off")],
++        first: Some("LARP_PAD_HIDES_CURSOR"),
++    },
+     Start {
+         key: "ds_triggers",
+         store: Store::Menu,
+@@ -327,6 +339,12 @@ fn match_first_value(o: &Start, raw: &str) -> Option<usize> {
+     }
+ 
+     match o.key {
++        "pad_rumble" | "pad_hides_cursor" => match lower.as_str() {
++            "1" => find("on"),
++            "0" => find("off"),
++            "no" | "false" if o.key == "pad_hides_cursor" => find("off"),
++            _ => None,
++        },
+         "ds_trigger_strength" => find(&format!("{lower}%")),
+         "haptics_gain" => find(lower.trim_end_matches("db").trim().trim_start_matches('+')),
+         "fg_backend" => match lower.as_str() {
+diff --git a/crates/larp-hle/src/settings/look.rs b/crates/larp-hle/src/settings/look.rs
+index c5eb6a19b0e0400f6cb610701e5e17b489275bf1..b36169b58faf157e2707ca6bfe1bd99dee44c73e 100644
+--- a/crates/larp-hle/src/settings/look.rs
++++ b/crates/larp-hle/src/settings/look.rs
+@@ -100,7 +100,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
+             ("look.section.mouse", &["+sensitivity", "+invert_y", "+wheel_invert"]),
+             ("look.section.camera", &["first_person", "+vehicle_auto_center"]),
+             ("look.section.vehicle", &["*keyboard_driving"]),
+-            ("look.section.pad", &["+controls", "+prompts", "pad_first_person_hold"]),
++            ("look.section.pad", &["+controls", "+prompts", "+pad_rumble", "+pad_hides_cursor", "pad_first_person_hold"]),
+         ],
+     ),
+     (
+diff --git a/locales/de.json b/locales/de.json
+index 8c2cdfb9f8cfbb2652886f5d287cebc407b1b6c2..d56f0b78b4e6895368d7df16d059a88485e1d67c 100644
+--- a/locales/de.json
++++ b/locales/de.json
+@@ -281,6 +281,10 @@
+         "look.start.ds_trigger_strength.about": "Skaliert die Stärke der adaptiven DualSense-Trigger live (Stark, Mittel, Schwach oder Aus).",
+         "look.start.ds_trigger_strength.label": "DualSense-Triggerstärke",
+         "look.start.ds_triggers.about": "Sendet die Trigger-Effekte und -Vibration des Spiels an einen DualSense.",
++        "look.start.pad_rumble.label": "Vibration",
++        "look.start.pad_rumble.about": "Aktiviert die Controller-Motoren.",
++        "look.start.pad_hides_cursor.label": "Mauszeiger ausblenden",
++        "look.start.pad_hides_cursor.about": "Bei Controller-Eingabe im aktiven Fenster ausblenden.",
+         "look.start.ds_triggers.label": "Adaptive Trigger des DualSense",
+         "look.start.fg_backend.about": "Wer die von DLSS erzeugten Bilder ausgibt und taktet: larps eigener Taktgeber oder NVIDIA Streamline (gleichmäßigere Bildzeiten). Streamline braucht seine DLLs (sl.interposer.dll und seine Plugins) in einem Ordner streamline neben larp.exe oder dort, wohin LARP_STREAMLINE_DIR zeigt. Gilt ab dem nächsten Start.",
+         "look.start.fg_backend.label": "Takt der Bildgenerierung",
+diff --git a/locales/en.json b/locales/en.json
+index 6cc5ebc248616e78566780b499cc99bfb5f98b76..03597b87b7765245d18feba0988a1947040f0791 100644
+--- a/locales/en.json
++++ b/locales/en.json
+@@ -278,6 +278,10 @@
+         "look.start.ds_trigger_strength.about": "Live strength scaling for DualSense adaptive triggers (Strong, Medium, Weak, or Off), matching the console trigger effect intensity setting.",
+         "look.start.ds_trigger_strength.label": "DualSense trigger intensity",
+         "look.start.ds_triggers.about": "Sends the game’s trigger effects and trigger rumble to a DualSense.",
++        "look.start.pad_rumble.label": "Rumble",
++        "look.start.pad_rumble.about": "Enable controller vibration while the window has focus.",
++        "look.start.pad_hides_cursor.label": "Hide pointer with controller",
++        "look.start.pad_hides_cursor.about": "Hide the pointer over the focused window on controller input. Move the mouse three pixels to restore it.",
+         "look.start.ds_triggers.label": "DualSense adaptive triggers",
+         "look.start.fg_backend.about": "Who presents and paces DLSS's generated frames: larp's own pacer, or NVIDIA Streamline (steadier frame times). Streamline needs its DLLs (sl.interposer.dll and its plugins) in a streamline folder beside larp.exe or where LARP_STREAMLINE_DIR says. Takes effect at the next start.",
+         "look.start.fg_backend.label": "Frame generation pacing",
+diff --git a/locales/es.json b/locales/es.json
+index 749dac8650894f43394bf1a14dcd823e6b8ed8dc..c959b4c4158d32dd0d93e05a3f35c345f172edd4 100644
+--- a/locales/es.json
++++ b/locales/es.json
+@@ -279,6 +279,10 @@
+         "look.start.ds_trigger_strength.about": "Escala en vivo la intensidad de los gatillos adaptativos DualSense (Fuerte, Media, Suave o Desactivado).",
+         "look.start.ds_trigger_strength.label": "Intensidad de gatillos DualSense",
+         "look.start.ds_triggers.about": "Envía al DualSense los efectos y la vibración de gatillos del juego.",
++        "look.start.pad_rumble.label": "Vibración",
++        "look.start.pad_rumble.about": "Activa la vibración del mando.",
++        "look.start.pad_hides_cursor.label": "Ocultar el puntero",
++        "look.start.pad_hides_cursor.about": "Ocultar el puntero al usar el mando en la ventana activa.",
+         "look.start.ds_triggers.label": "Gatillos adaptativos del DualSense",
+         "look.start.fg_backend.about": "Quién presenta y reparte los fotogramas generados por DLSS: el reparto propio de larp o NVIDIA Streamline (tiempos de fotograma más estables). Streamline necesita sus DLL (sl.interposer.dll y sus complementos) en una carpeta streamline junto a larp.exe o donde diga LARP_STREAMLINE_DIR. Se aplica en el próximo inicio.",
+         "look.start.fg_backend.label": "Reparto de la generación de fotogramas",
+diff --git a/locales/fr.json b/locales/fr.json
+index 91ea8f56e30a74fa773a752199607b46d87b3b9b..0c27f89fd4453e2f6cc92310ef0a00db3616a271 100644
+--- a/locales/fr.json
++++ b/locales/fr.json
+@@ -281,6 +281,10 @@
+         "look.start.ds_trigger_strength.about": "Ajuste en direct l’intensité des gâchettes adaptatives DualSense (Forte, Moyenne, Faible ou Désactivé).",
+         "look.start.ds_trigger_strength.label": "Intensité des gâchettes DualSense",
+         "look.start.ds_triggers.about": "Envoie les effets et vibrations de gâchettes du jeu à une DualSense.",
++        "look.start.pad_rumble.label": "Vibrations",
++        "look.start.pad_rumble.about": "Activer les vibrations de la manette.",
++        "look.start.pad_hides_cursor.label": "Masquer le pointeur",
++        "look.start.pad_hides_cursor.about": "Masquer le pointeur à la manette dans la fenêtre active.",
+         "look.start.ds_triggers.label": "Gâchettes adaptatives DualSense",
+         "look.start.fg_backend.about": "Qui présente et cadence les images générées par DLSS : le cadenceur propre à larp ou NVIDIA Streamline (temps d’image plus réguliers). Streamline a besoin de ses DLL (sl.interposer.dll et ses modules) dans un dossier streamline à côté de larp.exe ou à l’endroit indiqué par LARP_STREAMLINE_DIR. Pris en compte au prochain démarrage.",
+         "look.start.fg_backend.label": "Rythme de la génération d’images",
+diff --git a/locales/it.json b/locales/it.json
+index 3f978e8119762814475cd7ae3e750568341db671..df1081098ed91bca07382eddbbe5f360d8a9791c 100644
+--- a/locales/it.json
++++ b/locales/it.json
+@@ -278,6 +278,10 @@
+         "look.start.ds_trigger_strength.about": "Regolazione in tempo reale dell'intensità dei grilletti adattivi del DualSense (Forte, Media, Debole o Disattivata), in linea con l'impostazione dell'intensità degli effetti dei grilletti della console.",
+         "look.start.ds_trigger_strength.label": "Intensità grilletti DualSense",
+         "look.start.ds_triggers.about": "Invia a un DualSense gli effetti dei grilletti del gioco e la vibrazione dei grilletti.",
++        "look.start.pad_rumble.label": "Vibrazione",
++        "look.start.pad_rumble.about": "Attiva la vibrazione del controller.",
++        "look.start.pad_hides_cursor.label": "Nascondi puntatore",
++        "look.start.pad_hides_cursor.about": "Nascondi il puntatore usando il controller nella finestra attiva.",
+         "look.start.ds_triggers.label": "Grilletti adattivi DualSense",
+         "look.start.fg_backend.about": "Chi presenta e cadenza i frame generati da DLSS: il cadenzatore di larp o NVIDIA Streamline (tempi dei frame più stabili). Streamline richiede le sue DLL (sl.interposer.dll e i suoi plugin) in una cartella streamline accanto a larp.exe o dove indica LARP_STREAMLINE_DIR. Ha effetto al prossimo avvio.",
+         "look.start.fg_backend.label": "Cadenza della generazione di frame",
+diff --git a/locales/pending/fa.json b/locales/pending/fa.json
+index 77d4280c56ca8cb56c3c2a5102c45b99bbb1859f..96d552ae823ca24519b989a8afce4458172c5ab7 100644
+--- a/locales/pending/fa.json
++++ b/locales/pending/fa.json
+@@ -134,6 +134,10 @@
+     "look.start.ds_trigger_strength.about": "شدت جلوهٔ ماشه‌های تطبیقی دستهٔ DualSense را در حین بازی تنظیم می‌کند (قوی، متوسط، ضعیف یا خاموش)، مانند تنظیم شدت جلوهٔ ماشه‌ها در کنسول.",
+     "look.start.ds_trigger_strength.label": "شدت ماشه‌های DualSense",
+     "look.start.ds_triggers.about": "جلوه‌ها و لرزش ماشه‌های بازی را به دستهٔ DualSense می‌فرستد.",
++    "look.start.pad_rumble.label": "لرزش",
++    "look.start.pad_rumble.about": "لرزش دسته را فعال می‌کند.",
++    "look.start.pad_hides_cursor.label": "پنهان کردن نشانگر",
++    "look.start.pad_hides_cursor.about": "هنگام استفاده از دسته در پنجره فعال نشانگر را پنهان می‌کند.",
+     "look.start.ds_triggers.label": "ماشه‌های تطبیقی DualSense",
+     "look.start.fg_backend.about": "ارائه و زمان‌بندی فریم‌های تولیدشدهٔ DLSS را مشخص می‌کند: زمان‌بندی داخلی larp یا NVIDIA Streamline با زمان فریم یکنواخت‌تر. Streamline به DLLهای خود (sl.interposer.dll و افزونه‌هایش) در پوشهٔ streamline کنار larp.exe یا مسیر LARP_STREAMLINE_DIR نیاز دارد. در اجرای بعدی اعمال می‌شود.",
+     "look.start.fg_backend.label": "زمان‌بندی تولید فریم",
+diff --git a/locales/pl.json b/locales/pl.json
+index 2f627bb029465e40e5edd6aae8489c6a9fdaadcb..ee256cd7bce11a6a0b3298e24500bc04bf4b92ae 100644
+--- a/locales/pl.json
++++ b/locales/pl.json
+@@ -277,6 +277,10 @@
+         "look.start.ds_trigger_strength.about": "Skaluje na żywo siłę adaptacyjnych spustów DualSense (Silna, Średnia, Słaba lub Wył.).",
+         "look.start.ds_trigger_strength.label": "Siła spustów DualSense",
+         "look.start.ds_triggers.about": "Przesyła efekty spustów i wibracje spustów z gry do kontrolera DualSense.",
++        "look.start.pad_rumble.label": "Wibracje",
++        "look.start.pad_rumble.about": "Włącz wibracje kontrolera.",
++        "look.start.pad_hides_cursor.label": "Ukryj kursor",
++        "look.start.pad_hides_cursor.about": "Ukryj kursor podczas używania kontrolera w aktywnym oknie.",
+         "look.start.ds_triggers.label": "Adaptacyjne spusty DualSense",
+         "look.start.fg_backend.about": "Co wyświetla klatki generowane przez DLSS i rozkłada je w czasie: własny mechanizm larp albo NVIDIA Streamline (równiejsze czasy klatek). Streamline potrzebuje swoich bibliotek DLL (sl.interposer.dll i jego wtyczek) w folderze streamline obok larp.exe lub w miejscu wskazanym przez LARP_STREAMLINE_DIR. Działa od następnego uruchomienia.",
+         "look.start.fg_backend.label": "Wyświetlanie generowanych klatek",
+diff --git a/locales/pt-BR.json b/locales/pt-BR.json
+index 411c5200afdcfaa4f603bb15b9629738127cd030..3d55aebae12bb3655592d6c54d8025c947feb58b 100644
+--- a/locales/pt-BR.json
++++ b/locales/pt-BR.json
+@@ -277,6 +277,10 @@
+         "look.start.ds_trigger_strength.about": "Ajusta ao vivo a intensidade dos gatilhos adaptáveis do DualSense (Forte, Média, Fraca ou Desligado), equivalente à configuração de intensidade do efeito dos gatilhos no console.",
+         "look.start.ds_trigger_strength.label": "Intensidade dos gatilhos DualSense",
+         "look.start.ds_triggers.about": "Envia os efeitos e a vibração dos gatilhos do jogo para um DualSense.",
++        "look.start.pad_rumble.label": "Vibração",
++        "look.start.pad_rumble.about": "Ativa a vibração do controle.",
++        "look.start.pad_hides_cursor.label": "Ocultar ponteiro",
++        "look.start.pad_hides_cursor.about": "Oculta o ponteiro ao usar o controle na janela ativa.",
+         "look.start.ds_triggers.label": "Gatilhos adaptáveis do DualSense",
+         "look.start.fg_backend.about": "Quem apresenta e dá o ritmo aos quadros gerados pelo DLSS: o ritmo próprio do larp ou o NVIDIA Streamline (tempos de quadro mais estáveis). O Streamline precisa de suas DLLs (sl.interposer.dll e seus plugins) em uma pasta streamline ao lado do larp.exe ou onde LARP_STREAMLINE_DIR indicar. Aplicado na próxima inicialização.",
+         "look.start.fg_backend.label": "Ritmo da geração de quadros",
+diff --git a/locales/ru.json b/locales/ru.json
+index 19f984ea2d2f72d5d364b3c5d4518c4a4db2d7ed..362f278485f4ee6551fde8f1bbbfd58330da5cd4 100644
+--- a/locales/ru.json
++++ b/locales/ru.json
+@@ -275,6 +275,10 @@
+     "look.start.ds_trigger_strength.about": "Меняет силу сопротивления адаптивных курков DualSense. Применяется сразу.",
+     "look.start.ds_trigger_strength.label": "Сила курков DualSense",
+     "look.start.ds_triggers.about": "Передаёт эффекты и вибрацию курков игры на геймпад DualSense.",
++    "look.start.pad_rumble.label": "Вибрация",
++    "look.start.pad_rumble.about": "Включить вибрацию геймпада.",
++    "look.start.pad_hides_cursor.label": "Скрывать курсор",
++    "look.start.pad_hides_cursor.about": "Скрывать курсор в активном окне при использовании геймпада.",
+     "look.start.ds_triggers.label": "Адаптивные курки DualSense",
+     "look.start.fg_backend.about": "Задаёт порядок вывода кадров DLSS FG: через LARP или NVIDIA Streamline. Для Streamline нужны sl.interposer.dll и плагины в папке streamline рядом с larp.exe или по пути LARP_STREAMLINE_DIR. Применяется при следующем запуске.",
+     "look.start.fg_backend.label": "Вывод кадров DLSS FG",
+diff --git a/locales/tr.json b/locales/tr.json
+index 8e1d87ca7d2326fccb59dec223df0cfcb07a73b6..9ca5caab23b96b839e7ff88c2877fb5d3e4f16cf 100644
+--- a/locales/tr.json
++++ b/locales/tr.json
+@@ -278,6 +278,10 @@
+         "look.start.ds_trigger_strength.about": "DualSense uyarlanabilir tetik direnci şiddetini canlı ölçekler (Güçlü, Orta, Hafif veya Kapalı); konsoldaki tetik efekti şiddeti ayarıyla eşleşir.",
+         "look.start.ds_trigger_strength.label": "DualSense tetik şiddeti",
+         "look.start.ds_triggers.about": "Oyunun tetik efektlerini ve titreşimini DualSense’e gönderir.",
++        "look.start.pad_rumble.label": "Titreşim",
++        "look.start.pad_rumble.about": "Kontrolcü titreşimini etkinleştirir.",
++        "look.start.pad_hides_cursor.label": "İmleci gizle",
++        "look.start.pad_hides_cursor.about": "Etkin pencerede kontrolcü kullanırken imleci gizler.",
+         "look.start.ds_triggers.label": "DualSense uyarlanabilir tetikleri",
+         "look.start.fg_backend.about": "DLSS’in ürettiği kareleri kimin sunduğu ve ritmini kimin verdiği: larp’ın kendi ritim ayarlayıcısı veya NVIDIA Streamline (daha dengeli kare süreleri). Streamline’ın DLL’lerine (sl.interposer.dll ve eklentileri) larp.exe’nin yanındaki bir streamline klasöründe veya LARP_STREAMLINE_DIR’in gösterdiği yerde ihtiyacı vardır. Bir sonraki başlatmada uygulanır.",
+         "look.start.fg_backend.label": "Kare üretimi ritmi",
+diff --git a/locales/zh-CN.json b/locales/zh-CN.json
+index 0485659010648c86cdef1992e7cce117c888e891..1c62afa905de7b50baee3effbb52c31369e270b4 100644
+--- a/locales/zh-CN.json
++++ b/locales/zh-CN.json
+@@ -281,6 +281,10 @@
+         "look.start.ds_trigger_strength.about": "实时调节 DualSense 自适应扳机阻力强度（强、中、弱或关闭）。",
+         "look.start.ds_trigger_strength.label": "DualSense 扳机强度",
+         "look.start.ds_triggers.about": "将游戏的扳机效果和扳机震动发送到 DualSense。",
++        "look.start.pad_rumble.label": "振动",
++        "look.start.pad_rumble.about": "启用手柄振动。",
++        "look.start.pad_hides_cursor.label": "隐藏指针",
++        "look.start.pad_hides_cursor.about": "在活动窗口使用手柄时隐藏鼠标指针。",
+         "look.start.ds_triggers.label": "DualSense 自适应扳机",
+         "look.start.fg_backend.about": "由谁呈现并控制 DLSS 生成帧的节奏：larp 自带的节奏控制，或 NVIDIA Streamline（帧时间更稳定）。Streamline 需要其 DLL（sl.interposer.dll 及其插件）位于 larp.exe 旁的 streamline 文件夹，或 LARP_STREAMLINE_DIR 指向的位置。下次启动时生效。",
+         "look.start.fg_backend.label": "帧生成节奏",
+diff --git a/locales/zh-TW.json b/locales/zh-TW.json
+index 7a72e534098387b421fa423548022ff2820604d9..6e9458bb6f0176ff4f06e7e49d8d9b1bdb80e81e 100644
+--- a/locales/zh-TW.json
++++ b/locales/zh-TW.json
+@@ -280,6 +280,10 @@
+         "look.start.ds_trigger_strength.about": "即時調整 DualSense 自適應扳機阻力強度（強、中、弱或關閉）。",
+         "look.start.ds_trigger_strength.label": "DualSense 扳機強度",
+         "look.start.ds_triggers.about": "將遊戲的扳機效果與扳機震動傳送到 DualSense。",
++        "look.start.pad_rumble.label": "震動",
++        "look.start.pad_rumble.about": "啟用控制器震動。",
++        "look.start.pad_hides_cursor.label": "隱藏指標",
++        "look.start.pad_hides_cursor.about": "在使用中的視窗以控制器操作時隱藏滑鼠指標。",
+         "look.start.ds_triggers.label": "DualSense 自適應扳機",
+         "look.start.fg_backend.about": "由誰呈現並控制 DLSS 生成影格的節奏：larp 自帶的節奏控制，或 NVIDIA Streamline（影格時間更穩定）。Streamline 需要其 DLL（sl.interposer.dll 及其外掛）位於 larp.exe 旁的 streamline 資料夾，或 LARP_STREAMLINE_DIR 指向的位置。下次啟動時生效。",
+         "look.start.fg_backend.label": "影格生成節奏",
