@@ -1462,3 +1462,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Rotate depth and motion-vector copies for frame generation
 
 [Patch 306](../patches/DILIH/compat-main/306-generation-input-rotation.patch) adapts [DILIH's rotate depth and motion-vector copies for frame generation](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/dlssfg.rs). Use four pairs in turn instead of immediately reusing one. The optional live LARP_FG_COPIES_FREE_ONLY=1 prefers unheld pairs up to six, then warns once and reuses in turn when all are held. This follows DILIH and Vodka 0.5.2 and is not a GPU fence guarantee. Keep in-flight references on resize. Use stack storage for the bounded selection scan. No shader or pipeline cache change.
+
+### Gate the experimental title TAA bypass on a working external upscaler
+
+[Patch 307](../patches/DILIH/compat-main/307-external-taa-bypass.patch) adapts [DILIH's gate the experimental title taa bypass on a working external upscaler](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/settings.rs). Port DelusionFix v1.6.0 via DILIH. LARP_BYPASS_GAME_TAA=1 only overrides an implicit positive TAA setting with a usable external upscaler. Respect explicit picks and queued resets. Default off. Switching back to the title upscaler after bypass may leave TAA off until restart. No shader or pipeline cache change.

@@ -1,0 +1,93 @@
+diff --git a/crates/larp-gpu/src/dlss.rs b/crates/larp-gpu/src/dlss.rs
+index 46fe42f29d9d04085ed799c5b0b20227320719d2..cf8c98222fa27676c9e7178bca6c4faf3d755af8 100644
+--- a/crates/larp-gpu/src/dlss.rs
++++ b/crates/larp-gpu/src/dlss.rs
+@@ -230,6 +230,12 @@ pub fn rr_active() -> bool {
+     crate::gbuffer::watching() && !RR_BROKEN.load(Relaxed)
+ }
+ 
++/// Whether DLSS or FSR is asked for and can answer in place of the title's
++/// own upscaler (`LARP_BYPASS_GAME_TAA`; DelusionFix v1.6.0).
++pub fn external_active() -> bool {
++    wanted() && NOT_USED.get().is_none() && upscaler_of(asked_for()) != OWN
++}
++
+ /// What is asked for is taken while the title runs.
+ pub fn live() -> bool {
+     NOT_USED.get().is_none() && RESET_REQUEST.load(Relaxed) != 0 && RENDER_THREAD.load(Relaxed)
+diff --git a/crates/larp-hle/src/settings.rs b/crates/larp-hle/src/settings.rs
+index f346ae3158f131a3a55cc6ca9db415bd8b73a991..22b09b981f8f249ea0ca3153d879aabac79ab505 100644
+--- a/crates/larp-hle/src/settings.rs
++++ b/crates/larp-hle/src/settings.rs
+@@ -1481,6 +1481,31 @@ fn render_scale(def: &Setting, value: Option<f64>) -> Option<(u32, u32)> {
+     Some((n.trim().parse().ok()?, d.trim().parse().ok()?))
+ }
+ 
++/// `LARP_BYPASS_GAME_TAA=1` (off by default; DelusionFix v1.6.0, from CNF's larp source of
++/// 2026-12-07): read once.
++fn bypass_game_taa() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("LARP_BYPASS_GAME_TAA").is_some_and(|v| v == "1"))
++}
++
++/// The title's TAA left at "default" (`written` `None`) goes off while DLSS or FSR answers in place of
++/// the title's own upscaler (`upscaled`); anything else is `written` as it was.
++/// shortcut: switching to the title's own upscaler in F10 mid-run leaves TAA off until the next start;
++/// restore the title's value if the switch ever leaves A/B tests.
++fn bypass_taa(key: &str, written: Option<f64>, title: f64, upscaled: bool) -> Option<f64> {
++    if key == "taa" && upscaled && written.is_none() && title > 0.0 { Some(0.0) } else { written }
++}
++
++#[cfg(test)]
++#[test]
++fn taa_goes_off_only_when_left_at_default_under_an_upscaler() {
++    assert_eq!(bypass_taa("taa", None, 1.0, true), Some(0.0));
++    assert_eq!(bypass_taa("taa", None, 1.0, false), None);
++    assert_eq!(bypass_taa("taa", Some(2.0), 1.0, true), Some(2.0)); // a chosen value stays
++    assert_eq!(bypass_taa("taa", None, 0.0, true), None); // already off
++    assert_eq!(bypass_taa("motion_blur", None, 1.0, true), None);
++}
++
+ /// At the entry of `frame_settings_mgr_apply(manager, block, flag)`: our
+ /// values into `block`, which the title is about to make current; the
+ /// title's own values read from it first where ours are not in it.
+@@ -1492,6 +1517,7 @@ pub unsafe fn applying(block: *mut u8) {
+     let mut guard = state();
+     let Some(s) = guard.as_mut() else { return };
+     let first = !s.applied;
++    let taa_off = bypass_game_taa() && larp_gpu::dlss::external_active();
+     let draw_scale = draw_scale_value(&s.opts);
+     s.applied = true;
+     let mut ours = Vec::new();
+@@ -1509,7 +1535,8 @@ pub unsafe fn applying(block: *mut u8) {
+         if first {
+             own.push((o.def.key, o.number(was)));
+         }
+-        match paced(o.def.key, larp_gpu::framecap::uncapped(), o.written()) {
++        let written = bypass_taa(o.def.key, o.written(), was, taa_off);
++        match paced(o.def.key, larp_gpu::framecap::uncapped(), written) {
+             None => {
+                 if first || o.title.is_none() || !(draw_scale.is_some() && is_draw_scale_controlled(o.def.key)) {
+                     o.title = Some(was);
+@@ -1671,6 +1698,7 @@ unsafe fn hand_over(manager: usize) {
+     }
+     let mut given = Vec::new();
+     let mut recalc_draw_scale = false;
++    let taa_off = bypass_game_taa() && larp_gpu::dlss::external_active();
+     for o in &mut s.opts {
+         let Some(pick) = o.queued.take() else {
+             continue;
+@@ -1694,7 +1722,12 @@ unsafe fn hand_over(manager: usize) {
+                 pick.map_or("default", |i| o.def.choices[i].text)
+             ));
+         } else if o.def.target.in_block()
+-            && let Some(v) = paced(o.def.key, larp_gpu::framecap::uncapped(), pick.map(|i| o.def.choices[i].value).or(o.title))
++            && let Some(v) = paced(
++                o.def.key,
++                larp_gpu::framecap::uncapped(),
++                pick.map(|i| o.def.choices[i].value)
++                    .or_else(|| o.title.map(|t| bypass_taa(o.def.key, None, t, taa_off).unwrap_or(t))),
++            )
+         {
+             // SAFETY: our copy, BLOCK_SIZE bytes.
+             unsafe { put(block, o.def.target, v) };
