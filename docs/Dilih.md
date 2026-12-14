@@ -1394,3 +1394,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Rank GPU work by pipeline and target
 
 [Patch 289](../patches/DILIH/compat-main/289-gpu-profiler.patch) adapts [DILIH's rank gpu work by pipeline and target](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/gpuprof.rs). Set `LARP_GPU_PROF=1` to collect GPU timestamps and rank up to 300 rows per ten-second window. Disabled by default. Includes draw target dimensions and formats, dispatch counts and group sizes, and shader tags. Cached resource labels are approximate. Card timing summaries share the reporting window when enabled together. Retains recorder handoff timing. No shader or pipeline cache change.
+
+### Separate selected draws from subsequent GPU work
+
+[Patch 290](../patches/DILIH/compat-main/290-card-split.patch) adapts [DILIH's separate selected draws from subsequent gpu work](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/cardzones.rs). Port Nipeno’s draw timing from DILIH. With GPU sums enabled through `LARP_CARD_TIMES=1`, set `LARP_CARD_SPLIT` to comma-separated shader hashes to bracket matching direct, indexed and indirect draws. The default empty list avoids extra lookups. Use a nonblocking pipeline peek on prepared draws and only log the first twelve split endings after releasing the sums lock. No shader or pipeline cache change.
