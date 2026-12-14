@@ -1569,7 +1569,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 
 ### World-aware frame and cache summaries
 
-[Patch 333](../patches/DILIH/compat-main/333-heartbeat.patch) adapts [DILIH's world-aware frame and cache summaries](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/heartbeat.rs). Report the first minute in the world separately, then five-minute windows of base frames with the slowest hundredth, gaps over 50 ms, memory and a startup settings fingerprint. Count translation failures from both shader cache entry points. These summaries supplement the recorder and do not change the benchmark window. No shader or pipeline cache change.
+[Patch 333](../patches/DILIH/compat-main/333-heartbeat.patch) adapts [DILIH's world-aware frame and cache summaries](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/heartbeat.rs). Report the first minute in the world separately, then five-minute windows of base frames with the slowest hundredth, gaps over 50 ms, memory and a startup settings fingerprint. Count translation failures from both shader cache entry points. These summaries supplement the recorder and do not change the benchmark window. No shader or pipeline cache change. Each base Present interval enters the summary exactly once.
 
 ### Optional bounded instance lookup
 
