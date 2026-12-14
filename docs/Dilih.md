@@ -1714,3 +1714,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Keep world controls neutral until explicitly selected
 
 [Patch 369](../patches/DILIH/compat-main/369-world-state.patch) adapts [DILIH's keep world controls neutral until explicitly selected](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/world.rs). Carry Skodar world choices and the population state credited to skuza-oss (Vodka 225e47f). Default weather, time, field of view, crowd and traffic remain title controlled. This prerequisite only defines state and its tests. No shader or pipeline cache change.
+
+### Gate density scaling on a matching build and complete getter groups
+
+[Patch 370](../patches/DILIH/compat-main/370-population-hooks.patch) adapts [DILIH's gate density scaling on a matching build and complete getter groups](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/apps/larp/src/hooks.rs). DILIH issue 340 carries skuza-oss Vodka 225e47f. At default density install nothing. Only scale a group when every getter in it matched. Keep density unchanged during performance comparisons. No shader or pipeline cache change.
