@@ -1,7 +1,7 @@
 #Requires -Version 7.4
 # Apply only to a fresh, isolated SourceOnly build. Never alter an installed copy.
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$Source, [switch]$FreshObjectUploads, [switch]$FirstSweepUploads, [switch]$RayTracingTables, [switch]$MipLock, [switch]$MipReserve, [switch]$RampSnapshot, [Alias("Baseline")][switch]$ComputePriming)
+param([Parameter(Mandatory)][string]$Source, [switch]$FreshObjectUploads, [switch]$FirstSweepUploads, [switch]$RayTracingTables, [switch]$MipLock, [switch]$MipReserve, [switch]$RampSnapshot, [switch]$ComputePriming, [switch]$Baseline)
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $base = '17ed4c1d53f6e6154d10b5fa9620f57eafe24336'
@@ -15,6 +15,7 @@ foreach ($file in $files) {
     Write-Host "Applied $($file.Name)"
 }
 if ((git -C $Source write-tree) -cne $expected) { throw 'Recorder tree mismatch' }
+if ($Baseline) { $ComputePriming = $true }
 if ($ComputePriming) { $RampSnapshot = $true }
 if ($RampSnapshot) { $MipReserve = $true }
 if ($MipReserve) { $MipLock = $true }
@@ -57,6 +58,11 @@ if ($ComputePriming) {
     git -C $Source apply --index "$PSScriptRoot/../patches/experiments/compute-priming.patch"
     $expected = 'c5c3a495702bd719c5f7c06a540d9db63ff90b25'
     if ((git -C $Source write-tree) -cne $expected) { throw 'Compute priming tree mismatch' }
+}
+if ($Baseline) {
+    git -C $Source apply --index "$PSScriptRoot/../patches/experiments/compat-pr-1780/preparation.patch"
+    $expected = '692379004740509b92e091519c4b6d7e8178ac2d'
+    if ((git -C $Source write-tree) -cne $expected) { throw 'RT preparation tree mismatch' }
 }
 git -C $Source diff --quiet
 Write-Host "Verified $expected"
