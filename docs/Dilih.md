@@ -1690,3 +1690,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Release the gameplay pointer with F2 on the presenting window
 
 [Patch 363](../patches/DILIH/compat-main/363-free-pointer.patch) adapts [DILIH's release the gameplay pointer with f2 on the presenting window](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/host/window_mode.rs). Port the larp-frontier toggle into the common HLE window handler. Reuse LarpCity capture accounting so repeats cannot toggle twice and cursor visibility counts do not accumulate across cycles. Keep keyboard input available. No shader or pipeline cache change.
+
+### Select one camera and keyboard path for DILIH bindings
+
+[Patch 364](../patches/DILIH/compat-main/364-native-routing.patch) adapts [DILIH's select one camera and keyboard path for dilih bindings](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/modules/gameinput/mnk.rs). Keep host input without a valid LARP_MNK_BINDINGS file. With bindings, route the mouse through the DILIH look and menu path. Only hand keyboard actions to native input after successful installation with LARP_NATIVE_INPUT=1 and LARP_NATIVE_BINDINGS. Preserve pad hotplug, tap duration and prompt labels. No shader or pipeline cache change.
