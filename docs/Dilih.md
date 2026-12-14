@@ -1710,3 +1710,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Run timed F10 changes without persisting measurements
 
 [Patch 368](../patches/DILIH/compat-main/368-settings-script.patch) adapts [DILIH's run timed f10 changes without persisting measurements](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/settings/script.rs). LARP_SETTINGS_SCRIPT names a text file of seconds with an s suffix, setting key and value per line. LARP_SETTINGS_SCRIPT_AFTER optionally names a start marker file. Both are unset by default. Respect fixed environment values and avoid updating the settings file even on a later unrelated save. Do not use for fixed-setting comparisons. No shader or pipeline cache change.
+
+### Keep world controls neutral until explicitly selected
+
+[Patch 369](../patches/DILIH/compat-main/369-world-state.patch) adapts [DILIH's keep world controls neutral until explicitly selected](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/world.rs). Carry Skodar world choices and the population state credited to skuza-oss (Vodka 225e47f). Default weather, time, field of view, crowd and traffic remain title controlled. This prerequisite only defines state and its tests. No shader or pipeline cache change.
