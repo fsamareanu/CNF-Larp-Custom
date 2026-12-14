@@ -1,0 +1,540 @@
+diff --git a/crates/larp-gpu/src/descriptor.rs b/crates/larp-gpu/src/descriptor.rs
+index 265b063f639967ea3c5e24453fe25b605b5023f5..63281ca54bf164b7084e9a27f254e03ce3a5691e 100644
+--- a/crates/larp-gpu/src/descriptor.rs
++++ b/crates/larp-gpu/src/descriptor.rs
+@@ -12,6 +12,7 @@ use crate::resource::{Memory, PAGEABLE_IIDS};
+ 
+ mod entries;
+ pub(crate) mod host;
++pub(crate) mod keptsweep;
+ #[cfg(test)]
+ mod read_tests;
+ pub(crate) mod stage;
+@@ -1489,32 +1490,42 @@ pub(crate) fn writing(handle: u64) -> Writing {
+ /// still backing off to 1 ms when a writer is genuinely preempted.
+ const READ_SPINS: u32 = 2048;
+ 
++/// One seqlock attempt. Optional sweeps defer a busy slot rather than
++/// sleeping with the submission lock held.
++#[inline]
++fn try_record<const N: usize>(handle: u64, stripe: &std::sync::atomic::AtomicU64) -> Option<[u32; N]> {
++    #[cfg(test)]
++    use read_tests::read_words;
++    use std::sync::atomic::{Ordering, fence};
++    let before = stripe.load(Ordering::Acquire);
++    if !before.is_multiple_of(STRIPE_DONE) {
++        return None;
++    }
++    let words = read_words::<N>(handle);
++    // The words are read before the stripe is read again.
++    fence(Ordering::Acquire);
++    (stripe.load(Ordering::Relaxed) == before).then_some(words)
++}
++
+ /// The first `N` words of the record at `handle` (3: tag, index,
+ /// generation; 8: a view's whole record), never parts of two writes
+ /// ([`Stripe`]).
+ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
+     #[cfg(test)]
+-    use read_tests::{read_words, sleep, spin_loop};
++    use read_tests::{sleep, spin_loop};
+     #[cfg(not(test))]
+     use std::{hint::spin_loop, thread::sleep};
+-    use std::sync::atomic::{Ordering, fence};
+     let stripe = stripe(handle);
+     let mut spins_left = READ_SPINS;
+     #[cfg(feature = "diagnostics")]
+     let mut again = false;
+     loop {
+-        let before = stripe.load(Ordering::Acquire);
+-        if before.is_multiple_of(STRIPE_DONE) {
+-            let words = read_words::<N>(handle);
+-            // The words are read before the stripe is read again.
+-            fence(Ordering::Acquire);
+-            if stripe.load(Ordering::Relaxed) == before {
+-                #[cfg(feature = "diagnostics")]
+-                if again {
+-                    RECORDS[READS_RETRIED].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+-                }
+-                return words;
++        if let Some(words) = try_record(handle, stripe) {
++            #[cfg(feature = "diagnostics")]
++            if again {
++                RECORDS[READS_RETRIED].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+             }
++            return words;
+         }
+         #[cfg(feature = "diagnostics")]
+         {
+diff --git a/crates/larp-gpu/src/descriptor/host.rs b/crates/larp-gpu/src/descriptor/host.rs
+index 1a1fa6f388b86d33947c9c71e75c8a58707530ff..76e3f2fc49eefa7ca486579f79ca20f2645fdae0 100644
+--- a/crates/larp-gpu/src/descriptor/host.rs
++++ b/crates/larp-gpu/src/descriptor/host.rs
+@@ -36,7 +36,10 @@ const NULL_KIND_BUF_UAV_RAW: u8 = 5;
+ const NULL_KIND_BUF_UAV_FLOAT: u8 = 6;
+ 
+ fn null_kind_for(view: &View) -> u8 {
+-    let is_buffer = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
++    null_kind_with(view, |r| crate::resource::buffer_bytes(*r as crate::object::This).is_some())
++}
++
++fn null_kind_with(view: &View, is_buffer: impl Fn(&usize) -> bool) -> u8 {
+     match view {
+         View::Constant(..) => NULL_KIND_CBV,
+         View::Placed(false, resource, _) if resource[0] == 1 => NULL_KIND_BUF_SRV,
+@@ -88,6 +91,9 @@ pub(crate) struct HostHeap {
+     /// Per-slot null descriptor kind (protected by the same stripe)
+     /// so repeated `By::Write` buffer views skip redundant `null_for` driver calls.
+     null_kind: Box<[std::sync::atomic::AtomicU8]>,
++    /// Null kind to use if a pinned buffer outlives its table entry.
++    /// Empty unless the optional sweep is active. Written under the stripe.
++    pinned_kind: Box<[std::sync::atomic::AtomicU8]>,
+     /// The host resource each slot views, held while the slot does: shaders
+     /// index heaps directly, so a slot the title has not rewritten since it
+     /// released the resource may still be read, and a freed host resource
+@@ -674,6 +680,9 @@ impl HostHeap {
+             null_kind: (0..count as usize)
+                 .map(|_| std::sync::atomic::AtomicU8::new(if sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV }))
+                 .collect(),
++            pinned_kind: (0..if !sampler && super::keptsweep::on() { count as usize } else { 0 })
++                .map(|_| std::sync::atomic::AtomicU8::new(NULL_KIND_OTHER))
++                .collect(),
+             kept: (0..slots_end).map(|_| Mutex::new(None)).collect(),
+             // (A view heap's first dynamic slot is the heap view's for good:
+             // `HostHeap::heap_view`; with the loop report its second is
+@@ -1547,6 +1556,59 @@ impl HostHeap {
+         self.keep(index, None);
+     }
+ 
++    /// Never infer the kind from a released title resource. Only a slot
++    /// whose record still names that exact dead generation may be cleared.
++    pub(super) fn sweep_stale_kept(
++        &self,
++        start: u64,
++        step: u64,
++        entries: Option<&std::collections::HashSet<u32>>,
++        retry: &mut bool,
++    ) -> usize {
++        use std::sync::atomic::Ordering::Relaxed;
++        let mut swept = 0;
++        for (i, pinned) in self.pinned_kind.iter().enumerate() {
++            if pinned.load(Relaxed) == NULL_KIND_OTHER
++                || entries.is_some_and(|set| !set.contains(&(self.made[i].load(Relaxed) as u32)))
++            {
++                continue;
++            }
++            let index = i as u32;
++            let Ok(_stripe) = self.made_locks[self.stripes.at(index)].0.try_lock() else {
++                *retry = true;
++                continue;
++            };
++            let kind = pinned.load(Relaxed);
++            let key = self.made[i].load(Relaxed);
++            if kind == NULL_KIND_OTHER || key == 0 || !self.keeps(index) {
++                continue;
++            }
++            let handle = start + u64::from(index) * step;
++            let Some(record) = super::try_record(handle, super::stripe(handle)) else {
++                *retry = true;
++                continue;
++            };
++            if !super::keptsweep::stale(key, record, |i, g| view_at(i, g).is_some()) {
++                continue;
++            }
++            if self.buffer_slot_held(index) || !crate::texevents::linger_over(handle) {
++                *retry = true;
++                continue;
++            }
++            if !null_pinned_buffer(kind, self.cpu(index)) {
++                continue;
++            }
++            self.made[i].store(0, Relaxed);
++            self.null_kind[i].store(kind, Relaxed);
++            pinned.store(NULL_KIND_OTHER, Relaxed);
++            self.set_shift(index, 0);
++            self.keep(index, None);
++            self.note_buffer(index, None);
++            swept += 1;
++        }
++        swept
++    }
++
+     /// The title slots that hold buffer views.
+     pub(crate) fn buffer_slots(&self) -> Vec<u32> {
+         let buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+@@ -2375,6 +2437,16 @@ impl HostHeap {
+             // read it later; a texture not copied yet is copied by then.
+             #[cfg(feature = "diagnostics")]
+             self.set_null_why(index, Some(crate::nullviews::last()).filter(|&w| w != crate::nullviews::NOT_FILLED).unwrap_or(0));
++            if let Some(kind) = self.pinned_kind.get(index as usize) {
++                let kind_now = match &kept {
++                    Some(Some(resource)) => null_kind_with(&view, |_| {
++                        // SAFETY: use the retained host resource, never a released title pointer.
++                        unsafe { resource.GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER }
++                    }),
++                    _ => NULL_KIND_OTHER,
++                };
++                kind.store(kind_now, std::sync::atomic::Ordering::Relaxed);
++            }
+             if !skip_keep_none {
+                 self.keep(index, kept.flatten());
+             }
+@@ -4603,6 +4675,39 @@ pub(crate) mod texture_check {
+     }
+ }
+ 
++fn null_constant(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
++    let Some(host) = host() else { return };
++    let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
++    // SAFETY: a slot of our heap; a zero location makes a null view.
++    unsafe { host.device.CreateConstantBufferView(Some(&desc), at) };
++    crate::shows::wrote(at, None, "null");
++}
++
++/// Use the same null builders as a regular making. Texture or unknown
++/// slots must keep their resource and descriptor intact.
++fn null_pinned_buffer(kind: u8, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> bool {
++    let Some(host) = host() else { return false };
++    match kind {
++        NULL_KIND_CBV => null_constant(at),
++        NULL_KIND_BUF_SRV => null_buffer_view(at),
++        NULL_KIND_BUF_UAV | NULL_KIND_BUF_UAV_RAW | NULL_KIND_BUF_UAV_FLOAT => {
++            let desc = null_uav_buffer_of_kind(kind);
++            // SAFETY: the caller holds the stripe of this idle buffer slot.
++            unsafe {
++                host.device.CreateUnorderedAccessView(
++                    None::<&ID3D12Resource>,
++                    None::<&ID3D12Resource>,
++                    Some(&desc),
++                    at,
++                )
++            };
++            crate::shows::wrote(at, None, "null");
++        }
++        _ => return false,
++    }
++    true
++}
++
+ /// A null view of the kind `view` is, for a slot whose view the host
+ /// cannot make: unordered access (to a buffer or a 2D texture) or a shader
+ /// view. Writes to it are dropped, reads give zeros.
+@@ -4642,12 +4747,7 @@ fn write_null(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, is_buffer: impl Fn(&
+         View::Placed(false, _, desc) => {
+             return null_like(desc[..10].try_into().unwrap_or(&[0; 10]), at);
+         }
+-        View::Constant(..) => {
+-            let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
+-            // SAFETY: a slot of our heap; a zero location makes a null view.
+-            unsafe { host.device.CreateConstantBufferView(Some(&desc), at) };
+-            return crate::shows::wrote(at, None, "null");
+-        }
++        View::Constant(..) => return null_constant(at),
+         _ => return null_view(at),
+     };
+     let desc = if buffer {
+@@ -4742,7 +4842,11 @@ fn null_uav_buffer_raw(view: &View) -> bool {
+ /// UAV Dimension In Descriptor: TypedBuffer"). A typed one has the channel
+ /// class of the view's format ([`null_uav_format`]).
+ fn null_uav_buffer_desc(view: &View) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+-    if null_uav_buffer_raw(view) {
++    null_uav_buffer_of_kind(null_kind_buf_uav(view))
++}
++
++fn null_uav_buffer_of_kind(kind: u8) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
++    if kind == NULL_KIND_BUF_UAV_RAW {
+         D3D12_UNORDERED_ACCESS_VIEW_DESC {
+             Format: DXGI_FORMAT_R32_TYPELESS,
+             ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+@@ -4756,7 +4860,7 @@ fn null_uav_buffer_desc(view: &View) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+         }
+     } else {
+         D3D12_UNORDERED_ACCESS_VIEW_DESC {
+-            Format: null_uav_format(unordered_format(view)),
++            Format: if kind == NULL_KIND_BUF_UAV_FLOAT { DXGI_FORMAT_R32_FLOAT } else { DXGI_FORMAT_R32_UINT },
+             ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+             ..Default::default()
+         }
+@@ -5329,6 +5433,14 @@ mod tests {
+         assert_eq!(null_kind_for(&unordered(12, 1)), NULL_KIND_BUF_UAV);
+         assert_eq!(null_kind_for(&unordered(43, 1)), NULL_KIND_BUF_UAV);
+         assert_eq!(null_kind_for(&raw), NULL_KIND_BUF_UAV_RAW);
++        // The optional sweep records the same kinds using a host buffer.
++        for view in [raw, unordered(10, 1), unordered(42, 1)] {
++            let kind = null_kind_with(&view, |_| true);
++            let desc = null_uav_buffer_of_kind(kind);
++            assert_eq!(desc.ViewDimension, D3D12_UAV_DIMENSION_BUFFER);
++            assert_eq!(desc.Format, null_uav_buffer_desc(&view).Format);
++        }
++        assert_eq!(null_kind_with(&unordered(10, 4), |_| false), NULL_KIND_OTHER);
+         // A placed view's likewise.
+         let mut resource = [0u32; 14];
+         resource[0] = 1;
+diff --git a/crates/larp-gpu/src/descriptor/keptsweep.rs b/crates/larp-gpu/src/descriptor/keptsweep.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..1cc3c4060165af5369807aa216d71e43612dee0c
+--- /dev/null
++++ b/crates/larp-gpu/src/descriptor/keptsweep.rs
+@@ -0,0 +1,132 @@
++//! `LARP_KEPT_SWEEP=1` (off by default): stale buffer slots let go of what
++//! they pin, so the card takes the memory of released buffers back.
++//!
++//! A title slot keeps the host resource its view shows (`HostHeap::kept`)
++//! until the title writes the slot again: shaders index heaps directly, so
++//! a slot not rewritten since its resource was released may still be read.
++//! A slot the title never writes again pins its resource for the run. Once
++//! a second, after releases, check the current generation under each slot's
++//! stripe. Skip the sweep while any submission or first bind can race it.
++//! Only buffer and constant slots with their exact original record qualify.
++//! The first-bind gate follows larpcity/larp #2640 (3f699f0a8).
++//!
++//! Ported from larpcity/larp pull request #905 by Lakanya ("VRAM:
++//! periodically unpin stale HostHeap::kept slots after descriptor::forget",
++//! superseded), as TrinityForever15/larp-rdna2 carries it: 9132ea6d1 (the port),
++//! 75e58a00f (no slot made a null of another type: AMD devices are removed
++//! on the mismatch), 69fcca0fd (opt-in: ~3.5 fps on an RX 6650 XT).
++
++use std::sync::OnceLock;
++use std::sync::atomic::{AtomicU64, Ordering};
++
++/// Whether `LARP_KEPT_SWEEP` is on (read once).
++pub(crate) fn on() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = larp_core::switch::on("LARP_KEPT_SWEEP");
++        if on {
++            tracing::info!(
++                "LARP_KEPT_SWEEP=1: slots of released buffers let go of them (larpcity/larp #905)"
++            );
++        }
++        on
++    })
++}
++
++/// A recycled entry, a new record waiting for its mirror, and an inline
++/// descriptor are all ineligible. Ask about the generation under the stripe.
++pub(super) fn stale(made: u64, record: [u32; 3], live: impl FnOnce(u32, u32) -> bool) -> bool {
++    let [tag, i, generation] = record;
++    tag == super::VIEW_TAG
++        && generation != 0
++        && generation >> super::KIND_SHIFT == 0
++        && made == (u64::from(generation) << 32 | u64::from(i))
++        && !live(i, generation)
++}
++
++static LAST_ENDED: AtomicU64 = AtomicU64::new(0);
++static LAST_MS: AtomicU64 = AtomicU64::new(0);
++
++pub(crate) fn due() -> bool {
++    on()
++        && super::ended_count() != LAST_ENDED.load(Ordering::Relaxed)
++        && crate::host::now_ms().saturating_sub(LAST_MS.load(Ordering::Relaxed)) >= 1000
++}
++
++/// Called under the submission lock with no flights. A busy recording
++/// leaves the release count pending for the next submission or landing.
++pub(crate) fn sweep() {
++    if !due() {
++        return;
++    }
++    let Some(_idle) = super::stage::idle_lists() else { return };
++    static SWEPT: AtomicU64 = AtomicU64::new(0);
++    static TOLD: AtomicU64 = AtomicU64::new(0);
++    let ended = super::ended_count();
++    // A wrapped release log requires a full scan. Otherwise avoid taking
++    // stripes or consulting live generations for unrelated buffers.
++    let entries = super::ended_in(LAST_ENDED.load(Ordering::Relaxed), ended)
++        .map(|indices| indices.into_iter().collect::<std::collections::HashSet<_>>());
++    let mut retry = false;
++    let heaps = super::SHADER_HEAPS
++        .read()
++        .unwrap_or_else(|e| e.into_inner());
++    let mut swept = 0;
++    for &(start, _, at) in heaps.iter() {
++        // SAFETY: a heap listed is alive while the list's lock is held.
++        let heap = unsafe { &*(at as *const super::Heap) };
++        if let (false, Some(Some(host)), Some(step)) = (
++            heap.samplers(),
++            heap.host.get(),
++            super::increment(heap.desc.kind),
++        ) {
++            swept += host.sweep_stale_kept(start, u64::from(step), entries.as_ref(), &mut retry);
++        }
++    }
++    drop(heaps);
++    LAST_MS.store(crate::host::now_ms(), Ordering::Relaxed);
++    if !retry {
++        LAST_ENDED.store(ended, Ordering::Relaxed);
++    }
++    let total = SWEPT.fetch_add(swept as u64, Ordering::Relaxed) + swept as u64;
++    let now = crate::host::now_ms();
++    if total > 0 && now >= TOLD.load(Ordering::Relaxed) + 60_000 {
++        TOLD.store(now, Ordering::Relaxed);
++        tracing::info!(
++            total,
++            "LARP_KEPT_SWEEP: slots of released buffers let go of so far"
++        );
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::stale;
++    use super::super::{KIND_SHIFT, VIEW_TAG};
++
++    #[test]
++    fn a_sweep_never_waits_for_a_writer() {
++        use std::sync::atomic::{AtomicU64, Ordering};
++        #[repr(align(16))]
++        struct Slot([u32; 4]);
++        let slot = Slot([VIEW_TAG, 12, 5, 0]);
++        let handle = &raw const slot.0 as u64;
++        let stripe = AtomicU64::new(1);
++        assert_eq!(super::super::try_record::<3>(handle, &stripe), None);
++        stripe.store(super::super::STRIPE_DONE, Ordering::Release);
++        assert_eq!(super::super::try_record(handle, &stripe), Some([VIEW_TAG, 12, 5]));
++    }
++
++    #[test]
++    fn a_recycled_view_or_an_unmirrored_write_is_not_stale() {
++        let made = (5u64 << 32) | 17;
++        let record = [VIEW_TAG, 17, 5];
++        assert!(stale(made, record, |_, _| false));
++        assert!(!stale(made, record, |i, g| (i, g) == (17, 5)));
++        for changed in [[VIEW_TAG, 17, 6], [VIEW_TAG, 18, 5], [0, 17, 5]] {
++            assert!(!stale(made, changed, |_, _| panic!("different record")));
++        }
++        let inline = 1u32 << KIND_SHIFT;
++        assert!(!stale((u64::from(inline) << 32) | 17, [VIEW_TAG, 17, inline], |_, _| false));
++    }
++}
+diff --git a/crates/larp-gpu/src/descriptor/stage.rs b/crates/larp-gpu/src/descriptor/stage.rs
+index 3784f16c9516312929e1eb82ec085e371ccd348f..296818ac0e9c80f56b566f3004a821b45ce930f1 100644
+--- a/crates/larp-gpu/src/descriptor/stage.rs
++++ b/crates/larp-gpu/src/descriptor/stage.rs
+@@ -428,6 +428,16 @@ struct Order {
+ 
+ static ORDER: Mutex<Order> = Mutex::new(Order { serial: 0, live: BTreeSet::new(), ended: VecDeque::new() });
+ 
++// Exclude first binds while rewriting title descriptors. Never keep ORDER
++// across a rewrite: forgetting a view can take ORDER under the views lock.
++static FIRST_BIND: Mutex<()> = Mutex::new(());
++
++pub(crate) fn idle_lists() -> Option<std::sync::MutexGuard<'static, ()>> {
++    let gate = FIRST_BIND.try_lock().ok()?;
++    let idle = ORDER.lock().unwrap_or_else(|e| e.into_inner()).live.is_empty();
++    idle.then_some(gate)
++}
++
+ impl Order {
+     /// Stamps and records `ended` under `ORDER`, returning any entries whose
+     /// stamp is already below every live list's serial.
+@@ -601,6 +611,8 @@ impl Live {
+     /// place among the live lists taken under the same lock.
+     pub(crate) fn begin(&mut self) -> u64 {
+         if self.0 == 0 {
++            let _gate = super::keptsweep::on()
++                .then(|| FIRST_BIND.lock().unwrap_or_else(|e| e.into_inner()));
+             let mut order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+             order.serial += 1;
+             self.0 = order.serial;
+@@ -2752,6 +2764,42 @@ pub(crate) fn line(frames: f64) {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn unsubmitted_lists_block_title_slot_retirement() {
++        const CHILD: &str = "TEST_DESCRIPTOR_IDLE_LISTS_CHILD";
++        if std::env::var_os(CHILD).is_none() {
++            let result = std::process::Command::new(std::env::current_exe().unwrap())
++                .args(["--exact", "descriptor::stage::tests::unsubmitted_lists_block_title_slot_retirement"])
++                .env(CHILD, "1")
++                .env("LARP_KEPT_SWEEP", "1")
++                .output()
++                .unwrap();
++            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
++            assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed; 0 failed"));
++            return;
++        }
++        let mut a = Live::default();
++        let mut b = Live::default();
++        a.begin();
++        b.begin();
++        assert!(idle_lists().is_none());
++        a.end();
++        assert!(idle_lists().is_none());
++        // Keep at least one recording live across each handoff. Neither
++        // resetting one list nor dropping it permits a global rewrite.
++        for _ in 0..1024 {
++            a.begin();
++            b.end();
++            assert!(idle_lists().is_none());
++            b.begin();
++            a.end();
++            assert!(idle_lists().is_none());
++        }
++        drop(b);
++        let _idle = idle_lists().expect("last list dropped");
++        assert!(FIRST_BIND.try_lock().is_err());
++    }
++
+     fn fake_kept(key: u64, range: Option<(u64, u64)>) -> Arc<Kept> {
+         Arc::new(Kept {
+             staged: Staged {
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index 0ffd6da82f18137db9565db562f45c2795378199..ba5011020d0edefba2a11edc2654fd4459e98243 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -4498,6 +4498,10 @@ impl State {
+         // Heaps first: a root signature with directly indexed heaps must be
+         // set after them.
+         if self.host_heaps != self.heaps {
++            // Direct indexing needs the list lifetime even without a staged table.
++            if self.heaps[0] != 0 && crate::descriptor::keptsweep::on() {
++                self.live.begin();
++            }
+             let mut heaps: [Option<ID3D12DescriptorHeap>; 2] = [None, None];
+             let mut n = 0usize;
+             for &h in &self.heaps {
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 12f4e3d2d2ac4f096fff2162e8d86bc5b231a837..d1a4c7b9f5b312f1b74520913357ded13225704a 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -9471,6 +9471,12 @@ fn lander() {
+             crate::list::recycle(lists, &order);
+             LAND_STATS[1].fetch_max(at.elapsed().as_micros() as u64, Ordering::Relaxed);
+         }
++        // Retry after recycling the entire batch, including its last live list.
++        if crate::descriptor::keptsweep::due()
++            && let Some(host) = host()
++        {
++            host.try_sweep_pinned();
++        }
+     }
+ }
+ 
+@@ -13726,6 +13732,7 @@ impl Host {
+     /// air once a second (after [`SWEEP_SETTLE_MS`] with `LARP_SWEEP_SETTLE=1`;
+     /// [`sweep_due`]).
+     fn sweep(&self, late: bool) {
++        self.try_sweep_pinned();
+         release_early(self);
+         tick();
+         let behind = late && flying();
+@@ -13754,6 +13761,16 @@ impl Host {
+         }
+     }
+ 
++    /// Never wait for submission or drain the GPU for optional reclamation.
++    fn try_sweep_pinned(&self) {
++        if crate::descriptor::keptsweep::due()
++            && let Ok(_submitted) = self.submitted.try_lock()
++            && !flying()
++        {
++            crate::descriptor::keptsweep::sweep();
++        }
++    }
++
+     /// Waits until the thread that lands flights ([`relay_worker`]) has
+     /// landed everything in the air ([`late`]) and nothing is being landed.
+     /// Every point that settled the flights comes here, so each still sees
