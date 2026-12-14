@@ -1546,3 +1546,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Generated-frame pacing history
 
 [Patch 327](../patches/DILIH/compat-main/327-generation-interval.patch) adapts [DILIH's generated-frame pacing history](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/dlssfg.rs). Use the DILIH 4–100 ms sample bounds for the default 50/50 interval. LARP_FG_PACE_SMOOTH=1 instead weights history at 75 percent, bounds the new sample to 8–67 ms and limits generator input timing to 4–100 ms. Frame generation only. From SomeRandomGame via DILIH. No shader or pipeline cache change.
+
+### Frame generation motion diagnostics
+
+[Patch 328](../patches/DILIH/compat-main/328-generation-motion-flags.patch) adapts [DILIH's frame generation motion diagnostics](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/dlssfg.rs). Optional GIMZZY motion flags via DILIH for NGX and the host Streamline backend. LARP_SLFG_CAMERA, LARP_SLFG_DILATED and LARP_SLFG_JITTERED accept 0 or 1 at startup. Leave unset to retain normal camera, dilation and per-frame jitter flags. Skodar has separate constants. No shader or pipeline cache change.
