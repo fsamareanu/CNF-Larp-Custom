@@ -1718,3 +1718,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Gate density scaling on a matching build and complete getter groups
 
 [Patch 370](../patches/DILIH/compat-main/370-population-hooks.patch) adapts [DILIH's gate density scaling on a matching build and complete getter groups](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/apps/larp/src/hooks.rs). DILIH issue 340 carries skuza-oss Vodka 225e47f. At default density install nothing. Only scale a group when every getter in it matched. Keep density unchanged during performance comparisons. No shader or pipeline cache change.
+
+### Keep requested weather and clock changes on the weather update thread
+
+[Patch 371](../patches/DILIH/compat-main/371-weather-picker.patch) adapts [DILIH's keep requested weather and clock changes on the weather update thread](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/apps/larp/src/weather_pick.rs). Integrate the DILIH weather picker in larp-hle alongside the existing weather watchdog. Verify the image hash and extent before installing its separate call-site hook. Protect intentional holds and use checked host reads for the optional table dump. Leave the clock and weather under title control by default. No shader or pipeline cache change.
