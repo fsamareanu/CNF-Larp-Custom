@@ -1650,3 +1650,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Wire the DILIH DualSense controls into the F10 settings
 
 [Patch 353](../patches/DILIH/compat-main/353-dualsense-controls.patch) adapts [DILIH's wire the dilih dualsense controls into the f10 settings](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-game/src/settings.rs). Expose 21 live options for motors, actuator shaping, Bluetooth, trigger response, vehicle classes, menu quieting and diagnostics. Retain the single host haptics_gain row for DILIH volume choices and named or numeric trigger strength. Set LARP_DS_DIAG=1 in user.env for state lines and F8 markers. Optional Debug pictures saves local stamped PNGs when logging is on. No shader or pipeline cache change.
+
+### Route PlayStation pads through native HID alongside SDL
+
+[Patch 354](../patches/DILIH/compat-main/354-sdl-hid-routing.patch) adapts [DILIH's route playstation pads through native hid alongside sdl](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/modules/gameinput/sdl.rs). Default to DILIH HID ownership with SDL loaded. LARP_DS_HID=0 leaves PlayStation controllers to SDL. Preserve stable LarpCity rumble slots and hotplug identity including Nintendo prompts. No shader or pipeline cache change.

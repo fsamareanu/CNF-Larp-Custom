@@ -1,0 +1,313 @@
+diff --git a/crates/larp-hle/src/modules/gameinput.rs b/crates/larp-hle/src/modules/gameinput.rs
+index 371a6a37289a45cf2c47f4c38590b289ebe84de9..d9feb306a0de8922d28429539320c44f9708324b 100644
+--- a/crates/larp-hle/src/modules/gameinput.rs
++++ b/crates/larp-hle/src/modules/gameinput.rs
+@@ -291,7 +291,7 @@ pub enum LastInput {
+     KeyboardMouse,
+     /// A host pad read through XInput or an unclassified SDL pad.
+     Pad,
+-    /// A DualSense or DualShock 4 read over native HID.
++    /// A DualSense or DualShock 4 read over native HID or identified by SDL.
+     PlayStationPad,
+     /// A Switch Pro or paired Joy-Con identified by SDL.
+     NintendoPad,
+diff --git a/crates/larp-hle/src/modules/gameinput/playstation.rs b/crates/larp-hle/src/modules/gameinput/playstation.rs
+index 2e2f63e598b3420ed97a5127bc86ff6475684fde..90aa5b0dcd289aec086bd6305d6d079a54c11edd 100644
+--- a/crates/larp-hle/src/modules/gameinput/playstation.rs
++++ b/crates/larp-hle/src/modules/gameinput/playstation.rs
+@@ -1380,6 +1380,26 @@ pub(super) fn release_report(
+ #[cfg(windows)]
+ pub(super) use host::{hid_paths, pads_into, rumble, stop_rumble};
+ 
++/// `LARP_DS_HID` (on by default since 1.3; `0` / `off` gives these pads back to SDL): a DualSense or
++/// DualShock 4 is read and driven by larp's own HID reader even with SDL3.dll there (SDL keeps every
++/// other pad and leaves these alone), so the pad gets our own output report (motors at their full
++/// range with the legacy rumble emulation, trigger effects, light bar, player light) as when SDL3.dll
++/// is missing. Nothing with `LARP_DUALSENSE=0`.
++#[cfg(windows)]
++pub(super) fn hid_first() -> bool {
++    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
++        parse_hid_first(std::env::var("LARP_DS_HID").ok().as_deref()) && mode() != Mode::Off
++    });
++    *ON
++}
++
++fn parse_hid_first(given: Option<&str>) -> bool {
++    let off = |v: &str| {
++        v == "0" || ["off", "false", "no"].iter().any(|w| v.eq_ignore_ascii_case(w))
++    };
++    given.map(str::trim).is_none_or(|v| !off(v))
++}
++
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub(super) enum Mode {
+     Off,
+@@ -3160,6 +3180,18 @@ mod tests {
+         assert_eq!(lightbar(), Some(title_presets::LIGHTBAR_RED));
+     }
+ 
++    #[test]
++    fn hid_first_is_on_unless_turned_off() {
++        assert!(super::parse_hid_first(None));
++        assert!(super::parse_hid_first(Some("")));
++        assert!(super::parse_hid_first(Some("1 ")));
++        assert!(super::parse_hid_first(Some("on")));
++        assert!(!super::parse_hid_first(Some("0")));
++        assert!(!super::parse_hid_first(Some("0 ")));
++        assert!(!super::parse_hid_first(Some("off")));
++        assert!(!super::parse_hid_first(Some("FALSE")));
++    }
++
+     #[cfg(windows)]
+     #[test]
+     fn named_and_numeric_strength_do_not_stack() {
+diff --git a/crates/larp-hle/src/modules/gameinput/sdl.rs b/crates/larp-hle/src/modules/gameinput/sdl.rs
+index e0414ec5264d61fad32bd825da9ccb94b69afb59..af12dca8661f6419729fa32a1f8397b1c5a0ffc9 100644
+--- a/crates/larp-hle/src/modules/gameinput/sdl.rs
++++ b/crates/larp-hle/src/modules/gameinput/sdl.rs
+@@ -1,5 +1,5 @@
+-//! Host pads through SDL3's gamepad API: XInput's pads, and those XInput
+-//! does not see, the DualShock 4 and the DualSense over USB and Bluetooth.
++//! Host pads through SDL3. By default, the native HID reader fills SDL's
++//! free slots with DualShock 4 and DualSense pads; LARP_DS_HID=0 gives them to SDL.
+ //! `SDL3.dll` is loaded at run time from the folder `LARP_SDL_PATH` names,
+ //! else from beside the executable; without it, or when SDL's gamepads do
+ //! not start, the pads come from XInput (`super::host`). The keyboard is
+@@ -26,6 +26,7 @@ use std::ffi::{CStr, c_char, c_int, c_void};
+ use std::os::windows::ffi::OsStrExt;
+ use std::path::PathBuf;
+ use std::sync::mpsc::{RecvTimeoutError, SyncSender};
++use std::sync::atomic::{AtomicU64, Ordering};
+ use std::sync::{Arc, Mutex};
+ use std::time::{Duration, Instant};
+ 
+@@ -56,6 +57,28 @@ const RUMBLE_RESEND: Duration = Duration::from_secs(1);
+ const TRIGGER_DOWN: i16 = 16384;
+ 
+ const SDL_INIT_GAMEPAD: u32 = 0x2000;
++/// `SDL_GamepadType`s with a word for the log and `larp pads` (the launcher reads these words).
++const TYPES: [(c_int, &str); 8] = [
++    (0, "unknown"),
++    (1, "standard"),
++    (2, "xbox360"),
++    (3, "xboxone"),
++    (4, "ps3"),
++    (5, "ps4"),
++    (6, "ps5"),
++    (7, "switch"),
++];
++
++const TYPE_PS4: c_int = 5;
++const TYPE_PS5: c_int = 6;
++
++fn type_word(kind: c_int) -> &'static str {
++    TYPES
++        .iter()
++        .find(|(k, _)| *k == kind)
++        .map_or("other", |(_, w)| w)
++}
++
+ 
+ /// `SDL_GamepadButton` by position (south: Xbox A, PlayStation cross), and
+ /// our bit for it. Touchpad click (20) maps to `VIEW` alongside Back (4),
+@@ -131,6 +154,8 @@ api! {
+     set_gamepad_events_enabled: c"SDL_SetGamepadEventsEnabled" => unsafe extern "C" fn(bool),
+     update_gamepads: c"SDL_UpdateGamepads" => unsafe extern "C" fn(),
+     get_gamepads: c"SDL_GetGamepads" => unsafe extern "C" fn(*mut c_int) -> *mut u32,
++    get_gamepad_name_for_id: c"SDL_GetGamepadNameForID" => unsafe extern "C" fn(u32) -> *const c_char,
++    get_gamepad_type_for_id: c"SDL_GetGamepadTypeForID" => unsafe extern "C" fn(u32) -> c_int,
+     open_gamepad: c"SDL_OpenGamepad" => unsafe extern "C" fn(u32) -> Gamepad,
+     close_gamepad: c"SDL_CloseGamepad" => unsafe extern "C" fn(Gamepad),
+     gamepad_connected: c"SDL_GamepadConnected" => unsafe extern "C" fn(Gamepad) -> bool,
+@@ -208,12 +233,25 @@ unsafe fn text(s: *const c_char) -> String {
+     }
+ }
+ 
++/// Whether SDL's pad of type `kind` named `name` is a DualSense or DualShock 4 (by its type, or by its name when
++/// SDL reads it without its own Sony driver).
++fn playstation_pad(kind: c_int, name: &str) -> bool {
++    let name = name.to_ascii_lowercase();
++    kind == TYPE_PS4
++        || kind == TYPE_PS5
++        || ["dualsense", "dualshock", "ps4 controller", "ps5 controller", "wireless controller"]
++            .iter()
++            .any(|word| name.contains(word))
++}
++
++
+ /// SDL_GamepadType from SDL 3.4 headers. Do not infer a family
+ /// from a device name, or classify unrelated/unknown types as Nintendo.
+ fn input_kind(gamepad_type: c_int) -> LastInput {
+     const NINTENDO_SWITCH_PRO: c_int = 7;
+     const NINTENDO_SWITCH_JOYCON_PAIR: c_int = 10;
+     match gamepad_type {
++        TYPE_PS4 | TYPE_PS5 => LastInput::PlayStationPad,
+         NINTENDO_SWITCH_PRO | NINTENDO_SWITCH_JOYCON_PAIR => LastInput::NintendoPad,
+         _ => LastInput::Pad,
+     }
+@@ -238,17 +276,54 @@ struct Shared {
+     rumble: Mutex<[Option<(u16, u16)>; PADS]>,
+ }
+ 
++static HID_SLOT_IDS: [AtomicU64; PADS] = [const { AtomicU64::new(u64::MAX) }; PADS];
++
++fn hid_slot(slot: usize, id: u64) {
++    if HID_SLOT_IDS[slot].load(Ordering::Relaxed) != id {
++        super::ACTIVITY.gone(slot);
++        HID_SLOT_IDS[slot].store(id, Ordering::Relaxed);
++    }
++}
++
+ /// The source: SDL's pads, the keyboard as with XInput.
+ pub(super) struct Sdl {
+     shared: Arc<Shared>,
+     packets: Packets,
++    hid: Vec<(u64, PadState)>,
++    seen: [Option<Snapshot>; PADS],
+ }
+ 
+ impl Source for Sdl {
+     fn pad(&mut self, slot: usize) -> Option<PadState> {
+-        let Some(pad) = lock(&self.shared.pads)[slot] else {
++        // State polls in slot order. Use one consistent SDL snapshot so a hotplug
++        // cannot claim a slot halfway through assigning native controllers.
++        if slot == 0 {
++            self.seen = *lock(&self.shared.pads);
++            if super::playstation::hid_first() {
++                super::playstation::pads_into(&mut self.hid);
++                for (i, pad) in self.seen.iter().enumerate() {
++                    if pad.is_some() {
++                        hid_slot(i, u64::MAX);
++                    }
++                }
++            }
++        }
++        let Some(pad) = self.seen[slot] else {
+             self.packets.gone(slot);
+-            return None;
++            let found = super::playstation::hid_for_slot(slot, &self.hid, |i| {
++                HID_SLOT_IDS[i].load(Ordering::Relaxed)
++            });
++            let Some((id, state)) = found else {
++                hid_slot(slot, u64::MAX);
++                return None;
++            };
++            hid_slot(slot, id);
++            super::observe_host_pad(slot, &state);
++            if state.pressed() {
++                super::note_input(LastInput::PlayStationPad);
++                super::mouse::note_pad_activity();
++            }
++            return Some(state);
+         };
+         self.packets.read_as(slot, pad.changes, pad.down, &pad.state, pad.input);
+         Some(pad.state)
+@@ -261,7 +336,14 @@ impl Source for Sdl {
+     /// Leaves the speeds for the thread, which owns SDL.
+     fn rumbler(&self) -> Rumbler {
+         let shared = self.shared.clone();
+-        Box::new(move |slot, low, high| lock(&shared.rumble)[slot] = Some((low, high)))
++        Box::new(move |slot, low, high| {
++            let hid = HID_SLOT_IDS[slot].load(Ordering::Relaxed);
++            if hid != u64::MAX {
++                super::playstation::rumble(hid, low, high);
++                return;
++            }
++            lock(&shared.rumble)[slot] = Some((low, high));
++        })
+     }
+ }
+ 
+@@ -286,6 +368,8 @@ pub(super) fn start() -> Result<Box<dyn Source>, String> {
+             Ok(Box::new(Sdl {
+                 shared,
+                 packets: Packets::default(),
++                hid: Vec::new(),
++                seen: [None; PADS],
+             }))
+         }
+         Ok(Err(why)) => Err(why),
+@@ -308,6 +392,13 @@ fn sdl() -> Result<(Api, String), String> {
+         for (name, value) in HINTS {
+             (api.set_hint)(name.as_ptr(), value.as_ptr());
+         }
++        // `LARP_DS_HID` (on by default; `0` gives them to SDL): SDL's own DualSense and DualShock 4
++        // drivers off, so SDL writes nothing to these pads (the HID reader drives them); [`Thread::plug`] leaves them out too.
++        if super::playstation::hid_first() {
++            for name in [c"SDL_JOYSTICK_HIDAPI_PS5", c"SDL_JOYSTICK_HIDAPI_PS4"] {
++                (api.set_hint)(name.as_ptr(), c"0".as_ptr());
++            }
++        }
+         if !(api.init)(SDL_INIT_GAMEPAD) {
+             let why = api.error();
+             (api.quit)();
+@@ -476,6 +567,22 @@ impl Thread<'_> {
+             if self.refused.contains(&id) || self.pads.iter().flatten().any(|p| p.id == id) {
+                 continue;
+             }
++            // `LARP_DS_HID` (on by default; `0` gives them to SDL): a DualSense or DualShock 4 is
++            // the HID reader's (`playstation`), never SDL's.
++            if super::playstation::hid_first() {
++                // SAFETY: an id SDL listed; its name or null.
++                let (kind, name) = unsafe {
++                    ((self.api.get_gamepad_type_for_id)(id), text((self.api.get_gamepad_name_for_id)(id)))
++                };
++                if playstation_pad(kind, &name) {
++                    tracing::info!(
++                        kind = type_word(kind),
++                        "host pads: left to larp's HID reader (LARP_DS_HID=0 gives it to SDL): {name}"
++                    );
++                    self.refused.push(id);
++                    continue;
++                }
++            }
+             let Some(slot) = self.pads.iter().position(Option::is_none) else {
+                 return;
+             };
+@@ -609,6 +716,17 @@ fn pump() {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn playstation_pads_are_known_by_type_or_name() {
++        use super::{TYPE_PS4, TYPE_PS5, playstation_pad};
++        assert!(playstation_pad(TYPE_PS5, ""));
++        assert!(playstation_pad(TYPE_PS4, "x"));
++        assert!(playstation_pad(1, "DualSense Wireless Controller"));
++        assert!(playstation_pad(0, "PS4 Controller"));
++        assert!(!playstation_pad(3, "Xbox Series X Controller"));
++        assert!(!playstation_pad(1, "8BitDo Pro 2"));
++    }
++
+     #[test]
+     fn touchpad_click_and_back_both_map_to_view() {
+         const SDL_GAMEPAD_BUTTON_BACK: c_int = 4;
+@@ -642,8 +760,11 @@ mod tests {
+         for kind in [7, 10] {
+             assert_eq!(input_kind(kind), LastInput::NintendoPad);
+         }
++        for kind in [TYPE_PS4, TYPE_PS5] {
++            assert_eq!(input_kind(kind), LastInput::PlayStationPad);
++        }
+         // Individual Joy-Cons (8/9) and GameCube (11) have different layouts.
+-        for kind in [-1, 0, 1, 2, 3, 4, 5, 6, 8, 9, 11, 12, 255, c_int::MAX] {
++        for kind in [-1, 0, 1, 2, 3, 4, 8, 9, 11, 12, 255, c_int::MAX] {
+             assert_eq!(input_kind(kind), LastInput::Pad, "SDL type {kind}");
+         }
+     }
+@@ -688,12 +809,15 @@ mod tests {
+             if axis == 0 { LEFT_X.get() } else { 0 }
+         }
+         unsafe extern "C" fn rumble(_: Gamepad, _: u16, _: u16, _: u32) -> bool { true }
++        unsafe extern "C" fn name_for_id(_: u32) -> *const c_char { std::ptr::null() }
++        unsafe extern "C" fn type_for_id(_: u32) -> c_int { 0 }
+         let api = Api {
+             get_version: version, set_main_ready: noop, set_hint: hint, init,
+             quit: noop, get_error: text, free,
+             set_joystick_events_enabled: events, set_gamepad_events_enabled: events,
+             update_gamepads: noop, get_gamepads: gamepads, open_gamepad: open,
+             close_gamepad: close, gamepad_connected: connected, get_gamepad_name: name,
++            get_gamepad_name_for_id: name_for_id, get_gamepad_type_for_id: type_for_id,
+             get_gamepad_type: gamepad_type, get_gamepad_button: button,
+             get_gamepad_axis: axis, rumble_gamepad: rumble,
+         };
