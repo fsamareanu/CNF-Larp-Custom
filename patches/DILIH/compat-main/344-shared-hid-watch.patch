@@ -1,0 +1,387 @@
+diff --git a/crates/larp-hle/src/modules/gameinput.rs b/crates/larp-hle/src/modules/gameinput.rs
+index 9ffc6d517e3fc69d2a0d877428fe27d16978a3c3..8fc1d485183cb61420fbf1100b78849bf1f2e0e1 100644
+--- a/crates/larp-hle/src/modules/gameinput.rs
++++ b/crates/larp-hle/src/modules/gameinput.rs
+@@ -27,6 +27,8 @@ use crate::{HleExport, HleModule};
+ pub mod mouse;
+ mod drop_pause;
+ mod haptics;
++#[cfg(windows)]
++mod hidwatch;
+ mod taps;
+ mod playstation;
+ mod ps5_trigger;
+diff --git a/crates/larp-hle/src/modules/gameinput/haptics.rs b/crates/larp-hle/src/modules/gameinput/haptics.rs
+index a1a472087ed0f283e7b071b1837a94dad961147c..4850e57521bdafb779d39d8d88e985483af27731 100644
+--- a/crates/larp-hle/src/modules/gameinput/haptics.rs
++++ b/crates/larp-hle/src/modules/gameinput/haptics.rs
+@@ -355,7 +355,7 @@ fn wake_seq() -> u64 {
+ }
+ 
+ #[cfg(windows)]
+-fn wake_player() {
++pub(super) fn wake_player() {
+     let mut seq = WAKE_SEQ
+         .lock()
+         .unwrap_or_else(std::sync::PoisonError::into_inner);
+@@ -617,10 +617,17 @@ mod player {
+             return;
+         }
+         let mut announced = false;
++        // Since the start or a HID device's last coming or going: the pace of the search.
++        let mut since = Instant::now();
+         while !STOPPING.load(Ordering::Acquire) {
+             let before_probe = super::wake_seq();
++            // The audio endpoints are listed only while a DualSense is on USB (its HID device is there):
++            // never with no pad, where listing them every few seconds cost long frames (1.3 RC).
++            let usb_pad = super::super::hidwatch::paths(Duration::from_secs(1))
++                .iter()
++                .any(|path| usb_dualsense(&String::from_utf16_lossy(path)));
+             // SAFETY: COM calls with parameters built here.
+-            match unsafe { find() } {
++            match if usb_pad { unsafe { find() } } else { Ok(None) } {
+                 Ok(Some((device, name))) => {
+                     announced = false;
+                     // SAFETY: as above.
+@@ -631,8 +638,9 @@ mod player {
+                     }
+                 }
+                 Ok(None) if !announced => {
+-                    tracing::warn!(
+-                        "haptics: no 4-channel DualSense audio endpoint (connect it by USB); looking again every few seconds"
++                    tracing::info!(
++                        usb_pad,
++                        "haptics: no 4-channel DualSense audio endpoint (a DualSense on USB has one); looking again when a HID device comes or goes"
+                     );
+                     announced = true;
+                 }
+@@ -645,10 +653,21 @@ mod player {
+             if STOPPING.load(Ordering::Acquire) {
+                 break;
+             }
+-            super::wait_for_retry(before_probe, Duration::from_secs(3));
++            let delay = super::super::hidwatch::pace(Duration::from_secs(3), since.elapsed());
++            super::wait_for_retry(before_probe, delay);
++            if super::wake_seq() != before_probe {
++                since = Instant::now();
++            }
+         }
+     }
+ 
++    /// Whether a HID device path is a DualSense (or Edge) on USB, which has the 4-channel audio endpoint.
++    pub(super) fn usb_dualsense(path: &str) -> bool {
++        let lower = path.to_ascii_lowercase();
++        !lower.contains("{00001124-")
++            && super::super::playstation::in_path(&lower) == Some(super::super::playstation::Sony::DualSense)
++    }
++
+     /// Whether an endpoint name is the controller's.
+     pub(super) fn is_dualsense(name: &str) -> bool {
+         name.contains("DualSense") || name.contains("Wireless Controller")
+@@ -1030,6 +1049,18 @@ mod tests {
+         assert_eq!(out, [0.0; 4]);
+     }
+ 
++    #[cfg(windows)]
++    #[test]
++    fn only_a_dualsense_on_usb_has_the_audio_endpoint() {
++        use player::usb_dualsense;
++        assert!(usb_dualsense(r"\\?\hid#vid_054c&pid_0ce6&mi_03#8&1a2b&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}"));
++        assert!(!usb_dualsense(
++            r"\\?\hid#{00001124-0000-1000-8000-00805f9b34fb}_vid&0002054c_pid&0ce6#9&2b&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}"
++        ));
++        assert!(!usb_dualsense(r"\\?\hid#vid_045e&pid_028e&ig_00#..."), "an Xbox pad");
++        assert!(!usb_dualsense(r"\\?\hid#vid_054c&pid_05c4#..."), "a DualShock 4 has none");
++    }
++
+     #[cfg(windows)]
+     #[test]
+     fn endpoint_names() {
+diff --git a/crates/larp-hle/src/modules/gameinput/hidwatch.rs b/crates/larp-hle/src/modules/gameinput/hidwatch.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..b8b8791afa9e244023f185380f019efd791fd899
+--- /dev/null
++++ b/crates/larp-hle/src/modules/gameinput/hidwatch.rs
+@@ -0,0 +1,200 @@
++//! HID devices coming and going, for the PlayStation pad's three scans (the HID reader, the Bluetooth
++//! haptics sender, the USB haptics player): one enumeration of the HID device paths that they share
++//! (never two at once), a notification from Windows when a HID device interface arrives or goes
++//! (`CM_Register_Notification`), and the pace a scan looks again at without one.
++//!
++//! The 1.3 RC stuttered with no pad connected (5.6 frames over 50 ms a minute on warm pans, 0.4 with the
++//! haptics off): the reader listed the HID devices every 2 s, the Bluetooth sender every 3 s and the USB
++//! player the audio endpoints every 3 s, each on its own clock, so they ran into each other in the
++//! device manager and the audio service. Now a scan that finds nothing looks again every few seconds for
++//! the first [`BUSY`] after its start or a device change, then every [`IDLE`]; a HID device arriving or
++//! going wakes them at once.
++
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
++use std::sync::{Arc, Condvar, Mutex, PoisonError};
++use std::time::{Duration, Instant};
++
++/// After a scan's start or a device change: its own pace this long.
++pub(super) const BUSY: Duration = Duration::from_secs(30);
++/// Then, with nothing changing: this.
++pub(super) const IDLE: Duration = Duration::from_secs(30);
++
++/// How long a scan waits before it looks again, `base` its own pace and `quiet` the time since it started or
++/// a device last came or went (a notification ends the wait sooner).
++pub(super) fn pace(base: Duration, quiet: Duration) -> Duration {
++    if quiet < BUSY { base } else { IDLE.max(base) }
++}
++
++/// HID devices that came or went (a notification each).
++static CHANGES: AtomicU64 = AtomicU64::new(0);
++static WAKE_LOCK: Mutex<()> = Mutex::new(());
++static WAKE: Condvar = Condvar::new();
++/// Windows tells us of HID devices coming and going.
++static NOTIFIED: AtomicBool = AtomicBool::new(false);
++
++/// The device changes seen so far: a scan notes this before it looks, then [`wait`]s on it. The first call
++/// asks Windows for the notifications.
++pub(super) fn changes() -> u64 {
++    #[cfg(windows)]
++    register();
++    CHANGES.load(Ordering::Acquire)
++}
++
++/// Whether Windows tells us of HID devices coming and going (else only the pace finds them; the log says which).
++#[cfg(test)]
++fn notified() -> bool {
++    NOTIFIED.load(Ordering::Acquire)
++}
++
++/// A HID device came or went: the scans wake, and the next [`paths`] lists them again.
++fn note_change() {
++    let _guard = WAKE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
++    CHANGES.fetch_add(1, Ordering::AcqRel);
++    WAKE.notify_all();
++}
++
++/// Waits until a device came or went after `seen` (from [`changes`]) or `most` passed; whether one did.
++pub(super) fn wait(seen: u64, most: Duration) -> bool {
++    let deadline = Instant::now() + most;
++    let mut guard = WAKE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
++    loop {
++        if CHANGES.load(Ordering::Acquire) != seen {
++            return true;
++        }
++        let now = Instant::now();
++        if now >= deadline {
++            return false;
++        }
++        guard = WAKE.wait_timeout(guard, deadline - now).unwrap_or_else(PoisonError::into_inner).0;
++    }
++}
++
++/// The last enumeration: when, at which change count, and what it found.
++struct Listed {
++    at: Instant,
++    changes: u64,
++    paths: Arc<Vec<Vec<u16>>>,
++}
++
++static LISTED: Mutex<Option<Listed>> = Mutex::new(None);
++
++/// Whether a list made at `at` with `then` changes seen is too old at `now` with `changes` seen.
++fn stale(listed: Option<(Instant, u64)>, now: Instant, changes: u64, fresh: Duration) -> bool {
++    listed.is_none_or(|(at, then)| then != changes || now.duration_since(at) >= fresh)
++}
++
++/// The HID device paths: the last list while no device came or went since and it is younger than `fresh`,
++/// else a new one. One enumeration at a time: a scan asking meanwhile waits for it and shares it.
++#[cfg(windows)]
++pub(super) fn paths(fresh: Duration) -> Arc<Vec<Vec<u16>>> {
++    register();
++    let mut listed = LISTED.lock().unwrap_or_else(PoisonError::into_inner);
++    let changes = CHANGES.load(Ordering::Acquire);
++    let now = Instant::now();
++    if let Some(l) = listed.as_ref()
++        && !stale(Some((l.at, l.changes)), now, changes, fresh)
++    {
++        return Arc::clone(&l.paths);
++    }
++    let paths = Arc::new(super::playstation::hid_paths());
++    *listed = Some(Listed { at: now, changes, paths: Arc::clone(&paths) });
++    paths
++}
++
++/// Asks Windows, once, to say when a HID device interface arrives or goes.
++#[cfg(windows)]
++fn register() {
++    use std::sync::Once;
++    use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
++        CM_NOTIFY_ACTION, CM_NOTIFY_ACTION_DEVICEINTERFACEARRIVAL, CM_NOTIFY_ACTION_DEVICEINTERFACEREMOVAL,
++        CM_NOTIFY_EVENT_DATA, CM_NOTIFY_FILTER, CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE, CM_Register_Notification,
++        CR_SUCCESS, HCMNOTIFICATION,
++    };
++    use windows_sys::Win32::Devices::HumanInterfaceDevice::HidD_GetHidGuid;
++
++    unsafe extern "system" fn on_change(
++        _: HCMNOTIFICATION,
++        _: *const core::ffi::c_void,
++        action: CM_NOTIFY_ACTION,
++        _: *const CM_NOTIFY_EVENT_DATA,
++        _: u32,
++    ) -> u32 {
++        if action == CM_NOTIFY_ACTION_DEVICEINTERFACEARRIVAL || action == CM_NOTIFY_ACTION_DEVICEINTERFACEREMOVAL {
++            note_change();
++            // Keep reconnect and shutdown on the same retry sequence as USB hotplug.
++            super::haptics::wake_player();
++        }
++        0
++    }
++
++    static ONCE: Once = Once::new();
++    ONCE.call_once(|| {
++        let mut filter = CM_NOTIFY_FILTER {
++            cbSize: size_of::<CM_NOTIFY_FILTER>() as u32,
++            FilterType: CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE,
++            ..Default::default()
++        };
++        let mut handle: HCMNOTIFICATION = std::ptr::null_mut();
++        // SAFETY: a filter of ours for the HID interface class; the callback is a plain function that
++        // lives as long as the process, and the registration is kept for as long (never unregistered).
++        let result = unsafe {
++            HidD_GetHidGuid(&mut filter.u.DeviceInterface.ClassGuid);
++            CM_Register_Notification(&filter, std::ptr::null(), Some(on_change), &mut handle)
++        };
++        if result == CR_SUCCESS {
++            NOTIFIED.store(true, Ordering::Release);
++            tracing::info!("HID devices: Windows says when one comes or goes; the pad scans wait for that");
++        } else {
++            tracing::warn!(result, "HID devices: no device notifications; the pad scans look every few seconds, then every 30 s");
++        }
++    });
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn the_pace_slows_once_nothing_changes() {
++        let base = Duration::from_secs(2);
++        assert_eq!(pace(base, Duration::ZERO), base);
++        assert_eq!(pace(base, BUSY - Duration::from_millis(1)), base);
++        assert_eq!(pace(base, BUSY), IDLE);
++        assert_eq!(pace(Duration::from_secs(3), Duration::from_secs(600)), IDLE);
++    }
++
++    #[test]
++    fn a_list_is_made_again_after_a_change_or_when_old() {
++        let t = Instant::now();
++        let fresh = Duration::from_secs(1);
++        assert!(stale(None, t, 0, fresh), "no list yet");
++        assert!(!stale(Some((t, 4)), t + Duration::from_millis(500), 4, fresh));
++        assert!(stale(Some((t, 4)), t + Duration::from_millis(500), 5, fresh), "a device came or went");
++        assert!(stale(Some((t, 4)), t + fresh, 4, fresh), "too old");
++    }
++
++    #[test]
++    fn a_change_wakes_a_waiting_scan() {
++        let seen = CHANGES.load(Ordering::Acquire);
++        assert!(!wait(seen, Duration::from_millis(1)), "nothing changed");
++        let waker = std::thread::spawn(|| {
++            std::thread::sleep(Duration::from_millis(20));
++            note_change();
++        });
++        let began = Instant::now();
++        assert!(wait(seen, Duration::from_secs(10)));
++        assert!(began.elapsed() < Duration::from_secs(5), "woken, not timed out");
++        waker.join().unwrap();
++    }
++
++    #[cfg(windows)]
++    #[test]
++    fn windows_says_when_hid_devices_come_and_go() {
++        let _ = changes();
++        assert!(notified());
++        // The list is shared while fresh.
++        let a = paths(Duration::from_secs(60));
++        let b = paths(Duration::from_secs(60));
++        assert!(Arc::ptr_eq(&a, &b) || CHANGES.load(Ordering::Acquire) > 0);
++    }
++}
+diff --git a/crates/larp-hle/src/modules/gameinput/playstation.rs b/crates/larp-hle/src/modules/gameinput/playstation.rs
+index 75932e4715a35752ad069217ff4caa10622e7b09..a17b6d366bc119fd00b8262734cd6ed5f936d0f1 100644
+--- a/crates/larp-hle/src/modules/gameinput/playstation.rs
++++ b/crates/larp-hle/src/modules/gameinput/playstation.rs
+@@ -1131,7 +1131,10 @@ pub(crate) fn touchpad_map_enabled() -> bool {
+ /// None with `LARP_DUALSENSE=0`, which reads no PlayStation pad.
+ #[cfg(windows)]
+ pub(super) fn present() -> bool {
+-    mode() != Mode::Off && hid_paths().iter().any(|path| in_path(&String::from_utf16_lossy(path)).is_some())
++    mode() != Mode::Off
++        && super::hidwatch::paths(std::time::Duration::from_secs(1))
++            .iter()
++            .any(|path| in_path(&String::from_utf16_lossy(path)).is_some())
+ }
+ 
+ /// The PlayStation pad a HID device path names by its vendor and product
+@@ -1325,9 +1328,14 @@ mod host {
+     pub(in super::super) fn pads_into(out: &mut Vec<(u64, PadState)>) {
+         static STARTED: LazyLock<()> = LazyLock::new(|| {
+             std::thread::spawn(|| {
++                use super::super::hidwatch;
++                let mut since = Instant::now();
+                 while !RELEASING.load(Ordering::Acquire) {
++                    let seen = hidwatch::changes();
+                     scan();
+-                    std::thread::sleep(SCAN);
++                    if hidwatch::wait(seen, hidwatch::pace(SCAN, since.elapsed())) {
++                        since = Instant::now();
++                    }
+                 }
+             });
+         });
+@@ -1617,7 +1625,7 @@ mod host {
+         if RELEASING.load(Ordering::Acquire) {
+             return;
+         }
+-        let paths = hid_paths();
++        let paths = super::super::hidwatch::paths(Duration::from_secs(1));
+         {
+             let pads = lock();
+             // A twin whose pad went away is opened again: over USB, say,
+@@ -1629,26 +1637,26 @@ mod host {
+                     paths.contains(path) && pads.iter().any(|pad| pad.mac == Some(*mac))
+                 });
+         }
+-        for path in paths {
++        for path in paths.iter() {
+             if RELEASING.load(Ordering::Acquire) {
+                 return;
+             }
+             // Cheap filter before opening anything: Sony's vendor id is in
+             // the path, as `vid_054c` (USB) or `vid&0002054c` (Bluetooth).
+-            let lower = String::from_utf16_lossy(&path).to_ascii_lowercase();
++            let lower = String::from_utf16_lossy(path).to_ascii_lowercase();
+             if !lower.contains("054c") {
+                 continue;
+             }
+-            if lock().iter().any(|pad| pad.path == path)
++            if lock().iter().any(|pad| &pad.path == path)
+                 || TWINS
+                     .lock()
+                     .unwrap_or_else(PoisonError::into_inner)
+                     .iter()
+-                    .any(|(twin, _)| *twin == path)
++                    .any(|(twin, _)| twin == path)
+             {
+                 continue;
+             }
+-            let Some((handle, mut reports, pad, dongle)) = open(&path) else {
++            let Some((handle, mut reports, pad, dongle)) = open(path) else {
+                 continue;
+             };
+             // The Bluetooth HID service in the path; reports longer than USB's
+@@ -1701,7 +1709,7 @@ mod host {
+                         TWINS
+                             .lock()
+                             .unwrap_or_else(PoisonError::into_inner)
+-                            .push((path, mac));
++                            .push((path.clone(), mac));
+                     }
+                 }
+                 // SAFETY: just opened, nothing else has it.
