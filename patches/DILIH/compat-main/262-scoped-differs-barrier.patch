@@ -1,0 +1,62 @@
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index a630f9b6449e1f5f411180c5827fda7d4dccbb9c..6ea9671abc04ad03e3ecb200e7d4afd494860f50 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -38,6 +38,7 @@ mod preludes;
+ pub(crate) mod heapspans;
+ mod retirebuckets;
+ mod cardwait;
++mod scopedbarrier;
+ mod trims;
+ use trims::reaper_budget;
+ pub(crate) use trims::{retire_all, retire_one};
+@@ -12098,15 +12099,22 @@ impl Host {
+                     // every compare of the list, the pieces they flagged go
+                     // to slots in the PC's memory.
+                     if flown && let Some(inflight) = &work.inflight {
+-                        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
++                        // (`LARP_SCOPED_DIFFERS_BARRIER`: the fetch reads only the flags the compares wrote)
++                        let scoped = scopedbarrier::on().then(|| work.differs.0.clone());
++                        let barrier = [D3D12_RESOURCE_BARRIER {
+                             Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                             Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                             Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                 UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+-                                    pResource: std::mem::ManuallyDrop::new(None),
++                                    pResource: std::mem::ManuallyDrop::new(scoped),
+                                 }),
+                             },
+-                        }]);
++                        }];
++                        list.ResourceBarrier(&barrier);
++                        // SAFETY: the active union arm above is UAV. Release
++                        // its optional COM reference once after the call.
++                        let [b] = barrier;
++                        drop(std::mem::ManuallyDrop::into_inner(std::mem::ManuallyDrop::into_inner(b.Anonymous.UAV).pResource));
+                         list.SetComputeRootSignature(&inflight.root);
+                         list.SetPipelineState(&inflight.pso);
+                         list.SetComputeRootUnorderedAccessView(2, work.differs.0.GetGPUVirtualAddress());
+diff --git a/crates/larp-gpu/src/host/scopedbarrier.rs b/crates/larp-gpu/src/host/scopedbarrier.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..1577abf6ccb5f8204dc1dd8016ef68a4aa1b15c5
+--- /dev/null
++++ b/crates/larp-gpu/src/host/scopedbarrier.rs
+@@ -0,0 +1,18 @@
++//! `LARP_SCOPED_DIFFERS_BARRIER=1` (off by default): in the compare of host
++//! copies in the card's memory, the UAV barrier between the compares and the
++//! in-flight fetch names the flags buffer the compares wrote and the fetch
++//! reads (`work.differs`) instead of every UAV (a null resource). The copies
++//! compared are read as shader resources in both and the old side is not
++//! read by the fetch. The Atlas package's Loom C69B.
++
++/// Whether `LARP_SCOPED_DIFFERS_BARRIER` is on (`1` or `on`); logged once.
++pub(super) fn on() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = larp_core::switch::on("LARP_SCOPED_DIFFERS_BARRIER");
++        if on {
++            tracing::info!("LARP_SCOPED_DIFFERS_BARRIER (off by default): the card compare's fetch waits on its flags buffer only (Atlas C69B)");
++        }
++        on
++    })
++}

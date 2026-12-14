@@ -1245,3 +1245,44 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Defer root creation on exact warm graphics and mesh hits
 
 [Patch 253](../patches/DILIH/compat-main/253-warm-root-skip.patch) adapts [DILIH's defer root creation on exact warm graphics and mesh hits](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/pipeline/blobs.rs). DILIH via [#1925](https://github.com/larpcity/larp/pull/1925). `LARP_WARM_ROOT_SKIP=1` checks the exact blob key before requesting a shared device root during blob-only warmup. Preserve manifest names and let the existing pending worker count each pass once. Compute and resident requests continue to materialize. The switch alone leaves identities unchanged. Startup benefit remains unmeasured. Changed pipeline sources refresh the warm manifest. Existing native blob and shader identities stay valid.
+
+### Retry a refused compute pipeline on a fixed-wave device
+
+[Patch 254](../patches/DILIH/compat-main/254-compute-retry.patch) adapts [DILIH's retry a refused compute pipeline on a fixed-wave device](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-shader/src/emit/mod.rs). Follow [DILIH’s retry](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/pipeline/host.rs) only after refusal. Check device health and actual wave limits, remove a redundant wave pin in both DXIL and PSV, and reject any binding change. Retry bytecode bypasses the normal translation cache and has a distinct PSO key. `LARP_REFUSE_PIPELINES=<16-hex-hash>[:all],...` injects first or both refusals for isolated testing only, unset by default. Translator source changes invalidate shader translations and may require a warm-manifest rebuild.
+
+### Isolate simultaneous image publications
+
+[Patch 255](../patches/DILIH/compat-main/255-loader-per-writer.patch) adapts [DILIH's isolate simultaneous image publications](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-loader/src/windows.rs). DILIH 7a4f0018b. LarpCity already separates processes. `LARP_STAGE_PER_WRITER=1` also separates concurrent calls within one process. Retain default per-process names, Unicode filenames, cleanup and acceptance of a competing identical image. Added a concurrent publication test. No shader or pipeline cache change.
+
+### Reuse descriptor records within one list
+
+[Patch 256](../patches/DILIH/compat-main/256-table-entry-cache.patch) adapts [DILIH's reuse descriptor records within one list](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/draw/entrycache.rs). Atlas Loom C61 via DILIH. `LARP_ENTRY_CACHE=1` optionally caches up to 512 entries per active list state. Preserve LarpCity’s slot type and incremental owed-work accounting. Recheck generation counts on reads, never share list-owned views, and invalidate on release, reset, heap, staging or list changes. Per-frame counts use the existing card report. Retain donor tests and add cross-context coverage. No shader or pipeline cache change.
+
+### Pipeline and presentation overlap on the pinned main revision
+
+- [Pipeline workers](https://github.com/larpcity/larp/blob/cc19ff33895831cb36d55e4f6ad0d1db10a66774/crates/larp-gpu/src/pipeline/make.rs) already boost a worker whose pipeline a caller needs. The frame budget belongs to the newest frame. Older requests cannot spend or restore time in a newer budget. Keep these host behaviors without duplicating DILIH’s `LARP_PIPELINE_WAIT_BOOST` or `LARP_PIPELINE_BUDGET_FIX`.
+- [The presentation copy](https://github.com/larpcity/larp/blob/cc19ff33895831cb36d55e4f6ad0d1db10a66774/crates/larp-gpu/src/host.rs) already has a dedicated submission path. Keep the submit guard, texture dependencies on compute and ordered flight tracking in `execute_own`. DILIH’s [short path](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/host/presentfast.rs) also handles donor-specific preparatory work. Recheck those dependencies if presentation starts carrying title work. No `LARP_PRESENT_FAST` override is needed for the existing host path.
+
+### Configure sparse geometry mapping granularity
+
+[Patch 257](../patches/DILIH/compat-main/257-geometry-chunk.patch) adapts [DILIH's configure sparse geometry mapping granularity](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/pieces.rs). nerr-kodachrome patch 15 via DILIH. `LARP_GEOMETRY_CHUNK_MB=1` trades more tile mappings for less unused space in large reserved geometry buffers. Keep 4 MiB for unset, `4` or invalid values. The donor parser test checks the supported sizes and tile alignment. No change to committed allocations. No shader or pipeline cache change.
+
+### Recover off-grid typed shader views
+
+[Patch 258](../patches/DILIH/compat-main/258-exact-byte-srv.patch) adapts [DILIH's recover off-grid typed shader views](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/byteviews.rs). DILIH via LarpCeption f23fa82 and NoxVI. `LARP_SRV_EXACT_OFFSET=1` tries a byte-offset SRV only when the normal typed view lacks an aligned alias. Requires byte views enabled, Device15 and OPTIONS22 support. Retain the existing null fallback on refusal. Validate format and clip whole elements to the actual allocation with overflow tests. This uses the same device method and lifetime rules as ordinary byte views. No shader or pipeline cache change.
+
+### Index changed heap ranges
+
+[Patch 259](../patches/DILIH/compat-main/259-heap-watch-index.patch) adapts [DILIH's index changed heap ranges](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/heappass.rs). LarpCeption 53abddc and f4064c7 via DILIH. `LARP_FAST_HEAP_PASS=1` selects a tiered watch index instead of scanning every range. Keep the existing shared span snapshot, unchanged-slot check, pass completion stamp and final slot deduplication. The index replaces the linear slot map in this mode. Added a move and release test beside the donor’s randomized comparison. Disabled by default. No shader or pipeline cache change.
+
+### Batch deferred heap refresh requests
+
+[Patch 260](../patches/DILIH/compat-main/260-heap-refresh-batch.patch) adapts [DILIH's batch deferred heap refresh requests](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/host/heapspans.rs). DILIH’s `LARP_FAST_HEAP_PASS=1` also submits due spans under one deferred-list lock after dropping the heap lock. Use LarpCity’s existing span snapshot and atomic whole-refresh stamp. Retain per-copy ownership, open-write tracking and refresh deduplication. Diagnostics builds keep individual instrumented requests. Disabled by default. No shader or pipeline cache change.
+
+### Share held buffer snapshots across heap passes
+
+[Patch 261](../patches/DILIH/compat-main/261-heap-held-snap.patch) adapts [DILIH's share held buffer snapshots across heap passes](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/host/heapspans.rs). LarpCeption f4064c7 via DILIH. `LARP_HEAP_HELD_SNAP=1` requires `LARP_FAST_HEAP_PASS=1` and a non-diagnostics build. Publish immutable 64-bucket sets for copies only held. Refresh affected buckets from the existing span map, keep open-write notifications and include sets in both queue overlap checks and submission lifetime tracking. Retain donor randomized checks and add a deferred-release and bidirectional overlap test. Off by default. No shader or pipeline cache change.
+
+### Scope the in-flight compare barrier to flags
+
+[Patch 262](../patches/DILIH/compat-main/262-scoped-differs-barrier.patch) adapts [DILIH's scope the in-flight compare barrier to flags](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/host/scopedbarrier.rs). Atlas Loom C69B via DILIH. `LARP_SCOPED_DIFFERS_BARRIER=1` orders the compare output read by the fetch. Preserve the global barrier before the compare and the default global barrier between dispatches. Release the optional resource reference after recording. Validate on hardware before enabling by default. No shader or pipeline cache change.

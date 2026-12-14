@@ -1,0 +1,60 @@
+diff --git a/crates/larp-gpu/src/pieces.rs b/crates/larp-gpu/src/pieces.rs
+index 0509223cb529883ddc2496da0d762415a8b97f8a..d4d1c5d889487ad10262c9c1e407649b09910d94 100644
+--- a/crates/larp-gpu/src/pieces.rs
++++ b/crates/larp-gpu/src/pieces.rs
+@@ -135,6 +135,46 @@ const OWN: u64 = LARGE / 2;
+ /// then waits for: `Host::copies_behind_tiles`), small against what a
+ /// buffer holds.
+ const CHUNK: u64 = 4 << 20;
++
++/// The chunk a large buffer's memory is mapped in: [`CHUNK`], or 1 MiB with
++/// `LARP_GEOMETRY_CHUNK_MB=1` (read once; `4` or unset: [`CHUNK`]). Smaller chunks hold less
++/// memory beyond the live pieces (their 10 GB card: up to 537 MB held beyond them, 369 MB with 1
++/// MiB), at the cost of more tile mappings on the graphics queue, which the copy queue waits for.
++/// From nerr-kodachrome (kodachromez) patch 15, GPL-3.0-or-later.
++fn chunk() -> u64 {
++    static CHOSEN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
++    *CHOSEN.get_or_init(|| {
++        let asked = std::env::var("LARP_GEOMETRY_CHUNK_MB").ok();
++        let chunk = chunk_of(asked.as_deref());
++        if asked.is_some() {
++            tracing::info!(mb = chunk >> 20, "pieces: large buffers' memory mapped in chunks of this size (LARP_GEOMETRY_CHUNK_MB)");
++        }
++        chunk
++    })
++}
++
++/// [`chunk`] for the switch's text: `1` is 1 MiB; anything else [`CHUNK`].
++fn chunk_of(asked: Option<&str>) -> u64 {
++    match asked.map(str::trim) {
++        Some("1") => 1 << 20,
++        Some("4") | None => CHUNK,
++        Some(other) => {
++            tracing::warn!("LARP_GEOMETRY_CHUNK_MB={other}: not 1 or 4; 4 is used");
++            CHUNK
++        }
++    }
++}
++
++#[cfg(test)]
++#[test]
++fn the_geometry_chunk_is_4_mib_unless_1_is_asked() {
++    assert_eq!(chunk_of(None), 4 << 20);
++    assert_eq!(chunk_of(Some("4")), 4 << 20);
++    assert_eq!(chunk_of(Some(" 1 ")), 1 << 20);
++    assert_eq!(chunk_of(Some("2")), 4 << 20);
++    assert!(chunk_of(Some("1")).is_multiple_of(64 << 10), "whole tiles");
++}
++
+ /// Upload memory is cut from buffers of this size; a request over
+ /// [`OWN_UPLOAD`] gets a buffer of its own.
+ const UPLOAD: u64 = 32 << 20;
+@@ -479,7 +519,7 @@ impl State {
+         let sparse = if large {
+             let sparse = crate::sparse::Sparse::new(
+                 size,
+-                CHUNK,
++                chunk(),
+                 windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
+                 crate::sparse::Class::Geometry,
+             );

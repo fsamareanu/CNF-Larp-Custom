@@ -1,0 +1,230 @@
+diff --git a/crates/larp-gpu/src/pipeline/host.rs b/crates/larp-gpu/src/pipeline/host.rs
+index 4b4d200535a4a1251cabc9e2af4c161cd424a8f9..7536a31850922e0971c2c07f8dbc45f50c6fdfc0 100644
+--- a/crates/larp-gpu/src/pipeline/host.rs
++++ b/crates/larp-gpu/src/pipeline/host.rs
+@@ -664,6 +664,89 @@ impl Stage {
+     }
+ }
+ 
++/// `LARP_REFUSE_PIPELINES=<hash>[:all],...` (a test switch): the compute programs whose
++/// pipelines are taken as refused by the host, as a driver that will not take them refuses
++/// them (`E_INVALIDARG`), without asking it: the first creation alone, or (`:all`) the
++/// retry too ([`retry_bytecode`]). The hash's `:all`, if the program is listed.
++fn refusal_asked(hash: &str) -> Option<bool> {
++    static LISTED: std::sync::OnceLock<Vec<(String, bool)>> = std::sync::OnceLock::new();
++    LISTED
++        .get_or_init(|| refusals(&std::env::var("LARP_REFUSE_PIPELINES").unwrap_or_default()))
++        .iter()
++        .find(|(h, _)| h == hash)
++        .map(|&(_, all)| all)
++}
++
++/// The entries of `LARP_REFUSE_PIPELINES`: 16-digit hashes, each with whether `:all` follows.
++fn refusals(value: &str) -> Vec<(String, bool)> {
++    value
++        .split(',')
++        .map(str::trim)
++        .filter(|e| !e.is_empty())
++        .filter_map(|e| {
++            let (hash, all) = e.strip_suffix(":all").map_or((e, false), |h| (h, true));
++            let ok = hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit());
++            if !ok {
++                tracing::warn!(entry = e, "LARP_REFUSE_PIPELINES: expects 16-digit shader hashes, this one is ignored");
++            }
++            ok.then(|| (hash.to_ascii_lowercase(), all))
++        })
++        .collect()
++}
++
++/// Retry only a translated compute stage on a healthy fixed-wave device.
++/// Reuse the original root and binding plan only after comparing all metadata.
++fn retry_bytecode(device: &ID3D12Device, stage: &Stage) -> Option<Vec<u8>> {
++    let t = stage.translated();
++    if t.replaced {
++        return None;
++    }
++    let mut caps = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
++    // SAFETY: the live device writes only the supplied OPTIONS1 buffer.
++    unsafe {
++        device.GetDeviceRemovedReason().ok()?;
++        device.CheckFeatureSupport(
++            D3D12_FEATURE_D3D12_OPTIONS1,
++            (&raw mut caps).cast(),
++            std::mem::size_of_val(&caps) as u32,
++        ).ok()?;
++    }
++    if caps.WaveLaneCountMin == 0 || caps.WaveLaneCountMin != caps.WaveLaneCountMax {
++        return None;
++    }
++    let mut again = larp_shader::emit::translate_conservative(
++        &stage.shader.container,
++        caps.WaveLaneCountMin,
++        caps.WaveLaneCountMax,
++    ).map_err(|error| tracing::warn!(%error, "compute pipeline retry translation failed")).ok()?;
++    if again.dxil == t.host.dxil {
++        return None;
++    }
++    let bytes = std::mem::replace(&mut again.dxil, t.host.dxil.clone());
++    if again != t.host {
++        tracing::warn!(hash = %stage.shader.hash, "compute retry changed shader bindings");
++        return None;
++    }
++    Some(bytes)
++}
++
++#[cfg(test)]
++mod refusal_tests {
++    #[test]
++    fn refusals_are_read_by_hash_with_their_retry() {
++        let listed = super::refusals(" eae3498e6553afa8, 67353810417F6C19:all,,bad,4e9b58cc637d9272:all ");
++        assert_eq!(
++            listed,
++            [
++                ("eae3498e6553afa8".to_owned(), false),
++                ("67353810417f6c19".to_owned(), true),
++                ("4e9b58cc637d9272".to_owned(), true),
++            ]
++        );
++        assert!(super::refusals("").is_empty());
++    }
++}
++
+ fn should_retry_without_replacement(device_healthy: bool, any_replaced: bool) -> bool {
+     device_healthy && any_replaced
+ }
+@@ -1256,22 +1339,46 @@ impl HostPipeline {
+             // Before the host compiles it: a crash in the driver's compiler
+             // leaves this line without the "made" line after it.
+             tracing::trace!(?shaders, "host pipeline: creating");
+-            let made = super::blobs::pipeline(
+-                &name,
+-                "compute",
+-                // SAFETY: the description points at live data; the cached
+-                // blob outlives the call.
+-                |cached| unsafe {
+-                    device.CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
+-                },
+-            );
+-            let pso = match made {
++            let refusal = refusal_asked(&shaders[0].hash);
++            let make = |key: &str, desc: &D3D12_COMPUTE_PIPELINE_STATE_DESC, refuse: bool| {
++                if refuse {
++                    return Err(windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG));
++                }
++                super::blobs::pipeline(
++                    key,
++                    "compute",
++                    // SAFETY: the root, bytecode and cached blob outlive the synchronous call.
++                    |cached| unsafe {
++                        device.CreateComputePipelineState(&*with_cached(desc, cached, |d, c| d.CachedPSO = c))
++                    },
++                )
++            };
++            let pso = match make(&name, &desc, refusal.is_some()) {
+                 Ok(pso) => pso,
+                 Err(_) if super::blobs::passed_over() => return Err(BuildOutcome::PassedOver),
+                 Err(e) => {
+                     tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
+                     log_messages();
+-                    return Err(BuildOutcome::Refused);
++                    let stage = &bound[0];
++                    let retry = retry_bytecode(device, stage).ok_or(BuildOutcome::Refused)?;
++                    let key = super::blobs::name("compute", &root_blob, &places, &[&retry], "");
++                    let mut retry_desc = desc;
++                    retry_desc.CS = D3D12_SHADER_BYTECODE {
++                        pShaderBytecode: retry.as_ptr().cast(),
++                        BytecodeLength: retry.len(),
++                    };
++                    match make(&key, &retry_desc, refusal == Some(true)) {
++                        Ok(pso) => {
++                            tracing::info!(?shaders, "compute pipeline accepted without redundant wave pin");
++                            pso
++                        }
++                        Err(_) if super::blobs::passed_over() => return Err(BuildOutcome::PassedOver),
++                        Err(error) => {
++                            tracing::warn!(%error, ?shaders, "compute pipeline retry refused");
++                            log_messages();
++                            return Err(BuildOutcome::Refused);
++                        }
++                    }
+                 }
+             };
+             tracing::trace!(?shaders, "host pipeline: made");
+diff --git a/crates/larp-shader/src/emit/mod.rs b/crates/larp-shader/src/emit/mod.rs
+index d7d2367dbc656607cdf4265c2ba3e9a7623b40cc..d4f6f016c8920b1b881a8183eb8187db499ea6bd 100644
+--- a/crates/larp-shader/src/emit/mod.rs
++++ b/crates/larp-shader/src/emit/mod.rs
+@@ -807,6 +807,49 @@ pub struct UserData {
+     pub dword: u32,
+ }
+ 
++thread_local! {
++    // Only the failed pipeline's retry on this thread may omit a redundant pin.
++    static RETRY_WAVE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
++}
++
++fn with_retry_wave<T>(wave: u32, f: impl FnOnce() -> T) -> T {
++    struct Restore(u32);
++    impl Drop for Restore {
++        fn drop(&mut self) {
++            RETRY_WAVE.set(self.0);
++        }
++    }
++    let _restore = Restore(RETRY_WAVE.replace(wave));
++    f()
++}
++
++fn pinned_wave(size: Option<u32>) -> Option<u32> {
++    size.filter(|&n| n == 0 || n != RETRY_WAVE.get())
++}
++
++/// DILIH conservative compute retry. Use only the device's reported lane
++/// range, never a translation override. Keep this out of the ordinary cache.
++pub fn translate_conservative(container: &[u8], min: u32, max: u32) -> Result<HostShader, ShaderError> {
++    with_retry_wave(if min == max { min } else { 0 }, || translate(container))
++}
++
++#[cfg(test)]
++mod retry_wave_tests {
++    use super::{pinned_wave, with_retry_wave};
++
++    #[test]
++    fn only_a_matching_fixed_wave_loses_its_pin_and_the_scope_is_restored() {
++        assert_eq!(pinned_wave(Some(32)), Some(32));
++        with_retry_wave(32, || {
++            assert_eq!(pinned_wave(Some(32)), None);
++            assert_eq!(pinned_wave(Some(64)), Some(64));
++            with_retry_wave(0, || assert_eq!(pinned_wave(Some(32)), Some(32)));
++            assert_eq!(pinned_wave(Some(32)), None);
++        });
++        assert_eq!(pinned_wave(Some(32)), Some(32));
++    }
++}
++
+ /// Translates the vertex, pixel, compute or mesh program of a console
+ /// shader container.
+ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+diff --git a/crates/larp-shader/src/emit/shader.rs b/crates/larp-shader/src/emit/shader.rs
+index 384736fda96e2f75354dc2376cb0785905a86d0b..946ecb89466486698bcf1e40e896692fe0313235 100644
+--- a/crates/larp-shader/src/emit/shader.rs
++++ b/crates/larp-shader/src/emit/shader.rs
+@@ -1343,7 +1343,9 @@ impl Shader {
+                 }
+             }
+         }
+-        if let Some(n) = self.wave_size {
++        // DXIL and PSV must agree. Keep the original size for lowering.
++        let pinned = super::pinned_wave(self.wave_size);
++        if let Some(n) = pinned {
+             props.push(i32c(&mut self, 11));
+             let n = Some(i32c(&mut self, n));
+             props.push(self.m.md_node(vec![n]));
+@@ -1446,7 +1448,7 @@ impl Shader {
+             geometry: self.geometry.map(|g| g.max_vertices),
+             bindings: &bindings,
+             threads: self.host_threads().unwrap_or_default(),
+-            wave_size: self.wave_size,
++            wave_size: pinned,
+         });
+         let hash = [0u8; 20];
+         let psg1 = container::signature(&self.prims, false);

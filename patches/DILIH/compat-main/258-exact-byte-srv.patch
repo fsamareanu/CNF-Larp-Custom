@@ -1,0 +1,110 @@
+diff --git a/crates/larp-gpu/src/byteviews.rs b/crates/larp-gpu/src/byteviews.rs
+index 78f2aaeb44cbace705b0caaf0e1a61af595ba16b..46c4ad36509f9610fc50604424083b09b2ebdf6d 100644
+--- a/crates/larp-gpu/src/byteviews.rs
++++ b/crates/larp-gpu/src/byteviews.rs
+@@ -201,8 +201,74 @@ pub(crate) fn srv(
+     }
+ }
+ 
++/// The device takes a byte range, so keep only complete elements that fit.
++fn exact_range(base: u64, first: u64, count: u32, element: u64, width: u64) -> Option<(u64, u64)> {
++    let offset = base.checked_add(first.checked_mul(element)?)?;
++    let count = u64::from(count).min(width.checked_sub(offset)?.checked_div(element)?);
++    (count != 0).then_some((offset, count * element))
++}
++
++pub(crate) fn exact_offset_enabled() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| std::env::var("LARP_SRV_EXACT_OFFSET").is_ok_and(|v| v.trim() == "1"))
++}
++
++/// `LARP_SRV_EXACT_OFFSET=1` (off; LarpCeption f23fa82, from NoxVI): a
++/// typed buffer view not on an element of its host copy, with no copy of the
++/// same bytes on the element's grid, is made by byte offset at its exact
++/// first byte (where the device has byte-offset views) instead of being left
++/// null. `element` bytes an element; the view's `first` and `count`
++/// elements from `base` bytes into `buffer` (of `width` bytes), cut to the
++/// buffer. Whether it was made.
++#[allow(clippy::too_many_arguments)]
++pub(crate) fn srv_at_bytes(
++    device: &ID3D12Device,
++    buffer: &ID3D12Resource,
++    format: DXGI_FORMAT,
++    view: D3D12_BUFFER_SRV,
++    element: u64,
++    base: u64,
++    width: u64,
++    at: D3D12_CPU_DESCRIPTOR_HANDLE,
++) -> bool {
++    let Some(by_offset) = by_offset(device) else { return false };
++    let Some((offset, size)) = exact_range(base, view.FirstElement, view.NumElements, element, width) else {
++        return false;
++    };
++    let by_bytes = Desc {
++        format,
++        dimension: BYTE_OFFSET,
++        // The console has no component mapping.
++        mapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
++        offset,
++        size,
++        stride: view.StructureByteStride,
++        flags: view.Flags,
++    };
++    // SAFETY: the device's own method, a live buffer, a slot of a heap of ours.
++    let made = unsafe { (by_offset.create)(by_offset.device.as_raw(), buffer.as_raw(), &by_bytes, at) };
++    if made.is_ok() {
++        crate::shows::wrote(at, Some(buffer), "as a buffer view at its exact byte offset");
++        static SAID: std::sync::Once = std::sync::Once::new();
++        SAID.call_once(|| tracing::info!(offset, element, "buffer view: made at its exact byte offset (LARP_SRV_EXACT_OFFSET=1)"));
++    }
++    made.is_ok()
++}
++
+ #[cfg(test)]
+ mod view_end_tests {
++    #[test]
++    fn exact_offset_keeps_whole_elements_and_never_wraps() {
++        use super::exact_range;
++        assert_eq!(exact_range(4, 2, 5, 12, 54), Some((28, 24)));
++        assert_eq!(exact_range(4, 2, 5, 12, 39), None);
++        assert_eq!(exact_range(4, 2, 5, 12, 27), None);
++        assert_eq!(exact_range(0, 0, 1, 0, 12), None);
++        assert_eq!(exact_range(0, 0, 0, 4, 12), None);
++        assert_eq!(exact_range(0, u64::MAX, 1, 4, u64::MAX), None);
++        assert_eq!(exact_range(u64::MAX, 1, 1, 4, u64::MAX), None);
++    }
++
+     /// The end of a view by element, saturated where the title's numbers
+     /// would wrap.
+     #[test]
+diff --git a/crates/larp-gpu/src/descriptor/host.rs b/crates/larp-gpu/src/descriptor/host.rs
+index 437670de1f26d7b105443a39c3fbffebe6c96a4b..c465a5aa18be96eac21492846166b97e3825cc22 100644
+--- a/crates/larp-gpu/src/descriptor/host.rs
++++ b/crates/larp-gpu/src/descriptor/host.rs
+@@ -3539,6 +3539,26 @@ fn buffer_srv_on(
+         if element == 0 || offset % element != 0 {
+             let grid = (element > 0).then(|| shadow.on_element(address, element)).flatten();
+             let Some((grid, at, bytes)) = grid else {
++                // DILIH via LarpCeption f23fa82. Check the typed format
++                // here. The byte-offset path checks the actual byte range.
++                if typed
++                    && crate::byteviews::exact_offset_enabled()
++                    && element != 0
++                    && buffer_view_ok(desc.Format, 0, 1, 0, false, element, false)
++                    && let Some(host) = host()
++                    && crate::byteviews::srv_at_bytes(
++                        &host.device,
++                        &shadow.buffer,
++                        desc.Format,
++                        *buffer,
++                        element,
++                        offset,
++                        shadow.host_shape().0,
++                        at,
++                    )
++                {
++                    return Some((None, 0));
++                }
+                 once!(
+                     offset,
+                     element,
