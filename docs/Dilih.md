@@ -1354,3 +1354,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Keep idle write-combined pages within a budget
 
 [Patch 279](../patches/DILIH/compat-main/279-wc-keep.patch) adapts [DILIH's keep idle write-combined pages within a budget](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/wcdemand.rs). Port the GIMZZY page cache via DILIH. LARP_WC_KEEP defaults on (0 or off disables), LARP_WC_KEEP_MB defaults to 64 and caps at 65536 MiB. Oldest idle ranges retire first. Preserve LarpCity #3328 live-range credits and failed-commit protection. Skip the host commit only for fully known pages, reset the bitmap on reservation and report reuse and trim safety on the existing reporting path. Includes range splitting, age and bitmap tests. No shader or pipeline cache change.
+
+### Simulate conservative compute retries offline
+
+[Patch 280](../patches/DILIH/compat-main/280-offline-conservative.patch) adapts [DILIH's simulate conservative compute retries offline](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/apps/larp/src/translate.rs). Use `larp translate --conservative` with matching `LARP_HOST_MIN_WAVE` and `LARP_HOST_MAX_WAVE` values (for example 32). Each worker omits only a redundant pin. A missing limit or variable wave width preserves pins. Runtime retries still use device limits. Includes command-line and scoped wave tests. The shared emitter source participates in the shader fingerprint and can require retranslation.

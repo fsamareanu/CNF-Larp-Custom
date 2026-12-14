@@ -1,0 +1,123 @@
+diff --git a/apps/larp/src/main.rs b/apps/larp/src/main.rs
+index 41fc4f3cf91e82848e481b2ddd7e29a9d7125714..a6fc0e60c79aebdee8986c228430d9d8ea4fdc5e 100644
+--- a/apps/larp/src/main.rs
++++ b/apps/larp/src/main.rs
+@@ -183,6 +183,11 @@ enum Command {
+         /// Worker threads (default: every logical core).
+         #[arg(long)]
+         jobs: Option<std::num::NonZeroUsize>,
++        /// Translate as the layer's retry after a host refusal does
++        /// (`larp_shader::emit::translate_conservative`; with
++        /// `LARP_HOST_MIN_WAVE` and `LARP_HOST_MAX_WAVE` for the host's waves).
++        #[arg(long)]
++        conservative: bool,
+     },
+     /// Prepare, map and bind a title executable; with --execute, run it.
+     Run {
+@@ -360,13 +365,21 @@ fn main() -> Result<()> {
+             pipelines,
+             list,
+             jobs,
++            conservative,
+         } => {
+             // `LARP_VIEW_LIMIT=<null slot>`: translate as on a host whose view heap is capped
+             // there, with the end of the title's slots that follows from it.
+             if let Some(n) = view_limit_from_env(std::env::var("LARP_VIEW_LIMIT").ok().as_deref()) {
+                 larp_hle::translate_as_host(n);
+             }
+-            translate::run(paths, validate, pipelines, list, jobs.map(std::num::NonZeroUsize::get))
++            translate::run(
++                paths,
++                validate,
++                pipelines,
++                list,
++                jobs.map(std::num::NonZeroUsize::get),
++                conservative,
++            )
+         }
+         Command::Run {
+             exe,
+@@ -1064,6 +1077,7 @@ fn translate_requires_a_positive_worker_count() {
+     assert_eq!(zero.err().unwrap().kind(), clap::error::ErrorKind::ValueValidation);
+     assert!(Cli::try_parse_from(["larp", "translate", "--jobs", "1"]).is_ok());
+     assert!(Cli::try_parse_from(["larp", "translate"]).is_ok());
++    assert!(Cli::try_parse_from(["larp", "translate", "--conservative"]).is_ok());
+ }
+ 
+ /// Paths given on the command line, or the game directory (`LARP_GAME_DIR`).
+diff --git a/apps/larp/src/translate.rs b/apps/larp/src/translate.rs
+index 6e6ce20b68b8059a2ed83ba2d5682b12f36343bc..a5b6312a70ec2840f922b1c8a93dd03fc1b400fe 100644
+--- a/apps/larp/src/translate.rs
++++ b/apps/larp/src/translate.rs
+@@ -185,15 +185,23 @@ pub fn run(
+     pipelines: bool,
+     list: bool,
+     jobs: Option<usize>,
++    conservative: bool,
+ ) -> Result<()> {
+     let paths = crate::default_paths(paths)?;
+     // As the layer does, with our replacements (`shader_replace`).
+     crate::open_shader_replacements()?;
+     // `LARP_HOST_MAX_WAVE=32`: translate as for a host whose waves have
+     // at most 32 lanes (as the runtime does on such a card).
+-    if let Some(n) = host_max_wave_from_env(std::env::var("LARP_HOST_MAX_WAVE").ok().as_deref()) {
++    let max = host_max_wave_from_env(std::env::var("LARP_HOST_MAX_WAVE").ok().as_deref());
++    if let Some(n) = max {
+         larp_shader::emit::set_host_max_wave(n);
+     }
++    // Only the offline retry simulation takes a minimum from the environment.
++    let min = if conservative {
++        host_max_wave_from_env(std::env::var("LARP_HOST_MIN_WAVE").ok().as_deref())
++    } else {
++        None
++    };
+     let nvidia = std::env::var("LARP_HOST_NVIDIA").ok().is_some_and(|v| {
+         let s = v.trim();
+         s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true")
+@@ -262,8 +270,15 @@ pub fn run(
+                                 .then(|| Host::new().ok().map(|h| (h, host::stub_ps())))
+                                 .flatten(),
+                         };
+-                        while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+-                            translate(job, entry.path(), &seen, &mut t, &mut checks);
++                        let mut work = || {
++                            while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
++                                translate(job, entry.path(), &seen, &mut t, &mut checks);
++                            }
++                        };
++                        if let (Some(min), Some(max)) = (min, max) {
++                            emit::conservatively(min, max, work);
++                        } else {
++                            work();
+                         }
+                         lock(&total).merge(t);
+                     });
+diff --git a/crates/larp-shader/src/emit/mod.rs b/crates/larp-shader/src/emit/mod.rs
+index d4f6f016c8920b1b881a8183eb8187db499ea6bd..45fae6e361a2105a4ba98c5590b6461989aa9361 100644
+--- a/crates/larp-shader/src/emit/mod.rs
++++ b/crates/larp-shader/src/emit/mod.rs
+@@ -830,7 +830,13 @@ fn pinned_wave(size: Option<u32>) -> Option<u32> {
+ /// DILIH conservative compute retry. Use only the device's reported lane
+ /// range, never a translation override. Keep this out of the ordinary cache.
+ pub fn translate_conservative(container: &[u8], min: u32, max: u32) -> Result<HostShader, ShaderError> {
+-    with_retry_wave(if min == max { min } else { 0 }, || translate(container))
++    conservatively(min, max, || translate(container))
++}
++
++/// Scope the retry policy to a translation or an offline translation worker.
++/// A missing or variable lane count must leave every wave pin intact.
++pub fn conservatively<T>(min: u32, max: u32, f: impl FnOnce() -> T) -> T {
++    with_retry_wave(if min == max { min } else { 0 }, f)
+ }
+ 
+ #[cfg(test)]
+@@ -840,7 +846,8 @@ mod retry_wave_tests {
+     #[test]
+     fn only_a_matching_fixed_wave_loses_its_pin_and_the_scope_is_restored() {
+         assert_eq!(pinned_wave(Some(32)), Some(32));
+-        with_retry_wave(32, || {
++        super::conservatively(32, 64, || assert_eq!(pinned_wave(Some(32)), Some(32)));
++        super::conservatively(32, 32, || {
+             assert_eq!(pinned_wave(Some(32)), None);
+             assert_eq!(pinned_wave(Some(64)), Some(64));
+             with_retry_wave(0, || assert_eq!(pinned_wave(Some(32)), Some(32)));
