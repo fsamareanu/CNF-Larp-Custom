@@ -1686,3 +1686,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Port the native action and minigame handlers behind their installation gates
 
 [Patch 362](../patches/DILIH/compat-main/362-native-actions.patch) adapts [DILIH's port the native action and minigame handlers behind their installation gates](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/native_input.rs). Use the DILIH native-truekeys action and minigame implementations with the MIT notice from 361. Only title-specific comment wording differs in those two files. Share the short map click with native input and clear it on focus loss or controller takeover. Hook activation and binding selection follow separately. No shader or pipeline cache change.
+
+### Release the gameplay pointer with F2 on the presenting window
+
+[Patch 363](../patches/DILIH/compat-main/363-free-pointer.patch) adapts [DILIH's release the gameplay pointer with f2 on the presenting window](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/host/window_mode.rs). Port the larp-frontier toggle into the common HLE window handler. Reuse LarpCity capture accounting so repeats cannot toggle twice and cursor visibility counts do not accumulate across cycles. Keep keyboard input available. No shader or pipeline cache change.
