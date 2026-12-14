@@ -1758,3 +1758,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Restore the camera selector and guard the first View press
 
 [Patch 380](../patches/DILIH/compat-main/380-camera-selector.patch) adapts [DILIH's restore the camera selector and guard the first view press](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/firstperson.rs). Carry the startup choice from F7 and settings into the DILIH camera selector. Restore the saved view on switch-off and during vehicle transitions. Keep the native view-state writer as fallback only if the selector cannot be installed. LARP_FIRST_PERSON_LOG=1 records mode changes and nearby camera state. Leave it unset during comparison runs. No shader or pipeline cache change.
+
+### Coordinate the native View cycle with the camera selector
+
+[Patch 381](../patches/DILIH/compat-main/381-view-cycle.patch) adapts [DILIH's coordinate the native view cycle with the camera selector](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/apps/larp/src/graphics_menu.rs). Adapt [ReVIctory](https://github.com/ReTerryDavis/ReVIctory) through DILIH in the host input layer. The default cycle stays in third person. LARP_VIEW_FIRST_PERSON=1 includes first person. LARP_GRAPHICS_MENU=1 separately exposes the native graphics and developer tabs. Require the selector and all expected sites before installing. Isolate guard state across selector and View-cycle tests. No shader or pipeline cache change.
