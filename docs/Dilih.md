@@ -1582,3 +1582,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Optional record-set overflow guard
 
 [Patch 336](../patches/DILIH/compat-main/336-record-set-guard.patch) adapts [DILIH's optional record-set overflow guard](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/recguard.rs). LARP_RECSET_GUARD=report observes 16-bit capacity pressure. Value 1 compacts after dropping the oldest live records only near overflow. Off by default. Install last on known builds after checking the image ranges and expected bytes. Includes synthetic record walk and boundary checks. From cnf-extras via DILIH. No shader or pipeline cache change.
+
+### Per-frame buffer view names
+
+[Patch 337](../patches/DILIH/compat-main/337-view-shape-ring.patch) adapts [DILIH's per-frame buffer view names](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/descriptor/setnames.rs). LARP_VIEW_SHAPES=1 enables the DILIH ring for new per-frame placed buffers. LARP_VIEW_SHAPES_FRAMES defaults to 8 distinct frames before promotion (2 to 255). Off by default. Retain host ownerless limits, reserve one shape only when enabled, reject invalid epochs and retire exhausted slots. Pair the word copy with a release fence. From larp frontier and cnf-extras via DILIH. No shader or pipeline cache change.
