@@ -23,7 +23,7 @@ if ($LegacyRecorder) {
     }
 } else {
     $targets = @{
-            'f8361a1e7cbe3b96eefe4832936f0a24a248fc5b' = '23c35ed796eb8a76215c82909dce9dd098ad2571'
+            'f8361a1e7cbe3b96eefe4832936f0a24a248fc5b' = $order.withReserveSlots
             '4cd8e9e8f6a0495d8367dd8d538c22cd8300fa5e' = 'a876dcd36c67a00924b96449be0a10c6ac0baa59'
             '253e36a2e2534b3d127c167d7082111892524aa1' = 'a1620d5a84d3fccd67242ba27d055853a98efda2'
             '0ff84a606ce82918e64be09ec390cbdc324782d9' = 'aaa48e6fbfff8f0f49d1e5aec4e53657576c2ffa'
@@ -74,6 +74,18 @@ function Assert-Stage([string]$tree, [string]$stage) {
         $tree = $targets[$tree]
     }
     if ((git -C $Source write-tree) -cne $tree) { throw "$stage tree mismatch" }
+}
+# The historical upload patch has the reserve startup call in its context.
+# Restore that preimage for production stages only. Legacy already contains it.
+if (!$LegacyRecorder) {
+    if ((git -C $Source write-tree) -cne $order.integrated) { throw 'Recorder tree mismatch' }
+    if (!($FreshObjectUploads -or $FirstSweepUploads -or $RayTracingTables -or $MipLock -or
+          $MipReserve -or $RampSnapshot -or $ComputePriming -or $Baseline)) {
+        git -C $Source diff --quiet
+        Write-Host "Verified $($order.integrated)"
+        return
+    }
+    Add-ProductionPatch 'mip-reserve-slots'
 }
 Assert-Stage $expected 'Recorder'
 if ($Baseline) { $ComputePriming = $true }
