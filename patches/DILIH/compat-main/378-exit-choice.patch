@@ -1,0 +1,373 @@
+diff --git a/apps/larp/src/run.rs b/apps/larp/src/run.rs
+index 6a02019b70660ab5e4c9806c3589d2edc5a4f831..fe345d50213b5f4f8e690a96d54b78b557dd25f4 100644
+--- a/apps/larp/src/run.rs
++++ b/apps/larp/src/run.rs
+@@ -216,7 +216,7 @@ pub fn run(
+         }
+         larp_hle::modules::gameinput::install_dualsense_triggers();
+     }
+-    if build.is_some_and(|build| build.blake3 == larp_game::KNOWN_BUILDS[0].blake3) {
++    let exit_dispatch = if build.is_some_and(|build| build.blake3 == larp_game::KNOWN_BUILDS[0].blake3) {
+         // The one script-event hook, before any module registers a receiver:
+         // the pause menu's entry and Exit Game (#613) share it.
+         // SAFETY: the recognized title image is mapped and has not started yet.
+@@ -239,8 +239,10 @@ pub fn run(
+         // pause menu's resource patch, so it is only worth installing when
+         // both that patch and the hook are in place (`LARP_EXIT_GAME` off
+         // turns it off).
+-        larp_hle::exitgame::install(pause_installed && events.is_ok());
+-    }
++        Some(pause_installed && events.is_ok())
++    } else {
++        None
++    };
+     // Reserve a virtual-only cushion below 4 GiB before the host D3D12 device
+     // (e.g. AMD `amdxc64.dll`) is created, so the title's 32-bit descriptor
+     // heap reservation always fits.
+@@ -258,6 +260,10 @@ pub fn run(
+     larp_hle::modules::placement::start();
+     // The settings file before the hooks that read it.
+     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
++    // Register only after the startup settings are known, before any title thread runs.
++    if let Some(dispatching) = exit_dispatch {
++        larp_hle::exitgame::install(dispatching);
++    }
+     // A new install: the recommended settings for this PC are offered once
+     // (asked, never applied unasked).
+     if execute {
+diff --git a/crates/larp-game/src/settings.rs b/crates/larp-game/src/settings.rs
+index e952db53295f8eef9d6f274909196e40b756f3e4..7e646d35cf72efcb1cbb25ef104c02f1a7560444 100644
+--- a/crates/larp-game/src/settings.rs
++++ b/crates/larp-game/src/settings.rs
+@@ -111,6 +111,8 @@ pub enum Target {
+     /// The title's stuck weather put right (`larp_hle::weather`): 0 off,
+     /// 1 on.
+     WeatherFix,
++    /// Exit through the pause menu after its confirmation, configured at startup.
++    ExitGame,
+     /// Display language for the layer's menu, overlay and advisor
+     /// (`larp_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
+     Language,
+@@ -223,6 +225,7 @@ impl Target {
+             }),
+             Target::Language | Target::GameLanguage => Some("auto"),
+             Target::FirstPerson | Target::PadViewHold => Some("off"),
++            Target::ExitGame => Some("on"),
+             Target::Vignette | Target::FilmGrain | Target::LensFlares => Some("on"),
+             Target::Fov(_) => Some("the title's own"),
+             Target::World(World::Weather | World::Season) => Some("the game's"),
+@@ -265,6 +268,7 @@ impl Target {
+             | Target::VramLimit
+             | Target::KeptTextures
+             | Target::KeptAutoCap
++            | Target::ExitGame
+             | Target::WeatherFix
+             | Target::NvapiCvv
+             | Target::FirstPerson
+@@ -666,6 +670,16 @@ pub const SETTINGS: &[Setting] = &[
+         when: When::Now,
+         env: Some("LARP_LANGUAGE"),
+     },
++    Setting {
++        key: "exit_game",
++        page: Page::Picture,
++        label: "Exit Game in the pause menu",
++        about: "Pause, Game shows the game's own Exit item (hidden on consoles); after its Quit Game warning the game closes to the desktop as the window's close button closes it, instead of loading the last save. On by default; off leaves the game's own pause menu. Game build 1.0.2.1 only (larpcity/larp #613 by muhammed-aksoy).",
++        target: Target::ExitGame,
++        choices: SWITCH,
++        when: When::Start("the pause menu's hook is placed once, at the start"),
++        env: Some("LARP_EXIT_GAME"),
++    },
+     Setting {
+         key: "game_language",
+         page: Page::Picture,
+@@ -1786,6 +1800,15 @@ mod weather_fix_tests {
+         assert!(!s.target.in_block());
+     }
+ 
++    #[test]
++    fn exit_game_is_a_startup_switch_outside_the_title_block() {
++        let s = SETTINGS.iter().find(|s| s.key == "exit_game").unwrap();
++        assert_eq!((s.target, s.env), (Target::ExitGame, Some("LARP_EXIT_GAME")));
++        assert_eq!(s.target.layer_default(), Some("on"));
++        assert!(!s.target.in_block());
++        assert!(matches!(s.when, When::Start(_)));
++    }
++
+     #[test]
+     fn the_weather_fix_is_a_switch_of_the_menu_the_file_and_its_variable_read_at_start() {
+         let s = SETTINGS.iter().find(|s| s.key == "weather_fix").expect("weather_fix is no option");
+diff --git a/crates/larp-hle/src/exitgame.rs b/crates/larp-hle/src/exitgame.rs
+index e8ce223594c6cc80e40df27f93bbd9bc86fbbaeb..c7ef9e04f687b786850b2b801d3df6255139eedf 100644
+--- a/crates/larp-hle/src/exitgame.rs
++++ b/crates/larp-hle/src/exitgame.rs
+@@ -49,6 +49,21 @@ fn wanted(value: Option<&OsStr>) -> bool {
+     larp_core::switch::asked_in("LARP_EXIT_GAME", value).unwrap_or(true)
+ }
+ 
++fn enabled(value: Option<&OsStr>, saved: impl FnOnce() -> bool) -> bool {
++    match value {
++        Some(_) => wanted(value),
++        None => saved(),
++    }
++}
++
++#[test]
++fn explicit_switch_wins_over_the_saved_choice() {
++    assert!(!enabled(None, || false));
++    assert!(enabled(None, || true));
++    assert!(enabled(Some(OsStr::new("1")), || false));
++    assert!(!enabled(Some(OsStr::new("off")), || true));
++}
++
+ /// The receiver on the shared hook: takes `EXIT_GAME` only.
+ fn takes(hash: u32) -> bool {
+     hash == EXIT_GAME
+@@ -69,7 +84,8 @@ fn received(hash: u32) -> bool {
+ /// it (an off word does not) and `dispatching` (the shared script-event hook
+ /// is in place).
+ pub fn install(dispatching: bool) {
+-    if !wanted(std::env::var_os("LARP_EXIT_GAME").as_deref()) {
++    let value = std::env::var_os("LARP_EXIT_GAME");
++    if !enabled(value.as_deref(), crate::settings::exit_game_enabled) {
+         return;
+     }
+     if !dispatching {
+diff --git a/crates/larp-hle/src/settings.rs b/crates/larp-hle/src/settings.rs
+index 2ad991138af2eb975ab43037280177f552e047d5..e63de8dfd97f4b3eaa4fc1a53c06147bf71495e7 100644
+--- a/crates/larp-hle/src/settings.rs
++++ b/crates/larp-hle/src/settings.rs
+@@ -625,6 +625,7 @@ fn env_with(
+         | Target::FilmGrain
+         | Target::LensFlares
+         | Target::UpscalerAutoExposure
++        | Target::ExitGame
+         | Target::WeatherFix
+         | Target::AntiLag2 => switch_value(&text),
+         // Nits, any number of the variable's range (`larp_gpu::hdr`).
+@@ -743,6 +744,7 @@ fn env_values(s: &Setting) -> String {
+         | Target::FilmGrain
+         | Target::LensFlares
+         | Target::UpscalerAutoExposure
++        | Target::ExitGame
+         | Target::WeatherFix
+         | Target::AntiLag2 => "on, off, 1, 0, true, false, yes, no".to_owned(),
+         Target::HdrPaperWhite => format!("{}, or a number of nits from 80 to 500", names()),
+@@ -846,7 +848,7 @@ fn ours(target: Target, value: Option<f64>) {
+             };
+             larp_core::i18n::set_language(tag);
+         }
+-        Target::GameLanguage => {} // Applied once at startup.
++        Target::GameLanguage | Target::ExitGame => {} // Applied once at startup.
+         Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => {}
+     }
+ }
+@@ -914,6 +916,7 @@ fn ours_status(target: Target) -> String {
+         Target::WeatherFix => crate::weather::status(),
+         Target::DualSense(_) => String::new(),
+         Target::GameLanguage
++        | Target::ExitGame
+         | Target::Language
+         | Target::FirstPerson
+         | Target::PadViewHold
+@@ -1173,6 +1176,15 @@ pub fn requested_resolution() -> Option<(u32, u32)> {
+     None
+ }
+ 
++/// Saved pause-menu choice. The receiver checks its environment switch first.
++pub fn exit_game_enabled() -> bool {
++    let guard = state();
++    guard.as_ref()
++        .and_then(|s| s.opts.iter().find(|o| o.def.target == Target::ExitGame))
++        .and_then(Opt::written)
++        != Some(0.0)
++}
++
+ pub fn load(path: PathBuf) {
+     let text = match read_text(&path) {
+         Ok(text) => text,
+@@ -1635,6 +1647,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
+             | Target::VramLimit
+             | Target::KeptTextures
+             | Target::KeptAutoCap
++            | Target::ExitGame
+             | Target::WeatherFix
+             | Target::NvapiCvv
+             | Target::FirstPerson
+@@ -1704,6 +1717,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
+             | Target::VramLimit
+             | Target::KeptTextures
+             | Target::KeptAutoCap
++            | Target::ExitGame
+             | Target::WeatherFix
+             | Target::NvapiCvv
+             | Target::FirstPerson
+diff --git a/crates/larp-hle/src/settings/look.rs b/crates/larp-hle/src/settings/look.rs
+index 69ff690cd97ae2d5598ed5196367716f73febb3b..2a292d95af3e3298f3f9f2731140641a119ef347 100644
+--- a/crates/larp-hle/src/settings/look.rs
++++ b/crates/larp-hle/src/settings/look.rs
+@@ -92,7 +92,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
+             ("look.section.fov", &["fov_third_on_foot", "fov_third_vehicle", "fov_first_on_foot", "fov_first_vehicle"]),
+             ("look.section.language", &["language"]),
+             ("look.section.weather", &["weather_fix"]),
+-            ("look.section.output", &["+stretch"]),
++            ("look.section.output", &["+stretch", "exit_game"]),
+             ("look.section.menu", &["*style", "*see", "*text", "*export", "*import", "*recommend", "*restart"]),
+         ],
+     ),
+diff --git a/locales/de.json b/locales/de.json
+index 79776ca9b5bd0c0157a76cc60bfed60ef7910e52..c4faa3b87d339cf7404c0f6d01d748e8e7ade9de 100644
+--- a/locales/de.json
++++ b/locales/de.json
+@@ -617,6 +617,8 @@
+         "setting.ds_debug_log.about": "Diagnose · Diagnoseprotokoll (F8 · play.log). Standard = aus.",
+         "setting.ds_debug_pictures.label": "Diagnosebilder",
+         "setting.ds_debug_pictures.about": "Diagnose · Diagnosebilder (F8 · ds-shots/*.png). Standard = aus.",
++        "setting.exit_game.about": "Spiel beenden anzeigen, wenn Speichern möglich ist. Gilt ab dem nächsten Start.",
++        "setting.exit_game.label": "Spiel beenden im Pausenmenü",
+         "setting.game_language.about": "Sprache für Texte und Untertitel nach dem Neustart. Automatisch verwendet die Windows-Sprache.",
+         "setting.game_language.label": "Spielsprache",
+         "setting.language.about": "Anzeigesprache für Menü, Leistungs-Overlay und Berater. Wirkt sofort.",
+diff --git a/locales/en.json b/locales/en.json
+index f4027d48972faa952bc1bc6696f5ce865a0c65eb..28c99cbae4878d6829ed03751e9da29cf22b884c 100644
+--- a/locales/en.json
++++ b/locales/en.json
+@@ -614,6 +614,8 @@
+         "setting.ds_debug_log.about": "Writes the DualSense's effects, rumble, haptics levels, place and trigger pull to the log; F8 drops a numbered mark. For a report on GitHub. Example: on, then F8 each time you switch weapon or vehicle.",
+         "setting.ds_debug_pictures.label": "Debug pictures",
+         "setting.ds_debug_pictures.about": "With the debug log on: small time-stamped screenshots in data\\ds-shots on place changes, weapon draws, F8 and every 12 s, named in the log. Stays on this PC. Example: on for one short drive, then off.",
++        "setting.exit_game.about": "Show Exit Game when saving is available. Takes effect on next launch.",
++        "setting.exit_game.label": "Exit Game in the pause menu",
+         "setting.game_language.about": "Language for game text and subtitles on next launch. Auto uses the Windows language.",
+         "setting.game_language.label": "Game language",
+         "setting.language.about": "Display language for the menu, performance overlay and advisor. Takes effect immediately.",
+diff --git a/locales/es.json b/locales/es.json
+index 22d19be87df168ae803388a241e3d79b1be677b3..678156020028cc42ec8d656ad3429c4f570a4765 100644
+--- a/locales/es.json
++++ b/locales/es.json
+@@ -615,6 +615,8 @@
+         "setting.ds_debug_log.about": "Diagnóstico · Registro de diagnóstico (F8 · play.log). Por defecto = no.",
+         "setting.ds_debug_pictures.label": "Capturas de diagnóstico",
+         "setting.ds_debug_pictures.about": "Diagnóstico · Capturas de diagnóstico (F8 · ds-shots/*.png). Por defecto = no.",
++        "setting.exit_game.about": "Muestra Salir del juego cuando se pueda guardar. Se aplica al reiniciar.",
++        "setting.exit_game.label": "Salir del juego en el menú de pausa",
+         "setting.game_language.about": "Idioma de los textos y subtítulos al reiniciar. El modo automático usa el idioma de Windows.",
+         "setting.game_language.label": "Idioma del juego",
+         "setting.language.about": "Idioma del menú, del panel de rendimiento y del asesor. Se aplica al momento.",
+diff --git a/locales/fr.json b/locales/fr.json
+index 8ab8fd17ffadde3e5bae9b857ca670a4d2ce87a5..b0a9a8969431d7c564b2ce35b25bbc6e4ec2c1cb 100644
+--- a/locales/fr.json
++++ b/locales/fr.json
+@@ -617,6 +617,8 @@
+         "setting.ds_debug_log.about": "Diagnostic · Journal de diagnostic (F8 · play.log). défaut = désactivé.",
+         "setting.ds_debug_pictures.label": "Captures de diagnostic",
+         "setting.ds_debug_pictures.about": "Diagnostic · Captures de diagnostic (F8 · ds-shots/*.png). défaut = désactivé.",
++        "setting.exit_game.about": "Afficher Quitter le jeu quand la sauvegarde est possible. Au prochain démarrage.",
++        "setting.exit_game.label": "Quitter le jeu dans le menu pause",
+         "setting.game_language.about": "Langue des textes et sous-titres au prochain lancement. Le mode automatique utilise la langue de Windows.",
+         "setting.game_language.label": "Langue du jeu",
+         "setting.language.about": "Langue d'affichage du menu, de l'overlay de performance et du conseiller. Effet immédiat.",
+diff --git a/locales/it.json b/locales/it.json
+index b4292c79297c98de3476fda03ed6156d1caa3edf..0d43e6b48c8ffa23d623b5f05fdf8e3de316f549 100644
+--- a/locales/it.json
++++ b/locales/it.json
+@@ -614,6 +614,8 @@
+         "setting.ds_debug_log.about": "Diagnostica · Registro diagnostico (F8 · play.log). predefinito = disattivato.",
+         "setting.ds_debug_pictures.label": "Immagini diagnostiche",
+         "setting.ds_debug_pictures.about": "Diagnostica · Immagini diagnostiche (F8 · ds-shots/*.png). predefinito = disattivato.",
++        "setting.exit_game.about": "Mostra Esci dal gioco quando si può salvare. Si applica al prossimo avvio.",
++        "setting.exit_game.label": "Esci dal gioco nel menu di pausa",
+         "setting.game_language.about": "Lingua dei testi e dei sottotitoli al prossimo avvio. La modalità automatica usa la lingua di Windows.",
+         "setting.game_language.label": "Lingua di gioco",
+         "setting.language.about": "Lingua di visualizzazione per il menu, l'overlay prestazioni e l'advisor. Ha effetto subito.",
+diff --git a/locales/pending/fa.json b/locales/pending/fa.json
+index 87b6ce68f2443a79f36dc3e489fcbcf66d9fc2fb..5c8c8c6e7600047c79df344470f2d327f67e3f45 100644
+--- a/locales/pending/fa.json
++++ b/locales/pending/fa.json
+@@ -459,6 +459,8 @@
+     "setting.ds_debug_log.about": "عیب‌یابی · گزارش عیب‌یابی (F8 · play.log). پیش‌فرض = خاموش.",
+     "setting.ds_debug_pictures.label": "تصاویر عیب‌یابی",
+     "setting.ds_debug_pictures.about": "عیب‌یابی · تصاویر عیب‌یابی (F8 · ds-shots/*.png). پیش‌فرض = خاموش.",
++    "setting.exit_game.about": "هنگام امکان ذخیره، گزینه خروج از بازی را نشان بده. از اجرای بعدی اعمال می‌شود.",
++    "setting.exit_game.label": "خروج از بازی در منوی مکث",
+     "setting.game_language.about": "زبان متن و زیرنویس در اجرای بعدی. حالت خودکار از زبان ویندوز استفاده می‌کند.",
+     "setting.game_language.label": "زبان بازی",
+     "setting.language.about": "زبان نمایش منو، پنل عملکرد و راهنما. بلافاصله اعمال می‌شود.",
+diff --git a/locales/pl.json b/locales/pl.json
+index 6635fd66132c04b9e6d5c801e8670a62c40ab9b8..7eaced781d2f9073a96fac673e477e33801e8955 100644
+--- a/locales/pl.json
++++ b/locales/pl.json
+@@ -613,6 +613,8 @@
+         "setting.ds_debug_log.about": "Diagnostyka · Dziennik diagnostyczny (F8 · play.log). domyślne = wył..",
+         "setting.ds_debug_pictures.label": "Zrzuty diagnostyczne",
+         "setting.ds_debug_pictures.about": "Diagnostyka · Zrzuty diagnostyczne (F8 · ds-shots/*.png). domyślne = wył..",
++        "setting.exit_game.about": "Pokazuj opcję wyjścia z gry, gdy można zapisać grę. Zmiana od następnego uruchomienia.",
++        "setting.exit_game.label": "Wyjście z gry w menu pauzy",
+         "setting.game_language.about": "Język tekstów i napisów po ponownym uruchomieniu. Tryb automatyczny używa języka systemu Windows.",
+         "setting.game_language.label": "Język gry",
+         "setting.language.about": "Język menu, panelu wydajności i doradcy. Działa natychmiast.",
+diff --git a/locales/pt-BR.json b/locales/pt-BR.json
+index 37747660121664a1a61dbf35e436ae20ac5c7f03..4e81a4fa0802377fd0726400af3ed68edce881f1 100644
+--- a/locales/pt-BR.json
++++ b/locales/pt-BR.json
+@@ -613,6 +613,8 @@
+         "setting.ds_debug_log.about": "Diagnóstico · Log de diagnóstico (F8 · play.log). padrão = desativado.",
+         "setting.ds_debug_pictures.label": "Capturas de diagnóstico",
+         "setting.ds_debug_pictures.about": "Diagnóstico · Capturas de diagnóstico (F8 · ds-shots/*.png). padrão = desativado.",
++        "setting.exit_game.about": "Mostrar Sair do jogo quando for possível salvar. Vale a partir da próxima inicialização.",
++        "setting.exit_game.label": "Sair do jogo no menu de pausa",
+         "setting.game_language.about": "Idioma dos textos e das legendas na próxima inicialização. O modo automático usa o idioma do Windows.",
+         "setting.game_language.label": "Idioma do jogo",
+         "setting.language.about": "Idioma de exibição do menu, da sobreposição de desempenho e do advisor. Entra em vigor imediatamente.",
+diff --git a/locales/ru.json b/locales/ru.json
+index e8c5e8d10b731d48843cbc99ff40279eed671c42..d98df33bdf22c30fd3e9dbef272dfd8928c7ee63 100644
+--- a/locales/ru.json
++++ b/locales/ru.json
+@@ -611,6 +611,8 @@
+     "setting.ds_debug_log.about": "Диагностика · Журнал диагностики (F8 · play.log). по умолч. = выкл.",
+     "setting.ds_debug_pictures.label": "Снимки для диагностики",
+     "setting.ds_debug_pictures.about": "Диагностика · Снимки для диагностики (F8 · ds-shots/*.png). по умолч. = выкл.",
++    "setting.exit_game.about": "Показывать выход из игры, когда доступно сохранение. После перезапуска.",
++    "setting.exit_game.label": "Выход из игры в меню паузы",
+     "setting.game_language.about": "Язык текста и субтитров при следующем запуске. Автоматический режим использует язык Windows.",
+     "setting.game_language.label": "Язык игры",
+     "setting.language.about": "Язык интерфейса меню, оверлея производительности и советника. Применяется сразу.",
+diff --git a/locales/tr.json b/locales/tr.json
+index f07f8ce3df96665b50ec3d4c445b9165a14ade52..77e84de25a94261ffea127173d22e5135ba27ddc 100644
+--- a/locales/tr.json
++++ b/locales/tr.json
+@@ -614,6 +614,8 @@
+         "setting.ds_debug_log.about": "Tanılama · Tanılama günlüğü (F8 · play.log). varsayılan = kapalı.",
+         "setting.ds_debug_pictures.label": "Tanılama görüntüleri",
+         "setting.ds_debug_pictures.about": "Tanılama · Tanılama görüntüleri (F8 · ds-shots/*.png). varsayılan = kapalı.",
++        "setting.exit_game.about": "Kaydetme mümkün olduğunda oyundan çıkış seçeneğini göster. Sonraki açılışta uygulanır.",
++        "setting.exit_game.label": "Duraklatma menüsünde oyundan çıkış",
+         "setting.game_language.about": "Bir sonraki açılışta metin ve altyazı dili. Otomatik seçenek Windows dilini kullanır.",
+         "setting.game_language.label": "Oyun dili",
+         "setting.language.about": "Menü, performans paneli ve danışman dili. Hemen etkili olur.",
+diff --git a/locales/zh-CN.json b/locales/zh-CN.json
+index 8aff9bee8e5ada1d30eeb788f5cbc6eb8c8e3242..c0101d49db6e55dd4c2f3c03c6dced84536011f4 100644
+--- a/locales/zh-CN.json
++++ b/locales/zh-CN.json
+@@ -617,6 +617,8 @@
+         "setting.ds_debug_log.about": "诊断 · 诊断日志 (F8 · play.log). 默认 = 关.",
+         "setting.ds_debug_pictures.label": "诊断截图",
+         "setting.ds_debug_pictures.about": "诊断 · 诊断截图 (F8 · ds-shots/*.png). 默认 = 关.",
++        "setting.exit_game.about": "允许保存时显示退出游戏。下次启动时生效。",
++        "setting.exit_game.label": "暂停菜单中的退出游戏",
+         "setting.game_language.about": "下次启动时使用的游戏文本和字幕语言。自动模式使用 Windows 语言。",
+         "setting.game_language.label": "游戏语言",
+         "setting.language.about": "菜单、性能面板与诊断提示的显示语言。修改后立即生效。",
+diff --git a/locales/zh-TW.json b/locales/zh-TW.json
+index 44d7952d1f4527970bf182e3fdfdf881514d9b8c..0689a9d1a11dd6f2e128e959909744554faca55b 100644
+--- a/locales/zh-TW.json
++++ b/locales/zh-TW.json
+@@ -616,6 +616,8 @@
+         "setting.ds_debug_log.about": "診斷 · 診斷記錄 (F8 · play.log). 預設 = 關.",
+         "setting.ds_debug_pictures.label": "診斷截圖",
+         "setting.ds_debug_pictures.about": "診斷 · 診斷截圖 (F8 · ds-shots/*.png). 預設 = 關.",
++        "setting.exit_game.about": "可以儲存時顯示離開遊戲。下次啟動時生效。",
++        "setting.exit_game.label": "暫停選單中的離開遊戲",
+         "setting.game_language.about": "下次啟動時使用的遊戲文字和字幕語言。自動模式使用 Windows 語言。",
+         "setting.game_language.label": "遊戲語言",
+         "setting.language.about": "選單、效能面板與診斷提示的顯示語言。修改後立即生效。",
