@@ -1470,3 +1470,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Reset only for the active upscaler scale
 
 [Patch 308](../patches/DILIH/compat-main/308-upscaler-reset-key.patch) adapts [DILIH's reset only for the active upscaler scale](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/dlss.rs). Use the active scale in the reset key to avoid resetting the title when only an inactive upscaling mode changes. Keep the host ratio hooks and exact integer comparison for the distinct default and explicit two-thirds output sizes. Provide the effective title scale for the TAA path. No shader or pipeline cache change.
+
+### Route title render scale through the existing host size hooks
+
+[Patch 309](../patches/DILIH/compat-main/309-title-scale-setting.patch) adapts [DILIH's route title render scale through the existing host size hooks](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-game/src/settings.rs). Add LARP_TAA_SCALE for the title upscaler with named fractions or decimal values from 0.33 to 1. Use the host render and resolve size hooks instead of a fixed image address. Preserve the console default when unset and apply menu changes at frame reset. DLSS and FSR keep independent render sizes. No shader or pipeline cache change.
