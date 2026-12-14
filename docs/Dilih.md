@@ -1398,3 +1398,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Separate selected draws from subsequent GPU work
 
 [Patch 290](../patches/DILIH/compat-main/290-card-split.patch) adapts [DILIH's separate selected draws from subsequent gpu work](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/cardzones.rs). Port Nipeno’s draw timing from DILIH. With GPU sums enabled through `LARP_CARD_TIMES=1`, set `LARP_CARD_SPLIT` to comma-separated shader hashes to bracket matching direct, indexed and indirect draws. The default empty list avoids extra lookups. Use a nonblocking pipeline peek on prepared draws and only log the first twelve split endings after releasing the sums lock. No shader or pipeline cache change.
+
+### Attribute barriers and list closing separately from draws
+
+[Patch 291](../patches/DILIH/compat-main/291-card-title-marks.patch) adapts [DILIH's attribute barriers and list closing separately from draws](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/list.rs). Preserve Nipeno’s ten non-draw markers and both list-close markers from DILIH when card timing is active. Separate barrier, transfer, clear, resolve, deferred fill and texture restoration costs from preceding shader stretches. Keep existing profiler and recorder hooks. No new switch. No shader or pipeline cache change.
