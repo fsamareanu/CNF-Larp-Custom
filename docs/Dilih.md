@@ -1578,3 +1578,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Record-set hook panic handling
 
 [Patch 335](../patches/DILIH/compat-main/335-hook-panic-policy.patch) adapts [DILIH's record-set hook panic handling](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/hookguard.rs). Carry the cnf-extras Rust panic policy for the record-set guard only. LARP_HOOK_CATCH=report records the panic and propagates it as by default. Value 1 allows fallback only where the original behavior remains available. Requires unwind support. Never catch calls into the title. No shader or pipeline cache change.
+
+### Optional record-set overflow guard
+
+[Patch 336](../patches/DILIH/compat-main/336-record-set-guard.patch) adapts [DILIH's optional record-set overflow guard](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/recguard.rs). LARP_RECSET_GUARD=report observes 16-bit capacity pressure. Value 1 compacts after dropping the oldest live records only near overflow. Off by default. Install last on known builds after checking the image ranges and expected bytes. Includes synthetic record walk and boundary checks. From cnf-extras via DILIH. No shader or pipeline cache change.
