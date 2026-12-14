@@ -1,0 +1,200 @@
+diff --git a/crates/larp-gpu/src/pipeline/blobs.rs b/crates/larp-gpu/src/pipeline/blobs.rs
+index a7cd67366ba32c594796d61dd5460cc1c85844ef..4163ac5eb83ed4d2e49e49a6d888c4ba85038d26 100644
+--- a/crates/larp-gpu/src/pipeline/blobs.rs
++++ b/crates/larp-gpu/src/pipeline/blobs.rs
+@@ -840,6 +840,24 @@ pub(crate) fn pipeline(
+     }, cached_blob)
+ }
+ 
++/// DILIH via LarpCity #1925. Only a blob warmup can skip materializing
++/// a graphics root. The pending pipeline accounts for the pass once.
++pub(crate) fn warm_root_hit(name: &str) -> bool {
++    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    WARMING.get().0
++        && *ENABLED.get_or_init(|| larp_core::switch::on("LARP_WARM_ROOT_SKIP"))
++        && warm_root_hit_in(store(), name)
++}
++
++fn warm_root_hit_in(store: Option<&Store>, name: &str) -> bool {
++    if !WARMING.get().0 || !store.is_some_and(|store| store.on_disk(name)) {
++        return false;
++    }
++    LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
++    WARMING.set((true, true));
++    true
++}
++
+ fn pipeline_in<T>(
+     store: Option<&Store>,
+     name: &str,
+diff --git a/crates/larp-gpu/src/pipeline/blobs/tests.rs b/crates/larp-gpu/src/pipeline/blobs/tests.rs
+index 3341086220a93cb4914c4242f9be4cd161304d55..f53f658e4748143a1b720a3bdc69475d5d375da0 100644
+--- a/crates/larp-gpu/src/pipeline/blobs/tests.rs
++++ b/crates/larp-gpu/src/pipeline/blobs/tests.rs
+@@ -193,6 +193,23 @@ fn resident_warmup_materializes_a_graphics_blob_that_default_warmup_skips() {
+     assert!(!resident.release_if_unasked(true));
+ }
+ 
++#[test]
++fn early_root_skip_preserves_the_manifest_name_only_on_a_warm_hit() {
++    let scratch = Scratch::new();
++    let driver = Driver::default();
++    let first = disk(&scratch.0, A);
++    assert!(!driver.request(&first, BLOB_A, true));
++    await_persistence(&first, BLOB_A);
++    drop(first);
++    let store = disk(&scratch.0, A);
++    let _ = take_last_name();
++    for (warming, name, hit) in [(false, PSO, false), (true, "1123456789abcdef0123456789abcdef", false), (true, PSO, true)] {
++        assert_eq!(unless_on_disk(warming, || warm_root_hit_in(Some(&store), name)), (hit, hit));
++        assert_eq!(take_last_name().as_deref(), hit.then_some(PSO));
++        assert!(!passed_over());
++    }
++}
++
+ fn a_b_a(identity_b: WindowsIdentity) {
+     let scratch = Scratch::new();
+     let driver = Driver::default();
+diff --git a/crates/larp-gpu/src/pipeline/host.rs b/crates/larp-gpu/src/pipeline/host.rs
+index 62469dcf1d3ec040d760ce380bbcbd364031dff9..4b4d200535a4a1251cabc9e2af4c161cd424a8f9 100644
+--- a/crates/larp-gpu/src/pipeline/host.rs
++++ b/crates/larp-gpu/src/pipeline/host.rs
+@@ -1216,13 +1216,19 @@ impl HostPipeline {
+         // Where the driver keeps the static samplers: a part of the blobs'
+         // names beside the root signature.
+         let places = super::samplers::places(device, &sampled);
+-        let (root, root_blob) = match root_signature(device, &params, &samplers, is_compute, deny) {
++        let root_blob = match serialize_root_signature(&params, &samplers, is_compute, deny) {
+             Ok(root) => root,
+             Err(e) => {
+                 tracing::warn!(error = %e, ?shaders, "host root signature: refused");
+                 return Err(BuildOutcome::Refused);
+             }
+         };
++        let create_root = || {
++            cached_root(device, &root_blob).map_err(|e| {
++                tracing::warn!(error = %e, ?shaders, "host root signature: refused");
++                BuildOutcome::Refused
++            })
++        };
+         let code = |i: usize| {
+             bound.get(i).map_or(
+                 D3D12_SHADER_BYTECODE::default(),
+@@ -1239,6 +1245,7 @@ impl HostPipeline {
+         // (a stage's DXIL runs to hundreds of kilobytes).
+         let dxil = |i: usize| code_slice(bound.get(i).map(Stage::translated));
+         if is_compute {
++            let root = create_root()?;
+             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                 // SAFETY: a borrowed pointer the description never releases.
+                 pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+@@ -1330,6 +1337,10 @@ impl HostPipeline {
+                 &[dxil(0), dxil(1)],
+                 &state,
+             );
++            if super::blobs::warm_root_hit(&name) {
++                return Err(BuildOutcome::PassedOver);
++            }
++            let root = create_root()?;
+             // Before the host compiles it: a crash in the driver's compiler
+             // leaves this line without the "made" line after it.
+             tracing::trace!(?shaders, "host pipeline: creating");
+@@ -1398,6 +1409,24 @@ impl HostPipeline {
+             }
+         }
+         let stage_gs = rect_gs.as_ref().or(bary_gs.as_ref());
++        // A pipeline with the geometry stage has a name of its own on
++        // disk; the others keep theirs.
++        let gs_kind = if bary_gs.is_some() {
++            "graphics barycentrics"
++        } else {
++            "graphics rectangles"
++        };
++        let name = |gs: Option<&Vec<u8>>| match gs {
++            Some(gs) => super::blobs::name(gs_kind, &root_blob, &places, &[dxil(0), dxil(1), &gs[..]], &state),
++            None => {
++                super::blobs::name("graphics", &root_blob, &places, &[dxil(0), dxil(1)], &state)
++            }
++        };
++        let first_name = name(stage_gs);
++        if super::blobs::warm_root_hit(&first_name) {
++            return Err(BuildOutcome::PassedOver);
++        }
++        let root = create_root()?;
+         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+             // SAFETY: a borrowed pointer the description never releases.
+             pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+@@ -1431,19 +1460,6 @@ impl HostPipeline {
+             SampleDesc: g.samples,
+             ..Default::default()
+         };
+-        // A pipeline with the geometry stage has a name of its own on
+-        // disk; the others keep theirs.
+-        let gs_kind = if bary_gs.is_some() {
+-            "graphics barycentrics"
+-        } else {
+-            "graphics rectangles"
+-        };
+-        let name = |gs: Option<&Vec<u8>>| match gs {
+-            Some(gs) => super::blobs::name(gs_kind, &root_blob, &places, &[dxil(0), dxil(1), &gs[..]], &state),
+-            None => {
+-                super::blobs::name("graphics", &root_blob, &places, &[dxil(0), dxil(1)], &state)
+-            }
+-        };
+         let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
+             if depth_bounds {
+                 return graphics_depth_bounds_pipeline(device, &root, desc, g.depth1(), name);
+@@ -1470,8 +1486,14 @@ impl HostPipeline {
+                 if rect && !with_gs {
+                     desc.GS = D3D12_SHADER_BYTECODE::default();
+                 }
+-                let key = name(if rect && !with_gs { None } else { stage_gs });
+-                shadow_pipeline(&key, depth_bias.is_some(), || make(&desc, &key))
++                let fallback;
++                let key = if rect && !with_gs {
++                    fallback = name(None);
++                    &fallback
++                } else {
++                    &first_name
++                };
++                shadow_pipeline(key, depth_bias.is_some(), || make(&desc, key))
+             },
+             super::blobs::passed_over,
+             || {
+@@ -2032,13 +2054,12 @@ pub(crate) fn denied_stages(visible: &[D3D12_SHADER_VISIBILITY]) -> D3D12_ROOT_S
+     deny
+ }
+ 
+-fn root_signature(
+-    device: &ID3D12Device,
++fn serialize_root_signature(
+     params: &[D3D12_ROOT_PARAMETER1],
+     samplers: &[D3D12_STATIC_SAMPLER_DESC],
+     compute: bool,
+     deny: D3D12_ROOT_SIGNATURE_FLAGS,
+-) -> windows::core::Result<(ID3D12RootSignature, Vec<u8>)> {
++) -> windows::core::Result<Vec<u8>> {
+     let input = if compute {
+         D3D12_ROOT_SIGNATURE_FLAG_NONE
+     } else {
+@@ -2077,7 +2098,7 @@ fn root_signature(
+         let blob = blob.ok_or_else(windows::core::Error::empty)?;
+         let bytes =
+             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+-        Ok((cached_root(device, bytes)?, bytes.to_vec()))
++        Ok(bytes.to_vec())
+     }
+ }
+ 
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
+index 2607545b7c54cb46295ac96ab15351e6a938961b..632c08de49d928d46dff5cf91d8437a8673e3028 100644
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
+@@ -78,6 +78,7 @@ const RUNTIME_ONLY: &[&str] = &[
+     "LARP_TRACY_WAIT",
+     "LARP_INPUT_SCRIPT",
+     "LARP_WARM_MANIFEST",
++    "LARP_WARM_ROOT_SKIP",
+     "LARP_TITLE_TEXTURES_IN_HEAPS",
+     // Alias-pool sharing selects resource backing memory, independent of the PSO description.
+     "LARP_ALIAS_SHARE",
