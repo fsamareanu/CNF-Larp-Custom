@@ -1474,3 +1474,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Route title render scale through the existing host size hooks
 
 [Patch 309](../patches/DILIH/compat-main/309-title-scale-setting.patch) adapts [DILIH's route title render scale through the existing host size hooks](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-game/src/settings.rs). Add LARP_TAA_SCALE for the title upscaler with named fractions or decimal values from 0.33 to 1. Use the host render and resolve size hooks instead of a fixed image address. Preserve the console default when unset and apply menu changes at frame reset. DLSS and FSR keep independent render sizes. No shader or pipeline cache change.
+
+### Align localized frame generation descriptions with the effective ceiling
+
+[Patch 310](../patches/DILIH/compat-main/310-generation-localized-limits.patch) adapts [DILIH's align localized frame generation descriptions with the effective ceiling](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/dlssfg.rs). Correct the localized rate descriptions for the DILIH four-times ceiling, including the startup option and generator selector. Retain existing translation keys. No shader or pipeline cache change.
