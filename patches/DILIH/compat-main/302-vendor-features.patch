@@ -1,0 +1,232 @@
+diff --git a/crates/larp-gpu/src/dlss.rs b/crates/larp-gpu/src/dlss.rs
+index 1e84670107df3b39e32c341c9adcb0a2e68eaaec..69e854db8eb100a54ac31ca8138f8b2eeb700639 100644
+--- a/crates/larp-gpu/src/dlss.rs
++++ b/crates/larp-gpu/src/dlss.rs
+@@ -1201,6 +1201,7 @@ fn preset_name(preset: u32) -> String {
+ pub fn prepare() -> Result<String, String> {
+     let _zone = larp_tracy::zone!("upscaler: prepare");
+     let host = crate::host::host().ok_or("no host D3D12 device")?;
++    crate::vendor::nvidia_only()?;
+     if crate::hostcaps::pretend_pascal() {
+         return Err("LARP_PRETEND_GPU=pascal: a GeForce GTX card has no DLSS".to_owned());
+     }
+diff --git a/crates/larp-gpu/src/dlssfg.rs b/crates/larp-gpu/src/dlssfg.rs
+index 19de8e9063d283d2233ff51d186469ef4504ddd1..66905b195f3d552af0fe860161d8f365a2c06ddf 100644
+--- a/crates/larp-gpu/src/dlssfg.rs
++++ b/crates/larp-gpu/src/dlssfg.rs
+@@ -205,6 +205,11 @@ static ASKED_GENERATOR: AtomicU32 = AtomicU32::new(0);
+ /// `nvngx_dlssg.dll` loads on Ada/Blackwell are never frozen at 2x.)
+ static OFFERED: [OnceLock<Result<u32, String>>; 4] = [const { OnceLock::new() }; 4];
+ 
++/// Read the startup probe without calling NGX or taking its lock from the settings menu.
++pub(crate) fn ngx_available() -> bool {
++    OFFERED[Generator::Dlss.index()].get().is_some_and(Result::is_ok)
++}
++
+ /// The versions of FSR frame generation AMD's runtime offers on the card,
+ /// newest first; and the one it runs for the last context made.
+ static FSR_VERSIONS: OnceLock<Vec<String>> = OnceLock::new();
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 239112e9ff9a57664fa53a95ecd9ecee7b4746a7..2fb1925fd165fad19909b4ff3f76fa127d4bd10d 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -4960,6 +4960,9 @@ fn create() -> windows::core::Result<Host> {
+         // default one when none was picked). Where that cannot be asked, what the pick
+         // stored stays.
+         record_host_vendor(desc.as_ref().map_or(0, |d| d.VendorId));
++        if let Some(d) = &desc {
++            crate::vendor::at_device(d.DeviceId, d.DedicatedVideoMemory);
++        }
+         crate::pipeline::say_compiler_guard();
+         INTEL_XE_HPG.store(
+             desc.as_ref().is_some_and(|d| is_xe_hpg_device(d.VendorId, d.DeviceId)),
+diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
+index 7529e4bec6e52ab098acf7c3bfa85b2d5963ee11..bda9b531312acfb1e514d75f918231d18f47b111 100644
+--- a/crates/larp-gpu/src/lib.rs
++++ b/crates/larp-gpu/src/lib.rs
+@@ -151,6 +151,7 @@ pub mod hwinfo;
+ pub(crate) mod hudless;
+ mod host;
+ mod hostcaps;
++pub mod vendor;
+ pub mod nvapi;
+ mod indirect;
+ 
+diff --git a/crates/larp-gpu/src/vendor.rs b/crates/larp-gpu/src/vendor.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..06a0dcf801e3ef6448828bd0236c4b6198c0acc6
+--- /dev/null
++++ b/crates/larp-gpu/src/vendor.rs
+@@ -0,0 +1,172 @@
++//! Adapter capabilities for vendor-specific settings. Use the device selected by
++//! the host, including its Wine policy and existing wave and driver reporting.
++
++use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
++
++static DEVICE: AtomicU32 = AtomicU32::new(0);
++
++pub(crate) fn at_device(device: u32, dedicated_bytes: usize) {
++    DEVICE.store(device, Relaxed);
++    OWN_MB.store(u32::try_from(dedicated_bytes >> 20).unwrap_or(u32::MAX), Relaxed);
++}
++
++pub const NVIDIA: u32 = 0x10DE;
++pub const AMD: u32 = 0x1002;
++pub const INTEL: u32 = 0x8086;
++
++/// The host card's own memory, MiB; 0 until the device is made.
++static OWN_MB: AtomicU32 = AtomicU32::new(0);
++
++/// The host card's own (dedicated) memory, MiB; 0 until the device is made.
++pub fn own_mb() -> u32 {
++    OWN_MB.load(std::sync::atomic::Ordering::Relaxed)
++}
++
++/// The maker's name for vendor id `id`.
++pub fn name(id: u32) -> &'static str {
++    match id {
++        NVIDIA => "NVIDIA",
++        AMD => "AMD",
++        INTEL => "Intel",
++        0x1414 => "Microsoft (software)",
++        0 => "unknown",
++        _ => "other",
++    }
++}
++
++/// The host card's PCI vendor id (0: not known).
++pub fn vendor() -> u32 {
++    crate::host::host_vendor()
++}
++
++/// Ok where NVIDIA's features may be tried: an NVIDIA card, a card not
++/// known, or any card under Wine (module comment); else why not.
++pub(crate) fn nvidia_only() -> Result<(), String> {
++    nvidia_only_for(vendor(), crate::host::on_wine())
++}
++
++/// Whether NVIDIA's features may be tried ([`nvidia_only`]), for the settings menu's choices.
++pub fn nvidia_features() -> bool {
++    nvidia_only().is_ok()
++}
++
++/// An NVIDIA card with tensor cores, which DLSS Super Resolution and Ray Reconstruction run on: RTX 20
++/// (Turing TU10x) and every later family, by PCI device id (pci-ids, pciutils/pciids): not Pascal and
++/// before (under 0x1E00), nor Turing's GTX 16 / MX chips TU116 (0x2180-0x21FF) and TU117
++/// (0x1F80-0x1FFF), nor the two GTX cards on TU106 (GTX 1660 SUPER 0x1F09, GTX 1650 0x1F0A).
++pub(crate) fn rtx(device: u32) -> bool {
++    device >= 0x1e00
++        && !(0x1f80..=0x1fff).contains(&device)
++        && !(0x2180..=0x21ff).contains(&device)
++        && !matches!(device, 0x1f09 | 0x1f0a)
++}
++
++/// An NVIDIA RTX 40 (Ada, AD10x) or RTX 50 (Blackwell, GB20x) card: PCI device ids 0x2680 to 0x2FFF
++/// (RTX 30, Ampere, ends below 0x2600), the cards DLSS frame generation runs on.
++pub(crate) fn ada_or_blackwell(vendor: u32, device: u32) -> bool {
++    vendor == NVIDIA && (0x2680..=0x2fff).contains(&device)
++}
++
++/// An NVIDIA RTX 40 card (Ada, AD102 to AD107: PCI device ids 0x2680 to 0x28FF; RTX 50's start past them).
++pub(crate) fn ada(vendor: u32, device: u32) -> bool {
++    vendor == NVIDIA && (0x2680..=0x28ff).contains(&device)
++}
++
++/// The host card is an RTX 40 one ([`ada`]), for the settings menu: the cards the layer's own DLSS 3x and
++/// 4x unlock (`crate::mfg`) is for (RTX 50 has them, RTX 20/30 make 2x at most).
++pub fn rtx_40_card() -> bool {
++    ada(vendor(), DEVICE.load(Relaxed))
++}
++
++/// An NVIDIA RTX 20 (Turing) or RTX 30 (Ampere) card: tensor cores ([`rtx`]) without the FP8 paths of
++/// RTX 40/50 ([`ada_or_blackwell`]), where DLSS's transformer models cost 3 to 5 times the CNN model
++/// (`crate::dlss`'s default preset). Later families (ids past RTX 50's) are not.
++pub(crate) fn turing_or_ampere(vendor: u32, device: u32) -> bool {
++    vendor == NVIDIA && rtx(device) && device < 0x2680
++}
++
++/// The host card's PCI device id (0: not known).
++pub(crate) fn device() -> u32 {
++    DEVICE.load(Relaxed)
++}
++
++/// The host card runs DLSS Super Resolution and Ray Reconstruction (for the settings menu): NGX
++/// said so where it is ready, else its device id says so
++/// ([`rtx`]); a card whose maker is not known to be NVIDIA where NVIDIA's features are tried
++/// ([`nvidia_only`]) too. Not under `LARP_PRETEND_GPU=pascal`.
++pub fn dlss_card() -> bool {
++    nvidia_only().is_ok()
++        && !crate::hostcaps::pretend_pascal()
++        && (crate::dlss::ngx().is_some() || vendor() != NVIDIA || rtx(DEVICE.load(Relaxed)))
++}
++
++/// The host card runs DLSS frame generation (the layer's own or Skodar's): NGX said so where it
++/// answered yes (RTX 40/50, or RTX 20/30 with the MFG Unlocker loaded), or its device id says it is an RTX 40/50 card ([`ada_or_blackwell`]); as
++/// [`dlss_card`] for a card not known to be NVIDIA's.
++pub fn dlss_fg_card() -> bool {
++    nvidia_only().is_ok()
++        && !crate::hostcaps::pretend_pascal()
++        && (crate::dlssfg::ngx_available()
++            || vendor() != NVIDIA
++            || ada_or_blackwell(NVIDIA, DEVICE.load(Relaxed)))
++}
++
++fn nvidia_only_for(vendor: u32, wine: bool) -> Result<(), String> {
++    if wine || vendor == 0 || vendor == NVIDIA {
++        Ok(())
++    } else {
++        Err(format!("the host card is {}'s, not NVIDIA's", name(vendor)))
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn nvidia_features_only_on_nvidia_or_unknown_or_wine() {
++        assert!(nvidia_only_for(NVIDIA, false).is_ok());
++        assert!(nvidia_only_for(0, false).is_ok());
++        assert!(nvidia_only_for(AMD, true).is_ok());
++        assert_eq!(nvidia_only_for(AMD, false).unwrap_err(), "the host card is AMD's, not NVIDIA's");
++        assert!(nvidia_only_for(INTEL, false).is_err());
++    }
++
++    #[test]
++    fn nvidia_cards_by_device_id() {
++        // (device id, tensor cores: DLSS SR/RR, RTX 40/50: DLSS frame generation)
++        for (id, sr, fg, card) in [
++            (0x1b06, false, false, "GTX 1080 Ti"),
++            (0x1f82, false, false, "GTX 1650 (TU117)"),
++            (0x1f0a, false, false, "GTX 1650 (TU106)"),
++            (0x1f09, false, false, "GTX 1660 SUPER (TU106)"),
++            (0x21c4, false, false, "GTX 1660 SUPER"),
++            (0x2182, false, false, "GTX 1660 Ti"),
++            (0x1f08, true, false, "RTX 2060"),
++            (0x1e07, true, false, "RTX 2080 Ti"),
++            (0x2503, true, false, "RTX 3060"),
++            (0x2206, true, false, "RTX 3080"),
++            (0x2204, true, false, "RTX 3090"),
++            (0x2482, true, false, "RTX 3070 Ti"),
++            (0x2786, true, true, "RTX 4070"),
++            (0x2684, true, true, "RTX 4090"),
++            (0x2c02, true, true, "RTX 5080"),
++            (0x2f58, true, true, "RTX 5070 Ti laptop"),
++        ] {
++            assert_eq!(rtx(id), sr, "{card} DLSS");
++            assert_eq!(ada_or_blackwell(NVIDIA, id), fg, "{card} DLSS frame generation");
++            assert_eq!(turing_or_ampere(NVIDIA, id), sr && !fg, "{card} DLSS CNN preset");
++        }
++        assert!(!ada_or_blackwell(AMD, 0x2c02));
++        // RTX 40 alone: AD102 4090, AD104 4070, AD106 4060 Ti, AD107 4060 laptop; not RTX 30 or 50.
++        for id in [0x2684, 0x2786, 0x2803, 0x28e0] {
++            assert!(ada(NVIDIA, id), "{id:#x}");
++        }
++        for id in [0x2503, 0x2c02, 0x2f58, 0x2b85] {
++            assert!(!ada(NVIDIA, id), "{id:#x}");
++        }
++        assert!(!ada(AMD, 0x2684));
++        assert!(!turing_or_ampere(AMD, 0x2503));
++        assert!(!turing_or_ampere(NVIDIA, 0x3000));
++    }
++}

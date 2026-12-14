@@ -1442,3 +1442,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Check shader requirements against reported device capabilities
 
 [Patch 301](../patches/DILIH/compat-main/301-device-capability-report.patch) adapts [DILIH's check shader requirements against reported device capabilities](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/hostcaps.rs). Preserve LarpCity startup checks. After admission, log missing capabilities and check selected DXIL feature flags before pipeline creation on limited hardware, including replacement retries. `LARP_PRETEND_GPU=pascal` (also `1080ti` or `gtx1080ti`) simulates missing mesh, inline ray queries, barycentrics, stencil reference, GPU upload heaps, byte-offset views, heap tier 2 and DLSS. It caps the memory budget at 10,496 MiB. Off by default. This tests feature selection, not GPU speed. No shader or pipeline cache change.
+
+### Gate NVIDIA features by selected adapter
+
+[Patch 302](../patches/DILIH/compat-main/302-vendor-features.patch) adapts [DILIH's gate nvidia features by selected adapter](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/vendor.rs). Use the existing host adapter query, driver summary, wave controls and cached NGX probe for DILIH device and memory classification. Decline DLSS before loading NGX on known non-NVIDIA Windows adapters. Preserve Wine and unknown adapter probing, plus the Pascal simulation guard. No shader or pipeline cache change.
