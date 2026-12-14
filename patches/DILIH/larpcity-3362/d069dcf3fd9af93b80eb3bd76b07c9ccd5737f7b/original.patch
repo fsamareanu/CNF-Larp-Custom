@@ -1,0 +1,134 @@
+diff --git a/apps/larp/src/hooks.rs b/apps/larp/src/hooks.rs
+index ce01da524b..f72208ace9 100644
+--- a/apps/larp/src/hooks.rs
++++ b/apps/larp/src/hooks.rs
+@@ -3648,6 +3648,28 @@ pub fn first_person(blake3_hex: &str, base: usize) {
+     }
+ }
+ 
++/// From SAS CNF LARP LAUNCHER 1.4.2 (SASKOMANDO, GPL-3.0, 3c3ed03):
++/// takes out the title's limit on the camera's turn between two frames,
++/// which made the motion vectors of fast turns far too short
++/// (`larp_game::hooks::Hooks::turn_limit`; `LARP_TURN_LIMIT=1` leaves it).
++/// Call before the title runs.
++pub fn turn_limit(blake3_hex: &str, base: usize) {
++    let Some(l) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.turn_limit) else {
++        tracing::warn!("hook: none for this build (turn limit): the motion vectors of fast turns stay short");
++        return;
++    };
++    if larp_core::switch::on("LARP_TURN_LIMIT") {
++        tracing::info!("hook: the title's limit on the camera's turn between frames is left (LARP_TURN_LIMIT)");
++        return;
++    }
++    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
++    // code runs yet; the bytes are checked before they are changed.
++    match unsafe { larp_loader::patch(base + l.rva, l.old, l.new) } {
++        Ok(()) => tracing::info!("hook: motion vectors follow the camera through fast turns (title+{:#x})", l.rva),
++        Err(e) => tracing::warn!("hook: the turn limit at title+{:#x} not patched: {e}; the motion vectors of fast turns stay short", l.rva),
++    }
++}
++
+ /// Mip streaming's decisions as they were, for the diagnostics counts
+ /// (`larp_gpu::texevents::mips`): add entry, eligible, lower caps,
+ /// records' expiry, handle release, record init, owner band (the swap-in's
+diff --git a/apps/larp/src/run.rs b/apps/larp/src/run.rs
+index 745473b2e2..f4abf88724 100644
+--- a/apps/larp/src/run.rs
++++ b/apps/larp/src/run.rs
+@@ -311,6 +311,7 @@ pub fn run(
+     // The gameplay camera's field of view (F10), before the title runs.
+     // SAFETY: the mapped title image; no title thread runs yet.
+     unsafe { larp_hle::fov::install(&hash, image.base()) };
++    crate::hooks::turn_limit(&hash, image.base());
+     crate::hooks::rain_height_range(&hash, image.base());
+     // The stuck weather (the `weather_fix` option, build 1.0.2.1 only), before the title runs.
+     // SAFETY: the mapped title image; no title thread runs yet.
+diff --git a/crates/larp-game/src/hooks.rs b/crates/larp-game/src/hooks.rs
+index 463d28d341..de036a4b72 100644
+--- a/crates/larp-game/src/hooks.rs
++++ b/crates/larp-game/src/hooks.rs
+@@ -1425,6 +1425,15 @@ pub struct Hooks {
+     pub audio_mix_unlock: Option<AudioMixUnlock>,
+     pub spatial_audio_init: Option<SpatialAudioInit>,
+     pub first_person: Option<FirstPerson>,
++    /// From SAS CNF LARP LAUNCHER 1.4.2 (SASKOMANDO, GPL-3.0, its `sas` branch, 3c3ed03):
++    /// the jump to where the title turns the last frame's camera towards
++    /// this one when the turn between them is above a rate (about 330
++    /// degrees a second) times the frame's time. The motion vectors are made
++    /// from that last camera, so a fast turn's are far too short (at 30
++    /// degrees a frame 105 pixels where 530 are true), and the upscaler and
++    /// frame generation draw things twice and break up what the camera
++    /// follows. Made nops of its length: the way of a slow turn.
++    pub turn_limit: Option<Load>,
+     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
+     /// alignment each function that uploads a constant buffer passes to
+     /// the transient pool's allocator for it: the deferred uploads
+@@ -2268,6 +2277,8 @@ const HOOKS: &[Hooks] = &[Hooks {
+             director_override_at: 0xE9,
+         },
+     }),
++    // ja +326h becomes nops.
++    turn_limit: Some(Load { rva: 0x87_52D4, old: &[0x0F, 0x87, 0x26, 0x03, 0, 0], new: &[0x90; 6] }),
+ }];
+ 
+ /// Byte offsets of fields inside the title's view-state object.
+@@ -2402,6 +2413,23 @@ mod tests {
+         assert_eq!(s.force_stereo_rva, 0x9AE_A534);
+     }
+ 
++    /// The turn limit is one `ja rel32` made nops of the same length: the way
++    /// of a slow turn, with nothing else in the function moved.
++    #[test]
++    fn the_turn_limit_is_a_ja_made_nops_of_its_length() {
++        for h in HOOKS {
++            let Some(l) = h.turn_limit else { continue };
++            assert_eq!(l.old.len(), l.new.len());
++            assert_eq!(l.old[..2], [0x0F, 0x87], "a ja rel32");
++            assert!(l.new.iter().all(|&b| b == 0x90));
++        }
++        let l = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
++            .and_then(|h| h.turn_limit)
++            .expect("1.0.2.1 turn_limit entry");
++        assert_eq!(l.rva, 0x87_52D4);
++        assert_eq!(l.old, [0x0F, 0x87, 0x26, 0x03, 0x00, 0x00]);
++    }
++
+     #[test]
+     fn retail_render_phases_include_decoded_labels_in_sorted_order() {
+         let phases = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
+index 13d132daac..a2a7411e12 100644
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
+@@ -130,6 +130,10 @@ const RUNTIME_ONLY: &[&str] = &[
+     "LARP_KEYBOARD_DRIVING",
+     "LARP_VEHICLE_AUTO_CENTER",
+     "LARP_SMOOTH_STEERING",
++    // The title's limit on the camera's turn between frames (`hooks`
++    // `turn_limit`): a patch of the title's camera code, read before it runs;
++    // no pipeline's description or translation follows from it.
++    "LARP_TURN_LIMIT",
+     // The view-age switch (`texevents`): whether a streamed texture's view
+     // is made ahead and its slot held, or the young ones only counted. It
+     // is read at record time and reaches no pipeline's description, so an
+@@ -1325,6 +1329,8 @@ mod tests {
+         }
+         // Whole names only: a longer name that starts with one still counts.
+         assert!(affects_blobs(OsStr::new("LARP_INPUT_SCRIPT_2")));
++        // A patch of the title's camera code: an A/B of it keeps the manifest.
++        assert!(!affects_blobs(OsStr::new("LARP_TURN_LIMIT")));
+         assert!(affects_blobs(OsStr::new("LARP_CAPTURE_WORLD")));
+     }
+ 
+diff --git a/docs/environment-variables.md b/docs/environment-variables.md
+index d361006962..fc9dacfdd3 100644
+--- a/docs/environment-variables.md
++++ b/docs/environment-variables.md
+@@ -77,6 +77,7 @@ The F10 unit tests set `LARP_TEST_F10_CONTROLS_CHILD` to the parent test process
+ | `LARP_DARK_TITLE` | `auto`, `1`, `0` | `auto` | Applies Windows 10/11 dark title bar (`auto` follows system theme). |
+ | `LARP_SKIP_INTRO` | `0`, `1` | `0` | Skips the intro movie at start (the 3840x2160, 450-frame first movie), straight to the menu. No later movie is skipped. |
+ | `LARP_SKIP_BINK` | `0`, `1`, `all` | `0` | Skips Bink movies: `1` those that play once (logos, intros), `all` the looping ones too (menu backgrounds, which then stay dark). Movies looked up by `GetProcAddress` are not wrapped. |
++| `LARP_TURN_LIMIT` | `1`, `on`, `true` | unset | Leaves the title's limit on the camera's turn between two frames in place (an escape hatch, to be removed once the fix has had a release without reports). Without it the limit is taken out: above about 330 degrees a second the title turned the last frame's camera towards the current one, so the motion vectors of a fast turn were far too short and upscalers and frame generation drew things twice. |
+ | `LARP_EXPOSURE` | `-2.0` .. `+2.0` | `0.0` | Live brightness offset in EV (also adjustable live in the `F10` menu). The `F10` menu's choices step by `0.25` between `-1.0` and `+1.0` and by `0.5` beyond; the variable takes any value in range, e.g. `0.1`. |
+ | `LARP_HDR` | `0`, `1` (or `off`, `on`, `true`, `yes`) | `0` | Enables native HDR10 (`DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`) when Windows HDR is on; the title is told the display's luminance and makes its own HDR picture. Also the `F10` **HDR10 output** row (`hdr` in `settings.ini`); takes effect at the next start. |
+ | `LARP_HDR_MAX_NITS` | `200..10000` | EDID | Overrides display peak luminance reported to the title in HDR10 mode, which its HDR tone mapping aims at. Also the `F10` **HDR peak brightness (nits)** row (`hdr_peak_nits`); takes effect at the next start. |
