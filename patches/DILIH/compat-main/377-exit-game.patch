@@ -1,0 +1,738 @@
+diff --git a/apps/larp/src/run.rs b/apps/larp/src/run.rs
+index 745473b2e2..df7bbfbc8d 100644
+--- a/apps/larp/src/run.rs
++++ b/apps/larp/src/run.rs
+@@ -210,12 +210,25 @@ pub fn run(
+         // the pause menu's entry and Exit Game (#613) share it.
+         // SAFETY: the recognized title image is mapped and has not started yet.
+         let events = unsafe { larp_hle::scriptevents::install(&image) };
+-        if let Err(why) = install_pause_after_dispatcher(events, || {
++        let mut pause_installed = false;
++        match install_pause_after_dispatcher(events, || {
+             // SAFETY: the recognized title image is mapped and has not started yet.
+             unsafe { larp_hle::settings::pause::install(&image) }
+         }) {
+-            tracing::warn!(why, "pause menu: installation skipped");
++            Ok(()) => pause_installed = true,
++            Err(larp_hle::settings::pause::InstallError::Skipped(why)) => {
++                tracing::warn!(why, "pause menu: installation skipped");
++            }
++            Err(error @ larp_hle::settings::pause::InstallError::IncompleteRollback(_)) => {
++                return Err(anyhow::Error::new(error)
++                    .context("pause menu: the title code is still partly patched"));
++            }
+         }
++        // Exit Game's receiver on the same hook; the item is shown by the
++        // pause menu's resource patch, so it is only worth installing when
++        // both that patch and the hook are in place (`LARP_EXIT_GAME` off
++        // turns it off).
++        larp_hle::exitgame::install(pause_installed && events.is_ok());
+     }
+     // Reserve a virtual-only cushion below 4 GiB before the host D3D12 device
+     // (e.g. AMD `amdxc64.dll`) is created, so the title's 32-bit descriptor
+@@ -439,19 +452,32 @@ fn keep_graphics_pipelines(env: Option<&std::ffi::OsStr>, setting: Option<&str>)
+ 
+ fn install_pause_after_dispatcher(
+     dispatcher: Result<(), &'static str>,
+-    install_pause: impl FnOnce() -> Result<(), &'static str>,
+-) -> Result<(), &'static str> {
+-    dispatcher.and_then(|()| install_pause())
++    install_pause: impl FnOnce() -> Result<(), larp_hle::settings::pause::InstallError>,
++) -> Result<(), larp_hle::settings::pause::InstallError> {
++    dispatcher
++        .map_err(larp_hle::settings::pause::InstallError::Skipped)
++        .and_then(|()| install_pause())
+ }
+ 
+ #[cfg(test)]
+ #[test]
+-fn pause_hooks_are_not_installed_without_the_dispatcher() {
++fn a_clean_pause_skip_does_not_stop_the_title_but_an_incomplete_rollback_does() {
++    use larp_hle::settings::pause::InstallError;
+     assert_eq!(
+         install_pause_after_dispatcher(Err("slot write failed"), || panic!("pause hooks ran")),
+-        Err("slot write failed"),
++        Err(InstallError::Skipped("slot write failed")),
+     );
+     assert_eq!(install_pause_after_dispatcher(Ok(()), || Ok(())), Ok(()));
++    assert_eq!(
++        install_pause_after_dispatcher(Ok(()), || Err(InstallError::Skipped("detour failed"))),
++        Err(InstallError::Skipped("detour failed")),
++    );
++    assert_eq!(
++        install_pause_after_dispatcher(Ok(()), || {
++            Err(InstallError::IncompleteRollback("detour failed"))
++        }),
++        Err(InstallError::IncompleteRollback("detour failed")),
++    );
+ }
+ 
+ /// The pipeline worker count `preload_threads` in settings.ini asks for:
+diff --git a/crates/larp-hle/src/exitgame.rs b/crates/larp-hle/src/exitgame.rs
+new file mode 100644
+index 0000000000..e8ce223594
+--- /dev/null
++++ b/crates/larp-hle/src/exitgame.rs
+@@ -0,0 +1,197 @@
++//! The pause menu's "Exit Game" (build 1.0.2.1).
++//!
++//! The title's interface has a whole quit path: the Game page's Exit item, a
++//! "Quit Game" warning, then a `StateDispatchScriptEvent` that sends the
++//! scripts `EXIT_GAME`. A console has nowhere to quit to, so there the scripts
++//! load the last save again. Here the event ends the title the way the
++//! window's close button does (`lifecycle::end_title`: suspended, the pipeline
++//! cache saved, then the process ends), and the scripts never get it.
++//!
++//! How: a receiver on the shared script-event hook ([`crate::scriptevents`])
++//! takes `EXIT_GAME` and leaves every other event (Store, Photo Mode, New Game)
++//! to the title's dispatcher.
++//!
++//! The item itself shows only while `pause_menu.DataProvider.ExitGameVisible`
++//! is true, which a console build never sets. That binding is text in the
++//! pause menu's screen resource (`pause_menu/screens/root/pause_menu_main`),
++//! the resource `settings::pause` already reads whole, checks against its
++//! content hash and patches with its own row. [`edit_resource`] is called on
++//! that checked, patched copy: where it holds the Exit item's binding exactly
++//! as the file has it (the length-prefixed path, the item's fields, then
++//! `PREFAB_List_Item_Exit`), the name becomes `SavingAvailable` (as long a
++//! name), so the item shows whenever the game can be saved, as Save does.
++//! Those 15 bytes of the in-memory copy are all that changes, once a run; the
++//! title's other reads are not looked at.
++//!
++//! The item is only shown once the receiver is registered: without the shared
++//! hook (another build) choosing it would load the last save, so the title is
++//! left as it is. An off value (`0`, `off`, `false`, `no`) leaves both alone.
++
++use std::ffi::OsStr;
++use std::sync::atomic::{AtomicBool, Ordering};
++
++/// joaat("EXIT_GAME").
++const EXIT_GAME: u32 = 0xF352_993A;
++/// The Exit item's binding as the interface file holds it: a string (`fd ff`,
++/// length with its NUL), the item's other fields, then the item's name.
++const EXIT_BINDING: &[u8] = b"\xfd\xff\x28\x00\x00\x00pause_menu.DataProvider.ExitGameVisible\x00\
++\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x0e\x00\x00\x00\x00\x00\x00\x00\
++\xfd\xff\x16\x00\x00\x00PREFAB_List_Item_Exit";
++/// Where `ExitGameVisible` starts in it, and what it becomes.
++const NAME_AT: usize = 6 + "pause_menu.DataProvider.".len();
++const BOUND_TO: &[u8; 15] = b"SavingAvailable";
++
++/// Whether the item is shown: set once the receiver is registered.
++static ACTIVE: AtomicBool = AtomicBool::new(false);
++
++/// Whether `LARP_EXIT_GAME` asks for the feature (unset or empty: yes).
++fn wanted(value: Option<&OsStr>) -> bool {
++    larp_core::switch::asked_in("LARP_EXIT_GAME", value).unwrap_or(true)
++}
++
++/// The receiver on the shared hook: takes `EXIT_GAME` only.
++fn takes(hash: u32) -> bool {
++    hash == EXIT_GAME
++}
++
++fn received(hash: u32) -> bool {
++    if !takes(hash) {
++        return false;
++    }
++    tracing::info!(
++        "pause menu: Exit Game chosen; ending the title as its window's close button does"
++    );
++    crate::modules::lifecycle::end_title("Exit Game in the pause menu", Box::new(|| {}));
++    true
++}
++
++/// Registers the receiver and shows the item, when `LARP_EXIT_GAME` asks for
++/// it (an off word does not) and `dispatching` (the shared script-event hook
++/// is in place).
++pub fn install(dispatching: bool) {
++    if !wanted(std::env::var_os("LARP_EXIT_GAME").as_deref()) {
++        return;
++    }
++    if !dispatching {
++        tracing::warn!("pause menu: no script-event hook; Exit Game is left to the title");
++        return;
++    }
++    crate::scriptevents::register(received);
++    ACTIVE.store(true, Ordering::Release);
++    tracing::info!(
++        "pause menu: Exit Game ends the title (LARP_EXIT_GAME=0 leaves it to the title)"
++    );
++}
++
++/// Makes the Exit item bind to `SavingAvailable` in `resource`, a pause-menu
++/// resource `settings::pause` has checked and patched, when it holds the
++/// binding exactly as the interface file does.
++pub(crate) fn edit_resource(resource: &mut [u8]) {
++    if ACTIVE.load(Ordering::Acquire) && rebind(resource) {
++        tracing::info!(
++            "pause menu: the Game page shows its Exit item (ExitGameVisible bound to SavingAvailable)"
++        );
++    }
++}
++
++/// Rewrites the binding's name in the first exact copy of [`EXIT_BINDING`] in
++/// `out`; whether it did.
++fn rebind(out: &mut [u8]) -> bool {
++    let Some(at) = out
++        .windows(EXIT_BINDING.len())
++        .position(|w| w == EXIT_BINDING)
++    else {
++        return false;
++    };
++    out[at + NAME_AT..at + NAME_AT + BOUND_TO.len()].copy_from_slice(BOUND_TO);
++    true
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// A resource with the binding at `at`, filler around it.
++    fn resource_with_binding(len: usize, at: usize) -> Vec<u8> {
++        let mut out: Vec<u8> = (0..len).map(|i| (i * 7 + 3) as u8).collect();
++        out[at..at + EXIT_BINDING.len()].copy_from_slice(EXIT_BINDING);
++        out
++    }
++
++    #[test]
++    fn an_exact_binding_changes_only_its_fifteen_byte_name() {
++        // As large as the patched screen resource, the binding past the 64 KiB mark.
++        let at = 79_143;
++        let before = resource_with_binding(107_135, at);
++        let mut out = before.clone();
++        assert!(rebind(&mut out));
++        let name = at + NAME_AT..at + NAME_AT + BOUND_TO.len();
++        assert_eq!(&out[name.clone()], BOUND_TO);
++        assert_eq!(&before[name.clone()], b"ExitGameVisible");
++        for (i, (a, b)) in before.iter().zip(&out).enumerate() {
++            if !name.contains(&i) {
++                assert_eq!(a, b, "byte {i} changed outside the name");
++            }
++        }
++    }
++
++    #[test]
++    fn a_near_miss_is_left_alone() {
++        // Every single-byte change of the binding, at each position.
++        for i in 0..EXIT_BINDING.len() {
++            let mut before = resource_with_binding(0x400, 0x80);
++            before[0x80 + i] ^= 0x01;
++            let mut out = before.clone();
++            assert!(!rebind(&mut out), "matched with byte {i} changed");
++            assert_eq!(out, before);
++        }
++    }
++
++    #[test]
++    fn a_truncated_binding_is_left_alone() {
++        let full = resource_with_binding(0x200, 0x200 - EXIT_BINDING.len());
++        for cut in 1..EXIT_BINDING.len() {
++            let before = full[..full.len() - cut].to_vec();
++            let mut out = before.clone();
++            assert!(!rebind(&mut out), "matched with {cut} bytes cut");
++            assert_eq!(out, before);
++        }
++        let mut short = EXIT_BINDING[..EXIT_BINDING.len() - 1].to_vec();
++        assert!(!rebind(&mut short));
++    }
++
++    #[test]
++    fn larp_exit_game_0_leaves_the_title_alone() {
++        assert!(!wanted(Some(OsStr::new("0"))));
++        assert!(!wanted(Some(OsStr::new(" 0 "))));
++        assert!(!wanted(Some(OsStr::new("off"))));
++        assert!(!wanted(Some(OsStr::new("\"no\""))));
++        assert!(wanted(None));
++        assert!(wanted(Some(OsStr::new("1"))));
++        assert!(wanted(Some(OsStr::new("yes"))));
++        assert!(wanted(Some(OsStr::new(""))));
++        // Not installed: no receiver, and a resource with the binding stays as it is.
++        assert!(!ACTIVE.load(Ordering::Acquire));
++        let before = resource_with_binding(0x400, 0x40);
++        let mut out = before.clone();
++        edit_resource(&mut out);
++        assert_eq!(out, before);
++    }
++
++    #[test]
++    fn every_other_event_reaches_the_title() {
++        assert!(takes(EXIT_GAME));
++        for hash in [
++            0,
++            1,
++            EXIT_GAME - 1,
++            EXIT_GAME + 1,
++            EXIT_GAME ^ 0x8000_0000,
++            u32::MAX,
++        ] {
++            assert!(!takes(hash), "took {hash:#x}");
++            // The receiver declines it, so the shared hook calls the title's function.
++            assert!(!received(hash), "received {hash:#x}");
++        }
++    }
++}
+diff --git a/crates/larp-hle/src/lib.rs b/crates/larp-hle/src/lib.rs
+index 4648ead852..7bc86e2090 100644
+--- a/crates/larp-hle/src/lib.rs
++++ b/crates/larp-hle/src/lib.rs
+@@ -28,6 +28,7 @@ macro_rules! assert_layout {
+     }};
+ }
+ 
++pub mod exitgame;
+ /// `println!` and `eprintln!` for this crate, over `larp_core::out`: the
+ /// standard ones panic when the write fails (a closed pipe, a full disk),
+ /// which from a hook the title calls ends the game. Defined before the
+diff --git a/crates/larp-hle/src/settings/pause.rs b/crates/larp-hle/src/settings/pause.rs
+index 5c35d52e26..46845b7da1 100644
+--- a/crates/larp-hle/src/settings/pause.rs
++++ b/crates/larp-hle/src/settings/pause.rs
+@@ -26,67 +26,223 @@ static READ_STREAM: OnceLock<ReadStream> = OnceLock::new();
+ static STREAMS: Mutex<Vec<(Box<[u64; 6]>, Vec<u8>)>> = Mutex::new(Vec::new());
+ static ACTIVE: AtomicBool = AtomicBool::new(false);
+ 
++/// Why the pause menu's hooks were not installed.
++#[derive(Debug, PartialEq, Eq)]
++pub enum InstallError {
++    /// Installation stopped before the title could use a hook, and every hook
++    /// it had written was put back. The title can run without the pause menu's
++    /// entry.
++    Skipped(&'static str),
++    /// A hook failed and at least one earlier hook could not be undone, so the
++    /// title's code is still partly patched and the title must not start.
++    IncompleteRollback(&'static str),
++}
++
++impl std::fmt::Display for InstallError {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        match self {
++            Self::Skipped(why) => write!(f, "{why}"),
++            Self::IncompleteRollback(why) => {
++                write!(f, "{why}; an earlier hook could not be undone")
++            }
++        }
++    }
++}
++
++impl std::error::Error for InstallError {}
++
+ /// Installs the action receiver before the title executes.
+ ///
+ /// # Safety
+ ///
+ /// The image must be the mapped, relocated Series 1.0.2.1 build. No title
+ /// thread may use the resources or the script event slot until this returns.
+-pub unsafe fn install(image: &LoadedImage) -> Result<(), &'static str> {
++pub unsafe fn install(image: &LoadedImage) -> Result<(), InstallError> {
++    if READ_STREAM.get().is_some() {
++        return Err(InstallError::Skipped(
++            "pause resource reader already configured",
++        ));
++    }
++    // Every address and every byte the hooks rely on, before anything is written.
+     let read = image
+-        .code_address(0x051d_2260)
+-        .map_err(|_| "invalid RBF stream reader")?;
+-    // SAFETY: this is the stream's read function on the identified build.
+-    let read = unsafe { std::mem::transmute::<usize, ReadStream>(read) };
+-    READ_STREAM
+-        .set(read)
+-        .map_err(|_| "pause resource reader already configured")?;
++        .code_address(READ_STREAM_RVA)
++        .map_err(|_| InstallError::Skipped("invalid RBF stream reader"))?;
+     let destructor = image
+-        .code_address(0x0164_2120)
+-        .map_err(|_| "invalid RBF reader destructor")?;
+-    // SAFETY: the title is stopped and the entry's whole instructions are checked.
+-    unsafe {
+-        detour(
+-            destructor,
+-            &[0x56, 0x57, 0x48, 0x83, 0xec, 0x28],
+-            &[],
+-            destroy_rbf_reader as *const () as usize,
+-            &ORIGINAL_DESTROY,
+-        )
+-    }
+-    .map_err(|_| "failed to hook RBF reader destructor")?;
++        .code_address(DESTRUCTOR_RVA)
++        .map_err(|_| InstallError::Skipped("invalid RBF reader destructor"))?;
+     let text = image
+-        .code_address(0x0375_d280)
+-        .map_err(|_| "invalid UI text resolver")?;
+-    // SAFETY: the title is stopped and the original instructions and ABI are known.
+-    unsafe {
+-        detour(
+-            text,
+-            &[0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x40],
+-            &[],
+-            lookup_text as *const () as usize,
+-            &ORIGINAL_LOOKUP,
+-        )
+-    }
+-    .map_err(|_| "failed to install pause label resolver")?;
+-    // SAFETY: both verified calls construct the RBF reader before reading
+-    // its input stream, and the title is still stopped.
+-    for rva in [0x0406_5888, 0x016b_31e8] {
+-        let site = image
++        .code_address(TEXT_RVA)
++        .map_err(|_| InstallError::Skipped("invalid UI text resolver"))?;
++    let constructor = image
++        .code_address(CONSTRUCTOR_RVA)
++        .map_err(|_| InstallError::Skipped("invalid RBF constructor"))?;
++    let mut sites = [0usize; 2];
++    for (site, rva) in sites.iter_mut().zip(CONSTRUCTOR_CALLS) {
++        *site = image
+             .code_address(rva)
+-            .map_err(|_| "invalid RBF constructor call")?;
+-        let constructor = image
+-            .code_address(0x016b_3200)
+-            .map_err(|_| "invalid RBF constructor")?;
+-        unsafe { callhook::redirect_call(site, constructor, observe_rbf_stream) }
+-            .map_err(|_| "failed to trace RBF input stream")?;
++            .map_err(|_| InstallError::Skipped("invalid RBF constructor call"))?;
+     }
++    // SAFETY: mapped code of the identified build, only read here.
++    let code = |at: usize, len: usize| {
++        unsafe { std::slice::from_raw_parts(at as *const u8, len) }.to_vec()
++    };
++    check_code(
++        &code(destructor, DESTRUCTOR_PROLOGUE.len()),
++        &code(text, TEXT_PROLOGUE.len()),
++        &sites.map(|site| (site, code(site, 5))),
++        constructor,
++    )
++    .map_err(InstallError::Skipped)?;
++    // Then the hooks, as one transaction: when one fails, the code of the
++    // ones before it is put back, so the title is left as it was and a later
++    // install can try again.
++    let steps: Vec<Step<'_>> = vec![
++        (
++            destructor,
++            DESTRUCTOR_PROLOGUE.len(),
++            Box::new(move || {
++                // SAFETY: the title is stopped and the entry's whole instructions are checked.
++                unsafe {
++                    detour(
++                        destructor,
++                        &DESTRUCTOR_PROLOGUE,
++                        &[],
++                        destroy_rbf_reader as *const () as usize,
++                        &ORIGINAL_DESTROY,
++                    )
++                }
++                .map_err(|_| "failed to hook RBF reader destructor")
++            }),
++        ),
++        (
++            text,
++            TEXT_PROLOGUE.len(),
++            Box::new(move || {
++                // SAFETY: the title is stopped and the original instructions and ABI are known.
++                unsafe {
++                    detour(
++                        text,
++                        &TEXT_PROLOGUE,
++                        &[],
++                        lookup_text as *const () as usize,
++                        &ORIGINAL_LOOKUP,
++                    )
++                }
++                .map_err(|_| "failed to install pause label resolver")
++            }),
++        ),
++        (
++            sites[0],
++            5,
++            Box::new(move || {
++                // SAFETY: a checked call that constructs the RBF reader before it
++                // reads its input stream, and the title is still stopped.
++                unsafe { callhook::redirect_call(sites[0], constructor, observe_rbf_stream) }
++                    .map_err(|_| "failed to trace RBF input stream")
++            }),
++        ),
++        (
++            sites[1],
++            5,
++            Box::new(move || {
++                // SAFETY: as the call above.
++                unsafe { callhook::redirect_call(sites[1], constructor, observe_rbf_stream) }
++                    .map_err(|_| "failed to trace RBF input stream")
++            }),
++        ),
++    ];
++    apply_all(steps, &code, &|at, original| {
++        let current = code(at, original.len());
++        // SAFETY: title code this install wrote, the title still stopped.
++        unsafe { callhook::patch_bytes(at, &current, original) }.is_ok()
++    })?;
++    // SAFETY: this is the stream's read function on the identified build.
++    let read = unsafe { std::mem::transmute::<usize, ReadStream>(read) };
++    // Checked unset above. If it were not, the hooks just placed could not be
++    // undone, so say so rather than start the title half patched.
++    READ_STREAM.set(read).map_err(|_| {
++        InstallError::IncompleteRollback("pause resource reader already configured")
++    })?;
+     ACTIVE.store(true, Ordering::Release);
+     // The pause menu's own open event, through the shared dispatcher.
+     crate::scriptevents::register(takes_event);
+     Ok(())
+ }
+ 
++const READ_STREAM_RVA: u32 = 0x051d_2260;
++const DESTRUCTOR_RVA: u32 = 0x0164_2120;
++const DESTRUCTOR_PROLOGUE: [u8; 6] = [0x56, 0x57, 0x48, 0x83, 0xec, 0x28];
++const TEXT_RVA: u32 = 0x0375_d280;
++const TEXT_PROLOGUE: [u8; 7] = [0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x40];
++const CONSTRUCTOR_RVA: u32 = 0x016b_3200;
++/// The two calls of the RBF reader's constructor that read pause resources.
++const CONSTRUCTOR_CALLS: [u32; 2] = [0x0406_5888, 0x016b_31e8];
++
++/// Whether the code the hooks replace is the code they were written for:
++/// both entries' prologues, and each call site a call to `constructor`.
++fn check_code(
++    destructor: &[u8],
++    text: &[u8],
++    sites: &[(usize, Vec<u8>); 2],
++    constructor: usize,
++) -> Result<(), &'static str> {
++    if destructor != DESTRUCTOR_PROLOGUE {
++        return Err("unexpected RBF reader destructor");
++    }
++    if text != TEXT_PROLOGUE {
++        return Err("unexpected UI text resolver");
++    }
++    if !sites
++        .iter()
++        .all(|(site, bytes)| callhook::is_call_to(bytes, *site, constructor))
++    {
++        return Err("unexpected RBF constructor call");
++    }
++    Ok(())
++}
++
++/// One hook to write: the address and length of the code it replaces, and
++/// the write (which changes nothing when it fails).
++type Step<'a> = (
++    usize,
++    usize,
++    Box<dyn FnOnce() -> Result<(), &'static str> + 'a>,
++);
++
++/// Writes `steps` in order. When one fails, its own bytes (should they have
++/// changed) and then every earlier step's are put back as `read` found them,
++/// newest first. Every restore is attempted, so one failure does not leave
++/// older hooks in place; a failed restore makes the result
++/// [`InstallError::IncompleteRollback`].
++fn apply_all(
++    steps: Vec<Step<'_>>,
++    read: &dyn Fn(usize, usize) -> Vec<u8>,
++    restore: &dyn Fn(usize, &[u8]) -> bool,
++) -> Result<(), InstallError> {
++    let mut done: Vec<(usize, Vec<u8>)> = Vec::new();
++    for (at, len, write) in steps {
++        let before = read(at, len);
++        if let Err(why) = write() {
++            if read(at, len) != before {
++                done.push((at, before));
++            }
++            let mut restored_all = true;
++            for (at, original) in done.iter().rev() {
++                // `&=` keeps going: a restore that fails must not keep older
++                // hooks from being put back.
++                restored_all &= restore(*at, original);
++            }
++            return Err(if restored_all {
++                InstallError::Skipped(why)
++            } else {
++                InstallError::IncompleteRollback(why)
++            });
++        }
++        done.push((at, before));
++    }
++    Ok(())
++}
++
+ unsafe extern "C" fn observe_rbf_stream(regs: *mut Regs) {
+     if !ACTIVE.load(Ordering::Acquire) {
+         return;
+@@ -147,10 +303,12 @@ unsafe extern "C" fn observe_rbf_stream(regs: *mut Regs) {
+             return;
+         }
+         original[..position as usize].copy_from_slice(b"RBF0");
+-        let Some(patched) = resource.patch(&original) else {
++        let Some(mut patched) = resource.patch(&original) else {
+             tracing::warn!("pause menu: RBF resource failed its content check");
+             return;
+         };
++        // Exit Game's edit rides on the checked, patched copy.
++        crate::exitgame::edit_resource(&mut patched);
+         tracing::info!(
+             bytes = patched.len(),
+             "pause menu: patched native RBF resource"
+@@ -274,8 +432,154 @@ fn takes_event(event: u32) -> bool {
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    use std::cell::RefCell;
+     use std::ffi::CStr;
+ 
++    /// Fake title code: four hook sites, the lengths `install` uses, apart.
++    const SITES: [(usize, usize); 4] = [(0x00, 6), (0x20, 7), (0x40, 5), (0x60, 5)];
++
++    fn code() -> Vec<u8> {
++        (0..0x80).map(|i| i as u8).collect()
++    }
++
++    /// Runs the four steps over `memory`, the one at `failing` failing (after
++    /// writing over its bytes when `dirty`), and the restore of the step at
++    /// `fail_restore` failing without writing anything back.
++    fn run(
++        memory: &RefCell<Vec<u8>>,
++        failing: Option<usize>,
++        dirty: bool,
++        fail_restore: Option<usize>,
++    ) -> (Result<(), InstallError>, Vec<usize>) {
++        let ran = RefCell::new(Vec::new());
++        let steps: Vec<Step<'_>> = SITES
++            .iter()
++            .enumerate()
++            .map(|(n, &(at, len))| {
++                let (memory, ran) = (memory, &ran);
++                let write: Box<dyn FnOnce() -> Result<(), &'static str> + '_> =
++                    Box::new(move || {
++                        ran.borrow_mut().push(n);
++                        if failing == Some(n) {
++                            if dirty {
++                                memory.borrow_mut()[at..at + len].fill(0xcc);
++                            }
++                            return Err("injected");
++                        }
++                        memory.borrow_mut()[at..at + len].fill(0xe9);
++                        Ok(())
++                    });
++                (at, len, write)
++            })
++            .collect();
++        let read = |at: usize, len: usize| memory.borrow()[at..at + len].to_vec();
++        let restore = |at: usize, original: &[u8]| {
++            let site = SITES.iter().position(|&(site, _)| site == at);
++            if site.is_some() && site == fail_restore {
++                return false;
++            }
++            memory.borrow_mut()[at..at + original.len()].copy_from_slice(original);
++            true
++        };
++        let result = apply_all(steps, &read, &restore);
++        (result, ran.into_inner())
++    }
++
++    #[test]
++    fn every_hook_goes_in_when_none_fails() {
++        let memory = RefCell::new(code());
++        let (result, ran) = run(&memory, None, false, None);
++        assert_eq!(result, Ok(()));
++        assert_eq!(ran, [0, 1, 2, 3]);
++        for (at, len) in SITES {
++            assert!(memory.borrow()[at..at + len].iter().all(|&b| b == 0xe9));
++        }
++    }
++
++    #[test]
++    fn a_failing_hook_leaves_the_title_code_as_it_was() {
++        for failing in 0..SITES.len() {
++            for dirty in [false, true] {
++                let memory = RefCell::new(code());
++                let (result, ran) = run(&memory, Some(failing), dirty, None);
++                assert_eq!(
++                    result,
++                    Err(InstallError::Skipped("injected")),
++                    "step {failing}"
++                );
++                assert_eq!(
++                    ran,
++                    (0..=failing).collect::<Vec<_>>(),
++                    "steps after {failing} must not run"
++                );
++                assert_eq!(
++                    *memory.borrow(),
++                    code(),
++                    "step {failing} (dirty {dirty}) left code changed"
++                );
++            }
++        }
++    }
++
++    #[test]
++    fn an_undo_that_fails_is_reported_and_older_hooks_are_still_put_back() {
++        // The third hook fails to install and the second cannot be undone.
++        let memory = RefCell::new(code());
++        let (result, ran) = run(&memory, Some(2), false, Some(1));
++        assert_eq!(result, Err(InstallError::IncompleteRollback("injected")));
++        assert_eq!(ran, [0, 1, 2]);
++        let (first, first_len) = SITES[0];
++        assert_eq!(
++            &memory.borrow()[first..first + first_len],
++            &code()[first..first + first_len],
++            "the first hook must be put back after the second could not be"
++        );
++        let (second, second_len) = SITES[1];
++        assert!(
++            memory.borrow()[second..second + second_len]
++                .iter()
++                .all(|&b| b == 0xe9),
++            "the hook whose restore failed is still installed"
++        );
++    }
++
++    #[test]
++    fn other_code_is_refused_before_anything_is_written() {
++        let constructor = 0x1000;
++        let call = |site: usize| {
++            let rel = (constructor as i64 - (site + 5) as i64) as i32;
++            let mut b = vec![0xe8];
++            b.extend(rel.to_le_bytes());
++            b
++        };
++        let sites = [(0x100, call(0x100)), (0x200, call(0x200))];
++        assert_eq!(
++            check_code(&DESTRUCTOR_PROLOGUE, &TEXT_PROLOGUE, &sites, constructor),
++            Ok(())
++        );
++        let mut other = DESTRUCTOR_PROLOGUE;
++        other[5] ^= 1;
++        assert_eq!(
++            check_code(&other, &TEXT_PROLOGUE, &sites, constructor),
++            Err("unexpected RBF reader destructor")
++        );
++        let mut other = TEXT_PROLOGUE;
++        other[0] ^= 1;
++        assert_eq!(
++            check_code(&DESTRUCTOR_PROLOGUE, &other, &sites, constructor),
++            Err("unexpected UI text resolver")
++        );
++        for n in 0..2 {
++            let mut other = sites.clone();
++            other[n].1[1] ^= 1;
++            assert_eq!(
++                check_code(&DESTRUCTOR_PROLOGUE, &TEXT_PROLOGUE, &other, constructor),
++                Err("unexpected RBF constructor call"),
++                "site {n}"
++            );
++        }
++    }
++
+     #[test]
+     fn pause_label_follows_the_titles_translation() {
+         for (stock, expected) in [
+diff --git a/docs/environment-variables.md b/docs/environment-variables.md
+index d361006962..6b75434212 100644
+--- a/docs/environment-variables.md
++++ b/docs/environment-variables.md
+@@ -122,6 +122,7 @@ The F10 unit tests set `LARP_TEST_F10_CONTROLS_CHILD` to the parent test process
+ | `LARP_WHEEL_RADIAL_PANELS` | `0`, `1` | `0` (off) | When `1` (or `wheel_radial_panels = 1` in `controls.ini`), scrolling the mouse wheel while the radial wheel is open steps panels (`LB` / `RB`) instead of sending D-pad Left / Right (#5304). |
+ | `LARP_FIRST_PERSON` | `0`, `1` | `0` | The title's own first-person view (also the `F10` `first_person` row and `F7` in game). Game build 1.0.2.1 only. |
+ | `LARP_WEATHER_FIX` | `0`, `1` | `0` (off) | Experimental fix for the title's stuck weather (also the `F10` `weather_fix` row and `weather_fix` in `settings.ini`; the variable wins): clears expired weather holds, lets go of weather locks that scripts leave behind, and sets the season of the story chapter reached. Read once at start; one hook, placed only when every checked byte of the game's code is as expected. Game build 1.0.2.1 only; other builds are left untouched. `0` is the off switch. See [weather.md](weather.md). |
++| `LARP_EXIT_GAME` | `0`, `off`, `false`, `no` | unset (on) | Pause menu → **Game** shows the title's own **Exit** item (hidden on consoles); after its "Quit Game" warning the run ends as the window's close button ends it (suspended, pipeline cache saved) instead of the scripts loading the last save. The item is shown through the pause menu's own resource patch (`settings::pause`, which adds the PC Settings entry): if that patch isn't applied (another build, or its content check fails), Exit stays hidden and the title's behaviour is unchanged. `0` (or any other off word) leaves both to the title. This is the feature's kill switch: after it has shipped in one release and soaked there, the check and this row are removed and Exit Game is always on. Game build 1.0.2.1 only. |
+ | `LARP_PERF_OVERLAY` | `mini` or `small` (small panel); `1`, `medium` or any other value (medium panel); `0`, `off` or blank (no panel) | off | Shows the performance panel (frame rate/time and the layer's counters) from the start; `F9` toggles it in game. Case and surrounding spaces are ignored. Set and not blank, it fixes the `F10` menu's start panel row; blank, the row's saved choice is used. |
+ | `LARP_STRETCH` | `0`, `1` | `0` (off) | `1` stretches the picture to the window instead of keeping its aspect with black letter/pillar-box bars on non-16:9 windows. |
+ 
