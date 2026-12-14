@@ -1770,3 +1770,7 @@ The address of a memory wait alone cannot establish its producer queue. Such mat
 ### Describe the seasonal update and rain sites for the recognized build
 
 [Patch 383](../patches/DILIH/compat-main/383-weather-sites.patch) adapts [DILIH's describe the seasonal update and rain sites for the recognized build](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-game/src/hooks.rs). Carry the DILIH dynamic weather table including the rain checks from [DILIH #249](https://github.com/RicerBoy/DropItLikeItsHot/issues/249). Test relative references and decode all ten detour prologues before activating this series. No hook placement in this patch. No shader or pipeline cache change.
+
+### Restore DILIH weather progression and independent rain repairs
+
+[Patch 384](../patches/DILIH/compat-main/384-dynamic-weather.patch) adapts [DILIH's restore dilih weather progression and independent rain repairs](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/apps/larp/src/weather.rs). Use the DILIH schedule and [rain preset repairs](https://github.com/RicerBoy/DropItLikeItsHot/issues/249) by default on the recognized build. LARP_WEATHER_FIX=0 and LARP_RAIN_FIX=0 disable each independently. Keep manual weather holds and one update owner. Validate the shared sites before placement and stop startup after a partial write failure to avoid calling an absent trampoline. No changes to saved settings or title files. No shader or pipeline cache change.
