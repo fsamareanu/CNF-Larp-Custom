@@ -1,0 +1,482 @@
+diff --git a/crates/larp-gpu/src/heapfeed.rs b/crates/larp-gpu/src/heapfeed.rs
+index 7f4e265cd37efac4e8231818df92a96c910de63e..cdf6e1d1406357b03d3c7db23c1e487239d70b31 100644
+--- a/crates/larp-gpu/src/heapfeed.rs
++++ b/crates/larp-gpu/src/heapfeed.rs
+@@ -56,6 +56,8 @@ use std::sync::{Arc, Mutex, OnceLock};
+ 
+ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+ 
++pub(crate) mod direct;
++
+ use crate::host::{CopyClass, CopyRef};
+ use crate::shadow::Shadow;
+ use crate::staging::{Made, Piece, Staging, Want};
+diff --git a/crates/larp-gpu/src/heapfeed/direct.rs b/crates/larp-gpu/src/heapfeed/direct.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..34dcf0b89bb28704a83cd26853e8b24d9f16ff50
+--- /dev/null
++++ b/crates/larp-gpu/src/heapfeed/direct.rs
+@@ -0,0 +1,35 @@
++//! Marks shared by DILIH's buffer-object and fed-heap paths (Nipeno, PR #289).
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++
++static CUT: AtomicU64 = AtomicU64::new(0);
++
++/// Both the separate and batched copy paths have taken this submission's uploads.
++pub(crate) fn cut(number: u64) {
++    CUT.fetch_max(number, Relaxed);
++}
++
++pub(crate) fn cut_now() -> u64 {
++    CUT.load(Relaxed)
++}
++
++/// Whether a write in place is safe for a stripe whose marks are `copy` and
++/// `direct`, with submissions up to `cut` cut and up to `finished` done.
++pub(crate) fn may_write(copy: u64, direct: u64, finished: u64, cut: u64) -> bool {
++    let copy_landed = copy <= finished;
++    let seen_in_flight = direct > finished && direct <= cut;
++    copy_landed && !seen_in_flight
++}
++
++#[cfg(test)]
++mod tests {
++    use super::may_write;
++
++    #[test]
++    fn pending_copies_and_the_first_reader_exclude_a_direct_close() {
++        assert!(!may_write(u64::MAX, 0, 7, 8));
++        assert!(!may_write(8, 0, 7, 8));
++        assert!(may_write(7, 9, 7, 8));
++        assert!(!may_write(7, 9, 8, 9));
++        assert!(may_write(7, 9, 9, 10));
++    }
++}
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 631ad2718dc7e93b4f71e646c2aee4267ab114d9..21998e31b281b7f86399cf0dc8c4bf78aa8e145d 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -13942,6 +13942,8 @@ impl Host {
+         }
+         #[cfg(feature = "diagnostics")]
+         crate::bufobj::check::sweep();
++        #[cfg(feature = "diagnostics")]
++        crate::shadow::objdirect::check::sweep();
+         // Taken buffers' and buffer objects' bytes
+         // (`crate::shadow::owned_sends`): up ahead of everything.
+         crate::submitzones::to(crate::submitzones::Place::SmallSend);
+@@ -13958,6 +13960,7 @@ impl Host {
+                 crate::heapfeed::send(self, this_submission);
+             }
+         }
++        crate::heapfeed::direct::cut(this_submission);
+         // Signal the copy fence immediately after all copy uploads for this
+         // submission are sent so the copy queue completes and signals
+         // concurrently with sparse/card_before/Touch::of prep work.
+@@ -18063,6 +18066,7 @@ impl Meter {
+         copy_line(frames);
+         presents_ahead_line();
+         crate::shadow::back_line(frames);
++        crate::shadow::objdirect::line(frames);
+         {
+             let [passes, pieces, compares] = [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
+             if passes + compares > 0.0 {
+diff --git a/crates/larp-gpu/src/shadow.rs b/crates/larp-gpu/src/shadow.rs
+index 507ecddcec2a8da03d8246b9ac7e1a9d0c426b5c..c845ebaf35b69b63e4b5989fd95ded22d78021a0 100644
+--- a/crates/larp-gpu/src/shadow.rs
++++ b/crates/larp-gpu/src/shadow.rs
+@@ -52,6 +52,7 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+ use crate::host::{HostList, host};
+ use crate::watch::PAGE;
+ 
++pub(crate) mod objdirect;
+ mod slabs;
+ 
+ /// A title buffer's host copy.
+@@ -134,6 +135,8 @@ pub(crate) struct Shadow {
+     /// but its truth is title memory, whose bytes go up to it at its first
+     /// use and at each close of a write lock on it.
+     uploaded: Option<Arc<crate::bufobj::Object>>,
++    /// Direct closes only. The initial upload still goes through OWNED_SENDS.
++    object_direct: Option<Box<objdirect::Direct>>,
+     /// Of such a copy: its buffer is a piece of a card heap
+     /// ([`uploaded_buffer`]), which was not made zeroed: it holds what a
+     /// former buffer left there until the object's bytes go up to it. A
+@@ -2406,6 +2409,7 @@ impl Shadow {
+             fed: false,
+             lines: None,
+             uploaded: None,
++            object_direct: None,
+             unzeroed: false,
+             tail_zeroed: AtomicBool::new(false),
+             readback: None,
+@@ -2691,10 +2695,11 @@ impl Shadow {
+     }
+ 
+     /// The copy of the buffer object `object` (`crate::bufobj`): a buffer
+-    /// in the card's memory of the object's size on 64 KiB that no CPU
+-    /// maps, counted apart from the copies of memory the GPU owns.
++    /// in card memory rounded up to 64 KiB. Where possible, map it for
++    /// direct closes. A fresh zeroed copy after staging failure stays on
++    /// the original fallback path.
+     ///
+-    /// It is a piece of one of the layer's card heaps (`crate::heaps`,
++    /// Without a mapping, prefer a piece of a card heap (`crate::heaps`,
+     /// pieces up to 32 MiB), not a committed buffer of its own: a committed
+     /// buffer is a kernel allocation, and at a world's first frame the
+     /// recording threads make thousands of these copies (about 5,900, 1.1 s
+@@ -2718,7 +2723,12 @@ impl Shadow {
+         let (start, len) = (object.start as u64, object.len as u64);
+         let size = len.next_multiple_of(1 << 16);
+         let host = host()?;
+-        let stock = if zeroed { None } else { crate::copyslab::take_card(size) };
++        let direct = if !zeroed && objdirect::wanted() {
++            host.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true)
++        } else {
++            None
++        };
++        let stock = if zeroed || direct.is_some() { None } else { crate::copyslab::take_card(size) };
+         let mut card_made = None;
+         let committed = || {
+             let at = crate::copyslab::card_counting().then(std::time::Instant::now);
+@@ -2728,7 +2738,11 @@ impl Shadow {
+         };
+         // Reused stock gets its entire width filled in lookup, including
+         // padding. Only the ordinary unzeroed heap needs a separate tail.
+-        let (buffer, made_zeroed) = if let Some(s) = &stock {
++        let mut object_direct = None;
++        let (buffer, made_zeroed) = if let Some((buffer, map)) = direct {
++            object_direct = Some(Box::new(objdirect::Direct::new(map)));
++            (buffer, true)
++        } else if let Some(s) = &stock {
+             (s.resource().clone(), true)
+         } else {
+             // Where small copies are packed, a small one is: its place is new
+@@ -2747,6 +2761,7 @@ impl Shadow {
+         *shadow.watched.get_mut() = NOT_WATCHED;
+         shadow.owned = true;
+         shadow.uploaded = Some(object);
++        shadow.object_direct = object_direct;
+         shadow.unzeroed = !made_zeroed;
+         shadow.stock = stock;
+         if let Some(ns) = card_made {
+@@ -4470,6 +4485,9 @@ fn first_sends(
+ /// bytes, whichever threads make them. Upload memory is made with the lock
+ /// let go (`crate::staging`): the submitting thread waits for this lock.
+ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
++    if matches!(why, Upload::Written) && shadow.object_direct.is_some() && objdirect::written(shadow) {
++        return;
++    }
+     let mut made: Option<crate::staging::Made> = None;
+     loop {
+         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+@@ -4630,6 +4648,7 @@ fn owned_upload_held_keep(sends: &mut Sends, piece: crate::staging::Piece, shado
+     // copy's first use.
+     let first = shadow.unzeroed && !shadow.tail_zeroed.swap(true, Ordering::Relaxed);
+     let tail = if first { unfilled_tail(shadow.host_shape().0, len) } else { 0 };
++    objdirect::queued(shadow);
+     sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, tail, arena });
+     OWNED_WAITING.store(true, Ordering::Release);
+ }
+@@ -4656,6 +4675,7 @@ pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
+     OWNED_WAITING.store(false, Ordering::Release);
+     let sends = std::mem::take(&mut s.sends);
+     for send in &sends {
++        objdirect::taken(&send.copy, number);
+         s.staging.taken(send.arena, number);
+     }
+     sends
+diff --git a/crates/larp-gpu/src/shadow/objdirect.rs b/crates/larp-gpu/src/shadow/objdirect.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..45baf1bc0ee306d2551a16a24f4ba45e3abd2ac1
+--- /dev/null
++++ b/crates/larp-gpu/src/shadow/objdirect.rs
+@@ -0,0 +1,276 @@
++//! `LARP_OBJECT_DIRECT` (on by default since 1.3 RC4, `=0` turns it off; Nipeno, PR #289): a buffer
++//! object's copy in card memory the CPU maps (`Shadow::uploaded_copy`), and
++//! the whole object written there in place at a write lock's close, where
++//! that is as safe as the queued upload it replaces.
++//!
++//! The rule is the fed heap's (`crate::heapfeed::direct::may_write`), with
++//! the object as its one stripe: the newest submission whose take of the
++//! queued uploads (`owned_sends`) took an upload of the copy, or pending
++//! while one waits for a take; and the first submission that can see the
++//! newest write in place, numbered by the host submissions' cut
++//! (`crate::heapfeed::direct::cut_now`). A close's upload is queued as before
++//! while a queued upload of the copy has not run or a submission in flight
++//! is the first to see the copy's newest write in place. The decision is
++//! made under `OWNED_SENDS` (so in order with the uploads queued around it);
++//! the bytes are written under the copy's own lock with `OWNED_SENDS` let
++//! go, inside the close's call, so before any title submission that comes
++//! after the close.
++//!
++//! With the switch disabled or mapping unavailable, closes use the normal upload queue.
++
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++use std::sync::{Arc, Mutex};
++
++use super::{OWNED_SENDS, Shadow};
++
++/// `LARP_OBJECT_DIRECT` (on by default since 1.3 RC4, `=0` turns it off; Nipeno, PR #289): an object's
++/// copy in card memory the CPU maps (GPU_UPLOAD), and its bytes written there
++/// in place at a write lock's close where that is as safe as the queued upload
++/// it replaces (`crate::shadow`'s `objdirect`). Read once.
++pub(super) fn wanted() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        const NAME: &str = "LARP_OBJECT_DIRECT";
++        larp_core::switch::value_on_by_default(NAME, std::env::var_os(NAME).as_deref())
++    })
++}
++
++/// A copy's mark while an upload of it waits for a take.
++const PENDING: u64 = u64::MAX;
++
++/// What a buffer object's copy in card memory the CPU maps has.
++pub(super) struct Direct {
++    /// Where the CPU maps the copy's buffer (`len` bytes at least).
++    map: usize,
++    /// The newest submission whose take took an upload of the copy
++    /// ([`PENDING`] while one waits), and the first one that can see its
++    /// newest write in place.
++    marks: [AtomicU64; 2],
++    /// Held while bytes are written in place (and by the check), so two
++    /// closes write in turn. Taken with `OWNED_SENDS` held, in that order only.
++    lock: Mutex<()>,
++}
++
++impl Direct {
++    pub(super) fn new(map: *mut u8) -> Direct {
++        Direct { map: map as usize, marks: [AtomicU64::new(0), AtomicU64::new(0)], lock: Mutex::new(()) }
++    }
++}
++
++/// `LARP_OBJECT_DIRECT`: since the last line, closes written in place
++/// (count, bytes), and queued instead because the marks did not allow it
++/// (count, bytes). Skip accounting when the frame summary is disabled.
++static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
++
++/// An upload of `shadow` was queued (under `OWNED_SENDS`): pending until a
++/// take.
++pub(super) fn queued(shadow: &Shadow) {
++    if let Some(d) = &shadow.object_direct {
++        d.marks[0].store(PENDING, Relaxed);
++    }
++}
++
++/// Submission `number` took the queued uploads, `shadow`'s among them
++/// (under `OWNED_SENDS`; a take empties the list).
++pub(super) fn taken(shadow: &Shadow, number: u64) {
++    if let Some(d) = &shadow.object_direct {
++        d.marks[0].store(number, Relaxed);
++    }
++}
++
++/// The close of a write lock on the buffer object whose copy `shadow` is in
++/// card memory the CPU maps. If no queued upload of the copy is still to run
++/// and no submission in flight is the first to see its newest write in place
++/// (`crate::heapfeed::direct::may_write`), the write's mark is set under
++/// `OWNED_SENDS`, the copy's own lock taken, `OWNED_SENDS` let go and title
++/// memory's bytes written into the copy: true. False (nothing done): the
++/// caller queues the upload as before.
++pub(super) fn written(shadow: &Arc<Shadow>) -> bool {
++    let (Some(d), Some(object)) = (&shadow.object_direct, &shadow.uploaded) else { return false };
++    let len = shadow.len as usize;
++    let sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
++    let (finished, cut) = (crate::host::finished(), crate::heapfeed::direct::cut_now());
++    if !crate::heapfeed::direct::may_write(d.marks[0].load(Relaxed), d.marks[1].load(Relaxed), finished, cut) {
++        drop(sends);
++        if tracing::enabled!(tracing::Level::INFO) {
++            COUNTS[2].fetch_add(1, Relaxed);
++            COUNTS[3].fetch_add(len as u64, Relaxed);
++        }
++        return false;
++    }
++    d.marks[1].fetch_max(cut + 1, Relaxed);
++    #[cfg(feature = "diagnostics")]
++    check::written(shadow);
++    let writing = d.lock.lock().unwrap_or_else(|e| e.into_inner());
++    drop(sends);
++    // SAFETY: the copy is mapped whole at `map`, `len` bytes at least;
++    // written only under `lock`.
++    let into = unsafe { std::slice::from_raw_parts_mut(d.map as *mut u8, len) };
++    // Diagnostics builds' check hashes what goes up: read beside, not from
++    // the copy (write-combined).
++    #[cfg(feature = "diagnostics")]
++    {
++        let mut beside = vec![0u8; len];
++        if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
++            beside.fill(0);
++        }
++        into.copy_from_slice(&beside);
++        crate::bufobj::sent(object, crate::bufobj::Sent::Close, &beside);
++    }
++    #[cfg(not(feature = "diagnostics"))]
++    {
++        if !crate::host::read_title(shadow.start as *const u8, into) {
++            into.fill(0);
++        }
++        crate::bufobj::sent(object, crate::bufobj::Sent::Close, into);
++    }
++    // (Drains the write-combining buffers before the lock goes.)
++    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
++    drop(writing);
++    if tracing::enabled!(tracing::Level::INFO) {
++        COUNTS[0].fetch_add(1, Relaxed);
++        COUNTS[1].fetch_add(len as u64, Relaxed);
++    }
++    true
++}
++
++/// Diagnostics, `LARP_OBJECT_DIRECT`: buffer objects' copies written in
++/// place against title memory. An object with no write lock open, still in
++/// its class (no GPU writes), and no queued upload of its copy still to run
++/// has a copy equal to title memory, unless the title wrote it without a
++/// lock (`crate::bufobj`'s check counts those). Up to [`check::EACH`]
++/// copies a submission, in turn, under each copy's lock.
++#[cfg(feature = "diagnostics")]
++pub(crate) mod check {
++    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++    use std::sync::{Arc, Mutex, Weak};
++
++    use super::Shadow;
++
++    /// Copies compared a submission at most.
++    pub(crate) const EACH: usize = 16;
++
++    /// The copies written in place so far, by address.
++    static COPIES: Mutex<Vec<(usize, Weak<Shadow>)>> = Mutex::new(Vec::new());
++    static NEXT: AtomicU64 = AtomicU64::new(0);
++    /// Since the last line: compared, passed over (lock open, left, upload
++    /// pending), differing copies, differing bytes.
++    static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
++
++    /// `shadow` was written in place: compared from now on.
++    pub(super) fn written(shadow: &Arc<Shadow>) {
++        let at = Arc::as_ptr(shadow) as usize;
++        let mut copies = COPIES.lock().unwrap_or_else(|e| e.into_inner());
++        if !copies.iter().any(|(a, w)| *a == at && w.strong_count() > 0) {
++            copies.retain(|(_, w)| w.strong_count() > 0);
++            copies.push((at, Arc::downgrade(shadow)));
++        }
++    }
++
++    /// At a submission: the next copies compared.
++    pub(crate) fn sweep() {
++        let picked: Vec<Arc<Shadow>> = {
++            let copies = COPIES.lock().unwrap_or_else(|e| e.into_inner());
++            if copies.is_empty() {
++                return;
++            }
++            let from = NEXT.fetch_add(EACH as u64, Relaxed) as usize;
++            (0..EACH.min(copies.len())).filter_map(|k| copies[(from + k) % copies.len()].1.upgrade()).collect()
++        };
++        let finished = crate::host::finished();
++        for copy in picked {
++            let (Some(object), Some(d)) = (&copy.uploaded, &copy.object_direct) else { continue };
++            let pending = d.marks[0].load(Relaxed) > finished;
++            if object.lock_open() || !object.in_class() || pending {
++                COUNTS[1].fetch_add(1, Relaxed);
++                continue;
++            }
++            let len = copy.len as usize;
++            let _writing = d.lock.lock().unwrap_or_else(|e| e.into_inner());
++            let mut card = vec![0u8; len];
++            // SAFETY: the copy is mapped whole at `map`; read only, under
++            // its lock (no write in place meanwhile).
++            unsafe { std::ptr::copy_nonoverlapping(d.map as *const u8, card.as_mut_ptr(), len) };
++            let mut title = vec![0u8; len];
++            if !crate::host::read_title(copy.start as *const u8, &mut title) {
++                COUNTS[1].fetch_add(1, Relaxed);
++                continue;
++            }
++            COUNTS[0].fetch_add(1, Relaxed);
++            let differ = card.iter().zip(&title).filter(|(a, b)| a != b).count() as u64;
++            if differ > 0 {
++                COUNTS[2].fetch_add(1, Relaxed);
++                COUNTS[3].fetch_add(differ, Relaxed);
++            }
++        }
++    }
++
++    /// The line, since the last one.
++    pub(super) fn line() {
++        let [compared, passed, copies, bytes] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
++        if compared + passed > 0 {
++            tracing::debug!(
++                "buffer objects' copies written in place against title memory (LARP_OBJECT_DIRECT): {compared} compared, \
++                 {passed} passed over (a lock open, left the class or an upload pending), {copies} differing ({bytes} bytes)"
++            );
++        }
++    }
++}
++
++/// `LARP_OBJECT_DIRECT`'s line with the frame line, when in use.
++pub(crate) fn line(frames: f64) {
++    if !wanted() {
++        return;
++    }
++    #[cfg(feature = "diagnostics")]
++    check::line();
++    let c: [u64; 4] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
++    let all = c[0] + c[2];
++    tracing::info!(
++        "buffer objects written in place at their closes (LARP_OBJECT_DIRECT, on by default (=0 turns it off)) per frame: {:.1} ({:.2} MB); queued \
++         instead, an upload pending or a submission in flight saw it {:.1} ({:.2} MB); {:.1} % in place",
++        c[0] as f64 / frames,
++        c[1] as f64 / 1e6 / frames,
++        c[2] as f64 / frames,
++        c[3] as f64 / 1e6 / frames,
++        if all == 0 { 0.0 } else { 100.0 * c[0] as f64 / all as f64 },
++    );
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::bufobj::{Heap, Object};
++    use crate::shadow::{Upload, owned_sends, owned_sends_waiting, owned_upload};
++
++    #[test]
++    #[ignore = "isolated D3D12 process, GPU upload heaps, fresh submission counters"]
++    fn direct_close_obeys_copy_and_first_reader_marks() {
++        let title = [0x5au8; 37];
++        let object = Object::new(title.as_ptr() as usize, title.len(), 0, 0, Heap::WcHeap, false, false);
++        let copy = Arc::new(Shadow::uploaded_copy(object.clone(), false).unwrap());
++        assert!(Shadow::uploaded_copy(object, true).unwrap().object_direct.is_none());
++        assert!(!owned_sends_waiting());
++        if !wanted() || std::env::var("LARP_CARD_MAP").as_deref() == Ok("off") {
++            assert!(copy.object_direct.is_none());
++            owned_upload(&copy, Upload::Written);
++            assert_eq!(owned_sends(1).len(), 1);
++            return;
++        }
++
++        let d = copy.object_direct.as_ref().expect("GPU upload heap");
++        owned_upload(&copy, Upload::Written);
++        assert!(!owned_sends_waiting());
++        // SAFETY: the copy is live, exclusively held and never submitted.
++        let bytes = unsafe { std::slice::from_raw_parts(d.map as *const u8, title.len() + 1) };
++        assert_eq!(&bytes[..title.len()], &title);
++        assert_eq!(bytes[title.len()], 0);
++        crate::heapfeed::direct::cut(1);
++        assert!(!written(&copy));
++        owned_upload(&copy, Upload::Written);
++        assert_eq!(d.marks[0].load(Relaxed), PENDING);
++        assert_eq!(owned_sends(2).len(), 1);
++        assert_eq!(d.marks[0].load(Relaxed), 2);
++        assert!(!written(&copy));
++    }
++}
+diff --git a/crates/larp-gpu/src/shadow/slabs.rs b/crates/larp-gpu/src/shadow/slabs.rs
+index 193b449a40659aeb724e0e7cc6a718fc0e84d951..9eceb2a49945c2a049b34a402b4a5179830b3682 100644
+--- a/crates/larp-gpu/src/shadow/slabs.rs
++++ b/crates/larp-gpu/src/shadow/slabs.rs
+@@ -101,6 +101,7 @@ fn slab_fill_held(
+     let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
+     // SAFETY: the piece's mapping, `bytes` long.
+     unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
++    objdirect::queued(shadow);
+     sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len: bytes, tail: 0, arena });
+     OWNED_WAITING.store(true, Ordering::Release);
+ }

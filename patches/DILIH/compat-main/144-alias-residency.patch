@@ -1,0 +1,96 @@
+diff --git a/crates/larp-gpu/src/poolheap.rs b/crates/larp-gpu/src/poolheap.rs
+index de61c7d2dd365ab048fef1c4ce2d596ae73141f3..6cbedf02fd59fb39a4453b5241b4c8f814a6ccf4 100644
+--- a/crates/larp-gpu/src/poolheap.rs
++++ b/crates/larp-gpu/src/poolheap.rs
+@@ -723,8 +723,8 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement:
+         // The pool's members are the title's render targets and depth
+         // buffers; with a host copy each they are committed and tagged by
+         // `crate::resource` (`residency::for_texture_flags`), placed here
+-        // they take their heap's priority, which is theirs (high) unless
+-        // turned off (`residency::alias_pool`, LARP_RESIDENCY_ALIAS_POOL=0).
++        // they take their heap's priority. Only request high when enabled
++        // by `residency::alias_pool`, respecting the global priority switch.
+         if crate::residency::alias_pool() {
+             crate::residency::set_heap(&host.device, &heap, crate::residency::Priority::Critical);
+         }
+diff --git a/crates/larp-gpu/src/residency.rs b/crates/larp-gpu/src/residency.rs
+index 4a28d5f5363efb35d731fd1b0a9dc357e26ef84a..d17a893e087ebc0b01cb9a469b031203c3b32756 100644
+--- a/crates/larp-gpu/src/residency.rs
++++ b/crates/larp-gpu/src/residency.rs
+@@ -105,11 +105,20 @@ pub(crate) fn enabled() -> bool {
+     })
+ }
+ 
++/// The upstream per-pool switch takes precedence over DILIH's request.
++/// With neither set, DILIH leaves alias heaps at the system default.
++fn alias_requested(upstream: Option<&std::ffi::OsStr>, donor: Option<&str>) -> bool {
++    match upstream {
++        Some(value) => flag_on(Some(value)),
++        None => donor.is_some_and(|v| v.trim().eq_ignore_ascii_case("high")),
++    }
++}
++
+ /// Whether the shared alias pool's heaps (`crate::poolheap`, on the cards
+ /// `crate::cardmem::share_pool` names) are tagged [`Priority::Critical`], as the committed
+ /// render targets and depth buffers they stand for are
+-/// (`LARP_RESIDENCY_ALIAS_POOL`, default on, `0` turns it off; needs
+-/// `LARP_RESIDENCY_PRIORITY` on).
++/// (DILIH's LARP_ALIAS_RESIDENCY=high, default off). An explicit
++/// LARP_RESIDENCY_ALIAS_POOL overrides this. Both require LARP_RESIDENCY_PRIORITY.
+ ///
+ /// Left at the default priority, that heap (about 0.5 GiB of every pass's
+ /// targets) ranks under the card buffer heaps and is what the system moves
+@@ -117,15 +126,21 @@ pub(crate) fn enabled() -> bool {
+ /// on a card of 8 GB (issue #3789) shows a 512 MiB heap of aliased placed
+ /// resources at the default class moved off the card for two new 128 MiB
+ /// heaps of the high class, 22 failed moves back, and the wait for the card
+-/// at 90 to 128 ms a frame from then on. On by default since a run on a
++/// at 90 to 128 ms a frame from then on. Upstream defaults to high after a run on a
+ /// card of 8 GB (issue #4650) compared the two: without it 25.9 fps fell to
+ /// 7.7 with the wait for the card at 98 ms, with it 26.5 fps fell only to
+ /// 18 to 20 with the wait at 3 to 15 ms.
+ pub(crate) fn alias_pool() -> bool {
+     static ON: OnceLock<bool> = OnceLock::new();
+     *ON.get_or_init(|| {
+-        let on = enabled() && flag_on(std::env::var_os("LARP_RESIDENCY_ALIAS_POOL").as_deref());
+-        tracing::info!(on, "residency: the shared alias pool's heaps at the render targets' priority (LARP_RESIDENCY_ALIAS_POOL)");
++        let upstream = std::env::var_os("LARP_RESIDENCY_ALIAS_POOL");
++        let donor = std::env::var("LARP_ALIAS_RESIDENCY").ok();
++        let on = enabled() && alias_requested(upstream.as_deref(), donor.as_deref());
++        tracing::info!(
++            on,
++            override_set = upstream.is_some(),
++            "residency: shared alias pool priority (LARP_RESIDENCY_ALIAS_POOL overrides LARP_ALIAS_RESIDENCY)"
++        );
+         on
+     })
+ }
+@@ -246,8 +261,8 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn the_alias_pool_switch_is_on_unless_turned_off() {
+-        // `alias_pool` reads LARP_RESIDENCY_ALIAS_POOL with `flag_on`: unset is on.
++    fn the_explicit_alias_pool_override_uses_upstream_switch_words() {
++        // The common flag parser itself remains default-on for other tiers.
+         assert!(flag_on(None));
+         for on in ["", "1", "on", "ON", "true", "Yes", " 1 ", "on\r\n"] {
+             assert!(flag_on(Some(OsStr::new(on))), "{on:?} should keep the alias pool's priority");
+@@ -257,6 +272,17 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn alias_priority_follows_dilih_without_an_explicit_pool_override() {
++        use super::alias_requested;
++        assert!(!alias_requested(None, None));
++        assert!(!alias_requested(None, Some("1")));
++        assert!(alias_requested(None, Some("  HiGh ")));
++        assert!(!alias_requested(Some(OsStr::new("off")), Some("high")));
++        assert!(alias_requested(Some(OsStr::new("1")), None));
++        assert!(alias_requested(Some(OsStr::new("yes")), Some("low")));
++    }
++
+     #[test]
+     fn priority_ordering_stays_within_d3d12_guaranteed_range() {
+         let min = D3D12_RESIDENCY_PRIORITY_MINIMUM.0 as u32;

@@ -1,0 +1,150 @@
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index 2480e8da9bee6b6ca4a0d4e9dd0997fe6ab3194e..a20c4518b4dcdb08796648df6668aec712813121 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -4243,6 +4243,8 @@ impl State {
+         wait: bool,
+     ) -> Option<usize> {
+         let _zone = larp_tracy::zone_fine!("draw: heap buffer views catch-up");
++        let start = (wait && crate::submitzones::log_slow()).then(std::time::Instant::now);
++        let mark = || start.map_or(0, |t| t.elapsed().as_micros() as u64);
+         let mut kept = if wait {
+             HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner())
+         } else {
+@@ -4256,6 +4258,7 @@ impl State {
+         if picks.passes == 0 {
+             return None;
+         }
++        let locked = mark();
+         // Taken under the picks' lock, as the pass takes them.
+         let mut slots = host.buffer_changes();
+         if slots.is_empty() {
+@@ -4263,6 +4266,7 @@ impl State {
+         }
+         slots.sort_unstable();
+         slots.dedup();
++        let sorted = mark();
+         let mut asks = Vec::with_capacity(slots.len());
+         for &index in &slots {
+             drop(picks.take(index));
+@@ -4276,9 +4280,22 @@ impl State {
+             picks.put(index, Picked { copy, watch, entry: crate::descriptor::entry_at(handle) });
+         }
+         drop(kept);
++        let mirrored = mark();
++        let copies = asks.len();
++        let mut requested = 0u64;
+         for (shadow, from, to) in asks {
++            if start.is_some() {
++                requested = requested.saturating_add(to - from);
++            }
+             shadow.refresh(list, from, to - from, Ask::sized(Who::HeapViews, to - from));
+         }
++        let end = mark();
++        if end >= 3_000 {
++            tracing::info!(target: "larp_gpu::host::meter",
++                frame = crate::frame::current(), slots = slots.len(), copies, requested,
++                lock_us = locked, changes_us = sorted - locked, mirror_us = mirrored - sorted,
++                refresh_us = end - mirrored, "slow submission catchup");
++        }
+         Some(slots.len())
+     }
+ 
+diff --git a/crates/larp-gpu/src/queue.rs b/crates/larp-gpu/src/queue.rs
+index 0926ab97312bbe6c74ebfd72840f55f26c65fa74..b6c49b53ebdb3663ee5b3632b075e94572507f95 100644
+--- a/crates/larp-gpu/src/queue.rs
++++ b/crates/larp-gpu/src/queue.rs
+@@ -422,17 +422,23 @@ impl Ahead {
+             return;
+         };
+         crate::cardzones::set_called(self.called);
+-        if self.asks
+-            && let Some(list) = crate::viewpass::before_asked()
+-        {
++        // Cumulative marks cover gaps outside the nested Host::submit timers.
++        let start = crate::submitzones::log_slow().then(std::time::Instant::now);
++        let mark = || start.map_or(0, |t| t.elapsed().as_micros() as u64);
++        let own = if self.asks { crate::viewpass::before_asked() } else { None };
++        let view = mark();
++        if let Some(list) = own {
+             submit_own(this, host, list);
+         }
++        let sent = mark();
+         // The lists before the first cut one run at once if the queue holds nothing,
+         // else go behind what it holds.
+         let (now, behind) = if lock(&queue(this).held).is_empty() { (self.head, Vec::new()) } else { (Vec::new(), self.head) };
++        let ready = mark();
+         for (taken, order) in now {
+             host.execute_late(taken, order, self.to, [0; 2]);
+         }
++        let head = mark();
+         let mut pushed = false;
+         {
+             let mut held = lock(&queue(this).held);
+@@ -452,7 +458,15 @@ impl Ahead {
+                 waiting.push(this as usize);
+             }
+         }
++        let held = mark();
+         release_held(false, Releaser::Queue);
++        let end = mark();
++        if end >= 8_000 {
++            tracing::info!(target: "larp_gpu::host::meter",
++                frame = crate::frame::current(), lists = self.lists, view_us = view, own_us = sent - view,
++                lock_us = ready - sent, head_us = head - ready, held_us = held - head, release_us = end - held,
++                "slow submission phases");
++        }
+     }
+ }
+ 
+diff --git a/crates/larp-gpu/src/viewpass.rs b/crates/larp-gpu/src/viewpass.rs
+index be2e7f6b4da3fb636e791ffa9a3b22283a8dd759..e7c9e04364f56ec0ead1ec39afb49a743adb2d21 100644
+--- a/crates/larp-gpu/src/viewpass.rs
++++ b/crates/larp-gpu/src/viewpass.rs
+@@ -511,8 +511,11 @@ pub(crate) fn before_asked() -> Option<Detached> {
+     if !wanted() {
+         return None;
+     }
++    let start = crate::submitzones::log_slow().then(Instant::now);
++    let mark = || start.map_or(0, |t| t.elapsed().as_micros() as u64);
+     let mut wait_us = 0;
+     let mut st = state();
++    let locked = mark();
+     if st.running || st.asked {
+         let began = Instant::now();
+         while st.running || st.asked {
+@@ -530,10 +533,7 @@ pub(crate) fn before_asked() -> Option<Detached> {
+     let failed = list.is_none() && std::mem::take(&mut st.failed);
+     let heap = hold(&st);
+     drop(st);
+-    if wait_us >= 8_000 && crate::submitzones::log_slow() {
+-        tracing::info!(target: "larp_gpu::host::meter",
+-            frame = crate::frame::current(), wait_us, "slow submission view pass");
+-    }
++    let ready = mark();
+     let list = match list {
+         Some(list) => {
+             // `LARP_VIEW_PASS_CATCHUP`: what the title wrote since the pass's look.
+@@ -544,13 +544,22 @@ pub(crate) fn before_asked() -> Option<Detached> {
+         None if failed => make(heap as This),
+         None => None,
+     };
++    let caught = mark();
+     let_go(heap);
++    let released = mark();
+     if let Some(list) = &list {
+         close(list);
+         if counting() {
+             STATS[SENT].fetch_add(1, Relaxed);
+         }
+     }
++    let end = mark();
++    if end >= 5_000 {
++        tracing::info!(target: "larp_gpu::host::meter",
++            frame = crate::frame::current(), lock_us = locked, wait_us, ready_us = ready,
++            failed, catch_or_make_us = caught - ready, release_us = released - caught, close_us = end - released,
++            "slow submission view pass");
++    }
+     list
+ }
+ 

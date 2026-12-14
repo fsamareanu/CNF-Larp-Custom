@@ -1,0 +1,321 @@
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 82430d982a09832191b2dd459fa93ad0c6168646..780ee99f7a06d33ca00b6258cdb84102626d4ad9 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -32,6 +32,8 @@ mod copyrec;
+ mod fedmap;
+ pub(crate) mod sendprep;
+ pub(crate) mod uploadpool;
++mod trims;
++use trims::reaper_budget;
+ 
+ /// Intel's PCI vendor id, as a DXGI adapter's `VendorId`.
+ pub(crate) const INTEL: u32 = 0x8086;
+@@ -2315,9 +2317,11 @@ const REAPER_BYTE_BUDGET: usize = 64 * 1024 * 1024;
+ const REAPER_ENTRY_BUDGET: usize = 4096;
+ const MIN_ENTRY_BYTES: usize = 4096;
+ // Allow at most two 32-item descriptor bursts across queued and in-flight
+-// work. Charging 1 MiB per unknown item against the same budget makes sized
++// work. Charge a 64th of the active budget per unknown item so sized
+ // work reduce that allowance too. This limits count, not physical allocation size.
+-const UNKNOWN_ENTRY_BYTES: usize = REAPER_BYTE_BUDGET / 64;
++fn unknown_entry_bytes() -> usize {
++    reaper_budget() / 64
++}
+ 
+ #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+ pub(crate) struct ReaperStats {
+@@ -2333,7 +2337,7 @@ pub(crate) struct ReaperStats {
+ fn reaper_entry_charge(entries: usize, bytes: usize) -> (usize, usize) {
+     let entries = entries.max(1);
+     if bytes == 0 {
+-        return (entries, entries.saturating_mul(UNKNOWN_ENTRY_BYTES));
++        return (entries, entries.saturating_mul(unknown_entry_bytes()));
+     }
+     let min_bytes = entries.saturating_mul(MIN_ENTRY_BYTES);
+     (entries, bytes.max(min_bytes))
+@@ -2460,7 +2464,7 @@ fn reaper_try_enqueue_locked(
+     if items.is_empty() {
+         return EnqueueResult::Queued;
+     }
+-    if entries > REAPER_ENTRY_BUDGET || bytes > REAPER_BYTE_BUDGET {
++    if entries > REAPER_ENTRY_BUDGET || bytes > reaper_budget() {
+         return EnqueueResult::OverBudget(items);
+     }
+     let cur_entries = REAPER_ENTRIES.load(Ordering::Acquire);
+@@ -2471,7 +2475,7 @@ fn reaper_try_enqueue_locked(
+     let Some(next_bytes) = cur_bytes.checked_add(bytes) else {
+         return EnqueueResult::OverBudget(items);
+     };
+-    if next_entries > REAPER_ENTRY_BUDGET || next_bytes > REAPER_BYTE_BUDGET {
++    if next_entries > REAPER_ENTRY_BUDGET || next_bytes > reaper_budget() {
+         return EnqueueResult::OverBudget(items);
+     }
+     let seq = REAPER_PENDING_SEQ.fetch_add(1, Ordering::Relaxed);
+@@ -2509,16 +2513,18 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<ReaperBatch>> {
+     static TX: OnceLock<Option<std::sync::mpsc::SyncSender<ReaperBatch>>> =
+         OnceLock::new();
+     TX.get_or_init(|| {
+-        let (tx, rx) = std::sync::mpsc::sync_channel::<ReaperBatch>(64);
++        let trims = crate::perf_flags::submit_trims();
++        let (tx, rx) = std::sync::mpsc::sync_channel::<ReaperBatch>(if trims { 256 } else { 64 });
+         std::thread::Builder::new()
+             .name("larp-reaper".into())
+             .spawn(move || {
+                 #[cfg(windows)]
+-                unsafe {
++                if !trims {
+                     use windows::Win32::System::Threading::{
+                         GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                     };
+-                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
++                    // SAFETY: a plain call on the calling thread.
++                    let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+                 }
+                 while let Ok(batch) = rx.recv() {
+                     let ReaperBatch { seq, entries, bytes, enqueued_at, items } = batch;
+@@ -2556,7 +2562,12 @@ fn bury(finished: u64) {
+     let (mut keep, mut done) = BURY_RETIRED_SCRATCH.with(|c| std::mem::take(&mut *c.borrow_mut()));
+     {
+         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+-        drain_ready_in_place(&mut retired, &mut keep, &mut done, |(at, _)| *at <= finished);
++        if crate::perf_flags::submit_trims() && retired.iter().all(|(at, _)| *at <= finished) {
++            // Move the completed run together, preserving the queue allocation.
++            done.append(&mut retired);
++        } else {
++            drain_ready_in_place(&mut retired, &mut keep, &mut done, |(at, _)| *at <= finished);
++        }
+         if !done.is_empty() {
+             RETIRED_QUEUED.fetch_sub(done.len(), Ordering::SeqCst);
+         }
+@@ -2616,7 +2627,7 @@ fn bury_release_with(
+         batch_entries = batch_entries.saturating_add(e_entries);
+         batch_bytes = batch_bytes.saturating_add(e_bytes);
+     }
+-    if batch_entries <= REAPER_ENTRY_BUDGET && batch_bytes <= REAPER_BYTE_BUDGET {
++    if batch_entries <= REAPER_ENTRY_BUDGET && batch_bytes <= reaper_budget() {
+         match reaper_try_enqueue(tx, release_done, batch_entries, batch_bytes) {
+             EnqueueResult::Queued => return Vec::new(),
+             EnqueueResult::ChannelRejected(mut batch) => {
+@@ -2642,8 +2653,8 @@ fn bury_release_with(
+         let mut reserved_bytes = 0usize;
+         for mut entry in release_done.drain(..) {
+             // As in reap_now, keep the full byte charge for a sized prefix.
+-            let free_bytes = REAPER_BYTE_BUDGET.saturating_sub(cur_bytes);
+-            let unit = if entry.bytes == 0 { UNKNOWN_ENTRY_BYTES } else { MIN_ENTRY_BYTES };
++            let free_bytes = reaper_budget().saturating_sub(cur_bytes);
++            let unit = if entry.bytes == 0 { unknown_entry_bytes() } else { MIN_ENTRY_BYTES };
+             let fit = REAPER_ENTRY_BUDGET.saturating_sub(cur_entries).min(free_bytes / unit);
+             if fit > 0 && fit < entry.entries && entry.bytes <= free_bytes
+                 && let Some(prefix) = entry.object.take_prefix(fit)
+@@ -2663,7 +2674,7 @@ fn bury_release_with(
+             if let (Some(next_entries), Some(next_bytes)) =
+                 (cur_entries.checked_add(e_entries), cur_bytes.checked_add(e_bytes))
+                 && next_entries <= REAPER_ENTRY_BUDGET
+-                && next_bytes <= REAPER_BYTE_BUDGET
++                && next_bytes <= reaper_budget()
+             {
+                 cur_entries = next_entries;
+                 cur_bytes = next_bytes;
+@@ -2718,10 +2729,10 @@ pub(crate) fn reap_now<T: Send + 'static>(bytes: usize, object: Vec<T>) {
+     let Some(tx) = reaper_tx() else { return };
+     let mut pending = REAPER_PENDING_TIMESTAMPS.lock().unwrap_or_else(|e| e.into_inner());
+     let free_entries = REAPER_ENTRY_BUDGET.saturating_sub(REAPER_ENTRIES.load(Ordering::Acquire));
+-    let free_bytes = REAPER_BYTE_BUDGET.saturating_sub(REAPER_BYTES.load(Ordering::Acquire));
++    let free_bytes = reaper_budget().saturating_sub(REAPER_BYTES.load(Ordering::Acquire));
+     // A nonzero size describes the whole vector. Keep that full charge even
+     // for a prefix, since we cannot infer the distribution of backing sizes.
+-    let unit = if bytes == 0 { UNKNOWN_ENTRY_BYTES } else { MIN_ENTRY_BYTES };
++    let unit = if bytes == 0 { unknown_entry_bytes() } else { MIN_ENTRY_BYTES };
+     let entries = object.len().min(free_entries).min(free_bytes / unit);
+     if entries == 0 || bytes > free_bytes {
+         return;
+@@ -6173,7 +6184,7 @@ impl Drop for Scratch {
+     }
+ }
+ 
+-const SCRATCH_CHUNK: u64 = 4 << 20;
++pub(crate) const SCRATCH_CHUNK: u64 = 4 << 20;
+ /// A list's first chunk: most
+ /// lists put a few constants or a rectangle's corners there, and every
+ /// list that did took 4 MiB of the PC's memory for it.
+@@ -6255,6 +6266,7 @@ fn packed_words_do_not_overlap_an_aligned_cbv_or_run_past_the_chunk() {
+     let cbv = scratch_span::<256>(second.end, 256);
+     assert_eq!((first, second, cbv.clone()), (0..4, 4..16, 256..512));
+     assert_eq!(scratch_span::<4>(cbv.end, 4), 512..516);
++    assert_eq!(scratch_span::<512>(cbv.end + 4, 512), 1024..1536);
+     assert_eq!(scratch_span::<4>(SCRATCH_FIRST - 4, 4).end, SCRATCH_FIRST);
+     assert!(scratch_span::<256>(SCRATCH_FIRST - 4, 256).end > SCRATCH_FIRST);
+ }
+@@ -14762,7 +14774,13 @@ impl HostList {
+     /// ([`HostList::released`]) until it is opened again.
+     pub(crate) fn release(&self) {
+         self.clear();
+-        *self.leases.lock().unwrap_or_else(|e| e.into_inner()) = [None, None, None];
++        if crate::perf_flags::submit_trims() {
++            // (`LARP_SUBMIT_TRIMS=1`: the allocators given back with the lock let go, PR #272)
++            let old = std::mem::take(&mut *self.leases.lock().unwrap_or_else(|e| e.into_inner()));
++            drop(old);
++        } else {
++            *self.leases.lock().unwrap_or_else(|e| e.into_inner()) = [None, None, None];
++        }
+     }
+ 
+     /// Whether the list was given back ([`HostList::release`]) and not
+@@ -15814,6 +15832,13 @@ impl HostList {
+         Some((buffer, offset, gpu, data))
+     }
+ 
++    /// A placed texture footprint needs 512-byte alignment, even after a small descriptor write.
++    pub(crate) fn scratch_texture_upload(&self, len: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
++        let (place, _, data) = self.scratch_at::<512>(len, true)?;
++        let (buffer, offset) = place?;
++        Some((buffer.to_owned(), offset, data))
++    }
++
+     /// Descriptor list words in the chunk's raw SRV. The SRV starts at byte
+     /// zero; the shader reads a dword at the list's byte offset.
+     pub(crate) fn scratch_words(&self, words: usize) -> Option<(windows::core::InterfaceRef<'_, ID3D12Resource>, u64, *mut u32)> {
+@@ -20878,7 +20903,7 @@ mod execute_own_retirement_tests {
+         wait_for_reaper_drained();
+         let entered = Arc::new(Barrier::new(2));
+         let release = Arc::new(Barrier::new(2));
+-        reap_now(REAPER_BYTE_BUDGET - 2 * UNKNOWN_ENTRY_BYTES, vec![GateDrop {
++        reap_now(reaper_budget() - 2 * unknown_entry_bytes(), vec![GateDrop {
+             entered: entered.clone(),
+             release: release.clone(),
+         }]);
+@@ -20911,7 +20936,7 @@ mod execute_own_retirement_tests {
+         assert_eq!(inline, [0, 0, 1, 1]);
+         assert_eq!(unlocked_tail, 2);
+         assert_eq!(stats.queued_entries, 3);
+-        assert_eq!(stats.accounted_bytes, REAPER_BYTE_BUDGET);
++        assert_eq!(stats.accounted_bytes, reaper_budget());
+         assert_eq!(counts(), [1; 4]);
+     }
+ 
+@@ -20929,7 +20954,7 @@ mod execute_own_retirement_tests {
+         wait_for_reaper_drained();
+         let entered = Arc::new(Barrier::new(2));
+         let release = Arc::new(Barrier::new(2));
+-        reap_now(63 * 1024 * 1024, vec![GateDrop {
++        reap_now(reaper_budget() - unknown_entry_bytes(), vec![GateDrop {
+             entered: entered.clone(),
+             release: release.clone(),
+         }]);
+@@ -20958,7 +20983,7 @@ mod execute_own_retirement_tests {
+         assert_eq!(inline, (0, 1));
+         assert!(outside_lock);
+         assert_eq!(stats.queued_entries, 2);
+-        assert_eq!(stats.accounted_bytes, REAPER_BYTE_BUDGET);
++        assert_eq!(stats.accounted_bytes, reaper_budget());
+         assert_eq!(counts(), (1, 1));
+     }
+ 
+@@ -20993,7 +21018,7 @@ mod execute_own_retirement_tests {
+ 
+         assert_eq!(inline, (0, 0, 1));
+         assert_eq!(stats.queued_entries, 64);
+-        assert_eq!(stats.accounted_bytes, REAPER_BYTE_BUDGET);
++        assert_eq!(stats.accounted_bytes, reaper_budget());
+         assert_eq!(first.load(Ordering::SeqCst), 32);
+         assert_eq!(prefix.load(Ordering::SeqCst), 31);
+         assert_eq!(last.load(Ordering::SeqCst), 1);
+@@ -21044,7 +21069,7 @@ mod execute_own_retirement_tests {
+         assert_eq!(before_fence, 0);
+         assert_eq!(inline, (0, 1, 1));
+         assert_eq!(stats.queued_entries, 64);
+-        assert_eq!(stats.accounted_bytes, MIN_ENTRY_BYTES + 63 * UNKNOWN_ENTRY_BYTES);
++        assert_eq!(stats.accounted_bytes, MIN_ENTRY_BYTES + 63 * unknown_entry_bytes());
+         assert_eq!(burst.load(Ordering::SeqCst), 32);
+         assert_eq!(fenced.load(Ordering::SeqCst), 32);
+         assert_eq!(reaper_stats().accounted_bytes, 0);
+@@ -21091,7 +21116,7 @@ mod execute_own_retirement_tests {
+             stats_full.accounted_bytes,
+             REAPER_ENTRY_BUDGET * MIN_ENTRY_BYTES
+         );
+-        assert!(stats_full.accounted_bytes <= REAPER_BYTE_BUDGET);
++        assert!(stats_full.accounted_bytes <= reaper_budget());
+         assert_eq!(dropped.load(Ordering::SeqCst), BATCH - (REAPER_ENTRY_BUDGET - 1));
+ 
+         // 2. Single large zero-byte `Vec` via `retire_release_many` exceeding `REAPER_ENTRY_BUDGET`
+@@ -21117,7 +21142,8 @@ mod execute_own_retirement_tests {
+         wait_for_reaper_drained();
+         assert_eq!(dropped.load(Ordering::SeqCst), BATCH);
+ 
+-        // 3. Byte-budget bound: 24 MiB chunks stop at 64 MiB even when entry count is tiny.
++        // Three chunks of 3/8 of the active budget cannot all fit.
++        let chunk = reaper_budget() / 8 * 3;
+         let entered2 = Arc::new(Barrier::new(2));
+         let release2 = Arc::new(Barrier::new(2));
+         STARTED.store(505, Ordering::SeqCst);
+@@ -21135,15 +21161,15 @@ mod execute_own_retirement_tests {
+         let big_dropped = Arc::new(AtomicUsize::new(0));
+         STARTED.store(506, Ordering::SeqCst);
+         for _ in 0..3 {
+-            retire_release(24 * 1024 * 1024, CountDrop(Arc::clone(&big_dropped)));
++            retire_release(chunk, CountDrop(Arc::clone(&big_dropped)));
+         }
+         FINISHED.store(506, Ordering::SeqCst);
+         bury(506);
+ 
+         let stats_bytes = reaper_stats();
+         assert_eq!(stats_bytes.queued_entries, 3);
+-        assert_eq!(stats_bytes.accounted_bytes, 48 * 1024 * 1024 + MIN_ENTRY_BYTES);
+-        assert!(stats_bytes.accounted_bytes <= REAPER_BYTE_BUDGET);
++        assert_eq!(stats_bytes.accounted_bytes, 2 * chunk + MIN_ENTRY_BYTES);
++        assert!(stats_bytes.accounted_bytes <= reaper_budget());
+         assert_eq!(big_dropped.load(Ordering::SeqCst), 1);
+ 
+         release2.wait();
+@@ -21455,9 +21481,9 @@ mod execute_own_retirement_tests {
+         let (priv_after, ws_after, avail_pf_after) = mem_snapshot();
+ 
+         assert!(stats_post_bury.queued_entries <= REAPER_ENTRY_BUDGET);
+-        assert!(stats_post_bury.accounted_bytes <= REAPER_BYTE_BUDGET);
++        assert!(stats_post_bury.accounted_bytes <= reaper_budget());
+         assert!(stats_final.peak_entries <= REAPER_ENTRY_BUDGET);
+-        assert!(stats_final.peak_bytes <= REAPER_BYTE_BUDGET);
++        assert!(stats_final.peak_bytes <= reaper_budget());
+ 
+         println!(
+             "synthetic_eviction_mem (8192 64-byte wrappers + 128 MiB): \
+diff --git a/crates/larp-gpu/src/host/trims.rs b/crates/larp-gpu/src/host/trims.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..486a10f73e9c7045b06a8db1e8c04295a60c1f4b
+--- /dev/null
++++ b/crates/larp-gpu/src/host/trims.rs
+@@ -0,0 +1,13 @@
++//! `LARP_SUBMIT_TRIMS=1` (off by default; uwutaube, PR #272 "Wave 16"): what sends and sweeps
++//! let go of goes to the reaper thread in batches, and the reaper has more room.
++
++use super::REAPER_BYTE_BUDGET;
++
++/// [`REAPER_BYTE_BUDGET`] with `LARP_SUBMIT_TRIMS=1`.
++const REAPER_BYTE_BUDGET_TRIMS: usize = 256 * 1024 * 1024;
++
++/// The reaper's byte budget: [`REAPER_BYTE_BUDGET`], or [`REAPER_BYTE_BUDGET_TRIMS`] with
++/// `LARP_SUBMIT_TRIMS=1`.
++pub(super) fn reaper_budget() -> usize {
++    if crate::perf_flags::submit_trims() { REAPER_BYTE_BUDGET_TRIMS } else { REAPER_BYTE_BUDGET }
++}
+diff --git a/crates/larp-gpu/src/perf_flags.rs b/crates/larp-gpu/src/perf_flags.rs
+index db85437d83aaabdba34af55c83efbbabfebc5b7a..86ee65c0d8707542095f9c7d9859142efc5751a4 100644
+--- a/crates/larp-gpu/src/perf_flags.rs
++++ b/crates/larp-gpu/src/perf_flags.rs
+@@ -154,6 +154,15 @@ pub(crate) fn opt_skip_untouched_lists() -> bool {
+     )
+ }
+ 
++/// `LARP_SUBMIT_TRIMS=1`: what submissions let go of goes to the reaper thread in batches (charged
++/// per object), the reaper's room 256 MB / 256 batches at normal priority, larger
++/// upload arenas (32 MB, pieces to 16 MB), small texture uploads cut from the list's scratch
++/// chunks, and allocator leases dropped outside their lock (PR #272 "Wave 16").
++pub(crate) fn submit_trims() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    env_opt_in(&ON, "LARP_SUBMIT_TRIMS", "batched retirements, larger arenas, fewer upload buffers")
++}
++
+ /// `LARP_OPT_RECORD_PRIORITY` (opt-in, unlike the flags above): 1 (`1` or
+ /// `on`) raises the title's recording threads to `THREAD_PRIORITY_HIGHEST`
+ /// (`crate::list`'s `recording_priority`); 2 (`ab`) switches that at every

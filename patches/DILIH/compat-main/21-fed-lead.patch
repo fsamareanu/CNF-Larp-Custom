@@ -1,0 +1,123 @@
+diff --git a/crates/larp-gpu/src/shadow.rs b/crates/larp-gpu/src/shadow.rs
+index e849204a8cdbfac20664cd88053464b932b74d83..507ecddcec2a8da03d8246b9ac7e1a9d0c426b5c 100644
+--- a/crates/larp-gpu/src/shadow.rs
++++ b/crates/larp-gpu/src/shadow.rs
+@@ -160,12 +160,14 @@ pub(crate) struct Shadow {
+     card_small: bool,
+ }
+ 
+-/// The host heap a copy's buffer is placed in, from [`LEAD`] to its end,
++/// The host heap a copy's buffer is placed in, from [`Lines::lead`] to its end,
+ /// and the buffers placed in it from another 64 KiB line on
+ /// ([`Shadow::on_element`]).
+ struct Lines {
+     heap: windows::Win32::Graphics::Direct3D12::ID3D12Heap,
+-    /// The copy's buffer's bytes; the heap has [`LEAD`] more below them.
++    /// Bytes before the copy in this heap, fixed when placed.
++    lead: u64,
++    /// The copy's buffer's bytes.
+     bytes: u64,
+     /// By the heap byte it starts at: the buffer from there to the heap's
+     /// end. Made at the first view that needs it and kept while the copy
+@@ -173,11 +175,22 @@ struct Lines {
+     made: Mutex<Vec<(u64, ID3D12Resource)>>,
+ }
+ 
+-/// Bytes of a fed heap's host heap below its copy's buffer: two 64 KiB
+-/// lines, from which buffers start before the copy, for typed views in
+-/// its first lines off the copy's element grid (12-byte elements move
+-/// 4 bytes a line, so two lines below reach every dword) ([`grid_start`]).
+-const LEAD: u64 = 2 << 16;
++/// DILIH's fifteen 64 KiB lines before the fed copy, after
++/// NoneNameDev/SomeRandomGame (GPL-3.0-or-later). See [`grid_start`].
++const LEAD: u64 = 15 << 16;
++
++fn fed_lead() -> u64 {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    if crate::perf_flags::env_bool(
++        &ON,
++        "LARP_FED_LEAD",
++        "fed heap lead lines for typed views in its first lines",
++    ) {
++        LEAD
++    } else {
++        0
++    }
++}
+ 
+ /// For a view `offset` bytes into a copy placed `lead` bytes into its host
+ /// heap, with elements of `element` bytes: the heap byte, on a 64 KiB line
+@@ -2568,7 +2581,8 @@ impl Shadow {
+     /// the copies of memory the GPU owns.
+     fn fed_copy(start: u64, len: u64) -> Option<Shadow> {
+         let size = len.next_multiple_of(1 << 16);
+-        let (buffer, heap) = host()?.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?;
++        let lead = fed_lead();
++        let (buffer, heap) = host()?.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, lead)?;
+         crate::host::name(&buffer, || format!("the title's graphics heap {start:#x}+{len:#x}, fed in the card's memory"));
+         // SAFETY: a live buffer.
+         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+@@ -2576,7 +2590,7 @@ impl Shadow {
+         *shadow.watched.get_mut() = NOT_WATCHED;
+         shadow.owned = true;
+         shadow.fed = true;
+-        shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()) });
++        shadow.lines = Some(Lines { heap, lead, bytes: size, made: Mutex::new(Vec::new()) });
+         Some(shadow)
+     }
+ 
+@@ -2602,7 +2616,7 @@ impl Shadow {
+     /// 1st or 2nd line has such a view on an element.
+     ///
+     /// The fed heap's copy is placed in a heap of the layer's for this
+-    /// ([`Shadow::fed_copy`]), [`LEAD`] bytes up: the buffers from its other
++    /// ([`Shadow::fed_copy`]), [`Lines::lead`] bytes up: the buffers from its other
+     /// lines take no memory and show the copy's bytes, which
+     /// reach the card through the copy's own buffer alone (the feed's
+     /// copies, in submissions of their own ahead of the lists'; shaders'
+@@ -2613,7 +2627,7 @@ impl Shadow {
+     /// where they lie.
+     ///
+     /// A view in the copy's first lines has no line above the copy's start
+-    /// below it: its buffer starts in the [`LEAD`] lines below the copy,
++    /// below it: its buffer starts in the [`Lines::lead`] lines below the copy,
+     /// whose bytes no view reads (a view begins in the copy). Every other
+     /// copy is a buffer of its own with no heap to place in: its views off
+     /// its elements are left null. Unordered views off an element are not
+@@ -2621,13 +2635,13 @@ impl Shadow {
+     pub(crate) fn on_element(&self, address: u64, element: u64) -> Option<(ID3D12Resource, u64, u64)> {
+         let lines = self.lines.as_ref()?;
+         let offset = address.checked_sub(self.start)?;
+-        let from = grid_start(offset, element, LEAD)?;
+-        let end = LEAD + lines.bytes;
++        let from = grid_start(offset, element, lines.lead)?;
++        let end = lines.lead + lines.bytes;
+         if from >= end {
+             return None;
+         }
+         let bytes = end - from;
+-        let at = LEAD + offset - from;
++        let at = lines.lead + offset - from;
+         let mut made = lines.made.lock().unwrap_or_else(|e| e.into_inner());
+         if let Some(buffer) = made.iter().find(|m| m.0 == from) {
+             return Some((buffer.1.clone(), at, bytes));
+@@ -6342,6 +6356,19 @@ mod grid_start_tests {
+         }
+     }
+ 
++    #[test]
++    fn wider_elements_can_reach_beyond_two_lines_of_lead() {
++        // 64 KiB advances a 20-byte grid by 16. Offset 12 needs three lines.
++        assert_eq!(grid_start(12, 20, 2 * LINE), None);
++        assert_eq!(grid_start(12, 20, LEAD), Some(LEAD - 3 * LINE));
++        for (element, step) in [(12, 4), (24, 8)] {
++            for offset in (0..2 * LINE).step_by(step).filter(|o| o % element != 0) {
++                let from = grid_start(offset, element, LEAD).unwrap();
++                assert!(on_grid(offset, element, from));
++            }
++        }
++    }
++
+     /// Without the lines below, as before, they had none.
+     #[test]
+     fn without_a_lead_first_line_views_have_none() {

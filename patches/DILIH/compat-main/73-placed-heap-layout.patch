@@ -1,0 +1,254 @@
+diff --git a/crates/larp-gpu/src/heaps.rs b/crates/larp-gpu/src/heaps.rs
+index 236e2dc81940775177db04b535f76a4cc016d68a..d6ceb26b91c4b1731f7dbffca2aa030b4b239152 100644
+--- a/crates/larp-gpu/src/heaps.rs
++++ b/crates/larp-gpu/src/heaps.rs
+@@ -93,16 +93,22 @@ impl Kind {
+     fn place(self) -> crate::hostmem::Place {
+         if self == Kind::Card { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc }
+     }
++
++    /// Its heaps' residency tier (`LARP_RESIDENCY_PRIORITY`).
++    fn residency(self) -> crate::residency::Priority {
++        if self == Kind::Card { crate::residency::Priority::Critical } else { crate::residency::Priority::Low }
++    }
+ }
+ 
+ struct Heap<T = ID3D12Heap> {
+     heap: T,
+     free: Free,
++    size: u64,
+ }
+ 
+ impl<T> Heap<T> {
+     fn empty(&self) -> bool {
+-        self.free.empty(HEAP)
++        self.free.empty(self.size)
+     }
+ }
+ 
+@@ -127,6 +133,7 @@ impl Free {
+         }
+     }
+ 
++    #[cfg(test)]
+     /// The first free piece at least `len` long: its offset and length.
+     fn fit(&self, len: u64) -> Option<(u64, u64)> {
+         self.pieces
+@@ -246,18 +253,12 @@ enum HeapRequest<T> {
+ 
+ impl<T: Clone> Pool<T> {
+     /// Take an existing fit before consulting the growth cooldown.
+-    fn request(&mut self, len: u64, now: impl FnOnce() -> Instant) -> Option<HeapRequest<T>> {
+-        let fullest = self
+-            .heaps
+-            .iter()
+-            .enumerate()
+-            .filter_map(|(i, h)| {
+-                let h = h.as_ref()?;
+-                let (at, n) = h.free.fit(len)?;
+-                Some((h.free.bytes, i, at, n))
+-            })
+-            .min_by_key(|&(free, ..)| free);
+-        if let Some((_, i, at, n)) = fullest
++    fn request(&mut self, len: u64, best: bool, now: impl FnOnce() -> Instant) -> Option<HeapRequest<T>> {
++        let heaps = self.heaps.iter().enumerate().filter_map(|(i, h)| {
++            let h = h.as_ref()?;
++            Some((i, h.free.bytes, &h.free.pieces))
++        });
++        if let Some((i, at, n)) = pick(heaps, len, best)
+             && let Some(h) = self.heaps[i].as_mut()
+         {
+             h.free.take(at, n, len);
+@@ -282,6 +283,44 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
+     POOLS.lock().unwrap_or_else(|e| e.into_inner())
+ }
+ 
++/// Where a piece of `len` is cut, of `heaps` (number, free bytes, free
++/// pieces by offset): the fullest heap with a free piece that long, and in
++/// it the first such piece, or with `best` the shortest (the first of
++/// equals); its number, offset and the free piece's length. `None`: no room.
++fn pick<'a>(
++    heaps: impl Iterator<Item = (usize, u64, &'a BTreeMap<u64, u64>)>,
++    len: u64,
++    best: bool,
++) -> Option<(usize, u64, u64)> {
++    let (i, _, free) = heaps
++        .filter(|(_, _, free)| free.values().any(|&n| n >= len))
++        .min_by_key(|&(i, free_bytes, _)| (free_bytes, i))?;
++    let mut fits = free.iter().filter(|&(_, &n)| n >= len);
++    let (&at, &n) = if best { fits.min_by_key(|&(&at, &n)| (n, at))? } else { fits.next()? };
++    Some((i, at, n))
++}
++
++/// The description of a heap of `kind`, `size` long ([`HEAP`], or
++/// a smaller heap).
++fn heap_desc(kind: Kind, size: u64) -> D3D12_HEAP_DESC {
++    D3D12_HEAP_DESC {
++        SizeInBytes: size,
++        Properties: match kind {
++            Kind::Card => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
++            Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
++            Kind::ReadBack => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
++            Kind::Shared => D3D12_HEAP_PROPERTIES {
++                Type: D3D12_HEAP_TYPE_CUSTOM,
++                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
++                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
++                ..Default::default()
++            },
++        },
++        Alignment: 0,
++        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
++    }
++}
++
+ /// A piece of `len` bytes of a heap of `kind`: the heap, its number and the
+ /// offset. Taken from the fullest heap with a free piece that long (module
+ /// comment, "Heaps go back"), first fit within it; a heap is made when none
+@@ -297,26 +336,12 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
+ /// Out of memory pauses growth of that kind and admits one retry at a time.
+ #[track_caller]
+ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
+-    let attempt = match pools()[kind as usize].request(len, Instant::now)? {
++    let attempt = match pools()[kind as usize].request(len, false, Instant::now)? {
+         HeapRequest::Existing(heap, number, at) => return Some((heap, number, at)),
+         HeapRequest::Grow(attempt) => attempt,
+     };
+-    let desc = D3D12_HEAP_DESC {
+-        SizeInBytes: HEAP,
+-        Properties: match kind {
+-            Kind::Card => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+-            Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
+-            Kind::ReadBack => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+-            Kind::Shared => D3D12_HEAP_PROPERTIES {
+-                Type: D3D12_HEAP_TYPE_CUSTOM,
+-                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+-                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+-                ..Default::default()
+-            },
+-        },
+-        Alignment: 0,
+-        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+-    };
++    let size = HEAP;
++    let desc = heap_desc(kind, size);
+     let mut heap: Option<ID3D12Heap> = None;
+     // SAFETY: plain creation.
+     let made = unsafe { device.CreateHeap(&desc, &mut heap) };
+@@ -338,17 +363,14 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
+         }
+         return None;
+     };
+-    crate::made::at("heap of placed buffers", HEAP);
+-    crate::hostmem::heap_of_pieces(kind.place(), HEAP);
+-    crate::residency::set_heap(
+-        device,
+-        &heap,
+-        if kind == Kind::Card { crate::residency::Priority::Critical } else { crate::residency::Priority::Low },
+-    );
++    crate::made::at("heap of placed buffers", size);
++    crate::hostmem::heap_of_pieces(kind.place(), size);
++    crate::residency::set_heap(device, &heap, kind.residency());
+     crate::host::name(&heap, || "a heap of placed buffers".into());
+     let made = Heap {
+         heap: heap.clone(),
+-        free: Free::first_taken(HEAP, len),
++        free: Free::first_taken(size, len),
++        size,
+     };
+     let mut pools = pools();
+     let pool = &mut pools[kind as usize];
+@@ -395,7 +417,7 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
+     // Dropped outside the lock: the host's release of the heap.
+     if let Some(h) = released {
+         let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
+-        crate::hostmem::heap_of_pieces_gone(place, HEAP);
++        crate::hostmem::heap_of_pieces_gone(place, h.size);
+         COUNT[3].fetch_add(1, Ordering::Relaxed);
+         drop(h);
+     }
+@@ -602,6 +624,50 @@ pub(crate) fn counts() -> [u64; 5] {
+ mod tests {
+     use super::*;
+ 
++    const MB: u64 = 1 << 20;
++
++    /// A heap's free pieces from (offset, length) in MB.
++    fn free(pieces: &[(u64, u64)]) -> (u64, BTreeMap<u64, u64>) {
++        let map: BTreeMap<u64, u64> = pieces.iter().map(|&(at, n)| (at * MB, n * MB)).collect();
++        (map.values().sum(), map)
++    }
++
++    #[test]
++    fn a_piece_is_cut_from_the_fullest_heap_with_room_best_fit_in_it() {
++        // Heap 0: 100 MB free (one piece); heap 1: 20 MB free in 4 + 8 + 8 MB; heap 2: 6 MB free (one piece of 6).
++        let h0 = free(&[(28, 100)]);
++        let h1 = free(&[(0, 4), (40, 8), (90, 8)]);
++        let h2 = free(&[(10, 6)]);
++        let heaps = || [(0, h0.0, &h0.1), (1, h1.0, &h1.1), (2, h2.0, &h2.1)].into_iter();
++        // 4 MB: heap 2 is the fullest with room; its 6 MB piece.
++        assert_eq!(pick(heaps(), 4 * MB, true), Some((2, 10 * MB, 6 * MB)));
++        // 7 MB: heap 2 has no piece that long; heap 1 next fullest, best fit an 8 MB piece (the first of equals).
++        assert_eq!(pick(heaps(), 7 * MB, true), Some((1, 40 * MB, 8 * MB)));
++        // 3 MB from heap 1 alone: best fit is the 4 MB piece; first fit is that too (offset 0).
++        let one = || [(1, h1.0, &h1.1)].into_iter();
++        assert_eq!(pick(one(), 3 * MB, true), Some((1, 0, 4 * MB)));
++        // 3 MB where the first piece is the longer: best fit takes the shorter, first fit the first.
++        let h3 = free(&[(0, 16), (50, 4)]);
++        let three = || [(3, h3.0, &h3.1)].into_iter();
++        assert_eq!(pick(three(), 3 * MB, true), Some((3, 50 * MB, 4 * MB)));
++        assert_eq!(pick(three(), 3 * MB, false), Some((3, 0, 16 * MB)), "LARP_HEAPS_GIVE_BACK=0: first fit");
++        // 32 MB: only heap 0.
++        assert_eq!(pick(heaps(), 32 * MB, true), Some((0, 28 * MB, 100 * MB)));
++        // Longer than any free piece: none.
++        assert_eq!(pick(heaps(), 101 * MB, true), None);
++        // Equal free bytes: the lower number.
++        let a = free(&[(0, 10)]);
++        let b = free(&[(0, 10)]);
++        assert_eq!(pick([(5, a.0, &a.1), (2, b.0, &b.1)].into_iter(), MB, true), Some((2, 0, 10 * MB)));
++    }
++
++    #[test]
++    fn a_smaller_heap_is_empty_only_when_its_whole_range_is_free() {
++        let mut h = Heap { heap: (), size: MOST, free: Free::first_taken(MOST, STEP) };
++        assert!(!h.empty());
++        h.free.give_back(0, STEP);
++        assert!(h.empty());
++    }
+     const OOM: Option<HRESULT> = Some(HRESULT(crate::object::E_OUTOFMEMORY));
+ 
+     fn unexpected_clock() -> Instant {
+@@ -672,10 +738,10 @@ mod tests {
+     fn a_freed_range_bypasses_growth_during_cooldown_and_retry() {
+         let start = Instant::now();
+         let mut pool = Pool {
+-            heaps: vec![Some(Heap { heap: 17u8, free: Free::first_taken(HEAP, HEAP) })],
++            heaps: vec![Some(Heap { heap: 17u8, size: HEAP, free: Free::first_taken(HEAP, HEAP) })],
+             creation: HeapCreation::Ready(0),
+         };
+-        let growth = |pool: &mut Pool<u8>, now| match pool.request(STEP, || now) {
++        let growth = |pool: &mut Pool<u8>, now| match pool.request(STEP, false, || now) {
+             Some(HeapRequest::Grow(epoch)) => epoch,
+             _ => panic!("expected to begin a heap creation"),
+         };
+@@ -691,17 +757,17 @@ mod tests {
+ 
+         let reuse = |pool: &mut Pool<u8>| {
+             pool.heaps[0].as_mut().unwrap().free.give_back(STEP, STEP);
+-            assert_eq!(pool.request(STEP, unexpected_clock), Some(HeapRequest::Existing(17, 0, STEP)));
++            assert_eq!(pool.request(STEP, false, unexpected_clock), Some(HeapRequest::Existing(17, 0, STEP)));
+         };
+         reuse(&mut pool);
+         let next_due = first_due + HEAP_RETRY_DELAY;
+-        assert_eq!(pool.request(STEP, || next_due - Duration::from_millis(1)), None);
++        assert_eq!(pool.request(STEP, false, || next_due - Duration::from_millis(1)), None);
+         let active = growth(&mut pool, next_due);
+         assert!(!pool.creation.succeeded(old_success));
+         reuse(&mut pool);
+-        assert_eq!(pool.request(STEP, unexpected_clock), None);
++        assert_eq!(pool.request(STEP, false, unexpected_clock), None);
+         assert!(pool.creation.succeeded(active));
+-        assert_eq!(pool.request(STEP, unexpected_clock), Some(HeapRequest::Grow(active)));
++        assert_eq!(pool.request(STEP, false, unexpected_clock), Some(HeapRequest::Grow(active)));
+     }
+ 
+     #[test]

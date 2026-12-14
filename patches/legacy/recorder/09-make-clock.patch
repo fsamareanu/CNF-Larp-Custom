@@ -1,0 +1,251 @@
+diff --git a/crates/larp-gpu/src/descriptor/host.rs b/crates/larp-gpu/src/descriptor/host.rs
+index f5bf34eec87f57b5c9becd0ae4ae3e900d596949..80a40ad147983e725b2da63c10969458c982a479 100644
+--- a/crates/larp-gpu/src/descriptor/host.rs
++++ b/crates/larp-gpu/src/descriptor/host.rs
+@@ -2025,8 +2025,17 @@ impl HostHeap {
+                 None
+             } else {
+                 let start = times.as_ref().map(|_| std::time::Instant::now());
+-                let answer = make(&view, self.cpu(index));
++                let answer = make_timed(&view, self.cpu(index), times.as_deref_mut());
+                 if let (Some(clock), Some(start)) = (times, start) {
++                    let kind = match &view {
++                        View::Constant(..) => 10,
++                        View::Shader(..) => 11,
++                        View::Unordered(..) => 12,
++                        View::Placed(_, resource, _) if resource[0] == 1 => 13,
++                        View::Placed(..) => 14,
++                        _ => 15,
++                    };
++                    clock.add(kind, start);
+                     clock.add(3, start);
+                 }
+                 answer
+@@ -2414,9 +2423,9 @@ pub(crate) fn buffer_copy_watched(
+ /// creation are nested in mirror. The watched-copy lookup follows mirror.
+ #[derive(Default)]
+ pub(crate) struct PassTimes {
+-    ns: [u64; 5],
+-    peaks: [u64; 5],
+-    calls: [u32; 5],
++    ns: [u64; 16],
++    peaks: [u64; 16],
++    calls: [u32; 16],
+ }
+ 
+ impl PassTimes {
+@@ -2438,12 +2447,17 @@ impl PassTimes {
+         if held_us < 2_000 {
+             return;
+         }
+-        let [mirror, stripe, lookup, make, watched] = self.ns.map(|ns| ns / 1000);
++        // 5..10 split the work inside make. 10..16 classify the same
++        // time by outer view, so never add those groups together.
++        let us = self.ns.map(|ns| ns / 1000);
++        let [mirror, stripe, lookup, make, watched, ..] = us;
+         tracing::info!(target: "larp_gpu::host::meter",
+             frame = crate::frame::current(), path, ticket, post_us, thread = ?std::thread::current().id(),
+             name = std::thread::current().name().unwrap_or("unnamed"), held_us,
+             mirror_us = mirror, stripe_us = stripe, lookup_us = lookup, make_us = make,
+             watched_us = watched, calls = ?self.calls, max_us = ?self.peaks.map(|ns| ns / 1000),
++            shadow_us = us[5], write_us = us[6], placed_us = us[7], object_us = us[8],
++            srv_on_us = us[9], by_view_us = ?&us[10..],
+             "descriptor lock owner");
+     }
+ }
+@@ -3027,19 +3041,25 @@ fn buffer_srv(
+     len: u64,
+     desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
+     at: D3D12_CPU_DESCRIPTOR_HANDLE,
++    mut times: Option<&mut PassTimes>,
+ ) -> Option<(Kept, u32)> {
+     let ahead = crate::bufahead::fetch_begin();
+-    let shadow = if copy_memo() {
++    let shadow = timed_part(&mut times, 5, || if copy_memo() {
+         find_in_list(address, len).map(crate::shadow::Found::Shared)
+     } else {
+         crate::shadow::found(address, len)
+-    };
++    });
+     crate::bufahead::fetch_end(ahead, address, len, shadow.as_ref().map_or(0, |s| std::sync::Arc::as_ptr(&**s) as usize));
+     let Some(shadow) = shadow else {
+         null_buffer(buffer_null::NO_COPY);
+         return None;
+     };
+-    let (on_grid, shift) = buffer_srv_on(&shadow, address, len, desc, at)?;
++    let start = times.as_ref().map(|_| std::time::Instant::now());
++    let result = buffer_srv_on(&shadow, address, len, desc, at, times.as_deref_mut());
++    if let (Some(clock), Some(start)) = (times, start) {
++        clock.add(9, start); // Includes the SRV write.
++    }
++    let (on_grid, shift) = result?;
+     Some((Some(on_grid.unwrap_or_else(|| shadow.buffer.clone())), shift))
+ }
+ 
+@@ -3113,6 +3133,7 @@ fn buffer_srv_on(
+     len: u64,
+     mut desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
+     at: D3D12_CPU_DESCRIPTOR_HANDLE,
++    mut times: Option<&mut PassTimes>,
+ ) -> Option<(Option<ID3D12Resource>, u32)> {
+     use buffer_null as w;
+     let offset = shadow.offset(address);
+@@ -3235,7 +3256,9 @@ fn buffer_srv_on(
+         () if stride > 0 => u64::from(stride),
+         () => crate::resource::element(desc.Format.0 as u32).map_or(0, |e| e.0),
+     };
+-    crate::byteviews::srv(&host.device, on_grid.as_ref().unwrap_or(&shadow.buffer), &desc, bytes, at);
++    timed_part(&mut times, 6, || {
++        crate::byteviews::srv(&host.device, on_grid.as_ref().unwrap_or(&shadow.buffer), &desc, bytes, at)
++    });
+     #[cfg(feature = "diagnostics")]
+     made_how(
+         false,
+@@ -3257,14 +3280,15 @@ fn buffer_uav(
+     len: u64,
+     mut desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
+     at: D3D12_CPU_DESCRIPTOR_HANDLE,
++    mut times: Option<&mut PassTimes>,
+ ) -> Option<(Kept, u32)> {
+     use buffer_null as w;
+     let ahead = crate::bufahead::fetch_begin();
+-    let shadow = if copy_memo() {
++    let shadow = timed_part(&mut times, 5, || if copy_memo() {
+         find_in_list(address, len).map(crate::shadow::Found::Shared)
+     } else {
+         crate::shadow::found(address, len)
+-    };
++    });
+     crate::bufahead::fetch_end(ahead, address, len, shadow.as_ref().map_or(0, |s| std::sync::Arc::as_ptr(&**s) as usize));
+     let Some(shadow) = shadow else {
+         null_buffer(w::NO_COPY);
+@@ -3352,10 +3376,10 @@ fn buffer_uav(
+     }
+     let host = host()?;
+     // SAFETY: a live buffer and a slot of our heap.
+-    unsafe {
++    timed_part(&mut times, 6, || unsafe {
+         host.device
+             .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), at)
+-    };
++    });
+     crate::shows::wrote(at, Some(&shadow.buffer), "as an unordered buffer view");
+     #[cfg(feature = "diagnostics")]
+     made_how(
+@@ -3706,12 +3730,24 @@ fn ahead_range(view: &View) -> Option<(u64, u64)> {
+ }
+ 
+ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept, u32)> {
++    make_timed(view, at, None)
++}
++
++fn timed_part<T>(times: &mut Option<&mut PassTimes>, kind: usize, work: impl FnOnce() -> T) -> T {
++    let Some(clock) = times else { return work() };
++    let start = std::time::Instant::now();
++    let result = work();
++    clock.add(kind, start);
++    result
++}
++
++fn make_timed(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, mut times: Option<&mut PassTimes>) -> Option<(Kept, u32)> {
+     let host = host()?;
+     let device = &host.device;
+     match view {
+         &View::Constant(address, size) => {
+             let ahead = crate::bufahead::fetch_begin();
+-            let shadow = find_in_list(address, u64::from(size));
++            let shadow = timed_part(&mut times, 5, || find_in_list(address, u64::from(size)));
+             crate::bufahead::fetch_end(
+                 ahead,
+                 address,
+@@ -3732,13 +3768,13 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
+                 SizeInBytes: constant_bytes(size),
+             };
+             // SAFETY: a slot of our heap; the range lies in the host copy.
+-            unsafe { device.CreateConstantBufferView(Some(&desc), at) };
++            timed_part(&mut times, 6, || unsafe { device.CreateConstantBufferView(Some(&desc), at) });
+             crate::shows::wrote(at, Some(&shadow.buffer), "as a constant view");
+             Some((Some(shadow.buffer.clone()), 0))
+         }
+         View::Shader(resource, desc) => {
+             let resource = *resource as crate::object::This;
+-            if let Some(copy) = crate::resource::host_copy(resource) {
++            if let Some(copy) = timed_part(&mut times, 8, || crate::resource::host_copy(resource)) {
+                 let texture = &copy.texture;
+                 // The title's views of textures with a stencil plane, as it
+                 // describes them (format, dimension, component mapping, a
+@@ -3774,29 +3810,29 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
+                     return None;
+                 }
+                 // SAFETY: a live texture and a slot of our heap.
+-                unsafe {
++                timed_part(&mut times, 6, || unsafe {
+                     device.CreateShaderResourceView(
+                         texture,
+                         desc.as_ref().map(std::ptr::from_ref),
+                         at,
+                     )
+-                };
++                });
+                 crate::shows::wrote(at, Some(texture), "as a shader view of an object");
+                 Some((Some(texture.clone()), 0))
+             } else if let (Some((data, len)), Some(desc)) =
+                 (crate::resource::buffer_bytes(resource), desc)
+             {
+-                buffer_srv(data as u64, len, srv_desc(desc), at)
++                buffer_srv(data as u64, len, srv_desc(desc), at, times)
+             } else {
+                 None
+             }
+         }
+         View::Unordered(resource, _counter, desc) => {
+             let resource = *resource as crate::object::This;
+-            let Some(texture) = crate::resource::host_resource(resource) else {
++            let Some(texture) = timed_part(&mut times, 8, || crate::resource::host_resource(resource)) else {
+                 return match (crate::resource::buffer_bytes(resource), desc) {
+                     (Some((data, len)), Some(desc)) => {
+-                        buffer_uav(data as u64, len, uav_desc(desc), at)
++                        buffer_uav(data as u64, len, uav_desc(desc), at, times)
+                     }
+                     _ => None,
+                 };
+@@ -3841,14 +3877,14 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
+                 return None;
+             }
+             // SAFETY: a live texture and a slot of our heap.
+-            unsafe {
++            timed_part(&mut times, 6, || unsafe {
+                 device.CreateUnorderedAccessView(
+                     texture,
+                     None::<&ID3D12Resource>,
+                     desc.as_ref().map(std::ptr::from_ref),
+                     at,
+                 )
+-            };
++            });
+             crate::shows::wrote(at, Some(texture), "as an unordered view of an object");
+             Some((Some(texture.clone()), 0))
+         }
+@@ -3873,8 +3909,8 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
+             if crate::texevents::takes(view) {
+                 return make_event(view, at).map(|(kept, _)| (kept, 0));
+             }
+-            if let Some(view) = placed_texture_with(view, true) {
+-                let made = make(&view, at);
++            if let Some(view) = timed_part(&mut times, 7, || placed_texture_with(view, true)) {
++                let made = make_timed(&view, at, times);
+                 #[cfg(feature = "diagnostics")]
+                 if made.is_none()
+                     && let View::Shader(r, _) = view
+@@ -3904,9 +3940,9 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
+             let (address, len) = buffer_extent(view)?;
+             let words: &[u32; 10] = desc[..10].try_into().unwrap_or(&[0; 10]);
+             if *unordered {
+-                buffer_uav(address, len, uav_desc(words), at)
++                buffer_uav(address, len, uav_desc(words), at, times)
+             } else {
+-                buffer_srv(address, len, srv_desc(words), at)
++                buffer_srv(address, len, srv_desc(words), at, times)
+             }
+         }
+     }

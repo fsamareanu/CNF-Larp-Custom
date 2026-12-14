@@ -1,0 +1,1746 @@
+//! Offline diagnostics. Compile with rustc --edition 2024 -O scripts/recorder_inspect.rs.
+//! Input may be a capture CSV, its directory or the matching merged play.log.
+mod recorder_binds;
+mod recorder_json;
+mod recorder_output;
+mod recorder_evidence;
+mod recorder_objects;
+mod recorder_queue;
+mod recorder_recycle;
+mod recorder_rt;
+mod recorder_wakes;
+use std::{
+    collections::BTreeMap,
+    env,
+    fs::{self, File},
+    io::{self, BufRead, BufReader, BufWriter, Write},
+    path::{Path, PathBuf},
+
+};
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+const HEADER: &str = "us,frame,tid,cycles,kind,a,b,c";
+const SLOW: u64 = 35_000;
+const PHASES: &str = "Lock Plan Blocked Sweep Begin AskOnce Steps Preludes Flush Snapshots PiecesSend TextureSend SmallSend CardBefore Execute After Sync Queue Join Most Land Release Present Signal Wait FrameWait TexMips TexDrain TexDue TexLinger SmallTake SmallTiles SmallCopies SmallPaint SmallScatter SmallRest TakeOwned TakeHeap MipsTrim MipsRemake";
+const GROUPS: &str = "cpu scheduler locks submission gpu recording memory descriptors shaders storage presentation wakes pipelinebind listlinks bindphases dispatchsample quiet psouse rtbuild recycle rtprep";
+fn ms(us: u64) -> f64 {
+    us as f64 / 1000.0
+}
+
+#[derive(Clone, Copy, Default)]
+struct Event {
+    cycles: u64,
+    at: u64,
+    frame: u64,
+    tid: u64,
+    kind: &'static str,
+    a: u64,
+    b: u64,
+    c: u64,
+}
+
+// Never insert strings supplied by the capture into the HTML.
+// One wire vocabulary for all hosts. Interpret fields only for known events.
+// Keep actor names and paths out of the decoder.
+const METRICS: &[&str] = &[
+    "ask",
+    "batch",
+    "bind",
+    "bindpeak",
+    "bindprobe",
+    "blob",
+    "call",
+    "cap",
+    "closed",
+    "commands",
+    "compile",
+    "dispatchprobe",
+    "drain",
+    "dxgi",
+    "eventset",
+    "execute",
+    "finished",
+    "gpu",
+    "heap",
+    "heaplock",
+    "host",
+    "landing",
+    "mip",
+    "miplock",
+    "mipsowner",
+    "mirrorpeak",
+    "mutex",
+    "phase",
+    "pick",
+    "present",
+    "pressure",
+    "pso",
+    "psouse",
+    "publish",
+    "queued",
+    "quiet",
+    "quietstack",
+    "reach",
+    "read",
+    "ready",
+    "recycle",
+    "reflex",
+    "relay",
+    "request",
+    "reset",
+    "resolve",
+    "retire",
+    "returned",
+    "rtbatch",
+    "rtcalls",
+    "rtfinish",
+    "rtinputs",
+    "rtpeak",
+    "rtprep",
+    "rtrefresh",
+    "rtsize",
+    "sample",
+    "semaphore",
+    "set",
+    "signal",
+    "site",
+    "sleep",
+    "stack",
+    "storage",
+    "submitlock",
+    "thread",
+    "ticketlist",
+    "unpack",
+    "wait",
+];
+fn known(k: &str) -> &'static str {
+    if k == "complete" {
+        return "complete";
+    }
+    METRICS.binary_search(&k).map_or("other", |i| METRICS[i])
+}
+
+#[derive(Default)]
+struct Coverage {
+    counts: BTreeMap<&'static str, u64>,
+    extensions: BTreeMap<String, u64>,
+    overflow: u64,
+}
+impl Coverage {
+    fn note(&mut self, kind: &'static str, raw: &str) {
+        if kind != "other" {
+            *self.counts.entry(kind).or_default() += 1;
+        } else if let Some(n) = self.extensions.get_mut(raw) {
+            *n += 1;
+        } else if self.extensions.len() < 128
+            && raw.len() <= 64
+            && raw.bytes().all(|b| b.is_ascii_lowercase())
+        {
+            self.extensions.insert(raw.to_owned(), 1);
+        } else {
+            self.overflow += 1;
+        }
+    }
+    fn measured(&self, kind: &str, value: impl std::fmt::Display, missing: &str) -> String {
+        if self.counts.contains_key(kind) { value.to_string() } else { missing.to_owned() }
+    }
+    fn write(&self, out: &mut impl Write) -> io::Result<()> {
+        writeln!(
+            out,
+            "<details><summary>Capture coverage · {} of {} event types observed</summary><p>Counts cover the whole file, before time filters. Missing rows may reflect inactive probes, filters or work that never occurred. Counts are not durations.</p><table><tr><th>Metric</th><th>Events</th></tr>",
+            self.counts.len(),
+            METRICS.len()
+        )?;
+        for k in METRICS {
+            let count = self.counts.get(k).map_or_else(
+                || "No value recorded for this metric".to_string(),
+                u64::to_string,
+            );
+            writeln!(out, "<tr><td>{k}</td><td>{count}</td></tr>")?;
+        }
+        for (name, n) in &self.extensions {
+            writeln!(out, "<tr><td>{name} (unclassified)</td><td>{n}</td></tr>")?;
+        }
+        if self.overflow != 0 {
+            writeln!(
+                out,
+                "<tr><td>Other unclassified events</td><td>{}</td></tr>",
+                self.overflow
+            )?;
+        }
+        writeln!(out, "</table></details>")
+    }
+}
+fn mirror_text(e: Event) -> String {
+    let section = match e.b >> 32 {
+        0 => "Enter, lock stripe and read record",
+        1 => "Check held or unchanged slot",
+        2 => "Inspect previous slot before clearing",
+        3 => "Write null descriptor and retire old reference",
+        4 => "Remove buffer tracking",
+        5 => "Forget texture registry entry and return",
+        6 => "Clear stale buffer tracking and return",
+        7 => "Check texture registry and holds",
+        8 => "Update buffer tracking",
+        9 => "Prepare deferred view",
+        10 => "Create or resolve view",
+        11 => "Publish descriptor metadata",
+        12 => "Retain or retire resource and return",
+        _ => "Unrecognized mirror section",
+    };
+    format!(
+        "Descriptor pass {} · slot {} · {section} · {:.3} ms",
+        e.a, e.b as u32, e.c as f64 / 1_000_000.0
+    )
+}
+
+#[test]
+fn mirror_peak_preserves_slot_and_section() {
+    let e = parse("3000,21,32,0,mirrorpeak,37615,12884901895,29934000").unwrap();
+    assert_eq!(e.kind, "mirrorpeak");
+    assert_eq!(
+        mirror_text(e),
+        "Descriptor pass 37615 · slot 7 · Write null descriptor and retire old reference · 29.934 ms"
+    );
+    assert!(mirror_text(Event { b: u64::MAX, ..e }).contains("Unrecognized"));
+}
+
+fn quiet_text(e: Event) -> String {
+    let location = if e.b >> 32 == u16::MAX as u64 {
+        "unknown module".to_owned()
+    } else {
+        format!("module {} + 0x{:x}", e.b >> 32, e.b as u32)
+    };
+    let caller = if e.c == 0 { "no recorded caller".to_owned() } else { format!("LARP offset 0x{:x}", e.c) };
+    format!("Quiet snapshot · {location} · {caller}")
+}
+
+fn parse(s: &str) -> Result<Event> {
+    let mut it = s.split(',');
+    let mut field = || it.next().ok_or("missing CSV field");
+    let at = field()?.parse()?;
+    let frame = field()?.parse()?;
+    let tid = field()?.parse()?;
+    let cycles = field()?.parse::<u64>()?;
+    let k = field()?;
+    if k.is_empty() || !k.bytes().all(|x| x.is_ascii_lowercase()) {
+        return Err("invalid event name".into());
+    }
+    let e = Event {
+        cycles,
+        at,
+        frame,
+        tid,
+        kind: known(k),
+        a: field()?.parse()?,
+        b: field()?.parse()?,
+        c: field()?.parse()?,
+    };
+    if it.next().is_some() {
+        return Err("extra CSV field".into());
+    }
+    Ok(e)
+}
+
+#[derive(Default)]
+struct Frame {
+    targets: recorder_evidence::Targets,
+    mirrors: Vec<Event>,
+    rt: Vec<Event>,
+    recycle: Vec<Event>,
+    quiet: Vec<Event>,
+    binds: recorder_binds::Binds,
+    drain: Option<Event>,
+    audit: recorder_wakes::Audit,
+    id: u64,
+    lo: u64,
+    hi: u64,
+    tid: u64,
+    before: Option<u64>,
+    title: BTreeMap<&'static str, u64>,
+    wait: Option<Event>,
+    site: Option<Event>,
+    wake: Option<Event>,
+    candidates: usize,
+    previous_job: Option<Event>,
+    chain: Chain,
+    lists: u64,
+    draws: u64,
+    dispatches: u64,
+    stages: BTreeMap<&'static str, u64>,
+    jobs: Vec<Event>,
+    overlap: Vec<(u64, u64, &'static str, usize)>,
+    sizes: BTreeMap<u64, (usize, u64)>,
+    ready: usize,
+    samples: BTreeMap<(u64, u64, u64), usize>,
+    peaks: BTreeMap<&'static str, (u64, u64)>,
+}
+impl Frame {
+    fn us(&self) -> u64 {
+        self.hi - self.lo
+    }
+    fn part(&self, k: &str) -> u64 {
+        self.title.get(k).copied().unwrap_or(0)
+    }
+    fn distance(&self, y: &Self) -> f64 {
+        [
+            (self.lists, y.lists),
+            (self.draws, y.draws),
+            (self.dispatches, y.dispatches),
+        ]
+        .into_iter()
+        .map(|(a, b)| a.abs_diff(b) as f64 / a.max(1) as f64)
+        .sum()
+    }
+}
+type Span = (u64, u64, &'static str);
+// Attribute each slice once. A nested span takes priority over its container.
+fn partition(lo: u64, hi: u64, spans: &[Span]) -> BTreeMap<&'static str, u64> {
+    let mut edges = vec![lo, hi];
+    for &(a, b, _) in spans {
+        edges.extend([a.clamp(lo, hi), b.clamp(lo, hi)])
+    }
+    edges.sort_unstable();
+    edges.dedup();
+    let mut totals = BTreeMap::new();
+    for edge in edges.windows(2) {
+        let kind = spans
+            .iter()
+            .filter(|&&(a, b, _)| a <= edge[0] && b >= edge[1])
+            .min_by_key(|&&(a, b, _)| b - a)
+            .map_or("unknown", |x| x.2);
+        *totals.entry(kind).or_default() += edge[1] - edge[0];
+    }
+    totals
+}
+
+#[derive(Default)]
+struct Chain {
+    matched: u64,
+    blocked: u64,
+    mip: u64,
+    longest: u64,
+    worker: u64,
+    downstream: Option<Event>,
+}
+
+// A release on a matching handle is evidence for a possible handoff only.
+// Re-arming a fence invalidates prior candidates. Never choose among ties.
+fn candidate(events: &[Event], wait: Event, lo: u64) -> Option<Event> {
+    if wait.c != 0 {
+        return None;
+    }
+    let mut found = None;
+    for &e in events.iter().rev() {
+        if e.at < lo {
+            break;
+        }
+        if e.at > wait.at || e.a != wait.b {
+            continue;
+        }
+        if e.kind == "ask" {
+            break;
+        }
+        if e.tid != wait.tid && matches!(e.kind, "set" | "eventset" | "semaphore" | "mutex") {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(e);
+        }
+    }
+    found
+}
+
+fn follow_waits(f: &Frame, events: &[Event]) -> Chain {
+    let mut chain = Chain::default();
+    let mut last = f.lo;
+    for &wait in events.iter().filter(|e| e.tid == f.tid && e.kind == "wait") {
+        let lo = wait.at.saturating_sub(wait.a).max(last);
+        last = wait.at;
+        if lo >= wait.at {
+            continue;
+        }
+        let start = events.partition_point(|e| e.at < lo);
+        let end = events.partition_point(|e| e.at <= wait.at);
+        let window = &events[start..end];
+        let Some(signal) = candidate(window, wait, lo) else {
+            continue;
+        };
+        if signal.kind == "set" {
+            continue;
+        }
+        chain.matched += wait.at - lo;
+        let mut cursor = lo;
+        for &e in window
+            .iter()
+            .filter(|e| e.tid == signal.tid && e.at <= signal.at)
+        {
+            let duration = match e.kind {
+                "wait" => e.a,
+                "mip" => e.c,
+                _ => continue,
+            };
+            // Clip nested intervals to the title wait before its release.
+            let begin = e.at.saturating_sub(duration).max(cursor);
+            let overlap = e.at.saturating_sub(begin);
+            cursor = e.at;
+            if e.kind == "mip" {
+                chain.mip += overlap;
+            } else {
+                chain.blocked += overlap;
+                if overlap > chain.longest {
+                    chain.longest = overlap;
+                    chain.worker = e.tid;
+                    chain.downstream = candidate(window, e, begin);
+                }
+            }
+        }
+    }
+    chain
+}
+
+fn measure(prev: Event, ret: Event, events: &[Event]) -> Frame {
+    let mut f = Frame {
+        id: ret.frame,
+        lo: prev.at,
+        hi: ret.at,
+        tid: ret.tid,
+        ..Default::default()
+    };
+    let mut spans = Vec::new();
+    for &e in events {
+        if e.tid == ret.tid && prev.tid == ret.tid {
+            match e.kind {
+                "present" => f.before = Some(e.at - prev.at),
+                // Marker is immediately BEFORE calling Present.
+                "dxgi" => {
+                    spans.push((e.at, ret.at, "DXGI"));
+                    spans.push((e.at.saturating_sub(e.a), e.at, "pacing"));
+                }
+                "wait" | "sleep" | "call" | "cap" | "drain" | "reflex" | "relay" | "submitlock"
+                | "bind" | "compile" | "blob" => {
+                    spans.push((e.at.saturating_sub(e.a), e.at, e.kind));
+                    if e.kind == "wait" && f.wait.is_none_or(|w| e.a > w.a) {
+                        f.wait = Some(e);
+                    }
+                }
+                "mip" => spans.push((e.at.saturating_sub(e.c), e.at, e.kind)),
+                _ => {}
+            }
+        }
+        match e.kind {
+            "commands" => {
+                f.draws += e.b;
+                f.dispatches += e.c;
+            }
+            "execute" => f.lists += e.a,
+            "finished" => f.jobs.push(e),
+            "bind" => f.binds.add(e),
+            "mirrorpeak" => f.mirrors.push(e),
+            "quiet" => f.quiet.push(e),
+            "psouse" => f.binds.uses.push(e),
+            "recycle" => f.recycle.push(e),
+            "rtbatch" | "rtcalls" | "rtpeak" | "rtprep" | "rtinputs" | "rtsize" | "rtrefresh" | "rtfinish" => f.rt.push(e),
+            "bindpeak" => f.binds.peak(e),
+            "bindprobe" | "dispatchprobe" => f.binds.probes.push(e),
+            "drain" if e.tid == f.tid && f.drain.is_none_or(|d| e.a > d.a) => f.drain = Some(e),
+            "phase" => {
+                let key = PHASES
+                    .split_whitespace()
+                    .nth(e.b.min(40) as usize)
+                    .unwrap_or("unknown");
+                *f.stages.entry(key).or_default() += e.c;
+            }
+            "mip" => {
+                let x = f.sizes.entry(e.a).or_default();
+                x.0 += 1;
+                x.1 += e.c;
+            }
+            "ready" => f.ready += 1,
+            "sample" => *f.samples.entry((e.a, e.b, e.c)).or_default() += 1,
+            _ => {}
+        }
+        let (key, d) = match e.kind {
+            "mip" => (e.kind, e.c),
+            "heaplock" => ("descriptor lock wait", e.a),
+            "mipsowner" => ("mip lock wait", e.a),
+            "pick" => ("descriptor resolution", e.b),
+            "publish" => ("publication", e.a),
+            "storage" | "unpack" | "read" | "landing" | "compile" | "blob" | "bind"
+            | "finished" | "relay" | "submitlock" => (e.kind, e.a),
+            _ => continue,
+        };
+        let peak = f.peaks.entry(key).or_default();
+        if d > peak.0 {
+            *peak = (d, e.tid)
+        }
+    }
+    f.title = partition(prev.at, ret.at, &spans);
+    if prev.tid == ret.tid && events.iter().any(|e| e.kind == "site") {
+        f.chain = follow_waits(&f, events);
+    }
+    if let Some(wait) = f.wait {
+        let start = wait.at.saturating_sub(wait.a).max(f.lo);
+        let mut groups = BTreeMap::new();
+        for e in events {
+            if e.at < start {
+                continue;
+            }
+            if e.kind == "site" && e.at == wait.at && e.tid == wait.tid && e.b == wait.b {
+                f.site = Some(*e);
+            }
+            // A timeout, failed wait or APC is never a signal match.
+            if wait.c == 0 && e.at <= wait.at && e.a == wait.b {
+                match e.kind {
+                    "ask" => {
+                        f.wake = None;
+                        f.candidates = 0;
+                    }
+                    "set" | "eventset" | "semaphore" | "mutex" if e.tid != wait.tid => {
+                        f.candidates += 1;
+                        f.wake = (f.candidates == 1).then_some(*e);
+                    }
+                    _ => {}
+                }
+            }
+            if e.tid == f.tid {
+                continue;
+            }
+            let d = match e.kind {
+                "mip" => e.c,
+                "storage" | "unpack" | "read" | "landing" | "compile" | "blob" | "bind"
+                | "finished" | "relay" => e.a,
+                _ => continue,
+            };
+            let (sum, last, n) = groups.entry((e.tid, e.kind)).or_insert((0, 0, 0));
+            let stop = e.at.min(wait.at);
+            let begin = e.at.saturating_sub(d).max(start).max(*last);
+            if stop <= begin {
+                continue;
+            }
+            *sum += stop - begin;
+            *last = stop;
+            *n += 1;
+        }
+        if let Some(s) = f.wake {
+            f.previous_job = events
+                .iter()
+                .rev()
+                .find(|e| {
+                    e.tid == s.tid
+                        && e.at >= start
+                        && e.at <= s.at
+                        && matches!(
+                            e.kind,
+                            "mip"
+                                | "finished"
+                                | "unpack"
+                                | "read"
+                                | "landing"
+                                | "compile"
+                                | "blob"
+                                | "bind"
+                                | "relay"
+                        )
+                })
+                .copied();
+        }
+        f.overlap = groups
+            .into_iter()
+            .filter(|(_, v)| v.0 > 0)
+            .map(|((tid, k), (sum, _, n))| (sum, tid, k, n))
+            .collect();
+        f.overlap.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    }
+    if prev.tid == ret.tid {
+        f.audit = recorder_wakes::Audit::counters(events);
+    }
+    f
+}
+
+// Keep a bounded half-second reorder window for concurrent writers.
+#[derive(Default)]
+struct Stream {
+    prev: Option<Event>,
+    last: u64,
+    prior: Vec<Event>,
+    current: Vec<Event>,
+    rows: Vec<Frame>,
+}
+impl Stream {
+    fn flush(&mut self, items: &mut Vec<Event>, cut: u64) -> Result<()> {
+        items.sort_by_key(|e| e.at);
+        let n = items.partition_point(|e| e.at <= cut);
+        for e in items.drain(..n) {
+            if e.at < self.last {
+                return Err("event outside reorder window".into());
+            }
+            self.last = e.at;
+            if e.kind == "returned" {
+                if let Some(p) = self.prev.replace(e) {
+                    let mut f = measure(p, e, &self.current);
+                    // A producer can already be waiting when the parent frame starts.
+                    if f.us() > SLOW && p.tid == e.tid {
+                        let floor = self.rows.last().map_or(f.lo, |last| last.lo);
+                        self.prior.extend_from_slice(&self.current);
+                        f.audit.trace(f.tid, f.lo, f.hi, floor, &self.prior);
+                    }
+                    self.rows.push(f);
+                    std::mem::swap(&mut self.current, &mut self.prior);
+                }
+                self.current.clear();
+            } else if self.prev.is_some() && e.kind != "other" {
+                if self.current.len() >= 1_000_000 {
+                    return Err("too many events without a Present return".into());
+                }
+                self.current.push(e);
+            }
+        }
+        Ok(())
+    }
+}
+fn collect(input: impl BufRead) -> Result<(Vec<Frame>, Event, recorder_queue::Ledger)> {
+    let mut lines = input.lines();
+    if lines.next().transpose()?.as_deref() != Some(HEADER) {
+        return Err("unexpected CSV header".into());
+    }
+    let mut stream = Stream::default();
+    let mut ledger = recorder_queue::Ledger::default();
+    let mut items = Vec::new();
+    let (mut footer, mut count, mut max) = (None, 0, 0);
+    for line in lines {
+        if footer.is_some() {
+            return Err("trailing data after footer".into());
+        }
+        let line = line?;
+        let e = parse(&line).map_err(|err| format!("line {}: {err}", count + 2))?;
+        if e.kind == "complete" {
+            footer = Some(e);
+            continue;
+        }
+        count += 1;
+        max = max.max(e.at);
+        let raw = if e.kind == "other" {
+            line.split(',').nth(4).unwrap_or_default()
+        } else {
+            e.kind
+        };
+        ledger.coverage.note(e.kind, raw);
+        ledger.note(e);
+        items.push(e);
+        if count % 32768 == 0 {
+            stream.flush(&mut items, max.saturating_sub(500000))?;
+            if items.len() > 1_000_000 {
+                return Err("reorder buffer exhausted".into());
+            }
+        }
+    }
+    let footer = footer.ok_or("missing completion row, wait until export finishes")?;
+    if footer.a != count || footer.b != 0 {
+        return Err(format!(
+            "incomplete trace, read {count}, expected {}, dropped {}",
+            footer.a, footer.b
+        )
+        .into());
+    }
+    stream.flush(&mut items, u64::MAX)?;
+    if stream.rows.is_empty() {
+        return Err("no complete Present intervals".into());
+    }
+    Ok((stream.rows, footer, ledger))
+}
+fn locate(input: &Path) -> Result<PathBuf> {
+    if input.is_file() && input.extension().is_some_and(|x| x == "csv") {
+        return Ok(input.to_owned());
+    }
+    let dir = if input.is_dir() {
+        input.to_owned()
+    } else {
+        let log = BufReader::new(File::open(input)?);
+        let mut latest = None;
+        for line in log.lines() {
+            if let Some((_, p)) = line?.split_once("Recorder capture folder: ") {
+                latest = Some(PathBuf::from(p.trim()))
+            }
+        }
+        latest.ok_or("capture folder missing from log, pass the CSV path")?
+    };
+    let mut files = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let p = entry?.path();
+        if p.is_file()
+            && p.extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case(std::ffi::OsStr::new("csv")))
+        {
+            let mut header = String::new();
+            BufReader::new(File::open(&p)?).read_line(&mut header)?;
+            if header.trim_end() == HEADER {
+                files.push(p)
+            }
+        }
+    }
+    if files.len() != 1 {
+        return Err("expected one CSV, pass its path explicitly".into());
+    }
+    Ok(files.remove(0))
+}
+fn peer<'a>(x: &Frame, rows: &'a [Frame]) -> Option<&'a Frame> {
+    rows.iter()
+        .filter(|y| {
+            y.id != x.id
+                && y.us() <= 25000
+                && x.hi.abs_diff(y.hi) <= 5_000_000
+                && x.distance(y) <= 0.5
+        })
+        .min_by(|a, b| {
+            x.distance(a)
+                .total_cmp(&x.distance(b))
+                .then(x.hi.abs_diff(a.hi).cmp(&x.hi.abs_diff(b.hi)))
+        })
+}
+fn context(csv: &Path, dir: &Path, f: &Frame) -> Result<()> {
+    let mut out = BufWriter::new(File::create_new(dir.join("context.csv"))?);
+    writeln!(out, "{HEADER}")?;
+    for line in BufReader::new(File::open(csv)?).lines().skip(1) {
+        let line = line?;
+        let e = parse(&line)?;
+        if e.kind != "complete"
+            && (f.lo.saturating_sub(5_000_000)..=f.hi.saturating_add(5_000_000)).contains(&e.at)
+        {
+            writeln!(out, "{line}")?;
+        }
+    }
+    out.flush()?;
+    Ok(())
+}
+
+fn run() -> Result<()> {
+    let mut args = env::args_os().skip(1);
+    let mut file = None;
+    let mut output = None;
+    let mut focus = None;
+    let mut skip = 3000u64;
+    let mut end = u64::MAX;
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--output-dir") => {
+                output = Some(PathBuf::from(args.next().ok_or("expected report directory")?));
+            }
+            Some("--frame") => {
+                focus = Some(
+                    args.next()
+                        .ok_or("expected frame number")?
+                        .to_string_lossy()
+                        .parse::<u64>()?,
+                )
+            }
+            Some("--skip-ms") => {
+                skip = args
+                    .next()
+                    .ok_or("expected skip time")?
+                    .to_string_lossy()
+                    .parse()?
+            }
+            Some("--end-ms") => {
+                end = args
+                    .next()
+                    .ok_or("expected end time")?
+                    .to_string_lossy()
+                    .parse()?
+            }
+            Some("--help" | "-h") => {
+                println!(
+                    "recorder-inspect [CSV|directory|play.log] [--skip-ms 3000] [--end-ms 140000] [--frame ID] [--output-dir DIR] — default capture/reports or LARP_RECORDER_REPORT_DIR, writes index.html, CSV, report.json and analysis-prompt.md"
+                );
+                return Ok(());
+            }
+            _ if file.is_none() => file = Some(PathBuf::from(arg)),
+            _ => return Err("unexpected argument, see --help".into()),
+        }
+    }
+    let input = match file {
+        Some(p) => p,
+        None => env::current_exe()?
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .ok_or("expected bin/recorder")?
+            .join("logs/play.log"),
+    };
+    let csv = std::path::absolute(locate(&input)?)?;
+    let (all, footer, ledger) = collect(BufReader::with_capacity(1 << 20, File::open(&csv)?))?;
+    let start = skip.checked_mul(1000).ok_or("skip too large")?;
+    let rows = &all[all.partition_point(|f| f.lo < start)..];
+    let rows = &rows[..rows.partition_point(|f| f.hi <= end.saturating_mul(1000))];
+    if rows.is_empty() {
+        return Err("empty analysis window, check --skip-ms and --end-ms".into());
+    }
+    let selected = focus
+        .map(|id| {
+            rows.iter()
+                .find(|f| f.id == id)
+                .ok_or("frame outside window")
+        })
+        .transpose()?;
+    let dir = recorder_output::create(&csv, output)?;
+    if let Some(f) = selected {
+        context(&csv, &dir, f)?;
+    }
+    render(&dir, rows, footer, focus, &ledger, Some(&csv))?;
+    println!("Report saved in {}", dir.display());
+    Ok(())
+}
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("Recorder analysis failed: {e}");
+        std::process::exit(1)
+    }
+}
+fn ranked(f: &Frame) -> Vec<(&'static str, u64)> {
+    let mut v: Vec<_> = f.title.iter().map(|(&k, &n)| (k, n)).collect();
+    v.sort_by_key(|x| std::cmp::Reverse(x.1));
+    v
+}
+fn lead(f: &Frame) -> String {
+    let (k, d) = ranked(f)[0];
+    let tip = match k {
+        "wait" => {
+            "Check the handle and overlapping workers. A matching signal is needed to establish the dependency."
+        }
+        "drain" => "Check FIFO job runtime and queue delay. Compare stages with the nearby frame.",
+        "DXGI" => "Check presentation backpressure and GPU queue progress.",
+        "unknown" => {
+            "No measured title span covers this gap. Check CPU samples and which groups were enabled."
+        }
+        "pacing" | "cap" | "reflex" => {
+            "Check the pacing policy and synchronization before Present."
+        }
+        _ => "Compare with the nearby frame and inspect the corresponding call.",
+    };
+    format!("{k} occupied {:.2} ms of the interval. {tip}", ms(d))
+}
+fn diagnosis(f: &Frame, peer: Option<&Frame>) -> String {
+    let Some(p) = peer else {
+        return "No nearby comparison. The largest measured span alone cannot establish a cause."
+            .into();
+    };
+    if f.us() <= p.us() {
+        return "No slowdown relative to the nearby frame.".into();
+    }
+    let Some((kind, extra)) = f
+        .title
+        .iter()
+        .map(|(&k, &n)| (k, n.saturating_sub(p.part(k))))
+        .max_by_key(|&(_, extra)| extra)
+    else {
+        return "No timing evidence.".into();
+    };
+    if kind == "unknown" || extra == 0 {
+        return "The largest increase is unmeasured. No reliable attribution.".into();
+    }
+    let mut text = format!(
+        "Frame time increased by {:.2} ms versus frame {}. The largest increase was {} (+{:.2} ms).",
+        ms(f.us() - p.us()),
+        p.id,
+        kind,
+        ms(extra)
+    );
+    if kind != "wait" {
+        return text;
+    }
+    let c = &f.chain;
+    if c.matched == 0 || p.chain.matched == 0 {
+        text.push_str(" Insufficient matching signals to explain the wait. Check wakes coverage.");
+        return text;
+    }
+    // Do not count missing signal coverage in the comparison as a speedup.
+    let missing = p.part("wait").saturating_sub(p.chain.matched);
+    let blocked = c.blocked.saturating_sub(p.chain.blocked);
+    let mip = c.mip.saturating_sub(p.chain.mip);
+    if blocked.max(mip).saturating_sub(missing) < extra.div_ceil(2) {
+        text.push_str(" Recorded worker activity does not explain most of the extra wait.");
+    } else if blocked >= mip {
+        text.push_str(&format!(" Likely delayed handoff. The signaling workers themselves spent {:.2} ms more waiting during the title waits.", ms(blocked)));
+    } else {
+        text.push_str(&format!(
+            " Mip allocation on signaling workers overlapped {:.2} ms more of the title waits.",
+            ms(mip)
+        ));
+    }
+    text
+}
+
+fn detail(out: &mut impl Write, f: &Frame, peer: Option<&Frame>) -> io::Result<()> {
+    writeln!(
+        out,
+        "<article id='f{}'><a href='#top'>↑ Overview</a><h2>Frame {} · {:.2} ms</h2><p>{}</p>",
+        f.id,
+        f.id,
+        ms(f.us()),
+        lead(f)
+    )?;
+    writeln!(
+        out,
+        "<p>At {:.3} s · Present thread {} · {} lists · {} draws · {} dispatches</p>",
+        f.hi as f64 / 1e6,
+        f.object("thread", f.tid),
+        f.lists,
+        f.draws,
+        f.dispatches
+    )?;
+    if let Some(p) = peer {
+        writeln!(
+            out,
+            "<p>Nearby comparison · frame {} took {:.2} ms with {} lists, {} draws and {} dispatches.</p>",
+            p.id,
+            ms(p.us()),
+            p.lists,
+            p.draws,
+            p.dispatches
+        )?;
+    } else {
+        writeln!(
+            out,
+            "<p>No comparable healthy interval within five seconds.</p>"
+        )?
+    }
+    writeln!(
+        out,
+        "<h3>What slowed this frame?</h3><p>{}</p>",
+        diagnosis(f, peer)
+    )?;
+    let c = &f.chain;
+    if c.matched > 0 {
+        writeln!(
+            out,
+            "<p>Title waits with a unique candidate release covered {:.2} ms. Within them, signaling workers waited {:.2} ms and spent {:.2} ms allocating mips. These times overlap the title waits.</p>",
+            ms(c.matched),
+            ms(c.blocked),
+            ms(c.mip)
+        )?;
+        if c.longest > 0 {
+            write!(
+                out,
+                "<p>Longest nested wait · thread {} · {:.2} ms inside the title wait. ",
+                f.object("thread", c.worker),
+                ms(c.longest)
+            )?;
+            if let Some(s) = c.downstream {
+                write!(
+                    out,
+                    "Possible upstream signal · {} on thread {} for handle {}.",
+                    f.activity(s.kind, s.tid),
+                    f.object("thread", s.tid),
+                    f.object("handle", s.a)
+                )?;
+                if s.kind != "set" {
+                    write!(out, " Caller {}.", f.object("site", s.b))?;
+                }
+            } else {
+                write!(out, "No unique upstream signal observed.")?;
+            }
+            writeln!(out, " Handle timing alone cannot confirm a dependency.</p>")?;
+        }
+    }
+    writeln!(
+        out,
+        "<div class='grid'><section><h3>Present thread · exclusive ms</h3><table><tr><th>Activity</th><th>Frame</th><th>Peer</th></tr>"
+    )?;
+    for (k, n) in ranked(f) {
+        let refval = peer.map_or_else(|| "—".into(), |p| format!("{:.2}", ms(p.part(k))));
+        writeln!(
+            out,
+            "<tr><td>{}</td><td>{:.2}</td><td>{refval}</td></tr>",
+            f.activity(k, f.tid),
+            ms(n)
+        )?;
+    }
+    writeln!(
+        out,
+        "</table></section><section><h3>Longest handle wait</h3>"
+    )?;
+    if let Some(w) = f.wait {
+        writeln!(
+            out,
+            "<p>Thread {} · handle {} · {:.2} ms · result 0x{:X}</p>",
+            f.object("thread", w.tid),
+            f.object("handle", w.b),
+            ms(w.a),
+            w.c
+        )?;
+        if let Some(site) = f.site {
+            let timeout = match site.c as u32 {
+                u32::MAX => "infinite".to_string(),
+                v => format!("{v} ms"),
+            };
+            writeln!(
+                out,
+                "<p>Wait caller {} · timeout {timeout} · alertable {}</p>",
+                f.object("site", site.a),
+                site.c >> 32 != 0
+            )?;
+        }
+        if w.c != 0 {
+            writeln!(
+                out,
+                "<p>Wait did not return WAIT_OBJECT_0. No signal attributed.</p>"
+            )?;
+        } else if f.candidates > 1 {
+            writeln!(
+                out,
+                "<p>Ambiguous wake. {} signals matched this handle during the wait.</p>",
+                f.candidates
+            )?;
+        } else if let Some(s) = f.wake {
+            writeln!(
+                out,
+                "<p>Candidate {} on thread {} began {:.3} ms before return. Handle match only.</p>",
+                f.activity(s.kind, s.tid),
+                f.object("thread", s.tid),
+                ms(w.at - s.at)
+            )?;
+            if s.kind != "set" {
+                writeln!(
+                    out,
+                    "<p>Signal caller {} · call duration {:.3} ms</p>",
+                    f.object("site", s.b),
+                    ms(s.c)
+                )?;
+            }
+            if let Some(job) = f.previous_job {
+                writeln!(
+                    out,
+                    "<p>Last observed completion on this thread during the wait was {} at {:.3} ms before the signal. Dependency unverified.</p>",
+                    job.kind,
+                    ms(s.at - job.at)
+                )?;
+            }
+        } else {
+            writeln!(
+                out,
+                "<p>No matching signal observed. Wake source unknown.</p>"
+            )?
+        }
+        if let Some(&(n, t, k, _)) = f.overlap.first() {
+            writeln!(
+                out,
+                "<p class='hint'>The longest overlap was {} on thread {} at {:.2} ms. Compare the busiest thread for each activity below. Concurrent work alone cannot establish causation.</p>",
+                f.activity(k, t),
+                f.object("thread", t),
+                ms(n)
+            )?;
+            writeln!(
+                out,
+                "<table><tr><th>Worker / activity</th><th>Calls</th><th>Overlap ms</th></tr>"
+            )?;
+            let mut shown = std::collections::BTreeSet::new();
+            for (us, tid, key, calls) in &f.overlap {
+                if !shown.insert(key) {
+                    continue;
+                }
+                writeln!(
+                    out,
+                    "<tr><td>{} / {}</td><td>{calls}</td><td>{:.2}</td></tr>",
+                    f.object("thread", *tid),
+                    f.activity(key, *tid),
+                    ms(*us)
+                )?
+            }
+            writeln!(out, "</table>")?;
+        }
+    } else {
+        writeln!(out, "<p>No handle wait observed.</p>")?
+    }
+    writeln!(
+        out,
+        "</section></div><details><summary>Submission, memory and CPU evidence</summary><div class='grid'><section><h3>FIFO stages · worker ms</h3>"
+    )?;
+    if f.stages.is_empty() {
+        writeln!(out, "<p>No value recorded for this metric.</p>")?;
+    }
+    let mut stages: Vec<_> = f.stages.iter().collect();
+    stages.sort_by_key(|x| std::cmp::Reverse(*x.1));
+    for (k, n) in stages.into_iter().take(8) {
+        writeln!(
+            out,
+            "<div>{} · {:.3}</div>",
+            PHASES
+                .split_whitespace()
+                .position(|v| v == *k)
+                .map_or_else(|| k.to_string(), |n| f.object("stage", n as u64)),
+            *n as f64 / 1e6
+        )?
+    }
+    if let Some(e) = f.jobs.iter().max_by_key(|e| e.a) {
+        writeln!(
+            out,
+            "<p>Longest job · ticket {} on thread {} ran {:.2} ms after {:.2} ms queued.</p>",
+            f.object("ticket", e.b),
+            f.object("thread", e.tid),
+            ms(e.a),
+            ms(e.c)
+        )?;
+    }
+    writeln!(out, "<h3>Longest observed calls</h3>")?;
+    for (k, (n, tid)) in &f.peaks {
+        writeln!(
+            out,
+            "<div>{} · {:.3} ms · thread {}</div>",
+            f.activity(k, *tid),
+            ms(*n),
+            f.object("thread", *tid)
+        )?
+    }
+    let (mut total, mut bytes, mut time) = (0, 0u128, 0);
+    for (&size, &(n, us)) in &f.sizes {
+        total += n;
+        bytes += size as u128 * n as u128;
+        time += us
+    }
+    if total == 0 && f.ready == 0 {
+        writeln!(
+            out,
+            "</section><section><h3>Mip allocations</h3><p>No value recorded for this metric.</p>"
+        )?;
+    } else {
+        writeln!(
+            out,
+            "</section><section><h3>Mip allocations</a></h3><p>{total} requests · {:.2} MiB · {:.2} worker ms · {} ready hits</p>",
+            bytes as f64 / 1048576.,
+            ms(time),
+            f.ready
+        )?;
+    }
+    let mut sizes: Vec<_> = f.sizes.iter().collect();
+    sizes.sort_by_key(|x| std::cmp::Reverse(x.1.1));
+    for (size, (n, us)) in sizes.into_iter().take(8) {
+        writeln!(
+            out,
+            "<div>{} B × {n} · {:.2} ms</div>",
+            f.object("size", *size),
+            ms(*us)
+        )?
+    }
+    if !f.quiet.is_empty() {
+        writeln!(out, "<h3>Workers with unchanged cycle counts</h3><p>Snapshots after at least 12 ms without observed progress. A worker may be waiting, idle or ready to run. Open its thread for the event timeline. These observations are excluded from CPU sample counts.</p>")?;
+        for e in &f.quiet {
+            writeln!(out, "<div>{} · +{:.3} ms · {}</div>", f.object("thread", e.a),
+                ms(e.at.saturating_sub(f.lo)), quiet_text(*e))?;
+        }
+    }
+    writeln!(
+        out,
+        "<h3>CPU samples</h3><p>Thread · module + offset · first caller · hits</p>"
+    )?;
+    if f.samples.is_empty() {
+        writeln!(out, "<p>No value recorded for this metric.</p>")?;
+    }
+    let mut samples: Vec<_> = f.samples.iter().collect();
+    samples.sort_by_key(|x| std::cmp::Reverse(*x.1));
+    for ((tid, loc, caller), n) in samples.into_iter().take(8) {
+        writeln!(
+            out,
+            "<div>{} · module {} · location {} · caller {} · {n}</div>",
+            f.object("thread", *tid),
+            loc >> 32,
+            f.object("site", *loc),
+            f.object("site", *caller)
+        )?
+    }
+    writeln!(out, "</section></div></details></article>")
+}
+
+fn render(
+    dir: &Path,
+    rows: &[Frame],
+    foot: Event,
+    focus: Option<u64>,
+    ledger: &recorder_queue::Ledger,
+    csv_source: Option<&Path>,
+) -> Result<()> {
+    recorder_objects::write_page(dir, rows)?;
+    let mut out = BufWriter::new(File::create_new(dir.join("index.html"))?);
+    let mut csv = BufWriter::new(File::create_new(dir.join("frames.csv"))?);
+    let mut spikes = BufWriter::new(File::create_new(dir.join("spikes.csv"))?);
+    let header = "frame,end_s,interval_ms,title_tid,wait_ms,drain_ms,dxgi_ms,unexplained_ms,lists,draws,dispatches,largest_span";
+    writeln!(csv, "{header}")?;
+    writeln!(spikes, "{header}")?;
+    let first = rows[0].lo;
+    let last = rows.last().unwrap().hi;
+    let duration = last - first;
+    if duration == 0 {
+        return Err("zero time span".into());
+    }
+    let mut times: Vec<_> = rows.iter().map(Frame::us).collect();
+    times.sort_unstable();
+    let count = |n| times.len() - times.partition_point(|&v| v <= n);
+    let pct = |p: usize| ms(times[(times.len() * p).div_ceil(100) - 1]);
+    let worst = rows.iter().max_by_key(|f| f.us()).unwrap();
+    let summary = format!(
+        "{} intervals · {:.2} FPS · P95 {:.2} ms · P99 {:.2} ms · worst {:.2} ms (frame {})",
+        rows.len(),
+        rows.len() as f64 * 1e6 / duration as f64,
+        pct(95usize),
+        pct(99usize),
+        ms(worst.us()),
+        worst.id
+    );
+    let counts = format!(
+        "Over 35 ms · {}     Over 40 ms · {}     Over 50 ms · {}     Over 100 ms · {}",
+        count(35000),
+        count(40000),
+        count(50000),
+        count(100000)
+    );
+    println!("{summary}\n{counts}\n{}", lead(worst));
+    if let Some((n, t, k, _)) = worst.overlap.first() {
+        println!(
+            "Longest concurrent activity: {k} on {t}, {:.2} ms overlap. Verify wake dependency.",
+            ms(*n)
+        )
+    }
+    let groups = GROUPS
+        .split_whitespace()
+        .enumerate()
+        .filter_map(|(i, g)| (foot.c & (1 << i) != 0).then_some(g))
+        .collect::<Vec<_>>()
+        .join(", ");
+    writeln!(
+        out,
+        "{}<h1>Frame pacing</h1><a href='objects.html'>What do these measurements mean?</a><p>{summary}</p><strong>{counts}</strong><p>{:.2}–{:.2} seconds from capture start · {} events · zero drops</p><p>Groups · {groups}</p>",
+        include_str!("recorder_header.html"),
+        first as f64 / 1e6,
+        last as f64 / 1e6,
+        foot.a
+    )?;
+    recorder_json::write(dir, rows, foot, &ledger.coverage, focus, &times)?;
+    writeln!(out, "<p><a href='report.json'>Machine-readable report</a> · <a href='analysis-prompt.md'>Agent analysis prompt</a></p>")?;
+    ledger.coverage.write(&mut out)?;
+    writeln!(
+        out,
+        "<p>Intervals between Present returns. Select a highlighted point or a frame number. Missing groups limit attribution. Worker times overlap and must not be summed.</p>"
+    )?;
+    if let (Some(site), Some(signal)) = (worst.site, worst.wake) {
+        if matches!(signal.kind, "semaphore" | "mutex" | "eventset") {
+            writeln!(
+                out,
+                "<h2>Worst frame handoff on other frames</h2><p>Longest wait at {} with one candidate {} from {} on thread {}. Compare frequency and duration before inferring a cause.</p>",
+                worst.object("site", site.a),
+                worst.activity(signal.kind, signal.tid),
+                worst.object("site", signal.b),
+                worst.object("thread", signal.tid)
+            )?;
+            for slow in [false, true] {
+                let group = rows.iter().filter(|f| (f.us() > 35000) == slow);
+                let total = group.clone().count();
+                let mut waits = group
+                    .filter_map(|f| {
+                        let s = f.wake?;
+                        (f.site?.a == site.a
+                            && (s.kind, s.b, s.tid) == (signal.kind, signal.b, signal.tid))
+                            .then_some(f.wait?.a)
+                    })
+                    .collect::<Vec<_>>();
+                waits.sort_unstable();
+                let label = if slow { "Over 35 ms" } else { "Up to 35 ms" };
+                write!(out, "<p>{label} · {} of {total} frames", waits.len())?;
+                if !waits.is_empty() {
+                    let n = waits.len();
+                    let median = (ms(waits[(n - 1) / 2]) + ms(waits[n / 2])) / 2.0;
+                    write!(out, " · median matched wait {median:.3} ms")?;
+                }
+                writeln!(out, "</p>")?;
+            }
+        }
+    }
+    let target = focus
+        .and_then(|id| rows.iter().find(|f| f.id == id))
+        .unwrap_or(worst);
+    let handoff = |out: &mut BufWriter<File>, f: &Frame| {
+        if !f.mirrors.is_empty() {
+            writeln!(
+                out,
+                "<h3>Slow descriptor mirrors</h3><p>Reported after unlocking. Wall time includes scheduling and overlaps the pass.</p>"
+            )?;
+            for &e in &f.mirrors {
+                writeln!(
+                    out,
+                    "<p>Thread {} · {}</p>",
+                    f.object("thread", e.tid),
+                    mirror_text(e)
+                )?;
+            }
+        }
+        recorder_binds::show(out, f)?;
+        recorder_rt::show(out, f)?;
+        recorder_recycle::show(out, f)?;
+        ledger.show(out, f)?;
+        recorder_wakes::show(
+            out,
+            f,
+            peer(f, rows),
+            rows[..rows.partition_point(|r| r.hi <= f.lo)]
+                .iter()
+                .rev()
+                .take_while(|r| f.lo - r.hi <= 500000)
+                .find(|r| r.us() <= 25000),
+        )
+    };
+    if target.audit.has_links() {
+        writeln!(
+            out,
+            "<p><a href='handoff.html'>Open worker handoff for frame {}</a></p>",
+            target.id
+        )?;
+        let mut page = BufWriter::new(File::create_new(dir.join("handoff.html"))?);
+        writeln!(
+            page,
+            "{}<a href='objects.html'>Object guide</a> · <a href='index.html#f{}'>← Frame report</a><p>At {:.3} s · {:.2} ms between Present returns</p>",
+            include_str!("recorder_header.html"),
+            target.id,
+            ms(target.hi) / 1000.,
+            ms(target.us())
+        )?;
+        handoff(&mut page, target)?;
+        writeln!(page, "</main></body></html>")?;
+        page.flush()?;
+    }
+    let height = ms(worst.us()).max(50.) * 1.1;
+    let x = |f: &Frame| 50. + 1080. * (f.hi - first) as f64 / duration as f64;
+    let y = |n: f64| 220. - 200. * n / height;
+    writeln!(
+        out,
+        "<svg viewBox='0 0 1160 260' aria-label='Frame times in milliseconds'>"
+    )?;
+    for v in [0., 35., height] {
+        writeln!(
+            out,
+            "<text x='3' y='{}'>{v:.0}</text><path d='M50 {}H1130' stroke='{}'/>",
+            y(v) + 4.,
+            y(v),
+            if v == 35. { "#e19958" } else { "#345064" }
+        )?;
+    }
+    for i in 0..=6 {
+        writeln!(
+            out,
+            "<text x='{}' y='245' text-anchor='middle'>{:.1}s</text>",
+            50 + 180 * i,
+            (first as f64 + i as f64 / 6. * duration as f64) / 1e6
+        )?;
+    }
+    write!(out, "<polyline fill='none' stroke='#5ad5ce' points='")?;
+    for f in rows {
+        write!(out, "{:.2},{:.2} ", x(f), y(ms(f.us())))?
+    }
+    writeln!(out, "'/>")?;
+    let mut picks = Vec::new();
+    let mut pairs = 0;
+    for (i, f) in rows.iter().enumerate() {
+        let line = format!(
+            "{},{:.6},{:.3},{},{},{},{},{:.3},{},{},{},{}",
+            f.id,
+            f.hi as f64 / 1e6,
+            ms(f.us()),
+            f.tid,
+            ledger.coverage.measured("wait", format_args!("{:.3}", ms(f.part("wait"))), ""),
+            ledger.coverage.measured("drain", format_args!("{:.3}", ms(f.part("drain"))), ""),
+            ledger.coverage.measured("dxgi", format_args!("{:.3}", ms(f.part("DXGI"))), ""),
+            ms(f.part("unknown")),
+            ledger.coverage.measured("execute", f.lists, ""),
+            ledger.coverage.measured("commands", f.draws, ""),
+            ledger.coverage.measured("commands", f.dispatches, ""),
+            ranked(f)[0].0
+        );
+        writeln!(csv, "{line}")?;
+        if f.us() > SLOW {
+            writeln!(spikes, "{line}")?
+        }
+        let pair = i > 0 && rows[i - 1].us() + f.us() > 90000;
+        if pair {
+            pairs += 1;
+        }
+        if f.us() > SLOW || pair || focus == Some(f.id) || f.id == worst.id {
+            picks.push(f);
+            writeln!(
+                out,
+                "<a href='#f{}'><circle cx='{:.2}' cy='{:.2}' r='5'><title>Frame {} · {:.2} ms</title></circle></a>",
+                f.id,
+                x(f),
+                y(ms(f.us())),
+                f.id,
+                ms(f.us())
+            )?;
+        }
+    }
+    writeln!(
+        out,
+        "</svg><p>{pairs} consecutive pairs exceeded 90 ms. The table includes slow frames, pair endings and the selected frame.</p><table><tr><th>Frame</th><th>Seconds</th><th>Total ms</th><th>Largest span</th><th>Wait ms</th><th>Drain ms</th><th>DXGI ms</th><th>Evidence against nearby frame</th></tr>"
+    )?;
+    picks.sort_by_key(|f| std::cmp::Reverse(f.us()));
+    for f in &picks {
+        writeln!(
+            out,
+            "<tr><td><a href='#f{}'>{}</a></td><td>{:.3}</td><td>{:.2}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            f.id,
+            f.id,
+            f.hi as f64 / 1e6,
+            ms(f.us()),
+            f.activity(ranked(f)[0].0, f.tid),
+            ledger.coverage.measured("wait", format_args!("{:.2}", ms(f.part("wait"))), "No value recorded for this metric"),
+            ledger.coverage.measured("drain", format_args!("{:.2}", ms(f.part("drain"))), "No value recorded for this metric"),
+            ledger.coverage.measured("dxgi", format_args!("{:.2}", ms(f.part("DXGI"))), "No value recorded for this metric"),
+            diagnosis(f, peer(f, rows))
+        )?;
+    }
+    writeln!(
+        out,
+        "</table><p>Peers are within five seconds, at most 25 ms, with a combined relative difference of at most 50% in list, draw and dispatch counts. Zero counters may mean the group was disabled. Unknown time includes unmeasured work or descheduling.</p>"
+    )?;
+    for &f in &picks {
+        detail(&mut out, f, peer(f, rows))?;
+        handoff(&mut out, f)?;
+    }
+    recorder_evidence::write(dir, &picks, csv_source, ledger)?;
+    writeln!(out, "</main></body></html>")?;
+    out.flush()?;
+    csv.flush()?;
+    spikes.flush()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn nested_wait_is_clipped_and_ambiguous_signals_stay_unknown() {
+        let prev = Event {
+            tid: 1,
+            ..Default::default()
+        };
+        let ret = Event { at: 50000, ..prev };
+        let mut events = vec![
+            Event {
+                at: 37000,
+                tid: 3,
+                kind: "eventset",
+                a: 9,
+                ..prev
+            },
+            Event {
+                at: 38000,
+                tid: 2,
+                kind: "wait",
+                a: 37000,
+                b: 9,
+                ..prev
+            },
+            Event {
+                at: 39000,
+                tid: 2,
+                kind: "mip",
+                c: 1000,
+                ..prev
+            },
+            Event {
+                at: 40000,
+                tid: 2,
+                kind: "semaphore",
+                a: 7,
+                ..prev
+            },
+            Event {
+                at: 41000,
+                kind: "wait",
+                a: 36000,
+                b: 7,
+                ..prev
+            },
+            Event {
+                at: 41000,
+                kind: "site",
+                b: 7,
+                ..prev
+            },
+        ];
+        let f = measure(prev, ret, &events);
+        assert_eq!(f.chain.blocked, 33000);
+        assert_eq!(f.chain.mip, 1000);
+        assert_eq!(f.chain.downstream.unwrap().tid, 3);
+        let mut p = Frame {
+            hi: 20000,
+            ..Default::default()
+        };
+        p.title.insert("wait", 10000);
+        assert!(diagnosis(&f, Some(&p)).contains("Insufficient"));
+        p.chain.matched = 10000;
+        assert!(diagnosis(&f, Some(&p)).contains("delayed handoff"));
+        assert!(diagnosis(&f, None).contains("No nearby"));
+        events.insert(0, events[0]);
+        assert!(measure(prev, ret, &events).chain.downstream.is_none());
+        events.insert(4, events[4]);
+        assert_eq!(measure(prev, ret, &events).chain.matched, 0);
+    }
+    #[test]
+    fn wake_needs_a_unique_signal_and_successful_wait() {
+        let prev = Event {
+            tid: 1,
+            ..Default::default()
+        };
+        let ret = Event { at: 60000, ..prev };
+        let job = Event {
+            at: 43000,
+            tid: 2,
+            kind: "mip",
+            ..prev
+        };
+        let signal = Event {
+            at: 44000,
+            tid: 2,
+            kind: "semaphore",
+            a: 7,
+            b: 0xabc,
+            ..prev
+        };
+        let wait = Event {
+            at: 45000,
+            kind: "wait",
+            a: 40000,
+            b: 7,
+            ..prev
+        };
+        let site = Event {
+            kind: "site",
+            a: 0xdef,
+            c: u32::MAX as u64,
+            ..wait
+        };
+        let one = measure(prev, ret, &[job, signal, wait, site]);
+        assert_eq!(one.site.unwrap().a, 0xdef);
+        assert_eq!(one.wake.unwrap().b, 0xabc);
+        assert_eq!(one.previous_job.unwrap().kind, "mip");
+        let mut html = Vec::new();
+        detail(&mut html, &one, None).unwrap();
+        let text = String::from_utf8(html).unwrap();
+        assert!(text.contains("0xDEF") && text.contains("0xABC") && text.contains("infinite"));
+        let two = measure(prev, ret, &[signal, signal, wait]);
+        assert!(two.wake.is_none() && two.candidates == 2);
+        for c in [258, 192, u32::MAX as u64] {
+            assert!(
+                measure(prev, ret, &[signal, Event { c, ..wait }])
+                    .wake
+                    .is_none()
+            );
+        }
+        for other in [
+            Event { a: 8, ..signal },
+            Event { tid: 1, ..signal },
+            Event { at: 4000, ..signal },
+        ] {
+            assert!(measure(prev, ret, &[other, wait]).wake.is_none());
+        }
+    }
+    #[test]
+    fn overlap_and_present() {
+        let prev = Event {
+            tid: 1,
+            ..Default::default()
+        };
+        let ret = Event {
+            at: 42000,
+            frame: 3,
+            ..prev
+        };
+        let f = measure(
+            prev,
+            ret,
+            &[
+                Event {
+                    at: 22000,
+                    tid: 2,
+                    kind: "mip",
+                    c: 5000,
+                    ..prev
+                },
+                Event {
+                    at: 31000,
+                    tid: 3,
+                    kind: "set",
+                    a: 7,
+                    ..prev
+                },
+                Event {
+                    at: 32000,
+                    kind: "wait",
+                    a: 12000,
+                    b: 7,
+                    ..prev
+                },
+                Event {
+                    at: 41500,
+                    kind: "dxgi",
+                    a: 30,
+                    ..prev
+                },
+            ],
+        );
+        assert_eq!(f.part("DXGI"), 500);
+        assert_eq!(f.part("pacing"), 30);
+        assert_eq!(f.overlap[0].0, 2000);
+        assert_eq!(f.wake.unwrap().tid, 3);
+        assert_eq!(f.title.values().sum::<u64>(), 42000);
+    }
+    #[test]
+    fn check_footer_and_order() {
+        let data = format!("{HEADER}\n100,2,1,1,returned,0,0,0\n1,1,1,0,returned,0,0,0\n");
+        assert!(collect(data.as_bytes()).is_err());
+        for bad in ["2,1", "1,0"] {
+            assert!(collect(format!("{data}0,0,0,0,complete,{bad},0").as_bytes()).is_err());
+        }
+        let (rows, _, _) = collect(format!("{data}0,0,0,0,complete,2,0,2047").as_bytes()).unwrap();
+        assert_eq!(rows[0].us(), 99);
+    }
+    #[test]
+    fn coverage_is_independent_of_host_and_distinguishes_absence() {
+        assert!(METRICS.windows(2).all(|pair| pair[0] < pair[1]));
+        let mut c = Coverage::default();
+        for key in [
+            "stack", "thread", "miplock", "gpu", "retire", "resolve", "heap", "pso", "request",
+            "host", "future",
+        ] {
+            let e = parse(&format!("1,2,3,4,{key},0,0,0")).unwrap();
+            c.note(e.kind, key);
+        }
+        let mut page = Vec::new();
+        c.write(&mut page).unwrap();
+        let page = String::from_utf8(page).unwrap();
+        assert_eq!(c.counts.len(), 10);
+        assert_eq!(c.measured("gpu", 0, "missing"), "0");
+        assert_eq!(c.measured("relay", 0, "missing"), "missing");
+        assert!(page.contains("future (unclassified)"));
+        assert!(page.contains("<td>gpu</td><td>1</td>"));
+        assert!(page.contains("<td>relay</td><td>No value recorded"));
+        for key in METRICS {
+            assert!(page.contains(&format!("<td>{key}</td>")));
+        }
+    }
+    #[test]
+    fn html_never_accepts_raw_event_names() {
+        assert!(parse("1,2,3,4,<script>,0,0,0").is_err());
+    }
+}
+#[cfg(test)]
+mod link_tests {
+    use super::*;
+    #[test]
+    fn generated_object_links_resolve() {
+        let prev = Event {
+            tid: 1,
+            ..Default::default()
+        };
+        let ret = Event {
+            tid: 1,
+            frame: 42,
+            at: 50000,
+            ..Default::default()
+        };
+        let events = [
+            Event {
+                tid: 2,
+                kind: "bind",
+                at: 18000,
+                a: 400,
+                b: 0,
+                c: 250,
+                ..prev
+            },
+            Event {
+                tid: 2,
+                kind: "eventset",
+                at: 20000,
+                a: 8,
+                b: 0x125,
+                ..prev
+            },
+            Event {
+                kind: "wait",
+                at: 20006,
+                a: 10000,
+                b: 8,
+                ..prev
+            },
+            Event {
+                kind: "site",
+                at: 20006,
+                a: 0x234,
+                b: 8,
+                ..prev
+            },
+            Event {
+                kind: "drain",
+                at: 42000,
+                a: 2000,
+                b: 7,
+                ..prev
+            },
+        ];
+        let mut f = measure(prev, ret, &events);
+        f.audit.trace(f.tid, f.lo, f.hi, 0, &events);
+        let root = recorder_output::reserve(&env::temp_dir(), Path::new("test.csv")).unwrap();
+        let mut ledger = recorder_queue::Ledger::default();
+        ledger.note(Event {
+            kind: "batch",
+            a: 7,
+            b: 1,
+            c: 2,
+            ..ret
+        });
+        render(&root, &[f], Event { c: 16383, ..ret }, None, &ledger, None).unwrap();
+        let pages = [
+            "index.html",
+            "handoff.html",
+            "objects.html",
+            "frame-42.html",
+        ];
+        for path in pages {
+            let page = fs::read_to_string(root.join(path)).unwrap();
+            if path != "objects.html" {
+                assert!(
+                    !page.contains("objects.html#"),
+                    "Evidence must not route to a glossary entry"
+                );
+            }
+            if path == "index.html" {
+                assert!(page.contains("href='report.json'") && page.contains("href='analysis-prompt.md'"));
+                assert!(page.contains("frame-42.html#wait-1'>wait</a>"));
+                assert!(page.contains("No value recorded for this metric"));
+            }
+            for href in page
+                .split("href='")
+                .skip(1)
+                .map(|s| s.split_once('\'').unwrap().0)
+            {
+                let (name, id) = href.split_once('#').unwrap_or((href, ""));
+                let name = if name.is_empty() { path } else { name };
+                if matches!(name, "report.json" | "analysis-prompt.md") {
+                    assert!(id.is_empty());
+                    let body = fs::read_to_string(root.join(name)).unwrap();
+                    assert!(body.contains("larp.recorder.v1"));
+                    continue;
+                }
+                assert!(pages.contains(&name), "{href}");
+                if !id.is_empty() {
+                    let target = fs::read_to_string(root.join(name)).unwrap();
+                    assert!(
+                        target.contains(&format!("id='{id}'"))
+                            || target.contains(&format!("id=\"{id}\"")),
+                        "{href}"
+                    );
+                }
+            }
+        }
+        for path in pages.into_iter().chain(["frames.csv", "spikes.csv", "report.json", "analysis-prompt.md"]) {
+            fs::remove_file(root.join(path)).unwrap();
+        }
+        fs::remove_dir(root).unwrap();
+    }
+}

@@ -1,0 +1,1317 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 8f0d50b8140a79006ab0b797b5bc6ffab5f23922..bbd805f2351e2e218413744eacd89f1adb84e9f3 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -277,6 +277,7 @@ dependencies = [
+  "larp-formats",
+  "larp-gpu",
+  "larp-pipeline",
++ "larp-recorder",
+  "larp-shader",
+  "larp-tracy",
+  "loom",
+@@ -338,6 +339,14 @@ dependencies = [
+  "tracing",
+ ]
+ 
++[[package]]
++name = "larp-recorder"
++version = "0.1.0"
++dependencies = [
++ "tracing",
++ "windows-sys",
++]
++
+ [[package]]
+ name = "larp-shader"
+ version = "0.1.0"
+diff --git a/crates/larp-gpu/Cargo.toml b/crates/larp-gpu/Cargo.toml
+index 0f04c49753cb126772a30935f68e2cafd271d19f..76d37b61a1252283126ac48bfbb761ac762c3e15 100644
+--- a/crates/larp-gpu/Cargo.toml
++++ b/crates/larp-gpu/Cargo.toml
+@@ -8,6 +8,7 @@ license.workspace = true
+ publish.workspace = true
+ 
+ [dependencies]
++larp-recorder = { path = "../larp-recorder" }
+ blake3.workspace = true
+ zlib-rs.workspace = true
+ tracing.workspace = true
+diff --git a/crates/larp-gpu/src/allocators.rs b/crates/larp-gpu/src/allocators.rs
+index c547ddfbbbb8414090a6652617eaba7358eb0c2c..467c0a3f34742160a1a1d0810ebd870622fdad06 100644
+--- a/crates/larp-gpu/src/allocators.rs
++++ b/crates/larp-gpu/src/allocators.rs
+@@ -201,6 +201,7 @@ fn free(pooled: Arc<Pooled>) {
+     let Some(home) = pooled.home.upgrade() else {
+         return;
+     };
++    let _time = crate::handoff::RecycleClock::start(11);
+     // SAFETY: every list recorded from it since its reset gave its lease
+     // back: none is recording, and none the card may still run.
+     if let Err(e) = unsafe { pooled.allocator.Reset() } {
+@@ -408,6 +409,7 @@ fn take(kind: usize, taken: bool, home: Option<&Arc<Home<Arc<Pooled>>>>) -> wind
+ /// thread's allocators: the lease it holds until its recording is done
+ /// with. The list's earlier submission need not have finished.
+ pub(crate) fn open(kind: usize, list: &ID3D12GraphicsCommandList) -> windows::core::Result<Lease> {
++    let _time = crate::handoff::RecycleClock::start(12);
+     // SAFETY: a closed list of ours, onto an allocator of its type no other
+     // list is recording on.
+     open_with(kind, |allocator| unsafe { list.Reset(allocator, None) }).map(|(lease, ())| lease)
+diff --git a/crates/larp-gpu/src/cardzones.rs b/crates/larp-gpu/src/cardzones.rs
+index 94fc91de27f1deaf214748ee7e2e774e243cce10..c42f086926442141debf405f55e0251e3a1e1509 100644
+--- a/crates/larp-gpu/src/cardzones.rs
++++ b/crates/larp-gpu/src/cardzones.rs
+@@ -125,7 +125,7 @@ pub(crate) const AFTER_UPSCALER: &str = "the title's work behind its upscaler di
+ /// stores `"0 "`, which is off).
+ pub(crate) fn times() -> bool {
+     static ON: OnceLock<bool> = OnceLock::new();
+-    *ON.get_or_init(|| larp_core::switch::on("LARP_CARD_TIMES"))
++    *ON.get_or_init(|| crate::handoff::requested("gpu") || larp_core::switch::on("LARP_CARD_TIMES"))
+ }
+ 
+ /// Whether lists take timestamps at all in this run.
+@@ -963,6 +963,9 @@ fn accumulate_phase_spans(
+ 
+ /// Adds a landed list's per-mark and per-phase stretches to `queue` atomically.
+ fn sum(queue: usize, marks: &[Mark], t: &[u64]) {
++    if let (Some(&first), Some(&last)) = (t.first(), t.last()) {
++        crate::handoff::mark("gpu", queue as u64, first, last);
++    }
+     let mut guard = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner());
+     let entry = guard.get_or_insert_with(Default::default);
+     for (k, mark) in marks.iter().enumerate() {
+diff --git a/crates/larp-gpu/src/dlss.rs b/crates/larp-gpu/src/dlss.rs
+index 4700219bf1d4df1ce2ed43e80df843e6a6497855..97da2bbd2e1711065dc3375e08dec2749154128c 100644
+--- a/crates/larp-gpu/src/dlss.rs
++++ b/crates/larp-gpu/src/dlss.rs
+@@ -1641,6 +1641,7 @@ fn make_feature(
+         flags = format_args!("{flags:#x}"),
+         "DLSS: feature made"
+     );
++    crate::handoff::begin();
+     Some(Feature {
+         handle: handle as usize,
+         params: params as usize,
+diff --git a/crates/larp-gpu/src/frame.rs b/crates/larp-gpu/src/frame.rs
+index 9b3407d36255cbe6f59471c082e72eea65ca379f..7a3e483dadc59494f0c10e23f77f7b708d805375 100644
+--- a/crates/larp-gpu/src/frame.rs
++++ b/crates/larp-gpu/src/frame.rs
+@@ -250,6 +250,7 @@ pub(crate) extern "system" fn wait(
+         crate::host::tick();
+         crate::cardmem::pressure_tick(frame);
+         crate::stall::start();
++        crate::handoff::prepare(current, "larp");
+         crate::reflex::submit_begin();
+         if !token.is_null() {
+             // SAFETY: checked non-null; the title passes its token.
+diff --git a/crates/larp-gpu/src/framewaits.rs b/crates/larp-gpu/src/framewaits.rs
+index 66b4bdcf5af7c94eb08e9437a04cb15d9c329f90..57078ecd36191818f364c163801759aa593f59b2 100644
+--- a/crates/larp-gpu/src/framewaits.rs
++++ b/crates/larp-gpu/src/framewaits.rs
+@@ -119,10 +119,17 @@ thread_local! {
+ /// A call being timed ([`call`]).
+ pub(crate) struct Timed(Option<(Call, Instant)>);
+ 
++// Isolated handoff capture. Keep individual calls distinct: waits on
++// different threads can overlap and must not be summed as frame time.
++pub(crate) fn handoff() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| larp_core::switch::on("LARP_LOG_HANDOFF"))
++}
++
+ /// The title made the call `what` on this thread: timed until what this
+ /// returns is dropped.
+ pub(crate) fn call(what: Call) -> Timed {
+-    if !crate::cardzones::times() || INSIDE.replace(true) {
++    if !(crate::cardzones::times() || handoff() || crate::handoff::recording("call")) || INSIDE.replace(true) {
+         return Timed(None);
+     }
+     match what {
+@@ -138,6 +145,15 @@ impl Drop for Timed {
+         let Some((what, since)) = self.0 else { return };
+         INSIDE.set(false);
+         let us = since.elapsed().as_micros() as u64;
++        crate::handoff::mark("call", us, what as u64, 0);
++        if handoff() && us >= 4_000 {
++            tracing::info!(target: "larp_gpu::host::meter", frame = crate::frame::current(),
++                thread = ?std::thread::current().id(), kind = NAMES[what as usize], us,
++                "handoff call");
++        }
++        if !crate::cardzones::times() {
++            return;
++        }
+         let sum = &IN[what as usize];
+         sum[0].fetch_add(1, Relaxed);
+         sum[1].fetch_add(us, Relaxed);
+@@ -171,6 +187,7 @@ const PENDING_MOST: usize = 4096;
+ 
+ /// The title called a queue's `Signal` of `fence` to `value`.
+ pub(crate) fn signalled(fence: usize, value: u64) {
++    crate::handoff::mark("signal", fence as u64, value, 0);
+     if !crate::cardzones::times() {
+         return;
+     }
+@@ -184,6 +201,7 @@ pub(crate) fn signalled(fence: usize, value: u64) {
+ /// `fence` has taken `value`: the title's signals of it up to there have
+ /// what they asked for.
+ pub(crate) fn reached(fence: usize, value: u64) {
++    crate::handoff::mark("reach", fence as u64, value, 0);
+     if !crate::cardzones::times() {
+         return;
+     }
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 484265234421f8827f70a799ce66380e04b768c8..0a1718fae21a0b1b1ec93bf81a2ef4a1955e231d 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -9460,6 +9460,7 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
+     working(was_working);
+     let us = waiting.elapsed().as_micros() as u64;
+     LATE_STATS[12].fetch_add(us, Ordering::Relaxed);
++    crate::handoff::mark("relay", us, why as u64, 0);
+     LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
+     SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
+ }
+@@ -10105,6 +10106,7 @@ impl Host {
+     /// A new list, open for recording on one of this thread's allocators.
+     #[track_caller]
+     pub(crate) fn new_list(&self) -> windows::core::Result<HostList> {
++        let _time = crate::handoff::RecycleClock::start(13);
+         self.counted_list(true)
+     }
+ 
+@@ -13559,7 +13561,9 @@ impl Host {
+         crate::submitzones::to(crate::submitzones::Place::Sweep);
+         self.sweep(late);
+         crate::submitzones::to(crate::submitzones::Place::Lock);
++        let acquiring = crate::handoff::span("submitlock", 0, 0);
+         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
++        drop(acquiring);
+         let sent = self.submit_locked(&mut submitted, runs, late, own, queue, after)?;
+         Some((submitted, sent))
+     }
+@@ -14678,6 +14682,7 @@ impl HostList {
+     /// with nothing recorded since: it is opened, and holds nothing of what
+     /// it held before.
+     pub(crate) fn open(&self) {
++        let _time = crate::handoff::RecycleClock::start(14);
+         if let Err(e) = self.open_side(LEASE_LIST, &self.list) {
+             fail(format_args!("a host command list did not reset ({e})"));
+         }
+@@ -21407,6 +21412,7 @@ impl Host {
+         frame: u64,
+     ) -> Option<bool> {
+         let _zone = larp_tracy::zone!("present: copy and Present");
++        crate::handoff::mark("host", 0, 0, 0);
+         let texture = &shown.texture;
+         // SAFETY: a live resource.
+         let desc = unsafe { texture.GetDesc() };
+@@ -21674,7 +21680,9 @@ impl Host {
+                 if streamline {
+                     crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
+                 }
++                crate::handoff::mark("dxgi", called.elapsed().as_micros() as u64, 0, 0);
+                 presented(self.present_swap_chain(&p.swap_chain));
++                crate::handoff::mark("returned", 0, 0, 0);
+                 if streamline {
+                     crate::slfg::after_present();
+                 }
+diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
+index fe47588cea4c1c0982b190adb88f1b0376612f06..f51205a3163010194f62bc81eb620178c321f215 100644
+--- a/crates/larp-gpu/src/lib.rs
++++ b/crates/larp-gpu/src/lib.rs
+@@ -37,6 +37,7 @@ macro_rules! eprintln {
+ 
+ mod submitzones;
+ pub mod framewaits;
++pub use larp_recorder as handoff;
+ #[cfg(feature = "aftermath")]
+ mod aftermath;
+ #[cfg(all(windows, target_arch = "x86_64"))]
+diff --git a/crates/larp-gpu/src/mips.rs b/crates/larp-gpu/src/mips.rs
+index dfa0e65e18ca4633c42dca98fa259fef2917028a..96da737c25b5222a6afaa056ed7a90324cdae1e9 100644
+--- a/crates/larp-gpu/src/mips.rs
++++ b/crates/larp-gpu/src/mips.rs
+@@ -444,7 +444,11 @@ unsafe impl Sync for Memory {}
+ impl Memory {
+     /// `len` zeroed bytes.
+     fn zeroed(len: usize) -> Arc<Memory> {
++        let start = crate::handoff::recording("mip").then(std::time::Instant::now);
+         let at = Box::into_raw(vec![0u8; len].into_boxed_slice()).cast::<u8>();
++        if let Some(start) = start {
++            crate::handoff::mark("mip", len as u64, 0, start.elapsed().as_micros() as u64);
++        }
+         Arc::new(Memory { at, len })
+     }
+ 
+diff --git a/crates/larp-gpu/src/pipeline/blobs.rs b/crates/larp-gpu/src/pipeline/blobs.rs
+index 35214e57caa3946a9329309696f9b6550cd13478..07894162ac3f75c7e9fb9272277910e40b43a87c 100644
+--- a/crates/larp-gpu/src/pipeline/blobs.rs
++++ b/crates/larp-gpu/src/pipeline/blobs.rs
+@@ -746,7 +746,16 @@ pub(crate) fn pipeline(
+     kind: &str,
+     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
+ ) -> windows::core::Result<ID3D12PipelineState> {
+-    pipeline_in(store(), name, kind, create, cached_blob)
++    if !crate::handoff::recording("pso") {
++        return pipeline_in(store(), name, kind, create, cached_blob);
++    }
++    // Stable FNV-1a of the cache key. Never export the blob.
++    let key = name.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100000001b3));
++    let _total = crate::handoff::span("pso", key, u64::from(kind == "compute"));
++    pipeline_in(store(), name, kind, |bytes| {
++        let _driver = crate::handoff::span(if bytes.is_some() { "blob" } else { "compile" }, key, bytes.map_or(0, |b| b.len() as u64));
++        create(bytes)
++    }, cached_blob)
+ }
+ 
+ fn pipeline_in<T>(
+diff --git a/crates/larp-gpu/src/queue.rs b/crates/larp-gpu/src/queue.rs
+index 64f6e6d6269747c10d532f4fac20093817d298f2..83771789fa1039aabbc2fc917e7002e26311706b 100644
+--- a/crates/larp-gpu/src/queue.rs
++++ b/crates/larp-gpu/src/queue.rs
+@@ -790,6 +790,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
+         return;
+     }
+     let _timed = crate::framewaits::call(crate::framewaits::Call::Execute);
++    crate::handoff::mark("execute", u64::from(count), 0, 0);
+     if let Some(host) = crate::host::host() {
+         // SAFETY: the title passes `count` lists.
+         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+@@ -1202,6 +1203,7 @@ extern "system" fn present(
+     _parameters: *const u8,
+ ) -> HRESULT {
+     larp_tracy::title_thread_name("title: presents");
++    crate::handoff::mark("present", 0, 0, 0);
+     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
+     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
+     #[cfg(feature = "diagnostics")]
+diff --git a/crates/larp-gpu/src/reflex.rs b/crates/larp-gpu/src/reflex.rs
+index d7332488dd84b7a9e8a65fbfb55fcd75b66a4218..cc51cb8ba6f8e1dcee815d7fcd9fffd3cfeb1dba 100644
+--- a/crates/larp-gpu/src/reflex.rs
++++ b/crates/larp-gpu/src/reflex.rs
+@@ -399,7 +399,9 @@ pub fn tick_begin() {
+         if refused {
+             REFUSED.fetch_add(1, Relaxed);
+         }
+-        slept(before.elapsed().as_micros() as u64);
++        let us = before.elapsed().as_micros() as u64;
++        crate::handoff::mark("reflex", us, frame as u64, u64::from(!refused));
++        slept(us);
+     }
+     TICK.store(frame, Relaxed);
+     mark(api, frame, Kind::SimulationStart);
+diff --git a/crates/larp-recorder/Cargo.toml b/crates/larp-recorder/Cargo.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..6521b0ebb67b0ec4831c8f35920baa2113a1678f
+--- /dev/null
++++ b/crates/larp-recorder/Cargo.toml
+@@ -0,0 +1,17 @@
++[package]
++name = "larp-recorder"
++version = "0.1.0"
++edition = "2024"
++rust-version = "1.88"
++license = "GPL-3.0-or-later"
++publish = false
++description = "Standalone flight recorder for private Windows x64 builds"
++
++[dependencies]
++tracing = "0.1.44"
++windows-sys = { version = "0.61.2", features = [
++    "Win32_Foundation",
++    "Win32_System_SystemInformation",
++    "Win32_System_Threading",
++    "Win32_System_WindowsProgramming",
++] }
+diff --git a/crates/larp-recorder/src/capture_dir.rs b/crates/larp-recorder/src/capture_dir.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d752c18a8b12427098368ba8aa3dbed15742d342
+--- /dev/null
++++ b/crates/larp-recorder/src/capture_dir.rs
+@@ -0,0 +1,77 @@
++//! Reserve a private output directory before starting either producer.
++//! Atomic creation also covers concurrent launches and a clock moving backwards.
++use std::io::{self, ErrorKind};
++use std::path::{Path, PathBuf};
++use std::time::{SystemTime, UNIX_EPOCH};
++
++pub(crate) fn allocate(template: &Path) -> io::Result<PathBuf> {
++    let millis = SystemTime::now()
++        .duration_since(UNIX_EPOCH)
++        .unwrap_or_default()
++        .as_millis();
++    reserve(template, millis, std::process::id())
++}
++
++fn reserve(template: &Path, millis: u128, pid: u32) -> io::Result<PathBuf> {
++    let name = template
++        .file_name()
++        .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "expected a CSV filename"))?;
++    if !template
++        .extension()
++        .is_some_and(|ext| ext.eq_ignore_ascii_case(std::ffi::OsStr::new("csv")))
++    {
++        return Err(io::Error::new(
++            ErrorKind::InvalidInput,
++            "capture template must end in .csv",
++        ));
++    }
++    let parent = std::path::absolute(template)?
++        .parent()
++        .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "missing capture parent"))?
++        .to_path_buf();
++    std::fs::create_dir_all(&parent)?;
++    for attempt in 0..1024 {
++        let dir = parent.join(format!("run-{millis}-{pid}-{attempt:03}"));
++        match std::fs::create_dir(&dir) {
++            Ok(()) => return Ok(dir.join(name)),
++            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
++            Err(e) => return Err(e),
++        }
++    }
++    Err(io::Error::new(
++        ErrorKind::AlreadyExists,
++        "capture directory collision limit reached",
++    ))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn fresh_nested_paths_and_same_clock_collision() {
++        let root = std::env::temp_dir().join(format!(
++            "recorder-test-{}-{}",
++            std::process::id(),
++            SystemTime::now()
++                .duration_since(UNIX_EPOCH)
++                .unwrap()
++                .as_nanos()
++        ));
++        let template = root.join("nested/handoff.csv");
++        let first = reserve(&template, 123, 456).unwrap();
++        std::fs::write(&first, b"original").unwrap();
++        let second = reserve(&template, 123, 456).unwrap();
++        assert_ne!(first.parent(), second.parent());
++        assert!(second.parent().unwrap().is_dir());
++        assert!(!second.exists());
++        assert_eq!(std::fs::read(&first).unwrap(), b"original");
++        assert!(reserve(&root.join("cpu-clock.txt"), 123, 456).is_err());
++        std::fs::remove_file(&first).unwrap();
++        for file in [first, second] {
++            std::fs::remove_dir(file.parent().unwrap()).unwrap();
++        }
++        std::fs::remove_dir(root.join("nested")).unwrap();
++        std::fs::remove_dir(root).unwrap();
++    }
++}
+diff --git a/crates/larp-recorder/src/handoff.rs b/crates/larp-recorder/src/handoff.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..4fd7701ccf1f930525655029e41ad3ae6ee33db3
+--- /dev/null
++++ b/crates/larp-recorder/src/handoff.rs
+@@ -0,0 +1,878 @@
++//! One-shot flight recorder. Producers never wait for free space or do file I/O.
++//! Timestamps, not arrival order, establish the cross-thread timeline.
++use std::io::{BufWriter, Write};
++use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
++use std::sync::{
++    Mutex, OnceLock,
++    mpsc::{Receiver, SyncSender, sync_channel},
++};
++use std::time::{Duration, Instant};
++const GROUPS: [&str; 21] = [
++    "cpu",
++    "scheduler",
++    "locks",
++    "submission",
++    "gpu",
++    "recording",
++    "memory",
++    "descriptors",
++    "shaders",
++    "storage",
++    "presentation",
++    "wakes",
++    "pipelinebind",
++    "listlinks",
++    "bindphases",
++    "dispatchsample",
++    "quiet",
++    "psouse",
++    "rtbuild",
++    "recycle",
++    "rtprep",
++];
++const ALL: usize = (1 << GROUPS.len()) - 1;
++fn parse(s: &str) -> Result<usize, &str> {
++    if s.trim().is_empty() || s.trim().eq_ignore_ascii_case("all") {
++        return Ok(ALL);
++    }
++    if s.trim().eq_ignore_ascii_case("none") {
++        return Ok(0);
++    }
++    let mut mask = 0;
++    for name in s.split(',').map(str::trim) {
++        let i = GROUPS
++            .iter()
++            .position(|x| x.eq_ignore_ascii_case(name))
++            .ok_or(name)?;
++        mask |= 1 << i;
++    }
++    Ok(mask)
++}
++
++fn mask() -> usize {
++    static MASK: OnceLock<usize> = OnceLock::new();
++    *MASK.get_or_init(|| {
++        if !std::env::var_os("LARP_HANDOFF_CAPTURE").is_some_and(|p| !p.is_empty()) {
++            return 0;
++        }
++        let raw = std::env::var("LARP_RECORDER_FEATURES").unwrap_or_default();
++        let bits = parse(&raw).unwrap_or_else(|bad| {
++            tracing::warn!(bad, "invalid LARP_RECORDER_FEATURES, recorder disabled");
++            0
++        });
++        let groups = GROUPS
++            .iter()
++            .enumerate()
++            .filter_map(|(i, s)| (bits & (1 << i) != 0).then_some(*s))
++            .collect::<Vec<_>>();
++        tracing::info!(?groups, bits, "handoff recorder selection");
++        bits
++    })
++}
++
++fn selected(kind: &str, bits: usize) -> bool {
++    let group = match kind {
++        "sample" | "stack" => 0,
++        "quiet" | "quietstack" => return bits & 1 != 0 && bits & (1 << 16) != 0,
++        "ask" | "set" | "wait" => return bits & ((1 << 1) | (1 << 11)) != 0,
++        "sleep" | "thread" => 1,
++        "site" | "eventset" | "semaphore" | "mutex" => 11,
++        "miplock" | "submitlock" | "heaplock" | "mipsowner" => 2,
++        "queued" | "drain" | "finished" | "batch" | "phase" | "execute" => return bits & ((1 << 3) | (1 << 13)) != 0,
++        "recycle" => 19,
++        "rtprep" | "rtinputs" | "rtsize" | "rtrefresh" | "rtfinish" => 20,
++        "psouse" => 17,
++        "rtbatch" | "rtcalls" | "rtpeak" => 18,
++        "bindprobe" | "dispatchprobe" => 15,
++        "ticketlist" => 13,
++        "signal" | "reach" | "relay" | "gpu" => 4,
++        "reset" | "closed" | "commands" => 5,
++        "bind" => return bits & ((1 << 5) | (1 << 12) | (1 << 14)) != 0,
++        "bindpeak" => return bits & (1 << 14) != 0,
++        "mip" | "ready" | "retire" | "pressure" => 6,
++        "pick" | "resolve" | "mirrorpeak" | "heap" | "publish" => 7,
++        "pso" | "blob" | "compile" => 8,
++        "request" | "read" | "unpack" | "storage" | "landing" => 9,
++        "host" | "dxgi" | "reflex" | "call" | "cap" => 10,
++        // Clock anchors are shared by all reports.
++        "returned" | "present" => return bits != 0,
++        _ => return false,
++    };
++    bits & (1 << group) != 0
++}
++
++pub fn requested(kind: &str) -> bool {
++    selected(kind, mask())
++}
++pub fn recording(kind: &str) -> bool {
++    active() && requested(kind)
++}
++
++// Numeric values are the offline report schema. Measure contiguous sections,
++// including early returns, without writing per-stage events on the hot path.
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++#[repr(u64)]
++pub enum BindPhase {
++    Setup = 0,
++    Heaps = 1,
++    Signature = 2,
++    Pipeline = 3,
++    Retention = 4,
++    Stage = 5,
++    Tables = 6,
++    Memory = 7,
++    Constants = 8,
++    Views = 9,
++    Uavs = 10,
++}
++// Sample ordinary compute binds below the slow-event threshold. Separate
++// counters avoid pairing a failed bind with a later dispatch. No global RMW.
++thread_local! {
++    static BIND_STEP: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
++    static ISSUE_STEP: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
++}
++fn due(step: &std::cell::Cell<u8>) -> bool {
++    let pick = step.get() == 0;
++    step.set(if pick { 60 } else { step.get() - 1 });
++    pick
++}
++
++#[inline]
++pub fn issue_sample() -> Option<Instant> {
++    (requested("dispatchprobe") && ISSUE_STEP.with(due) && active()).then(Instant::now)
++}
++
++struct Breakdown {
++    sampled: bool,
++    since: Instant,
++    phase: BindPhase,
++    peak: (BindPhase, Duration),
++    pipeline: u64,
++}
++impl Breakdown {
++    fn finish(&mut self, now: Instant) {
++        let elapsed = now.duration_since(self.since);
++        if elapsed > self.peak.1 {
++            self.peak = (self.phase, elapsed);
++        }
++        self.since = now;
++    }
++}
++// Per host wrapper, not per address. Count before the delayed window too.
++// Low 48 bits: starts. High 16: calls not yet returned. Neither counter
++// can wrap in a capture (even 1 billion starts/s for 600 s fits).
++#[derive(Default)]
++pub struct PipelineUses(std::sync::atomic::AtomicU64);
++
++const BUSY: u64 = 1 << 48;
++
++impl PipelineUses {
++    #[inline]
++    fn track(&self, set: impl FnOnce()) -> u64 {
++        // No data is published through this count. The modification order
++        // of this one atomic gives the ordinal and overlap in one snapshot.
++        let prior = self.0.fetch_add(BUSY + 1, Relaxed);
++        set();
++        self.0.fetch_sub(BUSY, Relaxed);
++        prior
++    }
++}
++
++pub struct Bind(Option<Instant>, bool, u64, Option<Breakdown>);
++pub fn slow_bind(compute: bool, pipeline: u64) -> Bind {
++    let sampled = compute && requested("bindprobe") && BIND_STEP.with(due);
++    let start = ((sampled || requested("bind") || requested("psouse")) && active()).then(Instant::now);
++    let bits = if start.is_some() { mask() } else { 0 };
++    let detail = sampled || bits & ((1 << 12) | (1 << 14) | (1 << 17)) != 0;
++    let parts = start.filter(|_| sampled || bits & (1 << 14) != 0).map(|since| Breakdown {
++        sampled,
++        since,
++        phase: BindPhase::Setup,
++        peak: (BindPhase::Setup, Duration::ZERO),
++        pipeline,
++    });
++    Bind(start, compute, u64::from(detail), parts)
++}
++impl Bind {
++    #[inline]
++    pub fn phase(&mut self, next: BindPhase) {
++        if let Some(parts) = &mut self.3 {
++            parts.finish(Instant::now());
++            parts.phase = next;
++        }
++    }
++    #[inline]
++    pub fn observe_pipeline(&mut self, uses: &PipelineUses, id: u64, set: impl FnOnce()) {
++        if !requested("psouse") {
++            return self.pipeline(set);
++        }
++        let prior = uses.track(|| self.pipeline(set));
++        if self.2 >= 102 {
++            mark_at(Instant::now(), "psouse", self.2 - 2, prior, id);
++        }
++    }
++
++    #[inline]
++    fn pipeline(&mut self, set: impl FnOnce()) {
++        if self.2 == 0 {
++            return set();
++        }
++        self.phase(BindPhase::Pipeline);
++        let start = Instant::now();
++        set();
++        // 0 = unknown, 1 = unchanged, 2 + wall microseconds = one SetPipelineState.
++        self.2 = 2 + start.elapsed().as_micros() as u64;
++        self.phase(BindPhase::Retention);
++    }
++}
++impl Drop for Bind {
++    fn drop(&mut self) {
++        if let Some(start) = self.0 {
++            let now = Instant::now();
++            let us = now.duration_since(start).as_micros() as u64;
++            if let Some(parts) = &mut self.3 {
++                parts.finish(now);
++                if parts.sampled {
++                    let (phase, peak) = parts.peak;
++                    // Nanoseconds in the low 56 bits, phase ID in the high byte.
++                    let packed = ((phase as u64) << 56) | (peak.as_nanos().min((1 << 56) - 1) as u64);
++                    mark_at(now, "bindprobe", now.duration_since(start).as_nanos() as u64, packed, parts.pipeline);
++                }
++            }
++            if us >= 100 {
++                mark_at(now, "bind", us, self.1 as u64, self.2);
++                if let Some(parts) = &mut self.3 {
++                    let (phase, duration) = parts.peak;
++                    mark_at(now, "bindpeak", phase as u64, duration.as_micros() as u64, parts.pipeline);
++                }
++            }
++        }
++    }
++}
++
++pub struct Span(Option<(Instant, &'static str, u64, u64)>);
++pub fn span(kind: &'static str, b: u64, c: u64) -> Span {
++    Span(recording(kind).then(|| (Instant::now(), kind, b, c)))
++}
++impl Drop for Span {
++    fn drop(&mut self) {
++        if let Some((start, kind, b, c)) = self.0 {
++            mark(kind, start.elapsed().as_micros() as u64, b, c)
++        }
++    }
++}
++
++const WINDOW: Duration = Duration::from_secs(15);
++static LENGTH: OnceLock<Duration> = OnceLock::new();
++pub fn window() -> Duration {
++    *LENGTH.get().unwrap_or(&WINDOW)
++}
++
++struct Event {
++    at: u64,
++    frame: u64,
++    cycles: u64,
++    tid: u32,
++    kind: &'static str,
++    a: u64,
++    b: u64,
++    c: u64,
++}
++
++// One bank per process. Keep hot producers on separate cache lines. The
++// exporter owns the buffers even after short-lived producer threads exit.
++const LANES: usize = 128;
++const BLOCK: usize = 1024;
++#[repr(align(64))]
++struct Lane(Mutex<Vec<Event>>);
++
++struct Bank {
++    lanes: Vec<Lane>,
++    next_lane: AtomicUsize,
++    sender: SyncSender<Event>,
++    lost: AtomicUsize,
++}
++impl Bank {
++    fn new(n: usize) -> (Self, Receiver<Event>) {
++        // Reserve at least half the queue for bursts and overflow threads.
++        let count = LANES.min(n / (2 * BLOCK));
++        let (sender, rx) = sync_channel(n - count * BLOCK);
++        (
++            Self {
++                lanes: (0..count)
++                    .map(|_| Lane(Mutex::new(Vec::with_capacity(BLOCK))))
++                    .collect(),
++                next_lane: AtomicUsize::new(0),
++                sender,
++                lost: AtomicUsize::new(0),
++            },
++            rx,
++        )
++    }
++    fn put(&self, event: Event) {
++        thread_local! {
++            static INDEX: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
++        }
++        let index = INDEX.get().unwrap_or_else(|| {
++            let i = self.next_lane.fetch_add(1, Relaxed);
++            INDEX.set(Some(i));
++            i
++        });
++        if let Some(lane) = self.lanes.get(index)
++            && let Ok(mut buffer) = lane.0.try_lock()
++            && buffer.len() < BLOCK
++        {
++            buffer.push(event);
++            return;
++        }
++        // Never wait for an exporter, including one descheduled mid-swap.
++        if self.sender.try_send(event).is_err() {
++            self.lost.fetch_add(1, Relaxed);
++        }
++    }
++    fn save(&self, rx: Receiver<Event>, out: &mut impl Write, end: Instant) -> std::io::Result<()> {
++        self.save_until(rx, out, || Instant::now() >= end)
++    }
++    fn save_until(
++        &self,
++        rx: Receiver<Event>,
++        out: &mut impl Write,
++        finished: impl Fn() -> bool,
++    ) -> std::io::Result<()> {
++        writeln!(out, "us,frame,tid,cycles,kind,a,b,c")?;
++        let mut count = 0u64;
++        let mut next = Instant::now();
++        let mut scratch = Vec::with_capacity(BLOCK);
++        loop {
++            let last = finished();
++            if Instant::now() >= next && recording("pressure") {
++                use windows_sys::Win32::System::SystemInformation::{
++                    GlobalMemoryStatusEx, MEMORYSTATUSEX,
++                };
++                // SAFETY: plain integer fields, with the required size initialized.
++                let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
++                m.dwLength = std::mem::size_of_val(&m) as u32;
++                if unsafe { GlobalMemoryStatusEx(&mut m) } != 0 {
++                    mark(
++                        "pressure",
++                        m.ullAvailPhys,
++                        m.ullAvailPageFile,
++                        m.dwMemoryLoad as u64,
++                    )
++                }
++                next = Instant::now() + Duration::from_millis(250);
++            }
++            let mut write_event = |e: Event| -> std::io::Result<()> {
++                writeln!(
++                    out,
++                    "{},{},{},{},{},{},{},{}",
++                    e.at, e.frame, e.tid, e.cycles, e.kind, e.a, e.b, e.c
++                )?;
++                count += 1;
++                Ok(())
++            };
++            for lane in &self.lanes {
++                {
++                    let mut buffer = if last {
++                        lane.0.lock().unwrap_or_else(|e| e.into_inner())
++                    } else if let Ok(buffer) = lane.0.try_lock() {
++                        buffer
++                    } else {
++                        continue;
++                    };
++                    if buffer.is_empty() {
++                        continue;
++                    }
++                    std::mem::swap(&mut *buffer, &mut scratch);
++                }
++                // Only the writer touches scratch during formatting and I/O.
++                for event in scratch.drain(..) {
++                    write_event(event)?;
++                }
++            }
++            for event in rx.try_iter().take(if last { usize::MAX } else { 32768 }) {
++                write_event(event)?;
++            }
++            if last {
++                break;
++            }
++            std::thread::sleep(Duration::from_millis(10));
++        }
++        writeln!(
++            out,
++            "0,0,0,0,complete,{count},{},{}",
++            self.lost.load(Relaxed),
++            mask()
++        )?;
++        out.flush()
++    }
++}
++#[path = "capture_dir.rs"]
++mod capture_dir;
++static OUTPUT: OnceLock<std::path::PathBuf> = OnceLock::new();
++
++pub fn profile() -> Option<std::path::PathBuf> {
++    OUTPUT.get().map(|dir| dir.join("cpu-clock.txt"))
++}
++
++static BANK: OnceLock<Bank> = OnceLock::new();
++static START: OnceLock<Instant> = OnceLock::new();
++static DELAY: OnceLock<Duration> = OnceLock::new();
++
++pub(crate) fn prepare() {
++    static READY: OnceLock<()> = OnceLock::new();
++    READY.get_or_init(|| {
++        let Some(path) = std::env::var_os("LARP_HANDOFF_CAPTURE") else {
++            return;
++        };
++        if path.is_empty() || mask() == 0 {
++            return;
++        }
++        let path = match capture_dir::allocate(std::path::Path::new(&path)) {
++            Ok(path) => path,
++            Err(error) => {
++                tracing::error!(%error, "cannot reserve recorder capture folder");
++                return;
++            }
++        };
++        let Some(dir) = path.parent() else { return };
++        OUTPUT.get_or_init(|| dir.to_path_buf());
++        tracing::info!("Recorder capture folder: {}", dir.display());
++        DELAY.get_or_init(|| {
++            let ms = std::env::var("LARP_HANDOFF_DELAY_MS")
++                .ok()
++                .and_then(|s| s.trim().parse::<u64>().ok())
++                .unwrap_or(0);
++            Duration::from_millis(ms.min(3_600_000))
++        });
++
++        let seconds = std::env::var("LARP_HANDOFF_SECONDS")
++            .ok()
++            .and_then(|s| s.trim().parse::<u64>().ok())
++            .unwrap_or(15)
++            .clamp(1, 600);
++        LENGTH.get_or_init(|| Duration::from_secs(seconds));
++        let (bank, rx) = Bank::new(262144);
++        // Publish before returning to the host. An immediate begin must not race
++        // the export thread's first time slice.
++        let bank = BANK.get_or_init(|| bank);
++        let task = std::thread::Builder::new()
++            .name("handoff-export".into())
++            .spawn(move || {
++                let start = loop {
++                    if let Some(start) = START.get() {
++                        break *start;
++                    }
++                    std::thread::sleep(Duration::from_millis(100));
++                };
++
++                let saved = std::fs::File::create_new(path).and_then(|f| {
++                    bank.save(
++                        rx,
++                        &mut BufWriter::with_capacity(1 << 20, f),
++                        start + window() + Duration::from_millis(500),
++                    )
++                });
++                if let Err(error) = saved {
++                    tracing::error!(%error,"handoff trace export failed");
++                }
++            });
++        if let Err(error) = task {
++            tracing::error!(%error,"handoff recorder could not start");
++        }
++    });
++}
++
++pub fn begin() {
++    if BANK.get().is_some() {
++        START.get_or_init(|| Instant::now() + DELAY.get().copied().unwrap_or_default());
++    }
++}
++
++fn in_window(start: Instant, now: Instant) -> Option<Duration> {
++    now.checked_duration_since(start)
++        .filter(|&age| age < window())
++}
++
++pub fn active() -> bool {
++    START
++        .get()
++        .is_some_and(|&start| in_window(start, Instant::now()).is_some())
++}
++
++pub fn mark(kind: &'static str, a: u64, b: u64, c: u64) {
++    let Some(start) = START.get() else { return };
++    if !requested(kind) {
++        return;
++    }
++    record_at(*start, Instant::now(), kind, a, b, c);
++}
++
++/// A slow list lifecycle operation, measured only inside the requested window.
++/// Declare before the lock guard so the report is emitted after unlocking.
++/// The two elapsed portions include time descheduled. Nested spans overlap.
++pub struct RecycleClock {
++    op: u64,
++    start: Option<Instant>,
++    acquired: Option<Instant>,
++}
++
++impl RecycleClock {
++    pub fn start(op: u64) -> Self {
++        Self { op, start: (requested("recycle") && active()).then(Instant::now), acquired: None }
++    }
++
++    pub fn acquired(&mut self) {
++        self.acquired = self.start.map(|_| Instant::now());
++    }
++
++    fn parts(&self, end: Instant) -> Option<(u64, u64)> {
++        let start = self.start?;
++        let total = end.duration_since(start).as_nanos() as u64;
++        let wait = self.acquired.map_or(0, |at| at.duration_since(start).as_nanos() as u64);
++        (total >= 100_000).then_some((total, wait))
++    }
++}
++
++impl Drop for RecycleClock {
++    fn drop(&mut self) {
++        if self.start.is_some() {
++            let end = Instant::now();
++            if let Some((total, wait)) = self.parts(end) {
++                mark_at(end, "recycle", total, wait, self.op);
++            }
++        }
++    }
++}
++
++/// Timestamp a successful signal at entry, since its waiter can return
++/// before the signaling thread next runs. Cycles are sampled at emission.
++pub fn mark_at(at: Instant, kind: &'static str, a: u64, b: u64, c: u64) {
++    if let Some(&start) = START.get()
++        && requested(kind)
++    {
++        record_at(start, at, kind, a, b, c);
++    }
++}
++
++fn record_at(start: Instant, at: Instant, kind: &'static str, a: u64, b: u64, c: u64) {
++    let Some(elapsed) = in_window(start, at) else {
++        return;
++    };
++    let Some(bank) = BANK.get() else { return };
++    use windows_sys::Win32::System::{
++        Threading::{GetCurrentThread, GetCurrentThreadId},
++        WindowsProgramming::QueryThreadCycleTime,
++    };
++    let mut cycles = 0;
++    // SAFETY: the current thread's pseudo-handle stays valid throughout.
++    // The cycle count is a work indicator, never a duration in ms.
++    let tid = unsafe {
++        QueryThreadCycleTime(GetCurrentThread(), &mut cycles);
++        GetCurrentThreadId()
++    };
++
++    bank.put(Event {
++        at: elapsed.as_micros() as u64,
++        frame: crate::current_frame(),
++        cycles,
++        tid,
++        kind,
++        a,
++        b,
++        c,
++    });
++}
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn delayed_window_includes_start_and_excludes_end() {
++        let now = Instant::now();
++        let start = now + Duration::from_millis(113_000);
++        assert_eq!(in_window(start, now), None);
++        assert_eq!(in_window(start, start), Some(Duration::ZERO));
++        assert!(in_window(start, start + WINDOW - Duration::from_micros(1)).is_some());
++        assert_eq!(in_window(start, start + WINDOW), None);
++    }
++    #[test]
++
++    fn pipeline_breakdown_is_opt_in_and_forwards_once() {
++        let bits = parse("pipelinebind").unwrap();
++        assert_eq!(bits, 1 << 12);
++        assert!(selected("bind", bits));
++        assert!(!selected("closed", bits));
++        assert!(selected("bind", parse("recording").unwrap()));
++        assert!(!selected("bind", 0));
++        let mut calls = 0;
++        for detail in [0, 1] {
++            let mut guard = Bind(None, false, detail, None);
++            guard.pipeline(|| calls += 1);
++            assert_eq!(guard.2 >= 2, detail != 0);
++        }
++        assert_eq!(calls, 2);
++    }
++    #[test]
++    fn recycle_selection_threshold_and_nested_wait() {
++        assert!(selected("recycle", parse("all").unwrap()));
++        assert!(selected("recycle", parse("recycle").unwrap()));
++        assert!(!selected("recycle", parse("recording,locks").unwrap()));
++        let t = Instant::now();
++        let mut clock = RecycleClock { op: 1, start: Some(t), acquired: Some(t + Duration::from_micros(70)) };
++        assert_eq!(clock.parts(t + Duration::from_nanos(99_999)), None);
++        assert_eq!(clock.parts(t + Duration::from_micros(100)), Some((100_000, 70_000)));
++        clock.start = None;
++        assert_eq!(clock.parts(t + Duration::from_millis(1)), None);
++    }
++    #[test]
++    fn pipeline_use_tracks_before_window_and_separates_wrappers() {
++        assert!(selected("psouse", parse("all").unwrap()));
++        for kind in ["rtbatch", "rtcalls", "rtpeak"] {
++            assert!(selected(kind, parse("all").unwrap()));
++            assert!(selected(kind, parse("rtbuild").unwrap()));
++            assert!(!selected(kind, parse("gpu,recording").unwrap()));
++        }
++        assert!(selected("psouse", parse("psouse").unwrap()));
++        assert!(!selected("psouse", parse("bindphases,pipelinebind").unwrap()));
++        let a = PipelineUses::default();
++        let b = PipelineUses::default();
++        assert_eq!(a.track(|| assert_eq!(a.track(|| {}), BUSY + 1)), 0);
++        assert_eq!(a.track(|| {}), 2);
++        assert_eq!(b.track(|| {}), 0);
++    }
++
++    #[test]
++    fn bind_phases_report_the_longest_contiguous_section() {
++        let bits = parse("bindphases").unwrap();
++        assert!(selected("bind", bits) && selected("bindpeak", bits));
++        assert!(!selected("bindpeak", parse("recording,pipelinebind").unwrap()));
++        let since = Instant::now();
++        let mut detail = Breakdown {
++            sampled: false, since, phase: BindPhase::Tables, peak: (BindPhase::Setup, Duration::ZERO), pipeline: 42,
++        };
++        detail.finish(since + Duration::from_micros(750));
++        detail.phase = BindPhase::Views;
++        detail.finish(since + Duration::from_micros(1050));
++        assert_eq!(detail.peak, (BindPhase::Tables, Duration::from_micros(750)));
++    }
++    #[test]
++    fn rt_preparation_is_independent_of_driver_timing() {
++        for kind in ["rtprep", "rtinputs", "rtsize", "rtrefresh", "rtfinish"] {
++            assert!(selected(kind, parse("rtprep").unwrap()));
++            assert!(selected(kind, parse("all").unwrap()));
++            assert!(!selected(kind, parse("rtbuild").unwrap()));
++        }
++    }
++    #[test]
++    fn sparse_compute_probes_are_independent() {
++        let step = std::cell::Cell::new(0);
++        let picks: Vec<_> = (0..124).filter(|_| due(&step)).collect();
++        assert_eq!(picks, [0, 61, 122]);
++        for kind in ["bindprobe", "dispatchprobe"] {
++            assert!(selected(kind, parse("dispatchsample").unwrap()));
++            assert!(selected(kind, ALL));
++            assert!(!selected(kind, parse("recording,bindphases").unwrap()));
++        }
++    }
++    #[test]
++    fn selectors() {
++        assert_eq!(parse(""), Ok(ALL));
++        assert_eq!(parse("ALL"), Ok(ALL));
++        assert_eq!(parse("none"), Ok(0));
++        let wakes = parse("wakes").unwrap();
++        let scheduler = parse("scheduler").unwrap();
++        for kind in ["wait", "ask", "set"] {
++            assert!(selected(kind, wakes) && selected(kind, scheduler));
++        }
++        for kind in ["site", "eventset", "semaphore", "mutex"] {
++            assert!(selected(kind, wakes) && selected(kind, ALL));
++            assert!(!selected(kind, scheduler) && !selected(kind, 0));
++        }
++        for k in ["quiet", "quietstack"] {
++            assert!(selected(k, ALL) && selected(k, parse("cpu,quiet").unwrap()));
++            assert!(!selected(k, parse("cpu").unwrap()) && !selected(k, parse("quiet").unwrap()));
++        }
++        assert!(parse("cpu,unknown").is_err());
++        let bits = parse(" GPU, submission,gpu ").unwrap();
++        assert!(selected("phase", bits) && selected("signal", bits) && selected("returned", bits));
++        assert!(!selected("sample", bits) && !selected("wait", bits));
++        for (i, k) in [
++            "sample", "sleep", "miplock", "phase", "relay", "closed", "ready", "pick", "pso",
++            "read", "dxgi", "site",
++        ]
++        .iter()
++        .enumerate()
++        {
++            if i == 3 {
++                let links = parse("listlinks").unwrap();
++                assert!(selected("ticketlist", links) && selected("phase", links));
++                assert!(selected("phase", 1 << i) && !selected("ticketlist", 1 << i));
++                assert!(!selected("phase", ALL ^ (links | (1 << i))));
++                continue;
++            }
++            assert!(selected(k, 1 << i));
++            assert!(!selected(k, ALL ^ (1 << i)));
++        }
++    }
++    #[test]
++    fn blocked_export_does_not_block_producers_or_lose_the_tail() {
++        // Pause midway through the first row, after the writer has detached
++        // a batch. The original producer must be able to reuse the same lane.
++        struct Sink {
++            bytes: Vec<u8>,
++            ready: SyncSender<()>,
++            resume: Receiver<()>,
++            paused: bool,
++        }
++        impl Write for Sink {
++            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
++                if !self.paused && self.bytes.contains(&b'\n') {
++                    self.paused = true;
++                    self.ready.send(()).unwrap();
++                    self.resume.recv_timeout(Duration::from_secs(5)).unwrap();
++                }
++                self.bytes.extend_from_slice(bytes);
++                Ok(bytes.len())
++            }
++            fn flush(&mut self) -> std::io::Result<()> {
++                Ok(())
++            }
++        }
++        let (bank, rx) = Bank::new(16 * BLOCK);
++        let (ready, writing) = sync_channel(1);
++        let (resume, wait) = sync_channel(1);
++        let mut sink = Sink {
++            bytes: Vec::new(),
++            ready,
++            resume: wait,
++            paused: false,
++        };
++        let emit = |id| {
++            bank.put(Event {
++                at: id,
++                frame: 1,
++                cycles: 2,
++                tid: 3,
++                kind: "test",
++                a: 0,
++                b: 0,
++                c: 0,
++            })
++        };
++        let done = std::sync::atomic::AtomicBool::new(false);
++        std::thread::scope(|s| {
++            let flag = &done;
++            s.spawn(move || {
++                emit(0);
++                writing.recv_timeout(Duration::from_secs(5)).unwrap();
++                // Include a burst large enough to use the shared fallback.
++                for id in 1..=BLOCK as u64 + 1 {
++                    emit(id);
++                }
++                std::thread::scope(|workers| {
++                    for i in 0..6 {
++                        workers.spawn(move || {
++                            for j in 0..37 {
++                                emit(BLOCK as u64 + 2 + i * 37 + j);
++                            }
++                        });
++                    }
++                });
++                flag.store(true, std::sync::atomic::Ordering::Release);
++                resume.send(()).unwrap();
++            });
++            bank.save_until(rx, &mut sink, || {
++                done.load(std::sync::atomic::Ordering::Acquire)
++            })
++            .unwrap();
++        });
++        let count = BLOCK + 2 + 6 * 37;
++        let csv = String::from_utf8(sink.bytes).unwrap();
++        assert!(
++            csv.lines()
++                .last()
++                .unwrap()
++                .contains(&format!("complete,{count},0,"))
++        );
++        let mut ids = csv
++            .lines()
++            .skip(1)
++            .take(count)
++            .map(|row| row.split(',').next().unwrap().parse::<usize>().unwrap())
++            .collect::<Vec<_>>();
++        ids.sort_unstable();
++        assert_eq!(ids, (0..count).collect::<Vec<_>>());
++    }
++    #[test]
++    fn partial_lane_and_busy_lane_survive_producer_exit() {
++        let (bank, rx) = Bank::new(2 * BLOCK);
++        let event = |i| Event {
++            at: i,
++            tid: 7,
++            frame: 2,
++            cycles: 3,
++            kind: "test",
++            a: 0,
++            b: 0,
++            c: 0,
++        };
++        std::thread::scope(|s| {
++            s.spawn(|| {
++                bank.put(event(1));
++                let locked = bank.lanes[0].0.lock().unwrap();
++                assert_eq!(locked.len(), 1);
++                bank.put(event(2));
++                assert_eq!(locked.len(), 1);
++            });
++        });
++        let mut bytes = Vec::new();
++        bank.save(rx, &mut bytes, Instant::now()).unwrap();
++        let csv = String::from_utf8(bytes).unwrap();
++        assert!(csv.contains("\n1,2,7,3,test,"));
++        assert!(csv.contains("\n2,2,7,3,test,"));
++        assert!(csv.contains("complete,2,0,"));
++    }
++    #[test]
++    fn parallel_chunks_and_overflow() {
++        const CHUNK: usize = 1024;
++        let (bank, rx) = Bank::new(4 * CHUNK);
++        std::thread::scope(|s| {
++            for tid in 1..=4 {
++                let bank = &bank;
++                s.spawn(move || {
++                    for i in 0..CHUNK {
++                        bank.put(Event {
++                            tid,
++                            at: i as u64,
++                            frame: 1,
++                            cycles: 1,
++                            kind: "record",
++                            a: 0,
++                            b: 0,
++                            c: 0,
++                        });
++                    }
++                });
++            }
++        });
++        assert_eq!(bank.lost.load(Relaxed), 0);
++        // All lanes are full, including the shared overflow queue.
++        bank.put(Event {
++            tid: 5,
++            at: 0,
++            frame: 1,
++            cycles: 1,
++            kind: "extra",
++            a: 0,
++            b: 0,
++            c: 0,
++        });
++        let mut bytes = Vec::new();
++        bank.save(rx, &mut bytes, Instant::now()).unwrap();
++        let text = String::from_utf8(bytes).unwrap();
++        assert!(text.contains("complete,4096,1,"));
++        for tid in 1..=4 {
++            assert_eq!(text.matches(&format!(",{tid},1,record,")).count(), CHUNK);
++        }
++    }
++}
+diff --git a/crates/larp-recorder/src/lib.rs b/crates/larp-recorder/src/lib.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..eb35c3bee935c43aeed2912ecf4906d5ca5636e4
+--- /dev/null
++++ b/crates/larp-recorder/src/lib.rs
+@@ -0,0 +1,19 @@
++//! Standalone Windows recorder. Sampling is supplied by an optional extension.
++mod handoff;
++pub use handoff::*;
++
++use std::sync::OnceLock;
++static FRAME: OnceLock<fn() -> u64> = OnceLock::new();
++
++/// The host owns the frame counter. Reserve the directory argument for extensions.
++pub fn prepare(frame: fn() -> u64, _user_dir: &'static str) {
++    static STARTED: OnceLock<()> = OnceLock::new();
++    STARTED.get_or_init(|| {
++        let _ = FRAME.set(frame);
++        handoff::prepare();
++    });
++}
++
++fn current_frame() -> u64 {
++    FRAME.get().map_or(0, |frame| frame())
++}

@@ -1,0 +1,834 @@
+diff --git a/crates/larp-gpu/src/descriptor.rs b/crates/larp-gpu/src/descriptor.rs
+index 686820fe72bfef708daa09424c38d65fbce9a120..87ca99120ee5012430a79a08d244282248a8e08c 100644
+--- a/crates/larp-gpu/src/descriptor.rs
++++ b/crates/larp-gpu/src/descriptor.rs
+@@ -10,6 +10,7 @@
+ use crate::object::{self, DESCRIPTOR_HEAP, E_INVALIDARG, HRESULT, Iid, Object, Table, This, guid};
+ use crate::resource::{Memory, PAGEABLE_IIDS};
+ 
++mod entries;
+ pub(crate) mod host;
+ #[cfg(test)]
+ mod read_tests;
+@@ -587,11 +588,10 @@ impl View {
+ /// sizes of buffers, however often it moves them).
+ struct Views {
+     /// Each entry's view and generation.
+-    list: Vec<(View, u32)>,
++    list: entries::Entries,
+     index: std::collections::BTreeMap<View, u32>,
+     /// Entries naming each resource.
+     by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
+-    free: Vec<u32>,
+     /// Table entries of views with no resource, oldest first
+     /// ([`Views::entry`]). A placed view that no longer fits in a record
+     /// becomes one of these, and nothing else ever frees it.
+@@ -605,10 +605,9 @@ struct Views {
+ }
+ 
+ static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
+-    list: Vec::new(),
++    list: entries::Entries::new(),
+     index: std::collections::BTreeMap::new(),
+     by_resource: std::collections::BTreeMap::new(),
+-    free: Vec::new(),
+     ownerless: std::collections::VecDeque::new(),
+     asked_again: Vec::new(),
+     shapes: 0,
+@@ -992,8 +991,7 @@ impl Views {
+     /// at most once for each time it is asked for again.
+     fn entry_kept(&mut self, view: View, cap: usize) -> [u32; 2] {
+         let ownerless = view.resources() == [0, 0] && matches!(view, View::Constant(..) | View::Placed(..));
+-        let fresh = !self.index.contains_key(&view);
+-        let words = self.entry_made(view);
++        let (words, fresh) = self.entry_made(view);
+         if !ownerless {
+             return words;
+         }
+@@ -1017,7 +1015,7 @@ impl Views {
+             tell_once(1, || format!("views' table: entries without a resource reached their cap ({cap})"));
+             let (i, generation) = self.ownerless.pop_front().expect("as long as cap");
+             let (word, bit) = (i as usize / 64, 1u64 << (i % 64));
+-            let current = self.list.get(i as usize).is_some_and(|&(_, g)| g == generation);
++            let current = self.list.get(i).is_some_and(|(_, g)| g == generation);
+             if current && self.asked_again.get(word).is_some_and(|bits| bits & bit != 0) {
+                 self.asked_again[word] &= !bit;
+                 self.ownerless.push_back((i, generation));
+@@ -1038,39 +1036,35 @@ impl Views {
+     /// frame, so telling the heap pass to remake them would null a slot
+     /// the title has not replaced yet.
+     fn free_ownerless(&mut self, i: u32, generation: u32) {
+-        let Some((view, current)) = self.list.get(i as usize).cloned() else {
++        let Some((view, current)) = self.list.get(i) else {
+             return;
+         };
+-        if current != generation || self.index.get(&view) != Some(&i) {
++        if current != generation || self.index.get(view) != Some(&i) {
+             return;
+         }
++        let view = view.clone();
+         self.index.remove(&view);
+-        self.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+-        self.free.push(i);
+-    }
+-
+-    fn entry_made(&mut self, view: View) -> [u32; 2] {
+-        let i = match self.index.get(&view) {
+-            Some(&i) => i,
+-            None => {
+-                let i = match self.free.pop() {
+-                    Some(i) => {
+-                        self.list[i as usize].0 = view.clone();
+-                        i
+-                    }
+-                    None => {
+-                        self.list.push((view.clone(), 1));
+-                        self.list.len() as u32 - 1
+-                    }
+-                };
++        self.list.remove(i);
++    }
++
++    /// Return the record and whether it was newly inserted in one index walk.
++    fn entry_made(&mut self, view: View) -> ([u32; 2], bool) {
++        match self.index.entry(view) {
++            std::collections::btree_map::Entry::Occupied(there) => {
++                let i = *there.get();
++                let (_, generation) = self.list.get(i).expect("indexed view");
++                ([i, generation], false)
++            }
++            std::collections::btree_map::Entry::Vacant(place) => {
++                let view = place.key();
++                let (i, generation) = self.list.add(view.clone());
+                 for r in view.resources().into_iter().filter(|&r| r != 0) {
+                     self.by_resource.entry(r).or_default().push(i);
+                 }
+-                self.index.insert(view, i);
+-                i
++                place.insert(i);
++                ([i, generation], true)
+             }
+-        };
+-        [i, self.list[i as usize].1]
++        }
+     }
+ }
+ 
+@@ -1120,7 +1114,7 @@ pub(crate) fn views_kept() -> [u64; 8] {
+     let each = size_of::<(View, u32)>() as u64;
+     let shape = size_of::<Shape>() as u64;
+     let (mut constants, mut placed) = (0, 0);
+-    for (view, _) in &views.list {
++    for view in views.index.keys() {
+         match view {
+             View::Constant(..) => constants += 1,
+             View::Placed(..) => placed += 1,
+@@ -1129,8 +1123,8 @@ pub(crate) fn views_kept() -> [u64; 8] {
+     }
+     [
+         views.list.len() as u64,
+-        views.free.len() as u64,
+-        views.list.capacity() as u64 * each
++        views.list.free_len() as u64,
++        views.list.bytes()
+             + views.index.len() as u64 * each * 3 / 2
+             + views.asked_again.capacity() as u64 * 8
+             + views.shapes.next_multiple_of(SHAPE_PAGE) as u64 * shape
+@@ -1574,18 +1568,18 @@ pub(crate) fn forget(resource: usize) {
+     let mut ended = ENDED.lock().unwrap_or_else(|e| e.into_inner());
+     let mut staged = Vec::new();
+     for i in entries {
+-        let (view, generation) = views.list[i as usize].clone();
++        let Some((view, generation)) = views.list.get(i) else {
++            continue;
++        };
++        let view = view.clone();
+         // Entries freed through a view's other resource may hold another
+         // view by now.
+         if views.index.get(&view) != Some(&i) || !view.resources().contains(&resource) {
+             continue;
+         }
+         views.index.remove(&view);
+-        // (Below the bits that say a record is no table entry.)
+-        views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+-        // The view's other resource (a counter) keeps a stale entry, which
+-        // `forget` of that resource skips.
+-        views.free.push(i);
++        // The other resource may still name this slot after the page is released.
++        views.list.remove(i);
+         if ended.len() == ENDED_LOG {
+             ended.pop_front();
+         }
+@@ -1610,8 +1604,7 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
+     match generation >> KIND_SHIFT {
+         0 => {
+             let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+-            let (view, current) = views.list.get(i as usize)?;
+-            (*current == generation).then(|| view.clone())
++            views.list.read(i, generation)
+         }
+         CONSTANT => Some(constant_of(i, generation)),
+         PLACED | MIP => placed_of(i, generation),
+@@ -2059,10 +2052,9 @@ mod tests {
+ 
+     fn views() -> Views {
+         Views {
+-            list: Vec::new(),
++            list: super::entries::Entries::new(),
+             index: std::collections::BTreeMap::new(),
+             by_resource: std::collections::BTreeMap::new(),
+-            free: Vec::new(),
+             ownerless: std::collections::VecDeque::new(),
+             asked_again: Vec::new(),
+             shapes: 0,
+@@ -2078,6 +2070,22 @@ mod tests {
+         views.index.contains_key(&ownerless(n))
+     }
+ 
++    #[test]
++    fn a_returned_page_cannot_revive_an_ownerless_record() {
++        let mut v = views();
++        v.list = super::entries::Entries::with_give_back(true);
++        let [i, generation] = v.entry_kept(ownerless(0), 0);
++        v.free_ownerless(i, generation);
++        assert_eq!(v.list.pages_held(), 0);
++        let [again, current] = v.entry_kept(ownerless(1), 0);
++        assert_eq!(again, i);
++        assert_ne!(current, generation);
++        v.free_ownerless(i, generation);
++        assert!(v.list.read(i, generation).is_none());
++        assert_eq!(v.list.read(i, current), Some(ownerless(1)));
++        assert_eq!(v.entry_kept(ownerless(1), 0), [i, current]);
++    }
++
+     #[test]
+     fn unlimited_hits_do_not_allocate_second_chance_bits() {
+         let mut v = views();
+@@ -2151,7 +2159,7 @@ mod tests {
+         // View 1 had a chance (passed over), view 2 had none: view 2 went
+         // now, and view 3 took its freed entry.
+         assert!(kept(&v, 1) && !kept(&v, 2) && kept(&v, 3));
+-        assert_eq!(v.list[i as usize].0, ownerless(3));
++        assert_eq!(v.list.get(i).unwrap().0, &ownerless(3));
+     }
+     #[test]
+     fn fill_line_is_due_once_per_interval() {
+diff --git a/crates/larp-gpu/src/descriptor/entries.rs b/crates/larp-gpu/src/descriptor/entries.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..a04b67837a0e88ffdf7eb99bd7d8e540e1cfc5b9
+--- /dev/null
++++ b/crates/larp-gpu/src/descriptor/entries.rs
+@@ -0,0 +1,574 @@
++//! The entries of the views' table (`super::Views`): each entry's view and
++//! generation, in pages of [`PAGE`] entries.
++//!
++//! Before 1.3 the entries were one vector that doubled as it grew and never
++//! shrank: in 1.2 (N12-memfix-long), when views of placed memory became
++//! entries, it reached 16 million entries, one block of 2.2 GB in the
++//! layer's own heap, kept for the run. Here no block is bigger than a page
++//! (some 0.5 MB), and with `LARP_VIEWS_TABLE_TRIM` (on by default) a page
++//! whose entries are all free is given back: its views' storage goes, and
++//! only the generation its entries start from when made again stays.
++//!
++//! A free entry is taken again lowest first, so the views alive gather in
++//! the first pages and the last ones empty out.
++//!
++//! **Spares (1.3.1).** In 1.3 a page went back the moment its last entry was
++//! freed and was made again (half a megabyte allocated and filled) the next
++//! time an entry past the full ones was needed: a table whose views alive
++//! hover at a page's edge made and gave back that page over and over. Now
++//! the pages of the first [`keep`] entries (16,384 by default) stay made,
++//! and of the pages past them the last [`spare`] emptied (4 by default) are
++//! held empty. An older empty page goes back. Each freed entry has
++//! already advanced its generation before it can be taken again.
++//!
++//! **Generations.** A record names an entry by its index and generation; a
++//! record whose generation is not the entry's names no view. Freeing an
++//! entry moves its generation on (as before). A page given back keeps one
++//! number: the highest generation its entries have had, all of them already
++//! moved on past every record made of them. Made again, each of its entries
++//! starts there, so no record made before can name what the entry holds
++//! next.
++//!
++//! **Free entries** are found by bits: one per entry of a made page, one per
++//! page that has a free entry (all of a page given back are free), so the
++//! lowest is found in a few words, where 1.3's ordered set took a tree walk
++//! and a node for every free entry.
++
++use std::collections::VecDeque;
++use std::sync::OnceLock;
++
++use super::{GENERATIONS, View};
++
++/// Entries in a page.
++pub(super) const PAGE: usize = 1 << 12;
++/// Words of a page's bits of free entries, and of the bits that say which
++/// of those words has one.
++const WORDS: usize = PAGE / 64;
++const SUMMARY: usize = WORDS.div_ceil(64);
++
++/// Give back free pages beyond the retained pages and spares.
++pub(crate) fn trim() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        let name = "LARP_VIEWS_TABLE_TRIM";
++        let on = larp_core::switch::value_on_by_default(name, std::env::var_os(name).as_deref());
++        tracing::info!(on, "views table: release empty pages (LARP_VIEWS_TABLE_TRIM)");
++        on
++    })
++}
++
++/// A number from the environment, read once by the caller.
++fn env_count(name: &str, default: usize) -> usize {
++    std::env::var(name).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default)
++}
++
++/// Empty pages held made past the kept ones (`LARP_VIEWS_TABLE_SPARE`,
++/// default 4; 0: given back the moment they empty, as in 1.3).
++pub(crate) fn spare() -> usize {
++    static N: OnceLock<usize> = OnceLock::new();
++    *N.get_or_init(|| {
++        let n = env_count("LARP_VIEWS_TABLE_SPARE", 4);
++        tracing::info!(n, "views' table: empty pages held made (LARP_VIEWS_TABLE_SPARE, default 4; 0: given back at once, as in 1.3)");
++        n
++    })
++}
++
++/// The first entries whose pages are never given back
++/// (`LARP_VIEWS_TABLE_KEEP`, default 16,384; 0: none, as in 1.3).
++pub(crate) fn keep() -> usize {
++    static N: OnceLock<usize> = OnceLock::new();
++    *N.get_or_init(|| {
++        let n = env_count("LARP_VIEWS_TABLE_KEEP", 1 << 14);
++        tracing::info!(n, "views' table: first entries whose pages stay (LARP_VIEWS_TABLE_KEEP, default 16384; 0: none, as in 1.3)");
++        n
++    })
++}
++
++/// The generation after `g` (below the kind bits, never 0).
++pub(super) fn next_generation(g: u32) -> u32 {
++    ((g + 1) & GENERATIONS).max(1)
++}
++
++struct Slot {
++    /// None: the entry is free.
++    view: Option<View>,
++    generation: u32,
++}
++
++/// A page's free entries: bit `k % 64` of word `k / 64` for entry `k`, and
++/// bit `w % 64` of `summary[w / 64]` while word `w` has one.
++struct Free {
++    summary: [u64; SUMMARY],
++    words: [u64; WORDS],
++}
++
++impl Free {
++    fn none() -> Box<Free> {
++        Box::new(Free { summary: [0; SUMMARY], words: [0; WORDS] })
++    }
++
++    /// The first `n` entries free (a page made again).
++    fn first(n: usize) -> Box<Free> {
++        let mut free = Free::none();
++        for w in 0..n.div_ceil(64) {
++            let bits = n - w * 64;
++            free.words[w] = if bits >= 64 { u64::MAX } else { (1 << bits) - 1 };
++            free.summary[w / 64] |= 1 << (w % 64);
++        }
++        free
++    }
++
++    fn set(&mut self, k: usize) {
++        let w = k / 64;
++        self.words[w] |= 1 << (k % 64);
++        self.summary[w / 64] |= 1 << (w % 64);
++    }
++
++    /// Takes the lowest free entry.
++    fn take_lowest(&mut self) -> Option<usize> {
++        let s = self.summary.iter().position(|&s| s != 0)?;
++        let w = s * 64 + self.summary[s].trailing_zeros() as usize;
++        let k = w * 64 + self.words[w].trailing_zeros() as usize;
++        self.words[w] &= self.words[w] - 1;
++        if self.words[w] == 0 {
++            self.summary[s] &= !(1 << (w % 64));
++        }
++        Some(k)
++    }
++
++    fn is_empty(&self) -> bool {
++        self.summary.iter().all(|&s| s == 0)
++    }
++}
++
++enum Page {
++    Made {
++        slots: Box<[Slot; PAGE]>,
++        free: Box<Free>,
++        /// Entries holding a view.
++        live: u32,
++        /// The highest generation an entry of the page has had.
++        top: u32,
++        /// Empty and in [`Entries::emptied`].
++        held: bool,
++    },
++    /// All its entries free and their storage given back: the generation
++    /// they start from when the page is made again.
++    Given(u32),
++}
++
++#[cfg(any(test, feature = "diagnostics"))]
++/// The bytes of a page's entries.
++pub(crate) fn page_bytes() -> u64 {
++    (PAGE * size_of::<Slot>() + size_of::<Free>()) as u64
++}
++
++pub(super) struct Entries {
++    pages: Vec<Page>,
++    /// Entries ever made (the next new one's index).
++    len: u32,
++    /// Bit `p % 64` of word `p / 64`: page `p` has a free entry.
++    with_free: Vec<u64>,
++    /// No word of `with_free` below this one has a bit set.
++    low: usize,
++    free_len: usize,
++    /// Pages held empty (made, past the kept ones), the oldest emptied
++    /// first; one made again since stays here until it comes to the front.
++    emptied: VecDeque<u32>,
++    /// Whether pages of free entries are given back, how many are held
++    /// empty, and the entries whose pages stay (tests; else [`trim`],
++    /// [`spare`] and [`keep`]).
++    give_back: Option<bool>,
++    spare: Option<usize>,
++    keep: Option<usize>,
++}
++
++impl Entries {
++    pub(super) const fn new() -> Self {
++        Entries {
++            pages: Vec::new(),
++            len: 0,
++            with_free: Vec::new(),
++            low: 0,
++            free_len: 0,
++            emptied: VecDeque::new(),
++            give_back: None,
++            spare: None,
++            keep: None,
++        }
++    }
++
++    /// Entries whose pages are given back as `give_back` says, the moment
++    /// they empty (as in 1.3), not as [`trim`] does (tests).
++    #[cfg(test)]
++    pub(super) fn with_give_back(give_back: bool) -> Self {
++        Entries { give_back: Some(give_back), spare: Some(0), keep: Some(0), ..Self::new() }
++    }
++
++    /// Pages given back past `keep` entries and `spare` pages held empty (tests).
++    #[cfg(test)]
++    pub(super) fn with_spare(spare: usize, keep: usize) -> Self {
++        Entries { give_back: Some(true), spare: Some(spare), keep: Some(keep), ..Self::new() }
++    }
++
++    fn gives_back(&self) -> bool {
++        self.give_back.unwrap_or_else(trim)
++    }
++
++    #[cfg(any(test, feature = "diagnostics"))]
++    /// Entries ever made.
++    pub(super) fn len(&self) -> u32 {
++        self.len
++    }
++
++    #[cfg(any(test, feature = "diagnostics"))]
++    /// Entries free for reuse.
++    pub(super) fn free_len(&self) -> usize {
++        self.free_len
++    }
++
++    #[cfg(any(test, feature = "diagnostics"))]
++    /// Pages whose entries are held.
++    pub(super) fn pages_held(&self) -> usize {
++        self.pages.iter().filter(|p| matches!(p, Page::Made { .. })).count()
++    }
++
++    fn slot(&self, i: u32) -> Option<&Slot> {
++        if i >= self.len {
++            return None;
++        }
++        match self.pages.get(i as usize / PAGE)? {
++            Page::Made { slots, .. } => Some(&slots[i as usize % PAGE]),
++            Page::Given(_) => None,
++        }
++    }
++
++    /// The view entry `i` holds and its generation; none for a free entry.
++    pub(super) fn get(&self, i: u32) -> Option<(&View, u32)> {
++        let slot = self.slot(i)?;
++        Some((slot.view.as_ref()?, slot.generation))
++    }
++
++    /// The generation of entry `i`, free or not.
++    #[cfg(test)]
++    pub(super) fn generation(&self, i: u32) -> Option<u32> {
++        if i >= self.len {
++            return None;
++        }
++        match self.pages.get(i as usize / PAGE)? {
++            Page::Made { slots, .. } => Some(slots[i as usize % PAGE].generation),
++            &Page::Given(start) => Some(start),
++        }
++    }
++
++    /// A record that outlived its entry or its page resolves to no view.
++    pub(super) fn read(&self, i: u32, generation: u32) -> Option<View> {
++        let (view, current) = self.get(i)?;
++        (current == generation).then(|| view.clone())
++    }
++
++    fn made(start: u32, free: Box<Free>) -> Page {
++        Page::Made {
++            slots: (0..PAGE)
++                .map(|_| Slot { view: None, generation: start })
++                .collect::<Box<[Slot]>>()
++                .try_into()
++                .unwrap_or_else(|_| unreachable!("a page's entries")),
++            free,
++            live: 0,
++            top: start,
++            held: false,
++        }
++    }
++
++    /// Takes the lowest free entry, making its page again if it was given back.
++    fn take_free(&mut self) -> Option<u32> {
++        while let Some(&bits) = self.with_free.get(self.low) {
++            if bits == 0 {
++                self.low += 1;
++                continue;
++            }
++            let p = self.low * 64 + bits.trailing_zeros() as usize;
++            if let Page::Given(start) = self.pages[p] {
++                // Every entry of it made so far is free.
++                self.pages[p] = Self::made(start, Free::first((self.len as usize - p * PAGE).min(PAGE)));
++            }
++            let Page::Made { free, .. } = &mut self.pages[p] else { unreachable!("made above") };
++            let k = free.take_lowest().expect("a page with a free entry");
++            if free.is_empty() {
++                self.with_free[p / 64] &= !(1 << (p % 64));
++            }
++            self.free_len -= 1;
++            return Some((p * PAGE + k) as u32);
++        }
++        None
++    }
++
++    /// Puts `view` in the lowest free entry, or a new one: its index and
++    /// generation.
++    pub(super) fn add(&mut self, view: View) -> (u32, u32) {
++        let i = match self.take_free() {
++            Some(i) => i,
++            None => {
++                let i = self.len;
++                if i as usize / PAGE == self.pages.len() {
++                    self.pages.push(Self::made(1, Free::none()));
++                    if self.with_free.len() * 64 < self.pages.len() {
++                        self.with_free.push(0);
++                    }
++                }
++                self.len += 1;
++                i
++            }
++        };
++        let Page::Made { slots, live, .. } = &mut self.pages[i as usize / PAGE] else {
++            unreachable!("a page with entries free or past the last is made")
++        };
++        let slot = &mut slots[i as usize % PAGE];
++        debug_assert!(slot.view.is_none(), "entry {i} taken twice");
++        slot.view = Some(view);
++        *live += 1;
++        (i, slot.generation)
++    }
++
++    /// Frees entry `i` if it holds a view: its generation moves on and its
++    /// view goes; once none of its page's entries holds one, the page is
++    /// given back (with [`trim`]), past the kept entries and the spares.
++    /// The view it held.
++    pub(super) fn remove(&mut self, i: u32) -> Option<View> {
++        if i >= self.len {
++            return None;
++        }
++        let p = i as usize / PAGE;
++        let Some(Page::Made { slots, free, live, top, held }) = self.pages.get_mut(p) else {
++            return None;
++        };
++        let k = i as usize % PAGE;
++        let slot = &mut slots[k];
++        let view = slot.view.take()?;
++        slot.generation = next_generation(slot.generation);
++        *top = (*top).max(slot.generation);
++        *live -= 1;
++        free.set(k);
++        let emptied = *live == 0 && !*held;
++        self.with_free[p / 64] |= 1 << (p % 64);
++        self.low = self.low.min(p / 64);
++        self.free_len += 1;
++        if emptied && self.gives_back() && p >= self.keep.unwrap_or_else(keep).div_ceil(PAGE) {
++            let spare = self.spare.unwrap_or_else(spare);
++            if spare == 0 {
++                self.give_back_page(p);
++            } else {
++                if let Page::Made { held, .. } = &mut self.pages[p] {
++                    *held = true;
++                }
++                self.emptied.push_back(p as u32);
++                while self.emptied.len() > spare {
++                    let q = self.emptied.pop_front().expect("longer than spare");
++                    self.give_back_page(q as usize);
++                }
++            }
++        }
++        Some(view)
++    }
++
++    /// Gives page `p` back if none of its entries holds a view.
++    fn give_back_page(&mut self, p: usize) {
++        if let Page::Made { live, top, held, .. } = &mut self.pages[p] {
++            *held = false;
++            if *live == 0 {
++                // Every generation has moved past the records made of it.
++                self.pages[p] = Page::Given(*top);
++            }
++        }
++    }
++
++    #[cfg(test)]
++    /// Gives back every page held empty (the memory watch's trim).
++    pub(super) fn give_back_spares(&mut self) -> usize {
++        let before = self.pages_held();
++        while let Some(p) = self.emptied.pop_front() {
++            self.give_back_page(p as usize);
++        }
++        before - self.pages_held()
++    }
++
++    #[cfg(any(test, feature = "diagnostics"))]
++    /// The bytes held for the entries (pages, the list of pages, the bits
++    /// of free entries, an estimate).
++    pub(super) fn bytes(&self) -> u64 {
++        self.pages_held() as u64 * page_bytes()
++            + (self.pages.capacity() * size_of::<Page>()) as u64
++            + (self.with_free.capacity() * 8) as u64
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn view(n: u64) -> View {
++        View::Constant(n << 50, 256)
++    }
++
++    #[test]
++    fn a_freed_entry_names_no_view_and_is_taken_again_lowest_first() {
++        let mut e = Entries::with_give_back(true);
++        let (a, ga) = e.add(view(1));
++        let (b, _) = e.add(view(2));
++        let (c, _) = e.add(view(3));
++        assert_eq!((a, b, c, ga), (0, 1, 2, 1));
++        assert_eq!(e.remove(c), Some(view(3)));
++        assert_eq!(e.remove(a), Some(view(1)));
++        assert_eq!(e.remove(a), None, "freed once");
++        assert!(e.get(a).is_none());
++        assert_eq!(e.free_len(), 2);
++        // The lowest free entry first, at a generation no record of its last view has.
++        let (again, g) = e.add(view(4));
++        assert_eq!(again, a);
++        assert_ne!(g, ga);
++        assert_eq!(e.get(a), Some((&view(4), g)));
++    }
++
++    #[test]
++    fn a_page_of_free_entries_is_given_back_and_made_again_past_its_generations() {
++        let mut e = Entries::with_give_back(true);
++        let made: Vec<(u32, u32)> = (0..PAGE as u64 + 3).map(|n| e.add(view(n))).collect();
++        assert_eq!(e.pages_held(), 2);
++        // Free the first page's entries, one of them twice over.
++        let (first, g_first) = made[0];
++        e.remove(first);
++        let (again, _) = e.add(view(9999));
++        assert_eq!(again, first);
++        for &(i, _) in &made[..PAGE] {
++            e.remove(i);
++        }
++        assert_eq!(e.pages_held(), 1, "the first page went");
++        assert!(e.bytes() < 2 * page_bytes());
++        assert_eq!(e.len(), PAGE as u32 + 3);
++        // No entry of it names a view; every generation moved past the records.
++        for &(i, g) in &made[..PAGE] {
++            assert!(e.get(i).is_none());
++            assert_ne!(e.generation(i), Some(g));
++        }
++        // Made again on its next use, past every generation it had.
++        let (i, g) = e.add(view(7));
++        assert_eq!(i, 0);
++        assert!(g > g_first + 1, "past the generation of the entry freed twice");
++        assert_eq!(e.get(i), Some((&view(7), g)));
++        assert_eq!(e.pages_held(), 2);
++        // The second page's entries stand.
++        assert_eq!(e.get(made[PAGE].0), Some((&view(PAGE as u64), 1)));
++    }
++
++    #[test]
++    fn without_give_back_pages_stay() {
++        let mut e = Entries::with_give_back(false);
++        let (i, _) = e.add(view(1));
++        e.remove(i);
++        assert_eq!(e.pages_held(), 1);
++        assert!(e.get(i).is_none());
++    }
++
++    #[test]
++    fn no_block_grows_past_a_page() {
++        let mut e = Entries::with_give_back(true);
++        for n in 0..(PAGE as u64 * 5) {
++            e.add(view(n));
++        }
++        assert_eq!(e.pages_held(), 5);
++        // Entries live in pages of their own; the table holds pointers to them.
++        assert!(page_bytes() < 16 << 20);
++        assert!(e.pages.capacity() * size_of::<Page>() < 4096);
++    }
++
++    #[test]
++    fn spare_pages_are_held_empty_and_the_oldest_past_them_goes() {
++        // Two spares, no kept entries.
++        let mut e = Entries::with_spare(2, 0);
++        let pages = 5;
++        let made: Vec<(u32, u32)> = (0..(PAGE * pages) as u64).map(|n| e.add(view(n))).collect();
++        assert_eq!(e.pages_held(), pages);
++        // Empty the last three pages, the highest first.
++        for &(i, _) in made[PAGE * 2..].iter().rev() {
++            e.remove(i);
++        }
++        // The first two emptied (pages 4 and 3) are held; page 2 pushed out page 4.
++        assert_eq!(e.pages_held(), 4);
++        assert!(matches!(e.pages[4], Page::Given(_)));
++        assert!(matches!(e.pages[3], Page::Made { .. }) && matches!(e.pages[2], Page::Made { .. }));
++        // No entry of them names its old view.
++        for &(i, g) in &made[PAGE * 2..] {
++            assert!(e.get(i).is_none());
++            assert_eq!(e.read(i, g), None);
++            assert_ne!(e.generation(i), Some(g));
++        }
++        // Taken again lowest first, from a page held: made already.
++        let (i, g) = e.add(view(1 << 20));
++        assert_eq!(i as usize, PAGE * 2);
++        assert_ne!(g, made[PAGE * 2].1);
++        assert_eq!(e.get(i), Some((&view(1 << 20), g)));
++        assert_eq!(e.pages_held(), 4);
++        // The memory watch's trim gives back the spare still empty (page 3).
++        assert_eq!(e.give_back_spares(), 1);
++        assert_eq!(e.pages_held(), 3);
++        assert!(matches!(e.pages[3], Page::Given(_)));
++    }
++
++    #[test]
++    fn a_page_at_the_edge_is_held_not_made_again() {
++        let mut e = Entries::with_spare(1, 0);
++        for n in 0..PAGE as u64 {
++            e.add(view(n));
++        }
++        let mut last = None;
++        for n in 0..100 {
++            let (i, g) = e.add(view(PAGE as u64 + n));
++            assert_eq!(i as usize, PAGE);
++            if let Some(old) = last {
++                assert_ne!(g, old, "a new generation each time");
++                assert_eq!(e.read(i, old), None);
++            }
++            e.remove(i);
++            last = Some(g);
++        }
++        assert_eq!(e.pages_held(), 2, "the edge page held empty");
++        assert!(matches!(e.pages[1], Page::Made { live: 0, held: true, .. }));
++    }
++
++    #[test]
++    fn kept_entries_pages_stay() {
++        let mut e = Entries::with_spare(0, PAGE * 2);
++        let made: Vec<(u32, u32)> = (0..(PAGE * 3) as u64).map(|n| e.add(view(n))).collect();
++        for &(i, _) in &made {
++            e.remove(i);
++        }
++        // The first two pages stay; the third went at once (no spares).
++        assert_eq!(e.pages_held(), 2);
++        for &(i, g) in &made {
++            assert_eq!(e.read(i, g), None);
++        }
++        assert_eq!(e.free_len(), PAGE * 3);
++    }
++
++    #[test]
++    fn lowest_first_holds_across_pages_and_given_pages() {
++        let mut e = Entries::with_give_back(true);
++        let made: Vec<(u32, u32)> = (0..(PAGE * 3) as u64).map(|n| e.add(view(n))).collect();
++        // Free a whole page (given back), then two entries above and below it.
++        for &(i, _) in &made[PAGE..PAGE * 2] {
++            e.remove(i);
++        }
++        e.remove(made[PAGE * 2 + 7].0);
++        e.remove(made[5].0);
++        assert_eq!(e.free_len(), PAGE + 2);
++        let taken: Vec<u32> = (0..4).map(|n| e.add(view(1000 + n)).0).collect();
++        assert_eq!(taken, vec![5, PAGE as u32, PAGE as u32 + 1, PAGE as u32 + 2]);
++        // Past the free ones, new entries at the end.
++        for n in 0..PAGE as u64 - 2 {
++            e.add(view(2000 + n));
++        }
++        assert_eq!(e.free_len(), 0);
++        assert_eq!(e.add(view(9)).0, (PAGE * 3) as u32);
++    }
++}
+diff --git a/crates/larp-gpu/src/descriptor/stage.rs b/crates/larp-gpu/src/descriptor/stage.rs
+index c9d2f7c3173447f4569cafdf531c8567b6fa9e74..31f0c13b5fcf7e77bedda44ca18a2998895847b7 100644
+--- a/crates/larp-gpu/src/descriptor/stage.rs
++++ b/crates/larp-gpu/src/descriptor/stage.rs
+@@ -2967,7 +2967,7 @@ mod tests {
+                 if super::super::ended_count() != old_count
+                     && let Ok(views) = super::super::VIEWS.try_lock()
+                 {
+-                    break views.list[idx as usize].1 != generation;
++                    break views.list.generation(idx) != Some(generation);
+                 }
+                 if std::time::Instant::now() >= deadline {
+                     break false;
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
+index 03d4368cac6a3cd3b7893059953f9afcc3badc73..15b152483347b286aaa3cfef4856860dae98a04d 100644
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
+@@ -711,6 +711,7 @@ pub(crate) const PIPELINE_SOURCES: &[(&str, &str)] = &[
+     ("bvh.rs", include_str!("../bvh.rs")),
+     ("byteviews.rs", include_str!("../byteviews.rs")),
+     ("descriptor.rs", include_str!("../descriptor.rs")),
++    ("descriptor/entries.rs", include_str!("../descriptor/entries.rs")),
+     ("descriptor/host.rs", include_str!("../descriptor/host.rs")),
+     ("descriptor/host/stripes.rs", include_str!("../descriptor/host/stripes.rs")),
+     ("descriptor/stage.rs", include_str!("../descriptor/stage.rs")),
+diff --git a/docs/environment-variables.md b/docs/environment-variables.md
+index bad7da0c0faa94455918c0ddc5bf9f0c62ad4ee8..39cae0d03b892b9a06924babe441c3761f7ac44e 100644
+--- a/docs/environment-variables.md
++++ b/docs/environment-variables.md
+@@ -218,6 +218,9 @@ The F10 unit tests set `LARP_TEST_F10_CONTROLS_CHILD` to the parent test process
+ | `LARP_HOST_FLOAT` | `0`/`off`, `1`/`on`, or a bitmask (`2`..`7`) | `7` (`0b111`) on NVIDIA, `0` (off) elsewhere | NVIDIA-only float lowering fast paths, all on by default on an NVIDIA card (DXGI `VendorId == 0x10de`) and never used on AMD or Intel, whatever the value. Bit `0` = native `FMax`/`FMin` (DXIL leaves the zero sign of two zeros open, so with bit `0` on `rcp(max(+0, -0))` can return `-inf` instead of the console's `+inf`; that is the trade-off of the default `7`), bit `1` = `legacy_mul` shortcut for a normal non-zero constant, bit `2` = `med3` clamp for two non-NaN constants. `0`/`off` turns all three off; `1`/`on` turns all three on (not bit `0` alone); any other integer keeps its low three bits. Unset or unparseable keeps the default. Part of the shader cache key (its effective bits), so caches made with different bits stay apart. |
+ | `LARP_HOST_NVIDIA` | `1`/`on`/`true`, `0`/unset | unset (`false`) | Manual CLI-only override for offline `larp translate` (e.g. testing `LARP_HOST_MAX_WAVE=32` with `LARP_HOST_FLOAT=1` without a live GPU). Not a runtime GPU-detection substitute; `larp-gpu` always checks DXGI `VendorId == 0x10de`. |
+ | `LARP_OWNERLESS_VIEWS` | `<n>`, `0` | `1048576` | How many view-table entries with no resource to free them are kept. A placed view that no longer fits a shape record becomes one, and nothing else frees it: about 15,000 a second once the shapes are full, 16.7 GB after 70 minutes, and the frame time doubles. `0` keeps them all, as before. The oldest past the cap are dropped. A slot still naming a dropped entry reads as no view until the title writes that slot again. Every five minutes the log has a `views' table:` line with the shapes used, these entries kept, and how many placed views found the shapes full since the last line; a warning marks when the shapes first fill and when the cap is first reached. |
++| `LARP_VIEWS_TABLE_TRIM` | on or off word | `1` | Release empty descriptor-table pages beyond the kept entries and spare pages. Does not change the ownerless-view limit. |
++| `LARP_VIEWS_TABLE_KEEP` | nonnegative entry count | `16384` | Keep allocated pages covering this many initial entries. One page holds 4096 entries. |
++| `LARP_VIEWS_TABLE_SPARE` | nonnegative page count | `4` | Hold this many additional empty pages to avoid repeated allocation. Zero releases them immediately. |
+ | `LARP_PACK_COPIES` | `0`, `1` | `1` on an AMD card whose memory budget is under 10 GB on Windows, `0` elsewhere (also under Wine/Proton, where it was not measured) | Host copies of up to 192 KiB are placed four to a heap of 256 KiB of the card's memory, made new (zeroed) for them, instead of each in a committed buffer: buffer objects' copies, and copies of memory the GPU owns that the shared owned-copy heaps do not take. The AMD driver gives each committed buffer at least 256 KiB, so a copy of 64 KiB took four times its size (measured on an 8 GB RX 6600 XT: about 430 MB less of the card's memory in use). If a heap cannot be made the copy is a committed buffer as before. `0` makes every copy a committed buffer; `1` packs them on any card. |
+ | `LARP_KEPT_MIPS_MB` | `<MiB>` | one twenty-fourth of the card's target, bounded between 128 and 512 MiB | Overrides the ceiling for unused mip textures. `0` disables the cache. The card's budget can still cause earlier eviction. A smaller cache may reread textures when an area is revisited. |
+ | `LARP_FAST_HEAP_TABLES` | `0`/`off` to disable (takes effect on restart) | on | Fast-path `(list.id(), heaps)` cache check in `draw::State::heap_buffers` and `view_shifts`. |

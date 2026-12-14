@@ -1,0 +1,77 @@
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index bcd258940f2f25c2741632b295375af2199b46b8..051e3917e4824638a9d819c2dd07861c77cc5f10 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -10830,7 +10830,10 @@ impl Host {
+         if count == 0 {
+             return;
+         }
+-        if opt && crate::perf_flags::copy_parallel() && copyrec::try_send(self, number, copies, &mut runs, info) {
++        // Guard both the parallel tail and the serial global barrier.
++        // Keep run coalescing and use the existing per-run queue fallback.
++        let barrier_ok = opt && !copykick::barrier_guard(host_vendor(), crate::perf_flags::amd_copy_barrier_guard());
++        if barrier_ok && crate::perf_flags::copy_parallel() && copyrec::try_send(self, number, copies, &mut runs, info) {
+             return;
+         }
+         let mut emit_run = |list: &ID3D12GraphicsCommandList, k: usize, local: &mut [u64; 2 * COPY_CLASSES]| {
+@@ -10844,7 +10847,7 @@ impl Host {
+             });
+         };
+         let mut first_list: Option<Small> = None;
+-        if opt && count > 1 {
++        if barrier_ok && count > 1 {
+             let Some((lease, list)) = self.copy_list() else {
+                 fail(format_args!("no list for the copy queue"));
+             };
+diff --git a/crates/larp-gpu/src/host/copykick.rs b/crates/larp-gpu/src/host/copykick.rs
+index a2738702889b38632462b6505abf6f50d96a2158..1bb5e4d81d7236b22de4de1d7ff7a4fb21b7e230 100644
+--- a/crates/larp-gpu/src/host/copykick.rs
++++ b/crates/larp-gpu/src/host/copykick.rs
+@@ -4,6 +4,12 @@ use super::{CopyRef, Host};
+ use std::sync::atomic::Ordering;
+ use windows::Win32::Graphics::Direct3D12::*;
+ 
++/// LarpCeption 4489814 via DILIH. Main already records the adapter at
++/// device creation, so this check needs no DXGI query on the submitter.
++pub(super) fn barrier_guard(vendor: u32, requested: bool) -> bool {
++    requested && vendor == 0x1002
++}
++
+ impl Host {
+     /// Overlap outstanding uploads with list preparation. The estimates
+     /// only select a route. The drain rechecks sparse mappings after taking
+@@ -212,6 +218,14 @@ mod tests {
+ 
+     use super::*;
+ 
++    #[test]
++    fn copy_barrier_guard_only_for_amd_when_requested() {
++        for vendor in [0, 0x8086, 0x10de, 0x1414, 0x1002] {
++            assert!(!barrier_guard(vendor, false));
++            assert_eq!(barrier_guard(vendor, true), vendor == 0x1002);
++        }
++    }
++
+     #[test]
+     fn only_a_refused_high_priority_request_retries() {
+         let normal = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0;
+diff --git a/crates/larp-gpu/src/perf_flags.rs b/crates/larp-gpu/src/perf_flags.rs
+index 7808abd56777c9e01f7784286cac8b3a830d6f32..db85437d83aaabdba34af55c83efbbabfebc5b7a 100644
+--- a/crates/larp-gpu/src/perf_flags.rs
++++ b/crates/larp-gpu/src/perf_flags.rs
+@@ -30,6 +30,15 @@ pub(crate) fn early_copy_kick() -> bool {
+     env_opt_in(&ON, "LARP_EARLY_COPY_KICK", "early copy-queue kick ahead of submission prep")
+ }
+ 
++/// `LARP_AMD_COPY_BARRIER_GUARD=1`: on an AMD card, overlapping runs of copy-queue copies are
++/// ordered by sending each run in its own `ExecuteCommandLists` call instead of one list with an
++/// enhanced global barrier between them (LarpCeption 4489814, larpalpatin: they name SDMA
++/// `0x887A0006` hangs). Other cards and the graphics queue are as before (`crate::host`).
++pub(crate) fn amd_copy_barrier_guard() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| opt_in(std::env::var_os("LARP_AMD_COPY_BARRIER_GUARD").as_deref()))
++}
++
+ /// `LARP_COPY_PARALLEL=1`: a large run of disjoint copy-queue copies is recorded on up to four
+ /// threads, each on a list of its own (`crate::host::copyrec`; PR #272 "Wave 15").
+ pub(crate) fn copy_parallel() -> bool {

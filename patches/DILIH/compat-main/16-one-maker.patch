@@ -1,0 +1,411 @@
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 438dfc4a2011b6b46597a4b8d6a3bfba57a73ecc..7fe04e622d9ded4aaa35dc1f7f071dacd1654ff2 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -18262,6 +18262,7 @@ impl Meter {
+             crate::mesh_rest::line(frames);
+             crate::shadow::memory_line();
+             crate::shadow::owned_copy_stats_line();
++            crate::onemaker::report();
+             crate::descriptor::fill_line();
+             if let Some(report) = ON_EVERY_REPORT.get() {
+                 report();
+diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
+index 35d259760e12f74b9fa0aa227471e05346428038..db6c6ed68df4e12e6fe1241b18c007dd88295258 100644
+--- a/crates/larp-gpu/src/lib.rs
++++ b/crates/larp-gpu/src/lib.rs
+@@ -62,6 +62,7 @@ mod poolheap;
+ mod placedrt;
+ mod ownedslab;
+ mod copyheaps;
++mod onemaker;
+ pub mod heapfeed;
+ /// What ends the host's render passes, counted.
+ #[cfg(feature = "diagnostics")]
+diff --git a/crates/larp-gpu/src/onemaker.rs b/crates/larp-gpu/src/onemaker.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..8d5e4ecf35e6a82f6ed429e09fbf716b6f250492
+--- /dev/null
++++ b/crates/larp-gpu/src/onemaker.rs
+@@ -0,0 +1,271 @@
++//! Coordinate concurrent host-copy creation after releasing the buffer map.
++//! From DILIH's copyslab.rs. No slab ownership or allocator policy here.
++//! A wakeup is only a reason to retry lookup. Publication and range checks
++//! still belong to shadow, including when a maker fails or times out.
++
++use std::cell::RefCell;
++use std::collections::HashMap;
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++use std::sync::{Condvar, Mutex, OnceLock};
++use std::time::{Duration, Instant};
++
++enum C {
++    MakesBegun,
++    WouldWait,
++    Waits,
++    WaitNs,
++    Avoided,
++    MadeAfterWait,
++    WaitTimeouts,
++    LostBeaten,
++    LostChanged,
++    WrongAnswer,
++}
++
++static COUNTS: [AtomicU64; C::WrongAnswer as usize + 1] = [const { AtomicU64::new(0) }; C::WrongAnswer as usize + 1];
++static WAIT_LONGEST: AtomicU64 = AtomicU64::new(0);
++
++fn add(counter: C, value: u64) {
++    COUNTS[counter as usize].fetch_add(value, Relaxed);
++}
++
++pub(crate) fn report() {
++    if COUNTS[C::MakesBegun as usize].load(Relaxed) == 0 {
++        return;
++    }
++    let what = "since start";
++    let g = |counter: C| COUNTS[counter as usize].load(Relaxed);
++    let ms = |ns: u64| ns as f64 / 1e6;
++    let wait_longest = WAIT_LONGEST.load(Relaxed);
++    let om = one_maker_mode();
++    if om != 0 {
++        tracing::info!(
++            "one maker (LARP_ONE_MAKER={}) {what}: makes begun {}; {}; copies made and lost: another thread stored one \
++             first {}, the entry changed {}",
++            if om == 1 { "report" } else { "1" },
++            g(C::MakesBegun),
++            if om == 1 {
++                format!("begun while another thread made the same copy (=1 would wait instead) {}", g(C::WouldWait))
++            } else {
++                format!(
++                    "waits {} taking {:.3} ms, longest {:.3} ms; then found it made (duplicate makes avoided) {}, made it \
++                     after all {}; waits given up after 200 ms {} (should be 0); MUST BE ZERO: a waiter's copy not \
++                     holding its range {}",
++                    g(C::Waits),
++                    ms(g(C::WaitNs)),
++                    ms(wait_longest),
++                    g(C::Avoided),
++                    g(C::MadeAfterWait),
++                    g(C::WaitTimeouts),
++                    g(C::WrongAnswer)
++                )
++            },
++            g(C::LostBeaten),
++            g(C::LostChanged),
++        );
++    }
++}
++
++/// `LARP_ONE_MAKER`: 0 off (`0`), 1 report, 2 live (`1`, the default since 1.2.3).
++pub(crate) fn one_maker_mode() -> u8 {
++    static M: OnceLock<u8> = OnceLock::new();
++    *M.get_or_init(|| {
++        let m = match std::env::var("LARP_ONE_MAKER").as_deref().map(str::trim) {
++            Ok("report") => 1,
++            Ok("0" | "off") => 0,
++            _ => 2,
++        };
++        if m != 0 {
++            tracing::info!(
++                "LARP_ONE_MAKER={}: {}",
++                if m == 1 { "report" } else { "1" },
++                if m == 1 {
++                    "copies made while another thread made the same one counted (no change)"
++                } else {
++                    "one thread makes a new host copy, others wanting it wait for it"
++                }
++            );
++        }
++        m
++    })
++}
++
++// ------------------------------------------------------------ one maker
++
++type MakeKey = (u64, u64, usize, bool);
++
++struct Making {
++    keys: Mutex<HashMap<MakeKey, u32>>,
++    done: Condvar,
++}
++
++fn making() -> &'static Making {
++    static M: OnceLock<Making> = OnceLock::new();
++    M.get_or_init(|| Making { keys: Mutex::new(HashMap::new()), done: Condvar::new() })
++}
++
++thread_local! {
++    /// Keys this thread is making (a nested ask of its own never waits).
++    static MINE: RefCell<Vec<MakeKey>> = const { RefCell::new(Vec::new()) };
++}
++
++/// A making registered; ended when dropped.
++pub(crate) struct MakerGuard {
++    key: MakeKey,
++    wake: bool,
++    // Drop must clear the claim on the registering thread.
++    _local: std::marker::PhantomData<std::rc::Rc<()>>,
++}
++
++impl Drop for MakerGuard {
++    fn drop(&mut self) {
++        let m = making();
++        {
++            let mut keys = m.keys.lock().unwrap_or_else(|e| e.into_inner());
++            if let Some(n) = keys.get_mut(&self.key) {
++                *n -= 1;
++                if *n == 0 {
++                    keys.remove(&self.key);
++                }
++            }
++        }
++        MINE.with(|v| {
++            let mut v = v.borrow_mut();
++            if let Some(at) = v.iter().rposition(|k| *k == self.key) {
++                v.remove(at);
++            }
++        });
++        if self.wake {
++            m.done.notify_all();
++        }
++    }
++}
++
++/// What `lookup` does before it makes a copy.
++pub(crate) enum Turn {
++    /// Make it (holding the guard, if any, until the copy is stored or lost).
++    Make(Option<MakerGuard>),
++    /// Another thread made it meanwhile (or tried): ask again.
++    Waited,
++}
++
++/// `crate::shadow` `lookup`, about to make a copy of `[start, end)` (buffer
++/// object `object`, 0 none; `in_class`).
++pub(crate) fn turn(start: u64, end: u64, object: usize, in_class: bool) -> Turn {
++    claim((start, end, object, in_class), one_maker_mode(), Duration::from_millis(200), || {})
++}
++
++fn claim(key: MakeKey, mode: u8, most: Duration, waiting: impl FnOnce()) -> Turn {
++    if mode == 0 {
++        return Turn::Make(None);
++    }
++    if MINE.with(|v| v.borrow().contains(&key)) {
++        return Turn::Make(None);
++    }
++    add(C::MakesBegun, 1);
++    let m = making();
++    let mut keys = m.keys.lock().unwrap_or_else(|e| e.into_inner());
++    if keys.contains_key(&key) {
++        if mode == 1 {
++            add(C::WouldWait, 1);
++        } else {
++            // Wait for that making to end, then ask again.
++            let began = Instant::now();
++            waiting();
++            while keys.contains_key(&key) {
++                let left = most.saturating_sub(began.elapsed());
++                if left.is_zero() {
++                    break;
++                }
++                keys = m.done.wait_timeout(keys, left).unwrap_or_else(|e| e.into_inner()).0;
++            }
++            let ns = began.elapsed().as_nanos() as u64;
++            add(C::Waits, 1);
++            add(C::WaitNs, ns);
++            WAIT_LONGEST.fetch_max(ns, Relaxed);
++            if !keys.contains_key(&key) {
++                return Turn::Waited;
++            }
++            add(C::WaitTimeouts, 1);
++        }
++    }
++    *keys.entry(key).or_insert(0) += 1;
++    drop(keys);
++    MINE.with(|v| v.borrow_mut().push(key));
++    Turn::Make(Some(MakerGuard { key, wake: mode == 2, _local: std::marker::PhantomData }))
++}
++
++/// `lookup` returns a copy after a wait (`made`: this thread made it after
++/// all); `holds`: the copy holds the asked range.
++pub(crate) fn after_wait(made: bool, holds: bool) {
++    add(if made { C::MadeAfterWait } else { C::Avoided }, 1);
++    if !holds {
++        if COUNTS[C::WrongAnswer as usize].fetch_add(1, Relaxed) == 0 {
++            tracing::error!("LARP_ONE_MAKER: a waiter got a copy that does not hold its asked range");
++        }
++    }
++}
++
++/// `crate::shadow` `lost`: a copy made and dropped (`beaten`: another
++/// thread stored one first; else the entry changed).
++pub(crate) fn copy_lost(beaten: bool) {
++    if one_maker_mode() != 0 {
++        add(if beaten { C::LostBeaten } else { C::LostChanged }, 1);
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::thread;
++
++    fn maker(key: MakeKey) -> MakerGuard {
++        let Turn::Make(Some(guard)) = claim(key, 2, Duration::ZERO, || panic!("already held")) else {
++            panic!("expected an independent maker");
++        };
++        guard
++    }
++
++    #[test]
++    fn release_wakes_a_waiter_to_retry_even_if_the_copy_failed() {
++        let key = (1, 100, 11, true);
++        let guard = maker(key);
++        let (tx, rx) = std::sync::mpsc::channel();
++        let join = thread::spawn(move || {
++            matches!(claim(key, 2, Duration::from_secs(3), || tx.send(()).unwrap()), Turn::Waited)
++        });
++        rx.recv_timeout(Duration::from_secs(3)).unwrap();
++        drop(guard);
++        assert!(join.join().unwrap());
++        drop(maker(key));
++    }
++
++    #[test]
++    fn report_and_timeout_keep_the_original_owner_registered() {
++        let key = (2, 100, 12, false);
++        let _guard = maker(key);
++        thread::spawn(move || {
++            for mode in [1, 2] {
++                let mut waited = false;
++                let result = claim(key, mode, Duration::ZERO, || waited = true);
++                assert_eq!(waited, mode == 2);
++                assert!(matches!(result, Turn::Make(Some(_))));
++                drop(result);
++                assert_eq!(making().keys.lock().unwrap().get(&key), Some(&1));
++            }
++        }).join().unwrap();
++    }
++
++    #[test]
++    fn nested_and_disabled_asks_do_not_wait_and_other_keys_progress() {
++        let key = (3, 100, 13, false);
++        let _guard = maker(key);
++        assert!(matches!(claim(key, 2, Duration::ZERO, || panic!()), Turn::Make(None)));
++        thread::spawn(move || {
++            assert!(matches!(claim(key, 0, Duration::ZERO, || panic!()), Turn::Make(None)));
++            drop(maker((3, 100, 13, true)));
++            drop(maker((3, 100, 14, false)));
++            drop(maker((3, 101, 13, false)));
++        }).join().unwrap();
++    }
++}
+diff --git a/crates/larp-gpu/src/shadow.rs b/crates/larp-gpu/src/shadow.rs
+index b35c3f92c995e081ac2d3b1725c3c327a23ee87b..79bd85ea2c5e198d58470b820de245866e9d24c8 100644
+--- a/crates/larp-gpu/src/shadow.rs
++++ b/crates/larp-gpu/src/shadow.rs
+@@ -5162,6 +5162,9 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
+     // carried to the next try. Declared before the table's guards: what is
+     // left of it is dropped after they are let go.
+     let mut upload: Option<crate::staging::Made> = None;
++    // `LARP_ONE_MAKER=1`: this ask waited for another thread's making of
++    // the copy (its answer is then checked: `crate::onemaker::after_wait`).
++    let mut waited = false;
+     'ask: loop {
+         // Most asks find the buffer's copy made and its class as it was:
+         // under the read lock, which all recording threads share. Else what
+@@ -5189,12 +5192,16 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
+                 }
+                 match &entry.object {
+                     // A buffer object in its class: its copy as made.
+-                    Some(object) if object.in_class() => return Some(shadow.clone()),
++                    Some(object) if object.in_class() => {
++                        waited_note(waited, shadow, address, end, false);
++                        return Some(shadow.clone());
++                    }
+                     // One that left its class: once its uploaded copy is
+                     // replaced (below), the mirrored copy.
+                     Some(_) if shadow.uploaded.is_some() => {}
+                     _ => {
+                         note_small(shadow);
++                        waited_note(waited, shadow, address, end, false);
+                         return Some(shadow.clone());
+                     }
+                 }
+@@ -5225,6 +5232,23 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
+             (key, Seen::of(entry), plan)
+         };
+         let bytes = seen.end - key.0;
++        // `LARP_ONE_MAKER`: one maker per copy. With `1`, a thread that plans
++        // a copy another thread is making waits for that making to end and
++        // asks again; the maker holds `_maker` until its copy is stored or
++        // lost (the end of this pass of 'ask). The fed heap has a lock of
++        // its own ([`fed_for`]).
++        let _maker = if matches!(plan, Plan::Fed(..)) {
++            None
++        } else {
++            let object = seen.object.as_ref().map_or(0, |o| Arc::as_ptr(o) as usize);
++            match crate::onemaker::turn(key.0, seen.end, object, seen.in_class) {
++                crate::onemaker::Turn::Make(guard) => guard,
++                crate::onemaker::Turn::Waited => {
++                    waited = true;
++                    continue 'ask;
++                }
++            }
++        };
+         // Made with no lock held.
+         let mut copy = match plan {
+             Plan::Uploaded(object) => Arc::new(Shadow::uploaded_copy(object, false)?),
+@@ -5252,7 +5276,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
+             };
+             let Some(entry) = entry else {
+                 drop(map);
+-                lost(copy);
++                lost_race(copy, false);
+                 continue 'ask;
+             };
+             // An uploaded copy of a buffer object that left its class is
+@@ -5261,8 +5285,9 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
+             if !stale && let Some(shadow) = &entry.shadow {
+                 let shadow = shadow.clone();
+                 drop(map);
+-                lost(copy);
++                lost_race(copy, true);
+                 note_small(&shadow);
++                waited_note(waited, &shadow, address, end, true);
+                 return Some(shadow);
+             }
+             // A taken buffer whose title memory holds bytes the CPU wrote
+@@ -5326,14 +5351,33 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
+                 crate::host::retire(old);
+             }
+             note_small(&copy);
++            waited_note(waited, &copy, address, end, true);
+             return Some(copy);
+         }
+     }
+ }
+ 
++/// `LARP_ONE_MAKER=1`: an answer of [`lookup`] after a wait for another
++/// thread's making (`made`: this thread made a copy after all), and whether
++/// it holds the asked range (must; the fed heap's copy holds its heap).
++fn waited_note(waited: bool, copy: &Shadow, address: u64, end: u64, made: bool) {
++    if waited {
++        crate::onemaker::after_wait(made, copy.fed || (copy.start <= address && end <= copy.start + copy.len));
++    }
++}
++
+ /// A copy [`lookup`] made and did not store, let go with no lock of the
+ /// table held (counted, diagnostics builds). The fed heap's copy is not
+ /// lost: the feed holds it.
++///
++/// `beaten`: another thread stored a copy first (else the entry changed).
++fn lost_race(copy: Arc<Shadow>, beaten: bool) {
++    if !copy.fed {
++        crate::onemaker::copy_lost(beaten);
++    }
++    lost(copy);
++}
++
+ fn lost(copy: Arc<Shadow>) {
+     #[cfg(feature = "diagnostics")]
+     if !copy.fed {

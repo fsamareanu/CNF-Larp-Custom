@@ -1,0 +1,712 @@
+diff --git a/crates/larp-shader/src/emit/bitcode.rs b/crates/larp-shader/src/emit/bitcode.rs
+index e331c7d8880d41273e8a82cdf8767182be5f389c..124299bb20ca8d7e1597b6067ae43c497c2a3fe4 100644
+--- a/crates/larp-shader/src/emit/bitcode.rs
++++ b/crates/larp-shader/src/emit/bitcode.rs
+@@ -8,6 +8,7 @@
+ use std::collections::HashMap;
+ use std::hash::{BuildHasherDefault, Hasher};
+ 
++mod exchange;
+ pub mod opt;
+ mod pairs;
+ 
+diff --git a/crates/larp-shader/src/emit/bitcode/exchange.rs b/crates/larp-shader/src/emit/bitcode/exchange.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..62dd6c8d2ff7608d9b47a1a775e078d48c36b3bb
+--- /dev/null
++++ b/crates/larp-shader/src/emit/bitcode/exchange.rs
+@@ -0,0 +1,173 @@
++use std::collections::HashSet;
++
++use super::{Module, Op, TypeDef, V, successors};
++
++impl Module {
++    /// Instruction ID of the most recently appended body instruction in `block`.
++    pub fn last_inst_id(&self, block: usize) -> u32 {
++        *self.blocks[block].body.last().expect("block has an instruction")
++    }
++
++    /// Resizes an array global (such as `@lds`) to `new_len` elements and updates every
++    /// `getelementptr` referencing it to the new array type.
++    pub fn resize_global_array(&mut self, global: V, new_len: u32) {
++        let V::Global(gi) = global else {
++            panic!("resize_global_array of a non-global")
++        };
++        let old_ty = self.globals[gi as usize].ty;
++        let space = self.globals[gi as usize].space;
++        let TypeDef::Array(old_len, elem) = self.types[old_ty.0 as usize] else {
++            panic!("resize_global_array of a non-array global")
++        };
++        if old_len == new_len {
++            return;
++        }
++        let new_ty = self.array(new_len, elem);
++        let new_ptr = self.ptr_in(new_ty, space);
++        self.globals[gi as usize].ty = new_ty;
++        self.globals[gi as usize].ptr = new_ptr;
++        for inst in &mut self.insts {
++            if let Op::Gep(ty, base, _) = &mut inst.op
++                && *base == global
++            {
++                *ty = new_ty;
++            }
++        }
++    }
++
++    /// Removes trailing `dx.op.barrier` calls of dedicated-slot LDS exchanges when every CFG path
++    /// from after the trailing barrier back to the site's first LDS store already crosses at least
++    /// one permanent barrier (e.g., another site's leading barrier or a shader `s_barrier`).
++    /// Each entry is `(block, first_store_inst_id, trailing_barrier_inst_id)`.
++    pub fn prune_trailing_barriers(&mut self, candidates: &[(usize, u32, u32)]) {
++        if candidates.is_empty() {
++            return;
++        }
++        let Some(&barrier_fn) = self.func_ids.get("dx.op.barrier") else {
++            return;
++        };
++        let cand_set: HashSet<u32> = candidates.iter().map(|&(_, _, trail)| trail).collect();
++        // A group barrier: `dx.op.barrier` whose mode waits for the group (bit 0,
++        // SyncThreadGroup). A fence alone (mode 2, `bvh_fences`) lets the other waves run on, so
++        // it separates nothing here.
++        let waits = |id: u32| -> bool {
++            matches!(&self.insts[id as usize].op, Op::Call(f, args) if *f == barrier_fn
++                && args.get(1).and_then(|&m| self.int_k(m)).is_some_and(|(_, mode)| mode & 1 != 0))
++        };
++        let is_perm_barrier = |id: u32| -> bool { !cand_set.contains(&id) && waits(id) };
++        let block_has_perm: Vec<bool> = self
++            .blocks
++            .iter()
++            .map(|blk| blk.body.iter().any(|&id| is_perm_barrier(id)))
++            .collect();
++        let mut drop = HashSet::new();
++        let mut visited = vec![false; self.blocks.len()];
++        let mut stack = Vec::new();
++        for &(start_b, store_id, trail_id) in candidates {
++            // (only a group barrier after a store: what the exchange made)
++            if !waits(trail_id) || !matches!(self.insts[store_id as usize].op, Op::Store(..)) {
++                continue;
++            }
++            let body = &self.blocks[start_b].body;
++            let Some(trail_pos) = body.iter().position(|&id| id == trail_id) else {
++                continue;
++            };
++            let Some(store_pos) = body.iter().position(|&id| id == store_id) else {
++                continue;
++            };
++            // Any permanent barrier later in the same block already separates this site's loads
++            // from any subsequent re-execution of its store.
++            if body[trail_pos + 1..].iter().any(|&id| is_perm_barrier(id)) {
++                drop.insert(trail_id);
++                continue;
++            }
++            let perm_before_store = body[..store_pos].iter().any(|&id| is_perm_barrier(id));
++            visited.fill(false);
++            stack.clear();
++            for &succ in &*successors(self.blocks[start_b].term) {
++                if !visited[succ] {
++                    visited[succ] = true;
++                    stack.push(succ);
++                }
++            }
++            let mut hazard = false;
++            while let Some(u) = stack.pop() {
++                if u == start_b {
++                    if !perm_before_store {
++                        hazard = true;
++                        break;
++                    }
++                    // Every path through start_b hits a permanent barrier before store_id.
++                    continue;
++                }
++                if block_has_perm[u] {
++                    continue;
++                }
++                for &succ in &*successors(self.blocks[u].term) {
++                    if !visited[succ] {
++                        visited[succ] = true;
++                        stack.push(succ);
++                    }
++                }
++            }
++            if !hazard {
++                drop.insert(trail_id);
++            }
++        }
++        if !drop.is_empty() {
++            for blk in &mut self.blocks {
++                blk.body.retain(|id| !drop.contains(id));
++            }
++        }
++    }
++
++    /// Count retained barriers after lowering. Recording the initial calls
++    /// alone also counts barriers removed by the control-flow pass.
++    #[cfg(test)]
++    pub(crate) fn barriers(&self) -> usize {
++        let Some(&barrier) = self.func_ids.get("dx.op.barrier") else { return 0 };
++        self.blocks
++            .iter()
++            .flat_map(|block| &block.body)
++            .filter(|&&id| matches!(self.insts[id as usize].op, Op::Call(f, _) if f == barrier))
++            .count()
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::super::{Module, Term};
++
++    #[test]
++    fn exchange_back_edge_needs_a_group_wait_not_just_a_fence() {
++        let retained = |mode: u32, bypass: bool| {
++            let mut m = Module::default();
++            let site = m.new_block();
++            let back = m.new_block();
++            let word = m.int(32);
++            let void = m.void();
++            let ty = m.func_ty(void, vec![word, word]);
++            let f = m.function("dx.op.barrier", ty, None, false);
++            let array = m.array(2, word);
++            let shared = m.global("lds", array, 3);
++            let zero = m.i32(0);
++            let ptr = m.element(site, shared, zero);
++            m.store(site, ptr, zero);
++            let store = m.last_inst_id(site);
++            let op = m.i32(80);
++            let wait = m.i32(9);
++            m.call(site, f, vec![op, wait]);
++            let trail = m.last_inst_id(site);
++            let other = m.i32(mode);
++            m.call(back, f, vec![op, other]);
++            let cond = m.bool(true);
++            m.terminate(site, if bypass { Term::CondBr(cond, back, site) } else { Term::Br(back) });
++            m.terminate(back, Term::Br(site));
++            m.prune_trailing_barriers(&[(site, store, trail)]);
++            m.barriers()
++        };
++        assert_eq!(retained(2, false), 2);
++        assert_eq!(retained(9, true), 2);
++        assert_eq!(retained(9, false), 1);
++    }
++}
+diff --git a/crates/larp-shader/src/emit/buffer_tests/compute.rs b/crates/larp-shader/src/emit/buffer_tests/compute.rs
+index c899b8de2e0ce0f042afcde9cdb044b013de6936..7e1afbc5ddd3b82db68f566ec60516e713b8e40b 100644
+--- a/crates/larp-shader/src/emit/buffer_tests/compute.rs
++++ b/crates/larp-shader/src/emit/buffer_tests/compute.rs
+@@ -123,3 +123,81 @@ fn global_dwords_share_a_load_only_for_bounded_offsets() {
+         assert_eq!(count(op, 193), scalar + width - 1); // -1 can wrap at the second dword
+     }
+ }
++
++/// Compare split-wave barrier counts on the same program, keeping the
++/// existing paired exchange path as the control.
++#[test]
++fn exchange_opt_matches_default_split_wave64() {
++    let mut body = Vec::new();
++    // v2 = v0 + 7; v3 = v0 << 2 (byte offset per thread)
++    body.push(0x25 << 25 | 2 << 17 | (128 + 7)); // v_add_nc_u32 v2, 7, v0
++    body.push(0x1A << 25 | 3 << 17 | (128 + 2)); // v_lshlrev_b32 v3, 2, v0
++    // Trigger split-wave64 `exchange` (`crosses = true`) via `v_mbcnt_lo_u32_b32 v5, -1, 0`.
++    body.extend_from_slice(&[0xD400_0000 | 0x365 << 16 | 5, 193 | (128 << 9)]);
++    // Guarded upper-half read (only lane 40 in wave 0 active; none in wave 1):
++    body.push(v_cmp_eq_v0(40));
++    body.push(s_and_saveexec_vcc64(20));
++    body.push(vop1(0x02, 22, vgpr(0))); // v_readfirstlane_b32 s22, v0 (guarded, upper half)
++    body.push(vop1(0x02, 23, vgpr(2))); // v_readfirstlane_b32 s23, v2 (guarded, upper half)
++    body.push(s_or_exec64(20));
++    // Guarded lower-half read (only lane 5 in wave 0 active; none in wave 1):
++    body.push(v_cmp_eq_v0(5));
++    body.push(s_and_saveexec_vcc64(26));
++    body.push(vop1(0x02, 25, vgpr(0))); // v_readfirstlane_b32 s25, v0 (guarded, lower half)
++    body.push(s_or_exec64(26));
++    // Unguarded first-lane read (lane 0 -> 0 in wave 0, 64 in wave 1):
++    body.push(vop1(0x02, 24, vgpr(0))); // v_readfirstlane_b32 s24, v0
++    // Pack s22 | (s23 << 8) | (s24 << 16) | (s25 << 24) into v4 and store to UAV[v0]:
++    body.push(0x8000_0000 | 0x1E << 23 | 23 << 16 | (128 + 8) << 8 | 23);
++    body.push(0x8000_0000 | 0x1E << 23 | 24 << 16 | (128 + 16) << 8 | 24);
++    body.push(0x8000_0000 | 0x1E << 23 | 25 << 16 | (128 + 24) << 8 | 25);
++    body.push(0x8000_0000 | 0x10 << 23 | 22 << 16 | 23 << 8 | 22);
++    body.push(0x8000_0000 | 0x10 << 23 | 22 << 16 | 24 << 8 | 22);
++    body.push(0x8000_0000 | 0x10 << 23 | 22 << 16 | 25 << 8 | 22);
++    body.push(vop1(0x01, 4, sgpr(22)));
++    // buffer_store_dword v4, v3, s[8:11], 0 offen offset:4 (skip dword 0 written by epilogue)
++    body.extend_from_slice(&[
++        0x38 << 26 | 0x1C << 18 | 1 << 12 | 4,
++        0x80 << 24 | (8 >> 2) << 16 | 4 << 8 | 3,
++    ]);
++
++    let compile = |on: bool, lds_bytes| {
++        let was_w32 = lower::TEST_HOST_WAVE32.replace(Some(true));
++        let was_opt = crate::emit::compute_options::TEST_EXCHANGE_OPT.replace(Some(on));
++        let mut barriers = None;
++        let shader = build_cs_full(
++            &body,
++            false,
++            test_cs_io([128, 1, 1]),
++            true,
++            false,
++            None,
++            lds_bytes,
++            (|_| {}, |l| barriers = Some(l.barriers)),
++        );
++        crate::emit::compute_options::TEST_EXCHANGE_OPT.set(was_opt);
++        lower::TEST_HOST_WAVE32.set(was_w32);
++        (barriers.unwrap(), shader)
++    };
++    let (b_off, shader_off) = compile(false, 0);
++    let (b_on, shader_on) = compile(true, 0);
++    eprintln!("split exchange barriers {b_off} -> {b_on}");
++    assert!(b_on < b_off, "exchange_opt should emit fewer barriers ({b_off} -> {b_on})");
++    assert_eq!(compile(true, 8192).0, compile(false, 8192).0);
++
++    let _lock = crate::emit::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
++    let hosts = wave_hosts(32);
++    if hosts.is_empty() {
++        eprintln!("split exchange readback skipped: no wave32 adapter");
++    }
++    for (adapter, host) in hosts {
++        let off = run_words(&host, &shader_off, [0; 4], 129).expect("control readback");
++        let on = run_words(&host, &shader_on, [0; 4], 129).expect("private slot readback");
++        for t in 0..128 {
++            let want = if t < 64 { 40 | (47 << 8) | (5 << 24) } else { 64 | (71 << 8) | (64 << 16) | (64 << 24) };
++            assert_eq!(off[t + 1], want, "{adapter} control thread {t}");
++            assert_eq!(on[t + 1], want, "{adapter} private slot thread {t}");
++        }
++        eprintln!("{adapter} matched both paths on 128 threads");
++    }
++}
+diff --git a/crates/larp-shader/src/emit/compute_options.rs b/crates/larp-shader/src/emit/compute_options.rs
+index 6d681b99fb5f2344e42dd44e82295fc76edfcd7c..0fbb929e4090269a6e34c1c40bc58bffeb484d31 100644
+--- a/crates/larp-shader/src/emit/compute_options.rs
++++ b/crates/larp-shader/src/emit/compute_options.rs
+@@ -15,6 +15,30 @@ pub(super) fn lds_one_half() -> bool {
+     })
+ }
+ 
++#[cfg(test)]
++thread_local! {
++    pub(crate) static TEST_EXCHANGE_OPT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
++}
++
++/// `LARP_EXCHANGE_OPT` (on since 1.4; `0` turns it off): reduces threadgroup barriers in split-wave64 compute
++/// shaders by (1) combining two-dword exchanges (`v_readfirstlane_b32` with a lane guard,
++/// `active_f64_sum`) into a single 4-dword-per-wave exchange, and (2) giving each exchange and
++/// `gone_slot` site its own dedicated LDS slice (within a 2048-dword / 8 KiB cap) so a
++/// post-lowering CFG pass can drop any trailing `dx.op.barrier` when every CFG cycle back to
++/// that site's store already crosses another permanent barrier. Exact. Part of the translation:
++/// the shader cache keys on it.
++pub(super) fn exchange_opt() -> bool {
++    #[cfg(test)]
++    if let Some(v) = TEST_EXCHANGE_OPT.get() {
++        return v;
++    }
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        let name = "LARP_EXCHANGE_OPT";
++        larp_core::switch::value_on_by_default(name, std::env::var_os(name).as_deref())
++    })
++}
++
+ /// Group consecutive global dwords using the same raw integer load as SMEM.
+ /// Existing vector loads already emitted by the base remain independent.
+ pub(super) fn smem_vec() -> bool {
+diff --git a/crates/larp-shader/src/emit/lower.rs b/crates/larp-shader/src/emit/lower.rs
+index 0d2ef8c5809f8e13bc050f78696836f3a791f005..0cc077b6faaf0adb3f02773859a2820e031a1aa1 100644
+--- a/crates/larp-shader/src/emit/lower.rs
++++ b/crates/larp-shader/src/emit/lower.rs
+@@ -36,6 +36,8 @@ mod perm;
+ /// `v_dot4_i32_i8` and `v_dot4c_i32_i8` lowering, a child module likewise.
+ #[path = "lower/dot.rs"]
+ mod dot;
++#[path = "lower/exchange.rs"]
++mod exchange;
+ #[path = "lower/split_lds.rs"]
+ mod split_lds;
+ use split_lds::group_thread;
+@@ -68,6 +70,8 @@ pub(crate) struct Lowered {
+     #[cfg(all(test, windows))]
+     pub(super) blocks_and_phis: (usize, usize),
+     #[cfg(all(test, windows))]
++    pub(super) barriers: usize,
++    #[cfg(all(test, windows))]
+     pub(super) typed_buffer_accesses: Vec<(String, [i64; 2], Option<i64>)>,
+     /// For tests: each user-data `cbufferLoadLegacy` of the lowered IR, before clean-up, as
+     /// (constant row, the value added to it if any; see `bitcode::Module::cbuffer_rows`).
+@@ -1884,6 +1888,14 @@ struct Lower<'a> {
+     gone_slot: Option<u32>,
+     /// This thread's dword of those (made in the entry block).
+     gone_own: Option<V>,
++    /// This thread's console wave index (`console_thread >> 6`), made in the entry block.
++    exchange_wave: Option<V>,
++    /// Trailing `dx.op.barrier` calls of dedicated-slot exchanges that may be dropped when every
++    /// CFG path back to the site's first store already crosses a permanent barrier:
++    /// `(dxil_block, first_store_inst_id, trailing_barrier_inst_id)`.
++    trailing_barriers: Vec<(usize, u32, u32)>,
++    /// The host wave index shared by private branch slots.
++    gone_wave: Option<V>,
+     /// Per IR block: every lane runs it ([`all_lane_blocks`]); with `left` only.
+     every: &'a Option<Vec<bool>>,
+     /// Each [`Atom::QuadLive`] as its kill's branch takes it ([`Self::quad_live`]), and
+@@ -7079,6 +7091,9 @@ impl<'a> Lower<'a> {
+             wavewise,
+             gone_slot,
+             gone_own: None,
++            exchange_wave: None,
++            trailing_barriers: Vec::new(),
++            gone_wave: None,
+             span: None,
+             live_guards: HashMap::new(),
+             float_modes: &fixed.float_modes,
+@@ -7966,6 +7981,12 @@ impl<'a> Lower<'a> {
+         {
+             LOOP_BARRIERS.set(true);
+         }
++        if super::exchange_opt() {
++            self.s.sync_lds_size();
++            if !self.trailing_barriers.is_empty() {
++                self.s.m.prune_trailing_barriers(&self.trailing_barriers);
++            }
++        }
+         let user_data = self.user_reads.values().copied().collect();
+         self.s.samplers = self.samplers.len() as u32;
+         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
+@@ -7981,6 +8002,8 @@ impl<'a> Lower<'a> {
+         let user_rows = self.user_data.map_or_else(Vec::new, |h| self.s.m.cbuffer_rows(h));
+         #[cfg(all(test, windows))]
+         let blocks_and_phis = self.s.m.blocks_and_phis();
++        #[cfg(all(test, windows))]
++        let barriers = self.s.m.barriers();
+         let dxil = {
+             let _zone = larp_tracy::zone!("shader: write DXIL");
+             self.s.finish()
+@@ -7989,6 +8012,8 @@ impl<'a> Lower<'a> {
+             #[cfg(all(test, windows))]
+             blocks_and_phis,
+             #[cfg(all(test, windows))]
++            barriers,
++            #[cfg(all(test, windows))]
+             typed_buffer_accesses,
+             #[cfg(test)]
+             user_rows,
+@@ -10272,7 +10297,26 @@ impl<'a> Lower<'a> {
+             return (lo, hi);
+         }
+         // the pair of dwords of this thread's console wave: its half's, then both
+-        let pair = self.exchange_pair(slot);
++        let waves = self
++            .s
++            .threads
++            .map_or(1, |t| t.iter().product::<u32>().div_ceil(64));
++        let dedicated = if super::exchange_opt() {
++            self.alloc_exchange_slot(2 * waves)
++        } else {
++            None
++        };
++        let pair = match dedicated {
++            Some(site_slot) => {
++                let e = self.s.entry;
++                let wave = self.exchange_wave_id();
++                let one = self.s.m.i32(1);
++                let twice = self.s.m.bin(e, Bin::Shl, wave, one);
++                let base = self.s.m.i32(site_slot);
++                self.s.m.bin(at, Bin::Add, base, twice)
++            }
++            None => self.exchange_pair(slot),
++        };
+         let cl = self.console_lane();
+         let five = self.s.m.i32(5);
+         let half = self.s.m.bin(at, Bin::LShr, cl, five);
+@@ -10280,6 +10324,7 @@ impl<'a> Lower<'a> {
+         let lds = self.s.lds();
+         let ptr = self.s.m.element(at, lds, index);
+         self.s.m.store(at, ptr, mine);
++        let store_id = self.s.m.last_inst_id(at);
+         self.group_sync(at);
+         let one = self.s.m.i32(1);
+         let k1 = self.s.m.bin(at, Bin::Add, pair, one);
+@@ -10289,6 +10334,10 @@ impl<'a> Lower<'a> {
+         let hi = self.s.m.load(at, p1);
+         // the slots are written again only after every thread read them
+         self.group_sync(at);
++        if dedicated.is_some() {
++            let trail_id = self.s.m.last_inst_id(at);
++            self.trailing_barriers.push((at, store_id, trail_id));
++        }
+         (lo, hi)
+     }
+ 
+@@ -10336,6 +10385,9 @@ impl<'a> Lower<'a> {
+         if small || self.local {
+             return (self.exchange_halves(at, a), self.exchange_halves(at, b));
+         }
++        if let Some(pair) = self.private_exchange_pair(at, a, b) {
++            return pair;
++        }
+         let Some(extra) = self.exchange_extra else {
+             return (self.exchange_halves(at, a), self.exchange_halves(at, b));
+         };
+@@ -10626,18 +10678,53 @@ impl<'a> Lower<'a> {
+             // or the region's meetings are on every way through it ([`Self::settle_left`]).
+             // Else every host wave of the group answers together.
+             let console = group > 64 && group.is_multiple_of(64) && (ends || self.wavewise.contains(&site));
+-            let own = match self.gone_own {
+-                Some(v) => v,
+-                None => {
+-                    // (host waves of 32 hold threads 32k..32k+31 of the group, `wave_base`)
++            let host_waves = group.div_ceil(32);
++            let dedicated = if super::exchange_opt() {
++                self.alloc_exchange_slot(host_waves)
++            } else {
++                None
++            };
++            let site_slot = dedicated.unwrap_or(slot);
++            let (own, other_opt) = match dedicated {
++                Some(site_slot) => {
+                     let e = self.s.entry;
+-                    let thread = self.console_thread();
+-                    let five = self.s.m.i32(5);
+-                    let wave = self.s.m.bin(e, Bin::LShr, thread, five);
+-                    let base = self.s.m.i32(slot);
+-                    let v = self.s.m.bin(e, Bin::Add, base, wave);
+-                    self.gone_own = Some(v);
+-                    v
++                    let wave = match self.gone_wave {
++                        Some(w) => w,
++                        None => {
++                            let thread = self.console_thread();
++                            let five = self.s.m.i32(5);
++                            let w = self.s.m.bin(e, Bin::LShr, thread, five);
++                            self.gone_wave = Some(w);
++                            w
++                        }
++                    };
++                    let base = self.s.m.i32(site_slot);
++                    let own = self.s.m.bin(at, Bin::Add, base, wave);
++                    let other = if console {
++                        let one = self.s.m.i32(1);
++                        let ow = self.s.m.bin(at, Bin::Xor, wave, one);
++                        Some(self.s.m.bin(at, Bin::Add, base, ow))
++                    } else {
++                        None
++                    };
++                    (own, other)
++                }
++                None => {
++                    let own = match self.gone_own {
++                        Some(v) => v,
++                        None => {
++                            // (host waves of 32 hold threads 32k..32k+31 of the group, `wave_base`)
++                            let e = self.s.entry;
++                            let thread = self.console_thread();
++                            let five = self.s.m.i32(5);
++                            let wave = self.s.m.bin(e, Bin::LShr, thread, five);
++                            let base = self.s.m.i32(slot);
++                            let v = self.s.m.bin(e, Bin::Add, base, wave);
++                            self.gone_own = Some(v);
++                            v
++                        }
++                    };
++                    (own, None)
+                 }
+             };
+             let i32t = self.s.t.i32;
+@@ -10645,23 +10732,29 @@ impl<'a> Lower<'a> {
+             let mine = self.s.m.cast(at, Cast::ZExt, some, i32t);
+             let ptr = self.s.m.element(at, lds, own);
+             self.s.m.store(at, ptr, mine);
++            let store_id = self.s.m.last_inst_id(at);
+             self.group_sync(at);
+             let mut all = self.s.m.i32(0);
+             if console {
+                 // (the console wave's host waves are 2c and 2c + 1)
+-                let base = self.s.m.i32(slot);
+-                let wave = self.s.m.bin(at, Bin::Sub, own, base);
+-                let one = self.s.m.i32(1);
+-                let other = self.s.m.bin(at, Bin::Xor, wave, one);
+-                let other = self.s.m.bin(at, Bin::Add, base, other);
++                let other = match other_opt {
++                    Some(v) => v,
++                    None => {
++                        let base = self.s.m.i32(site_slot);
++                        let wave = self.s.m.bin(at, Bin::Sub, own, base);
++                        let one = self.s.m.i32(1);
++                        let other = self.s.m.bin(at, Bin::Xor, wave, one);
++                        self.s.m.bin(at, Bin::Add, base, other)
++                    }
++                };
+                 for k in [own, other] {
+                     let ptr = self.s.m.element(at, lds, k);
+                     let x = self.s.m.load(at, ptr);
+                     all = self.s.m.bin(at, Bin::Or, all, x);
+                 }
+             } else {
+-                for w in 0..group.div_ceil(32) {
+-                    let k = self.s.m.i32(slot + w);
++                for w in 0..host_waves {
++                    let k = self.s.m.i32(site_slot + w);
+                     let ptr = self.s.m.element(at, lds, k);
+                     let x = self.s.m.load(at, ptr);
+                     all = self.s.m.bin(at, Bin::Or, all, x);
+@@ -10669,6 +10762,10 @@ impl<'a> Lower<'a> {
+             }
+             // the dwords are written again only after every thread read them
+             self.group_sync(at);
++            if dedicated.is_some() {
++                let trail_id = self.s.m.last_inst_id(at);
++                self.trailing_barriers.push((at, store_id, trail_id));
++            }
+             let z = self.s.m.i32(0);
+             some = self.s.m.cmp(at, pred::NE, all, z);
+         }
+diff --git a/crates/larp-shader/src/emit/lower/exchange.rs b/crates/larp-shader/src/emit/lower/exchange.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..bdcffcac011636ad302a58c9d3aa9655315de690
+--- /dev/null
++++ b/crates/larp-shader/src/emit/lower/exchange.rs
+@@ -0,0 +1,75 @@
++use super::{Bin, Lower, V};
++
++impl Lower<'_> {
++    /// Allocates `dwords` dedicated LDS dwords for a split-wave64 exchange or `gone_slot` site
++    /// (`LARP_EXCHANGE_OPT=1`), staying within an 8 KiB cap so LDS-heavy shaders never grow.
++    pub(super) fn alloc_exchange_slot(&mut self, dwords: u32) -> Option<u32> {
++        const MAX_EXCHANGE_LDS_DWORDS: u32 = 2048;
++        if self.s.lds_dwords.saturating_add(dwords) > MAX_EXCHANGE_LDS_DWORDS {
++            return None;
++        }
++        let slot = self.s.lds_dwords;
++        self.s.lds_dwords += dwords;
++        Some(slot)
++    }
++
++    /// This thread's console wave index (`console_thread >> 6`), made once in the entry block.
++    pub(super) fn exchange_wave_id(&mut self) -> V {
++        if let Some(v) = self.exchange_wave {
++            return v;
++        }
++        let e = self.s.entry;
++        let thread = self.console_thread();
++        let six = self.s.m.i32(6);
++        let wave = self.s.m.bin(e, Bin::LShr, thread, six);
++        self.exchange_wave = Some(wave);
++        wave
++    }
++
++    pub(super) fn private_exchange_pair(&mut self, at: usize, a: V, b: V) -> Option<((V, V), (V, V))> {
++        let waves = self
++            .s
++            .threads
++            .map_or(1, |t| t.iter().product::<u32>().div_ceil(64));
++        // Preserve the base's paired exchange when no private slot fits.
++        if super::super::exchange_opt() && let Some(site_slot) = self.alloc_exchange_slot(4 * waves) {
++            let e = self.s.entry;
++            let wave = self.exchange_wave_id();
++            let two = self.s.m.i32(2);
++            let quad_off = self.s.m.bin(e, Bin::Shl, wave, two);
++            let base = self.s.m.i32(site_slot);
++            let quad = self.s.m.bin(at, Bin::Add, base, quad_off);
++            let cl = self.console_lane();
++            let five = self.s.m.i32(5);
++            let one = self.s.m.i32(1);
++            let three = self.s.m.i32(3);
++            let half = self.s.m.bin(at, Bin::LShr, cl, five);
++            let half2 = self.s.m.bin(at, Bin::Shl, half, one);
++            let idx_a = self.s.m.bin(at, Bin::Add, quad, half2);
++            let idx_b = self.s.m.bin(at, Bin::Add, idx_a, one);
++            let lds = self.s.lds();
++            let pa = self.s.m.element(at, lds, idx_a);
++            let pb = self.s.m.element(at, lds, idx_b);
++            self.s.m.store(at, pa, a);
++            let store_id = self.s.m.last_inst_id(at);
++            self.s.m.store(at, pb, b);
++            self.group_sync(at);
++            let k1 = self.s.m.bin(at, Bin::Add, quad, one);
++            let k2 = self.s.m.bin(at, Bin::Add, quad, two);
++            let k3 = self.s.m.bin(at, Bin::Add, quad, three);
++            let p0 = self.s.m.element(at, lds, quad);
++            let p1 = self.s.m.element(at, lds, k1);
++            let p2 = self.s.m.element(at, lds, k2);
++            let p3 = self.s.m.element(at, lds, k3);
++            let lo_a = self.s.m.load(at, p0);
++            let lo_b = self.s.m.load(at, p1);
++            let hi_a = self.s.m.load(at, p2);
++            let hi_b = self.s.m.load(at, p3);
++            self.group_sync(at);
++            let trail_id = self.s.m.last_inst_id(at);
++            self.trailing_barriers.push((at, store_id, trail_id));
++            return Some(((lo_a, hi_a), (lo_b, hi_b)));
++        }
++        None
++    }
++}
+diff --git a/crates/larp-shader/src/emit/mod.rs b/crates/larp-shader/src/emit/mod.rs
+index d60d1f9d6262b03e1e7960ad664be4feb3b42eae..103c4b891a7ada219f1e7727e7dfe03c01beb129 100644
+--- a/crates/larp-shader/src/emit/mod.rs
++++ b/crates/larp-shader/src/emit/mod.rs
+@@ -109,7 +109,7 @@ pub(crate) mod by_hash;
+ pub use by_hash::{CodeKey, ProgramFacts, code_key, rules_for};
+ 
+ mod compute_options;
+-use compute_options::{lds_one_half, smem_vec};
++use compute_options::{exchange_opt, lds_one_half, smem_vec};
+ 
+ /// First 8 bytes (big-endian) of `c`'s BLAKE3 digest.
+ pub fn container_hash(c: &Container<'_>) -> u64 {
+diff --git a/crates/larp-shader/src/emit/shader.rs b/crates/larp-shader/src/emit/shader.rs
+index ff37908d0af6bef50b3f667a4fe2f4a190a79712..3a15bea7c71d4a338f8d56737482ae30e7817bf8 100644
+--- a/crates/larp-shader/src/emit/shader.rs
++++ b/crates/larp-shader/src/emit/shader.rs
+@@ -497,6 +497,13 @@ impl Shader {
+         g
+     }
+ 
++    /// Updates `@lds` and its GEPs if `lds_dwords` grew after `@lds` was first created.
++    pub fn sync_lds_size(&mut self) {
++        if let Some(g) = self.lds {
++            self.m.resize_global_array(g, self.lds_dwords);
++        }
++    }
++
+     /// Calls `dx.op.<name>` (class and overload) with `opcode` and `args`.
+     pub fn op(
+         &mut self,
+diff --git a/crates/larp-shader/src/lib.rs b/crates/larp-shader/src/lib.rs
+index 636d2f5dbf4b6cdc7589df752087e54eccd775a9..d4effc43357675323a9e8aaf088e8d1d9b3f5b75 100644
+--- a/crates/larp-shader/src/lib.rs
++++ b/crates/larp-shader/src/lib.rs
+@@ -88,6 +88,7 @@ pub fn sources() -> &'static [&'static str] {
+         include_str!("dxbc.rs"),
+         include_str!("dxil.rs"),
+         include_str!("emit/bitcode.rs"),
++        include_str!("emit/bitcode/exchange.rs"),
+         include_str!("emit/bitcode/opt.rs"),
+         include_str!("emit/bitcode/opt/guarded_facts.rs"),
+         include_str!("emit/by_hash.rs"),
+@@ -96,6 +97,7 @@ pub fn sources() -> &'static [&'static str] {
+         include_str!("emit/halves.rs"),
+         include_str!("emit/lower.rs"),
+         include_str!("emit/lower/dot.rs"),
++        include_str!("emit/lower/exchange.rs"),
+         include_str!("emit/lower/split_lds.rs"),
+         include_str!("emit/made.rs"),
+         include_str!("emit/mod.rs"),
+@@ -169,6 +171,7 @@ pub const SWITCHES: &[&str] = &[
+     "LARP_BVH_FENCES",
+     "LARP_COHERENT_VIEWS",
+     "LARP_DEFER_DISCARDS",
++    "LARP_EXCHANGE_OPT",
+     "LARP_GROUP_SYNC",
+     "LARP_HEAP_FIRST_LANE",
+     "LARP_HOST_WAVE",
+diff --git a/docs/environment-variables.md b/docs/environment-variables.md
+index 2daab315b867cc573f93d6ede1e236cef28b371f..bad7da0c0faa94455918c0ddc5bf9f0c62ad4ee8 100644
+--- a/docs/environment-variables.md
++++ b/docs/environment-variables.md
+@@ -251,6 +251,7 @@ The F10 unit tests set `LARP_TEST_F10_CONTROLS_CHILD` to the parent test process
+ | `LARP_NATIVE_SHADERS` | shader hashes, separated by spaces | unset | The listed programs are not replaced from `shader-replace`: the translated game shaders run instead. Part of the warm manifest's identity. |
+ | `LARP_FSR_VERSION` | a version the AMD runtime offers, by name or its first part (`3`, `3.1`) | unset: the runtime's pick | AMD FSR upscaler: the provider version its context is made with (`ffxOverrideVersion`). A version not offered is ignored, with a warning (said once); an empty value is ignored. Ignored by DLSS and DittoSR. |
+ | `LARP_HEAP_FIRST_LANE` | on or off word (`1`, `on`, `true`, `yes` / `0`, `off`, `false`, `no`); empty or another value keeps the default, the latter with a warning | `0` | Shader translation: scalarizes non-constant, uniform pixel-shader descriptor heap indices via `WaveReadLaneFirst` before the view/sampler heap clamp. Fixes `0x887A0006` (`DXGI_ERROR_DEVICE_HUNG`) view-heap page faults on Windows AMD (`amdxc64.dll`, RDNA 2/3/4 — #151, #636) without touching compute shaders (no green water/lights). Part of the shader cache key. |
++| `LARP_EXCHANGE_OPT` | on or off word | `1` | Allocate private shared-memory slots up to 8 KiB total to omit redundant trailing barriers in split-wave compute. Set to `0` to retain the original paired exchanges. Part of the shader cache key. |
+ | `LARP_LDS_ONE_HALF` | on or off word | `1` | In split-wave compute, omit a group barrier before a write only when the compiler proves all shared-memory accesses since the last barrier use the same half of a wave. Set to `0` to diagnose rendering differences. Part of the shader cache key. |
+ | `LARP_SMEM_VEC` | on or off word | `1` | Batch consecutive dwords of a global root-buffer load when the full offset range is proven safe. Set to `0` to keep global loads scalar. Existing vectorized scalar-buffer instructions are unaffected. Part of the shader cache key. |
+ | `LARP_EVEN_PACING` | on or off word (`1`, `on`, `true`, `yes` / `0`, `off`, `false`, `no`); another non-empty value reads as on, with a warning | `0` | Frame pacing: a frame begins at least one frame interval after the last one began, and is never begun early to catch up after a late one (otherwise a 45 ms frame at a 33 ms cap is followed by one 14 ms later, which frame generation shows as judder). From Zelbrad/VIda-LARP; not yet measured here. |

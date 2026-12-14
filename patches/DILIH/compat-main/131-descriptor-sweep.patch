@@ -1,0 +1,74 @@
+diff --git a/crates/larp-core/src/live.rs b/crates/larp-core/src/live.rs
+index d50daf1fcea30d7bf5483f5602b29e855d7541f4..38673484d3cc64cec712616c013cdf5c1b8814dd 100644
+--- a/crates/larp-core/src/live.rs
++++ b/crates/larp-core/src/live.rs
+@@ -118,6 +118,7 @@ pub static COPYAHEAD_RW: Switch = Switch::on("LARP_COPYAHEAD_RW");
+ pub static TEX_AHEAD: Switch = Switch::on("LARP_TEX_AHEAD");
+ pub static TEX_EARLY: Switch = Switch::new("LARP_TEX_EARLY", 0, tex_early);
+ pub static RT_UPDATE_NO_SIZE: Switch = Switch::off("LARP_RT_UPDATE_NO_SIZE");
++pub static DESC_SWEEP_OUTSIDE: Switch = Switch::off("LARP_DESC_SWEEP_OUTSIDE");
+ 
+ /// Every live switch.
+ pub static ALL: &[&Switch] = &[
+@@ -126,6 +127,7 @@ pub static ALL: &[&Switch] = &[
+     &TEX_AHEAD,
+     &TEX_EARLY,
+     &RT_UPDATE_NO_SIZE,
++    &DESC_SWEEP_OUTSIDE,
+ ];
+ 
+ /// The file was read with a change not yet in force.
+diff --git a/crates/larp-gpu/src/descriptor/stage.rs b/crates/larp-gpu/src/descriptor/stage.rs
+index 7a5d72ae7e2192ad7f36cf068bd03e0bc0d42219..3784f16c9516312929e1eb82ec085e371ccd348f 100644
+--- a/crates/larp-gpu/src/descriptor/stage.rs
++++ b/crates/larp-gpu/src/descriptor/stage.rs
+@@ -2319,6 +2319,24 @@ fn sweep_table_incremental(
+     swept
+ }
+ 
++/// LARP_DESC_SWEEP_OUTSIDE=1 (ZerefDragnee1l, LarpCity #3986).
++/// Both paths already run before the submission lock. Give staged views
++/// their own frame cadence when the idle-copy sweep is delayed by flights.
++pub(crate) fn sweep_outside() -> bool {
++    larp_core::live::DESC_SWEEP_OUTSIDE.on_or(sweep_outside_env)
++}
++
++fn sweep_outside_env() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = larp_core::switch::on("LARP_DESC_SWEEP_OUTSIDE");
++        if on {
++            tracing::info!("perf: staged views use their own sweep cadence (LARP_DESC_SWEEP_OUTSIDE)");
++        }
++        on
++    })
++}
++
+ /// Every [`SWEEP_FRAMES`] frames: lets go of the kept views no list used
+ /// for [`IDLE_FRAMES`] frames and of those that answer no more, and ends
+ /// the sets of threads that make views no more. Called before a submission
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index d3a46d150b7d41f9e9914745d0de34df41e3a6cb..b78791e56139309b333dba512359923bbfa80fbc 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -13654,11 +13654,17 @@ impl Host {
+         static SWEEPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+         let now = now_ms();
+         let last = SWEPT.load(Ordering::Relaxed);
+-        if sweep_due(behind, sweep_settle(), now, last)
++        let due = sweep_due(behind, sweep_settle(), now, last);
++        if (due || crate::descriptor::stage::sweep_outside())
+             && let Some(_guard) = try_enter_sweep(&SWEEPING)
+         {
+-            sweep();
+-            SWEPT.store(now_ms(), Ordering::Relaxed);
++            if due {
++                sweep();
++                SWEPT.store(now_ms(), Ordering::Relaxed);
++            } else {
++                // Leave the idle-copy deadline unchanged.
++                crate::descriptor::stage::sweep();
++            }
+         }
+     }
+ 

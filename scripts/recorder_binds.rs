@@ -1,0 +1,366 @@
+//! Offline breakdown of slow binds, preserving older captures without per-call timing.
+use super::{Event, Frame, ms};
+use std::io::{self, Write};
+
+#[derive(Default)]
+pub(super) struct Binds {
+    pub(super) probes: Vec<Event>,
+    pub(super) uses: Vec<Event>,
+    count: usize,
+    peaks: std::collections::BTreeMap<(u64, u64), Option<Event>>,
+    unknown: usize,
+    unchanged: usize,
+    calls: usize,
+    // Keep only the longest total bind and the longest measured call per frame.
+    longest: Option<Event>,
+    slowest_call: Option<Event>,
+}
+
+const NAMES: [&str; 11] = [
+    "Initial state and tracking",
+    "Descriptor heaps",
+    "Root signature",
+    "Pipeline state",
+    "Pipeline retention and depth bias",
+    "Shader stage setup",
+    "Descriptor tables and samplers",
+    "Memory preparation",
+    "Root constants",
+    "Root views and acceleration structures",
+    "Unordered access views",
+];
+impl Binds {
+    // Thread and completion time form a pair even if lanes arrived out of order.
+    // Discard ambiguous keys rather than guessing which pipeline ran.
+    pub(super) fn peak(&mut self, e: Event) {
+        self.peaks
+            .entry((e.tid, e.at))
+            .and_modify(|p| *p = None)
+            .or_insert(Some(e));
+    }
+    fn section(&self, e: Event) -> Option<Event> {
+        let p = self.peaks.get(&(e.tid, e.at)).copied().flatten()?;
+        (p.b <= e.a && p.a < NAMES.len() as u64).then_some(p)
+    }
+}
+pub(super) fn explain(f: &Frame, p: Event) -> String {
+    let name = NAMES.get(p.a as usize).unwrap_or(&"Unknown section");
+    format!(
+        "{name} · {:.3} ms · pipeline {}",
+        ms(p.b),
+        f.object("pipeline", p.c)
+    )
+}
+pub(super) fn label(f: &Frame, e: Event) -> String {
+    f.binds.section(e).map_or_else(
+        || "No value recorded for this metric".into(),
+        |p| explain(f, p),
+    )
+}
+impl Binds {
+    pub(super) fn add(&mut self, e: Event) {
+        self.count += 1;
+        if self.longest.is_none_or(|v| e.a > v.a) {
+            self.longest = Some(e);
+        }
+        match e.c {
+            1 => self.unchanged += 1,
+            c if c >= 2 && c - 2 <= e.a => {
+                self.calls += 1;
+                if self.slowest_call.is_none_or(|v| c > v.c) {
+                    self.slowest_call = Some(e)
+                }
+            }
+            _ => self.unknown += 1,
+        }
+    }
+}
+fn dominant(e: Event) -> Option<(&'static str, u64)> {
+    let peak = e.b & ((1 << 56) - 1);
+    let name = NAMES.get((e.b >> 56) as usize)?;
+    (peak <= e.a).then_some((*name, peak))
+}
+
+pub(super) fn probe_text(f: &Frame, e: Event) -> String {
+    let pipeline = f.object("pipeline", e.c);
+    if e.kind == "dispatchprobe" {
+        return format!(
+            "Dispatch recording · {} ns · X groups {} · pipeline {pipeline}",
+            e.a, e.b
+        );
+    }
+    let peak = dominant(e)
+        .map(|(name, ns)| format!("{name} {ns} ns"))
+        .unwrap_or_else(|| "No value recorded for this metric".to_string());
+    format!(
+        "Compute bind · {} ns · longest section {peak} · pipeline {pipeline}",
+        e.a
+    )
+}
+
+fn median(values: &mut [u64]) -> String {
+    if values.is_empty() {
+        return "—".to_string();
+    }
+    values.sort_unstable();
+    let n = values.len();
+    let a = values[(n - 1) / 2];
+    let b = values[n / 2];
+    (a + (b - a) / 2).to_string()
+}
+
+fn show_samples(out: &mut impl Write, f: &Frame) -> io::Result<()> {
+    use std::collections::BTreeMap;
+    let mut threads = BTreeMap::<u64, Vec<Event>>::new();
+    for &e in &f.binds.probes {
+        threads.entry(e.tid).or_default().push(e);
+    }
+    if threads.is_empty() {
+        return Ok(());
+    }
+    writeln!(
+        out,
+        "<h3>Compute dispatch samples · frame {}</h3><p>One in 61 calls per thread, sampled separately. Times are CPU wall time in nanoseconds, including timer overhead. The leading section won the most sampled binds. Counts cover this frame and may span multiple lists. These are samples, not frame totals.</p><table><tr><th>Worker</th><th>Binds</th><th>Median bind (ns)</th><th>Leading section · wins</th><th>Most sampled bind pipeline · count</th><th>Dispatches</th><th>Median issue (ns)</th></tr>",
+        f.id
+    )?;
+    let mut rows: Vec<_> = threads.into_iter().collect();
+    rows.sort_by_key(|(_, v)| std::cmp::Reverse(v.len()));
+    for (tid, events) in rows {
+        let mut phases = BTreeMap::new();
+        let mut psos = BTreeMap::new();
+        let (mut binds, mut issues) = (vec![], vec![]);
+        for e in events {
+            if e.kind == "dispatchprobe" {
+                issues.push(e.a);
+                continue;
+            }
+            binds.push(e.a);
+            *psos.entry(e.c).or_insert(0usize) += 1;
+            if let Some((phase, _)) = dominant(e) {
+                *phases.entry(phase).or_insert(0usize) += 1;
+            }
+        }
+        let peak = phases
+            .into_iter()
+            .max_by_key(|p| p.1)
+            .map_or_else(|| "—".into(), |(n, k)| format!("{n} · {k}"));
+        let pso = psos.into_iter().max_by_key(|p| p.1).map_or_else(
+            || "—".into(),
+            |(p, k)| format!("{} · {k}", f.object("pipeline", p)),
+        );
+        writeln!(
+            out,
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{peak}</td><td>{pso}</td><td>{}</td><td>{}</td></tr>",
+            f.object("thread", tid),
+            binds.len(),
+            median(&mut binds),
+            issues.len(),
+            median(&mut issues)
+        )?;
+    }
+    writeln!(out, "</table>")
+}
+
+pub(super) fn use_text(f: &Frame, e: Event) -> String {
+    let earlier = e.b & ((1 << 48) - 1);
+    let active = e.b >> 48;
+    let status = match (earlier, active) {
+        (0, 0) => "First call".into(),
+        (n, 0) => format!("Reuse after {n} calls"),
+        (n, k) if k <= n => format!("Overlap at entry · {k} of {n} prior calls still active"),
+        _ => "Invalid call count".into(),
+    };
+    format!(
+        "{status} · {:.3} ms · pipeline {}",
+        ms(e.a),
+        f.object("pipeline", e.c)
+    )
+}
+
+pub(super) fn show(out: &mut impl Write, f: &Frame) -> io::Result<()> {
+    if !f.binds.uses.is_empty() {
+        writeln!(out, "<h3>Slow SetPipelineState calls</h3><p>Calls ≥100 µs. History starts before the capture window and belongs to each host wrapper. Shared pipeline objects can have multiple wrappers. First use does not establish driver compilation.</p>")?;
+        writeln!(out, "<table><tr><th>End in frame</th><th>Worker</th><th>Use history and call time</th></tr>")?;
+        for &e in &f.binds.uses {
+            writeln!(out, "<tr><td>{:.3} ms</td><td>{}</td><td>{}</td></tr>",
+                ms(e.at.saturating_sub(f.lo)), f.object("thread", e.tid), use_text(f, e))?;
+        }
+        writeln!(out, "</table>")?;
+    }
+    show_samples(out, f)?;
+    let b = &f.binds;
+    let Some(long) = b.longest else { return Ok(()) };
+    writeln!(
+        out,
+        "<h3>Pipeline binding</h3><p>{} binds ≥100 µs ended in this frame. {} changed the pipeline, {} kept it and {} lack valid call timing.</p>",
+        b.count, b.calls, b.unchanged, b.unknown
+    )?;
+    if b.unknown == b.count {
+        return writeln!(
+            out,
+            "<p>SetPipelineState timing unavailable. Select pipelinebind on a supporting build. A slow bind alone cannot identify a driver stall.</p>"
+        );
+    }
+    writeln!(
+        out,
+        "<table><tr><th>Observation</th><th>Worker</th><th>Bind</th><th>SetPipelineState</th><th>Outside call</th><th>Longest section</th><th>Wait overlap*</th></tr>"
+    )?;
+    for (label, e) in [
+        ("Longest bind", Some(long)),
+        ("Longest call", b.slowest_call),
+    ] {
+        let Some(e) = e else { continue };
+        if label == "Longest call" && (long.tid, long.at, long.c) == (e.tid, e.at, e.c) {
+            continue;
+        }
+        let overlap = f.audit.bind_overlap(e);
+        let (call, rest) = match e.c {
+            1 => ("Unchanged".into(), format!("{:.3} ms", ms(e.a))),
+            c if c >= 2 && c - 2 <= e.a => (
+                format!("{:.3} ms", ms(c - 2)),
+                format!("{:.3} ms", ms(e.a - (c - 2))),
+            ),
+            _ => ("Unknown".into(), "—".into()),
+        };
+        let kind = if e.b == 1 { "compute" } else { "graphics" };
+        let overlap = overlap.map_or_else(|| "Unverified".into(), |us| format!("{:.3} ms", ms(us)));
+        writeln!(
+            out,
+            "<tr><td>{label} · {kind}</td><td>{}</td><td>{:.3} ms</td><td>{call}</td><td>{rest}</td><td>{}</td><td>{overlap}</td></tr>",
+            f.object("thread", e.tid),
+            ms(e.a),
+            self::label(f, e)
+        )?;
+    }
+    writeln!(
+        out,
+        "</table><p>* Largest overlap of the whole bind with a displayed wait for that worker’s candidate release. The call is part of the bind. The longest section is a single contiguous part of the bind. It can include the pipeline call. Wall time includes descheduling and does not measure GPU execution.</p>"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn phase_for_a_bind_survives_csv_parsing_and_rendering() {
+        let data = format!(
+            "{}\n100,4,1,0,returned,0,0,0\n30000,5,3,0,bindpeak,8,24000,1234\n30000,5,3,0,bind,25287,1,3\n60000,5,1,0,returned,0,0,0\n0,0,0,0,complete,4,0,16384\n",
+            super::super::HEADER
+        );
+        let (rows, _, _) = super::super::collect(data.as_bytes()).unwrap();
+        let f = &rows[0];
+        let mut page = vec![];
+        show(&mut page, f).unwrap();
+        let html = String::from_utf8(page).unwrap();
+        assert!(html.contains("Root constants · 24.000 ms"));
+        assert!(html.contains("frame-5.html#pipeline-1234"));
+        assert!(html.contains("25.286 ms"));
+    }
+    #[test]
+    fn phase_requires_exact_match_and_valid_duration() {
+        let mut f = Frame::default();
+        let e = Event {
+            tid: 3,
+            at: 600,
+            a: 410,
+            kind: "bind",
+            ..Default::default()
+        };
+        let p = Event {
+            a: 6,
+            b: 322,
+            c: 43,
+            kind: "bindpeak",
+            ..e
+        };
+        f.binds.peak(p);
+        assert!(label(&f, e).contains("Descriptor tables and samplers · 0.322 ms"));
+        for bad in [
+            Event { tid: 4, ..e },
+            Event { at: 601, ..e },
+            Event { a: 50, ..e },
+        ] {
+            assert!(f.binds.section(bad).is_none());
+        }
+        f.binds.peak(p);
+        assert!(f.binds.section(e).is_none());
+    }
+    #[test]
+    fn old_and_invalid_binds_remain_unknown() {
+        let mut f = Frame::default();
+        for c in [0, 503, u64::MAX] {
+            f.binds.add(Event {
+                a: 500,
+                c,
+                ..Default::default()
+            })
+        }
+        let mut bytes = vec![];
+        show(&mut bytes, &f).unwrap();
+        assert!(
+            String::from_utf8(bytes)
+                .unwrap()
+                .contains("timing unavailable")
+        );
+    }
+    #[test]
+    fn distinguishes_unchanged_from_submicrosecond_call() {
+        let mut f = Frame::default();
+        for c in [1, 2, 302] {
+            f.binds.add(Event {
+                a: 500,
+                c,
+                ..Default::default()
+            })
+        }
+        let mut bytes = vec![];
+        show(&mut bytes, &f).unwrap();
+        let html = String::from_utf8(bytes).unwrap();
+        assert!(html.contains("2 changed"));
+        assert!(html.contains("Unchanged"));
+        assert!(html.contains("0.300 ms"));
+        assert!(html.contains("0.200 ms"));
+    }
+    #[test]
+    fn use_history_is_independent_of_bind_sampling() {
+        let data = format!(
+            "{}\n1,1,7,0,returned,0,0,0\n4000,2,8,0,psouse,1234,0,321\n5000,2,7,0,psouse,802,281474976710657,321\n7000,2,7,0,psouse,700,2,321\n50000,2,7,0,returned,0,0,0\n0,0,0,0,complete,5,0,131072\n",
+            super::super::HEADER
+        );
+        let (rows, _, _) = super::super::collect(data.as_bytes()).unwrap();
+        assert_eq!(rows[0].binds.count, 0);
+        let mut page = vec![];
+        show(&mut page, &rows[0]).unwrap();
+        let html = String::from_utf8(page).unwrap();
+        assert!(html.contains("First call · 1.234 ms"));
+        assert!(html.contains("Overlap at entry · 1 of 1"));
+        assert!(html.contains("Reuse after 2 calls"));
+        assert!(html.contains(&rows[0].object("pipeline", 321)));
+    }
+    #[test]
+    fn compute_samples_are_not_slow_binds_and_link_to_evidence() {
+        let packed = (6u64 << 56) | 720;
+        let data = format!(
+            "{}\n100,4,1,0,returned,0,0,0\n3000,5,3,0,bindprobe,900,{packed},1234\n4000,5,3,0,dispatchprobe,200,7,1234\n60000,5,1,0,returned,0,0,0\n0,0,0,0,complete,4,0,32768\n",
+            super::super::HEADER
+        );
+        let (rows, _, _) = super::super::collect(data.as_bytes()).unwrap();
+        let f = &rows[0];
+        assert_eq!(f.binds.count, 0);
+        let mut page = vec![];
+        show(&mut page, f).unwrap();
+        let html = String::from_utf8(page).unwrap();
+        assert!(html.contains("Descriptor tables and samplers · 1"));
+        assert!(html.contains("frame-5.html#pipeline-1234"));
+        assert!(html.contains(">200</td>"));
+        assert!(
+            dominant(Event {
+                a: 700,
+                b: packed,
+                ..Default::default()
+            })
+            .is_none()
+        );
+        assert_eq!(median(&mut [9, 3]), "6");
+    }
+}

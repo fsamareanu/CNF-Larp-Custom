@@ -1,0 +1,238 @@
+diff --git a/crates/larp-shader/src/emit/lower.rs b/crates/larp-shader/src/emit/lower.rs
+index 7f0a632ce7ab19a9f2711fc085fd0dedd0a4bbb5..660e772fea7ea989d1e8ecd0835b5a90e8c43a5d 100644
+--- a/crates/larp-shader/src/emit/lower.rs
++++ b/crates/larp-shader/src/emit/lower.rs
+@@ -45,6 +45,9 @@ mod nanexact;
+ mod split_lds;
+ use split_lds::group_thread;
+ 
++#[path = "lower/uav_fences.rs"]
++mod uav_fences;
++
+ type Why = &'static str;
+ 
+ /// How an interpolation evaluates an input channel.
+@@ -1707,6 +1710,8 @@ struct Lower<'a> {
+     tail: Vec<Option<usize>>,
+     /// The program writes UAVs: barriers fence them too.
+     writes_uavs: bool,
++    /// None keeps the whole-program rule, including fence-only translations.
++    uav_fences: Option<HashSet<(usize, usize)>>,
+     /// src0 of the current instruction as DPP fetched it.
+     src0: Option<V>,
+     /// Compute code that reads other lanes: thread ids follow the host
+@@ -7062,6 +7067,13 @@ impl<'a> Lower<'a> {
+             rpo: vec![usize::MAX; p.blocks.len()],
+             tail: vec![None; p.blocks.len()],
+             writes_uavs: fixed.writes_uavs,
++            // A fence without a group wait does not prove all threads met.
++            // Keep the old rule throughout those programs.
++            uav_fences: if fence_only.is_empty() {
++                uav_fences::uav_fences(p, fixed.writes_uavs, &no_barrier)
++            } else {
++                None
++            },
+             src0: None,
+             console_lanes,
+             split_lds,
+@@ -13022,7 +13034,8 @@ impl<'a> Lower<'a> {
+                 // barrier is the wave's, and a wave that ended is not
+                 // waited for. With `LARP_GROUP_SYNC=1` one some thread may
+                 // not reach keeps its fences only (`fence_only_barriers`).
+-                let mut mode = if self.writes_uavs { 1 | 2 | 8 } else { 1 | 8 };
++                let fence = self.writes_uavs && self.uav_fences.as_ref().is_none_or(|f| f.contains(&(b, i)));
++                let mut mode = if fence { 1 | 2 | 8 } else { 1 | 8 };
+                 // (a barrier without the wait is no meeting of the group)
+                 if self.fence_only.contains(&b) {
+                     mode &= !1;
+diff --git a/crates/larp-shader/src/emit/lower/uav_fences.rs b/crates/larp-shader/src/emit/lower/uav_fences.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..54e09c9df2c2129b900f1f6f1e26baeecfe012b0
+--- /dev/null
++++ b/crates/larp-shader/src/emit/lower/uav_fences.rs
+@@ -0,0 +1,165 @@
++//! Optional device-memory fence selection from DILIH. This only changes the
++//! UAV bit. Thread-group synchronization and shared-memory fences stay intact.
++
++use std::collections::HashSet;
++
++use super::{Fields, Inst, Program};
++
++fn barrier_uav_on() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("LARP_BARRIER_UAV").is_some_and(|v| v == "1"))
++}
++
++/// `LARP_BARRIER_UAV=1`: the `s_barrier`s of a program that writes UAVs (`writes`) that
++/// keep the UAV fence, as `(block, instruction)`; `None`: every one (the switch off, or no
++/// UAV writes: the old rule decides). On the console `s_barrier` follows the waits that
++/// make earlier memory accesses complete, so every barrier of a writing program got the
++/// fence (a stall on device memory). One that no device memory access reaches without a
++/// fenced barrier between (a groupshared reduction after the loads) orders nothing in device
++/// memory. A read counts as much as a write: without the fence a load still in flight at the
++/// barrier may return what another thread stores after it (a scan that reads `buf[i - s]`,
++/// meets, then writes `buf[i]`); the waits a device memory barrier puts before the
++/// console's `s_barrier` rule that out.
++/// Barriers of `no_barrier` blocks are not emitted and clear nothing.
++pub(super) fn uav_fences(p: &Program, writes: bool, no_barrier: &HashSet<usize>) -> Option<HashSet<(usize, usize)>> {
++    (barrier_uav_on() && writes).then(|| needed(p, |b, _| !no_barrier.contains(&b)))
++}
++
++/// Whether `inst` reads, writes or atomically changes device memory (any buffer, image,
++/// scalar or global/flat memory instruction; samples too: an image may be a UAV's memory).
++fn touches_memory(inst: &Inst) -> bool {
++    matches!(inst.fields, Fields::Image { .. } | Fields::Buffer { .. } | Fields::Smem { .. } | Fields::Flat { .. })
++}
++
++/// The emitted barriers that a device memory access reaches along some path without an
++/// emitted barrier between.
++fn needed(p: &Program, emitted: impl Fn(usize, usize) -> bool) -> HashSet<(usize, usize)> {
++    let barrier = |b: usize, i: usize, inst: &Inst| {
++        matches!(inst.fields, Fields::Sopp { .. }) && inst.name() == "s_barrier" && emitted(b, i)
++    };
++    // Whether a block ends with an access not fenced since.
++    let walk = |b: usize, mut dirty: bool, mut at: Option<&mut HashSet<(usize, usize)>>| {
++        for (i, inst) in p.blocks[b].insts.iter().enumerate() {
++            if touches_memory(inst) {
++                dirty = true;
++            } else if barrier(b, i, inst) {
++                if dirty && let Some(set) = at.as_deref_mut() {
++                    set.insert((b, i));
++                }
++                dirty = false;
++            }
++        }
++        dirty
++    };
++    let n = p.blocks.len();
++    let mut dirty_in = vec![false; n];
++    let mut changed = true;
++    while changed {
++        changed = false;
++        for b in 0..n {
++            if walk(b, dirty_in[b], None) {
++                for s in p.blocks[b].exit.successors() {
++                    if s < n && !dirty_in[s] {
++                        dirty_in[s] = true;
++                        changed = true;
++                    }
++                }
++            }
++        }
++    }
++    let mut out = HashSet::new();
++    for b in 0..n {
++        walk(b, dirty_in[b], Some(&mut out));
++    }
++    out
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::ir;
++
++    const S_BARRIER: u32 = 0xBF8A_0000;
++    const S_ENDPGM: u32 = 0xBF81_0000;
++    // `buffer_store_dword v0, off, s[0:3], 0`
++    const STORE: [u32; 2] = [0xE070_0000, 0x8000_0000];
++    // `buffer_load_dword v0, off, s[0:3], 0`
++    const LOAD: [u32; 2] = [0xE030_0000, 0x8000_0000];
++
++    fn build(words: &[u32]) -> Program {
++        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
++        ir::build(&bytes, false, 4).expect("ir::build")
++    }
++
++    fn barriers(p: &Program) -> Vec<(usize, usize)> {
++        let mut out = Vec::new();
++        for (b, blk) in p.blocks.iter().enumerate() {
++            for (i, inst) in blk.insts.iter().enumerate() {
++                if inst.name() == "s_barrier" {
++                    out.push((b, i));
++                }
++            }
++        }
++        out
++    }
++
++    #[test]
++    fn uav_fence_only_after_a_write() {
++        let mut w = vec![S_BARRIER];
++        w.extend(STORE);
++        w.extend([S_BARRIER, S_BARRIER, S_ENDPGM]);
++        let p = build(&w);
++        let at = barriers(&p);
++        let set = needed(&p, |_, _| true);
++        assert_eq!(at.len(), 3);
++        assert!(!set.contains(&at[0]));
++        assert!(set.contains(&at[1]));
++        assert!(!set.contains(&at[2]));
++    }
++
++    /// A scan in device memory: read `buf[i - s]`, meet, write `buf[i]`. Without the fence the
++    /// read may still be in flight when another thread's write lands.
++    #[test]
++    fn a_read_another_thread_overwrites_keeps_its_fence() {
++        let mut w = LOAD.to_vec();
++        w.push(S_BARRIER);
++        w.extend(STORE);
++        w.extend([S_BARRIER, S_BARRIER, S_ENDPGM]);
++        let p = build(&w);
++        let at = barriers(&p);
++        let set = needed(&p, |_, _| true);
++        assert_eq!(at.len(), 3);
++        assert!(set.contains(&at[0]), "the read before the write");
++        assert!(set.contains(&at[1]));
++        assert!(!set.contains(&at[2]), "nothing in between");
++    }
++
++    #[test]
++    fn a_loop_carries_the_write_back_to_its_barrier() {
++        // `s_mov_b32 s0, 0`, then a loop: barrier, store, branch back.
++        let mut w = vec![0xBE80_0380, S_BARRIER];
++        w.extend(STORE);
++        w.extend([0xBF85_0000 | (-4i16 as u16 as u32), S_ENDPGM]);
++        let p = build(&w);
++        let at = barriers(&p);
++        assert!(needed(&p, |_, _| true).contains(&at[0]), "the back edge must fence");
++    }
++
++    #[test]
++    fn a_barrier_left_out_clears_nothing() {
++        let mut w = STORE.to_vec();
++        w.extend([S_BARRIER, S_BARRIER, S_ENDPGM]);
++        let p = build(&w);
++        let at = barriers(&p);
++        let first = at[0];
++        let set = needed(&p, |b, i| (b, i) != first);
++        assert!(set.contains(&at[1]));
++        assert!(!set.contains(&first));
++    }
++
++    #[test]
++    fn off_or_no_writes_leaves_it_to_the_old_rule() {
++        let p = build(&[S_BARRIER, S_ENDPGM]);
++        assert!(uav_fences(&p, false, &HashSet::new()).is_none());
++    }
++}
+diff --git a/crates/larp-shader/src/lib.rs b/crates/larp-shader/src/lib.rs
+index da7d686f6fd13d66a80a647519ec67aeb5bd4a1f..72ba55313dbce26c3cb3f73a205cec6fe0ecba43 100644
+--- a/crates/larp-shader/src/lib.rs
++++ b/crates/larp-shader/src/lib.rs
+@@ -103,6 +103,7 @@ pub fn sources() -> &'static [&'static str] {
+         include_str!("emit/lower/exchange.rs"),
+         include_str!("emit/lower/nanexact.rs"),
+         include_str!("emit/lower/split_lds.rs"),
++        include_str!("emit/lower/uav_fences.rs"),
+         include_str!("emit/made.rs"),
+         include_str!("emit/mod.rs"),
+         include_str!("emit/postfx.rs"),
+@@ -175,6 +176,7 @@ pub fn rect_source() -> &'static str {
+ /// The switches the translation of a shader reads (`LARP_...`): part of
+ /// what a kept translation was made with.
+ pub const SWITCHES: &[&str] = &[
++    "LARP_BARRIER_UAV",
+     "LARP_BFE_NATIVE",
+     "LARP_BVH_FENCES",
+     "LARP_COLOUR_GUARD",

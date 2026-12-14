@@ -1,0 +1,83 @@
+diff --git a/crates/larp-shader/src/emit/lower.rs b/crates/larp-shader/src/emit/lower.rs
+index 28a92551416500ab3470d59aa52d205fdce48625..a2c592930b1400ca589606605e45dad8a9cc5a26 100644
+--- a/crates/larp-shader/src/emit/lower.rs
++++ b/crates/larp-shader/src/emit/lower.rs
+@@ -9389,6 +9389,19 @@ impl<'a> Lower<'a> {
+         self.s.m.select(c, zeros, signed, r)
+     }
+ 
++    /// A console fused f32 multiply-add `a * b + c` (`v_fma_f32`, `v_fmaak_f32`,
++    /// `v_fmamk_f32`, `v_fmac_f32`): with [`super::fma_split`], a multiply then an add, each
++    /// rounded (no fast-math flags, so the driver keeps them apart); without, `FMad`.
++    fn fused(&mut self, a: V, b: V, c: V) -> V {
++        if !super::fma_split() {
++            return self.fmad(a, b, c);
++        }
++        let blk = self.cur;
++        let m = self.s.m.bin(blk, Bin::Mul, a, b);
++        let r = self.s.m.bin(blk, Bin::Add, m, c);
++        r
++    }
++
+     fn fmad(&mut self, a: V, b: V, c: V) -> V {
+         self.s.op(
+             self.cur,
+@@ -16280,9 +16293,8 @@ impl<'a> Lower<'a> {
+                 float(self, r)
+             }
+             "v_fma_f32" | "v_fmaak_f32" | "v_fmamk_f32" => {
+-                // shortcut: DXIL has no fused f32 multiply-add; FMad lets the driver fuse.
+                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
+-                let r = self.fmad(a, bb, cc);
++                let r = self.fused(a, bb, cc);
+                 float(self, r)
+             }
+             "v_div_scale_f32" => {
+@@ -16448,7 +16460,7 @@ impl<'a> Lower<'a> {
+                     }
+                 };
+                 let r = match name {
+-                    "v_fmac_f32" => self.fmad(a, bb, acc),
++                    "v_fmac_f32" => self.fused(a, bb, acc),
+                     "v_mac_f32" => {
+                         let m = self.s.m.bin(c, Bin::Mul, a, bb);
+                         self.s.m.bin(c, Bin::Add, m, acc)
+diff --git a/crates/larp-shader/src/emit/mod.rs b/crates/larp-shader/src/emit/mod.rs
+index 3de3dd5ca3952455c3bd12ac3c74a759e8ef6a47..db5e9f0543c96525492ea01b691c37acee805c5c 100644
+--- a/crates/larp-shader/src/emit/mod.rs
++++ b/crates/larp-shader/src/emit/mod.rs
+@@ -286,6 +286,22 @@ pub fn f16_host_round() -> bool {
+         && *NATIVE_HALF.get_or_init(|| false)
+ }
+ 
++#[cfg(test)]
++thread_local! {
++    /// For tests on this thread: [`fma_split`] as if `LARP_FMA_SPLIT` turned it on
++    /// (`Some(true)`) or off (`Some(false)`), whatever the environment says.
++    static TEST_FMA_SPLIT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
++}
++
++/// `LARP_FMA_SPLIT` (on; `=0` turns it off): see the module comment (the bandaid larp fork).
++fn fma_split() -> bool {
++    #[cfg(test)]
++    if let Some(on) = TEST_FMA_SPLIT.get() {
++        return on;
++    }
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| !std::env::var_os("LARP_FMA_SPLIT").is_some_and(|v| v == "0"))
++}
+ /// `LARP_JOIN_EDGES`: empty edge blocks are left out of the module
+ /// ([`bitcode::Module::skip_empty_edges`]), so that a loop whose exits all lead to one join
+ /// has one exit block, as DXC's code has, not one empty block per exit, which the AMD
+diff --git a/crates/larp-shader/src/lib.rs b/crates/larp-shader/src/lib.rs
+index 5bfa14a275f8fc94c4b9dee67bbe0384735d18ef..cdaf7fb1296f6eca8d57c2fd0abb8fb09dcef1a5 100644
+--- a/crates/larp-shader/src/lib.rs
++++ b/crates/larp-shader/src/lib.rs
+@@ -179,6 +179,7 @@ pub const SWITCHES: &[&str] = &[
+     "LARP_EXCHANGE_OPT",
+     "LARP_F16_HOST_ROUND",
+     "LARP_F16_NATIVE",
++    "LARP_FMA_SPLIT",
+     "LARP_GROUP_SYNC",
+     "LARP_HEAP_FIRST_LANE",
+     "LARP_HOST_WAVE",

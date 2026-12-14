@@ -1,0 +1,361 @@
+diff --git a/apps/larp/src/run.rs b/apps/larp/src/run.rs
+index aba5f846d6ba5a0eaaa804603b2dbe7cbed4af5e..60cef76a9804146ab61ba2aef19001fd16cfb2c3 100644
+--- a/apps/larp/src/run.rs
++++ b/apps/larp/src/run.rs
+@@ -45,6 +45,10 @@ pub fn run(
+     ));
+     let threads = larp_hle::settings::layer_value(&settings, "preload_threads");
+     larp_hle::modules::d3d12x::configure_preload_threads(preload_threads_setting(threads.as_deref()));
++    // The embedded tables describe the same Series X build as the title hooks.
++    larp_gpu::pipeline::configure_atlas_title(
++        build.is_some_and(|build| build.blake3 == larp_game::KNOWN_BUILDS[0].blake3),
++    );
+     let images = cfg.cache_subdir("images")?;
+     larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?, pipelines_dir(&cfg, &settings)?);
+     // Our replacement shaders, before the title starts.
+diff --git a/crates/larp-gpu/src/pipeline.rs b/crates/larp-gpu/src/pipeline.rs
+index 98e80ed816e2c2d683391569fe3a5045b0ed021f..35908eac96824b529d9a059d0a7484eeec098577 100644
+--- a/crates/larp-gpu/src/pipeline.rs
++++ b/crates/larp-gpu/src/pipeline.rs
+@@ -1038,7 +1038,9 @@ pub(crate) use make::{SinceReport, since_report};
+ #[cfg(test)]
+ pub(crate) use make::testing as make_testing;
+ mod catalog;
++mod chunks;
+ mod created;
++mod cutscene;
+ pub(crate) mod host;
+ mod known;
+ mod make;
+@@ -1047,6 +1049,11 @@ pub mod precompile;
+ pub(crate) use manifest::PIPELINE_SOURCES;
+ pub(crate) mod samplers;
+ 
++/// Only allow embedded tables for the build they describe.
++pub fn configure_atlas_title(matches: bool) {
++    chunks::set_title(matches);
++}
++
+ /// Has the blobs' writer append to the lists of the title's creations
+ /// (`blobs::save_soon`); called by the host's sweep.
+ pub(crate) fn save_lists_soon() {
+@@ -1118,6 +1125,10 @@ pub fn save_pipeline_cache() {
+     crate::shader_cache::end();
+     blobs::end();
+     blobs::save_created();
++    let (keys, ready, not_ready) = cutscene::counts();
++    if keys != 0 {
++        tracing::info!(keys, ready, not_ready, "cutscene pipelines: readiness at first request");
++    }
+ }
+ 
+ /// The diagnostics report's line of the pipeline blobs (`blobs::report`).
+diff --git a/crates/larp-gpu/src/pipeline/chunks.rs b/crates/larp-gpu/src/pipeline/chunks.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..73bed2cd5ebbdbfe5b2d354baaafa9dda8b038cf
+--- /dev/null
++++ b/crates/larp-gpu/src/pipeline/chunks.rs
+@@ -0,0 +1,17 @@
++//! Shared access to optional packed tables.
++
++mod atlas;
++
++pub(super) fn set_title(matches: bool) {
++    atlas::set_title(matches);
++}
++
++/// Whether the running exe is the one the built-in Atlas tables fit (`crate::texatlas`).
++pub(super) fn atlas_title_fits() -> bool {
++    atlas::title_fits()
++}
++
++/// The two texts of a blob packed as the Atlas tables are (`crate::texatlas`).
++pub(super) fn atlas_unpack(blob: &[u8]) -> Option<(String, String)> {
++    atlas::unpack(blob)
++}
+diff --git a/crates/larp-gpu/src/pipeline/chunks/atlas.rs b/crates/larp-gpu/src/pipeline/chunks/atlas.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..bca55410b574a5ab14cddb7424d7adef7dbfe6d5
+--- /dev/null
++++ b/crates/larp-gpu/src/pipeline/chunks/atlas.rs
+@@ -0,0 +1,24 @@
++//! Shared decoder for pipeline and texture tables. The launcher checks
++//! the original executable before the cache can open any embedded table.
++
++use std::sync::OnceLock;
++
++#[allow(dead_code)] // (`pack` is build.rs's and the tests')
++mod pack;
++
++/// Whether the running exe is the one the built-in tables fit (set by the chunks' install).
++static TITLE_FITS: OnceLock<bool> = OnceLock::new();
++
++pub(super) fn set_title(matches: bool) {
++    let _ = TITLE_FITS.set(matches);
++}
++
++/// The two texts of a blob packed as the tables are ([`pack`]; `crate::texatlas`).
++pub(super) fn unpack(blob: &[u8]) -> Option<(String, String)> {
++    pack::unpack(blob)
++}
++
++/// Whether the running exe is the one the built-in tables fit (false before the chunks' install).
++pub(super) fn title_fits() -> bool {
++    TITLE_FITS.get() == Some(&true)
++}
+diff --git a/crates/larp-gpu/src/pipeline/cutscene.rs b/crates/larp-gpu/src/pipeline/cutscene.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..68a8f8659f70a3c515407df3e7b7308a4c476d84
+--- /dev/null
++++ b/crates/larp-gpu/src/pipeline/cutscene.rs
+@@ -0,0 +1,175 @@
++//! LARP_CUTSCENE_PIPELINES selects graphics pipelines likely to be needed
++//! by a cutscene regardless of the player's position. These are candidates
++//! for early creation under the same memory guard as earlier draws.
++//!
++//! Keep game-derived keys outside the repository. A local list in the
++//! pipeline cache takes precedence over the optional private build input
++//! from LARP_ATLAS_DIR. The latter requires a matching executable at runtime.
++
++use std::collections::HashSet;
++use std::sync::OnceLock;
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++
++/// The list's file, beside the Atlas tables (build) or the pipeline blobs (a trial).
++pub(crate) const FILE: &str = "cutscene-pipelines.txt";
++
++/// The list built into the program (packed as the Atlas tables are; empty if built without).
++static EMBEDDED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cutscene.bin"));
++/// The built-in list's date.
++const EMBEDDED_BUILT: &str = env!("LARP_CUTSCENE_BUILT");
++
++/// `LARP_CUTSCENE_PIPELINES`: on unless `0`.
++pub(crate) fn on() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| switch(std::env::var("LARP_CUTSCENE_PIPELINES").ok().as_deref()))
++}
++
++fn switch(value: Option<&str>) -> bool {
++    value.is_none_or(|v| v.trim() != "0")
++}
++
++/// The keys of a list's text: the first word of each line that is a key
++/// (32 hex digits, as `make::key_of` writes them); `#` comments and blank
++/// lines passed over.
++pub(crate) fn parse(text: &str) -> HashSet<String> {
++    text.lines()
++        .map(|line| line.split('#').next().unwrap_or(""))
++        .filter_map(|line| line.split_ascii_whitespace().next())
++        .filter(|word| is_key(word))
++        .map(str::to_ascii_lowercase)
++        .collect()
++}
++
++fn is_key(word: &str) -> bool {
++    word.len() == 32 && word.bytes().all(|b| b.is_ascii_hexdigit())
++}
++
++/// Where the list came from.
++#[derive(Debug, PartialEq)]
++enum Source {
++    Folder,
++    Embedded,
++}
++
++/// The list's text: the cache folder's file if there is one, else the
++/// built-in list's if the program has one and the running exe is its own.
++fn text(folder: Option<String>, title_fits: bool, embedded: impl FnOnce() -> Option<String>) -> Option<(Source, String)> {
++    if let Some(t) = folder {
++        return Some((Source::Folder, t));
++    }
++    if !title_fits {
++        return None;
++    }
++    embedded().map(|t| (Source::Embedded, t))
++}
++
++/// The built-in list's text, if any.
++fn embedded() -> Option<String> {
++    if EMBEDDED.is_empty() {
++        return None;
++    }
++    let unpacked = super::chunks::atlas_unpack(EMBEDDED);
++    if unpacked.is_none() {
++        tracing::warn!("cutscene pipelines: the built-in list does not unpack");
++    }
++    unpacked.map(|(list, _)| list)
++}
++
++/// The listed keys, read once (`None`: off, or no list for this exe).
++pub(crate) fn keys() -> Option<&'static HashSet<String>> {
++    static KEYS: OnceLock<Option<HashSet<String>>> = OnceLock::new();
++    KEYS.get_or_init(|| {
++        if !on() {
++            tracing::info!("cutscene pipelines: off (LARP_CUTSCENE_PIPELINES=0)");
++            return None;
++        }
++        let folder = super::blobs::dir().and_then(|d| std::fs::read_to_string(d.join(FILE)).ok());
++        let fits = super::chunks::atlas_title_fits();
++        let Some((source, text)) = text(folder, fits, embedded) else {
++            if EMBEDDED.is_empty() {
++                tracing::info!("cutscene pipelines: none (this build has no list built in, and the cache folder none)");
++            } else {
++                tracing::info!(
++                    "cutscene pipelines: none (the built-in list is for game build 1.0.2.1 only, not this exe)"
++                );
++            }
++            return None;
++        };
++        let keys = parse(&text);
++        tracing::info!(
++            keys = keys.len(),
++            source = ?source,
++            built = EMBEDDED_BUILT,
++            "cutscene pipelines: made at their creation and kept (LARP_CUTSCENE_PIPELINES)"
++        );
++        (!keys.is_empty()).then_some(keys)
++    })
++    .as_ref()
++}
++
++/// For `larp precompile` (no title runs there, so no exe to check): the
++/// list's keys, the cache folder's or the built-in one's, ranked with the
++/// used ones (a key no listed pipeline has does nothing there). Empty when off.
++pub(crate) fn keys_for_precompile() -> HashSet<String> {
++    if !on() {
++        return HashSet::new();
++    }
++    let folder = super::blobs::dir().and_then(|d| std::fs::read_to_string(d.join(FILE)).ok());
++    text(folder, true, embedded).map_or_else(HashSet::new, |(_, t)| parse(&t))
++}
++
++/// Whether the pipeline with `key` is on the list.
++pub(crate) fn contains(key: &str) -> bool {
++    keys().is_some_and(|k| k.contains(key))
++}
++
++/// First uses of listed pipelines: made by then, and not.
++static FIRST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
++
++/// First request during this run, before waiting for the worker.
++pub(crate) fn first_ask(key: &str, made: bool) {
++    if contains(key) {
++        FIRST[usize::from(!made)].fetch_add(1, Relaxed);
++    }
++}
++
++/// Listed keys and how often they were ready or pending at first use.
++pub(crate) fn counts() -> (usize, u64, u64) {
++    (keys().map_or(0, HashSet::len), FIRST[0].load(Relaxed), FIRST[1].load(Relaxed))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    const A: &str = "00112233445566778899aabbccddeeff";
++    const B: &str = "ffeeddccbbaa99887766554433221100";
++
++    #[test]
++    fn parses_keys_and_passes_over_the_rest() {
++        let text = format!("# a comment\n{A} seed\n\n  {B}  character # why\nnot-a-key\n{A}\n0123\n");
++        let keys = parse(&text);
++        assert_eq!(keys.len(), 2);
++        assert!(keys.contains(A) && keys.contains(B));
++        // Upper case is the same key.
++        assert!(parse(&A.to_ascii_uppercase()).contains(A));
++        // 33 digits is no key.
++        assert!(parse(&format!("{A}0")).is_empty());
++    }
++
++    #[test]
++    fn on_unless_zero() {
++        assert!(switch(None));
++        assert!(switch(Some("1")));
++        assert!(!switch(Some(" 0 ")));
++    }
++
++    #[test]
++    fn the_folder_wins_and_the_built_in_list_needs_its_exe() {
++        let built = || Some("built".to_owned());
++        assert_eq!(text(Some("mine".into()), false, built), Some((Source::Folder, "mine".into())));
++        assert_eq!(text(None, true, built), Some((Source::Embedded, "built".into())));
++        assert_eq!(text(None, false, built), None);
++        assert_eq!(text(None, true, || None), None);
++    }
++}
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+index c8448abb48293f6d582444b32b155f9d4403bae3..437e83ccfd98027d6399c6cb78680f5f445bc929 100644
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -1200,6 +1200,8 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+         if let Some(base) = &p.base {
+             // The next start makes the variant with its pipeline ([`listed`]).
+             super::created::note_quad(&base.key);
++        } else if !p.computes() {
++            super::cutscene::first_ask(&p.key, p.made.get().is_some());
+         }
+         super::created::note_first_use(&p.key, !p.computes(), p.base.is_none());
+     }
+diff --git a/crates/larp-gpu/src/pipeline/make/warm.rs b/crates/larp-gpu/src/pipeline/make/warm.rs
+index d94dd2e70b083b21b83b97567ed4dcb86e0b1e32..b5fe37f554d02d315f9bfc570173b0d51e1c3a23 100644
+--- a/crates/larp-gpu/src/pipeline/make/warm.rs
++++ b/crates/larp-gpu/src/pipeline/make/warm.rs
+@@ -112,7 +112,14 @@ fn first_draw_asked(value: &str) -> bool {
+ }
+ 
+ pub(super) fn selected(p: &Pending) -> bool {
+-    p.computes() || p.base.is_some() || premade(p) || select_graphics(p, used_keys())
++    if p.computes() || p.base.is_some() || premade(p) {
++        return true;
++    }
++    if super::super::cutscene::contains(p.key()) {
++        p.used.store(true, Ordering::Relaxed);
++        return true;
++    }
++    select_graphics(p, used_keys())
+ }
+ 
+ fn select_graphics(p: &Pending, keys: Option<&HashSet<String>>) -> bool {
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
+index 0955bc9a31f9d23d0a2e02c11328abbac8d83d79..e68727ca61e733a497f05ad40a00e7401ccfe457 100644
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
+@@ -724,8 +724,11 @@ pub(crate) const PIPELINE_SOURCES: &[(&str, &str)] = &[
+     ("pipeline.rs", include_str!("../pipeline.rs")),
+     ("pipeline/blobs.rs", include_str!("blobs.rs")),
+     ("pipeline/catalog.rs", include_str!("catalog.rs")),
++    ("pipeline/chunks.rs", include_str!("chunks.rs")),
++    ("pipeline/chunks/atlas.rs", include_str!("chunks/atlas.rs")),
+     ("pipeline/chunks/atlas/pack.rs", include_str!("chunks/atlas/pack.rs")),
+     ("pipeline/created.rs", include_str!("created.rs")),
++    ("pipeline/cutscene.rs", include_str!("cutscene.rs")),
+     ("pipeline/host.rs", include_str!("host.rs")),
+     ("pipeline/known.rs", include_str!("known.rs")),
+     ("pipeline/make.rs", include_str!("make.rs")),
+diff --git a/crates/larp-gpu/src/pipeline/precompile.rs b/crates/larp-gpu/src/pipeline/precompile.rs
+index e6796a95974c3c35fdc17756894889f8a6e4e411..11909120cc6af03ec22b708884d7ed7f8c5cfe89 100644
+--- a/crates/larp-gpu/src/pipeline/precompile.rs
++++ b/crates/larp-gpu/src/pipeline/precompile.rs
+@@ -248,10 +248,19 @@ pub fn pipelines(
+     if read.without_shader != 0 || !read.whole_catalogs(dir) {
+         return Err(format!("incomplete pipeline catalogs ({} missing shader references)", read.without_shader));
+     }
+-    let used = super::created::drawn();
++    // Include older caches that only recorded graphics draws.
++    let mut used = super::created::used();
++    used.extend(super::created::drawn());
+     let with_variant = super::created::quads();
+     let old = std::fs::read_to_string(dir.join(STAMP)).ok();
+-    let order = ordered(&list, &used, used_only);
++    // `LARP_CUTSCENE_PIPELINES`: the shipped list's rank with the used ones (a
++    // used-only precompile makes their blobs too); the stamp counts the used list alone.
++    let shipped = super::cutscene::keys_for_precompile();
++    let used_or_shipped: HashSet<String> = used.union(&shipped).cloned().collect();
++    if !shipped.is_empty() {
++        eprintln!("precompile: {} pipelines of the cutscene list made with the used ones", shipped.len());
++    }
++    let order = ordered(&list, &used_or_shipped, used_only);
+     let targets: Vec<Option<Targets>> = list.iter().map(|p| p.graphics.as_ref().map(|g| targets_of(p, g))).collect();
+     let wanted = variant_targets(targets.iter().zip(&list).map(|(t, p)| (t.as_ref(), with_variant.contains(p.key()))));
+     let mut todo = Vec::new();

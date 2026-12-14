@@ -1,0 +1,59 @@
+diff --git a/crates/larp-gpu/src/cardmem.rs b/crates/larp-gpu/src/cardmem.rs
+index fccb7e45996b86b6fe8cd698df0db4462af297c7..7f0b9fa7aa9ad22344b99112743cee4e65cff212 100644
+--- a/crates/larp-gpu/src/cardmem.rs
++++ b/crates/larp-gpu/src/cardmem.rs
+@@ -1148,13 +1148,53 @@ fn room_asked_adds_up_to_a_bound_and_is_taken_once() {
+ /// counted with the use: a load makes many copies between two looks.
+ pub(crate) fn may_place(bytes: u64) -> bool {
+     let Some(f) = figures() else { return true };
+-    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
++    let limit = f.budget / 10 * 8;
++    if place_atomic() {
++        return place_counted(&PLACED_SINCE, f.used, limit, bytes);
++    }
++    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= limit;
+     if may {
+         PLACED_SINCE.fetch_add(bytes, Relaxed);
+     }
+     may
+ }
+ 
++/// `LARP_PLACE_ATOMIC=1` (off; after LarpCeption f23fa82, from NoxVI):
++/// [`may_place`]'s check and its count of what it allowed are one step, so
++/// threads making copies at once cannot each pass the check on the same
++/// count and together go past four fifths of the budget.
++fn place_atomic() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var("LARP_PLACE_ATOMIC").is_ok_and(|v| v.trim() == "1"))
++}
++
++/// With [`place_atomic`]: whether `bytes` more stay within `limit` with `used`
++/// and what was allowed since the look, counted if so.
++fn place_counted(placed: &AtomicU64, used: u64, limit: u64, bytes: u64) -> bool {
++    placed
++        .fetch_update(Relaxed, Relaxed, |since| {
++            let total = since.checked_add(bytes)?;
++            (used.checked_add(total)? <= limit).then_some(total)
++        })
++        .is_ok()
++}
++
++#[cfg(test)]
++#[test]
++fn concurrent_placements_cannot_claim_the_same_room() {
++    let placed = AtomicU64::new(0);
++    std::thread::scope(|scope| {
++        let take = || place_counted(&placed, 100, 164, 64);
++        let a = scope.spawn(take);
++        let b = scope.spawn(take);
++        assert_ne!(a.join().unwrap(), b.join().unwrap());
++    });
++    assert!(!place_counted(&placed, 100, 164, 1));
++    assert!(!place_counted(&placed, 0, u64::MAX, u64::MAX));
++    assert!(!place_counted(&placed, u64::MAX, u64::MAX, 1));
++    assert_eq!(placed.load(Relaxed), 64);
++}
++
+ /// Whether the host copies of the title's alias pool share memory as the
+ /// title's resources share pages (`crate::poolheap`), as far as is known
+ /// now: on a UMA host (its card memory is the system's), on a card whose

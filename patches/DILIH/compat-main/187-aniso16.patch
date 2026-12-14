@@ -1,0 +1,363 @@
+diff --git a/crates/larp-gpu/src/aniso16.rs b/crates/larp-gpu/src/aniso16.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..f0f2411211f651927305713858af213fb32a9e13
+--- /dev/null
++++ b/crates/larp-gpu/src/aniso16.rs
+@@ -0,0 +1,86 @@
++//! `LARP_ANISO_16=1` (off by default; larpcity/larp #2910 by Jordanmuss99,
++//! GPL-3.0-or-later): every anisotropic sampler filters at 16x, the
++//! console's samplers (`crate::sampler::console`) and the shaders' static
++//! ones (`crate::pipeline::host`) alike. The title asks 2x to 8x; under an
++//! upscaler's lower render resolution that blurs roads, wood and shores
++//! seen at a slant. Point and bilinear samplers are left as they are.
++//!
++//! Read once for the run, so that the static samplers made first in a fixed
++//! order on NVIDIA (`crate::pipeline::samplers::prime`), the root signatures
++//! and the console's samplers all agree. On, the promoted forms of the
++//! title's anisotropic static samplers get places of their own after the
++//! title's (`TITLE_ANISO16`): their pipelines' blobs are named apart from
++//! the 2x to 8x ones and are compiled once, on the first run with it on.
++//! Off, nothing changes: the same samplers, places and blob names.
++
++use std::borrow::Cow;
++use std::sync::OnceLock;
++
++use larp_shader::emit::StaticSampler;
++
++/// `LARP_ANISO_16=1`, read once.
++pub(crate) fn on() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = larp_core::switch::on("LARP_ANISO_16");
++        if on {
++            tracing::info!("samplers: anisotropic ones filter at 16x (LARP_ANISO_16=1)");
++        }
++        on
++    })
++}
++
++/// Whether a host filter code is anisotropic (plain, comparison, minimum or
++/// maximum reduction; point or linear mip).
++pub(crate) fn anisotropic(filter: u32) -> bool {
++    filter & !0x181 == 0x54
++}
++
++/// `s` with 16x anisotropy if it is anisotropic; else as it is.
++pub(crate) fn promote(s: &StaticSampler) -> StaticSampler {
++    let mut out = *s;
++    if anisotropic(out.filter) {
++        out.max_anisotropy = 16;
++    }
++    out
++}
++
++/// A shader's static samplers as its root signature takes them: promoted
++/// with `LARP_ANISO_16=1`, else the same ones (borrowed).
++pub(crate) fn static_samplers(samplers: &[StaticSampler]) -> Cow<'_, [StaticSampler]> {
++    if on() && samplers.iter().any(|s| anisotropic(s.filter)) {
++        Cow::Owned(samplers.iter().map(promote).collect())
++    } else {
++        Cow::Borrowed(samplers)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn sampler(filter: u32, max_anisotropy: u32) -> StaticSampler {
++        StaticSampler {
++            filter,
++            address: [1, 1, 1],
++            mip_lod_bias: 0.0,
++            max_anisotropy,
++            comparison: 1,
++            border: 0,
++            min_lod: 0.0,
++            max_lod: 12.0,
++        }
++    }
++
++    #[test]
++    fn only_anisotropic_filters_are_promoted() {
++        for f in [0x55, 0x54, 0xd5, 0x155, 0x1d5] {
++            assert!(anisotropic(f), "{f:#x}");
++            assert_eq!(promote(&sampler(f, 4)).max_anisotropy, 16);
++        }
++        for f in [0x0, 0x14, 0x15, 0x95, 0x1, 0x10] {
++            assert!(!anisotropic(f), "{f:#x}");
++            assert_eq!(promote(&sampler(f, 1)), sampler(f, 1));
++        }
++    }
++}
+diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
+index ee3144fe3c49d5ba21f3a64f2a39b3236860f81b..70e687727015beecf1c38eb1ad472ea0c1647bde 100644
+--- a/crates/larp-gpu/src/lib.rs
++++ b/crates/larp-gpu/src/lib.rs
+@@ -181,6 +181,7 @@ pub mod root;
+ pub mod rootsize;
+ mod rt;
+ mod rtbuilds;
++mod aniso16;
+ mod sampler;
+ mod sessionwatch;
+ pub mod shader_cache;
+diff --git a/crates/larp-gpu/src/pipeline/host.rs b/crates/larp-gpu/src/pipeline/host.rs
+index ef45151b67c90baceb75a9c5d07477f457405c52..e06addd40028edd677bb0d2ce5139741863f0947 100644
+--- a/crates/larp-gpu/src/pipeline/host.rs
++++ b/crates/larp-gpu/src/pipeline/host.rs
+@@ -902,7 +902,7 @@ impl HostPipeline {
+         let mut samplers = Vec::new();
+         let mut bound = Vec::new();
+         // Each stage's static samplers, for their places (`super::samplers`).
+-        let mut sampled: Vec<&[larp_shader::emit::StaticSampler]> = Vec::new();
++        let mut sampled = Vec::new();
+         // A replacement retry must select the same layout as building its
+         // unreplaced shaders directly, including the blob name.
+         let selected = |k: usize| {
+@@ -1056,8 +1056,8 @@ impl HostPipeline {
+                     });
+                 }
+             }
+-            sampled.push(&t.static_samplers);
+-            for (n, s) in t.static_samplers.iter().enumerate() {
++            let static_samplers = crate::aniso16::static_samplers(&t.static_samplers);
++            for (n, s) in static_samplers.iter().enumerate() {
+                 samplers.push(D3D12_STATIC_SAMPLER_DESC {
+                     Filter: D3D12_FILTER(s.filter as i32),
+                     AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
+@@ -1074,6 +1074,7 @@ impl HostPipeline {
+                     ShaderVisibility: visibility,
+                 });
+             }
++            sampled.push(static_samplers);
+             bound.push(stage);
+         }
+         if is_amd {
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
+index 3ef0c1de881068d6f9502da4afec53dfff9b28fa..1335308ed5732a199b98de5c875bbac600418672 100644
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
+@@ -752,6 +752,7 @@ fn to_hex(bytes: &[u8; 16]) -> String {
+ /// blob names. Tested in `tests/pipeline_sources.rs` against `pipeline/` and
+ /// `descriptor/` files and `crate::` imports.
+ pub(crate) const PIPELINE_SOURCES: &[(&str, &str)] = &[
++    ("aniso16.rs", include_str!("../aniso16.rs")),
+     ("bvh.rs", include_str!("../bvh.rs")),
+     ("byteviews.rs", include_str!("../byteviews.rs")),
+     ("descriptor.rs", include_str!("../descriptor.rs")),
+@@ -1438,7 +1439,7 @@ mod tests {
+     /// shader replacements, or the blobs' own switch.
+     #[test]
+     fn runtime_knobs_never_name_a_description_input() {
+-        let inputs = larp_shader::SWITCHES.iter().copied().chain(["LARP_SHADER_REPLACE", "LARP_PIPELINE_BLOBS"]);
++        let inputs = larp_shader::SWITCHES.iter().copied().chain(["LARP_SHADER_REPLACE", "LARP_PIPELINE_BLOBS", "LARP_ANISO_16"]);
+         for input in inputs {
+             assert!(affects_blobs(OsStr::new(input)), "{input} is left out of the identity");
+             assert!(!RUNTIME_ONLY.contains(&input), "{input} is listed as runtime-only");
+diff --git a/crates/larp-gpu/src/pipeline/samplers.rs b/crates/larp-gpu/src/pipeline/samplers.rs
+index 5d032a6f9b382a04ed40392e4079fd35f4649ffe..1789d2d28d0efd7c22886d75e3632b5082e13050 100644
+--- a/crates/larp-gpu/src/pipeline/samplers.rs
++++ b/crates/larp-gpu/src/pipeline/samplers.rs
+@@ -100,6 +100,15 @@ const TITLE: [Words; 27] = [
+     [0x0, 0x3, 0x3, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],
+ ];
+ 
++/// Promoted forms of the five anisotropic title samplers. Preserve all
++/// released slots and any order read from Wine's list before appending.
++const TITLE_ANISO16: [Words; 4] = [
++    [0x55, 0x1, 0x1, 0x1, 0x0, 0x10, 0x1, 0x0, 0x0, 0x41400000],
++    [0x55, 0x4, 0x4, 0x4, 0x0, 0x10, 0x1, 0x0, 0x0, 0x41400000],
++    [0x55, 0x3, 0x3, 0x3, 0x0, 0x10, 0x1, 0x0, 0x0, 0x41400000],
++    [0x55, 0x1, 0x1, 0x1, 0xbfc00000, 0x10, 0x1, 0x0, 0x0, 0x41400000],
++];
++
+ /// How the driver is given a sampler for it to take its place.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ enum Method {
+@@ -145,10 +154,10 @@ pub(crate) fn prime(device: &ID3D12Device) {
+     let Some(method) = method(crate::host::on_wine(), || nvidia(device)) else {
+         return;
+     };
+-    let every_run = every_run(&match method {
++    let every_run = seeded(&match method {
+         Method::RootSignature => Vec::new(),
+         Method::Pipeline => list::read(),
+-    });
++    }, crate::aniso16::on());
+     let began = Instant::now();
+     let mut made = Made {
+         samplers: Vec::new(),
+@@ -329,6 +338,18 @@ fn method(wine: bool, nvidia: impl FnOnce() -> bool) -> Option<Method> {
+     }
+ }
+ 
++fn seeded(listed: &[Words], aniso16: bool) -> Vec<Words> {
++    let mut order = every_run(listed);
++    if aniso16 {
++        for w in TITLE_ANISO16 {
++            if !order.contains(&w) {
++                order.push(w);
++            }
++        }
++    }
++    order
++}
++
+ /// The order every run starts with: [`TITLE`], then those of `listed` not in
+ /// it, each once, in their order.
+ fn every_run(listed: &[Words]) -> Vec<Words> {
+@@ -370,13 +391,13 @@ impl Places {
+ /// For a sampler not in this run's order the place is this run's own, and
+ /// so is the name: a later run never reads the blob. Call before the root
+ /// signature is made.
+-pub(crate) fn places(device: &ID3D12Device, stages: &[&[StaticSampler]]) -> Places {
+-    let Some(order) = ORDER.get().filter(|_| stages.iter().any(|s| !s.is_empty())) else {
++pub(crate) fn places(device: &ID3D12Device, stages: &[impl AsRef<[StaticSampler]>]) -> Places {
++    let Some(order) = ORDER.get().filter(|_| stages.iter().any(|s| !s.as_ref().is_empty())) else {
+         return Places(Vec::new());
+     };
+     let stages: Vec<Vec<Words>> = stages
+         .iter()
+-        .map(|s| s.iter().map(words).collect())
++        .map(|s| s.as_ref().iter().map(words).collect())
+         .collect();
+     // Held while the met ones are made and listed: a sampler's index in
+     // `made` is the place the driver gives it, and the list has one writer
+@@ -752,6 +773,28 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn promoted_samplers_append_after_released_and_persisted_slots() {
++        let listed = [other(1), TITLE_ANISO16[1], other(2)];
++        for list in [&[][..], &listed[..]] {
++            let off = seeded(list, false);
++            assert_eq!(off, every_run(list));
++            let on = seeded(list, true);
++            assert!(on.starts_with(&off));
++            assert_ne!(identity_of(&on), identity_of(&off));
++            for w in TITLE_ANISO16 {
++                assert_eq!(on.iter().filter(|&&v| v == w).count(), 1);
++            }
++            for w in TITLE {
++                let promoted = words(&crate::aniso16::promote(&sampler(&w)));
++                assert!(on.contains(&promoted));
++                if promoted != w {
++                    assert!(TITLE_ANISO16.contains(&promoted));
++                }
++            }
++        }
++    }
++
+     /// TITLE's places as released: blobs on players' disks are named by
+     /// these places.
+     ///
+@@ -1441,8 +1484,9 @@ mod tests {
+             eprintln!("not NVIDIA on native Windows, static samplers are not primed; skipped");
+             return;
+         }
+-        // No pipeline cache folder here: no list, the title's order alone.
+-        assert_eq!(identity(), b"title places");
++        // No pipeline cache folder here. Include the optional promoted slots.
++        let order = seeded(&[], crate::aniso16::on());
++        assert_eq!(identity(), identity_of(&order));
+         let _ = take_run_own();
+         // Under Wine the tag the names have had since the order, on native
+         // Windows the generation after it.
+@@ -1450,7 +1494,7 @@ mod tests {
+             Method::Pipeline => TAG.to_vec(),
+             Method::RootSignature => [TAG, &GENERATION.to_le_bytes()].concat(),
+         };
+-        for (i, w) in TITLE.iter().enumerate() {
++        for (i, w) in order.iter().enumerate() {
+             let name = places(device, &[&[sampler(w)]]);
+             assert_eq!(
+                 name.bytes(),
+@@ -1466,10 +1510,10 @@ mod tests {
+         assert!(!take_run_own(), "taken");
+         assert_eq!(name.bytes(), places(device, &[&[sampler(&other)]]).bytes());
+         assert!(take_run_own());
+-        assert!(places(device, &[]).bytes().is_empty());
+-        assert!(places(device, &[&[]]).bytes().is_empty());
++        assert!(places(device, &[] as &[&[StaticSampler]]).bytes().is_empty());
++        assert!(places(device, &[&[] as &[StaticSampler]]).bytes().is_empty());
+         assert!(!take_run_own());
+         // Samplers made past the list leave the identity as it was.
+-        assert_eq!(identity(), b"title places");
++        assert_eq!(identity(), identity_of(&order));
+     }
+ }
+diff --git a/crates/larp-gpu/src/sampler.rs b/crates/larp-gpu/src/sampler.rs
+index 1b2b1f0dabf974f9e28fc5d224f056c4422a257c..90a91b94b0e1b3a7ce58e3b422544d4180f071b1 100644
+--- a/crates/larp-gpu/src/sampler.rs
++++ b/crates/larp-gpu/src/sampler.rs
+@@ -163,6 +163,10 @@ fn border_component(value: f32) -> f32 {
+ ///
+ /// `aniso_point_mip`: as [`aniso_point_mip`] reports.
+ pub(crate) fn console(words: &[u32; 27], aniso_point_mip: bool) -> D3D12_SAMPLER_DESC {
++    console_with(words, aniso_point_mip, crate::aniso16::on())
++}
++
++fn console_with(words: &[u32; 27], aniso_point_mip: bool, promote: bool) -> D3D12_SAMPLER_DESC {
+     let f = |i: usize| f32::from_bits(words[i]);
+     Fields {
+         mag: words[1],
+@@ -173,7 +177,7 @@ pub(crate) fn console(words: &[u32; 27], aniso_point_mip: bool) -> D3D12_SAMPLER
+         min_lod: f(9),
+         max_lod: f(10),
+         bias: f(11),
+-        anisotropy: words[13],
++        anisotropy: if promote { 16 } else { words[13] },
+         compare: words[16],
+         border: [f(17), f(18), f(19), f(20)],
+     }
+@@ -238,13 +242,29 @@ mod tests {
+         assert_eq!(console(&w, true).ComparisonFunc, D3D12_COMPARISON_FUNC_NEVER);
+     }
+ 
++    #[test]
++    fn forcing_16x_preserves_filter_and_leaves_linear_samplers_alone() {
++        let mut w = [0u32; 27];
++        w[13] = 4;
++        for mode in [0, 1, 2, 3] {
++            w[1] = mode;
++            w[2] = mode;
++            for supported in [true, false] {
++                let default = console_with(&w, supported, false);
++                let forced = console_with(&w, supported, true);
++                assert_eq!(default.Filter, forced.Filter);
++                assert_eq!(forced.MaxAnisotropy, if mode >= 2 { 16 } else { 1 });
++            }
++        }
++    }
++
+     #[test]
+     fn anisotropy_is_clamped_to_d3d12_limits() {
+         let mut w = [0u32; 27];
+         w[1] = 2; // anisotropic magnification
+         for (requested, expected) in [(0, 1), (1, 1), (16, 16), (17, 16)] {
+             w[13] = requested;
+-            assert_eq!(console(&w, true).MaxAnisotropy, expected);
++            assert_eq!(console_with(&w, true, false).MaxAnisotropy, expected);
+         }
+ 
+         w[1] = 1; // non-anisotropic filters always use the D3D12 minimum
+@@ -267,7 +287,7 @@ mod tests {
+             (0, false, 0x55),
+         ] {
+             w[3] = mip;
+-            let d = console(&w, supported);
++            let d = console_with(&w, supported, false);
+             assert_eq!(
+                 d.Filter.0, filter,
+                 "mip filter {mip}, point-mip support {supported}"
+@@ -485,7 +505,7 @@ mod tests {
+         for (raw, expected) in [(0, 1), (1, 1), (16, 16), (17, 16)] {
+             w[13] = raw;
+             assert_eq!(
+-                console(&w, true).MaxAnisotropy,
++                console_with(&w, true, false).MaxAnisotropy,
+                 expected,
+                 "anisotropic raw anisotropy {raw}"
+             );

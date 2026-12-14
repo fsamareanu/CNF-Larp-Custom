@@ -1,0 +1,88 @@
+diff --git a/crates/larp-gpu/src/list.rs b/crates/larp-gpu/src/list.rs
+index 2784f929d0ff6c75c1bf6d357b929af4d24c65d0..fa8439b7afba17699196e6e3fc12672cddfa0953 100644
+--- a/crates/larp-gpu/src/list.rs
++++ b/crates/larp-gpu/src/list.rs
+@@ -1522,6 +1522,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) ->
+             list.noted_barrier();
+             #[cfg(feature = "diagnostics")]
+             crate::barriers::other_barrier(list);
++            crate::drains::hooks::legacy_barrier(list);
+             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
+             const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
+             // SAFETY: the same layout; borrowed resource pointers, never
+@@ -1675,6 +1676,7 @@ extern "system" fn copy_buffer_region(
+         && let Some(from) = buffer_range(src, src_offset, len)
+     {
+         list.leave_mesh();
++        crate::drains::hooks::copy_bytes(list, "op:copy_buf", to as u64, from as u64, len);
+         if !crate::rt::size_copied(list, to as usize, from as usize, len)
+             && !copy_owned(list, to as u64, from as u64, len)
+         {
+@@ -1705,6 +1707,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
+         return;
+     };
+     list.leave_mesh();
++    crate::drains::hooks::copy_resources(list, "op:copy_res", dst, src, true);
+     if let (Some(to), Some(from)) = (
+         crate::resource::host_resource(dst),
+         crate::resource::host_resource(src),
+@@ -1809,6 +1812,7 @@ extern "system" fn copy_texture_region(
+         return;
+     };
+     list.leave_mesh();
++    crate::drains::hooks::copy_resources(list, "op:copy_tex", dst.resource, src.resource, false);
+     let Some(to) = crate::resource::host_resource(dst.resource) else {
+         // Texture to buffer: a read back. The list copies the texels
+         // into a host buffer of ours; once it has run they go to the
+@@ -2231,6 +2235,7 @@ extern "system" fn resolve(
+             crate::resource::host_resource(src),
+         )
+     {
++        crate::drains::hooks::textures(list, "op:resolve", &[dst as usize], &[src as usize]);
+         use windows::Win32::Foundation::RECT;
+         use windows::Win32::Graphics::Direct3D12::D3D12_RESOLVE_MODE_AVERAGE;
+         use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+@@ -2303,6 +2308,7 @@ extern "system" fn clear_rtv(
+     ) else {
+         return;
+     };
++    crate::drains::hooks::textures(list, "op:clear_rtv", &[record.resource as usize], &[]);
+     // SAFETY: the title passes four floats (null is tolerated).
+     let Some(color) = (unsafe { color.as_ref() }) else {
+         return;
+@@ -2367,6 +2373,7 @@ extern "system" fn clear_dsv(
+     ) else {
+         return;
+     };
++    crate::drains::hooks::textures(list, "op:clear_dsv", &[record.resource as usize], &[]);
+     let rects = (count > 0 && !rects.is_null()).then(|| {
+         // SAFETY: the title passes `count` rectangles, laid out as the host's.
+         unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
+@@ -2406,6 +2413,7 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
+         && src != 0
+     {
+         list.leave_mesh();
++        crate::drains::hooks::copy_bytes(list, "op:copy_mem", dst, src, len);
+         if !copy_owned(list, dst, src, len) {
+             let len = len as usize;
+             list.defer(move || {
+@@ -3165,6 +3173,9 @@ impl ValueWait {
+ 
+ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, mask: Option<u32>) {
+     let _zone = larp_tracy::zone_fine!("list: wait for a memory value");
++    if crate::drains::tags_on() && let Some(list) = host_list(this) {
++        crate::drains::hooks::value_wait(list, address, reference);
++    }
+     let wait = ValueWait {
+         address,
+         comparison,
+@@ -3299,6 +3310,9 @@ fn value_written(this: This, address: u64, value: u64) {
+     if address == 0 || this.is_null() {
+         return;
+     }
++    if crate::drains::tags_on() && let Some(list) = host_list(this) {
++        crate::drains::hooks::value_write(list, address, value);
++    }
+     #[cfg(not(feature = "diagnostics"))]
+     let _ = value;
+     #[cfg(feature = "diagnostics")]

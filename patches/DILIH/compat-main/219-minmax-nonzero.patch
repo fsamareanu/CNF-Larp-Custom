@@ -1,0 +1,101 @@
+diff --git a/crates/larp-shader/src/emit/lower.rs b/crates/larp-shader/src/emit/lower.rs
+index 43b107dc24e2b0d31e879f75339f94c1eeac6887..7f0a632ce7ab19a9f2711fc085fd0dedd0a4bbb5 100644
+--- a/crates/larp-shader/src/emit/lower.rs
++++ b/crates/larp-shader/src/emit/lower.rs
+@@ -6129,6 +6129,16 @@ fn guarded_bits(bits: u32) -> u32 {
+     }
+ }
+ 
++/// Upstream already skips the signed-zero fix for normal and non-finite
++/// constants. DILIH optionally includes nonzero subnormals in that proof.
++fn minmax_nonzero(k: f32, include_subnormals: bool) -> bool {
++    if include_subnormals {
++        k.to_bits() & 0x7FFF_FFFF != 0
++    } else {
++        k.is_normal() || k.is_infinite() || k.is_nan()
++    }
++}
++
+ /// Keep #2095's sign-bit moves and exact rounding unless explicitly disabled.
+ fn isa_exact() -> bool {
+     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+@@ -9413,10 +9423,12 @@ impl<'a> Lower<'a> {
+         // impossible: identical operands, either operand a non-zero non-subnormal constant,
+         // or both operands provably non-negative (sign bit 0).
+         let nonzero_const = |x: V| {
+-            self.s
+-                .m
+-                .float_k(x)
+-                .is_some_and(|k| k.is_normal() || k.is_infinite() || k.is_nan())
++            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++            self.s.m.float_k(x).is_some_and(|k| {
++                let include_subnormals = k.is_subnormal()
++                    && *ON.get_or_init(|| std::env::var_os("LARP_MINMAX_NONZERO").is_some_and(|v| v == "1"));
++                minmax_nonzero(k, include_subnormals)
++            })
+         };
+         if super::fast_fp() || host_float_bits() & 1 != 0
+             || a == b
+@@ -22085,6 +22097,50 @@ mod rcp_tests {
+     }
+ }
+ 
++#[cfg(test)]
++mod minmax_tests {
++    use super::minmax_nonzero;
++
++    fn never_both_zero(a: Option<f32>, b: Option<f32>) -> bool {
++        let nonzero = |k: Option<f32>| k.is_some_and(|x| minmax_nonzero(x, true));
++        nonzero(a) || nonzero(b)
++    }
++
++    #[test]
++    fn subnormals_need_an_explicit_opt_in() {
++        for bits in [1, 0x8000_0001, 0x007f_ffff, 0x807f_ffff] {
++            assert!(!minmax_nonzero(f32::from_bits(bits), false));
++            assert!(minmax_nonzero(f32::from_bits(bits), true));
++        }
++    }
++
++    #[test]
++    fn only_a_constant_off_zero_spares_the_minmax_test() {
++        assert!(never_both_zero(Some(1.0), None));
++        assert!(never_both_zero(None, Some(-0.5)));
++        assert!(never_both_zero(Some(f32::from_bits(1)), None), "a denormal is no zero");
++        assert!(never_both_zero(Some(f32::NAN), None));
++        assert!(!never_both_zero(Some(0.0), None));
++        assert!(!never_both_zero(Some(-0.0), Some(0.0)));
++        assert!(!never_both_zero(None, None));
++    }
++
++    /// The skip leaves out only a select whose test is false: two operands are zeros by
++    /// their magnitude bits only where neither is a constant the skip takes.
++    #[test]
++    fn the_minmax_skip_changes_no_result() {
++        let values = [0.0f32, -0.0, f32::from_bits(1), f32::from_bits(0x8000_0001), 1.0, -1.0, f32::INFINITY, f32::NAN, -f32::NAN];
++        for a in values {
++            for b in values {
++                let zeros = (a.to_bits() | b.to_bits()) & 0x7FFF_FFFF == 0;
++                for (ka, kb) in [(Some(a), None), (None, Some(b)), (Some(a), Some(b))] {
++                    assert!(!(never_both_zero(ka, kb) && zeros), "{a} {b}");
++                }
++            }
++        }
++    }
++}
++
+ #[cfg(test)]
+ mod color_output_tests {
+     use super::*;
+diff --git a/crates/larp-shader/src/lib.rs b/crates/larp-shader/src/lib.rs
+index de3055ccc6e434eec62d772bb037562936ec9e82..97a31f2655242cd4b0b0da2336a28ba452335559 100644
+--- a/crates/larp-shader/src/lib.rs
++++ b/crates/larp-shader/src/lib.rs
+@@ -196,6 +196,7 @@ pub const SWITCHES: &[&str] = &[
+     "LARP_LOOP_EXIT",
+     "LARP_LOOP_REPORT",
+     "LARP_MESH_EDGE_FLAGS",
++    "LARP_MINMAX_NONZERO",
+     "LARP_NAN_EXACT",
+     "LARP_NV_USER_ZERO",
+     "LARP_PS_KEEP_WATERFALL",

@@ -1,0 +1,156 @@
+#Requires -Version 7.4
+[CmdletBinding()]
+param(
+    [string]$Output = (Join-Path $PSScriptRoot 'build'),
+    [string]$LarpZip,
+    [string]$DilihZip,
+    [ValidateSet('Dilih','Recorder','RecorderSampler','RecorderDilihPreview','RecorderDilih','Baseline')]
+    [string]$Series = 'Dilih',
+    [string]$SourceMirror,
+    [switch]$SourceOnly,
+    [switch]$Test
+)
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $true
+$Output = [IO.Path]::GetFullPath($Output, $PWD.Path)
+if (Test-Path -LiteralPath $Output) { throw "Use a fresh output directory: $Output" }
+$drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($Output))
+if ($drive.Name -like 'D:*' -and $drive.AvailableFreeSpace -lt 730GB) { throw 'Reserve 700 GiB plus build space on D:' }
+$lock = Get-Content "$PSScriptRoot/configuration/stack.json" -Raw | ConvertFrom-Json
+$src = Join-Path $Output 'source'
+$patches = Join-Path $PSScriptRoot 'patches'
+New-Item -ItemType Directory -Path $src | Out-Null
+function Assert-Equal($Actual, $Expected, $Label) {
+    if ($Actual -cne $Expected) { throw "$Label mismatch: $Actual expected $Expected" }
+}
+function Get-Archive($Info, $Local, $Name) {
+    if (!$Local) {
+        $Local = Join-Path $Output "$Name.zip"
+        Invoke-WebRequest -Uri $Info.zip -OutFile $Local
+    }
+    $file = (Resolve-Path -LiteralPath $Local).Path
+    Assert-Equal (Get-FileHash -LiteralPath $file).Hash $Info.sha256 $Name
+    return $file
+}
+git init -q $src
+git -C $src config core.autocrlf true
+$private = $Series -ne 'Dilih'
+$early = $Series -in 'Recorder','RecorderSampler','RecorderDilihPreview'
+if ($private) { $order = Get-Content "$PSScriptRoot/configuration/recorder.json" -Raw | ConvertFrom-Json }
+# The main preview is separate from the complete historical donor series.
+if ($early) {
+    $order = $order.main
+    $lock.base.commit = $order.vanilla
+}
+$sources = @($lock.base)
+if (!$early) { $sources += $lock.dilih }
+foreach ($source in $sources) {
+    if ($SourceMirror) {
+        git -C $src fetch --no-tags --depth=1 $SourceMirror $source.commit
+    } elseif ($early) {
+        git -C $src fetch --no-tags --depth=1 $source.url $source.commit
+    } else {
+        git -C $src fetch --no-tags --depth=1 $source.url "refs/tags/$($source.tag)"
+    }
+    if ($early) {
+        Assert-Equal (git -C $src rev-parse 'FETCH_HEAD^{commit}') $source.commit 'Recorder base'
+        continue
+    }
+    Assert-Equal (git -C $src rev-parse 'FETCH_HEAD^{commit}') $source.commit $source.tag
+    git -C $src update-ref "refs/tags/$($source.tag)" $source.commit
+}
+$base = $lock.base.commit
+$donor = $lock.dilih.commit
+git -C $src checkout -q --detach $base
+if ($private) {
+    Assert-Equal $base $order.vanilla 'Recorder input'
+    function Add-RecorderPatch($Name, $Expected) {
+        $file = Join-Path $patches "$Name.patch"
+        git -C $src apply --index --whitespace=error $file
+        Assert-Equal (git -C $src write-tree) $Expected $Name
+        Write-Host "$Name verified $Expected"
+    }
+    $firstPatch = if ($early) { 'recorder/first/compat-main/01-recorder' } else { 'recorder/first/01-recorder' }
+    Add-RecorderPatch $firstPatch $order.recorder
+    if ($early) {
+        Add-RecorderPatch 'recorder/first/compat-main/02-late-submit-lock' $order.lateLock
+    }
+    if ($Series -ne 'Recorder') {
+        Add-RecorderPatch 'DILIH/recorder/02-dilih-cpu-sampler' $order.sampler
+        Add-RecorderPatch 'DILIH/recorder/03-sampler-adapter' $order.sampledRecorder
+    }
+    if ($early) {
+        if ($Series -eq 'RecorderDilihPreview') {
+            $preview = Get-Content "$PSScriptRoot/configuration/dilih-main.json" -Raw | ConvertFrom-Json
+            Assert-Equal (git -C $src write-tree) $preview.inputTree 'DILIH preview input'
+            foreach ($port in $preview.patches) {
+                $file = Join-Path $patches "$($port.name).patch"
+                Assert-Equal (Get-FileHash -LiteralPath $file).Hash $port.sha256 $port.name
+                Add-RecorderPatch $port.name $port.tree
+            }
+        }
+        git -C $src diff --quiet
+        if (!$SourceOnly) { & "$PSScriptRoot/scripts/Compile.ps1" -Source $src -Output $Output -Test:$Test }
+        return
+    }
+}
+# The source tags supply excluded material without copying it into this repository.
+# Match only paths fixed by the lock file. Removed paths must be absent in the donor.
+$paths = @{}
+foreach ($rev in $base,$donor) {
+    foreach ($name in (git -C $src ls-tree -r --name-only $rev)) {
+        $key = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($name)))
+        if (!$paths.ContainsKey($key)) { $paths[$key] = @{Name=$name;Donor=$false} }
+        if ($rev -eq $donor) { $paths[$key].Donor = $true }
+    }
+}
+foreach ($stage in $lock.series) {
+    $file = Join-Path $patches "DILIH/$($stage.name).patch"
+    Assert-Equal (Get-FileHash -LiteralPath $file).Hash $stage.sha256 $stage.name
+    $skip = @()
+    if ($private) {
+        # DILIH reorganizes the host. Take its locked versions of shared files
+        # and attach the matching probes below. The recorder crate stays intact.
+        $shared = @($order.overlap | Where-Object {
+            ($stage.name -eq '01-workspace' -and $_ -eq 'Cargo.lock') -or
+            ($stage.name -eq '03-gpu' -and $_ -like 'crates/larp-gpu/*')
+        })
+        if ($shared.Count) {
+            $skip = @($shared | ForEach-Object { "--exclude=$_" })
+            git -C $src --literal-pathspecs restore --source=$donor --worktree --staged -- @shared
+        }
+        if ($stage.name -eq '03-gpu') {
+            $skip += '--exclude=crates/larp-gpu/src/cpusample.rs','--exclude=crates/larp-gpu/src/cpusample/*'
+        }
+    }
+    git -C $src apply --index --check --whitespace=nowarn @skip $file
+    git -C $src apply --index --whitespace=nowarn @skip $file
+    if ($stage.external.Count) {
+        $names = foreach ($item in $stage.external) {
+            $entry = $paths[$item.pathHash]
+            if (!$entry -or $item.action -notin 'restore','delete') { throw "Invalid external path in $($stage.name)" }
+            Assert-Equal $entry.Donor ($item.action -eq 'restore') $stage.name
+            # The exact sampler tests already live in the extracted crate.
+            if ($private -and $entry.Name -eq 'crates/larp-gpu/src/cpusample/tests.rs') { continue }
+            $entry.Name
+        }
+        if ($names) { git -C $src --literal-pathspecs restore --source=$donor --worktree --staged -- @names }
+    }
+    $expected = if ($private) { $order.stages.($stage.name) } else { $stage.tree }
+    Assert-Equal (git -C $src write-tree) $expected $stage.name
+    Write-Host "$($stage.name) verified $expected"
+}
+if ($private) {
+    & "$PSScriptRoot/scripts/Apply-Recorder.ps1" -Source $src -Baseline:($Series -eq 'Baseline')
+    if (!$SourceOnly) { & "$PSScriptRoot/scripts/Compile.ps1" -Source $src -Output $Output -Test:$Test }
+    return
+}
+git -C $src diff --cached --quiet $donor -- . ':!AGENTS.md' ':!.github' ':!.githooks'
+git -C $src diff --quiet
+Get-ChildItem (Join-Path $patches 'DILIH') -File -Filter '*.patch' | Get-FileHash | ConvertTo-Json | Set-Content "$Output/replay.json"
+if ($SourceOnly) { return }
+if (!$IsWindows) { throw 'The native build requires Windows x64.' }
+$baseZip = Get-Archive $lock.base $LarpZip 'larp'
+$runtimeZip = Get-Archive $lock.dilih $DilihZip 'dilih'
+& "$PSScriptRoot/scripts/Compile.ps1" -Source $src -Output $Output -Test:$Test
+& "$PSScriptRoot/scripts/Package.ps1" -Output $Output -BaseZip $baseZip -RuntimeZip $runtimeZip

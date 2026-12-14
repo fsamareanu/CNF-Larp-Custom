@@ -1,0 +1,410 @@
+diff --git a/crates/larp-core/src/live.rs b/crates/larp-core/src/live.rs
+index 38673484d3cc64cec712616c013cdf5c1b8814dd..625ef3e2b5cc437fcb089f1a8366787ee3290234 100644
+--- a/crates/larp-core/src/live.rs
++++ b/crates/larp-core/src/live.rs
+@@ -114,6 +114,7 @@ pub fn tex_early(value: &str) -> Option<i64> {
+ }
+ 
+ pub static UPLOAD_POOL: Switch = Switch::on("LARP_UPLOAD_POOL");
++pub static LOCK_TRIMS: Switch = Switch::off("LARP_LOCK_TRIMS");
+ pub static COPYAHEAD_RW: Switch = Switch::on("LARP_COPYAHEAD_RW");
+ pub static TEX_AHEAD: Switch = Switch::on("LARP_TEX_AHEAD");
+ pub static TEX_EARLY: Switch = Switch::new("LARP_TEX_EARLY", 0, tex_early);
+@@ -123,6 +124,7 @@ pub static DESC_SWEEP_OUTSIDE: Switch = Switch::off("LARP_DESC_SWEEP_OUTSIDE");
+ /// Every live switch.
+ pub static ALL: &[&Switch] = &[
+     &UPLOAD_POOL,
++    &LOCK_TRIMS,
+     &COPYAHEAD_RW,
+     &TEX_AHEAD,
+     &TEX_EARLY,
+diff --git a/crates/larp-gpu/src/cpuports.rs b/crates/larp-gpu/src/cpuports.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..9cd4fa7506d20d93402a2ca0247bfd674b6b5014
+--- /dev/null
++++ b/crates/larp-gpu/src/cpuports.rs
+@@ -0,0 +1,176 @@
++//! CPU-side ports from other larp forks and upstream larpcity/larp pull
++//! requests (GPL-3.0-or-later; vodka by skuza-oss, Nerr), each off by
++//! default behind a switch of its own: unset, nothing here changes what
++//! the layer does. Each switch that is on says what it did in a line every
++//! [`LINE_EVERY`] ([`second`]), with counts, so a run shows that it ran.
++
++use std::sync::OnceLock;
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++use std::time::{Duration, Instant};
++
++/// How often the switches' lines are written.
++const LINE_EVERY: Duration = Duration::from_secs(60);
++
++/// An opt-in switch `var` (`1`, `on`, ...: `larp_core::switch`), read once;
++/// on, `what` is said once.
++fn switch(cell: &OnceLock<bool>, var: &str, what: &str) -> bool {
++    *cell.get_or_init(|| {
++        let on = larp_core::switch::on(var);
++        if on {
++            tracing::info!("cpu ports: {what} ({var}=1)");
++        }
++        on
++    })
++}
++
++// --- `LARP_LOCK_TRIMS` --------------------------------------------------------
++
++/// `LARP_LOCK_TRIMS=1` (from vodka v0.5.0, skuza-oss: abd2817, 15624f2,
++/// 45c0aaf): small trims of shared locks and cache lines on the draw path,
++/// as one switch:
++///
++/// - a title texture's host copy, once made, is found without its lock
++///   (`crate::resource` `hosted`: a write-once mirror of it);
++/// - a bind back to a pipeline its list already had skips the list's
++///   notes of it, as `LARP_BIND_FAST=1` does (`crate::bindfast`);
++/// - constant-view counts are taken when diagnostics or debug logging
++///   can use them. Draw totals retain the host's per-list close accounting.
++pub(crate) fn lock_trims() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    // Live changes affect only future lookups. The mirror is populated under the lock.
++    larp_core::live::LOCK_TRIMS.on_or(|| {
++        switch(&ON, "LARP_LOCK_TRIMS", "host copies found without their lock, pipeline notes once a list, debug-only constant view counts")
++    })
++}
++
++/// Counters a thread each adds to its own of [`SHARDS`] cache lines (by
++/// the order threads first count), summed when read.
++pub(crate) struct Sharded<const N: usize>([Shard<N>; SHARDS]);
++
++const SHARDS: usize = 16;
++
++#[repr(align(128))]
++struct Shard<const N: usize>([AtomicU64; N]);
++
++impl<const N: usize> Sharded<N> {
++    pub(crate) const fn new() -> Self {
++        Sharded([const { Shard([const { AtomicU64::new(0) }; N]) }; SHARDS])
++    }
++
++    #[inline]
++    pub(crate) fn add(&self, i: usize, n: u64) {
++        self.0[shard()].0[i].fetch_add(n, Relaxed);
++    }
++
++    /// Counter `i`, over every thread.
++    #[cfg(test)]
++    pub(crate) fn sum(&self, i: usize) -> u64 {
++        self.0.iter().map(|s| s.0[i].load(Relaxed)).sum()
++    }
++
++    /// The counts since the last take, zeroed.
++    pub(crate) fn take(&self) -> [u64; N] {
++        std::array::from_fn(|i| self.0.iter().map(|s| s.0[i].swap(0, Relaxed)).sum())
++    }
++}
++
++/// This thread's shard.
++#[inline]
++fn shard() -> usize {
++    static NEXT: AtomicU64 = AtomicU64::new(0);
++    thread_local! {
++        static AT: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
++    }
++    AT.with(|at| {
++        let mut i = at.get();
++        if i == usize::MAX {
++            i = (NEXT.fetch_add(1, Relaxed) as usize) % SHARDS;
++            at.set(i);
++        }
++        i
++    })
++}
++
++/// [`lock_trims`]' counts: host copies found without the lock, with it;
++/// binds whose list notes were skipped.
++pub(crate) static LOCK_TRIMS: Sharded<3> = Sharded::new();
++pub(crate) const LT_HOSTED_FAST: usize = 0;
++pub(crate) const LT_HOSTED_LOCKED: usize = 1;
++pub(crate) const LT_NOTES_SKIPPED: usize = 2;
++
++fn lock_trims_line() {
++    // Advance even when disabled so a live flip cannot report stale intervals.
++    {
++        static LAST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
++        let c = LOCK_TRIMS.take();
++        let [draws, dispatches] = [crate::draw::drawn(), crate::draw::dispatched()];
++        let draws = draws.saturating_sub(LAST[0].swap(draws, Relaxed));
++        let dispatches = dispatches.saturating_sub(LAST[1].swap(dispatches, Relaxed));
++        if !lock_trims() {
++            return;
++        }
++        tracing::info!(
++            "cpu ports: LARP_LOCK_TRIMS last {} s: host copies found without their lock {}, with it {}; pipeline binds \
++             whose list notes were skipped {}; draws {} and dispatches {} recorded at list close",
++            LINE_EVERY.as_secs(),
++            c[LT_HOSTED_FAST],
++            c[LT_HOSTED_LOCKED],
++            c[LT_NOTES_SKIPPED],
++            draws,
++            dispatches,
++        );
++    }
++}
++
++// --- the lines ----------------------------------------------------------------
++
++/// The frame line's second (`host::Meter`): every [`LINE_EVERY`], the line
++/// of each switch that is on.
++pub(crate) fn second() {
++    static START: OnceLock<Instant> = OnceLock::new();
++    static LAST: AtomicU64 = AtomicU64::new(0);
++    let s = START.get_or_init(Instant::now).elapsed().as_secs();
++    let last = LAST.load(Relaxed);
++    if s < last + LINE_EVERY.as_secs() || LAST.compare_exchange(last, s, Relaxed, Relaxed).is_err() {
++        return;
++    }
++    lock_trims_line();
++}
++
++#[cfg(test)]
++mod tests {
++    use super::Sharded;
++
++    #[test]
++    fn sharded_counts_add_up_over_threads() {
++        static S: Sharded<2> = Sharded::new();
++        std::thread::scope(|scope| {
++            for _ in 0..24 {
++                scope.spawn(|| {
++                    for _ in 0..1000 {
++                        S.add(0, 1);
++                    }
++                    S.add(1, 2);
++                });
++            }
++        });
++        assert_eq!(S.sum(0), 24_000);
++        assert_eq!(S.take(), [24_000, 48]);
++        assert_eq!(S.sum(0), 0);
++    }
++
++    #[test]
++    fn lock_trims_follows_the_live_override() {
++        use larp_core::live;
++        let saved = live::LOCK_TRIMS.get();
++        let original = super::lock_trims();
++        let observed = [1, 0, 1].map(|value| {
++            live::force(&live::LOCK_TRIMS, Some(value));
++            super::lock_trims()
++        });
++        live::force(&live::LOCK_TRIMS, saved);
++        assert_eq!(observed, [true, false, true]);
++        assert_eq!(super::lock_trims(), original);
++        assert!(live::ALL.iter().any(|s| std::ptr::eq(*s, &live::LOCK_TRIMS)));
++    }
++}
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index 15c0e7daca314fb6fd300220e8d69779035902f4..c50825a219ef2a4c1bf215215349c2cf53b3b962 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -1525,11 +1525,11 @@ fn entries_in(heap: &crate::descriptor::Heap, table: u64) -> u32 {
+ /// kept.
+ fn piece_constants(list: &HostList, address: u64, size: u32) -> Option<Constants> {
+     let Some(from) = crate::pieces::readable_unwritten(address, u64::from(size), crate::pieces::Reader::Constants) else {
+-        crate::host::CARD_CONSTANTS[10].fetch_add(1, Ordering::Relaxed);
++        count_constants(&crate::host::CARD_CONSTANTS[10]);
+         return None;
+     };
+     let Some((buffer, offset, _, to)) = list.scratch_view(u64::from(size)) else {
+-        crate::host::CARD_CONSTANTS[11].fetch_add(1, Ordering::Relaxed);
++        count_constants(&crate::host::CARD_CONSTANTS[11]);
+         return None;
+     };
+     // SAFETY: `size` bytes of the list's scratch memory, which it holds
+@@ -1579,7 +1579,7 @@ fn table_constants(
+     {
+         if let Some(units) = host.heap_view(address, size) {
+             shadow.refresh(list, address, u64::from(size), Ask::sized(Who::TableCbv, u64::from(size)));
+-            crate::host::CONSTANTS_IN_PLACE.fetch_add(1, Ordering::Relaxed);
++            count_constants(&crate::host::CONSTANTS_IN_PLACE);
+             #[cfg(feature = "diagnostics")]
+             drawstat::add(drawstat::CONSTANTS_OFF_256, u64::from(!address.is_multiple_of(256)));
+             return Some(Constants::InHeap(units));
+@@ -1609,25 +1609,25 @@ fn table_constants(
+         let gpu = shadow.gpu(address);
+         let reason = if !gpu.is_multiple_of(256) {
+             if address.is_multiple_of(256) {
+-                crate::host::CARD_CONSTANTS[7].fetch_add(1, Ordering::Relaxed);
++                count_constants(&crate::host::CARD_CONSTANTS[7]);
+             }
+             // Inside a piece: its system copy's bytes, read on the CPU with
+             // no copy on the card where no program writes the piece
+             // ([`piece_constants`]).
+             if shadow.pieces_buffer() {
+-                crate::host::CARD_CONSTANTS[8].fetch_add(1, Ordering::Relaxed);
++                count_constants(&crate::host::CARD_CONSTANTS[8]);
+                 if let Some(at) = piece_constants(list, address, size) {
+-                    crate::host::CARD_CONSTANTS[9].fetch_add(1, Ordering::Relaxed);
++                    count_constants(&crate::host::CARD_CONSTANTS[9]);
+                     return Some(at);
+                 }
+             }
+-            crate::host::CARD_CONSTANTS[which + 1].fetch_add(1, Ordering::Relaxed);
++            count_constants(&crate::host::CARD_CONSTANTS[which + 1]);
+             "not on 256 bytes of the host buffer"
+         } else if shadow.room(address) < u64::from(size).next_multiple_of(256) {
+-            crate::host::CARD_CONSTANTS[which + 2].fetch_add(1, Ordering::Relaxed);
++            count_constants(&crate::host::CARD_CONSTANTS[which + 2]);
+             "no room for the view in the host buffer"
+         } else if let Some(offset) = shadow.offset_in(address).filter(|at| at.is_multiple_of(256)) {
+-            crate::host::CARD_CONSTANTS[which].fetch_add(1, Ordering::Relaxed);
++            count_constants(&crate::host::CARD_CONSTANTS[which]);
+             return Some(Constants::At(shadow.buffer.clone(), offset));
+         } else {
+             "not on 256 bytes of the host buffer's own bytes"
+@@ -1683,6 +1683,16 @@ fn program_of(pipeline: usize, t: &crate::pipeline::Translated) -> String {
+         .map_or_else(|| "?".to_owned(), |s| s.shader.hash.to_string())
+ }
+ 
++/// Only the host's debug log and diagnostics consume these counts.
++#[inline]
++fn count_constants(c: &AtomicU64) {
++    if cfg!(feature = "diagnostics") || !crate::cpuports::lock_trims()
++        || tracing::enabled!(target: "larp_gpu::host", tracing::Level::DEBUG)
++    {
++        c.fetch_add(1, Ordering::Relaxed);
++    }
++}
++
+ /// Draws recorded on the host GPU so far, from the lists closed so far
+ /// ([`ListDrawCounts`]).
+ static DRAWN: AtomicU64 = AtomicU64::new(0);
+@@ -2676,7 +2686,7 @@ fn root_view(list: &HostList, memo: &mut Memo, refreshes: &mut RefreshCache, add
+     if shadow.owned() {
+         refreshes.refresh(list, &shadow, address, len, ask);
+         if let Some(gpu) = list.card_constants(&shadow, address, len) {
+-            crate::host::CARD_CONSTANTS[6].fetch_add(1, Ordering::Relaxed);
++            count_constants(&crate::host::CARD_CONSTANTS[6]);
+             return Some(gpu);
+         }
+         crate::regions::refused(crate::regions::Refused::Constants, address as usize, len as usize);
+@@ -4457,7 +4467,11 @@ impl State {
+             // reports whether `pso` is bound on this list for the first time
+             // since reset (tracked separately from `kept_ids` so an earlier
+             // `keep` cannot hide a pipeline from hang/TDR reports).
+-            let repeat = crate::bindfast::on() && !self.noted.first(list.id(), self.host_pipeline, root, &p.name);
++            let trims = crate::cpuports::lock_trims();
++            let repeat = (trims || crate::bindfast::on()) && !self.noted.first(list.id(), self.host_pipeline, root, &p.name);
++            if trims && repeat {
++                crate::cpuports::LOCK_TRIMS.add(crate::cpuports::LT_NOTES_SKIPPED, 1);
++            }
+             if !repeat && list.keep_pipeline(&p.pso, &p.root) {
+                 list.used_pipeline(&p.name);
+             }
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index b78791e56139309b333dba512359923bbfa80fbc..118dfe7ea19bba8f284c8725002d8e12939439af 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -18275,6 +18275,7 @@ impl Meter {
+         crate::texplaces::second();
+         crate::memwatch::start();
+         crate::drivercache::second();
++        crate::cpuports::second();
+         crate::drains::second();
+         crate::barriers::loom_second(frames);
+         preludes::report(frames);
+diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
+index 7cbc320932c4e446808591aa12579f0650bd659b..6b16c75b704472b10932d4b22352860ecfb87afa 100644
+--- a/crates/larp-gpu/src/lib.rs
++++ b/crates/larp-gpu/src/lib.rs
+@@ -108,6 +108,7 @@ pub mod capture;
+ pub mod console;
+ pub mod antilag;
+ pub mod copyback;
++mod cpuports;
+ pub mod cpus;
+ #[cfg(feature = "diagnostics")]
+ mod constcheck;
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
+index 4ab4cb1b3c1c64bade86e674f1f5f14a8b1c90c7..70db705b617f1bf906acbb1fa853c2a273747ec3 100644
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
+@@ -90,6 +90,7 @@ const RUNTIME_ONLY: &[&str] = &[
+     // or translation follows from it.
+     "LARP_FG_MIDFRAME",
+     "LARP_SWEEP_SETTLE",
++    "LARP_LOCK_TRIMS",
+     "LARP_BIND_FAST",
+     "LARP_INLINE_SMALL_COPIES",
+     "LARP_UMA_SINGLE_COPY",
+@@ -1297,6 +1298,7 @@ mod tests {
+             ("LARP_SWAP_BUFFERS", "3"),
+             ("LARP_EVEN_PACING", "1"),
+             ("LARP_SWEEP_SETTLE", "1"),
++            ("LARP_LOCK_TRIMS", "1"),
+             ("LARP_BIND_FAST", "1"),
+             ("LARP_INLINE_SMALL_COPIES", "1"),
+             ("LARP_UMA_SINGLE_COPY", "1"),
+diff --git a/crates/larp-gpu/src/resource.rs b/crates/larp-gpu/src/resource.rs
+index 0144ac7d65aa16a021810f075f63e20202f9e8bf..29498c972ffa17b065c18cee9499f3b4acf28522 100644
+--- a/crates/larp-gpu/src/resource.rs
++++ b/crates/larp-gpu/src/resource.rs
+@@ -1562,6 +1562,10 @@ struct Hosted {
+     /// The host copy (and twin) once made. Taken out again only when the
+     /// title releases the resource.
+     made: std::sync::Mutex<Option<Made>>,
++    /// With `LARP_LOCK_TRIMS=1`: `made` once it is made, read without the
++    /// lock ([`hosted`]). `made` changes only from none to made, and back
++    /// only when the resource is dropped, which takes this out first.
++    made_mirror: std::sync::OnceLock<Made>,
+     /// The layout (a `D3D12_BARRIER_LAYOUT`; for a creation with a legacy
+     /// state, the layout of that state) and clear value the title created
+     /// the texture with.
+@@ -1916,6 +1920,7 @@ pub(crate) fn host_waits(this: This) -> bool {
+     let r = resource(this);
+     r.desc.dimension != BUFFER
+         && !r.host.refused.load(std::sync::atomic::Ordering::Relaxed)
++        && !(crate::cpuports::lock_trims() && r.host.made_mirror.get().is_some())
+         && r.host.made.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+ }
+ 
+@@ -1927,6 +1932,12 @@ fn hosted(this: This, make: bool) -> Option<Made> {
+     if r.desc.dimension == BUFFER {
+         return None;
+     }
++    // (`LARP_LOCK_TRIMS`: once made, found without the lock.)
++    let trims = crate::cpuports::lock_trims();
++    if trims && let Some(made) = r.host.made_mirror.get() {
++        crate::cpuports::LOCK_TRIMS.add(crate::cpuports::LT_HOSTED_FAST, 1);
++        return Some(made.clone());
++    }
+     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+     if made.is_none() {
+         if !make || r.host.refused.load(Relaxed) {
+@@ -1999,6 +2010,12 @@ fn hosted(this: This, make: bool) -> Option<Made> {
+         // are made before the next submission runs.
+         crate::descriptor::texture_made(this as usize);
+     }
++    // Publish only after the initial upload and descriptor notification.
++    // The first lookup after a live flip can populate an existing copy.
++    if trims && let Some(m) = made.as_ref() {
++        crate::cpuports::LOCK_TRIMS.add(crate::cpuports::LT_HOSTED_LOCKED, 1);
++        r.host.made_mirror.get_or_init(|| m.clone());
++    }
+     made.clone()
+ }
+ 
+@@ -2955,6 +2972,7 @@ fn new_resource(
+         backing,
+         host: Hosted {
+             made: std::sync::Mutex::new(None),
++            made_mirror: std::sync::OnceLock::new(),
+             layout,
+             // SAFETY: the title passes a whole clear value (the format,
+             // then color or depth and stencil: 5 words) or null.
+@@ -3004,6 +3022,8 @@ impl Drop for Resource {
+         // Retire staged views before taking the host copy: kept views hold a
+         // host resource clone that must drop first.
+         crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
++        // Staged views are gone. Drop our mirror before counting outside holders.
++        drop(self.host.made_mirror.take());
+         let made = self
+             .host
+             .made

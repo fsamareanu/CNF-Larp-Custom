@@ -1,0 +1,319 @@
+# Flight recorder manual
+
+Use a private [recorder build](../README.md#optional-flight-recorder) with matching replacement shaders. Keep your regular installation separate. All paths below start at the private package root, the folder that contains `options.ini` and the `bin` directory.
+
+## Recorder-first replay
+
+The [main adaptation](../patches/recorder/first/compat-main/01-recorder.patch) targets [cc19ff3](https://github.com/larpcity/larp/tree/cc19ff33895831cb36d55e4f6ad0d1db10a66774). The [original](../patches/recorder/first/01-recorder.patch) remains available for v1.3.1. It has no dependency on DILIH. This 17-file diff adds 1,056 lines and removes four, including the Rust library and its tests. It uses the existing frame counter, starts on DLSS creation and records presentation, queue execution, GPU timestamps, selected locks, waits, fences, Reflex, pipeline creation, allocator recycling and mip allocation. Collection is opt-in. Existing Windows FFI reads thread cycles and memory state. The recorder does not change shader translation, cache keys or pipeline identity. No performance gain is claimed.
+
+On main, `submitlock` times acquisition after the sweep in both synchronous and late submission. For a split batch it measures the single shared acquisition. It excludes FIFO queue time and work inside the lock. The `dxgi` to `returned` interval includes the graphics turn and the title presentation helper. It cannot isolate driver time. The separate frame-generation pacer does not emit these markers. GPU timestamps are recorded before taking the phase aggregation lock. Both standalone stages keep ordinary mip allocation and exclude the reserve worker. Further donor events require corresponding host hooks.
+
+Use the [README commands](../README.md#optional-flight-recorder) with a fresh output path. The optional RecorderSampler series adds [02](../patches/DILIH/recorder/02-dilih-cpu-sampler.patch), the original CPU sampler and tests from [ParkerMcI, DILIH v1.4](https://github.com/RicerBoy/DropItLikeItsHot/tree/c5f92c0f9d79d53ee811366598148e6f41538a87/crates/larp-gpu/src), followed by [03](../patches/DILIH/recorder/03-sampler-adapter.patch), which moves it into the recorder and serializes stack dumps with sampling. See also the [earlier sampler work](https://github.com/RicerBoy/DropItLikeItsHot/commit/fb2de76610d77e8deb15999672075bfc7aebd14b) and the source credits to Nipeno for trigger-file support. GPL-3.0-or-later. The standalone workspace below includes the optional sampler. Recorder alone has no CPU stack provider.
+
+The same Rust inspector and tests serve every series. Build only the inspector with `./scripts/Build-Recorder.ps1 -Output $out -Test`. Use `./scripts/Test-Recorder.ps1 -Output $out` on staged sources for library tests, the [host contract](../crates/larp-recorder/tests/host.rs), a [synthetic capture](../crates/larp-recorder/examples/capture.rs) and report checks. The synthetic delay checks attribution and output formats only. Keep generated files private. No game launch is needed.
+
+## Output paths
+
+Raw recording requires an explicit template. In `user.env` beside `options.ini`, set the following.
+
+```ini
+LARP_HANDOFF_CAPTURE=./capture/raw/handoff.csv
+# Optional report destination. Leave unset for capture/reports.
+# LARP_RECORDER_REPORT_DIR=./my-reports
+```
+
+With the package root as the launcher working directory, two launches might produce these paths.
+
+```text
+capture/raw/run-1797230051309-33476-000/handoff.csv
+capture/raw/run-1797230052977-14264-000/handoff.csv
+capture/reports/run-1797230051309-33476-000/index.html
+capture/reports/run-1797230052977-14264-000/index.html
+```
+
+Each raw run atomically reserves a new folder. Use the actual path printed in the log. The inspector reuses that folder name under the report root and advances the sequence on collision. For a loose CSV without a run ID it generates an ID from the export time and process. Existing captures remain valid.
+
+Report location precedence, highest first, is `--output-dir DIR`, the process environment variable `LARP_RECORDER_REPORT_DIR`, the last literal assignment to that key in the package's `user.env`, then `capture/reports`. The inspector reads only this setting without executing the launcher. Use an unquoted literal in the file. Relative switch values resolve from the package root for `bin/recorder/recorder-inspect.exe`. A standalone executable outside that layout uses its own directory as the root and ignores unrelated configuration files. CLI paths resolve from the caller's current directory. Missing directories are created. This is an offline output preference only. It never changes sampling or raw output.
+
+## Machine analysis
+
+Run `bin/recorder/recorder-inspect.exe <capture.csv> --skip-ms 0` to include startup. The default skips 3,000 ms. Optionally supply `--end-ms` and `--frame`. The fresh analysis folder includes the following files alongside HTML and CSV.
+
+- **report.json** uses schema `larp.recorder.v1`. The capture section records requested groups and whole-file event counts. The summary and frames use only complete intervals in the selected window. Times ending in _us are microseconds and _ns are nanoseconds. FPS uses elapsed time. Percentiles are nearest rank. Spike counts are strictly above each threshold.
+- **analysis-prompt.md** is a local copy of the [agent instructions](../scripts/recorder_prompt.md). Give both files to an agent. Check data before sharing. The JSON includes local thread and frame IDs but omits raw pointers, input paths and arbitrary log text.
+
+All hosts use the same 69 named events. Missing whole-file evidence appears as null in JSON, a blank summary CSV cell and “No value recorded for this metric” in HTML. Counts and coverage do not establish that a probe ran on every frame. A zero represents no recorded contribution for a channel observed elsewhere in the file. Unrecognized names are counted separately without inferred semantics. Title spans partition the interval. Parallel activity, stage clocks, wake candidates and nested work can overlap. Never sum them to infer a root cause. Use the frame IDs to inspect evidence in HTML.
+
+## Combined recorder compatibility path
+
+
+The [crate](../crates/larp-recorder/src/lib.rs) needs a Windows x64 Rust toolchain and the locked dependencies in [the recorder workspace](../crates/Cargo.toml). It has no renderer or game dependency. `prepare(frame_callback, user_dir)` registers the first host once. Supply a nonblocking function returning the current frame number and a static directory name for CPU profiles. Call `begin()` at the capture origin. The GPU adapter uses frame start for registration and the existing DLSS initialization hook for the origin. The HLE and GPU probes still record the actual operations, including lock, wait and submission spans. The crate does not intercept unrelated processes.
+
+`-Baseline` includes the selected [#1780](https://github.com/larpcity/larp/pull/1780) preparation changes. Use `-ComputePriming` for its control. Use the same recorder variant and selectors in both arms. Add `-LegacyRecorder` on a fresh source tree to replay the previous in-tree recorder. No deployment is required. The Rust inspector still goes to `bin/recorder`, and the CSV, unique capture folder, log announcement and HTML formats are unchanged.
+
+### Test without the game
+
+Run the following from the project root. The example uses synthetic events and a child shell so the four environment values cannot leak into a game launch. It reports a unique CSV path. Treat its intervals as a format check only.
+
+```powershell
+cargo test --locked --manifest-path crates/Cargo.toml -p larp-recorder
+pwsh -NoProfile -Command {
+    $env:LARP_HANDOFF_CAPTURE = './build/samples/handoff.csv'
+    $env:LARP_HANDOFF_SECONDS = '1'
+    $env:LARP_HANDOFF_DELAY_MS = '0'
+    $env:LARP_RECORDER_FEATURES = 'presentation'
+    cargo run --locked --manifest-path crates/Cargo.toml -p larp-recorder --example capture
+}
+```
+
+Pass the printed path to `bin/recorder/recorder-inspect.exe` with `--skip-ms 0`. Expect three measured intervals and one deliberately slow interval. For real captures use the private package's `user.env` beside `options.ini`, as described below. Omit the capture line to switch recording off.
+
+### Maintaining the adapter
+
+The [integration patch](../patches/recorder/compat-standalone/integration.patch) applies directly to the LarpCity v1.3.1 plus DILIH v1.4 tree `17ed4c1d53f6e6154d10b5fa9620f57eafe24336`. It produces `3b7c9d2b87eb0ae68dc7033428cb5e0c537fdbc5`. Historical production replay adds the [slots patch](Performance.md#reserve-provenance) here to reconstruct `23c35ed796eb8a76215c82909dce9dd098ad2571`. The [fresh upload adaptation](../patches/prod/115874d7ebbf82374c572afcd28abca9259a0336/compat-fresh-object-uploads/modular.patch) only refreshes context beside the recorder startup call. The 29 original patches are archived byte-for-byte under `patches/legacy/recorder` for `-LegacyRecorder`.
+
+**Scope and cost.** This is a private diagnostic for `goal:frame-pacing-perf`. Reproduce slow submissions with the same route and selectors in both arms. The standalone example tests the report pipeline independently. The combined diff includes the existing probes in 31 host Rust files (1,349 additions and 88 deletions excluding moved CPU sampler files). Extraction alone changes seven lines across two host Rust files. It reuses Windows sampling and its unsafe FFI behind a safe frame callback. Disabled probes still check collection state. Enabled spans, sampling and asynchronous output can perturb timing. No new runtime setting or performance gain is claimed for extraction. Cache impact is **NONE**. Pipeline probes time existing lookups without changing blob names or identity.
+
+Maintain the standalone sources first. Regenerate the full-index Git diff from the input tree above to the recorder-only tree with rename detection. Exclude performance patches. Verify every stage with `scripts/Apply-Recorder.ps1 -Baseline` and the historical path with `-Baseline -LegacyRecorder`, each from fresh sources. The script compares the staged manifest and every runtime Rust source against the standalone workspace, allowing only line-ending differences. The standalone example and contract test stay outside the LARP workspace. Keep all new selectors documented here and in the README.
+
+## Fresh object upload experiment
+
+Use the optional `-FreshObjectUploads` build described in the [README](../README.md#optional-flight-recorder). For the counters, set both lines in the private fixture’s `user.env` beside `options.ini` and keep them identical in the control. They enable diagnostic logging and can affect timing.
+
+```text
+LARP_SUBMIT_TIMES=1
+LARP_LOG_SLOW_SUBMIT=1
+```
+
+Look for `fresh 64 KiB uploads since startup` in `play.log` with frame summaries enabled. Hits and misses are cumulative counts for eligible 64 KiB direct object requests. Compare differences across the same interval. A miss uses normal allocation, including when another consumer holds the queue. Other sizes bypass the reserve. A missing line does not establish zero misses. The base reserve holds at most 768 unused resources including one pending send. Used resources follow ordinary retirement and never reenter the reserve.
+
+For the first-sweep experiment, build the control with `-FreshObjectUploads` and the candidate with `-FirstSweepUploads`. The candidate can hold an additional 1,024 mapped buffers (64 MiB) before the first sweep. Any remaining extra buffers drain on subsequent eligible requests. Only the base reserve refills after the first sweep starts. The two builds use identical counters. Compare the change in misses across entry, first full pass duration and time between presents. Score later gameplay separately to check for displaced stalls.
+
+## Capture a slow frame
+
+1. Create or edit **`user.env` beside `options.ini`**. Use one literal assignment per line. Replace any previous assignments for these names. Keep comments on separate lines. Leave the shipped launcher unchanged.
+2. For a 140-second route with a little extra coverage, use the following settings.
+
+```text
+LARP_HANDOFF_CAPTURE=./capture/raw/handoff.csv
+LARP_HANDOFF_SECONDS=146
+LARP_RECORDER_FEATURES=wakes,submission,memory,presentation
+```
+
+3. Launch the private Series X package as usual. The clock starts at the first DLSS initialization. Allow at least another second after collection ends for export. Close normally and check `logs/play.log` for `handoff recorder selection` and `Recorder capture folder:`.
+4. Each launch creates a unique `capture/raw/run-<epoch-ms>-<pid>-<counter>/` directory. Keep the CSV, any CPU profile and matching log private. Check the final CSV row for `complete`, the event count, dropped count and selected group mask. Reject incomplete captures and captures with drops.
+5. From the package root, run the Rust tool. It uses the logged directory by default. The second example selects a specific archived frame. Replace the example directory and number.
+
+```bat
+bin\recorder\recorder-inspect.exe --skip-ms 3000 --end-ms 140000
+bin\recorder\recorder-inspect.exe capture\raw\run-123456789-1234-000\handoff.csv --frame 19243
+```
+
+Open the printed analysis directory’s `index.html` in Microsoft Edge. Use `frames.csv` for every measured interval and `spikes.csv` for outliers. Report times are relative to capture start. Set `--skip-ms 0` to include entry where two Present returns are available. Keep the initial hitch separate from recurring gameplay frames.
+
+## Select metrics
+
+Without a nonempty `LARP_HANDOFF_CAPTURE` the recorder stays off. The default duration is 15 seconds, bounded to 1–600 seconds. Optional `LARP_HANDOFF_DELAY_MS` delays the start by 0–3,600,000 ms. It defaults to zero.
+
+Use one `LARP_RECORDER_FEATURES` line. A missing or blank value selects `all`. Use `none` alone to disable recording, or remove the capture path. Independent profilers may still run. An invalid name or empty comma-separated element disables recording and logs a warning. Every enabled selection includes Present and return anchors.
+
+| Name | What it records |
+| --- | --- |
+| `wakes` | Single-object waits of at least 100 µs, wait caller and result, fence notifications and successful imported event, semaphore and mutex signals |
+| `scheduler` | Waits, sleeps, fence requests and sets, plus thread work counters with CPU sampling. Add `wakes` for caller and signal details. |
+| `cpu` | Sampled thread and stack offsets. Sampling can perturb timing. |
+| `submission` | Queue tickets, drains, list counts and exclusive worker stage times in ns. The offline report shows measured and uncovered time per batch in ms. |
+| `memory` | Mip allocations, reserve hits, retirements and memory pressure |
+| `locks` | Submission, mip and descriptor lock timing |
+| `presentation` | Presentation entry, pacing, Reflex, cap waits and DXGI markers |
+| `gpu` | GPU timeline and fence relay activity |
+| `recycle` | List reuse, recycling, allocator resets and pool acquisition times. |
+| `rtprep` | Input translation, sizing, placement, refresh and callback timing. |
+| `rtbuild` | CPU time before and inside ray-tracing builds, slowest call and title list. |
+| `psouse` | Prior and overlapping calls on a host pipeline wrapper for SetPipelineState calls ≥100 µs. |
+| `quiet` | With `cpu`, sample recently active workers once after 12 ms without observed cycle progress. |
+| `dispatchsample` | Samples compute binding and dispatch issue time separately, including calls below 100 µs. |
+| `bindphases` | Includes pipeline call timing and the longest contiguous section of each slow bind. Included in all. |
+| `pipelinebind` | Slow binds with SetPipelineState duration in µs, included in all |
+| `listlinks` | Submission timing plus FIFO ticket, command-list identity and slot, included in all |
+| `recording` | Command recording, binding and command counts |
+| `descriptors` | Selection, resolution, heap and publication work |
+| `shaders` | Pipeline identifiers, blob use and creation time |
+| `storage` | Queue, read, unpack and landing times |
+
+### Trace a bind and its submission in one pass
+
+Use a private recorder build. In `user.env` beside `options.ini`, replace duplicate entries and keep each value on its own line. This example captures the 20 seconds starting 113 seconds after the first DLSS initialization. The optional timestamped log and frame intervals support the unattended scorer.
+
+```text
+LARP_LOG=minimal
+LARP_LOG_FRAME_INTERVALS=1
+LARP_HANDOFF_CAPTURE=./capture/raw/handoff.csv
+LARP_HANDOFF_DELAY_MS=113000
+LARP_HANDOFF_SECONDS=20
+LARP_RECORDER_FEATURES=wakes,submission,recording,pipelinebind,bindphases,listlinks,presentation
+```
+
+Remove the capture path to stop recording. With a capture path, a blank or missing selector enables all groups. Check `play.log` for the chosen groups and unique capture directory. From the package root run `bin\recorder\recorder-inspect.exe logs\play.log --skip-ms 0 --end-ms 20000`. Times in the report start at the delayed capture. Confirm zero drops and open `index.html` in Edge. Keep the generated frame pages, `objects.html` and any `handoff.html` beside it. Use Back to return from the linked explanations. Raw captures and generated reports stay private.
+
+- **Pipeline binding** separates CPU wall time inside SetPipelineState from other work in slow binds, including time descheduled. Unchanged means no call. Unknown means missing or invalid timing. The overlap column covers the enclosing bind, never an inferred GPU stall. Only binds of at least 100 µs are recorded. The extra timer runs on changed pipelines only with `pipelinebind` selected. In `bind` rows, a is total µs, b is 0 for graphics or 1 for compute, and c is 0 for unknown, 1 for unchanged or 2 plus call µs.
+- **Submission queue** joins the longest drain on the Present thread to the covering batch even when the completion record arrives later. Check earlier batches for work that kept a fast target queued. Up to 32 preceding overlapping batches are shown. Run overlap is an estimate from completion time and duration. Stage time is for the whole batch. Most means the limit on outstanding lists. The timeline cannot identify a single guilty list in a merged batch. A `ticketlist` row stores FIFO ticket, process-local list identity and zero-based submission slot. Recording scales with submitted lists. Missing identities can mean an older capture, a capture boundary or a synchronous path.
+- **Worker handoff** links thread IDs, call sites and handles to observed waits, releases and overlapping work. Counts on these pages only cover retained records. A caller offset needs matching symbols for a function name. No title job name is inferred. A worker can finish several jobs inside one interval.
+- **Sender batches** use the existing `wakes,recording,presentation` groups or `all` in `LARP_RECORDER_FEATURES`. No extra runtime events are needed. Each matched sender shows the largest nonempty batch by draws plus compute dispatches that closed during the wait before release. Counts cover the recording thread between closes. The report requires a previous count on that thread and one matching reset in the retained window. Missing or ambiguous boundaries leave the batch out. Elapsed and overlapping milliseconds measure wall time from reset to the count at close. The overlap can include scheduling and other work. Counts cover the whole batch, even when it began before the wait. Never sum nested waits or treat overlap as time saved by removing a batch.
+
+## Automatic slowdown explanations
+
+Use the `user.env` example above. No additional switch is required. Rerun the Rust inspector on an existing capture to refresh the HTML. Select a frame number and read **What slowed this frame?**.
+
+The tool compares the interval with a different frame within five seconds that took at most 25 ms. It prefers comparable list, draw and dispatch counts, allowing up to 50% combined relative difference. Zero counts can reflect disabled metrics. A peer is an approximation. Without one the report withholds the comparison.
+
+The largest increase in exclusive time identifies where the delay appeared. It can exceed the net change if another stage got faster. For waits with one matching imported signal, the tool checks what the signaling thread did during the title wait up to the signal. It counts recorded waits and mip allocation spans once and clips them to that overlap. It also looks for a matching signal for the longest nested wait.
+
+A likely worker delay requires the added observed time to cover at least half the increase in title waits after allowing for unmatched peer waits. Missing events, incomplete coverage, reused handles and scheduling delays limit that inference. No match means unknown. A signal does not prove which job caused the delay. The analysis uses the saved CSV and adds no runtime instrumentation.
+
+### Follow worker handoffs
+
+Open **Worker handoff** in `index.html` or the standalone `handoff.html` for the worst frame (or the one selected with `--frame`). It appears for intervals over 35 ms with recorded waits of at least 1 ms on the same Present thread. The Rust inspector uses the existing `wakes` data without new runtime settings. Read indented waits as overlapping time. A short release-to-return gap in microseconds points to work before the release. A match alone cannot prove a race.
+
+For example, run `bin\recorder\recorder-inspect.exe capture\raw\run-example\handoff.csv --frame 25106` from the private package root, replacing the path and frame number. Verify that the report lists `wakes` and zero drops. Keep `submission` and `recording` for workload comparisons. Without workload counters, matching zeroes can be misleading.
+
+The table follows up to four levels and 48 waits in chronological order. Wait durations in ms are clipped to the parent and frame. Release to return measures µs from the start of a successful signaling call to the wait return, including any scheduling delay. Caller offsets are for this build. Only a successful wait with a unique observed matching release from another thread can lead to a sender. The preceding interval is retained to check for competing releases. Unresolved rows can reflect missing hooks, earlier waits, multiple signals or timeouts. Do not sum nested rows.
+
+Observed CPU cycles in millions cover the first to last retained counter reading on each common signaling thread. Compare cycles per ms when frame lengths differ. Gaps between events, frequency changes and missing threads limit this estimate. If a workload peer is unavailable, the inspector may show the last interval of at most 25 ms within the preceding half second as context only. No job name or synchronization bug can be inferred from a handle alone.
+
+## Read the longest handle wait
+
+If the worst interval has one matching imported signal and a wait site, the report groups intervals up to and over 35 ms. The numerator counts frames whose longest wait has the same caller, signal type, signal caller and signaling thread. The denominator includes every frame in that group. The median covers only those matching waits, in milliseconds. Compare within one capture because thread IDs can change across launches.
+
+Signal-heavy runs can produce millions of rows. Allow space for the CSV and check drops before comparing. Use `scheduler` without `wakes` when only aggregate wait timing is needed.
+
+The report measures intervals between Present returns. Select the frame and inspect the title thread’s wait, drain and DXGI times in ms. Worker activity can overlap those spans. Adding worker times to frame time double-counts work.
+
+- A successful wait has result `0x0`. A single matching signal is a candidate. Check its thread, caller and last observed completion. That completion may be unrelated.
+- Multiple matches are ambiguous. No match means the wake source is unknown. An earlier signal, a reused handle, another API or a native call outside the observed title imports can prevent reliable attribution.
+- `0x102` indicates timeout, `0xC0` an alertable I/O completion and `0xFFFFFFFF` failure. The report skips signal attribution for nonzero results. Older captures may lack caller and signal details.
+- Compare the same time window with collection off. Sampling and event collection can alter scheduling. Never infer a performance gain from one recorded frame.
+
+### Raw wake rows
+
+CSV timestamps are microseconds from capture start. Sort by timestamp because threads export in batches. The cycle column is sampled at emission. Use timestamps for duration.
+
+| Kind | a | b | c |
+| --- | --- | --- | --- |
+| `wait` | Elapsed µs | Handle | Windows wait result |
+| `site` | Caller offset | Handle | Low 32 bits hold timeout in ms, with 4294967295 for infinite. Bit 32 indicates alertable. |
+| `eventset`, `semaphore`, `mutex` | Handle | Caller offset | Successful call duration in µs |
+| `ask` | Fence event handle | Requested value | Current value |
+| `set` | Fence event handle | Relay delay in µs when available | Reserved |
+
+Pair `site` with `wait` by timestamp, thread and handle. Signal rows use call entry time and are emitted after success. The report checks same-handle candidates within the observed wait and frame. It cannot establish the Windows scheduler’s exact wake dependency.
+
+### Follow recorded objects
+
+Keep the complete analysis directory together. Open `index.html` in Edge and select a highlighted frame. Click a thread, handle, call site, command list or submission ticket to open its activity in that frame in `frame-<number>.html`. Choose a linked activity such as `wait` to see its records on the selected thread. Use the explicit object guide for definitions. “No value recorded for this metric” signals missing data. Recorded zeroes remain visible. Use Back to follow a chain in reverse.
+
+The timeline uses milliseconds from the preceding Present return. Select the longest bind to jump to the corresponding event. Reset and close boundaries suggest which list was being recorded. The same address can be reused. A matching signal is a candidate wake, and a batch duration covers all its tickets. Missing observations are unknown. The inspector reads the saved CSV again offline and requires no additional runtime flags.
+
+### Check submission timing coverage
+
+With `submission` selected in the existing `LARP_RECORDER_FEATURES` line in the private fixture’s `user.env` beside `options.ini` (also enabled by `all`), open a frame’s submission queue and expand the earlier batches. Verify zero drops. Compare the full worker run with the sum of its exclusive stage times. The report converts nanoseconds to milliseconds and shows the difference as time outside recorded stages. This can include descriptor preparation, waiting, scheduling or missing events. A large difference alone cannot distinguish them. Only overlap is clipped to the drain. Missing stage rows leave coverage unknown.
+
+### Find the longest section of a slow bind
+
+In the private package, add `bindphases` to the single `LARP_RECORDER_FEATURES` line in `user.env` beside `options.ini`. For example, use `LARP_RECORDER_FEATURES=wakes,submission,presentation,recording,listlinks,bindphases`. A blank selector or `all` includes it when capture is enabled. Check the selection and capture path in `play.log` and confirm zero drops. Select a frame and open a worker or its `bind` activity. A pipeline ID opens that pipeline’s observations within the frame. The ID is local to the process and can be reused.
+
+This selector adds clock reads at section boundaries while capturing. Each bind lasting at least 100 µs gets one `bindpeak` row matched by thread and end timestamp. Fields a, b and c are the section number, elapsed microseconds and pipeline identity. In order from 0 through 10 the sections are initial setup, descriptor heaps, root signature, pipeline state, pipeline retention and depth bias, shader stage setup, descriptor tables and samplers, memory preparation, root constants, root views and acceleration structures, and unordered access views. The longest single section includes any descheduling. It can include SetPipelineState. Do not add it to the call or bind total. Missing or ambiguous matches show “No value recorded for this metric”. Omit `bindphases` from an explicit selector for lower overhead.
+
+### Compute bursts
+
+In the private fixture’s `user.env` beside `options.ini`, keep the existing capture path and use one selector line, for example `LARP_RECORDER_FEATURES=wakes,recording,presentation,dispatchsample`. The default `all` includes this group. Omit `dispatchsample` from an explicit list to turn it off. Verify the selector in `play.log` and open **Compute dispatch samples** in the Rust report’s `handoff.html`.
+
+Each recording thread samples one in 61 compute binds and independently one in 61 dispatch issue blocks. The counters can be at different positions. A bind can fail before dispatch. The issue block includes group-base lookup, splitting and DirectX calls. The median times measure CPU wall time in nanoseconds, including clock overhead. The leading section is the most frequent longest contiguous section among sampled binds. These frame-wide observations may span multiple lists. Periodic workloads can bias the sample. Do not multiply by 61 to infer total time or interpret the timings as GPU execution.
+
+### Slow descriptor mirrors
+
+In the private fixture’s `user.env` beside `options.ini`, include `descriptors` in `LARP_RECORDER_FEATURES` (also included by default in `all`). For a focused trace use `LARP_RECORDER_FEATURES=descriptors,presentation,locks` with the recorder enabled. A timed descriptor pass reports its longest individual section if it lasts at least 1 ms. Look for `descriptor mirror peak` in `play.log` or `mirrorpeak` in the capture. Existing `LARP_LOG_SLOW_SUBMIT=1` with `LARP_LOG_PICK_TIMES=1` also enables pass timing outside the capture window.
+
+The Rust report identifies the reporting thread, descriptor slot and section. The pass ticket is local to descriptor timing. The timestamp is when the pass reports after unlocking. The section duration includes scheduling delays and is nested in mirror time. Do not add it to the pass total or infer contention from elapsed time alone. No peak can mean the threshold was not reached or recording was inactive. CSV fields are ticket, section in the high 32 bits with slot in the low 32 bits, and elapsed nanoseconds.
+
+| Section | Work |
+|---|---|
+| 0 | Enter, lock stripe and read record |
+| 1 | Check held or unchanged slot |
+| 2 | Inspect previous slot before clearing |
+| 3 | Write null descriptor and retire old reference |
+| 4 | Remove buffer tracking |
+| 5 | Forget texture registry entry and return |
+| 6 | Clear stale buffer tracking and return |
+| 7 | Check texture registry and holds |
+| 8 | Update buffer tracking |
+| 9 | Prepare deferred view |
+| 10 | Create or resolve view |
+| 11 | Publish descriptor metadata |
+| 12 | Retain or retire resource and return |
+
+## Workers with unchanged cycle counts
+
+In the isolated Series X fixture, edit the single selector line in `user.env` beside `options.ini`. Keep the existing capture path, or use the following example.
+
+```ini
+LARP_HANDOFF_CAPTURE=./capture/raw/handoff.csv
+LARP_RECORDER_FEATURES=cpu,quiet,wakes,scheduler
+```
+
+`quiet` requires `cpu`. Both are included in `all` when recording is enabled. Omit `quiet` from an explicit list to avoid the extra observations. The sampler checks unnamed workers started in the runtime image. After observed activity followed by at least 12 ms of unchanged cycle readings it attempts one snapshot, then waits for new activity. Capturing a context briefly suspends the worker and can change timing. Use the same selection in both comparison runs.
+
+Verify the selector in the handoff selection line in `play.log`. In the Rust report open a slow frame and follow a worker link to its timeline. A `quiet` row contains the observed thread ID, module index and relative offset packed into the high and low 32 bits, and first runtime caller. `quietstack` carries the same ID, the next two caller offsets packed together and the final offset. The row writer is the sampler. Missing offsets are zero. A missing snapshot is inconclusive. These rows are excluded from CPU-work totals. A flat counter alone cannot distinguish a wait from an idle or unscheduled thread. Check overlapping wait and signal records before attributing a stall.
+
+### Pipeline use history
+
+In the private package, edit `user.env` beside `options.ini`. Keep the capture path and window settings above. Set one selector line, for example `LARP_RECORDER_FEATURES=psouse,bindphases,wakes,recording,listlinks,presentation`. The recorder stays off without a capture path. With a path, the default `all` includes `psouse`. Omit it from an explicit list to avoid the two atomic counter updates per pipeline change.
+
+Verify `psouse` in the selection line in `play.log`. Open **Slow SetPipelineState calls** in the Rust HTML report. For each call lasting at least 100 µs, follow the worker and pipeline links to inspect activity in that frame. History includes fast calls and calls before the delayed window. A first call means the first instrumented draw or dispatch binding on that host wrapper. Shared native PSOs can have several wrappers. Overlap means an earlier call on that wrapper was still active at entry. Neither observation proves shader compilation or lock contention.
+
+The `psouse` event carries call duration in µs, the prior count in the low 48 bits and active count in the high 16 bits of the second field, and the native pipeline address in the third field. Durations are nested within bind timing. Do not add them to the parent. Older captures have no use history.
+
+## Ray-tracing recording time
+
+In the private fixture, edit `user.env` beside `options.ini`. To capture slow CPU recording batches and their command lists, use one copy of each line.
+
+```text
+LARP_HANDOFF_CAPTURE=./capture/raw/handoff.csv
+LARP_RECORDER_FEATURES=rtbuild,recording,listlinks,wakes,presentation
+```
+
+Recording is off without a capture path. With a path, the default selection and `all` include `rtbuild`. Omit it from an explicit selection to avoid its per-call clock reads. Verify the selection and unique capture path in `play.log`. Run `bin\recorder\recorder-inspect.exe logs\play.log` and open **Ray-tracing recording** on a slow frame. Follow the worker and title list links to see other activity on that frame.
+
+The report includes batches taking at least 0.1 ms, attributed to the frame in which recording finished. Compare time before the first build with time spent inside Direct3D build calls. A long batch with short calls can include input preparation, barriers, post-build work or time off CPU. A long call can also include descheduling. These wall times cannot establish GPU execution time or driver fault. Do not add nested or concurrent durations.
+
+Rows share the end timestamp, recording thread and originating title list in field C. Field A is nanoseconds. For `rtbatch`, A covers `record_jobs` only, excluding earlier copy refreshes and the following callback. B is the time to the first call in nanoseconds or `u64::MAX` when none ran. For `rtcalls`, A sums the calls and B counts them. For `rtpeak`, A is the longest call. B stores the top-level bit at 63, build flags at 32–62 and instance or geometry count at 0–31. No peak row is emitted for zero calls. Missing rows remain unknown.
+
+## Command-list recycling
+
+In the private package's `user.env` beside `options.ini`, use a focused selection such as
+
+```ini
+LARP_HANDOFF_CAPTURE=./capture/raw/handoff.csv
+LARP_RECORDER_FEATURES=recycle,recording,submission,wakes,presentation
+```
+
+Without a capture path the recorder stays off. With a path, the default and `all` include `recycle`. Omit it from an explicit selection to skip lifecycle clock reads. Check the selected groups and unique run folder in `play.log`. Run `bin\recorder\recorder-inspect.exe logs\play.log` and open **Command-list recycling** on a slow frame. Each worker link opens that thread's activity.
+
+Rows cover operations lasting at least 100 µs and are attributed at completion. A negative start means the work began before the frame. The first four operations split elapsed time into pool acquisition and the remaining scope, which includes unlocking. A long return only matters to a borrower if it delayed that borrower. Look for overlapping acquisition on the same pool. These wall times include scheduling delays and nested operations. Do not sum them or infer the lock owner from overlap alone.
+
+In CSV `recycle` rows, A is elapsed nanoseconds, B is acquisition nanoseconds for pool operations (zero otherwise), C is the operation number. In order from 0 to 14 these are draw-state take, idle-list take, draw-state return, idle-list return, batch recycle, state clear, upload release, host release and scratch accounting, host clear, lease return, deferred cleanup, allocator reset and return, allocator open and list reset, host-list creation and reopen. The detailed return, state, upload and scratch scopes cover the batched list-reuse path. Batch and borrower timing also work on the fallback path.
+
+## Ray-tracing preparation
+
+In the private package's `user.env` beside `options.ini`, set one selection line. For example
+
+```ini
+LARP_HANDOFF_CAPTURE=./capture/raw/handoff.csv
+LARP_RECORDER_FEATURES=rtprep,rtbuild,recording,listlinks,wakes,presentation
+```
+
+A capture path enables the recorder. The default selection and `all` include `rtprep`. Omit it from an explicit selection to skip its per-input clocks. Confirm the group and unique capture folder in `play.log`, run `bin\recorder\recorder-inspect.exe logs\play.log` and open **Ray-tracing preparation** for the slow frame. Follow the worker and list links and check the wake chain before attributing a delay. Timings include descheduling and clock overhead.
+
+All five CSV events identify the title list in C. `rtprep` reports preparation nanoseconds in A and accepted jobs in B. At the same timestamp, `rtinputs` reports input translation nanoseconds and attempts including failures. `rtsize` reports sizing nanoseconds in A and placement including scratch selection in B. Both are nested within preparation. Rehydration does no ordinary placement. The remaining time includes description reads, cache handling and bookkeeping.
+
+`rtrefresh` reports elapsed nanoseconds and the number of copy ranges before recording. `rtfinish` measures the callback after recording in nanoseconds, with B equal to 1 for rehydration and 0 for ordinary builds. These surround `rtbuild`, whose separate 100 µs threshold still applies. Missing rows can occur at window boundaries or on early exits.

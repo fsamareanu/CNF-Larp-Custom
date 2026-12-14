@@ -1,0 +1,330 @@
+diff --git a/crates/larp-loader/src/console_insn.rs b/crates/larp-loader/src/console_insn.rs
+index cb5955b7c04d212c4fb71cb0b2a229b4704b18b2..1126d58eb6838b8c1f6188684452c3ac85b531ac 100644
+--- a/crates/larp-loader/src/console_insn.rs
++++ b/crates/larp-loader/src/console_insn.rs
+@@ -31,6 +31,8 @@
+ //!
+ //! `insertq` with immediates is not emulated past its first execution at a
+ //! site: it becomes a call to native code ([`insertq_thunk`]).
++//! The canonical CLZERO loop also runs natively after its first fault
++//! unless LARP_PATCH_CLZERO=0. Other forms retain bounded emulation.
+ 
+ mod insertq_thunk;
+ 
+@@ -574,14 +576,16 @@ impl Regions {
+         next: 0,
+     };
+ 
+-    /// The end of a remembered region that holds `at`; each answer is one of
+-    /// the region's [`REGION_USES`].
+-    fn find(&mut self, at: u64) -> Option<u64> {
++    /// Only DILIH's explicit test switch keeps whole regions until eviction.
++    /// The smaller resident-page run always has its own expiration budget.
++    fn find(&mut self, at: u64, keep: bool) -> Option<u64> {
+         let slot = self
+             .slots
+             .iter_mut()
+             .find(|(start, end, uses)| *uses > 0 && *start <= at && at < *end)?;
+-        slot.2 -= 1;
++        if !keep {
++            slot.2 -= 1;
++        }
+         Some(slot.1)
+     }
+ 
+@@ -622,6 +626,14 @@ impl Answers {
+             .iter_mut()
+             .find(|(a, _, uses)| *uses > 0 && *a == at)?;
+         slot.2 -= 1;
++        // Keep #4362 for both answers even when reporting is disabled.
++        #[cfg(windows)]
++        if REPORT_ANSWERS.load(Relaxed) {
++            ANSWERS_REMEMBERED.fetch_add(1, Relaxed);
++            if slot.2 == 0 {
++                ANSWERS_EXPIRED.fetch_add(1, Relaxed);
++            }
++        }
+         Some(slot.1)
+     }
+ 
+@@ -634,6 +646,33 @@ impl Answers {
+     }
+ }
+ 
++#[cfg(windows)]
++static REGION_KEEP: AtomicBool = AtomicBool::new(false);
++#[cfg(windows)]
++static REPORT_ANSWERS: AtomicBool = AtomicBool::new(false);
++/// With it: answers given from the remembered ones, and those forgotten
++/// after their uses (for its minute line).
++#[cfg(windows)]
++static ANSWERS_REMEMBERED: AtomicU64 = AtomicU64::new(0);
++#[cfg(windows)]
++static ANSWERS_EXPIRED: AtomicU64 = AtomicU64::new(0);
++
++/// `LARP_CONSOLE_INSN_EXPIRE=1`'s line every minute, on a thread of its own.
++#[cfg(windows)]
++fn answers_line_thread() {
++    let _ = std::thread::Builder::new().name("larp-insn-expire-line".into()).spawn(|| {
++        loop {
++            std::thread::sleep(std::time::Duration::from_secs(60));
++            tracing::info!(
++                "cpu ports: LARP_CONSOLE_INSN_EXPIRE last 60 s: next-page answers given from the remembered ones {}, \
++                 forgotten after {ANSWER_USES} uses {}",
++                ANSWERS_REMEMBERED.swap(0, Relaxed),
++                ANSWERS_EXPIRED.swap(0, Relaxed),
++            );
++        }
++    });
++}
++
+ #[cfg(windows)]
+ thread_local! {
+     static REGIONS: std::cell::Cell<Regions> = const { std::cell::Cell::new(Regions::EMPTY) };
+@@ -690,12 +729,32 @@ static LOGGED: AtomicU32 = AtomicU32::new(0);
+ #[cfg(windows)]
+ static REPLACING: AtomicBool = AtomicBool::new(false);
+ 
++#[cfg(windows)]
++static PATCH_CLZERO: AtomicBool = AtomicBool::new(false);
++#[cfg(windows)]
++static ZERO_SITES: Sites = Sites::new();
++#[cfg(windows)]
++static ZERO_INSTALLING: AtomicU64 = AtomicU64::new(0);
++
+ /// Decides, once and before any title code runs, whether `monitorx` and
+ /// `mwaitx` are patched where they fault: when the host lacks them (on one
+ /// that has them they never fault) and [`PATCH_WAITS`] is not off.
+ #[cfg(windows)]
+ pub(crate) fn configure() {
++    PATCH_CLZERO.store(
++        std::env::var_os("LARP_PATCH_CLZERO").is_none_or(|v| v != "0"),
++        Relaxed,
++    );
+     insertq_thunk::configure();
++    let keep = std::env::var_os("LARP_REGION_KEEP").is_some_and(|v| v == "1");
++    REGION_KEEP.store(keep, Relaxed);
++    if keep {
++        tracing::warn!("LARP_REGION_KEEP=1: writable region permissions may become stale until eviction");
++    }
++    let report = std::env::var_os("LARP_CONSOLE_INSN_EXPIRE").is_some_and(|v| v == "1");
++    if report && !REPORT_ANSWERS.swap(true, Relaxed) {
++        answers_line_thread();
++    }
+     use std::arch::x86_64::__cpuid;
+     // CPUID 8000_0001h ECX bit 29: MONITORX and MWAITX; the extended leaf is
+     // read only when the processor says it has it.
+@@ -750,6 +809,12 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
+         if retry_undecoded(PATCHING.load(Relaxed), replacing, WAIT_SITES.find(rip)) {
+             return -1;
+         }
++        if PATCH_CLZERO.load(Relaxed)
++            && (ZERO_INSTALLING.load(std::sync::atomic::Ordering::Acquire) == rip
++                || ZERO_SITES.find(rip) == Some(true))
++        {
++            return -1;
++        }
+         // An `insertq` this thread faulted on became a call meanwhile: run it.
+         return if insertq_thunk::resumes(rip) { -1 } else { 0 };
+     };
+@@ -757,6 +822,12 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
+     if !unsafe { apply(ctx, op, decoded.next) } {
+         return 0;
+     }
++    if matches!(op, Op::ZeroLoop { .. }) && decoded.next == rip.wrapping_add(12)
++        && PATCH_CLZERO.load(Relaxed)
++    {
++        // SAFETY: a complete loop was decoded and handled at this title address.
++        unsafe { patch_zero(rip, &bytes) };
++    }
+     let (name, bit) = op.kind();
+     if LOGGED.fetch_or(bit, Relaxed) & bit == 0 {
+         tracing::debug!(
+@@ -1133,7 +1204,7 @@ fn query(at: u64) -> Option<MEMORY_BASIC_INFORMATION> {
+ fn writable_end(at: u64) -> Option<u64> {
+     let remembered = REGIONS.try_with(|r| {
+         let mut regions = r.get();
+-        let end = regions.find(at);
++        let end = regions.find(at, REGION_KEEP.load(Relaxed));
+         r.set(regions);
+         end
+     });
+@@ -1308,11 +1379,109 @@ unsafe fn jump_over(at: u64, len: usize) -> bool {
+     replaced
+ }
+ 
++/// `jmp rel32` at `at` to `to`, if it reaches.
++fn jump(at: u64, to: u64) -> Option<[u8; 5]> {
++    let rel = i32::try_from((to as i64).wrapping_sub((at as i64).wrapping_add(5))).ok()?;
++    let [a, b, c, d] = rel.to_le_bytes();
++    Some([0xe9, a, b, c, d])
++}
++
++/// The 12-byte zeroing loop at `at` (`clzero`, `add rax, 40h`, `cmp`, `jb`)
++/// with plain stores, as code at `stub`: every register and the flags come
++/// out as the loop leaves them. `cmp` is its `cmp rax, reg` (`39 /r`, the
++/// register not RAX); `None` for another form. The scratch register is saved
++/// on the stack and back before the compare, whose register it may be.
++fn clzero_stub(at: u64, stub: u64, cmp: [u8; 3]) -> Option<[u8; 87]> {
++    if !matches!(cmp[0], 0x48 | 0x4c)
++        || cmp[1] != 0x39
++        || cmp[2] & 0xc7 != 0xc0
++        || (cmp[0] == 0x48 && cmp[2] == 0xc0)
++    {
++        return None;
++    }
++    // Fixed storage on the exception path. These are the same eight
++    // unrolled stores as in DILIH, without allocating a vector.
++    let mut code = [0u8; 87];
++    code.get_mut(..8)?.copy_from_slice(&[
++        0x51, // push rcx
++        0x48, 0x89, 0xc1, // mov rcx, rax
++        0x48, 0x83, 0xe1, 0xc0, // and rcx, -64
++    ]);
++    for (k, store) in code.get_mut(8..72)?.chunks_exact_mut(8).enumerate() {
++        store.copy_from_slice(&[0x48, 0xc7, 0x41, k as u8 * 8, 0, 0, 0, 0]);
++    }
++    code.get_mut(72..77)?.copy_from_slice(&[0x59, 0x48, 0x83, 0xc0, 0x40]);
++    code.get_mut(77..80)?.copy_from_slice(&cmp);
++    code.get_mut(80..82)?.copy_from_slice(&[0x72, (-82i8) as u8]);
++    code.get_mut(82..)?.copy_from_slice(&jump(stub.checked_add(82)?, at.checked_add(12)?)?);
++    Some(code)
++}
++
++/// Only the original three-byte CLZERO, short add, register compare and
++/// backwards branch qualify. The stub checks the compare register itself.
++fn zero_compare(code: &[u8]) -> Option<[u8; 3]> {
++    match code.get(..12)? {
++        &[0x0f, 1, 0xfc, 0x48, 0x83, 0xc0, 0x40, x, y, z, 0x72, 0xf4] => Some([x, y, z]),
++        _ => None,
++    }
++}
++
++/// # Safety
++/// The title just faulted on a decoded zeroing loop at this address.
++/// Its image stays mapped for the duration of execution.
++#[cfg(windows)]
++unsafe fn patch_zero(at: u64, bytes: &[u8; WINDOW]) {
++    use std::sync::atomic::Ordering::{Acquire, Release};
++    use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
++
++    let Some(cmp) = zero_compare(bytes) else { return };
++    let Some(span) = span(at, 5) else { return };
++    if ZERO_SITES.find(at).is_some() || ZERO_SITES.full() || REPLACING.swap(true, Acquire) {
++        return;
++    }
++    if ZERO_SITES.find(at).is_none() && !ZERO_SITES.full()
++        && crate::threads::in_title_code(at as usize, 12) == Some(true)
++    {
++        let installed = (|| {
++            let page = crate::tls::near_block(at as usize & !0xffff, 0x1_0000, PAGE as usize).ok()?;
++            let stub = page as u64;
++            let installed = (|| {
++                let target = jump(at, stub)?;
++                let code = clzero_stub(at, stub, cmp)?;
++                let mut was = 0;
++                // SAFETY: the dedicated page is private, initially writable and
++                // unreachable. Publish it only after making it read-execute.
++                unsafe {
++                    std::ptr::copy_nonoverlapping(code.as_ptr(), page, code.len());
++                    if VirtualProtect(page.cast(), PAGE as usize, PAGE_EXECUTE_READ, &mut was) == 0
++                        || FlushInstructionCache(GetCurrentProcess(), page.cast(), code.len()) == 0
++                    {
++                        return None;
++                    }
++                    ZERO_INSTALLING.store(at, Release);
++                    exchange(span, bytes.get(..5)?, &target).ok()
++                }
++            })();
++            if installed.is_none() {
++                // SAFETY: no jump was installed, so nobody can reach this allocation.
++                unsafe { VirtualFree(page.cast(), 0, MEM_RELEASE) };
++            }
++            installed
++        })().is_some();
++        ZERO_SITES.put(at, installed);
++        ZERO_INSTALLING.store(0, Release);
++        tracing::debug!(at = format_args!("{at:#x}"), installed, "console instruction: clzero loop");
++    }
++    REPLACING.store(false, Release);
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::{
+         ANSWER_USES, Answers, MONITORX, MONITORX_PATCHED, MWAITX, MWAITX_PATCHED, Op, SITES, Sites,
+         Span, Splice, classify, retry_undecoded, span, splice, wait_patch,
++        zero_compare, clzero_stub, jump,
++        REGION_USES, Regions,
+     };
+ 
+     /// A span's bytes as the value [`splice`] takes.
+@@ -1467,6 +1636,42 @@ mod tests {
+         assert_eq!(sites.find(0x9000), None);
+     }
+ 
++    /// `LARP_REGION_KEEP=1`: a region remembered once answers every question
++    /// inside it, however many there are; off, it is forgotten after
++    /// [`REGION_USES`] answers.
++    #[test]
++    fn a_kept_region_does_not_expire() {
++        let mut regions = Regions::EMPTY;
++        regions.remember(0x1000, 0x2000);
++        for _ in 0..(REGION_USES as usize * 2 + 10) {
++            assert_eq!(regions.find(0x1000, true), Some(0x2000));
++        }
++        let mut regions = Regions::EMPTY;
++        regions.remember(0x1000, 0x2000);
++        for _ in 0..REGION_USES {
++            assert_eq!(regions.find(0x1000, false), Some(0x2000));
++        }
++        assert_eq!(regions.find(0x1000, false), None);
++    }
++
++    /// The answer is the region's own, kept or not, and a fifth region takes
++    /// the oldest slot.
++    #[test]
++    fn a_kept_region_answers_only_inside_itself() {
++        let mut regions = Regions::EMPTY;
++        regions.remember(0x1000, 0x2000);
++        assert_eq!(regions.find(0x0fff, true), None);
++        assert_eq!(regions.find(0x1fff, true), Some(0x2000));
++        assert_eq!(regions.find(0x2000, true), None);
++        regions.remember(0x3000, 0x4000);
++        regions.remember(0x5000, 0x6000);
++        regions.remember(0x7000, 0x8000);
++        regions.remember(0x9000, 0xa000);
++        assert_eq!(regions.find(0x1000, true), None);
++        assert_eq!(regions.find(0x3000, true), Some(0x4000));
++        assert_eq!(regions.find(0x9000, true), Some(0xa000));
++    }
++
+     #[test]
+     fn undecoded_bytes_retry_when_their_patch_finished_after_the_read() {
+         // Mid-patch, or patched since the bytes were read: run it again.
+@@ -1478,6 +1683,25 @@ mod tests {
+         assert!(!retry_undecoded(false, true, Some(true)));
+     }
+ 
++    #[test]
++    fn only_canonical_zero_loops_get_a_native_body() {
++        let mut code = [0x0f, 1, 0xfc, 0x48, 0x83, 0xc0, 0x40, 0x48, 0x39, 0xd0, 0x72, 0xf4];
++        let cmp = zero_compare(&code).unwrap();
++        assert_eq!(cmp, [0x48, 0x39, 0xd0]);
++        assert_eq!(classify(&code, 0x1000).op, Some(Op::ZeroLoop { limit: 2 }));
++        let body = clzero_stub(0x1000, 0x2000, cmp).unwrap();
++        let tail = body.len() - 5;
++        assert_eq!(body.get(77..80), Some(cmp.as_slice()));
++        assert_eq!(body.get(80..82), Some([0x72, 0xae].as_slice()));
++        assert_eq!(body.get(tail..), jump(0x2000 + tail as u64, 0x100c).as_ref().map(|j| j.as_slice()));
++        assert_eq!(zero_compare(&code[..11]), None);
++        code[11] = 0xf3;
++        assert_eq!(zero_compare(&code), None);
++        assert!(clzero_stub(0x1000, 0x2000, [0x48, 0x39, 0xc0]).is_none(), "against rax itself");
++        assert!(jump(0x1000, 0x9000_0000_0000).is_none(), "out of reach");
++        assert_eq!(jump(0x1000, 0x1000), Some([0xe9, 0xfb, 0xff, 0xff, 0xff]));
++    }
++
+     #[test]
+     fn an_answer_is_forgotten_after_its_uses() {
+         // Both answers are cached, so both must decay: a stale "unreadable"

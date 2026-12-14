@@ -1,0 +1,305 @@
+diff --git a/crates/larp-gpu/src/capture.rs b/crates/larp-gpu/src/capture.rs
+index 11eb7b13d4da3affd5b827160e56cb9670f28635..caf753ca6072797450a63f7e336e2f3f0ac7f795 100644
+--- a/crates/larp-gpu/src/capture.rs
++++ b/crates/larp-gpu/src/capture.rs
+@@ -248,13 +248,27 @@ fn world_on() -> bool {
+ /// The first frame that ran 500 draws or more (`LARP_CAPTURE_WORLD`).
+ static WORLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+ 
++/// Whether a frame of 500 draws or more has been presented: the player is in
++/// the game world (logos, menus and loading screens draw far fewer).
++static IN_WORLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++/// Whether the player has been in the game world this run (a frame of 500
++/// draws or more; works whatever the pipeline chunks do).
++pub fn in_world() -> bool {
++    IN_WORLD.load(std::sync::atomic::Ordering::Relaxed)
++}
++
+ /// At the present of `frame`: the draws run on the host so far.
+ pub(crate) fn frame_drew(frame: u64, drawn: u64) {
+     use std::sync::atomic::Ordering::Relaxed;
+     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+     let before = LAST.swap(drawn, Relaxed);
++    let world = drawn.saturating_sub(before) >= 500;
++    if world && !in_world() {
++        IN_WORLD.store(true, Relaxed);
++    }
+     if world_on()
+-        && drawn.saturating_sub(before) >= 500
++        && world
+         && WORLD.compare_exchange(u64::MAX, frame, Relaxed, Relaxed).is_ok()
+     {
+         tracing::debug!(frame, "capture: the first frame of 500 draws or more; frames {} and {} are captured", frame + 2, frame + 6);
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+index 752c1b969607f42799298fabbec1c124953c9917..c8448abb48293f6d582444b32b155f9d4403bae3 100644
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -47,6 +47,7 @@ use super::host::{GraphicsState, HostPipeline};
+ mod deferred;
+ mod holdcap;
+ mod holdorder;
++mod playcap;
+ mod warm;
+ 
+ /// Sentinel for [`Pending::dropped_frame`] when no budgeted wait has missed yet.
+@@ -3038,6 +3039,7 @@ struct Queue {
+     queued: VecDeque<Arc<Pending>>,
+     requested: VecDeque<Arc<Pending>>,
+     background: deferred::Lane,
++    play: Option<playcap::Limit>,
+     /// Every shader a popped pipeline had ([`Pending::stage_keys`]): the
+     /// first pipeline with one has the driver compile it.
+     started: BTreeSet<usize>,
+@@ -3053,6 +3055,7 @@ impl Queue {
+             queued: VecDeque::new(),
+             requested: VecDeque::new(),
+             background: deferred::Lane::new(),
++            play: None,
+             started: BTreeSet::new(),
+             compiling: Vec::new(),
+         }
+@@ -3060,6 +3063,9 @@ impl Queue {
+ 
+     /// Worker `worker` made what it popped last (or leaves).
+     fn done(&mut self, worker: usize) {
++        if let Some(limit) = &mut self.play {
++            limit.done(worker);
++        }
+         self.compiling.retain(|&(w, _)| w != worker);
+     }
+ 
+@@ -3086,11 +3092,21 @@ impl Queue {
+     /// The next pipeline for worker `worker` to make, marked as being made
+     /// by it ([`Pending::maker`]) under the queue's lock.
+     fn pop(&mut self, worker: usize) -> Option<Arc<Pending>> {
+-        self.pop_ordered(worker, HOLD.load(Ordering::Relaxed) && holdorder::on())
++        let menu = warming_up();
++        self.take_for(worker, menu && holdorder::on(), menu, self.play.is_some() && crate::capture::in_world())
+     }
+ 
++    #[cfg(test)]
+     fn pop_ordered(&mut self, worker: usize, largest: bool) -> Option<Arc<Pending>> {
++        self.take_for(worker, largest, false, false)
++    }
++
++    fn take_for(&mut self, worker: usize, largest: bool, menu: bool, in_world: bool) -> Option<Arc<Pending>> {
+         self.done(worker);
++        let ceiling = match &self.play {
++            Some(limit) => limit.available(menu, in_world)?,
++            None => u64::MAX,
++        };
+         // A requested entry can have been claimed by a title thread ([`claim`]).
+         let requested = std::iter::from_fn(|| self.requested.pop_front())
+             .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
+@@ -3106,13 +3122,16 @@ impl Queue {
+         });
+         let (p, state) = match p {
+             Some(p) => (p, MAKING),
+-            None => (self.background.pop()?, MAKING_BACKGROUND),
++            None => (self.background.pop(ceiling)?, MAKING_BACKGROUND),
+         };
+         for key in p.stage_keys() {
+             if self.started.insert(key) {
+                 self.compiling.push((worker, key));
+             }
+         }
++        if let Some(limit) = &mut self.play {
++            limit.claim(worker);
++        }
+         p.queue_state.store(state, Ordering::Relaxed);
+         p.maker.store(worker_id(worker), Ordering::Release);
+         Some(p)
+@@ -3412,20 +3431,26 @@ fn worker_stack() -> Option<usize> {
+ fn workers() -> bool {
+     static RUNNING: OnceLock<bool> = OnceLock::new();
+     *RUNNING.get_or_init(|| {
+-        let mut running = false;
+         guard_start();
+         let (steady, while_held) = worker_count();
++        if let Some(limit) = playcap::Limit::configured(steady) {
++            QUEUE.lock().unwrap_or_else(|e| e.into_inner()).play = Some(limit);
++        }
+         #[cfg(all(windows, target_arch = "x86_64"))]
+         let plan = affinity::plan(while_held);
++        // A failed spawn must not use up a permanent worker's place.
++        let mut started = 0;
+         for index in 0..while_held {
+-            running |= spawn_worker_slot(Some(HoldRole {
+-                index,
++            if spawn_worker_slot(Some(HoldRole {
++                index: started,
+                 steady,
+                 #[cfg(all(windows, target_arch = "x86_64"))]
+                 mask: plan.get(index).copied(),
+-            }));
++            })) {
++                started += 1;
++            }
+         }
+-        running
++        started != 0
+     })
+ }
+ 
+@@ -3724,6 +3749,7 @@ fn spawn_worker_slot(hold_role: Option<HoldRole>) -> bool {
+                 && leaves(role.index, role.steady, warming_up())
+             {
+                 QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(slot);
++                AVAILABLE.notify_one();
+                 WORKERS.fetch_sub(1, Ordering::Relaxed);
+                 return;
+             }
+@@ -4373,6 +4399,8 @@ fn lost(slot: usize) {
+     // and worker counts before replacing it, and count its queue slot done.
+     BUSY.fetch_sub(1, Ordering::Relaxed);
+     WORKERS.fetch_sub(1, Ordering::Relaxed);
++    QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(slot);
++    AVAILABLE.notify_one();
+     deferred::finish(&p);
+     // Each crashed worker stays parked with what the driver allocated for
+     // its compile (hundreds of MB), so replacements are bounded: past that
+diff --git a/crates/larp-gpu/src/pipeline/make/deferred.rs b/crates/larp-gpu/src/pipeline/make/deferred.rs
+index 558cd26c6f60cae8e152ae094e1748fe1620c75e..821528daf7b4173505562239a7562b46a7742261 100644
+--- a/crates/larp-gpu/src/pipeline/make/deferred.rs
++++ b/crates/larp-gpu/src/pipeline/make/deferred.rs
+@@ -27,8 +27,8 @@ impl Lane {
+         self.total += 1;
+     }
+ 
+-    pub(super) fn pop(&mut self) -> Option<Arc<Pending>> {
+-        self.take(WORKERS.load(Ordering::Relaxed))
++    pub(super) fn pop(&mut self, ceiling: u64) -> Option<Arc<Pending>> {
++        self.take(WORKERS.load(Ordering::Relaxed).min(ceiling))
+     }
+ 
+     fn take(&mut self, workers: u64) -> Option<Arc<Pending>> {
+diff --git a/crates/larp-gpu/src/pipeline/make/playcap.rs b/crates/larp-gpu/src/pipeline/make/playcap.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..668844eaa1324984bac6ef322f6140bf964c5ec1
+--- /dev/null
++++ b/crates/larp-gpu/src/pipeline/make/playcap.rs
+@@ -0,0 +1,123 @@
++//! DILIH's optional third worker tier. Count actual claims under QUEUE,
++//! including work taken before the first world frame. A replacement or
++//! the only worker that started can take any free slot.
++
++/// `LARP_PLAY_COMPILERS=<n>` (test switch, default off; `2` in the A/B):
++/// once the title's world is in (a frame of 500 draws or more presented,
++/// `crate::capture::in_world`, after the menu's hold), at most `n` workers
++/// make pipelines at once, a third tier after the menu's and the loading's
++/// (`workers_now`). In play the workers make the few pipelines the
++/// title creates there and the chunks' ahead of their use; a dozen compiles
++/// in the driver at once take CPU and memory the title's own threads want
++/// (larping-clanker's larp PR #3740, there after the render phases were
++/// built). `LARP_PRELOAD_THREADS` keeps setting the menu's and loading's
++/// counts. 0: off.
++pub(super) struct Limit {
++    steady: u64,
++    world: u64,
++    active: Vec<usize>,
++}
++
++impl Limit {
++    pub(super) fn configured(steady: usize) -> Option<Self> {
++        let world = world_workers_asked(std::env::var("LARP_PLAY_COMPILERS").ok().as_deref());
++        if world == 0 {
++            return None;
++        }
++        tracing::info!(world, steady, "pipelines: compiler limit after world entry (LARP_PLAY_COMPILERS)");
++        Some(Self { steady: steady as u64, world, active: Vec::with_capacity(steady) })
++    }
++
++    pub(super) fn available(&self, menu: bool, in_world: bool) -> Option<u64> {
++        if menu || !in_world {
++            return Some(u64::MAX);
++        }
++        let limit = workers_now(self.steady, menu, self.world, in_world);
++        ((self.active.len() as u64) < limit).then_some(limit)
++    }
++
++    pub(super) fn claim(&mut self, worker: usize) {
++        self.active.push(worker);
++    }
++
++    pub(super) fn done(&mut self, worker: usize) {
++        if let Some(index) = self.active.iter().position(|&active| active == worker) {
++            self.active.swap_remove(index);
++        }
++    }
++}
++
++/// The workers that may make pipelines at once: `n` (the menu's or the
++/// loading's, [`super::worker_count`]), at most `world` (`LARP_PLAY_COMPILERS`, 0: no
++/// limit) once `in_world` and the menu's hold is over; at least one.
++fn workers_now(n: u64, menu: bool, world: u64, in_world: bool) -> u64 {
++    let n = if !menu && in_world && world > 0 { n.min(world) } else { n };
++    n.max(1)
++}
++
++/// Accept counts 1 to 32. All other values disable the limit.
++fn world_workers_asked(v: Option<&str>) -> u64 {
++    v.and_then(|v| v.trim().parse::<u64>().ok()).filter(|n| (1..=32).contains(n)).unwrap_or(0)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use super::super::{BACKGROUND, MAKING_BACKGROUND, QUEUED, Queue, REQUESTED, tests::pending};
++
++    #[test]
++    fn last_worker_can_take_pending_work_after_a_background_job() {
++        let mut queue = Queue::new();
++        queue.play = Some(Limit { steady: 12, world: 1, active: Vec::new() });
++        let background = pending("compute", "later");
++        queue.push(&background, BACKGROUND);
++        let job = queue.take_for(23, false, false, true).unwrap();
++        assert_eq!(job.queue_state.load(std::sync::atomic::Ordering::Relaxed), MAKING_BACKGROUND);
++        queue.push(&pending("compute", "urgent"), REQUESTED);
++        assert!(queue.take_for(25, false, false, true).is_none());
++        queue.done(23);
++        let urgent = queue.take_for(25, false, false, true).unwrap();
++        assert_eq!(urgent.shaders[0].hash, "urgent");
++    }
++
++    /// `LARP_PLAY_COMPILERS`: the third tier only once the world is in and
++    /// the hold is over; never more than the tier below it; off at 0.
++    #[test]
++    fn play_compilers_cap_only_in_the_world() {
++        // (n, menu, world, in_world) -> workers
++        assert_eq!(workers_now(16, true, 2, true), 16);
++        assert_eq!(workers_now(12, false, 2, false), 12);
++        assert_eq!(workers_now(12, false, 2, true), 2);
++        assert_eq!(workers_now(12, false, 0, true), 12);
++        assert_eq!(workers_now(1, false, 2, true), 1);
++        assert_eq!(workers_now(0, false, 0, false), 1);
++        assert_eq!(world_workers_asked(None), 0);
++        assert_eq!(world_workers_asked(Some("2")), 2);
++        assert_eq!(world_workers_asked(Some(" 3 ")), 3);
++        assert_eq!(world_workers_asked(Some("0")), 0);
++        assert_eq!(world_workers_asked(Some("99")), 0);
++        assert_eq!(world_workers_asked(Some("on")), 0);
++    }
++
++    #[test]
++    fn a_burst_after_entry_counts_load_jobs_and_survives_worker_loss() {
++        let mut queue = Queue::new();
++        queue.play = Some(Limit { steady: 8, world: 1, active: Vec::new() });
++        for name in ["a", "b", "c", "d"] {
++            queue.push(&pending("compute", name), QUEUED);
++        }
++        // The first two jobs were taken before the cap applied.
++        assert!(queue.take_for(5, false, true, false).is_some());
++        assert!(queue.take_for(7, false, false, false).is_some());
++        assert!(queue.take_for(9, false, false, true).is_none());
++        assert!(queue.take_for(5, false, false, true).is_none());
++        // Same cleanup used by a lost worker. Replacement slots can have
++        // a higher index than the configured worker count.
++        queue.done(7);
++        assert!(queue.take_for(12, false, false, true).is_some());
++        assert!(queue.take_for(9, false, false, true).is_none());
++        assert!(queue.take_for(12, false, false, true).is_some());
++        assert!(queue.take_for(12, false, false, true).is_none());
++        assert!(queue.play.unwrap().active.is_empty());
++    }
++}

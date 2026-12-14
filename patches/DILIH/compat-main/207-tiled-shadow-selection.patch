@@ -1,0 +1,183 @@
+diff --git a/crates/larp-shader/src/emit/by_hash.rs b/crates/larp-shader/src/emit/by_hash.rs
+index 43d8ba5dbce3d7f4c6ee284c41bf70c9faf113ba..1b5efbf69e4cc1790b26be77570a8969067d2b5a 100644
+--- a/crates/larp-shader/src/emit/by_hash.rs
++++ b/crates/larp-shader/src/emit/by_hash.rs
+@@ -585,8 +585,68 @@ pub(super) fn current_lowering() -> Lowering {
+ /// another form with it and stays as it was.
+ pub(super) const STRIPPED_GONE: &[u64] = include!("by_hash/stripped_gone.rs");
+ 
++// The eleven LanePairs entries already in WHOLE are DILIH's tiled set.
++// The separate NVIDIA host rule is outside it. Keep the marks for the
++// stripped form only when that form is actually selected.
++const HAIR_SHADOWS: &[u64] = &[
++    0xb4b0427232707598, // CS_ShadowRenderTiledMiscHairPPPC
++    0xabd7a22106898c66, // CS_ShadowRenderTiledMiscHairAlphaPPPC
++];
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum HairShadows {
++    /// The default (`stripped`, or `0`): stripped, default loop policy.
++    Stripped,
++    /// `guarded`: stripped, the cautious half of the stall guard kept.
++    Guarded,
++    /// `pairs`: two console lanes to a host thread (the whole console wave), not stripped.
++    Pairs,
++}
++
++fn hair_shadows_of(value: Option<&str>) -> HairShadows {
++    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
++        Some("guarded") => HairShadows::Guarded,
++        Some("pairs") => HairShadows::Pairs,
++        _ => HairShadows::Stripped,
++    }
++}
++
++/// `LARP_TILED_SHADOWS` (read once): lane pairs for the tiled set unless `0` or `off`.
++fn tiled_pairs() -> bool {
++    #[cfg(test)]
++    if let Some(on) = TEST_TILED_PAIRS.get() {
++        return on;
++    }
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| tiled_pairs_of(std::env::var("LARP_TILED_SHADOWS").ok().as_deref()))
++}
++
++/// Whether `value` of `LARP_TILED_SHADOWS` leaves lane pairs on: unset, `pairs` or any other
++/// value but `0`, `off`, `false`, `no` and `stripped` (any case).
++fn tiled_pairs_of(value: Option<&str>) -> bool {
++    let off = ["0", "off", "false", "no", "stripped"];
++    !value.is_some_and(|v| off.iter().any(|o| v.trim().eq_ignore_ascii_case(o)))
++}
++
++#[cfg(test)]
++thread_local! {
++    /// For tests on this thread: [`tiled_pairs`] whatever the environment says.
++    static TEST_TILED_PAIRS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
++}
++
++/// `LARP_HAIR_SHADOWS` (read once): `stripped` (default), `guarded` or `pairs`.
++fn hair_shadows() -> HairShadows {
++    static MODE: std::sync::OnceLock<HairShadows> = std::sync::OnceLock::new();
++    *MODE.get_or_init(|| hair_shadows_of(std::env::var("LARP_HAIR_SHADOWS").ok().as_deref()))
++}
++
++fn tiled_enabled(h: u64) -> bool {
++    tiled_pairs() || (HAIR_SHADOWS.contains(&h) && hair_shadows() == HairShadows::Pairs)
++}
++
+ pub(super) fn stripped_gone_of(h: u64) -> bool {
+     STRIPPED_GONE.contains(&h)
++        && !(tiled_enabled(h) && WHOLE.contains(&(h, Rule::LanePairs)))
+ }
+ 
+ /// Clean-up passes held to these bits for these programs (`by_hash/opt_passes.rs`).
+@@ -622,6 +682,7 @@ fn rule_for_host(h: u64, nvidia: bool) -> Option<Rule> {
+         return Some(Rule::LanePairs);
+     }
+     WHOLE.iter().find(|e| e.0 == h).map(|e| e.1)
++        .filter(|&rule| rule != Rule::LanePairs || tiled_enabled(h))
+ }
+ 
+ /// [`rules_for`] of a program no table names.
+@@ -1361,11 +1422,6 @@ mod tests {
+         assert_eq!(ProgramFacts::from_bits(1 << 6), None);
+     }
+ 
+-    /// Each program once per table: of a hash [`TABLE`], [`WHOLE`] or [`OWN_BARRIERS`] names
+-    /// twice only the first entry would be read, and a list that names one twice holds a copy
+-    /// meant for another program. ([`CODE`] may hold several stretches of one program's code.)
+-    /// The tables are grouped by program family, not sorted; lookups and [`rules_for`] do not
+-    /// depend on the order.
+     #[test]
+     fn clean_up_limits_are_local_to_the_translated_program_and_its_key() {
+         let _outer = enter_hash(0);
+@@ -1383,6 +1439,11 @@ mod tests {
+         assert_eq!(program_passes(127), 127);
+     }
+ 
++    /// Each program once per table: of a hash [`TABLE`], [`WHOLE`] or [`OWN_BARRIERS`] names
++    /// twice only the first entry would be read, and a list that names one twice holds a copy
++    /// meant for another program. ([`CODE`] may hold several stretches of one program's code.)
++    /// The tables are grouped by program family, not sorted; lookups and [`rules_for`] do not
++    /// depend on the order.
+     #[test]
+     fn tables_name_each_program_once() {
+         let tables: [(&str, Vec<u64>); 15] = [
+@@ -1550,6 +1611,10 @@ mod tests {
+ 
+     #[test]
+     fn tags_14_to_17_gate_by_rule_and_code_features() {
++        crate::scope::with_cell(&TEST_TILED_PAIRS, Some(true), check_tags_14_to_17_gate_by_rule_and_code_features);
++    }
++
++    fn check_tags_14_to_17_gate_by_rule_and_code_features() {
+         let to_bytes = |words: &[u32]| -> Vec<u8> { words.iter().flat_map(|w| w.to_le_bytes()).collect() };
+         const UNLISTED: u64 = 0xDEAD_BEEF_CAFE_0004;
+ 
+@@ -1678,6 +1743,10 @@ mod tests {
+ 
+     #[test]
+     fn flipping_each_scoped_digest_changes_only_matching_programs() {
++        crate::scope::with_cell(&TEST_TILED_PAIRS, Some(true), check_flipping_each_scoped_digest_changes_only_matching_programs);
++    }
++
++    fn check_flipping_each_scoped_digest_changes_only_matching_programs() {
+         let to_bytes = |words: &[u32]| -> Vec<u8> { words.iter().flat_map(|w| w.to_le_bytes()).collect() };
+         const UNLISTED: u64 = 0xDEAD_BEEF_CAFE_0011;
+         let h_site = super::super::sites::first_table_hash();
+@@ -1911,7 +1980,18 @@ mod tests {
+ 
+ #[cfg(test)]
+ mod tiled_shadow_tests {
+-    use super::{Rule, rule_for_host, stripped_gone_of};
++    use super::*;
++
++    #[test]
++    fn tiled_shadows_values() {
++        assert!(tiled_pairs_of(None));
++        assert!(tiled_pairs_of(Some("pairs")));
++        assert!(tiled_pairs_of(Some("1")));
++        assert!(tiled_pairs_of(Some("")));
++        assert!(!tiled_pairs_of(Some("0")));
++        assert!(!tiled_pairs_of(Some(" OFF ")));
++        assert!(!tiled_pairs_of(Some("stripped")));
++    }
+ 
+     /// Keep the stripped forms' marks even for programs that try lane pairs first.
+     const SHADOWS: [u64; 9] = [
+@@ -1937,9 +2017,33 @@ mod tiled_shadow_tests {
+     }
+ 
+     #[test]
+-    fn every_shadow_program_is_stripped_gone() {
++    fn every_shadow_program_keeps_its_stripped_fallback_marks() {
+         for h in SHADOWS {
+-            assert!(stripped_gone_of(h), "{h:#018x}");
++            assert!(STRIPPED_GONE.contains(&h), "{h:#018x}");
++            assert_eq!(stripped_gone_of(h), !WHOLE.contains(&(h, Rule::LanePairs)) || !tiled_enabled(h));
++        }
++    }
++
++    #[test]
++    fn tiled_selection_and_cache_tags_agree() {
++        let mut seen = 0;
++        for &(h, rule) in WHOLE {
++            if rule != Rule::LanePairs {
++                continue;
++            }
++            seen += 1;
++            for on in [false, true] {
++                crate::scope::with_cell(&TEST_TILED_PAIRS, Some(on), || {
++                    let paired = on || (HAIR_SHADOWS.contains(&h) && hair_shadows() == HairShadows::Pairs);
++                    assert_eq!(rule_of(h), paired.then_some(Rule::LanePairs));
++                    assert_eq!(stripped_gone_of(h), !paired);
++                    let mut tags = Vec::new();
++                    let _ = rules_digest(h, None, Rules::default(), true, Some(&mut tags));
++                    assert_eq!(tags.contains(&3), paired);
++                    assert_eq!(tags.contains(&6), !paired);
++                });
++            }
+         }
++        assert_eq!(seen, 11);
+     }
+ }

@@ -1,0 +1,274 @@
+diff --git a/crates/larp-gpu/src/pipeline/chunks.rs b/crates/larp-gpu/src/pipeline/chunks.rs
+index dab547dc29c4a2a4100563922d04ed38c99f0a50..9a5b6d8d342428359736ee7f352d98b71ec2beb3 100644
+--- a/crates/larp-gpu/src/pipeline/chunks.rs
++++ b/crates/larp-gpu/src/pipeline/chunks.rs
+@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+ use std::sync::{Mutex, OnceLock};
+ use std::time::{Duration, Instant};
+ 
++use super::make::Ahead;
++
+ /// A cell of the world: x, y (25 m), z (8 m).
+ type Cell = (i32, i32, i32);
+ 
+@@ -559,7 +561,171 @@ fn evict_order<'a>(
+     out.into_iter().map(|(_, k)| k).collect()
+ }
+ 
++/// Most pipelines held made ahead and not asked for yet (`LARP_CHUNKS_MAX`,
++/// default 8000): a pass makes room by dropping those behind ([`make_room`]).
++fn budget() -> usize {
++    static N: OnceLock<usize> = OnceLock::new();
++    *N.get_or_init(|| {
++        std::env::var("LARP_CHUNKS_MAX")
++            .ok()
++            .and_then(|v| v.trim().parse().ok())
++            .unwrap_or(8000)
++    })
++}
++
++/// Keys handed to the workers ahead of a draw (and held made), with where
++/// the player stood and when.
++static AHEAD: Mutex<Option<HashMap<String, ([f32; 3], Instant)>>> = Mutex::new(None);
++
++static QUEUED_AHEAD: AtomicU64 = AtomicU64::new(0);
+ static MADE_AHEAD: AtomicU64 = AtomicU64::new(0);
++/// Handed over, never asked for, and dropped to make room for a pass's
++/// nearer keys ([`make_room`]).
++static EVICTED_AHEAD: AtomicU64 = AtomicU64::new(0);
++/// Keys a pass passed over for want of a blob on disk (`make::Ahead::NoBlob`).
++static NO_BLOB: AtomicU64 = AtomicU64::new(0);
++
++/// The planner is the only producer. First asks can remove a key while the
++/// planner is looking up a different blob. Never hold AHEAD across that I/O.
++fn hand_over(key: Cow<'_, str>, near: bool, p: [f32; 3], at: Instant) -> Ahead {
++    let candidate = match super::make::candidate(&key) {
++        Ok(candidate) => candidate,
++        Err(outcome) => return outcome,
++    };
++    let mut held = AHEAD.lock().unwrap_or_else(|e| e.into_inner());
++    let ahead = held.get_or_insert_with(HashMap::new);
++    let result = super::make::ahead(candidate, near);
++    if result == Ahead::Queued {
++        ahead.insert(key.into_owned(), (p, at));
++        QUEUED_AHEAD.fetch_add(1, Relaxed);
++    }
++    result
++}
++
++/// Hands the general pipelines to the workers (at the menu).
++fn ahead_general() {
++    let keys: Vec<String> = with_general(|g| g.keys.iter().cloned().collect());
++    let (mut queued, mut made, mut full) = (0u32, 0u32, false);
++    let at = Instant::now();
++    for key in keys {
++        {
++            let mut held = AHEAD.lock().unwrap_or_else(|e| e.into_inner());
++            let ahead = held.get_or_insert_with(HashMap::new);
++            if ahead.contains_key(&key) {
++                continue;
++            }
++            if ahead.len() >= budget() {
++                full = true;
++                break;
++            }
++        }
++        if hand_over(Cow::Owned(key), true, [0.0; 3], at) == Ahead::Queued {
++            queued += 1;
++        } else {
++            made += 1;
++        }
++    }
++    tracing::info!(
++        queued,
++        made_already = made,
++        budget_full = full,
++        "pipeline chunks: general pipelines queued at the menu"
++    );
++}
++
++/// Drops made-ahead keys out of this pass's `plan` until `need` more fit
++/// the budget ([`evict_order`]); how many. Before, nothing but a 400 m rule
++/// dropped them, and the Atlas wanted nearly every key within 400 m: the
++/// budget stayed full for a whole drive.
++fn make_room(ahead: &mut HashMap<String, ([f32; 3], Instant)>, plan: &HashSet<&str>, p: [f32; 3], need: usize) -> usize {
++    let over = (ahead.len() + need).saturating_sub(budget());
++    if over == 0 {
++        return 0;
++    }
++    let order: Vec<String> = with_general(|g| {
++        evict_order(ahead.iter().map(|(k, (at, _))| (k, *at)), plan, &g.keys, p)
++            .into_iter()
++            .cloned()
++            .collect()
++    });
++    let mut dropped = 0;
++    for key in order {
++        if dropped == over {
++            break;
++        }
++        // (Not when asked for or being made now.)
++        if super::make::drop_ahead(&key) {
++            ahead.remove(&key);
++            dropped += 1;
++        }
++    }
++    EVICTED_AHEAD.fetch_add(dropped as u64, Relaxed);
++    dropped
++}
++
++/// Hands the pipelines of the cells around `p` to the workers ([`plan`]),
++/// [`PASS_MAX`] new ones at most, room made in the budget ([`make_room`])
++/// if `evict` (not for the camera's point, `LARP_CAMERA_PLACES`: the player's
++/// own would go first, the farthest from it).
++fn ahead(p: [f32; 3], car: bool, why: &str, evict: bool) {
++    let (plan, atlas_keys) = plan(p, car);
++    let planned = plan.len();
++    let [mut near_new, mut far_new, mut known, mut made, mut unknown, mut no_blob] = [0u32; 6];
++    let mut full = false;
++    let wanted: HashSet<&str> = plan.iter().map(|(_, k)| k.as_ref()).collect();
++    let (evicted, room) = {
++        let mut held = AHEAD.lock().unwrap_or_else(|e| e.into_inner());
++        let ahead = held.get_or_insert_with(HashMap::new);
++        let new = plan.iter().filter(|(_, k)| !ahead.contains_key(k.as_ref())).count();
++        let evicted = if evict { make_room(ahead, &wanted, p, new.min(PASS_MAX)) } else { 0 };
++        (evicted, budget().saturating_sub(ahead.len()).min(PASS_MAX))
++    };
++    let at = Instant::now();
++    for (is_near, key) in plan {
++        if AHEAD.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|a| a.contains_key(key.as_ref())) {
++            known += 1;
++            continue;
++        }
++        if (near_new + far_new) as usize >= room {
++            full = true;
++            break;
++        }
++        match hand_over(key, is_near, p, at) {
++            Ahead::Queued => {
++                if is_near { near_new += 1 } else { far_new += 1 }
++            }
++            Ahead::Made => made += 1,
++            Ahead::Unknown => unknown += 1,
++            Ahead::NoBlob => no_blob += 1,
++        }
++    }
++    let held = AHEAD.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, HashMap::len);
++    NO_BLOB.fetch_add(u64::from(no_blob), Relaxed);
++    if near_new + far_new > 0 || full || evicted > 0 {
++        tracing::info!(
++            why,
++            x = format_args!("{:.0}", p[0]),
++            y = format_args!("{:.0}", p[1]),
++            z = format_args!("{:.0}", p[2]),
++            in_vehicle = car,
++            atlas_keys_around = atlas_keys,
++            planned,
++            queued_near = near_new,
++            queued_far = far_new,
++            queued_before = known,
++            made_already = made,
++            not_the_titles = unknown,
++            no_blob,
++            dropped_for_room = evicted,
++            room,
++            held_ahead = held,
++            title_waiting = super::make::title_wants(),
++            budget_full = held >= budget(),
++            stopped_at_room = full,
++            "pipeline chunks: ahead"
++        );
++    }
++}
+ 
+ /// A pipeline made ahead was made (by a worker).
+ pub(super) fn made_ahead() {
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+index ea24bf79474dff7714b6f7388f8666f2fc00ae18..fe1d10d192b74b76928971ffa83f47b1e97ad4e6 100644
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -53,7 +53,7 @@ mod playcap;
+ mod warm;
+ 
+ pub(super) use chunked::{
+-    Ahead, ahead, chunks_take_over, drop_ahead, graved, held_for_draws, holding, listed_queued, release_idle,
++    Ahead, ahead, candidate, chunks_take_over, drop_ahead, graved, held_for_draws, holding, listed_queued, release_idle,
+     release_oldest, title_waited, title_wants, usage, window,
+ };
+ 
+diff --git a/crates/larp-gpu/src/pipeline/make/chunked.rs b/crates/larp-gpu/src/pipeline/make/chunked.rs
+index caf63ccf6e81f27d0986ea13b8c5b9973add1db3..f5c90978aaedc14ea400e16c3f98a1a963f86a91 100644
+--- a/crates/larp-gpu/src/pipeline/make/chunked.rs
++++ b/crates/larp-gpu/src/pipeline/make/chunked.rs
+@@ -65,13 +65,13 @@ pub(crate) enum Ahead {
+ /// and the watchdog's feeding do not wait for these. Only one whose blob is
+ /// on disk: listed (a whole precompile made every listed one's,
+ /// `precompile::covers_all`, a used-only one the used ones'), or made in this run.
+-pub(crate) fn ahead(key: &str, near: bool) -> Ahead {
+-    let Some(p) = lookup(key) else { return Ahead::Unknown };
++pub(crate) fn candidate(key: &str) -> Result<Arc<Pending>, Ahead> {
++    let Some(p) = lookup(key) else { return Err(Ahead::Unknown) };
+     if p.made.is_set()
+         || p.shaders.is_empty()
+         || crate::pipeline::skipped_shader(&p.shaders).is_some()
+     {
+-        return Ahead::Made;
++        return Err(Ahead::Made);
+     }
+     let listed = p.listed.load(Ordering::Relaxed)
+         && (crate::pipeline::precompile::covers_all() || super::used_before(key));
+@@ -82,19 +82,27 @@ pub(crate) fn ahead(key: &str, near: bool) -> Ahead {
+     if !eligible(warmed, listed, || {
+         crate::pipeline::manifest::mode() == crate::pipeline::manifest::Mode::Off || p.precompiled()
+     }) {
+-        return Ahead::NoBlob;
++        return Err(Ahead::NoBlob);
+     }
+-    p.used.store(true, Ordering::Relaxed);
+     if !workers() {
+-        return Ahead::Made;
++        return Err(Ahead::Made);
+     }
++    Ok(p)
++}
++
++/// Publish under the same lock as the planner's budget entry. A first ask
++/// or a re-ask during the file probe belongs to the title, not the budget.
++pub(crate) fn ahead(p: Arc<Pending>, near: bool) -> Ahead {
+     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+     let priority = if near { NEAR } else { FAR };
+     let prev = p.queue_state.load(Ordering::Relaxed);
+-    // Asked for and being made: the title's, not ahead (never dropped, it would hold the budget).
+-    if prev >= REQUESTED && p.asked.load(Ordering::Relaxed) != u64::MAX {
++    if p.made.is_set()
++        || (p.asked.load(Ordering::Relaxed) != u64::MAX
++            && (prev >= REQUESTED || !p.chunk.back.load(Ordering::Relaxed)))
++    {
+         return Ahead::Made;
+     }
++    p.used.store(true, Ordering::Relaxed);
+     // Being made, or ahead at this priority already: kept when made.
+     if prev >= priority {
+         return Ahead::Queued;
+@@ -584,6 +592,21 @@ mod tests {
+         assert!(!p.chunk.back.load(Ordering::Relaxed));
+     }
+ 
++    #[test]
++    fn a_draw_during_a_blob_probe_does_not_occupy_the_ahead_budget() {
++        for back in [false, true] {
++            let p = pending();
++            p.asked.store(9, Ordering::Relaxed);
++            p.chunk.back.store(back, Ordering::Relaxed);
++            if back {
++                assert!(p.chunk.back.swap(false, Ordering::Relaxed));
++            }
++            assert_eq!(ahead(p.clone(), true), Ahead::Made);
++            assert!(!p.used.load(Ordering::Relaxed));
++            assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
++        }
++    }
++
+     #[test]
+     fn stale_or_missing_blobs_do_not_start_speculative_compiles() {
+         assert!(!eligible(false, false, || panic!("no candidate")));

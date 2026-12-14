@@ -1,0 +1,162 @@
+diff --git a/apps/larp/build.rs b/apps/larp/build.rs
+index 43f864caa91c3e123fcc6b5118f6cb51198b0204..a0ed65e174d2d22b47743b6fdf4efa4bad5d230c 100644
+--- a/apps/larp/build.rs
++++ b/apps/larp/build.rs
+@@ -1,6 +1,9 @@
+ //! Exports the two data symbols the D3D12 loader reads to pick the Agility
+ //! SDK's runtime (`src/agility.rs`), and compiles the replacement shaders.
+ //!
++//! Optional DILIH variants live in replace-<variant> under LARP_SHADERS_DIR
++//! or shaders/. The stock replace/ folder in this checkout remains required.
++//!
+ //! The replacement shaders (`shaders/replace/`, its `README.md`) are loaded
+ //! by the layer from `target/shader-replace/`, compiled. They are compiled
+ //! here so that no build of the program leaves them out or behind their
+@@ -204,8 +207,13 @@ fn compile(
+     if let Some(define) = define {
+         command.arg(format!("-D{define}"));
+     }
++    let folder = from.parent().unwrap_or(Path::new("."));
+     if source != from {
+-        command.arg("-I").arg(from.parent().unwrap_or(Path::new(".")));
++        command.arg("-I").arg(folder);
++    }
++    if folder.file_name().is_some_and(|n| n != "replace") {
++        command.arg("-I").arg(folder.with_file_name("replace"));
++        command.arg("-I").arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace"));
+     }
+     let run = command
+         .arg(source)
+@@ -278,10 +286,35 @@ fn replacements() -> Vec<String> {
+             );
+         }
+     }
+-    files.sort();
++    println!("cargo:rerun-if-env-changed=LARP_SHADERS_DIR");
++    let variants = std::env::var_os("LARP_SHADERS_DIR")
++        .filter(|d| !d.is_empty())
++        .map(PathBuf::from)
++        .unwrap_or_else(|| shaders.clone());
+     std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
+     let mut include = None;
+     shader_inputs(&shaders, &mut include);
++    if variants != shaders {
++        assert!(variants.is_dir(), "LARP_SHADERS_DIR is not a directory: {}", variants.display());
++        println!("cargo:rerun-if-changed={}", variants.display());
++        shader_inputs(&variants.join("replace"), &mut include);
++    }
++    for suffix in shader_sources::VARIANTS {
++        let folder = variants.join(format!("replace-{suffix}"));
++        if !folder.try_exists().unwrap_or_else(|e| panic!("{}: {e}", folder.display())) {
++            continue;
++        }
++        if variants != shaders {
++            shader_inputs(&folder, &mut include);
++        }
++        for path in source_files(&folder).unwrap_or_else(|e| panic!("{e}")) {
++            assert!(!path.is_dir(), "unexpected shader subdirectory: {}", path.display());
++            if path.extension().is_some_and(|e| e == "hlsl") {
++                files.push(path);
++            }
++        }
++    }
++    files.sort();
+     // The compiler and build script are inputs like an include: an output older
+     // than either is rebuilt, so a dxc or compile-flag update does not keep stale DXIL.
+     if compiler.is_file() {
+@@ -301,8 +334,18 @@ fn replacements() -> Vec<String> {
+         if !matches!(kind, "hlsl" | "views" | "interface") {
+             continue;
+         }
+-        let Some(profile) = profile(name) else {
+-            failed.push(format!("{}: not named <16 hex digits>.<compute|pixel|vertex|mesh>.{kind}", path.display()));
++        let folder = path.parent().expect("listed shader source");
++        let base = if folder == sources {
++            Some(name)
++        } else {
++            folder.file_name().and_then(|n| n.to_str()).and_then(|n| shader_sources::variant_base(n, name))
++        };
++        let Some(profile) = base.and_then(profile) else {
++            if folder == sources {
++                failed.push(format!("{}: not named <16 hex digits>.<compute|pixel|vertex|mesh>.{kind}", path.display()));
++            } else {
++                failed.push(format!("{}: invalid replacement hash, stage or variant suffix", path.display()));
++            }
+             continue;
+         };
+         let from = modified(path);
+@@ -338,8 +381,15 @@ fn replacements() -> Vec<String> {
+         // build of the layer reads (`shader_replace`). So neither flavour of
+         // the program reads the other's, whichever was built last; the
+         // counters are added in diagnostics runs only.
+-        let uses_rt_counts = shader_sources::mentions(&source, &sources, "LARP_RT_COUNTS", &mut |include| {
+-            std::fs::read_to_string(include).ok()
++        let uses_rt_counts = shader_sources::mentions(&source, folder, "LARP_RT_COUNTS", &mut |include| {
++            std::fs::read_to_string(include).ok().or_else(|| {
++                if folder == sources {
++                    return None;
++                }
++                let relative = include.strip_prefix(folder).ok()?;
++                std::fs::read_to_string(variants.join("replace").join(relative)).ok()
++                    .or_else(|| std::fs::read_to_string(sources.join(relative)).ok())
++            })
+         });
+         let needs_nvidia_od = name == "191ecaed66eea3b1.compute";
+         let counted = out.join("rt-counts");
+diff --git a/apps/larp/build_support/shader_sources.rs b/apps/larp/build_support/shader_sources.rs
+index 71c5b7cd7726605bd8be2f6b90973347f75d877c..b80543ecd5b8e994c744971a3da4b0ceb3bd461f 100644
+--- a/apps/larp/build_support/shader_sources.rs
++++ b/apps/larp/build_support/shader_sources.rs
+@@ -90,3 +90,28 @@ pub(crate) fn pin_wave32(source: &str, from: &Path) -> Option<String> {
+     }
+     Some(pinned)
+ }
++
++/// DILIH keeps optional variants outside the mandatory upstream source set.
++/// Each folder owns one suffix, so two jobs can never write the same DXIL.
++pub(crate) const VARIANTS: [&str; 7] = ["hdr", "atlas", "novig", "lamp", "leaf", "vodka", "fast"];
++
++/// Strip only suffixes owned by this directory. The caller still checks the
++/// hash and stage with the same parser used for ordinary shaders.
++pub(crate) fn variant_base<'a>(folder: &str, name: &'a str) -> Option<&'a str> {
++    let suffix = folder.strip_prefix("replace-")?;
++    if !VARIANTS.contains(&suffix) {
++        return None;
++    }
++    let (base, actual) = name.rsplit_once('.')?;
++    if actual != suffix {
++        return None;
++    }
++    if suffix == "fast"
++        && let Some((plain, variant)) = base.rsplit_once('.')
++        && variant != "fast"
++        && VARIANTS.contains(&variant)
++    {
++        return Some(plain);
++    }
++    Some(base)
++}
+diff --git a/apps/larp/tests/shader_sources.rs b/apps/larp/tests/shader_sources.rs
+index bb748f83aef7d286661b5bb9747dd107d7c26379..f4f5590b616e23381dd0df5f9801276a82eeac61 100644
+--- a/apps/larp/tests/shader_sources.rs
++++ b/apps/larp/tests/shader_sources.rs
+@@ -349,3 +349,19 @@ fn wave32_only_for_one_unconstrained_compute_entry() {
+     assert!(pin_wave32(&format!("{entry}\n{entry}"), path).is_none());
+     assert!(pin_wave32("void main() {}", path).is_none());
+ }
++
++#[test]
++fn each_variant_has_one_output_owner() {
++    use shader_sources::variant_base;
++    let plain = "76cf21306691cd0c.pixel";
++    for suffix in shader_sources::VARIANTS {
++        let name = format!("{plain}.{suffix}");
++        assert_eq!(variant_base(&format!("replace-{suffix}"), &name), Some(plain));
++        if suffix != "fast" {
++            assert_eq!(variant_base("replace-fast", &format!("{name}.fast")), Some(plain));
++        }
++    }
++    assert_eq!(variant_base("replace-hdr", plain), None);
++    assert_eq!(variant_base("replace-fast", &format!("{plain}.hdr")), None);
++    assert_eq!(variant_base("replace-other", &format!("{plain}.other")), None);
++}

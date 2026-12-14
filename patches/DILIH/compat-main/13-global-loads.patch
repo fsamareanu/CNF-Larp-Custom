@@ -1,0 +1,170 @@
+diff --git a/crates/larp-shader/src/emit/buffer_tests/compute.rs b/crates/larp-shader/src/emit/buffer_tests/compute.rs
+index c53e48bbc3308502f342e58b669196cc44099f51..c899b8de2e0ce0f042afcde9cdb044b013de6936 100644
+--- a/crates/larp-shader/src/emit/buffer_tests/compute.rs
++++ b/crates/larp-shader/src/emit/buffer_tests/compute.rs
+@@ -34,3 +34,92 @@ fn split_lds_one_half_keeps_cross_half_meetings() {
+     assert_eq!(unknown, [2, 0]);
+     assert_eq!(native, [0, 0]);
+ }
++
++#[test]
++fn global_dwords_share_a_load_only_for_bounded_offsets() {
++    let count = |op: u32, offset: u16| {
++        let mut words = vec![
++            vop1(0x001, 4, offset), // v_mov_b32 v4, offset
++            (0x37u32 << 26) | (op << 18) | (2 << 14),
++            4, // global_load_dword[xN] v0, v4, s[0:1]
++        ];
++        // Keep every loaded component live through a distinct UAV write.
++        words.push(s_mov_b32(3, 0x80));
++        words.extend(s_load_dwordx4(4, 2));
++        let width = match op { 0x0c => 1, 0x0d => 2, 0x0f => 3, _ => 4 };
++        for k in 0..width {
++            words.extend(buffer_store_dword(k, 4, u16::from(k) * 4));
++        }
++        words.push(S_ENDPGM);
++        let native = NativeProgram {
++            stage: HwStage::Cs,
++            wave64: false,
++            vgprs: 8,
++            layout: vec![RootParam {
++                root: RootType::Descriptor,
++                table_offset_dwords: 0,
++                sgprs: 2,
++                base_register: 0,
++                user_data: 0,
++                slot: 0,
++            }, RootParam {
++                root: RootType::Table,
++                table_offset_dwords: 0,
++                sgprs: 1,
++                base_register: 0,
++                user_data: 2,
++                slot: 1,
++            }],
++            used: vec![UsedResource {
++                kind: ResourceType::Srv,
++                root: RootType::Descriptor,
++                table_offset_dwords: 0,
++                lower_bound: 0,
++                stride: 0,
++                dwords: 2,
++                user_data: 0,
++                slot: 0,
++            }, UsedResource {
++                kind: ResourceType::Uav,
++                root: RootType::Table,
++                table_offset_dwords: 0,
++                lower_bound: 0,
++                stride: 0,
++                dwords: 4,
++                user_data: 2,
++                slot: 1,
++            }],
++            io: StageIo::Cs(ComputeIo { rsrc2: 4 << 1, threads: [1, 1, 1] }),
++            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
++        };
++        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
++        let st = structure::structure(&p).expect("structure");
++        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource");
++        let stage_io = io::raise(&p, &native).expect("io");
++        let (lowered, ops) = crate::emit::shader::recording(|| {
++            lower::lower(&lower::Parts {
++                native: &native,
++                p: &p,
++                st: &st,
++                io: &stage_io,
++                res: &res,
++                inputs: Vec::new(),
++                outputs: Vec::new(),
++                prims: Vec::new(),
++                mesh_stride: 0,
++            })
++            .expect("lower global load")
++        });
++        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
++            let mut copy = lowered.dxil.clone();
++            v.validate(&mut copy).expect("global load DXIL");
++        }
++        ops.iter().filter(|o| *o == "rawBufferLoad.i32").count()
++    };
++    let scalar = count(0x0c, 128);
++    assert!(scalar > 0);
++    for (op, width) in [(0x0d, 2), (0x0f, 3), (0x0e, 4)] {
++        assert_eq!(count(op, 128), scalar + if crate::emit::smem_vec() { 0 } else { width - 1 });
++        assert_eq!(count(op, 193), scalar + width - 1); // -1 can wrap at the second dword
++    }
++}
+diff --git a/crates/larp-shader/src/emit/compute_options.rs b/crates/larp-shader/src/emit/compute_options.rs
+index 13db8bec01e64824748b86f5d76a65810264e928..6d681b99fb5f2344e42dd44e82295fc76edfcd7c 100644
+--- a/crates/larp-shader/src/emit/compute_options.rs
++++ b/crates/larp-shader/src/emit/compute_options.rs
+@@ -14,3 +14,13 @@ pub(super) fn lds_one_half() -> bool {
+         larp_core::switch::value_on_by_default(name, std::env::var_os(name).as_deref())
+     })
+ }
++
++/// Group consecutive global dwords using the same raw integer load as SMEM.
++/// Existing vector loads already emitted by the base remain independent.
++pub(super) fn smem_vec() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        let name = "LARP_SMEM_VEC";
++        larp_core::switch::value_on_by_default(name, std::env::var_os(name).as_deref())
++    })
++}
+diff --git a/crates/larp-shader/src/emit/lower.rs b/crates/larp-shader/src/emit/lower.rs
+index ef31b68fbf3a14fae81d1b4f0b4bbf75e86897d1..0d2ef8c5809f8e13bc050f78696836f3a791f005 100644
+--- a/crates/larp-shader/src/emit/lower.rs
++++ b/crates/larp-shader/src/emit/lower.rs
+@@ -7234,6 +7234,15 @@ impl<'a> Lower<'a> {
+             }
+             Some(self.handle((b, i), &src, false, (11, 0))?)
+         };
++        // A vector load cannot mirror wrapping offsets or the per-dword
++        // clamp. Keep those, code constants and sub-dword fields scalar.
++        if sub.is_none() && n > 1 && proven && let Some(h) = h && super::smem_vec() {
++            let vals = self.raw_buffer_load_dwords(h, off, None, None, n);
++            for (k, x) in vals.into_iter().enumerate() {
++                self.write(inst, Reg::V(reg + k as u8), x, guard);
++            }
++            return Ok(());
++        }
+         let dword = |l: &mut Self, byte: V| -> Result<V, Why> {
+             match h {
+                 None => l.code_dword(byte),
+diff --git a/crates/larp-shader/src/emit/mod.rs b/crates/larp-shader/src/emit/mod.rs
+index dfe386bd432a5de63ea2ceeb764cc03ba9e57623..d60d1f9d6262b03e1e7960ad664be4feb3b42eae 100644
+--- a/crates/larp-shader/src/emit/mod.rs
++++ b/crates/larp-shader/src/emit/mod.rs
+@@ -109,7 +109,7 @@ pub(crate) mod by_hash;
+ pub use by_hash::{CodeKey, ProgramFacts, code_key, rules_for};
+ 
+ mod compute_options;
+-use compute_options::lds_one_half;
++use compute_options::{lds_one_half, smem_vec};
+ 
+ /// First 8 bytes (big-endian) of `c`'s BLAKE3 digest.
+ pub fn container_hash(c: &Container<'_>) -> u64 {
+diff --git a/crates/larp-shader/src/lib.rs b/crates/larp-shader/src/lib.rs
+index b30919ddee458543d06f87b9445fe5604230197a..636d2f5dbf4b6cdc7589df752087e54eccd775a9 100644
+--- a/crates/larp-shader/src/lib.rs
++++ b/crates/larp-shader/src/lib.rs
+@@ -180,4 +180,5 @@ pub const SWITCHES: &[&str] = &[
+     "LARP_PS_KEEP_WATERFALL",
+     "LARP_SHADER_LOOP_LIMIT",
+     "LARP_SHADER_OPT",
++    "LARP_SMEM_VEC",
+ ];
+diff --git a/docs/environment-variables.md b/docs/environment-variables.md
+index 36d2e0ee0b4f7854eae430b053b40b28fd2bce44..2daab315b867cc573f93d6ede1e236cef28b371f 100644
+--- a/docs/environment-variables.md
++++ b/docs/environment-variables.md
+@@ -252,6 +252,7 @@ The F10 unit tests set `LARP_TEST_F10_CONTROLS_CHILD` to the parent test process
+ | `LARP_FSR_VERSION` | a version the AMD runtime offers, by name or its first part (`3`, `3.1`) | unset: the runtime's pick | AMD FSR upscaler: the provider version its context is made with (`ffxOverrideVersion`). A version not offered is ignored, with a warning (said once); an empty value is ignored. Ignored by DLSS and DittoSR. |
+ | `LARP_HEAP_FIRST_LANE` | on or off word (`1`, `on`, `true`, `yes` / `0`, `off`, `false`, `no`); empty or another value keeps the default, the latter with a warning | `0` | Shader translation: scalarizes non-constant, uniform pixel-shader descriptor heap indices via `WaveReadLaneFirst` before the view/sampler heap clamp. Fixes `0x887A0006` (`DXGI_ERROR_DEVICE_HUNG`) view-heap page faults on Windows AMD (`amdxc64.dll`, RDNA 2/3/4 — #151, #636) without touching compute shaders (no green water/lights). Part of the shader cache key. |
+ | `LARP_LDS_ONE_HALF` | on or off word | `1` | In split-wave compute, omit a group barrier before a write only when the compiler proves all shared-memory accesses since the last barrier use the same half of a wave. Set to `0` to diagnose rendering differences. Part of the shader cache key. |
++| `LARP_SMEM_VEC` | on or off word | `1` | Batch consecutive dwords of a global root-buffer load when the full offset range is proven safe. Set to `0` to keep global loads scalar. Existing vectorized scalar-buffer instructions are unaffected. Part of the shader cache key. |
+ | `LARP_EVEN_PACING` | on or off word (`1`, `on`, `true`, `yes` / `0`, `off`, `false`, `no`); another non-empty value reads as on, with a warning | `0` | Frame pacing: a frame begins at least one frame interval after the last one began, and is never begun early to catch up after a late one (otherwise a 45 ms frame at a 33 ms cap is followed by one 14 ms later, which frame generation shows as judder). From Zelbrad/VIda-LARP; not yet measured here. |
+ | `LARP_RESIDENCY_ALIAS_POOL` | `0`, `off`, `false`, `no` to disable (takes effect on restart) | on | Where the alias pool is shared (see `LARP_ALIAS_SHARE`), also gives its heap (the title's render targets and depth buffers placed in one heap) the `HIGH` residency priority that committed render targets get. Without it that heap is at the default priority and is what Windows moves off the card under pressure, after which the game can drop to a few fps until restart (#3789). On an 8 GB card (#4650) a drive fell from 25.9 to 7.7 fps with the wait for the GPU at 98 ms without it, and only to 18-20 fps with the wait at 3-15 ms with it. Has no effect where the pool is not shared. Needs `LARP_RESIDENCY_PRIORITY` on. `0` restores the earlier behavior for A/B runs. |
+ | `LARP_SESSION_WATCH` | `0`, `off`, `false`, `no` to disable | on | Writes a `session watch` line to `play.log` once a minute: the world's frame rate and GPU wait beside the run's best minute, and the layer's memory by pool with the change since the last line; a warning when the GPU wait steps to several times the best minute's, with what changed since the last good minute; and a summary across each scene break (a load, menu or cut to black). |

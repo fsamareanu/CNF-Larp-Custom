@@ -1,0 +1,90 @@
+diff --git a/crates/larp-gpu/src/dlss.rs b/crates/larp-gpu/src/dlss.rs
+index 89ec804cbd06092a91d34d9cff9c79dd0c5a8915..eb30931c5767c7f5288bef654d1c57ad782bfa02 100644
+--- a/crates/larp-gpu/src/dlss.rs
++++ b/crates/larp-gpu/src/dlss.rs
+@@ -1747,6 +1747,46 @@ pub(crate) fn output_resource<'a>(list: &crate::host::HostList, resource: This)
+ /// (`crate::cardzones`).
+ pub(crate) const CARD_UPSCALING: &str = "layer: DLSS upscaling";
+ 
++/// Optional periodic history reset for DLSS and the FidelityFX dispatch.
++/// May cause visible flicker. Disabled unless LARP_UPSCALER_RESET_MS is positive.
++fn upscaler_reset_due() -> bool {
++    static PERIOD_MS: OnceLock<u64> = OnceLock::new();
++    let period = *PERIOD_MS.get_or_init(|| {
++        let ms = reset_period(std::env::var("LARP_UPSCALER_RESET_MS").ok().as_deref());
++        if ms > 0 {
++            tracing::info!(period_ms = ms, "upscaler: its history reset every so often (LARP_UPSCALER_RESET_MS)");
++        }
++        ms
++    });
++    if period == 0 {
++        return false;
++    }
++    static START: OnceLock<std::time::Instant> = OnceLock::new();
++    static LAST_MS: AtomicU64 = AtomicU64::new(0);
++    let now = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
++    let last = LAST_MS.load(Relaxed);
++    now.saturating_sub(last) >= period && LAST_MS.compare_exchange(last, now, Relaxed, Relaxed).is_ok()
++}
++
++/// `LARP_UPSCALER_RESET_MS`'s period in milliseconds: 0 (off) unset, unreadable or `0`/`off`, else at
++/// least 100.
++fn reset_period(value: Option<&str>) -> u64 {
++    match value.map(str::trim).map(str::parse::<u64>) {
++        Some(Ok(0)) | Some(Err(_)) | None => 0,
++        Some(Ok(ms)) => ms.max(100),
++    }
++}
++
++#[test]
++fn upscaler_reset_period_reads() {
++    assert_eq!(reset_period(None), 0);
++    assert_eq!(reset_period(Some("0")), 0);
++    assert_eq!(reset_period(Some("off")), 0);
++    assert_eq!(reset_period(Some("x")), 0);
++    assert_eq!(reset_period(Some("1000")), 1000);
++    assert_eq!(reset_period(Some("5")), 100);
++}
++
+ /// `ffxDispatch(context, description)`: on an FSR context the runtime's
+ /// dispatch ([`crate::fsr::dispatch`]), else DLSS evaluated where the
+ /// title's list stands.
+@@ -1780,7 +1820,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
+     let upscale: [u32; 2] = [read(desc, 0x180), read(desc, 0x184)];
+     let frame_ms: f32 = read(desc, 0x190);
+     let pre_exposure: f32 = read(desc, 0x194);
+-    let reset = read::<u8>(desc, 0x198) != 0;
++    // `LARP_UPSCALER_RESET_MS`: a forced history reset every so often (off by default; DLSS and FSR).
++    let reset = read::<u8>(desc, 0x198) != 0 || upscaler_reset_due();
+     let dispatch_flags: u32 = read(desc, 0x1AC);
+     if dispatch_flags != 0 && ctx.fsr.is_none() {
+         static SAID: AtomicBool = AtomicBool::new(false);
+@@ -1825,7 +1866,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
+         frame_ms,
+     );
+     if let Some(fsr) = &ctx.fsr {
+-        return crate::fsr::dispatch(fsr, ctx.flags, desc, title_list);
++        return crate::fsr::dispatch(fsr, ctx.flags, desc, title_list, reset);
+     }
+     let Some(ngx) = NGX.get() else { return FFX_ERROR };
+     // The feature, its subrect and frame generation see only the lines the title draws
+diff --git a/crates/larp-gpu/src/fsr.rs b/crates/larp-gpu/src/fsr.rs
+index b9401f0b35701be8d5c81f96b22d997e9b1eff0a..3af90b83210b6c83b2c6502826b683e5ce4c9ee8 100644
+--- a/crates/larp-gpu/src/fsr.rs
++++ b/crates/larp-gpu/src/fsr.rs
+@@ -437,10 +437,13 @@ pub(crate) fn card_name(library: ffx::Library) -> &'static str {
+ /// host list and host resources in place of the title's (each described as
+ /// the host texture is, the runtime's views being made of it), and the
+ /// layer's sharpening ([`crate::sharpen`]; the title asks none).
+-pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_list: This) -> u32 {
++pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_list: This, reset: bool) -> u32 {
+     let _zone = larp_tracy::zone!("upscaler: FSR dispatch");
+     // SAFETY: the title's description of this type.
+-    let title = unsafe { desc.cast::<DispatchUpscale>().read_unaligned() };
++    let mut title = unsafe { desc.cast::<DispatchUpscale>().read_unaligned() };
++    if reset {
++        title.reset = 1;
++    }
+     let Some(runtime) = ctx.runtime.clone() else {
+         SKIPPED.fetch_add(1, Relaxed);
+         return ffx::ERROR;

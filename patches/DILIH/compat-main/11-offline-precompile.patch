@@ -1,0 +1,1751 @@
+diff --git a/apps/larp/src/main.rs b/apps/larp/src/main.rs
+index f394daf11d8d593f448effe495bec72d7d16112b..6507615a94a51b0dbbeb1a1f77c3b17f36a56033 100644
+--- a/apps/larp/src/main.rs
++++ b/apps/larp/src/main.rs
+@@ -39,6 +39,7 @@ mod mods;
+ #[cfg(windows)]
+ mod nvprofile;
+ mod pieces;
++mod precompile;
+ mod recommend;
+ mod run;
+ mod safe_mode;
+@@ -145,6 +146,27 @@ enum Command {
+         #[arg(long)]
+         disasm: bool,
+     },
++    /// Make the game's pipelines before play, outside the game: translate
++    /// the shaders in the given files (the game's shaders.rpf, its exe and
++    /// DLLs) and create every pipeline earlier runs listed, on every
++    /// processor, into the caches the game loads (`LARP_CACHE_DIR`). Run it
++    /// with the game's `LARP_*` switches; resumable.
++    Precompile {
++        /// Files or folders to translate the shaders of (none: only the listed pipelines).
++        paths: Vec<PathBuf>,
++        /// Only the pipelines runs drew with, and the compute pipelines.
++        #[arg(long)]
++        used_only: bool,
++        /// Return at once when nothing changed since the last precompile.
++        #[arg(long)]
++        if_needed: bool,
++        /// Threads (default: available processors capped by installed RAM).
++        #[arg(long)]
++        jobs: Option<usize>,
++        /// Progress as lines on stdout (`progress <done>/<total> <phase> <seconds left>`), for the launcher.
++        #[arg(long)]
++        progress: bool,
++    },
+     /// Run every shader found (containers, SGD5 files) through the
+     /// translator and report what it cannot handle yet.
+     Translate {
+@@ -327,6 +349,7 @@ fn main() -> Result<()> {
+             verbose,
+             disasm,
+         } => shader::run(paths, verbose || disasm, disasm),
++        Command::Precompile { paths, used_only, if_needed, jobs, progress } => precompile::run(paths, used_only, if_needed, jobs, progress),
+         Command::Translate {
+             paths,
+             validate,
+diff --git a/apps/larp/src/precompile.rs b/apps/larp/src/precompile.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..2210e3a833a312c3ab2a7005e4559d4db660f9fc
+--- /dev/null
++++ b/apps/larp/src/precompile.rs
+@@ -0,0 +1,125 @@
++//! `larp precompile`: translates the game's shaders and makes the pipelines
++//! earlier runs listed, outside the game and before play, into the caches
++//! the game reads (`larp_gpu::pipeline::precompile`). Run it with the same
++//! `LARP_*` switches as the game (the launcher does): the translation key
++//! it prints must be the run's. With `--progress` it says how far it is in
++//! lines the launcher reads (`progress <done>/<total> <phase> <seconds left>`).
++
++use std::collections::HashSet;
++use std::path::PathBuf;
++
++use anyhow::Result;
++use larp_gpu::pipeline::precompile;
++
++use crate::shader::{MAX_FILE, sources};
++
++pub fn run(paths: Vec<PathBuf>, used_only: bool, if_needed: bool, jobs: Option<usize>, progress: bool) -> Result<()> {
++    precompile::PROGRESS_LINES.store(progress, std::sync::atomic::Ordering::Relaxed);
++    for path in &paths {
++        std::fs::metadata(path).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
++    }
++    let cfg = larp_core::Config::load()?;
++    // Match the title-specific settings path when the input directory
++    // contains its manifest. An explicit pipeline directory still wins.
++    let manifest = paths.iter().find_map(|path| {
++        let dir = if path.is_dir() { path.as_path() } else { path.parent()? };
++        std::fs::read_to_string(dir.join("MicrosoftGame.config")).ok()
++    });
++    let manifest = manifest.or_else(|| {
++        std::fs::read_to_string(cfg.game_dir.as_ref()?.join("MicrosoftGame.config")).ok()
++    });
++    let title = larp_hle::runtime::Title::from_manifest(manifest.as_deref().unwrap_or_default());
++    let settings = cfg.data_dir.join(format!("{:08X}", title.id)).join("settings.ini");
++    larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?, crate::run::pipelines_dir(&cfg, &settings)?);
++    crate::open_shader_replacements()?;
++    let jobs = precompile::jobs(jobs);
++    let done = precompile::pipelines(used_only, if_needed, jobs, &files_stamp(&paths)?, || {
++        containers(&paths).map_err(|e| e.to_string())
++    })
++        .map_err(anyhow::Error::msg)?;
++    if done.up_to_date {
++        println!("precompile: up to date (nothing changed since the last precompile)");
++    } else {
++        println!(
++            "precompile: {} pipelines in {:.0} s ({:.0}/s): {} compiled, {} already cached",
++            done.pipelines,
++            done.seconds,
++            done.pipelines as f64 / done.seconds.max(0.001),
++            done.compiled,
++            done.cached
++        );
++    }
++    Ok(())
++}
++
++/// The files under `paths` the containers are read from, by name, size and
++/// time: a game update changes it. Hashing their bytes (gigabytes) at every
++/// Play would take longer than a precompile that finds them translated.
++fn files_stamp(paths: &[PathBuf]) -> Result<String> {
++    let mut hash = blake3::Hasher::new();
++    for root in paths {
++        for entry in walkdir::WalkDir::new(root).sort_by_file_name() {
++            let entry = entry?;
++            let m = entry.metadata()?;
++            if !m.is_file() || m.len() > MAX_FILE {
++                continue;
++            }
++            let time = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
++            hash.update(entry.path().as_os_str().as_encoded_bytes());
++            hash.update(&m.len().to_le_bytes());
++            hash.update(&time.to_le_bytes());
++        }
++    }
++    Ok(hash.finalize().to_hex()[..16].to_owned())
++}
++
++/// Every shader container in the files under `paths` (as `larp translate`
++/// finds them), each once.
++fn containers(paths: &[PathBuf]) -> Result<Vec<Vec<u8>>> {
++    let mut seen = HashSet::new();
++    let mut out = Vec::new();
++    for root in paths {
++        for entry in walkdir::WalkDir::new(root) {
++            let entry = entry?;
++            if !entry.file_type().is_file() || entry.metadata()?.len() > MAX_FILE {
++                continue;
++            }
++            let data = std::fs::read(entry.path()).map_err(|e| anyhow::anyhow!("{}: {e}", entry.path().display()))?;
++            for source in sources(&data) {
++                if let Some(bytes) = source.bytes()
++                    && seen.insert(*blake3::hash(&bytes).as_bytes())
++                {
++                    out.push(bytes.into_owned());
++                }
++            }
++        }
++    }
++    Ok(out)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::{containers, files_stamp};
++
++    #[test]
++    fn missing_inputs_cannot_be_marked_complete() {
++        let paths = [std::env::temp_dir().join(format!("missing-input-{}", std::process::id()))];
++        assert!(files_stamp(&paths).is_err());
++        assert!(containers(&paths).is_err());
++    }
++
++    #[test]
++    fn a_changed_file_changes_the_stamp() {
++        let dir = std::env::temp_dir().join(format!("larp-files-stamp-{}", std::process::id()));
++        std::fs::create_dir_all(&dir).unwrap();
++        let f = dir.join("shaders.bin");
++        std::fs::write(&f, b"one").unwrap();
++        let paths = vec![dir.clone()];
++        let first = files_stamp(&paths).unwrap();
++        assert_eq!(files_stamp(&paths).unwrap(), first);
++        std::fs::write(&f, b"three").unwrap();
++        assert_ne!(files_stamp(&paths).unwrap(), first);
++        assert_ne!(files_stamp(&[]).unwrap(), first);
++        std::fs::remove_dir_all(&dir).unwrap();
++    }
++}
+diff --git a/apps/larp/src/run.rs b/apps/larp/src/run.rs
+index 745473b2e2b1d487fd2d82227c37b1480cf5d9bc..aba5f846d6ba5a0eaaa804603b2dbe7cbed4af5e 100644
+--- a/apps/larp/src/run.rs
++++ b/apps/larp/src/run.rs
+@@ -387,7 +387,7 @@ fn native_ultrawide_modes_are_explicit_startup_choices() {
+ /// the title starts), else the cache's `pipelines`. A folder asked for that
+ /// is inside the source tree or cannot be made is said once, and the
+ /// cache's is used.
+-fn pipelines_dir(cfg: &larp_core::Config, settings: &Path) -> Result<std::path::PathBuf> {
++pub(crate) fn pipelines_dir(cfg: &larp_core::Config, settings: &Path) -> Result<std::path::PathBuf> {
+     use larp_core::config::{PipelinesFrom, cache_dir_at, pipelines_override};
+     let setting = larp_hle::settings::layer_value(settings, "pipeline_cache_dir");
+     let env = std::env::var_os("LARP_PIPELINE_CACHE_DIR");
+diff --git a/crates/larp-gpu/src/pipeline.rs b/crates/larp-gpu/src/pipeline.rs
+index 95503ac9140fe6ef9e5059ed953d33d677a0e8b7..98e80ed816e2c2d683391569fe3a5045b0ed021f 100644
+--- a/crates/larp-gpu/src/pipeline.rs
++++ b/crates/larp-gpu/src/pipeline.rs
+@@ -1043,6 +1043,7 @@ pub(crate) mod host;
+ mod known;
+ mod make;
+ mod manifest;
++pub mod precompile;
+ pub(crate) use manifest::PIPELINE_SOURCES;
+ pub(crate) mod samplers;
+ 
+diff --git a/crates/larp-gpu/src/pipeline/blobs.rs b/crates/larp-gpu/src/pipeline/blobs.rs
+index 07894162ac3f75c7e9fb9272277910e40b43a87c..e64e437743c102820a8515c172a872fb233092c9 100644
+--- a/crates/larp-gpu/src/pipeline/blobs.rs
++++ b/crates/larp-gpu/src/pipeline/blobs.rs
+@@ -894,6 +894,7 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
+         replace,
+     }) {
+         pending.remove(name);
++        COUNTS.write_failed.fetch_add(1, Relaxed);
+         COUNTS.queue.fetch_sub(1, Relaxed);
+     }
+ }
+@@ -903,6 +904,22 @@ pub(crate) fn queued_writes() -> u64 {
+     COUNTS.queue.load(Relaxed)
+ }
+ 
++/// No more producers. Never publish an offline completion stamp while
++/// entries are pending, or after a failure to persist one.
++pub(super) fn finish_offline() -> Result<(), String> {
++    let began = Instant::now();
++    while queued_writes() != 0 {
++        if began.elapsed() > Duration::from_secs(120) {
++            return Err(format!("{} pipeline writes still pending", queued_writes()));
++        }
++        std::thread::sleep(Duration::from_millis(10));
++    }
++    if COUNTS.write_failed.load(Relaxed) != 0 || COUNTS.blob_failed.load(Relaxed) != 0 {
++        return Err("not all pipeline blobs could be saved".to_owned());
++    }
++    Ok(())
++}
++
+ /// The most entries given to the writer and not written yet at once, since
+ /// the start.
+ pub(crate) fn queue_peak() -> u64 {
+diff --git a/crates/larp-gpu/src/pipeline/created.rs b/crates/larp-gpu/src/pipeline/created.rs
+index 33364d4d1679c7762a77c2b98ed23ec98972aa9f..5cdec70d466b4d7bb8e84a421f4c6d40e5eb46c6 100644
+--- a/crates/larp-gpu/src/pipeline/created.rs
++++ b/crates/larp-gpu/src/pipeline/created.rs
+@@ -1052,6 +1052,14 @@ fn catalog_fingerprint(catalog: &Catalog) -> FileFingerprint {
+     }
+ }
+ 
++impl ListedRead {
++    /// Offline compilation must never declare a truncated catalog complete.
++    pub(super) fn whole_catalogs(&self, dir: &Path) -> bool {
++        self.fingerprints.list.matches_at(&dir.join(FILE), self.whole)
++            && self.fingerprints.shaders.matches_at(&dir.join(SHADERS_FILE), self.shaders_whole)
++    }
++}
++
+ /// Reads the stored containers and the list in `dir`, hands each record whose
+ /// shaders all resolve to `hand` as a `Pending`, and keys every record for the
+ /// first save. An error other than a missing file is returned.
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+index 1d1abbad7ed4de27d947418c66a1af2d0304889e..71e2a4175bfca996799adb15c5df59b8d54e6bad 100644
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -277,11 +277,7 @@ impl Pending {
+         // A pipeline made only for its blob, whose blob the warm manifest
+         // names and is on disk, is passed over without being described
+         // (`super::manifest`): no translation, no root signature.
+-        let graphics = self
+-            .base
+-            .as_ref()
+-            .map_or(self.graphics.as_deref(), |base| base.graphics.as_deref());
+-        let uses_rect_gs = graphics.is_some_and(|g| g.uses_rect_gs());
++        let uses_rect_gs = self.uses_rect_gs();
+         let manifest_mode = super::manifest::mode();
+         let scope_cell = std::cell::OnceCell::new();
+         let get_scope = || *scope_cell.get_or_init(|| super::manifest::entry_scope(&self.shaders, uses_rect_gs));
+@@ -400,8 +396,35 @@ impl Pending {
+         !keep_resident && self.asked.load(Ordering::Relaxed) == u64::MAX
+     }
+ 
++    /// Offline checks and warmup must scope a quad-mask variant by its base.
++    fn uses_rect_gs(&self) -> bool {
++        let graphics = self
++            .base
++            .as_ref()
++            .map_or(self.graphics.as_deref(), |base| base.graphics.as_deref());
++        graphics.is_some_and(|g| g.uses_rect_gs())
++    }
++
++    pub(super) fn precompiled(&self) -> bool {
++        let rect = self.uses_rect_gs();
++        super::manifest::expected_with(&self.key, || super::manifest::entry_scope(&self.shaders, rect))
++            .as_deref()
++            .is_some_and(super::blobs::on_disk)
++    }
++
++    /// A private offline request. Let the normal driver and cache path
++    /// decide what needs making, then release the result with the request.
++    pub(super) fn precompile(&self) -> bool {
++        self.make(None);
++        !matches!(self.made.get(), Some(None))
++    }
++
++    pub(super) fn mesh_stage(&self) -> bool {
++        self.shaders.iter().any(|s| s.stage == "mesh")
++    }
++
+     /// Whether it is a compute pipeline.
+-    fn computes(&self) -> bool {
++    pub(super) fn computes(&self) -> bool {
+         matches!(self.shaders.as_slice(), [only] if only.stage == "compute")
+     }
+ 
+@@ -3255,7 +3278,7 @@ fn every_intel_adapter_caps_the_workers_and_no_other_vendor_does() {
+ }
+ 
+ /// Installed physical RAM in GiB (rounded down), or `None` if unavailable.
+-fn total_ram_gib() -> Option<u64> {
++pub(super) fn total_ram_gib() -> Option<u64> {
+     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+     let mut mem = MEMORYSTATUSEX {
+         dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+@@ -3283,7 +3306,7 @@ fn default_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
+ }
+ 
+ /// The most workers a PC's memory lets compile at once.
+-fn memory_cap(ram_gib: Option<u64>) -> usize {
++pub(super) fn memory_cap(ram_gib: Option<u64>) -> usize {
+     // (A PC sold with n GiB reports a little under it: 31 for 32.)
+     match ram_gib {
+         Some(gb) if gb <= 16 => 4,
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
+index b8bd96a0373014f039ad45796cba727722d3e1ff..03d4368cac6a3cd3b7893059953f9afcc3badc73 100644
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
+@@ -727,6 +727,8 @@ pub(crate) const PIPELINE_SOURCES: &[(&str, &str)] = &[
+     ("pipeline/known.rs", include_str!("known.rs")),
+     ("pipeline/make.rs", include_str!("make.rs")),
+     ("pipeline/make/holdorder.rs", include_str!("make/holdorder.rs")),
++    ("pipeline/precompile.rs", include_str!("precompile.rs")),
++    ("pipeline/precompile/eta.rs", include_str!("precompile/eta.rs")),
+     ("pipeline/manifest.rs", include_str!("manifest.rs")),
+     ("pipeline/samplers.rs", include_str!("samplers.rs")),
+     ("pipeline/samplers/list.rs", include_str!("samplers/list.rs")),
+@@ -824,7 +826,7 @@ impl Parts {
+ }
+ 
+ /// This run's identity.
+-fn identity_now(dir: &Path) -> [u8; IDENTITY] {
++pub(super) fn identity_now(dir: &Path) -> [u8; IDENTITY] {
+     let host = crate::host::host();
+     let parts = Parts {
+         dir: dir.as_os_str().as_encoded_bytes().to_vec(),
+diff --git a/crates/larp-gpu/src/pipeline/precompile.rs b/crates/larp-gpu/src/pipeline/precompile.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..e6796a95974c3c35fdc17756894889f8a6e4e411
+--- /dev/null
++++ b/crates/larp-gpu/src/pipeline/precompile.rs
+@@ -0,0 +1,610 @@
++//! `larp precompile`: the title's pipelines made outside the game, before
++//! play, as DILIH's `translate --cache --pipelines` did. Every pipeline of
++//! the list earlier runs wrote (`super::created`) is translated and created
++//! on every processor, its blob kept where the game loads it
++//! (`super::blobs`, the host's own folder), the ones runs drew with
++//! (`drawn-pipelines.txt`) first. What is cached already is passed over, so
++//! a precompile cut short (Ctrl+C: entries are written whole or not at
++//! all) goes on where it stopped. The game then holds at its menu only for
++//! what is still missing (`super::make::listed`).
++//!
++//! The translations are those of the switches this process runs with: a
++//! precompile with other `LARP_*` translator switches than the game's fills
++//! a cache the game never reads (DILIH: AO180). The key it filled is said,
++//! and kept in [`STAMP`] with larp's own build, the game's shader files
++//! (their sizes and times), the blob folder (named by the adapter and the
++//! driver's version) and the list's length, so `--if-needed` returns at
++//! once when nothing changed, and goes through the list alone, without the
++//! game's files, when only the list grew ([`need`]).
++//!
++//! A first install has no list, so only translations are made then: a
++//! graphics pipeline needs the state a run lists. Compute pipelines from the
++//! game's files were tried (a compute pipeline is its shader alone): of the
++//! 52 compute programs `larp precompile` finds in shaders.rpf, the exe and
++//! the DLLs, none is one of the 2,682 the title creates, so they were
++//! compiled for nothing (up to 9 s each) and are not made.
++
++use std::collections::HashSet;
++use std::io::Write;
++use std::sync::Arc;
++use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
++use std::time::{Duration, Instant};
++
++use super::make::Pending;
++
++mod eta;
++use eta::{Eta, Learned, Sample, Work};
++
++/// Beside the list: what the last whole precompile was made for.
++pub(super) const STAMP: &str = "precompiled.txt";
++
++/// Progress as lines on stdout (`progress <done>/<total> <phase> <seconds left>`,
++/// the seconds those of the whole precompile, `?` while not known: [`eta`])
++/// in place of the console bar: for the launcher's window (`--progress`).
++pub static PROGRESS_LINES: AtomicBool = AtomicBool::new(false);
++
++/// The threads a precompile runs on: `asked` (`--jobs`), else every logical
++/// processor; without `--jobs` (and unless `LARP_PRECOMPILE_MEMORY_CAP=0`),
++/// held to the game's cap for its pipeline workers
++/// (`super::make::memory_cap` of the installed memory: 4 on 16 GB, 6 on 24, 12
++/// on 32, 16 on 64): each compile holds some 400-600 MB, and 16 or 32 at once
++/// ran a 16 GB PC out of memory in the game (vodka PR #209); the precompile
++/// had no cap. Says the cap once when it lowers the count.
++pub fn jobs(asked: Option<usize>) -> usize {
++    let logical = crate::cpus::usable();
++    let ram_gib = super::make::total_ram_gib();
++    let name = "LARP_PRECOMPILE_MEMORY_CAP";
++    let cap = larp_core::switch::value_on_by_default(name, std::env::var_os(name).as_deref());
++    let jobs = jobs_for(asked, logical, cap, ram_gib);
++    if asked.is_none() && jobs < logical {
++        tracing::info!(
++            jobs,
++            logical,
++            ram_gib = ?ram_gib,
++            "precompile: workers held to the installed memory's cap (LARP_PRECOMPILE_MEMORY_CAP)"
++        );
++    }
++    jobs
++}
++
++/// [`jobs`]' rule: `asked` wins; else `logical`, held to the memory cap when `cap` is on.
++fn jobs_for(asked: Option<usize>, logical: usize, cap: bool, ram_gib: Option<u64>) -> usize {
++    match asked {
++        Some(n) => n.max(1),
++        None if cap => logical.min(super::make::memory_cap(ram_gib)).max(1),
++        None => logical.max(1),
++    }
++}
++/// What a precompile has to do, by the stamp of the last whole one.
++#[derive(Debug, PartialEq, Eq)]
++enum Need {
++    Nothing,
++    /// Only the list changed: its pipelines, without the game's files.
++    Pipelines,
++    /// The game's files translated, then the pipelines.
++    All,
++}
++
++/// The stamp a precompile of these inputs writes when it ends: `counts` of
++/// the listed, the used and the quad list's keys.
++fn stamp(key: &str, larp: &str, files: &str, folder: &str, counts: [usize; 3], used_only: bool) -> String {
++    let [listed, used, quad] = counts;
++    format!(
++        "translation {key}\nlarp {larp}\nfiles {files}\nblobs {folder}\nlisted {listed}\nused {used}\nquad {quad}\nmode {}\n",
++        if used_only { "used" } else { "all" }
++    )
++}
++
++/// What a pipeline draws to, for its quad mask variant ([`variant_targets`]):
++/// whether it has a mesh stage, and its render targets' formats.
++type Targets = (bool, Vec<i32>);
++
++fn targets_of(pipeline: &Pending, g: &super::host::GraphicsState) -> Targets {
++    let n = (g.targets.NumRenderTargets as usize).min(8);
++    (pipeline.mesh_stage(), g.targets.RTFormats[..n].iter().map(|f| f.0).collect())
++}
++
++/// The targets whose every pipeline gets its quad mask variant made, of the
++/// listed pipelines' (`None`: compute) and whether a draw asked for a
++/// variant of each: those of [`VARIANT_TARGETS_MIN`] or more asked-for
++/// pipelines, and of one in a hundred of theirs or more. The title asks for
++/// variants for the dithered fades of its world's materials: 359 of the 393
++/// asked for so far draw to the G-buffer's six targets, 5 % of the 6,881
++/// listed mesh pipelines that do; 18 to depth alone, 0.1 % of 16,470.
++/// Of 154 variants new in three sessions, these and the used pipelines'
++/// covered 151 (the used alone 68).
++fn variant_targets<'a>(pipelines: impl Iterator<Item = (Option<&'a Targets>, bool)>) -> HashSet<Targets> {
++    let mut seen: std::collections::HashMap<&Targets, [usize; 2]> = std::collections::HashMap::new();
++    for (targets, asked) in pipelines {
++        if let Some(t) = targets {
++            let n = seen.entry(t).or_default();
++            n[0] += 1;
++            n[1] += usize::from(asked);
++        }
++    }
++    seen.into_iter()
++        .filter(|&(_, [all, asked])| asked >= VARIANT_TARGETS_MIN && asked * 100 >= all)
++        .map(|(t, _)| t.clone())
++        .collect()
++}
++
++const VARIANT_TARGETS_MIN: usize = 10;
++
++/// What to do for stamp `new`, the last whole precompile's being `old`
++/// (`None`: none yet, a first install). Without `if_needed`, everything.
++/// One for every pipeline stands for one of the used ones and the compute.
++fn need(old: Option<&str>, new: &str, if_needed: bool) -> Need {
++    let Some(old) = old.filter(|_| if_needed) else { return Need::All };
++    if old == new || old.replace("mode all", "mode used") == new {
++        return Need::Nothing;
++    }
++    let inputs = |s: &str| -> Vec<String> {
++        s.lines().filter(|l| !["listed ", "used ", "quad ", "mode "].iter().any(|p| l.starts_with(p))).map(str::to_owned).collect()
++    };
++    if inputs(old) == inputs(new) { Need::Pipelines } else { Need::All }
++}
++
++/// Whether the pipelines are likely all compiled anew (for the time left,
++/// [`eta`]): no whole precompile before, or one for another translator or
++/// blob folder (driver, card).
++fn fresh(old: Option<&str>, new: &str) -> bool {
++    let field = |s: &str, p: &str| s.lines().find(|l| l.starts_with(p)).map(str::to_owned);
++    old.is_none_or(|old| ["translation ", "blobs "].iter().any(|p| field(old, p) != field(new, p)))
++}
++
++/// This larp.exe: its size and time (a larp update changes how pipelines
++/// are made even where the translator's key stays).
++fn larp_build() -> String {
++    let m = std::env::current_exe().and_then(std::fs::metadata);
++    m.map_or_else(
++        |_| "unknown".to_owned(),
++        |m| {
++            let t = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
++            format!("{} {t}", m.len())
++        },
++    )
++}
++
++/// How a precompile ended.
++pub struct Done {
++    /// Pipelines it went through; those compiled, and those passed over or
++    /// loaded because their blob was there.
++    pub pipelines: usize,
++    pub compiled: u64,
++    pub cached: u64,
++    pub seconds: f64,
++    /// Nothing to do (`--if-needed` and the stamp matched).
++    pub up_to_date: bool,
++}
++
++/// The translator's key and the host's blob folder (made with the host
++/// device, which both depend on); `None` without a host device or cache.
++pub fn key() -> Option<(String, String)> {
++    crate::host::host()?;
++    let folder = super::blobs::entries_dir()?;
++    let key = blake3::Hash::from_bytes(super::manifest::identity_now(folder));
++    Some((key.to_hex().to_string(), folder.file_name()?.to_string_lossy().into_owned()))
++}
++
++/// Translates the shader containers `containers` into the cache on `jobs`
++/// threads, with a bar whose time left is `eta`'s; how many translated.
++fn translate(containers: &[Vec<u8>], jobs: usize, eta: &mut Timing) -> usize {
++    let next = AtomicUsize::new(0);
++    let ok = AtomicUsize::new(0);
++    let finished = AtomicBool::new(false);
++    std::thread::scope(|s| {
++        s.spawn(|| {
++            let sample = || Sample { taken: next.load(Relaxed).min(containers.len()), ..Sample::default() };
++            bar("shaders", containers.len(), sample, &finished, String::new, eta);
++        });
++        let workers: Vec<_> = (0..jobs)
++            .map(|_| {
++                s.spawn(|| {
++                    while let Some(c) = containers.get(next.fetch_add(1, Relaxed)) {
++                        if crate::shader_cache::host_shader(c, None).is_ok() {
++                            ok.fetch_add(1, Relaxed);
++                        }
++                    }
++                })
++            })
++            .collect();
++        let results: Vec<_> = workers.into_iter().map(|w| w.join()).collect();
++        finished.store(true, Relaxed);
++        for result in results {
++            result.expect("shader worker panicked");
++        }
++    });
++    ok.into_inner()
++}
++
++/// Makes the listed pipelines on `jobs` threads: the used ones first
++/// (compute before graphics, the slowest), then the rest, or with
++/// `used_only` the used ones and every compute pipeline (what the game's
++/// start holds for). With `if_needed`, nothing when the stamp says this
++/// translator, larp, game files (`files`, their stamp), host folder and list
++/// were done already. `containers` gives the game's shader containers, read
++/// only when the translator, larp, the files or the host folder changed (or
++/// without `if_needed`), are translated.
++pub fn pipelines(
++    used_only: bool,
++    if_needed: bool,
++    jobs: usize,
++    files: &str,
++    containers: impl FnOnce() -> Result<Vec<Vec<u8>>, String>,
++) -> Result<Done, String> {
++    let began = Instant::now();
++    let jobs = jobs.max(1);
++    super::blobs::prepare_host();
++    let (key, folder) = key().ok_or("no host device or no cache folder")?;
++    let dir = super::blobs::dir().ok_or("no cache folder")?;
++    progress("list", 0, 0, None);
++    super::manifest::load();
++    let mut list = Vec::new();
++    let read = super::created::read_listed(dir, |pending| {
++        let p = Arc::new(pending);
++        list.push(p.clone());
++        p
++    }).map_err(|e| format!("reading pipeline catalogs: {e}"))?;
++    if read.without_shader != 0 || !read.whole_catalogs(dir) {
++        return Err(format!("incomplete pipeline catalogs ({} missing shader references)", read.without_shader));
++    }
++    let used = super::created::drawn();
++    let with_variant = super::created::quads();
++    let old = std::fs::read_to_string(dir.join(STAMP)).ok();
++    let order = ordered(&list, &used, used_only);
++    let targets: Vec<Option<Targets>> = list.iter().map(|p| p.graphics.as_ref().map(|g| targets_of(p, g))).collect();
++    let wanted = variant_targets(targets.iter().zip(&list).map(|(t, p)| (t.as_ref(), with_variant.contains(p.key()))));
++    let mut todo = Vec::new();
++    let mut variants = 0usize;
++    for &i in &order {
++        let p = &list[i];
++        if p.graphics.is_some()
++            && (used.contains(p.key()) || with_variant.contains(p.key()) || targets[i].as_ref().is_some_and(|t| wanted.contains(t)))
++        {
++            todo.push(Arc::new(Pending::quad_of(p)));
++            variants += 1;
++        }
++        todo.push(p.clone());
++    }
++    let stamp = stamp(&key, &larp_build(), files, &folder, [list.len(), used.len(), with_variant.len()], used_only);
++    eprintln!("precompile: translation key {key}\nprecompile: blobs into {}", dir.join(&folder).display());
++    // The same counts can describe a different set of pipelines or a
++    // trimmed cache. Require the host manifest and every blob as well.
++    let mut need = need(old.as_deref(), &stamp, if_needed);
++    if need == Need::Nothing && (todo.is_empty() || !todo.iter().all(|p| p.precompiled())) {
++        need = Need::All;
++    }
++    if need == Need::Nothing {
++        return Ok(Done { pipelines: 0, compiled: 0, cached: 0, seconds: 0.0, up_to_date: true });
++    }
++    let learned = std::fs::read_to_string(dir.join(eta::TIMES)).ok().and_then(|t| Learned::parse(&t));
++    let mut timing = Timing {
++        eta: Eta::new(learned.as_ref(), jobs, fresh(old.as_deref(), &stamp)),
++        began,
++        file: dir.join(eta::TIMES),
++        jobs,
++        per: learned.as_ref().map_or(1.1, |l| l.graphics_per_listed),
++        reached: learned.as_ref().and_then(|l| l.reached.clone()),
++        track: false,
++        saved: began,
++    };
++    if need == Need::All {
++        let containers = containers()?;
++        if !containers.is_empty() {
++            eprintln!("precompile: {} shader containers in the game's files", containers.len());
++            // The pipelines after the translations, counted in their time.
++            let compute = order.iter().filter(|&&i| list[i].computes()).count();
++            let later = timing.eta.pipelines_seconds(compute, ((order.len() - compute) as f64 * timing.per) as usize);
++            timing.eta.phase(timing.now(), Work::Shaders(containers.len()), later, 0);
++            let translating = Instant::now();
++            let ok = translate(&containers, jobs, &mut timing);
++            crate::shader_cache::end();
++            if ok != containers.len() {
++                return Err(format!("translated {ok} of {} shader containers", containers.len()));
++            }
++            eprintln!("precompile: {ok} of them translate ({:.0} s)", translating.elapsed().as_secs_f64());
++        }
++    } else {
++        eprintln!("precompile: only the list grew; the game's files are as at the last precompile");
++    }
++    if list.is_empty() {
++        eprintln!("precompile: no pipeline list yet (written by the first run of the game); only translations were made");
++    }
++    eprintln!("precompile: {variants} of them quad mask variants ({} asked for in runs so far)", with_variant.len());
++    let compute = todo.iter().filter(|p| p.computes()).count();
++    let listed_graphics = order.iter().filter(|&&i| !list[i].computes()).count();
++    if listed_graphics > 0 {
++        timing.per = (todo.len() - compute) as f64 / listed_graphics as f64;
++    }
++    let reach_key = format!("{key}-{folder}");
++    let cached_until = learned.as_ref().map_or(0, |l| l.cached_until(todo.len(), &reach_key));
++    if cached_until > 0 {
++        eprintln!("precompile: the last one stopped at {cached_until} of them; those are likely cached");
++    }
++    timing.eta.phase(timing.now(), Work::pipelines(todo.iter().map(|p| p.computes())), 0.0, cached_until);
++    timing.reached = Some((0, todo.len(), reach_key));
++    let total = todo.len();
++    drop(list);
++    let todo = std::sync::Mutex::new(todo.into_iter());
++    let failed = AtomicUsize::new(0);
++    timing.track = true;
++    let [made0, loaded0, passed0] = counts();
++    let next = AtomicUsize::new(0);
++    let finished = AtomicBool::new(false);
++    let joined = std::thread::scope(|s| {
++        s.spawn(|| {
++            let sample = || {
++                let [m, l, p] = counts();
++                Sample { taken: next.load(Relaxed).min(total), compiled: m - made0, loaded: l - loaded0, passed: p - passed0 }
++            };
++            let extra = || {
++                let [m, l, p] = counts();
++                format!("  compiled {}, from cache {}", m - made0, l - loaded0 + p - passed0)
++            };
++            bar("pipelines", total, sample, &finished, extra, &mut timing);
++        });
++        let workers: Vec<_> = (0..jobs)
++            .map(|_| {
++                s.spawn(|| {
++                    loop {
++                        // Release completed objects as we go. The lock covers only dequeue.
++                        let p = todo.lock().unwrap_or_else(|e| e.into_inner()).next();
++                        let Some(p) = p else { break };
++                        next.fetch_add(1, Relaxed);
++                        if !p.precompile() {
++                            failed.fetch_add(1, Relaxed);
++                            tracing::error!(pipeline = p.key(), "precompile: pipeline unavailable");
++                        }
++                    }
++                })
++            })
++            .collect();
++        let results: Vec<_> = workers.into_iter().map(|w| w.join()).collect();
++        finished.store(true, Relaxed);
++        results.into_iter().all(|result| result.is_ok())
++    });
++    crate::shader_cache::end();
++    super::blobs::finish_offline()?;
++    if let Some(saved) = super::manifest::flush() {
++        saved.map_err(|e| format!("saving warm manifest: {e}"))?;
++    }
++    if !joined || failed.load(Relaxed) != 0 {
++        return Err(format!("precompile incomplete ({} unavailable pipelines, workers joined: {joined})", failed.load(Relaxed)));
++    }
++    let [made, loaded, passed] = counts();
++    if total > 0 {
++        std::fs::write(dir.join(STAMP), stamp).map_err(|e| format!("writing {STAMP}: {e}"))?;
++    }
++    // Whole: no point to go on from.
++    timing.reached = None;
++    timing.save();
++    Ok(Done {
++        pipelines: total,
++        compiled: made - made0,
++        cached: loaded - loaded0 + passed - passed0,
++        seconds: began.elapsed().as_secs_f64(),
++        up_to_date: false,
++    })
++}
++
++/// Compiled, loaded from a blob, and passed over for a blob on disk.
++fn counts() -> [u64; 3] {
++    use super::blobs::{LOADED, MADE, PASSED_OVER};
++    [MADE.load(Relaxed), LOADED.load(Relaxed), PASSED_OVER.load(Relaxed)]
++}
++
++/// The order the list is made in: the used ones (compute first), then the
++/// other compute pipelines, then the other graphics pipelines; with
++/// `used_only` the used ones and every compute pipeline.
++fn ordered(list: &[Arc<Pending>], used: &HashSet<String>, used_only: bool) -> Vec<usize> {
++    let rank = |i: usize| {
++        let compute = list[i].computes();
++        match (used.contains(list[i].key()), compute) {
++            (true, true) => 0,
++            (true, false) => 1,
++            (false, true) => 2,
++            (false, false) => 3,
++        }
++    };
++    let mut order: Vec<(u8, usize)> = (0..list.len()).map(|i| (rank(i), i)).filter(|&(r, _)| !used_only || r < 3).collect();
++    order.sort_by_key(|&(r, i)| (r, i));
++    order.into_iter().map(|(_, i)| i).collect()
++}
++
++/// The time left of a precompile ([`eta`]), and keeping what it measured
++/// beside the stamp ([`eta::TIMES`]): every [`SAVE_EVERY`] and at the end,
++/// so a precompile cut short leaves its costs and how far it got.
++struct Timing {
++    eta: Eta,
++    began: Instant,
++    file: std::path::PathBuf,
++    jobs: usize,
++    /// Pipelines made per listed graphics pipeline.
++    per: f64,
++    /// Items taken of how many, for the key and folder: the last one's
++    /// until the pipelines' phase, then this one's ([`Timing::track`]).
++    reached: Option<(usize, usize, String)>,
++    track: bool,
++    saved: Instant,
++}
++
++const SAVE_EVERY: Duration = Duration::from_secs(10);
++
++impl Timing {
++    fn now(&self) -> f64 {
++        self.began.elapsed().as_secs_f64()
++    }
++
++    /// The seconds left at sample `s`.
++    fn tick(&mut self, s: Sample) -> Option<f64> {
++        let left = self.eta.tick(self.now(), s);
++        if let Some((n, _, _)) = &mut self.reached
++            && self.track
++        {
++            *n = s.taken;
++        }
++        if self.saved.elapsed() >= SAVE_EVERY {
++            self.save();
++        }
++        left
++    }
++
++    fn save(&mut self) {
++        self.saved = Instant::now();
++        let text = self.eta.learned(self.jobs, self.per, self.reached.clone()).format();
++        if let Err(e) = std::fs::write(&self.file, text) {
++            tracing::debug!(error = %e, "precompile: its times not kept");
++        }
++    }
++}
++
++/// A bar on the console, every half second until `finished`: `what`,
++/// done of `total` (the items `sample` says taken), the rate, the time
++/// left ([`eta`]), and `extra`; or with [`PROGRESS_LINES`] a progress line.
++fn bar(what: &str, total: usize, sample: impl Fn() -> Sample, finished: &AtomicBool, extra: impl Fn() -> String, timing: &mut Timing) {
++    let began = Instant::now();
++    let lines = PROGRESS_LINES.load(Relaxed);
++    loop {
++        let end = finished.load(Relaxed);
++        let mut s = sample();
++        if end {
++            s.taken = total;
++        }
++        let left = timing.tick(s);
++        let n = s.taken;
++        let rate = n as f64 / began.elapsed().as_secs_f64().max(0.001);
++        if lines {
++            progress(what, n, total, left);
++        } else {
++            let _ = write!(std::io::stderr(), "\r{}", line(what, n, total, rate, left, &extra()));
++            let _ = std::io::stderr().flush();
++        }
++        if end {
++            if !lines {
++                eprintln!("");
++            }
++            return;
++        }
++        std::thread::sleep(Duration::from_millis(500));
++    }
++}
++
++/// A progress line on stdout, with [`PROGRESS_LINES`].
++fn progress(what: &str, n: usize, total: usize, left: Option<f64>) {
++    if PROGRESS_LINES.load(Relaxed) {
++        println!("{}", progress_line(what, n, total, left));
++    }
++}
++
++/// `progress <done>/<total> <phase> <whole seconds left>`: the phase is
++/// `list` (reading the list, no count yet), `shaders` or `pipelines`; the
++/// seconds are the whole precompile's, `?` while not known.
++fn progress_line(what: &str, n: usize, total: usize, left: Option<f64>) -> String {
++    let left = left.map_or_else(|| "?".to_owned(), |l| (l.max(0.0).round() as u64).to_string());
++    format!("progress {n}/{total} {what} {left}")
++}
++
++fn line(what: &str, n: usize, total: usize, rate: f64, left: Option<f64>, extra: &str) -> String {
++    const WIDTH: usize = 30;
++    let filled = (n * WIDTH).checked_div(total).unwrap_or(WIDTH);
++    format!(
++        "{what:<9} [{}{}] {n}/{total}  {rate:.0}/s  ETA {}{extra}   ",
++        "#".repeat(filled),
++        ".".repeat(WIDTH - filled),
++        eta::clock(left)
++    )
++}
++
++#[cfg(test)]
++mod tests {
++    use super::{Need, Targets, fresh, line, need, progress_line, stamp, variant_targets};
++
++    #[test]
++    fn the_memory_cap_holds_the_workers_only_when_asked_for() {
++        use super::jobs_for;
++        assert_eq!(jobs_for(None, 16, false, Some(15)), 16, "off: every processor");
++        assert_eq!(jobs_for(None, 16, true, Some(15)), 4, "16 GB: 4");
++        assert_eq!(jobs_for(None, 32, true, Some(31)), 12);
++        assert_eq!(jobs_for(None, 8, true, Some(63)), 8, "never more than the processors");
++        assert_eq!(jobs_for(Some(20), 16, true, Some(15)), 20, "--jobs wins");
++    }
++
++    #[test]
++    fn the_progress_line_reads() {
++        assert_eq!(progress_line("pipelines", 50, 200, Some(3725.4)), "progress 50/200 pipelines 3725");
++        assert_eq!(progress_line("pipelines", 50, 200, Some(-1.0)), "progress 50/200 pipelines 0");
++        assert_eq!(progress_line("list", 0, 0, None), "progress 0/0 list ?");
++    }
++
++    #[test]
++    fn fresh_when_the_translator_or_blob_folder_changed() {
++        let s = |k, l, f, b, listed| stamp(k, l, f, b, [listed, 10, 5], false);
++        let now = s("k1", "9 1", "f1", "b1", 100);
++        assert!(fresh(None, &now));
++        assert!(fresh(Some(&s("k0", "9 1", "f1", "b1", 100)), &now));
++        assert!(fresh(Some(&s("k1", "9 1", "f1", "b0", 100)), &now));
++        // A larp or game update, or the list grown: most blobs are there.
++        assert!(!fresh(Some(&s("k1", "9 0", "f0", "b1", 90)), &now));
++    }
++
++    #[test]
++    fn the_stamp_says_what_is_stale() {
++        let s = |k, l, f, b, listed, used, used_only| stamp(k, l, f, b, [listed, used, 5], used_only);
++        let now = s("k1", "9 1", "f1", "blobs-windows-v1-a-d1", 100, 10, false);
++        // First install: no stamp yet.
++        assert_eq!(need(None, &now, true), Need::All);
++        assert_eq!(need(Some(now.as_str()), &now, true), Need::Nothing);
++        // The button (no --if-needed) does all.
++        assert_eq!(need(Some(now.as_str()), &now, false), Need::All);
++        // A larp update (the key, or larp.exe), a game update, other switches, a driver update.
++        for other in [
++            s("k2", "9 1", "f1", "blobs-windows-v1-a-d1", 100, 10, false),
++            s("k1", "9 2", "f1", "blobs-windows-v1-a-d1", 100, 10, false),
++            s("k1", "9 1", "f2", "blobs-windows-v1-a-d1", 100, 10, false),
++            s("k1", "9 1", "f1", "blobs-windows-v1-a-d2", 100, 10, false),
++        ] {
++            assert_eq!(need(Some(now.as_str()), &other, true), Need::All, "{other}");
++        }
++        // New pipelines the last session listed or drew with: the list alone.
++        assert_eq!(need(Some(now.as_str()), &s("k1", "9 1", "f1", "blobs-windows-v1-a-d1", 120, 10, false), true), Need::Pipelines);
++        assert_eq!(need(Some(now.as_str()), &s("k1", "9 1", "f1", "blobs-windows-v1-a-d1", 100, 12, false), true), Need::Pipelines);
++        // New quad mask variants asked for: the list alone; a stamp from before the variants were
++        // widened (no quad line) too, once.
++        assert_eq!(
++            need(Some(now.as_str()), &stamp("k1", "9 1", "f1", "blobs-windows-v1-a-d1", [100, 10, 6], false), true),
++            Need::Pipelines
++        );
++        assert_eq!(need(Some(now.replace("quad 5\n", "").as_str()), &now, true), Need::Pipelines);
++        // All made stands for the used ones; not the other way.
++        let used = s("k1", "9 1", "f1", "blobs-windows-v1-a-d1", 100, 10, true);
++        assert_eq!(need(Some(now.as_str()), &used, true), Need::Nothing);
++        assert_eq!(need(Some(used.as_str()), &now, true), Need::Pipelines);
++        // A stamp of the earlier format (no larp, no files line).
++        assert_eq!(need(Some("translation k1\nblobs blobs-windows-v1-a-d1\nlisted 100\nused 10\nmode all\n"), &now, true), Need::All);
++    }
++
++    #[test]
++    fn variants_go_to_the_targets_they_are_asked_on() {
++        let gbuffer = (true, vec![29, 28, 28, 28, 34, 28]);
++        let depth = (true, vec![]);
++        let menu = (false, vec![28]);
++        // 12 of 200 G-buffer pipelines asked for (6 %); 12 of 2,000 depth-only ones (0.6 %); 3 of 3 menu ones (under 10).
++        let mut all: Vec<(Option<&Targets>, bool)> = Vec::new();
++        all.extend((0..200).map(|i| (Some(&gbuffer), i < 12)));
++        all.extend((0..2000).map(|i| (Some(&depth), i < 12)));
++        all.extend((0..3).map(|_| (Some(&menu), true)));
++        all.extend((0..50).map(|_| (None, false)));
++        let wanted = variant_targets(all.into_iter());
++        assert_eq!(wanted.len(), 1);
++        assert!(wanted.contains(&gbuffer));
++    }
++
++    #[test]
++    fn the_bar_reads() {
++        assert_eq!(
++            line("pipelines", 50, 200, 12.4, Some(3725.0), ", x"),
++            "pipelines [#######.......................] 50/200  12/s  ETA 1:02:05, x   "
++        );
++        assert!(line("shaders", 0, 0, 0.0, Some(0.0), "").contains("[##############################] 0/0"));
++    }
++}
+diff --git a/crates/larp-gpu/src/pipeline/precompile/eta.rs b/crates/larp-gpu/src/pipeline/precompile/eta.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..94c41ad98ca30afd75e8c2300afd0f5dddb86e03
+--- /dev/null
++++ b/crates/larp-gpu/src/pipeline/precompile/eta.rs
+@@ -0,0 +1,777 @@
++//! The time a precompile has left, for its bar and the launcher's window.
++//!
++//! The old estimate was one rate from the start of each phase: what was
++//! done over the time since the phase began. It was poor because the
++//! work is not alike (a tester's all-cached run, 2026-12-09: the used and
++//! compute pipelines, loaded from their blobs, took 27 s for 7,500, and the
++//! 87,000 graphics pipelines after them, passed over for their blobs on
++//! disk, 2.5 s; the estimate said 5 min with 3 s left), and the shaders'
++//! phase said only its own time, not the pipelines' that follow (minutes
++//! said, then 15 min at the next phase).
++//!
++//! Here each kind of item has its own cost, in seconds of wall time an
++//! item with every worker busy ([`Costs`]): a translation, a compute
++//! pipeline compiled or loaded from its blob, a graphics pipeline compiled
++//! or passed over (its blob on disk). Measured on the owner's PC: a
++//! compute pipeline compiled ~150 ms, a graphics one ~8 ms, a load ~4 ms, a
++//! pass ~0.03 ms, a translation ~11 ms. Each tick's time is shared out to
++//! the kinds that finished in it, by their expected share, and each cost
++//! moves toward what it took: an average at first, then an exponential
++//! moving average over the last ~20 s ([`TAU`]), so neither the first
++//! seconds nor the whole phase decide it. What is left is then counted by
++//! kind (the order is known: the used pipelines, compute first, then the
++//! other compute, then the other graphics), each with the share of it
++//! likely compiled: from what the stamp says changed (a new translator,
++//! driver or first precompile: all; else few), moved by what recent items
++//! were. In the shaders' phase the pipelines to come are counted in.
++//!
++//! What was measured is kept beside the stamp ([`TIMES`]), with how far a
++//! precompile cut short got: the next one starts from this PC's costs, at
++//! once, and knows the items before that point are cached. Without that
++//! file nothing is said for the first [`WARM_UP`] seconds of a phase.
++
++use std::fmt::Write as _;
++
++/// Beside the stamp: this PC's measured costs and how far the last
++/// precompile got ([`Learned`]).
++pub(super) const TIMES: &str = "precompile-times.txt";
++
++/// The window of the moving averages, in seconds.
++const TAU: f64 = 20.0;
++
++/// Of the compiled shares ([`Eta::share`]).
++const SHARE_TAU: f64 = 60.0;
++
++/// What a guess of a compiled share weighs, in items, against those seen.
++const SHARE_PRIOR_ITEMS: f64 = 50.0;
++
++/// Without measured costs from an earlier precompile: seconds of a phase
++/// before a time is said.
++pub(super) const WARM_UP: f64 = 10.0;
++
++/// What one item takes, in seconds of wall time with every worker busy.
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub(super) struct Costs {
++    pub translate: f64,
++    pub compile_compute: f64,
++    pub load_compute: f64,
++    pub compile_graphics: f64,
++    pub pass_graphics: f64,
++}
++
++impl Costs {
++    /// The owner's PC (precompile logs of 2026-12; 32 threads).
++    pub const MEASURED: Costs = Costs {
++        translate: 0.011,
++        compile_compute: 0.15,
++        load_compute: 0.004,
++        compile_graphics: 0.008,
++        pass_graphics: 0.000_03,
++    };
++
++    const NAMES: [&'static str; 5] = [
++        "translate",
++        "compile_compute",
++        "load_compute",
++        "compile_graphics",
++        "pass_graphics",
++    ];
++
++    fn get(&self, i: usize) -> f64 {
++        [
++            self.translate,
++            self.compile_compute,
++            self.load_compute,
++            self.compile_graphics,
++            self.pass_graphics,
++        ][i]
++    }
++
++    fn set(&mut self, i: usize, v: f64) {
++        *[
++            &mut self.translate,
++            &mut self.compile_compute,
++            &mut self.load_compute,
++            &mut self.compile_graphics,
++            &mut self.pass_graphics,
++        ][i] = v;
++    }
++
++    fn scaled(mut self, by: f64) -> Costs {
++        for i in 0..5 {
++            self.set(i, self.get(i) * by);
++        }
++        self
++    }
++}
++
++const TRANSLATE: usize = 0;
++const COMPILE_COMPUTE: usize = 1;
++const LOAD_COMPUTE: usize = 2;
++const COMPILE_GRAPHICS: usize = 3;
++const PASS_GRAPHICS: usize = 4;
++
++/// What [`TIMES`] keeps.
++#[derive(Clone, Debug, PartialEq)]
++pub(super) struct Learned {
++    pub costs: Costs,
++    /// The workers they were measured with.
++    pub jobs: usize,
++    /// Pipelines made per listed graphics pipeline (its quad mask variants
++    /// counted in), for the pipelines to come in the shaders' phase.
++    pub graphics_per_listed: f64,
++    /// A precompile cut short: the items it had taken of how many, and the
++    /// key and blob folder it was for ([`Learned::cached_until`]).
++    pub reached: Option<(usize, usize, String)>,
++}
++
++impl Learned {
++    pub fn parse(text: &str) -> Option<Learned> {
++        let mut costs = Costs::MEASURED;
++        let (mut jobs, mut per, mut reached, mut any) = (0usize, 1.1f64, None, false);
++        for line in text.lines() {
++            let mut w = line.split_whitespace();
++            let (Some(name), Some(value)) = (w.next(), w.next()) else {
++                continue;
++            };
++            if let Some(i) = Costs::NAMES.iter().position(|n| *n == name) {
++                if let Ok(v) = value.parse::<f64>()
++                    && v.is_finite()
++                    && v > 0.0
++                {
++                    costs.set(i, v);
++                    any = true;
++                }
++            } else if name == "jobs" {
++                jobs = value.parse().unwrap_or(0);
++            } else if name == "graphics_per_listed" {
++                per = value
++                    .parse()
++                    .ok()
++                    .filter(|v: &f64| v.is_finite() && *v >= 1.0)
++                    .unwrap_or(per);
++            } else if name == "reached"
++                && let (Ok(n), Some(Ok(of)), Some(key)) = (
++                    value.parse::<usize>(),
++                    w.next().map(str::parse::<usize>),
++                    w.next(),
++                )
++            {
++                reached = Some((n, of, key.to_owned()));
++            }
++        }
++        (any && jobs > 0).then_some(Learned {
++            costs,
++            jobs,
++            graphics_per_listed: per,
++            reached,
++        })
++    }
++
++    pub fn format(&self) -> String {
++        let mut s = format!("jobs {}\n", self.jobs);
++        for (i, name) in Costs::NAMES.iter().enumerate() {
++            let _ = writeln!(s, "{name} {:.7}", self.costs.get(i));
++        }
++        let _ = writeln!(s, "graphics_per_listed {:.4}", self.graphics_per_listed);
++        if let Some((n, of, key)) = &self.reached {
++            let _ = writeln!(s, "reached {n} {of} {key}");
++        }
++        s
++    }
++
++    /// The costs for `jobs` workers: wall time an item goes with the
++    /// workers' count.
++    pub fn costs_for(&self, jobs: usize) -> Costs {
++        self.costs.scaled(self.jobs as f64 / jobs.max(1) as f64)
++    }
++
++    /// Of a precompile of `total` items for `key`: the items before this
++    /// one are likely cached, those a precompile cut short made. Its list
++    /// may have grown a little since (the game run after it).
++    pub fn cached_until(&self, total: usize, key: &str) -> usize {
++        match &self.reached {
++            Some((n, of, k)) if k == key && total.abs_diff(*of) * 20 <= *of => (*n).min(total),
++            _ => 0,
++        }
++    }
++}
++
++/// The items a phase has, in order: runs of compute or graphics pipelines,
++/// or translations.
++#[derive(Clone, Debug, PartialEq)]
++pub(super) enum Work {
++    Shaders(usize),
++    /// Each run's end (exclusive) and whether it is of compute pipelines.
++    Pipelines(Vec<(usize, bool)>),
++}
++
++impl Work {
++    /// The runs of `compute` flags, in order.
++    pub fn pipelines(compute: impl IntoIterator<Item = bool>) -> Work {
++        let mut runs: Vec<(usize, bool)> = Vec::new();
++        for (i, c) in compute.into_iter().enumerate() {
++            match runs.last_mut() {
++                Some((end, k)) if *k == c => *end = i + 1,
++                _ => runs.push((i + 1, c)),
++            }
++        }
++        Work::Pipelines(runs)
++    }
++
++    fn total(&self) -> usize {
++        match self {
++            Work::Shaders(n) => *n,
++            Work::Pipelines(runs) => runs.last().map_or(0, |r| r.0),
++        }
++    }
++
++    fn compute_at(&self, i: usize) -> bool {
++        match self {
++            Work::Shaders(_) => false,
++            Work::Pipelines(runs) => runs
++                .iter()
++                .find(|r| i < r.0)
++                .or(runs.last())
++                .is_some_and(|r| r.1),
++        }
++    }
++}
++
++/// How far a phase is, read at a tick: the items taken (by the workers),
++/// and the pipelines compiled, loaded from a blob and passed over for one
++/// since the phase began.
++#[derive(Clone, Copy, Debug, Default, PartialEq)]
++pub(super) struct Sample {
++    pub taken: usize,
++    pub compiled: u64,
++    pub loaded: u64,
++    pub passed: u64,
++}
++
++/// The estimate of one precompile, phase by phase.
++pub(super) struct Eta {
++    pub costs: Costs,
++    /// Seconds of evidence behind each cost (a measured one starts with some).
++    seen: [f64; 5],
++    /// The likely compiled share of compute and of graphics pipelines not
++    /// yet seen, and the recent ones' (compiled, all), decayed.
++    prior_share: [f64; 2],
++    recent: [[f64; 2]; 2],
++    /// Costs from this PC's last precompile: said at once.
++    measured: bool,
++    work: Work,
++    /// Seconds still to come after this phase (the pipelines, in the shaders').
++    later: f64,
++    cached_until: usize,
++    began: f64,
++    last: Option<(f64, Sample)>,
++    /// Time not yet given to finished items (workers busy, none finished).
++    carry: f64,
++}
++
++impl Eta {
++    /// For `jobs` workers, with this PC's [`Learned`] if any; `fresh`
++    /// when the pipelines are likely all compiled (no earlier precompile,
++    /// a new translator or driver).
++    pub fn new(learned: Option<&Learned>, jobs: usize, fresh: bool) -> Eta {
++        let costs = learned.map_or(Costs::MEASURED, |l| l.costs_for(jobs));
++        // Seconds of evidence a cost starts with: this PC's weigh half a
++        // window, the owner's a few seconds (so the first items move it
++        // in steps, not at once).
++        let seen = if learned.is_some() {
++            [TAU / 2.0; 5]
++        } else {
++            [3.0; 5]
++        };
++        let share = if fresh { 1.0 } else { 0.1 };
++        Eta {
++            costs,
++            seen,
++            prior_share: [share; 2],
++            recent: [[0.0; 2]; 2],
++            measured: learned.is_some(),
++            work: Work::Shaders(0),
++            later: 0.0,
++            cached_until: 0,
++            began: 0.0,
++            last: None,
++            carry: 0.0,
++        }
++    }
++
++    /// A phase begins at `now` (seconds), `later` seconds of work after
++    /// it, the items before `cached_until` likely cached.
++    pub fn phase(&mut self, now: f64, work: Work, later: f64, cached_until: usize) {
++        self.work = work;
++        self.later = later;
++        self.cached_until = cached_until;
++        self.began = now;
++        self.last = None;
++        self.carry = 0.0;
++        self.recent = [[0.0; 2]; 2];
++    }
++
++    /// The likely compiled share of the compute (`true`) or graphics
++    /// pipelines after the cached ones: the guess, moved by the other
++    /// kind's recent ones (compute pipelines all loaded from their blobs
++    /// say the graphics ones' blobs are likely there too), then by this
++    /// kind's.
++    pub fn share(&self, compute: bool) -> f64 {
++        let k = usize::from(!compute);
++        let [other_made, other_all] = self.recent[1 - k];
++        let guess = (self.prior_share[k] * SHARE_PRIOR_ITEMS + other_made)
++            / (SHARE_PRIOR_ITEMS + other_all);
++        let [made, all] = self.recent[k];
++        (guess * SHARE_PRIOR_ITEMS + made) / (SHARE_PRIOR_ITEMS + all)
++    }
++
++    fn cost(&self, compute: bool, cached: bool) -> f64 {
++        match (compute, cached) {
++            (true, true) => self.costs.load_compute,
++            (true, false) => self.costs.compile_compute,
++            (false, true) => self.costs.pass_graphics,
++            (false, false) => self.costs.compile_graphics,
++        }
++    }
++
++    fn expected(&self, compute: bool) -> f64 {
++        let s = self.share(compute);
++        s * self.cost(compute, false) + (1.0 - s) * self.cost(compute, true)
++    }
++
++    /// The seconds `compute` and `graphics` pipelines are likely to take
++    /// (the shaders' phase counts them in).
++    pub fn pipelines_seconds(&self, compute: usize, graphics: usize) -> f64 {
++        compute as f64 * self.expected(true) + graphics as f64 * self.expected(false)
++    }
++
++    /// The phase at `now` was at `s`: the seconds left in all, or `None`
++    /// while it is too early to say.
++    pub fn tick(&mut self, now: f64, s: Sample) -> Option<f64> {
++        if let Some((then, prev)) = self.last {
++            self.learn(now - then, &prev, &s);
++        }
++        self.last = Some((now, s));
++        let total = self.work.total();
++        let taken = s.taken.min(total);
++        if !self.measured && now - self.began < WARM_UP && taken < total {
++            return None;
++        }
++        let left = match &self.work {
++            Work::Shaders(n) => n.saturating_sub(taken) as f64 * self.costs.translate,
++            Work::Pipelines(runs) => {
++                let mut left = 0.0;
++                let mut from = 0;
++                for &(end, compute) in runs {
++                    let start = from.max(taken);
++                    from = end;
++                    if start >= end {
++                        continue;
++                    }
++                    let cached = self.cached_until.clamp(start, end) - start;
++                    left += cached as f64 * self.cost(compute, true)
++                        + (end - start - cached) as f64 * self.expected(compute);
++                }
++                left
++            }
++        };
++        Some((left + self.later).max(0.0))
++    }
++
++    /// Gives `dt` seconds to what finished between `a` and `b`.
++    fn learn(&mut self, dt: f64, a: &Sample, b: &Sample) {
++        if !(dt.is_finite() && dt > 0.0) {
++            return;
++        }
++        let compute = self.work.compute_at(a.taken);
++        let compiled = b.compiled.saturating_sub(a.compiled) as f64;
++        let loaded = b.loaded.saturating_sub(a.loaded) as f64;
++        let passed = b.passed.saturating_sub(a.passed) as f64;
++        let events: Vec<(usize, f64)> = match self.work {
++            Work::Shaders(_) => vec![(TRANSLATE, b.taken.saturating_sub(a.taken) as f64)],
++            Work::Pipelines(_) => vec![
++                (
++                    if compute {
++                        COMPILE_COMPUTE
++                    } else {
++                        COMPILE_GRAPHICS
++                    },
++                    compiled,
++                ),
++                (LOAD_COMPUTE, loaded),
++                (PASS_GRAPHICS, passed),
++            ],
++        };
++        let expected: f64 = events.iter().map(|&(i, n)| self.costs.get(i) * n).sum();
++        let dt = dt + std::mem::take(&mut self.carry);
++        if expected <= 0.0 {
++            // Every worker busy, none done: given to the next that finish.
++            self.carry = dt;
++            return;
++        }
++        let ratio = dt / expected;
++        for &(i, n) in &events {
++            if n <= 0.0 {
++                continue;
++            }
++            let part = dt * self.costs.get(i) * n / expected;
++            // An average while little is seen, then a moving one.
++            let alpha = (1.0 - (-part / TAU).exp()).max(part / (self.seen[i] + part));
++            self.seen[i] += part;
++            let c = self.costs.get(i) * ratio.powf(alpha);
++            self.costs.set(i, c.clamp(1e-7, 60.0));
++        }
++        // The compiled share of the recent ones, past those likely cached.
++        if matches!(self.work, Work::Pipelines(_)) && a.taken >= self.cached_until {
++            let d = (-dt / SHARE_TAU).exp();
++            let k = usize::from(!compute);
++            let cached = if compute { loaded } else { passed };
++            self.recent[k] = [
++                self.recent[k][0] * d + compiled,
++                self.recent[k][1] * d + compiled + cached,
++            ];
++        }
++    }
++
++    /// What to keep for the next precompile, `jobs` workers, `per` made per
++    /// listed graphics pipeline, and how far this one got if cut short.
++    pub fn learned(
++        &self,
++        jobs: usize,
++        per: f64,
++        reached: Option<(usize, usize, String)>,
++    ) -> Learned {
++        Learned {
++            costs: self.costs,
++            jobs,
++            graphics_per_listed: per,
++            reached,
++        }
++    }
++}
++
++/// Seconds left for the console: `h:mm:ss`, or `?:??:??` while unknown.
++pub(super) fn clock(left: Option<f64>) -> String {
++    match left {
++        Some(l) => {
++            let l = l.max(0.0).round() as u64;
++            format!("{}:{:02}:{:02}", l / 3600, l / 60 % 60, l % 60)
++        }
++        None => "?:??:??".to_owned(),
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn run(
++        eta: &mut Eta,
++        from: f64,
++        secs: f64,
++        per_tick: Sample,
++        start: Sample,
++    ) -> (Sample, Option<f64>) {
++        let mut s = start;
++        let mut t = from;
++        let mut said = None;
++        while t < from + secs - 1e-9 {
++            t += 0.5;
++            s.taken += per_tick.taken;
++            s.compiled += per_tick.compiled;
++            s.loaded += per_tick.loaded;
++            s.passed += per_tick.passed;
++            said = eta.tick(t, s);
++        }
++        (s, said)
++    }
++
++    #[test]
++    fn the_times_file_reads_back() {
++        let l = Learned {
++            costs: Costs {
++                translate: 0.01,
++                compile_compute: 0.2,
++                load_compute: 0.003,
++                compile_graphics: 0.009,
++                pass_graphics: 0.00002,
++            },
++            jobs: 16,
++            graphics_per_listed: 1.12,
++            reached: Some((40_000, 93_741, "k1-folder".to_owned())),
++        };
++        let back = Learned::parse(&l.format()).unwrap();
++        assert_eq!(back.jobs, 16);
++        assert_eq!(back.reached, l.reached);
++        assert!(
++            (back.costs.compile_compute - 0.2).abs() < 1e-6
++                && (back.graphics_per_listed - 1.12).abs() < 1e-3
++        );
++        // Half the workers: each item's wall time doubles.
++        assert!((back.costs_for(8).compile_graphics - 0.018).abs() < 1e-6);
++        // Nothing usable, or junk: none.
++        assert_eq!(Learned::parse(""), None);
++        assert_eq!(
++            Learned::parse("jobs 16\ntranslate -1\ncompile_compute nan\n"),
++            None
++        );
++        // The cut-short point: same key and about the same list only.
++        assert_eq!(back.cached_until(93_900, "k1-folder"), 40_000);
++        assert_eq!(back.cached_until(93_741, "k2-folder"), 0);
++        assert_eq!(back.cached_until(120_000, "k1-folder"), 0);
++    }
++
++    #[test]
++    fn runs_of_kinds() {
++        assert_eq!(
++            Work::pipelines([true, true, false, true, false, false]),
++            Work::Pipelines(vec![(2, true), (3, false), (4, true), (6, false)])
++        );
++        assert_eq!(Work::pipelines([]), Work::Pipelines(vec![]));
++    }
++
++    /// The tester's all-cached run (2026-12-09): 7,500 compute pipelines
++    /// loaded in ~27 s, then 87,000 graphics ones passed over in ~2.5 s.
++    /// The old rate said ~300 s left at 25 s; this says under a minute.
++    #[test]
++    fn cached_graphics_after_slow_loads_are_near_free() {
++        let mut eta = Eta::new(None, 16, false);
++        let work = Work::pipelines((0..94_500).map(|i| i < 7_500));
++        eta.phase(0.0, work, 0.0, 0);
++        let (s, said) = run(
++            &mut eta,
++            0.0,
++            25.0,
++            Sample {
++                taken: 138,
++                loaded: 138,
++                ..Sample::default()
++            },
++            Sample::default(),
++        );
++        assert!(s.taken < 7_500);
++        let left = said.expect("said after the warm-up");
++        assert!(left < 30.0, "{left}");
++    }
++
++    /// A fresh compile, a little slower than the owner's PC: the estimate
++    /// at 10 % is within 25 % of what is left, and never rises by more
++    /// than 5 % in a tick.
++    #[test]
++    fn a_fresh_compile_is_close_and_steady() {
++        // 2,000 compute (0.12 s each), then 80,000 graphics (0.01 s each).
++        let compute = 2_000usize;
++        let graphics = 80_000usize;
++        let mut eta = Eta::new(None, 32, true);
++        eta.phase(
++            0.0,
++            Work::pipelines((0..compute + graphics).map(|i| i < compute)),
++            0.0,
++            0,
++        );
++        // Compute: 0.5 s / 0.12 s ≈ 4 a tick (alternating 4 and 5).
++        let mut s = Sample::default();
++        let mut t = 0.0;
++        let mut last: Option<f64> = None;
++        let mut worst_rise = 0.0f64;
++        // As run: 9 compute a second, then 100 graphics.
++        let truth = compute as f64 / 9.0 + graphics as f64 / 100.0;
++        while s.taken < compute + graphics {
++            t += 0.5;
++            let n = if s.taken < compute {
++                4 + (t * 2.0) as usize % 2
++            } else {
++                50
++            };
++            s.taken += n;
++            s.compiled += n as u64;
++            if let Some(l) = eta.tick(t, s) {
++                if let Some(p) = last {
++                    worst_rise = worst_rise.max((l - p) / p.max(60.0));
++                }
++                last = Some(l);
++                if (t - truth * 0.1).abs() < 0.26 {
++                    let actual = truth - t;
++                    assert!(
++                        (l - actual).abs() < actual * 0.25,
++                        "at {t}: said {l}, about {actual} left"
++                    );
++                }
++            }
++        }
++        assert!(
++            worst_rise < 0.05,
++            "rose by {worst_rise} of itself in a tick"
++        );
++    }
++
++    /// A precompile cut short at 40 %: the next one knows those are cached
++    /// and does not say "a minute" while it passes over them.
++    #[test]
++    fn a_resumed_precompile_counts_what_is_left_to_compile() {
++        let learned = Learned {
++            costs: Costs::MEASURED,
++            jobs: 32,
++            graphics_per_listed: 1.1,
++            reached: Some((40_000, 100_000, "k".into())),
++        };
++        let mut eta = Eta::new(Some(&learned), 32, true);
++        let total = 100_000;
++        eta.phase(
++            0.0,
++            Work::pipelines((0..total).map(|_| false)),
++            0.0,
++            learned.cached_until(total, "k"),
++        );
++        let (_, said) = run(
++            &mut eta,
++            0.0,
++            2.0,
++            Sample {
++                taken: 5_000,
++                passed: 5_000,
++                ..Sample::default()
++            },
++            Sample::default(),
++        );
++        let left = said.unwrap();
++        let actual = 60_000.0 * Costs::MEASURED.compile_graphics;
++        assert!((left - actual).abs() < actual * 0.2, "{left} vs {actual}");
++    }
++
++    /// With this PC's costs a time is said at once; without, not before the warm-up.
++    #[test]
++    fn said_at_once_only_with_measured_costs() {
++        let learned = Learned {
++            costs: Costs::MEASURED,
++            jobs: 32,
++            graphics_per_listed: 1.1,
++            reached: None,
++        };
++        let mut with = Eta::new(Some(&learned), 32, true);
++        with.phase(0.0, Work::Shaders(26_000), 0.0, 0);
++        assert!(
++            with.tick(
++                0.5,
++                Sample {
++                    taken: 100,
++                    ..Sample::default()
++                }
++            )
++            .is_some()
++        );
++        let mut without = Eta::new(None, 32, true);
++        without.phase(0.0, Work::Shaders(26_000), 0.0, 0);
++        assert!(
++            without
++                .tick(
++                    0.5,
++                    Sample {
++                        taken: 100,
++                        ..Sample::default()
++                    }
++                )
++                .is_none()
++        );
++        assert!(
++            without
++                .tick(
++                    WARM_UP + 0.5,
++                    Sample {
++                        taken: 900,
++                        ..Sample::default()
++                    }
++                )
++                .is_some()
++        );
++    }
++
++    /// The shaders' phase says the pipelines to come too.
++    #[test]
++    fn the_shaders_phase_counts_the_pipelines_in() {
++        let mut eta = Eta::new(None, 32, true);
++        let later = eta.pipelines_seconds(2_000, 80_000);
++        assert!(later > 600.0, "{later}");
++        eta.phase(0.0, Work::Shaders(26_000), later, 0);
++        let (_, said) = run(
++            &mut eta,
++            0.0,
++            12.0,
++            Sample {
++                taken: 1_000,
++                ..Sample::default()
++            },
++            Sample::default(),
++        );
++        let left = said.unwrap();
++        assert!(left > later && left < later + 26_000.0 * 0.011, "{left}");
++    }
++
++    #[test]
++    fn never_negative_and_zero_only_at_the_end() {
++        let mut eta = Eta::new(None, 4, false);
++        eta.phase(0.0, Work::pipelines([false; 10]), 0.0, 0);
++        assert_eq!(
++            eta.tick(
++                20.0,
++                Sample {
++                    taken: 10,
++                    passed: 10,
++                    ..Sample::default()
++                }
++            ),
++            Some(0.0)
++        );
++        assert!(
++            eta.tick(
++                21.0,
++                Sample {
++                    taken: 30,
++                    passed: 30,
++                    ..Sample::default()
++                }
++            )
++            .unwrap()
++                >= 0.0
++        );
++        // A tick with nothing finished (every worker on a long compile): its time is kept for later.
++        let mut eta = Eta::new(None, 4, true);
++        eta.phase(0.0, Work::pipelines([true; 100]), 0.0, 0);
++        let a = eta.tick(
++            11.0,
++            Sample {
++                taken: 4,
++                ..Sample::default()
++            },
++        );
++        let b = eta.tick(
++            30.0,
++            Sample {
++                taken: 8,
++                ..Sample::default()
++            },
++        );
++        let c = eta.tick(
++            31.0,
++            Sample {
++                taken: 12,
++                compiled: 4,
++                ..Sample::default()
++            },
++        );
++        assert!(a.is_some() && b.is_some() && c.unwrap() > 0.0);
++        assert!(
++            eta.costs.compile_compute > Costs::MEASURED.compile_compute,
++            "{:?}",
++            eta.costs
++        );
++    }
++
++    #[test]
++    fn the_console_clock() {
++        assert_eq!(clock(Some(3725.4)), "1:02:05");
++        assert_eq!(clock(Some(-3.0)), "0:00:00");
++        assert_eq!(clock(None), "?:??:??");
++    }
++}

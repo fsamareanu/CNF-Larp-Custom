@@ -1,0 +1,174 @@
+//! Offline export. The schema never embeds a log line, path, HTML or raw event payload.
+//! Only fixed vocabulary or validated, short lowercase event names enter JSON keys.
+use super::{Coverage, Event, Frame, GROUPS, METRICS, ranked};
+use std::{
+    fs::File,
+    io::{self, BufWriter, Write},
+    path::Path,
+};
+
+const PROMPT: &str = include_str!("recorder_prompt.md");
+
+fn number(n: Option<u64>) -> String {
+    n.map_or_else(|| "null".into(), |v| v.to_string())
+}
+fn measured(c: &Coverage, key: &str, n: u64) -> String {
+    number(c.counts.contains_key(key).then_some(n))
+}
+// Escape analysis text even though it currently comes from the tool itself.
+fn string(s: &str) -> String {
+    let mut out = String::from("\"");
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\x00'..='\x1f' => out.push_str(&format!("\\u{:04x}", ch as u32)),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+fn frame(out: &mut impl Write, f: &Frame, c: &Coverage) -> io::Result<()> {
+    let (name, us) = ranked(f)[0];
+    write!(
+        out,
+        r#"{{"id":{},"start_us":{},"end_us":{},"interval_us":{},"thread":{},"before_present_us":{},"largest_span":{{"kind":{},"us":{us}}},"title_us":{{"#,
+        f.id,
+        f.lo,
+        f.hi,
+        f.us(),
+        f.tid,
+        number(f.before),
+        string(name)
+    )?;
+    for (i, (key, n)) in f.title.iter().enumerate() {
+        if i > 0 {
+            write!(out, ",")?
+        }
+        write!(out, "{}:{n}", string(key))?;
+    }
+    write!(
+        out,
+        r#"}},"wait_us":{},"drain_us":{},"dxgi_us":{},"lists":{},"draws":{},"dispatches":{},"wake_candidates":{},"wake_thread":{},"worker_overlaps":["#,
+        measured(c, "wait", f.part("wait")),
+        measured(c, "drain", f.part("drain")),
+        measured(c, "dxgi", f.part("DXGI")),
+        measured(c, "execute", f.lists),
+        measured(c, "commands", f.draws),
+        measured(c, "commands", f.dispatches),
+        number(f.wait.map(|_| f.candidates as u64)),
+        number(f.wake.map(|e| e.tid))
+    )?;
+    for (i, (us, tid, kind, calls)) in f.overlap.iter().enumerate() {
+        if i > 0 {
+            write!(out, ",")?
+        }
+        write!(
+            out,
+            r#"{{"thread":{tid},"kind":{},"overlap_us":{us},"calls":{calls}}}"#,
+            string(kind)
+        )?;
+    }
+    write!(out, r#"],"stage_ns":{{"#)?;
+    for (i, (key, n)) in f.stages.iter().enumerate() {
+        if i > 0 {
+            write!(out, ",")?
+        }
+        write!(out, "{}:{n}", string(key))?;
+    }
+    write!(
+        out,
+        r#"}},"mip_ready":{},"mip_allocations":["#,
+        measured(c, "ready", f.ready as u64)
+    )?;
+    for (i, (size, (count, us))) in f.sizes.iter().enumerate() {
+        if i > 0 {
+            write!(out, ",")?
+        }
+        write!(out, r#"{{"bytes":{size},"count":{count},"total_us":{us}}}"#)?;
+    }
+    write!(out, "]}}")
+}
+pub(super) fn write(
+    dir: &Path,
+    rows: &[Frame],
+    foot: Event,
+    c: &Coverage,
+    focus: Option<u64>,
+    times: &[u64],
+) -> io::Result<()> {
+    let mut out = BufWriter::new(File::create_new(dir.join("report.json"))?);
+    let lo = rows[0].lo;
+    let hi = rows.last().unwrap().hi;
+    let worst = rows.iter().max_by_key(|f| f.us()).unwrap();
+    let n = rows.len();
+    let pct = |p: usize| times[(n * p).div_ceil(1000) - 1];
+    let above = |us| n - times.partition_point(|&v| v <= us);
+    let groups = GROUPS
+        .split_whitespace()
+        .enumerate()
+        .filter_map(|(i, g)| (foot.c & (1 << i) != 0).then(|| string(g)))
+        .collect::<Vec<_>>()
+        .join(",");
+    writeln!(
+        out,
+        r#"{{"schema":"larp.recorder.v1","window":{{"start_us":{lo},"end_us":{hi},"focus_frame":{}}},"capture":{{"events":{},"dropped":{},"groups":[{}],"counts":{{"#,
+        number(focus),
+        foot.a,
+        foot.b,
+        groups
+    )?;
+    for (i, k) in METRICS.iter().enumerate() {
+        if i > 0 {
+            write!(out, ",")?
+        }
+        write!(out, "{}:{}", string(k), number(c.counts.get(k).copied()))?;
+    }
+    write!(out, r#"}},"unclassified":{{"#)?;
+    for (i, (k, v)) in c.extensions.iter().enumerate() {
+        if i > 0 {
+            write!(out, ",")?
+        }
+        write!(out, "{}:{v}", string(k))?;
+    }
+    writeln!(
+        out,
+        r#"}},"unclassified_overflow":{}}},"summary":{{"intervals":{n},"avg_fps":{:.6},"median_us":{},"p95_us":{},"p99_us":{},"p999_us":{},"worst_us":{},"worst_frame":{},"over_35_ms":{},"over_40_ms":{},"over_50_ms":{},"over_100_ms":{},"excess_over_35_us":{}}},"frames":["#,
+        c.overflow,
+        n as f64 * 1e6 / (hi - lo) as f64,
+        pct(500),
+        pct(950),
+        pct(990),
+        pct(999),
+        worst.us(),
+        worst.id,
+        above(35000),
+        above(40000),
+        above(50000),
+        above(100000),
+        times.iter().map(|t| t.saturating_sub(35000)).sum::<u64>()
+    )?;
+    for (i, f) in rows.iter().enumerate() {
+        if i > 0 {
+            writeln!(out, ",")?
+        }
+        frame(&mut out, f, c)?;
+    }
+    writeln!(out, "]}}")?;
+    out.flush()?;
+    let mut prompt = File::create_new(dir.join("analysis-prompt.md"))?;
+    prompt.write_all(PROMPT.as_bytes())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn strings_and_missing_values() {
+        assert_eq!(string("a\"\\\n"), "\"a\\\"\\\\\\u000a\"");
+        let mut c = Coverage::default();
+        assert_eq!(measured(&c, "wait", 0), "null");
+        c.note("wait", "wait");
+        assert_eq!(measured(&c, "wait", 0), "0");
+    }
+}

@@ -1,0 +1,332 @@
+diff --git a/crates/larp-hle/src/modules/dstorage.rs b/crates/larp-hle/src/modules/dstorage.rs
+index 7eeb0b7c2d1ea4de4359ee4badbf962e77245915..870d8593b38fb29239108b4f6e38c711e85baedb 100644
+--- a/crates/larp-hle/src/modules/dstorage.rs
++++ b/crates/larp-hle/src/modules/dstorage.rs
+@@ -528,6 +528,8 @@ struct BlockedWinner {
+     bypasses: usize,
+ }
+ 
++type Waiting = (u64, QueuedRequest, Stamp, Option<Destination>);
++
+ struct Lanes {
+     lanes: HashMap<u64, Lane>,
+     destinations: destinations::Destinations,
+@@ -541,6 +543,8 @@ struct Lanes {
+     starved: bool,
+     /// Blocked minimum-virtual-time winner and its bypass count for HoL fairness.
+     blocked: Option<BlockedWinner>,
++    /// The order reads of one class start in ([`order_oldest`]).
++    oldest: bool,
+     /// Weighted round robin: each class's virtual time (bytes × cost), and
+     /// the time of the last start; within a class, the lane clock of the
+     /// last start.
+@@ -560,7 +564,7 @@ struct Lane {
+     /// Submitted, by sequence number: reads not started (with when they
+     /// were submitted, and their destination: [`Command::Read`]), status
+     /// entries not written, reads running, and failures not yet reported.
+-    reads: VecDeque<(u64, QueuedRequest, Stamp, Option<Destination>)>,
++    reads: VecDeque<Waiting>,
+     statuses: VecDeque<(u64, Status)>,
+     /// Reads running, each with its destination range if it names an
+     /// address ([`Request::address_destination`]).
+@@ -649,6 +653,7 @@ fn scheduler() -> Option<&'static Scheduler> {
+                     staging: staging_override().unwrap_or(STAGING),
+                     starved: false,
+                     blocked: None,
++                    oldest: order_oldest(),
+                     clock: [0; PRIORITY_CLASSES],
+                     now: 0,
+                     lane_now: [0; PRIORITY_CLASSES],
+@@ -682,7 +687,13 @@ fn scheduler() -> Option<&'static Scheduler> {
+             })
+             .count();
+         scheduler.workers_started.store(started, Ordering::Release);
+-        tracing::debug!(workers = started, "dstorage: workers");
++        tracing::info!(
++            workers = started,
++            order = if order_oldest() { "oldest" } else { "fair" },
++            wake = if wake_one() { "one" } else { "all" },
++            priority = if normal_priority() { "normal" } else { "below normal" },
++            "dstorage: workers (LARP_DSTORAGE_ORDER, LARP_DSTORAGE_WAKE, LARP_DSTORAGE_PRIORITY)"
++        );
+         #[cfg(feature = "diagnostics")]
+         larp_gpu::on_report(stats::report);
+     });
+@@ -720,20 +731,128 @@ fn depth_now() -> (usize, usize) {
+         .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
+ }
+ 
++/// A two-valued switch, read where it is used: true for `default` (also
++/// unset, or neither value: one warning), false for `other`.
++fn switch_is(name: &str, default: &str, other: &str) -> bool {
++    match std::env::var(name).as_deref().map(str::trim) {
++        Ok(v) if v == other => false,
++        Ok(v) if v != default => {
++            tracing::warn!(
++                "dstorage: {name}={v} is neither {default} nor {other}; {default} is used"
++            );
++            true
++        }
++        _ => true,
++    }
++}
++
++/// `LARP_DSTORAGE_ORDER` (read once): in which order the workers start the
++/// reads of queues of one priority. `oldest` (the default): the oldest
++/// submitted batch first, and in each batch its costliest reads first
++/// ([`cost`]). `fair`: the queue that has started the fewest bytes first, as
++/// before.
++///
++/// Why (DropItLikeItsHot d0150b1d7, from ReVIctory f49e421 by zeex64): the
++/// title's queues are the slots of one batch ring, and it retires the ring in
++/// order (it asks the oldest batch whether it is done and stops at the first
++/// that is not), once or twice a frame. A batch done before an older one is
++/// not seen until that one is, and the next texture job list waits on the
++/// pages of a batch not seen done. Shared fairly between the batches in
++/// flight, the workers made every one of them finish late when they were all
++/// busy; oldest first finishes each in the ring's order, as soon as it can.
++/// The weighted round robin between priorities is kept.
++fn order_oldest() -> bool {
++    static OLDEST: OnceLock<bool> = OnceLock::new();
++    *OLDEST.get_or_init(|| switch_is("LARP_DSTORAGE_ORDER", "oldest", "fair"))
++}
++
++/// `LARP_DSTORAGE_WAKE` (read once): how many idle workers a submit wakes.
++/// `all` (the default): every worker, as before. `one`: one per read it adds,
++/// at most. Back to `all` by default after a run on `one` sat at the loading
++/// screen with no texture decoded for 4.5 minutes (N12-124-long20, 1 of 14
++/// runs): a lost wake is suspected until shown otherwise.
++fn wake_one() -> bool {
++    static ONE: OnceLock<bool> = OnceLock::new();
++    // Tests run the one-per-read wake: the riskier of the two.
++    *ONE.get_or_init(|| cfg!(test) || !switch_is("LARP_DSTORAGE_WAKE", "all", "one"))
++}
++
++/// Workers waiting in `work` for something to start (changed under the
++/// scheduler's lock; one woken counts until it has the lock again, so this
++/// never counts fewer than are waiting).
++static IDLE_WORKERS: AtomicUsize = AtomicUsize::new(0);
++
++/// Wakes workers for `reads` reads just added ([`wake_one`]); called with the
++/// scheduler's lock held. No wake is lost: a woken worker that finds its read
++/// taken waits again, and a busy one looks for the next read before it waits.
++fn wake(scheduler: &Scheduler, reads: usize) {
++    if !wake_one() {
++        scheduler.work.notify_all();
++        return;
++    }
++    for _ in 0..reads.min(IDLE_WORKERS.load(Ordering::Relaxed)) {
++        scheduler.work.notify_one();
++    }
++}
++
++/// What a read is thought to cost a worker, in nanoseconds, for the order of
++/// a batch's reads ([`order_oldest`]). larp measures no per-codec rate it
++/// could ask here (`LARP_DSTORAGE_STAGES` times the phases, for the log), so
++/// these are DropItLikeItsHot's, measured on one thread on the title's own
++/// streams: a read about 2 ns a byte (between the host's file cache and the
++/// disk) and the decode by bytes out (zlib 860 MB/s; BCPack BC1/BC4 244,
++/// BC3/BC5 224, BC6/BC7 about 140). The few multi-megabyte BC7 levels are
++/// what keep a batch running longest: started first, the batch's other reads
++/// run beside them instead of after. A hit in the decoded-result store
++/// ([`store`]) costs far less than this says; it only starts earlier.
++fn cost(request: &Request) -> u64 {
++    let options = request.options;
++    let read = if options & MEMORY_SOURCE != 0 {
++        0
++    } else {
++        2 * u64::from(request.source_size) + 50_000
++    };
++    // Picoseconds a byte out.
++    let per_byte = match ((options & BCPACK) >> 1, options & ZLIB != 0) {
++        (0, true) => 1_200,
++        (0, false) => 0,
++        (bc, zlib) => {
++            let bc = match bc {
++                1 | 4 => 4_100,
++                3 | 5 => 4_500,
++                _ => 7_400,
++            };
++            // The zlib stage inflates the packed stream, smaller than the blocks.
++            bc + if zlib { 800 } else { 0 }
++        }
++    };
++    read + u64::from(request.destination_size) * per_byte / 1000
++}
++
++/// The workers run below the title's threads (against stutter) unless `LARP_DSTORAGE_PRIORITY=normal`,
++/// an A/B (NoneNameDev/SomeRandomGame c7b0920: below normal, distant textures came in late).
++fn normal_priority() -> bool {
++    std::env::var("LARP_DSTORAGE_PRIORITY").is_ok_and(|v| v.trim().eq_ignore_ascii_case("normal"))
++}
++
+ /// A worker: runs the next read of the most deserving queue.
+ fn work(scheduler: &'static Scheduler) {
+     #[cfg(windows)]
+-    // SAFETY: pseudo-handle is valid for the current thread; keep decompression below title threads.
+-    unsafe {
+-        windows_sys::Win32::System::Threading::SetThreadPriority(
+-            windows_sys::Win32::System::Threading::GetCurrentThread(),
+-            windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+-        );
++    if !normal_priority() {
++        // SAFETY: pseudo-handle is valid for the current thread.
++        unsafe {
++            windows_sys::Win32::System::Threading::SetThreadPriority(
++                windows_sys::Win32::System::Threading::GetCurrentThread(),
++                windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
++            );
++        }
+     }
+     let mut lanes = scheduler.lock();
+     loop {
+         let Some(job) = lanes.start() else {
++            IDLE_WORKERS.fetch_add(1, Ordering::Relaxed);
+             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
++            IDLE_WORKERS.fetch_sub(1, Ordering::Relaxed);
+             continue;
+         };
+         drop(lanes);
+@@ -865,7 +984,8 @@ fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
+ 
+ impl Lanes {
+     /// Starts the next read of the class with the least virtual time, from
+-    /// its lane that has started the fewest bytes, if the staging buffer
++    /// its oldest submitted batch (or, with fair order, its lane that
++    /// started the fewest bytes), if the staging buffer
+     /// has room for it (or nothing else holds any). If the winning lane's
+     /// front request exceeds remaining staging, allows up to `MAX_HOL_BYPASS`
+     /// smaller front requests from other lanes to bypass, then pauses bypasses
+@@ -886,7 +1006,11 @@ impl Lanes {
+         let clock = self.clock;
+         let staged = self.staged;
+         let staging = self.staging;
+-        let key = |l: &Lane, seq: u64| (clock[l.class], l.class, l.clock, seq);
++        let oldest = self.oldest;
++        let key = |l: &Lane, seq: u64| {
++            let within = if oldest { seq } else { l.clock };
++            (clock[l.class], l.class, within, seq)
++        };
+         let fits = |bytes: u64| staged == 0 || staged.saturating_add(bytes) <= staging;
+ 
+         let (_, winner_id, winner_seq, winner_staging) = self
+@@ -976,9 +1100,9 @@ impl Lanes {
+ 
+     /// Moves a queue's enqueued commands to the workers (on the title's
+     /// Submit, or because the queue fills).
+-    fn submit(&mut self, id: u64) {
++    fn submit(&mut self, id: u64) -> usize {
+         let Some(class) = self.lanes.get(&id).map(|l| l.class) else {
+-            return;
++            return 0;
+         };
+         // A class that had nothing waiting starts from now, not from the
+         // credit it left behind.
+@@ -990,25 +1114,41 @@ impl Lanes {
+             self.clock[class] = self.clock[class].max(self.now);
+         }
+         let Some(lane) = self.lanes.get_mut(&id) else {
+-            return;
++            return 0;
+         };
+         if lane.reads.is_empty() {
+             lane.clock = lane.clock.max(self.lane_now[class]);
+         }
+         let now = Stamp::now();
++        let oldest = self.oldest;
++        let before = lane.reads.len();
++        // Where the reads of the batch being added start in `reads` (reads
++        // submitted before without their status are left where they are).
++        let mut batch = before;
++        let costliest_first = |reads: &mut VecDeque<Waiting>, from: usize| {
++            if oldest && reads.len() - from > 1 {
++                reads.make_contiguous()[from..]
++                    .sort_by_key(|(_, r, ..)| std::cmp::Reverse(cost(r)));
++            }
++        };
+         for command in lane.unsubmitted.drain(..) {
+             let seq = self.next_seq;
+             self.next_seq += 1;
+             match command {
+                 Command::Read(request, into) => lane.reads.push_back((seq, request, now, into)),
+                 Command::Status(mut status) => {
++                    costliest_first(&mut lane.reads, batch);
++                    batch = lane.reads.len();
+                     status.submitted = now;
+                     lane.statuses.push_back((seq, status));
+                 }
+             }
+         }
++        costliest_first(&mut lane.reads, batch);
++        let added = lane.reads.len() - before;
+         lane.flush();
+         stats::depth(self.lanes.values().map(|l| l.reads.len()).sum());
++        added
+     }
+ }
+ 
+@@ -1331,8 +1471,8 @@ fn queue(this: QueueRef, command: Command) {
+         // Full with commands the title has not submitted: nothing would
+         // ever make room. They go now.
+         if !lane.unsubmitted.is_empty() {
+-            lanes.submit(id);
+-            scheduler.work.notify_all();
++            let added = lanes.submit(id);
++            wake(scheduler, added);
+             continue;
+         }
+         lanes = scheduler
+@@ -1360,8 +1500,8 @@ extern "system" fn submit(this: QueueRef) {
+     let mut lanes = scheduler.lock();
+     let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len());
+     tracing::trace!(commands = pending, "dstorage: submit");
+-    lanes.submit(id);
+-    scheduler.work.notify_all();
++    let added = lanes.submit(id);
++    wake(scheduler, added);
+ }
+ 
+ /// Ends the queue whatever its reference count: what was not started never
+@@ -2114,6 +2254,7 @@ mod queue_tests {
+             blocked: None,
+             clock: [0; PRIORITY_CLASSES],
+             now: 0,
++            oldest: false,
+             lane_now: [0; PRIORITY_CLASSES],
+         }
+     }
+@@ -2133,6 +2274,26 @@ mod queue_tests {
+         }
+     }
+ 
++    #[test]
++    fn oldest_dispatches_costly_reads_first_without_crossing_submits() {
++        for oldest in [true, false] {
++            let mut lanes = test_lanes(32 << 20);
++            lanes.oldest = oldest;
++            lanes.lanes.insert(1, Lane::new(0, 8));
++            lanes.lanes.insert(2, Lane::new(0, 8));
++            for (id, sizes) in [(1, &[1u32, 3][..]), (2, &[4][..]), (1, &[8][..])] {
++                let lane = lanes.lanes.get_mut(&id).unwrap();
++                for &size in sizes {
++                    let request = test_req(size, ZLIB | MEMORY_SOURCE);
++                    lane.unsubmitted.push(Command::Read(QueuedRequest::new(request), None));
++                }
++                assert_eq!(lanes.submit(id), sizes.len());
++            }
++            let starts: Vec<_> = (0..4).map(|_| lanes.start().unwrap().request.source_size).collect();
++            assert_eq!(starts, if oldest { vec![3, 1, 4, 8] } else { vec![1, 4, 3, 8] });
++        }
++    }
++
+     #[test]
+     fn submit_keeps_command_capacity_and_global_read_order_across_batches() {
+         let mut lanes = test_lanes(32 << 20);
+@@ -3416,6 +3577,7 @@ mod failure_tests {
+             blocked: None,
+             clock: [0; PRIORITY_CLASSES],
+             now: 0,
++            oldest: false,
+             lane_now: [0; PRIORITY_CLASSES],
+         };
+         lanes.lanes.insert(1, Lane::new(0, 8));

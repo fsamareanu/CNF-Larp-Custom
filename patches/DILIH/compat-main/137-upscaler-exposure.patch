@@ -1,0 +1,394 @@
+diff --git a/crates/larp-game/src/settings.rs b/crates/larp-game/src/settings.rs
+index 2a9e723cba4129f4451778c5f39f93f851036f9a..c898117bf73754b70e15053b56aa584964861e94 100644
+--- a/crates/larp-game/src/settings.rs
++++ b/crates/larp-game/src/settings.rs
+@@ -41,6 +41,8 @@ pub enum Target {
+     /// The upscaled picture's sharpening (`larp_gpu::sharpen`): 0 off
+     /// to 1.
+     Sharpening,
++    /// Automatic exposure for DLSS and AMD FSR.
++    UpscalerAutoExposure,
+     /// The monitor the window opens on (`larp_gpu::monitor`): 0 the primary
+     /// one, else its number in Windows' order.
+     Monitor,
+@@ -123,6 +125,7 @@ impl Target {
+             Target::FrameCap => Some("off"),
+             Target::FramePacing => Some("off"),
+             Target::Sharpening => Some("off"),
++            Target::UpscalerAutoExposure => Some("off"),
+             Target::Exposure => Some("0.0 EV"),
+             Target::HdrOutput => Some("off"),
+             Target::HdrPaperWhite => Some("150 nits"),
+@@ -159,6 +162,7 @@ impl Target {
+             | Target::FrameCap
+             | Target::FramePacing
+             | Target::Sharpening
++            | Target::UpscalerAutoExposure
+             | Target::HudPlacement
+             | Target::HudScale
+             | Target::Exposure
+@@ -545,6 +549,16 @@ pub const SETTINGS: &[Setting] = &[
+         when: When::Now,
+         env: Some("LARP_SHARPENING"),
+     },
++    Setting {
++        key: "upscaler_auto_exposure",
++        page: Page::Picture,
++        label: "Upscaler auto exposure",
++        about: "Let DLSS or FSR measure brightness when requested. Off uses the game’s exposure and avoids brightness fluctuations at night.",
++        target: Target::UpscalerAutoExposure,
++        choices: SWITCH,
++        when: When::Start("read once, at the upscaler's first frame"),
++        env: Some("LARP_UPSCALER_AUTO_EXPOSURE"),
++    },
+     Setting {
+         key: "hud_placement",
+         page: Page::Picture,
+@@ -1035,6 +1049,15 @@ mod picture_effect_tests {
+ mod weather_fix_tests {
+     use super::{SETTINGS, Target, When};
+ 
++    #[test]
++    fn upscaler_auto_exposure_is_off_by_default_until_enabled_at_start() {
++        let s = SETTINGS.iter().find(|s| s.key == "upscaler_auto_exposure").unwrap();
++        assert_eq!((s.target, s.env), (Target::UpscalerAutoExposure, Some("LARP_UPSCALER_AUTO_EXPOSURE")));
++        assert_eq!(s.target.layer_default(), Some("off"));
++        assert!(matches!(s.when, When::Start(_)));
++        assert!(!s.target.in_block());
++    }
++
+     #[test]
+     fn the_weather_fix_is_a_switch_of_the_menu_the_file_and_its_variable_read_at_start() {
+         let s = SETTINGS.iter().find(|s| s.key == "weather_fix").expect("weather_fix is no option");
+diff --git a/crates/larp-gpu/src/dlss.rs b/crates/larp-gpu/src/dlss.rs
+index 1562b7ae8d5846df52b39cfe4d8875cbf3ebb716..9ad570b17fdd09a2c349701a013d66a6991402af 100644
+--- a/crates/larp-gpu/src/dlss.rs
++++ b/crates/larp-gpu/src/dlss.rs
+@@ -488,6 +488,29 @@ const FFX_MV_JITTERED: u32 = 1 << 2;
+ const FFX_DEPTH_INVERTED: u32 = 1 << 3;
+ const FFX_AUTO_EXPOSURE: u32 = 1 << 5;
+ 
++/// The settings file's `upscaler_auto_exposure` (`larp_hle::settings`), given at
++/// its load, before the first dispatch; the variable wins. Off by default (1.3).
++static ASKED_AUTO_EXPOSURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++/// The settings file's `upscaler_auto_exposure`: on or off (off unless the file says `on`).
++pub fn ask_auto_exposure(on: bool) {
++    ASKED_AUTO_EXPOSURE.store(on, std::sync::atomic::Ordering::Relaxed);
++}
++
++/// Read once before making the first DLSS feature or AMD FSR context.
++/// Automatic exposure can cause fluctuations at night and defaults to off.
++pub(crate) fn upscaler_auto_exposure() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        let (on, by) = match std::env::var("LARP_UPSCALER_AUTO_EXPOSURE") {
++            Ok(v) => (matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"), "LARP_UPSCALER_AUTO_EXPOSURE"),
++            Err(_) => (ASKED_AUTO_EXPOSURE.load(std::sync::atomic::Ordering::Relaxed), "settings upscaler_auto_exposure"),
++        };
++        tracing::info!(on, by, "upscaler auto exposure: off by default; the title's exposure is used");
++        on
++    })
++}
++
+ // NGX constants (`nvsdk_ngx_defs.h`).
+ const NGX_VERSION_API: u32 = 0x15;
+ const NGX_ENGINE_CUSTOM: i32 = 0;
+@@ -1260,8 +1283,7 @@ struct Feature {
+     /// Render and output size it was made for.
+     render: [u32; 2],
+     output: [u32; 2],
+-    /// Made to find the exposure itself (the context's flag, or a dispatch
+-    /// without an exposure texture).
++    /// Automatic exposure was enabled when the feature was made.
+     auto_exposure: bool,
+ }
+ 
+@@ -1919,8 +1941,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
+         let mut made_here = false;
+         let (feature, old) = {
+             let mut slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
+-            // With no exposure texture the feature finds the exposure.
+-            let auto_exposure = ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none();
++            let auto_exposure = upscaler_auto_exposure() && (ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none());
+             let fits = slot.as_ref().is_some_and(|f| {
+                 f.output == upscale
+                     && render[0] <= f.render[0]
+diff --git a/crates/larp-gpu/src/fsr.rs b/crates/larp-gpu/src/fsr.rs
+index 3af90b83210b6c83b2c6502826b683e5ce4c9ee8..7f9281d098eb49c04cc6a40938429099b815752b 100644
+--- a/crates/larp-gpu/src/fsr.rs
++++ b/crates/larp-gpu/src/fsr.rs
+@@ -130,9 +130,17 @@ fn parse_without_auto_exposure(value: Option<&str>) -> bool {
+     })
+ }
+ 
++fn auto_exposure_disabled(value: Option<&str>, shared: bool) -> bool {
++    if parse_without_auto_exposure(value) {
++        return true;
++    }
++    let explicit = value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
++    !explicit && !shared
++}
++
+ fn without_auto_exposure() -> bool {
+     *WITHOUT_AUTO_EXPOSURE.get_or_init(|| {
+-        parse_without_auto_exposure(std::env::var("LARP_FSR_AUTO_EXPOSURE").ok().as_deref())
++        auto_exposure_disabled(std::env::var("LARP_FSR_AUTO_EXPOSURE").ok().as_deref(), crate::dlss::upscaler_auto_exposure())
+     })
+ }
+ 
+@@ -603,6 +611,15 @@ mod tests {
+         assert!(parse_without_auto_exposure(Some("no")));
+     }
+ 
++    #[test]
++    fn fsr_exposure_follows_shared_setting_except_for_explicit_overrides() {
++        assert!(super::auto_exposure_disabled(None, false));
++        assert!(!super::auto_exposure_disabled(None, true));
++        assert!(super::auto_exposure_disabled(Some(" off "), true));
++        assert!(!super::auto_exposure_disabled(Some(" YES "), false));
++        assert!(super::auto_exposure_disabled(Some("other"), false));
++    }
++
+     #[test]
+     fn pre_exposure_override_accepts_only_positive_finite_floats() {
+         assert_eq!(parse_pre_exposure(None), None);
+diff --git a/crates/larp-hle/src/settings.rs b/crates/larp-hle/src/settings.rs
+index 2f1c2409b68c1c27b544bbb70fc1515d2c851904..082f716adaca9d59675dc3f73c4f606a75ad8ed1 100644
+--- a/crates/larp-hle/src/settings.rs
++++ b/crates/larp-hle/src/settings.rs
+@@ -270,6 +270,17 @@ fn output_size_value(s: &Setting, text: &str) -> Option<f64> {
+         .map(|c| c.value)
+ }
+ 
++#[cfg(test)]
++#[test]
++fn upscaler_auto_exposure_reads_off_and_on_from_the_file() {
++    let s = SETTINGS.iter().find(|s| s.key == "upscaler_auto_exposure").unwrap();
++    assert_eq!(parse(s, "off"), Some(Some(0)));
++    assert_eq!(parse(s, "ON"), Some(Some(1)));
++    assert_eq!(parse(s, "1"), Some(Some(1)));
++    assert_eq!(parse(s, "default"), Some(None));
++    assert_eq!(parse(s, "maybe"), None);
++}
++
+ /// The choice of `s` whose text is `value` (any case) or whose number it
+ /// is; `Some(None)` for `default`, `None` if it is neither.
+ fn parse(s: &Setting, value: &str) -> Option<Pick> {
+@@ -417,6 +428,7 @@ fn env_with(
+         | Target::Vignette
+         | Target::FilmGrain
+         | Target::LensFlares
++        | Target::UpscalerAutoExposure
+         | Target::WeatherFix
+         | Target::AntiLag2 => switch_value(&text),
+         // Nits, any number of the variable's range (`larp_gpu::hdr`).
+@@ -501,6 +513,7 @@ fn env_values(s: &Setting) -> String {
+         | Target::Vignette
+         | Target::FilmGrain
+         | Target::LensFlares
++        | Target::UpscalerAutoExposure
+         | Target::WeatherFix
+         | Target::AntiLag2 => "on, off, 1, 0, true, false, yes, no".to_owned(),
+         Target::HdrPaperWhite => format!("{}, or a number of nits from 80 to 500", names()),
+@@ -551,6 +564,7 @@ fn ours(target: Target, value: Option<f64>) {
+             _ => larp_gpu::framecap::Pacing::Off,
+         }),
+         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
++        Target::UpscalerAutoExposure => larp_gpu::dlss::ask_auto_exposure(value == Some(1.0)),
+         Target::Exposure => larp_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
+         Target::HdrOutput => larp_gpu::hdr::ask_hdr(value.map(|v| v >= 0.5)),
+         Target::HdrPaperWhite => larp_gpu::hdr::ask_paper_white(value.map(|v| v as f32)),
+@@ -625,6 +639,7 @@ fn ours_status(target: Target) -> String {
+         | Target::FrameCap
+         | Target::FramePacing => String::new(),
+         Target::Sharpening => larp_gpu::sharpen::status(),
++        Target::UpscalerAutoExposure => String::new(),
+         Target::Exposure => larp_gpu::planes::exposure_status(),
+         Target::HudPlacement | Target::HudScale => String::new(),
+         Target::FrameGenerator => larp_gpu::dlssfg::status(),
+@@ -1276,6 +1291,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
+             | Target::Monitor
+             | Target::FrameCap
+             | Target::FramePacing
++            | Target::UpscalerAutoExposure
+             | Target::Sharpening
+             | Target::HudPlacement
+             | Target::HudScale
+@@ -1337,6 +1353,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
+             | Target::Monitor
+             | Target::FrameCap
+             | Target::FramePacing
++            | Target::UpscalerAutoExposure
+             | Target::Sharpening
+             | Target::HudPlacement
+             | Target::HudScale
+diff --git a/crates/larp-hle/src/settings/look.rs b/crates/larp-hle/src/settings/look.rs
+index 29cde23f0ea86e246b6e33810dfc50c5455b3fbb..5de3a3a13b983991e4323fedd380fe4aed289224 100644
+--- a/crates/larp-hle/src/settings/look.rs
++++ b/crates/larp-hle/src/settings/look.rs
+@@ -120,7 +120,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
+     (
+         "look.tab.upscaling",
+         &[
+-            ("look.section.upscaler", &["upscaler", "scaling_mode", "upscaler_mode", "upscaler_sharpening"]),
++            ("look.section.upscaler", &["upscaler", "scaling_mode", "upscaler_mode", "upscaler_sharpening", "upscaler_auto_exposure"]),
+             ("look.section.detail", &["taa", "texture_detail", "+graphics_preset"]),
+         ],
+     ),
+diff --git a/locales/de.json b/locales/de.json
+index 7dd4e9f168b9435af2ccbcb9065e601ca450b690..84c569be817926713265fad63c93fc353c3a3287 100644
+--- a/locales/de.json
++++ b/locales/de.json
+@@ -660,6 +660,8 @@
+         "setting.tree_tessellation_enabled.label": "Baum-Tessellation",
+         "setting.upscaler.about": "Bild-Upscaling: NVIDIA DLSS, AMD FSR (FSR 4 auf unterstützten AMD-Karten, sonst FSR 3.1) oder DittoSR (Ordner dittosr neben larp.exe oder LARP_DITTOSR_PATH) anstelle des titeleigenen Upscalers, der mit zwei Dritteln der Ausgabeauflösung rendert (aus).",
+         "setting.upscaler.label": "Upscaler",
++        "setting.upscaler_auto_exposure.about": "DLSS oder FSR misst bei Bedarf die Helligkeit. Ist die Option deaktiviert, wird die Belichtung des Spiels verwendet, um Helligkeitsschwankungen bei Nacht zu vermeiden.",
++        "setting.upscaler_auto_exposure.label": "Automatische Belichtung beim Upscaling",
+         "setting.upscaler_mode.about": "Rendergröße bei DLSS/FSR relativ zur Ausgabe: Qualität 0,667, Ausgewogen 0,58, Leistung 0,5, Ultra-Leistung 0,333.",
+         "setting.upscaler_mode.label": "Upscaler-Modus",
+         "setting.upscaler_sharpening.about": "Schärfung des hochskalierten Bildes: FSR-eigenes RCAS, NVIDIA Image Scaling bei DLSS, keine beim Titel-Upscaler.",
+diff --git a/locales/en.json b/locales/en.json
+index 17585dafe6ba0bf85bdddafd9a8b7188f0a16beb..9cae7de203813cc8341ec7c601943b0981b8aac4 100644
+--- a/locales/en.json
++++ b/locales/en.json
+@@ -657,6 +657,8 @@
+         "setting.tree_tessellation_enabled.label": "Tree tessellation",
+         "setting.upscaler.about": "What upscales the picture: NVIDIA DLSS, AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1) or DittoSR (its folder dittosr beside larp.exe, or LARP_DITTOSR_PATH), in place of the title's own (off), which renders at two thirds of the output size unless the render scale is set.",
+         "setting.upscaler.label": "Upscaler",
++        "setting.upscaler_auto_exposure.about": "Let DLSS or FSR measure brightness when requested. Off uses the game’s exposure and avoids brightness fluctuations at night.",
++        "setting.upscaler_auto_exposure.label": "Upscaler auto exposure",
+         "setting.upscaler_mode.about": "Render size while DLSS, FSR or DittoSR upscales, each side as a part of the output's: native 1 (anti-aliasing alone), ultra quality 0.77, quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, to the nearest multiple of 16 pixels.",
+         "setting.upscaler_mode.label": "Upscaler mode",
+         "setting.upscaler_sharpening.about": "Sharpening of the upscaled picture: FSR's own under FSR, NVIDIA Image Scaling's under DLSS, none with the title's own upscaler. DittoSR sharpens by its own dittosr.ini (sharpness). The title's own sharpening never runs with an upscaler.",
+diff --git a/locales/es.json b/locales/es.json
+index 6912ed495a032abe026363ad17e8828c5d97dc7a..d2345d5b779bb162b04f33710dd0deed4b9bf99f 100644
+--- a/locales/es.json
++++ b/locales/es.json
+@@ -658,6 +658,8 @@
+         "setting.tree_tessellation_enabled.label": "Teselado de árboles",
+         "setting.upscaler.about": "Elige entre NVIDIA DLSS, AMD FSR (FSR 4 en tarjetas AMD compatibles y FSR 3.1 en las demás) o DittoSR. Para usar DittoSR, coloca la carpeta dittosr junto a larp.exe o indica su ruta en LARP_DITTOSR_PATH. Si lo desactivas, el juego renderiza a dos tercios de la resolución de salida.",
+         "setting.upscaler.label": "Escalador",
++        "setting.upscaler_auto_exposure.about": "Permite que DLSS o FSR mida el brillo cuando se solicite. Al desactivar esta opción, se utiliza la exposición del juego para evitar fluctuaciones de brillo por la noche.",
++        "setting.upscaler_auto_exposure.label": "Exposición automática del reescalador",
+         "setting.upscaler_mode.about": "Con DLSS, FSR o DittoSR, cada dimensión se calcula como un porcentaje de la de salida y se redondea al múltiplo de 16 píxeles más cercano. Nativo 100 % (solo antialiasing), ultra calidad 77 %, calidad 66,7 %, equilibrado 58 %, rendimiento 50 % y rendimiento ultra 33,3 %.",
+         "setting.upscaler_mode.label": "Modo del escalador",
+         "setting.upscaler_sharpening.about": "FSR usa su propio ajuste de nitidez y DLSS usa NVIDIA Image Scaling. En DittoSR, ajusta sharpness en dittosr.ini. El escalador del juego no aplica nitidez. Con un escalador externo, el ajuste de nitidez del juego queda desactivado.",
+diff --git a/locales/fr.json b/locales/fr.json
+index c945244b64d4586efa5e8038a07ffa3420d5a619..3508651c774e4ea41705e269b62d042495df1c8f 100644
+--- a/locales/fr.json
++++ b/locales/fr.json
+@@ -660,6 +660,8 @@
+         "setting.tree_tessellation_enabled.label": "Tessellation arbres",
+         "setting.upscaler.about": "Mise à l'échelle : NVIDIA DLSS ou AMD FSR (FSR 4 si disponible, sinon FSR 3.1) au lieu de celui du jeu.",
+         "setting.upscaler.label": "Upscaler",
++        "setting.upscaler_auto_exposure.about": "Autorise DLSS ou FSR à mesurer la luminosité sur demande. Si cette option est désactivée, le jeu utilise sa propre exposition pour éviter les variations de luminosité la nuit.",
++        "setting.upscaler_auto_exposure.label": "Exposition automatique de la mise à l’échelle",
+         "setting.upscaler_mode.about": "Échelle de rendu avec DLSS/FSR : qualité 0,667, équilibré 0,58, performance 0,5, ultra perf. 0,333.",
+         "setting.upscaler_mode.label": "Mode upscaler",
+         "setting.upscaler_sharpening.about": "Netteté de l'image mise à l'échelle : RCAS pour FSR, NVIDIA Image Scaling pour DLSS, aucune pour l'upscaler du jeu.",
+diff --git a/locales/it.json b/locales/it.json
+index 996acf9023f51fe8e057f93a8cf69718ef818bda..41c49cf295bde0c1264c305d9887981226dd6cf8 100644
+--- a/locales/it.json
++++ b/locales/it.json
+@@ -657,6 +657,8 @@
+         "setting.tree_tessellation_enabled.label": "Tassellazione alberi",
+         "setting.upscaler.about": "Cosa fa l'upscaling dell'immagine: NVIDIA DLSS, AMD FSR (FSR 4 sulle schede AMD che lo hanno, altrimenti FSR 3.1) o DittoSR (la sua cartella dittosr accanto a larp.exe, oppure LARP_DITTOSR_PATH), al posto di quello del gioco, che renderizza a due terzi della dimensione di uscita (disattivato).",
+         "setting.upscaler.label": "Upscaler",
++        "setting.upscaler_auto_exposure.about": "Consente a DLSS o FSR di misurare la luminosità su richiesta. Se disattivata, viene usata l’esposizione del gioco per evitare variazioni di luminosità di notte.",
++        "setting.upscaler_auto_exposure.label": "Esposizione automatica dell’upscaler",
+         "setting.upscaler_mode.about": "Dimensione di rendering mentre DLSS, FSR o DittoSR fanno l'upscaling, ogni lato come frazione di quello dell'uscita: nativo 1 (solo anti-aliasing), ultra qualità 0,77, qualità 0,667, bilanciato 0,58, prestazioni 0,5, ultra prestazioni 0,333, al multiplo di 16 pixel più vicino.",
+         "setting.upscaler_mode.label": "Modalità upscaler",
+         "setting.upscaler_sharpening.about": "Nitidezza dell'immagine upscalata: quella di FSR con FSR, NVIDIA Image Scaling con DLSS, nessuna con l'upscaler del gioco. DittoSR rende nitido con il proprio dittosr.ini (sharpness). La nitidezza del gioco non viene mai eseguita con un upscaler.",
+diff --git a/locales/pending/fa.json b/locales/pending/fa.json
+index a908ce655052f9683cdd1ac44d5ebd34794f56e8..42ed2d284fbec71a4374c7fb146dc17c392b4ebc 100644
+--- a/locales/pending/fa.json
++++ b/locales/pending/fa.json
+@@ -501,6 +501,8 @@
+     "setting.tree_tessellation_enabled.label": "چندضلعی‌سازی درختان",
+     "setting.upscaler.about": "ابزار افزایش وضوح تصویر به‌جای ابزار خود بازی: NVIDIA DLSS، ‏AMD FSR (در کارت‌های پشتیبانی‌شده FSR 4 و در غیر این صورت FSR 3.1) یا DittoSR (پوشهٔ dittosr کنار larp.exe یا مسیر LARP_DITTOSR_PATH). در حالت خاموش، ابزار خود بازی با اندازهٔ رندر دوسوم خروجی استفاده می‌شود.",
+     "setting.upscaler.label": "ابزار افزایش وضوح",
++    "setting.upscaler_auto_exposure.about": "به DLSS یا FSR اجازه می‌دهد در صورت درخواست روشنایی را اندازه بگیرد. با خاموش کردن این گزینه، از نوردهی بازی استفاده می‌شود تا روشنایی در شب نوسان نکند.",
++    "setting.upscaler_auto_exposure.label": "نوردهی خودکار ابزار افزایش وضوح",
+     "setting.upscaler_mode.about": "اندازهٔ رندر هنگام افزایش وضوح با DLSS، FSR یا DittoSR، با هر بُعد به‌صورت نسبتی از خروجی: بومی 1 (فقط هموارسازی لبه)، کیفیت فوق‌العاده 0.77، کیفیت 0.667، متعادل 0.58، عملکرد 0.5 و عملکرد فوق‌العاده 0.333؛ گرد شده به نزدیک‌ترین مضرب ۱۶ پیکسل.",
+     "setting.upscaler_mode.label": "حالت افزایش وضوح",
+     "setting.upscaler_sharpening.about": "واضح‌سازی تصویر افزایش‌وضوح‌یافته: در FSR از روش خود FSR و در DLSS از NVIDIA Image Scaling استفاده می‌شود؛ ابزار خود بازی واضح‌سازی ندارد. DittoSR با مقدار sharpness در dittosr.ini خودش واضح‌سازی می‌کند. واضح‌سازی خود بازی همراه ابزار افزایش وضوح اجرا نمی‌شود.",
+diff --git a/locales/pl.json b/locales/pl.json
+index 72693c1cb32df3d7c8a241aca24d3d155f113cd0..66b3d2c5f3ba72674d7615b7c6336aebe80b697c 100644
+--- a/locales/pl.json
++++ b/locales/pl.json
+@@ -656,6 +656,8 @@
+         "setting.tree_tessellation_enabled.label": "Teselacja drzew",
+         "setting.upscaler.about": "Co skaluje obraz: NVIDIA DLSS, AMD FSR (FSR 4 na kartach AMD, które go obsługują, w przeciwnym razie FSR 3.1) lub DittoSR (jego folder dittosr obok larp.exe albo LARP_DITTOSR_PATH), zamiast własnego skalera gry, który renderuje w dwóch trzecich rozmiaru wyjściowego (wył.).",
+         "setting.upscaler.label": "Skaler obrazu",
++        "setting.upscaler_auto_exposure.about": "Pozwala DLSS lub FSR mierzyć jasność na żądanie. Po wyłączeniu tej opcji używana jest ekspozycja gry, co zapobiega wahaniom jasności w nocy.",
++        "setting.upscaler_auto_exposure.label": "Automatyczna ekspozycja przy skalowaniu",
+         "setting.upscaler_mode.about": "Rozmiar renderowania, gdy skaluje DLSS, FSR lub DittoSR, każdy bok jako część boku wyjścia: natywna 1 (samo wygładzanie krawędzi), ultra jakość 0,77, jakość 0,667, zrównoważony 0,58, wydajność 0,5, ultra wydajność 0,333, zaokrąglone do najbliższej wielokrotności 16 pikseli.",
+         "setting.upscaler_mode.label": "Tryb skalera",
+         "setting.upscaler_sharpening.about": "Wyostrzanie przeskalowanego obrazu: własne wyostrzanie FSR przy FSR, NVIDIA Image Scaling przy DLSS, brak przy własnym skalerze gry. DittoSR wyostrza według własnego pliku dittosr.ini (sharpness). Własne wyostrzanie gry nigdy nie działa razem ze skalerem.",
+diff --git a/locales/pt-BR.json b/locales/pt-BR.json
+index 33cf4b7536710c38513a8e327698e2183043034a..11826f6828011a627332233f46d99f66d96c7e05 100644
+--- a/locales/pt-BR.json
++++ b/locales/pt-BR.json
+@@ -656,6 +656,8 @@
+         "setting.tree_tessellation_enabled.label": "Tesselação de árvores",
+         "setting.upscaler.about": "O que faz o upscaling da imagem: NVIDIA DLSS, AMD FSR (FSR 4 nas placas AMD que o têm, senão FSR 3.1) ou DittoSR (pasta dittosr ao lado do larp.exe, ou LARP_DITTOSR_PATH), no lugar do upscaler do próprio jogo, que renderiza a dois terços do tamanho de saída (desativado).",
+         "setting.upscaler.label": "Upscaler",
++        "setting.upscaler_auto_exposure.about": "Permite que o DLSS ou o FSR meça o brilho quando solicitado. Desative para usar a exposição do jogo e evitar oscilações de brilho à noite.",
++        "setting.upscaler_auto_exposure.label": "Exposição automática do dimensionador",
+         "setting.upscaler_mode.about": "Tamanho de renderização enquanto DLSS, FSR ou DittoSR fazem o upscaling, cada lado como fração do da saída: nativo 1 (só anti-aliasing); ultra qualidade 0,77; qualidade 0,667; balanceado 0,58; desempenho 0,5; ultra desempenho 0,333. Arredondado ao múltiplo de 16 pixels mais próximo.",
+         "setting.upscaler_mode.label": "Modo do upscaler",
+         "setting.upscaler_sharpening.about": "Nitidez da imagem após o upscaling: a própria do FSR (RCAS) no FSR, a do NVIDIA Image Scaling no DLSS e nenhuma com o upscaler do jogo. O DittoSR aplica nitidez pelo próprio dittosr.ini (sharpness). A nitidez do próprio jogo nunca é aplicada junto com um upscaler.",
+diff --git a/locales/ru.json b/locales/ru.json
+index 5e3fc26d518ca2d783644bfd74323aa1c6f581c1..6c8bff684c9aedf0b3317d691226f6a203e2c6c3 100644
+--- a/locales/ru.json
++++ b/locales/ru.json
+@@ -654,6 +654,8 @@
+     "setting.tree_tessellation_enabled.label": "Тесселяция деревьев",
+     "setting.upscaler.about": "Выбирает DLSS, FSR или DittoSR вместо масштабирования игры. При выключении игра рендерит в двух третях выходного разрешения. DittoSR ищется в папке dittosr рядом с larp.exe или по пути LARP_DITTOSR_PATH.",
+     "setting.upscaler.label": "Апскейлер",
++    "setting.upscaler_auto_exposure.about": "Разрешает DLSS или FSR измерять яркость по запросу. Если отключить эту настройку, используется экспозиция игры, что помогает избежать перепадов яркости ночью.",
++    "setting.upscaler_auto_exposure.label": "Автоэкспозиция при масштабировании",
+     "setting.upscaler_mode.about": "Доля выходного разрешения: исходное — 100%, ультракачество — 77%, качество — 67%, баланс — 58%, производительность — 50%, ультрапроизводительность — 33%.",
+     "setting.upscaler_mode.label": "Режим апскейлера",
+     "setting.upscaler_sharpening.about": "Резкость после масштабирования: RCAS для FSR и NVIDIA Image Scaling для DLSS. Со штатным масштабированием эта настройка не действует. Для DittoSR резкость задаётся в dittosr.ini.",
+diff --git a/locales/tr.json b/locales/tr.json
+index 7d4f08415ad738c71cd7543ce6164eddc5a4856c..70a4f9ad5d3017e048d60d6d87de8f1bfada6ca7 100644
+--- a/locales/tr.json
++++ b/locales/tr.json
+@@ -657,6 +657,8 @@
+         "setting.tree_tessellation_enabled.label": "Ağaç mozaiklemesi",
+         "setting.upscaler.about": "Görüntüyü ölçekleyen yöntem: NVIDIA DLSS, AMD FSR (destekleyen AMD kartlarda FSR 4, yoksa FSR 3.1) veya DittoSR (larp.exe yanındaki dittosr klasörü veya LARP_DITTOSR_PATH); çıktı boyutunun üçte ikisinde işleyen oyunun kendi ölçekleyicisi (kapalı) yerine kullanılır.",
+         "setting.upscaler.label": "Ölçekleyici",
++        "setting.upscaler_auto_exposure.about": "İstendiğinde DLSS veya FSR parlaklığı ölçer. Bu seçenek kapalıyken oyunun pozlaması kullanılır ve geceleri parlaklık dalgalanmaları önlenir.",
++        "setting.upscaler_auto_exposure.label": "Ölçekleyici otomatik pozlaması",
+         "setting.upscaler_mode.about": "DLSS, FSR veya DittoSR ölçeklerken her kenarın çıktı boyutuna oranı olarak işleme boyutu: yerel 1 (yalnızca kenar yumuşatma), ultra kalite 0,77, kalite 0,667, dengeli 0,58, performans 0,5, ultra performans 0,333; en yakın 16 piksel katına yuvarlanır.",
+         "setting.upscaler_mode.label": "Ölçekleyici modu",
+         "setting.upscaler_sharpening.about": "Ölçeklenen görüntünün keskinleştirilmesi: FSR altında FSR'ın kendi keskinleştirmesi, DLSS altında NVIDIA Image Scaling, oyunun kendi ölçekleyicisinde kapalı. DittoSR kendi dittosr.ini dosyasıyla (sharpness) keskinleştirir. Oyunun kendi keskinleştirmesi bir ölçekleyiciyle asla çalışmaz.",
+diff --git a/locales/zh-CN.json b/locales/zh-CN.json
+index 4c027ae4bfc82796956749da00a1b29b9c5c5c60..f8c2a6a9648f6a4cb35268f1bc86b0ed1847cb03 100644
+--- a/locales/zh-CN.json
++++ b/locales/zh-CN.json
+@@ -660,6 +660,8 @@
+         "setting.tree_tessellation_enabled.label": "树木曲面细分",
+         "setting.upscaler.about": "画面超分辨率技术：NVIDIA DLSS、AMD FSR（支持 FSR 4 的 AMD 显卡用 FSR 4，否则 FSR 3.1）或 DittoSR（其文件夹 dittosr 位于 larp.exe 旁，或由 LARP_DITTOSR_PATH 指定），替代游戏自带超分（关闭；未另设渲染比例时，游戏自带超分以输出尺寸的三分之二渲染）。",
+         "setting.upscaler.label": "超分辨率",
++        "setting.upscaler_auto_exposure.about": "允许 DLSS 或 FSR 按需测量亮度。关闭后使用游戏自身的曝光设置，避免夜间亮度波动。",
++        "setting.upscaler_auto_exposure.label": "超分辨率自动曝光",
+         "setting.upscaler_mode.about": "开启 DLSS、FSR 或 DittoSR 超分时的渲染尺寸（宽和高各为输出尺寸的一部分）：原生 1（仅抗锯齿）、超高质量 0.77、质量 0.667、平衡 0.58、性能 0.5、超级性能 0.333，取最接近的 16 像素倍数。",
+         "setting.upscaler_mode.label": "超分模式",
+         "setting.upscaler_sharpening.about": "超分画面的锐化：FSR 使用自带锐化（RCAS），DLSS 使用 NVIDIA Image Scaling，游戏自带超分下不启用。DittoSR 由其自身的 dittosr.ini（sharpness）控制。开启任何超分时，游戏自带的锐化都不会运行。",
+diff --git a/locales/zh-TW.json b/locales/zh-TW.json
+index 91f437b1f88b42fda34c76427514ef3e12ed1116..c0774002c16d8e81bb58c276653b8fe25897ba33 100644
+--- a/locales/zh-TW.json
++++ b/locales/zh-TW.json
+@@ -659,6 +659,8 @@
+         "setting.tree_tessellation_enabled.label": "樹木曲面細分",
+         "setting.upscaler.about": "畫面超解析度技術：NVIDIA DLSS、AMD FSR（支援 FSR 4 的 AMD 顯示卡用 FSR 4，否則 FSR 3.1）或 DittoSR（其資料夾 dittosr 位於 larp.exe 旁，或由 LARP_DITTOSR_PATH 指定），取代遊戲內建超分（關閉；未另設算圖比例時，遊戲內建超分以輸出尺寸的三分之二算圖）。",
+         "setting.upscaler.label": "超解析度",
++        "setting.upscaler_auto_exposure.about": "允許 DLSS 或 FSR 視需要測量亮度。關閉後會使用遊戲本身的曝光設定，避免夜間亮度變化。",
++        "setting.upscaler_auto_exposure.label": "超解析度自動曝光",
+         "setting.upscaler_mode.about": "開啟 DLSS、FSR 或 DittoSR 超分時的算圖尺寸（寬和高各為輸出尺寸的一部分）：原生 1（僅反鋸齒）、超高畫質 0.77、品質 0.667、平衡 0.58、效能 0.5、超級效能 0.333，取最接近的 16 像素倍數。",
+         "setting.upscaler_mode.label": "超分模式",
+         "setting.upscaler_sharpening.about": "超分畫面的銳化：FSR 使用內建銳化（RCAS），DLSS 使用 NVIDIA Image Scaling，遊戲內建超分下不啟用。DittoSR 由其自身的 dittosr.ini（sharpness）控制。開啟任何超分時，遊戲內建的銳化都不會執行。",

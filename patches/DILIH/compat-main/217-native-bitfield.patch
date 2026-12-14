@@ -1,0 +1,109 @@
+diff --git a/crates/larp-shader/src/emit/lower.rs b/crates/larp-shader/src/emit/lower.rs
+index 883d92a792fed1198ed1e14e681af45f65b9c833..90386855b8714fbb3752f5163cbe5c67a35135a3 100644
+--- a/crates/larp-shader/src/emit/lower.rs
++++ b/crates/larp-shader/src/emit/lower.rs
+@@ -9859,11 +9859,31 @@ impl<'a> Lower<'a> {
+         self.s.m.bin(c, Bin::Add, h, sign)
+     }
+ 
++    /// [`Lower::bfe`] with DXIL's bit field extract: `[iu]bfe` takes width and offset
++    /// mod 32, gives 0 for width 0 and `src >> offset` (arithmetic for `Ibfe`) where the
++    /// field runs to or past bit 31, which is the hardware's rule. Only widths from 32 on
++    /// differ (here every bit from the offset): the select takes the shift there.
++    fn bfe_native(&mut self, a: V, off: V, width: V, signed: bool) -> V {
++        let c = self.cur;
++        let (k31, k32) = (self.s.m.i32(31), self.s.m.i32(32));
++        let off = self.s.m.bin(c, Bin::And, off, k31);
++        let i32t = self.s.t.i32;
++        let op = if signed { 51 } else { 52 };
++        let field = self.s.op(c, "tertiary.i32", Attr::ReadNone, i32t, op, &[width, off, a]);
++        let shifted = self.s.m.bin(c, if signed { Bin::AShr } else { Bin::LShr }, a, off);
++        let full = self.s.m.cmp(c, pred::IUGE, width, k32);
++        self.s.m.select(c, full, shifted, field)
++    }
++
+     /// `(a >> off[4:0]) & ((1 << width) - 1)`, sign-extended from the field's
+     /// top bit when `signed`; widths from 32 on take every bit. A signed
+     /// field that runs past bit 31 extends from bit 31, as the hardware
+     /// does: the shift is arithmetic then.
+     fn bfe(&mut self, a: V, off: V, width: V, signed: bool) -> V {
++        static NATIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++        if *NATIVE.get_or_init(|| std::env::var_os("LARP_BFE_NATIVE").is_some_and(|v| v == "1")) {
++            return self.bfe_native(a, off, width, signed);
++        }
+         let c = self.cur;
+         let (k31, k32, zero, one, ones) = (
+             self.s.m.i32(31),
+@@ -22528,6 +22548,60 @@ pub(in crate::emit) mod int_image_load_tests {
+         assert!(cs.user_rows.iter().all(|&(_, z)| z.is_none()), "{:?}", cs.user_rows);
+     }
+ 
++    /// The hardware's bit field extract, as `Lower::bfe` writes it.
++    fn hardware(a: u32, off: u32, width: u32, signed: bool) -> u32 {
++        let off = off & 31;
++        let shifted = if signed { ((a as i32) >> off) as u32 } else { a >> off };
++        if width >= 32 {
++            return shifted;
++        }
++        let r = shifted & ((1u32 << width) - 1);
++        if !signed || width == 0 {
++            return r;
++        }
++        (((r << (32 - width)) as i32) >> (32 - width)) as u32
++    }
++
++    /// DXIL `[iu]bfe` (the D3D11 rule) with `Lower::bfe_native`'s select for widths
++    /// from 32 on.
++    fn native(a: u32, off: u32, width: u32, signed: bool) -> u32 {
++        let off = off & 31;
++        let shifted = if signed { ((a as i32) >> off) as u32 } else { a >> off };
++        if width >= 32 {
++            return shifted;
++        }
++        let w = width & 31;
++        if w == 0 {
++            0
++        } else if w + off < 32 {
++            let left = 32 - w - off;
++            if signed {
++                (((a << left) as i32) >> (32 - w)) as u32
++            } else {
++                (a << left) >> (32 - w)
++            }
++        } else {
++            shifted
++        }
++    }
++
++    #[test]
++    fn native_bit_fields_match_the_hardware() {
++        for a in [0u32, 1, 0x8000_0000, 0xFFFF_FFFF, 0x1234_5678, 0xDEAD_BEEF, 0x7FFF_FFFF] {
++            for off in [0u32, 1, 7, 15, 16, 31, 32, 33, 63] {
++                for width in [0u32, 1, 5, 16, 17, 31, 32, 33, 64, 127] {
++                    for signed in [false, true] {
++                        assert_eq!(
++                            native(a, off, width, signed),
++                            hardware(a, off, width, signed),
++                            "{a:#x} off {off} width {width} signed {signed}"
++                        );
++                    }
++                }
++            }
++        }
++    }
++
+     #[test]
+     fn only_zero_disables_the_nvidia_user_data_fix() {
+         assert!(!super::nv_user_zero_enabled(Some(" 0 ")));
+diff --git a/crates/larp-shader/src/lib.rs b/crates/larp-shader/src/lib.rs
+index 6127b98b516676cb437758317a39d11dde0bd90a..9a8a5f9424a3a17d0231dbaa8883e19386ace83d 100644
+--- a/crates/larp-shader/src/lib.rs
++++ b/crates/larp-shader/src/lib.rs
+@@ -175,6 +175,7 @@ pub fn rect_source() -> &'static str {
+ /// The switches the translation of a shader reads (`LARP_...`): part of
+ /// what a kept translation was made with.
+ pub const SWITCHES: &[&str] = &[
++    "LARP_BFE_NATIVE",
+     "LARP_BVH_FENCES",
+     "LARP_COHERENT_VIEWS",
+     "LARP_CVT_SATURATE",

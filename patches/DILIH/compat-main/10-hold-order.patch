@@ -1,0 +1,162 @@
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+index ac0b0e26c8d607d1c6b46273d243d3a21adf2358..1d1abbad7ed4de27d947418c66a1af2d0304889e 100644
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -44,6 +44,8 @@ use crate::affinity;
+ use super::Shader;
+ use super::host::{GraphicsState, HostPipeline};
+ 
++mod holdorder;
++
+ /// Sentinel for [`Pending::dropped_frame`] when no budgeted wait has missed yet.
+ const NO_DROPPED_FRAME: u64 = u64::MAX;
+ 
+@@ -3009,17 +3011,24 @@ impl Queue {
+     /// The next pipeline for worker `worker` to make, marked as being made
+     /// by it ([`Pending::maker`]) under the queue's lock.
+     fn pop(&mut self, worker: usize) -> Option<Arc<Pending>> {
++        self.pop_ordered(worker, HOLD.load(Ordering::Relaxed) && holdorder::on())
++    }
++
++    fn pop_ordered(&mut self, worker: usize, largest: bool) -> Option<Arc<Pending>> {
+         self.done(worker);
+         // A requested entry can have been claimed by a title thread ([`claim`]).
+         let requested = std::iter::from_fn(|| self.requested.pop_front())
+             .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
+         // A queued entry can have been asked for since, and claimed.
+-        let p = requested
+-            .or_else(|| {
+-                std::iter::from_fn(|| self.compute_queued.pop_front())
+-                    .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
+-            })
+-            .or_else(|| self.pop_graphics())?;
++        let p = requested.or_else(|| {
++            if largest {
++                return holdorder::take_largest(&mut self.compute_queued)
++                    .or_else(|| holdorder::take_largest(&mut self.queued));
++            }
++            std::iter::from_fn(|| self.compute_queued.pop_front())
++                .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
++                .or_else(|| self.pop_graphics())
++        })?;
+         for key in p.stage_keys() {
+             if self.started.insert(key) {
+                 self.compiling.push((worker, key));
+diff --git a/crates/larp-gpu/src/pipeline/make/holdorder.rs b/crates/larp-gpu/src/pipeline/make/holdorder.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..915fec24f56518bf4aa8cb663bd44049e7c077af
+--- /dev/null
++++ b/crates/larp-gpu/src/pipeline/make/holdorder.rs
+@@ -0,0 +1,100 @@
++//! `LARP_HOLD_LARGEST_FIRST=1` (off unless set): while the title is held at its
++//! menu, the workers take the queued pipelines compute first and of each kind
++//! the largest programs first, whatever order they were queued in.
++//!
++//! The host already takes requested work before compute, then graphics.
++//! DILIH 1.4.1 adds a size ordering inside each queued lane during the
++//! hold. Only opt in for comparisons on a cold cache. Scanning the queue
++//! costs time under the queue lock and bypasses graphics shader grouping.
++//! After the hold, normal host ordering resumes.
++
++use std::collections::VecDeque;
++use std::sync::atomic::Ordering;
++use std::sync::{Arc, OnceLock};
++
++use super::{Pending, QUEUED};
++
++/// Whether the switch is on (read once; said once when it is).
++pub(super) fn on() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = larp_core::switch::on("LARP_HOLD_LARGEST_FIRST");
++        if on {
++            tracing::info!(
++                "pipelines: at the menu the queued ones are made compute first, the largest first (LARP_HOLD_LARGEST_FIRST)"
++            );
++        }
++        on
++    })
++}
++
++/// What orders a pipeline: compute before graphics, then the size of its programs.
++fn rank(p: &Pending) -> (bool, usize) {
++    (p.computes(), p.shaders.iter().map(|s| s.container.len()).sum())
++}
++
++/// Takes the first-ranked pipeline still queued from `q` ([`rank`]; the
++/// earliest of equals), dropping the entries that are queued no more (asked
++/// for, claimed or made since).
++pub(super) fn take_largest(q: &mut VecDeque<Arc<Pending>>) -> Option<Arc<Pending>> {
++    q.retain(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED);
++    let mut best: Option<(usize, (bool, usize))> = None;
++    for (i, p) in q.iter().enumerate() {
++        let r = rank(p);
++        if best.is_none_or(|(_, b)| r > b) {
++            best = Some((i, r));
++        }
++    }
++    q.remove(best?.0)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn pending(stage: &'static str, bytes: &[u8]) -> Arc<Pending> {
++        let p = Arc::new(Pending::new(vec![crate::pipeline::shader(stage, bytes)], None));
++        p.queue_state.store(QUEUED, Ordering::Relaxed);
++        p
++    }
++
++    #[test]
++    fn the_hold_keeps_requests_first_and_returns_to_fifo_after_release() {
++        use super::super::{MAKING, Queue, REQUESTED, worker_id};
++
++        let mut queue = Queue::new();
++        let a = pending("compute", b"first");
++        let b = pending("compute", b"equal");
++        let c = pending("compute", b"the largest compute");
++        let d = pending("compute", b"bigger than first");
++        let pixel = pending("pixel", b"requested");
++        for p in [&a, &b, &c, &d, &pixel] {
++            p.queue_state.store(super::super::NOT_QUEUED, Ordering::Relaxed);
++            assert_eq!(queue.push(p, QUEUED), Some(true));
++        }
++        assert_eq!(queue.push(&pixel, REQUESTED), Some(false));
++        for (largest, expected) in [(true, pixel), (true, c), (false, a), (false, b), (false, d)] {
++            let got = queue.pop_ordered(0, largest).unwrap();
++            assert!(Arc::ptr_eq(&got, &expected));
++            assert_eq!(got.queue_state.load(Ordering::Relaxed), MAKING);
++            assert_eq!(got.maker.load(Ordering::Acquire), worker_id(0));
++        }
++        assert!(queue.pop_ordered(0, true).is_none());
++    }
++
++    #[test]
++    fn compute_first_then_the_largest() {
++        let small_compute = pending("compute", b"holdorder test: compute, small");
++        let large_compute = pending("compute", b"holdorder test: compute, the largest program of them");
++        let large_pixel = pending("pixel", b"holdorder test: pixel, larger than any compute program here at all");
++        let gone = pending("compute", b"holdorder test: compute, the largest program of them all, made already");
++        gone.queue_state.store(super::super::MAKING, Ordering::Relaxed);
++        let mut q: VecDeque<_> =
++            [&large_pixel, &small_compute, &gone, &large_compute].into_iter().cloned().collect();
++        let order: Vec<_> = std::iter::from_fn(|| take_largest(&mut q)).collect();
++        assert_eq!(order.len(), 3, "the entry no longer queued is dropped");
++        assert!(Arc::ptr_eq(&order[0], &large_compute));
++        assert!(Arc::ptr_eq(&order[1], &small_compute));
++        assert!(Arc::ptr_eq(&order[2], &large_pixel));
++    }
++}
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
+index 5e8626ee5eec04b3aa39a49ebee17ec746740852..b8bd96a0373014f039ad45796cba727722d3e1ff 100644
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
+@@ -726,6 +726,7 @@ pub(crate) const PIPELINE_SOURCES: &[(&str, &str)] = &[
+     ("pipeline/host.rs", include_str!("host.rs")),
+     ("pipeline/known.rs", include_str!("known.rs")),
+     ("pipeline/make.rs", include_str!("make.rs")),
++    ("pipeline/make/holdorder.rs", include_str!("make/holdorder.rs")),
+     ("pipeline/manifest.rs", include_str!("manifest.rs")),
+     ("pipeline/samplers.rs", include_str!("samplers.rs")),
+     ("pipeline/samplers/list.rs", include_str!("samplers/list.rs")),

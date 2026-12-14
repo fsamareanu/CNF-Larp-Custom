@@ -1,0 +1,498 @@
+diff --git a/apps/larp/src/run.rs b/apps/larp/src/run.rs
+index 60cef76a9804146ab61ba2aef19001fd16cfb2c3..77a7e2ad1e4601ef72c837c8f22b1236d9bafb9b 100644
+--- a/apps/larp/src/run.rs
++++ b/apps/larp/src/run.rs
+@@ -323,6 +323,9 @@ pub fn run(
+     // SAFETY: the mapped title image; no title thread runs yet.
+     unsafe { larp_hle::mapmouse::install(image.base()) };
+     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
++    // `LARP_CHUNKS` (on unless `0`): pipelines made ahead by where the player stands.
++    let at = larp_game::hooks::hooks(&hash).and_then(|h| h.player_position);
++    larp_gpu::pipeline::install_chunks(image.base(), at.map(|a| (a.ped, a.position_at, a.vehicle, a.camera)));
+     #[cfg(feature = "diagnostics")]
+     crate::hooks::mip_counts(&hash, image.base());
+     #[cfg(feature = "diagnostics")]
+diff --git a/crates/larp-gpu/src/pipeline.rs b/crates/larp-gpu/src/pipeline.rs
+index 6b797a8ef859081d76ed66c26b76435d4ddb9105..c9d29a9dfcb43fba981369f5ad4e6b303b064fb7 100644
+--- a/crates/larp-gpu/src/pipeline.rs
++++ b/crates/larp-gpu/src/pipeline.rs
+@@ -1055,6 +1055,11 @@ pub fn configure_atlas_title(matches: bool) {
+     chunks::set_title(matches);
+ }
+ 
++/// Start planning around the player only when the matched title provides offsets.
++pub fn install_chunks(base: usize, at: Option<(usize, usize, usize, usize)>) {
++    chunks::install(base, at);
++}
++
+ /// Has the blobs' writer append to the lists of the title's creations
+ /// (`blobs::save_soon`); called by the host's sweep.
+ pub(crate) fn save_lists_soon() {
+diff --git a/crates/larp-gpu/src/pipeline/chunks.rs b/crates/larp-gpu/src/pipeline/chunks.rs
+index 5e8bbf1554354bfb4a0884de01bef44bcfa9ee18..f5393e5410e722fbdddcf18b3e3234aeb931e40c 100644
+--- a/crates/larp-gpu/src/pipeline/chunks.rs
++++ b/crates/larp-gpu/src/pipeline/chunks.rs
+@@ -1199,5 +1199,381 @@ fn timeline_row(frame: u64, frames: u64, secs_w: f64, prev: &mut HashMap<usize,
+     append(TIMELINE_FILE, &[row]);
+ }
+ 
++// A failed or short read never yields a partial position. Only read bytes,
++// since the title can change or free the object while this thread samples.
++fn read<const N: usize>(at: usize) -> Option<[u8; N]> {
++    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
++    use windows_sys::Win32::System::Threading::GetCurrentProcess;
++    if at < 0x10000 {
++        return None;
++    }
++    let mut out = [0; N];
++    let mut n = 0usize;
++    // SAFETY: the destination holds N bytes of plain data. Windows checks the source.
++    let ok = unsafe { ReadProcessMemory(GetCurrentProcess(), at as *const _, out.as_mut_ptr().cast(), N, &mut n) };
++    (ok != 0 && n == N).then_some(out)
++}
++
++fn pointer(at: usize) -> Option<usize> {
++    read(at).map(usize::from_le_bytes)
++}
++
++struct Addresses {
++    ped: usize,
++    position_at: usize,
++    vehicle: usize,
++    camera: usize,
++}
++
++/// Raw words for finding the position field (`chunk-probe.csv` beside the
++/// pipeline blobs, 4 rows a second): the ped's first 0x200 bytes, its
++/// physics instance's, the camera global's (in place and through it as a
++/// pointer), the vehicle global's (through it), each 0x100 bytes; u32 hex.
++fn probe(a: &Addresses, out: &mut Option<std::fs::File>, t0: Instant) {
++    let Some(f) = out.as_mut() else { return };
++    let words = |at: Option<usize>, n: usize| -> String {
++        let mut s = String::new();
++        for i in 0..n {
++            let w: Option<u32> = at.and_then(|at| at.checked_add(i * 4).and_then(read).map(u32::from_le_bytes));
++            match w {
++                Some(w) => s.push_str(&format!(",{w:08x}")),
++                None => s.push(','),
++            }
++        }
++        s
++    };
++    let ped: Option<usize> = pointer(a.ped);
++    let phys: Option<usize> = ped.and_then(|p| p.checked_add(0x38).and_then(pointer));
++    let cam_ptr: Option<usize> = pointer(a.camera);
++    let veh: Option<usize> = pointer(a.vehicle);
++    let t = t0.elapsed().as_secs_f64();
++    let line = format!(
++        "{t:.2},ped{}\n{t:.2},phys{}\n{t:.2},cam{}\n{t:.2},camptr{}\n{t:.2},veh{}\n",
++        words(ped, 128),
++        words(phys, 64),
++        words(Some(a.camera), 64),
++        words(cam_ptr, 64),
++        words(veh, 64)
++    );
++    let _ = f.write_all(line.as_bytes());
++}
++
++/// The player's position and whether they are in a vehicle.
++fn position(a: &Addresses) -> Option<([f32; 3], bool)> {
++    let ped = pointer(a.ped)?;
++    let packed = read::<16>(ped.checked_add(a.position_at)?)?;
++    let p = unpack(std::array::from_fn(|i| {
++        let j = i * 4;
++        u32::from_le_bytes([packed[j], packed[j + 1], packed[j + 2], packed[j + 3]])
++    }))?;
++    Some((p, pointer(a.vehicle).unwrap_or(0) != 0))
++}
++
++/// The executable has already been matched for the Atlas at cache setup.
++pub(crate) fn install(base: usize, at: Option<(usize, usize, usize, usize)>) {
++    if !wanted() && !active_on() {
++        return;
++    }
++    let Some((ped, position_at, vehicle, camera)) = at else {
++        tracing::warn!("pipeline chunks: no player position known for this exe, they stay off");
++        return;
++    };
++    let (Some(ped), Some(vehicle), Some(camera)) =
++        (base.checked_add(ped), base.checked_add(vehicle), base.checked_add(camera))
++    else {
++        tracing::warn!("pipeline chunks: invalid position offsets");
++        return;
++    };
++    let a = Addresses { ped, position_at, vehicle, camera };
++    let _ = T0.set(Instant::now());
++    begin_lists();
++    if !super::make::chunks_take_over() {
++        return;
++    }
++    INSTALLED.store(true, Relaxed);
++    COUNTING.store(true, Relaxed);
++    let spawned = std::thread::Builder::new()
++        .name("larp-chunks".into())
++        .spawn(move || run(a));
++    match spawned {
++        Ok(_) => tracing::info!(
++            chunks = on(),
++            release = release_on(),
++            active_lists = active_on(),
++            budget = budget(),
++            atlas = atlas::on(),
++            library_less = atlas::only(),
++            "pipeline chunks: on (beta); near ring 50 m on foot / 100 m in a vehicle, far ring 100 m / 150 m"
++        ),
++        Err(e) => {
++            INSTALLED.store(false, Relaxed);
++            COUNTING.store(false, Relaxed);
++            tracing::warn!(error = %e, "pipeline chunks: no thread");
++        }
++    }
++}
++
++fn run(a: Addresses) {
++    use windows_sys::Win32::System::Threading::*;
++    // SAFETY: a plain call on our own thread.
++    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
++    let mut last_cell: Option<(Cell, bool)> = None;
++    let mut last_said = Instant::now() - Duration::from_secs(10);
++    let mut last_report = Instant::now();
++    let mut last_pos: Option<([f32; 3], Instant)> = None;
++    let mut last_rescan = Instant::now();
++    let t0 = Instant::now();
++    // (`LARP_CHUNKS_PROBE=1`: the raw words, as the position field was found with)
++    let mut probe_file = std::env::var("LARP_CHUNKS_PROBE")
++        .is_ok_and(|v| v.trim() == "1")
++        .then(|| {
++            super::blobs::dir().and_then(|d| std::fs::File::create(d.join("chunk-probe.csv")).ok())
++        })
++        .flatten();
++    let mut warmed_last = false;
++    let mut last_saved = Instant::now();
++    let mut last_flush = Instant::now();
++    let mut last_window = Instant::now();
++    let mut window_frame = crate::frame::current();
++    let mut window_prev: HashMap<usize, u64> = HashMap::new();
++    let mut last_usage = Instant::now();
++    let mut last_release = Instant::now();
++    let mut last_learned_saved = Instant::now();
++    // `LARP_CAMERA_PLACES`: the camera's cell when its rings were last made.
++    let mut last_camera_cell: Option<Cell> = None;
++    let mut last_camera_scan = Instant::now();
++    crate::place::want_camera();
++    loop {
++        std::thread::sleep(Duration::from_millis(250));
++        if last_flush.elapsed() >= Duration::from_secs(2) {
++            last_flush = Instant::now();
++            flush();
++        }
++        if active_on() && last_window.elapsed() >= Duration::from_secs(10) {
++            let secs_w = last_window.elapsed().as_secs_f64();
++            last_window = Instant::now();
++            let frame = crate::frame::current();
++            let frames = frame.saturating_sub(window_frame);
++            window_frame = frame;
++            timeline_row(frame, frames, secs_w, &mut window_prev);
++        }
++        if active_on() && last_usage.elapsed() >= Duration::from_secs(60) {
++            last_usage = Instant::now();
++            write_usage();
++        }
++        // At the menu, once the title's pipelines stand in the lookup: the
++        // general ones (needed wherever the save starts), then the cells
++        // around where the last run ended, where its save most likely starts
++        // the next. Not tied to the hold: with the used list's graphics
++        // pipelines left to the chunks, the hold can end before this looks.
++        if on() && !warmed_last && super::make::listed_queued() {
++            warmed_last = true;
++            ahead_general();
++            if let Some(p) = read_last() {
++                ahead(p, false, "the last run's position, at the menu", true);
++            }
++        }
++        if super::make::holding() {
++            continue;
++        }
++        if on() {
++            probe(&a, &mut probe_file, t0);
++        }
++        let now = Instant::now();
++        let got = position(&a);
++        // `LARP_CAMERA_PLACES`: the camera (a cinematic's shots far from the
++        // player), before the place service is told, which takes its point.
++        let camera = crate::place::watch(got.map(|(p, _)| p), cinematic_counts);
++        if !STARTED.load(Relaxed) && got.is_some() {
++            STARTED.store(true, Relaxed);
++            let _ = ENTERED.set(Instant::now());
++            with_library(|_| ());
++        }
++        *POS.lock().unwrap_or_else(|e| e.into_inner()) = got;
++        if now - last_report >= Duration::from_secs(30) {
++            last_report = now;
++            report();
++        }
++        // (`LARP_PIPELINES_REASK`: a line a minute when an ask waited.)
++        reask::minute();
++        if !on() {
++            // The lists and the counts only.
++            continue;
++        }
++        if now - last_said >= Duration::from_secs(2) {
++            last_said = now;
++            match got {
++                Some((p, car)) => {
++                    let speed = last_pos.map_or(0.0, |(q, at): ([f32; 3], Instant)| {
++                        let d =
++                            ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2))
++                                .sqrt();
++                        d / (now - at).as_secs_f32().max(0.001)
++                    });
++                    last_pos = Some((p, now));
++                    let c = cell_of(p);
++                    tracing::info!(
++                        x = format_args!("{:.1}", p[0]),
++                        y = format_args!("{:.1}", p[1]),
++                        z = format_args!("{:.1}", p[2]),
++                        in_vehicle = car,
++                        speed_m_s = format_args!("{speed:.1}"),
++                        cell = format_args!("{},{},{}", c.0, c.1, c.2),
++                        "pipeline chunks: player"
++                    );
++                }
++                None => tracing::info!("pipeline chunks: player position not readable"),
++            }
++        }
++        let Some((p, car)) = got else { continue };
++        learn_again(p);
++        if now - last_saved >= Duration::from_secs(5) {
++            last_saved = now;
++            save_last(p);
++        }
++        // The title is often ended by force: keep what was learned on disk.
++        if now - last_learned_saved >= Duration::from_secs(30) {
++            last_learned_saved = now;
++            save();
++        }
++        // (None while a cinematic runs: what was made ahead around its camera
++        // stays, the player's range is not where its shots are.)
++        if release_on() && now - last_release >= Duration::from_secs(5) && !crate::place::holds_release() {
++            last_release = now;
++            if release_on() {
++                release(p, car);
++            }
++            // (`LARP_PIPELINES_RELEASE`, on its own switch; acts every 30 s at most.)
++            pressure::pass(p, car);
++            // (`LARP_PIPELINES_CAP`, off unless set; acts every 30 s at most.)
++            cap::pass(p, car);
++        }
++        // The rings around the camera, away from the player's: as the
++        // player's, on foot, a new cell or every [`RESCAN`].
++        match camera {
++            Some(c) => {
++                let cell = cell_of(c);
++                if last_camera_cell != Some(cell) || now - last_camera_scan >= RESCAN {
++                    last_camera_cell = Some(cell);
++                    last_camera_scan = now;
++                    // (Nothing dropped for room: what is held around the player stays.)
++                    ahead(c, false, "camera", false);
++                }
++            }
++            None => last_camera_cell = None,
++        }
++        let c = (cell_of(p), car);
++        // A new cell, or a while in one (pipelines noted since, by this run).
++        if !rescan_due(last_cell, c, now - last_rescan) {
++            continue;
++        }
++        last_cell = Some(c);
++        last_rescan = now;
++        ahead(p, car, "moved", true);
++    }
++}
++
++const LAST_FILE: &str = "chunk-last-position.txt";
++
++/// The last position of the run, for the next start's menu ([`run`]).
++fn save_last(p: [f32; 3]) {
++    if let Some(dir) = super::blobs::dir() {
++        let _ = std::fs::write(dir.join(LAST_FILE), format!("{} {} {}\n", p[0], p[1], p[2]));
++    }
++}
++
++fn read_last() -> Option<[f32; 3]> {
++    let text = std::fs::read_to_string(super::blobs::dir()?.join(LAST_FILE)).ok()?;
++    parse_last(&text)
++}
++
++fn parse_last(text: &str) -> Option<[f32; 3]> {
++    let mut words = text.split_ascii_whitespace();
++    let mut p = [0.0_f32; 3];
++    for value in &mut p {
++        *value = words.next()?.parse().ok()?;
++    }
++    (words.next().is_none() && p.iter().all(|v| v.is_finite() && v.abs() < 50_000.0)).then_some(p)
++}
++
++fn report() {
++    let (cells, pairs) = with_library(|lib| (lib.cells.len(), lib.keys)).unwrap_or((0, 0));
++    let (waits, waited_ms, longest_ms) = super::make::title_waited();
++    tracing::info!(
++        chunks = on(),
++        library_cells = cells,
++        library_pairs = pairs,
++        noted_this_run = NOTED.load(Relaxed),
++        queued_ahead = QUEUED_AHEAD.load(Relaxed),
++        made_ahead = MADE_AHEAD.load(Relaxed),
++        first_uses_ready = HITS.load(Relaxed),
++        first_uses_ahead_not_ready = LATE.load(Relaxed),
++        first_uses_not_ahead = MISSES.load(Relaxed),
++        first_uses_made_otherwise = MADE_OTHERWISE.load(Relaxed),
++        first_uses_without_position = NO_POSITION.load(Relaxed),
++        primary_pipeline_requests_unready = super::make::unready(),
++        released_out_of_range = RELEASED.load(Relaxed),
++        dropped_ahead_out_of_range = DROPPED_AHEAD.load(Relaxed),
++        dropped_ahead_for_room = EVICTED_AHEAD.load(Relaxed),
++        passed_over_no_blob = NO_BLOB.load(Relaxed),
++        title_waits = waits,
++        title_waited_ms = format_args!("{waited_ms:.0}"),
++        title_wait_longest_ms = format_args!("{longest_ms:.1}"),
++        asked_again_after_release_ready = BACK_READY.load(Relaxed),
++        asked_again_after_release_late = BACK_LATE.load(Relaxed),
++        released_under_pressure = pressure::counts().0,
++        asked_again_after_pressure_release = pressure::counts().1.iter().sum::<u64>(),
++        noted_again = NOTED_AGAIN.load(Relaxed),
++        general = with_general(|g| g.keys.len()),
++        general_new_entry = GENERAL_NEW[0].load(Relaxed),
++        general_new_spread = GENERAL_NEW[1].load(Relaxed),
++        general_new_share = GENERAL_NEW[2].load(Relaxed),
++        general_new_late_after_release = GENERAL_NEW[3].load(Relaxed),
++        held_ahead = AHEAD
++            .lock()
++            .unwrap_or_else(|e| e.into_inner())
++            .as_ref()
++            .map_or(0, HashMap::len),
++        private_gb = format_args!("{:.2}", crate::host::private_resident() as f64 / 1e9),
++        budget = budget(),
++        "pipeline chunks: since the start"
++    );
++    cutscene_report();
++}
++
++/// `LARP_CUTSCENE_PIPELINES` and `LARP_CAMERA_PLACES` since the start (with
++/// the chunks' report): the list's keys, those the title has, those made and
++/// held now, the general ones it added, its first uses made by then and not;
++/// the cinematics seen, their seconds, the first uses in them made by then
++/// and not, and the draws skipped in them.
++fn cutscene_report() {
++    let (keys, ready, not_ready) = super::cutscene::counts();
++    let (known, held) = super::cutscene::keys().map_or((0, 0), super::make::held_of);
++    let c = crate::place::cinematics();
++    tracing::info!(
++        keys,
++        the_titles = known,
++        held,
++        general_added = GENERAL_NEW[GENERAL_CUTSCENE].load(Relaxed),
++        first_uses_ready = ready,
++        first_uses_not_ready = not_ready,
++        cinematics = c.count,
++        cinematic_s = format_args!("{:.0}", c.secs),
++        cinematic_first_uses_ready = c.first_uses[0],
++        cinematic_first_uses_not_ready = c.first_uses[1],
++        cinematic_primary_requests_unready = c.extra[0],
++        cinematic_title_waits = c.extra[1],
++        cinematic_asked_again_after_release_late = c.extra[2],
++        "cutscene pipelines: since the start"
++    );
++}
++
++/// What a cinematic's line counts besides its first uses
++/// (`crate::place::watch`): primary requests still waiting for a pipeline,
++/// title waits for pipelines, asks after a release that came late.
++fn cinematic_counts() -> [u64; 3] {
++    [super::make::unready(), super::make::title_waited().0, BACK_LATE.load(Relaxed)]
++}
++
+ #[cfg(test)]
+ mod tests;
+diff --git a/crates/larp-gpu/src/pipeline/chunks/tests.rs b/crates/larp-gpu/src/pipeline/chunks/tests.rs
+index 83fd4fa230305521d405e48b160b347b69694aa5..17737470d03f34610cb59c02e037e8e4f38d98f0 100644
+--- a/crates/larp-gpu/src/pipeline/chunks/tests.rs
++++ b/crates/larp-gpu/src/pipeline/chunks/tests.rs
+@@ -335,3 +335,24 @@ fn spread_handles_extreme_coordinates_in_a_local_library() {
+     assert!(spread(&[(i32::MIN, 0, 0), (i32::MAX, 0, 0)]));
+     assert!(!spread(&[]));
+ }
++
++#[test]
++fn only_a_complete_bounded_position_can_seed_the_next_plan() {
++    assert_eq!(parse_last("1 2 3\n"), Some([1.0, 2.0, 3.0]));
++    for invalid in ["", "1 2", "1 bad 2 3", "1 NaN 3", "1 inf 3", "1 2 -50000", "1 2 3 4"] {
++        assert_eq!(parse_last(invalid), None, "{invalid}");
++    }
++}
++
++#[test]
++fn position_sampling_handles_absent_and_overflowing_addresses() {
++    let words = packed(JASON);
++    let ped = words.as_ptr() as usize;
++    let mut a = Addresses { ped: std::ptr::addr_of!(ped) as usize, position_at: 0, vehicle: 0, camera: 0 };
++    assert_eq!(position(&a), Some((JASON, false)));
++    a.position_at = usize::MAX;
++    assert_eq!(position(&a), None);
++    a.ped = 0;
++    assert_eq!(position(&a), None);
++    std::hint::black_box((words, ped));
++}
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+index 30da557a1130d1e722084aff2eca5fb27ea2f9f7..ac7c1242ed2044f23b88e91360860fe0e85b2520 100644
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -1284,7 +1284,34 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<Arc<HostPipeline>> {
+             chunked::back_waited(p, back, began.elapsed());
+         }
+     }
+-    p.made.get().flatten()
++    let made = p.made.get();
++    if made.is_none() && p.base.is_none() {
++        UNREADY.fetch_add(1, Ordering::Relaxed);
++    }
++    made.flatten()
++}
++
++// A quad variant can fall back to its base. Count only requests for a
++// primary pipeline still being made, without assuming a draw was dropped.
++static UNREADY: AtomicU64 = AtomicU64::new(0);
++
++pub(super) fn unready() -> u64 {
++    UNREADY.load(Ordering::Relaxed)
++}
++
++/// Of `keys` (`super::cutscene`): how many are the title's pipelines, and
++/// how many of those are made and held now (the chunks' report).
++pub(super) fn held_of(keys: &HashSet<String>) -> (u64, u64) {
++    let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
++    let Some(shared) = shared.as_ref() else { return (0, 0) };
++    let (mut known, mut held) = (0, 0);
++    for key in keys {
++        if let Some(p) = shared.get(key) {
++            known += 1;
++            held += u64::from(matches!(p.made.get(), Some(Some(_))));
++        }
++    }
++    (known, held)
+ }
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+diff --git a/crates/larp-gpu/src/place/camera.rs b/crates/larp-gpu/src/place/camera.rs
+index 5092b998a91b196fd4579eb9bdb61ada76e471de..c5c32a701f7e3d358ffa13e9701ef5b6f95e99b6 100644
+--- a/crates/larp-gpu/src/place/camera.rs
++++ b/crates/larp-gpu/src/place/camera.rs
+@@ -327,7 +327,7 @@ pub(crate) fn watch(player: Option<[f32; 3]>, extra: impl Fn() -> [u64; 3]) -> O
+                 camera_lost = lost,
+                 first_uses_ready = du[0],
+                 first_uses_not_ready = du[1],
+-                draws_skipped = dx[0],
++                primary_requests_unready = dx[0],
+                 title_waits = dx[1],
+                 asked_again_after_release_late = dx[2],
+                 "cinematic: ended (LARP_CAMERA_PLACES)"

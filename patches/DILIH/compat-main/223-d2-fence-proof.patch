@@ -1,0 +1,139 @@
+diff --git a/crates/larp-shader/src/emit/bitcode/opt/d2.rs b/crates/larp-shader/src/emit/bitcode/opt/d2.rs
+index 6764df7f77d96141300d59f2f7c908f2fb56e685..e3b8237260bc020a90ac75270118a635917f30fe 100644
+--- a/crates/larp-shader/src/emit/bitcode/opt/d2.rs
++++ b/crates/larp-shader/src/emit/bitcode/opt/d2.rs
+@@ -841,18 +841,15 @@ impl Module {
+         let mut removed = vec![false; self.insts.len()];
+         let mut changed = false;
+ 
+-        // Forward-union reachability over the CFG: whether any UAV write (or
+-        // atomic/ROV) or LDS write can execute on ANY path from entry before
+-        // reaching each block/instruction. Loop back-edges propagate writes
+-        // back into loop headers, so any barrier inside a loop that writes
+-        // UAVs keeps its UAV fence, while barriers in pure-LDS loops before
+-        // exit-only UAV stores safely drop `BARRIER_UAV_GLOBAL | BARRIER_UAV_GROUP`.
++        // A load before the first store also needs ordering: another lane
++        // could overwrite its source before the load completes. Carry reads
++        // and writes along every edge, including loop back-edges.
+         let n_blocks = self.blocks.len();
+         let mut uav_in = vec![false; n_blocks];
+         let mut uav_out = vec![false; n_blocks];
+         let mut lds_in = vec![false; n_blocks];
+         let mut lds_out = vec![false; n_blocks];
+-        for _ in 0..32 {
++        for round in 0..32 {
+             let mut df_changed = false;
+             for &b in &tree.order {
+                 let new_uav_in = tree.preds[b].iter().any(|&p| uav_out[p]);
+@@ -861,8 +858,8 @@ impl Module {
+                 let mut cur_lds = new_lds_in;
+                 for &i in &self.blocks[b].body {
+                     let eff = self.inst_mem_effect(i, &effects);
+-                    cur_uav |= eff.uav_write || eff.atomic || eff.rov;
+-                    cur_lds |= eff.lds_write;
++                    cur_uav |= eff.uav_read || eff.uav_write || eff.atomic || eff.rov;
++                    cur_lds |= eff.lds_read || eff.lds_write;
+                 }
+                 if new_uav_in != uav_in[b]
+                     || cur_uav != uav_out[b]
+@@ -879,6 +876,10 @@ impl Module {
+             if !df_changed {
+                 break;
+             }
++            if round == 31 {
++                // No rewrites yet. Incomplete reachability cannot justify removing a fence.
++                return false;
++            }
+         }
+ 
+         // Step 1: Classify individual barriers by resource-class necessity and
+@@ -890,13 +891,13 @@ impl Module {
+             for i in body {
+                 let Some(mut mode) = self.d2_barrier_mode(i) else {
+                     let eff = self.inst_mem_effect(i, &effects);
+-                    cur_uav |= eff.uav_write || eff.atomic || eff.rov;
+-                    cur_lds |= eff.lds_write;
++                    cur_uav |= eff.uav_read || eff.uav_write || eff.atomic || eff.rov;
++                    cur_lds |= eff.lds_read || eff.lds_write;
+                     continue;
+                 };
+                 let orig = mode;
+-                // Strip fence bits for resource classes proven never written
+-                // on any path reaching this barrier.
++                // A class needs no fence if never written in this shader,
++                // or if no access to it can precede this barrier.
+                 if !summary.has_lds_write || !cur_lds {
+                     mode &= !BARRIER_TGSM;
+                 }
+@@ -1018,7 +1019,7 @@ impl Module {
+             next
+         };
+ 
+-        for _ in 0..16 {
++        for round in 0..16 {
+             let mut df_changed = false;
+             for &b in &tree.order {
+                 let new_in = if b == 0 || tree.preds[b].is_empty() {
+@@ -1041,6 +1042,10 @@ impl Module {
+             if !df_changed {
+                 break;
+             }
++            if round == 15 {
++                // Keep only within-block proofs if predecessors have not settled.
++                avail_in.fill(0);
++            }
+         }
+ 
+         for &b in &tree.order {
+@@ -3551,6 +3556,15 @@ mod tests {
+ 
+     #[test]
+     fn d2_1_strips_uav_fence_on_barrier_before_exit_only_uav_store() {
++        check_exit_store(false);
++    }
++
++    #[test]
++    fn d2_1_keeps_the_fence_for_a_load_before_an_exit_store() {
++        check_exit_store(true);
++    }
++
++    fn check_exit_store(read_first: bool) {
+         let (mut m, entry) = base_module();
+         let i32t = m.int(32);
+         let i8t = m.int(8);
+@@ -3586,18 +3600,29 @@ mod tests {
+         );
+         let p0 = m.element(entry, lds, zero);
+         m.store(entry, p0, zero);
+-        let bar = m.call(entry, bar_fn, vec![k80, k11]);
+-        let _ld = m.load(entry, p0);
+-        // Exit-only UAV store AFTER the barrier.
+         let props = m.aggregate(props_ty, &[k_uav_kind, zero]);
+         let h = m.call(entry, ann_fn, vec![k216, undef_h, props]);
+-        m.call(entry, st_fn, vec![k140, h, zero, undef_i, zero, undef_i, undef_i, undef_i, mask1, four]);
++        let stored = if read_first {
++            let result = m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
++            let ty = m.func_ty(result, vec![i32t, handle_ty, i32t, i32t, i8t, i32t]);
++            m.ptr(ty);
++            let load = m.function("dx.op.rawBufferLoad.i32", ty, Some(Attr::ReadOnly), false);
++            let op = m.i32(139);
++            let value = m.call(entry, load, vec![op, h, zero, undef_i, mask1, four]);
++            m.extract(entry, value, 0)
++        } else {
++            zero
++        };
++        let bar = m.call(entry, bar_fn, vec![k80, k11]);
++        let _ld = m.load(entry, p0);
++        m.call(entry, st_fn, vec![k140, h, zero, undef_i, stored, undef_i, undef_i, undef_i, mask1, four]);
+         m.terminate(entry, Term::Ret);
+ 
+         let ctx = compute_ctx([256, 1, 1], Some(32), 32);
+-        assert!(m.pass_barrier(&ctx));
++        assert_eq!(m.pass_barrier(&ctx), !read_first);
+         let V::Inst(bi) = bar else { unreachable!() };
+-        assert_eq!(m.d2_barrier_mode(bi), Some(BARRIER_SYNC | BARRIER_TGSM));
++        let uav = if read_first { BARRIER_UAV_GLOBAL } else { 0 };
++        assert_eq!(m.d2_barrier_mode(bi), Some(BARRIER_SYNC | BARRIER_TGSM | uav));
+         m.write();
+     }
+ 

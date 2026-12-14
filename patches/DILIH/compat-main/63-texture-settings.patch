@@ -1,0 +1,376 @@
+diff --git a/crates/larp-game/src/settings.rs b/crates/larp-game/src/settings.rs
+index 43743e394acf1cc4ea157d6efdaf5d0366b5f4a6..2de7b474e1055169e2369118fe480dee79880380 100644
+--- a/crates/larp-game/src/settings.rs
++++ b/crates/larp-game/src/settings.rs
+@@ -70,6 +70,11 @@ pub enum Target {
+     /// The levels below the title's choice every streamed texture is asked
+     /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 2.
+     TextureDetail,
++    /// The kept textures' cap (`larp_gpu::mips::ask_kept`): MiB.
++    KeptTextures,
++    /// The automatic kept textures' cap
++    /// (`larp_gpu::mips::ask_auto_cap`): 0 off, 1 on.
++    KeptAutoCap,
+     /// Opt-in NVAPI CPU-Visible VRAM (CVV) for NVIDIA GPUs with Resizable BAR /
+     /// expanded BAR1 (> 256 MiB) when D3D12 `GPU_UPLOAD` is unavailable: 0 off, 1 on.
+     NvapiCvv,
+@@ -126,6 +131,8 @@ impl Target {
+             Target::FrameGeneration => Some("off"),
+             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
+             Target::TextureDetail => Some("full"),
++            Target::KeptTextures => Some("a 24th of the target (128 MB to 1 GB)"),
++            Target::KeptAutoCap => Some("on"),
+             Target::NvapiCvv => Some("off"),
+             Target::Language => Some("auto"),
+             Target::FirstPerson => Some("off"),
+@@ -157,6 +164,8 @@ impl Target {
+             | Target::FrameGeneration
+             | Target::FrameGenerator
+             | Target::TextureDetail
++            | Target::KeptTextures
++            | Target::KeptAutoCap
+             | Target::WeatherFix
+             | Target::NvapiCvv
+             | Target::FirstPerson
+@@ -673,6 +682,26 @@ pub const SETTINGS: &[Setting] = &[
+         when: When::Now,
+         env: Some("LARP_TEXTURE_DETAIL"),
+     },
++    Setting {
++        key: "kept_textures",
++        page: Page::Picture,
++        label: "Kept texture cache",
++        about: "Maximum video memory for unused textures. Takes effect after restart.",
++        target: Target::KeptTextures,
++        choices: &[c("2 GB", 2048.0), c("4 GB", 4096.0), c("8 GB", 8192.0), c("16 GB", 16384.0)],
++        when: When::Start("read once, at the first trim"),
++        env: Some("LARP_KEPT_MAX_MB"),
++    },
++    Setting {
++        key: "kept_auto_cap",
++        page: Page::Picture,
++        label: "Automatic texture cache limit",
++        about: "Adjust the limit to available memory. Off uses the remaining budget. Takes effect after restart.",
++        target: Target::KeptAutoCap,
++        choices: SWITCH,
++        when: When::Start("read once, at the first trim"),
++        env: Some("LARP_KEPT_AUTO_CAP"),
++    },
+     Setting {
+         key: "draw_scale",
+         page: Page::Picture,
+diff --git a/crates/larp-gpu/src/mips.rs b/crates/larp-gpu/src/mips.rs
+index 4393c3d1a0ff6690a4d72f731fadcf31aa53963d..e6465b50971d44749bd6c6cd4ec195f86bb37524 100644
+--- a/crates/larp-gpu/src/mips.rs
++++ b/crates/larp-gpu/src/mips.rs
+@@ -2048,6 +2048,17 @@ pub fn ask_auto_cap(on: bool) {
+     AUTO_OFF.store(!on, Relaxed);
+ }
+ 
++/// Accept the same numeric MiB and named choices in the menu and at the first trim.
++pub fn kept_setting_mb(text: &str) -> Option<u32> {
++    let text = text.trim();
++    if let Ok(mb) = text.parse() {
++        return Some(mb);
++    }
++    [2, 4, 8, 16].into_iter()
++        .find(|gb| text.eq_ignore_ascii_case(&format!("{gb} GB")))
++        .map(|gb| gb * 1024)
++}
++
+ /// `LARP_KEPT_MAX_MB` (or CNF's name for it, `LARP_KEPT_MIPS_MB`), else
+ /// the mid-layer A/B's `LARP_MIDLAYER_KEEP` ([`midlayer_keep`]), else
+ /// settings.ini's `kept_textures`, read once: a cap on the kept textures'
+@@ -2055,7 +2066,15 @@ pub fn ask_auto_cap(on: bool) {
+ fn kept_cap_setting() -> Option<&'static str> {
+     static SET: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+     SET.get_or_init(|| {
+-        std::env::var("LARP_KEPT_MAX_MB").ok()
++        std::env::var("LARP_KEPT_MAX_MB")
++            .ok()
++            .and_then(|raw| {
++                if raw.trim().eq_ignore_ascii_case("auto") {
++                    Some("auto".to_owned())
++                } else {
++                    kept_setting_mb(&raw).map(|mb| mb.to_string())
++                }
++            })
+             .or_else(|| {
+                 let raw = std::env::var("LARP_KEPT_MIPS_MB").ok()?;
+                 // Keep the upstream alias's existing overflow bound.
+@@ -2092,9 +2111,13 @@ fn midlayer_keep_takes_a_whole_number_of_mb_only() {
+ /// `kept_auto_cap = off`: no). Read once.
+ fn auto_cap() -> bool {
+     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+-    *ON.get_or_init(|| match std::env::var("LARP_KEPT_AUTO_CAP") {
+-        Ok(v) => !matches!(v.trim(), "0" | "off"),
+-        Err(_) => !AUTO_OFF.load(Relaxed),
++    *ON.get_or_init(|| {
++        let raw = std::env::var("LARP_KEPT_AUTO_CAP").unwrap_or_default();
++        match raw.trim().to_ascii_lowercase().as_str() {
++            "0" | "off" | "false" | "no" => false,
++            "1" | "on" | "true" | "yes" => true,
++            _ => !AUTO_OFF.load(Relaxed),
++        }
+     })
+ }
+ 
+diff --git a/crates/larp-hle/src/settings.rs b/crates/larp-hle/src/settings.rs
+index c6c3b9bee27da72ed71a2ed1aa28da01719eca3c..901b60d7166054118d264e64f5dd16e52ed5a65a 100644
+--- a/crates/larp-hle/src/settings.rs
++++ b/crates/larp-hle/src/settings.rs
+@@ -397,6 +397,9 @@ fn env_with(
+         },
+         // One of the title's sizes, by its text (`2560x1440`) or shorthand (`1440p`).
+         Target::OutputSize { .. } => output_size_value(s, text.trim()),
++        Target::KeptTextures if text.trim().eq_ignore_ascii_case("auto") => Some(-1.0),
++        Target::KeptTextures => larp_gpu::mips::kept_setting_mb(&text).map(f64::from),
++        Target::KeptAutoCap => switch_value(&text),
+         // The levels down, 0 to 2 (0 or 1 for a switch), or one of the
+         // option's own values.
+         Target::TextureDetail | Target::FirstPerson => match text.trim() {
+@@ -485,6 +488,8 @@ fn env_values(s: &Setting) -> String {
+             format!("{}, 4k, 2160p, 1440p, 1080p, 936p, 720p", names())
+         }
+         Target::TextureDetail => format!("{}, or 0 to 2", names()),
++        Target::KeptTextures => format!("{}, auto, or a whole number of MiB", names()),
++        Target::KeptAutoCap => "on, off, 1, 0, true, false, yes, no".to_owned(),
+         Target::FirstPerson => format!("{}, or 0 or 1", names()),
+         Target::NvapiCvv
+         | Target::HdrOutput
+@@ -549,6 +554,8 @@ fn ours(target: Target, value: Option<f64>) {
+         Target::HudScale => larp_gpu::hud_layout::ask_scale(value.unwrap_or(1.0)),
+         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
+         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
++        Target::KeptTextures => larp_gpu::mips::ask_kept(value.filter(|v| *v >= 0.0).map(|v| v as u64)),
++        Target::KeptAutoCap => larp_gpu::mips::ask_auto_cap(value != Some(0.0)),
+         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
+         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
+         Target::Vignette => crate::screenfx::set(crate::screenfx::Effect::Vignette, value == Some(0.0)),
+@@ -616,6 +623,7 @@ fn ours_status(target: Target) -> String {
+         Target::HudPlacement | Target::HudScale => String::new(),
+         Target::FrameGenerator => larp_gpu::dlssfg::status(),
+         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
++        Target::KeptTextures | Target::KeptAutoCap => String::new(),
+         Target::NvapiCvv => larp_gpu::nvapi::status(),
+         Target::WeatherFix => crate::weather::status(),
+         Target::Language
+@@ -1269,6 +1277,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
+             | Target::FrameGeneration
+             | Target::FrameGenerator
+             | Target::TextureDetail
++            | Target::KeptTextures
++            | Target::KeptAutoCap
+             | Target::WeatherFix
+             | Target::NvapiCvv
+             | Target::FirstPerson
+@@ -1327,6 +1337,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
+             | Target::FrameGeneration
+             | Target::FrameGenerator
+             | Target::TextureDetail
++            | Target::KeptTextures
++            | Target::KeptAutoCap
+             | Target::WeatherFix
+             | Target::NvapiCvv
+             | Target::FirstPerson
+@@ -2313,6 +2325,20 @@ mod tests {
+         got
+     }
+ 
++    #[test]
++    fn texture_cache_overrides_accept_auto_mib_and_the_menu_choices() {
++        let read = |key: &str, value: &str| {
++            let s = SETTINGS.iter().find(|s| s.key == key).unwrap();
++            super::env_with(s, s.env.unwrap(), &|_| Some(value.to_owned()), &mut Vec::new()).map(|(_, v)| v)
++        };
++        assert_eq!(read("kept_textures", "auto"), Some(-1.0));
++        assert_eq!(read("kept_textures", "2 GB"), Some(2048.0));
++        assert_eq!(read("kept_textures", "0"), Some(0.0));
++        assert_eq!(read("kept_textures", "-1"), None);
++        assert_eq!(read("kept_auto_cap", "off"), Some(0.0));
++        assert_eq!(read("kept_auto_cap", " "), None);
++    }
++
+     /// Every value a variable's warning lists by name is one the variable
+     /// takes, and a blank variable counts as unset.
+     #[test]
+diff --git a/locales/de.json b/locales/de.json
+index 0ef7b391eeb8eddcc46c7ed9bebb812e5d341a5b..5545dae7053a0eced5d73ec92d5501f66cc95d85 100644
+--- a/locales/de.json
++++ b/locales/de.json
+@@ -608,6 +608,10 @@
+         "setting.taa.label": "Temporales AA",
+         "setting.tessellation.about": "Tessellation-Stufe.",
+         "setting.tessellation.label": "Tessellation",
++        "setting.kept_auto_cap.about": "Passt das Limit an den verfügbaren Speicher an. Aus nutzt das verbleibende Budget. Gilt nach dem Neustart.",
++        "setting.kept_auto_cap.label": "Automatisches Texturcache-Limit",
++        "setting.kept_textures.about": "Maximaler Grafikspeicher für ungenutzte Texturen. Gilt nach dem Neustart.",
++        "setting.kept_textures.label": "Texturcache",
+         "setting.texture_detail.about": "Gestreamte Texturen 1–2 Stufen gröber anfordern: spart pro Stufe ca. 75% VRAM der nahen Texturen (siehe F9-Panel).",
+         "setting.texture_detail.label": "Texturdetail",
+         "setting.texture_distance_all.about": "Texturdetail-Distanzskala für alle Texturen.",
+diff --git a/locales/en.json b/locales/en.json
+index 6261d2735753c3a8bd83ecfaba0fd429c03c0846..d54323e67424a13a331c13abd4a3002b964cdd02 100644
+--- a/locales/en.json
++++ b/locales/en.json
+@@ -605,6 +605,10 @@
+         "setting.taa.label": "Temporal anti-aliasing",
+         "setting.tessellation.about": "Tessellation level.",
+         "setting.tessellation.label": "Tessellation",
++        "setting.kept_auto_cap.about": "Adjust the limit to available memory. Off uses the remaining budget. Takes effect after restart.",
++        "setting.kept_auto_cap.label": "Automatic texture cache limit",
++        "setting.kept_textures.about": "Maximum video memory for unused textures. Takes effect after restart.",
++        "setting.kept_textures.label": "Kept texture cache",
+         "setting.texture_detail.about": "Streamed textures one or two levels coarser than the title asks for, at every distance: each level down takes about three quarters off the nearest textures' memory on the card. For a card whose memory fills (the VRAM row of the panel, F9).",
+         "setting.texture_detail.label": "Texture detail",
+         "setting.texture_distance_all.about": "Texture detail distance scale, all textures.",
+diff --git a/locales/es.json b/locales/es.json
+index 68e1c2e7a6377429c7822d2e60587323b1c7bcfa..f2abf0b771b230faeb5903b4a07041adb43ae260 100644
+--- a/locales/es.json
++++ b/locales/es.json
+@@ -606,6 +606,10 @@
+         "setting.taa.label": "Antialiasing temporal",
+         "setting.tessellation.about": "Nivel de teselado.",
+         "setting.tessellation.label": "Teselado",
++        "setting.kept_auto_cap.about": "Ajusta el límite a la memoria disponible. Al desactivarlo se usa el presupuesto restante. Se aplica al reiniciar.",
++        "setting.kept_auto_cap.label": "Límite automático de la caché de texturas",
++        "setting.kept_textures.about": "Memoria de vídeo máxima para texturas sin usar. Se aplica al reiniciar.",
++        "setting.kept_textures.label": "Caché de texturas",
+         "setting.texture_detail.about": "Texturas por streaming uno o dos niveles más bastas de lo que pide el juego, a cualquier distancia: cada nivel quita unas tres cuartas partes de la memoria de las texturas más cercanas. Para tarjetas cuya memoria se llena (la fila VRAM del panel, F9).",
+         "setting.texture_detail.label": "Detalle de texturas",
+         "setting.texture_distance_all.about": "Escala de distancia del detalle de texturas, todas.",
+diff --git a/locales/fr.json b/locales/fr.json
+index 6d286b283e011303f15d10e1f233a2e2fe26a256..a0fe6b9b35a5930ec281d5135743843031f0c07e 100644
+--- a/locales/fr.json
++++ b/locales/fr.json
+@@ -608,6 +608,10 @@
+         "setting.taa.label": "Anticrénelage TAA",
+         "setting.tessellation.about": "Niveau de tessellation.",
+         "setting.tessellation.label": "Tessellation",
++        "setting.kept_auto_cap.about": "Adapte la limite à la mémoire disponible. Si désactivée, le budget restant est utilisable. Prend effet au redémarrage.",
++        "setting.kept_auto_cap.label": "Limite automatique du cache des textures",
++        "setting.kept_textures.about": "Mémoire vidéo maximale pour les textures inutilisées. Prend effet au redémarrage.",
++        "setting.kept_textures.label": "Cache des textures",
+         "setting.texture_detail.about": "Textures streamées 1 ou 2 niveaux plus bas : réduit d'env. 75% la VRAM des textures proches par niveau (voir F9).",
+         "setting.texture_detail.label": "Détail des textures",
+         "setting.texture_distance_all.about": "Échelle de distance des détails pour toutes les textures.",
+diff --git a/locales/it.json b/locales/it.json
+index 8b9d1bfb4990939151774e0fc660c1c88da720ec..ab2124bfb3979ec841c983268e4d523e2e0b7e3e 100644
+--- a/locales/it.json
++++ b/locales/it.json
+@@ -635,6 +635,10 @@
+         "setting.texture_distance_far_3.label": "Distanza texture, lontani 3",
+         "setting.texture_distance_far_4.about": "Scala di distanza del dettaglio delle texture, modelli lontani, livello 4.",
+         "setting.texture_distance_far_4.label": "Distanza texture, lontani 4",
++        "setting.kept_auto_cap.about": "Adatta il limite alla memoria disponibile. Se disattivato usa il budget residuo. Si applica al riavvio.",
++        "setting.kept_auto_cap.label": "Limite automatico della cache delle texture",
++        "setting.kept_textures.about": "Memoria video massima per le texture inutilizzate. Si applica al riavvio.",
++        "setting.kept_textures.label": "Cache delle texture",
+         "setting.texture_detail.about": "Texture in streaming di uno o due livelli più grossolane di quelle richieste dal gioco, a ogni distanza: ogni livello in meno toglie circa tre quarti della memoria delle texture più vicine sulla scheda. Per una scheda la cui memoria si riempie (la riga VRAM del pannello, F9).",
+         "setting.texture_detail.label": "Dettaglio delle texture",
+         "setting.texture_quality.about": "Qualità delle texture; non è stato trovato nessun lettore.",
+diff --git a/locales/pending/fa.json b/locales/pending/fa.json
+index 4130b67ea4afc60ed9afdbc14aefd6112f332d9c..ea1b77cce8a3035ae1487f9d364c12a6fc941c26 100644
+--- a/locales/pending/fa.json
++++ b/locales/pending/fa.json
+@@ -449,6 +449,10 @@
+     "setting.taa.label": "هموارسازی زمانی لبه‌ها",
+     "setting.tessellation.about": "سطح چندضلعی‌سازی.",
+     "setting.tessellation.label": "چندضلعی‌سازی",
++    "setting.kept_auto_cap.about": "حد را با حافظهٔ موجود تنظیم می‌کند. با خاموش کردن آن بودجهٔ باقی‌مانده در دسترس است. پس از راه‌اندازی مجدد اعمال می‌شود.",
++    "setting.kept_auto_cap.label": "محدودیت خودکار حافظهٔ نهان بافت‌ها",
++    "setting.kept_textures.about": "حداکثر حافظهٔ گرافیکی برای بافت‌های بدون استفاده. پس از راه‌اندازی مجدد اعمال می‌شود.",
++    "setting.kept_textures.label": "حافظهٔ نهان بافت‌ها",
+     "setting.texture_detail.about": "بافت‌های بارگذاری‌شده را در تمام فاصله‌ها یک یا دو سطح کم‌جزئیات‌تر از درخواست بازی نگه می‌دارد. هر سطح کاهش، مصرف حافظهٔ نزدیک‌ترین بافت‌ها روی کارت را حدود سه‌چهارم کم می‌کند. برای کارت‌هایی که حافظه‌شان پر می‌شود؛ ردیف VRAM در پنل F9 را ببینید.",
+     "setting.texture_detail.label": "جزئیات بافت",
+     "setting.texture_distance_all.about": "مقیاس فاصلهٔ جزئیات همهٔ بافت‌ها.",
+diff --git a/locales/pl.json b/locales/pl.json
+index ff00786cf01f800478bde8648e366c7c6510eb97..2e9b7266b2aac3f4f9604c896c7f1563a7a311e6 100644
+--- a/locales/pl.json
++++ b/locales/pl.json
+@@ -604,6 +604,10 @@
+         "setting.taa.label": "Wygładzanie TAA",
+         "setting.tessellation.about": "Poziom teselacji.",
+         "setting.tessellation.label": "Teselacja",
++        "setting.kept_auto_cap.about": "Dostosowuje limit do dostępnej pamięci. Wyłączenie pozwala wykorzystać pozostały budżet. Zmiana wymaga ponownego uruchomienia.",
++        "setting.kept_auto_cap.label": "Automatyczny limit pamięci podręcznej tekstur",
++        "setting.kept_textures.about": "Maksymalna pamięć wideo na nieużywane tekstury. Zmiana wymaga ponownego uruchomienia.",
++        "setting.kept_textures.label": "Pamięć podręczna tekstur",
+         "setting.texture_detail.about": "Tekstury strumieniowane o jeden lub dwa poziomy niższe, niż żąda gra, na każdej odległości: każdy poziom w dół zmniejsza pamięć karty zajmowaną przez najbliższe tekstury o około trzy czwarte. Dla kart, których pamięć się zapełnia (wiersz VRAM w panelu, F9).",
+         "setting.texture_detail.label": "Szczegółowość tekstur",
+         "setting.texture_distance_all.about": "Skala zasięgu szczegółów tekstur: wszystkie tekstury.",
+diff --git a/locales/pt-BR.json b/locales/pt-BR.json
+index cb560f4a47cc42088cc2be6a6b3a931b63b307d8..8b776d5d9828fbd8058fcde6bea2455a388a386d 100644
+--- a/locales/pt-BR.json
++++ b/locales/pt-BR.json
+@@ -604,6 +604,10 @@
+         "setting.taa.label": "Anti-aliasing temporal",
+         "setting.tessellation.about": "Nível de tesselação.",
+         "setting.tessellation.label": "Tesselação",
++        "setting.kept_auto_cap.about": "Ajusta o limite à memória disponível. Se desativado, usa o orçamento restante. Entra em vigor ao reiniciar.",
++        "setting.kept_auto_cap.label": "Limite automático do cache de texturas",
++        "setting.kept_textures.about": "Memória de vídeo máxima para texturas sem uso. Entra em vigor ao reiniciar.",
++        "setting.kept_textures.label": "Cache de texturas",
+         "setting.texture_detail.about": "Texturas em streaming um ou dois níveis menos detalhadas do que o jogo pede, em qualquer distância: cada nível abaixo reduz cerca de três quartos da memória das texturas mais próximas na placa. Para placas cuja memória enche (linha VRAM do painel, F9).",
+         "setting.texture_detail.label": "Detalhe de textura",
+         "setting.texture_distance_all.about": "Escala de distância de detalhe de textura, todas as texturas.",
+diff --git a/locales/ru.json b/locales/ru.json
+index 9840c59554831e199e228b7eed861af95808e7b9..1fd3ff79fb1db614239126377a549761f50e0b84 100644
+--- a/locales/ru.json
++++ b/locales/ru.json
+@@ -602,6 +602,10 @@
+     "setting.taa.label": "Сглаживание TAA",
+     "setting.tessellation.about": "Уровень тесселяции геометрии.",
+     "setting.tessellation.label": "Тесселяция",
++    "setting.kept_auto_cap.about": "Учитывает доступную память. При отключении доступен весь остаток бюджета. Вступает в силу после перезапуска.",
++    "setting.kept_auto_cap.label": "Автоматический лимит кэша текстур",
++    "setting.kept_textures.about": "Максимум видеопамяти для неиспользуемых текстур. Вступает в силу после перезапуска.",
++    "setting.kept_textures.label": "Кэш текстур",
+     "setting.texture_detail.about": "Снижает качество подгружаемых текстур на один или два уровня на всех дистанциях. Каждый шаг экономит около 75% памяти затронутых ближних текстур. Расход видеопамяти можно проверить по F9.",
+     "setting.texture_detail.label": "Детализация текстур",
+     "setting.texture_distance_all.about": "Масштаб дальности детализации всех текстур.",
+diff --git a/locales/tr.json b/locales/tr.json
+index 6a93cc9f9778fa2a734681f99a69048330e9f4be..d1f9da8c04405f1bdac7b446f5bedf8eccd26e35 100644
+--- a/locales/tr.json
++++ b/locales/tr.json
+@@ -605,6 +605,10 @@
+         "setting.taa.label": "Zamansal AA (TAA)",
+         "setting.tessellation.about": "Mozaikleme (tessellation) seviyesi.",
+         "setting.tessellation.label": "Mozaikleme",
++        "setting.kept_auto_cap.about": "Sınırı kullanılabilir belleğe göre ayarlar. Kapalıyken kalan bütçe kullanılabilir. Yeniden başlatınca uygulanır.",
++        "setting.kept_auto_cap.label": "Otomatik doku önbelleği sınırı",
++        "setting.kept_textures.about": "Kullanılmayan dokular için en fazla video belleği. Yeniden başlatınca uygulanır.",
++        "setting.kept_textures.label": "Doku önbelleği",
+         "setting.texture_detail.about": "Akış dokularını her mesafede oyunun istediğinden bir veya iki seviye daha düşük tutar: her düşük seviye karttaki en yakın dokuların belleğini yaklaşık dörtte üç azaltır. Belleği dolan kartlar için (paneldeki VRAM satırı, F9).",
+         "setting.texture_detail.label": "Doku ayrıntısı",
+         "setting.texture_distance_all.about": "Tüm dokular için ayrıntı mesafesi ölçeği.",
+diff --git a/locales/zh-CN.json b/locales/zh-CN.json
+index fbd4bf959d7ac48a420e2c247382b1247a3f5335..9a11d1a5ca0eee37b0fd96a407350746b5176db7 100644
+--- a/locales/zh-CN.json
++++ b/locales/zh-CN.json
+@@ -608,6 +608,10 @@
+         "setting.taa.label": "时间性抗锯齿",
+         "setting.tessellation.about": "曲面细分级别。",
+         "setting.tessellation.label": "曲面细分",
++        "setting.kept_auto_cap.about": "根据可用显存调整上限。关闭后可用尽剩余预算。重启后生效。",
++        "setting.kept_auto_cap.label": "自动限制纹理缓存",
++        "setting.kept_textures.about": "未使用纹理可占用的最大显存。重启后生效。",
++        "setting.kept_textures.label": "纹理缓存",
+         "setting.texture_detail.about": "将流式纹理整体降低 1 或 2 级：每降 1 级可节省约四分之三的近景显存占用，适合显存吃紧时使用（见 F9 面板 VRAM）。",
+         "setting.texture_detail.label": "纹理细节",
+         "setting.texture_distance_all.about": "所有纹理的细节距离缩放。",
+diff --git a/locales/zh-TW.json b/locales/zh-TW.json
+index b118184e6d58ebb92cec3433efe8b0513edf5c34..0e49600480fb43f4c7660b3aebc12313cd4c4670 100644
+--- a/locales/zh-TW.json
++++ b/locales/zh-TW.json
+@@ -607,6 +607,10 @@
+         "setting.taa.label": "時間性反鋸齒",
+         "setting.tessellation.about": "曲面細分層級。",
+         "setting.tessellation.label": "曲面細分",
++        "setting.kept_auto_cap.about": "依可用記憶體調整上限。關閉時可用盡剩餘預算。重新啟動後生效。",
++        "setting.kept_auto_cap.label": "自動限制材質快取",
++        "setting.kept_textures.about": "未使用的材質可佔用的顯示記憶體上限。重新啟動後生效。",
++        "setting.kept_textures.label": "材質快取",
+         "setting.texture_detail.about": "將串流紋理整體降低 1 或 2 級：每降 1 級可節省約四分之三的近景視訊記憶體佔用，適合記憶體吃緊時使用（見 F9 面板 VRAM）。",
+         "setting.texture_detail.label": "紋理細節",
+         "setting.texture_distance_all.about": "所有紋理的細節距離縮放。",

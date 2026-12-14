@@ -1,0 +1,234 @@
+diff --git a/crates/larp-gpu/src/list.rs b/crates/larp-gpu/src/list.rs
+index 9e7af861727b0fccc9bcc7aa7e089d6fea4abc52..a2dde29f180e117b943f0c5b42cde7f70819700f 100644
+--- a/crates/larp-gpu/src/list.rs
++++ b/crates/larp-gpu/src/list.rs
+@@ -1918,13 +1918,22 @@ extern "system" fn copy_texture_region(
+             };
+             placed
+         } else {
+-            let Some((buffer, staging)) = list.upload(host, bytes) else {
++            // Scratch returns the CPU pointer at the 512-byte aligned placement.
++            // The copy location still needs that offset relative to the resource.
++            let cut = if crate::perf_flags::submit_trims() && bytes <= crate::host::SCRATCH_CHUNK {
++                list.scratch_texture_upload(bytes)
++            } else {
++                None
++            };
++            let Some((buffer, offset, staging)) =
++                cut.or_else(|| list.upload(host, bytes).map(|(buffer, data)| (buffer, 0, data)))
++            else {
+                 return;
+             };
+             // The list owns this mapped D3D12 upload buffer. Wine can report
+             // its address as MEM_FREE, so use the host-upload path.
+             list.defer_fill(staging, data, bytes as usize, crate::host::StepFrom::FillFootprint);
+-            (buffer, 0)
++            (buffer, offset)
+         };
+         from.resource = buffer.as_raw().cast_const().cast();
+         from.footprint.offset = offset;
+diff --git a/crates/larp-gpu/src/staging.rs b/crates/larp-gpu/src/staging.rs
+index 6d0d1d9a5ec14d66baf8ac36705016a007d2b7c2..49112203f7b703e533dce0d2a700173f3486dc04 100644
+--- a/crates/larp-gpu/src/staging.rs
++++ b/crates/larp-gpu/src/staging.rs
+@@ -1,10 +1,10 @@
+ //! Upload memory for bytes the CPU sends to buffers in the card's memory.
+ //! A user cuts a piece of `n` bytes, writes the bytes into it, and queues a
+ //! copy out of it; the submission that takes the copy marks the piece taken
+-//! by its number. Pieces are cut from arenas of [`ARENA`] bytes, and an arena
++//! by its number. Pieces are cut from arenas sized by [`limits`]. An arena
+ //! is cut from again once nothing waits in it and the highest submission
+-//! that took a piece of it has finished. A piece of more than
+-//! [`ARENA_PIECE_MOST`] bytes is an upload buffer of its own, which the
++//! that took a piece of it has finished. A piece larger than the
++//! [`Limits::max_piece`] limit gets an upload buffer of its own, which the
+ //! caller retires once its copy is on a queue.
+ //!
+ //! Each user keeps its own [`Staging`] behind its own lock (the buffer
+@@ -29,10 +29,31 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+ 
+ use crate::host::host;
+ 
+-/// Bytes of an upload arena.
+-const ARENA: u64 = 16 << 20;
+-/// An upload of more than this gets a buffer of its own.
+-const ARENA_PIECE_MOST: u64 = 4 << 20;
++/// Arena allocation and suballocation use the same process-wide limits.
++struct Limits {
++    bytes: u64,
++    max_piece: u64,
++}
++
++impl Limits {
++    fn for_trims(trims: bool) -> Self {
++        if trims {
++            Self { bytes: 32 << 20, max_piece: 16 << 20 }
++        } else {
++            Self { bytes: 16 << 20, max_piece: 4 << 20 }
++        }
++    }
++
++    /// Bytes reserved in an arena, or none for a dedicated upload.
++    fn piece(&self, len: u64) -> Option<u64> {
++        (len <= self.max_piece).then(|| len.max(1).next_multiple_of(16))
++    }
++}
++
++fn limits() -> Limits {
++    Limits::for_trims(crate::perf_flags::submit_trims())
++}
++
+ const IDLE_MS: u64 = 5_000;
+ 
+ /// Upload memory cut for one upload: the CPU writes the piece, and the
+@@ -51,6 +72,8 @@ pub(crate) struct Piece {
+ struct Arena {
+     buffer: ID3D12Resource,
+     data: *mut u8,
++    /// Size of the mapped buffer returned by [`Want::make`].
++    bytes: u64,
+     /// Bytes cut since it was last (re)started.
+     used: u64,
+     usage: Usage,
+@@ -101,22 +124,21 @@ impl Staging {
+     }
+ 
+     /// Upload memory for `len` bytes: from an arena, or a buffer of its own
+-    /// over [`ARENA_PIECE_MOST`]. Makes nothing: where that takes upload
++    /// over [`Limits::max_piece`]. Makes nothing: where that takes upload
+     /// memory not yet made, what is wanted, which the caller makes with its
+     /// lock let go and cuts from with [`Staging::cut_with`].
+     pub(crate) fn cut(&mut self, len: u64) -> Result<Piece, Want> {
+         let (name, made) = (self.name, self.made);
+         let want = |own| Want { len, own, name, made };
+-        if len > ARENA_PIECE_MOST {
++        let Some(piece) = limits().piece(len) else {
+             return Err(want(true));
+-        }
+-        let piece = len.max(1).next_multiple_of(16);
++        };
+         if !self.has_room(piece) {
+             let finished = crate::host::finished();
+             let free = self
+                 .arenas
+                 .iter()
+-                .position(|a| a.as_ref().is_some_and(|a| a.usage.reusable(finished)));
++                .position(|a| a.as_ref().is_some_and(|a| piece <= a.bytes && a.usage.reusable(finished)));
+             let Some(i) = free else {
+                 return Err(want(false));
+             };
+@@ -131,7 +153,7 @@ impl Staging {
+     /// to the arenas, becomes the current one if that has no room for the
+     /// piece, and the piece is cut from the current one. `Err(made)`, with
+     /// nothing changed, where `made` cannot hold the piece (an arena for a
+-    /// piece over [`ARENA_PIECE_MOST`], a buffer of its own shorter than
++    /// piece over [`Limits::max_piece`], a buffer of its own shorter than
+     /// `len`): never for the `len` of the [`Want`] it was made for. The
+     /// caller drops it with its lock let go.
+     pub(crate) fn cut_with(&mut self, len: u64, made: Made) -> Result<Piece, Made> {
+@@ -141,17 +163,16 @@ impl Staging {
+             }
+             return Ok(Piece { buffer: made.buffer, offset: 0, data: made.data, arena: None });
+         }
+-        if len > ARENA_PIECE_MOST {
++        let Some(piece) = limits().piece(len).filter(|&piece| piece <= made.len) else {
+             return Err(made);
+-        }
+-        let arena = Some(Arena { buffer: made.buffer, data: made.data, used: 0, usage: Usage::default() });
++        };
++        let arena = Some(Arena { buffer: made.buffer, data: made.data, bytes: made.len, used: 0, usage: Usage::default() });
+         let i = self.arenas.iter().position(Option::is_none).unwrap_or(self.arenas.len());
+         if i == self.arenas.len() {
+             self.arenas.push(arena);
+         } else {
+             self.arenas[i] = arena;
+         }
+-        let piece = len.max(1).next_multiple_of(16);
+         if !self.has_room(piece) {
+             self.current = Some(i);
+         }
+@@ -173,7 +194,7 @@ impl Staging {
+     }
+ 
+     fn has_room(&self, piece: u64) -> bool {
+-        self.current.is_some_and(|i| self.arenas[i].as_ref().unwrap().used + piece <= ARENA)
++        self.current.is_some_and(|i| self.arenas[i].as_ref().is_some_and(|a| a.used + piece <= a.bytes))
+     }
+ 
+     /// A piece of `piece` bytes (on 16) from the current arena, which has
+@@ -185,7 +206,7 @@ impl Staging {
+         a.used += piece;
+         a.usage.waiting += 1;
+         a.usage.idle_since = None;
+-        // SAFETY: inside the arena's mapping (`ARENA` bytes).
++        // SAFETY: inside the arena's mapping (`a.bytes` bytes).
+         Piece { buffer: a.buffer.clone(), offset: at, data: unsafe { a.data.add(at as usize) }, arena: Some(i) }
+     }
+ 
+@@ -260,7 +281,7 @@ impl Want {
+     /// call may wait). `None` if the host made no upload buffer.
+     pub(crate) fn make(self) -> Option<Made> {
+         let host = host()?;
+-        let bytes = if self.own { self.len } else { ARENA };
++        let bytes = if self.own { self.len } else { limits().bytes };
+         let (buffer, data) = allocate_staging(
+             crate::host::on_wine(),
+             || crate::cardmem::may_place(bytes),
+@@ -288,6 +309,21 @@ pub(crate) struct Made {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn submit_trims_keeps_aligned_pieces_inside_the_selected_arena() {
++        for (trims, bytes, largest) in [(false, 16 << 20, 4 << 20), (true, 32 << 20, 16 << 20)] {
++            let limits = Limits::for_trims(trims);
++            assert_eq!(limits.bytes, bytes);
++            assert_eq!(limits.piece(0), Some(16));
++            assert_eq!(limits.piece(17), Some(32));
++            assert_eq!(limits.piece(largest - 1), Some(largest));
++            assert_eq!(limits.piece(largest), Some(largest));
++            assert_eq!(limits.piece(largest + 1), None);
++            assert_eq!(limits.piece(u64::MAX), None);
++            assert_eq!(bytes % largest, 0);
++        }
++    }
++
+     #[test]
+     fn a_spare_waits_for_every_piece_and_its_last_submission() {
+         let mut usage = Usage { waiting: 1, sent_in: 12, idle_since: None };
+@@ -361,15 +397,21 @@ mod tests {
+     #[ignore = "requires D3D12 upload buffers"]
+     fn trimming_a_spare_preserves_the_indices_of_queued_uploads() {
+         let mut staging = Staging::new("test upload", |_, _| {});
+-        let make = || Want { len: ARENA_PIECE_MOST, own: false, name: "test upload", made: |_, _| {} }.make().unwrap();
+-        let first = staging.cut_with(ARENA_PIECE_MOST, make()).ok().unwrap();
+-        for _ in 1..ARENA / ARENA_PIECE_MOST {
+-            let piece = staging.cut(ARENA_PIECE_MOST).ok().unwrap();
++        let Limits { bytes, max_piece } = limits();
++        let make = || Want { len: max_piece, own: false, name: "test upload", made: |_, _| {} }.make().unwrap();
++        let first = staging.cut_with(max_piece, make()).ok().unwrap();
++        assert_eq!(first.offset, 0);
++        for index in 1..bytes / max_piece {
++            let piece = staging.cut(max_piece).ok().unwrap();
++            assert_eq!(piece.arena, first.arena);
++            assert_eq!(piece.offset, index * max_piece);
++            assert_eq!(piece.data, first.data.wrapping_add(piece.offset as usize));
+             staging.taken(piece.arena, 7);
+         }
+-        let active = staging.cut_with(ARENA_PIECE_MOST, make()).ok().unwrap();
++        let active = staging.cut_with(max_piece, make()).ok().unwrap();
+         assert_eq!(first.arena, Some(0));
+         assert_eq!(active.arena, Some(1));
++        assert_eq!(active.offset, 0);
+ 
+         assert!(staging.trim(7, IDLE_MS).is_empty());
+         staging.taken(first.arena, 8);
+@@ -379,7 +421,7 @@ mod tests {
+         assert_eq!(released.as_slice(), &[first.buffer]);
+         assert!(staging.arenas[0].is_none());
+         staging.taken(active.arena, 9);
+-        let _ = staging.cut_with(ARENA_PIECE_MOST, make()).ok().unwrap();
++        let _ = staging.cut_with(max_piece, make()).ok().unwrap();
+         assert_eq!(staging.arenas.len(), 2);
+         assert_eq!(staging.arenas[1].as_ref().unwrap().usage.sent_in, 9);
+     }

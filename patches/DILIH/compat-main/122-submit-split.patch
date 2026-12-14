@@ -1,0 +1,896 @@
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index bced4197bb3094de3bc98dee700ccf694e9cb667..bf44c39f6adbd68a625885a0f114ae734a7e0b32 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -13350,6 +13350,7 @@ impl Host {
+             crate::list::recycle(lists, &order);
+             return 0;
+         };
++        sendprep::sent(&sent, n_lists);
+         let most = {
+             let mut line = line();
+             let Line { line: items, written, by_copy, lists: flying, .. } = &mut *line;
+@@ -13669,6 +13670,7 @@ impl Host {
+         queue: usize,
+         after: [u64; 2],
+     ) -> Option<Sent> {
++        sendprep::begin();
+         let queue = if late { queue } else { crate::queues::GRAPHICS };
+         crate::drains::submitted(queue, runs.iter().map(|r| &r.work));
+         // Diagnostics, with the fed heap's check: the lists' host queue,
+@@ -13701,6 +13703,7 @@ impl Host {
+         if !late {
+             self.settle(&mut submitted, WHY_SYNC);
+         } else if let Some(why) = late_blocked(runs) {
++            sendprep::blocked();
+             if why == WHY_READ {
+                 #[cfg(feature = "diagnostics")]
+                 let read_settle = ReadSettle::begin(runs);
+@@ -13836,6 +13839,7 @@ impl Host {
+                 // (only for the flights that write what it reads), and the
+                 // asking again (the landing wrote title memory).
+                 if late && recheck_plan() && late_blocked(runs) == Some(WHY_READ) {
++                    sendprep::blocked();
+                     let settling = std::time::Instant::now();
+                     {
+                         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayWait);
+@@ -13851,6 +13855,7 @@ impl Host {
+                 // are settled, and the asking made again: the copy-back wrote
+                 // title memory, which other copies of it must see.
+                 if behind && stale_under_flights(runs) {
++                    sendprep::blocked();
+                     let settling = std::time::Instant::now();
+                     self.settle(&mut submitted, WHY_STALE);
+                     settled += settling.elapsed();
+@@ -13887,6 +13892,7 @@ impl Host {
+                 if !waits.is_empty() {
+                     let met = |line: &Line| waits.iter().any(|&(a, b)| touches(&line.written, a, b));
+                     if met(&line()) {
++                        sendprep::blocked();
+                         let waiting = std::time::Instant::now();
+                         {
+                             let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayWait);
+@@ -13900,6 +13906,7 @@ impl Host {
+                 }
+             }
+             let had_deferred = list.run_deferred(&mut batch);
++            sendprep::prepared();
+             crate::submitzones::to(crate::submitzones::Place::Preludes);
+             let first = lists.len();
+             firsts.push(first);
+@@ -13986,6 +13993,7 @@ impl Host {
+         // write follows them in the same submission.
+         let flown = late;
+         if flown && self.card_results_low() {
++            sendprep::blocked();
+             let settling = std::time::Instant::now();
+             self.settle(&mut submitted, WHY_MOST);
+             settled += settling.elapsed();
+diff --git a/crates/larp-gpu/src/host/sendprep.rs b/crates/larp-gpu/src/host/sendprep.rs
+index 6b1ff2bfac169badc77be9bb1f64a5bf2654f1c8..354f431199654c33b32ed13c03632e6fe2bd9277 100644
+--- a/crates/larp-gpu/src/host/sendprep.rs
++++ b/crates/larp-gpu/src/host/sendprep.rs
+@@ -18,17 +18,156 @@
+ //! - No non-carded `Shadow` refreshed in both the prefix and the suffix
+ //!   (preventing write-after-read into host-readable shadow memory while the
+ //!   prefix is still executing on the GPU).
++//!
++//! Cuts are aimed at a halving scheme by weight (steps and bytes): with
++//! three groups the first holds about a quarter, the second a quarter, the
++//! last a half, so each group's card time covers the next group's
++//! preparation (card time per list about 0.16 ms against about 0.06 ms of
++//! preparation, `RESEARCH-CARD-BUDGET-6DEC.md`).
++//!
++//! - off (unset, `0`): one relaxed read in each hook, nothing else.
++//! - `report`: behaviour unchanged. The cuts are planned and, in the one
++//!   submission that runs, the time from each planned group's last list
++//!   prepared to the send is summed (an upper bound of the gain: the extra
++//!   per-submission work of more submissions is not taken off; it is shown
++//!   as `outside_steps_ms_per_submission`).
++//! - `1`: live. `LARP_SEND_AS_PREPARED_PARTS` sets the most groups (2-8,
++//!   default 3). Must be zero: `order_violations` (a group reached the queue
++//!   out of order or below an earlier group's fence value),
++//!   `fence_before_last_group` (the title signalled the queue while groups
++//!   of its call were unsent), `sent_with_unsent_dependency` (at a group's
++//!   send, with the steps as they were done: a later list writes title
++//!   memory, or writes what the group read, or reads what it writes).
++//!
++//! A line every 5 s and a summary at exit (`crate::stall::on_exit`).
++
++use std::cell::RefCell;
++use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
++use std::sync::{Mutex, OnceLock};
++use std::time::Instant;
+ 
+ use crate::object::This;
+ 
+-/// Number of target groups for a large submission (2 groups -> single cut at 50%
+-/// weight, balancing CPU/GPU overlap against per-group pre-submission overhead).
+-const PARTS: usize = 2;
+-/// Minimum total submission weight before splitting is worthwhile.
+-const MIN_WEIGHT: u64 = 96;
+-/// Maximum failed cut checks before sending the remainder as one group.
++const OFF: u8 = 0;
++const REPORT: u8 = 1;
++const LIVE: u8 = 2;
++
++/// A call below this weight (steps and 64 KiB units of bytes) is not split.
++const MIN_WEIGHT: u64 = 256;
++
++/// Boundaries looked at and found not closed, at most, in one call.
+ const MAX_TRIES: usize = 4;
+ 
++/// The switch's value, read once.
++fn mode() -> u8 {
++    static MODE: OnceLock<u8> = OnceLock::new();
++    *MODE.get_or_init(|| {
++        let v = std::env::var("LARP_SEND_AS_PREPARED").unwrap_or_default();
++        let m = parse_mode(&v);
++        if m != OFF {
++            FIRST_FRAME.store(crate::frame::current(), Relaxed);
++            crate::stall::on_exit(at_exit);
++            tracing::info!(
++                mode = name(m),
++                parts = parts(),
++                min_weight = MIN_WEIGHT,
++                "send as prepared: {}",
++                if m == REPORT {
++                    "groups planned and timed, behaviour unchanged"
++                } else {
++                    "each group of a submission goes to the queue once prepared"
++                }
++            );
++        }
++        m
++    })
++}
++
++fn parse_mode(v: &str) -> u8 {
++    match v.trim() {
++        "" | "0" => OFF,
++        "report" => REPORT,
++        "1" => LIVE,
++        other => {
++            tracing::warn!(value = other, "LARP_SEND_AS_PREPARED: report or 1; anything else is off");
++            OFF
++        }
++    }
++}
++
++fn name(m: u8) -> &'static str {
++    match m {
++        REPORT => "report",
++        LIVE => "1",
++        _ => "off",
++    }
++}
++
++/// `LARP_SEND_AS_PREPARED_PARTS`: the most groups a call is split into.
++fn parts() -> usize {
++    static PARTS: OnceLock<usize> = OnceLock::new();
++    *PARTS.get_or_init(|| parse_parts(std::env::var("LARP_SEND_AS_PREPARED_PARTS").ok().as_deref()))
++}
++
++fn parse_parts(raw: Option<&str>) -> usize {
++    raw.and_then(|v| v.trim().parse().ok()).unwrap_or(3usize).clamp(2, 8)
++}
++
++// The counters, since the start.
++const CALLS: usize = 0;
++const SMALL: usize = 1;
++const SPLIT: usize = 2;
++const GROUPS: usize = 3;
++const EARLY: usize = 4;
++const ADVANCE_US: usize = 5;
++const SUBMITS: usize = 6;
++const OUTSIDE_US: usize = 7;
++const PLAN_US: usize = 8;
++// Cut-offs: a boundary where a cut was due and could not be made, by the
++// first reason found (in this order).
++const CUT_TWICE: usize = 9;
++const CUT_RUN: usize = 10;
++const CUT_TITLE_WRITE: usize = 11;
++const CUT_READ_REFRESH: usize = 12;
++const CUT_READ_FILL: usize = 13;
++const CUT_READ_HOST: usize = 14;
++const CUT_READ_COPY: usize = 15;
++const MISSED: usize = 16;
++const LATER_BLOCKED: usize = 17;
++const UNMATCHED: usize = 18;
++const ORDER_BAD: usize = 19;
++const SIGNAL_EARLY: usize = 20;
++const DEP_UNSENT: usize = 21;
++const N: usize = 22;
++
++static TOTAL: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
++static FIRST_FRAME: AtomicU64 = AtomicU64::new(0);
++
++fn add(i: usize, n: u64) {
++    TOTAL[i].fetch_add(n, Relaxed);
++}
++
++/// Says a must-be-zero event, the first few times.
++fn said(counter: &str, what: std::fmt::Arguments) {
++    static SAID: AtomicU64 = AtomicU64::new(0);
++    if SAID.fetch_add(1, Relaxed) < 40 {
++        tracing::warn!("send as prepared (LARP_SEND_AS_PREPARED={}): {counter}: {what}", name(mode()));
++    }
++}
++
++fn reason_name(r: usize) -> &'static str {
++    match r {
++        CUT_TWICE => "a list named twice",
++        CUT_RUN => "a later step may write title memory anywhere",
++        CUT_TITLE_WRITE => "a later title buffer copy writes what an earlier list reads",
++        CUT_READ_REFRESH => "a later refresh of another copy over what an earlier list's shaders write",
++        CUT_READ_FILL => "a later fill reads what an earlier list writes",
++        CUT_READ_HOST => "a later read on the CPU of what an earlier list writes",
++        CUT_READ_COPY => "a later title buffer copy touches what an earlier list writes",
++        _ => "?",
++    }
++}
++
+ const K_REFRESH: u8 = 0;
+ const K_COPY: u8 = 1;
+ const K_FILL: u8 = 2;
+@@ -165,10 +304,14 @@ fn touches_same(by_copy: &[(usize, usize, usize)], copy: usize, from: usize, to:
+             .any(|&(owner, a, b)| owner == copy && a < to && b > from)
+ }
+ 
+-/// Returns `true` if `rest` is closed against `p` (safe to cut before `rest`).
++#[cfg(test)]
+ fn is_cut_safe(p: &Prefix, rest: &[Summary]) -> bool {
++    rest_reason(p, rest).is_none()
++}
++
++fn rest_reason(p: &Prefix, rest: &[Summary]) -> Option<usize> {
+     if rest.iter().any(|s| s.run) {
+-        return false;
++        return Some(CUT_RUN);
+     }
+     if !p.non_carded_refreshes.is_empty()
+         && rest
+@@ -176,13 +319,13 @@ fn is_cut_safe(p: &Prefix, rest: &[Summary]) -> bool {
+             .flat_map(|s| s.non_carded_refreshes.iter())
+             .any(|copy| p.non_carded_refreshes.contains(copy))
+     {
+-        return false;
++        return Some(CUT_READ_REFRESH);
+     }
+     if rest.iter().flat_map(|s| s.title_writes.iter()).any(|&(a, b)| super::touches(&p.read, a, b)) {
+-        return false;
++        return Some(CUT_TITLE_WRITE);
+     }
+     if p.written.is_empty() {
+-        return true;
++        return None;
+     }
+     // Page-aligned per-shadow refresh envelopes across the suffix (`(copy, min, max, count)`),
+     // matching `Batch::add`'s `[min(from), max(to)]` widening.
+@@ -208,33 +351,38 @@ fn is_cut_safe(p: &Prefix, rest: &[Summary]) -> bool {
+     }
+     for &(copy, ea, eb, count) in &envelopes {
+         if super::touches_other(&p.written, &p.by_copy, copy, ea, eb) {
+-            return false;
++            return Some(CUT_READ_REFRESH);
+         }
+         if count > 1 && touches_same(&p.by_copy, copy, ea, eb) {
+-            return false;
++            return Some(CUT_READ_REFRESH);
+         }
+     }
+     for s in rest {
+         for &(_, a, b, kind) in &s.reads {
+             if kind != K_REFRESH && super::touches(&p.written, a, b) {
+-                return false;
++                return Some(match kind { K_FILL => CUT_READ_FILL, K_HOST => CUT_READ_HOST, _ => CUT_READ_COPY });
+             }
+         }
+     }
+-    true
++    None
+ }
+ 
+-/// Computes group boundaries `[0, ..., sums.len()]` for `sums`.
++// Exercise the original two-group, 96-unit planner with its original tests.
++#[cfg(test)]
+ fn plan_bounds(sums: &[Summary]) -> Vec<usize> {
++    plan_for(sums, 2, 96, |_, _| {})
++}
++
++fn plan_for(sums: &[Summary], parts: usize, minimum: u64, count: impl Fn(usize, u64)) -> Vec<usize> {
+     let n = sums.len();
+     if n < 2 {
+         return vec![0, n];
+     }
+     let total: u64 = sums.iter().map(|s| s.weight).sum();
+-    if total < MIN_WEIGHT {
++    if total < minimum {
+         return vec![0, n];
+     }
+-    let targets: [u64; PARTS - 1] = [total >> 1];
++    let targets: Vec<u64> = (1..parts).map(|k| total >> (parts - k)).collect();
+     let mut bounds = vec![0];
+     let mut t = 0;
+     let mut weight = 0u64;
+@@ -246,18 +394,21 @@ fn plan_bounds(sums: &[Summary]) -> Vec<usize> {
+         if t >= targets.len() || weight < targets[t] {
+             continue;
+         }
+-        if is_cut_safe(&prefix, &sums[j..]) {
+-            bounds.push(j);
+-            while t < targets.len() && weight >= targets[t] {
+-                t += 1;
+-            }
+-        } else {
++        if let Some(why) = rest_reason(&prefix, &sums[j..]) {
++            count(why, 1);
+             tries += 1;
+             if tries >= MAX_TRIES {
+                 break;
+             }
++        } else {
++            bounds.push(j);
++            while t < targets.len() && weight >= targets[t] {
++                t += 1;
++            }
++
+         }
+     }
++    count(MISSED, (targets.len() - t) as u64);
+     bounds.push(n);
+     bounds
+ }
+@@ -290,43 +441,435 @@ fn reaches_min_weight(hosts: &[Vec<&super::HostList>]) -> bool {
+     false
+ }
+ 
+-/// Splits `lists` into safe closed groups when worthwhile and sends each group
+-/// atomically under a single `host.submitted` lock hold via `execute_late_locked`.
+-pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) {
+-    host.send_late(queue, |submitted| execute_locked(host, submitted, lists, queue));
+-}
+-
+-fn closed_groups(hosts: &[Vec<&super::HostList>]) -> Vec<usize> {
++fn summaries(hosts: &[Vec<&super::HostList>]) -> Vec<Summary> {
+     let (written, by_copy) = {
+         let line = super::line();
+         (line.written.clone(), line.by_copy.clone())
+     };
+-    let sums: Vec<Summary> = hosts.iter().map(|h| summary(h, Some((&written, &by_copy)))).collect();
+-    plan_bounds(&sums)
++    hosts.iter().map(|h| summary(h, Some((&written, &by_copy)))).collect()
++}
++
++fn closed_groups(hosts: &[Vec<&super::HostList>]) -> Vec<usize> {
++    plan_for(&summaries(hosts), parts(), MIN_WEIGHT, add)
+ }
+ 
+ mod detached;
+ pub(crate) use detached::execute_detached;
+ 
+-fn execute_locked(host: &super::Host, submitted: &mut [u64; 2], lists: &[This], queue: usize) -> usize {
+-    let n = lists.len();
+-    if n < 2 || (1..n).any(|i| !lists[i].is_null() && lists[..i].contains(&lists[i])) {
+-        let (taken, order) = crate::list::detach(lists);
+-        return host.execute_late_locked(submitted, taken, order, queue, [0; 2]);
++/// The call this thread is sending, for the hooks in `Host::submit`.
++struct Call {
++    mode: u8,
++    // Keep owned summaries, never raw pointers to title lists after detach.
++    sums: Vec<Summary>,
++    bounds: Vec<usize>,
++    /// Report: where each group's runs end in the one submission.
++    run_ends: Vec<usize>,
++    /// Live: the group being submitted.
++    group: usize,
++    /// The last group sent, and the fence value behind it.
++    last_sent: Option<(usize, u64)>,
++    /// Live: when each group was sent.
++    sends: Vec<Instant>,
++    /// The submission under way: its start, and each run's preparation's end.
++    begun: Option<Instant>,
++    prepared: Vec<Instant>,
++}
++
++thread_local! {
++    static CALL: RefCell<Option<Call>> = const { RefCell::new(None) };
++}
++
++/// Live: the title queue of the call being split (0: none) and its groups
++/// not yet sent, for [`title_signal`].
++static CALL_QUEUE: AtomicUsize = AtomicUsize::new(0);
++static PENDING: AtomicUsize = AtomicUsize::new(0);
++
++struct Clear;
++impl Drop for Clear {
++    fn drop(&mut self) {
++        CALL.with(|c| *c.borrow_mut() = None);
++        // All groups run under the one host submission lock.
++        CALL_QUEUE.store(0, Relaxed);
++        PENDING.store(0, Relaxed);
++    }
++}
++
++/// DILIH: report and live take precedence over fixed-size splitting.
++pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize, title_queue: usize, most: usize) {
++    let m = mode();
++    if m == OFF {
++        host.send_late(queue, |submitted| {
++            let mut total = 0;
++            for chunk in crate::queue::split(lists, most) {
++                let (taken, order) = crate::list::detach(chunk);
++                total += host.execute_late_locked(submitted, taken, order, queue, [0; 2]);
++            }
++            total
++        });
++        return;
+     }
++    line_due();
++    host.send_late(queue, |submitted| execute_locked(host, submitted, lists, queue, title_queue, m));
++}
++
++fn execute_locked(
++    host: &super::Host,
++    submitted: &mut [u64; 2],
++    lists: &[This],
++    queue: usize,
++    title_queue: usize,
++    m: u8,
++) -> usize {
++    add(CALLS, 1);
++    let planning = Instant::now();
++    let n = lists.len();
+     let hosts: Vec<Vec<&super::HostList>> = lists.iter().map(|&l| crate::list::host_lists_of(l)).collect();
+-    if !reaches_min_weight(&hosts) {
+-        drop(hosts);
++    let mut sums = Vec::new();
++    let bounds = if (1..n).any(|i| !lists[i].is_null() && lists[..i].contains(&lists[i])) {
++        add(CUT_TWICE, 1);
++        vec![0, n]
++    } else if n < 2 || !reaches_min_weight(&hosts) {
++        add(SMALL, 1);
++        vec![0, n]
++    } else {
++        sums = summaries(&hosts);
++        plan_for(&sums, parts(), MIN_WEIGHT, add)
++    };
++    let groups = bounds.len() - 1;
++    let mut run_ends = Vec::new();
++    if m == REPORT {
++        let mut at = 0;
++        for pair in bounds.windows(2) {
++            at += hosts[pair[0]..pair[1]].iter().map(Vec::len).sum::<usize>();
++            run_ends.push(at);
++        }
++    }
++    drop(hosts);
++    add(PLAN_US, planning.elapsed().as_micros() as u64);
++    let _clear = Clear;
++    CALL.with(|c| *c.borrow_mut() = Some(Call {
++        mode: m,
++        sums,
++        bounds: bounds.clone(),
++        run_ends,
++        group: 0,
++        last_sent: None,
++        sends: Vec::new(),
++        begun: None,
++        prepared: Vec::new(),
++    }));
++    if m == REPORT {
+         let (taken, order) = crate::list::detach(lists);
++        if !order.iter().copied().eq(0..taken.len()) {
++            CALL.with(|c| *c.borrow_mut() = None);
++            add(UNMATCHED, 1);
++        }
+         return host.execute_late_locked(submitted, taken, order, queue, [0; 2]);
+     }
+-    let bounds = closed_groups(&hosts);
+-    let mut total_lists = 0;
+-    for pair in bounds.windows(2) {
++    if groups > 1 {
++        PENDING.store(groups, Relaxed);
++        CALL_QUEUE.store(title_queue, Relaxed);
++    }
++    let mut total = 0;
++    for (g, pair) in bounds.windows(2).enumerate() {
++        CALL.with(|c| {
++            if let Some(call) = c.borrow_mut().as_mut() {
++                call.group = g;
++            }
++        });
+         let (taken, order) = crate::list::detach(&lists[pair[0]..pair[1]]);
+-        total_lists += host.execute_late_locked(submitted, taken, order, queue, [0; 2]);
++        total += host.execute_late_locked(submitted, taken, order, queue, [0; 2]);
++        PENDING.store(groups - g - 1, Relaxed);
++    }
++    let sends = CALL.with(|c| c.borrow_mut().as_mut().map(|call| std::mem::take(&mut call.sends))).unwrap_or_default();
++    add(GROUPS, sends.len() as u64);
++    if sends.len() > 1 {
++        add(SPLIT, 1);
++        add(EARLY, (sends.len() - 1) as u64);
++        let last = sends[sends.len() - 1];
++        let advance: u64 = sends[..sends.len() - 1].iter().map(|&t| last.duration_since(t).as_micros() as u64).sum();
++        add(ADVANCE_US, advance);
++    }
++    total
++}
++
++/// `Host::submit`, on entry.
++pub(super) fn begin() {
++    if mode() == OFF {
++        return;
++    }
++    CALL.with(|c| {
++        if let Some(call) = c.borrow_mut().as_mut() {
++            call.begun = Some(Instant::now());
++            call.prepared.clear();
++        }
++    });
++}
++
++/// `Host::submit`: a run's steps have run.
++pub(super) fn prepared() {
++    if mode() == OFF {
++        return;
++    }
++    CALL.with(|c| {
++        if let Some(call) = c.borrow_mut().as_mut() {
++            call.prepared.push(Instant::now());
++        }
++    });
++}
++
++/// `Host::submit`: the submission's preparing waits for flights or settles
++/// them (a read of what they write, a step that may write title memory, a
++/// stale refresh under their writes, a fill's wait, the card's compare
++/// results low). Counted for the later groups of a split call: the cost the
++/// checks did not foresee.
++pub(super) fn blocked() {
++    if mode() != LIVE {
++        return;
++    }
++    CALL.with(|c| {
++        if let Some(call) = c.borrow().as_ref()
++            && call.group > 0
++        {
++            add(LATER_BLOCKED, 1);
++        }
++    });
++}
++
++/// The signal behind this group and the actual declared and closed ranges.
++pub(super) fn sent(sent: &super::Sent, runs: usize) {
++    let (queue, fence) = (sent.queue, sent.fence);
++    if mode() == OFF {
++        return;
++    }
++    let now = Instant::now();
++    let checking = Instant::now();
++    CALL.with(|c| {
++        let mut c = c.borrow_mut();
++        let Some(call) = c.as_mut() else { return };
++        if let Some(begun) = call.begun.take() {
++            let outside = match (call.prepared.first(), call.prepared.last()) {
++                (Some(&first), Some(&last)) => first.duration_since(begun) + now.duration_since(last),
++                _ => now.duration_since(begun),
++            };
++            add(SUBMITS, 1);
++            add(OUTSIDE_US, outside.as_micros() as u64);
++        }
++        if call.mode == REPORT {
++            let groups = call.run_ends.len();
++            add(GROUPS, groups as u64);
++            if groups > 1 {
++                add(SPLIT, 1);
++                add(EARLY, (groups - 1) as u64);
++            }
++            if call.prepared.len() != runs || call.run_ends.last() != Some(&runs) {
++                add(UNMATCHED, 1);
++                return;
++            }
++            let advance: u64 = call.run_ends[..groups - 1]
++                .iter()
++                .filter(|&&end| end > 0)
++                .map(|&end| now.duration_since(call.prepared[end - 1]).as_micros() as u64)
++                .sum();
++            add(ADVANCE_US, advance);
++            return;
++        }
++        // Live: in order, above the group before.
++        let g = call.group;
++        if let Some((before, value)) = call.last_sent
++            && (g <= before || fence <= value)
++        {
++            add(ORDER_BAD, 1);
++            said(
++                "order_violations",
++                format_args!("group {g} sent after group {before} (fence {fence} after {value}) on host queue {queue}"),
++            );
++        }
++        call.last_sent = Some((g, fence));
++        call.sends.push(now);
++        let end = call.bounds[g + 1];
++        if end >= call.sums.len() {
++            return;
++        }
++        let mut p = Prefix::default();
++        for sum in &call.sums[call.bounds[g]..end] {
++            p.take(sum);
++        }
++        let more: Vec<_> = sent.back.iter().flat_map(|(shadow, ranges)| {
++            let owner = std::sync::Arc::as_ptr(shadow) as usize;
++            ranges.iter().map(move |&(a, b)| (owner, a, b))
++        }).chain(super::closed_in_line(&sent.closed))
++          .chain(sent.backs.iter().map(|&(a, b)| (0, a, b)))
++          .map(|(owner, a, b)| {
++              let (from, to) = page_align(a, b);
++              (owner, from, to)
++          }).collect();
++        super::join_ranges(&mut p.written, more.iter().map(|&(_, a, b)| (a, b)));
++        super::join_copy_ranges(&mut p.by_copy, more);
++        if let Some(why) = rest_reason(&p, &call.sums[end..]) {
++            add(DEP_UNSENT, 1);
++            said("sent_with_unsent_dependency", format_args!("group {g} of {}: {}", call.bounds.len() - 1, reason_name(why)));
++        }
++    });
++    if mode() == LIVE {
++        add(PLAN_US, checking.elapsed().as_micros() as u64);
++    }
++}
++
++/// `crate::queue`'s signal: the title signals queue `title_queue`.
++pub(crate) fn title_signal(title_queue: usize) {
++    if mode() != LIVE {
++        return;
++    }
++    if title_queue != 0 && CALL_QUEUE.load(Relaxed) == title_queue && PENDING.load(Relaxed) > 0 {
++        add(SIGNAL_EARLY, 1);
++        said("fence_before_last_group", format_args!("{} groups of the call unsent", PENDING.load(Relaxed)));
++    }
++}
++
++/// The interval's line every 5 s; called at each call with the switch on.
++fn line_due() {
++    static LINE_MS: AtomicU64 = AtomicU64::new(0);
++    static SHOWN: Mutex<([u64; N], u64, u64)> = Mutex::new(([0; N], 0, 0));
++    let now = super::now_ms();
++    let last = LINE_MS.load(Relaxed);
++    if now < last + 5_000 || LINE_MS.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
++        return;
++    }
++    let total: [u64; N] = std::array::from_fn(|i| TOTAL[i].load(Relaxed));
++    let frame = crate::frame::current();
++    let (d, frames, secs) = {
++        let mut shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
++        let d: [u64; N] = std::array::from_fn(|i| total[i].saturating_sub(shown.0[i]));
++        let since = if shown.2 == 0 { FIRST_FRAME.load(Relaxed) } else { shown.1 };
++        let secs = (if shown.2 == 0 { 0 } else { now.saturating_sub(shown.2) }) as f64 / 1e3;
++        *shown = (total, frame, now.max(1));
++        (d, frame.saturating_sub(since).max(1) as f64, secs)
++    };
++    say(&d, frames, &format!("last {secs:.0} s"));
++}
++
++fn say(d: &[u64; N], frames: f64, when: &str) {
++    let per = |n: u64| n as f64 / frames;
++    let ms = |us: u64| us as f64 / 1e3 / frames;
++    let outside = if d[SUBMITS] == 0 { 0.0 } else { d[OUTSIDE_US] as f64 / 1e3 / d[SUBMITS] as f64 };
++    tracing::info!(
++        "send as prepared (LARP_SEND_AS_PREPARED={}) {when}: frames={frames:.0} calls={} split_calls={} small_calls={} \
++         groups_per_frame={:.2} sent_early_per_frame={:.2} ms_gained_per_frame={:.2} ({}) \
++         outside_steps_ms_per_submission={outside:.3} submissions={} plan_check_ms_per_frame={:.3} \
++         later_groups_waited_for_flights={} unmatched={}; cut-offs: named_twice={} run={} title_write={} read_refresh={} \
++         read_fill={} read_host={} read_copy={} targets_missed={}; must be zero: order_violations={} \
++         fence_before_last_group={} sent_with_unsent_dependency={}",
++        name(mode()),
++        d[CALLS],
++        d[SPLIT],
++        d[SMALL],
++        per(d[GROUPS]),
++        per(d[EARLY]),
++        ms(d[ADVANCE_US]),
++        if mode() == REPORT {
++            "upper bound: planned groups' last list prepared to the send"
++        } else {
++            "early groups on the queue ahead of their call's last"
++        },
++        d[SUBMITS],
++        ms(d[PLAN_US]),
++        d[LATER_BLOCKED],
++        d[UNMATCHED],
++        d[CUT_TWICE],
++        d[CUT_RUN],
++        d[CUT_TITLE_WRITE],
++        d[CUT_READ_REFRESH],
++        d[CUT_READ_FILL],
++        d[CUT_READ_HOST],
++        d[CUT_READ_COPY],
++        d[MISSED],
++        d[ORDER_BAD],
++        d[SIGNAL_EARLY],
++        d[DEP_UNSENT],
++    );
++}
++
++/// The summary since the start, at exit.
++fn at_exit() {
++    let total: [u64; N] = std::array::from_fn(|i| TOTAL[i].load(Relaxed));
++    let frames = crate::frame::current().saturating_sub(FIRST_FRAME.load(Relaxed)).max(1) as f64;
++    say(&total, frames, "summary since start (at exit)");
++}
++
++#[cfg(test)]
++mod donor_tests {
++    use super::*;
++
++    fn prefix(writes: &[(usize, usize, usize)], reads: &[(usize, usize)]) -> Prefix {
++        let mut p = Prefix::default();
++        let s = Summary {
++            writes: writes.to_vec(),
++            reads: reads.iter().map(|&(a, b)| (0, a, b, K_HOST)).collect(),
++            ..Summary::default()
++        };
++        p.take(&s);
++        p
++    }
++
++    #[test]
++    fn a_later_run_step_is_never_cut_after() {
++        let p = prefix(&[], &[]);
++        let rest = [Summary { run: true, ..Summary::default() }];
++        assert_eq!(rest_reason(&p, &rest), Some(CUT_RUN));
++    }
++
++    #[test]
++    fn a_later_title_write_over_an_earlier_read_is_not_closed() {
++        let p = prefix(&[], &[(0x1000, 0x2000)]);
++        let hit = [Summary { title_writes: vec![(0x1800, 0x1900)], ..Summary::default() }];
++        let clear = [Summary { title_writes: vec![(0x2000, 0x3000)], ..Summary::default() }];
++        assert_eq!(rest_reason(&p, &hit), Some(CUT_TITLE_WRITE));
++        assert_eq!(rest_reason(&p, &clear), None);
++    }
++
++    #[test]
++    fn later_reads_of_earlier_writes_are_not_closed_by_kind() {
++        let p = prefix(&[(7, 0x1000, 0x2000)], &[]);
++        let read = |kind| [Summary { reads: vec![(0, 0x1100, 0x1200, kind)], ..Summary::default() }];
++        assert_eq!(rest_reason(&p, &read(K_HOST)), Some(CUT_READ_HOST));
++        assert_eq!(rest_reason(&p, &read(K_FILL)), Some(CUT_READ_FILL));
++        assert_eq!(rest_reason(&p, &read(K_COPY)), Some(CUT_READ_COPY));
++        // A refresh of the same copy that wrote the bytes is closed; another copy's is not.
++        let refresh = |copy| [Summary { reads: vec![(copy, 0x1100, 0x1200, K_REFRESH)], ..Summary::default() }];
++        assert_eq!(rest_reason(&p, &refresh(7)), None);
++        assert_eq!(rest_reason(&p, &refresh(8)), Some(CUT_READ_REFRESH));
++        // Bytes past the writes.
++        let after = [Summary { reads: vec![(0, 0x2000, 0x2100, K_HOST)], ..Summary::default() }];
++        assert_eq!(rest_reason(&p, &after), None);
++    }
++}
++
++#[cfg(test)]
++mod controls {
++    use super::*;
++
++    #[test]
++    fn donor_modes_and_parts() {
++        assert_eq!(parse_mode(""), OFF);
++        assert_eq!(parse_mode("0"), OFF);
++        assert_eq!(parse_mode(" report "), REPORT);
++        assert_eq!(parse_mode("1"), LIVE);
++        assert_eq!(parse_parts(None), 3);
++        assert_eq!(parse_parts(Some("1")), 2);
++        assert_eq!(parse_parts(Some("99")), 8);
++    }
++
++    #[test]
++    fn groups_halve_remaining_weight_and_respect_dependencies() {
++        let mut sums: Vec<_> = (0..8).map(|_| Summary { weight: 32, ..Summary::default() }).collect();
++        let plan = |sums: &[Summary]| plan_for(sums, 3, MIN_WEIGHT, |_, _| {});
++        assert_eq!(plan(&sums[..7]), [0, 7]);
++        assert_eq!(plan(&sums), [0, 2, 4, 8]);
++        sums[0].non_carded_refreshes.push(1);
++        sums[7].non_carded_refreshes.push(1);
++        assert_eq!(plan(&sums), [0, 8]);
+     }
+-    total_lists
+ }
+ 
+ #[cfg(test)]
+diff --git a/crates/larp-gpu/src/host/sendprep/detached.rs b/crates/larp-gpu/src/host/sendprep/detached.rs
+index 2ce4005a28f6008f0d38fe6797d0b1e042f51578..3aa8843cc9cb5c7299add0c46625a3c0e1bba616 100644
+--- a/crates/larp-gpu/src/host/sendprep/detached.rs
++++ b/crates/larp-gpu/src/host/sendprep/detached.rs
+@@ -15,6 +15,12 @@ pub(crate) fn execute_detached(
+     queue: usize,
+     count: usize,
+ ) {
++    // Ahead already applied SUBMIT_SPLIT at detach. Live send-as-prepared
++    // excludes ahead, and a report must not change a submission.
++    if super::mode() != super::LIVE {
++        host.execute_late(lists, order, queue, [0; 2]);
++        return;
++    }
+     if count < 2 || !in_order(lists.len(), &order) || lists.len() != count || !lists.iter().all(|l| l.ends_list()) {
+         host.execute_late(lists, order, queue, [0; 2]);
+         return;
+diff --git a/crates/larp-gpu/src/queue.rs b/crates/larp-gpu/src/queue.rs
+index 8f826741a05251ef152467c0d57f842354df2dd0..9040f542b213b3a009096142f701d696236db771 100644
+--- a/crates/larp-gpu/src/queue.rs
++++ b/crates/larp-gpu/src/queue.rs
+@@ -328,9 +328,8 @@ fn submit_cut(this: This, lists: &[This]) {
+         // Sent to the card and not waited for: their host sides are taken
+         // from the title's lists (which it may reset before they have run)
+         // and come back, with their tables' slots, when they are settled.
+-        // Large submissions are split into closed groups (`sendprep`) so the
+-        // GPU starts executing earlier groups while later groups prepare.
+-        crate::host::sendprep::execute(host, &lists[..first], crate::queues::for_kind(queue(this).kind));
++        let to = crate::queues::for_kind(queue(this).kind);
++        crate::host::sendprep::execute(host, &lists[..first], to, this as usize, ahead::split_most());
+     } else if first > 0 {
+         let now: Vec<_> = lists[..first]
+             .iter()
+@@ -379,7 +378,7 @@ fn submit_cut(this: This, lists: &[This]) {
+ }
+ 
+ mod ahead;
+-pub(crate) use ahead::Ahead;
++pub(crate) use ahead::{Ahead, split};
+ 
+ /// Adds `what()` to what the queue holds, if it holds anything (it waits
+ /// for a fence): whether it was added.
+@@ -1136,6 +1135,7 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
+     if fence.is_null() {
+         return E_INVALIDARG;
+     }
++    crate::host::sendprep::title_signal(this as usize);
+     let _zones = crate::submitzones::enter(crate::submitzones::Place::Signal);
+     let _timed = crate::framewaits::call(crate::framewaits::Call::Signal);
+     crate::framewaits::signalled(fence as usize, value);
+diff --git a/crates/larp-gpu/src/queue/ahead.rs b/crates/larp-gpu/src/queue/ahead.rs
+index 0523466b5e4f68d4224c517d91690e02b7a16acf..5fa8aec467d9accdb76e734a7d4cafa692a16718 100644
+--- a/crates/larp-gpu/src/queue/ahead.rs
++++ b/crates/larp-gpu/src/queue/ahead.rs
+@@ -105,7 +105,7 @@ impl Ahead {
+ /// once go to the card N title lists at a time, each part a submission of
+ /// its own, so the card starts on the first part while the next is
+ /// prepared.
+-fn split_most() -> usize {
++pub(super) fn split_most() -> usize {
+     static MOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+     *MOST.get_or_init(|| {
+         let most = std::env::var("LARP_SUBMIT_SPLIT").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+@@ -118,10 +118,31 @@ fn split_most() -> usize {
+ 
+ /// `lists` in parts of at most `most` (0: whole). Whole if a list is in it
+ /// twice: `crate::list::detach` takes a list's host side once per call.
+-fn split<T: PartialEq>(lists: &[T], most: usize) -> std::slice::Chunks<'_, T> {
++pub(crate) fn split<T: PartialEq>(lists: &[T], most: usize) -> std::slice::Chunks<'_, T> {
+     let twice = || lists.iter().enumerate().any(|(i, l)| lists[..i].contains(l));
+     if most == 0 || lists.len() <= most || twice() {
+         return lists.chunks(lists.len().max(1));
+     }
+     lists.chunks(most)
+ }
++
++#[cfg(test)]
++mod split_tests {
++    use super::split;
++
++    fn sizes(lists: &[u32], most: usize) -> Vec<usize> {
++        split(lists, most).map(<[u32]>::len).collect()
++    }
++
++    #[test]
++    fn parts_of_at_most_most() {
++        assert_eq!(sizes(&[1, 2, 3, 4, 5], 2), [2, 2, 1]);
++        assert_eq!(sizes(&[1, 2, 3, 4, 5], 0), [5]);
++        assert_eq!(sizes(&[1, 2, 3], 8), [3]);
++    }
++
++    #[test]
++    fn a_list_in_it_twice_keeps_it_whole() {
++        assert_eq!(sizes(&[1, 2, 3, 1], 2), [4]);
++    }
++}

@@ -1,0 +1,166 @@
+diff --git a/crates/larp-gpu/src/bufobj.rs b/crates/larp-gpu/src/bufobj.rs
+index 2837f6514eee3976e38b2ca89f592b7232b2a7af..ba0e99698b0aed76f948d301a021f44571c6651f 100644
+--- a/crates/larp-gpu/src/bufobj.rs
++++ b/crates/larp-gpu/src/bufobj.rs
+@@ -133,6 +133,39 @@ const LEAVE_WORDS: [&str; LEAVES] = [
+     "a write of the layer's",
+ ];
+ 
++/// DILIH LARP_OPEN_SEND_ONCE=1. The host already sends once per object.
++/// Track each write from its opening until the close queues the upload.
++/// Keep the normal send when any overlapping close had no copy to update.
++/// Remove this opt-in after validating upload counts and rendering across backends.
++#[derive(Default)]
++struct OpenSends {
++    pending: usize,
++    queued: bool,
++}
++
++impl OpenSends {
++    fn opened(&mut self) {
++        if self.pending == 0 {
++            self.queued = true;
++        }
++        self.pending += 1;
++    }
++
++    fn finished(&mut self, how: Closed) {
++        self.queued &= matches!(how, Closed::Sent);
++        self.pending -= 1;
++    }
++
++    fn can_skip(&self) -> bool {
++        self.pending == 0 && self.queued
++    }
++}
++
++fn open_send_once() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| larp_core::switch::exact_on("LARP_OPEN_SEND_ONCE", "1"))
++}
++
+ /// A buffer object of the class (or one that left it).
+ pub(crate) struct Object {
+     pub(crate) start: usize,
+@@ -146,6 +179,8 @@ pub(crate) struct Object {
+     left: AtomicU8,
+     /// Write locks open on it now.
+     open: AtomicU32,
++    // The guard covers only the bookkeeping, never the upload or a host call.
++    open_sends: Option<std::sync::Mutex<OpenSends>>,
+     /// Lock openings, closes and uploads so far (the check's generation).
+     events: AtomicU64,
+     /// Registered by the API's creation inside the title's call.
+@@ -188,6 +223,7 @@ impl Object {
+             heap,
+             left: AtomicU8::new(0),
+             open: AtomicU32::new(0),
++            open_sends: open_send_once().then(std::sync::Mutex::default),
+             events: AtomicU64::new(0),
+             by_api,
+             borrowed,
+@@ -199,6 +235,12 @@ impl Object {
+         })
+     }
+ 
++    pub(crate) fn close_queued(&self) -> bool {
++        self.open_sends.as_ref().is_some_and(|state| {
++            state.lock().unwrap_or_else(|e| e.into_inner()).can_skip()
++        })
++    }
++
+     /// Whether it is in the class still.
+     pub(crate) fn in_class(&self) -> bool {
+         self.left.load(Relaxed) == 0
+@@ -903,6 +945,9 @@ static OPENED: AtomicU64 = AtomicU64::new(0);
+ /// A write lock (any mode but read) was opened on `object` (`tex_lock`
+ /// returned true).
+ pub(crate) fn lock_opened(object: &Object) {
++    if let Some(state) = &object.open_sends {
++        state.lock().unwrap_or_else(|e| e.into_inner()).opened();
++    }
+     object.open.fetch_add(1, Relaxed);
+     OPENED.fetch_add(1, std::sync::atomic::Ordering::Release);
+     object.events.fetch_add(1, Relaxed);
+@@ -951,6 +996,14 @@ pub(crate) enum Closed {
+     BeforeUse,
+ }
+ 
++/// Called after object_written returns, only for a matching open. An unseen
++/// close cannot consume another lock's outstanding upload.
++pub(crate) fn close_finished(object: &Object, how: Closed) {
++    if let Some(state) = &object.open_sends {
++        state.lock().unwrap_or_else(|e| e.into_inner()).finished(how);
++    }
++}
++
+ /// A close of a write lock on `object` was handled.
+ pub(crate) fn closed(object: &Object, how: Closed) {
+     match how {
+@@ -1507,6 +1560,35 @@ pub(crate) fn report(frames: f64) {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn open_send_waits_for_all_closes_and_a_reopen_needs_new_bytes() {
++        let mut state = OpenSends::default();
++        assert!(!state.can_skip());
++        state.opened();
++        state.opened();
++        state.finished(Closed::Sent);
++        assert!(!state.can_skip());
++        state.finished(Closed::Sent);
++        assert!(state.can_skip());
++        state.opened();
++        assert!(!state.can_skip());
++        state.finished(Closed::BeforeUse);
++        assert!(!state.can_skip());
++    }
++
++    #[test]
++    fn open_send_keeps_the_upload_if_one_close_had_no_copy() {
++        let mut state = OpenSends::default();
++        state.opened();
++        state.opened();
++        state.finished(Closed::BeforeUse);
++        state.finished(Closed::Sent);
++        assert!(!state.can_skip());
++        state.opened();
++        state.finished(Closed::Sent);
++        assert!(state.can_skip());
++    }
++
+     fn make_obj(start: usize, len: usize, heap: Heap, borrowed: bool) -> Arc<Object> {
+         Object::new(start, len, 0, 0, heap, false, borrowed)
+     }
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 394c9ff49d30026d45b04561823c3f089599a01d..06edcf2e37598441b38a427eac45e39ba68b82a9 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -13999,6 +13999,9 @@ impl Host {
+                     continue;
+                 }
+                 crate::bufobj::lock_event(object);
++                if object.close_queued() {
++                    continue;
++                }
+                 if matches!(crate::shadow::object_written(object), crate::bufobj::Closed::Sent) {
+                     crate::bufobj::sent_at_submission(object.len as u64);
+                 }
+diff --git a/crates/larp-gpu/src/wcheap.rs b/crates/larp-gpu/src/wcheap.rs
+index 23e4e6d14802f07ef75fc44acdfa5156b5b3a2e9..c92ff9bece13832a3ed204a31afa40413760d035 100644
+--- a/crates/larp-gpu/src/wcheap.rs
++++ b/crates/larp-gpu/src/wcheap.rs
+@@ -773,8 +773,11 @@ pub fn unlocking(lock: Lock) {
+     // `Object::lock_open()` does not remain stuck true.
+     if let Some(object) = lock_object_any(&lock) {
+         if object.in_class() {
+-            crate::bufobj::lock_closing(&object);
++            let seen = crate::bufobj::lock_closing(&object);
+             let how = crate::shadow::object_written(&object);
++            if seen {
++                crate::bufobj::close_finished(&object, how);
++            }
+             crate::bufobj::closed(&object, how);
+             return;
+         }

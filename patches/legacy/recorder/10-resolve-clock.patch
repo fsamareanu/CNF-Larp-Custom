@@ -1,0 +1,256 @@
+diff --git a/crates/larp-gpu/src/descriptor/host.rs b/crates/larp-gpu/src/descriptor/host.rs
+index 80a40ad147983e725b2da63c10969458c982a479..53f1d65f43454a2c3ac903408b4eb0d9ca787359 100644
+--- a/crates/larp-gpu/src/descriptor/host.rs
++++ b/crates/larp-gpu/src/descriptor/host.rs
+@@ -2423,6 +2423,7 @@ pub(crate) fn buffer_copy_watched(
+ /// creation are nested in mirror. The watched-copy lookup follows mirror.
+ #[derive(Default)]
+ pub(crate) struct PassTimes {
++    resolution: crate::shadow::LookupTimes,
+     ns: [u64; 16],
+     peaks: [u64; 16],
+     calls: [u32; 16],
+@@ -2458,6 +2459,8 @@ impl PassTimes {
+             watched_us = watched, calls = ?self.calls, max_us = ?self.peaks.map(|ns| ns / 1000),
+             shadow_us = us[5], write_us = us[6], placed_us = us[7], object_us = us[8],
+             srv_on_us = us[9], by_view_us = ?&us[10..],
++            resolve_us = ?self.resolution.ns.map(|n| n / 1000),
++            resolve_calls = ?self.resolution.counts, plan_bytes = ?self.resolution.bytes,
+             "descriptor lock owner");
+     }
+ }
+@@ -3036,6 +3039,20 @@ pub(crate) fn find_in_list(address: u64, len: u64) -> Option<std::sync::Arc<crat
+     })
+ }
+ 
++#[track_caller]
++fn pass_shadow(address: u64, len: u64, times: &mut Option<&mut PassTimes>) -> Option<crate::shadow::Found> {
++    let start = times.as_ref().map(|_| std::time::Instant::now());
++    let answer = if copy_memo() {
++        find_in_list(address, len).map(crate::shadow::Found::Shared)
++    } else {
++        crate::shadow::found_measured(address, len, times.as_deref_mut().map(|t| &mut t.resolution))
++    };
++    if let (Some(t), Some(start)) = (times, start) {
++        t.add(5, start);
++    }
++    answer
++}
++
+ fn buffer_srv(
+     address: u64,
+     len: u64,
+@@ -3044,11 +3061,7 @@ fn buffer_srv(
+     mut times: Option<&mut PassTimes>,
+ ) -> Option<(Kept, u32)> {
+     let ahead = crate::bufahead::fetch_begin();
+-    let shadow = timed_part(&mut times, 5, || if copy_memo() {
+-        find_in_list(address, len).map(crate::shadow::Found::Shared)
+-    } else {
+-        crate::shadow::found(address, len)
+-    });
++    let shadow = pass_shadow(address, len, &mut times);
+     crate::bufahead::fetch_end(ahead, address, len, shadow.as_ref().map_or(0, |s| std::sync::Arc::as_ptr(&**s) as usize));
+     let Some(shadow) = shadow else {
+         null_buffer(buffer_null::NO_COPY);
+@@ -3284,11 +3297,7 @@ fn buffer_uav(
+ ) -> Option<(Kept, u32)> {
+     use buffer_null as w;
+     let ahead = crate::bufahead::fetch_begin();
+-    let shadow = timed_part(&mut times, 5, || if copy_memo() {
+-        find_in_list(address, len).map(crate::shadow::Found::Shared)
+-    } else {
+-        crate::shadow::found(address, len)
+-    });
++    let shadow = pass_shadow(address, len, &mut times);
+     crate::bufahead::fetch_end(ahead, address, len, shadow.as_ref().map_or(0, |s| std::sync::Arc::as_ptr(&**s) as usize));
+     let Some(shadow) = shadow else {
+         null_buffer(w::NO_COPY);
+diff --git a/crates/larp-gpu/src/shadow.rs b/crates/larp-gpu/src/shadow.rs
+index d128ed96cb21f33bf0d1eed87618a9d6c09c1493..3f93a0ade0d671fb6d4c58522d27f2f43cfbccc2 100644
+--- a/crates/larp-gpu/src/shadow.rs
++++ b/crates/larp-gpu/src/shadow.rs
+@@ -4533,6 +4533,47 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
+ /// ask that uses the copy and lets it go.
+ #[track_caller]
+ pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
++    found_measured(address, len, None)
++}
++
++// Caller-owned totals. Each interval belongs to one stage, including
++// early returns. No shared counters or logging under the locks.
++#[derive(Default)]
++pub(crate) struct LookupTimes {
++    pub ns: [u64; 17],
++    pub counts: [u32; 17],
++    pub bytes: [u64; 4],
++}
++
++struct LookupClock<'a> {
++    totals: Option<&'a mut LookupTimes>,
++    last: Option<std::time::Instant>,
++    stage: usize,
++}
++
++impl LookupClock<'_> {
++    fn enter(&mut self, next: usize) {
++        if let (Some(t), Some(last)) = (&mut self.totals, &mut self.last) {
++            let now = std::time::Instant::now();
++            t.ns[self.stage] += now.duration_since(*last).as_nanos() as u64;
++            t.counts[self.stage] += 1;
++            *last = now;
++            self.stage = next;
++        }
++    }
++}
++
++#[track_caller]
++pub(crate) fn found_measured(address: u64, len: u64, totals: Option<&mut LookupTimes>) -> Option<Found> {
++    let last = totals.as_ref().map(|_| std::time::Instant::now());
++    let mut clock = LookupClock { totals, last, stage: 0 };
++    let answer = resolve(address, len, &mut clock);
++    clock.enter(0);
++    answer
++}
++
++#[track_caller]
++fn resolve(address: u64, len: u64, clock: &mut LookupClock<'_>) -> Option<Found> {
+     let end = address.checked_add(len.max(1))?;
+     // A piece's address (`crate::pieces`): its buffer's host copy object.
+     if crate::pieces::holds(address, len) {
+@@ -4559,7 +4600,7 @@ pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
+             kept.retain(|k| k.opened == opened);
+         }
+     });
+-    lookup(address, len, end).map(Found::Shared)
++    lookup(address, len, end, clock).map(Found::Shared)
+ }
+ 
+ /// The first 64 KiB of the address space: never mapped on Windows (nor
+@@ -4960,7 +5001,7 @@ static LOST: AtomicU64 = AtomicU64::new(0);
+ /// alive, the bytes of copies in the card's memory, the small copies) its
+ /// drop takes back (`impl Drop for Shadow`).
+ #[track_caller]
+-fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
++fn lookup(address: u64, len: u64, end: u64, clock: &mut LookupClock<'_>) -> Option<Arc<Shadow>> {
+     // Upload memory made for a copy's first upload ([`first_sends`]),
+     // carried to the next try. Declared before the table's guards: what is
+     // left of it is dropped after they are let go.
+@@ -4973,9 +5014,12 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
+         // under the read lock, which all recording threads share. Else what
+         // to make is decided there.
+         let (key, seen, plan) = {
++            clock.enter(1); // Read lock.
+             let map = buffers();
++            clock.enter(2); // Find the holder and long-lived copies.
+             let Some((key, from, until)) = holding_span(&map, address, end) else {
+-                return missed(map, address, end, len);
++                clock.enter(3);
++                return missed(map, address, end, len, clock);
+             };
+             let entry = &map[&key];
+             if let Some(shadow) = &entry.shadow {
+@@ -5040,6 +5084,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
+         // asks again; the maker holds `_maker` until its copy is stored or
+         // lost (the end of this pass of 'ask). The fed heap has a lock of
+         // its own ([`fed_for`]).
++        clock.enter(4); // Contention with a concurrent maker.
+         let _maker = if matches!(plan, Plan::Fed(..)) {
+             None
+         } else {
+@@ -5054,6 +5099,16 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
+         };
+         // Made with no lock held.
+         let copy = {
++            if let Some(t) = &mut clock.totals {
++                let kind = match &plan {
++                    Plan::Uploaded(_) => 0,
++                    Plan::Owned => 1,
++                    Plan::Fed(..) => 2,
++                    Plan::Mirrored => 3,
++                };
++                t.bytes[kind] += bytes;
++                clock.enter(5 + kind);
++            }
+             // `LARP_BUFFER_AHEAD`: this fetch makes a copy.
+             crate::bufahead::creating();
+             match plan {
+@@ -5071,7 +5126,9 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
+         let mut no_memory = false;
+         // Stored under the write lock, the entry found again.
+         loop {
++            clock.enter(9);
+             let mut map = buffers_mut();
++            clock.enter(10); // Revalidate and publish.
+             let entry = match holding(&map, address, end) {
+                 Some(k) if k == key => map.get_mut(&key).filter(|e| seen.holds(e)),
+                 _ => None,
+@@ -5104,12 +5161,14 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
+             let fill = copy.slab_fill();
+             let first = title_first || fill.is_some();
+             let sends = if first && !no_memory {
++                clock.enter(11);
+                 match first_sends(fill.unwrap_or(copy.len), &mut upload) {
+                     Ok(sends) => Some(sends),
+                     Err(want) => {
+                         // Nothing stored: both locks let go while it is made.
+                         drop(map);
+                         drop(upload.take());
++                        clock.enter(12);
+                         match want.make() {
+                             Some(made) => upload = Some(made),
+                             None => no_memory = true,
+@@ -5120,6 +5179,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
+             } else {
+                 None
+             };
++            clock.enter(10);
+             if let Some(object) = &copy.uploaded {
+                 object.first_use();
+             }
+@@ -5135,6 +5195,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
+             }
+             entry.shadow = Some(copy.clone());
+             drop(map);
++            clock.enter(16); // Initial fill and bookkeeping after publication.
+             match sends {
+                 Some((sends, piece)) => {
+                     match fill {
+@@ -5307,7 +5368,7 @@ fn slab_copy(start: u64, len: u64, size: u64, slab: crate::copyslab::Slab) -> Sh
+ /// lookup read it, is let go first): no copy in the first 64 KiB, else the
+ /// window outside buffers ([`loose`]).
+ #[track_caller]
+-fn missed<M: std::ops::Deref<Target = Buffers>>(map: M, address: u64, end: u64, len: u64) -> Option<Arc<Shadow>> {
++fn missed<M: std::ops::Deref<Target = Buffers>>(map: M, address: u64, end: u64, len: u64, clock: &mut LookupClock<'_>) -> Option<Arc<Shadow>> {
+     // The miss count (`crate::bufobj`): an ask in the two heaps that
+     // finds no registered object, and whether it begins inside a
+     // registered buffer and ends beyond it.
+@@ -5331,7 +5392,7 @@ fn missed<M: std::ops::Deref<Target = Buffers>>(map: M, address: u64, end: u64,
+         let what = if crossing { Miss::Crossing } else { Miss::Unknown };
+         crate::bufobj::missed(address as usize, (end - address) as usize, std::panic::Location::caller(), what);
+     }
+-    loose(address, end, len <= 1)
++    loose(address, end, len <= 1, clock)
+ }
+ 
+ /// Titles also use memory outside any buffer object as GPU memory (
+@@ -5387,8 +5448,10 @@ fn cover(windows: impl Iterator<Item = (u64, u64)>) -> u64 {
+ static LOOSE: Mutex<BTreeMap<(u64, u64), Arc<Shadow>>> = Mutex::new(BTreeMap::new());
+ 
+ #[track_caller]
+-fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
++fn loose(address: u64, end: u64, unsized_ask: bool, clock: &mut LookupClock<'_>) -> Option<Arc<Shadow>> {
++    clock.enter(13);
+     let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
++    clock.enter(14);
+     let (start, len) = window_of(address, end, WINDOW);
+     // A window that would begin in the first 64 KiB, for an ask above it
+     // ([`NULL_PAGE`]): none either. One run refused every ask below
+@@ -5420,6 +5483,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
+         note(shadow);
+         return Some(shadow.clone());
+     }
++    clock.enter(15);
+     // Memory the GPU owns: a window of its own in the card's memory, kept
+     // for the run. Outside buffers there it shows bytes no buffer's copy
+     // shares (said once: no such ask is expected, the title's pool holds

@@ -1,0 +1,71 @@
+diff --git a/crates/larp-gpu/src/descriptor/viewbench.rs b/crates/larp-gpu/src/descriptor/viewbench.rs
+index a528e7f547c656b78dc0ffd32d00480aeb144b46..892a2198fbd503fa57900e81db63a97c55241845 100644
+--- a/crates/larp-gpu/src/descriptor/viewbench.rs
++++ b/crates/larp-gpu/src/descriptor/viewbench.rs
+@@ -262,3 +262,66 @@ fn round() -> (Vec<(&'static str, f64)>, usize) {
+ 
+     (rows, views.index.len())
+ }
++
++/// CPU control for a slow Present drain. Keep the observed batch sizes and
++/// intervening calls, varying the unknown descriptor pressure independently.
++/// Callbacks exercise the actual FIFO, without issuing any D3D12 commands.
++#[test]
++#[ignore = "release timing, run alone with --ignored --nocapture --test-threads=1"]
++fn submission_burst_timing() {
++    use crate::submitahead::{Drain, drain, on, push_call};
++    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
++    use std::sync::{Arc, Mutex};
++
++    const BATCHES: [usize; 7] = [32, 32, 32, 32, 33, 33, 20];
++    assert!(on(), "this benchmark requires the submit worker");
++    let mut table = fresh();
++    let (live, _, _) = filled(&mut table);
++    let keys: Vec<_> = live.into_iter().map(|(_, key)| key).collect();
++    let shared = Arc::new((Mutex::new(table), keys, AtomicUsize::new(0)));
++    let caller = std::thread::current().id();
++    let (tx, rx) = std::sync::mpsc::channel();
++    push_call(move || tx.send(std::thread::current().id()).unwrap());
++    assert_ne!(caller, rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(), "synchronous fallback");
++    drain(Drain::Present);
++
++    for reads in [0, 16, 128, 512] {
++        let mut elapsed = Vec::new();
++        let mut waits = Vec::new();
++        for turn in 0..110 {
++            shared.2.store(0, Relaxed);
++            let start = Instant::now();
++            for (i, lists) in BATCHES.into_iter().enumerate() {
++                let work = Arc::clone(&shared);
++                push_call(move || {
++                    let mut rng = Rng(0x2545_f491_4f6c_dd1d ^ (turn * 7 + i as u64));
++                    if reads > 0 {
++                        let mut table = work.0.lock().unwrap();
++                        for _ in 0..lists * reads {
++                            let key = work.1[rng.below(work.1.len())];
++                            black_box(read(&mut table, key).expect("live descriptor"));
++                        }
++                    }
++                    work.2.fetch_add(lists, Relaxed);
++                });
++                push_call(|| {});
++            }
++            let wait = Instant::now();
++            drain(Drain::Present);
++            let drain_us = wait.elapsed().as_micros();
++            let total_us = start.elapsed().as_micros();
++            assert_eq!(shared.2.load(Relaxed), BATCHES.iter().sum::<usize>());
++            if turn >= 10 {
++                elapsed.push(total_us);
++                waits.push(drain_us);
++            }
++        }
++        elapsed.sort_unstable();
++        waits.sort_unstable();
++        println!(
++            "reads/list={reads} n=100 total_us p50={} p95={} p99={} max={} drain_us p95={} max={} over35ms={}",
++            elapsed[49], elapsed[94], elapsed[98], elapsed[99], waits[94], waits[99],
++            elapsed.iter().filter(|&&us| us > 35_000).count()
++        );
++    }
++}

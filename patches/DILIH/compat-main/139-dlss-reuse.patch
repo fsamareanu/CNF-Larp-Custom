@@ -1,0 +1,96 @@
+diff --git a/crates/larp-gpu/src/dlss.rs b/crates/larp-gpu/src/dlss.rs
+index 959b708e484e543230d8ee9db5b525ebeec5cee8..ff4d4964312fc16c47b8b5e7a8469bb9eb509c2d 100644
+--- a/crates/larp-gpu/src/dlss.rs
++++ b/crates/larp-gpu/src/dlss.rs
+@@ -1406,6 +1406,54 @@ struct Context {
+     fsr: Option<crate::fsr::Context>,
+ }
+ 
++/// LARP_DLSS_REUSE=1 allows matching features to survive context destruction.
++/// Based on cuddlyblanket/larp-frontier e3236731d.
++fn reuse() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = std::env::var("LARP_DLSS_REUSE").is_ok_and(|v| v.trim() == "1");
++        if on {
++            tracing::info!("DLSS: features of destroyed contexts kept for the next context (LARP_DLSS_REUSE=1)");
++        }
++        on
++    })
++}
++
++/// At most two features from destroyed contexts survive until the next
++/// creation. The device and NGX instance are process-wide.
++static SPARE: Mutex<Vec<Arc<Feature>>> = Mutex::new(Vec::new());
++static REUSED: AtomicU64 = AtomicU64::new(0);
++
++impl Drop for Context {
++    fn drop(&mut self) {
++        if !reuse() {
++            return;
++        }
++        let Some(feature) = self.feature.get_mut().unwrap_or_else(|e| e.into_inner()).take() else { return };
++        let gone = {
++            let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
++            save_spare(&mut spare, feature)
++        };
++        // Released outside the lock (each takes NGX's).
++        drop(gone);
++    }
++}
++
++fn save_spare<T>(spare: &mut Vec<T>, feature: T) -> Vec<T> {
++    spare.push(feature);
++    let over = spare.len().saturating_sub(2);
++    spare.drain(..over).collect()
++}
++
++#[test]
++fn dlss_reuse_evicts_oldest_before_a_third_spare() {
++    let mut spare = Vec::new();
++    assert!(save_spare(&mut spare, 1).is_empty());
++    assert!(save_spare(&mut spare, 2).is_empty());
++    assert_eq!(save_spare(&mut spare, 3), [1]);
++    assert_eq!(spare, [2, 3]);
++}
++
+ /// Since the start: features made and released, the detour's answers that
+ /// were not the title's.
+ static CREATED: AtomicU64 = AtomicU64::new(0);
+@@ -2013,10 +2061,25 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
+                 let mut saved = ctx.kept.lock().unwrap_or_else(|e| e.into_inner());
+                 if saved.as_ref().is_some_and(matches) { saved.take() } else { None }
+             };
++            let spare = if fits || kept.is_some() || !reuse() {
++                None
++            } else {
++                let mut spares = SPARE.lock().unwrap_or_else(|e| e.into_inner());
++                let at = spares.iter().position(matches);
++                at.map(|i| spares.remove(i))
++            };
+             let asked = (wanted_render, upscale, auto_exposure);
+             let mut refused = ctx.refused.lock().unwrap_or_else(|e| e.into_inner());
+             if fits {
+                 (slot.clone(), None)
++            } else if let Some(feature) = spare {
++                reused = true;
++                tracing::info!(
++                    reused = REUSED.fetch_add(1, Relaxed) + 1,
++                    "DLSS: reused a feature from a destroyed context (LARP_DLSS_REUSE)"
++                );
++                let old = slot.replace(feature.clone());
++                (Some(feature), old)
+             } else if let Some(feature) = kept {
+                 reused = true;
+                 tracing::info!("DLSS: reused the context's previous feature (LARP_DLSS_KEEP)");
+@@ -2030,6 +2093,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
+                 let unused = ctx.kept.lock().unwrap_or_else(|e| e.into_inner()).take();
+                 drop(unused);
+                 crate::cardzones::own(list, CARD_UPSCALING);
++                if reuse() {
++                    let unused = std::mem::take(&mut *SPARE.lock().unwrap_or_else(|e| e.into_inner()));
++                    drop(unused);
++                }
+                 let made = {
+                     let _held = lock();
+                     make_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure)

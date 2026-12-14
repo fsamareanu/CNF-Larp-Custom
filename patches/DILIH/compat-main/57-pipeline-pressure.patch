@@ -1,0 +1,1352 @@
+diff --git a/crates/larp-gpu/src/hwinfo.rs b/crates/larp-gpu/src/hwinfo.rs
+index 9b5a0195132d3dc23df6b0bf996bbd8889d435ef..c713341d9b6cb60aa3f489207bbae4624f7a14c9 100644
+--- a/crates/larp-gpu/src/hwinfo.rs
++++ b/crates/larp-gpu/src/hwinfo.rs
+@@ -93,7 +93,7 @@ pub const fn windows_of(build: u32) -> Os {
+ }
+ 
+ #[cfg(windows)]
+-fn ram_bytes() -> u64 {
++pub(crate) fn ram_bytes() -> u64 {
+     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+     // SAFETY: a zeroed MEMORYSTATUSEX with its length set, as the call asks.
+     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+diff --git a/crates/larp-gpu/src/pipeline/chunks.rs b/crates/larp-gpu/src/pipeline/chunks.rs
+index 9a5b6d8d342428359736ee7f352d98b71ec2beb3..5e8bbf1554354bfb4a0884de01bef44bcfa9ee18 100644
+--- a/crates/larp-gpu/src/pipeline/chunks.rs
++++ b/crates/larp-gpu/src/pipeline/chunks.rs
+@@ -18,8 +18,12 @@ const FILE: &str = "chunk-pipelines.txt";
+ 
+ /// The Atlas, a second source beside the library (`LARP_CHUNKS_ATLAS`).
+ mod atlas;
++/// `LARP_PIPELINES_RELEASE`: idle host pipelines given back under memory pressure.
++pub(super) mod pressure;
+ /// `LARP_PIPELINES_REASK`: a re-ask after an out-of-range release waits, is not made general; the general list pruned.
+ pub(crate) mod reask;
++/// `LARP_PIPELINES_CAP` (off): host pipelines held for draws bounded by count, least recently used released.
++mod cap;
+ 
+ pub(super) fn set_title(matches: bool) {
+     atlas::set_title(matches);
+@@ -48,6 +52,21 @@ fn wanted() -> bool {
+ 
+ /// [`install`] found a player position for this exe.
+ static INSTALLED: AtomicBool = AtomicBool::new(false);
++/// The maker keeps the usage counters (`make::chunked::used`): chunks or lists on.
++pub(super) static COUNTING: AtomicBool = AtomicBool::new(false);
++
++/// `LARP_CHUNKS_ACTIVE=1`: the timeline and usage lists, and the counts of
++/// first asks (with or without the chunks themselves).
++pub(crate) fn active_on() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| std::env::var("LARP_CHUNKS_ACTIVE").is_ok_and(|v| v.trim() == "1"))
++}
++
++/// Release out of range ([`release`]): on with the chunks unless `LARP_CHUNKS_RELEASE=0`.
++fn release_on() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| on() && !std::env::var("LARP_CHUNKS_RELEASE").is_ok_and(|v| v.trim() == "0"))
++}
+ 
+ /// Frames a pipeline must have gone unused before its release.
+ const IDLE_FRAMES: u64 = 600;
+@@ -732,5 +751,453 @@ pub(super) fn made_ahead() {
+     MADE_AHEAD.fetch_add(1, Relaxed);
+ }
+ 
++/// A pipeline was used again after [`AGAIN_FRAMES`] idle frames (`make::ready`).
++pub(crate) fn note_again(key: &str) {
++    if !on() || !STARTED.load(Relaxed) {
++        return;
++    }
++    AGAIN
++        .lock()
++        .unwrap_or_else(|e| e.into_inner())
++        .push(key.to_owned());
++}
++
++/// Writes down the place of the pipelines used again (on the chunks' thread).
++fn learn_again(p: [f32; 3]) {
++    let keys = std::mem::take(&mut *AGAIN.lock().unwrap_or_else(|e| e.into_inner()));
++    if keys.is_empty() {
++        return;
++    }
++    let cell = cell_of(p);
++    let spread_now: Vec<String> = with_library(|lib| {
++        let mut spread_now = Vec::new();
++        for key in keys {
++            if lib.add(cell, &key) {
++                lib.fresh.push((cell, key.clone()));
++                NOTED_AGAIN.fetch_add(1, Relaxed);
++                if spread(&lib.key_cells[&key]) {
++                    spread_now.push(key);
++                }
++            }
++        }
++        spread_now
++    })
++    .unwrap_or_default();
++    for key in spread_now {
++        general_add(&key, 1);
++    }
++}
++
++/// The player's position now and whether in a vehicle.
++static POS: Mutex<Option<([f32; 3], bool)>> = Mutex::new(None);
++/// When the chunks' thread started (the lists' seconds).
++static T0: OnceLock<Instant> = OnceLock::new();
++
++fn secs() -> f64 {
++    T0.get().map_or(0.0, |t| t.elapsed().as_secs_f64())
++}
++
++/// Rows for the research lists, written by the chunks' thread ([`flush`]).
++static ASKS: Mutex<Vec<String>> = Mutex::new(Vec::new());
++static SLOW: Mutex<Vec<String>> = Mutex::new(Vec::new());
++
++static RELEASED: AtomicU64 = AtomicU64::new(0);
++static BACK_READY: AtomicU64 = AtomicU64::new(0);
++static BACK_LATE: AtomicU64 = AtomicU64::new(0);
++
++/// Handed over, never asked for, and dropped out of range ([`release`]).
++static DROPPED_AHEAD: AtomicU64 = AtomicU64::new(0);
++static HITS: AtomicU64 = AtomicU64::new(0);
++static LATE: AtomicU64 = AtomicU64::new(0);
++static MISSES: AtomicU64 = AtomicU64::new(0);
++/// First uses made before they were asked for, not ahead by place (compute
++/// pipelines and quad variants the menu keeps; with the chunks off, the used
++/// list's): not written down, nothing to make ahead.
++static MADE_OTHERWISE: AtomicU64 = AtomicU64::new(0);
++static NOTED: AtomicU64 = AtomicU64::new(0);
++static NO_POSITION: AtomicU64 = AtomicU64::new(0);
++static STARTED: AtomicBool = AtomicBool::new(false);
++
++/// A draw or dispatch asked for the pipeline with `key` for the first time
++/// in this run; `made` whether it was made already. Counted with the chunks
++/// or the lists on; written down only with the chunks.
++pub(crate) fn note(key: &str, made: bool) {
++    if reask::on() {
++        general_used(key);
++    }
++    if !STARTED.load(Relaxed) {
++        return;
++    }
++    // Asked for: the title's now, out of the budget of those made ahead
++    // (asked ones were never dropped and in one run held it full).
++    let ahead = AHEAD
++        .lock()
++        .unwrap_or_else(|e| e.into_inner())
++        .as_mut()
++        .and_then(|a| a.remove(key));
++    let kind = match (ahead.is_some(), made) {
++        (true, true) => {
++            HITS.fetch_add(1, Relaxed);
++            "ready"
++        }
++        (true, false) => {
++            LATE.fetch_add(1, Relaxed);
++            "late"
++        }
++        (false, true) => {
++            MADE_OTHERWISE.fetch_add(1, Relaxed);
++            "made_otherwise"
++        }
++        (false, false) => {
++            MISSES.fetch_add(1, Relaxed);
++            "not_ahead"
++        }
++    };
++    let pos = *POS.lock().unwrap_or_else(|e| e.into_inner());
++    let Some((p, car)) = pos else {
++        NO_POSITION.fetch_add(1, Relaxed);
++        return;
++    };
++    let cell = cell_of(p);
++    let record = on() && kind != "made_otherwise";
++    let (nearest, spread_now) = with_library(|lib| {
++        let nearest = nearest_known(lib, key, p);
++        let mut spread_now = false;
++        if record && lib.add(cell, key) {
++            lib.fresh.push((cell, key.to_owned()));
++            spread_now = spread(&lib.key_cells[key]);
++            NOTED.fetch_add(1, Relaxed);
++        }
++        (nearest, spread_now)
++    })
++    .unwrap_or((None, false));
++    if on()
++        && let Some(why) = general_why(
++            record,
++            ENTERED.get().map(|t| t.elapsed().as_secs_f64()),
++            spread_now,
++        )
++    {
++        general_add(key, why);
++    }
++    ask_row(kind, p, car, nearest, ahead, key);
++}
++
++/// The next ask for a pipeline released out of range ([`release`]) or
++/// under memory pressure ([`pressure`], `waits`: its ask waits for it, the
++/// draw is not skipped): `made` whether it was made ahead again by then;
++/// `reasked` released out of range with [`reask`] on (waited for too).
++pub(crate) fn note_back(key: &str, made: bool, waits: bool, reasked: bool) {
++    if !on() {
++        return;
++    }
++    // Without `LARP_PIPELINES_REASK`: one wanted again before it was made
++    // (after five idle minutes under pressure, or released and back) joins the
++    // general pipelines, kept from now on; with `LARP_PIPELINES_CAP`, one wanted
++    // again after five idle minutes does not: it may be released again.
++    let (kind, promote) = reask::back_kind(made, waits, reasked, reask::on());
++    let promote = promote && !(kind == "back_wait" && cap::on());
++    let counter = match kind {
++        "back_ready" => Some(&BACK_READY),
++        "back_late" => Some(&BACK_LATE),
++        _ => None,
++    };
++    if let Some(c) = counter {
++        c.fetch_add(1, Relaxed);
++    }
++    if promote {
++        general_add(key, 3);
++    } else if !made && reask::on() {
++        // Held a while with its place instead ([`reask::held`]).
++        reask::late(key);
++    }
++    let ahead = AHEAD
++        .lock()
++        .unwrap_or_else(|e| e.into_inner())
++        .as_mut()
++        .and_then(|a| a.remove(key));
++    let Some((p, car)) = *POS.lock().unwrap_or_else(|e| e.into_inner()) else {
++        return;
++    };
++    let nearest = with_library(|lib| nearest_known(lib, key, p)).flatten();
++    ask_row(kind, p, car, nearest, ahead, key);
++}
++
++fn ask_row(
++    kind: &str,
++    p: [f32; 3],
++    car: bool,
++    nearest: Option<f32>,
++    ahead: Option<([f32; 3], Instant)>,
++    key: &str,
++) {
++    let (lead_m, lead_s) = ahead.map_or((String::new(), String::new()), |(q, at)| {
++        let d = ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2)).sqrt();
++        (
++            format!("{d:.1}"),
++            format!("{:.2}", at.elapsed().as_secs_f64()),
++        )
++    });
++    let row = format!(
++        "{:.2}\t{:.1}\t{:.1}\t{:.1}\t{}\t{kind}\t{}\t{lead_m}\t{lead_s}\t{key}\n",
++        secs(),
++        p[0],
++        p[1],
++        p[2],
++        u8::from(car),
++        nearest.map_or(String::new(), |d| format!("{d:.1}")),
++    );
++    ASKS.lock().unwrap_or_else(|e| e.into_inner()).push(row);
++}
++
++/// A making took 100 ms or more (`make::chunked::timed_make`). (The
++/// package's `how`, blob or compiled, is not told apart here: left empty.)
++pub(super) fn slow(ms: f64, here: bool, key: &str, name: &str) {
++    let pos = *POS.lock().unwrap_or_else(|e| e.into_inner());
++    let (x, y, z) = pos.map_or((String::new(), String::new(), String::new()), |(p, _)| {
++        (
++            format!("{:.1}", p[0]),
++            format!("{:.1}", p[1]),
++            format!("{:.1}", p[2]),
++        )
++    });
++    let row = format!(
++        "{:.2}\t{ms:.1}\t\t{}\t{x}\t{y}\t{z}\t{key}\t{name}\n",
++        secs(),
++        u8::from(here)
++    );
++    SLOW.lock().unwrap_or_else(|e| e.into_inner()).push(row);
++}
++
++const ASKS_FILE: &str = "chunk-asks.tsv";
++const SLOW_FILE: &str = "chunk-slow.tsv";
++const TIMELINE_FILE: &str = "chunk-timeline.tsv";
++const USAGE_FILE: &str = "chunk-usage.tsv";
++
++/// Starts this run's lists with their headers.
++fn begin_lists() {
++    let Some(dir) = super::blobs::dir() else {
++        return;
++    };
++    let heads = [
++        (
++            ASKS_FILE,
++            "t_s\tx\ty\tz\tin_vehicle\tkind\tnearest_known_m\tlead_m\tlead_s\tkey\n",
++        ),
++        (
++            SLOW_FILE,
++            "t_s\tms\thow\ton_title_thread\tx\ty\tz\tkey\tname\n",
++        ),
++        (
++            TIMELINE_FILE,
++            "t_s\tframe\tfps\tx\ty\tz\tin_vehicle\tasked\theld_graphics\theld_compute\tused\talways\thalf\treleased\tgraved\tback_ready\tback_late\tready\tlate\tnot_ahead\tprivate_gb\n",
++        ),
++    ];
++    for (file, head) in heads {
++        let _ = std::fs::write(dir.join(file), head);
++    }
++}
++
++fn append(file: &str, rows: &[String]) {
++    let Some(dir) = super::blobs::dir() else {
++        return;
++    };
++    if rows.is_empty() {
++        return;
++    }
++    let text: String = rows.concat();
++    let _ = std::fs::OpenOptions::new()
++        .create(true)
++        .append(true)
++        .open(dir.join(file))
++        .and_then(|mut f| f.write_all(text.as_bytes()));
++}
++
++/// Writes the rows gathered since the last call.
++fn flush() {
++    let asks = std::mem::take(&mut *ASKS.lock().unwrap_or_else(|e| e.into_inner()));
++    append(ASKS_FILE, &asks);
++    let slow = std::mem::take(&mut *SLOW.lock().unwrap_or_else(|e| e.into_inner()));
++    append(SLOW_FILE, &slow);
++}
++
++/// Every asked pipeline's use (`chunk-usage.tsv`, written whole).
++fn write_usage() {
++    let Some(dir) = super::blobs::dir() else {
++        return;
++    };
++    let now = crate::frame::current();
++    let cells: HashMap<String, usize> = with_library(|lib| {
++        lib.key_cells
++            .iter()
++            .map(|(k, v)| (k.clone(), v.len()))
++            .collect()
++    })
++    .unwrap_or_default();
++    let mut text = String::from(
++        "key\tname\tcompute\tframes_used\tframes_since_first\tshare\tlast_ago\tlibrary_cells\theld\treleased\n",
++    );
++    for u in super::make::usage() {
++        let since = now.saturating_sub(u.first).max(1);
++        let ago = if u.last == u64::MAX {
++            String::new()
++        } else {
++            now.saturating_sub(u.last).to_string()
++        };
++        text.push_str(&format!(
++            "{}\t{}\t{}\t{}\t{since}\t{:.3}\t{ago}\t{}\t{}\t{}\n",
++            u.key,
++            u.name.replace(['\t', '\n'], " "),
++            u8::from(u.compute),
++            u.frames_used,
++            (u.frames_used as f64 / since as f64).min(1.0),
++            cells.get(&u.key).copied().unwrap_or(0),
++            u8::from(u.held),
++            u.released,
++        ));
++    }
++    let _ = std::fs::write(dir.join(USAGE_FILE), text);
++}
++
++/// Releases what is idle and out of range of `p` ([`release_on`]).
++fn release(p: [f32; 3], car: bool) {
++    let now = crate::frame::current();
++    let general: HashSet<String> = with_general(|g| g.keys.clone());
++    // (`LARP_PIPELINES_REASK`) Re-asked late a short while ago: held.
++    let held: HashSet<String> = if reask::on() { reask::held() } else { HashSet::new() };
++    let mut share = Vec::new();
++    // The Atlas's keys within the keep range: one of them is still wanted here.
++    let atlas_near = atlas::get().map(|a| (a, a.within(p, keep_radius(car))));
++    let in_atlas = |key: &str| atlas_near.as_ref().and_then(|(a, near)| a.wants(key, near));
++    let mut run = |lib: Option<&Library>| {
++        let mut keep = |key: &str, frames_used: u64, first: u64| -> bool {
++            if general.contains(key) || held.contains(key) {
++                return true;
++            }
++            let cells = lib.and_then(|lib| lib.key_cells.get(key)).map(Vec::as_slice);
++            let Some(wanted) = wanted_here(in_atlas(key), cells, p, car) else {
++                return true;
++            };
++            if shared_often(frames_used, now.saturating_sub(first)) {
++                share.push(key.to_owned());
++                return true;
++            }
++            wanted
++        };
++        super::make::release_idle(&mut keep, IDLE_FRAMES, reask::on())
++    };
++    let released = match with_library(|lib| run(Some(&*lib))) {
++        Some(released) => released,
++        // Library-less: the Atlas alone.
++        None => run(None),
++    };
++    for key in share {
++        general_add(&key, 2);
++    }
++    // Handed over and never asked for, out of range now: off the queue or
++    // released, and out of the budget ([`drops_ahead`]).
++    let near_lib: HashSet<String> = with_library(|lib| {
++        lib.key_cells
++            .iter()
++            .filter(|(_, cells)| in_range(cells, p, car))
++            .map(|(k, _)| k.clone())
++            .collect()
++    })
++    .unwrap_or_default();
++    let mut dropped = 0u64;
++    if let Some(ahead) = AHEAD.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
++        ahead.retain(|key, (at, _)| {
++            let wanted = general.contains(key) || near_lib.contains(key) || in_atlas(key) == Some(true);
++            if !drops_ahead(*at, p, car, wanted) || !super::make::drop_ahead(key) {
++                return true;
++            }
++            dropped += 1;
++            false
++        });
++    }
++    if dropped > 0 {
++        DROPPED_AHEAD.fetch_add(dropped, Relaxed);
++        tracing::info!(
++            dropped,
++            dropped_total = DROPPED_AHEAD.load(Relaxed),
++            x = format_args!("{:.0}", p[0]),
++            y = format_args!("{:.0}", p[1]),
++            "pipeline chunks: made ahead and never asked for, out of range: dropped"
++        );
++    }
++    if released.is_empty() {
++        return;
++    }
++    RELEASED.fetch_add(released.len() as u64, Relaxed);
++    if let Some(ahead) = AHEAD.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
++        for key in &released {
++            ahead.remove(key);
++        }
++    }
++    tracing::info!(
++        released = released.len(),
++        released_total = RELEASED.load(Relaxed),
++        x = format_args!("{:.0}", p[0]),
++        y = format_args!("{:.0}", p[1]),
++        "pipeline chunks: released out of range"
++    );
++}
++
++/// The releases in one line, for the memory watch's summary: those under
++/// memory pressure ([`pressure`]) and those out of range ([`release`]).
++pub(crate) fn release_note() -> String {
++    let mut note = format!(
++        "{}{}; out of range: released {}, asked again {} ({} made ahead, {} late: draws skipped)",
++        pressure::note(),
++        cap::note(),
++        RELEASED.load(Relaxed),
++        BACK_READY.load(Relaxed) + BACK_LATE.load(Relaxed),
++        BACK_READY.load(Relaxed),
++        BACK_LATE.load(Relaxed),
++    );
++    if reask::on() {
++        note.push_str(&reask::note());
++    }
++    note
++}
++
++/// One row of `chunk-timeline.tsv`: the window of `frames` frames over
++/// `secs_w` seconds that ends at `frame`.
++fn timeline_row(frame: u64, frames: u64, secs_w: f64, prev: &mut HashMap<usize, u64>) {
++    let w = super::make::window(prev, frames);
++    let pos = *POS.lock().unwrap_or_else(|e| e.into_inner());
++    let (x, y, z, car) = pos.map_or(
++        (String::new(), String::new(), String::new(), String::new()),
++        |(p, c)| {
++            (
++                format!("{:.1}", p[0]),
++                format!("{:.1}", p[1]),
++                format!("{:.1}", p[2]),
++                u8::from(c).to_string(),
++            )
++        },
++    );
++    let row = format!(
++        "{:.1}\t{frame}\t{:.1}\t{x}\t{y}\t{z}\t{car}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.2}\n",
++        secs(),
++        frames as f64 / secs_w.max(0.001),
++        w.asked,
++        w.held[0],
++        w.held[1],
++        w.used,
++        w.always,
++        w.half,
++        RELEASED.load(Relaxed),
++        super::make::graved(),
++        BACK_READY.load(Relaxed),
++        BACK_LATE.load(Relaxed),
++        HITS.load(Relaxed),
++        LATE.load(Relaxed),
++        MISSES.load(Relaxed),
++        crate::host::private_resident() as f64 / 1e9,
++    );
++    append(TIMELINE_FILE, &[row]);
++}
++
+ #[cfg(test)]
+ mod tests;
+diff --git a/crates/larp-gpu/src/pipeline/chunks/cap.rs b/crates/larp-gpu/src/pipeline/chunks/cap.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..6a392cb14a93abf602b18fd9188f199603ae2338
+--- /dev/null
++++ b/crates/larp-gpu/src/pipeline/chunks/cap.rs
+@@ -0,0 +1,279 @@
++//! `LARP_PIPELINES_CAP` (off by default): a bound on the host pipelines held
++//! for draws, whatever the PC's RAM, by least recently used.
++//!
++//! [`super::pressure`] gives idle pipelines back only when the PC is short of
++//! memory (commit 85% of its limit, or private bytes 70% of the RAM). On a
++//! PC with much RAM that point may never come, so they pile up for the run.
++//! And one released and asked for again joined the
++//! general pipelines (`super::note_back`), never released again, in this run
++//! or the next (`chunk-general.txt`).
++//!
++//! With the switch, every [`EVERY_SECS`] s on the chunks' thread, while more
++//! graphics pipelines a draw asked for are held made than the cap, the least
++//! recently used are released down to [`target`] (a tenth under the cap), at
++//! most [`BATCH`] a pass, through the pressure release's machinery
++//! (`make::release_oldest`: dropped 300 frames later, past any draw; an ask
++//! after that waits for it to be made again from its blob, the draw is not
++//! skipped):
++//!
++//! 1. first, those not in the general set, unused [`IDLE_SECS`] s or more and
++//!    with no known cell within the pressure release's radius (150 m on foot,
++//!    250 m in a vehicle: past the far ring, so the chunks make them ahead
++//!    again before the player gets there);
++//! 2. then, if still over, general ones too, unused [`GENERAL_IDLE_SECS`] s or
++//!    more (these are not made ahead by place: an ask waits for its blob).
++//!
++//! And one released and asked for again does not join the general set: it
++//! may be released again once it goes unused (`super::note_back`).
++//!
++//! Never released, as under pressure: compute pipelines, those whose loss
++//! would last (bakes), quad mask variants. So the cap is a bound on what can
++//! go: with more of those held, or everything held recently used or near, the
++//! count stays over it (said once, as a warning).
++
++use std::collections::VecDeque;
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
++use std::sync::{Mutex, OnceLock};
++use std::time::{Duration, Instant};
++
++/// `LARP_PIPELINES_CAP=1`: this many.
++pub(crate) const DEFAULT_CAP: usize = 20_000;
++/// The least cap taken (a lower one would release the set a place draws with).
++pub(crate) const MIN_CAP: usize = 2_000;
++/// Unused this long before a release by the cap, non-general and general.
++const IDLE_SECS: f64 = 120.0;
++const GENERAL_IDLE_SECS: f64 = 300.0;
++/// Most released per pass, and the passes' spacing.
++const BATCH: usize = 2048;
++const EVERY_SECS: u64 = 30;
++/// One host pipeline's size, about, KB (as [`super::pressure`]'s estimate).
++const EST_KB: u64 = 134;
++
++/// `LARP_PIPELINES_CAP`: unset, empty, `0`, `off`, `false` off; `1`, `on`,
++/// `true` [`DEFAULT_CAP`]; `<n>` n pipelines; `<n>mb` about n MB of them (at
++/// [`EST_KB`] each). At least [`MIN_CAP`]. Anything else: off (`Err`, said).
++pub(crate) fn parse_cap(v: Option<&str>) -> Result<Option<usize>, ()> {
++    let Some(v) = v.map(|v| v.trim().to_ascii_lowercase()) else { return Ok(None) };
++    let n = match v.as_str() {
++        "" | "0" | "off" | "false" => return Ok(None),
++        "1" | "on" | "true" => DEFAULT_CAP,
++        _ => match v.strip_suffix("mb") {
++            Some(mb) => {
++                let mb: u64 = mb.trim().parse().map_err(|_| ())?;
++                usize::try_from(mb.saturating_mul(1024) / EST_KB).unwrap_or(usize::MAX)
++            }
++            None => v.parse().map_err(|_| ())?,
++        },
++    };
++    Ok(Some(n.max(MIN_CAP)))
++}
++
++/// The cap, if the switch is on (read once).
++pub(crate) fn cap() -> Option<usize> {
++    static CAP: OnceLock<Option<usize>> = OnceLock::new();
++    *CAP.get_or_init(|| {
++        let raw = std::env::var("LARP_PIPELINES_CAP").ok();
++        match parse_cap(raw.as_deref()) {
++            Ok(Some(n)) => {
++                tracing::info!(
++                    cap = n,
++                    target = target(n),
++                    est_mb = n as u64 * EST_KB / 1024,
++                    idle_s = IDLE_SECS,
++                    general_idle_s = GENERAL_IDLE_SECS,
++                    "LARP_PIPELINES_CAP: host pipelines held for draws are bounded; past the cap the least recently \
++                     used are released (made again from their blobs when asked)"
++                );
++                Some(n)
++            }
++            Ok(None) => None,
++            Err(()) => {
++                tracing::warn!(value = raw.as_deref().unwrap_or(""), "LARP_PIPELINES_CAP: not a number, `<n>mb` nor 1: off");
++                None
++            }
++        }
++    })
++}
++
++/// Whether the cap is on.
++pub(crate) fn on() -> bool {
++    cap().is_some()
++}
++
++/// What a pass over the cap releases down to: a tenth under it.
++pub(crate) fn target(cap: usize) -> usize {
++    cap - cap / 10
++}
++
++/// How many a pass releases with `held` held: down to the target once over
++/// the cap, at most [`BATCH`]; none at or under the cap.
++pub(crate) fn to_release(held: usize, cap: usize) -> usize {
++    if held <= cap { 0 } else { (held - target(cap)).min(BATCH) }
++}
++
++static RELEASED: AtomicU64 = AtomicU64::new(0);
++static RELEASED_GENERAL: AtomicU64 = AtomicU64::new(0);
++static PASSES_OVER: AtomicU64 = AtomicU64::new(0);
++static OVER: AtomicBool = AtomicBool::new(false);
++static STUCK_SAID: AtomicBool = AtomicBool::new(false);
++static HELD: AtomicU64 = AtomicU64::new(0);
++
++struct State {
++    t0: Instant,
++    samples: VecDeque<(f64, u64)>,
++    last_pass: Option<Instant>,
++}
++static STATE: Mutex<Option<State>> = Mutex::new(None);
++
++/// A look from the chunks' thread (every few seconds, the player at `p`).
++pub(super) fn pass(p: [f32; 3], car: bool) {
++    let Some(cap) = cap() else { return };
++    let now = Instant::now();
++    let (cutoff, general_cutoff) = {
++        let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
++        let st = st.get_or_insert_with(|| State { t0: now, samples: VecDeque::new(), last_pass: None });
++        let now_s = now.duration_since(st.t0).as_secs_f64();
++        st.samples.push_back((now_s, crate::frame::current()));
++        while st.samples.front().is_some_and(|(t, _)| *t < now_s - GENERAL_IDLE_SECS - 120.0) {
++            st.samples.pop_front();
++        }
++        if st.last_pass.is_some_and(|at| now.duration_since(at) < Duration::from_secs(EVERY_SECS)) {
++            return;
++        }
++        st.last_pass = Some(now);
++        (
++            super::pressure::frame_before(&st.samples, now_s, IDLE_SECS),
++            super::pressure::frame_before(&st.samples, now_s, GENERAL_IDLE_SECS),
++        )
++    };
++    let held = super::super::make::held_for_draws();
++    HELD.store(held as u64, Relaxed);
++    let want = to_release(held, cap);
++    say_over(want > 0, held, cap);
++    if want == 0 {
++        return;
++    }
++    PASSES_OVER.fetch_add(1, Relaxed);
++    // Nothing to make one again from without the blobs on disk.
++    if super::super::blobs::dir().is_none() {
++        say_stuck(held, cap, "no pipeline cache folder: nothing to make one again from");
++        return;
++    }
++    let mut released = match cutoff {
++        Some(cutoff) => release(p, car, cutoff, want, false),
++        None => Vec::new(),
++    };
++    let first = released.len();
++    if let Some(cutoff) = general_cutoff
++        && released.len() < want
++    {
++        released.extend(release(p, car, cutoff, want - released.len(), true));
++    }
++    let n = released.len() as u64;
++    if n == 0 {
++        // (Under five minutes of looks, nothing is idle long enough yet.)
++        if cutoff.is_some() {
++            say_stuck(held, cap, "every pipeline held is used lately or near, or cannot be released");
++        }
++        return;
++    }
++    RELEASED.fetch_add(n, Relaxed);
++    RELEASED_GENERAL.fetch_add(n - first as u64, Relaxed);
++    if let Some(ahead) = super::AHEAD.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
++        for key in &released {
++            ahead.remove(key);
++        }
++    }
++}
++
++/// Releases up to `max` held pipelines last used in frame `cutoff` or
++/// before, oldest first, with no known cell within the pressure release's
++/// radius; `general` whether the general set's may go (else they are kept).
++fn release(p: [f32; 3], car: bool, cutoff: u64, max: usize, general_too: bool) -> Vec<String> {
++    let radius = if car { super::pressure::KEEP_CAR_M } else { super::pressure::KEEP_FOOT_M };
++    let general = if general_too { Default::default() } else { super::with_general(|g| g.keys.clone()) };
++    let atlas_near = super::atlas::get().map(|a| (a, a.within(p, radius)));
++    let in_atlas = |key: &str| atlas_near.as_ref().and_then(|(a, near)| a.wants(key, near));
++    let run = |lib: Option<&super::Library>| {
++        let mut keep = |key: &str| -> bool {
++            if general.contains(key) {
++                return true;
++            }
++            let cells = lib.and_then(|lib| lib.key_cells.get(key));
++            in_atlas(key) == Some(true) || cells.is_some_and(|c| super::within(c, p, radius))
++        };
++        super::super::make::release_oldest(&mut keep, cutoff, max)
++    };
++    match super::with_library(|lib| run(Some(&*lib))) {
++        Some(released) => released,
++        None => run(None),
++    }
++}
++
++/// One INFO line when the count goes over the cap, and one when it is back under.
++fn say_over(over: bool, held: usize, cap: usize) {
++    if OVER.swap(over, Relaxed) != over {
++        tracing::info!(
++            held,
++            cap,
++            target = target(cap),
++            released_total = RELEASED.load(Relaxed),
++            "LARP_PIPELINES_CAP: host pipelines held {}",
++            if over { "over the cap: the least recently used are released" } else { "back under the cap" }
++        );
++    }
++}
++
++/// A pass over the cap that could release nothing: said once a run.
++fn say_stuck(held: usize, cap: usize, why: &str) {
++    if !STUCK_SAID.swap(true, Relaxed) {
++        tracing::warn!(held, cap, why, "LARP_PIPELINES_CAP: over the cap and nothing released (said once)");
++    }
++}
++
++/// For the memory watch's summary (`super::release_note`): empty with the switch off.
++pub(crate) fn note() -> String {
++    let Some(cap) = cap() else { return String::new() };
++    let released = RELEASED.load(Relaxed);
++    format!(
++        "; cap (LARP_PIPELINES_CAP={cap}): held {} at the last look, released {released} (about {} MB; general {}), \
++         passes over the cap {}",
++        HELD.load(Relaxed),
++        released * EST_KB / 1024,
++        RELEASED_GENERAL.load(Relaxed),
++        PASSES_OVER.load(Relaxed),
++    )
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn the_switch_is_off_unless_set_and_reads_counts_and_mb() {
++        assert_eq!(parse_cap(None), Ok(None));
++        for off in ["", " 0 ", "off", "FALSE"] {
++            assert_eq!(parse_cap(Some(off)), Ok(None), "{off:?}");
++        }
++        assert_eq!(parse_cap(Some("1")), Ok(Some(DEFAULT_CAP)));
++        assert_eq!(parse_cap(Some("on")), Ok(Some(DEFAULT_CAP)));
++        assert_eq!(parse_cap(Some("30000")), Ok(Some(30_000)));
++        assert_eq!(parse_cap(Some("10")), Ok(Some(MIN_CAP)), "at least the least cap");
++        // 4 GB at 134 KB each.
++        assert_eq!(parse_cap(Some("4096MB")), Ok(Some(4096 * 1024 / 134)));
++        assert_eq!(parse_cap(Some("1mb")), Ok(Some(MIN_CAP)));
++        assert_eq!(parse_cap(Some("lots")), Err(()));
++        assert_eq!(parse_cap(Some("-5")), Err(()));
++        assert_eq!(parse_cap(Some("xmb")), Err(()));
++    }
++
++    #[test]
++    fn a_pass_releases_down_to_a_tenth_under_the_cap_in_batches() {
++        assert_eq!(target(20_000), 18_000);
++        assert_eq!(to_release(0, 20_000), 0);
++        assert_eq!(to_release(20_000, 20_000), 0, "at the cap: nothing");
++        assert_eq!(to_release(20_001, 20_000), 2_001, "over it: down to the target");
++        assert_eq!(to_release(95_000, 20_000), BATCH, "at most a batch a pass");
++        assert_eq!(to_release(2_100, MIN_CAP), 2_100 - target(MIN_CAP));
++    }
++}
+diff --git a/crates/larp-gpu/src/pipeline/chunks/pressure.rs b/crates/larp-gpu/src/pipeline/chunks/pressure.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..2d38f62eb043e72783e1caaa2c456c2042f4b205
+--- /dev/null
++++ b/crates/larp-gpu/src/pipeline/chunks/pressure.rs
+@@ -0,0 +1,364 @@
++//! `LARP_PIPELINES_RELEASE` (on under memory pressure only; `=0` off;
++//! `=always` releases whether or not memory is short, for testing): host
++//! pipelines unused for [`IDLE_SECS`] or more are given back when the PC runs
++//! short of memory, so a long session's private bytes stop climbing on a
++//! 32 GB PC.
++//!
++//! The out-of-range release ([`super::release`]) already gives back what is
++//! idle and 300 m (on foot) / 400 m (in a vehicle) away. What it keeps for
++//! good: pipelines whose cells are nearer, and those neither the library nor
++//! the Atlas knows (nothing would make them ahead again). Under pressure this
++//! release also takes those, when unused for five minutes or more and with no
++//! cell within [`KEEP_FOOT_M`] / [`KEEP_CAR_M`] (past the far ring, so the
++//! chunks make them ahead again before the player gets there). Never
++//! released: the general pipelines (the run's first 30 s in the world, the
++//! spread and the often used ones, those asked for late after a release),
++//! compute pipelines, those whose loss would last (bakes), quad mask variants.
++//!
++//! One released this way and asked for again is made again from its blob
++//! within the frame's wait (`make::ready`), not skipped: a graphics
++//! pipeline's blob load is fractions of a millisecond to a few, where a
++//! skipped draw shows (a pop). The first such asks are logged, and all are
++//! counted ("asked again"), with the time waited; one asked for again before
++//! it was made ahead joins the general pipelines (kept from then on; with
++//! `LARP_PIPELINES_REASK=1` it does not, `super::reask`).
++//!
++//! The planner samples host counters unless LARP_MEM_WATCH=0.
++//! In that case only explicit always mode releases. Pressure means
++//!
++//! - the commit at [`COMMIT_ON_PCT`]% of its limit or more, or
++//! - the private bytes at [`PRIVATE_ON_PCT`]% of the PC's RAM or more.
++//!
++//! Over until both are [`OFF_BELOW`] points under their marks. The owner's
++//! 64 GB PC after 20 minutes of driving: commit 71%, private 25 GB of 63 GB
++//! (40%): not short. A 32 GB PC with the same 25 GB private: 78%: short.
++//!
++//! In batches of at most [`BATCH`] every [`EVERY_SECS`] s, oldest first, on
++//! the chunks' thread (below normal priority), through the out-of-range
++//! release's machinery (`make::release_oldest`: dropped 300 frames later,
++//! past any draw that holds one).
++
++use std::collections::VecDeque;
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
++use std::sync::{Mutex, OnceLock};
++use std::time::{Duration, Instant};
++
++/// Unused this long before a release under pressure.
++const IDLE_SECS: f64 = 300.0;
++/// Kept while one of its cells is this near (past the far ring: 100 m on
++/// foot, 150 m in a vehicle).
++pub(super) const KEEP_FOOT_M: f32 = 150.0;
++pub(super) const KEEP_CAR_M: f32 = 250.0;
++// Past the far ring (100 m / 150 m: made ahead again before the player is
++// there) and within the out-of-range release's keep (300 m / 400 m).
++const _: () = assert!(
++    KEEP_FOOT_M > 100.0 && KEEP_CAR_M > 150.0 && KEEP_FOOT_M <= super::RELEASE_FOOT_M && KEEP_CAR_M <= super::RELEASE_CAR_M
++);
++/// Most released per pass, and the passes' spacing.
++const BATCH: usize = 256;
++const EVERY_SECS: u64 = 30;
++/// Pressure marks, percent: the commit of its limit, the private bytes of the RAM.
++const COMMIT_ON_PCT: u64 = 85;
++const PRIVATE_ON_PCT: u64 = 70;
++/// Points under both marks at which the pressure is over.
++const OFF_BELOW: u64 = 5;
++/// What one host pipeline holds in the driver, about: its blob's size (the
++/// owner's 1.3 cache: 695 MB in 5,180 blobs, 134 KB each; an earlier run's 95,000
++/// kept alive held 11.7 GB, 123 KB each). For the log's estimate only.
++const EST_KB: u64 = 134;
++/// Re-asks logged one by one, the first of a run.
++const LOGGED_ASKS: u64 = 20;
++
++#[derive(Clone, Copy, PartialEq, Debug)]
++pub(crate) enum Mode {
++    Off,
++    Pressure,
++    Always,
++}
++
++/// `LARP_PIPELINES_RELEASE`: unset (or anything else) on under pressure, `0`/`off` off, `always`.
++pub(crate) fn parse_mode(v: Option<&str>) -> Mode {
++    match v.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
++        Some("0" | "off" | "false") => Mode::Off,
++        Some("always") => Mode::Always,
++        _ => Mode::Pressure,
++    }
++}
++
++static MODE: OnceLock<Mode> = OnceLock::new();
++
++fn mode() -> Mode {
++    *MODE.get_or_init(|| {
++        let m = parse_mode(std::env::var("LARP_PIPELINES_RELEASE").ok().as_deref());
++        tracing::info!(
++            mode = ?m,
++            idle_s = IDLE_SECS,
++            commit_pct = COMMIT_ON_PCT,
++            private_of_ram_pct = PRIVATE_ON_PCT,
++            "pipelines release: host pipelines unused 5 minutes and away are released under memory pressure \
++             (LARP_PIPELINES_RELEASE: 0 off, always for testing)"
++        );
++        m
++    })
++}
++
++/// Why memory is short, if it is: `was` whether it was at the last look
++/// (over until both figures are [`OFF_BELOW`] points under their marks).
++pub(crate) fn short_of_memory(was: bool, private: u64, commit: u64, limit: u64, ram: u64) -> Option<&'static str> {
++    let pct = |part: u64, whole: u64| part.saturating_mul(100).checked_div(whole).unwrap_or(0);
++    let less = if was { OFF_BELOW } else { 0 };
++    if limit > 0 && pct(commit, limit) >= COMMIT_ON_PCT - less {
++        Some("commit")
++    } else if ram > 0 && pct(private, ram) >= PRIVATE_ON_PCT - less {
++        Some("private bytes")
++    } else {
++        None
++    }
++}
++
++/// The PC's RAM, bytes (read once).
++fn ram() -> u64 {
++    static RAM: OnceLock<u64> = OnceLock::new();
++    *RAM.get_or_init(crate::hwinfo::ram_bytes)
++}
++
++/// The frame of the last sample `idle_s` or more before `now_s` (samples:
++/// seconds, frame, oldest first): a pipeline last used in it or before has
++/// been unused that long.
++pub(crate) fn frame_before(samples: &VecDeque<(f64, u64)>, now_s: f64, idle_s: f64) -> Option<u64> {
++    samples.iter().rev().find(|(t, _)| *t <= now_s - idle_s).map(|(_, f)| *f)
++}
++
++static SHORT: AtomicBool = AtomicBool::new(false);
++static RELEASED: AtomicU64 = AtomicU64::new(0);
++static PASSES: AtomicU64 = AtomicU64::new(0);
++/// Asked for again: made by then, made after a wait, still not made after it.
++static BACK: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
++/// The asks' waits: total and longest, µs.
++static WAITED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
++
++struct State {
++    t0: Instant,
++    samples: VecDeque<(f64, u64)>,
++    last_pass: Option<Instant>,
++}
++static STATE: Mutex<Option<State>> = Mutex::new(None);
++
++/// A look from the chunks' thread (every few seconds, the player at `p`).
++pub(super) fn pass(p: [f32; 3], car: bool) {
++    let m = mode();
++    if m == Mode::Off {
++        return;
++    }
++    let now = Instant::now();
++    let cutoff = {
++        let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
++        let st = st.get_or_insert_with(|| State { t0: now, samples: VecDeque::new(), last_pass: None });
++        let now_s = now.duration_since(st.t0).as_secs_f64();
++        st.samples.push_back((now_s, crate::frame::current()));
++        while st.samples.front().is_some_and(|(t, _)| *t < now_s - IDLE_SECS - 120.0) {
++            st.samples.pop_front();
++        }
++        if st.last_pass.is_some_and(|at| now.duration_since(at) < Duration::from_secs(EVERY_SECS)) {
++            return;
++        }
++        st.last_pass = Some(now);
++        frame_before(&st.samples, now_s, IDLE_SECS)
++    };
++    let why = match m {
++        Mode::Always => Some("always (LARP_PIPELINES_RELEASE=always)"),
++        _ => pressure(),
++    };
++    let (Some(why), Some(cutoff)) = (why, cutoff) else { return };
++    // Nothing to make one again from without the blobs on disk.
++    if super::super::blobs::dir().is_none() {
++        return;
++    }
++    release(p, car, cutoff, why);
++}
++
++/// Query the host on the planner thread only, never on a draw.
++fn pressure() -> Option<&'static str> {
++    if std::env::var("LARP_MEM_WATCH").is_ok_and(|v| v.trim() == "0") {
++        return None;
++    }
++    let (commit, limit) = crate::host::system_commit()?;
++    let private = crate::host::private_bytes();
++    let ram = ram();
++    let was = SHORT.load(Relaxed);
++    let why = short_of_memory(was, private, commit, limit, ram);
++    if why.is_some() != was {
++        SHORT.store(why.is_some(), Relaxed);
++        let mb = |b: u64| b >> 20;
++        tracing::info!(
++            short = why.is_some(),
++            why = why.unwrap_or("-"),
++            private_mb = mb(private),
++            commit_mb = mb(commit),
++            limit_mb = mb(limit),
++            ram_mb = mb(ram),
++            "pipelines release: memory pressure {}",
++            if why.is_some() { "began: idle pipelines are released" } else { "over" }
++        );
++    }
++    why
++}
++
++fn release(p: [f32; 3], car: bool, cutoff: u64, why: &str) {
++    let radius = if car { KEEP_CAR_M } else { KEEP_FOOT_M };
++    let general = super::with_general(|g| g.keys.clone());
++    let atlas_near = super::atlas::get().map(|a| (a, a.within(p, radius)));
++    let in_atlas = |key: &str| atlas_near.as_ref().and_then(|(a, near)| a.wants(key, near));
++    let run = |lib: Option<&super::Library>| {
++        let mut keep = |key: &str| -> bool {
++            if general.contains(key) {
++                return true;
++            }
++            let cells = lib.and_then(|lib| lib.key_cells.get(key));
++            in_atlas(key) == Some(true) || cells.is_some_and(|c| super::within(c, p, radius))
++        };
++        super::super::make::release_oldest(&mut keep, cutoff, BATCH)
++    };
++    let released = match super::with_library(|lib| run(Some(&*lib))) {
++        Some(released) => released,
++        None => run(None),
++    };
++    PASSES.fetch_add(1, Relaxed);
++    if released.is_empty() {
++        return;
++    }
++    let n = released.len() as u64;
++    let total = RELEASED.fetch_add(n, Relaxed) + n;
++    if let Some(ahead) = super::AHEAD.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
++        for key in &released {
++            ahead.remove(key);
++        }
++    }
++    tracing::info!(
++        released = n,
++        est_mb_freed = n * EST_KB / 1024,
++        released_total = total,
++        est_mb_freed_total = total * EST_KB / 1024,
++        why,
++        x = format_args!("{:.0}", p[0]),
++        y = format_args!("{:.0}", p[1]),
++        "pipelines release: released host pipelines unused 5+ minutes, away from the player (made again from their \
++         blobs when asked)"
++    );
++}
++
++/// One released under pressure was asked for again (`make::chunked::used`): `made` already (ahead, by the chunks).
++pub(crate) fn asked_again(made: bool) {
++    if made {
++        BACK[0].fetch_add(1, Relaxed);
++    }
++}
++
++/// An ask waited `waited` for one released under pressure (`make::ready`); `made` by its end.
++pub(crate) fn waited(waited: Duration, made: bool, key: &str, name: &str) {
++    let n = BACK[if made { 1 } else { 2 }].fetch_add(1, Relaxed) + 1;
++    let us = waited.as_micros() as u64;
++    WAITED[0].fetch_add(us, Relaxed);
++    WAITED[1].fetch_max(us, Relaxed);
++    let all = BACK[1].load(Relaxed) + BACK[2].load(Relaxed);
++    if all <= LOGGED_ASKS || !made {
++        tracing::info!(
++            made,
++            waited_ms = format_args!("{:.2}", us as f64 / 1e3),
++            asked_again_waited = n,
++            key,
++            name,
++            "pipelines release: asked again after release (made again from its blob; {})",
++            if made { "the draw waited, not skipped" } else { "still not made: the draw was dropped" }
++        );
++    }
++}
++
++/// For the chunks' report and the memory watch's summary: released, asked
++/// again (made already, after a wait, dropped), waited ms total and longest.
++pub(crate) fn counts() -> (u64, [u64; 3], f64, f64) {
++    (
++        RELEASED.load(Relaxed),
++        BACK.each_ref().map(|b| b.load(Relaxed)),
++        WAITED[0].load(Relaxed) as f64 / 1e3,
++        WAITED[1].load(Relaxed) as f64 / 1e3,
++    )
++}
++
++/// "pipelines released N, asked again M" for the memory watch's summary.
++pub(crate) fn note() -> String {
++    let (released, back, waited_ms, longest_ms) = counts();
++    format!(
++        "pipelines released {released} (under memory pressure, about {} MB, LARP_PIPELINES_RELEASE {:?}), asked again {} \
++         (made ahead {}, after a wait {}, dropped {}; waited {waited_ms:.0} ms, longest {longest_ms:.1} ms)",
++        released * EST_KB / 1024,
++        // (Read, not started: the summary is also a crash report's.)
++        MODE.get().copied().unwrap_or(Mode::Off),
++        back.iter().sum::<u64>(),
++        back[0],
++        back[1],
++        back[2],
++    )
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    const GB: u64 = 1 << 30;
++
++    #[test]
++    fn the_switch_is_on_under_pressure_unless_off_or_always() {
++        assert_eq!(parse_mode(None), Mode::Pressure);
++        assert_eq!(parse_mode(Some("1")), Mode::Pressure);
++        assert_eq!(parse_mode(Some("")), Mode::Pressure);
++        assert_eq!(parse_mode(Some(" 0 ")), Mode::Off);
++        assert_eq!(parse_mode(Some("off")), Mode::Off);
++        assert_eq!(parse_mode(Some("ALWAYS")), Mode::Always);
++    }
++
++    #[test]
++    fn the_owners_64gb_pc_is_not_short_a_32gb_pc_is() {
++        // The owner's session, 20 minutes in: private 25 GB, commit 45 of 63 GB, 63 GB of RAM.
++        assert_eq!(short_of_memory(false, 25 * GB, 45 * GB, 63 * GB, 63 * GB), None);
++        // The same private bytes on a 32 GB PC with a system-managed page file.
++        assert_eq!(short_of_memory(false, 25 * GB, 40 * GB, 64 * GB, 32 * GB), Some("private bytes"));
++        // Commit near its limit, whatever the private bytes.
++        assert_eq!(short_of_memory(false, 10 * GB, 55 * GB, 64 * GB, 64 * GB), Some("commit"));
++        // No figures: not short.
++        assert_eq!(short_of_memory(false, 0, 0, 0, 0), None);
++    }
++
++    #[test]
++    fn pressure_ends_only_well_under_the_marks() {
++        // Commit 82%: not short from calm, still short once short.
++        assert_eq!(short_of_memory(false, 0, 82, 100, 0), None);
++        assert_eq!(short_of_memory(true, 0, 82, 100, 0), Some("commit"));
++        assert_eq!(short_of_memory(true, 0, 79, 100, 0), None);
++        // Private 67% of RAM the same way.
++        assert_eq!(short_of_memory(false, 67, 0, 0, 100), None);
++        assert_eq!(short_of_memory(true, 67, 0, 0, 100), Some("private bytes"));
++        assert_eq!(short_of_memory(true, 64, 0, 0, 100), None);
++    }
++
++    #[test]
++    fn nothing_with_a_cell_within_the_keep_radius_is_released() {
++        let p = [-2351.5, -5530.0, 6.0];
++        // The cell whose middle is about `d` m east of the player.
++        let cell = |d: f32| super::super::cell_of([p[0] + d, p[1], p[2]]);
++        assert!(super::super::within(&[cell(120.0)], p, KEEP_FOOT_M));
++        assert!(!super::super::within(&[cell(190.0)], p, KEEP_FOOT_M));
++        assert!(super::super::within(&[cell(190.0)], p, KEEP_CAR_M), "in a vehicle: 250 m");
++        assert!(super::super::within(&[cell(500.0), cell(10.0)], p, KEEP_FOOT_M), "any cell near keeps it");
++    }
++
++    #[test]
++    fn idle_is_measured_in_seconds_through_the_frames_seen() {
++        let samples: VecDeque<(f64, u64)> = [(0.0, 100), (100.0, 6100), (200.0, 12100), (305.0, 18400)].into();
++        assert_eq!(frame_before(&samples, 250.0, 300.0), None, "not five minutes of looks yet");
++        assert_eq!(frame_before(&samples, 300.0, 300.0), Some(100));
++        assert_eq!(frame_before(&samples, 450.0, 300.0), Some(6100), "the newest look five minutes back");
++        assert_eq!(frame_before(&samples, 600.0, 300.0), Some(12100), "the look at 305 s is under five minutes old");
++        assert_eq!(frame_before(&samples, 605.0, 300.0), Some(18400));
++    }
++}
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+index fe1d10d192b74b76928971ffa83f47b1e97ad4e6..30da557a1130d1e722084aff2eca5fb27ea2f9f7 100644
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -1215,6 +1215,7 @@ pub(crate) fn peek(p: &Pending) -> Option<Arc<HostPipeline>> {
+ /// queues it on first use.
+ pub(crate) fn ready(p: &Arc<Pending>) -> Option<Arc<HostPipeline>> {
+     let frame = crate::frame::current();
++    chunked::used(p, frame);
+     if p.asked.load(Ordering::Relaxed) == u64::MAX
+         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+     {
+@@ -1225,11 +1226,13 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<Arc<HostPipeline>> {
+             super::cutscene::first_ask(&p.key, p.made.is_set());
+         }
+         super::created::note_first_use(&p.key, !p.computes(), p.base.is_none());
++        chunked::first_ask(p);
+     }
+     if let Some(made) = p.made.get() {
+         return made;
+     }
+     {
++        let began = chunked::waits_back(p).map(|back| (back, Instant::now()));
+         let _title = chunked::TitleWait::new();
+         start(p, REQUESTED);
+         // Each wait below marks it waited for only once it actually waits
+@@ -1277,6 +1280,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<Arc<HostPipeline>> {
+         if !p.made.is_set() && p.deferred.load(Ordering::Relaxed) {
+             deferred::note_deferred_drop(p, frame);
+         }
++        if let Some((back, began)) = began {
++            chunked::back_waited(p, back, began.elapsed());
++        }
+     }
+     p.made.get().flatten()
+ }
+@@ -2015,7 +2021,7 @@ fn claim(p: &Pending) -> bool {
+ fn make_here(p: &Pending) {
+     HERE_NOW.fetch_add(1, Ordering::Relaxed);
+     waits().making(true);
+-    p.make(None);
++    chunked::timed_make(p, true, None);
+     waits().making(false);
+     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
+     MADE_HERE.fetch_add(1, Ordering::Relaxed);
+@@ -3824,7 +3830,7 @@ fn spawn_worker_slot(hold_role: Option<HoldRole>) -> bool {
+                 // returns: `lost` accounts for what follows for it.
+                 let _making = Making::new(&p.maker, worker_id(slot));
+                 let _compile = Compile::begin(slot, &p);
+-                p.make(mask);
++                chunked::timed_make(&p, false, mask);
+             }
+             BUSY.fetch_sub(1, Ordering::Relaxed);
+             // Raised by a waiter: only the worker sets itself back, at its
+diff --git a/crates/larp-gpu/src/pipeline/make/chunked.rs b/crates/larp-gpu/src/pipeline/make/chunked.rs
+index f5c90978aaedc14ea400e16c3f98a1a963f86a91..0106ef29f1eb7344f789bb1701ab2584ba1e8cd0 100644
+--- a/crates/larp-gpu/src/pipeline/make/chunked.rs
++++ b/crates/larp-gpu/src/pipeline/make/chunked.rs
+@@ -12,8 +12,119 @@ use super::{
+     AVAILABLE, FAR, HOLD, KEPT_FOR_DRAWS, LISTED_QUEUED, MAKING, NEAR, NOT_QUEUED, Pending, QUEUE, QUEUED, REQUESTED,
+     WAITING, entry_name, say_drained, workers,
+ };
++use crate::pipeline::chunks;
+ use crate::pipeline::host::HostPipeline;
+ 
++/// At every ask (`make::ready`), while the chunks or their lists are on: the
++/// use counters (one load a draw, a swap when the frame changed), a place
++/// learned again after an idle gap, and the first ask after a release.
++#[inline]
++pub(super) fn used(p: &Pending, frame: u64) {
++    if !chunks::COUNTING.load(Ordering::Relaxed) {
++        return;
++    }
++    let u = &p.chunk;
++    if u.last_used.0.load(Ordering::Relaxed) != frame {
++        let prev = u.last_used.0.swap(frame, Ordering::Relaxed);
++        if prev != frame {
++            u.frames_used.fetch_add(1, Ordering::Relaxed);
++            // Used again after a while: maybe somewhere else (the chunks learn every place).
++            if prev != u64::MAX && frame.saturating_sub(prev) >= chunks::AGAIN_FRAMES {
++                chunks::note_again(&p.key);
++            }
++        }
++    }
++    if u.back.load(Ordering::Relaxed) && u.back.swap(false, Ordering::Relaxed) {
++        let made = p.made.is_set();
++        let pressed = u.pressed.load(Ordering::Relaxed);
++        if pressed {
++            chunks::pressure::asked_again(made);
++            if made {
++                u.pressed.store(false, Ordering::Relaxed);
++            }
++        }
++        let reasked = u.reask.load(Ordering::Relaxed);
++        if reasked && made {
++            u.reask.store(false, Ordering::Relaxed);
++        }
++        chunks::note_back(&p.key, made, pressed, reasked);
++    }
++}
++
++/// Why an ask waits for a released pipeline not made again yet ([`waits_back`]).
++#[derive(Clone, Copy, PartialEq, Debug)]
++pub(super) enum Back {
++    /// Released under memory pressure (`chunks::pressure`).
++    Pressed,
++    /// Released out of range with `LARP_PIPELINES_REASK` on (`chunks::reask`).
++    Reask,
++}
++
++/// Whether `p`, released under memory pressure (or out of range with
++/// `LARP_PIPELINES_REASK` on) and not made again yet, is to be waited for at
++/// its ask (`make::ready`) rather than its draw skipped.
++#[inline]
++pub(super) fn waits_back(p: &Pending) -> Option<Back> {
++    if p.chunk.pressed.load(Ordering::Relaxed) {
++        Some(Back::Pressed)
++    } else if p.chunk.reask.load(Ordering::Relaxed) {
++        Some(Back::Reask)
++    } else {
++        None
++    }
++}
++
++/// The ask that waited for `p` ([`waits_back`]: `back`) is through, `waited` long.
++pub(super) fn back_waited(p: &Pending, back: Back, waited: std::time::Duration) {
++    let made = matches!(p.made.get(), Some(Some(_)));
++    match back {
++        Back::Pressed => {
++            if made {
++                p.chunk.pressed.store(false, Ordering::Relaxed);
++            }
++            chunks::pressure::waited(waited, made, &p.key, p.name());
++        }
++        Back::Reask => {
++            if made {
++                p.chunk.reask.store(false, Ordering::Relaxed);
++            }
++            chunks::reask::waited(waited, made);
++        }
++    }
++}
++
++/// A draw or dispatch asked for `p` the first time in the run (`make::ready`).
++pub(super) fn first_ask(p: &Arc<Pending>) {
++    if !chunks::COUNTING.load(Ordering::Relaxed) {
++        return;
++    }
++    ASKED
++        .lock()
++        .unwrap_or_else(|e| e.into_inner())
++        .push(p.clone());
++    chunks::note(&p.key, p.made.is_set());
++}
++
++/// Makes `p` (a worker, or a title thread that waits: `here`), and says a
++/// making of 100 ms or more while the chunks or their lists are on.
++pub(super) fn timed_make(p: &Pending, here: bool, worker_cpu: Option<usize>) {
++    let began = Instant::now();
++    p.make(worker_cpu);
++    let ms = began.elapsed().as_secs_f64() * 1e3;
++    if ms >= 100.0 && chunks::COUNTING.load(Ordering::Relaxed) {
++        let asked = p.asked.load(Ordering::Relaxed) != u64::MAX;
++        tracing::info!(
++            ms = format_args!("{ms:.1}"),
++            on_title_thread = here,
++            asked,
++            key = %p.key,
++            shaders = ?p.shaders,
++            "pipelines: a making took long"
++        );
++        chunks::slow(ms, here, &p.key, p.name());
++    }
++}
++
+ /// The pipeline chunks start (`chunks::install`): the workers run.
+ pub(crate) fn chunks_take_over() -> bool {
+     workers()
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
+index b11482b0c0b5c8c9eba707fd5f35ce0dae1c7071..a4bcb056710745afffa19ec1df9b50688995235e 100644
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
+@@ -727,6 +727,8 @@ pub(crate) const PIPELINE_SOURCES: &[(&str, &str)] = &[
+     ("pipeline/chunks.rs", include_str!("chunks.rs")),
+     ("pipeline/chunks/atlas.rs", include_str!("chunks/atlas.rs")),
+     ("pipeline/chunks/atlas/pack.rs", include_str!("chunks/atlas/pack.rs")),
++    ("pipeline/chunks/cap.rs", include_str!("chunks/cap.rs")),
++    ("pipeline/chunks/pressure.rs", include_str!("chunks/pressure.rs")),
+     ("pipeline/chunks/reask.rs", include_str!("chunks/reask.rs")),
+     ("pipeline/created.rs", include_str!("created.rs")),
+     ("pipeline/cutscene.rs", include_str!("cutscene.rs")),

@@ -1,0 +1,136 @@
+diff --git a/crates/larp-gpu/src/submitahead.rs b/crates/larp-gpu/src/submitahead.rs
+index 9f0a70ce41472b3a3ab923cc5853670bca1ae424..0e1803279942404d8e77f86e2fd81725ffff2313 100644
+--- a/crates/larp-gpu/src/submitahead.rs
++++ b/crates/larp-gpu/src/submitahead.rs
+@@ -151,7 +151,7 @@ pub(crate) fn busy() -> bool {
+ }
+ 
+ /// Where the title's thread waits for the calls made so far ([`drain`]).
+-#[derive(Clone, Copy)]
++#[derive(Clone, Copy, Debug)]
+ pub(crate) enum Drain {
+     Present = 0,
+     Fence = 1,
+@@ -261,7 +261,12 @@ fn wait_all(why: Drain) {
+     }
+     drop(line);
+     add(DRAINS + 2 * why as usize, 1);
+-    add(DRAINS + 2 * why as usize + 1, began.elapsed().as_micros() as u64);
++    let us = began.elapsed().as_micros() as u64;
++    add(DRAINS + 2 * why as usize + 1, us);
++    if us >= 30_000 && crate::submitzones::log_slow() {
++        tracing::info!(target: "larp_gpu::host::meter",
++            frame = crate::frame::current(), ?why, target, us, "slow submission drain");
++    }
+ }
+ 
+ fn run(work: Work) {
+@@ -317,19 +322,31 @@ fn worker() {
+         if delay > LATE_US {
+             add(LATE, 1);
+         }
++        let lists = match &work {
++            Work::Lists(batch) => batch.lists(),
++            Work::Call(_) => 0,
++        };
+         let began = Instant::now();
+         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(work))).is_err() {
+             // As on the title's thread, where it could not unwind out of the call.
+             tracing::error!("submit ahead (LARP_SUBMIT_AHEAD): a title's queue call failed on larp-submit-ahead; ending");
+             std::process::abort();
+         }
+-        add(RUN_US, began.elapsed().as_micros() as u64);
+-        {
++        let run_us = began.elapsed().as_micros() as u64;
++        add(RUN_US, run_us);
++        let completed = {
+             let mut line = lock();
+             line.done += taken;
+             DONE.store(line.done, SeqCst);
+-        }
++            line.done
++        };
+         RAN.notify_all();
++        // Publish completion before tracing so a waiting title thread can already resume.
++        if (run_us >= 12_000 || delay >= 32_000) && crate::submitzones::log_slow() {
++            tracing::info!(target: "larp_gpu::host::meter",
++                frame = crate::frame::current(), completed, taken, lists, delay_us = delay, run_us,
++                "slow submission worker");
++        }
+     }
+ }
+ 
+diff --git a/crates/larp-gpu/src/submitzones.rs b/crates/larp-gpu/src/submitzones.rs
+index aac049d96b5a30b0d2ebb2044fdd5e7a44c67f2c..d65ee034dc14f8bb7b80e112f3c58070829115fc 100644
+--- a/crates/larp-gpu/src/submitzones.rs
++++ b/crates/larp-gpu/src/submitzones.rs
+@@ -135,6 +135,12 @@ pub(crate) fn timed() -> bool {
+     *ON.get_or_init(|| std::env::var("LARP_SUBMIT_TIMES").is_ok_and(|v| !v.is_empty() && v != "0"))
+ }
+ 
++/// Keep queue diagnostics on the same opt-in as the nested stage clock.
++pub(crate) fn log_slow() -> bool {
++    static LOG_SLOW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    timed() && *LOG_SLOW.get_or_init(|| larp_core::switch::on("LARP_LOG_SLOW_SUBMIT"))
++}
++
+ /// Whether the places are clocked: for [`times_line`] (`LARP_SUBMIT_TIMES`)
+ /// or for `crate::preptimes`' line (`LARP_PREP_TIMES`).
+ fn clocked() -> bool {
+@@ -153,16 +159,13 @@ fn mark(next: Option<Place>) {
+         let us = (now - since).as_micros() as u64;
+         if timed() {
+             US[place as usize].fetch_add(us, Relaxed);
+-            // Reuse the existing submit clock. Never log ordinary steps or background relay waits.
+-            if us >= 8_000 && of_submission(place) {
+-                static LOG_SLOW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+-                if *LOG_SLOW.get_or_init(|| larp_core::switch::on("LARP_LOG_SLOW_SUBMIT")) {
+-                    tracing::info!(
+-                        target: "larp_gpu::host::meter",
+-                        frame = crate::frame::current(), stage = ?place, us,
+-                        "slow submission stage"
+-                    );
+-                }
++            // Include exceptional waits outside Host::submit without logging normal pacing.
++            if us >= (if of_submission(place) { 8_000 } else { 32_000 }) && log_slow() {
++                tracing::info!(
++                    target: "larp_gpu::host::meter",
++                    frame = crate::frame::current(), stage = ?place, us,
++                    "slow submission stage"
++                );
+             }
+         }
+         if crate::preptimes::on() {
+diff --git a/crates/larp-gpu/src/viewpass.rs b/crates/larp-gpu/src/viewpass.rs
+index b4fe0d96aee853879dde065187b22fae4166bef5..be2e7f6b4da3fb636e791ffa9a3b22283a8dd759 100644
+--- a/crates/larp-gpu/src/viewpass.rs
++++ b/crates/larp-gpu/src/viewpass.rs
+@@ -511,14 +511,16 @@ pub(crate) fn before_asked() -> Option<Detached> {
+     if !wanted() {
+         return None;
+     }
++    let mut wait_us = 0;
+     let mut st = state();
+     if st.running || st.asked {
+         let began = Instant::now();
+         while st.running || st.asked {
+             st = MADE.wait_timeout(st, Duration::from_millis(20)).unwrap_or_else(|e| e.into_inner()).0;
+         }
++        let us = began.elapsed().as_micros() as u64;
++        wait_us = us;
+         if counting() {
+-            let us = began.elapsed().as_micros() as u64;
+             STATS[STOOD].fetch_add(1, Relaxed);
+             STATS[STOOD_US].fetch_add(us, Relaxed);
+             STATS[STOOD_MOST].fetch_max(us, Relaxed);
+@@ -528,6 +530,10 @@ pub(crate) fn before_asked() -> Option<Detached> {
+     let failed = list.is_none() && std::mem::take(&mut st.failed);
+     let heap = hold(&st);
+     drop(st);
++    if wait_us >= 8_000 && crate::submitzones::log_slow() {
++        tracing::info!(target: "larp_gpu::host::meter",
++            frame = crate::frame::current(), wait_us, "slow submission view pass");
++    }
+     let list = match list {
+         Some(list) => {
+             // `LARP_VIEW_PASS_CATCHUP`: what the title wrote since the pass's look.

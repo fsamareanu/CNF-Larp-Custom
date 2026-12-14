@@ -1,0 +1,146 @@
+diff --git a/crates/larp-core/src/live.rs b/crates/larp-core/src/live.rs
+index c24cb2b6c40ba0f2fc4648eed12c1947b64a622c..d50daf1fcea30d7bf5483f5602b29e855d7541f4 100644
+--- a/crates/larp-core/src/live.rs
++++ b/crates/larp-core/src/live.rs
+@@ -117,6 +117,7 @@ pub static UPLOAD_POOL: Switch = Switch::on("LARP_UPLOAD_POOL");
+ pub static COPYAHEAD_RW: Switch = Switch::on("LARP_COPYAHEAD_RW");
+ pub static TEX_AHEAD: Switch = Switch::on("LARP_TEX_AHEAD");
+ pub static TEX_EARLY: Switch = Switch::new("LARP_TEX_EARLY", 0, tex_early);
++pub static RT_UPDATE_NO_SIZE: Switch = Switch::off("LARP_RT_UPDATE_NO_SIZE");
+ 
+ /// Every live switch.
+ pub static ALL: &[&Switch] = &[
+@@ -124,6 +125,7 @@ pub static ALL: &[&Switch] = &[
+     &COPYAHEAD_RW,
+     &TEX_AHEAD,
+     &TEX_EARLY,
++    &RT_UPDATE_NO_SIZE,
+ ];
+ 
+ /// The file was read with a change not yet in force.
+@@ -513,6 +515,13 @@ mod tests {
+         assert_eq!(utc(951_782_400_000), "2000-02-29T00:00:00.000Z");
+     }
+ 
++    #[test]
++    fn update_size_switch_is_registered_and_defaults_off() {
++        assert!(ALL.iter().any(|s| std::ptr::eq(*s, &RT_UPDATE_NO_SIZE)));
++        assert_eq!(RT_UPDATE_NO_SIZE.name(), "LARP_RT_UPDATE_NO_SIZE");
++        assert_eq!(RT_UPDATE_NO_SIZE.default, 0);
++    }
++
+     #[test]
+     fn every_live_name_is_a_larp_switch_once() {
+         let mut names: Vec<&str> = ALL.iter().map(|s| s.name()).collect();
+diff --git a/crates/larp-gpu/src/rt.rs b/crates/larp-gpu/src/rt.rs
+index 69db45d852e2b0d9bf7441810718b759fa092f24..6c13e87e500248d37e55f1c6e8d8d5c675771edd 100644
+--- a/crates/larp-gpu/src/rt.rs
++++ b/crates/larp-gpu/src/rt.rs
+@@ -780,8 +780,7 @@ const C_UPDATE_RESIZED: usize = 52;
+ const C_COMPACT_WHOLE: usize = 53;
+ /// Packed index buffers an update took from its structure's full build ([`Kept`]), not decoded.
+ const C_DECODES_KEPT: usize = 54;
+-/// Updates given no compacted size: their structure is not compacted again and the title asks
+-/// none ([`takes_size`]).
++/// Updates given no compacted size ([`takes_size`], [`update_no_size`]).
+ const C_UPDATE_UNSIZED: usize = 55;
+ /// Refusals of a build by [`Refusal`], from here; then prebuilds answered 0, by [`Refusal`],
+ /// from [`C_PREBUILD_ZERO`].
+@@ -984,8 +983,9 @@ impl Structure {
+ 
+     /// The size a compaction copy recorded now compacts it to, if the card has written it: not
+     /// 0 and no more than the structure. The copy reads the structure as its newest update left
+-    /// it: that update's compacted size once the card has run the update, else its full
+-    /// build's. The title compacts two fills after the build and updates the structure every
++    /// it: that update's compacted size once written, else its full build's (also
++    /// when [`update_no_size`] omitted the update's query). The title compacts two fills after
++    /// the build and updates the structure every
+     /// fill in between, so the copy is recorded before the card has run the last update; the
+     /// build's size is written whenever the title has read it (its readback is that qword, put
+     /// into title memory after the list that wrote it has run, [`size_copied`]). D3D12 keeps an
+@@ -3531,7 +3531,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
+             // compacted again ([`copied`]).
+             let standing = mapped.as_ref().filter(|_| updating).map(|s| s.8);
+             let compactable = flags & ALLOW_COMPACTION != 0 && standing.unwrap_or(true);
+-            let sizes = takes_size(flags, standing, !job.posts.is_empty()) && slots < sized;
++            // Keep the reservation above conservative. Only a confirmed update can
++            // omit a slot, even when the live switch changes during recording.
++            let sizes = slots < sized
++                && recorded_size(flags, standing, !job.posts.is_empty(), updating && update_no_size());
+             if updating && !sizes && flags & ALLOW_COMPACTION != 0 {
+                 C[C_UPDATE_UNSIZED].fetch_add(1, Ordering::Relaxed);
+             }
+@@ -4096,6 +4099,29 @@ fn keeps_whole(updatable: bool) -> bool {
+     whole
+ }
+ 
++/// `LARP_RT_UPDATE_NO_SIZE=1` (off; a lead from vodka 0.2.2, which tied these queries to NVIDIA
++/// Xid 109 hangs): an update in place of a bottom or top level built with `ALLOW_COMPACTION`
++/// asks the card for no compacted size of its own (D3D12 post-build information) unless the
++/// title asked for one; a compaction copy is then sized from the full build's size, as the title
++/// sizes its destination. Already compacted structures still follow [`takes_size`]. Read once;
++/// live (`larp_core::live`): each update keeps the size slot it was recorded with.
++fn update_no_size() -> bool {
++    larp_core::live::RT_UPDATE_NO_SIZE.on_or(update_no_size_env)
++}
++
++fn update_no_size_env() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = std::env::var("LARP_RT_UPDATE_NO_SIZE").is_ok_and(|v| v.trim() == "1");
++        if on {
++            tracing::info!(
++                "LARP_RT_UPDATE_NO_SIZE=1: ray-tracing updates in place ask for no compacted size the title did not ask for"
++            );
++        }
++        on
++    })
++}
++
+ /// A [`PostBuild`] of `qwords` qwords, zeroed; `None` (counted: no buffer) when it cannot be
+ /// made, and then the call's structures have no compacted size.
+ fn post_build(qwords: u64) -> Option<Arc<PostBuild>> {
+@@ -4611,6 +4637,11 @@ fn takes_size(flags: u32, standing: Option<bool>, asked: bool) -> bool {
+     flags & ALLOW_COMPACTION != 0 && (standing.unwrap_or(true) || asked)
+ }
+ 
++/// At recording, `standing` is present only for a compatible in-place update.
++fn recorded_size(flags: u32, standing: Option<bool>, asked: bool, skip_updates: bool) -> bool {
++    takes_size(flags, standing, asked) && (asked || standing.is_none() || !skip_updates)
++}
++
+ /// Stable signature of an RT structure's geometry/instance layout for validating in-place
+ /// `PERFORM_UPDATE` compatibility.
+ fn geom_signature(top: bool, count: u32, geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC]) -> u64 {
+@@ -5874,7 +5905,7 @@ pub(crate) fn report(frames: f64) {
+         "  host ray tracing (tier {}.{}), per frame: builds {:.2}, updates {:.2}, top-level builds \
+          {:.2} (the table of the bottom levels made again {:.2} times), rehydrates {:.2}, copies {:.2}, rehydrates in the range of the structure they replace {:.2}, packed index buffers decoded {:.2} (taken from their full build by updates {:.2}), quantised \
+          (format 16) geometries decoded {:.2} with {:.0} vertices; updates without a structure (full builds) {:.2}, \
+-         updates given no compacted size (not compacted again, not asked) {:.2}, \
++         updates given no compacted size {:.2}, \
+          copies without a source {:.2}; refused: {}; instances naming no host structure {:.1}; structures alive \
+          {alive} ({tops} top levels), {:.1} MB; the layer's scratch (rehydrates) at most {:.1} MB a call; frees {:.2} of a structure, {:.2} \
+          of other memory; no buffer {:.2}, not one of our lists {:.2}; rehydrated leaves' opaque bit against \
+@@ -7028,6 +7059,22 @@ mod live_parts_tests {
+         assert!(!takes_size(ALLOW_UPDATE, None, true));
+     }
+ 
++    #[test]
++    fn only_unrequested_in_place_update_sizes_can_be_omitted() {
++        use super::{ALLOW_COMPACTION, ALLOW_UPDATE, recorded_size};
++        let build = ALLOW_UPDATE | ALLOW_COMPACTION;
++        let update = build | 0x20;
++        assert!(recorded_size(build, None, false, true));
++        assert!(recorded_size(update, Some(true), false, false));
++        assert!(!recorded_size(update, Some(true), false, true));
++        for skip in [false, true] {
++            assert!(recorded_size(update, Some(true), true, skip));
++            assert!(recorded_size(update, Some(false), true, skip));
++            assert!(!recorded_size(update, Some(false), false, skip));
++            assert!(!recorded_size(ALLOW_UPDATE, None, true, skip));
++        }
++    }
++
+     #[test]
+     fn kept_indices_serve_only_the_same_decodes() {
+         use super::same_decodes;

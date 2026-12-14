@@ -1,0 +1,319 @@
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index d68dc096028ad0cd3342366940e1c05a5a0b48ba..9adae057855a512faa1d737ddd6407cb37ba6af3 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -10372,7 +10372,7 @@ impl Host {
+     /// Unified path (`LARP_OPT_COPY_BATCH`): drains disjoint `pieces_send`,
+     /// `small_send` (non-readback), and `heapfeed` copies into a single
+     /// `copy_send_refs` submission with zero per-copy COM clones and batched retirement.
+-    fn small_and_heap_send(&self, number: u64, queue: usize) {
++    fn small_and_heap_send(&self, number: u64, queue: usize, late: bool) {
+         let _zone = larp_tracy::zone!("small_and_heap_send");
+         let pieces = crate::pieces::take();
+         let owned_all = if crate::shadow::owned_sends_waiting() {
+@@ -10409,9 +10409,7 @@ impl Host {
+ 
+             if !pieces.is_empty() {
+                 crate::sparse::send(self);
+-                if !can_inline {
+-                    self.copies_behind_tiles();
+-                }
++
+             }
+             let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
+             for c in &pieces {
+@@ -10454,13 +10452,16 @@ impl Host {
+                     });
+                 }
+             }
+-            if !can_inline || !self.copy_send_inline_graphics(number, &copies) {
+-                if !pieces.is_empty() && can_inline {
+-                    // Fallback if inline list creation failed: ensure copy_queue orders after sparse::send.
++            let direct = self.direct_copy_limit(queue, late);
++            if direct != 0 {
++                self.send_direct_batch(number, &copies, pieces.len(), direct);
++            } else if !can_inline || !self.copy_send_inline_graphics(number, &copies) {
++                if !pieces.is_empty() {
+                     self.copies_behind_tiles();
+                 }
+                 self.copy_send_refs(number, &copies);
+             }
++
+             drop(copies);
+             if !pieces.is_empty() {
+                 crate::pieces::sent(&pieces);
+@@ -10695,7 +10696,8 @@ impl Host {
+     }
+ 
+     /// Records small non-readback copies directly onto the `GRAPHICS` queue
+-    /// on UMA hosts so no SDMA copy queue submission or cross-queue fence is needed.
++    /// for UMA inlining or the explicitly selected graphics upload path.
++
+     fn copy_send_inline_graphics(&self, number: u64, copies: &[CopyRef<'_>]) -> bool {
+         if copies.is_empty() {
+             return true;
+@@ -10728,7 +10730,7 @@ impl Host {
+             return false;
+         };
+         self.graphics_send(crate::queues::SEND_COPIES, |_| false);
+-        crate::cardzones::layer(&list, true, "layer: inline UMA small buffer copies");
++        crate::cardzones::layer(&list, true, "layer: inline small buffer copies");
+         let opt = crate::perf_flags::opt_copy_batch();
+         let copy_between = D3D12_GLOBAL_BARRIER {
+             SyncBefore: D3D12_BARRIER_SYNC_COPY,
+@@ -10781,7 +10783,7 @@ impl Host {
+             })
+         };
+         if let Err(e) = sent {
+-            fail(format_args!("inline UMA copies could not be sent on the graphics queue ({e})"));
++            fail(format_args!("inline copies could not be sent on the graphics queue ({e})"));
+         }
+         self.card_sent(crate::queues::GRAPHICS);
+         keep_small(number, (lease, list), Vec::new());
+@@ -13036,10 +13038,17 @@ impl Host {
+     /// ([`Host::copies_behind_tiles`]). The queues' own fences are left to
+     /// the submissions.
+     pub(crate) fn geometry_tiles_sent(&self) {
++        self.graphics_copy_point();
++    }
++
++    // Tile mappings and inline uploads share a single ordered graphics
++    // timeline. Only the submission owner advances it.
++    fn graphics_copy_point(&self) {
++
+         let value = self.tiles_sent.load(Ordering::Relaxed) + 1;
+         // SAFETY: our queue and a fence of ours.
+         if let Err(e) = self.with_queue(crate::queues::GRAPHICS, |q| unsafe { q.Signal(&self.tiles_fence, value) }) {
+-            fail(format_args!("the tile mappings' fence could not be signalled on the graphics queue ({e})"));
++            fail(format_args!("the graphics-to-copy fence could not be signalled on the graphics queue ({e})"));
+         }
+         self.tiles_sent.store(value, Ordering::Relaxed);
+     }
+@@ -13054,6 +13063,11 @@ impl Host {
+     /// queue's wait for the copy queue ([`Host::behind_copies`]) is for a
+     /// signal the copy queue got before or gets behind this.
+     fn copies_behind_tiles(&self) {
++        self.copies_behind_graphics(true);
++    }
++
++    fn copies_behind_graphics(&self, tiles: bool) {
++
+         let value = self.tiles_sent.load(Ordering::Relaxed);
+         if value <= self.tiles_waited.load(Ordering::Relaxed) {
+             return;
+@@ -13066,12 +13080,15 @@ impl Host {
+         // SAFETY: our queue and a fence of ours, at a value whose signal is
+         // on the graphics queue.
+         if let Err(e) = unsafe { self.copy_queue.Wait(&self.tiles_fence, value) } {
+-            fail(format_args!("the copy queue could not be told to wait for the tile mappings ({e})"));
++            fail(format_args!("the copy queue could not be told to wait for graphics work ({e})"));
+         }
+-        crate::pieces::copies_waited();
+-        if crate::cardzones::times() {
+-            COPY_PENDING.fetch_or(COPY_BEHIND_TILES, Ordering::Relaxed);
++        if tiles {
++            crate::pieces::copies_waited();
++            if crate::cardzones::times() {
++                COPY_PENDING.fetch_or(COPY_BEHIND_TILES, Ordering::Relaxed);
++            }
+         }
++
+     }
+ 
+     /// The title's waits put a submission to host queue `queue` behind the
+@@ -13944,7 +13961,7 @@ impl Host {
+         // (`crate::shadow::owned_sends`): up ahead of everything.
+         crate::submitzones::to(crate::submitzones::Place::SmallSend);
+         if crate::perf_flags::opt_copy_batch() {
+-            self.small_and_heap_send(this_submission, queue);
++            self.small_and_heap_send(this_submission, queue, late);
+         } else {
+             if crate::shadow::owned_sends_waiting() {
+                 self.small_send(this_submission);
+diff --git a/crates/larp-gpu/src/host/copykick.rs b/crates/larp-gpu/src/host/copykick.rs
+index 0cc8328f0b3d89413e33ea05dac9cdc4ccbf85cf..c9fa9ad2ac605144927d6c2359a5de3d5e109624 100644
+--- a/crates/larp-gpu/src/host/copykick.rs
++++ b/crates/larp-gpu/src/host/copykick.rs
+@@ -1,7 +1,59 @@
+ //! Copy queue priority from finn (funk-larp 13fdf3c and ae1b13f), via DILIH.
+ //! Keep the host copy queue type and retry at normal priority on refusal.
++use super::{CopyRef, Host};
++use std::sync::atomic::Ordering;
+ use windows::Win32::Graphics::Direct3D12::*;
+ 
++impl Host {
++    /// Whether tile mappings sent to the graphics queue are not yet mapped
++    /// and the copy queue does not wait for them yet ([`Host::copies_behind_tiles`]
++    /// would put it behind graphics work in the air).
++    fn tiles_fence_pending(&self) -> bool {
++        let value = self.tiles_sent.load(Ordering::Relaxed);
++        // SAFETY: the host owns the fence. The submission lock serializes both counters.
++        value > self.tiles_waited.load(Ordering::Relaxed) && unsafe { self.tiles_fence.GetCompletedValue() } < value
++    }
++    pub(super) fn direct_copy_limit(&self, queue: usize, late: bool) -> u64 {
++        if !late || queue != crate::queues::GRAPHICS {
++            return 0;
++        }
++        let limit = crate::perf_flags::direct_copy_limit_bytes();
++        if limit != 0 && self.has_flights(crate::queues::COMPUTE, 0) {
++            return 0;
++        }
++        limit
++    }
++
++    /// Pieces with pending mappings stay on graphics even over the limit.
++    /// The remainder includes zero-fill tails. No staging references escape
++    /// this call and retirement stays with the original submission.
++    pub(super) fn send_direct_batch(&self, number: u64, copies: &[CopyRef<'_>], pieces: usize, limit: u64) {
++        let mapped = if pieces != 0 && self.tiles_fence_pending() { pieces } else { 0 };
++        let bytes = copies[mapped..].iter().fold(0u64, |acc, c| acc.saturating_add(c.len));
++        let direct = if bytes <= limit { copies.len() } else { mapped };
++        let mut sent = 0;
++        if direct != 0 {
++            // Earlier copy writes precede this list. graphics_send inside
++            // the inline path orders future compute via sends_signal.
++            self.behind_copies(crate::queues::GRAPHICS);
++            if self.copy_send_inline_graphics(number, &copies[..direct]) {
++                sent = direct;
++                // A later COPY write may overlap this DIRECT write. Order
++                // it after the list, without waiting on the CPU. The earlier
++                // copy signal was already queued before this graphics point.
++                self.graphics_copy_point();
++                self.copies_behind_graphics(false);
++            }
++        }
++        if sent < pieces {
++            self.copies_behind_tiles();
++        }
++        if sent < copies.len() {
++            self.copy_send_refs(number, &copies[sent..]);
++        }
++    }
++}
++
+ pub(super) fn copy_queue(device: &ID3D12Device) -> windows::core::Result<ID3D12CommandQueue> {
+     create(crate::perf_flags::copy_queue_high_prio(), |desc| {
+         // SAFETY: the descriptor is initialized for a live device.
+@@ -30,6 +82,68 @@ fn create<T>(
+ 
+ #[cfg(test)]
+ mod tests {
++    #[test]
++    #[ignore = "fresh D3D12 process with isolated device caches"]
++    fn direct_upload_between_copy_writes() {
++        use super::super::{CopyClass, Pool, check_feed_debug_layer, host};
++        use super::{CopyRef, Ordering};
++        use crate::queues::{COMPUTE, GRAPHICS};
++
++        let Some(h) = host() else {
++            eprintln!("skipped: no host GPU here");
++            return;
++        };
++        assert_eq!(h.direct_copy_limit(COMPUTE, true), 0);
++        assert_eq!(h.direct_copy_limit(GRAPHICS, false), 0);
++        let limit = h.direct_copy_limit(GRAPHICS, true);
++        assert_eq!(limit, 1024, "run with LARP_DIRECT_COPY_KB=1");
++        let dst = h.uav_buffer(Pool::FedHeap, 1536).unwrap();
++        let read = h.read_back_buffer(Pool::FedHeap, 1536).unwrap();
++        let (src, ptr) = h.upload_buffer(Pool::FedHeap, 3072).unwrap();
++        // SAFETY: this fresh upload is mapped for all three source ranges.
++        unsafe {
++            ptr.write_bytes(1, 1536);
++            ptr.add(1536).write_bytes(2, 1024);
++            ptr.add(2560).write_bytes(3, 512);
++        }
++        let write = |offset, len| CopyRef {
++            class: CopyClass::Heap, to: &dst, from: &src, offset, at: 0, len,
++        };
++        // This isolated test is the sole submitter. The first write is
++        // over the limit and the second exactly at it.
++        let point = || h.tiles_sent.load(Ordering::Relaxed);
++        let before = point();
++        h.send_direct_batch(1, &[write(0, 1536)], 0, limit);
++        assert_eq!(point(), before);
++        h.send_direct_batch(1, &[write(1536, 1024)], 0, limit);
++        assert_eq!(point(), before + 1);
++        assert_eq!(h.tiles_waited.load(Ordering::Relaxed), point());
++        assert!(h.sends_made.load(Ordering::Relaxed));
++        h.copy_send_refs(1, &[write(2560, 512)]);
++        h.copy_send_refs(1, &[CopyRef {
++            class: CopyClass::Heap, to: &read, from: &dst, offset: 0, at: 0, len: 1536,
++        }]);
++        h.signal_copies();
++        let end = h.copy_sent.load(Ordering::Acquire);
++        let start = std::time::Instant::now();
++        // SAFETY: the host and all buffers stay live through completion.
++        while unsafe { h.copy_fence.GetCompletedValue() } < end {
++            assert!(start.elapsed().as_secs() < 10, "copy fence {end} timed out");
++            std::thread::yield_now();
++        }
++        let mut data = std::ptr::null_mut();
++        // SAFETY: the completed readback spans the full 1536 bytes.
++        unsafe {
++            read.Map(0, None, Some(&mut data)).unwrap();
++            let bytes = std::slice::from_raw_parts(data.cast::<u8>(), 1536);
++            for (chunk, expected) in bytes.chunks_exact(512).zip([3, 2, 1]) {
++                assert!(chunk.iter().all(|&b| b == expected));
++            }
++            read.Unmap(0, None);
++        }
++        check_feed_debug_layer(h);
++    }
++
+     use super::*;
+ 
+     #[test]
+diff --git a/crates/larp-gpu/src/perf_flags.rs b/crates/larp-gpu/src/perf_flags.rs
+index 5c022891e658d7eb00e0e15a4d9df463a4b9328d..900e87370a3384732fbcd3c13b8398b448974290 100644
+--- a/crates/larp-gpu/src/perf_flags.rs
++++ b/crates/larp-gpu/src/perf_flags.rs
+@@ -29,6 +29,30 @@ pub(crate) fn copy_queue_high_prio() -> bool {
+     env_opt_in(&ON, "LARP_COPY_QUEUE_HIGH_PRIO", "high-priority copy queue")
+ }
+ 
++/// `LARP_DIRECT_COPY_KB=<kb>|all` in bytes (0, off, by default; `all` is
++/// `u64::MAX`; anything unreadable is off).
++fn parse_direct_copy_limit(value: Option<&std::ffi::OsStr>) -> u64 {
++    match value.and_then(|v| v.to_str()).map(str::trim) {
++        Some(v) if v.eq_ignore_ascii_case("all") || v.eq_ignore_ascii_case("max") => u64::MAX,
++        Some(v) => v.parse::<u64>().map_or(0, |kb| kb.saturating_mul(1024)),
++        None => 0,
++    }
++}
++
++/// `LARP_DIRECT_COPY_KB` (off by default): a submission's uploads of at most
++/// this many bytes can run on graphics behind earlier copies. Newly mapped
++/// pieces can stay with their mappings even over the limit.
++pub(crate) fn direct_copy_limit_bytes() -> u64 {
++    static LIMIT: OnceLock<u64> = OnceLock::new();
++    *LIMIT.get_or_init(|| {
++        let bytes = parse_direct_copy_limit(std::env::var_os("LARP_DIRECT_COPY_KB").as_deref());
++        if bytes != 0 {
++            tracing::info!(kb = bytes / 1024, "perf: uploads copied on the graphics queue (LARP_DIRECT_COPY_KB)");
++        }
++        bytes
++    })
++}
++
+ #[inline]
+ pub(crate) fn env_bool(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
+     *cell.get_or_init(|| {
+@@ -180,9 +204,17 @@ pub(crate) use waits::{frame_sleep, precise_sleep, precise_wait, short_spin, wai
+ 
+ #[cfg(test)]
+ mod tests {
+-    use super::flag_on;
++    use super::{flag_on, parse_direct_copy_limit};
+     use std::ffi::OsStr;
+ 
++    #[test]
++    fn direct_copy_limit_is_off_unless_given() {
++        let p = |v: &str| parse_direct_copy_limit(Some(OsStr::new(v)));
++        assert_eq!(parse_direct_copy_limit(None), 0);
++        assert_eq!((p(""), p("0"), p(" off "), p("garbage")), (0, 0, 0, 0));
++        assert_eq!((p("256"), p(" 1024 ")), (256 << 10, 1024 << 10));
++        assert_eq!((p("all"), p("MAX")), (u64::MAX, u64::MAX));
++    }
+     #[test]
+     fn unset_or_other_values_leave_the_optimization_on() {
+         assert!(flag_on(None));

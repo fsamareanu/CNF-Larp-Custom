@@ -1,0 +1,176 @@
+diff --git a/crates/larp-gpu/src/draw/refresh_cache.rs b/crates/larp-gpu/src/draw/refresh_cache.rs
+index f2c27f975149e251e1ed3756ad9f49fa22f8f75f..9ced73946e56b16bb98eda6f3d580200b28f98d0 100644
+--- a/crates/larp-gpu/src/draw/refresh_cache.rs
++++ b/crates/larp-gpu/src/draw/refresh_cache.rs
+@@ -4,21 +4,7 @@ use super::{Ask, HostList};
+ 
+ fn enabled() -> bool {
+     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+-    *ON.get_or_init(|| {
+-        let on = opt_in(std::env::var_os("LARP_DRAW_DEDUP").as_deref());
+-        if on {
+-            tracing::info!("perf: repeated buffer refreshes cached per list (LARP_DRAW_DEDUP)");
+-        }
+-        on
+-    })
+-}
+-
+-/// Whether an opt-in switch is on: `1`, `on` or `true` (trimmed).
+-fn opt_in(value: Option<&std::ffi::OsStr>) -> bool {
+-    value
+-        .and_then(|v| v.to_str())
+-        .map(str::trim)
+-        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true"))
++    crate::perf_flags::env_opt_in(&ON, "LARP_DRAW_DEDUP", "repeated buffer refreshes cached per list")
+ }
+ 
+ /// Slots of a [`RefreshCache`].
+@@ -113,6 +99,7 @@ mod tests {
+ 
+     #[test]
+     fn refresh_cache_is_opt_in() {
++        use crate::perf_flags::opt_in;
+         assert!(!opt_in(None));
+         for word in ["1", "on", "TRUE", " On "] {
+             assert!(opt_in(Some(word.as_ref())));
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 89788792022cb00c35a076e8b4a10914ceefee97..d68dc096028ad0cd3342366940e1c05a5a0b48ba 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -27,6 +27,7 @@ use crate::askwhy::{Ask, Who};
+ use crate::hostmem::Pool;
+ use crate::pipeline::{WindowsIdentity, set_windows_identity};
+ 
++mod copykick;
+ mod fedmap;
+ pub(crate) mod sendprep;
+ pub(crate) mod uploadpool;
+@@ -4860,13 +4861,7 @@ fn create() -> windows::core::Result<Host> {
+         let fence: ID3D12Fence = step("creating the direct fence", device.CreateFence(0, D3D12_FENCE_FLAG_NONE))?;
+         let compute_fence: ID3D12Fence =
+             step("creating the compute fence", device.CreateFence(0, D3D12_FENCE_FLAG_NONE))?;
+-        let copy_queue: ID3D12CommandQueue = step(
+-            "creating the copy queue",
+-            device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+-                Type: D3D12_COMMAND_LIST_TYPE_COPY,
+-                ..Default::default()
+-            }),
+-        )?;
++        let copy_queue = step("creating the copy queue", copykick::copy_queue(&device))?;
+         let copy_fence: ID3D12Fence = step("creating the copy fence", device.CreateFence(0, D3D12_FENCE_FLAG_NONE))?;
+         let tiles_fence: ID3D12Fence = step("creating the tiles fence", device.CreateFence(0, D3D12_FENCE_FLAG_NONE))?;
+         let event = step("creating the fence event", CreateEventW(None, false, false, None))?;
+diff --git a/crates/larp-gpu/src/host/copykick.rs b/crates/larp-gpu/src/host/copykick.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..0cc8328f0b3d89413e33ea05dac9cdc4ccbf85cf
+--- /dev/null
++++ b/crates/larp-gpu/src/host/copykick.rs
+@@ -0,0 +1,72 @@
++//! Copy queue priority from finn (funk-larp 13fdf3c and ae1b13f), via DILIH.
++//! Keep the host copy queue type and retry at normal priority on refusal.
++use windows::Win32::Graphics::Direct3D12::*;
++
++pub(super) fn copy_queue(device: &ID3D12Device) -> windows::core::Result<ID3D12CommandQueue> {
++    create(crate::perf_flags::copy_queue_high_prio(), |desc| {
++        // SAFETY: the descriptor is initialized for a live device.
++        unsafe { device.CreateCommandQueue(desc) }
++    })
++}
++
++fn create<T>(
++    high: bool,
++    mut make: impl FnMut(&D3D12_COMMAND_QUEUE_DESC) -> windows::core::Result<T>,
++) -> windows::core::Result<T> {
++    let mut desc = D3D12_COMMAND_QUEUE_DESC {
++        Type: D3D12_COMMAND_LIST_TYPE_COPY,
++        ..Default::default()
++    };
++    if high {
++        desc.Priority = D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0;
++        match make(&desc) {
++            Ok(queue) => return Ok(queue),
++            Err(e) => tracing::warn!(error = %e, "LARP_COPY_QUEUE_HIGH_PRIO: no high-priority copy queue; a normal one"),
++        }
++        desc.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0;
++    }
++    make(&desc)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn only_a_refused_high_priority_request_retries() {
++        let normal = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0;
++        let high = D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0;
++        for (requested, succeed, priorities) in [
++            (false, true, vec![normal]),
++            (false, false, vec![normal]),
++            (true, true, vec![high]),
++            (true, false, vec![high, normal]),
++        ] {
++            let mut calls = Vec::new();
++            let result = create(requested, |desc| {
++                assert_eq!(desc.Type, D3D12_COMMAND_LIST_TYPE_COPY);
++                calls.push(desc.Priority);
++                if succeed { Ok(()) } else { Err(windows::core::Error::empty()) }
++            });
++            assert_eq!(result.is_ok(), succeed);
++            assert_eq!(calls, priorities);
++        }
++        let result = create(true, |desc| {
++            if desc.Priority == high { Err(windows::core::Error::empty()) } else { Ok(42) }
++        });
++        assert_eq!(result.unwrap(), 42);
++    }
++
++    #[test]
++    #[ignore = "fresh D3D12 process with isolated device caches"]
++    fn copy_queue_reports_the_actual_priority() {
++        let host = super::super::host().expect("D3D12 host");
++        // SAFETY: the queue belongs to the live host.
++        let desc = unsafe { host.copy_queue.GetDesc() };
++        assert_eq!(desc.Type, D3D12_COMMAND_LIST_TYPE_COPY);
++        let high = crate::perf_flags::copy_queue_high_prio();
++        let normal = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0;
++        assert!(desc.Priority == normal || (high && desc.Priority == D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0));
++        eprintln!("copy priority requested high={high}, actual={}", desc.Priority);
++    }
++}
+diff --git a/crates/larp-gpu/src/perf_flags.rs b/crates/larp-gpu/src/perf_flags.rs
+index 8d5e9874617eba1eaf8c7cd9b17236612e2b79cf..5c022891e658d7eb00e0e15a4d9df463a4b9328d 100644
+--- a/crates/larp-gpu/src/perf_flags.rs
++++ b/crates/larp-gpu/src/perf_flags.rs
+@@ -4,6 +4,31 @@
+ 
+ use std::sync::OnceLock;
+ 
++/// Whether an opt-in switch is on: `1`, `on` or `true` (trimmed).
++pub(crate) fn opt_in(value: Option<&std::ffi::OsStr>) -> bool {
++    value
++        .and_then(|v| v.to_str())
++        .map(str::trim)
++        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true"))
++}
++
++pub(crate) fn env_opt_in(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
++    *cell.get_or_init(|| {
++        let on = opt_in(std::env::var_os(var).as_deref());
++        if on {
++            tracing::info!("perf: {label} ({var})");
++        }
++        on
++    })
++}
++
++/// `LARP_COPY_QUEUE_HIGH_PRIO=1` (off by default): the copy queue made at
++/// high priority (normal if the driver refuses).
++pub(crate) fn copy_queue_high_prio() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    env_opt_in(&ON, "LARP_COPY_QUEUE_HIGH_PRIO", "high-priority copy queue")
++}
++
+ #[inline]
+ pub(crate) fn env_bool(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
+     *cell.get_or_init(|| {

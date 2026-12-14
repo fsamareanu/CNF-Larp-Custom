@@ -1,0 +1,200 @@
+diff --git a/crates/larp-gpu/Cargo.toml b/crates/larp-gpu/Cargo.toml
+index 1789245522f913e8baaf94c4200ea73e7b0d146b..db6e8488da24edfd9fb9b523aa5f2c2297fd930c 100644
+--- a/crates/larp-gpu/Cargo.toml
++++ b/crates/larp-gpu/Cargo.toml
+@@ -37,6 +37,7 @@ windows = { workspace = true, features = [
+ # D3D12 Memory Allocator (`d3d12ma/`, `build.rs`).
+ [build-dependencies]
+ cc = "1"
++zlib-rs.workspace = true
+ 
+ [dev-dependencies]
+ larp-shader = { workspace = true, features = ["host"] }
+diff --git a/crates/larp-gpu/build.rs b/crates/larp-gpu/build.rs
+index 61939e4c3766461d2dd4b943487984059efe56f9..b89517c20f6b52e0882989d4959d34928fbfbffa 100644
+--- a/crates/larp-gpu/build.rs
++++ b/crates/larp-gpu/build.rs
+@@ -1,7 +1,12 @@
+ //! Compiles D3D12 Memory Allocator and the layer's two C functions over it (`d3d12ma/`), for
+ //! `src/texheap.rs`. Only a Windows target has D3D12.
+ 
++mod build_atlas;
++
+ fn main() {
++    println!("cargo:rerun-if-changed=build_atlas.rs");
++    println!("cargo:rerun-if-changed=src/pipeline/chunks/atlas/pack.rs");
++    build_atlas::build();
+     println!("cargo:rerun-if-changed=d3d12ma");
+     // The directory line covers files added or removed; these name the files
+     // compiled below and the header both of them include, so an edit of one
+diff --git a/crates/larp-gpu/build_atlas.rs b/crates/larp-gpu/build_atlas.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..6e0517ce550ca3397542c34af415816bf1986708
+--- /dev/null
++++ b/crates/larp-gpu/build_atlas.rs
+@@ -0,0 +1,115 @@
++//! Optional private inputs. Only the packing code belongs in source control.
++
++use std::path::PathBuf;
++use std::time::{SystemTime, UNIX_EPOCH};
++
++#[allow(dead_code)] // (`unpack` is the program's)
++mod pack {
++    include!("src/pipeline/chunks/atlas/pack.rs");
++}
++
++pub(super) fn build() {
++    atlas();
++    cutscene();
++}
++
++/// The Atlas tables are made from the game's own files and are never in the repository nor shipped
++/// as files (docs/asset-policy.md): `LARP_ATLAS_DIR` names the local folder holding
++/// `atlas-effects.txt` and `atlas-cells.txt`, which go into the program compressed
++/// (`OUT_DIR/atlas.bin`, empty without it; `LARP_ATLAS_BUILT` the tables' date). Set, the tables
++/// must be there: a build asked for them never goes out without.
++fn atlas() {
++    println!("cargo:rerun-if-env-changed=LARP_ATLAS_DIR");
++    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR")).join("atlas.bin");
++    let tex_out = out.with_file_name("atlastex.bin");
++    let Some(dir) = std::env::var_os("LARP_ATLAS_DIR").filter(|d| !d.is_empty()).map(PathBuf::from) else {
++        std::fs::write(&out, []).expect("atlas.bin");
++        std::fs::write(&tex_out, []).expect("atlastex.bin");
++        println!("cargo:rustc-env=LARP_ATLAS_BUILT=");
++        return;
++    };
++    textures(&dir, &tex_out);
++    let read = |file: &str| {
++        let path = dir.join(file);
++        println!("cargo:rerun-if-changed={}", path.display());
++        let text = std::fs::read(&path).unwrap_or_else(|e| panic!("LARP_ATLAS_DIR: {}: {e}", path.display()));
++        let modified = std::fs::metadata(&path).and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH);
++        (text, modified)
++    };
++    let (effects, e_modified) = read("atlas-effects.txt");
++    let (cells, c_modified) = read("atlas-cells.txt");
++    let blob = pack::pack(&effects, &cells);
++    std::fs::write(&out, &blob).expect("atlas.bin");
++    println!("cargo:rustc-env=LARP_ATLAS_BUILT={}", date(e_modified.max(c_modified)));
++    println!(
++        "cargo:warning=atlas tables built in: {} + {} bytes, {} compressed",
++        effects.len(),
++        cells.len(),
++        blob.len()
++    );
++}
++
++/// The mid-layer's texture table (`src/texatlas.rs`), optional: `atlas-textures.txt` and
++/// `tex-general-pools.txt` (empty if missing) of `dir`, packed into `out` as the pipeline
++/// tables are; without `atlas-textures.txt` an empty blob (none built in).
++fn textures(dir: &std::path::Path, out: &std::path::Path) {
++    let path = dir.join("atlas-textures.txt");
++    let pools_path = dir.join("tex-general-pools.txt");
++    println!("cargo:rerun-if-changed={}", path.display());
++    println!("cargo:rerun-if-changed={}", pools_path.display());
++    let Ok(textures) = std::fs::read(&path) else {
++        std::fs::write(out, []).expect("atlastex.bin");
++        return;
++    };
++    let pools = std::fs::read(&pools_path).unwrap_or_default();
++    let blob = pack::pack(&textures, &pools);
++    std::fs::write(out, &blob).expect("atlastex.bin");
++    println!(
++        "cargo:warning=atlas texture table built in: {} + {} bytes, {} compressed",
++        textures.len(),
++        pools.len(),
++        blob.len()
++    );
++}
++
++/// The cutscene pipeline list (`src/pipeline/cutscene.rs`), optional: `cutscene-pipelines.txt` of
++/// `LARP_ATLAS_DIR` (keys made from play of the game: never in the repository nor shipped as a
++/// file), packed into `OUT_DIR/cutscene.bin` as the Atlas tables are (empty without it;
++/// `LARP_CUTSCENE_BUILT` its date).
++fn cutscene() {
++    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR")).join("cutscene.bin");
++    let path = std::env::var_os("LARP_ATLAS_DIR")
++        .filter(|d| !d.is_empty())
++        .map(|d| PathBuf::from(d).join("cutscene-pipelines.txt"));
++    if let Some(path) = &path {
++        println!("cargo:rerun-if-changed={}", path.display());
++    }
++    let Some((list, modified)) = path.as_ref().and_then(|p| {
++        let list = std::fs::read(p).ok()?;
++        let modified = std::fs::metadata(p).and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH);
++        Some((list, modified))
++    }) else {
++        std::fs::write(&out, []).expect("cutscene.bin");
++        println!("cargo:rustc-env=LARP_CUTSCENE_BUILT=");
++        if path.is_some() {
++            println!("cargo:warning=no cutscene-pipelines.txt in LARP_ATLAS_DIR: no cutscene pipeline list built in");
++        }
++        return;
++    };
++    let blob = pack::pack(&list, &[]);
++    std::fs::write(&out, &blob).expect("cutscene.bin");
++    println!("cargo:rustc-env=LARP_CUTSCENE_BUILT={}", date(modified));
++    println!("cargo:warning=cutscene pipeline list built in: {} bytes, {} compressed", list.len(), blob.len());
++}
++
++/// `t` as YYYY-MM-DD (UTC; Howard Hinnant's days-to-civil).
++fn date(t: SystemTime) -> String {
++    let z = t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() / 86_400) as i64 + 719_468;
++    let (era, doe) = (z.div_euclid(146_097), z.rem_euclid(146_097));
++    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
++    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
++    let mp = (5 * doy + 2) / 153;
++    let d = doy - (153 * mp + 2) / 5 + 1;
++    let m = if mp < 10 { mp + 3 } else { mp - 9 };
++    format!("{:04}-{m:02}-{d:02}", yoe + era * 400 + i64::from(m <= 2))
++}
+diff --git a/crates/larp-gpu/src/pipeline/chunks/atlas/pack.rs b/crates/larp-gpu/src/pipeline/chunks/atlas/pack.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..84e591fa35cfab4457ee37ffa70357f9a5845f04
+--- /dev/null
++++ b/crates/larp-gpu/src/pipeline/chunks/atlas/pack.rs
+@@ -0,0 +1,44 @@
++// The Atlas tables built into larp.exe: packed by `build.rs` (which
++// includes this file), unpacked by [`super`]. The two texts' lengths (u64,
++// little-endian) and one zlib stream of both.
++
++/// `effects` and `cells`, packed.
++pub(super) fn pack(effects: &[u8], cells: &[u8]) -> Vec<u8> {
++    let raw = [effects, cells].concat();
++    let mut z = vec![0u8; zlib_rs::compress_bound(raw.len())];
++    let (z, rc) = zlib_rs::compress_slice(&mut z, &raw, zlib_rs::DeflateConfig::new(9));
++    assert_eq!(rc, zlib_rs::ReturnCode::Ok, "atlas tables: not compressed");
++    let mut out = Vec::with_capacity(16 + z.len());
++    out.extend_from_slice(&(effects.len() as u64).to_le_bytes());
++    out.extend_from_slice(&(cells.len() as u64).to_le_bytes());
++    out.extend_from_slice(z);
++    out
++}
++
++/// The effects and cells texts of a [`pack`]ed blob; `None` if it does not unpack.
++pub(super) fn unpack(blob: &[u8]) -> Option<(String, String)> {
++    let len = |at: usize| usize::try_from(u64::from_le_bytes(blob.get(at..at + 8)?.try_into().ok()?)).ok();
++    let (effects, cells) = (len(0)?, len(8)?);
++    let mut raw = vec![0u8; effects.checked_add(cells)?];
++    let (out, rc) = zlib_rs::decompress_slice(&mut raw, &blob[16..], zlib_rs::InflateConfig::default());
++    if rc != zlib_rs::ReturnCode::Ok || out.len() != effects + cells {
++        return None;
++    }
++    let cells = raw.split_off(effects);
++    Some((String::from_utf8(raw).ok()?, String::from_utf8(cells).ok()?))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn independent_tables_round_trip_with_an_optional_empty_second_table() {
++        for second in ["cells", ""] {
++            let blob = pack(b"effects", second.as_bytes());
++            assert_eq!(unpack(&blob), Some(("effects".into(), second.into())));
++            assert_eq!(unpack(&blob[..15]), None);
++            assert_eq!(unpack(&blob[..16]), None);
++        }
++    }
++}

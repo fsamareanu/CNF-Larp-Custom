@@ -1,0 +1,277 @@
+diff --git a/crates/larp-gpu/src/pipeline/created.rs b/crates/larp-gpu/src/pipeline/created.rs
+index 5cdec70d466b4d7bb8e84a421f4c6d40e5eb46c6..33310cb2698b206870c109a9601aba2c71e85681 100644
+--- a/crates/larp-gpu/src/pipeline/created.rs
++++ b/crates/larp-gpu/src/pipeline/created.rs
+@@ -65,6 +65,8 @@ const CATALOG_BUFFER_CAPACITY: usize = 64 * 1024;
+ const QUADS_FILE: &str = "quad-pipelines.txt";
+ /// The keys of the graphics pipelines a draw actually used, a line each.
+ const DRAWN_FILE: &str = "drawn-pipelines.txt";
++/// Base pipelines asked for by a draw or dispatch, compatible with DILIH.
++const USED_FILE: &str = "used-pipelines.txt";
+ 
+ /// The stages a record names, by their number in it.
+ const STAGES: [&str; 8] = ["vertex", "pixel", "domain", "hull", "geometry", "compute", "amplification", "mesh"];
+@@ -161,6 +163,8 @@ struct Noted {
+     fresh_quads: Vec<String>,
+     drawn: HashSet<String>,
+     fresh_drawn: Vec<String>,
++    used: HashSet<String>,
++    fresh_used: Vec<String>,
+ }
+ 
+ impl Noted {
+@@ -202,17 +206,20 @@ pub(crate) fn note_quad(key: &str) {
+     }
+ }
+ 
+-/// A draw asked for the graphics pipeline with `key` (called at most once per
+-/// pipeline per run from `make::ready`).
+-pub(crate) fn note_drawn(key: &str) {
++/// One lock for both histories. Keep the graphics-only list intact for
++/// residency, including variants. Dispatches enter only the used list.
++pub(crate) fn note_first_use(key: &str, graphics: bool, base: bool) {
+     if super::blobs::dir().is_none() {
+         return;
+     }
+     let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+     let noted = noted.get_or_insert_with(Noted::default);
+-    if noted.drawn.insert(key.to_owned()) {
++    if graphics && noted.drawn.insert(key.to_owned()) {
+         noted.fresh_drawn.push(key.to_owned());
+     }
++    if base && noted.used.insert(key.to_owned()) {
++        noted.fresh_used.push(key.to_owned());
++    }
+ }
+ 
+ /// Whether anything waits for a save.
+@@ -226,6 +233,7 @@ pub(crate) fn waiting() -> bool {
+                 || !n.fresh_shaders.is_empty()
+                 || !n.fresh_quads.is_empty()
+                 || !n.fresh_drawn.is_empty()
++                || !n.fresh_used.is_empty()
+         })
+ }
+ 
+@@ -242,6 +250,8 @@ struct Disk {
+     quads: HashSet<String>,
+     drawn: HashSet<String>,
+     drawn_whole: u64,
++    used: HashSet<String>,
++    used_whole: u64,
+     /// Seeded ([`Disk::seeded`]) and not yet checked against the files by
+     /// a save ([`Disk::still_seeded`]): the content fingerprints as the seed read them.
+     seed: Option<SeedFingerprints>,
+@@ -336,6 +346,8 @@ impl Disk {
+             // Index drawn keys on their first save, independently of the shader catalog.
+             drawn: HashSet::new(),
+             drawn_whole: 0,
++            used: HashSet::new(),
++            used_whole: 0,
+             seed: None,
+         })
+     }
+@@ -352,11 +364,11 @@ impl Disk {
+             && seed.shaders.matches_at(&dir.join(SHADERS_FILE), self.shaders_whole)
+     }
+ 
+-    fn append_drawn(&mut self, path: &Path, pending: &mut Vec<String>) -> io::Result<()> {
++    fn append_history(path: &Path, pending: &mut Vec<String>, index: &mut HashSet<String>, boundary: &mut u64) -> io::Result<()> {
+         let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+         // A failed write can leave whole keys before a torn one. Re-index on the
+         // first nonempty file or a changed length. Normal saves reuse the index.
+-        if file.metadata()?.len() != self.drawn_whole {
++        if file.metadata()?.len() != *boundary {
+             let bytes = std::fs::read(path)?;
+             let (keys, whole) = drawn_index(&bytes);
+             let mut end = whole as u64;
+@@ -365,20 +377,20 @@ impl Disk {
+                 // that changed while we were reading it.
+                 let repair = OpenOptions::new().write(true).open(path)?;
+                 if repair.metadata()?.len() != bytes.len() as u64 {
+-                    return Err(io::Error::other("drawn pipeline history changed during recovery"));
++                    return Err(io::Error::other("pipeline history changed during recovery"));
+                 }
+                 repair.set_len(end)?;
+             } else if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+                 file.write_all(b"\n")?;
+                 end += 1;
+             }
+-            self.drawn = keys;
+-            self.drawn_whole = end;
++            *index = keys;
++            *boundary = end;
+         }
+-        pending.retain(|key| !self.drawn.contains(key));
++        pending.retain(|key| !index.contains(key));
+         let batch: String = pending.iter().map(|key| format!("{key}\n")).collect();
+         file.write_all(batch.as_bytes())?;
+-        self.drawn_whole += batch.len() as u64;
++        *boundary += batch.len() as u64;
+         Ok(())
+     }
+ 
+@@ -410,6 +422,8 @@ impl Disk {
+             // and repairs a torn drawn file then (#1313).
+             drawn: HashSet::new(),
+             drawn_whole: 0,
++            used: HashSet::new(),
++            used_whole: 0,
+             seed: Some(fingerprints),
+         })
+     }
+@@ -521,7 +535,7 @@ fn save_to(
+     noted: &Mutex<Option<Noted>>,
+     append_shaders: impl FnOnce(&Path, u64, &[Arc<Shader>]) -> io::Result<u64>,
+ ) -> Option<io::Result<(usize, usize)>> {
+-    let (fresh, fresh_shaders, fresh_quads, fresh_drawn) = {
++    let (fresh, fresh_shaders, fresh_quads, fresh_drawn, mut fresh_used) = {
+         let mut noted = noted.lock().unwrap_or_else(|e| e.into_inner());
+         let noted = noted.as_mut()?;
+         (
+@@ -529,17 +543,19 @@ fn save_to(
+             std::mem::take(&mut noted.fresh_shaders),
+             std::mem::take(&mut noted.fresh_quads),
+             std::mem::take(&mut noted.fresh_drawn),
++            std::mem::take(&mut noted.fresh_used),
+         )
+     };
+-    if fresh.is_empty() && fresh_shaders.is_empty() && fresh_quads.is_empty() && fresh_drawn.is_empty() {
++    if fresh.is_empty() && fresh_shaders.is_empty() && fresh_quads.is_empty() && fresh_drawn.is_empty() && fresh_used.is_empty() {
+         return None;
+     }
+-    let put_back = |new_shaders, new, new_quads: Vec<String>, new_drawn: Vec<String>| {
++    let put_back = |new_shaders, new, new_quads: Vec<String>, new_drawn: Vec<String>, new_used: Vec<String>| {
+         if let Some(noted) = noted.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+             noted.fresh_shaders.extend::<Vec<_>>(new_shaders);
+             noted.fresh.extend::<Vec<_>>(new);
+             noted.fresh_quads.extend(new_quads);
+             noted.fresh_drawn.extend(new_drawn);
++            noted.fresh_used.extend(new_used);
+         }
+     };
+     // A seed's boundaries and hashes are the files' at the start: read the
+@@ -557,7 +573,7 @@ fn save_to(
+         slot => match Disk::read(dir) {
+             Ok(index) => slot.insert(index),
+             Err(error) => {
+-                put_back(fresh_shaders, fresh, fresh_quads, fresh_drawn);
++                put_back(fresh_shaders, fresh, fresh_quads, fresh_drawn, fresh_used);
+                 return Some(Err(error));
+             }
+         },
+@@ -573,7 +589,7 @@ fn save_to(
+                 disk.shaders.extend(new_shaders.iter().map(|s| s.hash.clone()));
+             }
+             Err(e) => {
+-                put_back(new_shaders, new, new_quads, new_drawn);
++                put_back(new_shaders, new, new_quads, new_drawn, fresh_used);
+                 return Some(Err(e));
+             }
+         }
+@@ -582,7 +598,7 @@ fn save_to(
+         match append(&dir.join(FILE), disk.whole, TAG, new.iter().map(|(_, body)| body.as_slice())) {
+             Ok(whole) => disk.whole = whole,
+             Err(e) => {
+-                put_back(Vec::new(), new, new_quads, new_drawn);
++                put_back(Vec::new(), new, new_quads, new_drawn, fresh_used);
+                 return Some(Err(e));
+             }
+         }
+@@ -593,18 +609,25 @@ fn save_to(
+         match append_quads(&dir.join(QUADS_FILE), &new_quads) {
+             Ok(()) => disk.quads.extend(new_quads),
+             Err(e) => {
+-                put_back(Vec::new(), Vec::new(), new_quads, new_drawn);
++                put_back(Vec::new(), Vec::new(), new_quads, new_drawn, fresh_used);
+                 return Some(Err(e));
+             }
+         }
+     }
+     if new_drawn.iter().any(|key| !disk.drawn.contains(key)) {
+-        if let Err(e) = disk.append_drawn(&dir.join(DRAWN_FILE), &mut new_drawn) {
+-            put_back(Vec::new(), Vec::new(), Vec::new(), new_drawn);
++        if let Err(e) = Disk::append_history(&dir.join(DRAWN_FILE), &mut new_drawn, &mut disk.drawn, &mut disk.drawn_whole) {
++            put_back(Vec::new(), Vec::new(), Vec::new(), new_drawn, fresh_used);
+             return Some(Err(e));
+         }
+         disk.drawn.extend(new_drawn);
+     }
++    if fresh_used.iter().any(|key| !disk.used.contains(key)) {
++        if let Err(e) = Disk::append_history(&dir.join(USED_FILE), &mut fresh_used, &mut disk.used, &mut disk.used_whole) {
++            put_back(Vec::new(), Vec::new(), Vec::new(), Vec::new(), fresh_used);
++            return Some(Err(e));
++        }
++        disk.used.extend(fresh_used);
++    }
+     Some(Ok((count, disk.keys.len())))
+ }
+ 
+@@ -808,6 +831,17 @@ pub(crate) fn quads() -> HashSet<String> {
+     super::blobs::dir().map_or_else(HashSet::new, |dir| read_key_file(dir, QUADS_FILE))
+ }
+ 
++/// An empty or incomplete first history must not enable deferral by itself.
++pub(super) fn used() -> HashSet<String> {
++    super::blobs::dir()
++        .and_then(|dir| std::fs::read(dir.join(USED_FILE)).ok())
++        .map_or_else(HashSet::new, |bytes| {
++            let (mut keys, _) = drawn_index(&bytes);
++            keys.retain(|key| key.len() == 32 && key.bytes().all(|b| b.is_ascii_hexdigit()));
++            keys
++        })
++}
++
+ /// The keys of the graphics pipelines draws of earlier runs asked for.
+ pub(crate) fn drawn() -> HashSet<String> {
+     super::blobs::dir()
+@@ -1699,6 +1733,33 @@ mod tests {
+         assert!(failed.len() <= limit, "{} programs do not translate for a 64-lane host", failed.len());
+     }
+ 
++    #[test]
++    fn used_keys_retry_without_rewriting_drawn_history() {
++        let dir = std::env::temp_dir().join(format!(
++            "larp-used-keys-test-{}-{}",
++            std::process::id(),
++            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
++        ));
++        let file = dir.join(USED_FILE);
++        std::fs::create_dir_all(&file).unwrap();
++        let draw = "a".repeat(32);
++        let dispatch = "b".repeat(32);
++        let noted = Mutex::new(Some(Noted {
++            fresh_drawn: vec![draw.clone()],
++            fresh_used: vec![draw.clone(), dispatch.clone()],
++            ..Noted::default()
++        }));
++        let mut disk = None;
++        assert!(matches!(save_to(&dir, &mut disk, &noted, append_shaders), Some(Err(_))));
++        std::fs::remove_dir(&file).unwrap();
++        std::fs::write(&file, format!("{draw}\nabcd")).unwrap();
++        assert!(matches!(save_to(&dir, &mut disk, &noted, append_shaders), Some(Ok((0, 0)))));
++        assert_eq!(std::fs::read_to_string(&file).unwrap(), format!("{draw}\n{dispatch}\n"));
++        assert_eq!(std::fs::read_to_string(dir.join(DRAWN_FILE)).unwrap(), format!("{draw}\n"));
++        assert!(save_to(&dir, &mut disk, &noted, append_shaders).is_none());
++        std::fs::remove_dir_all(dir).unwrap();
++    }
++
+     #[test]
+     fn drawn_pipeline_keys_save_deduplicate_and_reload() {
+         let dir = std::env::temp_dir().join(format!(
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+index 71e2a4175bfca996799adb15c5df59b8d54e6bad..03df68515c38b2afb076d1a865825c60eebf7bec 100644
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -1190,10 +1190,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+             // The next start makes the variant with its pipeline ([`listed`]).
+             super::created::note_quad(&base.key);
+         }
+-        if !p.computes() {
+-            // The next start keeps it resident once made ([`drawn_before`]).
+-            super::created::note_drawn(&p.key);
+-        }
++        super::created::note_first_use(&p.key, !p.computes(), p.base.is_none());
+     }
+     if p.made.get().is_none() {
+         start(p, REQUESTED);

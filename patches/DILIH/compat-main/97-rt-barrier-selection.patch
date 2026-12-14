@@ -1,0 +1,286 @@
+diff --git a/crates/larp-gpu/src/rt.rs b/crates/larp-gpu/src/rt.rs
+index 2abc7a515c08aef3265b0bfd1e9f265dabb0d3da..0bf60b2e6bed5ca0266683da49562b06652b9757 100644
+--- a/crates/larp-gpu/src/rt.rs
++++ b/crates/larp-gpu/src/rt.rs
+@@ -2188,10 +2188,10 @@ struct Job {
+     /// A build's: the range the title gave its destination, read at the call with the span
+     /// ([`placed`]). 0 for a rehydrate's (it has no block).
+     range: u64,
+-    /// A build's: its range of the title's scratch buffer, the host address and the bytes
++    /// A build's: its range of the title's scratch buffer, the host address, bytes and resource
+     /// ([`title_scratch`]). `None` for a rehydrate's: the title gives a rehydrate no scratch,
+     /// and the layer's own is used.
+-    scratch: Option<(u64, u64)>,
++    scratch: Option<(u64, u64, Option<ID3D12Resource>)>,
+     /// Where the title asks for the structure's compacted size (its post-build
+     /// descriptions' destinations).
+     posts: Vec<u64>,
+@@ -2262,7 +2262,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
+ /// reuse the buffer the title puts an unordered access barrier, as on the console. Refused,
+ /// counted (the record at `dest` ends), when the description names no scratch, the address
+ /// is in no memory the card owns, or its host address is not on 256 bytes.
+-fn title_scratch(dest: u64, at: u64, all: &[u64]) -> Option<(u64, u64)> {
++fn title_scratch(dest: u64, at: u64, all: &[u64]) -> Option<(u64, u64, Option<ID3D12Resource>)> {
+     let refuse = |why: usize| {
+         C[why].fetch_add(1, Ordering::Relaxed);
+         map().as_mut().and_then(|m| gone(m, dest));
+@@ -2289,8 +2289,9 @@ fn title_scratch(dest: u64, at: u64, all: &[u64]) -> Option<(u64, u64)> {
+     if !gpu.is_multiple_of(256) {
+         return refuse(C_SCRATCH_UNALIGNED);
+     }
++    let buffer = (!enhanced_barriers() && narrow_barriers()).then(|| copy.buffer.clone());
+     COPIES.with(|c| c.borrow_mut().push((copy, at, range)));
+-    Some((gpu, range))
++    Some((gpu, range, buffer))
+ }
+ 
+ /// The compacted-size asks of the 80-byte build description at `d`: its post-build
+@@ -2477,7 +2478,11 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
+         // SAFETY: an open list; both structures (and the process-lifetime positions pool)
+         // live while the list holds them.
+         unsafe {
+-            l4.ResourceBarrier(&pre_barriers[..pre_len]);
++            if narrow_barriers() {
++                l4.ResourceBarrier(&pre_barriers[..pre_len]);
++            } else {
++                l4.ResourceBarrier(&[uav_barrier()]);
++            }
+             l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
+         }
+         if let (Some(f), Some(r)) = (&from_range, &range) {
+@@ -2497,9 +2502,11 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
+             state.host_compute_lost();
+             POS[X_COPIED].fetch_add(1, Ordering::Relaxed);
+         }
+-        // SAFETY: an open list; targeted UAV barriers on the written AS (and positions pool if copied).
++        // SAFETY: an open list; the written structure and pool live through execution.
+         unsafe {
+-            if copy_positions {
++            if !narrow_barriers() {
++                l4.ResourceBarrier(&[uav_barrier()]);
++            } else if copy_positions {
+                 l4.ResourceBarrier(&[uav_barrier_for(&resource), uav_barrier_for(&ready.copies.pool)]);
+             } else {
+                 l4.ResourceBarrier(&[uav_barrier_for(&resource)]);
+@@ -3376,7 +3383,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
+                     ],
+                 );
+             } else {
+-                l.list.ResourceBarrier(&[uav_barrier_for(&ready.copies.pool), uav_barrier_for(&ready.counts)]);
++                // Even with narrow barriers, the pool and counts alone would miss
++                // writes to the title's instance input.
++                l.list.ResourceBarrier(&[uav_barrier()]);
+             }
+             l.list.Dispatch(job.count.div_ceil(64), 1, 1);
+         }
+@@ -3388,8 +3397,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
+     }
+     if !written.is_empty() {
+         let mut barriers = Vec::with_capacity(written.len() + 2);
+-        barriers.push(uav_barrier_for(&ready.copies.pool));
+-        barriers.push(uav_barrier_for(&ready.counts));
++        if narrow_barriers() {
++            barriers.push(uav_barrier_for(&ready.copies.pool));
++            barriers.push(uav_barrier_for(&ready.counts));
++        } else {
++            barriers.push(uav_barrier());
++        }
+         barriers.extend(written.iter().map(|w| {
+             transition(w, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
+         }));
+@@ -3401,6 +3414,16 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
+     }
+     // The builds.
+     let mut descs = Vec::new();
++    // The buffers this call's builds, position copies and post-build information write, for
++    // the barrier after the builds under `LARP_RT_NARROW_BARRIERS=1`.
++    let narrow_after = !enhanced_barriers() && narrow_barriers();
++    let mut written_by_builds: Vec<ID3D12Resource> = Vec::new();
++    let push_unique = |list: &mut Vec<ID3D12Resource>, res: &ID3D12Resource| {
++        let raw = res.as_raw();
++        if !list.iter().any(|r| r.as_raw() == raw) {
++            list.push(res.clone());
++        }
++    };
+     // Each build's scratch: the title's (a host address) or a range of the layer's buffer (an
+     // offset in it, for a rehydrate).
+     // Each built structure's scratch position (Ok(title_gpu) or Err(layer_offset)),
+@@ -3541,15 +3564,20 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
+                 }
+             }
+             let need = if updating { info.UpdateScratchDataSizeInBytes } else { info.ScratchDataSizeInBytes };
+-            let scratch_pos = match job.scratch {
++            let scratch_pos = match &job.scratch {
+                 // (an update the layer makes a full build needs the full build's scratch, more
+                 // than the title gave it)
+-                Some((_, range)) if need > range => {
++                Some((_, range, _)) if need > *range => {
+                     C[C_SCRATCH_SHORT].fetch_add(1, Ordering::Relaxed);
+                     gone(m, job.dest);
+                     continue;
+                 }
+-                Some((at, _)) => Ok(at),
++                Some((at, _, buffer)) => {
++                    if let Some(buffer) = buffer {
++                        push_unique(&mut written_by_builds, buffer);
++                    }
++                    Ok(*at)
++                }
+                 None => {
+                     let offset = scratch_len;
+                     scratch_len += need.max(1).next_multiple_of(256);
+@@ -3564,6 +3592,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
+             };
+             scratch_at.push((scratch_pos, need.max(1), size.max(1)));
+             l.keep(&resource);
++            if narrow_after {
++                push_unique(&mut written_by_builds, &resource);
++            }
+             let span = job.span.as_ref().map(|s| s.0.clone());
+             keep_span(l, &span);
+             // (a prebuilt structure's range: not handed out again before this list has run,
+@@ -3768,7 +3799,15 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
+         false
+     };
+     let mut before = Vec::new();
+-    if !overlap {
++    if !overlap
++        && before_builds_barrier(
++            fewer_barriers(),
++            narrow_barriers(),
++            !written.is_empty(),
++            !writes.is_empty(),
++            descs.iter().any(|(_, k, _)| !jobs[*k].top),
++        )
++    {
+         if enhanced_barriers() {
+             // (`LARP_RT_ENHANCED_BARRIERS=1`: compute and earlier builds before, the builds and
+             // compute after; graphics work is not waited for)
+@@ -3867,6 +3906,20 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
+                     ],
+                 );
+             }
++        } else if narrow_after {
++            if let Some(s) = &scratch {
++                push_unique(&mut written_by_builds, s);
++            }
++            if !writes.is_empty() {
++                push_unique(&mut written_by_builds, &ready.copies.pool);
++            }
++            if let Some(p) = &post {
++                push_unique(&mut written_by_builds, &p.resource);
++            }
++            let after: Vec<D3D12_RESOURCE_BARRIER> = written_by_builds.iter().map(uav_barrier_for).collect();
++            if !after.is_empty() {
++                l4.ResourceBarrier(&after);
++            }
+         } else {
+             l4.ResourceBarrier(&[uav_barrier()]);
+         }
+@@ -4044,6 +4097,7 @@ fn give_sizes(
+     descs: &[(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, usize, Option<u32>)],
+     held: bool,
+ ) {
++    let fewer = fewer_barriers() || enhanced_barriers();
+     if let Some(post) = post {
+         // (`held`, `LARP_RT_PARALLEL_BUILDS`: the builds' barrier is held and no size is
+         // copied on the card, so the buffer stays as the builds left it: no transition)
+@@ -4051,10 +4105,10 @@ fn give_sizes(
+             let to_copy =
+                 transition(&post.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+             // SAFETY: an open list; the buffer was written by this list's builds. (Under
+-            // `LARP_RT_ENHANCED_BARRIERS=1` the transition alone: the barrier after the builds
+-            // ([`record_jobs`]) ordered their writes already.)
++            // enhanced or fewer barriers the transition alone suffices: the barrier
++            // after the builds ([`record_jobs`]) ordered their writes already.)
+             unsafe {
+-                if enhanced_barriers() {
++                if fewer {
+                     l.list.ResourceBarrier(&[to_copy]);
+                 } else {
+                     l.list.ResourceBarrier(&[to_copy, uav_barrier()]);
+@@ -4133,12 +4187,36 @@ fn give_sizes(
+                 )
+             };
+         }
+-    } else {
++    } else if copied || !fewer {
+         // SAFETY: an open list.
+         unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+     }
+ }
+ 
++/// `LARP_RT_FEWER_BARRIERS=1` (off by default; uwutaube's PR #272): the host's ray-tracing
++/// builds leave out three barriers that others stand for ([`before_builds_barrier`],
++/// [`give_sizes`]).
++fn fewer_barriers() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = std::env::var("LARP_RT_FEWER_BARRIERS").is_ok_and(|v| matches!(v.trim(), "1" | "on"));
++        if on {
++            tracing::info!("ray tracing: barriers that others stand for left out (LARP_RT_FEWER_BARRIERS=1)");
++        }
++        on
++    })
++}
++
++/// Whether a call's builds need the global UAV barrier before them. Left out only under
++/// [`fewer_barriers`] for a call of top levels alone (`bottoms` false) with no position copies
++/// written (`writes` false), whose instance passes' outputs (`written`) were made ready by the
++/// barrier after those passes, and only when that barrier was global (not
++/// `LARP_RT_NARROW_BARRIERS`, `narrow`): it is what orders the title's earlier traces of a top
++/// level built again in place, and its scratch.
++fn before_builds_barrier(fewer: bool, narrow: bool, written: bool, writes: bool, bottoms: bool) -> bool {
++    !fewer || narrow || !written || writes || bottoms
++}
++
+ /// `LARP_RT_ENHANCED_BARRIERS` (on by default, `=0` turns it off; the Atlas package's Loom C44, CREDITS.md):
+ /// the host's ray-tracing builds' barriers on all UAV writes (`uav_barrier`) become global
+ /// enhanced barriers scoped to the stages involved: compute and builds before the builds, the
+@@ -4559,6 +4637,24 @@ fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
+     }
+ }
+ 
++/// `LARP_RT_NARROW_BARRIERS=1` (off by default; CNF's larp 2026-12-07 by way of
++/// cuddlyblanket/larp-frontier bdbfdeb50, on there): the structure copies and instance outputs
++/// wait only on what they wrote, not on every UAV write before them, and (uwutaube's PR #272) the
++/// barrier after a call's builds is on what the builds, position copies and post-build
++/// information wrote alone. Off: a barrier on all of them, as before.
++fn narrow_barriers() -> bool {
++    static NARROW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *NARROW.get_or_init(|| {
++        let on = std::env::var("LARP_RT_NARROW_BARRIERS").is_ok_and(|v| matches!(v.trim(), "1" | "on"));
++        if on {
++            tracing::info!(
++                "ray tracing: legacy build outputs, copies and instance outputs wait on what they wrote alone (LARP_RT_NARROW_BARRIERS=1)"
++            );
++        }
++        on
++    })
++}
++
+ fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+     D3D12_RESOURCE_BARRIER {
+         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+@@ -6973,6 +7069,21 @@ mod live_parts_tests {
+         }
+     }
+ 
++    /// `LARP_RT_FEWER_BARRIERS`: the barrier before a call's builds is left out only for a call
++    /// of top levels alone, whose instance passes' outputs were made ready by a global barrier
++    /// of their own, with no position copies written.
++    #[test]
++    fn the_barrier_before_builds_is_left_out_only_when_covered() {
++        use super::before_builds_barrier;
++        // (fewer, narrow, written, writes, bottoms)
++        assert!(!before_builds_barrier(true, false, true, false, false));
++        assert!(before_builds_barrier(false, false, true, false, false));
++        assert!(before_builds_barrier(true, true, true, false, false));
++        assert!(before_builds_barrier(true, false, false, false, false));
++        assert!(before_builds_barrier(true, false, true, true, false));
++        assert!(before_builds_barrier(true, false, true, false, true));
++    }
++
+     #[test]
+     fn update_compatible_rejects_flag_and_geometry_mismatches() {
+         use super::{

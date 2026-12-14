@@ -1,0 +1,239 @@
+diff --git a/crates/larp-gpu/src/pipeline/host.rs b/crates/larp-gpu/src/pipeline/host.rs
+index 9cc7c083f6ef3b4804c8778159c96bce9958348a..a44c8f8a039cfab8bb1c8812f0ed74dc27bcf53f 100644
+--- a/crates/larp-gpu/src/pipeline/host.rs
++++ b/crates/larp-gpu/src/pipeline/host.rs
+@@ -216,7 +216,21 @@ fn host_blend_for(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY, int
+     host
+ }
+ 
++/// What a pipeline draws to ([`GraphicsState::target_set`]): the count of
++/// render targets, their formats (unused slots 0) and the depth format.
++pub(crate) type TargetSet = (u32, [i32; 8], i32);
++
+ impl GraphicsState {
++    /// Its render targets' formats and depth format, as one small key.
++    pub(crate) fn target_set(&self) -> TargetSet {
++        let n = self.targets.NumRenderTargets.min(8);
++        let mut formats = [0; 8];
++        for (to, from) in formats.iter_mut().zip(&self.targets.RTFormats).take(n as usize) {
++            *to = from.0;
++        }
++        (n, formats, self.depth_format.0)
++    }
++
+     /// Whether a draw can set the quad sample mask with this pipeline (the
+     /// title's dithered fade-in, `super::quad_pipeline`): depth-tested,
+     /// depth format 20, triangles, one sample. Every quad mask variant seen
+@@ -2076,6 +2090,21 @@ mod quad_mask_tests {
+         g
+     }
+ 
++    #[test]
++    fn target_sets_ignore_unused_slots_and_include_depth() {
++        let mut g = eligible();
++        g.targets.NumRenderTargets = 1;
++        g.targets.RTFormats[0] = DXGI_FORMAT(28);
++        let set = g.target_set();
++        g.targets.RTFormats[1] = DXGI_FORMAT(10);
++        assert_eq!(set, g.target_set());
++        g.targets.NumRenderTargets = 2;
++        assert_ne!(set, g.target_set());
++        g.targets.NumRenderTargets = 1;
++        g.depth_format = DXGI_FORMAT_UNKNOWN;
++        assert_ne!(set, g.target_set());
++    }
++
+     #[test]
+     fn takes_quad_mask_accepts_depth_tested_single_sample_triangles() {
+         assert!(eligible().takes_quad_mask());
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+index b7c01d89b55fa42670c8f7f1b819356bb60dba48..512ab2132ed989c73c363e0cb22c874b5af3eb57 100644
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -266,13 +266,13 @@ impl Pending {
+         let keep_drawn = !compute && keep_drawn_pipeline(&self.key);
+         // Loading draw history for the first time can publish a commit pause.
+         let commit_low = DRAWN_COMMIT_LOW.load(Ordering::Relaxed);
+-        // A quad mask variant is kept once made, under the same commit
+-        // guard as the drawn ones: the runs list a few hundred
+-        // (`super::created::note_quad`) and make them while the title is
+-        // held; released there, each was made again at its first draw, and
+-        // drawn whole with its base pipeline until then ([`ready`]), which
+-        // shows (dithered clouds flickering).
+-        let keep_quad = !compute && keeps_quad_variant(self.base.is_some(), commit_low);
++        // Retain requested variants under the same memory guard as drawn pipelines.
++        // Speculative variants only need a disk blob. Keep the ones asked
++        // for before, or explicitly selected by main's forced prewarm.
++        let keep_quad = self.base.is_some() && keeps_quad_variant(
++            self.used.load(Ordering::Relaxed) || quad_prewarm(),
++            commit_low,
++        );
+         // One the title created during its world's load (`LARP_KEEP_WORLD_LOAD`)
+         // is made and kept too, as if a draw had asked for it, under the same
+         // commit guard as the drawn ones and the quad mask variants.
+@@ -2340,12 +2340,8 @@ fn in_world_load(hooked: bool, hold: bool, phases_done: bool, hold_ended_ms: u64
+ /// second batch included, which the title itself creates only when its
+ /// world loads.
+ ///
+-/// Prewarm quad mask variants ([`Pending::quad_of`]) only for pipeline
+-/// keys a previous draw requested. Many pipelines share render targets
+-/// with fading draws but never use the mask. A first request for a new
+-/// variant is handled by [`ready`], including its usual cache lookup.
+-/// `LARP_QUAD_PREWARM=1` ([`quad_prewarm`]) adds the variant of every
+-/// pipeline that can take the mask.
++/// Select quad mask variants from earlier runs and, when requested, their
++/// target sets. LARP_QUAD_PREWARM still forces every eligible variant.
+ fn listed() {
+     HOLD.store(true, Ordering::Relaxed);
+     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
+@@ -2359,6 +2355,7 @@ fn listed() {
+         // passed over undescribed (`Pending::make`).
+         super::manifest::load();
+         let with_variant = super::created::quads();
++        let mut ahead = warm::Variants::default();
+         // Drawn keys among the listed ones, only when that retention is on
+         // (otherwise its list is never read).
+         let count_drawn = keep_drawn_pipelines_enabled();
+@@ -2385,14 +2382,10 @@ fn listed() {
+             // used before, as guessed ones caused real creations on warm
+             // starts. `takes_quad_mask` keeps the guess to pipelines that can
+             // take the mask at all.
+-            if let Some(g) = p.graphics.as_deref()
+-                && (with_variant.contains(p.key()) || (quad_prewarm() && g.takes_quad_mask()))
+-            {
+-                queue(&shared(Pending::quad_of(&p)));
+-                variants += 1;
+-            }
++            variants += u64::from(ahead.consider(&p, selected, with_variant.contains(p.key())));
+             p
+         }));
++        variants += ahead.finish();
+         let (without_shader, catalog_bytes, catalog_mapped) = match read {
+             Some(Ok(read)) => {
+                 let n = read.without_shader;
+diff --git a/crates/larp-gpu/src/pipeline/make/warm.rs b/crates/larp-gpu/src/pipeline/make/warm.rs
+index e646fe07d7548b75a461a0b5d55ea3d3279b14b8..03bd5006bdb73054f9e33ccd6dfa449691406f24 100644
+--- a/crates/larp-gpu/src/pipeline/make/warm.rs
++++ b/crates/larp-gpu/src/pipeline/make/warm.rs
+@@ -3,7 +3,7 @@
+ 
+ use super::Pending;
+ use std::collections::HashSet;
+-use std::sync::OnceLock;
++use std::sync::{Arc, OnceLock};
+ use std::sync::atomic::Ordering;
+ 
+ /// What the start makes before the title's world (`LARP_WARM`), as DILIH's
+@@ -61,10 +61,112 @@ fn select_graphics(p: &Pending, keys: Option<&HashSet<String>>) -> bool {
+     })
+ }
+ 
++/// `LARP_QUAD_WARM`: which listed graphics pipelines get their quad mask
++/// variant made ahead at the start. Unset or `keys`: the used ones, and those
++/// a draw of an earlier run asked a variant of (`quad-pipelines.txt`).
++/// `targets` (off by default; a patch for larp-dilih 1.2.1 via the owner):
++/// also every listed one drawing to the target set (render target and depth
++/// formats) of one of those, used or not, made for its blob alone. Some
++/// 13,000 more variants: first-start menu time, memory, driver cache.
++#[derive(Clone, Copy, Debug, PartialEq)]
++enum QuadRule {
++    Keys,
++    Targets,
++}
++
++fn quad_rule() -> QuadRule {
++    static RULE: OnceLock<QuadRule> = OnceLock::new();
++    *RULE.get_or_init(|| match std::env::var("LARP_QUAD_WARM").unwrap_or_default().trim() {
++        "targets" => QuadRule::Targets,
++        _ => QuadRule::Keys,
++    })
++}
++
++/// Whether [`listed`] makes a graphics pipeline's quad mask variant: one
++/// `made` at the start (not left to its first draw) when a draw `asked` a
++/// variant of it or it was used before; under [`QuadRule::Targets`] also any
++/// asked one, or one drawing to an asked one's target set.
++fn quad_ahead(
++    rule: QuadRule,
++    made: bool,
++    asked: bool,
++    used_before: impl FnOnce() -> bool,
++    same_targets: impl FnOnce() -> bool,
++) -> bool {
++    (made && (asked || used_before())) || (rule == QuadRule::Targets && (asked || same_targets()))
++}
++
++/// The streaming catalog can encounter a sibling before it sees the
++/// requested key. Keep candidates only for the optional target-set pass.
++#[derive(Default)]
++pub(super) struct Variants {
++    targets: HashSet<super::super::host::TargetSet>,
++    later: Vec<Arc<Pending>>,
++}
++
++impl Variants {
++    pub(super) fn consider(&mut self, p: &Arc<Pending>, made: bool, asked: bool) -> bool {
++        let Some(g) = p.graphics.as_deref() else { return false };
++        let rule = quad_rule();
++        if rule == QuadRule::Targets && asked {
++            self.targets.insert(g.target_set());
++        }
++        let force = super::quad_prewarm() && g.takes_quad_mask();
++        if force || quad_ahead(rule, made, asked, || used_keys().is_some_and(|k| k.contains(p.key())), || false) {
++            enqueue_variant(p, asked || force);
++            return true;
++        }
++        if rule == QuadRule::Targets {
++            self.later.push(p.clone());
++        }
++        false
++    }
++
++    pub(super) fn finish(self) -> u64 {
++        let mut count = 0;
++        for p in self.later {
++            if let Some(g) = p.graphics.as_deref()
++                && self.targets.contains(&g.target_set())
++            {
++                enqueue_variant(&p, false);
++                count += 1;
++            }
++        }
++        count
++    }
++}
++
++fn enqueue_variant(p: &Arc<Pending>, keep: bool) {
++    let variant = super::shared(Pending::quad_of(p));
++    if keep {
++        variant.used.store(true, Ordering::Relaxed);
++    }
++    super::queue(&variant);
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn quad_variants_by_target_set_only_when_asked_for() {
++        use QuadRule::{Keys, Targets};
++        // (made, asked, used_before, same_targets) -> [keys, targets]
++        let cases = [
++            ((true, true, false, false), [true, true]),
++            ((true, false, true, false), [true, true]),
++            ((true, false, false, false), [false, false]),
++            ((true, false, false, true), [false, true]),
++            ((false, true, false, false), [false, true]),
++            ((false, false, true, true), [false, true]),
++            ((false, false, false, false), [false, false]),
++        ];
++        for ((made, asked, used, same), want) in cases {
++            let got = [Keys, Targets].map(|rule| quad_ahead(rule, made, asked, || used, || same));
++            assert_eq!(got, want, "{:?}", (made, asked, used, same));
++        }
++    }
++
+     #[test]
+     fn only_explicit_off_bypasses_the_list() {
+         for value in ["", "used", "other"] {

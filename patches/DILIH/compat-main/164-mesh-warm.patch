@@ -1,0 +1,162 @@
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+index 0ed305f115057297657f85b53eff0b94d2f80ab8..405012be4a0658a1b126dd10dc8b46500475e797 100644
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -49,6 +49,7 @@ mod deferred;
+ mod holdcap;
+ mod holdorder;
+ mod made;
++mod meshwarm;
+ mod playcap;
+ mod warm;
+ 
+@@ -370,6 +371,7 @@ impl Pending {
+             done.notify_all();
+             return;
+         };
++        meshwarm::after_make(made.as_ref(), LISTED_QUEUED.load(Ordering::Relaxed) && !HOLD.load(Ordering::Relaxed));
+         // A worker or the progress thread can pause retention while the driver builds.
+         // A draw that asked meanwhile still wins under the queue lock in release_if_unasked.
+         let keep_finished = always_keep
+diff --git a/crates/larp-gpu/src/pipeline/make/meshwarm.rs b/crates/larp-gpu/src/pipeline/make/meshwarm.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..085d596d2c542271d95bdf02c29a753dc94a89bf
+--- /dev/null
++++ b/crates/larp-gpu/src/pipeline/make/meshwarm.rs
+@@ -0,0 +1,108 @@
++//! `LARP_MESH_WARM` (on by default, 0 disables): a mesh pipeline made in play on a
++//! pipeline worker is drawn with once, into a list of the worker's own that
++//! is closed and never run, so that the driver's compile of it happens on
++//! the worker and not at the pipeline's first real draw. The driver compiles
++//! a mesh pipeline at its first draw, not at its creation: in a heavy scene a
++//! frame of 2.9 s and one of 0.8 s were a translating thread inside
++//! `DispatchMesh` for a mesh pipeline the title had made in play.
++//! Ported from dsvk/bandaid (GPL-3.0-or-later), `pipeline/make.rs` `warm_mesh`.
++
++use std::cell::RefCell;
++use std::sync::OnceLock;
++use std::sync::atomic::{AtomicU64, Ordering};
++use std::time::Instant;
++
++use windows::Win32::Graphics::Direct3D12::{ID3D12GraphicsCommandList, ID3D12GraphicsCommandList6};
++use windows::core::Interface;
++
++use crate::pipeline::host::HostPipeline;
++
++fn enabled(value: Option<&str>) -> bool {
++    !value.is_some_and(|v| v.trim() == "0")
++}
++
++#[test]
++fn warm_by_default_unless_explicitly_disabled() {
++    assert!(enabled(None));
++    assert!(enabled(Some("1")));
++    assert!(!enabled(Some(" 0 ")));
++}
++
++/// `LARP_MESH_WARM`, read once.
++fn on() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = enabled(std::env::var("LARP_MESH_WARM").ok().as_deref());
++        if on {
++            tracing::info!("pipelines: mesh pipelines made in play are drawn with once on the worker that made them (LARP_MESH_WARM=1)");
++        }
++        on
++    })
++}
++
++thread_local! {
++    /// The worker's list for [`warm`] and its allocator's lease.
++    static LIST: RefCell<Option<(crate::allocators::Lease, ID3D12GraphicsCommandList)>> = const { RefCell::new(None) };
++}
++
++/// Mesh pipelines warmed, and their microseconds.
++static WARMED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
++
++/// `made` was just made by [`super::Pending::make`]; `in_play`: the title is
++/// past its menu's hold. A mesh pipeline made in play on a worker is drawn
++/// with once (with the switch).
++pub(super) fn after_make(made: Option<&HostPipeline>, in_play: bool) {
++    if let Some(p) = made
++        && p.mesh
++        && in_play
++        && super::WORKER_SLOT.get() != usize::MAX
++        && on()
++    {
++        warm(p);
++    }
++}
++
++/// Records a mesh dispatch with `p` into this worker's own list, closed and never run.
++fn warm(p: &HostPipeline) {
++    let Some(host) = crate::host::host() else { return };
++    let began = Instant::now();
++    let recorded = LIST.with_borrow_mut(|slot| {
++        let opened = match slot.take() {
++            Some((lease, list)) => {
++                drop(lease);
++                crate::allocators::open(crate::allocators::DIRECT, &list).map(|lease| (lease, list))
++            }
++            None => crate::allocators::create(crate::allocators::DIRECT, &host.device),
++        };
++        let Ok((lease, list)) = opened else { return false };
++        // SAFETY: an open list of ours that is closed below and never executed; live objects.
++        unsafe {
++            list.SetGraphicsRootSignature(&p.root);
++            list.SetPipelineState(&p.pso);
++            let mesh = list.cast::<ID3D12GraphicsCommandList6>();
++            if let Ok(l6) = &mesh {
++                l6.DispatchMesh(1, 1, 1);
++            }
++            if list.Close().is_err() || mesh.is_err() {
++                return false;
++            }
++        }
++        lease.closed();
++        *slot = Some((lease, list));
++        true
++    });
++    if !recorded {
++        return;
++    }
++    let n = WARMED[0].fetch_add(1, Ordering::Relaxed) + 1;
++    let elapsed = began.elapsed();
++    let us = WARMED[1].fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
++    if n <= 16 || n.is_power_of_two() {
++        tracing::info!(
++            warmed = n,
++            ms_so_far = us.saturating_add(elapsed.as_micros() as u64) / 1000,
++            this_ms = elapsed.as_millis() as u64,
++            "pipelines: a mesh pipeline made in play drawn with once on its worker (LARP_MESH_WARM=1)"
++        );
++    }
++}
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
+index 3d70b7cd87dc69bed886ebd9971c68ff1530bb8b..51bacaa2d1f737beaaac0ee3cb4ede8d7e435a6c 100644
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
+@@ -109,6 +109,7 @@ const RUNTIME_ONLY: &[&str] = &[
+     "LARP_OPEN_SEND_ONCE",
+     "LARP_PAGE_SENDS",
+     "LARP_PLAY_COMPILERS",
++    "LARP_MESH_WARM",
+     "LARP_PRIORITY_BOOST",
+     "LARP_RECORD_SIDE",
+     "LARP_RECORD_SIDE_PARTS",
+@@ -780,6 +781,7 @@ pub(crate) const PIPELINE_SOURCES: &[(&str, &str)] = &[
+     ("pipeline/make/holdorder.rs", include_str!("make/holdorder.rs")),
+     ("pipeline/make/made.rs", include_str!("make/made.rs")),
+     ("pipeline/make/playcap.rs", include_str!("make/playcap.rs")),
++    ("pipeline/make/meshwarm.rs", include_str!("make/meshwarm.rs")),
+     ("pipeline/make/warm.rs", include_str!("make/warm.rs")),
+     ("pipeline/precompile.rs", include_str!("precompile.rs")),
+     ("pipeline/precompile/eta.rs", include_str!("precompile/eta.rs")),
+@@ -1247,6 +1249,7 @@ mod tests {
+             ("LARP_OPEN_SEND_ONCE", "1"),
+             ("LARP_PAGE_SENDS", "1"),
+             ("LARP_PLAY_COMPILERS", "1"),
++            ("LARP_MESH_WARM", "0"),
+             ("LARP_PRIORITY_BOOST", "1"),
+             ("LARP_RECORD_SIDE", "1"),
+             ("LARP_RECORD_SIDE_PARTS", "1"),

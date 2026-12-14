@@ -1,0 +1,102 @@
+diff --git a/crates/larp-gpu/src/texheap.rs b/crates/larp-gpu/src/texheap.rs
+index 127e9577ae3718c2fdfff5be04bccee0c06f615d..dcbdcf8a8df3399d48dade7dbee491227f06e11d 100644
+--- a/crates/larp-gpu/src/texheap.rs
++++ b/crates/larp-gpu/src/texheap.rs
+@@ -132,9 +132,7 @@ extern "C" fn may_grow_late(bytes: u64) -> i32 {
+     i32::from(crate::cardmem::may_grow(bytes))
+ }
+ 
+-/// The size of a heap of the pools' on a card of 10 GiB or more: textures of
+-/// up to this are cut from such heaps (the allocator's own default size for
+-/// its heaps).
++/// The default size of a pooled heap. Larger textures stay committed.
+ pub(crate) const BLOCK: u64 = 64 << 20;
+ /// The size of a heap on a smaller card. A heap goes back only when it is
+ /// empty, and the title's streamed textures come and go in pieces of a few
+@@ -143,13 +141,21 @@ pub(crate) const BLOCK: u64 = 64 << 20;
+ /// 820 MB. Half the size leaves half as much stranded in a heap with one
+ /// texture left, and lets a heap empty twice as soon.
+ pub(crate) const SMALL_CARD_BLOCK: u64 = 32 << 20;
+-/// Cards under this have heaps of [`SMALL_CARD_BLOCK`].
+-const SMALL_CARD: u64 = 10 << 30;
+-
+-/// The heap size for a card of `dedicated` bytes of its own memory (0:
+-/// unknown, the default).
+-pub(crate) fn block_for(dedicated: u64) -> u64 {
+-    if dedicated != 0 && dedicated < SMALL_CARD { SMALL_CARD_BLOCK } else { BLOCK }
++/// `LARP_TEX_BLOCK_MB` (larpcity/larp #2073, after #1017 by Doffi4; unset: [`BLOCK`]): the
++/// size of the pools' heaps in MB (8 to 256), or `auto`: [`SMALL_CARD_BLOCK`] where the card's
++/// budget (`budget`, DXGI's for its own memory) is 8 GiB or less, else [`BLOCK`]. Smaller
++/// heaps empty, and go back to the card, sooner on a card that streams near its limit.
++fn block_for(asked: Option<&str>, budget: Option<u64>) -> u64 {
++    match asked.map(str::trim) {
++        Some(a) if a.eq_ignore_ascii_case("auto") => {
++            if budget.is_some_and(|b| b != 0 && b <= 8 << 30) { SMALL_CARD_BLOCK } else { BLOCK }
++        }
++        Some(a) => match a.parse::<u64>() {
++            Ok(mb) if (8..=256).contains(&mb) => mb << 20,
++            _ => BLOCK,
++        },
++        None => BLOCK,
++    }
+ }
+ 
+ /// The heap size chosen at the allocator's making ([`block_for`]).
+@@ -213,8 +219,11 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
+                 (|| -> windows::core::Result<Allocator> {
+                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
+                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
+-                    let dedicated = adapter.GetDesc().map_or(0, |d| d.DedicatedVideoMemory as u64);
+-                    let block = block_for(dedicated);
++                    let asked = std::env::var("LARP_TEX_BLOCK_MB").ok();
++                    let budget = asked.as_deref()
++                        .filter(|v| v.trim().eq_ignore_ascii_case("auto"))
++                        .and_then(|_| host.video_memory().map(|[b, ..]| b));
++                    let block = block_for(asked.as_deref(), budget);
+                     CHOSEN.store(block, std::sync::atomic::Ordering::Relaxed);
+                     let mut allocator = std::ptr::null_mut();
+                     larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, &mut allocator).ok()?;
+@@ -1055,12 +1064,28 @@ mod tests {
+         assert_eq!(fast_options(Some("unknown")), (false, false));
+     }
+ 
++    #[test]
++    fn the_heap_size_is_the_default_unless_asked() {
++        assert_eq!(block_for(None, Some(6 << 30)), BLOCK);
++        assert_eq!(block_for(Some("auto"), Some(8 << 30)), SMALL_CARD_BLOCK);
++        assert_eq!(block_for(Some(" AUTO "), Some(6 << 30)), SMALL_CARD_BLOCK);
++        assert_eq!(block_for(Some("auto"), Some((8 << 30) + 1)), BLOCK);
++        assert_eq!(block_for(Some("auto"), Some(0)), BLOCK);
++        assert_eq!(block_for(Some("auto"), None), BLOCK);
++        assert_eq!(block_for(Some("16"), Some(16 << 30)), 16 << 20);
++        assert_eq!(block_for(Some("8"), None), 8 << 20);
++        assert_eq!(block_for(Some("256"), None), 256 << 20);
++        for bad in ["4", "257", "0", "", "lots", "-32"] {
++            assert_eq!(block_for(Some(bad), Some(6 << 30)), BLOCK, "{bad:?}");
++        }
++    }
++
+     #[test]
+     fn small_cards_get_smaller_heaps() {
+-        assert_eq!(block_for(6 << 30), SMALL_CARD_BLOCK);
+-        assert_eq!(block_for(8 << 30), SMALL_CARD_BLOCK);
+-        assert_eq!(block_for(12 << 30), BLOCK);
+-        assert_eq!(block_for(0), BLOCK);
++        assert_eq!(block_for(Some("auto"), Some(6 << 30)), SMALL_CARD_BLOCK);
++        assert_eq!(block_for(Some("auto"), Some(8 << 30)), SMALL_CARD_BLOCK);
++        assert_eq!(block_for(Some("auto"), Some(12 << 30)), BLOCK);
++        assert_eq!(block_for(Some("auto"), Some(0)), BLOCK);
+         assert_eq!(SMALL_CARD_BLOCK & 0xFFFF, 0);
+     }
+ 
+@@ -1069,8 +1094,8 @@ mod tests {
+     #[test]
+     fn a_title_piece_fits_the_heaps_of_this_card() {
+         let big = 48 << 20;
+-        assert!(!fits_a_heap(big, 64 << 10, block_for(8 << 30)));
+-        assert!(fits_a_heap(big, 64 << 10, block_for(12 << 30)));
++        assert!(!fits_a_heap(big, 64 << 10, block_for(Some("auto"), Some(8 << 30))));
++        assert!(fits_a_heap(big, 64 << 10, block_for(Some("auto"), Some(12 << 30))));
+         assert!(fits_a_heap(SMALL_CARD_BLOCK, 64 << 10, SMALL_CARD_BLOCK));
+         assert!(!fits_a_heap(u64::MAX, 64 << 10, BLOCK));
+         assert!(!fits_a_heap(4096, 0, BLOCK));

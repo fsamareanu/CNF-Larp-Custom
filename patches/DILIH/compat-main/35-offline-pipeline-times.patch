@@ -1,0 +1,196 @@
+diff --git a/apps/larp/Cargo.toml b/apps/larp/Cargo.toml
+index 14b5157bd3d2a6c0d168f80e1442be24bb1b3779..d8d8f5108cbc540cbe2dd4b19d7c9804e4f80cfe 100644
+--- a/apps/larp/Cargo.toml
++++ b/apps/larp/Cargo.toml
+@@ -25,7 +25,7 @@ clap.workspace = true
+ walkdir.workspace = true
+ larp-tracy.workspace = true
+ tracing.workspace = true
+-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_SystemInformation"] }
++windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_SystemInformation", "Win32_System_Threading"] }
+ 
+ [features]
+ # Debug-level logs and the debugging switches (frame capture, stack dumps,
+diff --git a/apps/larp/src/translate.rs b/apps/larp/src/translate.rs
+index 7e4c5ad5a4bd06591abd907acbf10b2fe0870e4e..15c9827c516238968d383a8bb59405d54a4a5d8a 100644
+--- a/apps/larp/src/translate.rs
++++ b/apps/larp/src/translate.rs
+@@ -87,6 +87,13 @@ struct Tally {
+     /// With `--list`: one line per program and outcome.
+     list: bool,
+     lines: Vec<String>,
++    /// `LARP_PSO_CSV=<file>` with `--pipelines`: per program its stage, label, DXIL bytes,
++    /// translation ms and host pipeline creation ms, a CSV row each.
++    times: Vec<String>,
++    /// The translation time of the program being checked, ms.
++    emit_ms: f64,
++    /// Host pipeline creation ms summed by stage: vertex/pixel, compute, mesh.
++    create_ms: [f64; 3],
+ }
+ 
+ impl Tally {
+@@ -155,6 +162,10 @@ impl Tally {
+             *self.exports.entry(k).or_default() += n;
+         }
+         self.lines.extend(other.lines);
++        self.times.extend(other.times);
++        for (a, b) in self.create_ms.iter_mut().zip(other.create_ms) {
++            *a += b;
++        }
+         for (reason, (n, example)) in other.failed {
+             self.failed.entry(reason).or_insert((0, example)).0 += n;
+         }
+@@ -163,6 +174,7 @@ impl Tally {
+ 
+ /// The optional checks after emission, one set per thread.
+ struct Checks {
++    csv: bool,
+     validator: Option<Validator>,
+     host: Option<(Host, emit::HostShader)>,
+ }
+@@ -209,6 +221,11 @@ pub fn run(
+     }
+     let threads =
+         jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
++    let csv = std::env::var_os("LARP_PSO_CSV").map(PathBuf::from);
++    if let Some(path) = &csv {
++        larp_core::policy::ensure_outside_repo(path)?;
++    }
++    let record_times = csv.is_some();
+     let seen = Mutex::new(HashSet::new());
+     let total = Mutex::new(Tally::default());
+     for root in &paths {
+@@ -237,6 +254,7 @@ pub fn run(
+                             ..Tally::default()
+                         };
+                         let mut checks = Checks {
++                            csv: record_times,
+                             validator: validate
+                                 .then(|| Validator::load(dll.as_deref()).ok())
+                                 .flatten(),
+@@ -318,6 +336,22 @@ pub fn run(
+         "replaced     {} programs by our own code; {refused} replacements refused, {untranslated} for programs that do not translate",
+         t.replaced
+     );
++    if pipelines {
++        println!(
++            "creation     host pipeline ms summed: vertex/pixel {:.0}, compute {:.0}, mesh {:.0}",
++            t.create_ms[0], t.create_ms[1], t.create_ms[2]
++        );
++        match process_seconds() {
++            Ok((user, kernel)) => {
++                println!("processor    this process: user {user:.1} s, kernel {kernel:.1} s (the driver's own threads included)");
++            }
++            Err(e) => eprintln!("processor    could not read process times ({e})"),
++        }
++    }
++    if let Some(path) = csv {
++        larp_core::policy::ensure_outside_repo(&path)?;
++        std::fs::write(path, pipeline_csv(&t.times))?;
++    }
+     let mut lines = t.lines;
+     lines.sort();
+     for l in lines {
+@@ -425,6 +459,7 @@ fn translate_program(
+     let _zone = larp_tracy::zone!("translate program", "{:?}", p.stage);
+     t.programs += 1;
+     let mut emitted = false;
++    let began = checks.csv.then(std::time::Instant::now);
+     match larp_shader::spill::build(p) {
+         Ok(program) => {
+             // Listed structure walks as host ray queries, as the layer translates them.
+@@ -524,6 +559,9 @@ fn translate_program(
+                                 t.lines.push(format!("{}  replaced by {}", label(), file.display()));
+                             }
+                         }
++                        if let Some(began) = began {
++                            t.emit_ms = began.elapsed().as_secs_f64() * 1e3;
++                        }
+                         check(shader, t, checks, label);
+                     }
+                     Err(ShaderError::Unsupported { offset, what }) => t
+@@ -554,6 +592,9 @@ fn translate_program(
+                 if t.list {
+                     t.lines.push(format!("{}  replaced without a translation by {}", label(), file.display()));
+                 }
++                if let Some(began) = began {
++                    t.emit_ms = began.elapsed().as_secs_f64() * 1e3;
++                }
+                 check(shader, t, checks, label);
+             }
+             None => shader_replace::untranslated(hash, stage),
+@@ -601,12 +642,31 @@ fn check(
+         );
+     }
+     if let Some((h, stub_ps)) = &checks.host {
++        let began = std::time::Instant::now();
+         let made = match shader.stage {
+             HwStage::Vs => h.pipeline(&shader, stub_ps).map(drop),
+             HwStage::Cs => h.compute_pipeline(&shader).map(drop),
+             HwStage::Ms => h.mesh_pipeline(&shader, stub_ps).map(drop),
+             _ => host::stub_vs(&shader).and_then(|vs| h.pipeline(&vs, &shader).map(drop)),
+         };
++        let ms = began.elapsed().as_secs_f64() * 1e3;
++        let k = match shader.stage {
++            HwStage::Cs => 1,
++            HwStage::Ms => 2,
++            _ => 0,
++        };
++        t.create_ms[k] += ms;
++        if checks.csv {
++            t.times.push(format!(
++                "{:?},{},{},{:.2},{:.2},{}",
++                shader.stage,
++                csv_label(&label()),
++                shader.dxil.len(),
++                t.emit_ms,
++                ms,
++                made.is_ok()
++            ));
++        }
+         match made {
+             Ok(()) => {
+                 *counter(t, shader.stage, 3) += 1;
+@@ -858,3 +918,42 @@ mod host_max_wave_tests {
+         }
+     }
+ }
++
++/// The process's processor time so far (user, kernel), in seconds.
++fn process_seconds() -> std::io::Result<(f64, f64)> {
++    use windows_sys::Win32::Foundation::FILETIME;
++    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
++    let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
++    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
++    // SAFETY: our own process and four valid out pointers.
++    if unsafe { GetProcessTimes(GetCurrentProcess(), &mut created, &mut exited, &mut kernel, &mut user) } == 0 {
++        return Err(std::io::Error::last_os_error());
++    }
++    let s = |t: FILETIME| ((u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime)) as f64 / 1e7;
++    Ok((s(user), s(kernel)))
++}
++
++fn csv_label(label: &str) -> String {
++    // Retain the donor's comma substitution and a single physical line per row.
++    label.replace(',', ";").replace(['\r', '\n'], " ").replace('"', "'")
++}
++
++fn pipeline_csv(rows: &[String]) -> String {
++    let mut text = String::from("stage,label,dxil_bytes,translate_ms,create_ms,ok\n");
++    for row in rows {
++        text.push_str(row);
++        text.push('\n');
++    }
++    text
++}
++
++#[cfg(test)]
++#[test]
++fn pipeline_times_merge_across_workers() {
++    let mut a = Tally { create_ms: [1.0, 0.0, 2.0], ..Tally::default() };
++    let mut b = Tally { create_ms: [2.0, 4.0, 0.0], ..Tally::default() };
++    b.times.push(format!("Cs,{},8,1.25,4.00,true", csv_label("a,b\nc")));
++    a.merge(b);
++    assert_eq!(a.create_ms, [3.0, 4.0, 2.0]);
++    assert_eq!(pipeline_csv(&a.times), "stage,label,dxil_bytes,translate_ms,create_ms,ok\nCs,a;b c,8,1.25,4.00,true\n");
++}

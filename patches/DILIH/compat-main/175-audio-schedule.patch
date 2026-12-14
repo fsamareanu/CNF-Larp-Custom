@@ -1,0 +1,507 @@
+diff --git a/crates/larp-hle/src/modules/audio.rs b/crates/larp-hle/src/modules/audio.rs
+index 67649ac5d651c93bacf092138a8380d4640fe2b5..2bc0eb994b488b840981e785130d4a7544e4c9fe 100644
+--- a/crates/larp-hle/src/modules/audio.rs
++++ b/crates/larp-hle/src/modules/audio.rs
+@@ -1107,6 +1107,327 @@ impl Xma {
+             .then(|| Context((self.array + index as usize * 64) as *mut u32))
+     }
+ 
++}
++
++/// Raises the calling thread for audio (`LARP_AUDIO_PRIORITY`): time
++/// critical, then the "Pro Audio" multimedia class. What took effect.
++#[cfg(windows)]
++fn raise_for_audio() -> &'static str {
++    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
++    // SAFETY: a setting of the calling thread.
++    let critical = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) != 0 };
++    match (pro_audio(), critical) {
++        (true, _) => "Pro Audio (MMCSS)",
++        (false, true) => "time critical (MMCSS refused)",
++        (false, false) => "normal (raising refused)",
++    }
++}
++
++#[cfg(not(windows))]
++fn raise_for_audio() -> &'static str {
++    "normal"
++}
++
++/// What a thread of ours that does the console's audio hardware's work begins with
++/// (`LARP_APU_WORKERS`' and `LARP_DSP_THREAD`'s; the XMA decoder's does the same): the
++/// console's floating point mode, and the audio priority unless `LARP_AUDIO_PRIORITY=0`.
++/// What its priority is.
++pub(super) fn audio_worker_start() -> &'static str {
++    // Fading voices decode to denormal floats otherwise (`LARP_DENORMALS=flush`).
++    super::placement::console_float_mode();
++    if tuning().priority { raise_for_audio() } else { "normal (LARP_AUDIO_PRIORITY=0)" }
++}
++
++/// The calling thread joins the "Pro Audio" multimedia class (MMCSS): whether it did.
++#[cfg(windows)]
++fn pro_audio() -> bool {
++    use windows_sys::Win32::System::Threading::AvSetMmThreadCharacteristicsW;
++    let name: Vec<u16> = "Pro Audio".encode_utf16().chain([0]).collect();
++    let mut index = 0u32;
++    // SAFETY: a setting of the calling thread; `name` is NUL-terminated and
++    // outlives the call. The class handle lives as long as the thread.
++    unsafe { !AvSetMmThreadCharacteristicsW(name.as_ptr(), &mut index).is_null() }
++}
++
++#[cfg(not(windows))]
++fn pro_audio() -> bool {
++    false
++}
++
++/// Called where the title's audio threads do audio-rate work in our code (an
++/// Opus packet, a DSP block, an XMA read command: each has a block to fill
++/// every few ms, and on the console its audio runs beside the game's cores,
++/// not among them). A thread's first call: unless it is one of the frame
++/// threads (main, render, recording, submit, the job pools; `placement`
++/// sorts them), it joins "Pro Audio" (MMCSS), as the host's own audio
++/// threads and our XMA decoder do, so busy game threads and frame
++/// generation's presenting never set its mixing aside (heard as split-second
++/// dropouts); `LARP_AUDIO_MMCSS=0` leaves it as the title set it. Every later
++/// call: the gap since its last one goes to the minute line ([`count::gap`]).
++pub(crate) fn title_audio_work() {
++    thread_local! {
++        static SEEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++        static LAST: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
++    }
++    if !SEEN.replace(true) {
++        if !super::placement::frame_thread_now() {
++            join_title_audio();
++            LAST.set(Some(Instant::now()));
++        }
++        return;
++    }
++    if let Some(last) = LAST.get() {
++        let now = Instant::now();
++        LAST.set(Some(now));
++        count::gap(now - last);
++    }
++}
++
++/// [`title_audio_work`]'s first call on a title audio thread.
++fn join_title_audio() {
++    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
++    static TRIED: AtomicU32 = AtomicU32::new(0);
++    // shortcut: at most 8 threads join (the title has 3 audio threads); sort by entry if more ever call.
++    if !tuning().mmcss || TRIED.fetch_add(1, Relaxed) >= 8 {
++        return;
++    }
++    let joined = pro_audio();
++    if joined {
++        count::JOINED.fetch_add(1, Relaxed);
++    }
++    #[cfg(windows)]
++    // SAFETY: a plain query of the calling thread.
++    let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
++    #[cfg(not(windows))]
++    let thread = 0u32;
++    tracing::info!(thread, joined, "a title audio thread joins the Pro Audio multimedia class (LARP_AUDIO_MMCSS)");
++}
++
++/// `m`'s guard for a command of the title's; the wait is counted ([`count`]).
++fn lock_for_command<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
++    let at = Instant::now();
++    let guard = lock(m);
++    count::waited(at.elapsed().as_micros() as u64);
++    guard
++}
++
++/// What could grow over a long session, for the once-a-minute line
++/// ([`minute_line`]; players heard crackling begin after 30-40 minutes and
++/// grow). Totals since the start, and per-minute counts the line resets.
++pub(crate) mod count {
++    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++
++    /// Totals: enable and disable commands.
++    pub(super) static ENABLES: AtomicU64 = AtomicU64::new(0);
++    pub(super) static DISABLES: AtomicU64 = AtomicU64::new(0);
++    /// Per minute: read commands; of them, those that left a ring empty while
++    /// its context still had input (the title took all that was decoded:
++    /// the voice drops out), and those that waited over 1 ms for the ring's
++    /// lock, and the longest wait.
++    pub(super) static READS: AtomicU64 = AtomicU64::new(0);
++    pub(super) static DRAINED: AtomicU64 = AtomicU64::new(0);
++    pub(super) static WAITS: AtomicU64 = AtomicU64::new(0);
++    pub(super) static WAIT_US: AtomicU64 = AtomicU64::new(0);
++    /// Per minute: decoding passes, their summed and longest time.
++    pub(super) static PASSES: AtomicU64 = AtomicU64::new(0);
++    pub(super) static PASS_SUM_US: AtomicU64 = AtomicU64::new(0);
++    pub(super) static PASS_US: AtomicU64 = AtomicU64::new(0);
++    /// Per minute: silence blocks written after a voice's end (`LARP_XMA_PAD_END`).
++    pub(super) static PADDED: AtomicU64 = AtomicU64::new(0);
++    /// Per minute: gaps over [`LATE_US`] between a title audio thread's calls
++    /// ([`super::title_audio_work`]), and the longest gap.
++    pub(super) static LATE: AtomicU64 = AtomicU64::new(0);
++    pub(super) static LATE_LONGEST_US: AtomicU64 = AtomicU64::new(0);
++    /// Title audio threads in "Pro Audio" (`LARP_AUDIO_MMCSS`).
++    pub(super) static JOINED: AtomicU64 = AtomicU64::new(0);
++    /// A gap this long on a thread that fills a block every 5-21 ms is a mix
++    /// that came late (or a pause in sound: a loading screen counts once).
++    pub(super) const LATE_US: u64 = 50_000;
++
++    pub(super) fn gap(d: std::time::Duration) {
++        let us = d.as_micros() as u64;
++        if us > LATE_US {
++            add(&LATE);
++            LATE_LONGEST_US.fetch_max(us, Relaxed);
++        }
++    }
++
++    pub(super) fn add(n: &AtomicU64) {
++        n.fetch_add(1, Relaxed);
++    }
++
++    pub(super) fn waited(us: u64) {
++        WAIT_US.fetch_max(us, Relaxed);
++        if us > 1000 {
++            add(&WAITS);
++        }
++    }
++
++    pub(super) fn pass(us: u64) {
++        add(&PASSES);
++        PASS_SUM_US.fetch_add(us, Relaxed);
++        PASS_US.fetch_max(us, Relaxed);
++    }
++
++    /// The per-minute counts, reset: reads, drained, waits, longest wait,
++    /// passes, pass time summed, longest pass, padded, late gaps, longest gap.
++    pub(super) fn take_minute() -> [u64; 10] {
++        [&READS, &DRAINED, &WAITS, &WAIT_US, &PASSES, &PASS_SUM_US, &PASS_US, &PADDED, &LATE, &LATE_LONGEST_US]
++            .map(|n| n.swap(0, Relaxed))
++    }
++
++    pub(super) fn total(n: &AtomicU64) -> u64 {
++        n.load(Relaxed)
++    }
++
++    /// Per minute: work our layer does on the title's own audio threads (on the console a
++    /// coprocessor's), which its mixer waits for: calls, their summed and longest time.
++    pub(crate) struct Timed([AtomicU64; 3]);
++
++    impl Timed {
++        pub(crate) const fn new() -> Timed {
++            Timed([AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)])
++        }
++
++        pub(crate) fn add(&self, since: std::time::Instant) {
++            let us = since.elapsed().as_micros() as u64;
++            self.0[0].fetch_add(1, Relaxed);
++            self.0[1].fetch_add(us, Relaxed);
++            self.0[2].fetch_max(us, Relaxed);
++        }
++
++        /// Calls, summed us, longest us; reset.
++        pub(super) fn take(&self) -> [u64; 3] {
++            self.0.each_ref().map(|n| n.swap(0, Relaxed))
++        }
++    }
++
++    /// Opus packets decoded (`apu.rs`) and DSP commands computed (`dsp.rs`), both where the
++    /// title queues them.
++    pub(crate) static OPUS: Timed = Timed::new();
++    pub(crate) static DSP: Timed = Timed::new();
++}
++
++/// The voices as the minute line sees them ([`Xma::census`]).
++#[derive(Debug, Default, PartialEq)]
++struct Census {
++    /// Contexts enabled now; of them, with the input used up, and of those
++    /// drained and still enabled over 1 s after the end (the title waits for
++    /// samples it never gets: its voice never finishes); and whose lock the
++    /// decoder held at the look (not looked into).
++    enabled: u32,
++    ended: u32,
++    stuck: u32,
++    busy: u32,
++    /// Summed over the voices looked into: ms of samples in their rings and
++    /// decoded ahead of them.
++    ring_ms: u64,
++    ahead_ms: u64,
++}
++
++/// Once a minute: what would grow if something accumulates over a long
++/// session (crackling that starts after 30-40 minutes and gets worse).
++fn minute_line() {
++    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
++    let mut last = lock(&LAST);
++    if last.is_some_and(|at| at.elapsed().as_secs() < 60) {
++        return;
++    }
++    let first = last.is_none();
++    *last = Some(Instant::now());
++    drop(last);
++    let [reads, drained, waits, wait_us, passes, pass_sum, pass_us, padded, late, late_us] = count::take_minute();
++    let [opus, opus_sum, opus_us] = count::OPUS.take();
++    let [dsp, dsp_sum, dsp_us] = count::DSP.take();
++    if first {
++        return;
++    }
++    let c = xma().census();
++    let looked = u64::from(c.enabled - c.busy).max(1);
++    let (blocks, bytes) = {
++        let heap = lock(&HEAP);
++        (heap.blocks.len(), heap.blocks.values().map(|b| b.size).sum::<usize>())
++    };
++    let generation = match (larp_gpu::dlssfg::running(), larp_gpu::dlssfg::generated_each()) {
++        (Some(generator), n) if n != 0 => format!("{} {}x", generator.name(), n + 1),
++        _ => "off".to_owned(),
++    };
++    let line = format!(
++        "audio, last minute: {} XMA contexts enabled ({} with their input used up, {} of them drained and \
++         still enabled over 1 s, {} busy at the look), {} enabled and {} disabled since the start; rings hold \
++         {} ms and {} ms are decoded ahead per voice on average; {reads} read commands, {drained} left a ring \
++         empty with input left, {waits} waited over 1 ms (longest {wait_us} us); {passes} decoding passes, \
++         mean {} us, longest {pass_us} us; {padded} silence blocks after an end (LARP_XMA_PAD_END); APU heap \
++         {blocks} blocks, {} MB; on the title's audio threads: {opus} Opus packets, {} ms in all, longest \
++         {opus_us} us; {dsp} DSP commands ({} reverb partitions active), {} ms in all, longest {dsp_us} us; \
++         {late} gaps over {} ms in their work (a mix that came late, or a pause in sound; longest {} ms), {} of \
++         them in Pro Audio (LARP_AUDIO_MMCSS); frame generation {generation}",
++        c.enabled,
++        c.ended,
++        c.stuck,
++        c.busy,
++        count::total(&count::ENABLES),
++        count::total(&count::DISABLES),
++        c.ring_ms / looked,
++        c.ahead_ms / looked,
++        pass_sum / passes.max(1),
++        bytes >> 20,
++        opus_sum / 1000,
++        dsp_sum / 1000,
++        count::LATE_US / 1000,
++        late_us / 1000,
++        count::total(&count::JOINED),
++    );
++    // Warned, so that a log at LARP_LOG=warn shows a minute with dropouts.
++    if drained + late != 0 {
++        tracing::warn!("{line}");
++    } else {
++        tracing::info!("{line}");
++    }
++}
++
++impl Xma {
++    /// The enabled voices now, for [`minute_line`]; a voice the decoder
++    /// holds is counted busy, not waited for.
++    fn census(&self) -> Census {
++        let mut c = Census::default();
++        for (index, slot) in self.slots.iter().enumerate() {
++            let Some(context) = self.context(index as u32) else {
++                continue;
++            };
++            let voice = match slot.voice.try_lock() {
++                Ok(voice) => voice,
++                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
++                Err(std::sync::TryLockError::WouldBlock) => {
++                    // A command of the title's has it (the line runs between decoding passes).
++                    c.enabled += 1;
++                    c.busy += 1;
++                    continue;
++                }
++            };
++            let Some(voice) = voice.as_ref() else {
++                continue;
++            };
++            c.enabled += 1;
++            let context = context.snapshot(&lock(&slot.ring));
++            let channels = context.channels() as u64;
++            let ms = |samples: u64| samples * 1000 / u64::from(context.rate()) / channels;
++            let size = context.field(0, 22, 5).max(1);
++            let (write, read) = (context.field(0, 27, 5) % size, context.field(9, 0, 5) % size);
++            let filled = if context.field(1, 31, 1) == 0 { size } else { (write + size - read) % size };
++            c.ring_ms += ms(u64::from(filled) * SAMPLES_PER_BLOCK as u64);
++            c.ahead_ms += ms(voice.pcm.len() as u64);
++            if voice.ended {
++                c.ended += 1;
++                let t = &voice.trace;
++                if voice.pcm.is_empty() && t.ended_ms.is_some_and(|ended| t.since.elapsed().as_millis() > ended + 1000) {
++                    c.stuck += 1;
++                }
++            }
++        }
++        c
++    }
++
+     fn enable(&self, index: u32) {
+         let Some(context) = self.context(index) else {
+             return;
+@@ -1161,6 +1482,7 @@ impl Xma {
+         if pool::rescan() {
+             pool::enabled();
+         }
++        count::add(&count::ENABLES);
+         wake_decoder();
+     }
+ 
+@@ -1178,6 +1500,7 @@ impl Xma {
+         let Some(voice) = voice else {
+             return;
+         };
++        count::add(&count::DISABLES);
+         let t = &voice.trace;
+         tracing::debug!(
+             index,
+@@ -1207,7 +1530,7 @@ impl Xma {
+         // Only short context snapshots/updates share this lock. The
+         // decoder never holds it over decoding or copying output samples.
+         let slot = &self.slots[index as usize];
+-        let mut taken = lock(&slot.ring);
++        let mut taken = lock_for_command(&slot.ring);
+         let size = context.field(0, 22, 5).max(1);
+         // The count is the title's: reduced first, so the sum stays small.
+         let read = (context.field(9, 0, 5) + blocks % size) % size;
+@@ -1228,6 +1551,11 @@ impl Xma {
+         taken.blocks += blocks as usize;
+         taken.takes += 1;
+         taken.partial_takes += u32::from(blocks < size);
++        count::add(&count::READS);
++        // Empty (writable, and the write block at the read block) before the input ran out.
++        if context.field(1, 31, 1) == 1 && context.field(0, 27, 5) % size == read && context.field(2, 31, 1) == 0 {
++            count::add(&count::DRAINED);
++        }
+         drop(taken);
+         wake_decoder();
+     }
+@@ -1297,6 +1625,7 @@ impl Xma {
+             first = false;
+         }
+         let took = start.elapsed();
++        count::pass(took.as_micros() as u64);
+         if took.as_millis() >= 4 {
+             tracing::debug!(active, ms = took.as_millis(), "slow XMA decoding pass");
+         }
+@@ -1344,6 +1673,7 @@ fn step_with(context: Context, voice: &mut Voice, ring: &Mutex<Taken>, lead_ms:
+     }
+     if pad_end && voice.ended && voice.pcm.is_empty() {
+         voice.pcm.extend(std::iter::repeat_n(0, SAMPLES_PER_BLOCK));
++        count::add(&count::PADDED);
+     }
+     let Some(write) = fill_block(decoding.words, voice) else {
+         return busy;
+@@ -1712,17 +2042,8 @@ fn voice_log(xma: &Xma) {
+     }
+ }
+ 
+-/// Starts the decoding thread on the first enabled voice, and has it fill
+-/// rings now: a voice just enabled or read from. The thread runs at
+-/// `LARP_XMA_PRIORITY=<-2..2>` (not given: above normal), above the GPU's
+-/// helper and submission threads, which run below normal
+-/// (`LARP_PIPELINE_HOLD_PRIORITY=normal` raises the compilation workers to
+-/// normal only while the game is held at its menu). On a CPU of 8 cores
+-/// their ten-odd threads once starved the decoder: a voice's output ring
+-/// ran dry under a submission's load and the audio lagged and stuttered
+-/// (#1970). A user of many cores who rather keeps the decoder out of the
+-/// way of everything sets 0. If the thread does not start, the log says so
+-/// and there is nothing to wake.
++/// Start on the first voice. An explicit LARP_XMA_PRIORITY keeps the
++/// title's selected priority. Otherwise use the audio worker priority.
+ fn wake_decoder() {
+     static DECODER: OnceLock<Option<std::thread::Thread>> = OnceLock::new();
+     static PARKED: AtomicBool = AtomicBool::new(false);
+@@ -1731,16 +2052,22 @@ fn wake_decoder() {
+         let priority = std::env::var("LARP_XMA_PRIORITY")
+             .ok()
+             .and_then(|v| v.trim().parse::<i32>().ok())
+-            .map_or(1, |p| p.clamp(-2, 2));
+-        tracing::info!(priority, "XMA decoder: thread (LARP_XMA_PRIORITY)");
++            .map(|p| p.clamp(-2, 2));
+         decoder_thread(std::thread::Builder::new()
+             .name("larp XMA decoder".into())
+             .spawn(move || {
+-                #[cfg(windows)]
+-                if priority != 0 {
+-                    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+-                    // SAFETY: this thread's own priority.
+-                    unsafe { SetThreadPriority(GetCurrentThread(), priority) };
++                if let Some(priority) = priority {
++                    super::placement::console_float_mode();
++                    #[cfg(windows)]
++                    if priority != 0 {
++                        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
++                        // SAFETY: this thread's own priority.
++                        unsafe { SetThreadPriority(GetCurrentThread(), priority) };
++                    }
++                    tracing::info!(priority, "XMA decoder: thread (LARP_XMA_PRIORITY)");
++                } else {
++                    let priority = audio_worker_start();
++                    tracing::info!(priority, "XMA decoder: thread (LARP_AUDIO_PRIORITY)");
+                 }
+                 let mut busy = Vec::new();
+                 loop {
+@@ -1749,6 +2076,7 @@ fn wake_decoder() {
+                     voice_log(&xma());
+                     xma().pump(&mut busy);
+                     seam_counts_line();
++                    minute_line();
+                     if DIRTY.load(Ordering::Acquire) {
+                         continue;
+                     }
+@@ -1800,7 +2128,10 @@ fn xma_command(command: u32, word: impl Fn(usize) -> Option<u32>) -> bool {
+                 }
+             }
+         }
+-        ADVANCE_XMA_READ => xma.advance_read(word(0).unwrap_or(u32::MAX), word(1).unwrap_or(0)),
++        ADVANCE_XMA_READ => {
++            title_audio_work();
++            xma.advance_read(word(0).unwrap_or(u32::MAX), word(1).unwrap_or(0));
++        }
+         _ => return false,
+     }
+     true
+@@ -2605,6 +2936,51 @@ mod tests {
+         assert_eq!((context.field(2, 26, 5), context.field(2, 31, 1)), (0, 0));
+     }
+ 
++    /// The per-minute counts are taken once: the next take starts from zero.
++    #[test]
++    fn the_minute_counts_reset_when_taken() {
++        let _serial = lock(&CONTEXT_TESTS);
++        count::pass(300);
++        count::pass(100);
++        count::waited(5_000);
++        let first = count::take_minute();
++        assert!(first[4] >= 2 && first[5] >= 400 && first[6] >= 300, "{first:?}");
++        assert!(first[2] >= 1 && first[3] >= 5_000, "{first:?}");
++    }
++
++    /// The minute line's census: a voice drained after its end and still enabled over 1 s
++    /// later is counted stuck (the title waits for samples it never gets), with its ring's
++    /// and decoded-ahead time.
++    #[test]
++    fn the_census_counts_stuck_voices() {
++        let _serial = lock(&CONTEXT_TESTS);
++        let mut request = ShapeContexts {
++            counts: [0, 0, 0, 0, 4, 0],
++            arrays: [std::ptr::null_mut(); 6],
++            apu: [0; 6],
++        };
++        assert_eq!(AcpHalAllocateShapeContexts(&mut request), S_OK);
++        let context = Context(request.arrays[4].cast::<u32>().wrapping_add(16));
++        // A ring of four blocks, two of them filled (write 2, read 0), 48 kHz mono, no input.
++        context.set(0, 4 << 22 | 2 << 27);
++        context.set(1, 1 << 31 | 3 << 27);
++        assert_eq!(xma().census(), Census::default());
++        assert!(xma_command(ENABLE_XMA, |i| (i == 0).then_some(1)));
++        {
++            let x = xma();
++            let mut voice = lock(&x.slots[1].voice);
++            let voice = voice.as_mut().unwrap();
++            voice.ended = true;
++            voice.trace.since = Instant::now() - Duration::from_secs(5);
++            voice.trace.ended_ms = Some(0);
++        }
++        let c = xma().census();
++        assert!(xma_command(DISABLE_XMA, |i| (i == 0).then_some(1)));
++        assert_eq!(AcpHalReleaseShapeContexts(), S_OK);
++        // Two blocks of 128 mono samples at 48 kHz: 5 ms.
++        assert_eq!(c, Census { enabled: 1, ended: 1, stuck: 1, busy: 0, ring_ms: 5, ahead_ms: 0 });
++    }
++
+     #[test]
+     fn heap_range_check_rejects_overflow_and_out_of_bounds() {
+         assert!(heap_range_fits(16, 8, 8));

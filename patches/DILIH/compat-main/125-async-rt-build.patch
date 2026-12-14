@@ -1,0 +1,479 @@
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index 2be4e8d89eb85d0fd13ff531f3a69ffa9539e743..36d6349bb1ac6ce52445e6b2ea01a9cce4abdeba 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -4679,6 +4679,8 @@ impl State {
+             }
+             for &(slot, param) in &stage.root_uavs {
+                 if crate::rt::is_positions_slot(slot) {
++                    // Builds also write the positions pool used by replacement shaders.
++                    list.note_rt_read();
+                     // Ours: the positions' pool, or the instance array of the top level bound
+                     // to structure view k (`crate::rt`; a replacement that declares positions).
+                     let gpu = match crate::rt::instances_view(slot) {
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 198823df38f0fd81eba81f9212becb08705797ae..823553c6c9b30c2dfdbfdf7e0a2f6055f020f640 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -271,6 +271,8 @@ pub(crate) struct Host {
+     /// The graphics queue's fence value signalled behind the layer's last
+     /// sends ([`Host::sends_signal`]).
+     sends_at: std::sync::atomic::AtomicU64,
++    /// Last compute fence of an async structure build, published under submitted.
++    aside_built: std::sync::atomic::AtomicU64,
+     /// The copy queue: copies from upload memory into buffers in the
+     /// card's memory, run beside the host queues ([`Host::copy_send`]); its
+     /// fence, signalled behind each send.
+@@ -5068,6 +5070,7 @@ fn create() -> windows::core::Result<Host> {
+             ordered: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
+             sends_made: std::sync::atomic::AtomicBool::new(false),
+             sends_at: std::sync::atomic::AtomicU64::new(0),
++            aside_built: std::sync::atomic::AtomicU64::new(0),
+             copy_queue,
+             copy_fence,
+             copy_sent: std::sync::atomic::AtomicU64::new(0),
+@@ -7518,6 +7521,16 @@ fn landable(line: &[Option<(usize, u64)>], completed: [u64; 2]) -> usize {
+     line.iter().position(|f| f.is_some_and(|(q, f)| f > completed[q])).unwrap_or(line.len())
+ }
+ 
++#[test]
++fn async_build_keeps_the_title_tail_and_signal_until_both_queues_finish() {
++    use crate::queues::{COMPUTE, GRAPHICS};
++    // The last graphics part owns the title uploads and descriptor slots.
++    let line = [Some((GRAPHICS, 3)), Some((COMPUTE, 5)), Some((GRAPHICS, 4)), None];
++    assert_eq!(landable(&line, [4, 4]), 1);
++    assert_eq!(landable(&line, [3, 5]), 2);
++    assert_eq!(landable(&line, [4, 5]), line.len());
++}
++
+ /// For one plan of copies in the card's memory, with [`late`]: `flags`
+ /// holds, for every piece of every range of the plan, the copy, the
+ /// piece's number in the copy and whether the compare flagged it there (or
+@@ -13291,6 +13304,27 @@ impl Host {
+         crate::cardzones::behind(crate::queues::COMPUTE, crate::cardzones::WAIT_FETCH);
+     }
+ 
++    /// Run the build after the preceding graphics work. Keep both the
++    /// graphics snapshot and publication of the build fence under the
++    /// submission lock, alongside the flight that owns the build resources.
++    pub(crate) fn execute_aside(
++        &self,
++        lists: Vec<crate::list::Detached>,
++        order: Vec<usize>,
++        mut after: [u64; 2],
++    ) {
++        use crate::queues::{COMPUTE, GRAPHICS};
++        self.send_late(COMPUTE, |submitted| {
++            after[GRAPHICS] = after[GRAPHICS].max(submitted[GRAPHICS]);
++            let n = self.execute_late_locked(submitted, lists, order, COMPUTE, after);
++            if n != 0 {
++                self.aside_built.store(submitted[COMPUTE], Ordering::Release);
++                crate::rt::aside_sent();
++            }
++            n
++        });
++    }
++
+     /// A queue's submission with [`late`]: the host lists `lists`, taken
+     /// from the title's, go to the card in `order` on host queue `queue`
+     /// (`crate::queues`), behind the flights whose fence values `after`
+@@ -13735,6 +13769,23 @@ impl Host {
+         // ([`Host::compute_lists`]).
+         if queue == crate::queues::GRAPHICS {
+             self.order(crate::queues::GRAPHICS, after[crate::queues::COMPUTE], crate::queues::WHY_TITLE);
++            // A title value write can release another queue even if this
++            // graphics part uses no structures itself. Its fence must cover
++            // all previous builds. Normal resource hazards still use Touch.
++            let built = self.aside_built.load(Ordering::Acquire);
++            if built != 0
++                && runs.iter().any(|r| {
++                    r.rt_read.load(Ordering::Relaxed)
++                        || r.rt_write.load(Ordering::Relaxed)
++                        || !r.deferred().writes.is_empty()
++                })
++            {
++                if self.order(crate::queues::GRAPHICS, built, crate::queues::WHY_SHARED) {
++                    crate::rt::aside_waited();
++                }
++                // This queue now covers the build even if it already waited.
++                self.aside_built.store(0, Ordering::Release);
++            }
+         }
+         let floor = self.title_ordered(queue, after);
+         crate::queues::submitted(queue);
+diff --git a/crates/larp-gpu/src/list.rs b/crates/larp-gpu/src/list.rs
+index 0133f533267022aa9ea8f492b36dcc5bb6ba7d53..c85b7d94a7a8457ee831f427fcb2657b5a748fad 100644
+--- a/crates/larp-gpu/src/list.rs
++++ b/crates/larp-gpu/src/list.rs
+@@ -185,6 +185,8 @@ impl Drop for List {
+ struct Part {
+     waits: Vec<ValueWait>,
+     host: crate::host::HostList,
++    /// A structure build for the second host queue.
++    aside: bool,
+ }
+ const _: () = assert!(offset_of!(List, put) == 0x18);
+ const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
+@@ -511,7 +513,7 @@ fn maybe_cut(this: This, units: u32) {
+     }
+     if let Some(done) = list.host.replace(fresh) {
+         let waits = std::mem::take(&mut list.gate);
+-        list.earlier.push(Part { waits, host: done });
++        list.earlier.push(Part { waits, host: done, aside: false });
+     }
+     list.cut_units = units;
+     if let Some(host) = list.host.as_ref() {
+@@ -729,7 +731,7 @@ fn cut_with(
+     }
+     if let Some(done) = list.host.replace(fresh) {
+         let waits = std::mem::replace(&mut list.gate, vec![wait]);
+-        list.earlier.push(Part { waits, host: done });
++        list.earlier.push(Part { waits, host: done, aside: false });
+     }
+     list.cut_units = 0;
+     // What the title set so far, on the new host list.
+@@ -852,7 +854,7 @@ fn end_at_write_with(
+     }
+     if let Some(done) = list.host.replace(fresh) {
+         let waits = std::mem::take(&mut list.gate);
+-        list.earlier.push(Part { waits, host: done });
++        list.earlier.push(Part { waits, host: done, aside: false });
+     }
+     list.cut_units = 0;
+     // What the title set so far, on the new host list.
+@@ -867,14 +869,81 @@ fn end_at_write_with(
+     write(WRITE_ENDED);
+ }
+ 
+-/// Whether title list `list` recorded a wait for a memory value: then a
+-/// submission gives it to its queue part by part ([`detach_parts`]).
++/// Waits and changes of host queue both require part-by-part submission.
+ fn waits_in(list: &List) -> bool {
+-    !list.gate.is_empty() || list.earlier.iter().any(|p| !p.waits.is_empty())
++    !list.gate.is_empty() || list.earlier.iter().any(|p| !p.waits.is_empty() || p.aside)
+ }
+ 
+-/// Whether list `this` recorded a wait for a memory value (with waits cut
+-/// into lists).
++/// `LARP_ASYNC_RT_BUILD=1`: `f` records into a host list of its own that
++/// runs on the other host queue ([`Part::aside`]) at this place of title
++/// list `this`. What the list recorded so far is cut off as a part ahead of
++/// it, as at a wait ([`cut`]), and the title's calls go on in a new host
++/// list that takes what the title set so far. `None` (nothing recorded)
++/// when `this` is not one of our lists or no host list can be had: the
++/// caller records in place.
++pub(crate) fn record_aside<R>(this: This, f: impl FnOnce(&crate::host::HostList) -> R) -> Option<R> {
++    if this.is_null() {
++        return None;
++    }
++    // A title list written down: the list of ours, its stream made so far (the build is one of
++    // the title's calls on its list, made after those before it).
++    let this = external(this);
++    if this.is_null() {
++        return None;
++    }
++    // SAFETY: as in `with_recording`: a command list, ours or not.
++    let table = unsafe { this.cast::<*const ()>().read() };
++    if table != LIST_FUNCTIONS.0.as_ptr().cast() && table != NEWER_LIST_FUNCTIONS.0.as_ptr().cast() {
++        return None;
++    }
++    // SAFETY: one of our lists, recorded by this thread (the title's build call is one of
++    // the list's calls): nothing else records into it or submits it meanwhile.
++    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
++    if list.kind != 0 {
++        return None;
++    }
++    // Acquire both before changing the recording. A failed allocation can
++    // still fall back to recording inline on the original list.
++    let current = list.host.as_ref()?;
++    let aside = fresh_list()?;
++    let fresh = fresh_list()?;
++    // Even a list without named resources may have pending barriers.
++    // Finish the part in order before recording on the new host list.
++    crate::barriers::loom_layer(current);
++    current.leave_mesh();
++    let open = crate::query::hand_over(current);
++    current.close();
++    let done = list.host.replace(fresh)?;
++    let waits = std::mem::take(&mut list.gate);
++    list.earlier.push(Part { waits, host: done, aside: false });
++    let made = f(&aside);
++    aside.close();
++    list.earlier.push(Part { waits: Vec::new(), host: aside, aside: true });
++    list.cut_units = 0;
++    if let Some(host) = list.host.as_ref() {
++        list.state.lock().unwrap_or_else(|e| e.into_inner()).replay(host);
++        crate::query::take_over(host, open);
++        replay_open_pix_if(list, host, crate::pix::forward_enabled());
++    }
++    Some(made)
++}
++
++fn separate_part(has_wait: bool, previous_aside: bool, aside: bool) -> bool {
++    has_wait || previous_aside != aside
++}
++
++#[test]
++fn async_parts_do_not_join_graphics_or_cross_a_wait() {
++    assert!(separate_part(false, false, true));
++    assert!(separate_part(false, true, false));
++    for aside in [false, true] {
++        assert!(!separate_part(false, aside, aside));
++        assert!(separate_part(true, aside, aside));
++    }
++}
++
++
++/// Whether the title list needs part-by-part submission.
+ pub(crate) fn cut_list(this: This) -> bool {
+     if this.is_null() {
+         return false;
+@@ -886,21 +955,20 @@ pub(crate) fn cut_list(this: This) -> bool {
+ 
+ /// What a queue is given for submitted lists that were cut at their waits:
+ /// the waits it stands at, the host lists it runs once they are met, and
+-/// the order those run in.
+-pub(crate) type Parts = Vec<(Vec<ValueWait>, Vec<Detached>, Vec<usize>)>;
++/// the order those run in, and whether they are async builds.
++pub(crate) type Parts = Vec<(Vec<ValueWait>, Vec<Detached>, Vec<usize>, bool)>;
+ 
+ /// Takes the host sides of the submitted `lists`, part by part ([`cut`]),
+ /// and leaves each list a closed host list for its next reset, as
+ /// [`detach`] does. What comes back is in the order the queue runs it: a
+-/// new entry starts at every part that has waits; host lists without
+-/// waits join the entry before them. The list's upload memory and draw
+-/// state (its dynamic descriptor slots) go with its last part, which runs
+-/// last.
++/// new entry starts at a wait or a queue change. The upload memory and
++/// draw state stay with the last part. The host retires flights in order
++/// across both queues (see host::landable), keeping them through all parts.
+ /// shortcut: a list the submission names a second time runs again only if
+ /// it has no wait and its host lists are in the entry being filled;
+ /// otherwise the second naming is dropped (logged once).
+ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
+-    let mut parts: Parts = vec![(Vec::new(), Vec::new(), Vec::new())];
++    let mut parts: Parts = vec![(Vec::new(), Vec::new(), Vec::new(), false)];
+     // The lists taken: where its host lists are (entry, places), or none
+     // for a list with a wait.
+     let mut seen: Vec<(This, Option<(usize, Vec<usize>)>)> = Vec::new();
+@@ -939,8 +1007,8 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
+         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
+         let spare = spare_state();
+         let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
+-        let single = gate.is_empty() && earlier.iter().all(|part| part.waits.is_empty());
+-        let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
++        let single = gate.is_empty() && earlier.iter().all(|part| part.waits.is_empty() && !part.aside);
++        let mut pieces: Vec<(Vec<ValueWait>, Detached, bool)> = earlier
+             .into_iter()
+             .map(|part| {
+                 (
+@@ -950,6 +1018,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
+                         _uploads: Vec::new(),
+                         _state: None,
+                     },
++                    part.aside,
+                 )
+             })
+             .collect();
+@@ -960,14 +1029,17 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
+                 _uploads: uploads,
+                 _state: Some(state),
+             },
++            false,
+         ));
+         let mut places = Vec::new();
+-        for (waits, detached) in pieces {
+-            if !waits.is_empty() {
+-                parts.push((waits, Vec::new(), Vec::new()));
++        for (waits, detached, aside) in pieces {
++            // Aside parts are entries of their own (consecutive ones share one), and what
++            // follows them starts another.
++            if separate_part(!waits.is_empty(), parts.last().is_some_and(|p| p.3), aside) {
++                parts.push((waits, Vec::new(), Vec::new(), aside));
+             }
+             let entry = parts.len() - 1;
+-            let (_, taken, order) = &mut parts[entry];
++            let (_, taken, order, _) = &mut parts[entry];
+             let place = taken.len();
+             order.push(place);
+             taken.push(detached);
+@@ -976,7 +1048,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
+         seen.push((this, single.then(|| (parts.len() - 1, places))));
+     }
+     // (The first entry is empty if the first list begins with a wait.)
+-    parts.retain(|(_, taken, _)| !taken.is_empty());
++    parts.retain(|(_, taken, _, _)| !taken.is_empty());
+     parts
+ }
+ 
+diff --git a/crates/larp-gpu/src/queue.rs b/crates/larp-gpu/src/queue.rs
+index 9040f542b213b3a009096142f701d696236db771..0e1ac9bc880d302d4ec5d476dfe4179d43f7580f 100644
+--- a/crates/larp-gpu/src/queue.rs
++++ b/crates/larp-gpu/src/queue.rs
+@@ -362,9 +362,9 @@ fn submit_cut(this: This, lists: &[This]) {
+         }
+         {
+             let mut held = lock(&queue(this).held);
+-            for (waits, taken, order) in parts {
++            for (waits, taken, order, aside) in parts {
+                 held.extend(waits.into_iter().map(Held::Value));
+-                held.push(Held::Run(taken, order, [0; 2], RunHow::new(false)));
++                held.push(Held::Run(taken, order, [0; 2], RunHow::new(aside)));
+             }
+         }
+         let mut waiting = lock(&WAITING);
+@@ -619,7 +619,12 @@ fn drain_held_with(presenting: Option<usize>, mut on_pix: impl FnMut(&Queue, Pix
+                             // until they are settled.
+                             // SAFETY: a live queue, as above.
+                             let kind = unsafe { (*(q as *const Queue)).kind };
+-                            host.execute_late(lists, order, crate::queues::for_kind(kind), after);
++                            let to = crate::queues::for_kind(kind);
++                            if how.aside && to == crate::queues::GRAPHICS {
++                                host.execute_aside(lists, order, after);
++                            } else {
++                                host.execute_late(lists, order, to, after);
++                            }
+                         } else {
+                             let _ = after;
+                             let ran = {
+diff --git a/crates/larp-gpu/src/queue/ahead.rs b/crates/larp-gpu/src/queue/ahead.rs
+index 5fa8aec467d9accdb76e734a7d4cafa692a16718..87f1ba0fe92ff265d664226ebccdf01e5f8ff0f4 100644
+--- a/crates/larp-gpu/src/queue/ahead.rs
++++ b/crates/larp-gpu/src/queue/ahead.rs
+@@ -85,9 +85,9 @@ impl Ahead {
+                 held.push(Held::Run(taken, order, [0; 2], super::RunHow::new(false)));
+                 pushed = true;
+             }
+-            for (waits, taken, order) in self.tail {
++            for (waits, taken, order, aside) in self.tail {
+                 held.extend(waits.into_iter().map(Held::Value));
+-                held.push(Held::Run(taken, order, [0; 2], super::RunHow::new(false)));
++                held.push(Held::Run(taken, order, [0; 2], super::RunHow::new(aside)));
+                 pushed = true;
+             }
+         }
+diff --git a/crates/larp-gpu/src/rt.rs b/crates/larp-gpu/src/rt.rs
+index f4c54cc2f2de63df21412daf91999ae6e972b378..0a4984c2f7fe3999b11365823460299917787acd 100644
+--- a/crates/larp-gpu/src/rt.rs
++++ b/crates/larp-gpu/src/rt.rs
+@@ -120,6 +120,79 @@ mod slim;
+ pub(crate) fn log_switches(frames: f64) {
+     cache::log(frames);
+     slim::log();
++    let Some(on) = async_mode() else { return };
++    let [sent, waited, inline, same, full] = ASIDE.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
++    let f = |n: u64| n as f64 / frames.max(1.0);
++    tracing::info!(
++        "LARP_ASYNC_RT_BUILD={} per frame: build calls sent to the compute queue {:.2}, graphics submissions told to wait for them {:.2}, build calls recorded inline {:.2}; bottom levels built in full {:.2}, of them with the same descriptions and transforms as the last build at their address {:.2} (the bytes they read not compared: an upper bound on builds that could be skipped)",
++        u8::from(on),
++        f(sent),
++        f(waited),
++        f(inline),
++        f(full),
++        f(same),
++    );
++}
++
++/// `LARP_ASYNC_RT_BUILD`: `1` records the structure builds of a graphics queue list into a
++/// host list of their own that runs on the compute host queue (`crate::list::record_aside`);
++/// set at all (`0` too), its five-second line is logged ([`log_switches`]).
++fn async_mode() -> Option<bool> {
++    static MODE: OnceLock<Option<bool>> = OnceLock::new();
++    *MODE.get_or_init(|| {
++        let mode = std::env::var("LARP_ASYNC_RT_BUILD").ok().map(|v| v.trim() == "1");
++        if mode == Some(true) {
++            tracing::info!("host ray tracing: eligible graphics structure builds use the compute queue (LARP_ASYNC_RT_BUILD=1)");
++        }
++        mode
++    })
++}
++
++/// `LARP_ASYNC_RT_BUILD`'s counts since the line: build calls sent aside, graphics submissions
++/// that waited for them, calls left in place, bottom levels built in full with the
++/// descriptions of their last build, and all bottom levels built in full.
++static ASIDE: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
++const A_SENT: usize = 0;
++const A_WAITED: usize = 1;
++const A_INLINE: usize = 2;
++const A_SAME: usize = 3;
++const A_FULL: usize = 4;
++
++/// An aside part of builds was sent to the compute queue (`crate::host`).
++pub(crate) fn aside_sent() {
++    ASIDE[A_SENT].fetch_add(1, Ordering::Relaxed);
++}
++
++/// A graphics submission was told to wait for builds on the compute queue (`crate::host`).
++pub(crate) fn aside_waited() {
++    ASIDE[A_WAITED].fetch_add(1, Ordering::Relaxed);
++}
++
++/// The last full build's descriptions at each bottom level's address, hashed
++/// ([`same_inputs`]); only with `LARP_ASYNC_RT_BUILD` set.
++static LAST_BUILT: Mutex<Option<HashMap<u64, u64>>> = Mutex::new(None);
++
++/// A full build of the bottom level `job`: counted, and counted again when its geometry
++/// descriptions (addresses, counts, formats, flags) and transforms are those of the last full
++/// build at its address. Whether the bytes behind those addresses changed is not known here.
++fn same_inputs(job: &Job) {
++    use std::hash::{Hash, Hasher};
++    let mut h = std::collections::hash_map::DefaultHasher::new();
++    for d in &job.geometries {
++        // SAFETY: triangle descriptions (`geometry` makes only those).
++        let t = unsafe { d.Anonymous.Triangles };
++        (d.Flags.0, t.Transform3x4, t.IndexFormat.0, t.VertexFormat.0, t.IndexCount, t.VertexCount).hash(&mut h);
++        (t.IndexBuffer, t.VertexBuffer.StartAddress, t.VertexBuffer.StrideInBytes).hash(&mut h);
++    }
++    job.transforms.hash(&mut h);
++    (job.flags, job.count).hash(&mut h);
++    let key = h.finish();
++    let mut last = LAST_BUILT.lock().unwrap_or_else(|e| e.into_inner());
++    let last = last.get_or_insert_with(HashMap::new);
++    ASIDE[A_FULL].fetch_add(1, Ordering::Relaxed);
++    if last.insert(job.dest, key) == Some(key) {
++        ASIDE[A_SAME].fetch_add(1, Ordering::Relaxed);
++    }
+ }
+ 
+ /// Only a submitted list schedules retirement. A discarded list never signals
+@@ -3386,12 +3459,27 @@ fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
+         return;
+     }
+     let Some(ready) = made() else { return };
+-    let done = crate::list::with_recording(list as crate::object::This, |l, state| {
++    // `LARP_ASYNC_RT_BUILD=1`: on a host list of their own, run on the compute queue. The
++    // inputs' refreshes go with them, so what the builds read is in that submission's
++    // touches (a later graphics flight that writes it goes behind them).
++    let mut jobs = Some(jobs);
++    let mut on = |l: &HostList| {
+         for (copy, at, len) in &copies {
+             copy.refresh(l, *at, *len, Ask::sized(Who::RtRange, *len));
+         }
+-        let passes = record_jobs(ready, l, jobs, rehydrate);
+-        if passes {
++        record_jobs(ready, l, jobs.take().unwrap_or_default(), rehydrate)
++    };
++    if async_mode() == Some(true) {
++        if crate::host::late()
++            && crate::queues::for_kind(2) == crate::queues::COMPUTE
++            && crate::list::record_aside(list as crate::object::This, &mut on).is_some()
++        {
++            return;
++        }
++        ASIDE[A_INLINE].fetch_add(1, Ordering::Relaxed);
++    }
++    let done = crate::list::with_recording(list as crate::object::This, |l, state| {
++        if on(l) {
+             // Our passes set the compute root signature and pipeline.
+             state.host_compute_lost();
+         }
+@@ -4087,6 +4175,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
+                 k,
+                 at,
+             ));
++            if async_mode().is_some() && !job.top && !updating {
++                same_inputs(job);
++            }
+             let counter = match (rehydrate, job.top, updating) {
+                 (true, ..) => C_REHYDRATES,
+                 (_, true, _) => C_TOPS,

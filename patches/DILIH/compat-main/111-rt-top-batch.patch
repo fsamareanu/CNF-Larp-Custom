@@ -1,0 +1,160 @@
+diff --git a/crates/larp-gpu/src/rt.rs b/crates/larp-gpu/src/rt.rs
+index 3b45e1ad1a48fc55652cb587208f2ca32c7a1a80..9f870f9133a2d5773af6307c56c6ec395c0ff825 100644
+--- a/crates/larp-gpu/src/rt.rs
++++ b/crates/larp-gpu/src/rt.rs
+@@ -3327,6 +3327,32 @@ mod indexed_table_tests {
+     }
+ }
+ 
++/// A disjoint array can share the preceding instance barrier. The only other
++/// shared output is the counts UAV, updated atomically by these passes.
++fn instance_barrier_needed(batch: bool, arrays: &mut Vec<u64>, at: u64) -> bool {
++    if !batch {
++        return true;
++    }
++    let barrier = arrays.is_empty() || arrays.contains(&at);
++    if barrier {
++        arrays.clear();
++    }
++    arrays.push(at);
++    barrier
++}
++
++#[test]
++fn instance_batches_restart_before_reusing_an_array() {
++    let mut arrays = Vec::new();
++    assert!(instance_barrier_needed(false, &mut arrays, 4));
++    assert!(instance_barrier_needed(false, &mut arrays, 8));
++    assert!(instance_barrier_needed(true, &mut arrays, 4));
++    assert!(!instance_barrier_needed(true, &mut arrays, 8));
++    assert!(instance_barrier_needed(true, &mut arrays, 4));
++    assert!(!instance_barrier_needed(true, &mut arrays, 8));
++    assert!(instance_barrier_needed(true, &mut arrays, 8));
++}
++
+ /// [`record`] on the host list `l`; whether a pass of ours ran.
+ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool) -> bool {
+     let _zone = larp_tracy::zone!("ray tracing: host structure builds recorded");
+@@ -3453,6 +3479,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
+     // level's instance array. Entries stay in job-index order for the cursor below.
+     type InstanceTable = (ID3D12Resource, Arc<Holds>, Arc<Vec<Arc<Range>>>);
+     let mut tables: Vec<(usize, InstanceTable)> = Vec::new();
++    // LARP_RT_TOP_BATCH: the call's top levels share one upload of the bottom levels' table
++    // (the same [`Live`] while no bottom level changes) and one barrier before their passes
++    // (each writes its own array; another barrier only before an array written in the call).
++    let batch = crate::rtbuilds::top_batch();
++    let mut uploaded: Option<(Arc<Live>, u64, u64)> = None;
++    let mut barred = Vec::new();
+     for (k, job) in jobs.iter_mut().enumerate() {
+         // (an empty top level has its array too: a list recorded while it was empty binds it, and
+         // may run after a build with instances)
+@@ -3471,15 +3503,25 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
+         let live = live();
+         let (table, offsets, holds) = (&live.table, &live.offsets, live.holds.clone());
+         let ranges = live.ranges.clone();
+-        let bytes = (table.len() as u64 * 8).max(16);
+-        let Some((table_gpu, data)) = l.scratch(bytes) else { continue };
+-        // SAFETY: `bytes` of upload memory the list holds; the table fits.
+-        unsafe { std::ptr::copy_nonoverlapping(table.as_ptr().cast::<u8>(), data, table.len() * 8) };
+-        let bytes = (offsets.len() as u64 * 4).max(16);
+-        let Some((offsets_gpu, data)) = l.scratch(bytes) else { continue };
+-        // SAFETY: `bytes` of upload memory the list holds; the offsets fit.
+-        unsafe { std::ptr::copy_nonoverlapping(offsets.as_ptr().cast::<u8>(), data, offsets.len() * 4) };
+-        crate::rtbuilds::table_uploaded(table.len() as u64 * 8 + offsets.len() as u64 * 4);
++        let (table_gpu, offsets_gpu) = match uploaded.as_ref().filter(|u| batch && Arc::ptr_eq(&u.0, &live)) {
++            Some(u) => (u.1, u.2),
++            None => {
++                let bytes = (table.len() as u64 * 8).max(16);
++                let Some((table_gpu, data)) = l.scratch(bytes) else { continue };
++                // SAFETY: `bytes` of upload memory the list holds; the table fits.
++                unsafe { std::ptr::copy_nonoverlapping(table.as_ptr().cast::<u8>(), data, table.len() * 8) };
++                let bytes = (offsets.len() as u64 * 4).max(16);
++                let Some((offsets_gpu, data)) = l.scratch(bytes) else { continue };
++                // SAFETY: `bytes` of upload memory the list holds; the offsets fit.
++                unsafe { std::ptr::copy_nonoverlapping(offsets.as_ptr().cast::<u8>(), data, offsets.len() * 4) };
++                crate::rtbuilds::table_uploaded(table.len() as u64 * 8 + offsets.len() as u64 * 4);
++                if batch {
++                    uploaded = Some((live.clone(), table_gpu, offsets_gpu));
++                }
++                (table_gpu, offsets_gpu)
++            }
++        };
++        let bar = instance_barrier_needed(batch, &mut barred, array.at);
+         ready.copies.instances.bind(l);
+         l.hold(Box::new(array.clone()));
+         #[cfg(feature = "diagnostics")]
+@@ -3498,23 +3540,25 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
+                 ready.counts_gpu + u64::from(larp_shader::emit::sites::RT_COUNTS) * 4,
+             );
+             l.list.SetComputeRootUnorderedAccessView(6, array_gpu);
+-            // Wait for the title's compute writes to the instance input as well as
+-            // previous uses of the shared array and counts (funk-larp 13fdf3c31).
+-            if enhanced_barriers() {
+-                rt_global_barrier(
+-                    l,
+-                    [D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING],
+-                    [
+-                        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+-                        D3D12_BARRIER_ACCESS_SHADER_RESOURCE | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+-                    ],
+-                );
+-            } else {
+-                // Even with narrow barriers, the pool and counts alone would miss
+-                // writes to the title's instance input.
+-                l.list.ResourceBarrier(&[uav_barrier()]);
++            if bar {
++                // Wait for the title's compute writes to the instance input as well as
++                // previous uses of the shared array and counts (funk-larp 13fdf3c31).
++                if enhanced_barriers() {
++                    rt_global_barrier(
++                        l,
++                        [D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING],
++                        [
++                            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
++                            D3D12_BARRIER_ACCESS_SHADER_RESOURCE | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
++                        ],
++                    );
++                } else {
++                    // Even with narrow barriers, the pool and counts alone would miss
++                    // writes to the title's instance input.
++                    l.list.ResourceBarrier(&[uav_barrier()]);
++                }
++                crate::rtbuilds::instance_barrier();
+             }
+-            crate::rtbuilds::instance_barrier();
+             l.list.Dispatch(job.count.div_ceil(64), 1, 1);
+         }
+         l.keep(&ready.counts);
+diff --git a/crates/larp-gpu/src/rtbuilds.rs b/crates/larp-gpu/src/rtbuilds.rs
+index 9b96ddd03e8ec323540d1caf6244bb2bb8572056..b85e5eed9e1ba3f2fd9bdc6ce7c8e1d6969b8e02 100644
+--- a/crates/larp-gpu/src/rtbuilds.rs
++++ b/crates/larp-gpu/src/rtbuilds.rs
+@@ -8,6 +8,8 @@
+ //!   flags, is made an update (`PERFORM_UPDATE`) in place: the positions are read again, the
+ //!   tree is kept. At most [`REFITS_IN_A_ROW`] in a row before a full build again, so a tree
+ //!   refitted while its triangles move far does not stay loose.
++//! - `LARP_RT_TOP_BATCH=1`: the top levels of one build call share one upload of the bottom
++//!   levels' table their instance passes read, and one barrier before those passes.
+ 
+ use std::collections::{HashMap, HashSet};
+ use std::hash::{Hash, Hasher};
+@@ -109,6 +111,19 @@ pub(crate) fn instance_barrier() {
+     X[X_INSTANCE_BARRIERS].fetch_add(1, Ordering::Relaxed);
+ }
+ 
++/// `LARP_RT_TOP_BATCH` (off by default). Said once.
++pub(crate) fn top_batch() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = std::env::var("LARP_RT_TOP_BATCH").is_ok_and(|v| v.trim() == "1");
++        tracing::info!(
++            on,
++            "host ray tracing: LARP_RT_TOP_BATCH (a call's top levels: one table upload, one barrier)"
++        );
++        on
++    })
++}
++
+ /// A build of `kind` recorded: `prims` triangles or instances, `bytes` of result, the title's
+ /// `flags`, its destination `dest`.
+ pub(crate) fn counted(kind: Kind, prims: u64, bytes: u64, flags: u32, dest: u64) {

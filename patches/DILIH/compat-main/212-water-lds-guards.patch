@@ -1,0 +1,67 @@
+diff --git a/crates/larp-shader/src/emit/by_hash.rs b/crates/larp-shader/src/emit/by_hash.rs
+index 39b0c99ec2778a133b58ba1624704a37b0bf53c1..642800d658b78a452456b5619e93ef389540da68 100644
+--- a/crates/larp-shader/src/emit/by_hash.rs
++++ b/crates/larp-shader/src/emit/by_hash.rs
+@@ -391,8 +391,28 @@ const WHOLE: &[(u64, Rule)] = include!("by_hash/whole.rs");
+ // that the other programs' translations stay as they are.
+ const IDLE_LDS_READS: &[u64] = include!("by_hash/idle_lds_reads.rs");
+ 
++/// Keep both GPU fault fixes unless explicitly disabled for diagnosis.
++/// DILIH groups the water cull and plane-shot reads under one switch.
++const WATER_LDS_GUARDS: &[u64] = &[
++    0xcbf9b65f2249ba96, // CS_CullWaterPatchesUsingCalmingInfo
++    0xbad01f53f53248e5, // plane shot
++];
++
++fn water_lds_enabled(value: Option<&str>) -> bool {
++    value.map(str::trim) != Some("0")
++}
++
++fn water_lds_guards() -> bool {
++    #[cfg(test)]
++    if let Some(on) = TEST_WATER_LDS.get() {
++        return on;
++    }
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| water_lds_enabled(std::env::var("LARP_WATER_LDS_GUARD").ok().as_deref()))
++}
++
+ pub(super) fn idle_lds_reads_of(h: u64) -> bool {
+-    IDLE_LDS_READS.contains(&h)
++    IDLE_LDS_READS.contains(&h) && (!WATER_LDS_GUARDS.contains(&h) || water_lds_guards())
+ }
+ 
+ /// Programs that are one console wave per group and keep wave-uniform data in VGPRs: the
+@@ -633,6 +653,7 @@ thread_local! {
+     /// For tests on this thread: [`tiled_pairs`] whatever the environment says.
+     static TEST_TILED_PAIRS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+     static TEST_OPEN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
++    static TEST_WATER_LDS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+ }
+ 
+ /// `LARP_HAIR_SHADOWS` (read once): `stripped` (default), `guarded` or `pairs`.
+@@ -1955,6 +1976,24 @@ mod tests {
+         assert_eq!(w64_flip, w64_base);
+     }
+ 
++    #[test]
++    fn water_lds_opt_out_only_changes_the_two_faulting_programs() {
++        assert!(!water_lds_enabled(Some(" 0 ")));
++        for value in [None, Some("1"), Some(""), Some("off")] {
++            assert!(water_lds_enabled(value));
++        }
++        assert!(WATER_LDS_GUARDS.iter().all(|h| IDLE_LDS_READS.contains(h)));
++        for &h in IDLE_LDS_READS {
++            let digest = |on| crate::scope::with_cell(&TEST_WATER_LDS, Some(on), || {
++                let mut tags = Vec::new();
++                let key = rules_digest(h, None, Rules::default(), true, Some(&mut tags));
++                assert_eq!(tags.contains(&5), on || !WATER_LDS_GUARDS.contains(&h));
++                key
++            });
++            assert_eq!(digest(true) != digest(false), WATER_LDS_GUARDS.contains(&h));
++        }
++    }
++
+     #[test]
+     fn digest_injective_over_tables() {
+         let mut all_hashes: Vec<u64> = WHOLE

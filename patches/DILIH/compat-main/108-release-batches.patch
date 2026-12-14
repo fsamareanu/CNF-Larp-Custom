@@ -1,0 +1,338 @@
+diff --git a/crates/larp-gpu/src/copyback/buffers.rs b/crates/larp-gpu/src/copyback/buffers.rs
+index 3cbc07df7703e3c85e351fd54cb85e7f9b122675..6f416b3263af883ab042635d685ea3a5d4088756 100644
+--- a/crates/larp-gpu/src/copyback/buffers.rs
++++ b/crates/larp-gpu/src/copyback/buffers.rs
+@@ -177,7 +177,7 @@ impl Block {
+ fn release(block: Block) {
+     add(RELEASED, 1);
+     add(RELEASED_BYTES, block.size);
+-    crate::host::retire(block.buffer);
++    crate::host::retire_one(block.size as usize, block.buffer);
+ }
+ 
+ /// A texture's buffer.
+diff --git a/crates/larp-gpu/src/descriptor/host.rs b/crates/larp-gpu/src/descriptor/host.rs
+index 0f895f5d440ecc3ecb815d673a0ce53b336820c8..78e119b81455e184008972aea1b757a48b000852 100644
+--- a/crates/larp-gpu/src/descriptor/host.rs
++++ b/crates/larp-gpu/src/descriptor/host.rs
+@@ -1743,9 +1743,7 @@ impl HostHeap {
+             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
+             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+         });
+-        for old in old {
+-            crate::host::retire(old);
+-        }
++        crate::host::retire_all(0, old);
+     }
+ 
+     /// Why slot `index` reads nothing although made from a placed texture
+@@ -1838,7 +1836,7 @@ impl HostHeap {
+             // A running submission may still read the old resource through
+             // this slot.
+             if let Some(old) = old {
+-                crate::host::retire(old);
++                crate::host::retire_one(0, old);
+             }
+         }
+     }
+@@ -1861,7 +1859,7 @@ impl HostHeap {
+             drop(kept);
+             // As in `keep`.
+             if let Some(old) = old {
+-                crate::host::retire(old);
++                crate::host::retire_one(0, old);
+             }
+         }
+     }
+diff --git a/crates/larp-gpu/src/descriptor/stage.rs b/crates/larp-gpu/src/descriptor/stage.rs
+index b9df1a41dd0cf33d99d2b2d98dc9a6f60adf3331..a5b6d179e64be6a353b330208e4c3fae8f6698da 100644
+--- a/crates/larp-gpu/src/descriptor/stage.rs
++++ b/crates/larp-gpu/src/descriptor/stage.rs
+@@ -480,8 +480,12 @@ impl Drop for Ended {
+         }
+         drop(framed);
+         // A running submission may still read them.
+-        for resource in resources {
+-            crate::host::retire_release(0, resource);
++        if crate::perf_flags::submit_trims() {
++            crate::host::retire_all(0, resources);
++        } else {
++            for resource in resources {
++                crate::host::retire_release(0, resource);
++            }
+         }
+     }
+ }
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 529c6468d1a168942ebdbbc4dd12f8bf7ef1360a..d13e3fa09bdac366f16a9625e36ca88df050ba6e 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -34,6 +34,7 @@ pub(crate) mod sendprep;
+ pub(crate) mod uploadpool;
+ mod trims;
+ use trims::reaper_budget;
++pub(crate) use trims::{retire_all, retire_one};
+ 
+ /// Intel's PCI vendor id, as a DXGI adapter's `VendorId`.
+ pub(crate) const INTEL: u32 = 0x8086;
+@@ -10624,11 +10625,25 @@ impl Host {
+             // whose queue runs behind the copies: the copies they go into,
+             // and the upload buffers of their own (an arena's piece is kept
+             // by its arena until then).
+-            for send in up {
+-                if send.own_buffer() {
+-                    retire(send.upload);
++            if crate::perf_flags::submit_trims() {
++                let mut uploads = Vec::new();
++                let mut shadows = Vec::with_capacity(up.len());
++                for send in up {
++                    if send.own_buffer() {
++                        uploads.push(send.upload);
++                    }
++                    shadows.push(send.copy);
++                }
++                // A run's length need not describe either backing allocation.
++                retire_all(0, uploads);
++                retire_all(0, shadows);
++            } else {
++                for send in up {
++                    if send.own_buffer() {
++                        retire(send.upload);
++                    }
++                    retire(send.copy);
+                 }
+-                retire(send.copy);
+             }
+         }
+         if owned.is_empty() {
+@@ -10663,14 +10678,22 @@ impl Host {
+         }
+         self.card_sent(crate::queues::GRAPHICS);
+         let mut held: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::new();
++        let mut uploads = Vec::new();
++        let mut bytes = 0usize;
+         for send in owned {
+             // Until this submission has finished (it is counted started);
+             // an arena's piece is kept by its arena until then.
+             if send.own_buffer() {
+-                retire(send.upload);
++                if crate::perf_flags::submit_trims() {
++                    bytes = bytes.saturating_add(send.len as usize);
++                    uploads.push(send.upload);
++                } else {
++                    retire(send.upload);
++                }
+             }
+             held.push(send.copy);
+         }
++        retire_all(bytes, uploads);
+         keep_small(number, (lease, list), held);
+     }
+ 
+@@ -11018,7 +11041,10 @@ impl Host {
+         // queue runs behind the copies: the upload memory, and the buffer
+         // written (a piece's own buffer is let go when its piece's release
+         // has settled, which can be before the copy has run).
+-        if crate::perf_flags::opt_copy_batch() {
++        if crate::perf_flags::opt_copy_batch() && crate::perf_flags::submit_trims() {
++            // The copy lengths do not bound the pooled upload or destination.
++            retire_all(0, copies);
++        } else if crate::perf_flags::opt_copy_batch() {
+             retire(copies);
+         } else {
+             for c in copies {
+@@ -11468,9 +11494,15 @@ impl Host {
+         keep_small(number, (lease, list), Vec::new());
+         self.card_sent(crate::queues::GRAPHICS);
+         // Until this submission has finished (it is counted started).
+-        for u in uploads {
+-            retire(u.buffer);
+-            retire(u.host);
++        if crate::perf_flags::submit_trims() {
++            let (buffers, textures): (Vec<_>, Vec<_>) = uploads.into_iter().map(|u| (u.buffer, u.host)).unzip();
++            retire_unique_upload_buffers(buffers);
++            retire_all(0, textures);
++        } else {
++            for u in uploads {
++                retire(u.buffer);
++                retire(u.host);
++            }
+         }
+     }
+ 
+@@ -21788,7 +21820,11 @@ impl Host {
+             crate::passrec::rows_sent(rows, flown);
+             if let Some(panel) = overlay {
+                 // Until the list that copies from it has run.
+-                retire(panel);
++                if crate::perf_flags::submit_trims() {
++                    retire_all(0, panel);
++                } else {
++                    retire(panel);
++                }
+             }
+             if let Some((buffer, footprint)) = capture {
+                 crate::capture::save_read_back(frame, &buffer, &footprint);
+diff --git a/crates/larp-gpu/src/host/trims.rs b/crates/larp-gpu/src/host/trims.rs
+index 486a10f73e9c7045b06a8db1e8c04295a60c1f4b..db885fa545d23b2f27d1b7d996da97d3be758aa1 100644
+--- a/crates/larp-gpu/src/host/trims.rs
++++ b/crates/larp-gpu/src/host/trims.rs
+@@ -1,7 +1,7 @@
+ //! `LARP_SUBMIT_TRIMS=1` (off by default; uwutaube, PR #272 "Wave 16"): what sends and sweeps
+ //! let go of goes to the reaper thread in batches, and the reaper has more room.
+ 
+-use super::REAPER_BYTE_BUDGET;
++use super::{REAPER_BYTE_BUDGET, retire, retire_release, retire_release_many};
+ 
+ /// [`REAPER_BYTE_BUDGET`] with `LARP_SUBMIT_TRIMS=1`.
+ const REAPER_BYTE_BUDGET_TRIMS: usize = 256 * 1024 * 1024;
+@@ -11,3 +11,28 @@ const REAPER_BYTE_BUDGET_TRIMS: usize = 256 * 1024 * 1024;
+ pub(super) fn reaper_budget() -> usize {
+     if crate::perf_flags::submit_trims() { REAPER_BYTE_BUDGET_TRIMS } else { REAPER_BYTE_BUDGET }
+ }
++
++/// Retire release-only objects after current submissions. Each element
++/// consumes an admission charge, even when all share a completion stamp.
++pub(crate) fn retire_all<T: Send + 'static>(bytes: usize, objects: Vec<T>) {
++    if objects.is_empty() {
++        return;
++    }
++    if crate::perf_flags::submit_trims() {
++        retire_release_many(objects.len(), bytes, objects);
++    } else {
++        for object in objects {
++            retire(object);
++        }
++    }
++}
++
++/// Only for a release without completion work. Sparse unmapping, slot
++/// updates and other ordered callbacks stay on [`retire`].
++pub(crate) fn retire_one<T: Send + 'static>(bytes: usize, object: T) {
++    if crate::perf_flags::submit_trims() {
++        retire_release(bytes, object);
++    } else {
++        retire(object);
++    }
++}
+diff --git a/crates/larp-gpu/src/resource.rs b/crates/larp-gpu/src/resource.rs
+index 83b20e68cbe779c914b91aef72e5afc2a103ad43..c4fdc8ba25fed9691b3325a61455b01d2725ac54 100644
+--- a/crates/larp-gpu/src/resource.rs
++++ b/crates/larp-gpu/src/resource.rs
+@@ -3018,9 +3018,11 @@ impl Drop for Resource {
+         // A running submission may still read the host copy (and a depth
+         // texture's colour twin).
+         if let Some((host, twin)) = made {
+-            crate::host::retire(host);
++            // Charge the twin separately. Its backing may also include
++            // a stencil transfer buffer and a second colour plane.
++            crate::host::retire_one(host.bytes as usize, host);
+             if let Some(twin) = twin {
+-                crate::host::retire(twin);
++                crate::host::retire_one(0, twin);
+             }
+         }
+         if let Backing::Address(at) = self.backing {
+diff --git a/crates/larp-gpu/src/rt.rs b/crates/larp-gpu/src/rt.rs
+index c47f3c6177cb45267c604a629dd5dac955a9ab66..190cec5333ffd906f4116dd420e7ca3817aa1e4e 100644
+--- a/crates/larp-gpu/src/rt.rs
++++ b/crates/larp-gpu/src/rt.rs
+@@ -1288,7 +1288,7 @@ fn end_at(at: u64) {
+ fn ended(at: u64, gone: Option<Structure>) {
+     // The heap slots that show it keep it until the title writes them again.
+     if let Some(old) = heap_slots().as_mut().and_then(|s| s.built.remove(&at)) {
+-        crate::host::retire(old);
++        old.retire();
+     }
+     #[cfg(feature = "diagnostics")]
+     {
+@@ -1509,7 +1509,7 @@ impl Drop for Lease {
+         };
+         if let Some(b) = emptied {
+             C[C_SLABS_RELEASED].fetch_add(1, Ordering::Relaxed);
+-            crate::host::retire(b.resource);
++            crate::host::retire_one(b.len as usize, b.resource);
+         }
+     }
+ }
+@@ -1705,7 +1705,11 @@ pub(crate) fn freed(at: u64) -> bool {
+         arrays_end(at, block.len);
+         C[C_BLOCKS_RELEASED].fetch_add(1, Ordering::Relaxed);
+         // (a reserved block's memory goes once no span of it is left either)
+-        crate::host::retire((block.resource, block.sparse));
++        if block.sparse.is_some() {
++            crate::host::retire((block.resource, block.sparse));
++        } else {
++            crate::host::retire_one(block.width as usize, block.resource);
++        }
+         return false;
+     }
+     if !title {
+@@ -1840,6 +1844,18 @@ struct Shown {
+     holds: Option<Arc<Holds>>,
+ }
+ 
++impl Shown {
++    /// A span's drop updates sparse mappings and a lease returns a slab
++    /// range. Keep those releases on the submission completion path.
++    fn retire(self) {
++        if self.span.is_some() || self.holds.as_ref().is_some_and(|h| !h.spans.is_empty() || !h.leases.is_empty()) {
++            crate::host::retire(self);
++        } else {
++            crate::host::retire_one(0, self);
++        }
++    }
++}
++
+ /// The slots, by the title slot's handle: the title address of the top level its view names,
+ /// and what it shows (`None`: a null view, made before [`Ready`]).
+ #[derive(Default)]
+@@ -1903,7 +1919,7 @@ pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) ->
+     let resource = shown.resource.clone();
+     // What it showed before goes once the submissions running now have finished.
+     if let Some((_, Some(old))) = s.by_handle.insert(handle, (title, Some(shown))) {
+-        crate::host::retire(old);
++        old.retire();
+     }
+     Some(resource)
+ }
+@@ -1933,7 +1949,11 @@ fn shown_built(
+             );
+             for now in shown.filter(|n| n.gpu == gpu) {
+                 if let Some(old) = std::mem::replace(&mut now.holds, holds.clone()) {
+-                    crate::host::retire(old);
++                    if old.spans.is_empty() && old.leases.is_empty() {
++                        crate::host::retire_one(0, old);
++                    } else {
++                        crate::host::retire(old);
++                    }
+                 }
+                 if let Some(old) = std::mem::replace(&mut now.span, span.clone()) {
+                     crate::host::retire(old);
+@@ -1964,7 +1984,7 @@ impl Drop for Remake {
+             let s = s.get_or_insert_with(Slots::default);
+             let gpu = shown.gpu;
+             if let Some(old) = s.built.insert(self.dest, shown) {
+-                crate::host::retire(old);
++                old.retire();
+             }
+             s.by_handle
+                 .iter()
+@@ -1981,7 +2001,7 @@ impl Drop for Remake {
+             if let Some(s) = s.as_mut() {
+                 for h in &stale {
+                     if let Some((_, Some(old))) = s.by_handle.remove(h) {
+-                        crate::host::retire(old);
++                        old.retire();
+                     }
+                 }
+             }
+@@ -2019,7 +2039,7 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
+         let s = s.get_or_insert_with(Slots::default);
+         for h in &stale {
+             if let Some((_, Some(old))) = s.by_handle.remove(h) {
+-                crate::host::retire(old);
++                old.retire();
+             }
+         }
+         s.by_handle.iter().filter(|(_, (_, now))| now.is_none()).map(|(&h, _)| h).collect()

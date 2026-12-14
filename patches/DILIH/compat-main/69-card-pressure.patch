@@ -1,0 +1,171 @@
+diff --git a/crates/larp-gpu/src/cardmem.rs b/crates/larp-gpu/src/cardmem.rs
+index 1097602f393292b019dc32a46dae8800f6fd2d10..8eeb32314a759703d252af92c62d6a63e18e8c06 100644
+--- a/crates/larp-gpu/src/cardmem.rs
++++ b/crates/larp-gpu/src/cardmem.rs
+@@ -473,11 +473,109 @@ fn look() -> (Option<Figures>, u64) {
+         add(LOOKS_OVER, 1);
+     }
+     let (figures, heaps) = (l.figures, l.heaps);
++    note_over(figures);
++    note_pressure(figures);
+     drop(l);
+     crate::texheap::keep_empty(spare_bytes(figures, crate::texheap::empty_bytes()));
+     (figures, heaps)
+ }
+ 
++// ------------------------------------------------------------ time over the budget
++
++/// Milliseconds since the first call (the clock of the spike rules and the
++/// time over the budget).
++fn now_ms() -> u64 {
++    static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
++    T0.get_or_init(Instant::now).elapsed().as_millis() as u64
++}
++
++/// The last look's time (ms) and whether its use was over the budget, and the
++/// milliseconds over the budget since the start: between two looks the time
++/// counts as the earlier look found it. In every run (a few atomics a frame),
++/// for the bench's measure of the small-card switches.
++static OVER_LAST: AtomicU64 = AtomicU64::new(u64::MAX);
++static OVER_MS: AtomicU64 = AtomicU64::new(0);
++
++fn note_over(figures: Option<Figures>) {
++    let now = now_ms();
++    let was = OVER_LAST.swap(match figures {
++        Some(f) if f.used > f.budget => now << 1 | 1,
++        _ => now << 1,
++    }, Relaxed);
++    if was != u64::MAX && was & 1 == 1 {
++        // At most a second between looks counts (a load with no frames).
++        OVER_MS.fetch_add(now.saturating_sub(was >> 1).min(1_000), Relaxed);
++    }
++}
++
++/// Milliseconds the card's use was over its budget since the start.
++pub(crate) fn over_ms() -> u64 {
++    OVER_MS.load(Relaxed)
++}
++
++/// The share of the budget, percent, at which the card counts as near it
++/// ([`near_budget`]).
++pub(crate) const NEAR_PCT: u64 = 90;
++
++/// Whether the card's use is near or over its budget: at [`NEAR_PCT`] of it,
++/// or past the target (lower than that on a budget under 4 GB). The memory
++/// watch's trim holds the budget at the use (`press`), so a held budget is
++/// near too.
++pub(crate) fn near_budget(f: &Figures) -> bool {
++    f.used >= f.budget / 100 * NEAR_PCT || f.used > f.target()
++}
++
++/// [`near_budget`] at the last look, and the use and budget then (bytes; 0
++/// before figures): read by the layer's heaps of placed buffers
++/// (`crate::heaps`, `LARP_HEAPS_GIVE_BACK`) with no lock and no call.
++static NEAR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++static NEAR_USED: AtomicU64 = AtomicU64::new(0);
++static NEAR_BUDGET: AtomicU64 = AtomicU64::new(0);
++
++fn note_pressure(figures: Option<Figures>) {
++    NEAR.store(figures.as_ref().is_some_and(near_budget), Relaxed);
++    if let Some(f) = figures {
++        NEAR_USED.store(f.used, Relaxed);
++        NEAR_BUDGET.store(f.budget, Relaxed);
++    }
++}
++
++/// Whether the card was near or over its budget at the last look
++/// ([`near_budget`]); false with no figures. One atomic load.
++pub(crate) fn pressed() -> bool {
++    NEAR.load(Relaxed)
++}
++
++/// The use and the budget at the last look, bytes (0 before figures).
++pub(crate) fn pressure_figures() -> (u64, u64) {
++    (NEAR_USED.load(Relaxed), NEAR_BUDGET.load(Relaxed))
++}
++
++/// Whether `bytes` more would take the use past the target, by the last
++/// look's figures ([`pressure_figures`]): two atomic loads, no lock and no
++/// call into the system, for a take on any thread (`crate::heaps`,
++/// `LARP_HEAPS_BUDGET=1`). False before figures.
++pub(crate) fn past_target_with(bytes: u64) -> bool {
++    let (used, budget) = pressure_figures();
++    past_target(used, budget, bytes)
++}
++
++fn past_target(used: u64, budget: u64, bytes: u64) -> bool {
++    budget > 0 && used.saturating_add(bytes) > Figures { budget, system: budget, used, bound: Bound::System }.target()
++}
++
++#[cfg(test)]
++#[test]
++fn past_the_target_with_a_heap() {
++    const MB: u64 = 1 << 20;
++    // 8 GB: a budget of 7,250 MB, its target 6,797 MB.
++    assert!(!past_target(6_000 * MB, 7_250 * MB, 128 * MB));
++    assert!(past_target(6_700 * MB, 7_250 * MB, 128 * MB));
++    assert!(past_target(7_735 * MB, 7_250 * MB, 0), "the parlour's 3070, over the budget");
++    assert!(!past_target(9_000 * MB, 0, 128 * MB), "no figures yet");
++    assert!(past_target(1, 7_250 * MB, u64::MAX), "a request cannot wrap around");
++}
++
+ /// The most bytes of empty heaps the streamed textures' pools keep
+ /// together, however much room the card has.
+ pub(crate) const SPARE_MOST: u64 = 1 << 30;
+@@ -757,6 +855,41 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
+     f.used + grown + bytes <= f.target()
+ }
+ 
++/// Room asked of the cache ([`Class::Cache`]: the kept mip textures) by a
++/// card heap made past the target (`crate::heaps`, `LARP_HEAPS_BUDGET=1`),
++/// bytes; taken by the next frame's trim (`crate::mips` `Store::trim`).
++static ROOM_ASKED: AtomicU64 = AtomicU64::new(0);
++
++/// A take short of room past the target asks the cache for `bytes`, with no
++/// lock and no wait: the kept textures make that much more room at the next
++/// frame's trim. Asks add up to [`MOST_ROOM_ASKED`] between two trims.
++pub(crate) fn ask_room(bytes: u64) {
++    let _ = ROOM_ASKED.fetch_update(Relaxed, Relaxed, |r| Some(r.saturating_add(bytes).min(MOST_ROOM_ASKED)));
++}
++
++/// The most room asked between two trims: a burst of takes asks once a
++/// heap, and the kept textures are a cache of a few hundred MB on a small card.
++const MOST_ROOM_ASKED: u64 = 512 << 20;
++
++/// The room asked since the last trim ([`ask_room`]), taken.
++pub(crate) fn take_room_asked() -> u64 {
++    ROOM_ASKED.swap(0, Relaxed)
++}
++
++#[cfg(test)]
++#[test]
++fn room_asked_adds_up_to_a_bound_and_is_taken_once() {
++    let _ = take_room_asked();
++    ask_room(128 << 20);
++    ask_room(128 << 20);
++    assert_eq!(take_room_asked(), 256 << 20);
++    assert_eq!(take_room_asked(), 0);
++    for _ in 0..10 {
++        ask_room(128 << 20);
++    }
++    assert_eq!(take_room_asked(), MOST_ROOM_ASKED);
++}
++
+ /// Whether a copy of title memory of `bytes` may be made in the card's
+ /// memory instead of the PC's (`crate::shadow`): with it the use stays
+ /// under four fifths of the budget. Copies are made as the world loads,
+diff --git a/crates/larp-gpu/src/mips.rs b/crates/larp-gpu/src/mips.rs
+index 58008e0ed17b870a60e76f0a4fedba15c524af65..48fe13f5bf03d96f4e407e43b2284f6d2362024f 100644
+--- a/crates/larp-gpu/src/mips.rs
++++ b/crates/larp-gpu/src/mips.rs
+@@ -1890,7 +1890,9 @@ impl Store {
+         self.trim_to_limit(frame);
+         let Some(f) = figures else { return };
+         let going: u64 = self.going.iter().map(|g| g.2).sum();
+-        let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
++        // A placed heap can ask for additional room at the next trim.
++        let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target())
++            .saturating_add(crate::cardmem::take_room_asked());
+         if asked == 0 {
+             return;
+         }

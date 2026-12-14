@@ -1,0 +1,251 @@
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+index 7a978c0b09b37139135a4f4510e0d7b3b7f8e2d4..ea24bf79474dff7714b6f7388f8666f2fc00ae18 100644
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -52,7 +52,10 @@ mod made;
+ mod playcap;
+ mod warm;
+ 
+-pub(super) use chunked::{graved, held_for_draws, release_idle, release_oldest, usage, window};
++pub(super) use chunked::{
++    Ahead, ahead, chunks_take_over, drop_ahead, graved, held_for_draws, holding, listed_queued, release_idle,
++    release_oldest, title_waited, title_wants, usage, window,
++};
+ 
+ /// Whether a draw of an earlier run used the pipeline with `key` (the used
+ /// list, under `Warm::Used`).
+@@ -71,6 +74,9 @@ pub(crate) struct Pending {
+     deferred: AtomicBool,
+     /// Selected for a live object under the startup policy.
+     used: AtomicBool,
++    /// Named by the list of earlier runs ([`listed`]): its blob is on disk
++    /// after a whole precompile (`chunked::ahead` makes ahead only such ones).
++    listed: AtomicBool,
+     /// The worker making it now, as its index plus one; 0 while no worker
+     /// is ([`Queue::pop`] sets it, the worker clears it when done): whose
+     /// priority a thread that waits for it raises ([`boost_maker`]).
+@@ -150,6 +156,7 @@ impl Pending {
+             queue_state: AtomicU8::new(NOT_QUEUED),
+             deferred: AtomicBool::new(false),
+             used: AtomicBool::new(false),
++            listed: AtomicBool::new(false),
+             maker: AtomicU32::new(0),
+             made: made::Made::new(),
+             chunk: chunked::Use::default(),
+@@ -175,6 +182,7 @@ impl Pending {
+             queue_state: AtomicU8::new(NOT_QUEUED),
+             deferred: AtomicBool::new(false),
+             used: AtomicBool::new(false),
++            listed: AtomicBool::new(false),
+             maker: AtomicU32::new(0),
+             made: made::Made::new(),
+             chunk: chunked::Use::default(),
+@@ -2158,8 +2166,9 @@ fn queue(p: &Arc<Pending>) -> bool {
+     // One made and released already has its blob: its first draw makes it,
+     // unless the title created it during its world's load: a blob on disk
+     // is not a live pipeline, so that one is made and kept now.
+-    let selected = warm::selected(p);
++    let (selected, by_place) = warm::selection(p);
+     if selected
++        && !by_place
+         && !queue_skips_warmed(p.warmed.load(Ordering::Relaxed), p.world.load(Ordering::Relaxed))
+         && super::skipped_shader(&p.shaders).is_none()
+         && !p.shaders.is_empty()
+@@ -2397,6 +2406,7 @@ fn listed() {
+         // does not read and key them again; only when both read whole.
+         let read = super::blobs::dir().map(|dir| super::created::read_listed(dir, |pending| {
+             let p = shared(pending);
++            p.listed.store(true, Ordering::Relaxed);
+             let selected = queue(&p);
+             queued += u64::from(selected);
+             on_demand += u64::from(!selected);
+diff --git a/crates/larp-gpu/src/pipeline/make/chunked.rs b/crates/larp-gpu/src/pipeline/make/chunked.rs
+index 6551d78b331180bfbc5abf0fc83d68b038cd8e3c..caf63ccf6e81f27d0986ea13b8c5b9973add1db3 100644
+--- a/crates/larp-gpu/src/pipeline/make/chunked.rs
++++ b/crates/larp-gpu/src/pipeline/make/chunked.rs
+@@ -8,9 +8,143 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+ use std::sync::{Arc, Mutex, OnceLock};
+ use std::time::Instant;
+ 
+-use super::{AVAILABLE, FAR, KEPT_FOR_DRAWS, MAKING, NEAR, NOT_QUEUED, Pending, QUEUE, entry_name};
++use super::{
++    AVAILABLE, FAR, HOLD, KEPT_FOR_DRAWS, LISTED_QUEUED, MAKING, NEAR, NOT_QUEUED, Pending, QUEUE, QUEUED, REQUESTED,
++    WAITING, entry_name, say_drained, workers,
++};
+ use crate::pipeline::host::HostPipeline;
+ 
++/// The pipeline chunks start (`chunks::install`): the workers run.
++pub(crate) fn chunks_take_over() -> bool {
++    workers()
++}
++
++/// Whether the list of earlier runs is queued (`make::listed`): the title's
++/// pipelines all stand in `SHARED`.
++pub(crate) fn listed_queued() -> bool {
++    LISTED_QUEUED.load(Ordering::Relaxed)
++}
++
++/// Whether the title is still held at its menu (`make::holding_input`).
++pub(crate) fn holding() -> bool {
++    HOLD.load(Ordering::Relaxed)
++}
++
++/// The pipeline with `key`, if the title or the list made one.
++fn lookup(key: &str) -> Option<Arc<Pending>> {
++    super::SHARED
++        .lock()
++        .unwrap_or_else(|e| e.into_inner())
++        .as_ref()?
++        .get(key)
++        .cloned()
++}
++
++fn eligible(warmed: bool, listed: bool, verified: impl FnOnce() -> bool) -> bool {
++    warmed || (listed && verified())
++}
++
++/// What [`ahead`] did with a key.
++#[derive(Clone, Copy, PartialEq, Debug)]
++pub(crate) enum Ahead {
++    /// Queued (or being made) ahead: kept once made.
++    Queued,
++    /// Made already, or not to be made (no shaders, skipped).
++    Made,
++    /// No pipeline of the title's with this key.
++    Unknown,
++    /// Its blob is not known to be on disk: a compile from scratch, which
++    /// holds the driver for seconds (left to its first draw).
++    NoBlob,
++}
++
++/// Hands the pipeline with `key` to the workers ahead of its first draw
++/// (`chunks`), kept once made (marked used: not made for its blob alone and
++/// released, `Pending::make`); `near` for the near ring. Not counted in
++/// `WAITING`: the title's wait for all its pipelines (`wait_until_all_made`)
++/// and the watchdog's feeding do not wait for these. Only one whose blob is
++/// on disk: listed (a whole precompile made every listed one's,
++/// `precompile::covers_all`, a used-only one the used ones'), or made in this run.
++pub(crate) fn ahead(key: &str, near: bool) -> Ahead {
++    let Some(p) = lookup(key) else { return Ahead::Unknown };
++    if p.made.is_set()
++        || p.shaders.is_empty()
++        || crate::pipeline::skipped_shader(&p.shaders).is_some()
++    {
++        return Ahead::Made;
++    }
++    let listed = p.listed.load(Ordering::Relaxed)
++        && (crate::pipeline::precompile::covers_all() || super::used_before(key));
++    // An old complete stamp cannot vouch for a pruned blob or a changed
++    // driver. The list is only a candidate filter. Do the file check on
++    // the planner, before acquiring the queue lock.
++    let warmed = p.warmed.load(Ordering::Relaxed);
++    if !eligible(warmed, listed, || {
++        crate::pipeline::manifest::mode() == crate::pipeline::manifest::Mode::Off || p.precompiled()
++    }) {
++        return Ahead::NoBlob;
++    }
++    p.used.store(true, Ordering::Relaxed);
++    if !workers() {
++        return Ahead::Made;
++    }
++    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
++    let priority = if near { NEAR } else { FAR };
++    let prev = p.queue_state.load(Ordering::Relaxed);
++    // Asked for and being made: the title's, not ahead (never dropped, it would hold the budget).
++    if prev >= REQUESTED && p.asked.load(Ordering::Relaxed) != u64::MAX {
++        return Ahead::Made;
++    }
++    // Being made, or ahead at this priority already: kept when made.
++    if prev >= priority {
++        return Ahead::Queued;
++    }
++    // A listed one (`QUEUED`, counted in `WAITING`) waits behind every other
++    // listed one (in the package's runs 10k Atlas keys sat there unmade while
++    // the player drove past): it moves up among those made ahead, and out of
++    // `WAITING` as those are.
++    queue.push(&p, priority);
++    let drained = prev == QUEUED && WAITING.fetch_sub(1, Ordering::Relaxed) == 1;
++    drop(queue);
++    AVAILABLE.notify_one();
++    if drained {
++        say_drained();
++    }
++    Ahead::Queued
++}
++
++/// Drops a pipeline handed over by [`ahead`] that no draw has asked for
++/// (the chunks, once it is out of range): off the queue if not made yet,
++/// released (through [`GRAVE`]) if made. Whether it was dropped.
++pub(crate) fn drop_ahead(key: &str) -> bool {
++    let Some(p) = lookup(key) else { return false };
++    if p.computes() {
++        return false;
++    }
++    let taken = {
++        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
++        if p.asked.load(Ordering::Relaxed) != u64::MAX {
++            return false;
++        }
++        match p.queue_state.load(Ordering::Relaxed) {
++            NEAR | FAR => {
++                // Still queued: `Queue::pop` passes it over.
++                p.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
++                return true;
++            }
++            MAKING => {
++                let Some(taken) = p.made.take_ready() else { return false };
++                p.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
++                taken
++            }
++            _ => return false,
++        }
++    };
++    KEPT_FOR_DRAWS.fetch_sub(1, Ordering::Relaxed);
++    GRAVE.lock().unwrap_or_else(|e| e.into_inner()).push_back((crate::frame::current(), Graved(taken)));
++    true
++}
++
+ /// Reservations belong to a worker slot under QUEUE, including when a
+ /// compiler is lost. Ordinary listed jobs don't reserve a ring slot.
+ pub(super) struct Rings {
+@@ -450,6 +584,14 @@ mod tests {
+         assert!(!p.chunk.back.load(Ordering::Relaxed));
+     }
+ 
++    #[test]
++    fn stale_or_missing_blobs_do_not_start_speculative_compiles() {
++        assert!(!eligible(false, false, || panic!("no candidate")));
++        assert!(!eligible(false, true, || false));
++        assert!(eligible(false, true, || true));
++        assert!(eligible(true, false, || panic!("warmed this run")));
++    }
++
+     #[test]
+     fn requested_work_pauses_both_rings_and_deferred_compute() {
+         let mut q = Queue::new();
+diff --git a/crates/larp-gpu/src/pipeline/make/warm.rs b/crates/larp-gpu/src/pipeline/make/warm.rs
+index b5fe37f554d02d315f9bfc570173b0d51e1c3a23..0a438a322e1cb198bf5daef70819f8dd97da8cbf 100644
+--- a/crates/larp-gpu/src/pipeline/make/warm.rs
++++ b/crates/larp-gpu/src/pipeline/make/warm.rs
+@@ -111,15 +111,17 @@ fn first_draw_asked(value: &str) -> bool {
+     matches!(value.trim(), "verify" | "1")
+ }
+ 
+-pub(super) fn selected(p: &Pending) -> bool {
++/// Whether the pipeline is selected for this run, and whether the rings
++/// take over its initial load. Quad selection still needs the first answer.
++pub(super) fn selection(p: &Pending) -> (bool, bool) {
+     if p.computes() || p.base.is_some() || premade(p) {
+-        return true;
++        return (true, false);
+     }
+     if super::super::cutscene::contains(p.key()) {
+         p.used.store(true, Ordering::Relaxed);
+-        return true;
++        return (true, false);
+     }
+-    select_graphics(p, used_keys())
++    (select_graphics(p, used_keys()), super::super::chunks::on())
+ }
+ 
+ fn select_graphics(p: &Pending, keys: Option<&HashSet<String>>) -> bool {

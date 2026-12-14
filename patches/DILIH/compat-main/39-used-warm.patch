@@ -1,0 +1,245 @@
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+index 25c2c42a5b034f2a098138e1b24cf8e9e521f884..b7c01d89b55fa42670c8f7f1b819356bb60dba48 100644
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -46,6 +46,7 @@ use super::host::{GraphicsState, HostPipeline};
+ 
+ mod deferred;
+ mod holdorder;
++mod warm;
+ 
+ /// Sentinel for [`Pending::dropped_frame`] when no budgeted wait has missed yet.
+ const NO_DROPPED_FRAME: u64 = u64::MAX;
+@@ -56,6 +57,8 @@ pub(crate) struct Pending {
+     pub(crate) graphics: Option<Arc<GraphicsState>>,
+     queue_state: AtomicU8,
+     deferred: AtomicBool,
++    /// Selected for a live object under the startup policy.
++    used: AtomicBool,
+     /// The worker making it now, as its index plus one; 0 while no worker
+     /// is ([`Queue::pop`] sets it, the worker clears it when done): whose
+     /// priority a thread that waits for it raises ([`boost_maker`]).
+@@ -132,6 +135,7 @@ impl Pending {
+             graphics,
+             queue_state: AtomicU8::new(NOT_QUEUED),
+             deferred: AtomicBool::new(false),
++            used: AtomicBool::new(false),
+             maker: AtomicU32::new(0),
+             made: OnceLock::new(),
+             key,
+@@ -155,6 +159,7 @@ impl Pending {
+             graphics: None,
+             queue_state: AtomicU8::new(NOT_QUEUED),
+             deferred: AtomicBool::new(false),
++            used: AtomicBool::new(false),
+             maker: AtomicU32::new(0),
+             made: OnceLock::new(),
+             key: quad_key(&base.key),
+@@ -273,7 +278,7 @@ impl Pending {
+         // commit guard as the drawn ones and the quad mask variants.
+         let world = !compute && kept_under_commit_guard(self.world.load(Ordering::Relaxed), commit_low);
+         let always_keep = compute || keep_graphics_pipelines();
+-        let guarded = keep_drawn || keep_quad || world;
++        let guarded = keep_drawn || keep_quad || world || self.used.load(Ordering::Relaxed);
+         let keep_resident = always_keep || kept_under_commit_guard(guarded, commit_low);
+         let warming = self.needs_blob_only(keep_resident);
+         // Counted in play when a title thread waited for it ([`waiting_for`]).
+@@ -2128,16 +2133,19 @@ pub(crate) fn shared(p: Pending) -> Arc<Pending> {
+ 
+ /// Hands `p` to the workers unless it is queued or made, or one of its
+ /// shaders is skipped (`LARP_SKIP_PIPELINES`).
+-fn queue(p: &Arc<Pending>) {
++fn queue(p: &Arc<Pending>) -> bool {
+     // One made and released already has its blob: its first draw makes it,
+     // unless the title created it during its world's load: a blob on disk
+     // is not a live pipeline, so that one is made and kept now.
+-    if queue_skips_warmed(p.warmed.load(Ordering::Relaxed), p.world.load(Ordering::Relaxed)) {
+-        return;
+-    }
+-    if super::skipped_shader(&p.shaders).is_none() && !p.shaders.is_empty() {
++    let selected = warm::selected(p);
++    if selected
++        && !queue_skips_warmed(p.warmed.load(Ordering::Relaxed), p.world.load(Ordering::Relaxed))
++        && super::skipped_shader(&p.shaders).is_none()
++        && !p.shaders.is_empty()
++    {
+         start(p, if deferred::background(p) { BACKGROUND } else { QUEUED });
+     }
++    selected
+ }
+ 
+ /// Whether [`queue`] leaves a pipeline to its first draw: one warmed from
+@@ -2325,7 +2333,7 @@ fn in_world_load(hooked: bool, hold: bool, phases_done: bool, hold_ended_ms: u64
+     hooked && !hold && !phases_done && hold_ended_ms != 0 && now_ms.saturating_sub(hold_ended_ms) < WORLD_LOAD_WINDOW_MS
+ }
+ 
+-/// Queues every pipeline the list of earlier runs names
++/// Queues selected pipelines from the list of earlier runs
+ /// (`super::created`), on a thread of its own, and starts the progress
+ /// ([`progress`]). The title creates its first pipelines in its first
+ /// seconds, before its menu; from then the workers have the whole set, the
+@@ -2342,6 +2350,11 @@ fn listed() {
+     HOLD.store(true, Ordering::Relaxed);
+     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
+         let began = Instant::now();
++        if warm::skip_list() {
++            tracing::info!("pipelines: none of the listed ones made at the start (LARP_WARM=0)");
++            LISTED_QUEUED.store(true, Ordering::Relaxed);
++            return;
++        }
+         // Before any listed pipeline is queued: those it names are then
+         // passed over undescribed (`Pending::make`).
+         super::manifest::load();
+@@ -2349,14 +2362,15 @@ fn listed() {
+         // Drawn keys among the listed ones, only when that retention is on
+         // (otherwise its list is never read).
+         let count_drawn = keep_drawn_pipelines_enabled();
+-        let [mut queued, mut variants, mut listed_drawn] = [0u64; 3];
++        let [mut queued, mut variants, mut listed_drawn, mut on_demand] = [0u64; 4];
+         // What is read here is also what the first save of the list needs
+         // of the files (`super::created::seed`), so that the blobs' writer
+         // does not read and key them again; only when both read whole.
+         let read = super::blobs::dir().map(|dir| super::created::read_listed(dir, |pending| {
+             let p = shared(pending);
+-            queue(&p);
+-            queued += 1;
++            let selected = queue(&p);
++            queued += u64::from(selected);
++            on_demand += u64::from(!selected);
+             listed_drawn += u64::from(count_drawn && drawn_before(p.key()));
+             // `LARP_QUAD_PREWARM=1`: also every pipeline that can take the
+             // quad sample mask (the title's dithered fade-in), not only those
+@@ -2397,8 +2411,9 @@ fn listed() {
+         tracing::info!(
+             catalog_bytes,
+             catalog_mmap = catalog_mapped,
+-            listed = queued + without_shader,
++            listed = queued + on_demand + without_shader,
+             queued,
++            on_demand,
+             quad_mask_variants = variants,
+             without_a_stored_shader = without_shader,
+             ms = began.elapsed().as_millis() as u64,
+diff --git a/crates/larp-gpu/src/pipeline/make/deferred.rs b/crates/larp-gpu/src/pipeline/make/deferred.rs
+index 4e5bafd1d8f079991b9024a46825b93422741592..558cd26c6f60cae8e152ae094e1748fe1620c75e 100644
+--- a/crates/larp-gpu/src/pipeline/make/deferred.rs
++++ b/crates/larp-gpu/src/pipeline/make/deferred.rs
+@@ -3,7 +3,8 @@
+ //! Only promoted jobs enter the foreground startup count.
+ 
+ use super::{AVAILABLE, BACKGROUND, HOLD, LISTED_QUEUED, MAKING, MAKING_BACKGROUND, Pending, QUEUE, WORKERS};
+-use std::collections::{HashSet, VecDeque};
++use super::warm::used_keys;
++use std::collections::VecDeque;
+ use std::sync::atomic::{AtomicU64, Ordering};
+ use std::sync::{Arc, OnceLock};
+ 
+@@ -77,14 +78,6 @@ fn in_play() -> bool {
+     LISTED_QUEUED.load(Ordering::Relaxed) && !HOLD.load(Ordering::Relaxed)
+ }
+ 
+-fn used_keys() -> Option<&'static HashSet<String>> {
+-    static USED: OnceLock<Option<HashSet<String>>> = OnceLock::new();
+-    USED.get_or_init(|| match std::env::var("LARP_WARM").unwrap_or_default().trim() {
+-        "0" | "off" | "all" => None,
+-        _ => Some(super::super::created::used()),
+-    }).as_ref()
+-}
+-
+ /// Background ones a dispatch asked for before they were made, at the menu
+ /// and in play ([`note_requested_ahead`]); dispatches dropped for want of one
+ /// ([`note_deferred_drop`]).
+diff --git a/crates/larp-gpu/src/pipeline/make/warm.rs b/crates/larp-gpu/src/pipeline/make/warm.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..e646fe07d7548b75a461a0b5d55ea3d3279b14b8
+--- /dev/null
++++ b/crates/larp-gpu/src/pipeline/make/warm.rs
+@@ -0,0 +1,88 @@
++//! Select work without filtering the catalog that seeds the next disk write.
++//! Both the title and the list reader can present the same pipeline.
++
++use super::Pending;
++use std::collections::HashSet;
++use std::sync::OnceLock;
++use std::sync::atomic::Ordering;
++
++/// What the start makes before the title's world (`LARP_WARM`), as DILIH's
++/// `warm --used` did: unset, every compute pipeline and the graphics
++/// pipelines a draw of an earlier run used (`used-pipelines.txt`), the
++/// latter kept rather than released for their blobs, so the world's first
++/// frames load none on the title's threads; the others are made at their
++/// first draw, and listed as used from then on (a first run, with no list,
++/// holds for the compute pipelines only and makes its world's at their
++/// first draws). `all`: every listed one. `0`: skip the list.
++///
++/// With every listed one, a start after a translator switch held the menu
++/// for some 40,000 new compiles (about an hour); runs draw with a few
++/// thousand.
++#[derive(Clone, Copy, Debug, PartialEq)]
++enum Warm {
++    Used,
++    All,
++    Off,
++}
++
++fn parse(value: &str) -> Warm {
++    match value.trim() {
++        "0" | "off" => Warm::Off,
++        "all" => Warm::All,
++        _ => Warm::Used,
++    }
++}
++
++fn warm() -> Warm {
++    static WARM: OnceLock<Warm> = OnceLock::new();
++    *WARM.get_or_init(|| parse(&std::env::var("LARP_WARM").unwrap_or_default()))
++}
++
++pub(super) fn skip_list() -> bool {
++    warm() == Warm::Off
++}
++
++pub(super) fn used_keys() -> Option<&'static HashSet<String>> {
++    static USED: OnceLock<Option<HashSet<String>>> = OnceLock::new();
++    USED.get_or_init(|| (warm() == Warm::Used).then(super::super::created::used)).as_ref()
++}
++
++pub(super) fn selected(p: &Pending) -> bool {
++    p.computes() || p.base.is_some() || select_graphics(p, used_keys())
++}
++
++fn select_graphics(p: &Pending, keys: Option<&HashSet<String>>) -> bool {
++    keys.is_none_or(|keys| {
++        let used = keys.contains(&p.key);
++        if used {
++            p.used.store(true, Ordering::Relaxed);
++        }
++        used
++    })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn only_explicit_off_bypasses_the_list() {
++        for value in ["", "used", "other"] {
++            assert_eq!(parse(value), Warm::Used);
++        }
++        assert_eq!(parse(" all "), Warm::All);
++        for value in ["0", "off"] {
++            assert_eq!(parse(value), Warm::Off);
++        }
++    }
++
++    #[test]
++    fn an_empty_history_differs_from_no_filter() {
++        let p = super::super::tests::pending("vertex", "graphics");
++        assert!(!select_graphics(&p, Some(&HashSet::new())));
++        assert!(select_graphics(&p, None));
++        assert!(!p.used.load(Ordering::Relaxed));
++        assert!(select_graphics(&p, Some(&HashSet::from([p.key.clone()]))));
++        assert!(p.used.load(Ordering::Relaxed));
++    }
++}

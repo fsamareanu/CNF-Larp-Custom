@@ -1,0 +1,200 @@
+From d5b5b22575222cdbe7d023258f50bb2151a3e250 Mon Sep 17 00:00:00 2001
+From: yahiake <yahiake@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 17:15:08 +0100
+Subject: [PATCH] fix(gpu): let GPU memory go after the locks that guard it,
+ not under them
+
+Two releases or zeroings ran under a lock other threads wait on:
+
+- ownedslab: a heap let go for a new one was dropped under SLABS; it can
+  be the heap's last reference, and its release then waits in the driver
+  while other placements wait on the lock. Slabs::place now hands it back
+  to the caller, which drops it after the unlock; the kept count goes only
+  once the placement is certain, so a refused fit no longer takes and
+  gives back its share of the heaps kept.
+- mips: read_into zeroed its buffer under MIPS; it is now made before the
+  lock (every path kept it anyway), so zeroing megabytes no longer holds
+  up the other threads.
+
+No behaviour change otherwise.
+---
+ crates/larp-gpu/src/mips.rs      |  6 ++-
+ crates/larp-gpu/src/ownedslab.rs | 84 +++++++++++++++++++++++++-------
+ 2 files changed, 71 insertions(+), 19 deletions(-)
+
+diff --git a/crates/larp-gpu/src/mips.rs b/crates/larp-gpu/src/mips.rs
+index 4989e89cbe..84087bbb8e 100644
+--- a/crates/larp-gpu/src/mips.rs
++++ b/crates/larp-gpu/src/mips.rs
+@@ -729,7 +729,10 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
+     }
+     add(READS, 1);
+     add(READ_BYTES, len);
+-    with_mips(|m| {
++    // Made (and zeroed) before the lock: every way through below keeps it,
++    // and zeroing megabytes under `MIPS` held up the other threads.
++    let memory = Memory::zeroed(len as usize);
++    with_mips(move |m| {
+         let mut check = None;
+         let change = match mip_record(m, handle) {
+             Err(kind) => {
+@@ -780,7 +783,6 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
+                 }
+             }
+         };
+-        let memory = Memory::zeroed(len as usize);
+         let at = memory.at;
+         m.buffers.insert(
+             at as usize,
+diff --git a/crates/larp-gpu/src/ownedslab.rs b/crates/larp-gpu/src/ownedslab.rs
+index 250a09fb29..18fcacdf1f 100644
+--- a/crates/larp-gpu/src/ownedslab.rs
++++ b/crates/larp-gpu/src/ownedslab.rs
+@@ -114,13 +114,23 @@ struct Slabs<H> {
+     now: Option<Now<H>>,
+ }
+ 
++/// What a placement gave: the heap, the offset and the place to keep with
++/// the copy (`None`: commit it on its own), and the heap placed in before,
++/// if it was let go, to drop once the lock is let go: it may be the last
++/// reference to the heap, and its release waits in the driver.
++struct Placing<H> {
++    placed: Option<(H, u64, Placed)>,
++    gone: Option<H>,
++}
++
+ impl<H: Clone> Slabs<H> {
+     /// A heap and an offset in it, never placed before, for a buffer of
+-    /// `size` bytes, made by `make` if the last does not hold it; `None`
+-    /// for a copy to commit on its own.
+-    fn place(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Option<(H, u64, Placed)> {
++    /// `size` bytes, made by `make` if the last does not hold it; no
++    /// placement for a copy to commit on its own.
++    fn place(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Placing<H> {
++        let mut out = Placing { placed: None, gone: None };
+         if size == 0 || size > LARGEST {
+-            return None;
++            return out;
+         }
+         let bytes = size.next_multiple_of(ALIGN);
+         let counts = self.counts;
+@@ -133,17 +143,19 @@ impl<H: Clone> Slabs<H> {
+                 book: n.book.clone(),
+                 bytes,
+             };
+-            return Some((n.heap.clone(), at, placed));
++            out.placed = Some((n.heap.clone(), at, placed));
++            return out;
+         }
+-        // The last heap is let go here: the copies in it hold it.
+-        self.now = None;
++        // The last heap is let go here: the copies in it hold it. Its book
++        // goes now (an atomic); the heap after the lock.
++        out.gone = self.now.take().map(|n| n.heap);
+         if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
+-            return None;
++            return out;
+         }
+-        let heap = make()?;
++        let Some(heap) = make() else { return out };
++        let Some((at, end)) = fit(0, bytes) else { return out };
+         counts.kept.fetch_add(HEAP, Relaxed);
+         let book = Arc::new(Book { counts });
+-        let (at, end) = fit(0, bytes)?;
+         counts.live.fetch_add(bytes, Relaxed);
+         let placed = Placed {
+             book: book.clone(),
+@@ -154,7 +166,8 @@ impl<H: Clone> Slabs<H> {
+             next: end,
+             book,
+         });
+-        Some((heap, at, placed))
++        out.placed = Some((heap, at, placed));
++        out
+     }
+ }
+ 
+@@ -167,10 +180,13 @@ static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
+ /// `size` bytes, and the place to keep with the copy; `None` for a copy to
+ /// commit on its own.
+ pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
+-    SLABS
++    let p = SLABS
+         .lock()
+         .unwrap_or_else(|e| e.into_inner())
+-        .place(size, make)
++        .place(size, make);
++    // After the lock: the heap let go may be released here.
++    drop(p.gone);
++    p.placed
+ }
+ 
+ fn make() -> Option<ID3D12Heap> {
+@@ -240,14 +256,14 @@ mod tests {
+             counts: c,
+             now: None,
+         };
+-        let a = slabs.place(1, || Some(1)).unwrap();
+-        let b = slabs.place(ALIGN + 1, || unreachable!()).unwrap();
++        let a = slabs.place(1, || Some(1)).placed.unwrap();
++        let b = slabs.place(ALIGN + 1, || unreachable!()).placed.unwrap();
+         assert_eq!((a.0, a.1, b.0, b.1), (1, 0, 1, ALIGN));
+         assert_eq!(
+             (c.live.load(Relaxed), c.kept.load(Relaxed)),
+             (3 * ALIGN, HEAP)
+         );
+-        assert!(slabs.place(LARGEST + 1, || unreachable!()).is_none());
++        assert!(slabs.place(LARGEST + 1, || unreachable!()).placed.is_none());
+         drop((a, b));
+         assert_eq!(c.live.load(Relaxed), 0);
+         // The heap placed in now is still kept.
+@@ -256,6 +272,40 @@ mod tests {
+         assert_eq!(c.kept.load(Relaxed), 0);
+     }
+ 
++    /// The heap let go for a new one comes back to the caller (to be
++    /// dropped after the lock), also when no new heap may be made; its
++    /// share of the heaps kept goes at once.
++    #[test]
++    fn the_heap_let_go_is_handed_back() {
++        let c = counts();
++        let mut slabs = Slabs::<u32> {
++            counts: c,
++            now: None,
++        };
++        let first = slabs.place(LARGEST, || Some(1));
++        assert!(first.gone.is_none());
++        let (_, _, keep) = first.placed.unwrap();
++        // Fill heap 1, then one more: heap 2 is made and heap 1 handed back.
++        let mut alive = vec![keep];
++        while slabs.now.as_ref().is_some_and(|n| fit(n.next, LARGEST).is_some()) {
++            alive.push(slabs.place(LARGEST, || unreachable!()).placed.unwrap().2);
++        }
++        let second = slabs.place(LARGEST, || Some(2));
++        assert_eq!(second.gone, Some(1));
++        assert_eq!(second.placed.as_ref().map(|p| (p.0, p.1)), Some((2, 0)));
++        drop(alive);
++        drop(second);
++        // No new heap may be made (nothing alive, the bound reached): the
++        // heap let go still comes back.
++        c.kept.store(4 * HEAP + SLACK, Relaxed);
++        while slabs.now.as_ref().is_some_and(|n| fit(n.next, LARGEST).is_some()) {
++            drop(slabs.place(LARGEST, || unreachable!()));
++        }
++        let refused = slabs.place(LARGEST, || unreachable!());
++        assert!(refused.placed.is_none());
++        assert_eq!(refused.gone, Some(2));
++    }
++
+     /// Places 200,000 copies of 64 KiB, the `n`th let go `life(n)` copies
+     /// later (never for `None`), and checks after each that the heaps kept
+     /// stay within twice the most copies alive so far, the slack and the
+@@ -272,7 +322,7 @@ mod tests {
+         let (mut placed, mut committed, mut most) = (0, 0, 0);
+         for n in 0..200_000u32 {
+             alive.remove(&n);
+-            match slabs.place(ALIGN, || Some(n)) {
++            match slabs.place(ALIGN, || Some(n)).placed {
+                 Some((_, _, p)) => {
+                     placed += 1;
+                     match life(n) {

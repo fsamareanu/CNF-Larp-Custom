@@ -1,0 +1,344 @@
+diff --git a/crates/larp-gpu/src/shader_replace.rs b/crates/larp-gpu/src/shader_replace.rs
+index 5ea6e0af7d0289cd9e3615f60d985814c7bb8d61..911bd2d0f56eb0a2ac792c444ba71989af4fc1b1 100644
+--- a/crates/larp-gpu/src/shader_replace.rs
++++ b/crates/larp-gpu/src/shader_replace.rs
+@@ -597,13 +597,20 @@ fn read(dir: &Path, expected: &str) -> Result<HashMap<(String, &'static str), Fi
+         vodka: vodka_on(std::env::var_os("LARP_VODKA_SHADERS").as_deref()),
+         fast: opt_in(std::env::var("LARP_FAST_REPLACE").ok().as_deref()),
+     };
+-    let leaf = port_switch_on(std::env::var("LARP_SUN_LEAF_ALPHA").ok().as_deref());
++    let atlas = !std::env::var_os("LARP_SHADOW_ATLAS_LAYOUT").is_some_and(|v| v == "0");
++    let (lamp, leaf) = port_variants(
++        std::env::var("LARP_LAMP_SHADOW_FIX").ok().as_deref(),
++        std::env::var("LARP_SUN_LEAF_ALPHA").ok().as_deref(),
++        atlas,
++    );
++    let mut readers = HashMap::new();
+     let novig = no_vignette_variant(std::env::var("LARP_NO_VIGNETTE").ok().as_deref(), false);
+     let (twins, paths): (Vec<PathBuf>, Vec<PathBuf>) = paths.into_iter().partition(|p| is_fast_twin(p));
+     for path in paths {
+         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+-        // HDR and the alternate shadow layout require their matching passes.
+-        if name.ends_with(".hdr.dxil") || name.ends_with(".atlas.dxil") || name.ends_with(".lamp.dxil")
++        let layout = name.ends_with(".atlas.dxil");
++        let shadow = name.ends_with(".lamp.dxil");
++        if name.ends_with(".hdr.dxil") || (layout && !atlas) || (shadow && !lamp)
+             || (name.ends_with(".leaf.dxil") && !leaf)
+             || (name.ends_with(".novig.dxil") && !novig)
+         {
+@@ -612,7 +619,12 @@ fn read(dir: &Path, expected: &str) -> Result<HashMap<(String, &'static str), Fi
+         let Some(path) = extra_choice(&path, &twins, extras) else { continue };
+         match load(&path) {
+             Ok((key, file)) => {
+-                files.insert(key, file);
++                if layout || shadow {
++                    // Sorted after .atlas, .lamp wins when both are valid.
++                    readers.insert(key, file);
++                } else {
++                    files.insert(key, file);
++                }
+             }
+             Err(why) => {
+                 refused += 1;
+@@ -620,6 +632,19 @@ fn read(dir: &Path, expected: &str) -> Result<HashMap<(String, &'static str), Fi
+             }
+         }
+     }
++    // Never turn on the translated writers with a partial set of replacement readers.
++    let complete = atlas && complete_atlas(|hash| {
++        readers.get(&(hash.to_owned(), "compute")).is_some_and(|file| {
++            !wide_heap() || file.path.file_name().is_some_and(|f| {
++                load(&dir.join("heap-2097152").join(f)).is_ok()
++            })
++        })
++    });
++    if larp_shader::emit::select_shadow_atlas(complete) && complete {
++        files.extend(readers);
++    } else if !readers.is_empty() {
++        tracing::warn!("shadow atlas replacements incomplete or unavailable for this heap; keeping the original layout");
++    }
+     for path in declarations {
+         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+         let declared = key(name, ".views").ok_or_else(|| {
+@@ -864,7 +889,23 @@ fn a_folder_of_hlsl_sources_reads_as_nothing_usable_and_its_names_give_the_hint(
+     assert!(warning.is_some_and(|w| w.contains("2 HLSL sources") && w.contains("target\\shader-replace")));
+ }
+ 
+-/// The (hash, stage name, stage) a file of the folder is for, by its name:
++/// All seven lighting programs must read the same encoding as the two translated writers.
++const ATLAS_READERS: [&str; 7] = [
++    "002e93a6cc2aa355", "07c93bfb77fecebb", "0e64f14fae060d04", "96ccb14ef981fd85",
++    "b1eb5db361c10621", "c07823591d4c66c0", "dbdbf36298727135",
++];
++
++fn complete_atlas(available: impl FnMut(&str) -> bool) -> bool {
++    ATLAS_READERS.into_iter().all(available)
++}
++
++/// Whether the `.lamp` and the `.leaf` replacements are read, from `LARP_LAMP_SHADOW_FIX` and
++/// `LARP_SUN_LEAF_ALPHA` (each on since 1.4: unset is on, `0` turns it off) and whether the shadow
++/// atlas layout is on (`atlas`), which the `.lamp` ones need.
++fn port_variants(lamp: Option<&str>, leaf: Option<&str>, atlas: bool) -> (bool, bool) {
++    (port_switch_on(lamp) && atlas, port_switch_on(leaf))
++}
++
+ /// A port switch's value: on unless `0`.
+ fn port_switch_on(value: Option<&str>) -> bool {
+     value.is_none_or(|v| v.trim() != "0")
+@@ -930,6 +971,7 @@ fn file_key(name: &str) -> Option<(String, &'static str, ShaderKind)> {
+         .find_map(|v| key(name, v))
+ }
+ 
++/// The (hash, stage name, stage) a file of the folder is for, by its name:
+ /// `<16 lower-case hex digits>.<stage><suffix>`.
+ fn key(name: &str, suffix: &str) -> Option<(String, &'static str, ShaderKind)> {
+     name.strip_suffix(suffix)
+@@ -1676,10 +1718,60 @@ pub(crate) fn report() {
+ mod tests {
+     use super::{File, NvidiaShadowPolicy, attach_variants_with, nvidia_shadow_policy, o3_for_heap};
+     use super::{Extras, extra_choice, file_key, is_fast_twin, opt_in, vodka_on};
++    use super::{ATLAS_READERS, complete_atlas, key, port_variants};
+ 
+     use std::collections::{HashMap, HashSet};
+     use std::path::{Path, PathBuf};
+ 
++    #[test]
++    fn partial_shadow_sets_keep_the_title_layout() {
++        assert!(complete_atlas(|_| true));
++        for missing in ATLAS_READERS {
++            assert!(!complete_atlas(|name| name != missing));
++        }
++    }
++
++    #[test]
++    fn an_atlas_variant_names_its_program_and_is_read_before_the_plain_file() {
++        let variant = "07c93bfb77fecebb.compute.atlas.dxil";
++        assert_eq!(key(variant, ".atlas.dxil").map(|(h, s, _)| (h, s)), Some(("07c93bfb77fecebb".to_owned(), "compute")));
++        assert!(key(variant, ".dxil").is_none());
++        // `read` relies on the order: a plain file after its variant leaves the variant in place.
++        let mut names = [PathBuf::from("07c93bfb77fecebb.compute.dxil"), PathBuf::from(variant)];
++        names.sort();
++        assert_eq!(names[0], PathBuf::from(variant));
++    }
++
++    #[test]
++    fn lamp_and_leaf_variants_name_their_program_and_are_read_after_the_others() {
++        for (name, suffix) in
++            [("07c93bfb77fecebb.compute.lamp.dxil", ".lamp.dxil"), ("9701445db7a7e2f9.compute.leaf.dxil", ".leaf.dxil")]
++        {
++            let hash = &name[..16];
++            assert_eq!(key(name, suffix).map(|(h, s, _)| (h, s)), Some((hash.to_owned(), "compute")));
++            assert!(key(name, ".dxil").is_none(), "{name}");
++        }
++        // `read` relies on the order: the `.lamp` variant comes after the `.atlas` and the plain file,
++        // and so takes their place.
++        let mut names = [
++            PathBuf::from("07c93bfb77fecebb.compute.lamp.dxil"),
++            PathBuf::from("07c93bfb77fecebb.compute.dxil"),
++            PathBuf::from("07c93bfb77fecebb.compute.atlas.dxil"),
++        ];
++        names.sort();
++        assert_eq!(names[2], PathBuf::from("07c93bfb77fecebb.compute.lamp.dxil"));
++        let mut names = [PathBuf::from("9701445db7a7e2f9.compute.leaf.dxil"), PathBuf::from("9701445db7a7e2f9.compute.dxil")];
++        names.sort();
++        assert_eq!(names[1], PathBuf::from("9701445db7a7e2f9.compute.leaf.dxil"));
++        // On by default (`0` turns each off); the `.lamp` ones only with the atlas layout.
++        assert_eq!(port_variants(None, None, true), (true, true));
++        assert_eq!(port_variants(None, None, false), (false, true));
++        assert_eq!(port_variants(Some("1"), Some(" 1 "), true), (true, true));
++        assert_eq!(port_variants(Some(" 0 "), Some("0"), true), (false, false));
++        assert_eq!(port_variants(Some("1"), Some("0"), false), (false, false));
++        assert_eq!(port_variants(Some("0"), Some("1"), false), (false, true));
++    }
++
+     #[test]
+     fn vodka_and_fast_files_name_their_program() {
+         let named = |n: &str| file_key(n).map(|(h, s, _)| (h, s));
+diff --git a/crates/larp-shader/src/emit/by_hash.rs b/crates/larp-shader/src/emit/by_hash.rs
+index 43c65f3bdad664479e0b068b8d363ea92b52a884..421139f27194a73ccb1ee370949fe1ae1b7aa2a2 100644
+--- a/crates/larp-shader/src/emit/by_hash.rs
++++ b/crates/larp-shader/src/emit/by_hash.rs
+@@ -63,6 +63,24 @@ const NO_VIGNETTE: &[Code] = include!("by_hash/no_vignette.rs");
+ /// [`NO_VIGNETTE`].
+ const NO_SCREEN_GRADIENT_DM: &[Code] = include!("by_hash/no_screen_gradient_dm.rs");
+ 
++/// `LARP_SHADOW_ATLAS_LAYOUT=1`: entries of [`CODE`]'s kind that make the two translated writers of
++/// the ray-traced local shadows' atlas store `round(63 sqrt(v)) << 2 | class` (see the file); the
++/// replacements of the same atlas take their `.atlas` variants with it (`larp_gpu::shader_replace`).
++const SHADOW_ATLAS: &[Code] = include!("by_hash/shadow_atlas.rs");
++
++// Once a translation has started, its layout cannot change underneath the shader cache.
++static ATLAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++
++/// Called by the replacement loader after checking the matching readers.
++pub fn select_shadow_atlas(complete: bool) -> bool {
++    *ATLAS.get_or_init(|| complete)
++}
++
++/// Early translation or an absent replacement set keeps the original layout.
++pub fn shadow_atlas_layout() -> bool {
++    *ATLAS.get_or_init(|| false)
++}
++
+ /// The replacement of CS_DefragHeap_ComputeRelocations' scan (0xcc..0x5dc), for the two builds
+ /// of the program in [`CODE`]: see the comment of the first.
+ const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
+@@ -82,6 +100,7 @@ fn code_rules_for_key(len: usize, fnv: u64) -> impl Iterator<Item = &'static Cod
+     let opt_in = [
+         (asked.vignette || super::postfx::vignette_tint_only(), NO_VIGNETTE),
+         (asked.gradient, NO_SCREEN_GRADIENT_DM),
++        (shadow_atlas_layout(), SHADOW_ATLAS),
+     ];
+     CODE.iter()
+         .chain(opt_in.into_iter().filter(|&(on, _)| on).flat_map(|(_, entries)| entries))
+@@ -113,7 +132,7 @@ pub fn code_key(bytes: &[u8]) -> u64 {
+ pub fn has_code_rule(code: Option<CodeKey>) -> bool {
+     let Some((len, fnv)) = code else { return false };
+     // A different switch value can change the instruction features of this program.
+-    CODE.iter().chain(NO_VIGNETTE).chain(NO_SCREEN_GRADIENT_DM).any(|r| r.len == len as usize && r.fnv == fnv)
++    CODE.iter().chain(NO_VIGNETTE).chain(NO_SCREEN_GRADIENT_DM).chain(SHADOW_ATLAS).any(|r| r.len == len as usize && r.fnv == fnv)
+ }
+ 
+ /// What is overridden for one program. The default overrides nothing.
+@@ -1069,6 +1088,23 @@ mod tests {
+         assert_eq!(decode(first.words[0]).text(false), "v_mul_legacy_f32 v6, 1.0, v16");
+     }
+ 
++    #[test]
++    fn atlas_writers_are_disjoint_and_within_their_programs() {
++        let mut writers = std::collections::BTreeSet::new();
++        for (i, r) in SHADOW_ATLAS.iter().enumerate() {
++            assert!(r.from < r.to && r.to <= r.len);
++            assert_eq!((r.from % 4, r.to % 4), (0, 0));
++            assert!(r.words.len() <= (r.to - r.from) / 4);
++            writers.insert((r.len, r.fnv));
++            for other in CODE.iter().chain(&SHADOW_ATLAS[..i]) {
++                if (r.len, r.fnv) == (other.len, other.fnv) {
++                    assert!(r.to <= other.from || other.to <= r.from);
++                }
++            }
++        }
++        assert_eq!(writers.len(), 2);
++    }
++
+     #[test]
+     fn postfx_keys_only_changed_words_and_their_positions() {
+         let base = [5; 32];
+@@ -1638,7 +1674,7 @@ mod tests {
+         let check = || {
+             assert!(!has_code_rule(None));
+             assert!(!has_code_rule(Some((0, 0))));
+-            for rule in CODE.iter().chain(NO_VIGNETTE).chain(NO_SCREEN_GRADIENT_DM) {
++            for rule in CODE.iter().chain(NO_VIGNETTE).chain(NO_SCREEN_GRADIENT_DM).chain(SHADOW_ATLAS) {
+                 let len = u32::try_from(rule.len).expect("CODE entry length fits u32");
+                 assert!(
+                     has_code_rule(Some((len, rule.fnv))),
+diff --git a/crates/larp-shader/src/emit/by_hash/shadow_atlas.rs b/crates/larp-shader/src/emit/by_hash/shadow_atlas.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..70633ac589900d0f947c1447583432cc0b7d90ee
+--- /dev/null
++++ b/crates/larp-shader/src/emit/by_hash/shadow_atlas.rs
+@@ -0,0 +1,90 @@
++// The entries of `by_hash::SHADOW_ATLAS` (`LARP_SHADOW_ATLAS_LAYOUT=1`): data only, read by the code
++// there; not part of the translator's identity (`crate::sources`): each program's cache key takes
++// what applies to it (`crate::emit::rules_for`), and only with the switch on.
++//
++// The shadow-mask atlas of the ray-traced local shadows above Low (the constant-cost path): 8 x 8
++// tiles of bytes that the tiled lighting (TL_PS_*) reads as a plain visibility, byte / 255, and that
++// the passes of that path write as `min(class, 3) << 6 | round(63 sqrt(v))` (class: the pixel's
++// history length, 0..3) and read back the same way. A fully shadowed pixel with a settled history
++// (0xC0) is then lit at 192/255, so in tiles with an atlas block the shadow is lost and only the
++// tiles whose table entry is 0 stay dark (the 16 x 16 blocks), and a pixel whose history restarted
++// (class 0) reads at most 63/255 (dark trails behind moving casters). With the switch every writer
++// and reader of the atlas takes `round(63 sqrt(v)) << 2 | min(class, 3)`, which the lighting reads
++// to within 3/255 of sqrt(v): the seven replacements of the path (their `<hash>.compute.atlas.hlsl`
++// variants, `larp_gpu::shader_replace`) and the two translated writers below, which also store
++// `round(63 sqrt(v))` alone, class 0. The words and the reasoning for them are larpcity/larp PR
++// #3096's (eipastel, GPL-3.0), which found them in the title's code; not checked here against it.
++//
++// eb9a057a81d18c42, CS_TraceShadowRays_ScreenSpaceOnlyFullRes: it binds the atlas at table 1 +0x160
++// and its twin at +0x140 and stores into both, at 0x6404 and 0x6410, `v[5:8]`: v5 = `v_cvt_u32_f32`
++// of `v_fma_f32 v5, 63.0, sqrt, 0.5` (0x60d0-0x60ec), copied to v6..v8 and not written in between;
++// class 0, which in the new layout is that value << 2. The stretch 0x60d8..0x60f0 makes room for the
++// shift: of its two `s_mov_b64 .., exec` (0x60d8 into s[36:37], 0x60dc into s[6:7]), which save the
++// same exec, the second goes, and its one read, `s_mov_b64 exec, s[6:7]` at 0x6318, reads s[36:37],
++// which nothing writes after 0x60d8. Every path to the stores runs 0x60d8..0x60f0, and nothing
++// branches into it. (The program also has a whole-wave rule, `whole.rs`: that is how it is
++// translated; these words are what is translated.)
++//
++// e6ac855a4cddb16d, CS_TraceShadowRays_ScreenSpaceOnlyCheckerboard (it reads the atlas nowhere): it
++// stores two values into the atlas and its twin, one for each pixel of a checkerboard pair: the
++// lane's own, v5 = `v_cvt_u32_f32` of `v_fma_f32 v9, 63.0, sqrt, 0.5` (0x6ccc-0x6cec), class 0; and
++// the other pixel's, either a neighbour's v5 or `min(class, 3) << 6 | value` made at 0x6f94. v5 is
++// shifted where it is made, so its copies are too, and the store at 0x6f94 puts the value above the
++// class. Room for the shift: the title's `s_and_b32 s0, s80, exec_lo` (0x6cd4), `s_mov_b32 s36,
++// exec_lo` (0x6cd8) and `s_and_b32 s39, exec_lo, s0` (0x6cdc): s39 = exec_lo & (s80 & exec_lo) =
++// s80 & exec_lo, and SCC the same; s0 is read nowhere else before it is written again, so the two
++// `s_and_b32` become one.
++&[
++    Code {
++        len: 29632,
++        fnv: 0x40c3_10aa_bce1_82f4,
++        from: 0x60d8,
++        to: 0x60f0,
++        every_host: true,
++        words: &[
++            0xBEA4_047E, // 60d8 s_mov_b64 s[36:37], exec (the title's)
++            0xD54B_0005, // 60dc v_fma_f32 v5, 63.0, v5, 0.5 (the title's at 0x60e0)
++            0x03C2_0AFF,
++            0x427C_0000,
++            0x7E0A_0F05, // 60e8 v_cvt_u32_f32 v5, v5 (0x60ec)
++            0x340A_0A82, // 60ec v_lshlrev_b32 v5, 2, v5: the new layout, class 0
++        ],
++    },
++    Code {
++        len: 29632,
++        fnv: 0x40c3_10aa_bce1_82f4,
++        from: 0x6318,
++        to: 0x631c,
++        every_host: true,
++        words: &[
++            0xBEFE_0424, // 6318 s_mov_b64 exec, s[36:37] (s[6:7] in the title's code)
++        ],
++    },
++    Code {
++        len: 32896,
++        fnv: 0x342a_9848_c7dc_1377,
++        from: 0x6cd4,
++        to: 0x6cf0,
++        every_host: true,
++        words: &[
++            0x8727_7E50, // 6cd4 s_and_b32 s39, s80, exec_lo (0x6cd4 and 0x6cdc)
++            0xBEA4_037E, // 6cd8 s_mov_b32 s36, exec_lo (the title's)
++            0xD54B_0009, // 6cdc v_fma_f32 v9, 63.0, v9, 0.5 (the title's at 0x6ce0)
++            0x03C2_12FF,
++            0x427C_0000,
++            0x7E0A_0F09, // 6ce8 v_cvt_u32_f32 v5, v9 (0x6cec)
++            0x340A_0A82, // 6cec v_lshlrev_b32 v5, 2, v5: the new layout, class 0
++        ],
++    },
++    Code {
++        len: 32896,
++        fnv: 0x342a_9848_c7dc_1377,
++        from: 0x6f94,
++        to: 0x6f9c,
++        every_host: true,
++        words: &[
++            0xD76F_0006, // 6f94 v_lshl_or_b32 v6, v6, 2, v7 (v6, v7, 6, v6)
++            0x041D_0506,
++        ],
++    },
++]
+diff --git a/crates/larp-shader/src/emit/mod.rs b/crates/larp-shader/src/emit/mod.rs
+index 17d684de8aa0af42de3a484b0814d64ee7f3eccd..a12730a837350f4771dd7cfd78df8400e932e4e4 100644
+--- a/crates/larp-shader/src/emit/mod.rs
++++ b/crates/larp-shader/src/emit/mod.rs
+@@ -106,7 +106,7 @@ mod buffer_tests;
+ #[cfg(test)]
+ mod partial_wave_tests;
+ pub(crate) mod by_hash;
+-pub use by_hash::{CodeKey, ProgramFacts, code_key, rules_for};
++pub use by_hash::{CodeKey, ProgramFacts, code_key, rules_for, select_shadow_atlas, shadow_atlas_layout};
+ 
+ mod compute_options;
+ use compute_options::{exchange_opt, lds_one_half, smem_vec};
