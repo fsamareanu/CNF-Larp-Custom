@@ -3,14 +3,14 @@
 ## Fork baseline and isolated trials
 
 Run `./Build.ps1 -Series RecorderDilihThanontos -Output ./build/baseline` with a fresh directory.
-The regular 16-program fork applies DirectStorage #6756 and then title view lookup #1260 after recorder timing.
-Use `-PerformanceTrial pre-6756` for the original control, `-PerformanceTrial 6756` for DirectStorage alone,
-or `-PerformanceTrial 1260` for both. Other trials extend the current baseline. The native translation pilot
-remains isolated.
+The regular 16-program fork applies DirectStorage #6756, title view lookup #1260 and the local
+packed-index lease after recorder timing. Use `-PerformanceTrial pre-6756` for the original control,
+`-PerformanceTrial 6756` for DirectStorage alone, `-PerformanceTrial 1260` for both upstream changes
+or `-PerformanceTrial packed-index-lease` for the tested baseline. The native translation pilot remains isolated.
 
 The [trial manifest](../configuration/performance-trials.json) checks the original patch hashes and
 resulting trees. Match the full catalogue, command-line warmup, independent copies of the same warm seed,
-input route, graphics settings and recorder state. Both promotions were requested after single mixed comparisons.
+input route, graphics settings and recorder state. These promotions include mixed comparisons.
 The improvement target remains unconfirmed.
 
 [DirectStorage #6756](https://github.com/larpcity/larp/pull/6756) reuses separate read and inflate buffers.
@@ -20,6 +20,17 @@ asset selection are unchanged. No new configuration or shader cache change is ex
 [Title view lookup #1260](https://github.com/larpcity/larp/pull/1260) makes cached reads lock-free, indexes
 aliases per view and avoids release-mode tracking work in safecopy. Check concurrent publication and randomized
 equivalence before measuring the unchanged route. No cache or configuration change is required.
+
+The [local packed-index change](../configuration/performance-trials.json) adapts the lease from
+[#6285](https://github.com/larpcity/larp/pull/6285) to the packed reader. Only an unwritten live streaming
+piece with a valid generation and extent can take the bounded copy path. The mapping guard precedes the
+piece lock. Ordinary addresses and reads above 4 KiB retain the original path. No new runtime setting,
+shader change or cache reset is required. See [recorder measurements](Recorder.md#packed-index-reads).
+
+In the matched diagnostic window the recurring frame spent 5.40 ms then 0.27 ms reading packed indices.
+The full window fell from 263.8 to 69.1 ms summed across workers. In a separate recorder-off pair, frames
+above 35 ms increased from 8 to 14 and worst frame decreased from 58.98 to 56.34 ms. Retained by request
+for its local improvement. Check contention before attributing any change in overall pacing to this patch.
 
 ## Main with recorder and DILIH
 
