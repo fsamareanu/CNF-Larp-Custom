@@ -1,0 +1,40 @@
+# Thanontos shader translation pilot
+
+Select `-Series RecorderDilihThanontos` with Build.ps1 in a new output directory.
+The replay order is Recorder → DILIH → Thanontos → production adaptations.
+The standard build remains unchanged. This pilot omits the replacement pack from
+the staged bin directory and sets `LARP_SHADER_REPLACE=0` in its generated user.env.
+Keep the pilot and its caches separate from an installed build.
+
+The [replay manifest](../../configuration/thanontos.json) pins the input tree,
+patch checksums, intermediate trees and resulting production trees. The translator
+tree at [v1.0.13](https://git.gtahub.st/Thanontos/CNF-Inevitable-Build/src/commit/c4d86da760843d8b86906ae6b892d67a6b0f2555)
+matches v1.0.11. Preserve the donor's GPL-3.0 credits, including PlutoVamp/pluto-launcher
+for the reflection and probe query work. The archived translator diffs are scoped to
+crates/larp-shader and exclude game inputs and compiled shaders.
+
+- [Site support](07abe2251661a734df6a650148378436cebc93da/translator.patch) and
+  [query tables](777a38fc8a723da8adfdc3aed9713cf57ce77929/translator.patch) are adapted
+  in [compat-main](777a38fc8a723da8adfdc3aed9713cf57ce77929/compat-main).
+  The bridges preserve host guards, bind heap views for translated queries and limit
+  the larger proof budget to eligible programs.
+- [Wave and memory guards](e517a601c98a326265cd6bbe20739a7519574b69/compat-main/wave-guards.patch)
+  keep the existing water and shadow safeguards.
+- The submerged volumetrics change below applies directly.
+
+Validate with replacements disabled and both host wave limits. Check translator
+refusals as well as the process exit code. The wave32 projected-decal program
+e4a9f58e3acfcf7b still fails the per-lane descriptor safety check. Do not promote
+this pilot until the failed translation and visual coverage are resolved.
+
+## Inevitable Build v1.0.11
+
+[Upstream source](https://git.gtahub.st/Thanontos/CNF-Inevitable-Build/src/commit/c88cbb96f04d4e969d9b3dc22773caa2ca195ac5) · [GPL-3.0 license](https://git.gtahub.st/Thanontos/CNF-Inevitable-Build/src/commit/c88cbb96f04d4e969d9b3dc22773caa2ca195ac5/LICENSE) · [Credits](https://git.gtahub.st/Thanontos/CNF-Inevitable-Build/src/commit/c88cbb96f04d4e969d9b3dc22773caa2ca195ac5/CREDITS.md)
+
+[Translator patch](c88cbb96f04d4e969d9b3dc22773caa2ca195ac5/translator.patch) is the complete crates/larp-shader diff
+from 15408289aa0d1a6d8ab17ab778a79d9d1b718cda to c88cbb96f04d4e969d9b3dc22773caa2ca195ac5.
+SHA-256 is 9af6a809838e36f73c35cfd93d266d2600f38f23cbe974568b2c743940cf5d1a.
+Recreate with Git diff using --full-index --binary --no-ext-diff --no-textconv and the path above.
+It adds scalar escape analysis, guarded wave reads and tests for the two-half treatment
+of submerged volumetrics (926c46bab3b86bd6). The existing replacement can mask this route.
+Changes to translator sources can invalidate shader translations and warm pipelines.

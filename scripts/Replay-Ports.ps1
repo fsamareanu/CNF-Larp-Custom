@@ -5,7 +5,7 @@ param(
     [Parameter(Mandatory)][string]$Source,
     [Parameter(Mandatory)][string]$Output,
     [string]$ResumeFrom,
-    [ValidateSet('RecorderDilihPreview','RecorderDilihPerformance')][string]$Series
+    [ValidateSet('RecorderDilihPreview','RecorderDilihPerformance','RecorderDilihThanontos')][string]$Series
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
@@ -14,9 +14,21 @@ $stack = Get-Content "$root/configuration/dilih-main.json" -Raw | ConvertFrom-Js
 $inputTree = git -C $Source write-tree
 if ($inputTree -cne $stack.inputTree) { throw 'DILIH input mismatch' }
 $entries = @($stack.patches)
-if ($Series -eq 'RecorderDilihPerformance') {
+if ($Series -in 'RecorderDilihPerformance','RecorderDilihThanontos') {
     $perf = Get-Content "$root/configuration/production-main.json" -Raw | ConvertFrom-Json
     if ($entries[-1].tree -cne $perf.inputTree) { throw 'Performance input mismatch' }
+    if ($Series -eq 'RecorderDilihThanontos') {
+        # Production patch bytes stay unchanged, but each resulting tree includes the translator.
+        $translator = Get-Content "$root/configuration/thanontos.json" -Raw | ConvertFrom-Json
+        if ($translator.inputTree -cne $perf.inputTree -or $translator.production.Count -ne $perf.patches.Count) {
+            throw 'Thanontos inputs differ from the verified performance series'
+        }
+        $entries += $translator.patches
+        for ($i = 0; $i -lt $perf.patches.Count; $i++) {
+            if ($translator.production[$i].key -cne $perf.patches[$i].key) { throw "Port order changed at $i" }
+            $perf.patches[$i].tree = $translator.production[$i].tree
+        }
+    }
     $entries += $perf.patches
 }
 

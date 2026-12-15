@@ -4,7 +4,7 @@ param(
     [string]$Output = (Join-Path $PSScriptRoot 'build'),
     [string]$LarpZip,
     [string]$DilihZip,
-    [ValidateSet('Dilih','Recorder','RecorderSampler','RecorderDilihPreview','RecorderDilihPerformance','RecorderDilih','Baseline')]
+    [ValidateSet('Dilih','Recorder','RecorderSampler','RecorderDilihPreview','RecorderDilihPerformance','RecorderDilihThanontos','RecorderDilih','Baseline')]
     [string]$Series = 'Dilih',
     [string]$SourceMirror,
     [string]$ResumeFrom,
@@ -14,10 +14,10 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
-if ($DilihTablesZip -and ($SourceOnly -or $Series -notin 'RecorderDilihPreview','RecorderDilihPerformance')) {
+if ($DilihTablesZip -and ($SourceOnly -or $Series -notin 'RecorderDilihPreview','RecorderDilihPerformance','RecorderDilihThanontos')) {
     throw 'Private tables require a compiled DILIH preview or performance build.'
 }
-if ($ResumeFrom -and (!$SourceOnly -or $Test -or $Series -notin 'RecorderDilihPreview','RecorderDilihPerformance')) {
+if ($ResumeFrom -and (!$SourceOnly -or $Test -or $Series -notin 'RecorderDilihPreview','RecorderDilihPerformance','RecorderDilihThanontos')) {
     throw 'ResumeFrom is only for source-only main preview or performance iterations.'
 }
 $Output = [IO.Path]::GetFullPath($Output, $PWD.Path)
@@ -43,7 +43,7 @@ function Get-Archive($Info, $Local, $Name) {
 git init -q $src
 git -C $src config core.autocrlf true
 $private = $Series -ne 'Dilih'
-$early = $Series -in 'Recorder','RecorderSampler','RecorderDilihPreview','RecorderDilihPerformance'
+$early = $Series -in 'Recorder','RecorderSampler','RecorderDilihPreview','RecorderDilihPerformance','RecorderDilihThanontos'
 if ($private) { $order = Get-Content "$PSScriptRoot/configuration/recorder.json" -Raw | ConvertFrom-Json }
 # The main preview is separate from the complete historical donor series.
 if ($early) {
@@ -92,15 +92,18 @@ if ($private) {
         Add-RecorderPatch 'recorder/first/compat-main/03-recorder-manifest' $manifestTree
         $meterTree = if ($Series -eq 'Recorder') { $order.meter } else { $order.sampledMeter }
         Add-RecorderPatch 'recorder/first/compat-main/04-frame-intervals' $meterTree
-        if ($Series -in 'RecorderDilihPreview','RecorderDilihPerformance') {
+        if ($Series -in 'RecorderDilihPreview','RecorderDilihPerformance','RecorderDilihThanontos') {
             & "$PSScriptRoot/scripts/Replay-Ports.ps1" -Source $src -Output $Output -ResumeFrom $ResumeFrom -Series $Series
         }
         git -C $src diff --quiet
         if (!$SourceOnly) {
-            & "$PSScriptRoot/scripts/Compile.ps1" -Source $src -Output $Output -StageShaders -Test:$Test
-            if ($Series -in 'RecorderDilihPreview','RecorderDilihPerformance') {
+            & "$PSScriptRoot/scripts/Compile.ps1" -Source $src -Output $Output -StageShaders:($Series -ne 'RecorderDilihThanontos') -Test:$Test
+            if ($Series -in 'RecorderDilihPreview','RecorderDilihPerformance','RecorderDilihThanontos') {
                 # Only seed a fresh package. Never replace a player's existing overrides.
                 [IO.File]::Copy("$PSScriptRoot/configuration/user.env", (Join-Path $Output 'user.env'), $false)
+                if ($Series -eq 'RecorderDilihThanontos') {
+                    Add-Content -LiteralPath "$Output/user.env" -Value "LARP_SHADER_REPLACE=0" -Encoding utf8
+                }
                 if ($DilihTablesZip) {
                     & "$PSScriptRoot/scripts/Stage-DilihTables.ps1" -Archive $DilihTablesZip -Output $Output
                 }
