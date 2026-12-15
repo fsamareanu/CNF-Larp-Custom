@@ -1,0 +1,110 @@
+diff --git a/apps/larp/src/main.rs b/apps/larp/src/main.rs
+index 4eedeb78fb672ec69ffa151e756d5b8b3a6b204c..8a315417dc0825394163e52cf006ee10a85e3f09 100644
+--- a/apps/larp/src/main.rs
++++ b/apps/larp/src/main.rs
+@@ -504,6 +504,12 @@ fn main() -> Result<()> {
+             let own_exe: Option<std::path::PathBuf> = None;
+             let host = execute.then(host_name::apply);
+             #[cfg(windows)]
++            if execute && std::env::var("LARP_NVPROFILE").as_deref() == Ok("1")
++                && let Ok(path) = &own
++            {
++                nvprofile::opt_in_heap(path);
++            }
++            #[cfg(windows)]
+             let read = nvprofile::startup_heap(own);
+             #[cfg(not(windows))]
+             let read: Option<(Option<u32>, bool)> = None;
+diff --git a/apps/larp/src/nvprofile.rs b/apps/larp/src/nvprofile.rs
+index cd1b78a2010ff88e25d9eb40dc4449fa679efb6d..c0121fba52373a0473f5e77dd850f4d5c0137bd8 100644
+--- a/apps/larp/src/nvprofile.rs
++++ b/apps/larp/src/nvprofile.rs
+@@ -901,6 +901,65 @@ fn report_each(
+     Ok(())
+ }
+ 
++const MIB: u32 = 1 << 20;
++
++/// The heap size for a card with `vram` bytes of its own memory: 2048 MiB
++/// from 11 GiB up, so cards sold as 12 GB get it too (an RTX 5070 or 4070
++/// reports a little under 12 GiB, #335), else 1024 MiB (0 = not known, taken
++/// as a small card).
++fn wanted(vram: u64) -> u32 {
++    if vram >= 11 << 30 { 2048 * MIB } else { 1024 * MIB }
++}
++
++/// The value to leave in the profile: `before` where it is at least
++/// `want`, else `want`. 1536 and 3072 MiB are what earlier builds made by
++/// OR-ing 1024 MiB into 512 MiB or 2048 MiB (the size taken for a bit);
++/// they are put right.
++fn target(before: u32, want: u32) -> u32 {
++    const OURS: [u32; 2] = [1536 * MIB, 3072 * MIB];
++    if before >= want && !OURS.contains(&before) { before } else { want }
++}
++
++fn tune_startup_heap(drs: &mut impl DrsBackend, exe: &str, vram: u64) -> Result<bool> {
++    let (app, same) = effective_application(exe, |key| drs.application(key))?;
++    if !same {
++        bail!("path and basename resolve to different profiles");
++    }
++    let Some(app) = app else { bail!("set up the application with nv-profile first") };
++    if drs.profile_name(app.profile)? != PROFILE {
++        bail!("refusing to change a profile not managed by LARP");
++    }
++    let before = drs.heap(app.profile)?.unwrap_or(0);
++    let after = target(before, wanted(vram));
++    if before == after {
++        return Ok(false);
++    }
++    drs.set_heap(app.profile, after)?;
++    drs.save()?;
++    Ok(true)
++}
++
++/// Use a separate session so a failed save cannot affect the subsequent read.
++pub fn opt_in_heap(exe: &str) {
++    let vram = larp_gpu::vendor::nvidia_vram();
++    if vram == 0 {
++        return;
++    }
++    match Drs::open().and_then(|mut drs| tune_startup_heap(&mut drs, exe, vram)) {
++        Ok(true) => tracing::info!("nvidia: updated the LARP shader heap (LARP_NVPROFILE)"),
++        Ok(false) => {}
++        Err(error) => tracing::warn!("nvidia: shader heap update failed: {error}"),
++    }
++}
++
++#[test]
++fn startup_heap_sizes_respect_larger_custom_values() {
++    assert_eq!(wanted(10 << 30), 1024 * MIB);
++    assert_eq!(wanted(11 << 30), 2048 * MIB);
++    assert_eq!(target(2560 * MIB, wanted(24 << 30)), 2560 * MIB);
++    assert_eq!(target(3072 * MIB, wanted(24 << 30)), 2048 * MIB);
++}
++
+ /// Effective heap in MiB (unset means driver default), and whether a basename write targets it.
+ /// An unavailable driver or failed lookup is unknown, not the 512 MiB default.
+ pub fn startup_heap(exe: Result<String>) -> Option<(Option<u32>, bool)> {
+diff --git a/crates/larp-gpu/src/vendor.rs b/crates/larp-gpu/src/vendor.rs
+index 56072837456955e85ba3535ee3246b4380091e2c..78e106c155b39752e083491a4b2d7e57a8a312b3 100644
+--- a/crates/larp-gpu/src/vendor.rs
++++ b/crates/larp-gpu/src/vendor.rs
+@@ -180,3 +180,18 @@ mod tests {
+         assert!(!turing_or_ampere(NVIDIA, 0x3000));
+     }
+ }
++
++/// The largest own memory of an NVIDIA card in the system, in bytes (0
++/// where none is found). Read before the host device is made.
++pub fn nvidia_vram() -> u64 {
++    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
++    // SAFETY: plain queries.
++    let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else { return 0 };
++    (0..)
++        .map_while(|i| unsafe { factory.EnumAdapters1(i) }.ok())
++        .filter_map(|a| unsafe { a.GetDesc1() }.ok())
++        .filter(|d| d.VendorId == crate::vendor::NVIDIA)
++        .map(|d| d.DedicatedVideoMemory as u64)
++        .max()
++        .unwrap_or(0)
++}

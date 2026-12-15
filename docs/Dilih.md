@@ -2016,3 +2016,7 @@ The [donor mip scheduler](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd8
 ### Offer the larger standard display pool
 
 [Patch 435](../patches/DILIH/compat-main/435-optional-display-pool.patch) adapts [DILIH 1.4.1](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/apps/larp/src/hooks.rs#L393-L447). `LARP_DILIH_DISPLAY_POOL=1` opts into a 192 MiB minimum for triple buffering on standard modes. Native ultrawide keeps its existing layout. Check the retail image and instruction bytes, retaining host sizing on a mismatch. Six isolated layout tests passed. No shader translation change.
+
+### Opt in to NVIDIA shader heap updates
+
+[Patch 436](../patches/DILIH/compat-main/436-startup-heap-opt-in.patch) adapts [DILIH 1.4.1](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/nvprofile.rs#L72-L101). Startup stays read-only unless `LARP_NVPROFILE=1` is set for execution. This writes a persistent driver setting. Only update an existing LARP profile when the executable path and basename agree. Use `nv-profile` for first setup. Do not register siblings or touch cache paths. Target 1,024 MiB below 11 GiB or 2,048 MiB otherwise, correcting legacy 1,536 and 3,072 MiB values. Verified 480 simulated combinations with no driver writes.
