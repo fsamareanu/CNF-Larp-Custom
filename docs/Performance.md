@@ -75,3 +75,31 @@ The [offline fallback](../patches/prod/2fcb1862a4c48b2874bb1eb264f4fc307dfd1710/
 ## Reserve provenance
 
 [50c0eea](../patches/prod/50c0eea65a895bf3dac35966a0c772f56150c24e/mip-reserve-slots.patch) introduced the worker and slots as diagnostic experiment 15, following [Legend’s ownership approach](https://github.com/fixafail/Legend/commit/ef1bfef59dc86a151f11b2dd05fe45f346fc1965). The later fce7c59 patch changes the default only. The [slots adaptation](../patches/prod/50c0eea65a895bf3dac35966a0c772f56150c24e/compat-standalone/slots.patch) keeps the worker, lifetime tests and ready events together. It applies to 3b7c9d2b on the historical DILIH tree, reproducing the [archived combined patch](../patches/legacy/recorder-combined/integration.patch) exactly. Neither standalone main series applies this adaptation. Keep the same allocator on both sides of a recorder overhead comparison.
+
+## Isolated release trial
+
+Use `-PerformanceTrial pick-release` to reproduce the [local experiment](../patches/experiments/pick-release/01-drop-after-picks.patch).
+It remains outside the baseline. In a late capture, a recording worker signaled an event after a
+32.95 ms wait on the coordinating thread. Three samples on that worker over 19.4 ms showed the
+driver below a shadow destructor in heap catch-up. Samples cannot establish continuous duration.
+
+Catch-up moves displaced slot references into a temporary vector until the picks lock is free.
+Existing lists and snapshots retain their references. Strong counts only select offload candidates.
+The bounded [release worker](https://github.com/larpcity/larp/pull/6195) charges the combined shadow
+lengths and falls back inline after unlock. This is separate from [idle shadow retirement](https://github.com/larpcity/larp/pull/6291).
+Costs include transient references, vector growth and an ownership check per displaced copy.
+No new unsafe code, settings or cache changes. Independent replay and 17 targeted tests passed.
+
+One warm 4K Performance screen per configuration, recording and frame generation off, seconds 3–140.
+Entry is separate. The decoder comparison used the baseline executable with `LARP_INFLATE=fast` only.
+
+| Metric | Packed-index baseline | Alternative decoder | Deferred release |
+| --- | ---: | ---: | ---: |
+| Entry (ms) | 407.70 | 368.47 | 389.24 |
+| Frames over 35 / 40 / 50 ms | 14 / 5 / 1 | 12 / 8 / 2 | 12 / 7 / 3 |
+| Worst frame (ms) | 56.34 | 59.81 | 70.38 |
+| P95 / P99 (ms) | 21.51 / 25.54 | 21.72 / 26.18 | 21.98 / 26.25 |
+| 1% / 0.1% lows (FPS) | 32.34 / 22.57 | 31.78 / 21.56 | 31.58 / 20.37 |
+
+Both screens had more frames over 40 and 50 ms. Neither advanced to reverse-order validation.
+The late spike near 121 seconds remained in all three runs. A single screen cannot establish causality.

@@ -1,0 +1,92 @@
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index a0525a3249a44d927930f0f31d421d0147f1d262..8c065b62c79e96423c616ad3a3907151a52dad19 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -2584,15 +2584,22 @@ impl<T> Picks<T> {
+     /// Updates `slot` to `now`, skipping all index/span mutations when nothing
+     /// changed.
+     fn update(&mut self, slot: u32, now: Option<Picked<T>>) {
++        drop(self.replace(slot, now));
++    }
++
++    /// Give the caller the old slot's reference. Removing its span and
++    /// invalidating a snapshot can leave this as the last reference.
++    fn replace(&mut self, slot: u32, now: Option<Picked<T>>) -> Option<std::sync::Arc<T>> {
+         match (self.slots.get(&slot), now.as_ref()) {
+-            (None, None) => return,
+-            (Some(was), Some(next)) if was.same(next) => return,
++            (None, None) => return None,
++            (Some(was), Some(next)) if was.same(next) => return None,
+             _ => {}
+         }
+-        self.take(slot);
++        let old = self.take(slot).and_then(|pick| pick.copy);
+         if let Some(now) = now {
+             self.put(slot, now);
+         }
++        old.map(|(shadow, _, _)| shadow)
+     }
+ 
+     /// Returns the cached snapshot of `(shadow, min_from, max_to)` for every
+@@ -5463,6 +5470,7 @@ impl State {
+         slots.sort_unstable();
+         slots.dedup();
+         let mut asks = Vec::with_capacity(slots.len());
++        let mut displaced = Vec::new();
+         for &index in &slots {
+             let handle = heap.handle(index);
+             // Every catch-up slot was explicitly written, so none can defer as stale.
+@@ -5485,9 +5493,21 @@ impl State {
+             if let Some((shadow, from, to)) = now.as_ref().and_then(|p| p.copy.as_ref()) {
+                 asks.push((shadow.clone(), *from, *to));
+             }
+-            picks.update(index, now);
++            if let Some(old) = picks.replace(index, now) {
++                displaced.push(old);
++            }
+         }
+         drop(kept);
++        // Driver release can block. Even a full reaper drops inline here,
++        // outside HEAP_PICKS. Counts only select work worth offloading.
++        // Lists and published snapshots keep their own references.
++        displaced.retain(|old| std::sync::Arc::strong_count(old) == 1);
++        if !displaced.is_empty() {
++            let bytes = displaced.iter().fold(0usize, |sum, old| {
++                sum.saturating_add(usize::try_from(old.span().1).unwrap_or(usize::MAX))
++            });
++            crate::host::reap_now(bytes, displaced);
++        }
+         for (shadow, from, to) in asks {
+             shadow.refresh(list, from, to - from, Ask::sized(Who::HeapViews, to - from));
+         }
+@@ -10208,6 +10228,30 @@ mod picks_tests {
+         by_id.into_iter().map(|(id, (f, t))| (id, f, t)).collect()
+     }
+ 
++    #[test]
++    fn replaced_pick_outlives_the_lock_without_changing_the_published_span() {
++        let heap = Mutex::new(Picks::<u32>::default());
++        let pick = |s| Picked { copy: Some((s, 100, 200)), watch: (100, 200), entry: Some(10) };
++        let old = Arc::new(1);
++        let weak = Arc::downgrade(&old);
++        let mut picks = heap.lock().unwrap();
++        picks.update(7, Some(pick(old.clone())));
++        assert!(picks.replace(7, Some(pick(old))).is_none());
++        let published = picks.published_spans();
++        let displaced = picks.replace(7, Some(pick(Arc::new(2)))).unwrap();
++        assert_eq!(snap_sorted(&mut picks), vec![(2, 100, 200)]);
++        assert!(Arc::ptr_eq(&published[0].0, &displaced));
++        drop(published);
++        drop(picks);
++        assert_eq!(Arc::strong_count(&displaced), 1);
++        drop(displaced);
++        assert!(weak.upgrade().is_none());
++        let mut picks = heap.lock().unwrap();
++        assert_eq!(*picks.replace(7, None).unwrap(), 2);
++        assert!(picks.replace(7, None).is_none());
++        assert!(snap_sorted(&mut picks).is_empty());
++    }
++
+     #[test]
+     fn picks_cached_spans_skip_rebuild_on_unchanged_and_interior_updates() {
+         let mut picks = Picks::<u32>::default();
