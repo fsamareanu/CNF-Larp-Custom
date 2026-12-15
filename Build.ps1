@@ -4,7 +4,7 @@ param(
     [string]$Output = (Join-Path $PSScriptRoot 'build'),
     [string]$LarpZip,
     [string]$DilihZip,
-    [ValidateSet('Dilih','Recorder','RecorderSampler','RecorderDilihPreview','RecorderDilih','Baseline')]
+    [ValidateSet('Dilih','Recorder','RecorderSampler','RecorderDilihPreview','RecorderDilihPerformance','RecorderDilih','Baseline')]
     [string]$Series = 'Dilih',
     [string]$SourceMirror,
     [switch]$SourceOnly,
@@ -35,7 +35,7 @@ function Get-Archive($Info, $Local, $Name) {
 git init -q $src
 git -C $src config core.autocrlf true
 $private = $Series -ne 'Dilih'
-$early = $Series -in 'Recorder','RecorderSampler','RecorderDilihPreview'
+$early = $Series -in 'Recorder','RecorderSampler','RecorderDilihPreview','RecorderDilihPerformance'
 if ($private) { $order = Get-Content "$PSScriptRoot/configuration/recorder.json" -Raw | ConvertFrom-Json }
 # The main preview is separate from the complete historical donor series.
 if ($early) {
@@ -84,7 +84,7 @@ if ($private) {
         Add-RecorderPatch 'recorder/first/compat-main/03-recorder-manifest' $manifestTree
         $meterTree = if ($Series -eq 'Recorder') { $order.meter } else { $order.sampledMeter }
         Add-RecorderPatch 'recorder/first/compat-main/04-frame-intervals' $meterTree
-        if ($Series -eq 'RecorderDilihPreview') {
+        if ($Series -in 'RecorderDilihPreview','RecorderDilihPerformance') {
             $preview = Get-Content "$PSScriptRoot/configuration/dilih-main.json" -Raw | ConvertFrom-Json
             Assert-Equal (git -C $src write-tree) $preview.inputTree 'DILIH preview input'
             foreach ($port in $preview.patches) {
@@ -93,10 +93,19 @@ if ($private) {
                 Add-RecorderPatch $port.name $port.tree
             }
         }
+        if ($Series -eq 'RecorderDilihPerformance') {
+            $perf = Get-Content "$PSScriptRoot/configuration/production-main.json" -Raw | ConvertFrom-Json
+            Assert-Equal (git -C $src write-tree) $perf.inputTree 'Performance input'
+            foreach ($port in $perf.patches) {
+                $file = Join-Path $patches "prod/$($port.path)"
+                Assert-Equal (Get-FileHash -LiteralPath $file).Hash $port.sha256 $port.key
+                Add-RecorderPatch "prod/$($port.path -replace '\.patch$','')" $port.tree
+            }
+        }
         git -C $src diff --quiet
         if (!$SourceOnly) {
             & "$PSScriptRoot/scripts/Compile.ps1" -Source $src -Output $Output -StageShaders -Test:$Test
-            if ($Series -eq 'RecorderDilihPreview') {
+            if ($Series -in 'RecorderDilihPreview','RecorderDilihPerformance') {
                 # Copy only the dependency notices in the verified preview tree.
                 $notices = git -C $src ls-files -- package/bin/licenses/fontdue package/bin/licenses/libdeflate
                 foreach ($notice in $notices) {

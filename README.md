@@ -1,5 +1,7 @@
 # 1.3.1-2-dev
 
+For the [main-based performance stack](docs/Performance.md), run `./Build.ps1 -Series RecorderDilihPerformance -SourceOnly -Output build/performance`. Omit `-SourceOnly` to compile into a fresh output folder. The historical `Baseline` series remains separate.
+
 The main-based preview uses `./Build.ps1 -Series RecorderDilihPreview -Output build/preview`.
 The private preview stages the compiled shader set in `bin/shader-replace` beside `bin/larp.exe`. Keep the two together. Staging checks shader names against the build inventory, verifies sidecars against their source files and rejects unrelated files before copying.
 Keep the preview `bin/licenses/fontdue` and `bin/licenses/libdeflate` notices with the executable.
