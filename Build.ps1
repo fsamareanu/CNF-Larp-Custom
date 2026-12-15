@@ -95,6 +95,7 @@ if ($private) {
         if ($Series -in 'RecorderDilihPreview','RecorderDilihPerformance','RecorderDilihThanontos') {
             & "$PSScriptRoot/scripts/Replay-Ports.ps1" -Source $src -Output $Output -ResumeFrom $ResumeFrom -Series $Series
         }
+        & "$PSScriptRoot/scripts/Apply-RecorderTiming.ps1" -Source $src
         git -C $src diff --quiet
         if (!$SourceOnly) {
             & "$PSScriptRoot/scripts/Compile.ps1" -Source $src -Output $Output -StageShaders:($Series -ne 'RecorderDilihThanontos') -Test:$Test
