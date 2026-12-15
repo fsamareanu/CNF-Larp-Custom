@@ -1,3 +1,7 @@
+## Mandatory workflow optimization
+
+- For every task, review the method for avoidable work. Reuse verified results only when their inputs and dependencies still match, batch compatible changes, and parallelize independent checks where safe. Measure the effect, preserve isolation and reproducibility, and retain every required safety, quality and acceptance check.
+
 ## Source patch review
 
 - Keep ports minimally invasive. Reuse equivalent upstream behavior and existing extension points. Isolate new logic in focused modules with thin integration points where practical. Limit edits to shared files to what the change requires, and document why broader edits are necessary. Preserve all existing requirements, including functional parity, source formatting, attribution, replay order, safety checks and tests.

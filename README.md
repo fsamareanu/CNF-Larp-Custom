@@ -1,5 +1,7 @@
 # 1.3.1-2-dev
 
+See [validation and incremental replay](docs/Validation.md) for fast local checks, isolated hardware tests and release requirements.
+
 For the [main-based performance stack](docs/Performance.md), run `./Build.ps1 -Series RecorderDilihPerformance -SourceOnly -Output build/performance`. Omit `-SourceOnly` to compile into a fresh output folder. The historical `Baseline` series remains separate.
 
 The main-based preview uses `./Build.ps1 -Series RecorderDilihPreview -Output build/preview`.

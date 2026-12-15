@@ -7,11 +7,15 @@ param(
     [ValidateSet('Dilih','Recorder','RecorderSampler','RecorderDilihPreview','RecorderDilihPerformance','RecorderDilih','Baseline')]
     [string]$Series = 'Dilih',
     [string]$SourceMirror,
+    [string]$ResumeFrom,
     [switch]$SourceOnly,
     [switch]$Test
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
+if ($ResumeFrom -and (!$SourceOnly -or $Test -or $Series -notin 'RecorderDilihPreview','RecorderDilihPerformance')) {
+    throw 'ResumeFrom is only for source-only main preview or performance iterations.'
+}
 $Output = [IO.Path]::GetFullPath($Output, $PWD.Path)
 if (Test-Path -LiteralPath $Output) { throw "Use a fresh output directory: $Output" }
 $drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($Output))
@@ -85,22 +89,7 @@ if ($private) {
         $meterTree = if ($Series -eq 'Recorder') { $order.meter } else { $order.sampledMeter }
         Add-RecorderPatch 'recorder/first/compat-main/04-frame-intervals' $meterTree
         if ($Series -in 'RecorderDilihPreview','RecorderDilihPerformance') {
-            $preview = Get-Content "$PSScriptRoot/configuration/dilih-main.json" -Raw | ConvertFrom-Json
-            Assert-Equal (git -C $src write-tree) $preview.inputTree 'DILIH preview input'
-            foreach ($port in $preview.patches) {
-                $file = Join-Path $patches "$($port.name).patch"
-                Assert-Equal (Get-FileHash -LiteralPath $file).Hash $port.sha256 $port.name
-                Add-RecorderPatch $port.name $port.tree
-            }
-        }
-        if ($Series -eq 'RecorderDilihPerformance') {
-            $perf = Get-Content "$PSScriptRoot/configuration/production-main.json" -Raw | ConvertFrom-Json
-            Assert-Equal (git -C $src write-tree) $perf.inputTree 'Performance input'
-            foreach ($port in $perf.patches) {
-                $file = Join-Path $patches "prod/$($port.path)"
-                Assert-Equal (Get-FileHash -LiteralPath $file).Hash $port.sha256 $port.key
-                Add-RecorderPatch "prod/$($port.path -replace '\.patch$','')" $port.tree
-            }
+            & "$PSScriptRoot/scripts/Replay-Ports.ps1" -Source $src -Output $Output -ResumeFrom $ResumeFrom -Series $Series
         }
         git -C $src diff --quiet
         if (!$SourceOnly) {
