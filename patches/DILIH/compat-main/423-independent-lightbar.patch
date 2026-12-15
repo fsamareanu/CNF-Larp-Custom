@@ -1,0 +1,134 @@
+diff --git a/crates/larp-hle/src/modules/gameinput/playstation.rs b/crates/larp-hle/src/modules/gameinput/playstation.rs
+index d84bec042fd3533070f722eee202e9f316c2676a..568a8c03cb0df0a51f640373300b3f9333c1b136 100644
+--- a/crates/larp-hle/src/modules/gameinput/playstation.rs
++++ b/crates/larp-hle/src/modules/gameinput/playstation.rs
+@@ -8,8 +8,8 @@
+ //! has priority over HID, since a remapper can present the same pad twice.
+ //!
+ //! Unset, `LARP_DS_TRIGGERS` defaults to on when a DualSense is
+-//! detected (forwarding the title's PS5 adaptive-trigger effects, light bar, R2
+-//! vehicle notch and PS5 rumble curve); set `0` to turn them off.
++//! detected (adaptive triggers, notch and PS5 rumble curve). A dynamic
++//! light bar follows the title even with triggers off, also on DualShock 4.
+ //!
+ //! The DualShock 4 reading and the rumble reports (both pads, with the CRC
+ //! that Bluetooth output reports carry) are ported from
+@@ -256,7 +256,7 @@ pub(super) fn hooks_enabled() -> bool {
+     }
+ }
+ 
+-/// `LARP_DS_TRIGGERS=0`: disable adaptive triggers, title light bar, R2 notch and PS5 rumble curve.
++/// `LARP_DS_TRIGGERS=0`: disable adaptive triggers, R2 notch and PS5 rumble curve.
+ /// `LARP_DS_TRIGGERS=1`: forward the title's DualSense effects & trigger rumble (default when a DualSense is connected, including pads connected after launch).
+ /// `LARP_DS_TRIGGERS=2`: fixed strong feedback test on both triggers.
+ /// `LARP_DS_TRIGGERS=3`: the title's PlayStation preset demo (left = brake curve, right = rifle break).
+@@ -317,7 +317,7 @@ pub(super) fn configured_lightbar() -> Option<[u8; 3]> {
+ 
+ fn parse_lightbar_color(raw: &str) -> Option<[u8; 3]> {
+     let s = raw.trim();
+-    if s.eq_ignore_ascii_case("off") {
++    if s == "0" || s.eq_ignore_ascii_case("off") {
+         return Some([0, 0, 0]);
+     }
+     if s.eq_ignore_ascii_case("blue") {
+@@ -736,8 +736,8 @@ const LIGHTBAR_DEFAULT: [u8; 3] = [0, 0, 0x40];
+ 
+ /// Points the title's pad apply at [`apply_hook`], which forwards the effects
+ /// it builds and then runs the original, and installs the PS5 R2 vehicle notch
+-/// and rumble curve. Placed unless `LARP_DS_TRIGGERS=0` (or `LARP_DUALSENSE=0`
+-/// in auto mode), and only when the slot still holds the expected function.
++/// and rumble curve. A dynamic light bar needs the apply hook even when
++/// triggers are off. Check the original slot before installing either.
+ /// Hooks activate automatically when a PlayStation pad is present at startup or
+ /// connects later, leaving Xbox controllers untouched while none is connected.
+ #[cfg(windows)]
+@@ -751,8 +751,9 @@ pub(super) fn install_hook() {
+     }
+     let (sense, shock) = detected_pads();
+     update_reader(Reader::Hid, sense, shock);
+-    if !hooks_enabled() {
+-        tracing::debug!("adaptive triggers: disabled (LARP_DS_TRIGGERS=0 or LARP_DUALSENSE=0)");
++    let triggers = hooks_enabled();
++    if !triggers && (mode() == Mode::Off || configured_lightbar().is_some()) {
++        tracing::debug!("PlayStation controller: no title effects requested");
+         return;
+     }
+     let active = enabled();
+@@ -796,11 +797,15 @@ pub(super) fn install_hook() {
+         )
+     };
+     ORIGINAL.store(original, Ordering::Release);
++    if !triggers {
++        tracing::debug!("PlayStation controller: forwarding light bar effects only");
++        return;
++    }
+     if active {
+         tracing::info!("adaptive triggers: forwarding the title's DualSense effects");
+     } else {
+         tracing::info!(
+-            "adaptive triggers: hooks ready in standby (will activate automatically when a PlayStation pad connects; LARP_DS_TRIGGERS=0 disables)"
++            "adaptive triggers: hooks ready in standby for a DualSense"
+         );
+     }
+     let log = env_flag("LARP_PAD_EFFECTS_LOG");
+@@ -831,12 +836,13 @@ unsafe extern "system" fn apply_hook(
+         unsafe { std::mem::transmute(original) };
+     // SAFETY: forwarded from the title's call.
+     let result = unsafe { original(pad, list) };
+-    if enabled()
++    let triggers = enabled();
++    if (triggers || playstation_prompts())
+         && !RELEASING.load(Ordering::Acquire)
+         && let Some(base) = crate::runtime::main_image()
+     {
+         // SAFETY: the list is the title's, and `capture` checks every pointer.
+-        unsafe { capture(base, list) };
++        unsafe { capture(base, list, triggers) };
+     }
+     result
+ }
+@@ -862,7 +868,7 @@ fn note_target(ty: i32, target: u32) {
+ /// Reads the effect objects the title built and keeps the last one of each
+ /// trigger. The list is `{ pointer, count }` at `list`.
+ #[cfg(windows)]
+-unsafe fn capture(base: usize, list: *const std::ffi::c_void) {
++unsafe fn capture(base: usize, list: *const std::ffi::c_void, triggers: bool) {
+     // The title sends an effect when it changes, not every frame: a trigger
+     // keeps its effect until the title sends another or releases it.
+     if list.is_null() {
+@@ -878,7 +884,7 @@ unsafe fn capture(base: usize, list: *const std::ffi::c_void) {
+     let in_image = |address: usize, size: usize| {
+         address >= base && address.saturating_add(size) <= base.saturating_add(IMAGE_MAX)
+     };
+-    let mut found = *TITLE_EFFECTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
++    let mut found = triggers.then(|| *TITLE_EFFECTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+     for index in 0..count as usize {
+         // SAFETY: checked pointer array.
+         let object = unsafe { std::ptr::read_unaligned(objects.add(index)) };
+@@ -920,6 +926,7 @@ unsafe fn capture(base: usize, list: *const std::ffi::c_void) {
+             }
+             continue;
+         }
++        let Some(found) = found.as_mut() else { continue };
+         let side = match target {
+             2 => 0,
+             3 => 1,
+@@ -941,7 +948,9 @@ unsafe fn capture(base: usize, list: *const std::ffi::c_void) {
+         }
+         found[side] = effect;
+     }
+-    *TITLE_EFFECTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = found;
++    if let Some(found) = found {
++        *TITLE_EFFECTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = found;
++    }
+ }
+ 
+ /// A knob of the DualSense page kept as f32 bits.
+@@ -3314,6 +3323,7 @@ mod tests {
+     #[test]
+     fn lightbar_color_parser_supports_off_and_named_presets() {
+         assert_eq!(parse_lightbar_color("off"), Some([0, 0, 0]));
++        assert_eq!(parse_lightbar_color(" 0 "), Some([0, 0, 0]));
+         assert_eq!(parse_lightbar_color(" OFF "), Some([0, 0, 0]));
+         assert_eq!(parse_lightbar_color("blue"), Some(LIGHTBAR_DEFAULT));
+         assert_eq!(parse_lightbar_color("#FF0080"), Some([0xFF, 0x00, 0x80]));
