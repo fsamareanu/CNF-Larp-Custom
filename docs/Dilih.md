@@ -84,11 +84,11 @@ The opt-in scans a lane under lock and bypasses graphics grouping during the hol
 
 ### Private startup data
 
-On Windows, a compiled `RecorderDilihPreview` or `RecorderDilihPerformance` build stages [user.env](../configuration/user.env) in the package root. Merge those two lines into an existing package's `user.env` beside `options.ini`. Keep one assignment per key and leave the shipped launcher unchanged.
+On Windows, a compiled `RecorderDilihPreview` or `RecorderDilihPerformance` build stages [user.env](../configuration/user.env) in the package root. The performance executable also defaults to both settings internally. The preview still needs the two lines in `user.env` beside `options.ini`. Keep one assignment per key and leave the shipped launcher unchanged.
 
 - `LARP_CHUNKS=0` disables location-based pipeline selection and release. The spatial pipeline maps are inactive in this mode.
 - `LARP_WARM=all` selects the full known list for startup. The engine can accept menu input while preparing the list and holds world entry for queued work. It can still release unused graphics pipelines after caching them. Keep the default memory guard. Forcing full graphics residency bypasses that guard.
-- Removing both lines restores the donor's location-based and previously used pipeline policy. Changes to the runtime environment can invalidate the warm manifest. Keep the cache at the same path across launches.
+- Set `LARP_CHUNKS=1` and `LARP_WARM=used` to restore the donor policy explicitly. Changes to the runtime environment can invalidate the warm manifest. Keep the cache at the same path across launches.
 
 To include the optional private tables, download [DILIH v1.4.1](https://github.com/RicerBoy/DropItLikeItsHot/releases/tag/v1.4.1) and supply the original ZIP. PowerShell 7.4 and Node.js are required for staging. Choose one of these commands.
 
@@ -103,7 +103,7 @@ The importer checks the pinned ZIP digest, reads only the donor executable as da
 
 For a package with populated `created-pipelines.bin` and `created-shaders.bin`, optionally copy [Precompile-BeforePlay.ps1](../scripts/Precompile-BeforePlay.ps1) to the package root as `user.ps1`. Preserve existing launcher logic. Use the standard Series X command file, which runs a dedicated PowerShell process. Do not dot-source the hook into an interactive shell because it terminates the launcher process on failure. For a fresh cache, collect the catalogs first.
 
-With `LARP_WARM=all`, this hook prepares every catalogued pipeline and its referenced shaders. It passes the title manifest to select the correct settings. Keep a raw shader survey separate. A standalone translation failure aborts the survey before pipeline preparation begins. A survey result does not establish which pipelines are affected. Comment out `LARP_WARM=all` to skip the hook. It waits for a successful exit before launching. Progress appears in the console and diagnostics go to `logs/precompile.log`. Correct failures and retry, or remove the hook to restore normal startup. Repeat launches check the compiler's stamp and blob inventory. Newly encountered states, driver rejection and later reloads can still stall a draw. Test the launcher contract with `./scripts/Test-PrecompileGate.ps1 -Output ./build/gate-test` in a fresh folder.
+With `LARP_WARM=all`, this hook prepares every catalogued pipeline and its referenced shaders. It passes the title manifest to select the correct settings. Keep a raw shader survey separate. A standalone translation failure aborts the survey before pipeline preparation begins. A survey result does not establish which pipelines are affected. Comment out `LARP_WARM=all` to skip the separate offline process. The performance executable still warms the catalog internally. It waits for a successful exit before launching. Progress appears in the console and diagnostics go to `logs/precompile.log`. Correct failures and retry, or remove the hook to restore normal startup. Repeat launches check the compiler's stamp and blob inventory. Newly encountered states, driver rejection and later reloads can still stall a draw. Test the launcher contract with `./scripts/Test-PrecompileGate.ps1 -Output ./build/gate-test` in a fresh folder.
 
 ### Offline precompile
 
