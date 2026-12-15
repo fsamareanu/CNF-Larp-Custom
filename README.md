@@ -8,7 +8,8 @@ The main-based preview uses `./Build.ps1 -Series RecorderDilihPreview -Output bu
 The private preview stages the compiled shader set in `bin/shader-replace` beside `bin/larp.exe`. Keep the two together. Staging checks shader names against the build inventory, verifies sidecars against their source files and rejects unrelated files before copying.
 Keep the preview `bin/licenses/fontdue` and `bin/licenses/libdeflate` notices with the executable.
 Its executable includes [offline precompile](docs/Dilih.md#offline-precompile).
-Run `larp.exe precompile --help` to see the options. The command is opt-in.
+Fresh DILIH preview and performance packages ship [user.env](configuration/user.env) with `LARP_CHUNKS=0` and `LARP_WARM=all`. Keep your existing graphics settings when updating. The two settings select the full known catalog at startup, with normal memory limits.
+See [private DILIH 1.4.1 tables and the optional pre-launch check](docs/Dilih.md#private-startup-data) for `-DilihTablesZip` and the Windows launcher hook. The tables and third-party runtime DLLs stay outside Git.
 For [recorder comparisons](docs/Recorder.md#recorder-first-replay), warm the preview once and keep the pipeline path fixed. Capture paths can vary.
 
 ## Earlier 1.3.1-1-dev recipe

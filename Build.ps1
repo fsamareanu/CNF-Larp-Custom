@@ -9,10 +9,14 @@ param(
     [string]$SourceMirror,
     [string]$ResumeFrom,
     [switch]$SourceOnly,
-    [switch]$Test
+    [switch]$Test,
+    [string]$DilihTablesZip
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
+if ($DilihTablesZip -and ($SourceOnly -or $Series -notin 'RecorderDilihPreview','RecorderDilihPerformance')) {
+    throw 'Private tables require a compiled DILIH preview or performance build.'
+}
 if ($ResumeFrom -and (!$SourceOnly -or $Test -or $Series -notin 'RecorderDilihPreview','RecorderDilihPerformance')) {
     throw 'ResumeFrom is only for source-only main preview or performance iterations.'
 }
@@ -95,6 +99,11 @@ if ($private) {
         if (!$SourceOnly) {
             & "$PSScriptRoot/scripts/Compile.ps1" -Source $src -Output $Output -StageShaders -Test:$Test
             if ($Series -in 'RecorderDilihPreview','RecorderDilihPerformance') {
+                # Only seed a fresh package. Never replace a player's existing overrides.
+                [IO.File]::Copy("$PSScriptRoot/configuration/user.env", (Join-Path $Output 'user.env'), $false)
+                if ($DilihTablesZip) {
+                    & "$PSScriptRoot/scripts/Stage-DilihTables.ps1" -Archive $DilihTablesZip -Output $Output
+                }
                 # Copy only the dependency notices in the verified preview tree.
                 $notices = git -C $src ls-files -- package/bin/licenses/fontdue package/bin/licenses/libdeflate
                 foreach ($notice in $notices) {

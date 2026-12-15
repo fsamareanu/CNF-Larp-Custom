@@ -82,6 +82,29 @@ The optional policy adds map lookups and occasional pruning under the store lock
 
 The opt-in scans a lane under lock and bypasses graphics grouping during the hold. [Upstream recorded a slower whole-set compile with size ordering](https://github.com/larpcity/larp/commit/e168b47b). Check cold-start completion time before adopting it. Tests cover stale entries, queue priority, worker ownership and return to normal order. The ordering module is registered in the pipeline source fingerprint. This may invalidate a prior manifest. No shader or unsafe changes. This is independent of offline precompile.
 
+### Private startup data
+
+On Windows, a compiled `RecorderDilihPreview` or `RecorderDilihPerformance` build stages [user.env](../configuration/user.env) in the package root. Merge those two lines into an existing package's `user.env` beside `options.ini`. Keep one assignment per key and leave the shipped launcher unchanged.
+
+- `LARP_CHUNKS=0` disables location-based pipeline selection and release. The spatial pipeline maps are inactive in this mode.
+- `LARP_WARM=all` selects the full known list for startup. The engine can accept menu input while preparing the list and holds world entry for queued work. It can still release unused graphics pipelines after caching them. Keep the default memory guard. Forcing full graphics residency bypasses that guard.
+- Removing both lines restores the donor's location-based and previously used pipeline policy. Changes to the runtime environment can invalidate the warm manifest. Keep the cache at the same path across launches.
+
+To include the optional private tables, download [DILIH v1.4.1](https://github.com/RicerBoy/DropItLikeItsHot/releases/tag/v1.4.1) and supply the original ZIP. PowerShell 7.4 and Node.js are required for staging. Choose one of these commands.
+
+```powershell
+# Fresh build
+./Build.ps1 -Series RecorderDilihPerformance -Output ./build/full -DilihTablesZip ./dilih-stable-1.4.1.zip
+# Or add the tables to an existing closed private installation
+./scripts/Stage-DilihTables.ps1 -Archive ./dilih-stable-1.4.1.zip -Output ./my-package
+```
+
+The importer checks the pinned ZIP digest, reads only the donor executable as data and verifies three embedded blocks with the existing extractor. It installs `atlas-effects.txt`, `atlas-cells.txt`, `atlas-textures.txt`, `tex-general-pools.txt` and `cutscene-pipelines.txt` under `cache/pipelines`. Matching files are reusable. Conflicts abort before copying. These are hints for the matching title build, not shader code or PSO descriptions. Never commit or redistribute extracted data. Back up the destination before importing. To revert, remove only files added by that import.
+
+For a package with populated `created-pipelines.bin` and `created-shaders.bin`, optionally copy [Precompile-BeforePlay.ps1](../scripts/Precompile-BeforePlay.ps1) to the package root as `user.ps1`. Preserve existing launcher logic. Use the standard Series X command file, which runs a dedicated PowerShell process. Do not dot-source the hook into an interactive shell because it terminates the launcher process on failure. For a fresh cache, collect the catalogs first.
+
+This hook runs the offline command below with the local shader archive, executable, DLLs and title manifest. It waits for a successful exit before launching. Progress appears in the console and diagnostics go to `logs/precompile.log`. Correct failures and retry, or remove the hook to restore normal startup. Repeat launches check the compiler's stamp and blob inventory. Newly encountered states, driver rejection and later reloads can still stall a draw. Test the launcher contract with `./scripts/Test-PrecompileGate.ps1 -Output ./build/gate-test` in a fresh folder.
+
 ### Offline precompile
 
 The [offline command](../patches/DILIH/compat-main/11-offline-precompile.patch) ports [DILIH's CLI](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/apps/larp/src/precompile.rs) and [pipeline workers](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/pipeline/precompile.rs) to LarpCity's catalog, manifest and native blob writer. It is part of the preview executable. No extra binary, recipe pack or automatic launch step is required.
