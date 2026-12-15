@@ -208,6 +208,7 @@ fn page(
         f.id,
         ms(f.us())
     )?;
+    super::recorder_packed::show(&mut w, f)?;
     let mut seen = BTreeSet::new();
     // Follow generated links until every referenced ID has a destination.
     // Index once per frame instead of searching the event stream for each ID.
@@ -452,6 +453,19 @@ mod tests {
                 assert!(text.contains("module 1 + 0x7") && text.contains("no recorded caller"));
             }
         }
+    }
+
+    #[test]
+    fn packed_totals_link_to_the_worker_on_the_frame_page() {
+        let root = super::super::recorder_output::reserve(&std::env::temp_dir(), std::path::Path::new("reads.csv")).unwrap();
+        let event = super::super::parse("4000,2,88,1,idxhead,4000000,2100000,3").unwrap();
+        let f = Frame { id: 2, lo: 0, hi: 45000, packed: vec![event], ..Default::default() };
+        page(&root, &f, &mut [event], &Default::default()).unwrap();
+        let page = std::fs::read_to_string(root.join("frame-2.html")).unwrap();
+        assert!(page.contains("Packed index reads") && page.contains("one call dominates"));
+        assert!(page.contains("id='thread-88'") && page.contains("2.100 ms"));
+        std::fs::remove_file(root.join("frame-2.html")).unwrap();
+        std::fs::remove_dir(root).unwrap();
     }
 
     #[test]
