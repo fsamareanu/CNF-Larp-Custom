@@ -2,7 +2,7 @@
 
 ## Main with recorder and DILIH
 
-Run `./Build.ps1 -Series RecorderDilihPerformance -SourceOnly -Output build/performance` in a fresh directory. [The ordered manifest](../configuration/production-main.json) starts at DILIH tree `596c7a4fe65f1e1ce00e637f4f2d4f8c4e19cfe0`. The expected final tree is `2fcb1862a4c48b2874bb1eb264f4fc307dfd1710`. The entry point checks every patch hash and tree in this series. Use `RecorderDilihPreview` for the same stack before these ten patches. See [validation](Validation.md) for clean acceptance and incremental development checks.
+Run `./Build.ps1 -Series RecorderDilihPerformance -SourceOnly -Output build/performance` in a fresh directory. [The ordered manifest](../configuration/production-main.json) starts at DILIH tree `596c7a4fe65f1e1ce00e637f4f2d4f8c4e19cfe0`. The expected final tree is `a985de5129f277e66164b06fe8c43b70413e4cd7`. The entry point checks every patch hash and tree in this series. Use `RecorderDilihPreview` for the same stack before these eleven patches. See [validation](Validation.md) for clean acceptance and incremental development checks.
 
 [Main cc19ff33](https://github.com/larpcity/larp/commit/cc19ff33895831cb36d55e4f6ad0d1db10a66774) already provides live RT arrays ([#768](https://github.com/larpcity/larp/pull/768)), shared resource retention ([#6124](https://github.com/larpcity/larp/pull/6124)) and allocation before the mip lock ([#6276](https://github.com/larpcity/larp/pull/6276)). The integrated source retains them. Keep their archived patches for historical replay only.
 
@@ -35,6 +35,10 @@ Register the patch stem, source, revision, optional PR, relative adapter and SHA
 ## Startup defaults
 
 The [startup policy](../patches/prod/02fbf64c6d20cd14183c99cc90f5002267400555/compat-main/startup-defaults.patch) applies after #6659. With no overrides the executable warms the full known catalog and disables location-based deferral. Explicit `LARP_CHUNKS=1` and `LARP_WARM=used` restore the earlier policy. The memory guard, cache format and shader code are unchanged. Longer cold starts are expected. See [package settings](Dilih.md) for the separate offline precompile hook.
+
+## Offline quad masks
+
+The [offline fallback](../patches/prod/2fcb1862a4c48b2874bb1eb264f4fc307dfd1710/compat-main/offline-quad-fallback.patch) follows the runtime rule in [Shader::quad_translated](https://github.com/larpcity/larp/blob/cc19ff33895831cb36d55e4f6ad0d1db10a66774/crates/larp-gpu/src/pipeline.rs). A replacement pixel program draws the whole primitive when a quad mask is requested. Its separate masked variant has no blob. Both offline compilation and the repeat inventory check accept that case only. Each base pipeline still needs its own successful compile and cached blob. Missing translations, ordinary quad failures and synthesized pixel stages remain subject to normal checks. No changes to rendering, cache format or launch switches.
 
 ## Reserve provenance
 

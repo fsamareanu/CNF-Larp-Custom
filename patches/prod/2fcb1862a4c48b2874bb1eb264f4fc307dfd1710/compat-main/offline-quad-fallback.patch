@@ -1,0 +1,89 @@
+diff --git a/crates/larp-gpu/src/pipeline/host.rs b/crates/larp-gpu/src/pipeline/host.rs
+index acfee93..5bb8532 100644
+--- a/crates/larp-gpu/src/pipeline/host.rs
++++ b/crates/larp-gpu/src/pipeline/host.rs
+@@ -2576,6 +2576,22 @@ mod replacement_fallback_tests {
+         TEST_SHARES_ROOT_LAYOUTS.set(was);
+     }
+ 
++    #[test]
++    fn offline_whole_draw_requires_a_quad_and_a_replaced_pixel() {
++        use super::super::make::Pending;
++
++        for (stage, hw, replaced, expected) in [
++            ("pixel", HwStage::Ps, true, true),
++            ("pixel", HwStage::Ps, false, false),
++            ("vertex", HwStage::Vs, true, false),
++        ] {
++            let shader = Shader::for_test(stage, "0000000000000001", translated(hw, vec![1], 0, replaced), None);
++            let base = std::sync::Arc::new(Pending::new(vec![shader], None));
++            assert!(!base.offline_whole_draw());
++            assert_eq!(Pending::quad_of(&base).offline_whole_draw(), expected);
++        }
++    }
++
+     #[test]
+     fn quad_mask_without_pixel_uses_fallback_vertex_translation() {
+         let replaced_dxil = vec![1, 2, 3];
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+index 7150f4d..1cd2a18 100644
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -460,6 +460,15 @@ impl Pending {
+         graphics.is_some_and(|g| g.uses_rect_gs())
+     }
+ 
++    /// A replaced pixel program cannot supply a quad mask (Shader::quad_translated).
++    /// Its base stays in the offline list and must succeed independently.
++    pub(super) fn offline_whole_draw(&self) -> bool {
++        self.base.is_some()
++            && self.shaders.iter().find(|s| s.stage == "pixel").is_some_and(|s| {
++                s.translated().is_some_and(|t| t.replaced)
++            })
++    }
++
+     pub(super) fn precompiled(&self) -> bool {
+         let rect = self.uses_rect_gs();
+         super::manifest::expected_with(&self.key, || super::manifest::entry_scope(&self.shaders, rect))
+diff --git a/crates/larp-gpu/src/pipeline/precompile.rs b/crates/larp-gpu/src/pipeline/precompile.rs
+index 16d7742..8e1adcc 100644
+--- a/crates/larp-gpu/src/pipeline/precompile.rs
++++ b/crates/larp-gpu/src/pipeline/precompile.rs
+@@ -307,7 +307,7 @@ pub fn pipelines(
+     // The same counts can describe a different set of pipelines or a
+     // trimmed cache. Require the host manifest and every blob as well.
+     let mut need = need(old.as_deref(), &stamp, if_needed);
+-    if need == Need::Nothing && (todo.is_empty() || !todo.iter().all(|p| p.precompiled())) {
++    if need == Need::Nothing && (todo.is_empty() || !todo.iter().all(|p| p.precompiled() || p.offline_whole_draw())) {
+         need = Need::All;
+     }
+     if need == Need::Nothing {
+@@ -363,6 +363,7 @@ pub fn pipelines(
+     drop(list);
+     let todo = std::sync::Mutex::new(todo.into_iter());
+     let failed = AtomicUsize::new(0);
++    let whole = AtomicUsize::new(0);
+     timing.track = true;
+     let [made0, loaded0, passed0] = counts();
+     let next = AtomicUsize::new(0);
+@@ -387,7 +388,9 @@ pub fn pipelines(
+                         let p = todo.lock().unwrap_or_else(|e| e.into_inner()).next();
+                         let Some(p) = p else { break };
+                         next.fetch_add(1, Relaxed);
+-                        if !p.precompile() {
++                        if p.offline_whole_draw() {
++                            whole.fetch_add(1, Relaxed);
++                        } else if !p.precompile() {
+                             failed.fetch_add(1, Relaxed);
+                             tracing::error!(pipeline = p.key(), "precompile: pipeline unavailable");
+                         }
+@@ -404,6 +407,9 @@ pub fn pipelines(
+     if let Some(saved) = super::manifest::flush() {
+         saved.map_err(|e| format!("saving warm manifest: {e}"))?;
+     }
++    if whole.load(Relaxed) != 0 {
++        tracing::info!(count = whole.load(Relaxed), "precompile: replaced pixel programs use the base pipeline for quad masks");
++    }
+     if !joined || failed.load(Relaxed) != 0 {
+         return Err(format!("precompile incomplete ({} unavailable pipelines, workers joined: {joined})", failed.load(Relaxed)));
+     }
