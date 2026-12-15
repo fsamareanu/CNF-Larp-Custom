@@ -1,0 +1,98 @@
+diff --git a/crates/larp-shader/tests/shader_book.rs b/crates/larp-shader/tests/shader_book.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..969f0dce4de2945de9a455649c48bb83da7e3beb
+--- /dev/null
++++ b/crates/larp-shader/tests/shader_book.rs
+@@ -0,0 +1,92 @@
++//! DILIH local shader-book validation. Run separately so wave size cannot affect other tests.
++#![cfg(windows)]
++
++fn unique_containers(data: &[u8]) -> Vec<&[u8]> {
++    let mut seen = std::collections::HashSet::new();
++    (0..data.len().saturating_sub(4))
++        .filter(|&at| &data[at..at + 4] == b"DXBC")
++        .filter_map(|at| {
++            let size = larp_shader::Container::parse(&data[at..]).ok()?.size;
++            Some(&data[at..at + size])
++        })
++        .filter(|c| seen.insert(*c))
++        .collect()
++}
++
++#[test]
++fn ignores_invalid_headers_and_keeps_only_the_first_copy() {
++    let mut header = [0u8; 32];
++    header[..4].copy_from_slice(b"DXBC");
++    header[24..28].copy_from_slice(&32u32.to_le_bytes());
++    let mut data = header.to_vec();
++    data.extend_from_slice(&header);
++    header[4] = 1;
++    data.extend_from_slice(&header);
++    data.extend_from_slice(b"DXBC");
++    let found = unique_containers(&data);
++    assert_eq!(found, [&data[..32], &data[64..96]]);
++    assert_eq!(found[0].as_ptr(), data.as_ptr());
++}
++
++/// Every DXBC container in the file `LARP_BOOK` names (a local shader book; nothing of
++/// it is kept) translated as on a 32-lane host and checked by `dxil.dll`: counts per
++/// outcome. Run once with the `LARP_*` switches unset and once with them `1`; the
++/// validated counts must match.
++#[test]
++#[ignore = "needs LARP_BOOK and dxil.dll"]
++fn the_book_validates_with_the_levers() {
++    use std::sync::atomic::{AtomicUsize, Ordering};
++    let path = std::env::var_os("LARP_BOOK").expect("LARP_BOOK");
++    let data = std::fs::read(path).expect("the book");
++    let containers = unique_containers(&data);
++    assert!(!containers.is_empty(), "no valid containers in LARP_BOOK");
++    larp_shader::emit::set_host_max_wave(32);
++    let dll = larp_shader::emit::validator::Validator::default_path();
++    let [next, translated, valid, invalid] = std::array::from_fn::<_, 4, _>(|_| AtomicUsize::new(0));
++    // (offset in the book, digest of the translation), for `LARP_BOOK_DIGESTS`
++    let digests = std::sync::Mutex::new(Vec::new());
++    std::thread::scope(|s| {
++        for _ in 0..8 {
++            s.spawn(|| {
++                let mut v = larp_shader::emit::validator::Validator::load(dll.as_deref()).expect("dxil.dll");
++                while let Some(c) = containers.get(next.fetch_add(1, Ordering::Relaxed)) {
++                    let Ok(mut shader) = larp_shader::emit::translate(c) else { continue };
++                    translated.fetch_add(1, Ordering::Relaxed);
++                    let mut h = std::hash::DefaultHasher::new();
++                    std::hash::Hash::hash(&shader.dxil, &mut h);
++                    digests.lock().unwrap().push((c.as_ptr() as usize - data.as_ptr() as usize, std::hash::Hasher::finish(&h)));
++                    match v.validate(&mut shader.dxil) {
++                        Ok(()) => valid.fetch_add(1, Ordering::Relaxed),
++                        Err(_) => invalid.fetch_add(1, Ordering::Relaxed),
++                    };
++                }
++            });
++        }
++    });
++    // Digests to compare two runs by: the programs a switch changes.
++    if let Some(out) = std::env::var_os("LARP_BOOK_DIGESTS") {
++        let mut d = digests.into_inner().unwrap();
++        d.sort_unstable();
++        let text: String = d.iter().map(|(at, h)| format!("{at} {h:016x}\n")).collect();
++        use std::io::Write;
++        std::fs::File::create_new(out)
++            .expect("new digest file")
++            .write_all(text.as_bytes())
++            .expect("digests");
++    }
++    let switches: Vec<String> = larp_shader::SWITCHES
++        .iter()
++        .filter_map(|n| std::env::var(n).ok().map(|v| format!("{n}={v}")))
++        .collect();
++    let translated = translated.into_inner();
++    let invalid = invalid.into_inner();
++    println!(
++        "book: {} containers, {} translated, {} validated, {} invalid; switches {switches:?}",
++        containers.len(),
++        translated,
++        valid.into_inner(),
++        invalid
++    );
++    assert!(translated > 0, "no translations to validate");
++    assert_eq!(invalid, 0, "DXIL validation failures");
++}
