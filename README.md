@@ -2,6 +2,7 @@
 
 The main-based preview uses `./Build.ps1 -Series RecorderDilihPreview -Output build/preview`.
 The private preview stages the compiled shader set in `bin/shader-replace` beside `bin/larp.exe`. Keep the two together. Staging checks shader names against the build inventory, verifies sidecars against their source files and rejects unrelated files before copying.
+Keep the preview `bin/licenses/fontdue` and `bin/licenses/libdeflate` notices with the executable.
 Its executable includes [offline precompile](docs/Dilih.md#offline-precompile).
 Run `larp.exe precompile --help` to see the options. The command is opt-in.
 For [recorder comparisons](docs/Recorder.md#recorder-first-replay), warm the preview once and keep the pipeline path fixed. Capture paths can vary.

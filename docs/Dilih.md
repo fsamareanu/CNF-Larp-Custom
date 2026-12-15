@@ -2000,3 +2000,7 @@ The [donor mip scheduler](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd8
 ### Initialize the GPU test host after the queue and depth bias ports
 
 [Patch 431](../patches/DILIH/compat-main/431-mock-host-fields.patch) adapts [DILIH's initialize the gpu test host after the queue and depth bias ports](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/host.rs). Patches 125 and 252 extend `Host`. Initialize the [LarpCity test fixture](https://github.com/larpcity/larp/pull/6473) with no outstanding asynchronous build and unsupported dynamic depth bias. Keep [the queue ordering checks](https://github.com/larpcity/larp/pull/6189) and production paths unchanged. Both constructors now supply all 30 fields. No shader or pipeline cache change.
+
+### Retain the overlay and decompression dependency notices
+
+[Patch 432](../patches/DILIH/compat-main/432-dependency-notices.patch) adapts [DILIH's retain the overlay and decompression dependency notices](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/package/bin/licenses/fontdue/fontdue-LICENSE-MIT.txt). Carry the six fontdue notices and both [libdeflate notices](https://github.com/RicerBoy/DropItLikeItsHot/tree/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/package/bin/licenses/libdeflate) with the preview. The ttf-parser notice omits a final empty line for strict patch replay. No executable logic, cache changes, fonts or binary inputs.

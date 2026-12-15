@@ -94,7 +94,18 @@ if ($private) {
             }
         }
         git -C $src diff --quiet
-        if (!$SourceOnly) { & "$PSScriptRoot/scripts/Compile.ps1" -Source $src -Output $Output -StageShaders -Test:$Test }
+        if (!$SourceOnly) {
+            & "$PSScriptRoot/scripts/Compile.ps1" -Source $src -Output $Output -StageShaders -Test:$Test
+            if ($Series -eq 'RecorderDilihPreview') {
+                # Copy only the dependency notices in the verified preview tree.
+                $notices = git -C $src ls-files -- package/bin/licenses/fontdue package/bin/licenses/libdeflate
+                foreach ($notice in $notices) {
+                    $destination = Join-Path $Output $notice.Substring('package/'.Length)
+                    [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($destination)) | Out-Null
+                    [IO.File]::Copy((Join-Path $src $notice), $destination)
+                }
+            }
+        }
         return
     }
 }
