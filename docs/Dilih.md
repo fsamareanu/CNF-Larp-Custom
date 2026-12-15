@@ -1875,3 +1875,7 @@ For the [1.4.1 source](https://github.com/RicerBoy/DropItLikeItsHot/tree/dfd823f
 ### Respect opt-in script extender startup
 
 [Patch 405](../patches/DILIH/compat-main/405-optional-vise.patch) adapts [DILIH's respect opt-in script extender startup](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/apps/larp/src/mods.rs). Adapt DILIH 1.4.1 to the existing Windows mod loader. `LARP_VISE=1` enables an independently installed [VISE](https://github.com/letilav0/VISE) core in `bin/vise` after normal mods. Leave the default off, respect `LARP_NO_MODS=1`, and defer to an existing VISE proxy. Invalid values keep the default. No plugin download or installation is included. No shader or pipeline cache change.
+
+### Keep centred HUD elements separate from edge radar draws
+
+[Patch 406](../patches/DILIH/compat-main/406-radar-group-placement.patch) adapts [DILIH's keep centred hud elements separate from edge radar draws](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/hud_layout.rs). When radar placement or scaling is active, use readable vertex constants to move only draws in the radar region. Keep centred elements in place on missing, short or GPU-owned inputs. `LARP_HUD_GROUP=old` restores the group-wide rule, and `LARP_HUD_LOG=1` logs placement decisions. The native virtual layout remains separate. No shader or pipeline cache change.
