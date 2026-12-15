@@ -1,0 +1,63 @@
+diff --git a/crates/larp-shader/src/emit/lower.rs b/crates/larp-shader/src/emit/lower.rs
+index ead90cf4707caa058cdb7c8dd39c2b188b22f4ee..ae48d2e340baae0d9837093ddb5d5b8c064c3d2c 100644
+--- a/crates/larp-shader/src/emit/lower.rs
++++ b/crates/larp-shader/src/emit/lower.rs
+@@ -1956,6 +1956,8 @@ struct Lower<'a> {
+     /// The queries of the sites with a candidate body, by site ordinal
+     /// ([`rayquery::OpenQuery`]).
+     ray_queries: HashMap<u32, rayquery::OpenQuery>,
++    /// Resolve once per program, not once per scalar load or lane read.
++    ray_sites: bool,
+     /// The [`super::shader::USER_ZERO`] dword once loaded, and whether it is
+     /// being loaded ([`Self::user_at`]).
+     user_zero: Option<V>,
+@@ -7276,6 +7278,7 @@ impl<'a> Lower<'a> {
+             }),
+             ieee,
+             ray_queries: HashMap::new(),
++            ray_sites: p.blocks.iter().flat_map(|b| &b.insts).any(|i| super::sites::Synthetic::of(&i.machine).is_some()),
+             user_zero: None,
+             user_zero_loading: false,
+         }
+@@ -8166,7 +8169,7 @@ impl<'a> Lower<'a> {
+         // A wave64 program's ray query with a candidate body: its lanes go around the loop of
+         // `Proceed` each as often as its query has candidates, so the two host waves of a
+         // console wave cannot meet there (`super::sites::candidate_loops`).
+-        if p.wave64 && !self.meets.is_empty() {
++        if self.ray_sites && p.wave64 && !self.meets.is_empty() {
+             let inside = super::sites::candidate_loops(p);
+             if let Some(&b) = self.meets.iter().find(|&&b| inside.get(b).copied().unwrap_or(false)) {
+                 let offset = p.blocks[b].insts.first().map_or(0, |i| i.machine.offset);
+@@ -14352,7 +14355,7 @@ impl<'a> Lower<'a> {
+             // query takes the structure at the heap slot itself, and the dwords, which only
+             // make the addresses of the loads the query's fields replace (the sites' structure
+             // memory check), have no host value.
+-            if super::sites::heap_view_load(self.x.p, inst.machine.offset) {
++            if self.ray_sites && super::sites::heap_view_load(self.x.p, inst.machine.offset) {
+                 for w in &inst.writes {
+                     self.vals.insert(w.1, Val::Missing(OTHER));
+                     self.stale.insert(w.1);
+@@ -17288,7 +17291,7 @@ impl<'a> Lower<'a> {
+                 let r = self.s.m.select(c, is, a, old);
+                 int(self, r)
+             }
+-            "v_readfirstlane_b32" if super::sites::own_lane_read(self.x.p, inst.machine.offset) => {
++            "v_readfirstlane_b32" if self.ray_sites && super::sites::own_lane_read(self.x.p, inst.machine.offset) => {
+                 // A ray-query site's body's read of a value the lanes the console ran the body
+                 // with together may not share, which the console took from the first of them
+                 // (`sites::Entry::own_lanes`): the lane's own. Where it is a scalar load's
+diff --git a/crates/larp-shader/src/structure.rs b/crates/larp-shader/src/structure.rs
+index 26289cad41f2744783917f79170871559b1b88c4..bdcb1b79393270b42b80fcc1a455af1d93c8c944 100644
+--- a/crates/larp-shader/src/structure.rs
++++ b/crates/larp-shader/src/structure.rs
+@@ -190,8 +190,8 @@ impl Hasher for FxWords {
+     }
+ }
+ 
+-/// Bits of a node number in a slot of [`Bools::unique`] (every node number is below
+-/// `MAX_NODES`); the hash bits above them tell most other nodes apart without reading them.
++/// Ray-site verification can exceed `MAX_NODES`. Reserve 24 bits for the index
++/// and the top eight for the hash tag. The full node is checked on a tag match.
+ const NODE_BITS: u32 = 24;
+ const _: () = assert!(MAX_NODES <= 1 << NODE_BITS && NODE_BITS < 32);
+ /// Slots in a fresh `unique` table; it doubles when more than half full.
