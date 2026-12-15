@@ -1,3 +1,7 @@
+## Working branch
+
+- Use `1.3.1-2-dev` for all development and backup commits. Verify the checkout and push destination before writing. Keep `1.3.1-1-dev` unchanged for recovery. Exclude private data, captures, and build artifacts from backups.
+
 ## Mandatory workflow optimization
 
 - For every task, review the method for avoidable work. Reuse verified results only when their inputs and dependencies still match, batch compatible changes, and parallelize independent checks where safe. Measure the effect, preserve isolation and reproducibility, and retain every required safety, quality and acceptance check.
