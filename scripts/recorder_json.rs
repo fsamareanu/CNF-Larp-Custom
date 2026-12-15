@@ -29,7 +29,7 @@ fn string(s: &str) -> String {
     out.push('"');
     out
 }
-fn frame(out: &mut impl Write, f: &Frame, c: &Coverage) -> io::Result<()> {
+fn frame(out: &mut impl Write, f: &Frame, c: &Coverage, peer: Option<&Frame>) -> io::Result<()> {
     let (name, us) = ranked(f)[0];
     write!(
         out,
@@ -48,9 +48,21 @@ fn frame(out: &mut impl Write, f: &Frame, c: &Coverage) -> io::Result<()> {
         }
         write!(out, "{}:{n}", string(key))?;
     }
+    write!(out, r#"}},"peer_id":{},"elapsed_phases_us":{{"#, number(peer.map(|p| p.id)))?;
+    for (i, &(key, us)) in f.timeline.phases.iter().enumerate() {
+        if i > 0 {
+            write!(out, ",")?;
+        }
+        let other = peer.and_then(|p| p.timeline.duration(key));
+        let delta = other.map_or_else(|| "null".into(), |v| (i128::from(us) - i128::from(v)).to_string());
+        write!(out, r#"{}:{{"frame":{us},"peer":{},"delta":{delta}}}"#, string(key), number(other))?;
+    }
+    write!(out, r#"}},"present_thread_execute_count":{},"longest_execute_spacing_us":{}"#,
+        number((!f.timeline.phases.is_empty() && c.counts.contains_key("execute"))
+            .then_some(f.timeline.executes as u64)), number(f.timeline.longest_gap.map(|x| x.1)))?;
     write!(
         out,
-        r#"}},"wait_us":{},"drain_us":{},"dxgi_us":{},"lists":{},"draws":{},"dispatches":{},"wake_candidates":{},"wake_thread":{},"worker_overlaps":["#,
+        r#","wait_us":{},"drain_us":{},"dxgi_us":{},"lists":{},"draws":{},"dispatches":{},"wake_candidates":{},"wake_thread":{},"worker_overlaps":["#,
         measured(c, "wait", f.part("wait")),
         measured(c, "drain", f.part("drain")),
         measured(c, "dxgi", f.part("DXGI")),
@@ -153,12 +165,13 @@ pub(super) fn write(
         if i > 0 {
             writeln!(out, ",")?
         }
-        frame(&mut out, f, c)?;
+        frame(&mut out, f, c, super::peer(f, rows))?;
     }
     writeln!(out, "]}}")?;
     out.flush()?;
     let mut prompt = File::create_new(dir.join("analysis-prompt.md"))?;
-    prompt.write_all(PROMPT.as_bytes())
+    prompt.write_all(PROMPT.as_bytes())?;
+    writeln!(prompt, "\nCompare elapsed_phases_us against peer_id using signed delta values. Marker intervals overlap title_us and locate elapsed time only. largest_span is a legacy exclusive category total. Its unknown value can combine several uncovered gaps. Execute spacing includes intervening work and does not measure API latency.")
 }
 #[cfg(test)]
 mod tests {

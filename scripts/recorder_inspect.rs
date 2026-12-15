@@ -146,16 +146,17 @@ impl Coverage {
     fn write(&self, out: &mut impl Write) -> io::Result<()> {
         writeln!(
             out,
-            "<details><summary>Capture coverage · {} of {} event types observed</summary><p>Counts cover the whole file, before time filters. Missing rows may reflect inactive probes, filters or work that never occurred. Counts are not durations.</p><table><tr><th>Metric</th><th>Events</th></tr>",
+            "<details><summary>Capture coverage · {} of {} event types observed</summary><p>Counts cover the whole file, before time filters. Counts are not durations.</p><table><tr><th>Metric</th><th>Events</th></tr>",
             self.counts.len(),
             METRICS.len()
         )?;
-        for k in METRICS {
-            let count = self.counts.get(k).map_or_else(
-                || "No value recorded for this metric".to_string(),
-                u64::to_string,
-            );
-            writeln!(out, "<tr><td>{k}</td><td>{count}</td></tr>")?;
+        let mut absent = Vec::new();
+        for &k in METRICS {
+            if let Some(count) = self.counts.get(k) {
+                writeln!(out, "<tr><td>{k}</td><td>{count}</td></tr>")?;
+            } else {
+                absent.push(k);
+            }
         }
         for (name, n) in &self.extensions {
             writeln!(out, "<tr><td>{name} (unclassified)</td><td>{n}</td></tr>")?;
@@ -167,7 +168,16 @@ impl Coverage {
                 self.overflow
             )?;
         }
-        writeln!(out, "</table></details>")
+        writeln!(out, "</table>")?;
+        if !absent.is_empty() {
+            writeln!(
+                out,
+                "<details><summary>Not observed · {} event types</summary><p>These channels have no events. The file cannot distinguish missing host hooks, disabled probes and work that never occurred.</p><p>{}</p></details>",
+                absent.len(),
+                absent.join(", ")
+            )?;
+        }
+        writeln!(out, "</details>")
     }
 }
 fn mirror_text(e: Event) -> String {
@@ -241,8 +251,112 @@ fn parse(s: &str) -> Result<Event> {
     Ok(e)
 }
 
+// Marker intervals describe elapsed wall time. They overlap the exclusive
+// title categories and cannot distinguish blocked time from running code.
+#[derive(Default)]
+struct Timeline {
+    phases: Vec<(&'static str, u64)>,
+    executes: usize,
+    longest_gap: Option<(usize, u64)>,
+}
+
+impl Timeline {
+    fn from_events(prev: Event, ret: Event, events: &[Event]) -> Self {
+        let mut line = Self::default();
+        if prev.tid != ret.tid {
+            return line;
+        }
+        let mut first = None;
+        let mut last = None;
+        let mut present = None;
+        let mut host = None;
+        let mut dxgi = None;
+        for e in events.iter().filter(|e| e.tid == ret.tid) {
+            match e.kind {
+                "execute" if present.is_none() => {
+                    first.get_or_insert(e.at);
+                    if let Some(at) = last.replace(e.at) {
+                        let gap = e.at - at;
+                        if line.longest_gap.is_none_or(|(_, old)| gap > old) {
+                            line.longest_gap = Some((line.executes, gap));
+                        }
+                    }
+                    line.executes += 1;
+                }
+                "present" | "host" | "dxgi" => {
+                    let marker = match e.kind {
+                        "present" => &mut present,
+                        "host" => &mut host,
+                        _ => &mut dxgi,
+                    };
+                    if marker.replace(e.at).is_some() {
+                        return Self::default();
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(p) = present else { return Self::default() };
+        if host.is_some_and(|h| h < p) || dxgi.is_some_and(|d| d < host.unwrap_or(p)) {
+            return Self::default();
+        }
+        let mut add = |name, a, b| line.phases.push((name, b - a));
+        if let Some(start) = first {
+            add("Return to first Execute", prev.at, start);
+            add("First Execute to Present", start, p);
+        } else {
+            add("Return to Present", prev.at, p);
+        }
+        match (host, dxgi) {
+            (Some(h), Some(d)) => {
+                add("Present to host", p, h);
+                add("Host to DXGI", h, d);
+            }
+            (Some(h), None) => {
+                add("Present to host", p, h);
+                add("Host to return", h, ret.at);
+            }
+            (None, Some(d)) => add("Present to DXGI", p, d),
+            (None, None) => add("Present to return", p, ret.at),
+        }
+        if let Some(d) = dxgi {
+            add("DXGI marker to return", d, ret.at);
+        }
+        line
+    }
+
+    fn duration(&self, name: &str) -> Option<u64> {
+        self.phases.iter().find(|x| x.0 == name).map(|x| x.1)
+    }
+
+    fn longest(&self) -> Option<(&'static str, u64)> {
+        self.phases.iter().copied().max_by_key(|x| x.1)
+    }
+
+    fn table(&self, out: &mut impl Write, peer: Option<&Frame>) -> io::Result<()> {
+        if self.phases.is_empty() {
+            return Ok(());
+        }
+        writeln!(out, "<h3>Present thread timeline · elapsed ms</h3><p>These intervals include work and waits. They overlap the exclusive totals below. A dash means no matching interval.</p><table><tr><th>Markers</th><th>Frame</th><th>Peer</th><th>Change</th></tr>")?;
+        for &(key, n) in &self.phases {
+            write!(out, "<tr><td>{key}</td><td>{:.3}</td>", ms(n))?;
+            if let Some(v) = peer.and_then(|p| p.timeline.duration(key)) {
+                writeln!(out, "<td>{:.3}</td><td>{:+.3}</td></tr>", ms(v), ms(n) - ms(v))?;
+            } else {
+                writeln!(out, "<td>—</td><td>—</td></tr>")?;
+            }
+        }
+        writeln!(out, "</table>")?;
+        if let Some((i, gap)) = self.longest_gap {
+            writeln!(out, "<p>{} Execute markers. Longest spacing {:.3} ms between markers {i} and {}. This includes any intervening work.</p>", self.executes, ms(gap), i + 1)?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 struct Frame {
+    timeline: Timeline,
     targets: recorder_evidence::Targets,
     mirrors: Vec<Event>,
     rt: Vec<Event>,
@@ -400,6 +514,7 @@ fn follow_waits(f: &Frame, events: &[Event]) -> Chain {
 
 fn measure(prev: Event, ret: Event, events: &[Event]) -> Frame {
     let mut f = Frame {
+        timeline: Timeline::from_events(prev, ret, events),
         id: ret.frame,
         lo: prev.at,
         hi: ret.at,
@@ -469,7 +584,8 @@ fn measure(prev: Event, ret: Event, events: &[Event]) -> Frame {
             | "finished" | "relay" | "submitlock" => (e.kind, e.a),
             _ => continue,
         };
-        let peak = f.peaks.entry(key).or_default();
+        // A measured zero still belongs to a real event and its thread.
+        let peak = f.peaks.entry(key).or_insert((d, e.tid));
         if d > peak.0 {
             *peak = (d, e.tid)
         }
@@ -684,7 +800,10 @@ fn locate(input: &Path) -> Result<PathBuf> {
     Ok(files.remove(0))
 }
 fn peer<'a>(x: &Frame, rows: &'a [Frame]) -> Option<&'a Frame> {
-    rows.iter()
+    // Return intervals are chronological. Bound the search for full JSON exports.
+    let start = rows.partition_point(|r| r.hi < x.hi.saturating_sub(5_000_000));
+    let end = rows.partition_point(|r| r.hi <= x.hi.saturating_add(5_000_000));
+    rows[start..end].iter()
         .filter(|y| {
             y.id != x.id
                 && y.us() <= 25000
@@ -809,7 +928,7 @@ fn lead(f: &Frame) -> String {
         "drain" => "Check FIFO job runtime and queue delay. Compare stages with the nearby frame.",
         "DXGI" => "Check presentation backpressure and GPU queue progress.",
         "unknown" => {
-            "No measured title span covers this gap. Check CPU samples and which groups were enabled."
+            return format!("{:.3} ms across unclassified portions of the Present thread. This can include separate gaps and descheduling.", ms(d));
         }
         "pacing" | "cap" | "reflex" => {
             "Check the pacing policy and synchronization before Present."
@@ -835,7 +954,16 @@ fn diagnosis(f: &Frame, peer: Option<&Frame>) -> String {
         return "No timing evidence.".into();
     };
     if kind == "unknown" || extra == 0 {
-        return "The largest increase is unmeasured. No reliable attribution.".into();
+        let mut text = format!("Frame {} was {:.3} ms slower than frame {}.", f.id, ms(f.us() - p.us()), p.id);
+        let increase = f.timeline.phases.iter().filter_map(|&(phase, us)| {
+            let other = p.timeline.duration(phase)?;
+            (us > other).then(|| (phase, us - other))
+        }).max_by_key(|x| x.1);
+        if let Some((phase, delta)) = increase {
+            text.push_str(&format!(" Largest elapsed increase · {phase} (+{:.3} ms).", ms(delta)));
+        }
+        text.push_str(&format!(" Unclassified time increased by {:.3} ms. The markers cannot identify the cause.", ms(extra)));
+        return text;
     }
     let mut text = format!(
         "Frame time increased by {:.2} ms versus frame {}. The largest increase was {} (+{:.2} ms).",
@@ -869,7 +997,18 @@ fn diagnosis(f: &Frame, peer: Option<&Frame>) -> String {
     text
 }
 
-fn detail(out: &mut impl Write, f: &Frame, peer: Option<&Frame>) -> io::Result<()> {
+fn workload(f: &Frame, coverage: &Coverage) -> String {
+    let mut text = String::new();
+    if coverage.counts.contains_key("execute") {
+        text.push_str(&format!(" · {} lists", f.lists));
+    }
+    if coverage.counts.contains_key("commands") {
+        text.push_str(&format!(" · {} draws · {} dispatches", f.draws, f.dispatches));
+    }
+    text
+}
+
+fn detail(out: &mut impl Write, f: &Frame, peer: Option<&Frame>, coverage: &Coverage) -> io::Result<()> {
     writeln!(
         out,
         "<article id='f{}'><a href='#top'>↑ Overview</a><h2>Frame {} · {:.2} ms</h2><p>{}</p>",
@@ -880,22 +1019,18 @@ fn detail(out: &mut impl Write, f: &Frame, peer: Option<&Frame>) -> io::Result<(
     )?;
     writeln!(
         out,
-        "<p>At {:.3} s · Present thread {} · {} lists · {} draws · {} dispatches</p>",
+        "<p>At {:.3} s · Present thread {}{}</p>",
         f.hi as f64 / 1e6,
         f.object("thread", f.tid),
-        f.lists,
-        f.draws,
-        f.dispatches
+        workload(f, coverage)
     )?;
     if let Some(p) = peer {
         writeln!(
             out,
-            "<p>Nearby comparison · frame {} took {:.2} ms with {} lists, {} draws and {} dispatches.</p>",
+            "<p>Nearby comparison · frame {} took {:.2} ms{}.</p>",
             p.id,
             ms(p.us()),
-            p.lists,
-            p.draws,
-            p.dispatches
+            workload(p, coverage)
         )?;
     } else {
         writeln!(
@@ -908,6 +1043,7 @@ fn detail(out: &mut impl Write, f: &Frame, peer: Option<&Frame>) -> io::Result<(
         "<h3>What slowed this frame?</h3><p>{}</p>",
         diagnosis(f, peer)
     )?;
+    f.timeline.table(out, peer)?;
     let c = &f.chain;
     if c.matched > 0 {
         writeln!(
@@ -950,15 +1086,13 @@ fn detail(out: &mut impl Write, f: &Frame, peer: Option<&Frame>) -> io::Result<(
         writeln!(
             out,
             "<tr><td>{}</td><td>{:.2}</td><td>{refval}</td></tr>",
-            f.activity(k, f.tid),
+            if k == "unknown" { "Unclassified total".into() } else { f.activity(k, f.tid) },
             ms(n)
         )?;
     }
-    writeln!(
-        out,
-        "</table></section><section><h3>Longest handle wait</h3>"
-    )?;
+    writeln!(out, "</table>")?;
     if let Some(w) = f.wait {
+        writeln!(out, "</section><section><h3>Longest handle wait</h3>")?;
         writeln!(
             out,
             "<p>Thread {} · handle {} · {:.2} ms · result 0x{:X}</p>",
@@ -1047,15 +1181,13 @@ fn detail(out: &mut impl Write, f: &Frame, peer: Option<&Frame>) -> io::Result<(
             }
             writeln!(out, "</table>")?;
         }
-    } else {
-        writeln!(out, "<p>No handle wait observed.</p>")?
     }
     writeln!(
         out,
-        "</section></div><details><summary>Submission, memory and CPU evidence</summary><div class='grid'><section><h3>FIFO stages · worker ms</h3>"
+        "</section></div><details><summary>Submission, memory and CPU evidence</summary><div class='grid'><section>"
     )?;
-    if f.stages.is_empty() {
-        writeln!(out, "<p>No value recorded for this metric.</p>")?;
+    if !f.stages.is_empty() {
+        writeln!(out, "<h3>FIFO stages · worker ms</h3>")?;
     }
     let mut stages: Vec<_> = f.stages.iter().collect();
     stages.sort_by_key(|x| std::cmp::Reverse(*x.1));
@@ -1080,7 +1212,9 @@ fn detail(out: &mut impl Write, f: &Frame, peer: Option<&Frame>) -> io::Result<(
             ms(e.c)
         )?;
     }
-    writeln!(out, "<h3>Longest observed calls</h3>")?;
+    if !f.peaks.is_empty() {
+        writeln!(out, "<h3>Longest observed calls</h3>")?;
+    }
     for (k, (n, tid)) in &f.peaks {
         writeln!(
             out,
@@ -1096,19 +1230,19 @@ fn detail(out: &mut impl Write, f: &Frame, peer: Option<&Frame>) -> io::Result<(
         bytes += size as u128 * n as u128;
         time += us
     }
-    if total == 0 && f.ready == 0 {
-        writeln!(
-            out,
-            "</section><section><h3>Mip allocations</h3><p>No value recorded for this metric.</p>"
-        )?;
-    } else {
-        writeln!(
-            out,
-            "</section><section><h3>Mip allocations</a></h3><p>{total} requests · {:.2} MiB · {:.2} worker ms · {} ready hits</p>",
-            bytes as f64 / 1048576.,
-            ms(time),
-            f.ready
-        )?;
+    if total != 0 || f.ready != 0 {
+        write!(out, "</section><section><h3>Mip allocations</h3>")?;
+        if coverage.counts.contains_key("mip") {
+            writeln!(
+                out,
+                "<p>{total} requests · {:.2} MiB · {:.2} worker ms</p>",
+                bytes as f64 / 1048576.,
+                ms(time)
+            )?;
+        }
+        if coverage.counts.contains_key("ready") {
+            writeln!(out, "<p>{} ready hits</p>", f.ready)?;
+        }
     }
     let mut sizes: Vec<_> = f.sizes.iter().collect();
     sizes.sort_by_key(|x| std::cmp::Reverse(x.1.1));
@@ -1127,12 +1261,11 @@ fn detail(out: &mut impl Write, f: &Frame, peer: Option<&Frame>) -> io::Result<(
                 ms(e.at.saturating_sub(f.lo)), quiet_text(*e))?;
         }
     }
-    writeln!(
-        out,
-        "<h3>CPU samples</h3><p>Thread · module + offset · first caller · hits</p>"
-    )?;
-    if f.samples.is_empty() {
-        writeln!(out, "<p>No value recorded for this metric.</p>")?;
+    if !f.samples.is_empty() {
+        writeln!(
+            out,
+            "<h3>CPU samples</h3><p>Thread · module + offset · first caller · hits</p>"
+        )?;
     }
     let mut samples: Vec<_> = f.samples.iter().collect();
     samples.sort_by_key(|x| std::cmp::Reverse(*x.1));
@@ -1206,7 +1339,7 @@ fn render(
         .join(", ");
     writeln!(
         out,
-        "{}<h1>Frame pacing</h1><a href='objects.html'>What do these measurements mean?</a><p>{summary}</p><strong>{counts}</strong><p>{:.2}–{:.2} seconds from capture start · {} events · zero drops</p><p>Groups · {groups}</p>",
+        "{}<h1>Frame pacing</h1><a href='objects.html'>What do these measurements mean?</a><p>{summary}</p><strong>{counts}</strong><p>{:.2}–{:.2} seconds from capture start · {} events · zero drops</p><p>Requested groups · {groups}</p>",
         include_str!("recorder_header.html"),
         first as f64 / 1e6,
         last as f64 / 1e6,
@@ -1214,6 +1347,12 @@ fn render(
     )?;
     recorder_json::write(dir, rows, foot, &ledger.coverage, focus, &times)?;
     writeln!(out, "<p><a href='report.json'>Machine-readable report</a> · <a href='analysis-prompt.md'>Agent analysis prompt</a></p>")?;
+    if ledger.coverage.counts.len() < METRICS.len() {
+        writeln!(
+            out,
+            "<p>Only observed channels are shown. Omitted metrics are unavailable, not zero. See capture coverage for the full list.</p>"
+        )?;
+    }
     ledger.coverage.write(&mut out)?;
     writeln!(
         out,
@@ -1374,30 +1513,52 @@ fn render(
     }
     writeln!(
         out,
-        "</svg><p>{pairs} consecutive pairs exceeded 90 ms. The table includes slow frames, pair endings and the selected frame.</p><table><tr><th>Frame</th><th>Seconds</th><th>Total ms</th><th>Largest span</th><th>Wait ms</th><th>Drain ms</th><th>DXGI ms</th><th>Evidence against nearby frame</th></tr>"
+        "</svg><p>{pairs} consecutive pairs exceeded 90 ms. The table includes slow frames, pair endings and the selected frame.</p><table><tr><th>Frame</th><th>Seconds</th><th>Total ms</th><th>Longest marker interval</th>"
     )?;
+    let before = picks.iter().any(|f| f.before.is_some());
+    if before {
+        write!(out, "<th>Before Present ms</th>")?;
+    }
+    let columns = [("wait", "Wait"), ("drain", "Drain"), ("dxgi", "DXGI")];
+    for (kind, label) in columns {
+        if ledger.coverage.counts.contains_key(kind) {
+            write!(out, "<th>{label} ms</th>")?;
+        }
+    }
+    writeln!(out, "<th>Evidence against nearby frame</th></tr>")?;
     picks.sort_by_key(|f| std::cmp::Reverse(f.us()));
     for f in &picks {
-        writeln!(
+        write!(
             out,
-            "<tr><td><a href='#f{}'>{}</a></td><td>{:.3}</td><td>{:.2}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            "<tr><td><a href='#f{}'>{}</a></td><td>{:.3}</td><td>{:.2}</td><td>{}</td>",
             f.id,
             f.id,
             f.hi as f64 / 1e6,
             ms(f.us()),
-            f.activity(ranked(f)[0].0, f.tid),
-            ledger.coverage.measured("wait", format_args!("{:.2}", ms(f.part("wait"))), "No value recorded for this metric"),
-            ledger.coverage.measured("drain", format_args!("{:.2}", ms(f.part("drain"))), "No value recorded for this metric"),
-            ledger.coverage.measured("dxgi", format_args!("{:.2}", ms(f.part("DXGI"))), "No value recorded for this metric"),
-            diagnosis(f, peer(f, rows))
+            f.timeline.longest().map_or_else(|| "—".into(), |(key, us)| format!("{key} · {:.3} ms", ms(us)))
         )?;
+        if before {
+            let value = f.before.map_or_else(|| "—".into(), |us| format!("{:.3}", ms(us)));
+            write!(out, "<td>{value}</td>")?;
+        }
+        for (kind, label) in columns {
+            if ledger.coverage.counts.contains_key(kind) {
+                let span = if kind == "dxgi" { label } else { kind };
+                write!(out, "<td>{:.3}</td>", ms(f.part(span)))?;
+            }
+        }
+        writeln!(out, "<td>{}</td></tr>", diagnosis(f, peer(f, rows)))?;
+    }
+    writeln!(out, "</table>")?;
+    if before {
+        writeln!(out, "<p>Before Present measures time from the previous return to the Present marker on the same thread. It overlaps other timings. A dash means the marker pair is unavailable.</p>")?;
     }
     writeln!(
         out,
-        "</table><p>Peers are within five seconds, at most 25 ms, with a combined relative difference of at most 50% in list, draw and dispatch counts. Zero counters may mean the group was disabled. Unknown time includes unmeasured work or descheduling.</p>"
+        "<p>Peers are within five seconds, at most 25 ms, with a combined relative difference of at most 50% in observed list, draw and dispatch counts. Zero means no recorded contribution. Unclassified time adds all uncovered portions of a frame. Marker intervals show where time elapsed but cannot identify what blocked a thread.</p>"
     )?;
     for &f in &picks {
-        detail(&mut out, f, peer(f, rows))?;
+        detail(&mut out, f, peer(f, rows), &ledger.coverage)?;
         handoff(&mut out, f)?;
     }
     recorder_evidence::write(dir, &picks, csv_source, ledger)?;
@@ -1411,6 +1572,37 @@ fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn timeline_separates_wall_time_from_exclusive_time() {
+        let prev = Event { tid: 1, ..Default::default() };
+        let ret = Event { at: 57000, ..prev };
+        let mut events = [
+            Event { at: 1, tid: 2, kind: "execute", ..prev },
+            Event { at: 26000, kind: "execute", ..prev },
+            Event { at: 31000, kind: "execute", ..prev },
+            Event { at: 56000, kind: "present", ..prev },
+            Event { at: 56100, kind: "host", ..prev },
+            Event { at: 56600, kind: "dxgi", ..prev },
+        ];
+        let f = measure(prev, ret, &events);
+        assert_eq!(f.timeline.phases.iter().map(|x| x.1).sum::<u64>(), f.us());
+        assert_eq!(f.timeline.longest_gap, Some((1, 5000)));
+        assert_eq!(f.timeline.longest(), Some(("First Execute to Present", 30000)));
+        assert_eq!(f.part("unknown"), 56600);
+        events[1].at = 2000;
+        let peer = measure(prev, ret, &events);
+        assert!(diagnosis(&f, Some(&peer)).contains("No slowdown"));
+        let peer = measure(prev, Event { at: 20000, ..ret }, &[
+            events[1], Event { at: 19000, kind: "present", ..prev }
+        ]);
+        assert!(diagnosis(&f, Some(&peer)).contains("Return to first Execute (+24.000 ms)"));
+        assert!(peer.timeline.duration("Present to host").is_none());
+        assert!(Timeline::from_events(prev, ret, &events[..3]).phases.is_empty());
+        assert!(Timeline::from_events(prev, Event { tid: 2, ..ret }, &events).phases.is_empty());
+        events[4].kind = "present";
+        assert!(Timeline::from_events(prev, ret, &events).phases.is_empty());
+    }
+
     #[test]
     fn nested_wait_is_clipped_and_ambiguous_signals_stay_unknown() {
         let prev = Event {
@@ -1519,7 +1711,7 @@ mod tests {
         assert_eq!(one.wake.unwrap().b, 0xabc);
         assert_eq!(one.previous_job.unwrap().kind, "mip");
         let mut html = Vec::new();
-        detail(&mut html, &one, None).unwrap();
+        detail(&mut html, &one, None, &Coverage::default()).unwrap();
         let text = String::from_utf8(html).unwrap();
         assert!(text.contains("0xDEF") && text.contains("0xABC") && text.contains("infinite"));
         let two = measure(prev, ret, &[signal, signal, wait]);
@@ -1600,6 +1792,15 @@ mod tests {
         assert_eq!(rows[0].us(), 99);
     }
     #[test]
+    fn zero_duration_peaks_keep_the_recorded_thread() {
+        let prev = Event { tid: 7, ..Default::default() };
+        let ret = Event { at: 51000, ..prev };
+        let lock = Event { at: 23000, tid: 42, kind: "submitlock", ..prev };
+        let f = measure(prev, ret, &[lock]);
+        assert_eq!(f.peaks["submitlock"], (0, 42));
+    }
+
+    #[test]
     fn coverage_is_independent_of_host_and_distinguishes_absence() {
         assert!(METRICS.windows(2).all(|pair| pair[0] < pair[1]));
         let mut c = Coverage::default();
@@ -1618,9 +1819,12 @@ mod tests {
         assert_eq!(c.measured("relay", 0, "missing"), "missing");
         assert!(page.contains("future (unclassified)"));
         assert!(page.contains("<td>gpu</td><td>1</td>"));
-        assert!(page.contains("<td>relay</td><td>No value recorded"));
-        for key in METRICS {
-            assert!(page.contains(&format!("<td>{key}</td>")));
+        assert!(page.contains("Not observed · 59 event types"));
+        let (seen, absent) = page.split_once("Not observed ·").unwrap();
+        for &key in METRICS {
+            assert_eq!(seen.contains(&format!("<td>{key}</td>")), c.counts.contains_key(key));
+            let names = absent.split("</p><p>").nth(1).unwrap().split("</p>").next().unwrap();
+            assert_eq!(names.split(", ").any(|name| name == key), !c.counts.contains_key(key));
         }
     }
     #[test]
@@ -1631,6 +1835,28 @@ mod tests {
 #[cfg(test)]
 mod link_tests {
     use super::*;
+    #[test]
+    fn sparse_report_shows_measured_intervals_without_inventing_zeroes() {
+        let data = "us,frame,tid,cycles,kind,a,b,c\n\
+                    1,1,3,0,returned,0,0,0\n2,2,3,0,execute,5,0,0\n\
+                    40001,2,3,0,present,0,0,0\n40901,2,3,0,dxgi,0,0,0\n\
+                    41001,2,3,0,returned,0,0,0\n0,0,0,0,complete,5,0,2097151\n";
+        let (rows, foot, ledger) = collect(data.as_bytes()).unwrap();
+        let root = recorder_output::reserve(&env::temp_dir(), Path::new("sparse.csv")).unwrap();
+        render(&root, &rows, foot, None, &ledger, None).unwrap();
+        let page = fs::read_to_string(root.join("index.html")).unwrap();
+        let json = fs::read_to_string(root.join("report.json")).unwrap();
+        assert!(page.contains("<th>Before Present ms</th><th>DXGI ms</th>"));
+        assert!(page.contains("<td>40.000</td><td>0.100</td>"));
+        assert!(page.contains("5 lists") && !page.contains("0 draws"));
+        assert!(!page.contains("FIFO stages") && !page.contains("<h3>Mip allocations"));
+        assert!(!page.contains("<th>Wait ms") && !page.contains("<th>Drain ms"));
+        assert!(json.contains(r#""before_present_us":40000"#));
+        assert!(json.contains(r#""wait_us":null,"drain_us":null,"dxgi_us":100"#));
+        assert!(json.contains(r#""lists":5,"draws":null,"dispatches":null"#));
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn generated_object_links_resolve() {
         let prev = Event {
@@ -1712,7 +1938,7 @@ mod link_tests {
             if path == "index.html" {
                 assert!(page.contains("href='report.json'") && page.contains("href='analysis-prompt.md'"));
                 assert!(page.contains("frame-42.html#wait-1'>wait</a>"));
-                assert!(page.contains("No value recorded for this metric"));
+                assert!(page.contains("Not observed ·") && page.contains("These channels have no events."));
             }
             for href in page
                 .split("href='")
