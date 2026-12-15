@@ -82,9 +82,46 @@ struct Link {
     end: u64,
     handle: u64,
     work: [usize; 3],
+    mutex_ns: u64,
+    contentions: usize,
     status: &'static str,
 }
 impl Audit {
+    pub(super) fn summary(&self) -> String {
+        let mut text = String::new();
+        if let Some(l) = self.links.iter().filter(|l| l.depth == 0).max_by_key(|l| l.duration) {
+            text = format!("Thread {} waited {:.3} ms on handle {}.", l.tid, ms(l.duration), l.handle);
+            if let Some(s) = l.signal {
+                text.push_str(&format!(" Thread {} issued the only recorded matching {} signal {} µs before the wait ended.", s.tid, s.kind, l.end - s.at));
+            } else {
+                text.push_str(&format!(" {}. The sender was not identified.", l.status));
+            }
+        }
+        if let Some(l) = self.links.iter().filter(|l| l.mutex_ns > 0).max_by_key(|l| l.mutex_ns) {
+            if let Some(s) = l.signal {
+                text.push_str(&format!(" During thread {}’s {:.3} ms wait on handle {}, thread {} spent {:.3} ms in {} contended mutex acquisitions before signaling. These times overlap.", l.tid, ms(l.duration), l.handle, s.tid, l.mutex_ns as f64 / 1e6, l.contentions));
+            }
+        }
+        text
+    }
+
+    pub(super) fn json(&self, out: &mut impl Write) -> io::Result<()> {
+        write!(out, r#","wait_chain_truncated":{},"wait_chain":["#, self.truncated)?;
+        for (i,l) in self.links.iter().enumerate() {
+            if i > 0 { write!(out, ",")?; }
+            write!(out, r#"{{"depth":{},"tid":{},"handle":{},"end_us":{},"overlap_us":{},"signal":"#,
+                l.depth,l.tid,l.handle,l.end,l.duration)?;
+            if let Some(s) = l.signal {
+                write!(out, r#"{{"tid":{},"at_us":{},"kind":"{}","contended":{},"mutex_wait_ns":{}}}"#,
+                    s.tid,s.at,s.kind,l.contentions,l.mutex_ns)?;
+            } else {
+                write!(out, "null")?;
+            }
+            write!(out,"}}")?;
+        }
+        write!(out,"]")
+    }
+
     pub(super) fn related(
         &self,
         w: &mut impl Write,
@@ -104,7 +141,7 @@ impl Audit {
             if relevant {
                 writeln!(
                     w,
-                    "<p>Possible wake · Thread {} waited <strong>{:.3} ms</strong> on handle {}. Thread {} began its {} signal {} µs before return.</p>",
+                    "<p>Signal recorded · Thread {} waited <strong>{:.3} ms</strong> on handle {}. Thread {} began its {} signal {} µs before return.</p>",
                     f.object("thread", l.tid),
                     ms(l.duration),
                     f.object("handle", l.handle),
@@ -237,12 +274,24 @@ impl Audit {
                 (None, "No unique release")
             };
             let mut work = [0; 3];
+            let mut mutex_ns = 0u64;
+            let mut contentions = 0;
             if let Some(sender) = signal {
                 for e in slice
                     .iter()
                     .filter(|e| e.tid == sender.tid && e.at <= sender.at)
                 {
                     match e.kind {
+                        "lockwait" => {
+                            // The event is stamped at unlock. Count only the
+                            // acquisition inside this specific dependency.
+                            let end = super::recorder_sync::end(*e).saturating_sub(e.c);
+                            let begin = end.saturating_sub(e.b).max(start.saturating_mul(1000));
+                            if end > begin {
+                                mutex_ns = mutex_ns.saturating_add(end - begin);
+                                contentions += 1;
+                            }
+                        }
                         "wait" => work[0] += 1,
                         "bind" => work[1] += 1,
                         "closed" => work[2] += 1,
@@ -253,6 +302,8 @@ impl Audit {
             self.links.push(Link {
                 batch: signal.and_then(|s| largest_batch(&events[..to], s, start)),
                 work,
+                mutex_ns,
+                contentions,
                 depth,
                 tid,
                 site,
@@ -341,13 +392,13 @@ pub(super) fn show(
     }
     writeln!(
         out,
-        "<p>Waits ≥1 ms, up to four levels deep. Indented rows overlap their parent. A single observed same-handle release suggests a dependency. The gap includes the signal call and scheduling. It cannot prove a race.</p><table><tr><th>Waiter · site</th><th>Handle</th><th>Wait</th><th>Possible sender · site</th><th>Release to return</th></tr>"
+        "<p>Waits ≥1 ms, up to four levels deep. Indented rows overlap their parent. Each matched row has one recorded release on the same handle. Release to return includes the signal call. The precise dispatch timestamp was not measured.</p><table><tr><th>Waiter · site</th><th>Handle</th><th>Wait</th><th>Matching thread · site</th><th>Release to return</th></tr>"
     )?;
     for l in &a.links {
         let site = l
             .site
             .map(|s| f.object("site", s))
-            .unwrap_or_else(|| "unknown".to_string());
+            .unwrap_or_else(|| "Site not recorded".to_string());
         write!(
             out,
             "<tr><td style='padding-left:{}em'>{}{} · {site}</td><td>{}</td><td>{:.2} ms</td>",
@@ -360,13 +411,14 @@ pub(super) fn show(
         if let Some(s) = l.signal {
             writeln!(
                 out,
-                "<td>{} · {} {}{}</td><td>{} µs</td></tr>",
+                "<td>{} · {} {}{}{}</td><td>{} µs</td></tr>",
                 f.object("thread", s.tid),
                 f.activity(s.kind, s.tid),
                 f.object("site", s.b),
                 l.batch
                     .map(|b| format!("<br>{}", b.text()))
                     .unwrap_or_default(),
+                if l.contentions == 0 { String::new() } else { format!("<br>{} contended acquisitions · {:.3} ms", l.contentions, l.mutex_ns as f64 / 1e6) },
                 l.end - s.at
             )?;
         } else {
@@ -444,6 +496,15 @@ mod tests {
             a: 20000,
             ..w
         };
+        let contested = Event { tid: 3, kind: "lockwait", at: 6000, a: 1, b: 2_000_000, c: 100_000, ..Default::default() };
+        let other = Event { tid: 9, ..contested };
+        let measured = Audit::build(&f, &[other, contested, s, w, release, top]);
+        assert_eq!(measured.links[1].mutex_ns, 900_000);
+        assert_eq!(measured.links[1].contentions, 1);
+        assert!(measured.summary().contains("handle 7, thread 3 spent 0.900 ms"));
+        let mut json = Vec::new();
+        measured.json(&mut json).unwrap();
+        assert!(String::from_utf8(json).unwrap().contains("\"mutex_wait_ns\":900000"));
         let a = Audit::build(&f, &[s, w, release, top]);
         assert_eq!(a.links.len(), 2);
         assert_eq!(a.links[1].duration, 17005);

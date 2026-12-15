@@ -46,7 +46,7 @@ impl Frame {
 fn matches(e: Event, (kind, id): Key) -> bool {
     match kind {
         "thread" => {
-            if matches!(e.kind, "sample" | "quiet" | "quietstack") {
+            if matches!(e.kind, "sample" | "quiet" | "quietstack" | "runready" | "runerror") {
                 e.a == id
             } else {
                 e.tid == id
@@ -83,6 +83,16 @@ fn describe(f: &Frame, e: Event) -> String {
     let link = |k, n| f.object(k, n);
     match e.kind {
         "idxhead" | "idxblocks" | "idxkernel" | "idxblockkernel" => super::recorder_packed::detail(e),
+        "lockwait" | "lockwake" | "lockfast" => {
+            let phase = match e.kind {
+                "lockwait" => "contended acquisition",
+                "lockwake" => "condition sleep and reacquisition",
+                _ => "uncontended acquisition",
+            };
+            format!("Mutex {} · {phase} {b} ns · held {c} ns", a as u32)
+        }
+        "runready" => format!("Ready sample for thread {a} · observed span {b} µs · state {c}"),
+        "runerror" => format!("Thread {a} · scheduler query failed (0x{b:08x})"),
         "mirrorpeak" => super::mirror_text(e),
         "quiet" => super::quiet_text(f, e),
         "quietstack" => {
@@ -209,6 +219,7 @@ fn page(
         ms(f.us())
     )?;
     super::recorder_packed::show(&mut w, f)?;
+    super::recorder_sync::show(&mut w, f)?;
     let mut seen = BTreeSet::new();
     // Follow generated links until every referenced ID has a destination.
     // Index once per frame instead of searching the event stream for each ID.
@@ -350,7 +361,7 @@ fn page(
             )?;
             for &i in ids {
                 let e = events[i];
-                let tid = if matches!(e.kind, "sample" | "quiet" | "quietstack") { e.a } else { e.tid };
+                let tid = if matches!(e.kind, "sample" | "quiet" | "quietstack" | "runready" | "runerror") { e.a } else { e.tid };
                 let who = if kind == "thread" {
                     tid.to_string()
                 } else {

@@ -13,7 +13,24 @@ fn main() {
         .with_file_name("handoff.csv");
     for (id, delay) in [0, 16, 42, 16].into_iter().enumerate() {
         FRAME.store(id as u64 + 1, Ordering::Relaxed);
-        std::thread::sleep(Duration::from_millis(delay));
+        if id == 2 && recorder::requested("lockwait") {
+            let mutex = std::sync::Mutex::new(());
+            std::thread::scope(|scope| {
+                let (probe, guard) = recorder::lockspan::lock(7, &mutex);
+                let (tx, rx) = std::sync::mpsc::sync_channel(0);
+                let shared = &mutex;
+                scope.spawn(move || {
+                    tx.send(()).unwrap();
+                    let (probe, guard) = recorder::lockspan::lock(7, shared);
+                    probe.unlock(guard);
+                });
+                rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                std::thread::sleep(Duration::from_millis(delay));
+                probe.unlock(guard);
+            });
+        } else {
+            std::thread::sleep(Duration::from_millis(delay));
+        }
         recorder::mark("present", 0, 0, 0);
         recorder::mark("returned", 0, 0, 0);
     }
@@ -25,7 +42,12 @@ fn main() {
             s.ends_with('\n')
                 && s.lines()
                     .last()
-                    .is_some_and(|line| line.starts_with("0,0,0,0,complete,8,0,"))
+                    .is_some_and(|line| {
+                        let mut fields = line.split(',');
+                        fields.nth(4) == Some("complete")
+                            && fields.next().and_then(|v| v.parse::<usize>().ok()) == Some(s.lines().count() - 2)
+                            && fields.next() == Some("0")
+                    })
         }) {
             println!("{}", csv.display());
             return;

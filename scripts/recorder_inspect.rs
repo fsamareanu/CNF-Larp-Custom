@@ -9,6 +9,7 @@ mod recorder_objects;
 mod recorder_queue;
 mod recorder_recycle;
 mod recorder_packed;
+mod recorder_sync;
 mod recorder_rt;
 mod recorder_wakes;
 use std::{
@@ -23,7 +24,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const HEADER: &str = "us,frame,tid,cycles,kind,a,b,c";
 const SLOW: u64 = 35_000;
 const PHASES: &str = "Lock Plan Blocked Sweep Begin AskOnce Steps Preludes Flush Snapshots PiecesSend TextureSend SmallSend CardBefore Execute After Sync Queue Join Most Land Release Present Signal Wait FrameWait TexMips TexDrain TexDue TexLinger SmallTake SmallTiles SmallCopies SmallPaint SmallScatter SmallRest TakeOwned TakeHeap MipsTrim MipsRemake";
-const GROUPS: &str = "cpu scheduler locks submission gpu recording memory descriptors shaders storage presentation wakes pipelinebind listlinks bindphases dispatchsample quiet psouse rtbuild recycle rtprep packedreads";
+const GROUPS: &str = "cpu scheduler locks submission gpu recording memory descriptors shaders storage presentation wakes pipelinebind listlinks bindphases dispatchsample quiet psouse rtbuild recycle rtprep packedreads mutexes runnable";
 fn ms(us: u64) -> f64 {
     us as f64 / 1000.0
 }
@@ -70,6 +71,9 @@ const METRICS: &[&str] = &[
     "idxhead",
     "idxkernel",
     "landing",
+    "lockfast",
+    "lockwait",
+    "lockwake",
     "mip",
     "miplock",
     "mipsowner",
@@ -104,6 +108,8 @@ const METRICS: &[&str] = &[
     "rtprep",
     "rtrefresh",
     "rtsize",
+    "runerror",
+    "runready",
     "sample",
     "semaphore",
     "set",
@@ -189,13 +195,13 @@ impl Coverage {
 fn mirror_text(e: Event) -> String {
     let section = match e.b >> 32 {
         0 => "Enter, lock stripe and read record",
-        1 => "Check held or unchanged slot",
+        1 => "Held or unchanged slot check",
         2 => "Inspect previous slot before clearing",
         3 => "Write null descriptor and retire old reference",
         4 => "Remove buffer tracking",
         5 => "Forget texture registry entry and return",
         6 => "Clear stale buffer tracking and return",
-        7 => "Check texture registry and holds",
+        7 => "Texture registry and hold checks",
         8 => "Update buffer tracking",
         9 => "Prepare deferred view",
         10 => "Create or resolve view",
@@ -446,6 +452,7 @@ struct Frame {
     targets: recorder_evidence::Targets,
     mirrors: Vec<Event>,
     packed: Vec<Event>,
+    sync: recorder_sync::Evidence,
     rt: Vec<Event>,
     recycle: Vec<Event>,
     quiet: Vec<Event>,
@@ -641,6 +648,7 @@ fn measure(prev: Event, ret: Event, events: &[Event]) -> Frame {
             "quiet" => f.quiet.push(e),
             "psouse" => f.binds.uses.push(e),
             "recycle" => f.recycle.push(e),
+            "lockfast" | "lockwait" | "lockwake" | "runready" | "runerror" => f.sync.note(e),
             "idxhead" | "idxblocks" | "idxkernel" | "idxblockkernel" => f.packed.push(e),
             "rtbatch" | "rtcalls" | "rtpeak" | "rtprep" | "rtinputs" | "rtsize" | "rtrefresh" | "rtfinish" => f.rt.push(e),
             "bindpeak" => f.binds.peak(e),
@@ -809,6 +817,7 @@ fn collect(input: impl BufRead) -> Result<(Vec<Frame>, Event, recorder_queue::Le
         return Err("unexpected CSV header".into());
     }
     let mut stream = Stream::default();
+    let mut holds = BTreeMap::<u32, Vec<Event>>::new();
     let mut ledger = recorder_queue::Ledger::default();
     let mut items = Vec::new();
     let (mut footer, mut count, mut max) = (None, 0, 0);
@@ -829,6 +838,9 @@ fn collect(input: impl BufRead) -> Result<(Vec<Frame>, Event, recorder_queue::Le
         } else {
             e.kind
         };
+        if matches!(e.kind, "lockfast" | "lockwait" | "lockwake") {
+            holds.entry(e.a as u32).or_default().push(e);
+        }
         ledger.coverage.note(e.kind, raw);
         ledger.note(e);
         items.push(e);
@@ -851,6 +863,7 @@ fn collect(input: impl BufRead) -> Result<(Vec<Frame>, Event, recorder_queue::Le
     if stream.rows.is_empty() {
         return Err("no complete Present intervals".into());
     }
+    recorder_sync::join(&mut stream.rows, &mut holds);
     Ok((stream.rows, footer, ledger))
 }
 fn locate(input: &Path) -> Result<PathBuf> {
@@ -1011,22 +1024,23 @@ fn ranked(f: &Frame) -> Vec<(&'static str, u64)> {
 }
 fn lead(f: &Frame) -> String {
     let (k, d) = ranked(f)[0];
-    let tip = match k {
-        "wait" => {
-            "Check the handle and overlapping workers. A matching signal is needed to establish the dependency."
+    if k == "wait" {
+        let mut text = format!("Thread {} spent {:.2} ms waiting.", f.tid, ms(d));
+        let explanation = f.audit.summary();
+        if !explanation.is_empty() {
+            text.push(' ');
+            text.push_str(&explanation);
+        } else if let Some(w) = f.wait {
+            text.push_str(&format!(" Longest recorded wait on handle {} lasted {:.3} ms.", w.b, ms(w.a)));
         }
-        "drain" => "Check FIFO job runtime and queue delay. Compare stages with the nearby frame.",
-        "DXGI" => "Check presentation backpressure and GPU queue progress.",
-        "unknown" => {
-            return format!("{:.3} ms outside timed calls on the Present thread. The timeline separates the gaps.", ms(d));
-        }
-        "pacing" | "cap" | "reflex" => {
-            "Check the pacing policy and synchronization before Present."
-        }
-        _ => "Compare with the nearby frame and inspect the corresponding call.",
-    };
-    format!("{k} occupied {:.2} ms of the interval. {tip}", ms(d))
+        return text;
+    }
+    if k == "unknown" {
+        return format!("{:.3} ms on the Present thread fell outside timed calls. No call duration was recorded for that time.", ms(d));
+    }
+    format!("{k} occupied {:.2} ms of this frame.", ms(d))
 }
+
 fn diagnosis(f: &Frame, peer: Option<&Frame>) -> String {
     let Some(p) = peer else {
         return "No nearby comparison. The largest measured span alone cannot establish a cause."
@@ -1079,7 +1093,7 @@ fn diagnosis(f: &Frame, peer: Option<&Frame>) -> String {
     }
     let c = &f.chain;
     if c.matched == 0 || p.chain.matched == 0 {
-        text.push_str(" Insufficient matching signals to explain the wait. Check wakes coverage.");
+        text.push_str(" Insufficient signal coverage in this frame or its comparison. The difference in worker waits was not measured.");
         return text;
     }
     // Do not count missing signal coverage in the comparison as a speedup.
@@ -1089,7 +1103,7 @@ fn diagnosis(f: &Frame, peer: Option<&Frame>) -> String {
     if blocked.max(mip).saturating_sub(missing) < extra.div_ceil(2) {
         text.push_str(" Recorded worker activity does not explain most of the extra wait.");
     } else if blocked >= mip {
-        text.push_str(&format!(" Likely delayed handoff. The signaling workers themselves spent {:.2} ms more waiting during the title waits.", ms(blocked)));
+        text.push_str(&format!(" Signaling threads spent {:.2} ms more waiting during the same intervals.", ms(blocked)));
     } else {
         text.push_str(&format!(
             " Mip allocation on signaling workers overlapped {:.2} ms more of the title waits.",
@@ -1165,7 +1179,7 @@ fn detail(out: &mut impl Write, f: &Frame, peer: Option<&Frame>, coverage: &Cove
             if let Some(s) = c.downstream {
                 write!(
                     out,
-                    "Possible upstream signal · {} on thread {} for handle {}.",
+                    "Matching upstream signal · {} on thread {} for handle {}.",
                     f.activity(s.kind, s.tid),
                     f.object("thread", s.tid),
                     f.object("handle", s.a)
@@ -1229,7 +1243,7 @@ fn detail(out: &mut impl Write, f: &Frame, peer: Option<&Frame>, coverage: &Cove
         } else if let Some(s) = f.wake {
             writeln!(
                 out,
-                "<p>Candidate {} on thread {} began {:.3} ms before return. Handle match only.</p>",
+                "<p>Thread signal · {} on thread {} began {:.3} ms before return on the same handle.</p>",
                 f.activity(s.kind, s.tid),
                 f.object("thread", s.tid),
                 ms(w.at - s.at)
@@ -1253,7 +1267,7 @@ fn detail(out: &mut impl Write, f: &Frame, peer: Option<&Frame>, coverage: &Cove
         } else {
             writeln!(
                 out,
-                "<p>No matching signal observed. Wake source unknown.</p>"
+                "<p>No signal recorded on this handle during the wait. The wake source was not measured.</p>"
             )?
         }
         if let Some(&(n, t, k, _)) = f.overlap.first() {
@@ -1357,7 +1371,7 @@ fn detail(out: &mut impl Write, f: &Frame, peer: Option<&Frame>, coverage: &Cove
         )?
     }
     if !f.quiet.is_empty() {
-        writeln!(out, "<h3>Workers with unchanged cycle counts</h3><p>Snapshots after at least 12 ms without observed progress. A worker may be waiting, idle or ready to run. Open its thread for the event timeline. These observations are excluded from CPU sample counts.</p>")?;
+        writeln!(out, "<h3>Workers with unchanged cycle counts</h3><p>Snapshots after at least 12 ms without observed progress. Unchanged cycles alone do not measure scheduling delay. These observations are excluded from CPU sample counts.</p>")?;
         for e in &f.quiet {
             writeln!(out, "<div>{} · +{:.3} ms · {}</div>", f.object("thread", e.a),
                 ms(e.at.saturating_sub(f.lo)), quiet_text(f, *e))?;
@@ -1429,7 +1443,7 @@ fn render(
     println!("{summary}\n{counts}\n{}", lead(worst));
     if let Some((n, t, k, _)) = worst.overlap.first() {
         println!(
-            "Longest concurrent activity: {k} on {t}, {:.2} ms overlap. Verify wake dependency.",
+            "Longest concurrent activity: {k} on {t}, {:.2} ms overlap. Concurrent work overlaps the wait.",
             ms(*n)
         )
     }
@@ -1513,6 +1527,7 @@ fn render(
         }
         recorder_binds::show(out, f)?;
         recorder_packed::show(out, f)?;
+        recorder_sync::show(out, f)?;
         recorder_rt::show(out, f)?;
         recorder_recycle::show(out, f)?;
         ledger.show(out, f)?;
@@ -1658,7 +1673,7 @@ fn render(
     }
     writeln!(
         out,
-        "<p>Peers are within five seconds, at most 25 ms, with a combined relative difference of at most 50% in observed list, draw and dispatch counts. Zero means no recorded contribution. Unclassified time adds all uncovered portions of a frame. Marker intervals show where time elapsed but cannot identify what blocked a thread.</p>"
+        "<p>Peers are within five seconds, at most 25 ms, with a combined relative difference of at most 50% in observed list, draw and dispatch counts. Uncovered time has no recorded call duration. Nested waits and work on different threads overlap.</p>"
     )?;
     for &f in &picks {
         detail(&mut out, f, peer(f, rows), &ledger.coverage)?;
@@ -1798,7 +1813,7 @@ mod tests {
         p.title.insert("wait", 10000);
         assert!(diagnosis(&f, Some(&p)).contains("Insufficient"));
         p.chain.matched = 10000;
-        assert!(diagnosis(&f, Some(&p)).contains("delayed handoff"));
+        assert!(diagnosis(&f, Some(&p)).contains("Signaling threads spent"));
         assert!(diagnosis(&f, None).contains("No nearby"));
         events.insert(0, events[0]);
         assert!(measure(prev, ret, &events).chain.downstream.is_none());

@@ -1,0 +1,353 @@
+diff --git a/apps/larp/src/heap_events.rs b/apps/larp/src/heap_events.rs
+index a868924c4ced6b778d38ce6e390ce4d1ced5de97..62bf1a57c7c679a0019e5d8c71ece18397f51a3e 100644
+--- a/apps/larp/src/heap_events.rs
++++ b/apps/larp/src/heap_events.rs
+@@ -942,5 +942,6 @@ impl Setting {
+     fn new(material: usize) -> Self {
+-        let mut materials = SETTERS.materials.lock().unwrap_or_else(PoisonError::into_inner);
++        let (probe, mut materials) = larp_gpu::handoff::lockspan::lock(1, &SETTERS.materials);
+         materials.push(material);
+         SETTING.fetch_add(1, Ordering::SeqCst);
++        probe.unlock(materials);
+         Setting(material)
+@@ -952,3 +953,3 @@ impl Drop for Setting {
+     fn drop(&mut self) {
+-        let mut materials = SETTERS.materials.lock().unwrap_or_else(PoisonError::into_inner);
++        let (probe, mut materials) = larp_gpu::handoff::lockspan::lock(1, &SETTERS.materials);
+         if let Some(i) = materials.iter().position(|&m| m == self.0) {
+@@ -957,3 +958,3 @@ impl Drop for Setting {
+         SETTING.fetch_sub(1, Ordering::SeqCst);
+-        drop(materials);
++        probe.unlock(materials);
+         SETTERS.done.notify_all();
+@@ -966,10 +967,13 @@ fn setters_done(material: usize) {
+     seen(BIND_WHILE_SETTING, 1);
+-    let mut materials = SETTERS.materials.lock().unwrap_or_else(PoisonError::into_inner);
++    let (probe, mut materials) = larp_gpu::handoff::lockspan::lock(1, &SETTERS.materials);
+     if !materials.contains(&material) {
++        probe.unlock(materials);
+         return;
+     }
++    let mut probe = probe;
+     seen(BIND_WAITED, 1);
+     while materials.contains(&material) {
+-        materials = SETTERS.done.wait(materials).unwrap_or_else(PoisonError::into_inner);
++        materials = probe.wait(&SETTERS.done, materials);
+     }
++    probe.unlock(materials);
+ }
+diff --git a/crates/larp-recorder/src/handoff.rs b/crates/larp-recorder/src/handoff.rs
+index 7fa323233c4cf34dae37a5dbce4c75259f8466ff..15ef3f0d10c6cdd0d9e970d44e7cc6dcc7cec03e 100644
+--- a/crates/larp-recorder/src/handoff.rs
++++ b/crates/larp-recorder/src/handoff.rs
+@@ -9,3 +9,3 @@ use std::sync::{
+ use std::time::{Duration, Instant};
+-const GROUPS: [&str; 22] = [
++const GROUPS: [&str; 24] = [
+     "cpu",
+@@ -32,2 +32,4 @@ const GROUPS: [&str; 22] = [
+     "packedreads",
++    "mutexes",
++    "runnable",
+ ];
+@@ -82,2 +84,4 @@ fn selected(kind: &str, bits: usize) -> bool {
+         "queued" | "drain" | "finished" | "batch" | "phase" | "execute" => return bits & ((1 << 3) | (1 << 13)) != 0,
++        "lockfast" | "lockwait" | "lockwake" => 22,
++        "runready" | "runerror" => 23,
+         "recycle" => 19,
+@@ -470,2 +474,3 @@ pub(crate) fn prepare() {
+ 
++                crate::runnable::run(start);
+                 let saved = std::fs::File::create_new(path).and_then(|f| {
+@@ -559,2 +564,12 @@ pub fn mark_at(at: Instant, kind: &'static str, a: u64, b: u64, c: u64) {
+ 
++/// Keep the sub-microsecond part of the release timestamp for owner matching.
++pub(crate) fn lock_event(at: Instant, kind: &'static str, id: u32, wait: u64, hold: u64) {
++    if let Some(&start) = START.get()
++        && let Some(age) = in_window(start, at)
++    {
++        let key = u64::from(id) | (u64::from(age.subsec_nanos() % 1000) << 32);
++        record_at(start, at, kind, key, wait, hold);
++    }
++}
++
+ fn record_at(start: Instant, at: Instant, kind: &'static str, a: u64, b: u64, c: u64) {
+diff --git a/crates/larp-recorder/src/lib.rs b/crates/larp-recorder/src/lib.rs
+index 4e2ae77ad212d1d9af781d12efce19dec0b05037..4fcda4f2e15e89d988cdc1c0bb5e78d0d065a52e 100644
+--- a/crates/larp-recorder/src/lib.rs
++++ b/crates/larp-recorder/src/lib.rs
+@@ -7,2 +7,4 @@ mod handoff;
+ pub mod packed;
++pub mod lockspan;
++mod runnable;
+ pub use handoff::*;
+diff --git a/crates/larp-recorder/src/lockspan.rs b/crates/larp-recorder/src/lockspan.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..dc117081f56153d2107bf53aa54ad330c035e821
+--- /dev/null
++++ b/crates/larp-recorder/src/lockspan.rs
+@@ -0,0 +1,74 @@
++//! Time an individual mutex acquisition and its critical section.
++//! The producer publishes after unlock. Logical lock IDs never expose addresses.
++use std::sync::{Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
++use std::time::Instant;
++
++pub struct Probe {
++    id: u32,
++    acquired: Option<Instant>,
++    wait_ns: u64,
++    kind: &'static str,
++}
++
++fn ns(start: Instant, end: Instant) -> u64 {
++    end.duration_since(start).as_nanos().min(u64::MAX as u128) as u64
++}
++
++/// One stable ID per mutex. The flag records an observed WouldBlock, not an
++/// inference from elapsed time. Outside the window use the original lock.
++pub fn lock<T>(id: u32, mutex: &Mutex<T>) -> (Probe, MutexGuard<'_, T>) {
++    let mut probe = Probe {
++        id,
++        acquired: None,
++        wait_ns: 0,
++        kind: "lockfast",
++    };
++    if !crate::recording("lockwait") {
++        return (probe, mutex.lock().unwrap_or_else(PoisonError::into_inner));
++    }
++    let start = Instant::now();
++    let guard = match mutex.try_lock() {
++        Ok(guard) => guard,
++        Err(TryLockError::Poisoned(e)) => e.into_inner(),
++        Err(TryLockError::WouldBlock) => {
++            probe.kind = "lockwait";
++            mutex.lock().unwrap_or_else(PoisonError::into_inner)
++        }
++    };
++    let acquired = Instant::now();
++    probe.acquired = Some(acquired);
++    probe.wait_ns = ns(start, acquired);
++    (probe, guard)
++}
++
++impl Probe {
++    fn publish(&mut self, end: Instant) {
++        if let Some(acquired) = self.acquired.take() {
++            crate::handoff::lock_event(end, self.kind, self.id, self.wait_ns, ns(acquired, end));
++        }
++    }
++
++    /// A condition wait releases the mutex. Split the hold here, and keep
++    /// sleep plus reacquisition separate from ordinary mutex acquisition.
++    pub fn wait<'a, T>(&mut self, cv: &Condvar, guard: MutexGuard<'a, T>) -> MutexGuard<'a, T> {
++        if self.acquired.is_none() {
++            return cv.wait(guard).unwrap_or_else(PoisonError::into_inner);
++        }
++        self.publish(Instant::now());
++        let start = Instant::now();
++        let guard = cv.wait(guard).unwrap_or_else(PoisonError::into_inner);
++        let acquired = Instant::now();
++        self.kind = "lockwake";
++        self.acquired = Some(acquired);
++        self.wait_ns = ns(start, acquired);
++        guard
++    }
++
++    pub fn unlock<T>(mut self, guard: MutexGuard<'_, T>) {
++        let end = self.acquired.map(|_| Instant::now());
++        drop(guard);
++        if let Some(end) = end {
++            self.publish(end);
++        }
++    }
++}
+diff --git a/crates/larp-recorder/src/runnable.rs b/crates/larp-recorder/src/runnable.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..5e66bf8d62374b3ec34f6f80ce622802e2c1d168
+--- /dev/null
++++ b/crates/larp-recorder/src/runnable.rs
+@@ -0,0 +1,184 @@
++//! Observe runnable threads without elevation, suspension or a machine-wide trace.
++//! A pair of ready observations with no intervening dispatch is a lower bound.
++use std::time::{Duration, Instant};
++use windows_sys::Wdk::System::Threading::NtQueryInformationThread;
++use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
++use windows_sys::Win32::System::{
++    Diagnostics::ToolHelp::{
++        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
++    },
++    Threading::{
++        GetCurrentProcessId, GetCurrentThreadId, GetProcessIdOfThread, OpenThread,
++        THREAD_QUERY_INFORMATION,
++    },
++    WindowsProgramming::SYSTEM_THREAD_INFORMATION,
++};
++
++struct Owned(HANDLE);
++impl Drop for Owned {
++    fn drop(&mut self) {
++        // SAFETY: exactly one owned, successful OpenThread or snapshot.
++        unsafe { CloseHandle(self.0) };
++    }
++}
++
++struct Thread {
++    handle: Owned,
++    id: u32,
++    ready: Option<(Instant, u32)>,
++}
++
++fn refresh(threads: &mut Vec<Thread>) {
++    // SAFETY: process and thread IDs are read-only. No target is suspended.
++    let (pid, me, snap) = unsafe {
++        (
++            GetCurrentProcessId(),
++            GetCurrentThreadId(),
++            CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0),
++        )
++    };
++    if snap == INVALID_HANDLE_VALUE {
++        return;
++    }
++    let snap = Owned(snap);
++    let mut e = THREADENTRY32 {
++        dwSize: size_of::<THREADENTRY32>() as u32,
++        ..Default::default()
++    };
++    // SAFETY: the snapshot stays live and the output struct is sized.
++    let mut more = unsafe { Thread32First(snap.0, &mut e) };
++    while more != 0 {
++        let id = e.th32ThreadID;
++        if e.th32OwnerProcessID == pid && id != me && !threads.iter().any(|t| t.id == id) {
++            // SAFETY: OpenThread validates the ID. Verify process membership
++            // again after opening in case of ID reuse since the snapshot.
++            let raw = unsafe { OpenThread(THREAD_QUERY_INFORMATION, 0, id) };
++            if !raw.is_null() {
++                let handle = Owned(raw);
++                // SAFETY: the query handle is open.
++                if unsafe { GetProcessIdOfThread(raw) } == pid {
++                    threads.push(Thread {
++                        handle,
++                        id,
++                        ready: None,
++                    });
++                }
++            }
++        }
++        e.dwSize = size_of::<THREADENTRY32>() as u32;
++        // SAFETY: same owned snapshot and initialized entry.
++        more = unsafe { Thread32Next(snap.0, &mut e) };
++    }
++}
++
++fn query(handle: HANDLE) -> Result<SYSTEM_THREAD_INFORMATION, u32> {
++    let mut data = SYSTEM_THREAD_INFORMATION::default();
++    let mut bytes = 0;
++    // SAFETY: ThreadSystemThreadInformation (40) writes one sized native
++    // SYSTEM_THREAD_INFORMATION. Reject unavailable or changed layouts.
++    let status = unsafe {
++        NtQueryInformationThread(
++            handle,
++            40,
++            (&mut data as *mut SYSTEM_THREAD_INFORMATION).cast(),
++            size_of_val(&data) as u32,
++            &mut bytes,
++        )
++    };
++    if status < 0 || bytes as usize != size_of_val(&data) {
++        return Err(status as u32);
++    }
++    Ok(data)
++}
++
++fn observe(
++    first: &mut Option<(Instant, u32)>,
++    now: Instant,
++    state: u32,
++    switches: u32,
++) -> Option<u64> {
++    // Ready, Standby, DeferredReady. Waiting and running break the chain.
++    if !matches!(state, 1 | 3 | 7) {
++        *first = None;
++        return None;
++    }
++    let (at, count) = first.get_or_insert((now, switches));
++    if switches != *count {
++        *at = now;
++        *count = switches;
++    }
++    Some(now.duration_since(*at).as_micros() as u64)
++}
++
++pub(super) fn run(start: Instant) {
++    if !crate::requested("runready") {
++        return;
++    }
++    let task = std::thread::Builder::new()
++        .name("recorder-ready".into())
++        .spawn(move || {
++            let mut threads = Vec::new();
++            let mut next = start;
++            std::thread::sleep(start.saturating_duration_since(Instant::now()));
++            let mut reported = false;
++            while crate::active() {
++                if Instant::now() >= next {
++                    refresh(&mut threads);
++                    next = Instant::now() + Duration::from_secs(1);
++                }
++                for t in &mut threads {
++                    match query(t.handle.0) {
++                        Ok(info) => {
++                            let at = Instant::now();
++                            // Reserved3 is ContextSwitches in the native layout.
++                            if let Some(us) =
++                                observe(&mut t.ready, at, info.ThreadState, info.Reserved3)
++                            {
++                                crate::mark_at(
++                                    at,
++                                    "runready",
++                                    t.id.into(),
++                                    us,
++                                    info.ThreadState.into(),
++                                );
++                            }
++                        }
++                        Err(code) => {
++                            t.ready = None;
++                            if !reported {
++                                crate::mark("runerror", t.id.into(), code.into(), 0);
++                                reported = true;
++                            }
++                        }
++                    }
++                }
++                std::thread::sleep(Duration::from_millis(2));
++            }
++        });
++    if let Err(error) = task {
++        tracing::warn!(%error, "recorder ready sampler unavailable");
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn scheduling_bounds_reset_on_dispatch_or_sleep() {
++        let mut first = None;
++        let t = Instant::now();
++        let later = t + Duration::from_millis(3);
++        assert_eq!(observe(&mut first, t, 1, 7), Some(0));
++        assert_eq!(observe(&mut first, later, 3, 7), Some(3000));
++        assert_eq!(observe(&mut first, later, 1, 8), Some(0));
++        assert_eq!(observe(&mut first, later, 5, 8), None);
++        assert_eq!(observe(&mut first, later, 7, 8), Some(0));
++    }
++    #[test]
++    fn windows_reports_the_running_thread() {
++        // SAFETY: a pseudo handle for this thread, never closed.
++        let h = unsafe { windows_sys::Win32::System::Threading::GetCurrentThread() };
++        let data = query(h).unwrap();
++        assert_eq!(data.ThreadState, 2);
++    }
++}

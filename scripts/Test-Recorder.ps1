@@ -25,7 +25,7 @@ try {
     $env:LARP_HANDOFF_CAPTURE = './capture/raw/handoff.csv'
     $env:LARP_HANDOFF_SECONDS = '1'
     $env:LARP_HANDOFF_DELAY_MS = '0'
-    $env:LARP_RECORDER_FEATURES = 'presentation'
+    $env:LARP_RECORDER_FEATURES = 'presentation,mutexes,runnable'
     $first = $null
     foreach ($pass in 1,2) {
         $capture = & "$tools/capture-example.exe"
@@ -51,6 +51,8 @@ try {
         $json = Get-Content -LiteralPath "$dir/report.json" -Raw | ConvertFrom-Json -AsHashtable
         if ($json.schema -cne 'larp.recorder.v1' -or $json.frames.Count -ne 3 -or
             $json.summary.intervals -ne $json.frames.Count -or $json.summary.over_35_ms -lt 1 -or
+            $json.capture.counts.lockwait -ne 1 -or $json.capture.counts.lockfast -ne 1 -or
+            $null -eq ($json.frames[1].mutexes | Where-Object { $_.owner.overlap_ns -gt 0 }) -or
             $json.capture.counts.returned -ne 4 -or $null -ne $json.frames[0].wait_us -or
             !(Select-String -LiteralPath "$dir/analysis-prompt.md" -Quiet -SimpleMatch $json.schema)) {
             throw 'Invalid machine-readable capture or missing analysis instructions'

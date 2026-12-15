@@ -140,6 +140,16 @@ if ($private) {
                 Assert-Equal (git -C $src write-tree) $change.tree $change.path
             }
         }
+        # The same recorder probes follow the exact performance or native tree.
+        # Only the standalone variant lacks the sampler's Windows bindings.
+        $probes = @('08-mutex-scheduling')
+        if ($Series -eq 'Recorder') { $probes += '09-runnable-standalone' }
+        foreach ($probe in $probes) {
+            $file = Join-Path $patches "recorder/first/compat-main/$probe.patch"
+            Assert-Equal (Get-FileHash -LiteralPath $file).Hash $order.contention.$probe $probe
+            git -C $src apply --index --whitespace=error $file
+            Write-Host "$probe applied $(git -C $src write-tree)"
+        }
         git -C $src diff --quiet
         if (!$SourceOnly) {
             & "$PSScriptRoot/scripts/Compile.ps1" -Source $src -Output $Output -StageShaders:(-not $NativeTranslation) -NativeTranslation:$NativeTranslation -Thanontos:($Series -eq 'RecorderDilihThanontos') -Test:$Test

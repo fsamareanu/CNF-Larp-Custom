@@ -134,6 +134,8 @@ Use one `LARP_RECORDER_FEATURES` line. A missing or blank value selects `all`. U
 | `recycle` | List reuse, recycling, allocator resets and pool acquisition times. |
 | `rtprep` | Input translation, sizing, placement, refresh and callback timing. |
 | `packedreads` | Packed index header and block reads, including kernel fallback counts, failures, totals and peaks. |
+| `mutexes` | Contested acquisition time, hold duration and overlapping owners for instrumented locks. |
+| `runnable` | Ready thread observations and scheduling delay bounds. |
 | `rtbuild` | CPU time before and inside ray-tracing builds, slowest call and title list. |
 | `psouse` | Prior and overlapping calls on a host pipeline wrapper for SetPipelineState calls ≥100 µs. |
 | `quiet` | With `cpu`, sample recently active workers once after 12 ms without observed cycle progress. |
@@ -365,3 +367,43 @@ or rehydrate batch records total nanoseconds in A, maximum nanoseconds in B, and
 The original two-word header counts two attempts while the merged header counts one. Neither layout changes.
 Missing rows, old captures and dropped events cannot establish a zero cost. No buffer addresses or contents
 are recorded by these probes. Omit `packedreads` from an explicit selection to avoid per-read timing.
+
+## Mutex ownership and scheduling
+
+The current recorder series includes `mutexes` and `runnable` in `all`. In the private fixture’s
+`user.env` beside `options.ini`, use the following for a focused trace. Keep the capture path
+relative. The recorder creates a unique run directory automatically.
+
+```ini
+LARP_HANDOFF_CAPTURE=./capture/raw/handoff.csv
+LARP_RECORDER_FEATURES=mutexes,runnable,scheduler,wakes,presentation
+LARP_HANDOFF_SECONDS=141
+```
+
+Open the generated HTML at a slow frame. Follow the wait handle to the single matching
+signal and inspect the worker’s contested acquisitions during that wait. Nested waits
+overlap. Adding durations across threads overstates the delay.
+
+* `mutexes` instruments the material setter registry (logical lock 1) on setter entry,
+  exit and bind. It does not trace every OS mutex. A failed immediate acquisition
+  followed by a blocking lock records elapsed acquisition time, including any scheduling
+  delay. A hold runs from acquisition until immediately before unlock. Condition waits
+  include reacquisition and remain separate. No lock address is exported.
+* `runnable` samples Windows Ready, Standby and DeferredReady states without suspending
+  threads or requesting elevation. The inspector shows the longest observed span in a
+  sequence with an unchanged switch count. A lone observation gives no duration.
+  Sampling can miss short delays and does not give the exact dispatch timestamp.
+  Thread queries and recording hot locks add overhead. Use matching instrumentation
+  for diagnostics and disable recording for acceptance comparisons.
+* JSON `wait_chain` gives matched signals and the worker’s contended time within each
+  wait of at least 1 ms, up to four levels and 48 links. The inspector matches successful
+  waits by handle and time, not OS wake causality. The largest overlapping holder on the
+  longest acquisition is reported in `mutexes[].owner`. A null owner means no matching
+  hold was recorded. `runnable` and `scheduler_errors` describe observations and failures.
+  Missing rows are not zero-duration measurements.
+
+Raw `lockfast`, `lockwait` and `lockwake` rows store the lock ID in the low 32 bits of
+`a` and the sub-microsecond remainder in its high bits. `b` and `c` are acquisition
+(or condition) and hold nanoseconds. The row thread held the lock. `runready` uses
+`a` for the observed thread, `b` for elapsed observed microseconds and `c` for state.
+`runerror` gives the thread and query status. Reports assign sections to their end frame.

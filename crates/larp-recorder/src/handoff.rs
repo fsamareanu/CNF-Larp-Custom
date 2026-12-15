@@ -7,7 +7,7 @@ use std::sync::{
     mpsc::{Receiver, SyncSender, sync_channel},
 };
 use std::time::{Duration, Instant};
-const GROUPS: [&str; 22] = [
+const GROUPS: [&str; 24] = [
     "cpu",
     "scheduler",
     "locks",
@@ -30,6 +30,8 @@ const GROUPS: [&str; 22] = [
     "recycle",
     "rtprep",
     "packedreads",
+    "mutexes",
+    "runnable",
 ];
 const ALL: usize = (1 << GROUPS.len()) - 1;
 fn parse(s: &str) -> Result<usize, &str> {
@@ -80,6 +82,8 @@ fn selected(kind: &str, bits: usize) -> bool {
         "site" | "eventset" | "semaphore" | "mutex" => 11,
         "miplock" | "submitlock" | "heaplock" | "mipsowner" => 2,
         "queued" | "drain" | "finished" | "batch" | "phase" | "execute" => return bits & ((1 << 3) | (1 << 13)) != 0,
+        "lockfast" | "lockwait" | "lockwake" => 22,
+        "runready" | "runerror" => 23,
         "recycle" => 19,
         "idxhead" | "idxkernel" | "idxblocks" | "idxblockkernel" => 21,
         "rtprep" | "rtinputs" | "rtsize" | "rtrefresh" | "rtfinish" => 20,
@@ -468,6 +472,7 @@ pub(crate) fn prepare() {
                     std::thread::sleep(Duration::from_millis(100));
                 };
 
+                crate::runnable::run(start);
                 let saved = std::fs::File::create_new(path).and_then(|f| {
                     bank.save(
                         rx,
@@ -554,6 +559,16 @@ pub fn mark_at(at: Instant, kind: &'static str, a: u64, b: u64, c: u64) {
         && requested(kind)
     {
         record_at(start, at, kind, a, b, c);
+    }
+}
+
+/// Keep the sub-microsecond part of the release timestamp for owner matching.
+pub(crate) fn lock_event(at: Instant, kind: &'static str, id: u32, wait: u64, hold: u64) {
+    if let Some(&start) = START.get()
+        && let Some(age) = in_window(start, at)
+    {
+        let key = u64::from(id) | (u64::from(age.subsec_nanos() % 1000) << 32);
+        record_at(start, at, kind, key, wait, hold);
     }
 }
 
