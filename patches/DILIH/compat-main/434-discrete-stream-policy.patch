@@ -1,0 +1,77 @@
+diff --git a/crates/larp-gpu/src/pager.rs b/crates/larp-gpu/src/pager.rs
+index 5823bde851f2a0848b5351434d05ec44102c2bfc..21cc108a2f2ec0e24e07a44dc00412fa90e7ae49 100644
+--- a/crates/larp-gpu/src/pager.rs
++++ b/crates/larp-gpu/src/pager.rs
+@@ -328,6 +328,38 @@ fn auto_stream_budget_for_adapter(
+ /// The least automatic pool budget (a multiple of 64 KiB).
+ const AUTO_FLOOR: u64 = 2400 << 20;
+ 
++// Only explicit choices use the DILIH discrete policy. Keep UMA protection
++// even when the dedicated reservation looks like a small discrete card.
++fn selected_stream_budget(
++    figures: Option<crate::cardmem::Figures>,
++    dedicated: u64,
++    uma: Option<bool>,
++    mode: Option<&str>,
++) -> u64 {
++    if uma == Some(false) {
++        match mode {
++            Some("0") => return 0,
++            Some("1") => return auto_stream_budget(figures.map_or(0, |f| f.budget), dedicated),
++            _ => {}
++        }
++    }
++    auto_stream_budget_for_adapter(figures, dedicated, uma)
++}
++
++const AUTO_LEAST: u64 = 1536 << 20;
++
++/// `LARP_STREAM_AUTO=1` (explicit donor mode; larpcity/larp #1122 by skid, with #2136's floor by
++/// 4ledmt), where the launch asks no budget: on a card under 10 GiB (`physical`, its own
++/// memory), a third of the smaller of it and the process's budget on it (`process`), at least
++/// [`AUTO_LEAST`]; else none (0: the title's stands). Leaves the rest of the card to the
++/// title's other memory and the layer's own heaps.
++fn auto_stream_budget(process: u64, physical: u64) -> u64 {
++    if physical == 0 || physical >= 10 << 30 || process == 0 {
++        return 0;
++    }
++    ((process.min(physical) / 3) & !0xFFFF).max(AUTO_LEAST)
++}
++
+ /// Where the title's pool budget came from: [`BUDGET_TITLES`] until
+ /// [`lower_budget`] lowers it.
+ static BUDGET_FROM: AtomicU8 = AtomicU8::new(BUDGET_TITLES);
+@@ -410,7 +442,8 @@ fn lower_budget() {
+         let Some(host) = crate::host::host() else { return };
+         let uma = host.uma_classification();
+         let dedicated = if uma == Some(false) { host.adapter_memory() } else { 0 };
+-        let asked = auto_stream_budget_for_adapter(crate::cardmem::figures(), dedicated, uma);
++        let mode = std::env::var("LARP_STREAM_AUTO").ok();
++        let asked = selected_stream_budget(crate::cardmem::figures(), dedicated, uma, mode.as_deref());
+         if asked == 0 {
+             return;
+         }
+@@ -2595,6 +2628,23 @@ mod tests {
+         assert_eq!(category_budget(16 * MB, 8 * MB, own), 8 * MB);
+     }
+ 
++    #[test]
++    fn discrete_policy_is_explicit_and_keeps_uma_protection() {
++        for mode in [None, Some("0"), Some("1"), Some("unknown")] {
++            let figures = sample(4 << 30, 3500 << 20);
++            let asked = selected_stream_budget(figures, 4 << 30, Some(false), mode);
++            let expected = match mode {
++                Some("1") => 1536 << 20,
++                Some("0") => 0,
++                _ => AUTO_FLOOR,
++            };
++            assert_eq!(asked, expected);
++            assert_eq!(selected_stream_budget(figures, 4 << 30, Some(true), mode), AUTO_FLOOR);
++            assert_eq!(selected_stream_budget(figures, 4 << 30, None, mode), 0);
++            assert_eq!(selected_stream_budget(figures, 24 << 30, Some(false), mode), 0);
++        }
++    }
++
+     fn sample(system: u64, budget: u64) -> Option<crate::cardmem::Figures> {
+         Some(crate::cardmem::Figures { system, budget, used: 0, bound: crate::cardmem::Bound::System })
+     }

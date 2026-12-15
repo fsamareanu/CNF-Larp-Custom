@@ -2008,3 +2008,7 @@ The [donor mip scheduler](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd8
 ### Allow temporary draw skips during pipeline compilation
 
 [Patch 433](../patches/DILIH/compat-main/433-opt-in-async-draw.patch) adapts [DILIH 1.4.1](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/pipeline/make.rs#L526-L545). Only `LARP_COMPILE_ASYNC=1` skips waiting for eligible geometry. This can omit a draw and cause pop-in. Leave it unset for comparisons. Retain the normal cull, screen, compute, lasting and chunk waits. Count skips after the readiness recheck. The isolated wait matrix matched the host in all 3,072 default cases. No shader translation change.
+
+### Select the discrete streaming policy explicitly
+
+[Patch 434](../patches/DILIH/compat-main/434-discrete-stream-policy.patch) adapts [DILIH 1.4.1](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/pager.rs#L275-L288). Unset keeps LarpCity automatic limits with the 2,400 MiB floor. On known discrete adapters only, `LARP_STREAM_AUTO=0` leaves the title budget alone and `=1` selects the donor third-share policy with a 1,536 MiB floor. Explicit budgets still win. Preserve UMA protection. Nine isolated budget tests passed. No shader translation change.
