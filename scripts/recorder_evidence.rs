@@ -82,6 +82,7 @@ fn describe(f: &Frame, e: Event) -> String {
     let (a, b, c) = (e.a, e.b, e.c);
     let link = |k, n| f.object(k, n);
     match e.kind {
+        "idxhead" | "idxblocks" | "idxkernel" | "idxblockkernel" => super::recorder_packed::detail(e),
         "mirrorpeak" => super::mirror_text(e),
         "quiet" => super::quiet_text(f, e),
         "quietstack" => {

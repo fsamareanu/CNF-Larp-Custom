@@ -46,7 +46,7 @@ Run `bin/recorder/recorder-inspect.exe <capture.csv> --skip-ms 0` to include sta
 - **report.json** uses schema `larp.recorder.v1`. The capture section records requested groups and whole-file event counts. The summary and frames use only complete intervals in the selected window. Times ending in _us are microseconds and _ns are nanoseconds. FPS uses elapsed time. Percentiles are nearest rank. Spike counts are strictly above each threshold.
 - **analysis-prompt.md** is a local copy of the [agent instructions](../scripts/recorder_prompt.md). Give both files to an agent. Check data before sharing. The JSON includes local thread and frame IDs but omits raw pointers, input paths and arbitrary log text.
 
-The inspector recognizes 69 named event types across hosts. Missing whole-file evidence appears as null in JSON, a blank summary CSV cell and a name under **Capture coverage → Not observed** in HTML. **Before Present ms** displays `before_present_us` in milliseconds from the previous return to the same thread’s Present marker. It overlaps other timings and cannot identify what blocked the thread. A dash indicates an unpaired marker. These are offline presentation changes. No new switches or capture are required. Counts and coverage do not establish that a probe ran on every frame. A zero represents no recorded contribution for a channel observed elsewhere in the file. Unrecognized names are counted separately without inferred semantics. Title spans partition the interval. Parallel activity, stage clocks, wake candidates and nested work can overlap. Never sum them to infer a root cause. Use the frame IDs to inspect evidence in HTML.
+The inspector recognizes 73 named event types across hosts. Missing whole-file evidence appears as null in JSON, a blank summary CSV cell and a name under **Capture coverage → Not observed** in HTML. **Before Present ms** displays `before_present_us` in milliseconds from the previous return to the same thread’s Present marker. It overlaps other timings and cannot identify what blocked the thread. A dash indicates an unpaired marker. These are offline presentation changes. No new switches or capture are required. Counts and coverage do not establish that a probe ran on every frame. A zero represents no recorded contribution for a channel observed elsewhere in the file. Unrecognized names are counted separately without inferred semantics. Title spans partition the interval. Parallel activity, stage clocks, wake candidates and nested work can overlap. Never sum them to infer a root cause. Use the frame IDs to inspect evidence in HTML.
 
 ## Combined recorder compatibility path
 
@@ -133,6 +133,7 @@ Use one `LARP_RECORDER_FEATURES` line. A missing or blank value selects `all`. U
 | `gpu` | GPU timeline and fence relay activity |
 | `recycle` | List reuse, recycling, allocator resets and pool acquisition times. |
 | `rtprep` | Input translation, sizing, placement, refresh and callback timing. |
+| `packedreads` | Packed index header and block reads, including kernel fallback counts, failures, totals and peaks. |
 | `rtbuild` | CPU time before and inside ray-tracing builds, slowest call and title list. |
 | `psouse` | Prior and overlapping calls on a host pipeline wrapper for SetPipelineState calls ≥100 µs. |
 | `quiet` | With `cpu`, sample recently active workers once after 12 ms without observed cycle progress. |
@@ -339,3 +340,28 @@ A capture path enables the recorder. The default selection and `all` include `rt
 All five CSV events identify the title list in C. `rtprep` reports preparation nanoseconds in A and accepted jobs in B. At the same timestamp, `rtinputs` reports input translation nanoseconds and attempts including failures. `rtsize` reports sizing nanoseconds in A and placement including scratch selection in B. Both are nested within preparation. Rehydration does no ordinary placement. The remaining time includes description reads, cache handling and bookkeeping.
 
 `rtrefresh` reports elapsed nanoseconds and the number of copy ranges before recording. `rtfinish` measures the callback after recording in nanoseconds, with B equal to 1 for rehydration and 0 for ordinary builds. These surround `rtbuild`, whose separate 100 µs threshold still applies. Missing rows can occur at window boundaries or on early exits.
+
+## Packed index reads
+
+In the test package's `user.env` beside `options.ini`, set the following for a focused capture.
+Leave the feature line out for all groups. The group alone does not start recording.
+
+```ini
+LARP_HANDOFF_CAPTURE=./capture/raw/handoff.csv
+LARP_RECORDER_FEATURES=packedreads,cpu,scheduler,wakes,presentation
+```
+
+Confirm the group and unique capture directory in `play.log`. Run `bin\recorder\recorder-inspect.exe logs\play.log`.
+Open **Packed index reads** in the frame page or inspect `frames[].packed_reads` in `report.json`.
+Each worker has separate header and block totals. Compare call count, failures, total and longest time.
+One 4 ms read and forty 0.1 ms reads have the same total but different peaks. A dominant call exceeds half
+the row total. Wall time includes descheduling and probe overhead. Check the worker's wake chain before
+blaming a read for a frame delay.
+
+`idxhead` and `idxblocks` measure complete reads. `idxkernel` and `idxblockkernel` measure their nested
+kernel fallbacks. Never add fallback time to its parent. One row per nonempty category per completed build
+or rehydrate batch records total nanoseconds in A, maximum nanoseconds in B, and failures in the upper
+32 bits of C with attempts in the lower 32 bits. A batch belongs to its end frame and may span a boundary.
+The original two-word header counts two attempts while the merged header counts one. Neither layout changes.
+Missing rows, old captures and dropped events cannot establish a zero cost. No buffer addresses or contents
+are recorded by these probes. Omit `packedreads` from an explicit selection to avoid per-read timing.

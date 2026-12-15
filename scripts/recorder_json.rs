@@ -79,6 +79,7 @@ fn frame(out: &mut impl Write, f: &Frame, c: &Coverage, peer: Option<&Frame>) ->
     } else {
         write!(out, "null")?;
     }
+    super::recorder_packed::json(out, f)?;
     write!(out, r#","quiet_samples":["#)?;
     for (i, e) in f.quiet.iter().enumerate() {
         if i > 0 {

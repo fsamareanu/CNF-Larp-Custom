@@ -8,6 +8,7 @@ mod recorder_evidence;
 mod recorder_objects;
 mod recorder_queue;
 mod recorder_recycle;
+mod recorder_packed;
 mod recorder_rt;
 mod recorder_wakes;
 use std::{
@@ -22,7 +23,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const HEADER: &str = "us,frame,tid,cycles,kind,a,b,c";
 const SLOW: u64 = 35_000;
 const PHASES: &str = "Lock Plan Blocked Sweep Begin AskOnce Steps Preludes Flush Snapshots PiecesSend TextureSend SmallSend CardBefore Execute After Sync Queue Join Most Land Release Present Signal Wait FrameWait TexMips TexDrain TexDue TexLinger SmallTake SmallTiles SmallCopies SmallPaint SmallScatter SmallRest TakeOwned TakeHeap MipsTrim MipsRemake";
-const GROUPS: &str = "cpu scheduler locks submission gpu recording memory descriptors shaders storage presentation wakes pipelinebind listlinks bindphases dispatchsample quiet psouse rtbuild recycle rtprep";
+const GROUPS: &str = "cpu scheduler locks submission gpu recording memory descriptors shaders storage presentation wakes pipelinebind listlinks bindphases dispatchsample quiet psouse rtbuild recycle rtprep packedreads";
 fn ms(us: u64) -> f64 {
     us as f64 / 1000.0
 }
@@ -64,6 +65,10 @@ const METRICS: &[&str] = &[
     "heap",
     "heaplock",
     "host",
+    "idxblockkernel",
+    "idxblocks",
+    "idxhead",
+    "idxkernel",
     "landing",
     "mip",
     "miplock",
@@ -440,6 +445,7 @@ struct Frame {
     timeline: Timeline,
     targets: recorder_evidence::Targets,
     mirrors: Vec<Event>,
+    packed: Vec<Event>,
     rt: Vec<Event>,
     recycle: Vec<Event>,
     quiet: Vec<Event>,
@@ -635,6 +641,7 @@ fn measure(prev: Event, ret: Event, events: &[Event]) -> Frame {
             "quiet" => f.quiet.push(e),
             "psouse" => f.binds.uses.push(e),
             "recycle" => f.recycle.push(e),
+            "idxhead" | "idxblocks" | "idxkernel" | "idxblockkernel" => f.packed.push(e),
             "rtbatch" | "rtcalls" | "rtpeak" | "rtprep" | "rtinputs" | "rtsize" | "rtrefresh" | "rtfinish" => f.rt.push(e),
             "bindpeak" => f.binds.peak(e),
             "bindprobe" | "dispatchprobe" => f.binds.probes.push(e),
@@ -1505,6 +1512,7 @@ fn render(
             }
         }
         recorder_binds::show(out, f)?;
+        recorder_packed::show(out, f)?;
         recorder_rt::show(out, f)?;
         recorder_recycle::show(out, f)?;
         ledger.show(out, f)?;
@@ -1944,7 +1952,7 @@ mod tests {
         assert_eq!(c.measured("relay", 0, "missing"), "missing");
         assert!(page.contains("future (unclassified)"));
         assert!(page.contains("<td>gpu</td><td>1</td>"));
-        assert!(page.contains("Not observed · 59 event types"));
+        assert!(page.contains(&format!("Not observed · {} event types", METRICS.len() - 10)));
         let (seen, absent) = page.split_once("Not observed ·").unwrap();
         for &key in METRICS {
             assert_eq!(seen.contains(&format!("<td>{key}</td>")), c.counts.contains_key(key));
