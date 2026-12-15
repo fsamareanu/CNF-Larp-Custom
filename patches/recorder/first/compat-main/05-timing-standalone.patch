@@ -1,0 +1,220 @@
+diff --git a/crates/larp-gpu/src/queue.rs b/crates/larp-gpu/src/queue.rs
+index 83771789fa1039aabbc2fc917e7002e26311706b..05737d2325df313c3d9d23c56ef9efb081cc8bf5 100644
+--- a/crates/larp-gpu/src/queue.rs
++++ b/crates/larp-gpu/src/queue.rs
+@@ -1203,7 +1203,14 @@ extern "system" fn present(
+     _parameters: *const u8,
+ ) -> HRESULT {
+     larp_tracy::title_thread_name("title: presents");
+-    crate::handoff::mark("present", 0, 0, 0);
++    // Present.a advertises the selected timing hooks, even in frames that
++    // have no qualifying waits. Zero remains reserved for older captures.
++    if crate::handoff::recording("present") {
++        let probes = u64::from(crate::handoff::requested("wait"))
++            | (u64::from(crate::handoff::requested("site")) << 1)
++            | (u64::from(crate::handoff::requested("sleep")) << 2);
++        crate::handoff::mark("present", probes | 0x100, 0, 0);
++    }
+     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
+     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
+     #[cfg(feature = "diagnostics")]
+diff --git a/crates/larp-hle/src/modules/waits.rs b/crates/larp-hle/src/modules/waits.rs
+index 9ce8cbb4da49782f4a33e739538fe1fc9de6c405..2361855aa666eee0103303ccbe5e96bb6643dbe5 100644
+--- a/crates/larp-hle/src/modules/waits.rs
++++ b/crates/larp-hle/src/modules/waits.rs
+@@ -28,17 +28,27 @@ extern "system" fn Sleep(_ms: u32) {
+     core::arch::naked_asm!("mov rdx, [rsp]", "jmp {from}", from = sym sleep_from)
+ }
+ 
++fn place_of(caller: usize) -> usize {
++    runtime::main_image()
++        .and_then(|base| caller.checked_sub(base))
++        .unwrap_or(0)
++}
++
+ /// `Sleep(ms)` called from `caller`.
+ extern "system" fn sleep_from(ms: u32, caller: usize) {
+-    // An offset past the image's end is a caller above the title, and
+-    // reads as one.
+-    let place = runtime::main_image()
+-        .and_then(|base| caller.checked_sub(base))
+-        .unwrap_or(0);
++    let place = place_of(caller);
++    let began = larp_gpu::handoff::recording("sleep").then(Instant::now);
+     // SAFETY: plain wait.
+     larp_gpu::framewaits::title_sleep(place, ms, || unsafe {
+         windows_sys::Win32::System::Threading::Sleep(ms)
+     });
++    if let Some(start) = began {
++        let end = Instant::now();
++        let us = end.duration_since(start).as_micros() as u64;
++        if us >= 100 {
++            larp_gpu::handoff::mark_at(end, "sleep", us, u64::from(ms), place as u64);
++        }
++    }
+ }
+ 
+ /// Maximum spin window accepted from the environment. Longer windows
+@@ -149,32 +159,150 @@ fn wait_ex_with_spin(
+     wait_with_spin(timeout_ms, spin_us, |timeout| wait(timeout, alertable))
+ }
+ 
+-/// The title's WaitForSingleObject, with the optional poll-before-block path.
+-extern "system" fn WaitForSingleObject(handle: HANDLE, timeout_ms: u32) -> u32 {
+-    wait_with_spin(timeout_ms, wait_spin_us(), |timeout| unsafe {
+-        host_wait_for_single_object(handle, timeout)
++// Observe imported single-object calls only. Preserve the result (including
++// WAIT_FAILED), timeout and alertability. Never poll a second time for telemetry.
++fn timed_wait(
++    caller: usize,
++    handle: HANDLE,
++    timeout: u32,
++    alertable: bool,
++    call: impl FnOnce() -> u32,
++) -> u32 {
++    if !larp_gpu::handoff::recording("wait") {
++        return call();
++    }
++    let at = Instant::now();
++    let result = call();
++    // SAFETY: save this thread's host error before touching the recorder.
++    let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
++    let end = Instant::now();
++    let us = end.duration_since(at).as_micros() as u64;
++    if us >= 100 {
++        let flags = u64::from(timeout) | (u64::from(alertable) << 32);
++        larp_gpu::handoff::mark_at(end, "wait", us, handle as u64, u64::from(result));
++        larp_gpu::handoff::mark_at(end, "site", place_of(caller) as u64, handle as u64, flags);
++    }
++    // SAFETY: restore only the calling thread's saved error.
++    unsafe { windows_sys::Win32::Foundation::SetLastError(error) };
++    result
++}
++
++#[test]
++fn observed_wait_returns_the_single_original_result() {
++    let mut calls = 0;
++    let result = timed_wait(0, std::ptr::null_mut(), 0, true, || {
++        calls += 1;
++        WAIT_TIMEOUT
++    });
++    assert_eq!(result, WAIT_TIMEOUT);
++    assert_eq!(calls, 1);
++}
++
++
++/// The title's WaitForSingleObject, with the optional poll-before-block path:
++/// record the return address as for `Sleep` on Windows x64.
++#[unsafe(naked)]
++extern "system" fn WaitForSingleObject(_handle: HANDLE, _timeout_ms: u32) -> u32 {
++    core::arch::naked_asm!("mov r8, [rsp]", "jmp {from}", from = sym wait_from)
++}
++
++/// [`WaitForSingleObject`] called from `caller`.
++extern "system" fn wait_from(handle: HANDLE, timeout_ms: u32, caller: usize) -> u32 {
++    timed_wait(caller, handle, timeout_ms, false, || {
++        // SAFETY: forward the imported arguments unchanged to the host.
++        wait_with_spin(timeout_ms, wait_spin_us(), |timeout| unsafe {
++            host_wait_for_single_object(handle, timeout)
++        })
+     })
+ }
+ 
+ /// The title's WaitForSingleObjectEx; alertable waits are never polled.
+-extern "system" fn WaitForSingleObjectEx(handle: HANDLE, timeout_ms: u32, alertable: i32) -> u32 {
+-    wait_ex_with_spin(
+-        timeout_ms,
+-        wait_spin_us(),
+-        alertable,
+-        |timeout, alertable| unsafe { host_wait_for_single_object_ex(handle, timeout, alertable) },
+-    )
++#[unsafe(naked)]
++extern "system" fn WaitForSingleObjectEx(_handle: HANDLE, _timeout_ms: u32, _alertable: i32) -> u32 {
++    core::arch::naked_asm!("mov r9, [rsp]", "jmp {from}", from = sym wait_ex_from)
++}
++
++/// [`WaitForSingleObjectEx`] called from `caller`.
++extern "system" fn wait_ex_from(handle: HANDLE, timeout_ms: u32, alertable: i32, caller: usize) -> u32 {
++    timed_wait(caller, handle, timeout_ms, alertable != 0, || {
++        // SAFETY: forward the imported arguments unchanged to the host.
++        wait_ex_with_spin(timeout_ms, wait_spin_us(), alertable, |timeout, alertable| unsafe {
++            host_wait_for_single_object_ex(handle, timeout, alertable)
++        })
++    })
++}
++
++// Follow the wait hooks' Windows x64 ABI. Pass the saved return address
++// in the next unused argument register, preserving the original arguments.
++#[unsafe(naked)]
++extern "system" fn SetEvent(_handle: HANDLE) -> i32 {
++    core::arch::naked_asm!("mov rdx, [rsp]", "jmp {from}", from = sym set_from)
++}
++
++#[unsafe(naked)]
++extern "system" fn ReleaseMutex(_handle: HANDLE) -> i32 {
++    core::arch::naked_asm!("mov rdx, [rsp]", "jmp {from}", from = sym mutex_from)
++}
++
++#[unsafe(naked)]
++extern "system" fn ReleaseSemaphore(_handle: HANDLE, _count: i32, _prev: *mut i32) -> i32 {
++    core::arch::naked_asm!("mov r9, [rsp]", "jmp {from}", from = sym semaphore_from)
++}
++
++fn signal(kind: &'static str, handle: HANDLE, caller: usize, call: impl FnOnce() -> i32) -> i32 {
++    if !larp_gpu::handoff::recording(kind) {
++        return call();
++    }
++    let at = Instant::now();
++    let result = call();
++    if result != 0 {
++        // SAFETY: preserve the successful call's thread-local last error.
++        let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
++        let us = at.elapsed().as_micros() as u64;
++        larp_gpu::handoff::mark_at(at, kind, handle as u64, place_of(caller) as u64, us);
++        // SAFETY: restore only the current thread's error slot.
++        unsafe { windows_sys::Win32::Foundation::SetLastError(error) };
++    }
++    result
++}
++
++extern "system" fn set_from(handle: HANDLE, caller: usize) -> i32 {
++    // SAFETY: forward the original handle unchanged. Windows validates it.
++    signal("eventset", handle, caller, || unsafe {
++        windows_sys::Win32::System::Threading::SetEvent(handle)
++    })
++}
++
++extern "system" fn mutex_from(handle: HANDLE, caller: usize) -> i32 {
++    // SAFETY: ownership and handle checks remain with Windows.
++    signal("mutex", handle, caller, || unsafe {
++        windows_sys::Win32::System::Threading::ReleaseMutex(handle)
++    })
++}
++
++extern "system" fn semaphore_from(handle: HANDLE, count: i32, prev: *mut i32, caller: usize) -> i32 {
++    // SAFETY: synchronously forward the caller's optional output pointer
++    // exactly once. Neither the recorder nor the wrapper dereferences it.
++    signal("semaphore", handle, caller, || unsafe {
++        windows_sys::Win32::System::Threading::ReleaseSemaphore(handle, count, prev)
++    })
+ }
+ 
+ pub(crate) fn module() -> HleModule {
+     let mut exports = vec![hle_export!(Sleep)];
+     // Do not install wait hooks at all unless explicitly enabled. The default
+     // path therefore adds no per-wait branch or atomic read.
+-    if wait_spin_us() != 0 {
++    if larp_gpu::handoff::requested("wait") || wait_spin_us() != 0 {
+         exports.push(hle_export!(WaitForSingleObject));
+         exports.push(hle_export!(WaitForSingleObjectEx));
+     }
+ 
++    if larp_gpu::handoff::requested("site") {
++        exports.push(hle_export!(SetEvent));
++        exports.push(hle_export!(ReleaseSemaphore));
++        exports.push(hle_export!(ReleaseMutex));
++    }
++
+     HleModule {
+         name: "waits",
+         dlls: &["kernel32.dll", "kernelbase.dll", "api-ms-win-core-synch-*"],
