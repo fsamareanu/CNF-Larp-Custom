@@ -1,11 +1,16 @@
 # Selected performance patches
 
-## Isolated main trials
+## Fork baseline and isolated trials
 
-Run `./Build.ps1 -Series RecorderDilihThanontos -PerformanceTrial 6756 -Output ./build/trial-6756` with a fresh directory.
-Omitting the trial selects the unchanged 16-program control. The [trial manifest](../configuration/performance-trials.json)
-checks each original patch and resulting tree after the recorder timing layer. Keep the full catalogue, command-line
-warmup, independent copies of the same seed, input route, graphics settings and recorder state matched.
+Run `./Build.ps1 -Series RecorderDilihThanontos -Output ./build/baseline` with a fresh directory.
+The regular 16-program fork includes #6756 after recorder timing. The original trial selector
+`-PerformanceTrial 6756` reproduces that baseline. Use `-PerformanceTrial pre-6756` to compare the
+previous control. Other trials extend the baseline. The native translation pilot remains isolated.
+
+The [trial manifest](../configuration/performance-trials.json) checks the original patch hashes and
+resulting trees. Match the full catalogue, command-line warmup, independent copies of the same warm seed,
+input route, graphics settings and recorder state. Promotion was requested after one mixed comparison.
+The improvement target remains unconfirmed.
 
 [DirectStorage #6756](https://github.com/larpcity/larp/pull/6756) reuses separate read and inflate buffers.
 Each worker retains at most 4 MiB per slot. Larger requests bypass retention. The existing mip reserve and

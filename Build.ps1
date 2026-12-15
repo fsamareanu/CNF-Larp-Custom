@@ -104,12 +104,20 @@ if ($private) {
             & "$PSScriptRoot/scripts/Replay-Ports.ps1" -Source $src -Output $Output -ResumeFrom $ResumeFrom -Series $Series
         }
         & "$PSScriptRoot/scripts/Apply-RecorderTiming.ps1" -Source $src
-        if ($PerformanceTrial) {
-            # Trials are opt-in on the complete control. Never change the base or the native pilot.
+        if ($Series -eq 'RecorderDilihThanontos' -and !$NativeTranslation) {
+            # Apply the baseline once, before any independent experiment.
             $experiments = Get-Content "$PSScriptRoot/configuration/performance-trials.json" -Raw | ConvertFrom-Json -AsHashtable
-            if (!$experiments.trials.Contains($PerformanceTrial)) { throw "Unknown performance trial $PerformanceTrial" }
-            Assert-Equal (git -C $src write-tree) $experiments.inputTree 'Performance trial input'
-            foreach ($change in $experiments.trials[$PerformanceTrial]) {
+            Assert-Equal (git -C $src write-tree) $experiments.inputTree 'Performance baseline input'
+            $changes = @()
+            if ($PerformanceTrial -ne 'pre-6756') {
+                if (!$experiments.baseline) { throw 'Missing performance baseline' }
+                $changes += $experiments.baseline
+                if ($PerformanceTrial -and $PerformanceTrial -ne '6756') {
+                    if (!$experiments.trials.Contains($PerformanceTrial)) { throw "Unknown performance trial $PerformanceTrial" }
+                    $changes += $experiments.trials[$PerformanceTrial]
+                }
+            }
+            foreach ($change in $changes) {
                 $file = Join-Path $PSScriptRoot $change.path
                 Assert-Equal (Get-FileHash -LiteralPath $file).Hash $change.sha256 $change.path
                 git -C $src apply --index --whitespace=error $file
