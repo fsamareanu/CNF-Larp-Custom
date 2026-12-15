@@ -1,0 +1,389 @@
+diff --git a/crates/larp-hle/src/modules/gameinput/playstation.rs b/crates/larp-hle/src/modules/gameinput/playstation.rs
+index 4e6b1d6559e7ad96faf93f505bd47988b5a9a0a7..d84bec042fd3533070f722eee202e9f316c2676a 100644
+--- a/crates/larp-hle/src/modules/gameinput/playstation.rs
++++ b/crates/larp-hle/src/modules/gameinput/playstation.rs
+@@ -7,7 +7,7 @@
+ //! sends the pad the motor speeds the title last asked for. By default XInput
+ //! has priority over HID, since a remapper can present the same pad twice.
+ //!
+-//! Unset, `LARP_DS_TRIGGERS` defaults to on when a PlayStation controller is
++//! Unset, `LARP_DS_TRIGGERS` defaults to on when a DualSense is
+ //! detected (forwarding the title's PS5 adaptive-trigger effects, light bar, R2
+ //! vehicle notch and PS5 rumble curve); set `0` to turn them off.
+ //!
+@@ -166,33 +166,64 @@ pub(super) fn env_flag(name: &str) -> bool {
+     parse_flag(std::env::var(name).ok().as_deref())
+ }
+ 
+-/// Whether a PlayStation pad is currently connected (initialized from
+-/// [`present`] at startup and updated dynamically by the HID scan/reader
+-/// threads when pads connect or disconnect after launch).
+-static CONNECTED_NOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++/// The PlayStation pads open now, a bit each per reader: [`HID_DUALSENSE`], [`HID_DUALSHOCK`], and the
++/// same two shifted by [`Reader::Sdl`]. A pad connected after the start, or a Bluetooth pad that wakes
++/// late, turns the automatic triggers, light bar, R2 notch and rumble curve on (#239).
++static CONNECTED_NOW: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
++const HID_DUALSENSE: u8 = 1;
++const HID_DUALSHOCK: u8 = 2;
++
++/// Who reads the pads: the HID reader here, or SDL3 (`super::sdl`).
++#[derive(Clone, Copy)]
++pub(super) enum Reader {
++    Hid = 0,
++    Sdl = 2,
++}
++
++/// `open` with `reader`'s bits replaced by the PlayStation pads it has open now.
++fn open_bits(open: u8, reader: Reader, dualsense: bool, dualshock: bool) -> u8 {
++    let mask = (HID_DUALSENSE | HID_DUALSHOCK) << reader as u8;
++    let mine = ((u8::from(dualsense) * HID_DUALSENSE) | (u8::from(dualshock) * HID_DUALSHOCK)) << reader as u8;
++    (open & !mask) | mine
++}
++
++/// Whether `open` holds a DualSense (from either reader).
++fn has_dualsense(open: u8) -> bool {
++    open & (HID_DUALSENSE | HID_DUALSENSE << Reader::Sdl as u8) != 0
++}
+ 
+ /// Set when the process is exiting so every open pad sends a trigger release
+ /// (`0x05`) and motor stop `(0, 0)` before termination.
+ static RELEASING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+ 
+-/// SDL and the HID reader can disconnect independently.
+-static SDL_CONNECTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+-
+ /// Use existing connection events for menu prompts without enumerating HID
+ /// devices under the settings lock.
+ pub(crate) fn playstation_prompts() -> bool {
+     use std::sync::atomic::Ordering;
+-    CONNECTED_NOW.load(Ordering::Acquire) || SDL_CONNECTED.load(Ordering::Acquire)
++    CONNECTED_NOW.load(Ordering::Acquire) != 0
+ }
+ 
+-pub(super) fn sdl_connected(connected: bool) {
++pub(super) fn sdl_connected(dualsense: bool, dualshock: bool) {
++    update_reader(Reader::Sdl, dualsense, dualshock);
++}
++
++/// Change just this reader's bits. A poll with no changes does no writes.
++fn update_reader(reader: Reader, dualsense: bool, dualshock: bool) {
+     use std::sync::atomic::Ordering;
+-    if SDL_CONNECTED.load(Ordering::Acquire) != connected {
+-        SDL_CONNECTED.store(connected, Ordering::Release);
++    let _changed = CONNECTED_NOW.fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
++        let next = open_bits(old, reader, dualsense, dualshock);
++        (next != old).then_some(next)
++    });
++    #[cfg(windows)]
++    if _changed.is_ok() {
+         sync_active_hooks();
+     }
+ }
+ 
++fn dualsense_now() -> bool {
++    has_dualsense(CONNECTED_NOW.load(std::sync::atomic::Ordering::Acquire))
++}
++
+ /// The process is ending (shutdown).
+ pub(super) fn releasing() -> bool {
+     RELEASING.load(std::sync::atomic::Ordering::Acquire)
+@@ -226,11 +257,10 @@ pub(super) fn hooks_enabled() -> bool {
+ }
+ 
+ /// `LARP_DS_TRIGGERS=0`: disable adaptive triggers, title light bar, R2 notch and PS5 rumble curve.
+-/// `LARP_DS_TRIGGERS=1`: forward the title's DualSense effects & trigger rumble (default when a PlayStation controller is connected, including pads connected after launch).
++/// `LARP_DS_TRIGGERS=1`: forward the title's DualSense effects & trigger rumble (default when a DualSense is connected, including pads connected after launch).
+ /// `LARP_DS_TRIGGERS=2`: fixed strong feedback test on both triggers.
+ /// `LARP_DS_TRIGGERS=3`: the title's PlayStation preset demo (left = brake curve, right = rifle break).
+ pub(super) fn enabled() -> bool {
+-    use std::sync::atomic::Ordering;
+     match trigger_setting() {
+         TriggerSetting::Off => false,
+         TriggerSetting::ForceOn | TriggerSetting::Test | TriggerSetting::Demo => true,
+@@ -239,7 +269,7 @@ pub(super) fn enabled() -> bool {
+             {
+                 mode() != Mode::Off
+                     && !releasing()
+-                    && (CONNECTED_NOW.load(Ordering::Acquire) || SDL_CONNECTED.load(Ordering::Acquire))
++                    && dualsense_now()
+             }
+             #[cfg(not(windows))]
+             {
+@@ -249,11 +279,20 @@ pub(super) fn enabled() -> bool {
+     }
+ }
+ 
++fn rumble_curve_on(triggers: bool, dualsense: bool) -> bool {
++    triggers && dualsense
++}
++
++
+ #[cfg(windows)]
+ fn sync_active_hooks() {
++    // The HID and SDL readers can publish concurrently. Serialize just the
++    // two hook stores, and read the latest combined state inside the lock.
++    static SYNC: std::sync::Mutex<()> = std::sync::Mutex::new(());
++    let _guard = SYNC.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+     let active = enabled();
+     larp_loader::vehicle_notch::set_active(active);
+-    larp_loader::ps5_rumble::set_active(active);
++    larp_loader::ps5_rumble::set_active(rumble_curve_on(active, dualsense_now()));
+ }
+ 
+ fn clear_effects() {
+@@ -710,7 +749,8 @@ pub(super) fn install_hook() {
+     if INSTALLED.swap(true, Ordering::AcqRel) {
+         return;
+     }
+-    CONNECTED_NOW.store(present(), Ordering::Release);
++    let (sense, shock) = detected_pads();
++    update_reader(Reader::Hid, sense, shock);
+     if !hooks_enabled() {
+         tracing::debug!("adaptive triggers: disabled (LARP_DS_TRIGGERS=0 or LARP_DUALSENSE=0)");
+         return;
+@@ -768,7 +808,7 @@ pub(super) fn install_hook() {
+     // code is not running yet.
+     unsafe {
+         larp_loader::vehicle_notch::install(base, size, log, active);
+-        larp_loader::ps5_rumble::install(base, size, active);
++        larp_loader::ps5_rumble::install(base, size, rumble_curve_on(active, dualsense_now()));
+     }
+ }
+ 
+@@ -1556,10 +1596,24 @@ pub(crate) fn touchpad_map_enabled() -> bool {
+ /// None with `LARP_DUALSENSE=0`, which reads no PlayStation pad.
+ #[cfg(windows)]
+ pub(super) fn present() -> bool {
+-    mode() != Mode::Off
+-        && super::hidwatch::paths(std::time::Duration::from_secs(1))
+-            .iter()
+-            .any(|path| in_path(&String::from_utf16_lossy(path)).is_some())
++    let (sense, shock) = detected_pads();
++    sense || shock
++}
++
++#[cfg(windows)]
++fn detected_pads() -> (bool, bool) {
++    let mut sense = false;
++    let mut shock = false;
++    if mode() != Mode::Off {
++        for path in super::hidwatch::paths(std::time::Duration::from_secs(1)).iter() {
++            match in_path(&String::from_utf16_lossy(path)) {
++                Some(Sony::DualSense) => sense = true,
++                Some(Sony::DualShock4) => shock = true,
++                None => {}
++            }
++        }
++    }
++    (sense, shock)
+ }
+ 
+ /// The PlayStation pad a HID device path names by its vendor and product
+@@ -1697,6 +1751,7 @@ mod host {
+     struct Pad {
+         /// This connection's: a pad that reconnects gets a new one.
+         id: u64,
++        kind: Sony,
+         /// The open HID handle (`HANDLE` as `usize`); valid while listed in [`PADS`].
+         handle: usize,
+         path: Vec<u16>,
+@@ -1791,7 +1846,7 @@ mod host {
+     /// [`stop_rumble`], waiting at most `limit` for the pads to be released.
+     pub(super) fn stop_rumble_within(limit: Duration) -> bool {
+         RELEASING.store(true, Ordering::Release);
+-        CONNECTED_NOW.store(false, Ordering::Release);
++        CONNECTED_NOW.store(0, Ordering::Release);
+         sync_active_hooks();
+         clear_effects();
+         let deadline = Instant::now() + limit;
+@@ -1826,23 +1881,24 @@ mod host {
+         true
+     }
+ 
++    /// Publish under the pad list lock so an older scan cannot undo a disconnect.
++    fn refresh_pads(pads: &[Pad]) {
++        let sense = pads.iter().any(|p| p.kind == Sony::DualSense);
++        let shock = pads.iter().any(|p| p.kind == Sony::DualShock4);
++        super::update_reader(super::Reader::Hid, sense, shock);
++    }
++
+     /// Removes pad `id` from [`PADS`], updates [`CONNECTED_NOW`], wakes any
+     /// waiting [`stop_rumble`] call, and deactivates PS5-only hooks when no
+     /// PlayStation pad remains connected.
+     pub(super) fn on_pad_disconnected(id: u64) {
+-        let any_open = {
+-            let mut pads = lock();
+-            pads.retain(|pad| pad.id != id);
+-            let any = !pads.is_empty();
+-            CONNECTED_NOW.store(any, Ordering::Release);
+-            RELEASED.notify_all();
+-            any
+-        };
+-        if !any_open {
+-            sync_active_hooks();
+-            if !enabled() {
+-                clear_effects();
+-            }
++        let mut pads = lock();
++        pads.retain(|pad| pad.id != id);
++        refresh_pads(&pads);
++        RELEASED.notify_all();
++        drop(pads);
++        if !super::playstation_prompts() && !enabled() {
++            clear_effects();
+         }
+     }
+ 
+@@ -1850,6 +1906,7 @@ mod host {
+     pub(super) fn insert_test_pad(id: u64, releasing: bool) {
+         lock().push(Pad {
+             id,
++            kind: Sony::DualSense,
+             handle: 0,
+             path: Vec::new(),
+             mac: None,
+@@ -1858,8 +1915,7 @@ mod host {
+             rumble: (0x8000, 0x4000),
+             releasing,
+         });
+-        CONNECTED_NOW.store(true, Ordering::Release);
+-        sync_active_hooks();
++        refresh_pads(&lock());
+     }
+ 
+     /// Whether [`stop_rumble`] has stopped pad `id` and is waiting for it.
+@@ -1877,6 +1933,7 @@ mod host {
+         };
+         let pad = |id, state, touch_pulse| Pad {
+             id,
++            kind: Sony::DualSense,
+             handle: 0,
+             path: Vec::new(),
+             mac: None,
+@@ -2115,6 +2172,7 @@ mod host {
+                         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+                         pads.push(Pad {
+                             id,
++                            kind: pad,
+                             handle: raw,
+                             path: path.clone(),
+                             mac,
+@@ -2123,6 +2181,7 @@ mod host {
+                             rumble: (0, 0),
+                             releasing: false,
+                         });
++                        refresh_pads(&pads);
+                         id
+                     })
+                 }
+@@ -2142,14 +2201,7 @@ mod host {
+                 continue;
+             };
+             tracing::info!(path = %lower, pad = name, bluetooth, "PlayStation pad connected");
+-            let was_connected = CONNECTED_NOW.swap(true, Ordering::AcqRel);
+-            sync_active_hooks();
+             super::super::haptics::on_playstation_connected();
+-            if !was_connected && enabled() {
+-                tracing::info!(
+-                    "PlayStation pad active: DualSense adaptive triggers, light bar, R2 notch, and PS5 rumble curve enabled"
+-                );
+-            }
+             if let Err(error) = std::thread::Builder::new()
+                 .name("PlayStation pad reader".into())
+                 .spawn(move || read(raw as HANDLE, id, link, reports))
+@@ -2163,10 +2215,7 @@ mod host {
+         // If a paired-but-asleep Bluetooth pad was listed at startup without
+         // answering, keep `CONNECTED_NOW` synced to actually open pads so Xbox
+         // controllers keep their stock rumble curve while no PS pad is awake.
+-        let any_open = !lock().is_empty();
+-        if CONNECTED_NOW.swap(any_open, Ordering::AcqRel) != any_open {
+-            sync_active_hooks();
+-        }
++        refresh_pads(&lock());
+     }
+ 
+     /// What a reader needs to know about its pad.
+@@ -3349,6 +3398,25 @@ mod tests {
+         assert_eq!(split_strength(None), (Intensity::Strong, 100));
+     }
+ 
++    /// Each reader's pads count on their own: a DualSense opened by either turns the triggers on, and they go
++    /// off only once neither has one.
++    #[test]
++    fn a_dualsense_opened_later_by_either_reader_counts() {
++        let open = open_bits(0, Reader::Hid, false, false);
++        assert!(!has_dualsense(open));
++        let open = open_bits(open, Reader::Hid, true, false);
++        assert!(has_dualsense(open));
++        assert!(rumble_curve_on(true, has_dualsense(open)));
++        let open = open_bits(open, Reader::Sdl, true, true);
++        let open = open_bits(open, Reader::Hid, false, false);
++        assert!(has_dualsense(open), "SDL still has one");
++        let open = open_bits(open, Reader::Sdl, false, true);
++        assert!(!has_dualsense(open), "a DualShock 4 alone has no triggers");
++        assert_ne!(open, 0, "but it keeps the light bar");
++        assert_eq!(open_bits(open, Reader::Sdl, false, false), 0);
++    }
++
++
+     #[test]
+     fn live_trigger_intensity_scales_and_releases_active_effects() {
+         use std::sync::atomic::Ordering;
+@@ -3362,14 +3430,14 @@ mod tests {
+             fn drop(&mut self) {
+                 LIVE_TRIGGER_INTENSITY.store(0xFF, Ordering::Release);
+                 RELEASING.store(false, Ordering::Release);
+-                CONNECTED_NOW.store(false, Ordering::Release);
++                CONNECTED_NOW.store(0, Ordering::Release);
+                 sync_active_hooks();
+                 clear_effects();
+             }
+         }
+         let _reset = Reset;
+ 
+-        CONNECTED_NOW.store(true, Ordering::Release);
++        CONNECTED_NOW.store(HID_DUALSENSE, Ordering::Release);
+         let effect = super::super::ps5_trigger::Trigger::Weapon {
+             start: 2,
+             end: 6,
+@@ -3413,7 +3481,7 @@ mod tests {
+         impl Drop for Reset {
+             fn drop(&mut self) {
+                 RELEASING.store(false, Ordering::Release);
+-                CONNECTED_NOW.store(false, Ordering::Release);
++                CONNECTED_NOW.store(0, Ordering::Release);
+                 sync_active_hooks();
+                 clear_effects();
+                 super::super::haptics::reset_for_test();
+@@ -3457,7 +3525,7 @@ mod tests {
+         assert_eq!(lightbar(), Some(title_presets::LIGHTBAR_RED));
+ 
+         host::on_pad_disconnected(9001);
+-        assert!(!CONNECTED_NOW.load(Ordering::Acquire));
++        assert_eq!(CONNECTED_NOW.load(Ordering::Acquire), 0);
+         assert_eq!(triggers(), Triggers::default());
+         assert_eq!(lightbar(), None);
+         // Any active trigger transitions cleanly to DualSense mode 0x05 (off).
+diff --git a/crates/larp-hle/src/modules/gameinput/sdl.rs b/crates/larp-hle/src/modules/gameinput/sdl.rs
+index 84cef1a515350b9c176586649900b513afc754e3..55d98cc8bcbb8211deb1ef81e04359441bc41d82 100644
+--- a/crates/larp-hle/src/modules/gameinput/sdl.rs
++++ b/crates/larp-hle/src/modules/gameinput/sdl.rs
+@@ -578,7 +578,8 @@ impl Thread<'_> {
+         unsafe { (self.api.update_gamepads)() };
+         self.plug();
+         super::playstation::sdl_connected(
+-            self.pads.iter().flatten().any(|pad| matches!(pad.kind, TYPE_PS4 | TYPE_PS5)),
++            self.pads.iter().flatten().any(|pad| pad.kind == TYPE_PS5),
++            self.pads.iter().flatten().any(|pad| pad.kind == TYPE_PS4),
+         );
+         self.read();
+         let releasing = super::playstation::releasing();
+@@ -833,7 +834,7 @@ impl Thread<'_> {
+ 
+     /// Closes the pads and stops SDL.
+     fn stop(&mut self) {
+-        super::playstation::sdl_connected(false);
++        super::playstation::sdl_connected(false, false);
+         RUNNING.store(false, Ordering::Release);
+         for pad in self.pads.iter_mut().filter_map(Option::take) {
+             // SAFETY: an open gamepad, closed once.
