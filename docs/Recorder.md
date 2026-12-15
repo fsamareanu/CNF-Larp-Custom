@@ -149,6 +149,8 @@ Use one `LARP_RECORDER_FEATURES` line. A missing or blank value selects `all`. U
 
 Use a private recorder build. In `user.env` beside `options.ini`, replace duplicate entries and keep each value on its own line. This example captures the 20 seconds starting 113 seconds after the first DLSS initialization. The optional timestamped log and frame intervals support the unattended scorer.
 
+For matched timing on the main preview, set LARP_LOG_FRAME_INTERVALS=1 in the fixture user.env on both sides. The meter logs base present intervals in microseconds in presentation order before sorting each report. Count values strictly above 35000 for the 35 ms threshold. Exclude incomplete windows after the last report. For an upstream control, apply only patches/recorder/first/compat-main/04-frame-intervals.patch and use the normal info log. The minimal filter in this example requires the DILIH logging changes.
+
 ```text
 LARP_LOG=minimal
 LARP_LOG_FRAME_INTERVALS=1
