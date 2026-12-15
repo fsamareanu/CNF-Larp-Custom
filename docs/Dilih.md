@@ -2012,3 +2012,7 @@ The [donor mip scheduler](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd8
 ### Select the discrete streaming policy explicitly
 
 [Patch 434](../patches/DILIH/compat-main/434-discrete-stream-policy.patch) adapts [DILIH 1.4.1](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/pager.rs#L275-L288). Unset keeps LarpCity automatic limits with the 2,400 MiB floor. On known discrete adapters only, `LARP_STREAM_AUTO=0` leaves the title budget alone and `=1` selects the donor third-share policy with a 1,536 MiB floor. Explicit budgets still win. Preserve UMA protection. Nine isolated budget tests passed. No shader translation change.
+
+### Offer the larger standard display pool
+
+[Patch 435](../patches/DILIH/compat-main/435-optional-display-pool.patch) adapts [DILIH 1.4.1](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/apps/larp/src/hooks.rs#L393-L447). `LARP_DILIH_DISPLAY_POOL=1` opts into a 192 MiB minimum for triple buffering on standard modes. Native ultrawide keeps its existing layout. Check the retail image and instruction bytes, retaining host sizing on a mismatch. Six isolated layout tests passed. No shader translation change.
