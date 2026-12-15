@@ -1,5 +1,16 @@
 # Selected performance patches
 
+## Isolated main trials
+
+Run `./Build.ps1 -Series RecorderDilihThanontos -PerformanceTrial 6756 -Output ./build/trial-6756` with a fresh directory.
+Omitting the trial selects the unchanged 16-program control. The [trial manifest](../configuration/performance-trials.json)
+checks each original patch and resulting tree after the recorder timing layer. Keep the full catalogue, command-line
+warmup, independent copies of the same seed, input route, graphics settings and recorder state matched.
+
+[DirectStorage #6756](https://github.com/larpcity/larp/pull/6756) reuses separate read and inflate buffers.
+Each worker retains at most 4 MiB per slot. Larger requests bypass retention. The existing mip reserve and
+asset selection are unchanged. No new configuration or shader cache change is expected.
+
 ## Main with recorder and DILIH
 
 Run `./Build.ps1 -Series RecorderDilihPerformance -SourceOnly -Output build/performance` in a fresh directory. [The ordered manifest](../configuration/production-main.json) starts at DILIH tree `596c7a4fe65f1e1ce00e637f4f2d4f8c4e19cfe0`. The expected final tree is `a985de5129f277e66164b06fe8c43b70413e4cd7`. The entry point checks every patch hash and tree in this series. Use `RecorderDilihPreview` for the same stack before these eleven patches. See [validation](Validation.md) for clean acceptance and incremental development checks.

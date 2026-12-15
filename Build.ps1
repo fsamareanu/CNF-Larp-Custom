@@ -10,11 +10,15 @@ param(
     [string]$ResumeFrom,
     [switch]$SourceOnly,
     [switch]$NativeTranslation,
+    [string]$PerformanceTrial,
     [switch]$Test,
     [string]$DilihTablesZip
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
+if ($PerformanceTrial -and ($Series -ne 'RecorderDilihThanontos' -or $NativeTranslation)) {
+    throw 'Performance trials require the regular RecorderDilihThanontos control'
+}
 if ($NativeTranslation -and $Series -ne 'RecorderDilihThanontos') {
     throw 'NativeTranslation requires the RecorderDilihThanontos series'
 }
@@ -100,6 +104,18 @@ if ($private) {
             & "$PSScriptRoot/scripts/Replay-Ports.ps1" -Source $src -Output $Output -ResumeFrom $ResumeFrom -Series $Series
         }
         & "$PSScriptRoot/scripts/Apply-RecorderTiming.ps1" -Source $src
+        if ($PerformanceTrial) {
+            # Trials are opt-in on the complete control. Never change the base or the native pilot.
+            $experiments = Get-Content "$PSScriptRoot/configuration/performance-trials.json" -Raw | ConvertFrom-Json -AsHashtable
+            if (!$experiments.trials.Contains($PerformanceTrial)) { throw "Unknown performance trial $PerformanceTrial" }
+            Assert-Equal (git -C $src write-tree) $experiments.inputTree 'Performance trial input'
+            foreach ($change in $experiments.trials[$PerformanceTrial]) {
+                $file = Join-Path $PSScriptRoot $change.path
+                Assert-Equal (Get-FileHash -LiteralPath $file).Hash $change.sha256 $change.path
+                git -C $src apply --index --whitespace=error $file
+                Assert-Equal (git -C $src write-tree) $change.tree $change.path
+            }
+        }
         if ($NativeTranslation) {
             $native = Get-Content "$PSScriptRoot/configuration/native-translation.json" -Raw | ConvertFrom-Json
             Assert-Equal (git -C $src write-tree) $native.inputTree 'Native translation input'
