@@ -80,6 +80,8 @@ if ($private) {
         Add-RecorderPatch 'DILIH/recorder/03-sampler-adapter' $order.sampledRecorder
     }
     if ($early) {
+        $manifestTree = if ($Series -eq 'Recorder') { $order.manifest } else { $order.sampledManifest }
+        Add-RecorderPatch 'recorder/first/compat-main/03-recorder-manifest' $manifestTree
         if ($Series -eq 'RecorderDilihPreview') {
             $preview = Get-Content "$PSScriptRoot/configuration/dilih-main.json" -Raw | ConvertFrom-Json
             Assert-Equal (git -C $src write-tree) $preview.inputTree 'DILIH preview input'

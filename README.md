@@ -3,6 +3,7 @@
 The main-based preview uses `./Build.ps1 -Series RecorderDilihPreview -Output build/preview`.
 Its executable includes [offline precompile](docs/Dilih.md#offline-precompile).
 Run `larp.exe precompile --help` to see the options. The command is opt-in.
+For [recorder comparisons](docs/Recorder.md#recorder-first-replay), warm the preview once and keep the pipeline path fixed. Capture paths can vary.
 
 ## Earlier 1.3.1-1-dev recipe
 
