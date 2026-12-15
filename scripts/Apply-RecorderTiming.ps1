@@ -18,3 +18,17 @@ git -C $Source apply --index --whitespace=error $patch
 $tree = git -C $Source write-tree
 if ($tree -cne $entry.trees[$inputTree]) { throw "Unexpected $name recorder timing result $tree" }
 Write-Host "Recorder timing ($name) verified $tree"
+
+# Keep the recorder independent of the host's one- or two-read header layout.
+$packed = Get-Content "$root/configuration/packed-reads.json" -Raw | ConvertFrom-Json -AsHashtable
+$steps = $packed.trees[$tree]
+if ($steps.Count -ne 2) { throw "Unknown packed read input $tree" }
+$i = 0
+foreach ($patchName in '06-packed-reads', "07-packed-$name") {
+    $file = "$root/patches/recorder/first/compat-main/$patchName.patch"
+    if ((Get-FileHash -LiteralPath $file).Hash -cne $packed.hashes[$patchName]) { throw "Invalid $patchName" }
+    git -C $Source apply --index --whitespace=error $file
+    $actual = git -C $Source write-tree
+    if ($actual -cne $steps[$i++]) { throw "Unexpected $patchName tree $actual" }
+    Write-Host "$patchName verified $actual"
+}
