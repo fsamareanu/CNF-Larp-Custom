@@ -1903,3 +1903,7 @@ For the [1.4.1 source](https://github.com/RicerBoy/DropItLikeItsHot/tree/dfd823f
 ### Show the launcher version and developer state in the F10 header
 
 [Patch 412](../patches/DILIH/compat-main/412-settings-version.patch) adapts [DILIH's show the launcher version and developer state in the f10 header](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/settings/menu.rs). Restore `LARP_VERSION` in the DILIH settings panel with a crate-version fallback and a visible developer-mode indicator. Keep the session clock after the version and fit the text before the close prompt. This is a display label only. Use the build receipt to identify an executable. No cache change.
+
+### Include explicitly configured launcher logs in local diagnostics
+
+[Patch 413](../patches/DILIH/compat-main/413-launcher-log-selection.patch) adapts [DILIH's include explicitly configured launcher logs in local diagnostics](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/apps/larp/src/ziplogs.rs). Include up to eight recent logs per distinct extra directory and the launcher and binding settings with existing text redaction. Keep explicit play-log selection isolated and skip symlink files. Verify selection and redaction on synthetic inputs. No shader or pipeline cache change.

@@ -1,0 +1,102 @@
+diff --git a/apps/larp/src/ziplogs.rs b/apps/larp/src/ziplogs.rs
+index 9041b39423212e1c539793408d9da88fd46ad30f..db6f5b88263edea7d22852d2ff36f57538b952a4 100644
+--- a/apps/larp/src/ziplogs.rs
++++ b/apps/larp/src/ziplogs.rs
+@@ -687,6 +687,81 @@ fn add_logs(
+     Ok(())
+ }
+ 
++/// The newest `n` files of `dir` with extension `ext`.
++fn newest(dir: &Path, ext: &str, n: usize) -> Vec<PathBuf> {
++    let Ok(rd) = fs::read_dir(dir) else { return Vec::new() };
++    let mut files: Vec<(SystemTime, PathBuf)> = rd
++        .flatten()
++        .map(|e| e.path())
++        .filter(|p| !p.is_symlink() && p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext)))
++        .map(|p| (fs::metadata(&p).and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH), p))
++        .collect();
++    files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
++    files.into_iter().take(n).map(|(_, p)| p).collect()
++}
++
++/// Only explicit launcher directories extend the normal package selection.
++/// An explicit play log never opts its neighbouring files into a report.
++fn add_launcher_files(
++    entries: &mut Vec<(String, Vec<u8>)>,
++    root: &Path,
++    bin: &Path,
++    logs: Option<PathBuf>,
++    launcher: Option<PathBuf>,
++) {
++    let mut seen: Vec<_> = [root, bin].iter().filter_map(|d| d.join("logs").canonicalize().ok()).collect();
++    for (dir, prefix) in [(logs, "session"), (launcher.as_ref().map(|d| d.join("logs")), "launcher")] {
++        let Some(dir) = dir.and_then(|d| d.canonicalize().ok()) else { continue };
++        if seen.contains(&dir) {
++            continue;
++        }
++        for log in newest(&dir, "log", 8) {
++            if let Some(name) = log.file_name().and_then(OsStr::to_str) {
++                if name.contains(['\\', ':']) {
++                    continue;
++                }
++                add_text_file(entries, format!("{prefix}/logs/{name}"), &log);
++            }
++        }
++        seen.push(dir);
++    }
++    if let Some(dir) = launcher {
++        for (path, name) in [
++            (dir.join("launcher.ini"), "launcher/launcher.ini"),
++            (bin.join("bindings.ini"), "bin/bindings.ini"),
++        ] {
++            if path.is_file() && !path.is_symlink() {
++                add_text_file(entries, name.to_owned(), &path);
++            }
++        }
++    }
++}
++
++#[test]
++fn extra_launcher_logs_are_bounded_redacted_and_distinct() {
++    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
++    let root = std::env::temp_dir().join(format!("launcher-{}-{stamp}", std::process::id()));
++    let launcher = root.join("launcher");
++    let logs = launcher.join("logs");
++    fs::create_dir_all(&logs).unwrap();
++    for i in 0..10 {
++        fs::write(logs.join(format!("{i}.log")), r"C:\Users\Example\file").unwrap();
++    }
++    fs::write(logs.join("outside.ini"), b"ignore").unwrap();
++    fs::write(launcher.join("launcher.ini"), b"test").unwrap();
++    let mut entries = Vec::new();
++    add_launcher_files(&mut entries, &root, &root.join("bin"), None, None);
++    assert!(entries.is_empty());
++    add_launcher_files(&mut entries, &root, &root.join("bin"), Some(logs), Some(launcher));
++    fs::remove_dir_all(&root).unwrap();
++    assert_eq!(entries.len(), 9);
++    assert_eq!(entries[8].0, "launcher/launcher.ini");
++    for (name, contents) in &entries[..8] {
++        assert!(name.ends_with(".log"));
++        assert!(!String::from_utf8_lossy(contents).contains("Example"));
++    }
++}
++
+ pub fn run(play_log: Option<&Path>) -> Result<()> {
+     let exe = std::env::current_exe().context("locating larp.exe")?;
+     let bin_dir = exe.parent().unwrap_or_else(|| Path::new("."));
+@@ -699,6 +774,15 @@ pub fn run(play_log: Option<&Path>) -> Result<()> {
+     let explicit_data = larp_core::config::env_path("LARP_DATA_DIR");
+     let mut entries = Vec::new();
+     add_logs(&mut entries, root, bin_dir, play_log, explicit_data.as_deref())?;
++    if play_log.is_none() {
++        add_launcher_files(
++            &mut entries,
++            root,
++            bin_dir,
++            larp_core::config::env_path("LARP_LOG_DIR"),
++            larp_core::config::env_path("LARP_LAUNCHER_DIR"),
++        );
++    }
+     let mut add_file = |zip_name: String, path: &Path| add_text_file(&mut entries, zip_name, path);
+ 
+     // 2. options.ini & controls.ini, and the package's build note
