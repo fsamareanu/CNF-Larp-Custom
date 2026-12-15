@@ -1895,3 +1895,7 @@ For the [1.4.1 source](https://github.com/RicerBoy/DropItLikeItsHot/tree/dfd823f
 ### Identify approximate wave64 translations on wave32 hosts
 
 [Patch 410](../patches/DILIH/compat-main/410-wave-approximation-survey.patch) adapts [DILIH's identify approximate wave64 translations on wave32 hosts](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-shader/src/emit/approx_survey.rs). Record the program hash on a fresh approximate translation. Clear the flag on an exact paired retry. The ignored `approx_survey` test reads a private container file named by `LARP_SURVEY_CONTAINERS` and tries the four DILIH rules on a wave32 host. Run `cargo test --locked -p larp-shader --lib approx_survey -- --ignored --nocapture` locally. Survey overrides exist only in tests. Translator source changes invalidate shader translations and may require a warm-manifest rebuild.
+
+### Check fog classifier early exits for skipped barriers
+
+[Patch 411](../patches/DILIH/compat-main/411-fog-barrier-audit.patch) adapts [DILIH's check fog classifier early exits for skipped barriers](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-shader/tests/fog_tile_bounds.rs). Check the four LarpCity fog edits for barrier instructions. With `LARP_CREATED_SHADERS` set to a private local container list, also decode the original skipped section. Fail when a requested file lacks the expected classifier. This test changes no shader or pipeline cache.
