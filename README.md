@@ -1,6 +1,7 @@
 # 1.3.1-2-dev
 
 The main-based preview uses `./Build.ps1 -Series RecorderDilihPreview -Output build/preview`.
+The private preview stages the compiled shader set in `bin/shader-replace` beside `bin/larp.exe`. Keep the two together.
 Its executable includes [offline precompile](docs/Dilih.md#offline-precompile).
 Run `larp.exe precompile --help` to see the options. The command is opt-in.
 For [recorder comparisons](docs/Recorder.md#recorder-first-replay), warm the preview once and keep the pipeline path fixed. Capture paths can vary.
@@ -193,7 +194,7 @@ Use the same `memory,locks,submission,presentation,wakes` recorder features on b
 
 For a matched startup comparison, use **-FirstSweepUploads** instead of **-FreshObjectUploads** on a fresh recorder tree. It includes the 48 MiB reserve and prepares up to 64 MiB more for the first full descriptor sweep. The worker never refills that extra storage after the sweep starts. Both experiments use the same counters and require no additional runtime settings.
 
-The diagnostic compile stages `bin/larp.exe` and `bin/recorder/recorder-inspect.exe` under the output directory. Use that bin layout in a private fixture with matching shader replacements. Keep the regular build and live installation separate. Source patches stay in the repository. Put the following in the fixture’s user.env beside options.ini. The shipped launcher sets the package root as its working directory. Leave the same relative template in place across launches. The recorder creates the parent and reserves a unique run directory before starting either producer.
+The diagnostic compile stages `bin/larp.exe` and `bin/recorder/recorder-inspect.exe` under the output directory. For main-based builds the script checks the shader inventory, heap variants and sidecars and verifies the staged files by SHA-256. Use the whole bin layout in a private fixture. Keep the regular build and live installation separate. Source patches stay in the repository. Put the following in the fixture’s user.env beside options.ini. The shipped launcher sets the package root as its working directory. Leave the same relative template in place across launches. The recorder creates the parent and reserves a unique run directory before starting either producer.
 
 ```text
 LARP_HANDOFF_CAPTURE=./capture/raw/handoff.csv

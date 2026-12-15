@@ -1,4 +1,4 @@
-param([string]$Source,[string]$Output,[switch]$Test)
+param([string]$Source,[string]$Output,[switch]$Test,[switch]$StageShaders)
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $Output = [IO.Path]::GetFullPath($Output, $PWD.Path)
@@ -19,6 +19,10 @@ try {
     if ((Test-Path -LiteralPath 'crates/larp-recorder/Cargo.toml') -or
         (Test-Path -LiteralPath 'crates/larp-gpu/src/capture_dir.rs')) {
         & "$PSScriptRoot/Build-Recorder.ps1" -Output $Output -Test:$Test
+        if ($StageShaders) {
+            if ($Test) { & "$PSScriptRoot/Test-ReplacementStage.ps1" -Output $Output }
+            & "$PSScriptRoot/Stage-Replacements.ps1" -Source $Source -Output $Output
+        }
         Copy-Item -LiteralPath "$Output/target/release/larp.exe" -Destination "$Output/bin/larp.exe"
     }
     if ($Test) {

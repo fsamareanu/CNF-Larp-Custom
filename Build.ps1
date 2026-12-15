@@ -92,7 +92,7 @@ if ($private) {
             }
         }
         git -C $src diff --quiet
-        if (!$SourceOnly) { & "$PSScriptRoot/scripts/Compile.ps1" -Source $src -Output $Output -Test:$Test }
+        if (!$SourceOnly) { & "$PSScriptRoot/scripts/Compile.ps1" -Source $src -Output $Output -StageShaders -Test:$Test }
         return
     }
 }
