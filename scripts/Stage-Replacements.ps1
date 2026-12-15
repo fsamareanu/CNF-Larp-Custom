@@ -34,8 +34,26 @@ foreach ($name in $expected) {
     if (![IO.File]::Exists($path) -or !(Get-Item -LiteralPath $path).Length) { throw "Missing or empty replacement: $name" }
 }
 
-# Include the compiler's vendor-specific and diagnostic variants as well.
-$files = Get-ChildItem -LiteralPath $built -File -Recurse
+# Check the entire source inventory before creating bin/shader-replace.
+# A copied sidecar must match its source, not just another copy of itself.
+$files = @(Get-ChildItem -LiteralPath $built -File -Recurse -Force)
+foreach ($file in $files) {
+    $relative = [IO.Path]::GetRelativePath($built, $file.FullName).Replace('\','/')
+    if (!$file.Length -or $file.Attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) {
+        throw "Invalid replacement file: $relative"
+    }
+    if ($file.Extension -eq '.dxil' -and $expected.Contains($file.Name)) {
+        # build.rs places optional variants under their vendor or counter directory.
+        if ($relative -match '^(?:(?:intel|nvidia-od|rt-counts)/)?(?:heap-2097152/)?[^/]+$') { continue }
+    } elseif ($file.Extension -in '.views','.interface' -and $expected.Contains($relative)) {
+        $original = Join-Path "$Source/shaders/replace" $relative
+        if ((Get-FileHash -LiteralPath $original).Hash -ne (Get-FileHash -LiteralPath $file.FullName).Hash) {
+            throw "Replacement sidecar differs from source: $relative"
+        }
+        continue
+    }
+    throw "Unexpected replacement file: $relative"
+}
 foreach ($file in $files) {
     $relative = [IO.Path]::GetRelativePath($built, $file.FullName)
     $target = Join-Path $dest $relative
