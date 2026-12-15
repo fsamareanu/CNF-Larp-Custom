@@ -4,6 +4,7 @@
 
 pub mod cpusample;
 mod handoff;
+pub mod packed;
 pub use handoff::*;
 
 use std::sync::OnceLock;

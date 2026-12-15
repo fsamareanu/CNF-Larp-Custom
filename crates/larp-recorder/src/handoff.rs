@@ -7,7 +7,7 @@ use std::sync::{
     mpsc::{Receiver, SyncSender, sync_channel},
 };
 use std::time::{Duration, Instant};
-const GROUPS: [&str; 21] = [
+const GROUPS: [&str; 22] = [
     "cpu",
     "scheduler",
     "locks",
@@ -29,6 +29,7 @@ const GROUPS: [&str; 21] = [
     "rtbuild",
     "recycle",
     "rtprep",
+    "packedreads",
 ];
 const ALL: usize = (1 << GROUPS.len()) - 1;
 fn parse(s: &str) -> Result<usize, &str> {
@@ -80,6 +81,7 @@ fn selected(kind: &str, bits: usize) -> bool {
         "miplock" | "submitlock" | "heaplock" | "mipsowner" => 2,
         "queued" | "drain" | "finished" | "batch" | "phase" | "execute" => return bits & ((1 << 3) | (1 << 13)) != 0,
         "recycle" => 19,
+        "idxhead" | "idxkernel" | "idxblocks" | "idxblockkernel" => 21,
         "rtprep" | "rtinputs" | "rtsize" | "rtrefresh" | "rtfinish" => 20,
         "psouse" => 17,
         "rtbatch" | "rtcalls" | "rtpeak" => 18,
@@ -657,6 +659,11 @@ mod tests {
     }
     #[test]
     fn rt_preparation_is_independent_of_driver_timing() {
+        for kind in ["idxhead", "idxkernel", "idxblocks", "idxblockkernel"] {
+            assert!(selected(kind, parse("packedreads").unwrap()));
+            assert!(selected(kind, parse("all").unwrap()));
+            assert!(!selected(kind, parse("rtprep").unwrap()));
+        }
         for kind in ["rtprep", "rtinputs", "rtsize", "rtrefresh", "rtfinish"] {
             assert!(selected(kind, parse("rtprep").unwrap()));
             assert!(selected(kind, parse("all").unwrap()));

@@ -1,0 +1,221 @@
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index e26e6683a313a1f436a4e06fe92cca88e4fb71f7..b303c665beb00bad12b79abb0d5a5004a49579c0 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -18073,2 +18073,17 @@ mod card_wait_tests {
+ pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
++    read_into_via(src, dst, read_title)
++}
++
++/// Use the same checks and fallback as read_into. Time only this reader's kernel calls.
++#[track_caller]
++pub(crate) fn read_packed(src: *const u8, dst: &mut [u8], part: crate::handoff::packed::Part) -> bool {
++    part.read(|| {
++        read_into_via(src, dst, |src, dst| {
++            read_title_via(src, dst, |src, dst, len| part.kernel(|| read_through_kernel(src, dst, len)))
++        })
++    })
++}
++
++#[track_caller]
++fn read_into_via(src: *const u8, dst: &mut [u8], copy: impl FnOnce(*const u8, &mut [u8]) -> bool) -> bool {
+     // In a buffer the GPU owns (`crate::wcheap`): counted by reader.
+@@ -18077,3 +18092,3 @@ pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
+     }
+-    read_title(src, dst)
++    copy(src, dst)
+ }
+@@ -18104,5 +18119,9 @@ pub(crate) fn preview_constants(at: usize, bytes: &mut [u8]) -> Option<()> {
+ pub(crate) fn read_title(src: *const u8, dst: &mut [u8]) -> bool {
++    read_title_via(src, dst, read_through_kernel)
++}
++
++fn read_title_via(src: *const u8, dst: &mut [u8], kernel: impl FnOnce(*const u8, *mut u8, usize) -> bool) -> bool {
+     #[cfg(feature = "diagnostics")]
+     crate::regions::read_any(src as usize, dst.len());
+-    read(src, dst.as_mut_ptr(), dst.len())
++    read_to_via(src, dst.as_mut_ptr(), dst.len(), true, kernel)
+ }
+@@ -18118,2 +18137,12 @@ fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
+ fn read_to(src: *const u8, dst: *mut u8, len: usize, in_place: bool) -> bool {
++    read_to_via(src, dst, len, in_place, read_through_kernel)
++}
++
++fn read_to_via(
++    src: *const u8,
++    dst: *mut u8,
++    len: usize,
++    in_place: bool,
++    kernel: impl FnOnce(*const u8, *mut u8, usize) -> bool,
++) -> bool {
+     // In place, with no call into the system (`crate::safecopy`), where
+@@ -18127,3 +18156,3 @@ fn read_to(src: *const u8, dst: *mut u8, len: usize, in_place: bool) -> bool {
+     }
+-    read_through_kernel(src, dst, len)
++    kernel(src, dst, len)
+ }
+diff --git a/crates/larp-recorder/src/handoff.rs b/crates/larp-recorder/src/handoff.rs
+index 4fd7701ccf1f930525655029e41ad3ae6ee33db3..7fa323233c4cf34dae37a5dbce4c75259f8466ff 100644
+--- a/crates/larp-recorder/src/handoff.rs
++++ b/crates/larp-recorder/src/handoff.rs
+@@ -9,3 +9,3 @@ use std::sync::{
+ use std::time::{Duration, Instant};
+-const GROUPS: [&str; 21] = [
++const GROUPS: [&str; 22] = [
+     "cpu",
+@@ -31,2 +31,3 @@ const GROUPS: [&str; 21] = [
+     "rtprep",
++    "packedreads",
+ ];
+@@ -82,2 +83,3 @@ fn selected(kind: &str, bits: usize) -> bool {
+         "recycle" => 19,
++        "idxhead" | "idxkernel" | "idxblocks" | "idxblockkernel" => 21,
+         "rtprep" | "rtinputs" | "rtsize" | "rtrefresh" | "rtfinish" => 20,
+@@ -659,2 +661,7 @@ mod tests {
+     fn rt_preparation_is_independent_of_driver_timing() {
++        for kind in ["idxhead", "idxkernel", "idxblocks", "idxblockkernel"] {
++            assert!(selected(kind, parse("packedreads").unwrap()));
++            assert!(selected(kind, parse("all").unwrap()));
++            assert!(!selected(kind, parse("rtprep").unwrap()));
++        }
+         for kind in ["rtprep", "rtinputs", "rtsize", "rtrefresh", "rtfinish"] {
+diff --git a/crates/larp-recorder/src/lib.rs b/crates/larp-recorder/src/lib.rs
+index a66e21e2620a1ea3b0dcd4cfa8033552a85cb9d5..4e2ae77ad212d1d9af781d12efce19dec0b05037 100644
+--- a/crates/larp-recorder/src/lib.rs
++++ b/crates/larp-recorder/src/lib.rs
+@@ -6,2 +6,3 @@ pub mod cpusample;
+ mod handoff;
++pub mod packed;
+ pub use handoff::*;
+diff --git a/crates/larp-recorder/src/packed.rs b/crates/larp-recorder/src/packed.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..600d26b8565d8bc1cc5f8ba947c05a3d1fed8218
+--- /dev/null
++++ b/crates/larp-recorder/src/packed.rs
+@@ -0,0 +1,126 @@
++//! Worker-local packed index read summaries. No allocations or raw addresses.
++use std::{cell::Cell, time::Instant};
++
++#[derive(Clone, Copy, Default)]
++struct Stats {
++    calls: u32,
++    failures: u32,
++    total: u64,
++    longest: u64,
++}
++
++impl Stats {
++    fn add(&mut self, ns: u64, ok: bool) {
++        self.calls = self.calls.saturating_add(1);
++        self.failures = self.failures.saturating_add(u32::from(!ok));
++        self.total = self.total.saturating_add(ns);
++        self.longest = self.longest.max(ns);
++    }
++
++    fn counts(self) -> u64 {
++        (u64::from(self.failures) << 32) | u64::from(self.calls)
++    }
++}
++
++const KINDS: [&str; 4] = ["idxhead", "idxkernel", "idxblocks", "idxblockkernel"];
++type Batch = [Stats; 4];
++thread_local! {
++    static CURRENT: Cell<Option<Batch>> = const { Cell::new(None) };
++}
++
++struct Scope(Option<Batch>);
++
++impl Drop for Scope {
++    fn drop(&mut self) {
++        if let Some(batch) = CURRENT.replace(self.0) {
++            let end = Instant::now();
++            for (kind, stats) in KINDS.into_iter().zip(batch) {
++                if stats.calls != 0 {
++                    crate::mark_at(end, kind, stats.total, stats.longest, stats.counts());
++                }
++            }
++        }
++    }
++}
++
++/// One scope per build or rehydrate callback. Nested callbacks restore their caller.
++pub fn batch<T>(work: impl FnOnce() -> T) -> T {
++    if !crate::requested("idxhead") || !crate::active() {
++        return work();
++    }
++    let _scope = Scope(CURRENT.replace(Some(Batch::default())));
++    work()
++}
++
++/// Measure complete reads and their nested kernel fallbacks separately.
++#[derive(Clone, Copy)]
++#[repr(usize)]
++pub enum Part {
++    Header = 0,
++    Blocks = 2,
++}
++
++impl Part {
++    pub fn read(self, work: impl FnOnce() -> bool) -> bool {
++        measure(self as usize, work)
++    }
++
++    pub fn kernel(self, work: impl FnOnce() -> bool) -> bool {
++        measure(self as usize + 1, work)
++    }
++}
++
++fn measure(index: usize, work: impl FnOnce() -> bool) -> bool {
++    if CURRENT.with(|cell| cell.get().is_none()) {
++        return work();
++    }
++    let start = Instant::now();
++    let ok = work();
++    let elapsed = start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
++    // No borrow across the read. The fallback may already have updated its own slot.
++    if let Some(mut batch) = CURRENT.get() {
++        batch[index].add(elapsed, ok);
++        CURRENT.set(Some(batch));
++    }
++    ok
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn single_stall_differs_from_burst_at_equal_total() {
++        let mut slow = Stats::default();
++        slow.add(4_000_000, true);
++        let mut burst = Stats::default();
++        for i in 0..40 {
++            burst.add(100_000, i != 0);
++        }
++        assert_eq!(slow.total, burst.total);
++        assert_eq!((slow.calls, slow.longest), (1, 4_000_000));
++        assert_eq!(
++            (burst.counts(), burst.longest),
++            ((1u64 << 32) | 40, 100_000)
++        );
++    }
++
++    #[test]
++    fn fallback_and_nested_scopes_preserve_results_and_counts() {
++        assert!(Part::Header.read(|| true));
++        assert!(CURRENT.get().is_none());
++        let outer = Scope(CURRENT.replace(Some(Batch::default())));
++        assert!(!Part::Header.read(|| Part::Header.kernel(|| false)));
++        {
++            let _inner = Scope(CURRENT.replace(Some(Batch::default())));
++            assert!(Part::Blocks.read(|| true));
++            assert_eq!(CURRENT.get().unwrap().map(|s| s.calls), [0, 0, 1, 0]);
++        }
++        let stats = CURRENT.get().unwrap();
++        assert_eq!(stats.map(|s| s.calls), [1, 1, 0, 0]);
++        assert_eq!(stats.map(|s| s.failures), [1, 1, 0, 0]);
++        assert!(stats[0].total >= stats[1].total);
++        drop(outer);
++        assert!(CURRENT.get().is_none());
++    }
++}
