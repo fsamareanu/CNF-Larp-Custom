@@ -103,3 +103,43 @@ Entry is separate. The decoder comparison used the baseline executable with `LAR
 
 Both screens had more frames over 40 and 50 ms. Neither advanced to reverse-order validation.
 The late spike near 121 seconds remained in all three runs. A single screen cannot establish causality.
+
+## Releasing replaced view buffers outside the picks lock
+
+Use `-Series RecorderDilihThanontos -PerformanceTrial view-release` to reproduce the
+[isolated trial](../patches/experiments/view-release/01-release-buffer.patch).
+This local change uses the bounded release worker from [#6195](https://github.com/larpcity/larp/pull/6195)
+and the batching precedent in [#6291](https://github.com/larpcity/larp/pull/6291).
+It is independent of `pick-release`. Keep the packed-index baseline as the control.
+
+When a replaced view appears to hold the last copy, the pass can keep one extra
+COM reference to its buffer. Shadow accounting and the original drop stay in place.
+The reference count is an optimization hint. The old buffer still has an owner
+during the clone. The pass leaves slab, stock, line-backed, uploaded and unknown-size
+buffers alone. It caps the batch at 256 references and 16 MiB of rounded buffer
+width. The existing reaper can reject work and drop it inline after the lock.
+There is no new runtime setting, unsafe code or shader or pipeline cache change.
+
+### Short warm-cache screen
+
+Two matched pairs ran in opposite order with the recorder off. Each used the
+same seed, 4K DLSS Performance, frame generation off and a 60 FPS cap.
+Count individual base frames from 3 to 140 seconds after DLSS initialization.
+
+| Metric | Control 1 | Trial 1 | Trial 2 | Control 2 |
+| --- | ---: | ---: | ---: | ---: |
+| World entry (ms) | 358.918 | 417.187 | 410.666 | 537.117 |
+| Frames over 35 / 40 / 50 ms | 13 / 10 / 2 | 12 / 7 / 2 | 12 / 5 / 1 | 15 / 8 / 2 |
+| Typical / average FPS | 59.72 / 57.66 | 59.69 / 57.61 | 59.71 / 57.59 | 59.70 / 57.57 |
+| 1% / 0.1% lows (FPS) | 32.62 / 21.06 | 33.38 / 21.46 | 32.68 / 22.42 | 33.23 / 21.68 |
+| P95 / P99 (ms) | 20.94 / 24.86 | 21.03 / 24.51 | 20.96 / 25.15 | 21.06 / 25.09 |
+| Worst gameplay frame (ms) | 55.46 | 62.96 | 53.86 | 58.16 |
+
+The total fell from 28 to 24 frames over 35 ms and from 18 to 12 over 40 ms.
+Worst-frame and 1% low changes differed in direction across the pairs. The spike
+near 121 seconds persisted in every run. This qualifies for further evaluation.
+The short screen does not establish a five-minute gain.
+
+The tested tree was `a3bc3c20fda17ab2cfc7965bab24cf55e3ba8315`.
+The current replay also includes the sampler logging correction in
+`10-sampler-log.patch`. Recording was disabled for both pairs.

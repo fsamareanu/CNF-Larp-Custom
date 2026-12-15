@@ -1,0 +1,151 @@
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index a0525a3..128081f 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -2581,15 +2581,24 @@ impl<T> Picks<T> {
+         self.slots.insert(slot, picked);
+     }
+ 
+-    /// Updates `slot` to `now`, skipping all index/span mutations when nothing
+-    /// changed.
+     fn update(&mut self, slot: u32, now: Option<Picked<T>>) {
++        self.update_with(slot, now, |_| {});
++    }
++
++    /// Let the pass keep a buffer alive across the picks lock. A shared copy
++    /// cannot be destroyed by this removal. The count is only a hint: no
++    /// ownership, lifetime or readiness decision depends on it.
++    fn update_with(&mut self, slot: u32, now: Option<Picked<T>>, retiring: impl FnOnce(&T)) {
+         match (self.slots.get(&slot), now.as_ref()) {
+             (None, None) => return,
+             (Some(was), Some(next)) if was.same(next) => return,
+             _ => {}
+         }
+-        self.take(slot);
++        if let Some((copy, _, _)) = self.take(slot).and_then(|old| old.copy)
++            && std::sync::Arc::strong_count(&copy) == 1
++        {
++            retiring(&copy);
++        }
+         if let Some(now) = now {
+             self.put(slot, now);
+         }
+@@ -5267,6 +5276,7 @@ impl State {
+         // it is named below.
+         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+         let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
++        let mut retiring = crate::shadow::ViewReleases::default();
+         for (n, &index) in slots.iter().enumerate() {
+             // A buffer view slot the title freed keeps what it reads until
+             // the title's pool has it back (`HostHeap::buffer_slot_freeing`),
+@@ -5375,7 +5385,7 @@ impl State {
+                     }
+                 }
+             }
+-            picks.update(index, now);
++            picks.update_with(index, now, |old| retiring.keep(old));
+         }
+         // Per host copy, the span its picked views cover ([`Picks`]' own).
+         let views = picks.views;
+@@ -5384,6 +5394,7 @@ impl State {
+         // Refresh can defer work on the list. Let heap destruction acquire
+         // HEAP_PICKS independently of that work.
+         drop(kept);
++        retiring.release();
+         // Memory that is not write-watched is copied whole by every refresh
+         // (and must be refreshed every frame so streamed geometry is never
+         // drawn from stale buffers). Each copy tracks its own monotonic
+@@ -5462,6 +5473,7 @@ impl State {
+         }
+         slots.sort_unstable();
+         slots.dedup();
++        let mut retiring = crate::shadow::ViewReleases::default();
+         let mut asks = Vec::with_capacity(slots.len());
+         for &index in &slots {
+             let handle = heap.handle(index);
+@@ -5485,9 +5497,10 @@ impl State {
+             if let Some((shadow, from, to)) = now.as_ref().and_then(|p| p.copy.as_ref()) {
+                 asks.push((shadow.clone(), *from, *to));
+             }
+-            picks.update(index, now);
++            picks.update_with(index, now, |old| retiring.keep(old));
+         }
+         drop(kept);
++        retiring.release();
+         for (shadow, from, to) in asks {
+             shadow.refresh(list, from, to - from, Ask::sized(Who::HeapViews, to - from));
+         }
+@@ -10208,6 +10221,28 @@ mod picks_tests {
+         by_id.into_iter().map(|(id, (f, t))| (id, f, t)).collect()
+     }
+ 
++    #[test]
++    fn removed_views_offer_only_the_last_copy_after_readers_leave() {
++        let mut picks = Picks::<u32>::default();
++        let view = |copy| Some(Picked { copy: Some((copy, 0, 64)), watch: (0, 64), entry: None });
++        let shared = Arc::new(7);
++        picks.update(0, view(shared.clone()));
++        picks.update(1, view(shared));
++        let mut offered = Vec::new();
++        picks.update_with(0, None, |v| offered.push(*v));
++        let reader = picks.published_spans();
++        picks.update_with(1, None, |v| offered.push(*v));
++        assert!(offered.is_empty());
++        assert_eq!(*reader[0].0, 7);
++        let copy = Arc::new(11);
++        picks.update(2, view(copy.clone()));
++        picks.update_with(2, view(copy), |v| offered.push(*v));
++        picks.update_with(2, view(Arc::new(12)), |v| offered.push(*v));
++        picks.update_with(2, None, |v| offered.push(*v));
++        picks.update_with(2, None, |v| offered.push(*v));
++        assert_eq!(offered, [11, 12]);
++    }
++
+     #[test]
+     fn picks_cached_spans_skip_rebuild_on_unchanged_and_interior_updates() {
+         let mut picks = Picks::<u32>::default();
+diff --git a/crates/larp-gpu/src/shadow.rs b/crates/larp-gpu/src/shadow.rs
+index 228017d..c388f8a 100644
+--- a/crates/larp-gpu/src/shadow.rs
++++ b/crates/larp-gpu/src/shadow.rs
+@@ -2088,6 +2088,40 @@ fn retire_idle(gone: Vec<Arc<Shadow>>) {
+ 
+ const IDLE_SHADOW_BATCH_BYTES: usize = 16 * 1024 * 1024;
+ 
++/// Hold only an extra COM reference. Shadow accounting, slab returns and
++/// any other destruction still happen where the view was removed.
++#[derive(Default)]
++pub(crate) struct ViewReleases {
++    buffers: Vec<ID3D12Resource>,
++    bytes: usize,
++}
++
++impl ViewReleases {
++    pub(crate) fn keep(&mut self, old: &Shadow) {
++        if old.slab.is_some() || old.stock.is_some() || old.lines.is_some() || old.uploaded.is_some()
++            || self.buffers.len() >= 256 || !crate::perf_flags::opt_release_held()
++        {
++            return;
++        }
++        // Never issue a driver query while HEAP_PICKS is held. Account for
++        // committed allocation granularity and fall back inline on overflow.
++        let Some(&(width, _)) = old.host_shape.get() else { return };
++        let Some(size) = width.checked_next_multiple_of(65536).and_then(|n| usize::try_from(n).ok()) else {
++            return;
++        };
++        if size == 0 || size > IDLE_SHADOW_BATCH_BYTES - self.bytes {
++            return;
++        }
++        self.bytes += size;
++        self.buffers.push(old.buffer.clone());
++    }
++
++    pub(crate) fn release(self) {
++        // The bounded reaper can drop excess inline. Always outside HEAP_PICKS.
++        crate::host::reap_now(self.bytes, self.buffers);
++    }
++}
++
+ /// Keep oversized windows intact in their own batch.
+ fn batch_shadow_chunks<T>(items: Vec<T>, len_of: impl Fn(&T) -> u64, mut emit: impl FnMut(usize, Vec<T>)) {
+     let mut batch = Vec::new();
