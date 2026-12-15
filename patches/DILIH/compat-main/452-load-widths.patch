@@ -1,0 +1,69 @@
+diff --git a/crates/larp-shader/src/emit/bitcode/opt.rs b/crates/larp-shader/src/emit/bitcode/opt.rs
+index ac1d876b18772eb292d7b15e74fb162633dfac60..f4f4541cd15b9afdccf5de72c00bdce173ae7770 100644
+--- a/crates/larp-shader/src/emit/bitcode/opt.rs
++++ b/crates/larp-shader/src/emit/bitcode/opt.rs
+@@ -862,7 +862,7 @@ impl Module {
+                         None => licm_loops = false,
+                     }
+                 }
+-                if in_rounds != 0 && self.vodka_round(in_rounds, wave32) {
++                if in_rounds != 0 && self.vodka_round(in_rounds | (passes & NARROW), wave32) {
+                     changed = true;
+                     dead_clean = false;
+                     tree = None;
+@@ -9102,6 +9102,11 @@ mod tests {
+ 
+     #[test]
+     fn p3c2_wider_mask_narrowing_cse_and_post_clamp_s3c_coalescing() {
++        check_raw_loads(ALL & !(WIDE | NARROW));
++        check_raw_loads(ALL);
++    }
++
++    fn check_raw_loads(passes: u32) {
+         let mut m = Module::default();
+         let void = m.void();
+         let i1t = m.int(1);
+@@ -9280,7 +9285,7 @@ mod tests {
+         );
+         m.terminate(b, Term::Ret);
+ 
+-        m.optimise(ALL);
++        m.optimise(passes);
+ 
+         let raw_loads: Vec<(V, V, u8, u32)> = m.blocks[b]
+             .body
+@@ -9298,6 +9303,19 @@ mod tests {
+             })
+             .collect();
+ 
++        // WIDE can combine more distant reads. A store still separates the UAV
++        // reads and separately clamped offsets must remain independent.
++        if passes & WIDE != 0 {
++            assert!(raw_loads.len() < 14, "{raw_loads:?}");
++            assert_eq!(raw_loads.iter().filter(|&&(h, ..)| h == h_uav).count(), 2);
++            assert_eq!(
++                raw_loads.iter().filter(|&&(h, off, ..)| h == h_tbl && (off == cl0 || off == cl1)).count(),
++                2
++            );
++            m.write();
++            return;
++        }
++
+         // Expected surviving rawBufferLoad.i32 calls (14 total):
+         //  1) h_tbl @ c0 mask=15 (r_wide; r_n1 & r_n3 narrowed into it!)
+         //  2) h_tbl @ c0 mask=1  (r_status; kept because lane 4 status is extracted!)
+diff --git a/crates/larp-shader/src/emit/bitcode/opt/vodka.rs b/crates/larp-shader/src/emit/bitcode/opt/vodka.rs
+index b4fd44c117cd79ce8c07fddb4fe33b9c82a2b1cc..a57c24f11841ba8c979dfdec45b29fb454ee1ae9 100644
+--- a/crates/larp-shader/src/emit/bitcode/opt/vodka.rs
++++ b/crates/larp-shader/src/emit/bitcode/opt/vodka.rs
+@@ -41,6 +41,10 @@ impl Module {
+             changed |= self.vodka_simplify_cfg();
+         }
+         if passes & WIDE != 0 {
++            // A trimmed load may now join its neighbour in the same round.
++            if passes & NARROW != 0 {
++                self.narrow_raw_loads();
++            }
+             changed |= self.vodka_coalesce_raw_loads();
+         }
+         if passes & HEAP_HOIST != 0 {
