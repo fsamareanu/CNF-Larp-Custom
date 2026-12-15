@@ -1948,3 +1948,7 @@ The [donor mip scheduler](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd8
 ### Report active ten-bit HDR10 to native NGX frame generation
 
 [Patch 418](../patches/DILIH/compat-main/418-ngx-hdr10.patch) adapts [DILIH's report active ten-bit hdr10 to native ngx frame generation](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/dlssfg.rs). Set DLSSG.ColorBuffersHDR for scRGB and active HDR10. Leave ten-bit SDR and eight-bit formats clear. Keep Streamline and the frame generation selection unchanged. The isolated format test covers both HDR states and all three formats. A hardware interpolation check remains separate from the frame-generation-off baseline. No shader or pipeline cache change.
+
+### Register the wave survey and optimization tests as auxiliary sources
+
+[Patch 419](../patches/DILIH/compat-main/419-register-shader-tests.patch) adapts [DILIH's register the wave survey and optimization tests as auxiliary sources](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-shader/src/lib.rs). The host source inventory requires the two test-only modules introduced by patches 224 and 410. Include them in aux_sources alongside the other tests. Both unchanged host inventory suites pass. Editing either test file alone leaves runtime translation keys unchanged. The registration itself changes lib.rs, which is part of the fingerprint. Translator source changes invalidate shader translations and may require a warm-manifest rebuild.
