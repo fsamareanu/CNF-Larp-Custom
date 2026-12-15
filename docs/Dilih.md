@@ -2020,3 +2020,7 @@ The [donor mip scheduler](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd8
 ### Opt in to NVIDIA shader heap updates
 
 [Patch 436](../patches/DILIH/compat-main/436-startup-heap-opt-in.patch) adapts [DILIH 1.4.1](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/nvprofile.rs#L72-L101). Startup stays read-only unless `LARP_NVPROFILE=1` is set for execution. This writes a persistent driver setting. Only update an existing LARP profile when the executable path and basename agree. Use `nv-profile` for first setup. Do not register siblings or touch cache paths. Target 1,024 MiB below 11 GiB or 2,048 MiB otherwise, correcting legacy 1,536 and 3,072 MiB values. Verified 480 simulated combinations with no driver writes.
+
+### Import missing install data only when requested
+
+[Patch 437](../patches/DILIH/compat-main/437-optional-save-import.patch) adapts [DILIH 1.4.1](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-core/src/seed.rs). `LARP_IMPORT_SAVES=1` enables import from the installation data folder on direct execution without `LARP_DATA_DIR`. Standard launchers and fixtures that set that path stay isolated. The donor copies missing settings and eligible data when the user has no saves. Publish verified copies without replacing a competing writer. Linked paths are refused and the destination must support hard links. Six isolated tests passed on Windows, including eight concurrent writers. No cache files are imported by the launcher.
