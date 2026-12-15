@@ -1,0 +1,111 @@
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+index 6cf13094c72590efc602538c2ff258ec05753483..7150f4d76df01205be3f7dc652da6e57e79e6a2b 100644
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -394,6 +394,10 @@ impl Pending {
+             || (made.is_some()
+                 && retain_built_graphics(guarded, &GUARDED_BUILDS, &DRAWN_COMMIT_LOW, refresh_drawn_commit_guard));
+         if made.is_none() || !self.release_if_unasked(keep_finished) {
++            // Prime only retained, unrequested compute pipelines before publication.
++            if compute && self.asked.load(Ordering::Relaxed) == u64::MAX {
++                meshwarm::prime_compute(made.as_ref());
++            }
+             if world && keep_finished && made.is_some() {
+                 WORLD_LOAD_KEPT.fetch_add(1, Ordering::Relaxed);
+             }
+diff --git a/crates/larp-gpu/src/pipeline/make/meshwarm.rs b/crates/larp-gpu/src/pipeline/make/meshwarm.rs
+index 085d596d2c542271d95bdf02c29a753dc94a89bf..ad575aaf54ed53bc7bb18527b4177c68696e7ec6 100644
+--- a/crates/larp-gpu/src/pipeline/make/meshwarm.rs
++++ b/crates/larp-gpu/src/pipeline/make/meshwarm.rs
+@@ -62,19 +62,69 @@ pub(super) fn after_make(made: Option<&HostPipeline>, in_play: bool) {
+     }
+ }
+ 
++fn eligible(worker: bool, compute: bool, mesh: bool, in_world: bool) -> bool {
++    worker && compute && !mesh && !in_world
++}
++
++/// Give a retained compute PSO its first driver bind on the maker's list.
++/// This is a hint only. The real list still sets the pipeline normally.
++pub(super) fn prime_compute(made: Option<&HostPipeline>) {
++    let Some(p) = made else { return };
++    if !eligible(super::WORKER_SLOT.get() != usize::MAX, p.compute, p.mesh, crate::capture::in_world()) {
++        return;
++    }
++    let Some(host) = crate::host::host() else { return };
++    static NVIDIA: OnceLock<bool> = OnceLock::new();
++    if !*NVIDIA.get_or_init(|| host.is_discrete_nvidia()) {
++        return;
++    }
++    static BINDS: AtomicU64 = AtomicU64::new(0);
++    static MICROS: AtomicU64 = AtomicU64::new(0);
++    let began = Instant::now();
++    let result = LIST.with_borrow_mut(|slot| -> windows::core::Result<()> {
++        let (lease, list) = open(slot.take(), &host.device)?;
++        // SAFETY: the worker owns this open DIRECT list. The live compute
++        // PSO is retained through Close. No dispatch or submission is recorded.
++        let closed = unsafe {
++            list.SetPipelineState(&p.pso);
++            list.Close()
++        };
++        lease.closed();
++        closed?;
++        *slot = Some((lease, list));
++        Ok(())
++    });
++    if let Err(error) = result {
++        static FAILED: std::sync::Once = std::sync::Once::new();
++        FAILED.call_once(|| tracing::warn!(?error, "compute pipeline priming failed on worker"));
++        return;
++    }
++    let us = began.elapsed().as_micros() as u64;
++    let total = MICROS.fetch_add(us, Ordering::Relaxed) + us;
++    let n = BINDS.fetch_add(1, Ordering::Relaxed) + 1;
++    if n.is_power_of_two() {
++        tracing::info!(target: "larp_gpu::host::meter", binds = n, worker_us = total, "compute pipeline priming before world entry");
++    }
++}
++
++type WorkerList = (crate::allocators::Lease, ID3D12GraphicsCommandList);
++
++fn open(previous: Option<WorkerList>, device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) -> windows::core::Result<WorkerList> {
++    match previous {
++        Some((lease, list)) => {
++            drop(lease);
++            crate::allocators::open(crate::allocators::DIRECT, &list).map(|lease| (lease, list))
++        }
++        None => crate::allocators::create(crate::allocators::DIRECT, device),
++    }
++}
++
+ /// Records a mesh dispatch with `p` into this worker's own list, closed and never run.
+ fn warm(p: &HostPipeline) {
+     let Some(host) = crate::host::host() else { return };
+     let began = Instant::now();
+     let recorded = LIST.with_borrow_mut(|slot| {
+-        let opened = match slot.take() {
+-            Some((lease, list)) => {
+-                drop(lease);
+-                crate::allocators::open(crate::allocators::DIRECT, &list).map(|lease| (lease, list))
+-            }
+-            None => crate::allocators::create(crate::allocators::DIRECT, &host.device),
+-        };
+-        let Ok((lease, list)) = opened else { return false };
++        let Ok((lease, list)) = open(slot.take(), &host.device) else { return false };
+         // SAFETY: an open list of ours that is closed below and never executed; live objects.
+         unsafe {
+             list.SetGraphicsRootSignature(&p.root);
+@@ -106,3 +156,13 @@ fn warm(p: &HostPipeline) {
+         );
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    #[test]
++    fn prime_only_worker_compute_before_world_entry() {
++        for mask in 0..16 {
++            assert_eq!(super::eligible(mask & 1 != 0, mask & 2 != 0, mask & 4 != 0, mask & 8 != 0), mask == 3);
++        }
++    }
++}
