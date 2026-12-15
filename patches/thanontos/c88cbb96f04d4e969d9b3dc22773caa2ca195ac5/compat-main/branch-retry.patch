@@ -1,0 +1,57 @@
+diff --git a/crates/larp-shader/src/emit/mod.rs b/crates/larp-shader/src/emit/mod.rs
+index c704f6908c721afea8450b06927342c969a55f6e..6a7f1dec4fb515da7cc7a5e9ac45302c713fff7a 100644
+--- a/crates/larp-shader/src/emit/mod.rs
++++ b/crates/larp-shader/src/emit/mod.rs
+@@ -1385,11 +1385,33 @@ fn emit_forms(
+     // no such loop.
+     let kept = matches!(&chosen, Ok(shader)
+         if LOOP_BARRIER_FORMS.with_borrow(|forms| forms[mark..].contains(&shader.dxil)));
+-    let paired = (kept && one_console_wave(native)).then(|| lane_pairs(c, hash, native, p));
++    let paired = (kept && one_console_wave(native)).then(|| {
++        let paired = lane_pairs(c, hash, native, p);
++        // A transformed form can succeed before forms tries the original wave's
++        // branches, yet retain a divergent loop barrier. If pairing failed, retry
++        // only programs already reviewed for whole-wave branches. Leave the
++        // measured descriptor retry and all other refusal paths intact.
++        if lower::host_max_wave_is_32()
++            && paired.is_err()
++            && lane_pair_data_refusal(&paired).is_none()
++            && by_hash::rule_of(hash) == Some(by_hash::Rule::ConsoleBranches)
++            && let Ok((shader, wave)) =
++                lower::with_console_branches(|| widen(c, hash, native, p, true, None))
++            && safe_branch_retry(mark, &shader.dxil, wave)
++        {
++            return Ok((shader, wave));
++        }
++        paired
++    });
+     LOOP_BARRIER_FORMS.with_borrow_mut(|forms| forms.truncate(mark));
+     paired_or_refused(chosen, paired, hash, lower::host_max_wave_is_32())
+ }
+ 
++fn safe_branch_retry(mark: usize, dxil: &[u8], wave: Option<u32>) -> bool {
++    wave == Some(32)
++        && LOOP_BARRIER_FORMS.with_borrow(|forms| !forms[mark..].iter().any(|form| form == dxil))
++}
++
+ /// What [`emit_forms`] returns for the form it chose (`chosen`), given `paired`: the program as lane
+ /// pairs ([`lane_pairs`]), tried only when the chosen form runs a group of one console wave as
+ /// two host waves of 32 lanes with group barriers in a loop each lane leaves on its own. Without
+@@ -3058,6 +3080,17 @@ mod tests {
+             "a refusal that is not `Unsupported` stands",
+         );
+     }
++    #[test]
++    fn branch_retry_requires_wave32_and_no_recorded_loop_barrier() {
++        let mark = LOOP_BARRIER_FORMS.with_borrow(Vec::len);
++        LOOP_BARRIER_FORMS.with_borrow_mut(|forms| forms.push(vec![1, 2]));
++        assert!(!safe_branch_retry(mark, &[1, 2], Some(32)));
++        assert!(!safe_branch_retry(mark, &[3], Some(64)));
++        assert!(!safe_branch_retry(mark, &[3], None));
++        assert!(safe_branch_retry(mark, &[3], Some(32)));
++        LOOP_BARRIER_FORMS.with_borrow_mut(|forms| forms.truncate(mark));
++    }
++
+     #[test]
+     fn emit_forms_preserves_only_data_refusal_for_measured_retry() {
+         let paired = Some(Err(ShaderError::Unsupported {

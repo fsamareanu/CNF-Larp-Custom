@@ -23,9 +23,15 @@ crates/larp-shader and exclude game inputs and compiled shaders.
 - The submerged volumetrics change below applies directly.
 
 Validate with replacements disabled and both host wave limits. Check translator
-refusals as well as the process exit code. The wave32 projected-decal program
-e4a9f58e3acfcf7b still fails the per-lane descriptor safety check. Do not promote
-this pilot until the failed translation and visual coverage are resolved.
+refusals as well as the process exit code. The wave32 projected-decal
+program e4a9f58e3acfcf7b exposed a divergent loop barrier in a transformed form.
+The [branch retry](c88cbb96f04d4e969d9b3dc22773caa2ca195ac5/compat-main/branch-retry.patch)
+only retries reviewed whole-wave rules when pairing fails on wave32. It requires
+a 32-lane result with no flagged loop barrier. The original descriptor refusal
+remains in effect when the retry fails. The [registry checks](777a38fc8a723da8adfdc3aed9713cf57ce77929/compat-main/site-registry.patch)
+verify the planner interface and identify per-program data by its registry include.
+The recorder timing patch is applied to the verified final stack. Translation
+validation alone does not establish visual parity or safe in-game execution.
 
 ## Inevitable Build v1.0.11
 
