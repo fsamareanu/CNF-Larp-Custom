@@ -495,6 +495,12 @@ LARP_RECORDER_FEATURES=mutexes,runnable,scheduler,wakes,presentation
 LARP_HANDOFF_SECONDS=141
 ```
 
+In the Present thread timeline, select a single-object wait to open the frame’s recorded
+handle events. For a total across several handles, select an individual handle number.
+JSON exports the same distinct handles in `evidence.wait_handles`. A wait spanning
+markers contributes only its overlapping time to each interval. Handle numbers can
+be reused and do not identify a Windows object name.
+
 Open the generated HTML at a slow frame. Follow the wait handle to the single matching
 signal and inspect the worker’s contested acquisitions during that wait. Nested waits
 overlap. Adding durations across threads overstates the delay.

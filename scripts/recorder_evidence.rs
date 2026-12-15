@@ -27,7 +27,6 @@ impl Frame {
         format!("<a href='frame-{}.html#{kind}-{tid}'>{label}</a>", self.id)
     }
     pub(super) fn object(&self, kind: &'static str, id: u64) -> String {
-        self.targets.0.borrow_mut().insert((kind, id));
         let label = match kind {
             "list" => format!("{id:x}"),
             "pipeline" => format!("0x{id:X}"),
@@ -39,6 +38,11 @@ impl Frame {
             "site" => format!("0x{id:X}"),
             _ => id.to_string(),
         };
+        self.object_label(kind, id, &label)
+    }
+
+    pub(super) fn object_label(&self, kind: &'static str, id: u64, label: &str) -> String {
+        self.targets.0.borrow_mut().insert((kind, id));
         format!("<a href='frame-{}.html#{kind}-{id}'>{label}</a>", self.id)
     }
 }

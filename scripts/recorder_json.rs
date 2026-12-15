@@ -30,8 +30,8 @@ fn string(s: &str) -> String {
     out
 }
 fn evidence(out: &mut impl Write, info: &super::PhaseEvidence) -> io::Result<()> {
-    write!(out, r#"{{"thread_cycles":{},"quiet_snapshots":{},"title_us":{{"#,
-        number(info.cycles), info.quiet)?;
+    write!(out, r#"{{"wait_handles":{:?},"thread_cycles":{},"quiet_snapshots":{},"title_us":{{"#,
+        info.wait_handles, number(info.cycles), info.quiet)?;
     for (i, (name, us)) in info.exclusive.iter().enumerate() {
         if i > 0 {
             write!(out, ",")?;

@@ -269,6 +269,7 @@ struct PhaseEvidence {
     exclusive: BTreeMap<&'static str, u64>,
     cycles: Option<u64>,
     quiet: usize,
+    wait_handles: Vec<u64>,
 }
 
 impl PhaseEvidence {
@@ -277,13 +278,44 @@ impl PhaseEvidence {
         let quiet = events.iter().filter(|e| {
             e.kind == "quiet" && e.a == end.tid && start.at < e.at && e.at <= end.at
         }).count();
-        Self { exclusive: partition(start.at, end.at, spans), cycles, quiet }
+        let exclusive = partition(start.at, end.at, spans);
+        let mut wait_handles = Vec::new();
+        if exclusive.contains_key("wait") {
+            // Include waits that end after the marker, but never another thread's waits.
+            for e in events {
+                if e.kind == "wait" && e.tid == end.tid && e.a > 0
+                    && start.at < e.at && e.at.saturating_sub(e.a) < end.at
+                {
+                    wait_handles.push(e.b);
+                }
+            }
+            wait_handles.sort_unstable();
+            wait_handles.dedup();
+        }
+        Self { exclusive, cycles, quiet, wait_handles }
     }
 
-    fn explanation(&self) -> String {
+    fn explanation(&self, frame: Option<&Frame>) -> String {
         let mut parts = Vec::new();
         for (&k, &us) in &self.exclusive {
             if k != "unknown" && us > 0 {
+                if k == "wait" {
+                    if let Some(f) = frame {
+                        match self.wait_handles.as_slice() {
+                            [] => {}
+                            &[handle] => {
+                                let label = format!("Single-object wait {:.3} ms · handle {handle}", ms(us));
+                                parts.push(f.object_label("handle", handle, &label));
+                                continue;
+                            }
+                            handles => {
+                                let links = handles.iter().map(|&id| f.object("handle", id)).collect::<Vec<_>>();
+                                parts.push(format!("Single-object waits {:.3} ms · handles {}", ms(us), links.join(", ")));
+                                continue;
+                            }
+                        }
+                    }
+                }
                 parts.push(format!("{} {:.3} ms", match k {
                     "call" => "Queue or frame calls",
                     "DXGI" => "DXGI marker through return",
@@ -408,7 +440,7 @@ impl Timeline {
         self.phases.iter().copied().max_by_key(|x| x.1)
     }
 
-    fn table(&self, out: &mut impl Write, peer: Option<&Frame>) -> io::Result<()> {
+    fn table(&self, out: &mut impl Write, frame: &Frame, peer: Option<&Frame>) -> io::Result<()> {
         if self.phases.is_empty() {
             return Ok(());
         }
@@ -420,7 +452,7 @@ impl Timeline {
             } else {
                 writeln!(out, "<td>—</td><td>—</td>")?;
             }
-            writeln!(out, "<td>{}</td></tr>", self.evidence[key].explanation())?;
+            writeln!(out, "<td>{}</td></tr>", self.evidence[key].explanation(Some(frame)))?;
         }
         writeln!(out, "</table>")?;
         if let Some(mask) = self.probes {
@@ -438,7 +470,7 @@ impl Timeline {
         writeln!(out, "<p>Cycles indicate thread work, without conversion to time. A quiet snapshot samples a thread without observed cycle progress. Neither identifies a blocking dependency.</p>")?;
         if let Some((i, gap)) = self.longest_gap {
             if let Some(info) = &self.spacing {
-                writeln!(out, "<p>Longest Execute spacing evidence · {}</p>", info.explanation())?;
+                writeln!(out, "<p>Longest Execute spacing evidence · {}</p>", info.explanation(Some(frame)))?;
             }
             writeln!(out, "<p>{} Execute markers. Longest spacing {:.3} ms between markers {i} and {}. This includes any intervening work.</p>", self.executes, ms(gap), i + 1)?;
         }
@@ -1068,7 +1100,7 @@ fn diagnosis(f: &Frame, peer: Option<&Frame>) -> String {
         }
         if let Some((phase, _)) = increase {
             if let Some(info) = f.timeline.evidence.get(phase) {
-                text.push_str(&format!(" {}.", info.explanation()));
+                text.push_str(&format!(" {}.", info.explanation(None)));
             }
         } else {
             text.push_str(&format!(" {:.3} ms more outside timed calls. No matching marker interval grew.", ms(extra)));
@@ -1159,7 +1191,7 @@ fn detail(out: &mut impl Write, f: &Frame, peer: Option<&Frame>, coverage: &Cove
         "<h3>What slowed this frame?</h3><p>{}</p>",
         diagnosis(f, peer)
     )?;
-    f.timeline.table(out, peer)?;
+    f.timeline.table(out, f, peer)?;
     let c = &f.chain;
     if c.matched > 0 {
         writeln!(
@@ -1742,6 +1774,13 @@ mod tests {
         assert_eq!(gap.exclusive["wait"], 200);
         assert_eq!(gap.cycles, Some(70));
         assert_eq!(gap.quiet, 0);
+        let target = format!("href='frame-{}.html#handle-2'", f.id);
+        for (phase, duration) in [(before, "0.700"), (gap, "0.200")] {
+            let html = phase.explanation(Some(&f));
+            assert!(html.contains(&target));
+            assert!(html.contains(&format!("Single-object wait {duration} ms · handle 2</a>")));
+            assert!(!phase.explanation(None).contains("href="));
+        }
         for (name, us) in &f.timeline.phases {
             assert_eq!(f.timeline.evidence[name].exclusive.values().sum::<u64>(), *us);
         }
