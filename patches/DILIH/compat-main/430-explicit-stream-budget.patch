@@ -1,0 +1,53 @@
+diff --git a/crates/larp-gpu/src/pager.rs b/crates/larp-gpu/src/pager.rs
+index 6442471ea24679e100fdef39371750ea38db6c66..5823bde851f2a0848b5351434d05ec44102c2bfc 100644
+--- a/crates/larp-gpu/src/pager.rs
++++ b/crates/larp-gpu/src/pager.rs
+@@ -344,6 +344,13 @@ fn budget_from(from: u8) -> &'static str {
+     }
+ }
+ 
++/// A discrete adapter's dedicated memory bounds an explicit request.
++/// On UMA this field may be a small reservation, not the available pool.
++fn explicit_stream_budget(requested: u64, uma: Option<bool>, dedicated: u64) -> u64 {
++    let physical = dedicated & !0xFFFF;
++    if uma == Some(false) && physical != 0 { requested.min(physical) } else { requested }
++}
++
+ /// Only lower a nonempty pool when a smaller, nonzero budget was selected.
+ fn lower_pool_budget(own: u64, asked: u64) -> Option<u64> {
+     (asked != 0 && asked < own).then_some(asked)
+@@ -392,7 +399,13 @@ fn category_budget(category: u64, asked: u64, own: u64) -> u64 {
+ fn lower_budget() {
+     let requested = ASKED.load(Relaxed) & !0xFFFF;
+     let (asked, from, source) = if requested != 0 {
+-        (requested, BUDGET_ASKED, "--stream-budget")
++        let asked = crate::host::host().map_or(requested, |host| {
++            explicit_stream_budget(requested, host.uma_classification(), host.adapter_memory())
++        });
++        if asked < requested {
++            larp_core::sense::fixed("--stream-budget", requested >> 20, "more than the card's own memory", asked >> 20);
++        }
++        (asked, BUDGET_ASKED, "--stream-budget")
+     } else {
+         let Some(host) = crate::host::host() else { return };
+         let uma = host.uma_classification();
+@@ -2650,6 +2663,19 @@ mod tests {
+         assert_eq!(AUTO_FLOOR & 0xFFFF, 0);
+     }
+ 
++    #[test]
++    fn explicit_stream_budget_uses_only_known_discrete_memory() {
++        let asked = 6 << 30;
++        for uma in [None, Some(true)] {
++            assert_eq!(explicit_stream_budget(asked, uma, 512 << 20), asked);
++        }
++        for memory in [0, 65535, asked, 24 << 30] {
++            assert_eq!(explicit_stream_budget(asked, Some(false), memory), asked);
++        }
++        assert_eq!(explicit_stream_budget(asked, Some(false), (4 << 30) + 65535), 4 << 30);
++        assert_eq!(explicit_stream_budget(0, Some(false), 4 << 30), 0);
++    }
++
+     #[test]
+     fn explicit_budget_can_be_below_the_floor_but_never_raises_the_pool() {
+         let explicit = 1500 << 20;
