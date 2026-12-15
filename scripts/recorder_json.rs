@@ -79,9 +79,18 @@ fn frame(out: &mut impl Write, f: &Frame, c: &Coverage, peer: Option<&Frame>) ->
     } else {
         write!(out, "null")?;
     }
+    write!(out, r#","quiet_samples":["#)?;
+    for (i, e) in f.quiet.iter().enumerate() {
+        if i > 0 {
+            write!(out, ",")?;
+        }
+        let export = f.symbols.get(&e.b).map_or_else(|| "null".into(), |s| string(s));
+        write!(out, r#"{{"observed_thread":{},"offset_us":{},"module_index":{},"rva":{},"export":{export}}}"#,
+            e.a, e.at.saturating_sub(f.lo), e.b >> 32, e.b as u32)?;
+    }
     write!(
         out,
-        r#","wait_us":{},"drain_us":{},"dxgi_us":{},"lists":{},"draws":{},"dispatches":{},"wake_candidates":{},"wake_thread":{},"worker_overlaps":["#,
+        r#"],"wait_us":{},"drain_us":{},"dxgi_us":{},"lists":{},"draws":{},"dispatches":{},"wake_candidates":{},"wake_thread":{},"worker_overlaps":["#,
         measured(c, "wait", f.part("wait")),
         measured(c, "drain", f.part("drain")),
         measured(c, "dxgi", f.part("DXGI")),
@@ -190,7 +199,7 @@ pub(super) fn write(
     out.flush()?;
     let mut prompt = File::create_new(dir.join("analysis-prompt.md"))?;
     prompt.write_all(PROMPT.as_bytes())?;
-    writeln!(prompt, "\nCompare elapsed_phases_us against peer_id using signed delta values. Marker intervals overlap title_us and locate elapsed time only. largest_span is a legacy exclusive category total. Its unknown value can combine several uncovered gaps. Execute spacing includes intervening work and does not measure API latency. Inside each interval evidence.title_us partitions that interval. Cycles are work indicators only. Quiet snapshots indicate sampled lack of cycle progression. timing_probe_mask bits 1/2/4/8 indicate wait, releases and sites, Sleep, FIFO. Null means undeclared. No events with an enabled probe means nothing qualifying was observed. Single-object wait and Sleep have a 100 µs minimum.")
+    writeln!(prompt, "\nCompare elapsed_phases_us against peer_id using signed delta values. Marker intervals overlap title_us and locate elapsed time only. largest_span is a legacy exclusive category total. Its unknown value can combine several uncovered gaps. Execute spacing includes intervening work and does not measure API latency. Inside each interval evidence.title_us partitions that interval. Cycles are work indicators only. Quiet snapshots indicate sampled lack of cycle progression. timing_probe_mask bits 1/2/4/8 indicate wait, releases and sites, Sleep, FIFO. Null means undeclared. No events with an enabled probe means nothing qualifying was observed. Single-object wait and Sleep have a 100 µs minimum. quiet_samples describe individual observations. A system export is an exact RVA match for a local image with matching module name, timestamp and image size. Neither duration nor the wait dependency follows from a sample.")
 }
 #[cfg(test)]
 mod tests {

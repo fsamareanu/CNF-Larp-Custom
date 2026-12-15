@@ -83,7 +83,7 @@ fn describe(f: &Frame, e: Event) -> String {
     let link = |k, n| f.object(k, n);
     match e.kind {
         "mirrorpeak" => super::mirror_text(e),
-        "quiet" => super::quiet_text(e),
+        "quiet" => super::quiet_text(f, e),
         "quietstack" => {
             let offsets = [b >> 32, b & 0xffff_ffff, c].into_iter()
                 .filter(|v| *v != 0).map(|v| format!("0x{v:x}")).collect::<Vec<_>>();
@@ -447,7 +447,7 @@ mod tests {
             assert!(matches(e, ("thread", 42)));
             assert!(!matches(e, ("thread", 99)));
             if kind == "quiet" {
-                let text = super::super::quiet_text(e);
+                let text = super::super::quiet_text(&Frame::default(), e);
                 assert!(text.contains("module 1 + 0x7") && text.contains("no recorded caller"));
             }
         }

@@ -2,6 +2,7 @@
 //! Input may be a capture CSV, its directory or the matching merged play.log.
 mod recorder_binds;
 mod recorder_json;
+mod recorder_exports;
 mod recorder_output;
 mod recorder_evidence;
 mod recorder_objects;
@@ -214,14 +215,15 @@ fn mirror_peak_preserves_slot_and_section() {
     assert!(mirror_text(Event { b: u64::MAX, ..e }).contains("Unrecognized"));
 }
 
-fn quiet_text(e: Event) -> String {
+fn quiet_text(f: &Frame, e: Event) -> String {
     let location = if e.b >> 32 == u16::MAX as u64 {
         "unknown module".to_owned()
     } else {
         format!("module {} + 0x{:x}", e.b >> 32, e.b as u32)
     };
     let caller = if e.c == 0 { "no recorded caller".to_owned() } else { format!("LARP offset 0x{:x}", e.c) };
-    format!("Quiet snapshot · {location} · {caller}")
+    let name = f.symbols.get(&e.b).map_or(String::new(), |s| format!(" · {s}"));
+    format!("Quiet snapshot · {location}{name} · {caller}")
 }
 
 fn parse(s: &str) -> Result<Event> {
@@ -441,6 +443,7 @@ struct Frame {
     rt: Vec<Event>,
     recycle: Vec<Event>,
     quiet: Vec<Event>,
+    symbols: BTreeMap<u64, String>,
     binds: recorder_binds::Binds,
     drain: Option<Event>,
     audit: recorder_wakes::Audit,
@@ -965,7 +968,8 @@ fn run() -> Result<()> {
             .join("logs/play.log"),
     };
     let csv = std::path::absolute(locate(&input)?)?;
-    let (all, footer, ledger) = collect(BufReader::with_capacity(1 << 20, File::open(&csv)?))?;
+    let (mut all, footer, ledger) = collect(BufReader::with_capacity(1 << 20, File::open(&csv)?))?;
+    recorder_exports::resolve(&csv, &mut all);
     let start = skip.checked_mul(1000).ok_or("skip too large")?;
     let rows = &all[all.partition_point(|f| f.lo < start)..];
     let rows = &rows[..rows.partition_point(|f| f.hi <= end.saturating_mul(1000))];
@@ -1047,6 +1051,12 @@ fn diagnosis(f: &Frame, peer: Option<&Frame>) -> String {
             }
         } else {
             text.push_str(&format!(" {:.3} ms more outside timed calls. No matching marker interval grew.", ms(extra)));
+        }
+        for e in f.quiet.iter().filter(|e| e.a == f.tid) {
+            if let Some(name) = f.symbols.get(&e.b) {
+                text.push_str(&format!(" At +{:.3} ms this thread was sampled in {name} (RVA 0x{:x}). This sample gives no duration or wake source.", ms(e.at.saturating_sub(f.lo)), e.b as u32));
+                break;
+            }
         }
         return text;
     }
@@ -1343,7 +1353,7 @@ fn detail(out: &mut impl Write, f: &Frame, peer: Option<&Frame>, coverage: &Cove
         writeln!(out, "<h3>Workers with unchanged cycle counts</h3><p>Snapshots after at least 12 ms without observed progress. A worker may be waiting, idle or ready to run. Open its thread for the event timeline. These observations are excluded from CPU sample counts.</p>")?;
         for e in &f.quiet {
             writeln!(out, "<div>{} · +{:.3} ms · {}</div>", f.object("thread", e.a),
-                ms(e.at.saturating_sub(f.lo)), quiet_text(*e))?;
+                ms(e.at.saturating_sub(f.lo)), quiet_text(f, *e))?;
         }
     }
     if !f.samples.is_empty() {
