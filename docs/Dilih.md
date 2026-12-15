@@ -2004,3 +2004,7 @@ The [donor mip scheduler](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd8
 ### Retain the overlay and decompression dependency notices
 
 [Patch 432](../patches/DILIH/compat-main/432-dependency-notices.patch) adapts [DILIH's retain the overlay and decompression dependency notices](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/package/bin/licenses/fontdue/fontdue-LICENSE-MIT.txt). Carry the six fontdue notices and both [libdeflate notices](https://github.com/RicerBoy/DropItLikeItsHot/tree/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/package/bin/licenses/libdeflate) with the preview. The ttf-parser notice omits a final empty line for strict patch replay. No executable logic, cache changes, fonts or binary inputs.
+
+### Allow temporary draw skips during pipeline compilation
+
+[Patch 433](../patches/DILIH/compat-main/433-opt-in-async-draw.patch) adapts [DILIH 1.4.1](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/pipeline/make.rs#L526-L545). Only `LARP_COMPILE_ASYNC=1` skips waiting for eligible geometry. This can omit a draw and cause pop-in. Leave it unset for comparisons. Retain the normal cull, screen, compute, lasting and chunk waits. Count skips after the readiness recheck. The isolated wait matrix matched the host in all 3,072 default cases. No shader translation change.
