@@ -25,9 +25,7 @@ foreach ($line in Get-Content "$here/user.env") {
 function Start-Process {
     param($FilePath,$WorkingDirectory,$ArgumentList,[switch]$NoNewWindow,[switch]$PassThru,[switch]$Wait,$RedirectStandardError)
     if (!$Wait -or !$PassThru -or $FilePath -ne "$bin\larp.exe" -or
-        !$ArgumentList.StartsWith('precompile --if-needed --progress "') -or
-        $ArgumentList.Contains('--used-only') -or !$ArgumentList.Contains('shaders.rpf"') -or
-        !$ArgumentList.Contains('MicrosoftGame.config"')) { throw 'Incorrect precompile command' }
+        $ArgumentList -ne ('precompile --if-needed --progress "' + (Join-Path $gameDir 'MicrosoftGame.config') + '"')) { throw 'Incorrect precompile command' }
     [pscustomobject]@{ExitCode = $result}
 }
 $result = [int]$args[0]
@@ -39,4 +37,7 @@ foreach ($code in 0,7) {
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$Output/test.ps1" $code
     if ($LASTEXITCODE -ne [int]($code -ne 0)) { throw "Unexpected launcher result for $code" }
 }
-'Precompile success and failure gates passed'
+Set-Content "$Output/user.env" 'LARP_CHUNKS=0'
+& powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$Output/test.ps1" 7
+if ($LASTEXITCODE -ne 0) { throw 'Disabled full warmup should skip the hook' }
+'Precompile success, failure and opt-out passed'
