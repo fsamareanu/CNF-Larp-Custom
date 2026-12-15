@@ -9,11 +9,15 @@ param(
     [string]$SourceMirror,
     [string]$ResumeFrom,
     [switch]$SourceOnly,
+    [switch]$NativeTranslation,
     [switch]$Test,
     [string]$DilihTablesZip
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
+if ($NativeTranslation -and $Series -ne 'RecorderDilihThanontos') {
+    throw 'NativeTranslation requires the RecorderDilihThanontos series'
+}
 if ($DilihTablesZip -and ($SourceOnly -or $Series -notin 'RecorderDilihPreview','RecorderDilihPerformance','RecorderDilihThanontos')) {
     throw 'Private tables require a compiled DILIH preview or performance build.'
 }
@@ -96,9 +100,19 @@ if ($private) {
             & "$PSScriptRoot/scripts/Replay-Ports.ps1" -Source $src -Output $Output -ResumeFrom $ResumeFrom -Series $Series
         }
         & "$PSScriptRoot/scripts/Apply-RecorderTiming.ps1" -Source $src
+        if ($NativeTranslation) {
+            $native = Get-Content "$PSScriptRoot/configuration/native-translation.json" -Raw | ConvertFrom-Json
+            Assert-Equal (git -C $src write-tree) $native.inputTree 'Native translation input'
+            foreach ($change in $native.patches) {
+                $file = Join-Path $patches $change.path
+                Assert-Equal (Get-FileHash -LiteralPath $file).Hash $change.sha256 $change.path
+                git -C $src apply --index --whitespace=error $file
+                Assert-Equal (git -C $src write-tree) $change.tree $change.path
+            }
+        }
         git -C $src diff --quiet
         if (!$SourceOnly) {
-            & "$PSScriptRoot/scripts/Compile.ps1" -Source $src -Output $Output -StageShaders -Thanontos:($Series -eq 'RecorderDilihThanontos') -Test:$Test
+            & "$PSScriptRoot/scripts/Compile.ps1" -Source $src -Output $Output -StageShaders:(-not $NativeTranslation) -NativeTranslation:$NativeTranslation -Thanontos:($Series -eq 'RecorderDilihThanontos') -Test:$Test
             if ($Series -in 'RecorderDilihPreview','RecorderDilihPerformance','RecorderDilihThanontos') {
                 # Only seed a fresh package. Never replace a player's existing overrides.
                 [IO.File]::Copy("$PSScriptRoot/configuration/user.env", (Join-Path $Output 'user.env'), $false)

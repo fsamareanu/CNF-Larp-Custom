@@ -58,3 +58,32 @@ Recreate with Git diff using --full-index --binary --no-ext-diff --no-textconv a
 It adds scalar escape analysis, guarded wave reads and tests for the two-half treatment
 of submerged volumetrics (926c46bab3b86bd6). The existing replacement can mask this route.
 Changes to translator sources can invalidate shader translations and warm pipelines.
+
+## Isolated native translation experiment
+
+Run from a clean output directory using PowerShell 7.4 or later.
+
+```powershell
+./Build.ps1 -Series RecorderDilihThanontos -NativeTranslation -Output ./build/native-trial
+```
+
+The [native manifest](../../configuration/native-translation.json) applies after
+recorder timing. The experiment retains the source catalogue for comparison.
+The Cargo feature skips replacement compilation and initializes an empty
+registry even when the launcher points at an existing pack. Verify the empty
+embedded inventory and absence of a packaged shader-replace folder. The
+ordinary pilot still ships the 16-program comparison pack.
+
+- Water transmission keeps the thread-zero comparisons in both copies.
+  The existing lowering emits one writer for the shared min and max identities,
+  even when the first pixel is dry. Check both halves of an 8 by 8 group.
+- Full-resolution local shadows redirect inactive lanes to shared word zero
+  for the guarded read. Active lanes keep the computed address.
+- Both changes use existing per-program cache rules. Prepare a separate cache
+  with the same full catalogue and startup policy as the control.
+
+Validate translations for 32- and 64-lane hosts. Compare hands under sun and
+local lights, road decals, water boundaries and moving reflections against the
+16-program control. Offline validation cannot establish visual parity. The
+control resolved the observed hand and water defects in a manual playtest.
+The source of the remaining road grain is unresolved.

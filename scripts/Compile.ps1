@@ -1,4 +1,4 @@
-param([string]$Source,[string]$Output,[switch]$Test,[switch]$StageShaders,[switch]$Thanontos)
+param([string]$Source,[string]$Output,[switch]$Test,[switch]$StageShaders,[switch]$Thanontos,[switch]$NativeTranslation)
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $Output = [IO.Path]::GetFullPath($Output, $PWD.Path)
@@ -18,7 +18,18 @@ try {
     if ($saved.ContainsKey($c11)) { [Environment]::SetEnvironmentVariable($c11, '/std:c11') }
     $env:CARGO_TARGET_DIR = Join-Path $Output 'target'
     rustc -Vv | Tee-Object "$Output/toolchain.txt"
-    cargo build --release --locked -p larp --bin larp 2>&1 | Tee-Object "$Output/compile.log"
+    $features = @()
+    if ($NativeTranslation) {
+        if ($StageShaders -or !$Thanontos) { throw 'Native translation requires a replacement-free Thanontos package' }
+        $features = @('--features','native-translation')
+    }
+    cargo build --release --locked -p larp --bin larp @features 2>&1 | Tee-Object "$Output/compile.log"
+    if ($NativeTranslation) {
+        $inventory = @(Get-Item -Path "$([WildcardPattern]::Escape($Output))/target/release/build/larp-*/out/shader-replacements.txt")
+        if ($inventory.Count -ne 1 -or $inventory[0].Length -ne 0 -or (Test-Path 'target/shader-replace')) {
+            throw 'Expected an empty embedded inventory and no compiled replacements'
+        }
+    }
     # Only stage the private tool for a source tree with the recorder applied.
     if ((Test-Path -LiteralPath 'crates/larp-recorder/Cargo.toml') -or
         (Test-Path -LiteralPath 'crates/larp-gpu/src/capture_dir.rs')) {
