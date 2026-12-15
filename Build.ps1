@@ -111,8 +111,14 @@ if ($private) {
             $changes = @()
             if ($PerformanceTrial -ne 'pre-6756') {
                 if (!$experiments.baseline) { throw 'Missing performance baseline' }
-                $changes += $experiments.baseline
-                if ($PerformanceTrial -and $PerformanceTrial -ne '6756') {
+                # Historical selectors stop at the named baseline revision.
+                $last = [array]::IndexOf([string[]]$experiments.baseline.id, $PerformanceTrial)
+                if ($last -ge 0) {
+                    $changes += $experiments.baseline[0..$last]
+                } else {
+                    $changes += $experiments.baseline
+                }
+                if ($PerformanceTrial -and $last -lt 0) {
                     if (!$experiments.trials.Contains($PerformanceTrial)) { throw "Unknown performance trial $PerformanceTrial" }
                     $changes += $experiments.trials[$PerformanceTrial]
                 }

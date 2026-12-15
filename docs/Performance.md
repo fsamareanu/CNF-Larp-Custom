@@ -3,20 +3,19 @@
 ## Fork baseline and isolated trials
 
 Run `./Build.ps1 -Series RecorderDilihThanontos -Output ./build/baseline` with a fresh directory.
-The regular 16-program fork includes #6756 after recorder timing. The original trial selector
-`-PerformanceTrial 6756` reproduces that baseline. Use `-PerformanceTrial pre-6756` to compare the
-previous control. Other trials extend the baseline. The native translation pilot remains isolated.
+The regular 16-program fork applies DirectStorage #6756 and then title view lookup #1260 after recorder timing.
+Use `-PerformanceTrial pre-6756` for the original control, `-PerformanceTrial 6756` for DirectStorage alone,
+or `-PerformanceTrial 1260` for both. Other trials extend the current baseline. The native translation pilot
+remains isolated.
 
 The [trial manifest](../configuration/performance-trials.json) checks the original patch hashes and
 resulting trees. Match the full catalogue, command-line warmup, independent copies of the same warm seed,
-input route, graphics settings and recorder state. Promotion was requested after one mixed comparison.
+input route, graphics settings and recorder state. Both promotions were requested after single mixed comparisons.
 The improvement target remains unconfirmed.
 
 [DirectStorage #6756](https://github.com/larpcity/larp/pull/6756) reuses separate read and inflate buffers.
 Each worker retains at most 4 MiB per slot. Larger requests bypass retention. The existing mip reserve and
 asset selection are unchanged. No new configuration or shader cache change is expected.
-
-Use `-PerformanceTrial 1260` for the following candidate.
 
 [Title view lookup #1260](https://github.com/larpcity/larp/pull/1260) makes cached reads lock-free, indexes
 aliases per view and avoids release-mode tracking work in safecopy. Check concurrent publication and randomized
