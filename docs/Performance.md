@@ -16,6 +16,12 @@ The improvement target remains unconfirmed.
 Each worker retains at most 4 MiB per slot. Larger requests bypass retention. The existing mip reserve and
 asset selection are unchanged. No new configuration or shader cache change is expected.
 
+Use `-PerformanceTrial 1260` for the following candidate.
+
+[Title view lookup #1260](https://github.com/larpcity/larp/pull/1260) makes cached reads lock-free, indexes
+aliases per view and avoids release-mode tracking work in safecopy. Check concurrent publication and randomized
+equivalence before measuring the unchanged route. No cache or configuration change is required.
+
 ## Main with recorder and DILIH
 
 Run `./Build.ps1 -Series RecorderDilihPerformance -SourceOnly -Output build/performance` in a fresh directory. [The ordered manifest](../configuration/production-main.json) starts at DILIH tree `596c7a4fe65f1e1ce00e637f4f2d4f8c4e19cfe0`. The expected final tree is `a985de5129f277e66164b06fe8c43b70413e4cd7`. The entry point checks every patch hash and tree in this series. Use `RecorderDilihPreview` for the same stack before these eleven patches. See [validation](Validation.md) for clean acceptance and incremental development checks.
