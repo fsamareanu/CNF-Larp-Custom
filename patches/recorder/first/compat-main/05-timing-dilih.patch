@@ -1,0 +1,265 @@
+diff --git a/crates/larp-gpu/src/queue.rs b/crates/larp-gpu/src/queue.rs
+index f001928caa0a67dbdc47ef2de759725ea2a892d3..cb4ee4e13410fa9ed82ad8ae553eb068fc8a17ad 100644
+--- a/crates/larp-gpu/src/queue.rs
++++ b/crates/larp-gpu/src/queue.rs
+@@ -1408,7 +1408,15 @@ extern "system" fn present(
+     _parameters: *const u8,
+ ) -> HRESULT {
+     larp_tracy::title_thread_name("title: presents");
+-    crate::handoff::mark("present", 0, 0, 0);
++    // Present.a advertises the selected timing hooks, even in frames that
++    // have no qualifying waits. Zero remains reserved for older captures.
++    if crate::handoff::recording("present") {
++        let probes = u64::from(crate::handoff::requested("wait"))
++            | (u64::from(crate::handoff::requested("site")) << 1)
++            | (u64::from(crate::handoff::requested("sleep")) << 2)
++            | (u64::from(crate::handoff::requested("drain")) << 3);
++        crate::handoff::mark("present", probes | 0x100, 0, 0);
++    }
+     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
+     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
+     crate::submitahead::drain(crate::submitahead::Drain::Present);
+diff --git a/crates/larp-gpu/src/submitahead.rs b/crates/larp-gpu/src/submitahead.rs
+index 95d0bbacade6a619bc150eddb378c726330a7d6b..633d002de82208dfd9e86b3a1a9dfaecc5ff23f3 100644
+--- a/crates/larp-gpu/src/submitahead.rs
++++ b/crates/larp-gpu/src/submitahead.rs
+@@ -233,8 +233,11 @@ fn push(work: Work) {
+     line.pushed += 1;
+     PUSHED.store(line.pushed, SeqCst);
+     STATS[QUEUED_MOST].fetch_max(line.queue.len() as u64, Relaxed);
++    let ticket = line.pushed;
++    let depth = line.queue.len();
+     drop(line);
+     GIVEN.notify_one();
++    crate::handoff::mark("queued", ticket, depth as u64, 0);
+ }
+ 
+ /// A title submission whose lists' host sides were taken (from `began`).
+@@ -273,7 +276,10 @@ fn wait_all(why: Drain) {
+     }
+     drop(line);
+     add(DRAINS + 2 * why as usize, 1);
+-    add(DRAINS + 2 * why as usize + 1, began.elapsed().as_micros() as u64);
++    let end = Instant::now();
++    let us = end.duration_since(began).as_micros() as u64;
++    add(DRAINS + 2 * why as usize + 1, us);
++    crate::handoff::mark_at(end, "drain", us, target, why as u64);
+ }
+ 
+ fn run(work: Work) {
+@@ -322,6 +328,10 @@ fn worker() {
+                 }
+             }
+         }
++        let lists = match &work {
++            Work::Lists(ahead) => ahead.lists() as u64,
++            Work::Call(_) => 0,
++        };
+         let delay = at.elapsed().as_micros() as u64;
+         add(RUNS, 1);
+         add(DELAY_US, delay);
+@@ -335,13 +345,20 @@ fn worker() {
+             tracing::error!("submit ahead (LARP_SUBMIT_AHEAD): a title's queue call failed on larp-submit-ahead; ending");
+             std::process::abort();
+         }
+-        add(RUN_US, began.elapsed().as_micros() as u64);
+-        {
++        let end = Instant::now();
++        let run_us = end.duration_since(began).as_micros() as u64;
++        add(RUN_US, run_us);
++        let ticket = {
+             let mut line = lock();
+             line.done += taken;
+             DONE.store(line.done, SeqCst);
+-        }
++            line.done
++        };
+         RAN.notify_all();
++        // Emit outside the lock and after publishing completion, timestamped
++        // at the end of the actual work. Merged batches share their final ticket.
++        crate::handoff::mark_at(end, "finished", run_us, ticket, delay);
++        crate::handoff::mark_at(end, "batch", ticket, taken, lists);
+     }
+ }
+ 
+diff --git a/crates/larp-hle/src/modules/waits.rs b/crates/larp-hle/src/modules/waits.rs
+index cb5385ed24b08e346d83257fd3b329ba542c5772..695f93c5501f74b8b2b48857ecaed6721456dc43 100644
+--- a/crates/larp-hle/src/modules/waits.rs
++++ b/crates/larp-hle/src/modules/waits.rs
+@@ -40,10 +40,18 @@ fn place_of(caller: usize) -> usize {
+ /// `Sleep(ms)` called from `caller`.
+ extern "system" fn sleep_from(ms: u32, caller: usize) {
+     let place = place_of(caller);
++    let began = larp_gpu::handoff::recording("sleep").then(Instant::now);
+     // SAFETY: plain wait.
+     larp_gpu::framewaits::title_sleep(place, ms, || unsafe {
+         windows_sys::Win32::System::Threading::Sleep(ms)
+     });
++    if let Some(start) = began {
++        let end = Instant::now();
++        let us = end.duration_since(start).as_micros() as u64;
++        if us >= 100 {
++            larp_gpu::handoff::mark_at(end, "sleep", us, u64::from(ms), place as u64);
++        }
++    }
+ }
+ 
+ /// Maximum spin window accepted from the environment. Longer windows
+@@ -154,8 +162,48 @@ fn wait_ex_with_spin(
+     wait_with_spin(timeout_ms, spin_us, |timeout| wait(timeout, alertable))
+ }
+ 
++// Observe imported single-object calls only. Preserve the result (including
++// WAIT_FAILED), timeout and alertability. Never poll a second time for telemetry.
++fn timed_wait(
++    caller: usize,
++    handle: HANDLE,
++    timeout: u32,
++    alertable: bool,
++    call: impl FnOnce() -> u32,
++) -> u32 {
++    if !larp_gpu::handoff::recording("wait") {
++        return call();
++    }
++    let at = Instant::now();
++    let result = call();
++    // SAFETY: save this thread's host error before touching the recorder.
++    let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
++    let end = Instant::now();
++    let us = end.duration_since(at).as_micros() as u64;
++    if us >= 100 {
++        let flags = u64::from(timeout) | (u64::from(alertable) << 32);
++        larp_gpu::handoff::mark_at(end, "wait", us, handle as u64, u64::from(result));
++        larp_gpu::handoff::mark_at(end, "site", place_of(caller) as u64, handle as u64, flags);
++    }
++    // SAFETY: restore only the calling thread's saved error.
++    unsafe { windows_sys::Win32::Foundation::SetLastError(error) };
++    result
++}
++
++#[test]
++fn observed_wait_returns_the_single_original_result() {
++    let mut calls = 0;
++    let result = timed_wait(0, std::ptr::null_mut(), 0, true, || {
++        calls += 1;
++        WAIT_TIMEOUT
++    });
++    assert_eq!(result, WAIT_TIMEOUT);
++    assert_eq!(calls, 1);
++}
++
++
+ /// The title's WaitForSingleObject, with the optional poll-before-block path:
+-/// the return address is the place (`LARP_WAIT_PROFILE`), as for `Sleep`.
++/// record the return address as for `Sleep` on Windows x64.
+ #[unsafe(naked)]
+ extern "system" fn WaitForSingleObject(_handle: HANDLE, _timeout_ms: u32) -> u32 {
+     core::arch::naked_asm!("mov r8, [rsp]", "jmp {from}", from = sym wait_from)
+@@ -163,9 +211,12 @@ extern "system" fn WaitForSingleObject(_handle: HANDLE, _timeout_ms: u32) -> u32
+ 
+ /// [`WaitForSingleObject`] called from `caller`.
+ extern "system" fn wait_from(handle: HANDLE, timeout_ms: u32, caller: usize) -> u32 {
+-    larp_gpu::waitprof::title_wait(place_of(caller), handle as usize, || {
+-        wait_with_spin(timeout_ms, wait_spin_us(), |timeout| unsafe {
+-            host_wait_for_single_object(handle, timeout)
++    timed_wait(caller, handle, timeout_ms, false, || {
++        larp_gpu::waitprof::title_wait(place_of(caller), handle as usize, || {
++            // SAFETY: forward the imported arguments unchanged to the host.
++            wait_with_spin(timeout_ms, wait_spin_us(), |timeout| unsafe {
++                host_wait_for_single_object(handle, timeout)
++            })
+         })
+     })
+ }
+@@ -178,22 +229,87 @@ extern "system" fn WaitForSingleObjectEx(_handle: HANDLE, _timeout_ms: u32, _ale
+ 
+ /// [`WaitForSingleObjectEx`] called from `caller`.
+ extern "system" fn wait_ex_from(handle: HANDLE, timeout_ms: u32, alertable: i32, caller: usize) -> u32 {
+-    larp_gpu::waitprof::title_wait(place_of(caller), handle as usize, || {
+-        wait_ex_with_spin(timeout_ms, wait_spin_us(), alertable, |timeout, alertable| unsafe {
+-            host_wait_for_single_object_ex(handle, timeout, alertable)
++    timed_wait(caller, handle, timeout_ms, alertable != 0, || {
++        larp_gpu::waitprof::title_wait(place_of(caller), handle as usize, || {
++            // SAFETY: forward the imported arguments unchanged to the host.
++            wait_ex_with_spin(timeout_ms, wait_spin_us(), alertable, |timeout, alertable| unsafe {
++                host_wait_for_single_object_ex(handle, timeout, alertable)
++            })
+         })
+     })
+ }
+ 
++// Follow the wait hooks' Windows x64 ABI. Pass the saved return address
++// in the next unused argument register, preserving the original arguments.
++#[unsafe(naked)]
++extern "system" fn SetEvent(_handle: HANDLE) -> i32 {
++    core::arch::naked_asm!("mov rdx, [rsp]", "jmp {from}", from = sym set_from)
++}
++
++#[unsafe(naked)]
++extern "system" fn ReleaseMutex(_handle: HANDLE) -> i32 {
++    core::arch::naked_asm!("mov rdx, [rsp]", "jmp {from}", from = sym mutex_from)
++}
++
++#[unsafe(naked)]
++extern "system" fn ReleaseSemaphore(_handle: HANDLE, _count: i32, _prev: *mut i32) -> i32 {
++    core::arch::naked_asm!("mov r9, [rsp]", "jmp {from}", from = sym semaphore_from)
++}
++
++fn signal(kind: &'static str, handle: HANDLE, caller: usize, call: impl FnOnce() -> i32) -> i32 {
++    if !larp_gpu::handoff::recording(kind) {
++        return call();
++    }
++    let at = Instant::now();
++    let result = call();
++    if result != 0 {
++        // SAFETY: preserve the successful call's thread-local last error.
++        let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
++        let us = at.elapsed().as_micros() as u64;
++        larp_gpu::handoff::mark_at(at, kind, handle as u64, place_of(caller) as u64, us);
++        // SAFETY: restore only the current thread's error slot.
++        unsafe { windows_sys::Win32::Foundation::SetLastError(error) };
++    }
++    result
++}
++
++extern "system" fn set_from(handle: HANDLE, caller: usize) -> i32 {
++    // SAFETY: forward the original handle unchanged. Windows validates it.
++    signal("eventset", handle, caller, || unsafe {
++        windows_sys::Win32::System::Threading::SetEvent(handle)
++    })
++}
++
++extern "system" fn mutex_from(handle: HANDLE, caller: usize) -> i32 {
++    // SAFETY: ownership and handle checks remain with Windows.
++    signal("mutex", handle, caller, || unsafe {
++        windows_sys::Win32::System::Threading::ReleaseMutex(handle)
++    })
++}
++
++extern "system" fn semaphore_from(handle: HANDLE, count: i32, prev: *mut i32, caller: usize) -> i32 {
++    // SAFETY: synchronously forward the caller's optional output pointer
++    // exactly once. Neither the recorder nor the wrapper dereferences it.
++    signal("semaphore", handle, caller, || unsafe {
++        windows_sys::Win32::System::Threading::ReleaseSemaphore(handle, count, prev)
++    })
++}
++
+ pub(crate) fn module() -> HleModule {
+     let mut exports = vec![hle_export!(Sleep)];
+     // Do not install wait hooks at all unless explicitly enabled. The default
+     // path therefore adds no per-wait branch or atomic read.
+-    if wait_spin_us() != 0 || larp_gpu::waitprof::on() {
++    if wait_spin_us() != 0 || larp_gpu::waitprof::on() || larp_gpu::handoff::requested("wait") {
+         exports.push(hle_export!(WaitForSingleObject));
+         exports.push(hle_export!(WaitForSingleObjectEx));
+     }
+ 
++    if larp_gpu::handoff::requested("site") {
++        exports.push(hle_export!(SetEvent));
++        exports.push(hle_export!(ReleaseSemaphore));
++        exports.push(hle_export!(ReleaseMutex));
++    }
++
+     HleModule {
+         name: "waits",
+         dlls: &["kernel32.dll", "kernelbase.dll", "api-ms-win-core-synch-*"],
