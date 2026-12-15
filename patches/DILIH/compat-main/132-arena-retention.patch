@@ -1,0 +1,288 @@
+diff --git a/crates/larp-gpu/src/pager.rs b/crates/larp-gpu/src/pager.rs
+index 8dfdda793674db24325841df1ee94c7cdeec79e1..ccf35b0a054adf0da97b76336ade9396bbb99ade 100644
+--- a/crates/larp-gpu/src/pager.rs
++++ b/crates/larp-gpu/src/pager.rs
+@@ -20,8 +20,10 @@
+ //! first pages, as many as its chunk's size rounded to 64 KiB (the title
+ //! maps no more of a block), and a small page, at the hand-out; all of them
+ //! when the block or the emptied small page goes back to the free ones
+-//! (one a storage read still writes: when it leaves its rest). So what the
+-//! process has committed of the arena is what is handed out, and a title
++//! (one a storage read still writes: when it leaves its rest). With
++//! LARP_ARENA_KEEP set, a bounded number of returned pages instead stay
++//! committed but inaccessible, retaining their bytes for the next owner.
++//! In either case, a title
+ //! or layer access to memory given back faults as it would on the console
+ //! once the unmap ran, where it read whatever the next owner wrote. The
+ //! layer's own reads of title memory at an address it holds from before a
+@@ -910,6 +912,105 @@ struct State {
+     /// What is handed out, by the allocator's own count: blocks of chunks
+     /// (their chunks' bytes rounded to 64 KiB), small pages (64 KiB each).
+     counted: u64,
++    /// Pages free again but left committed (`LARP_ARENA_KEEP`).
++    kept: Kept,
++}
++
++/// `LARP_ARENA_KEEP=<MB>` (off by default; from dsvk/bandaid,
++/// GPL-3.0-or-later): up to that many MB of the arena's pages given back
++/// stay committed, in place of a decommit (`VirtualFree`) at each block given
++/// back and a commit of fresh, zero-filled pages at the next hand-out there.
++/// Returned pages are protected until reuse. A successful hand-out
++/// restores read-write access but does not clear the previous contents.
++/// Retained pages count towards COMMITTED, never the title's usage.
++fn keep_pages() -> u32 {
++    static PAGES: OnceLock<u32> = OnceLock::new();
++    *PAGES.get_or_init(|| {
++        let mb: u64 = std::env::var("LARP_ARENA_KEEP").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
++        let pages = (mb.min(1 << 20) << 20) / PAGE as u64;
++        if pages > 0 {
++            tracing::info!(mb, "streamed memory: up to {mb} MB of the arena given back stays committed (LARP_ARENA_KEEP)");
++        }
++        pages as u32
++    })
++}
++
++/// The arena's pages free again but left committed ([`keep_pages`]): a bit
++/// each, and how many.
++struct Kept {
++    bits: Vec<u64>,
++    count: u32,
++    pages: u32,
++}
++
++impl Kept {
++    fn new(pages: u32) -> Kept {
++        Kept { bits: vec![0; (pages as usize).div_ceil(64)], count: 0, pages }
++    }
++
++    /// The `pages` committed pages from `page` of a block going back to the
++    /// free ones: kept committed while `room` ([`keep_pages`]) allows (true),
++    /// else the caller decommits them (false).
++    fn keep(&mut self, page: u32, pages: u32, room: u32) -> bool {
++        if pages == 0 || pages > room.saturating_sub(self.count)
++            || page.checked_add(pages).is_none_or(|end| end > self.pages)
++        {
++            return false;
++        }
++        for p in page..page + pages {
++            let (w, b) = ((p / 64) as usize, p % 64);
++            if let Some(word) = self.bits.get_mut(w)
++                && *word & 1 << b == 0
++            {
++                *word |= 1 << b;
++                self.count += 1;
++            }
++        }
++        true
++    }
++
++    /// Pages from `page` handed out again: how many of them were kept
++    /// (committed and counted already).
++    fn take(&mut self, page: u32, pages: u32) -> u32 {
++        if self.count == 0 || page.checked_add(pages).is_none_or(|end| end > self.pages) {
++            return 0;
++        }
++        let mut taken = 0;
++        for p in page..page + pages {
++            let (w, b) = ((p / 64) as usize, p % 64);
++            if let Some(word) = self.bits.get_mut(w)
++                && *word & 1 << b != 0
++            {
++                *word &= !(1 << b);
++                taken += 1;
++            }
++        }
++        self.count -= taken;
++        taken
++    }
++}
++
++/// Change access only inside a committed part of the pager's reservation.
++/// Called with the allocator locked, before publishing the new owner or
++/// after the last reader releases its block.
++fn arena_access(base: usize, page: u32, pages: u32, protect: u32) -> bool {
++    use windows_sys::Win32::System::Memory::VirtualProtect;
++    let Some(len) = (pages as usize).checked_mul(PAGE).filter(|&n| n != 0) else {
++        return false;
++    };
++    let Some(at) = (page as usize).checked_mul(PAGE).and_then(|off| base.checked_add(off)) else {
++        return false;
++    };
++    if at.checked_add(len).is_none() {
++        return false;
++    }
++    let started = std::time::Instant::now();
++    let mut was = 0;
++    // SAFETY: the range is committed in one reservation, and no hand-out
++    // or pending storage write still owns it.
++    let ok = unsafe { VirtualProtect(at as *const _, len, protect, &mut was) } != 0;
++    add(SYSTEM_NS, started.elapsed().as_nanos() as u64);
++    ok
+ }
+ 
+ /// Settles resting blocks in place, keeping the vector's allocation for later waits.
+@@ -948,6 +1049,7 @@ impl State {
+             runs: std::array::from_fn(|_| std::array::from_fn(|_| BTreeSet::new())),
+             resting: Vec::new(),
+             counted: 0,
++            kept: Kept::new(if keep_pages() == 0 { 0 } else { pages }),
+         }
+     }
+ 
+@@ -980,15 +1082,27 @@ impl State {
+         written
+     }
+ 
++    fn release_pages(base: usize, kept: &mut Kept, page: u32, pages: u32, room: u32) {
++        use windows_sys::Win32::System::Memory::PAGE_NOACCESS;
++        if kept.keep(page, pages, room) {
++            if arena_access(base, page, pages, PAGE_NOACCESS) {
++                return;
++            }
++            // Never deliberately leave a released page readable.
++            kept.take(page, pages);
++        }
++        Self::decommit_at(base, page, pages);
++    }
++
+     /// A block nothing holds any more, its first `committed` pages
+-    /// committed, goes back to the free ones and its pages to the system,
++    /// committed, goes back to the free ones. Its pages are retained or released,
+     /// unless a storage read still writes it: then it rests as it is.
+     fn give(&mut self, page: u32, order: usize, committed: u32) {
+         if self.written(page, order) {
+             self.resting.push((page, order, committed));
+             add(RESTED, 1);
+         } else {
+-            self.decommit(page, committed);
++            Self::release_pages(self.base, &mut self.kept, page, committed, keep_pages());
+             self.buddy.give(page, order);
+         }
+     }
+@@ -996,23 +1110,26 @@ impl State {
+     /// The resting blocks whose reads are done go back to the free ones.
+     fn settle(&mut self) {
+         let base = self.base;
+-        let (resting, buddy) = (&mut self.resting, &mut self.buddy);
++        let (resting, buddy, kept) = (&mut self.resting, &mut self.buddy, &mut self.kept);
+         settle_resting(
+             resting,
+             |page, order| Self::written_at(base, page, order),
+             |page, order, committed| {
+-                Self::decommit_at(base, page, committed);
++                Self::release_pages(base, kept, page, committed, keep_pages());
+                 buddy.give(page, order);
+             },
+         );
+     }
+ 
+     /// Commits `pages` pages from `page`, which a hand-out takes from the
+-    /// free ones (none of them committed); false if the host refused.
+-    fn commit(&self, page: u32, pages: u32) -> bool {
++    /// free ones (possibly still committed); false if the host refused.
++    fn commit(&mut self, page: u32, pages: u32) -> bool {
+         use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
+         let _zone = larp_tracy::zone_fine!("streamed: arena pages committed");
+         let started = std::time::Instant::now();
++        if page.checked_add(pages).is_none_or(|end| end > self.pages) {
++            return false;
++        }
+         let Some(len) = (pages as usize).checked_mul(PAGE).filter(|&n| n != 0) else {
+             return false;
+         };
+@@ -1032,7 +1149,16 @@ impl State {
+             return false;
+         }
+         add(COMMITS, 1);
+-        COMMITTED.fetch_add(len as u64, Relaxed);
++        // Pages kept committed (`LARP_ARENA_KEEP`) were counted already.
++        let kept = u64::from(self.kept.take(page, pages)) * PAGE as u64;
++        COMMITTED.fetch_add(len as u64 - kept, Relaxed);
++        // A commit may span old and fresh pages. Explicitly restore access
++        // before publishing any address, even on a partial overlap.
++        if kept != 0 && !arena_access(self.base, page, pages, PAGE_READWRITE) {
++            tracing::error!("streamed memory: could not restore retained arena pages");
++            self.decommit(page, pages);
++            return false;
++        }
+         true
+     }
+ 
+@@ -2388,6 +2514,34 @@ mod tests {
+     use std::cell::Cell;
+     use std::time::{Duration, Instant};
+ 
++    #[test]
++    fn kept_pages_count_and_cap() {
++        let mut k = Kept::new(256);
++        assert!(!k.keep(0, 4, 0), "off: nothing kept");
++        assert!(k.keep(0, 4, 6));
++        assert!(!k.keep(10, 4, 6), "over the cap");
++        assert_eq!(k.count, 4);
++        assert_eq!(k.take(2, 8), 2, "pages 2 and 3 were kept");
++        assert_eq!(k.count, 2);
++        assert_eq!(k.take(0, 2), 2);
++        assert_eq!(k.take(0, 4), 0);
++        assert!(k.keep(200, 6, 6));
++        assert_eq!(k.count, 6);
++    }
++
++    #[test]
++    fn retained_ranges_check_padding_and_arithmetic() {
++        let mut k = Kept::new(65);
++        assert!(!k.keep(64, 2, 10));
++        assert!(!k.keep(u32::MAX, 2, 10));
++        assert!(!k.keep(1, 0, 10));
++        assert!(k.keep(63, 2, 2));
++        assert_eq!(k.take(u32::MAX, 2), 0);
++        assert_eq!(k.take(64, 1), 1);
++        assert_eq!(k.take(62, 3), 1);
++        assert_eq!(k.count, 0);
++    }
++
+     fn sample(system: u64, budget: u64) -> Option<crate::cardmem::Figures> {
+         Some(crate::cardmem::Figures { system, budget, used: 0, bound: crate::cardmem::Bound::System })
+     }
+@@ -2760,6 +2914,42 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn retained_pages_stay_inaccessible_until_a_mixed_handout() {
++        use windows_sys::Win32::System::Memory::{
++            MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, PAGE_READWRITE, VirtualQuery,
++        };
++        let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
++        let arena = TestArena::open(2, (2 * PAGE) as u64);
++        let mut state = state();
++        let st = state.as_mut().unwrap();
++        st.kept = Kept::new(2);
++        assert!(st.commit(0, 1));
++        // SAFETY: page zero has just been committed read-write.
++        unsafe { (arena.base as *mut u8).write(0x35) };
++        State::release_pages(arena.base, &mut st.kept, 0, 1, 1);
++        let protection = || {
++            let mut info = std::mem::MaybeUninit::<MEMORY_BASIC_INFORMATION>::uninit();
++            let len = std::mem::size_of::<MEMORY_BASIC_INFORMATION>();
++            // SAFETY: the reservation remains live and info can hold the result.
++            assert_eq!(unsafe { VirtualQuery(arena.base as _, info.as_mut_ptr(), len) }, len);
++            // SAFETY: the full structure was returned.
++            let info = unsafe { info.assume_init() };
++            assert_eq!(info.State, MEM_COMMIT);
++            info.Protect
++        };
++        assert_eq!(st.kept.count, 1);
++        assert_eq!(protection(), PAGE_NOACCESS);
++        assert!(!st.commit(0, 3));
++        assert_eq!(st.kept.count, 1);
++        assert!(st.commit(0, 2));
++        assert_eq!(protection(), PAGE_READWRITE);
++        assert_eq!(st.kept.count, 0);
++        // SAFETY: both pages now belong to this hand-out.
++        assert_eq!(unsafe { (arena.base as *const u8).read() }, 0x35);
++        st.decommit(0, 2);
++    }
++
+     const WAIT_READY_TIMEOUT: Duration = Duration::from_secs(5);
+ 
+     /// Bound on the waiter's exit handshake in [`ParkedWaiter::join`], the

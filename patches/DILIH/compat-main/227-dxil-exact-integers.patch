@@ -1,0 +1,121 @@
+diff --git a/crates/larp-shader/src/emit/lower.rs b/crates/larp-shader/src/emit/lower.rs
+index 6b2fa839e2c9df13636202d04eec0ad5a577bea0..f00f3f036c8156decde5f6325c1e49365afeadd3 100644
+--- a/crates/larp-shader/src/emit/lower.rs
++++ b/crates/larp-shader/src/emit/lower.rs
+@@ -9436,6 +9436,18 @@ impl<'a> Lower<'a> {
+         )
+     }
+ 
++    /// DXIL's integer `binary.i32` `op`: 37 IMax, 38 IMin, 39 UMax, 40 UMin (`LARP_DXIL_EXACT`).
++    fn ibinary(&mut self, op: u32, a: V, b: V) -> V {
++        self.s.op(
++            self.cur,
++            "binary.i32",
++            Attr::ReadNone,
++            self.s.t.i32,
++            op,
++            &[a, b],
++        )
++    }
++
+     fn binary(&mut self, op: u32, a: V, b: V) -> V {
+         self.s.op(
+             self.cur,
+@@ -17862,6 +17874,16 @@ impl<'a> Lower<'a> {
+                     };
+                     self.s.m.bin(c, op, x, sh)
+                 }
++                // (`LARP_DXIL_EXACT`: DXIL's own UMax, UMin, IMax, IMin)
++                _ if super::dxil_exact_on() => {
++                    let op = match name {
++                        "v_max_u16" => 39,
++                        "v_min_u16" => 40,
++                        "v_max_i16" => 37,
++                        _ => 38,
++                    };
++                    self.ibinary(op, a, b)
++                }
+                 _ => {
+                     let p = match name {
+                         "v_max_u16" => pred::IUGT,
+@@ -18060,6 +18082,15 @@ impl<'a> Lower<'a> {
+                         };
+                         self.s.m.bin(c, o, x, sh)
+                     }
++                    _ if super::dxil_exact_on() => {
++                        let iop = match op {
++                            "max_u16" => 39,
++                            "min_u16" => 40,
++                            "max_i16" => 37,
++                            _ => 38,
++                        };
++                        self.ibinary(iop, xs[0], xs[1])
++                    }
+                     _ => {
+                         let p = match op {
+                             "max_u16" => pred::IUGT,
+@@ -18161,6 +18192,13 @@ impl<'a> Lower<'a> {
+                     }
+                 }
+             }
++            "v_mul_u32_u24" if super::dxil_exact_on() => {
++                let (a, b) = (s(self, 0)?, s(self, 1)?);
++                let m24 = k(self, 0x00FF_FFFF);
++                let a = self.s.m.bin(c, Bin::And, a, m24);
++                let b = self.s.m.bin(c, Bin::And, b, m24);
++                self.s.m.bin(c, Bin::Mul, a, b)
++            }
+             "v_mul_u32_u24" | "v_mul_i32_i24" => {
+                 let (a, b) = (s(self, 0)?, s(self, 1)?);
+                 let (sh, op) = (
+@@ -18190,6 +18228,16 @@ impl<'a> Lower<'a> {
+                 let y = self.s.m.bin(c, Bin::And, nm, b);
+                 self.s.m.bin(c, Bin::Or, x, y)
+             }
++            "v_max_i32" | "v_min_i32" | "v_max_u32" | "v_min_u32" if super::dxil_exact_on() => {
++                let (a, b) = (s(self, 0)?, s(self, 1)?);
++                let op = match name {
++                    "v_max_i32" => 37,
++                    "v_min_i32" => 38,
++                    "v_max_u32" => 39,
++                    _ => 40,
++                };
++                self.ibinary(op, a, b)
++            }
+             "v_max_i32" | "v_min_i32" | "v_max_u32" | "v_min_u32" => {
+                 let (a, b) = (s(self, 0)?, s(self, 1)?);
+                 let p = match name {
+@@ -18238,6 +18286,14 @@ impl<'a> Lower<'a> {
+                     .op(c, "unaryBits.i32", Attr::ReadNone, self.s.t.i32, 31, &[a]);
+                 self.s.m.bin(c, Bin::Add, n, b)
+             }
++            "v_mad_u32_u24" if super::dxil_exact_on() => {
++                let (a, b, d) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
++                let m24 = k(self, 0x00FF_FFFF);
++                let a = self.s.m.bin(c, Bin::And, a, m24);
++                let b = self.s.m.bin(c, Bin::And, b, m24);
++                let m = self.s.m.bin(c, Bin::Mul, a, b);
++                self.s.m.bin(c, Bin::Add, m, d)
++            }
+             "v_mad_u32_u24" | "v_mad_i32_i24" => {
+                 let (a, b, d) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
+                 let (sh, op) = (
+@@ -18264,7 +18320,18 @@ impl<'a> Lower<'a> {
+                 } else {
+                     (pred::IULT, pred::IUGT)
+                 };
++                // (`LARP_DXIL_EXACT`: DXIL's own IMin/IMax/UMin/UMax)
++                let native = super::dxil_exact_on();
+                 let pick = |l: &mut Self, p, x, y| {
++                    if native {
++                        let op = match p {
++                            pred::SLT => 38,
++                            pred::SGT => 37,
++                            pred::IULT => 40,
++                            _ => 39,
++                        };
++                        return l.ibinary(op, x, y);
++                    }
+                     let t = l.s.m.cmp(c, p, x, y);
+                     l.s.m.select(c, t, x, y)
+                 };

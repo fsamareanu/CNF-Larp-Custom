@@ -1,0 +1,184 @@
+diff --git a/crates/larp-gpu/src/list.rs b/crates/larp-gpu/src/list.rs
+index c85b7d94a7a8457ee831f427fcb2657b5a748fad..2bff2da32ba7189ecfd812b414333ff9016cfdf1 100644
+--- a/crates/larp-gpu/src/list.rs
++++ b/crates/larp-gpu/src/list.rs
+@@ -240,7 +240,7 @@ pub(crate) fn tables_done(lists: &[This]) {
+         }
+         // SAFETY: the title passes our lists.
+         let list = unsafe { &*this.cast::<List>() };
+-        if !waits_in(list) {
++        if !waits_in(list, true) {
+             list.state.lock().unwrap_or_else(|e| e.into_inner()).tables_done();
+         }
+     }
+@@ -870,8 +870,8 @@ fn end_at_write_with(
+ }
+ 
+ /// Waits and changes of host queue both require part-by-part submission.
+-fn waits_in(list: &List) -> bool {
+-    !list.gate.is_empty() || list.earlier.iter().any(|p| !p.waits.is_empty() || p.aside)
++fn waits_in(list: &List, allow_aside: bool) -> bool {
++    !list.gate.is_empty() || list.earlier.iter().any(|p| !p.waits.is_empty() || (allow_aside && p.aside))
+ }
+ 
+ /// `LARP_ASYNC_RT_BUILD=1`: `f` records into a host list of its own that
+@@ -944,13 +944,13 @@ fn async_parts_do_not_join_graphics_or_cross_a_wait() {
+ 
+ 
+ /// Whether the title list needs part-by-part submission.
+-pub(crate) fn cut_list(this: This) -> bool {
++pub(crate) fn cut_list(this: This, allow_aside: bool) -> bool {
+     if this.is_null() {
+         return false;
+     }
+     // SAFETY: one of our lists, closed and submitted: nothing records
+     // into it.
+-    waits_in(unsafe { &*this.cast::<List>() })
++    waits_in(unsafe { &*this.cast::<List>() }, allow_aside)
+ }
+ 
+ /// What a queue is given for submitted lists that were cut at their waits:
+@@ -967,7 +967,7 @@ pub(crate) type Parts = Vec<(Vec<ValueWait>, Vec<Detached>, Vec<usize>, bool)>;
+ /// shortcut: a list the submission names a second time runs again only if
+ /// it has no wait and its host lists are in the entry being filled;
+ /// otherwise the second naming is dropped (logged once).
+-pub(crate) fn detach_parts(lists: &[This]) -> Parts {
++pub(crate) fn detach_parts(lists: &[This], allow_aside: bool) -> Parts {
+     let mut parts: Parts = vec![(Vec::new(), Vec::new(), Vec::new(), false)];
+     // The lists taken: where its host lists are (entry, places), or none
+     // for a list with a wait.
+@@ -1007,7 +1007,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
+         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
+         let spare = spare_state();
+         let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
+-        let single = gate.is_empty() && earlier.iter().all(|part| part.waits.is_empty() && !part.aside);
++        let single = gate.is_empty() && earlier.iter().all(|part| part.waits.is_empty() && !(allow_aside && part.aside));
+         let mut pieces: Vec<(Vec<ValueWait>, Detached, bool)> = earlier
+             .into_iter()
+             .map(|part| {
+@@ -1018,7 +1018,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
+                         _uploads: Vec::new(),
+                         _state: None,
+                     },
+-                    part.aside,
++                    allow_aside && part.aside,
+                 )
+             })
+             .collect();
+diff --git a/crates/larp-gpu/src/queue.rs b/crates/larp-gpu/src/queue.rs
+index 0e1ac9bc880d302d4ec5d476dfe4179d43f7580f..59c64c0f064974348dc62ac82cd517728859abaf 100644
+--- a/crates/larp-gpu/src/queue.rs
++++ b/crates/larp-gpu/src/queue.rs
+@@ -301,14 +301,8 @@ fn submit_cut(this: This, lists: &[This]) {
+         crate::submitahead::push_lists(ahead, began);
+         return;
+     }
+-    let first = if lock(&queue(this).held).is_empty() {
+-        lists
+-            .iter()
+-            .position(|&l| crate::list::cut_list(l))
+-            .unwrap_or(lists.len())
+-    } else {
+-        0
+-    };
++    let held = !lock(&queue(this).held).is_empty();
++    let (first, allow_aside) = ahead::part_plan(lists, held);
+     #[cfg(feature = "diagnostics")]
+     crate::capture::op(this as usize, || {
+         let named: Vec<String> = lists
+@@ -348,7 +342,7 @@ fn submit_cut(this: This, lists: &[This]) {
+     // a present on this queue releases its held lists before showing a frame.
+     crate::dlssfg::submitted(lists);
+     if first < lists.len() {
+-        let parts = crate::list::detach_parts(&lists[first..]);
++        let parts = crate::list::detach_parts(&lists[first..], allow_aside);
+         static SEEN: AtomicU64 = AtomicU64::new(0);
+         if SEEN.fetch_add(1, Ordering::Relaxed) < 8 {
+             tracing::debug!(
+diff --git a/crates/larp-gpu/src/queue/ahead.rs b/crates/larp-gpu/src/queue/ahead.rs
+index 87f1ba0fe92ff265d664226ebccdf01e5f8ff0f4..6a6c88a82082d991603d49881753ad52c98c2be3 100644
+--- a/crates/larp-gpu/src/queue/ahead.rs
++++ b/crates/larp-gpu/src/queue/ahead.rs
+@@ -24,9 +24,9 @@ unsafe impl Send for Ahead {}
+ impl Ahead {
+     /// Takes the host sides of the title's `lists` for queue `this` (on the title's thread).
+     pub(super) fn take(this: This, lists: &[This]) -> Ahead {
+-        let cut = lists.iter().position(|&l| crate::list::cut_list(l)).unwrap_or(lists.len());
++        let (cut, allow_aside) = part_plan(lists, false);
+         let head: Vec<_> = if cut > 0 { split(&lists[..cut], split_most()).map(crate::list::detach).collect() } else { Vec::new() };
+-        let tail = if cut < lists.len() { crate::list::detach_parts(&lists[cut..]) } else { Vec::new() };
++        let tail = if cut < lists.len() { crate::list::detach_parts(&lists[cut..], allow_aside) } else { Vec::new() };
+         Ahead {
+             queue: this as usize,
+             to: crate::queues::for_kind(queue(this).kind),
+@@ -116,11 +116,32 @@ pub(super) fn split_most() -> usize {
+     })
+ }
+ 
++fn twice<T: PartialEq>(lists: &[T]) -> bool {
++    lists.iter().enumerate().any(|(i, l)| lists[..i].contains(l))
++}
++
++/// Decide for the complete submission before detaching either side. A
++/// repeated list must reuse the original host lists in the same detached
++/// group. Keep builds on the original queue in that case. Real waits
++/// still cut at exactly the same places as with async builds disabled.
++pub(super) fn part_plan(lists: &[This], held: bool) -> (usize, bool) {
++    plan(lists, held, crate::rt::async_mode() == Some(true), crate::list::cut_list)
++}
++
++fn plan<T: Copy + PartialEq>(lists: &[T], held: bool, enabled: bool, cut: impl Fn(T, bool) -> bool) -> (usize, bool) {
++    let allow_aside = enabled && !twice(lists);
++    let first = if held {
++        0
++    } else {
++        lists.iter().position(|&l| cut(l, allow_aside)).unwrap_or(lists.len())
++    };
++    (first, allow_aside)
++}
++
+ /// `lists` in parts of at most `most` (0: whole). Whole if a list is in it
+ /// twice: `crate::list::detach` takes a list's host side once per call.
+ pub(crate) fn split<T: PartialEq>(lists: &[T], most: usize) -> std::slice::Chunks<'_, T> {
+-    let twice = || lists.iter().enumerate().any(|(i, l)| lists[..i].contains(l));
+-    if most == 0 || lists.len() <= most || twice() {
++    if most == 0 || lists.len() <= most || twice(lists) {
+         return lists.chunks(lists.len().max(1));
+     }
+     lists.chunks(most)
+@@ -128,7 +149,21 @@ pub(crate) fn split<T: PartialEq>(lists: &[T], most: usize) -> std::slice::Chunk
+ 
+ #[cfg(test)]
+ mod split_tests {
+-    use super::split;
++    use super::{plan, split};
++
++    #[test]
++    fn a_repeat_across_an_async_cut_or_inside_the_tail_stays_on_the_original_queue() {
++        // List 2 has an aside build. List 3 has a real memory wait.
++        let cut = |list: u32, aside: bool| list == 3 || (aside && list == 2);
++        for lists in [[1, 2, 1], [2, 1, 2], [2, 1, 1]] {
++            assert_eq!(plan(&lists, false, true, cut), (3, false));
++            assert_eq!(plan(&lists, true, true, cut), (0, false));
++        }
++        assert_eq!(plan(&[2, 3, 1, 1], false, true, cut), (1, false));
++        assert_eq!(plan(&[3, 1, 2, 1], false, true, cut), (0, false));
++        assert_eq!(plan(&[1, 2, 3], false, true, cut), (1, true));
++        assert_eq!(plan(&[1, 2, 3], false, false, cut), (2, false));
++    }
+ 
+     fn sizes(lists: &[u32], most: usize) -> Vec<usize> {
+         split(lists, most).map(<[u32]>::len).collect()
+diff --git a/crates/larp-gpu/src/rt.rs b/crates/larp-gpu/src/rt.rs
+index 0a4984c2f7fe3999b11365823460299917787acd..7265ad090b9dedae791a02beb975a47503f86833 100644
+--- a/crates/larp-gpu/src/rt.rs
++++ b/crates/larp-gpu/src/rt.rs
+@@ -137,7 +137,7 @@ pub(crate) fn log_switches(frames: f64) {
+ /// `LARP_ASYNC_RT_BUILD`: `1` records the structure builds of a graphics queue list into a
+ /// host list of their own that runs on the compute host queue (`crate::list::record_aside`);
+ /// set at all (`0` too), its five-second line is logged ([`log_switches`]).
+-fn async_mode() -> Option<bool> {
++pub(crate) fn async_mode() -> Option<bool> {
+     static MODE: OnceLock<Option<bool>> = OnceLock::new();
+     *MODE.get_or_init(|| {
+         let mode = std::env::var("LARP_ASYNC_RT_BUILD").ok().map(|v| v.trim() == "1");

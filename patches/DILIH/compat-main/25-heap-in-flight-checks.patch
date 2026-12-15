@@ -1,0 +1,309 @@
+diff --git a/crates/larp-gpu/src/heapfeed.rs b/crates/larp-gpu/src/heapfeed.rs
+index c833e3389e0f18d199f261a16d0315e7300a20b8..bb17c86eeca22789796d599c3f7ebc63da3c0f58 100644
+--- a/crates/larp-gpu/src/heapfeed.rs
++++ b/crates/larp-gpu/src/heapfeed.rs
+@@ -56,6 +56,8 @@ use std::sync::{Arc, Mutex, OnceLock};
+ 
+ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+ 
++#[cfg(feature = "diagnostics")]
++mod air;
+ pub(crate) mod direct;
+ 
+ use crate::host::{CopyClass, CopyRef};
+@@ -1132,6 +1134,10 @@ pub fn written(address: usize, len: usize, event: Event) {
+     if stop != 0 && (address >= stop || end <= start) {
+         return;
+     }
++    #[cfg(feature = "diagnostics")]
++    if stop != 0 {
++        air::announced(stop - start, address.max(start) - start, end.min(stop) - start);
++    }
+     // Where the bytes not yet queued begin, and upload memory made for the
+     // range there.
+     let mut at = address;
+@@ -1345,6 +1351,7 @@ fn check() {
+         .filter(|(_, n)| **n > 0)
+         .map(|(i, n)| format!("{} {n}", feed.regions.get(i).map_or("elsewhere in the heap", |r| r.name)))
+         .collect();
++    air::card_check(heap, model, &own);
+     drop(feed);
+     for (c, v) in CHECKED.iter().zip([1, bytes, pages, in_own]) {
+         c.fetch_add(v, Ordering::Relaxed);
+@@ -2049,6 +2056,7 @@ pub(crate) fn report(frames: f64) {
+         "the fed graphics heap's check per frame: {flips:.2} flips checked, {bytes:.0} bytes of title memory differing \
+          from what went up, in {pages:.1} pages of 4 KiB, {own:.0} of the bytes in the card's own ranges"
+     );
++    air::report();
+     let r = READS.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
+     let mut by = std::mem::take(&mut *READS_BY.lock().unwrap_or_else(|e| e.into_inner()));
+     by.sort_unstable_by_key(|&(_, (ranges, _))| std::cmp::Reverse(ranges));
+@@ -2129,6 +2137,8 @@ pub(crate) fn report(frames: f64) {
+ /// queue was sent, and the submissions put behind it: `crate::host`
+ /// `copy_line`.)
+ pub(crate) fn line(frames: f64) {
++    #[cfg(feature = "diagnostics")]
++    air::line(frames);
+     direct::line(frames);
+     let c: [u64; 2 * EVENTS + 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
+     if !made() {
+@@ -2310,6 +2320,10 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
+         None
+     } else {
+         let queued = std::mem::take(&mut guard.queued);
++        #[cfg(feature = "diagnostics")]
++        if let Some(heap) = &guard.heap {
++            air::sent(heap.end - heap.start, &queued, number);
++        }
+         direct::sent(&queued, number);
+         // A partial flush can leave a newer write on a stripe just sent.
+         for w in &guard.pending_small {
+diff --git a/crates/larp-gpu/src/heapfeed/air.rs b/crates/larp-gpu/src/heapfeed/air.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..934f7b242f537d67205f956b1915fba48c3fe264
+--- /dev/null
++++ b/crates/larp-gpu/src/heapfeed/air.rs
+@@ -0,0 +1,215 @@
++//! Diagnostics: whether the title rewrites fed-heap bytes the card may still
++//! read: measured before any direct write (`heapfeed::direct`; Nipeno, PR #289).
++//!
++//! On the console the CPU writes this memory in place, and the title waits
++//! on its own fences before it rewrites a record the card still reads.
++//! A queued copy just ahead of the submission that needs it can hide a
++//! title that does not wait. Track those copies separately from direct stores.
++//! Writing in place instead is only as safe as that protocol, so it is
++//! counted first.
++//!
++//! Per [`SPAN`]-byte stripe of the heap, the newest submission whose copies
++//! wrote it ([`sent`]). An announcement that touches a stripe whose
++//! submission has not finished (`crate::host::finished`) is "in the air":
++//! a write in place there could change bytes that submission's lists read.
++//! The heap is bindless, so which stripes a submission reads is not known;
++//! the stripe its own copies wrote is the best proxy for what it reads.
++
++use std::sync::OnceLock;
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++
++use super::Queued;
++use super::direct::{self, SPAN};
++use super::Heap;
++use std::sync::atomic::Ordering;
++
++/// Per stripe: the newest submission number whose copies wrote it.
++static SENT: OnceLock<Box<[AtomicU64]>> = OnceLock::new();
++
++/// Announcements and their bytes: all; those made while any submission was
++/// in the air; those touching a stripe in the air (and the bytes in such
++/// stripes).
++static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
++
++fn stripes(heap_len: usize) -> &'static [AtomicU64] {
++    SENT.get_or_init(|| (0..heap_len.div_ceil(SPAN)).map(|_| AtomicU64::new(0)).collect())
++}
++
++/// Submission `number`'s copies are `queued` (heap offsets `at..at + len`).
++pub(super) fn sent(heap_len: usize, queued: &[Queued], number: u64) {
++    if heap_len == 0 {
++        return;
++    }
++    let stripes = stripes(heap_len);
++    for q in queued {
++        let (from, to) = (q.at as usize, (q.at + q.len) as usize);
++        if from >= to {
++            continue;
++        }
++        for s in from / SPAN..=(to - 1) / SPAN {
++            if let Some(slot) = stripes.get(s) {
++                slot.fetch_max(number, Relaxed);
++            }
++        }
++    }
++}
++
++/// The title announced heap offsets `[from, to)`.
++pub(super) fn announced(heap_len: usize, from: usize, to: usize) {
++    if heap_len == 0 || from >= to {
++        return;
++    }
++    let finished = crate::host::finished();
++    let stripes = stripes(heap_len);
++    let len = (to - from) as u64;
++    COUNTS[0].fetch_add(1, Relaxed);
++    COUNTS[1].fetch_add(len, Relaxed);
++    if crate::host::started() > finished {
++        COUNTS[2].fetch_add(1, Relaxed);
++        COUNTS[3].fetch_add(len, Relaxed);
++    }
++    let mut air_bytes = 0;
++    for s in from / SPAN..=(to - 1) / SPAN {
++        if stripes.get(s).is_some_and(|slot| slot.load(Relaxed) > finished) {
++            let (a, b) = (from.max(s * SPAN), to.min((s + 1) * SPAN));
++            air_bytes += (b - a) as u64;
++        }
++    }
++    if air_bytes > 0 {
++        COUNTS[4].fetch_add(1, Relaxed);
++        COUNTS[5].fetch_add(air_bytes, Relaxed);
++    }
++}
++
++/// The meter's line (`heapfeed::line`): per frame, and the shares.
++pub(super) fn line(frames: f64) {
++    let c: [u64; 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
++    if c[0] == 0 {
++        return;
++    }
++    let pct = |a: u64, b: u64| if b == 0 { 0.0 } else { 100.0 * a as f64 / b as f64 };
++    tracing::debug!(
++        "the fed graphics heap's announcements per frame: {:.0} ({:.2} MB); made while a submission was in the air \
++         {:.1} %; touching a stripe whose submission was in the air {:.1} % of announcements ({:.1} % of bytes; {:.0} a frame)",
++        c[0] as f64 / frames,
++        c[1] as f64 / 1e6 / frames,
++        pct(c[2], c[0]),
++        pct(c[4], c[0]),
++        pct(c[5], c[1]),
++        c[4] as f64 / frames,
++    );
++}
++
++/// Diagnostics, `LARP_HEAP_CHECK=1` with `LARP_HEAP_DIRECT=1`, at each flip
++/// under the feed's lock (no announcement writes meanwhile; with the check,
++/// writes in place are made under it too, through the model): 32 stripes
++/// of the card buffer, from where the last flip stopped, against the model;
++/// stripes whose last queued copy has not run are passed over. Bytes in the
++/// card's own ranges are counted apart (shaders write them).
++pub(super) fn card_check(heap: &Heap, model: &[u8], own: &dyn Fn(usize) -> bool) {
++    let Some(mapped) = heap.shadow.fed_mapping() else { return };
++    const CARD_STRIPES: usize = 32;
++    static NEXT: AtomicU64 = AtomicU64::new(0);
++    let span = SPAN;
++    let len = heap.end - heap.start;
++    let stripes = len.div_ceil(span);
++    if stripes == 0 {
++        return;
++    }
++    let mut card = vec![0u8; span];
++    let (mut compared, mut passed, mut differ, mut differ_own, mut stripes_differ) = (0u64, 0u64, 0u64, 0u64, 0u64);
++    let mut first: Vec<(usize, u8, u8)> = Vec::new();
++    let from = NEXT.fetch_add(CARD_STRIPES as u64, Ordering::Relaxed) as usize;
++    for k in 0..CARD_STRIPES.min(stripes) {
++        let s = (from + k) % stripes;
++        if !direct::copy_landed(s) {
++            passed += 1;
++            continue;
++        }
++        let (a, b) = (s * span, ((s + 1) * span).min(len));
++        let card = &mut card[..b - a];
++        // SAFETY: the card buffer is mapped whole at `mapped` and holds the
++        // heap's range; read only (slow, write-combined, a diagnostic).
++        unsafe { std::ptr::copy_nonoverlapping((mapped + a) as *const u8, card.as_mut_ptr(), b - a) };
++        compared += 1;
++        let was = &model[a..b];
++        if card != was {
++            stripes_differ += 1;
++            for (i, (&is, &went)) in card.iter().zip(was).enumerate().filter(|(_, (x, y))| x != y) {
++                let address = heap.start + a + i;
++                if own(address) {
++                    differ_own += 1;
++                } else {
++                    differ += 1;
++                    if first.len() < 8 {
++                        first.push((address, went, is));
++                    }
++                }
++            }
++        }
++    }
++    for (c, v) in CARD_CHECKED.iter().zip([compared, passed, differ, differ_own, stripes_differ]) {
++        c.fetch_add(v, Ordering::Relaxed);
++    }
++    if differ > 0 {
++        let first: Vec<String> = first.iter().map(|(a, went, is)| format!("{a:#x} {went:02x}>{is:02x}")).collect();
++        tracing::debug!(
++            "the fed graphics heap's card buffer (LARP_HEAP_DIRECT) at the flip: {differ} bytes differ from what the feed \
++             put there in {stripes_differ} of {compared} stripes compared ({differ_own} more in the card's own ranges); \
++             the first (address, the byte put up > the byte on the card) {}",
++            first.join(", ")
++        );
++    }
++}
++
++/// The card check's sums ([`card_check`]): stripes compared, passed over,
++/// bytes that differ outside and inside the card's own ranges, stripes that
++/// differ.
++static CARD_CHECKED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
++
++pub(super) fn report() {
++    let [compared, passed, differ, differ_own, stripes_differ] = CARD_CHECKED.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
++    if compared + passed > 0 {
++        tracing::debug!(
++            "the fed graphics heap's card buffer against what the feed put there (LARP_HEAP_DIRECT), since the last line: \
++             {compared} stripes compared, {passed} passed over (a copy pending), {stripes_differ} differing: {differ} bytes, \
++             {differ_own} more in the card's own ranges"
++        );
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::heapfeed::{self, Event};
++
++    #[test]
++    #[ignore = "isolated D3D12 process with GPU upload heaps, diagnostics and LARP_HEAP_CHECK=1"]
++    fn card_check_skips_pending_copies_and_counts_only_overlapping_bytes() {
++        assert!(heapfeed::check_on());
++        let bytes = vec![0x53; 2 * SPAN].leak();
++        let start = bytes.as_ptr() as usize;
++        heapfeed::hooked();
++        let shadow = crate::shadow::Shadow::test_fed(bytes);
++        assert!(shadow.fed_mapping().is_some());
++        assert!(heapfeed::fill(&shadow));
++        let inspect = || {
++            let feed = heapfeed::feed();
++            card_check(feed.heap.as_ref().unwrap(), feed.model.as_ref().unwrap(), &|_| false);
++            CARD_CHECKED.each_ref().map(|c| c.swap(0, Relaxed))
++        };
++        assert_eq!(inspect(), [0, 2, 0, 0, 0]);
++        // No GPU submission. Discard the staged fill and overwrite both
++        // stripes through the checked mapping before comparing any bytes.
++        drop(heapfeed::take_for_send(0).unwrap());
++        heapfeed::written(start, bytes.len(), Event::WriteBack);
++        assert_eq!(inspect(), [2, 0, 0, 0, 0]);
++        direct::cut(1);
++        heapfeed::written(start, 8, Event::WriteBack);
++        drop(heapfeed::take_for_send(2).unwrap());
++        assert_eq!(inspect(), [1, 1, 0, 0, 0]);
++        COUNTS.iter().for_each(|c| c.store(0, Relaxed));
++        announced(2 * SPAN, SPAN - 3, SPAN + 5);
++        assert_eq!(COUNTS.each_ref().map(|c| c.load(Relaxed)), [1, 8, 0, 0, 1, 3]);
++    }
++}
+diff --git a/crates/larp-gpu/src/heapfeed/direct.rs b/crates/larp-gpu/src/heapfeed/direct.rs
+index 771c5cd4bf43f7ab34eece8d4d497144165d0265..b0089cff1e77f97bfb598e296122464b6a6036d2 100644
+--- a/crates/larp-gpu/src/heapfeed/direct.rs
++++ b/crates/larp-gpu/src/heapfeed/direct.rs
+@@ -65,7 +65,7 @@
+ use std::sync::OnceLock;
+ use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
+ 
+-const SPAN: usize = 64 << 10;
++pub(super) const SPAN: usize = 64 << 10;
+ 
+ /// `LARP_HEAP_DIRECT`: whether the fed heap is asked for in card memory the
+ /// CPU maps. On by default since 1.3 RC4 (`=0`: the copy queue, as before); a
+@@ -315,6 +315,14 @@ pub(super) fn wait_written(epoch: u64) {
+ 
+ 
+ 
++/// Diagnostics (the card check, `heapfeed::check`): whether stripe `s`'s
++/// last queued copy has run, so the card buffer holds what the feed put
++/// there.
++#[cfg(feature = "diagnostics")]
++pub(super) fn copy_landed(s: usize) -> bool {
++    MARKS.get().and_then(|m| m.copy.get(s)).is_some_and(|c| c.load(Relaxed) <= crate::host::finished())
++}
++
+ /// The meter's line (`heapfeed::line`), when in use.
+ pub(super) fn line(frames: f64) {
+     let c: [u64; 7] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));

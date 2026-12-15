@@ -1,0 +1,175 @@
+diff --git a/crates/larp-gpu/src/capture_dir.rs b/crates/larp-gpu/src/capture_dir.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d752c18a8b12427098368ba8aa3dbed15742d342
+--- /dev/null
++++ b/crates/larp-gpu/src/capture_dir.rs
+@@ -0,0 +1,77 @@
++//! Reserve a private output directory before starting either producer.
++//! Atomic creation also covers concurrent launches and a clock moving backwards.
++use std::io::{self, ErrorKind};
++use std::path::{Path, PathBuf};
++use std::time::{SystemTime, UNIX_EPOCH};
++
++pub(crate) fn allocate(template: &Path) -> io::Result<PathBuf> {
++    let millis = SystemTime::now()
++        .duration_since(UNIX_EPOCH)
++        .unwrap_or_default()
++        .as_millis();
++    reserve(template, millis, std::process::id())
++}
++
++fn reserve(template: &Path, millis: u128, pid: u32) -> io::Result<PathBuf> {
++    let name = template
++        .file_name()
++        .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "expected a CSV filename"))?;
++    if !template
++        .extension()
++        .is_some_and(|ext| ext.eq_ignore_ascii_case(std::ffi::OsStr::new("csv")))
++    {
++        return Err(io::Error::new(
++            ErrorKind::InvalidInput,
++            "capture template must end in .csv",
++        ));
++    }
++    let parent = std::path::absolute(template)?
++        .parent()
++        .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "missing capture parent"))?
++        .to_path_buf();
++    std::fs::create_dir_all(&parent)?;
++    for attempt in 0..1024 {
++        let dir = parent.join(format!("run-{millis}-{pid}-{attempt:03}"));
++        match std::fs::create_dir(&dir) {
++            Ok(()) => return Ok(dir.join(name)),
++            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
++            Err(e) => return Err(e),
++        }
++    }
++    Err(io::Error::new(
++        ErrorKind::AlreadyExists,
++        "capture directory collision limit reached",
++    ))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn fresh_nested_paths_and_same_clock_collision() {
++        let root = std::env::temp_dir().join(format!(
++            "recorder-test-{}-{}",
++            std::process::id(),
++            SystemTime::now()
++                .duration_since(UNIX_EPOCH)
++                .unwrap()
++                .as_nanos()
++        ));
++        let template = root.join("nested/handoff.csv");
++        let first = reserve(&template, 123, 456).unwrap();
++        std::fs::write(&first, b"original").unwrap();
++        let second = reserve(&template, 123, 456).unwrap();
++        assert_ne!(first.parent(), second.parent());
++        assert!(second.parent().unwrap().is_dir());
++        assert!(!second.exists());
++        assert_eq!(std::fs::read(&first).unwrap(), b"original");
++        assert!(reserve(&root.join("cpu-clock.txt"), 123, 456).is_err());
++        std::fs::remove_file(&first).unwrap();
++        for file in [first, second] {
++            std::fs::remove_dir(file.parent().unwrap()).unwrap();
++        }
++        std::fs::remove_dir(root.join("nested")).unwrap();
++        std::fs::remove_dir(root).unwrap();
++    }
++}
+diff --git a/crates/larp-gpu/src/cpusample.rs b/crates/larp-gpu/src/cpusample.rs
+index 3ce763af472121b5bd5d31e012e61c5b17ad7c83..6328116a69919956be555b53640a4b72b735aded 100644
+--- a/crates/larp-gpu/src/cpusample.rs
++++ b/crates/larp-gpu/src/cpusample.rs
+@@ -172,7 +172,9 @@ pub(crate) fn start() {
+         return;
+     }
+     let recorder = crate::handoff::requested("sample");
+-    if std::env::var_os("LARP_HANDOFF_CAPTURE").is_some_and(|p| !p.is_empty()) && !recorder {
++    if std::env::var_os("LARP_HANDOFF_CAPTURE").is_some_and(|p| !p.is_empty())
++        && (!recorder || crate::handoff::profile().is_none())
++    {
+         return;
+     }
+     let Some(asked) = asked(&|name| std::env::var(name).ok().or_else(|| {
+@@ -221,10 +223,14 @@ fn run(asked: Asked) {
+     let (mut tally, modules) = collect(asked.hz, length, &crate::frame::current);
+     tally.from = from;
+     let file = out();
+-    let written = file
+-        .parent()
+-        .map_or(Ok(()), std::fs::create_dir_all)
+-        .and_then(|()| std::fs::write(&file, tally.text(&modules.all)));
++    let written = if crate::handoff::profile().is_some() {
++        use std::io::Write;
++        std::fs::File::create_new(&file).and_then(|mut f| f.write_all(tally.text(&modules.all).as_bytes()))
++    } else {
++        file.parent()
++            .map_or(Ok(()), std::fs::create_dir_all)
++            .and_then(|()| std::fs::write(&file, tally.text(&modules.all)))
++    };
+     tracing::warn!(
+         "LARP_CPU_SAMPLE: CPU ms a frame by thread group and module ({} frames in {:.1} s; {} samples in {} looks; the \
+          sampler itself {:.0} ms a second): {}",
+@@ -250,6 +256,7 @@ fn run(asked: Asked) {
+ 
+ /// Where the file goes (the module's doc).
+ fn out() -> PathBuf {
++    if let Some(file) = crate::handoff::profile() { return file; }
+     let var = |name: &str| {
+         std::env::var_os(name)
+             .filter(|v| !v.is_empty())
+diff --git a/crates/larp-gpu/src/frame.rs b/crates/larp-gpu/src/frame.rs
+index 7e931316ca933e8020e6931e669da859c03cbb23..4c920b1ed3931dcd2c6f16b68ca9e5f8db5d226b 100644
+--- a/crates/larp-gpu/src/frame.rs
++++ b/crates/larp-gpu/src/frame.rs
+@@ -308,8 +308,8 @@ pub(crate) extern "system" fn wait(
+         larp_tracy::frame_mark_named!("title frame (origin event)");
+         crate::host::tick();
+         crate::stall::start();
+-        crate::cpusample::start();
+         crate::handoff::prepare();
++        crate::cpusample::start();
+         crate::mips::read_reserve::start();
+         crate::reflex::submit_begin();
+         if !token.is_null() {
+diff --git a/crates/larp-gpu/src/handoff.rs b/crates/larp-gpu/src/handoff.rs
+index 32ec5a1fd6ecb252300b79da990fce9125d56ef6..a7be99c415641f554dac21932fe0f850ce19cae5 100644
+--- a/crates/larp-gpu/src/handoff.rs
++++ b/crates/larp-gpu/src/handoff.rs
+@@ -205,6 +205,14 @@ impl Bank {
+         out.flush()
+     }
+ }
++#[path = "capture_dir.rs"]
++mod capture_dir;
++static OUTPUT: OnceLock<std::path::PathBuf> = OnceLock::new();
++
++pub(crate) fn profile() -> Option<std::path::PathBuf> {
++    OUTPUT.get().map(|dir| dir.join("cpu-clock.txt"))
++}
++
+ static BANK: OnceLock<Bank> = OnceLock::new();
+ static START: OnceLock<Instant> = OnceLock::new();
+ static DELAY: OnceLock<Duration> = OnceLock::new();
+@@ -218,6 +226,16 @@ pub(crate) fn prepare() {
+         if path.is_empty() || mask() == 0 {
+             return;
+         }
++        let path = match capture_dir::allocate(std::path::Path::new(&path)) {
++            Ok(path) => path,
++            Err(error) => {
++                tracing::error!(%error, "cannot reserve recorder capture folder");
++                return;
++            }
++        };
++        let Some(dir) = path.parent() else { return };
++        OUTPUT.get_or_init(|| dir.to_path_buf());
++        tracing::info!("Recorder capture folder: {}", dir.display());
+         DELAY.get_or_init(|| {
+             let ms = std::env::var("LARP_HANDOFF_DELAY_MS")
+                 .ok()

@@ -1,0 +1,745 @@
+diff --git a/crates/larp-gpu/src/pipeline/chunks.rs b/crates/larp-gpu/src/pipeline/chunks.rs
+index 73bed2cd5ebbdbfe5b2d354baaafa9dda8b038cf..822e0363ae245728ba7043509dc09dde34855d6f 100644
+--- a/crates/larp-gpu/src/pipeline/chunks.rs
++++ b/crates/larp-gpu/src/pipeline/chunks.rs
+@@ -1,5 +1,17 @@
+-//! Shared access to optional packed tables.
++//! Position-based pipeline selection and optional packed tables.
+ 
++use std::collections::HashSet;
++use std::sync::OnceLock;
++use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
++use std::time::Duration;
++
++/// A cell of the world: x, y (25 m), z (8 m).
++type Cell = (i32, i32, i32);
++
++const CELL_XY: f32 = 25.0;
++const CELL_Z: f32 = 8.0;
++
++/// The Atlas, a second source beside the library (`LARP_CHUNKS_ATLAS`).
+ mod atlas;
+ 
+ pub(super) fn set_title(matches: bool) {
+@@ -15,3 +27,138 @@ pub(super) fn atlas_title_fits() -> bool {
+ pub(super) fn atlas_unpack(blob: &[u8]) -> Option<(String, String)> {
+     atlas::unpack(blob)
+ }
++
++/// Whether the chunks are on: `LARP_CHUNKS` (not `0`), and started for an exe whose
++/// player position is known ([`install`]).
++pub(crate) fn on() -> bool {
++    wanted() && INSTALLED.load(Relaxed)
++}
++
++fn wanted() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| std::env::var("LARP_CHUNKS").map_or(true, |v| v.trim() != "0"))
++}
++
++/// [`install`] found a player position for this exe.
++static INSTALLED: AtomicBool = AtomicBool::new(false);
++
++/// Released only when every cell it was seen in is this far, m.
++const RELEASE_FOOT_M: f32 = 300.0;
++const RELEASE_CAR_M: f32 = 400.0;
++
++fn horizontal(c: Cell, p: [f32; 3]) -> f32 {
++    let mx = c.0 as f32 * CELL_XY + CELL_XY / 2.0;
++    let my = c.1 as f32 * CELL_XY + CELL_XY / 2.0;
++    ((mx - p[0]).powi(2) + (my - p[1]).powi(2)).sqrt()
++}
++
++/// What is kept around the player: [`RELEASE_FOOT_M`] / [`RELEASE_CAR_M`].
++fn keep_radius(car: bool) -> f32 {
++    if car { RELEASE_CAR_M } else { RELEASE_FOOT_M }
++}
++
++/// Whether a pipeline seen in `cells` stays held with the player at `p`:
++/// one of its cells is nearer than [`keep_radius`].
++fn in_range(cells: &[Cell], p: [f32; 3], car: bool) -> bool {
++    within(cells, p, keep_radius(car))
++}
++
++/// Whether one of `cells` is nearer `p` than `r` m.
++fn within(cells: &[Cell], p: [f32; 3], r: f32) -> bool {
++    cells.iter().any(|c| horizontal(*c, p) < r)
++}
++
++/// Whether an idle pipeline is still wanted with the player at `p`, by the
++/// Atlas (`in_atlas`: in it, and in range, [`atlas::Atlas::wants`]) or the
++/// library (its `cells`); `None` if neither knows it (kept: nothing would make
++/// it ahead again).
++fn wanted_here(in_atlas: Option<bool>, cells: Option<&[Cell]>, p: [f32; 3], car: bool) -> Option<bool> {
++    if in_atlas.is_none() && cells.is_none() {
++        return None;
++    }
++    Some(in_atlas == Some(true) || cells.is_some_and(|c| in_range(c, p, car)))
++}
++
++/// Whether a pipeline handed over at `at` and never asked for is dropped
++/// with the player at `p`: out of [`keep_radius`] of where it was handed
++/// over, and `wanted` by nothing in range (the general set, a library or
++/// Atlas cell). Before the budget fix such keys stayed in `AHEAD` for good,
++/// and in one run filled `LARP_CHUNKS_MAX` at 150 s: nothing was made ahead
++/// for the rest of the drive.
++fn drops_ahead(at: [f32; 3], p: [f32; 3], car: bool, wanted: bool) -> bool {
++    !wanted && ((at[0] - p[0]).powi(2) + (at[1] - p[1]).powi(2)).sqrt() >= keep_radius(car)
++}
++
++/// The world position in the ped's packed words: x and y within a 32 m
++/// sector ([-32, 0]), z as it is, then the sector's x and y as two signed
++/// 16-bit numbers (low half x); world = sector * 32 + local. `None` while
++/// the world loads (the sector word 0) or for values no place has.
++fn unpack(packed: [u32; 4]) -> Option<[f32; 3]> {
++    if packed[3] == 0 {
++        return None;
++    }
++    let local = f32::from_bits;
++    let sector_x = f32::from(packed[3] as u16 as i16);
++    let sector_y = f32::from((packed[3] >> 16) as u16 as i16);
++    let p = [
++        sector_x * 32.0 + local(packed[0]),
++        sector_y * 32.0 + local(packed[1]),
++        local(packed[2]),
++    ];
++    let sane = p.iter().all(|v| v.is_finite() && v.abs() < 50_000.0) && p.iter().any(|v| *v != 0.0);
++    sane.then_some(p)
++}
++
++fn cell_of(p: [f32; 3]) -> Cell {
++    (
++        (p[0] / CELL_XY).floor() as i32,
++        (p[1] / CELL_XY).floor() as i32,
++        (p[2] / CELL_Z).floor() as i32,
++    )
++}
++
++/// Whether the rings are scanned again: a new cell (or on foot / in a
++/// vehicle changed), or [`RESCAN`] in the same one.
++fn rescan_due(last: Option<(Cell, bool)>, now: (Cell, bool), since_last: Duration) -> bool {
++    last != Some(now) || since_last >= RESCAN
++}
++const RESCAN: Duration = Duration::from_secs(5);
++
++/// The cells of the rings around `p`, by distance from the player to the
++/// cell's middle (and 8 m a floor), with whether each is in the near ring:
++/// on foot 50 m near (floors two up and down) and 100 m far (one), in a
++/// vehicle 100 m and 150 m.
++fn ring_cells(p: [f32; 3], car: bool) -> Vec<(f32, bool, Cell)> {
++    let (near, far) = if car {
++        (100.0f32, 150.0f32)
++    } else {
++        (50.0, 100.0)
++    };
++    let c = cell_of(p);
++    let reach = (far / CELL_XY).ceil() as i32 + 1;
++    let mut out = Vec::new();
++    for dx in -reach..=reach {
++        for dy in -reach..=reach {
++            let mx = (c.0 + dx) as f32 * CELL_XY + CELL_XY / 2.0;
++            let my = (c.1 + dy) as f32 * CELL_XY + CELL_XY / 2.0;
++            let d = ((mx - p[0]).powi(2) + (my - p[1]).powi(2)).sqrt();
++            if d > far + CELL_XY * 0.71 {
++                continue;
++            }
++            let is_near = d <= near + CELL_XY * 0.71;
++            let dz: i32 = if is_near { 2 } else { 1 };
++            for z in -dz..=dz {
++                out.push((
++                    d + z.unsigned_abs() as f32 * CELL_Z,
++                    is_near,
++                    (c.0 + dx, c.1 + dy, c.2 + z),
++                ));
++            }
++        }
++    }
++    out.sort_by(|a, b| a.0.total_cmp(&b.0));
++    out
++}
++
++#[cfg(test)]
++mod tests;
+diff --git a/crates/larp-gpu/src/pipeline/chunks/atlas.rs b/crates/larp-gpu/src/pipeline/chunks/atlas.rs
+index bca55410b574a5ab14cddb7424d7adef7dbfe6d5..b2a9ed33dcae441ec7ab0542708c7d2d13afcc97 100644
+--- a/crates/larp-gpu/src/pipeline/chunks/atlas.rs
++++ b/crates/larp-gpu/src/pipeline/chunks/atlas.rs
+@@ -1,11 +1,52 @@
+-//! Shared decoder for pipeline and texture tables. The launcher checks
+-//! the original executable before the cache can open any embedded table.
++//! `LARP_CHUNKS_ATLAS` (with the chunks; on by default since 1.3, `=0` off,
++//! `=only` library-less): a second source of what to
++//! make ahead beside the learned library, the Atlas. Two tables beside the
++//! pipeline blobs, built offline from the player's own copy of the game with
++//! the Atlas package's tools (none of them is in this repository):
++//!
++//! - `atlas-effects.txt`: `e <effect id> <p|s> <key>`, every pipeline key of an
++//!   effect's plain (`p`) or skinned (`s`) passes;
++//! - `atlas-cells.txt`: `c <cx> <cy> <all ids|-> <plain ids|->`, per 25 m cell
++//!   (x, y only: every floor of a building is one cell), the effects of the
++//!   objects placed there: `all` both variants (fragments, drawables with
++//!   bones), `plain` the plain variant alone (plain drawables).
++//!
++//! The cells around the player are expanded to keys at run time and go to
++//! the workers in the library's rings, so a place never visited is made ahead
++//! too. `=only`: the learned library is not read, learned nor written (the
++//! general set stays); `=1`: both. The tables come from the pipeline cache
++//! folder if both are there (new tables tried without a rebuild), else from
++//! the program (built in from `LARP_ATLAS_DIR`, `build.rs`; for game build
++//! 1.0.2.1 only); neither leaves the Atlas off, logged. From the Atlas package
++//! (the pipeline chunks package's next version, given by the owner).
+ 
++use std::collections::{HashMap, HashSet};
++use std::path::Path;
+ use std::sync::OnceLock;
+ 
++use super::{CELL_XY, cell_of, horizontal};
++
+ #[allow(dead_code)] // (`pack` is build.rs's and the tests')
+ mod pack;
+ 
++const CELLS_FILE: &str = "atlas-cells.txt";
++const EFFECTS_FILE: &str = "atlas-effects.txt";
++
++/// The tables built into the program ([`pack`]ed; empty if built without).
++static EMBEDDED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/atlas.bin"));
++/// The built-in tables' date.
++const EMBEDDED_BUILT: &str = env!("LARP_ATLAS_BUILT");
++
++/// `LARP_CHUNKS_ATLAS`: 0 off, 1 beside the library (the default), 2 alone (`only`).
++fn mode() -> u8 {
++    static MODE: OnceLock<u8> = OnceLock::new();
++    *MODE.get_or_init(|| match std::env::var("LARP_CHUNKS_ATLAS").as_deref().map(str::trim) {
++        Ok("0") => 0,
++        Ok("only") => 2,
++        _ => 1,
++    })
++}
++
+ /// Whether the running exe is the one the built-in tables fit (set by the chunks' install).
+ static TITLE_FITS: OnceLock<bool> = OnceLock::new();
+ 
+@@ -22,3 +63,263 @@ pub(super) fn unpack(blob: &[u8]) -> Option<(String, String)> {
+ pub(super) fn title_fits() -> bool {
+     TITLE_FITS.get() == Some(&true)
+ }
++
++/// Where the tables came from.
++#[derive(Debug, PartialEq)]
++enum Source<'a> {
++    Folder(&'a Path),
++    Embedded,
++}
++
++/// The two tables' text: from `dir` if both are there, else `embedded()`.
++fn tables<'a>(
++    dir: Option<&'a Path>,
++    embedded: impl FnOnce() -> Option<(String, String)>,
++) -> Option<(Source<'a>, String, String)> {
++    if let Some(dir) = dir {
++        let read = |file: &str| std::fs::read_to_string(dir.join(file));
++        if let (Ok(e), Ok(c)) = (read(EFFECTS_FILE), read(CELLS_FILE)) {
++            return Some((Source::Folder(dir), e, c));
++        }
++    }
++    embedded().map(|(e, c)| (Source::Embedded, e, c))
++}
++
++/// The built-in tables, if the program has them and the running exe is theirs.
++fn embedded() -> Option<(String, String)> {
++    if EMBEDDED.is_empty() {
++        tracing::info!("pipeline chunks: this build has no atlas tables built in");
++        return None;
++    }
++    if TITLE_FITS.get() != Some(&true) {
++        tracing::warn!("pipeline chunks: the built-in atlas tables are for game build 1.0.2.1 only, not this exe");
++        return None;
++    }
++    let t = pack::unpack(EMBEDDED);
++    if t.is_none() {
++        tracing::warn!("pipeline chunks: the built-in atlas tables do not unpack");
++    }
++    t
++}
++
++/// The Atlas is asked for, with the chunks on.
++pub(super) fn on() -> bool {
++    mode() != 0 && super::on()
++}
++
++/// `LARP_CHUNKS_ATLAS=only`: library-less.
++pub(super) fn only() -> bool {
++    mode() == 2 && super::on()
++}
++
++/// The Atlas tables, read once.
++#[derive(Default)]
++pub(super) struct Atlas {
++    /// Per (x, y) cell: effects of fragments and boned drawables (both
++    /// variants), effects only on plain drawables (the plain variant).
++    cells: HashMap<(i32, i32), (Vec<u16>, Vec<u16>)>,
++    /// Per effect: indices into `keys` of its plain and its skinned passes.
++    plain: Vec<Vec<u32>>,
++    skinned: Vec<Vec<u32>>,
++    pub(super) keys: Vec<String>,
++    pub(super) index: HashMap<String, u32>,
++}
++
++static ATLAS: OnceLock<Option<Atlas>> = OnceLock::new();
++
++/// The Atlas, if it is on and both tables read.
++pub(super) fn get() -> Option<&'static Atlas> {
++    if !on() {
++        return None;
++    }
++    ATLAS
++        .get_or_init(|| {
++            // (First asked on the chunks' own thread, so the unpacking keeps off the title's.)
++            let dir = super::super::blobs::dir().map(|d| d.as_path());
++            let Some((source, effects, cells)) = tables(dir, embedded) else {
++                tracing::warn!(
++                    folder = ?dir.map(Path::display),
++                    "pipeline chunks: no atlas tables (atlas-cells.txt, atlas-effects.txt) beside the pipeline \
++                     blobs nor built in, the atlas stays off (LARP_CHUNKS_ATLAS)"
++                );
++                return None;
++            };
++            let a = Atlas::parse(&effects, &cells);
++            let (effects, cells) = (a.plain.len(), a.cells.len());
++            match source {
++                Source::Folder(dir) => tracing::info!(
++                    effects,
++                    cells,
++                    keys = a.keys.len(),
++                    "pipeline chunks: atlas tables: from {}",
++                    dir.display()
++                ),
++                Source::Embedded => tracing::info!(
++                    keys = a.keys.len(),
++                    "pipeline chunks: atlas tables: embedded (built {EMBEDDED_BUILT}, {effects} effects, {cells} cells)"
++                ),
++            }
++            Some(a)
++        })
++        .as_ref()
++}
++
++impl Atlas {
++    /// The two tables' text; lines that do not read are passed over.
++    pub(super) fn parse(effects: &str, cells: &str) -> Atlas {
++        let mut a = Atlas::default();
++        for line in effects.lines() {
++            let mut it = line.split_ascii_whitespace();
++            let (Some("e"), Some(id), Some(var @ ("p" | "s")), Some(key)) = (it.next(), it.next(), it.next(), it.next())
++            else {
++                continue;
++            };
++            // (A cell names effects as u16: a larger id is no effect of it.)
++            let Ok(id) = id.parse::<u16>() else { continue };
++            let id = usize::from(id);
++            let k = match a.index.get(key) {
++                Some(&k) => k,
++                None => {
++                    let k = a.keys.len() as u32;
++                    a.keys.push(key.to_owned());
++                    a.index.insert(key.to_owned(), k);
++                    k
++                }
++            };
++            if a.plain.len() <= id {
++                a.plain.resize_with(id + 1, Vec::new);
++                a.skinned.resize_with(id + 1, Vec::new);
++            }
++            let list = if var == "s" { &mut a.skinned[id] } else { &mut a.plain[id] };
++            list.push(k);
++        }
++        let ids = |s: &str| -> Vec<u16> {
++            if s == "-" { Vec::new() } else { s.split(',').filter_map(|v| v.parse().ok()).collect() }
++        };
++        for line in cells.lines() {
++            let mut it = line.split_ascii_whitespace();
++            let (Some("c"), Some(x), Some(y), Some(all), Some(plain)) =
++                (it.next(), it.next(), it.next(), it.next(), it.next())
++            else {
++                continue;
++            };
++            let (Ok(x), Ok(y)) = (x.parse(), y.parse()) else { continue };
++            a.cells.insert((x, y), (ids(all), ids(plain)));
++        }
++        a
++    }
++
++    /// The key indices of cell `c`'s objects: their plain passes, or
++    /// (`skinned`) the skinned passes of those with both variants.
++    pub(super) fn cell_keys(&self, c: (i32, i32), skinned: bool, out: &mut Vec<u32>) {
++        let Some((all, plain)) = self.cells.get(&c) else { return };
++        let passes = if skinned { &self.skinned } else { &self.plain };
++        for &e in all.iter().chain(if skinned { &[][..] } else { plain }) {
++            out.extend(passes.get(usize::from(e)).into_iter().flatten());
++        }
++    }
++
++    /// The key indices of `cells` (nearest first) not in `seen` yet, each
++    /// once, in the order they are made ahead: the ones `first` picks (used
++    /// by an earlier run: of the Atlas's 22k keys some 1.7k ever were)
++    /// before the rest, plain passes before skinned ones, a nearer cell's
++    /// before a farther one's. Added to `seen`.
++    pub(super) fn order(
++        &self,
++        cells: &[(i32, i32)],
++        first: impl Fn(&str) -> bool,
++        seen: &mut HashSet<u32>,
++    ) -> Vec<u32> {
++        // first plain, first skinned, rest plain, rest skinned
++        let mut by: [Vec<u32>; 4] = Default::default();
++        let mut ids = Vec::new();
++        for skinned in [false, true] {
++            for &c in cells {
++                ids.clear();
++                self.cell_keys(c, skinned, &mut ids);
++                for &k in &ids {
++                    if seen.insert(k) {
++                        let tier = if first(&self.keys[k as usize]) { 0 } else { 2 };
++                        by[tier + usize::from(skinned)].push(k);
++                    }
++                }
++            }
++        }
++        by.concat()
++    }
++
++    /// The key indices of the cells within `r` m of `p`.
++    pub(super) fn within(&self, p: [f32; 3], r: f32) -> HashSet<u32> {
++        let c = cell_of(p);
++        let reach = (r / CELL_XY).ceil() as i32 + 1;
++        let (mut all, mut plain): (HashSet<u16>, HashSet<u16>) = Default::default();
++        for dx in -reach..=reach {
++            for dy in -reach..=reach {
++                if horizontal((c.0 + dx, c.1 + dy, 0), p) > r + CELL_XY * 0.71 {
++                    continue;
++                }
++                if let Some((a, pl)) = self.cells.get(&(c.0 + dx, c.1 + dy)) {
++                    all.extend(a);
++                    plain.extend(pl);
++                }
++            }
++        }
++        let mut out = HashSet::new();
++        for &e in &all {
++            out.extend(self.plain.get(usize::from(e)).into_iter().flatten());
++            out.extend(self.skinned.get(usize::from(e)).into_iter().flatten());
++        }
++        for &e in plain.difference(&all) {
++            out.extend(self.plain.get(usize::from(e)).into_iter().flatten());
++        }
++        out
++    }
++
++    /// Whether `key` is in the Atlas, and if so whether one of `near` (from
++    /// [`Atlas::within`]) is it.
++    pub(super) fn wants(&self, key: &str, near: &HashSet<u32>) -> Option<bool> {
++        self.index.get(key).map(|k| near.contains(k))
++    }
++}
++
++#[cfg(test)]
++mod embed_tests {
++    use super::*;
++
++    const EFFECTS: &str = "e 0 p k0p\ne 0 s k0s\ne 1 p k1p\n";
++    const CELLS: &str = "c 0 0 0 -\nc 1 0 - 1\n";
++
++    fn packed() -> Option<(String, String)> {
++        pack::unpack(&pack::pack(EFFECTS.as_bytes(), CELLS.as_bytes()))
++    }
++
++    #[test]
++    fn packed_tables_unpack_and_parse() {
++        let (e, c) = packed().expect("unpacks");
++        assert_eq!((e.as_str(), c.as_str()), (EFFECTS, CELLS));
++        let a = Atlas::parse(&e, &c);
++        assert_eq!((a.plain.len(), a.cells.len(), a.keys.len()), (2, 2, 3));
++        // A cut or bad blob is no tables.
++        let blob = pack::pack(EFFECTS.as_bytes(), CELLS.as_bytes());
++        assert!(pack::unpack(&blob[..blob.len() - 4]).is_none());
++        assert!(pack::unpack(&[0; 8]).is_none());
++    }
++
++    #[test]
++    fn the_cache_folder_wins_then_the_built_in_tables() {
++        let dir = std::env::temp_dir().join(format!("larp-atlas-source-{}", std::process::id()));
++        std::fs::create_dir_all(&dir).unwrap();
++        // One table alone in the folder: the built-in ones.
++        std::fs::write(dir.join(EFFECTS_FILE), "e 5 p folder\n").unwrap();
++        let (s, e, _) = tables(Some(dir.as_path()), packed).unwrap();
++        assert_eq!((s, e.as_str()), (Source::Embedded, EFFECTS));
++        // Both: the folder's.
++        std::fs::write(dir.join(CELLS_FILE), "c 9 9 5 -\n").unwrap();
++        let (s, e, c) = tables(Some(dir.as_path()), packed).unwrap();
++        assert_eq!((s, e.as_str(), c.as_str()), (Source::Folder(dir.as_path()), "e 5 p folder\n", "c 9 9 5 -\n"));
++        std::fs::remove_dir_all(&dir).unwrap();
++        // No folder: built in; neither: none.
++        assert_eq!(tables(None, packed).unwrap().0, Source::Embedded);
++        assert!(tables(Some(dir.as_path()), || None).is_none());
++    }
++}
+diff --git a/crates/larp-gpu/src/pipeline/chunks/tests.rs b/crates/larp-gpu/src/pipeline/chunks/tests.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..9d5bb00415be3af027dd0011b25aa89743d3a7b6
+--- /dev/null
++++ b/crates/larp-gpu/src/pipeline/chunks/tests.rs
+@@ -0,0 +1,254 @@
++//! The chunks' arithmetic and rules, with the package's known places as
++//! fixtures (gtadb.org coordinates): Jason's house about (-2351.5, -5530.0),
++//! Mandy's house about (-2207.4, -5453.9), some 163 m apart.
++
++use super::*;
++
++const JASON: [f32; 3] = [-2351.5, -5530.0, 6.0];
++const MANDY: [f32; 3] = [-2207.4, -5453.9, 6.0];
++
++/// The ped's packed words for a world position: x and y within their 32 m
++/// sector ([-32, 0]), z, then the sectors (x low, y high, signed 16-bit).
++fn packed(p: [f32; 3]) -> [u32; 4] {
++    let sector = |v: f32| (v / 32.0).ceil();
++    let (sx, sy) = (sector(p[0]), sector(p[1]));
++    let word3 = u32::from(sx as i16 as u16) | (u32::from(sy as i16 as u16) << 16);
++    [
++        (p[0] - sx * 32.0).to_bits(),
++        (p[1] - sy * 32.0).to_bits(),
++        p[2].to_bits(),
++        word3,
++    ]
++}
++
++#[test]
++fn the_packed_position_is_sector_times_32_plus_local() {
++    let words = packed(JASON);
++    // Jason's house: sector (-73, -172), local (-15.5, -26.0).
++    assert_eq!(
++        words[3],
++        u32::from(-73i16 as u16) | (u32::from(-172i16 as u16) << 16)
++    );
++    assert_eq!(f32::from_bits(words[0]), -15.5);
++    assert_eq!(f32::from_bits(words[1]), -26.0);
++    assert_eq!(unpack(words), Some(JASON));
++    let m = unpack(packed(MANDY)).expect("Mandy's house");
++    assert!((m[0] - MANDY[0]).abs() < 0.01 && (m[1] - MANDY[1]).abs() < 0.01);
++    // Positive sectors too (low half x, high half y).
++    assert_eq!(
++        unpack([
++            (-2.0f32).to_bits(),
++            (-30.0f32).to_bits(),
++            1.0f32.to_bits(),
++            3 | (5 << 16)
++        ]),
++        Some([94.0, 130.0, 1.0])
++    );
++}
++
++#[test]
++fn a_sector_word_of_0_or_junk_is_no_position() {
++    let mut words = packed(JASON);
++    words[3] = 0;
++    assert_eq!(unpack(words), None, "the world loads: no position");
++    let mut words = packed(JASON);
++    words[0] = f32::NAN.to_bits();
++    assert_eq!(unpack(words), None);
++    let mut words = packed(JASON);
++    words[2] = 1e9f32.to_bits();
++    assert_eq!(unpack(words), None);
++}
++
++#[test]
++fn cells_are_25_m_by_25_m_by_8_m() {
++    assert_eq!(cell_of(JASON), (-95, -222, 0));
++    assert_eq!(
++        cell_of([JASON[0], JASON[1], 9.0]),
++        (-95, -222, 1),
++        "upstairs"
++    );
++    assert_eq!(
++        cell_of([JASON[0], JASON[1], -0.5]),
++        (-95, -222, -1),
++        "below"
++    );
++    assert_eq!(cell_of([0.0, 24.9, 7.9]), (0, 0, 0));
++    assert_eq!(cell_of([-0.1, 25.0, 8.0]), (-1, 1, 1));
++    // To the middle of a cell, horizontally.
++    assert!(horizontal(cell_of(JASON), JASON) < 25.0 * 0.71);
++    let apart = horizontal(cell_of(MANDY), JASON);
++    assert!((150.0..175.0).contains(&apart), "{apart}");
++}
++
++#[test]
++fn released_only_when_every_cell_is_300_m_on_foot_or_400_m_in_a_vehicle_away() {
++    let jason = [cell_of(JASON)];
++    assert!(
++        in_range(&jason, MANDY, false),
++        "Mandy's is ~160 m from Jason's: kept"
++    );
++    let east = |m: f32| [JASON[0] + m, JASON[1], JASON[2]];
++    assert!(in_range(&jason, east(280.0), false));
++    assert!(!in_range(&jason, east(320.0), false));
++    assert!(in_range(&jason, east(320.0), true), "in a vehicle: 400 m");
++    assert!(!in_range(&jason, east(420.0), true));
++    // Any cell near keeps it.
++    assert!(in_range(
++        &[cell_of(east(1000.0)), cell_of(JASON)],
++        east(20.0),
++        false
++    ));
++    assert!(!in_range(&[], JASON, false));
++}
++
++#[test]
++fn rings_near_and_far_on_foot_and_in_a_vehicle() {
++    let has = |cells: &[(f32, bool, Cell)], c: Cell| cells.iter().find(|x| x.2 == c).map(|x| x.1);
++    let here = cell_of(JASON);
++    let foot = ring_cells(JASON, false);
++    assert_eq!(has(&foot, here), Some(true));
++    assert_eq!(
++        has(&foot, (here.0, here.1, 2)),
++        Some(true),
++        "two floors up, near"
++    );
++    assert_eq!(has(&foot, (here.0, here.1, 3)), None);
++    let east = |n: i32, z: i32| (here.0 + n, here.1, z);
++    assert_eq!(has(&foot, east(2, 0)), Some(true), "~40 m: near ring");
++    assert_eq!(has(&foot, east(4, 0)), Some(false), "~90 m: far ring");
++    assert_eq!(has(&foot, east(4, 1)), Some(false));
++    assert_eq!(has(&foot, east(4, 2)), None, "far ring: one floor");
++    assert_eq!(has(&foot, east(6, 0)), None, "150 m: out on foot");
++    let car = ring_cells(JASON, true);
++    assert_eq!(
++        has(&car, east(4, 0)),
++        Some(true),
++        "~90 m: near in a vehicle"
++    );
++    assert_eq!(
++        has(&car, east(6, 0)),
++        Some(false),
++        "150 m: far in a vehicle"
++    );
++    assert_eq!(has(&car, east(8, 0)), None);
++    assert!(foot.windows(2).all(|w| w[0].0 <= w[1].0), "nearest first");
++    assert_eq!(foot[0].2, here);
++}
++
++#[test]
++fn rings_are_scanned_on_a_new_cell_or_every_5_s() {
++    let a = ((1, 2, 0), false);
++    assert!(rescan_due(None, a, Duration::ZERO));
++    assert!(!rescan_due(Some(a), a, Duration::from_secs(4)));
++    assert!(rescan_due(Some(a), a, Duration::from_secs(5)));
++    assert!(rescan_due(Some(a), ((1, 3, 0), false), Duration::ZERO));
++    assert!(
++        rescan_due(Some(a), ((1, 2, 0), true), Duration::ZERO),
++        "got into a vehicle"
++    );
++}
++
++/// Synthetic Atlas tables: effect 0 has a plain and a skinned pass, effect 1
++/// a plain pass only (sharing `k0p`), effect 3 a plain pass; cell (0, 0)
++/// places effect 0 with both variants and effect 1 plain, cell (1, 0) effect 0
++/// plain only, cell (20, 0) (500 m east) effect 3.
++fn small_atlas() -> atlas::Atlas {
++    let effects = "e 0 p k0p\ne 0 s k0s\ne 1 p k0p\ne 1 p k1p\ne 3 p k3p\n\
++                   junk line\ne 70000 p too_big\ne 2 x bad_variant\ne 2 p\n";
++    let cells = "c 0 0 0 1\nc 1 0 - 0\nc 20 0 3 -\nc x 0 0 -\nc 5 5 0\nc 6 6 9,zz,0 -\n";
++    atlas::Atlas::parse(effects, cells)
++}
++
++fn names(a: &atlas::Atlas, ids: impl IntoIterator<Item = u32>) -> Vec<&str> {
++    let mut v: Vec<&str> = ids.into_iter().map(|k| a.keys[k as usize].as_str()).collect();
++    v.sort_unstable();
++    v.dedup();
++    v
++}
++
++#[test]
++fn the_atlas_tables_parse_and_pass_junk_over() {
++    let a = small_atlas();
++    // One index per distinct key; junk, a too large id and a bad variant are not read.
++    assert_eq!(a.keys.len(), 4);
++    assert_eq!(names(&a, 0..4), ["k0p", "k0s", "k1p", "k3p"]);
++    assert!(!a.index.contains_key("too_big") && !a.index.contains_key("bad_variant"));
++    // A cell line short of a field, or with a bad coordinate, is no cell.
++    let mut out = Vec::new();
++    a.cell_keys((5, 5), false, &mut out);
++    a.cell_keys((5, 5), true, &mut out);
++    assert!(out.is_empty());
++    // Ids that name no effect, or do not read, are passed over.
++    a.cell_keys((6, 6), false, &mut out);
++    a.cell_keys((6, 6), true, &mut out);
++    assert_eq!(names(&a, out), ["k0p", "k0s"]);
++}
++
++#[test]
++fn an_atlas_cell_gives_both_variants_of_all_and_the_plain_of_plain() {
++    let a = small_atlas();
++    let mut out = Vec::new();
++    a.cell_keys((0, 0), false, &mut out);
++    assert_eq!(names(&a, out.iter().copied()), ["k0p", "k1p"]);
++    out.clear();
++    a.cell_keys((0, 0), true, &mut out);
++    assert_eq!(names(&a, out.iter().copied()), ["k0s"], "the skinned pass of the both-variants effect");
++    out.clear();
++    a.cell_keys((1, 0), false, &mut out);
++    a.cell_keys((1, 0), true, &mut out);
++    assert_eq!(names(&a, out.iter().copied()), ["k0p"], "plain only: no skinned pass");
++    out.clear();
++    a.cell_keys((2, 0), false, &mut out);
++    assert!(out.is_empty(), "a cell not in the table");
++}
++
++#[test]
++fn the_atlas_wants_what_its_cells_in_range_place() {
++    let a = small_atlas();
++    let p = [12.5, 12.5, 40.0]; // cell (0, 0)'s middle; the height does not count
++    let near = a.within(p, keep_radius(false));
++    assert_eq!(names(&a, near.iter().copied()), ["k0p", "k0s", "k1p"]);
++    assert_eq!(a.wants("k0s", &near), Some(true));
++    assert_eq!(a.wants("k3p", &near), Some(false), "500 m away");
++    assert_eq!(a.wants("not_in_atlas", &near), None);
++    // Only the plain-only cell near: effect 0's skinned pass is not wanted.
++    let near = a.within([37.5, 12.5, 0.0], 1.0);
++    assert_eq!(names(&a, near.iter().copied()), ["k0p"]);
++    // 350 m short of the far cell: out of range on foot, in range in a vehicle.
++    let at = [162.5, 12.5, 0.0];
++    assert_eq!(a.wants("k3p", &a.within(at, keep_radius(false))), Some(false));
++    assert_eq!(a.wants("k3p", &a.within(at, keep_radius(true))), Some(true));
++}
++
++#[test]
++fn released_and_dropped_ahead_by_the_atlas_and_the_library() {
++    let east = |m: f32| [JASON[0] + m, JASON[1], JASON[2]];
++    let lib = [cell_of(JASON)];
++    assert_eq!(wanted_here(None, None, JASON, false), None, "known to neither: kept");
++    assert_eq!(wanted_here(Some(true), None, east(1000.0), false), Some(true));
++    assert_eq!(wanted_here(Some(false), Some(&lib), east(20.0), false), Some(true), "the library's cell");
++    assert_eq!(wanted_here(Some(false), Some(&lib), east(320.0), false), Some(false));
++    assert_eq!(wanted_here(None, Some(&lib), east(320.0), true), Some(true), "400 m in a vehicle");
++    // Handed over at Jason's: dropped only once out of the keep range and wanted by nothing.
++    assert!(!drops_ahead(JASON, east(280.0), false, false));
++    assert!(drops_ahead(JASON, east(320.0), false, false));
++    assert!(!drops_ahead(JASON, east(320.0), false, true));
++    assert!(!drops_ahead(JASON, east(320.0), true, false), "in a vehicle: 400 m");
++    assert!(drops_ahead(JASON, east(420.0), true, false));
++}
++
++#[test]
++fn the_atlas_orders_used_before_the_rest_plain_before_skinned_each_key_once() {
++    let a = small_atlas();
++    let name = |ids: Vec<u32>| ids.into_iter().map(|k| a.keys[k as usize].as_str()).collect::<Vec<_>>();
++    let mut seen = HashSet::new();
++    // Nearest cell first; nothing used before: plain passes, then skinned.
++    let ids = a.order(&[(1, 0), (0, 0), (20, 0)], |_| false, &mut seen);
++    assert_eq!(name(ids), ["k0p", "k1p", "k3p", "k0s"]);
++    // Seen keys are not planned again (the far ring after the near).
++    assert!(a.order(&[(0, 0)], |_| false, &mut seen).is_empty());
++    // Used by an earlier run: first, skinned or not.
++    let mut seen = HashSet::new();
++    let ids = a.order(&[(0, 0), (20, 0)], |k| k == "k0s" || k == "k3p", &mut seen);
++    assert_eq!(name(ids), ["k3p", "k0s", "k0p", "k1p"]);
++}

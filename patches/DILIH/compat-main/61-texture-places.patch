@@ -1,0 +1,1720 @@
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 051e3917e4824638a9d819c2dd07861c77cc5f10..12819b6624efde7290b3e4455a59a80828b0be4e 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -18105,6 +18105,8 @@ impl Meter {
+         );
+         crate::overlay::perf::second(busy, copy_mb);
+         crate::hostmem::second();
++        crate::texlinks::second();
++        crate::texplaces::second();
+         uploadpool::second();
+         crate::mips::keptagain::second();
+         crate::sessionwatch::second(elapsed.as_secs_f64(), fps, gpu, draws);
+diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
+index 930b91af00854fe12ab1b18896528692f16aeabd..6b9cd35d50d20642362a808325393b2c8377d8ac 100644
+--- a/crates/larp-gpu/src/lib.rs
++++ b/crates/larp-gpu/src/lib.rs
+@@ -47,6 +47,7 @@ mod affinity;
+ pub use affinity::set_preload_cores;
+ mod allocators;
+ mod askwhy;
++mod texatlas;
+ mod texearly;
+ mod texheap;
+ mod barriers;
+@@ -172,6 +173,8 @@ pub mod texevents;
+ mod pickwatch;
+ #[cfg(feature = "diagnostics")]
+ mod texlevels;
++mod texlinks;
++mod texplaces;
+ pub mod tdr;
+ mod texture;
+ mod titleviews;
+diff --git a/crates/larp-gpu/src/mips.rs b/crates/larp-gpu/src/mips.rs
+index d4235fba69008f017bfbf0e6f1d232c7af68fed6..b7a505ba908a5cc1052eaa449883c643121e2308 100644
+--- a/crates/larp-gpu/src/mips.rs
++++ b/crates/larp-gpu/src/mips.rs
+@@ -735,6 +735,9 @@ fn levels_of(r: &Record) -> u32 {
+ /// change is open until [`issued`]. Never 0.
+ pub fn hand_out(range: &Range) -> u64 {
+     add(if range.kind == Kind::Whole { HANDED_WHOLE } else { HANDED_IN_PLACE }, 1);
++    // The Atlas mid-layer (`LARP_TEX_LINKS`, `LARP_MIDLAYER_BUDGET`; off: a flag's check each).
++    crate::texlinks::handed(range);
++    crate::texplaces::seen(range.content, range.first);
+     let key = crate::resource::placed_desc_key(&range.desc);
+     if range.content.is_none() && !range.cpu_read {
+         let texinfo = range.texinfo;
+@@ -808,15 +811,22 @@ fn free(m: &mut Mips, handle: u64) {
+ /// opened while an earlier one of the handle still waits for its reads: they
+ /// complete in the order they were opened.
+ pub fn set_levels(handle: u64, first: u32) {
+-    with_mips(|m| {
++    let grown = with_mips(|m| {
+         if let Err(kind) = mip_record(m, handle).map(|_| ()) {
+-            return premise(kind, || format!("set_levels({handle:#x}, {first})"));
++            premise(kind, || format!("set_levels({handle:#x}, {first})"));
++            return None;
+         }
+-        let Ok(r) = record_in(&mut m.slots, handle) else { return };
++        let Ok(r) = record_in(&mut m.slots, handle) else { return None };
+         let before = r.target;
+         add(if first < before { GROWN } else { SHRUNK }, 1);
++        let content = r.range.content;
+         open_change(&mut m.store, r, first, (first, before.max(first)));
++        (first < before).then_some(content)
+     });
++    // (`LARP_MIDLAYER_BUDGET=atlas`: a growth to a fine level, learned off the handles' lock)
++    if let Some(content) = grown {
++        crate::texplaces::grown(content, first);
++    }
+ }
+ 
+ /// Whether the front end makes the storage reads of the handle's open
+@@ -1734,10 +1744,24 @@ struct Store {
+     looked: Option<u64>,
+     /// The kept-side ceiling at that look (zero without a budget).
+     limit: u64,
++    /// `LARP_MIDLAYER_BUDGET=1` (`crate::texplaces`): the drop order, the
++    /// next to go last, each with its `since` then, its class and distance;
++    /// and the frame it was made at. Empty with the switch off.
++    order: Vec<(Name, u64, u8, f32)>,
++    order_frame: u64,
++    /// `LARP_MIDLAYER_BUDGET=atlas`: (tick, frame) once a frame, for the kept
++    /// textures' age in frames, the last [`TICK_SAMPLES`].
++    ticks: VecDeque<(u64, u64)>,
+     /// Optional second chances for recently evicted textures.
+     again: keptagain::Guard,
+ }
+ 
++/// Frames of (tick, frame) samples kept ([`Store::ticks`]).
++const TICK_SAMPLES: usize = 2048;
++
++/// Frames a mid-layer drop order is used before it is made again (about a second).
++const ORDER_FRAMES: u64 = 30;
++
+ impl Store {
+     /// The texture of `name` for a change of a handle of description `key`
+     /// (texinfo `texinfo`, for the premise), now one of its users, with its
+@@ -1746,6 +1770,7 @@ impl Store {
+         let Some(s) = self.by_name.get_mut(&name) else {
+             add(NOT_FOUND, 1);
+             self.again.miss(name, self.kept.len());
++            crate::texplaces::asked_again((name.path, name.index, name.first));
+             return None;
+         };
+         if s.key != *key {
+@@ -1828,6 +1853,13 @@ impl Store {
+             return;
+         }
+         self.looked = Some(frame);
++        let v2 = crate::texplaces::mode() == crate::texplaces::Mode::Atlas;
++        if v2 {
++            self.ticks.push_back((self.tick, frame));
++            if self.ticks.len() > TICK_SAMPLES {
++                self.ticks.pop_front();
++            }
++        }
+         self.again.note_holding();
+         let finished = crate::host::finished();
+         self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
+@@ -1858,27 +1890,113 @@ impl Store {
+         let Some([heaps, taken]) = heap_bytes else { return };
+         let mut free = heaps.saturating_sub(taken) + going;
+         while free < asked {
+-            let Some(bytes) = self.drop_oldest(frame) else { break };
++            let Some(bytes) = self.drop_next(frame) else { break };
+             free += bytes;
+         }
+     }
+ 
+     fn trim_to_limit(&mut self, frame: u64) {
++        if crate::texplaces::mode() == crate::texplaces::Mode::Atlas {
++            CAP_NOW.store(self.limit, Relaxed);
++            KEPT_BYTES_NOW.store(self.kept_bytes, Relaxed);
++        }
+         while self.limit == 0 || self.kept_bytes > self.limit {
+-            if self.drop_oldest(frame).is_none() {
++            if self.drop_next(frame).is_none() {
+                 break;
+             }
+         }
+     }
+ 
++    // A ranking is a snapshot. A second chance or a fresh release of the
++    // same name has a new tick and must not inherit the old eviction.
++    fn next_ranked(&mut self) -> Option<(u64, u8, f32)> {
++        while let Some((name, since, class, d)) = self.order.pop() {
++            if self.kept.get(&since) == Some(&name) {
++                return Some((since, class, d));
++            }
++        }
++        None
++    }
++
++    /// The next kept texture leaves the store, by `LARP_MIDLAYER_BUDGET`
++    /// (`crate::texplaces::Mode`): unset or `atlas`, budget v2
++    /// ([`Store::drop_v2`]); `0` or `age`, the least recently kept
++    /// ([`Store::drop_oldest`], as before RC4); `hybrid`, the oldest not near
++    /// among the oldest few ([`Store::drop_hybrid`]); `1`, the package's
++    /// order (far first, near last). Its bytes, none with nothing kept.
++    fn drop_next(&mut self, frame: u64) -> Option<u64> {
++        use crate::texplaces::Mode;
++        match crate::texplaces::mode() {
++            Mode::Off | Mode::Age => return self.drop_oldest(frame),
++            Mode::Hybrid => return self.drop_hybrid(frame),
++            Mode::Atlas => return self.drop_v2(frame),
++            Mode::Place => {}
++        }
++        for pass in 0..2 {
++            if pass == 1 || self.order.is_empty() || frame >= self.order_frame + ORDER_FRAMES {
++                let kept: Vec<(Name, u64)> = self.kept.iter().map(|(&since, &name)| (name, since)).collect();
++                let rank: Vec<((u32, u32), u64)> = kept.iter().map(|(n, since)| ((n.path, n.index), *since)).collect();
++                self.order = crate::texplaces::order(&rank)
++                    .into_iter()
++                    .map(|(i, class, d)| (kept[i].0, kept[i].1, class, d))
++                    .collect();
++                self.order_frame = frame;
++            }
++            if let Some((since, class, d)) = self.next_ranked() {
++                return self.drop_at_as(since, frame, class, d);
++            }
++            if self.kept.is_empty() {
++                return None;
++            }
++        }
++        self.drop_oldest(frame)
++    }
++
++    /// `LARP_MIDLAYER_BUDGET=atlas`: by the newest order the place thread
++    /// made (`crate::texplaces::tick`, off this lock), entries no longer kept
++    /// passed over; with none left, the least recently kept, and a new order
++    /// is asked for.
++    fn drop_v2(&mut self, frame: u64) -> Option<u64> {
++        if let Some(order) = crate::texplaces::take_order() {
++            self.order = order
++                .into_iter()
++                .map(|((path, index, first), since, class, d)| (Name { path, index, first }, since, class, d))
++                .collect();
++        }
++        if let Some((since, class, d)) = self.next_ranked() {
++            return self.drop_at_as(since, frame, class, d);
++        }
++        crate::texplaces::want_order();
++        self.drop_oldest(frame)
++    }
++
++    /// `LARP_MIDLAYER_BUDGET=hybrid`: of the oldest kept textures (at most
++    /// 64, `crate::texplaces::window`), the oldest whose places are not all
++    /// near the player or the point ahead leaves; all near, the oldest.
++    fn drop_hybrid(&mut self, frame: u64) -> Option<u64> {
++        let window = crate::texplaces::window(self.kept.len());
++        let oldest: Vec<((u32, u32), u64)> =
++            self.kept.iter().take(window).map(|(&since, n)| ((n.path, n.index), since)).collect();
++        let (i, class, d) = crate::texplaces::pick(&oldest)?;
++        self.drop_at_as(oldest[i].1, frame, class, d)
++    }
++
+     /// Bytes freed from the oldest entry. Zero when given a second chance,
+     /// none with nothing kept. Both trim loops must still reach their target.
+     fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
+-        let (_, name) = self.kept.pop_first()?;
++        let since = *self.kept.first_key_value()?.0;
++        self.drop_at_as(since, frame, crate::texplaces::AGE, f32::NAN)
++    }
++
++    // Remove the selected tick before the existing second-chance guard
++    // can reinsert the texture with a new tick.
++    fn drop_at_as(&mut self, since: u64, frame: u64, class: u8, d: f32) -> Option<u64> {
++        let name = self.kept.remove(&since)?;
+         if self.pass_over(name, frame) {
+             return Some(0);
+         }
+         let s = self.by_name.remove(&name)?;
++        crate::texplaces::dropped((name.path, name.index, name.first), class, s.bytes, d);
+         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+         self.going.push_back((crate::host::started(), frame, s.bytes));
+         add(DROPPED, 1);
+@@ -1890,6 +2008,20 @@ impl Store {
+     }
+ }
+ 
++#[cfg(test)]
++#[test]
++fn a_stale_eviction_order_cannot_select_a_reused_or_replaced_texture() {
++    let mut store = Store::default();
++    let a = Name { path: 7, index: 5, first: 1 };
++    let b = Name { first: 2, ..a };
++    store.kept.insert(2, b);
++    store.kept.insert(3, a);
++    store.order = vec![(b, 2, 1, 12.0), (a, 2, 2, 15.0), (a, 1, 3, 20.0)];
++    assert_eq!(store.next_ranked(), Some((2, 1, 12.0)));
++    assert_eq!(store.next_ranked(), None);
++    assert_eq!(store.kept.get(&3), Some(&a));
++}
++
+ /// An explicit launch limit takes precedence over the target-based ceiling,
+ /// with a budget for the card's memory (`target`) or without one (then
+ /// nothing is kept unless the limit asks for it).
+@@ -1957,6 +2089,32 @@ pub(crate) fn kept_bytes() -> u64 {
+     with_mips(|m| m.store.kept_bytes)
+ }
+ 
++static CAP_NOW: AtomicU64 = AtomicU64::new(u64::MAX);
++
++/// Kept bytes at the last trim (`LARP_MIDLAYER_BUDGET=atlas`, [`kept_near_cap`]).
++static KEPT_BYTES_NOW: AtomicU64 = AtomicU64::new(0);
++
++/// Whether the kept textures are at 75 % of their cap or more (or uncapped):
++/// `crate::texplaces::tick` orders only then.
++pub(crate) fn kept_near_cap() -> bool {
++    let cap = CAP_NOW.load(Relaxed);
++    if cap == u64::MAX {
++        return true;
++    }
++    KEPT_BYTES_NOW.load(Relaxed) >= cap.saturating_mul(3) / 4
++}
++
++/// A copy of the kept side for the mid-layer's order (`crate::texplaces::tick`,
++/// on the place thread): (path, index, first) and `since` of each kept
++/// texture, the (tick, frame) samples, and the frame now.
++pub(crate) fn kept_snapshot() -> (Vec<((u32, u32, u32), u64)>, Vec<(u64, u64)>, u64) {
++    with_mips(|m| {
++        let kept = m.store.kept.iter().map(|(&since, n)| ((n.path, n.index, n.first), since)).collect();
++        let ticks = m.store.ticks.iter().copied().collect();
++        (kept, ticks, crate::frame::current())
++    })
++}
++
+ /// The latest title frame checked by a submission, plus one. Zero means
+ /// no submission has checked the store yet.
+ static SUBMISSION_TRIMMED: AtomicU64 = AtomicU64::new(0);
+diff --git a/crates/larp-gpu/src/pipeline.rs b/crates/larp-gpu/src/pipeline.rs
+index c9d29a9dfcb43fba981369f5ad4e6b303b064fb7..6331c5d0692c3c790805a5c797d4805c184ed6a8 100644
+--- a/crates/larp-gpu/src/pipeline.rs
++++ b/crates/larp-gpu/src/pipeline.rs
+@@ -1060,6 +1060,28 @@ pub fn install_chunks(base: usize, at: Option<(usize, usize, usize, usize)>) {
+     chunks::install(base, at);
+ }
+ 
++/// The pipeline cache folder, if there is one.
++pub(crate) fn cache_dir() -> Option<&'static std::path::PathBuf> {
++    blobs::dir()
++}
++
++/// Whether the running exe is the one the built-in Atlas tables were made for
++/// (known once the chunks are installed; `crate::texatlas`).
++pub(crate) fn atlas_title_fits() -> bool {
++    chunks::atlas_title_fits()
++}
++
++/// The two texts of a blob `build.rs` packed as it packs the Atlas tables (`crate::texatlas`).
++pub(crate) fn atlas_unpack(blob: &[u8]) -> Option<(String, String)> {
++    chunks::atlas_unpack(blob)
++}
++
++/// The player's position and whether in a vehicle (`crate::place`, given by
++/// the chunks' thread while the Atlas mid-layer wants it).
++pub(crate) fn player_position() -> Option<([f32; 3], bool)> {
++    crate::place::player()
++}
++
+ /// Has the blobs' writer append to the lists of the title's creations
+ /// (`blobs::save_soon`); called by the host's sweep.
+ pub(crate) fn save_lists_soon() {
+diff --git a/crates/larp-gpu/src/pipeline/chunks.rs b/crates/larp-gpu/src/pipeline/chunks.rs
+index f5393e5410e722fbdddcf18b3e3234aeb931e40c..b87d397ac34afdbca3d932c2b2c17d9c5d07c55b 100644
+--- a/crates/larp-gpu/src/pipeline/chunks.rs
++++ b/crates/larp-gpu/src/pipeline/chunks.rs
+@@ -1271,7 +1271,8 @@ fn position(a: &Addresses) -> Option<([f32; 3], bool)> {
+ 
+ /// The executable has already been matched for the Atlas at cache setup.
+ pub(crate) fn install(base: usize, at: Option<(usize, usize, usize, usize)>) {
+-    if !wanted() && !active_on() {
++    let chunks_or_lists = wanted() || active_on();
++    if !chunks_or_lists && !crate::place::wanted() {
+         return;
+     }
+     let Some((ped, position_at, vehicle, camera)) = at else {
+@@ -1285,9 +1286,16 @@ pub(crate) fn install(base: usize, at: Option<(usize, usize, usize, usize)>) {
+         return;
+     };
+     let a = Addresses { ped, position_at, vehicle, camera };
++    if !chunks_or_lists {
++        places_only(a);
++        return;
++    }
+     let _ = T0.set(Instant::now());
+     begin_lists();
+     if !super::make::chunks_take_over() {
++        if crate::place::wanted() {
++            places_only(a);
++        }
+         return;
+     }
+     INSTALLED.store(true, Relaxed);
+@@ -1313,6 +1321,29 @@ pub(crate) fn install(base: usize, at: Option<(usize, usize, usize, usize)>) {
+     }
+ }
+ 
++/// The Atlas mid-layer alone (`LARP_TEX_LINKS` / `LARP_MIDLAYER_BUDGET` with
++/// the chunks and their lists off): a thread that only reads the player's
++/// position for `crate::place`, four times a second (none at the menu).
++fn places_only(a: Addresses) {
++    let spawned = std::thread::Builder::new().name("larp-place".into()).spawn(move || {
++        use windows_sys::Win32::System::Threading::*;
++        // SAFETY: a plain call on our own thread.
++        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
++        crate::place::want_camera();
++        loop {
++            std::thread::sleep(Duration::from_millis(250));
++            let got = if super::make::holding() { None } else { position(&a) };
++            // (`LARP_CAMERA_PLACES`: the camera's point for the textures' order.)
++            crate::place::watch(got.map(|(p, _)| p), || [0; 3]);
++            crate::place::publish(got);
++        }
++    });
++    match spawned {
++        Ok(_) => tracing::info!("atlas mid-layer: the player's position is read for it (the chunks are off)"),
++        Err(e) => tracing::warn!(error = %e, "atlas mid-layer: no thread for the player's position"),
++    }
++}
++
+ fn run(a: Addresses) {
+     use windows_sys::Win32::System::Threading::*;
+     // SAFETY: a plain call on our own thread.
+@@ -1323,6 +1354,8 @@ fn run(a: Addresses) {
+     let mut last_pos: Option<([f32; 3], Instant)> = None;
+     let mut last_rescan = Instant::now();
+     let t0 = Instant::now();
++    // The Atlas mid-layer wants the position too (`crate::place`).
++    let places = crate::place::wanted();
+     // (`LARP_CHUNKS_PROBE=1`: the raw words, as the position field was found with)
+     let mut probe_file = std::env::var("LARP_CHUNKS_PROBE")
+         .is_ok_and(|v| v.trim() == "1")
+@@ -1374,6 +1407,9 @@ fn run(a: Addresses) {
+             }
+         }
+         if super::make::holding() {
++            if places {
++                crate::place::publish(None);
++            }
+             continue;
+         }
+         if on() {
+@@ -1390,6 +1426,10 @@ fn run(a: Addresses) {
+             with_library(|_| ());
+         }
+         *POS.lock().unwrap_or_else(|e| e.into_inner()) = got;
++        // Rank textures after the camera update, outside the position lock.
++        if places {
++            crate::place::publish(got);
++        }
+         if now - last_report >= Duration::from_secs(30) {
+             last_report = now;
+             report();
+diff --git a/crates/larp-gpu/src/place.rs b/crates/larp-gpu/src/place.rs
+index 1ea59f2f78f77f786e2d780ce6437338bd566b98..ae20f3770df550d050e23a0dbd2eff661daac298 100644
+--- a/crates/larp-gpu/src/place.rs
++++ b/crates/larp-gpu/src/place.rs
+@@ -148,6 +148,8 @@ pub(crate) fn publish(got: Option<([f32; 3], bool)>) {
+         GENERATION.fetch_add(1, Relaxed);
+     }
+     drop(s);
++    // `LARP_MIDLAYER_BUDGET=atlas`: the drop order is made here, off the handles' lock.
++    crate::texplaces::tick();
+ }
+ 
+ /// Where the player is now (none before a position was read, or at the menu).
+@@ -171,6 +173,12 @@ pub(crate) fn cell_xy_fast() -> Option<(i32, i32)> {
+     (packed != u64::MAX).then_some(((packed >> 32) as u32 as i32, (packed & 0xFFFF_FFFF) as u32 as i32))
+ }
+ 
++/// Whether a part other than the pipeline chunks needs the position: the
++/// position thread runs for them too.
++pub(crate) fn wanted() -> bool {
++    crate::texplaces::on() || crate::texlinks::on()
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+diff --git a/crates/larp-gpu/src/texatlas.rs b/crates/larp-gpu/src/texatlas.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..06842b728902f44a02984b67ef4ff955c6c9c099
+--- /dev/null
++++ b/crates/larp-gpu/src/texatlas.rs
+@@ -0,0 +1,93 @@
++//! The Atlas texture layer (the Atlas package's mid-layer M5, its C14 and
++//! C36; GPL-3.0-or-later, CREDITS.md): each streamed texture's places from
++//! the map's objects, made offline from the player's own copy of the game
++//! with the Atlas package's tools (none of them is in this repository) and
++//! read from `atlas-textures.txt` in `tex-places` format (`path_hash<TAB>
++//! index<TAB>x,y;x,y...` or `G`).
++//!
++//! Read by the mid-layer budget v2 (`LARP_MIDLAYER_BUDGET=atlas`,
++//! `crate::texplaces`): a texture's place from here first, then from what
++//! play learned, then by age. Read once, at the first use: from the pipeline
++//! cache folder if the file is there (a new table tried without a rebuild),
++//! else from the program (built in from `LARP_ATLAS_DIR` by `build.rs` when
++//! the folder has the file, with `tex-general-pools.txt` beside it; for game
++//! build 1.0.2.1 only, as the pipeline Atlas tables). Neither: no map places
++//! (logged), the learned places and the age order stay.
++
++use std::collections::HashMap;
++use std::sync::OnceLock;
++
++const FILE: &str = "atlas-textures.txt";
++
++/// `atlas-textures.txt` and `tex-general-pools.txt` built into the program
++/// (`pack`ed as the pipeline Atlas tables are; empty if built without).
++static EMBEDDED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/atlastex.bin"));
++
++/// Whether the layer is wanted: with the mid-layer budget v2.
++pub(crate) fn on() -> bool {
++    crate::texplaces::mode() == crate::texplaces::Mode::Atlas
++}
++
++/// The built-in texts (textures, general pools), if any and if the running
++/// game is the one they were made for.
++fn embedded() -> Option<&'static (String, String)> {
++    static TEXTS: OnceLock<Option<(String, String)>> = OnceLock::new();
++    TEXTS
++        .get_or_init(|| {
++            if EMBEDDED.is_empty() {
++                return None;
++            }
++            if !crate::pipeline::atlas_title_fits() {
++                tracing::info!("mid-layer texture atlas: the built-in table is for game build 1.0.2.1 only: not used");
++                return None;
++            }
++            let texts = crate::pipeline::atlas_unpack(EMBEDDED);
++            if texts.is_none() {
++                tracing::warn!("mid-layer texture atlas: the built-in table does not unpack");
++            }
++            texts
++        })
++        .as_ref()
++}
++
++/// The built-in `tex-general-pools.txt`, if any (`crate::texplaces`).
++pub(crate) fn embedded_pools() -> Option<String> {
++    embedded().map(|t| t.1.clone()).filter(|t| !t.is_empty())
++}
++
++static TABLE: OnceLock<HashMap<(u32, u32), crate::texplaces::Place>> = OnceLock::new();
++
++fn table() -> &'static HashMap<(u32, u32), crate::texplaces::Place> {
++    TABLE.get_or_init(|| {
++        let mut map = HashMap::new();
++        let folder = crate::pipeline::cache_dir().and_then(|dir| std::fs::read_to_string(dir.join(FILE)).ok());
++        let source = if folder.is_some() { "the pipeline cache folder" } else { "built in" };
++        let text = folder.as_deref().or_else(|| embedded().map(|t| t.0.as_str()));
++        match text {
++            Some(text) => {
++                for line in text.lines() {
++                    if let Some((key, place)) = crate::texplaces::parse(line) {
++                        map.insert(key, place);
++                    }
++                }
++                let general = map.values().filter(|p| p.general).count();
++                tracing::info!(textures = map.len(), general, source, "mid-layer texture atlas: places from the map's objects read");
++            }
++            None => tracing::info!("mid-layer texture atlas: no {FILE} (cache folder or built in): places learned in play only"),
++        }
++        map
++    })
++}
++
++/// The texture (path hash, index)'s place from the map, if the atlas has it.
++pub(crate) fn get(key: (u32, u32)) -> Option<&'static crate::texplaces::Place> {
++    if !on() {
++        return None;
++    }
++    table().get(&key)
++}
++
++/// Textures the atlas knows (for the log line).
++pub(crate) fn known() -> usize {
++    if on() { table().len() } else { 0 }
++}
+diff --git a/crates/larp-gpu/src/texlinks.rs b/crates/larp-gpu/src/texlinks.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..83a770d304a2c7ad6854df50a3873415a563a541
+--- /dev/null
++++ b/crates/larp-gpu/src/texlinks.rs
+@@ -0,0 +1,129 @@
++//! `LARP_TEX_LINKS=1`: which streamed texture the title brings in, where the
++//! player stood, and the finest level it reached, for the Atlas's texture
++//! layer (the mid-layer package's `tools/tex_links.py`). Reads only what the mip hand-out
++//! already has (`crate::mips::Range`); changes nothing the title or the layer
++//! does.
++//!
++//! A streamed texture is named by its mip file (the hash of its path, the
++//! file record's +36) and its index among that file's textures
++//! (`crate::mips::Content`): the same pair names it in the game's texture
++//! pools (`data/ttdb/*.ttpf`, in their texture order), where its asset key is,
++//! the key the materials name. The description (width, height, depth or
++//! array size, levels, DXGI format) is the class's full texture, to tell the
++//! files apart offline.
++//!
++//! `tex-links.tsv` beside the pipeline library, one row per event:
++//! `new` the first hand-out of a texture this run, `finer` a hand-out of it
++//! at a finer first level than any before (a lower `first`; 0 the finest).
++//! Rows are gathered under a lock and appended once a second by the frame
++//! line ([`second`]).
++
++use std::collections::HashMap;
++use std::io::Write;
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
++use std::sync::{Mutex, OnceLock};
++use std::time::Instant;
++
++const FILE: &str = "tex-links.tsv";
++
++/// Whether `LARP_TEX_LINKS=1` asks for the list.
++pub(crate) fn on() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = std::env::var("LARP_TEX_LINKS").is_ok_and(|v| v == "1");
++        if on {
++            tracing::info!("texture links (LARP_TEX_LINKS=1): streamed textures' hand-outs listed in {FILE}");
++        }
++        on
++    })
++}
++
++/// Per texture (path hash, index): the finest first level handed out.
++static SEEN: Mutex<Option<HashMap<(u32, u32), u32>>> = Mutex::new(None);
++static ROWS: Mutex<Vec<String>> = Mutex::new(Vec::new());
++static T0: OnceLock<Instant> = OnceLock::new();
++static STARTED: AtomicBool = AtomicBool::new(false);
++/// Hand-outs with no file record (not listed), textures listed, rows.
++static UNNAMED: AtomicU64 = AtomicU64::new(0);
++static TEXTURES: AtomicU64 = AtomicU64::new(0);
++static WRITTEN: AtomicU64 = AtomicU64::new(0);
++
++/// A mip handle was handed out for `range` (`crate::mips::hand_out`).
++pub(crate) fn handed(range: &crate::mips::Range) {
++    if !on() {
++        return;
++    }
++    let Some(c) = range.content else {
++        UNNAMED.fetch_add(1, Relaxed);
++        return;
++    };
++    let event = {
++        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
++        let seen = seen.get_or_insert_with(HashMap::new);
++        match seen.get_mut(&(c.path, c.index)) {
++            None => {
++                seen.insert((c.path, c.index), range.first);
++                TEXTURES.fetch_add(1, Relaxed);
++                "new"
++            }
++            Some(f) if range.first < *f => {
++                *f = range.first;
++                "finer"
++            }
++            Some(_) => return,
++        }
++    };
++    let t = T0.get_or_init(Instant::now).elapsed().as_secs_f64();
++    let d = &range.desc;
++    // D3D12_RESOURCE_DESC: width words 4-5, height 6, depth or array size
++    // and levels in word 7, format 8.
++    let (width, height, depth, levels, format) =
++        (u64::from(d[4]) | u64::from(d[5]) << 32, d[6], d[7] & 0xFFFF, d[7] >> 16, d[8]);
++    let (x, y, z, car) = match crate::pipeline::player_position() {
++        Some(([x, y, z], car)) => (format!("{x:.0}"), format!("{y:.0}"), format!("{z:.0}"), u8::from(car).to_string()),
++        None => (String::new(), String::new(), String::new(), String::new()),
++    };
++    let kind = if range.kind == crate::mips::Kind::Whole { "whole" } else { "in_place" };
++    let row = format!(
++        "{t:.2}\t{x}\t{y}\t{z}\t{car}\t{event}\t{:08x}\t{}\t{width}\t{height}\t{depth}\t{levels}\t{format}\t{}\t{}\t{kind}\n",
++        c.path, c.index, range.first, range.size
++    );
++    ROWS.lock().unwrap_or_else(|e| e.into_inner()).push(row);
++}
++
++/// Once a second (the frame line's): appends the rows gathered since the
++/// last call; the file is started with its header at the first.
++pub(crate) fn second() {
++    if !on() {
++        return;
++    }
++    let Some(dir) = crate::pipeline::cache_dir() else { return };
++    let path = dir.join(FILE);
++    if !STARTED.swap(true, Relaxed) {
++        let head = "t_s\tx\ty\tz\tin_vehicle\tevent\tpath_hash\tindex\twidth\theight\tdepth\tlevels\tdxgi_format\tfirst\tsize\tkind\n";
++        if let Err(e) = std::fs::write(&path, head) {
++            tracing::warn!(error = %e, "texture links: {FILE} not started");
++        }
++    }
++    let rows = std::mem::take(&mut *ROWS.lock().unwrap_or_else(|e| e.into_inner()));
++    if rows.is_empty() {
++        return;
++    }
++    let n = rows.len() as u64;
++    let text: String = rows.concat();
++    match std::fs::OpenOptions::new().append(true).open(&path).and_then(|mut f| f.write_all(text.as_bytes())) {
++        Ok(()) => {
++            let all = WRITTEN.fetch_add(n, Relaxed) + n;
++            // A line about every 10,000 rows: enough to see it running.
++            if all / 10_000 != (all - n) / 10_000 {
++                tracing::info!(
++                    textures = TEXTURES.load(Relaxed),
++                    rows = all,
++                    unnamed = UNNAMED.load(Relaxed),
++                    "texture links: listed so far"
++                );
++            }
++        }
++        Err(e) => tracing::warn!(error = %e, "texture links: rows not written"),
++    }
++}
+diff --git a/crates/larp-gpu/src/texplaces.rs b/crates/larp-gpu/src/texplaces.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..94ef8f346fe47a6c30562652296e56194ff1ee4a
+--- /dev/null
++++ b/crates/larp-gpu/src/texplaces.rs
+@@ -0,0 +1,743 @@
++//! The Atlas mid-layer's budget: which kept mip textures leave the card first
++//! when larp's limit says bytes must go (`crate::mips` `Store::trim`), chosen
++//! by where each texture is used instead of by age (the Atlas mid-layer
++//! package's steps M1 and M2). `LARP_MIDLAYER_BUDGET` chooses the mode
++//! ([`Mode`]); unset it is `atlas` (budget v2, on by default since 1.3 RC4).
++//! `=0` (or `off`) turns it off, the order before RC4: with it and
++//! `LARP_TEX_LINKS` off, nothing here runs but the switch's check, and the
++//! store drops least recently kept first.
++//!
++//! **Places (M1).** A streamed texture is named by its mip file's path hash
++//! and its index in that file (`crate::mips::Content`), the same pair for the
++//! whole run and across runs (the Atlas mid-layer's bridge, 99.85 % matched to
++//! the game's pools). At each hand-out ([`seen`]) the 25 m cell the player
++//! stands in is added to the texture's places: where the title wanted it.
++//! At most [`MOST_CELLS`] cells are kept per texture; one whose cells lie
++//! [`GENERAL_M`] or more apart is **general** (peds, vehicles, weapons,
++//! effects, UI: wanted anywhere) and has no place. The table is read from
++//! `tex-places.tsv` beside the pipeline library at the first use and written
++//! back once a minute when it grew ([`second`]): it learns over runs, as the
++//! pipelines' `chunk-general.txt` does.
++//!
++//! **The order (M2, `LARP_MIDLAYER_BUDGET=1`).** When bytes must go, the kept
++//! textures go in this order ([`Ranker::rank`]; the whole kept list sorted
++//! about once a second, under the handles' lock: timed):
++//!
++//! 1. known, every place beyond the keep range ([`crate::place::keep_m`]: 300 m on foot,
++//!    400 m in a vehicle, the pipelines' release range), farthest first;
++//! 2. unknown (no place yet), least recently kept first (larp's old order);
++//! 3. general, least recently kept first;
++//! 4. known with a place within the keep range, farthest first.
++//!
++//! Distance is to the nearer of the player and the point the chunk loader
++//! looks ahead to in a vehicle (`crate::place`): what lies behind
++//! a car goes before what lies ahead. With no position (menu, loading) all
++//! are unknown: the old order. The limit itself (how many bytes go) is
++//! larp's, unchanged: this only chooses which.
++//!
++//! **Hybrid (`LARP_MIDLAYER_BUDGET=hybrid`).** The package's order above
++//! re-read more than oldest first in its runs (297 against 83 per 1,000
++//! drops): it dropped young textures with no place yet before old ones.
++//! Hybrid keeps oldest first and only passes over, among the oldest
++//! [`window`] (an eighth of the kept list, 1 to 64), textures whose places
++//! are all near the player or the point ahead; all near, the oldest goes
++//! ([`pick`]). At most 64 look-ups a drop, timed.
++//!
++//! **The measure.** A dropped texture whose name is asked for again (a
++//! change for it finds nothing: read from storage again) is counted by the
++//! class it was dropped in ([`asked_again`]), and the 30 s line gives the
++//! total per 1,000 drops (`again_per_1000_drops`). Fewer re-reads for the
++//! same bytes dropped is the gain. Every mode counts the same way, and
++//! `LARP_MIDLAYER_BUDGET=age` (oldest first, places learned, drops counted)
++//! is the baseline arm; `LARP_TEX_LINKS=1` alone counts too.
++//!
++//! Places are learned with any mode on (positions from the chunks' thread,
++//! `crate::place`).
++//!
++//! **Atlas v2 (`LARP_MIDLAYER_BUDGET=atlas`).** The Atlas package's budget
++//! v2 (its C36, C37, C40; [`v2`]): the map's places first
++//! (`crate::texatlas`), fine-level learning in `tex-places-v2.tsv`, keep
++//! range by mip level, young textures kept back, the general families' mip
++//! files, tier-then-age order, and the order made off the handles' lock on
++//! the place thread.
++
++use std::collections::{HashMap, HashSet};
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++use std::sync::{Mutex, OnceLock};
++use std::time::{Duration, Instant};
++
++const FILE: &str = "tex-places.tsv";
++const CELL: f32 = 25.0;
++/// Cells kept per texture.
++const MOST_CELLS: usize = 16;
++/// A texture whose cells span this many metres (their box's diagonal) is general.
++const GENERAL_M: f32 = 1000.0;
++/// Dropped names remembered for [`asked_again`].
++const MOST_DROPPED: usize = 200_000;
++
++/// `LARP_MIDLAYER_BUDGET`: which kept texture leaves next. Every mode but
++/// [`Mode::Off`] learns the places and counts the drops and re-reads the
++/// same way, so the arms of an A/B differ only in the pick.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) enum Mode {
++    /// `0` (or `off`): oldest first, nothing learned or counted (the default before 1.3 RC4).
++    Off,
++    /// `age`: oldest first, as off, with the places learned and the drops counted (the A/B's baseline).
++    Age,
++    /// `1` (or `place`): the package's order over the whole kept list ([`order`]).
++    Place,
++    /// `hybrid`: oldest first, but within the oldest [`window`] one whose
++    /// places are all near (or near the point ahead) is passed over ([`pick`]).
++    Hybrid,
++    /// `atlas` (or `v2`; also unset or any other value: the default since 1.3 RC4):
++    /// the Atlas package's budget v2 ([`v2`]).
++    Atlas,
++}
++
++impl Mode {
++    fn name(self) -> &'static str {
++        match self {
++            Mode::Off | Mode::Age => "by age",
++            Mode::Place => "by place",
++            Mode::Hybrid => "hybrid",
++            Mode::Atlas => "atlas v2",
++        }
++    }
++}
++
++/// The mode `LARP_MIDLAYER_BUDGET` asks for (read once).
++pub(crate) fn mode() -> Mode {
++    static MODE: OnceLock<Mode> = OnceLock::new();
++    *MODE.get_or_init(|| {
++        let mode = parse_mode(std::env::var("LARP_MIDLAYER_BUDGET").ok().as_deref());
++        if mode != Mode::Off {
++            tracing::info!(
++                mode = mode.name(),
++                "mid-layer budget (LARP_MIDLAYER_BUDGET, atlas on by default (=0 turns it off, =age the old order counted)): kept textures' drops and re-reads counted, places learned in {}",
++                file_for(mode)
++            );
++        }
++        mode
++    })
++}
++
++/// [`mode`] from the switch's value: `atlas` unless another mode is named.
++fn parse_mode(value: Option<&str>) -> Mode {
++    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
++        Some("0" | "off") => Mode::Off,
++        Some("1" | "place") => Mode::Place,
++        Some("hybrid") => Mode::Hybrid,
++        Some("age") => Mode::Age,
++        _ => Mode::Atlas,
++    }
++}
++
++/// Whether `LARP_MIDLAYER_BUDGET` is set to a mode ([`mode`]).
++pub(crate) fn on() -> bool {
++    mode() != Mode::Off
++}
++
++/// The table of learned places `mode` reads and writes.
++fn file_for(mode: Mode) -> &'static str {
++    if mode == Mode::Atlas { v2::FILE } else { FILE }
++}
++
++mod v2;
++pub(crate) use v2::{take_order, tick, want_order};
++
++/// The oldest kept textures [`Mode::Hybrid`] looks among: an eighth of
++/// `kept`, at least one and at most [`HYBRID_WINDOW`] (its work per drop is
++/// bounded).
++pub(crate) fn window(kept: usize) -> usize {
++    (kept / 8).clamp(1, HYBRID_WINDOW).min(kept)
++}
++const HYBRID_WINDOW: usize = 64;
++
++
++#[derive(Clone, Default)]
++pub(crate) struct Place {
++    pub(crate) cells: Vec<(i32, i32)>,
++    pub(crate) general: bool,
++}
++
++#[derive(Default)]
++struct Places {
++    map: HashMap<(u32, u32), Place>,
++    /// [`Mode::Atlas`]: the general families' mip files ([`v2::POOLS_FILE`]).
++    pools: HashSet<u32>,
++    /// Places added or changed since the last write.
++    changed: u64,
++}
++
++static PLACES: Mutex<Option<Places>> = Mutex::new(None);
++
++fn with_places<R>(f: impl FnOnce(&mut Places) -> R) -> R {
++    let mut g = PLACES.lock().unwrap_or_else(|e| e.into_inner());
++    f(g.get_or_insert_with(read))
++}
++
++fn read() -> Places {
++    let mut map = HashMap::new();
++    if let Some(dir) = crate::pipeline::cache_dir()
++        && let Ok(text) = std::fs::read_to_string(dir.join(file_for(mode())))
++    {
++        for line in text.lines() {
++            if let Some((key, place)) = parse(line) {
++                map.insert(key, place);
++            }
++        }
++    }
++    let general = map.values().filter(|p| p.general).count();
++    let pools = if mode() == Mode::Atlas { v2::read_pools() } else { HashSet::new() };
++    tracing::info!(textures = map.len(), general, general_files = pools.len(), "mid-layer budget: texture places read");
++    Places { map, pools, changed: 0 }
++}
++
++/// `path_hash<TAB>index<TAB>G` or `path_hash<TAB>index<TAB>x,y;x,y...` (cells).
++pub(crate) fn parse(line: &str) -> Option<((u32, u32), Place)> {
++    let mut f = line.split('\t');
++    let path = u32::from_str_radix(f.next()?, 16).ok()?;
++    let index = f.next()?.parse().ok()?;
++    let rest = f.next()?;
++    let place = if rest == "G" {
++        Place { cells: Vec::new(), general: true }
++    } else {
++        let cells: Vec<(i32, i32)> = rest
++            .split(';')
++            .filter_map(|c| {
++                let (x, y) = c.split_once(',')?;
++                Some((x.parse().ok()?, y.parse().ok()?))
++            })
++            .take(MOST_CELLS)
++            .collect();
++        if cells.is_empty() {
++            return None;
++        }
++        Place { cells, general: false }
++    };
++    Some(((path, index), place))
++}
++
++fn format(key: (u32, u32), p: &Place) -> String {
++    if p.general {
++        return format!("{:08x}\t{}\tG\n", key.0, key.1);
++    }
++    let cells: Vec<String> = p.cells.iter().map(|c| format!("{},{}", c.0, c.1)).collect();
++    format!("{:08x}\t{}\t{}\n", key.0, key.1, cells.join(";"))
++}
++
++fn spread(cells: &[(i32, i32)]) -> f32 {
++    let (mut x0, mut x1, mut y0, mut y1) = (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
++    for c in cells {
++        x0 = x0.min(c.0);
++        x1 = x1.max(c.0);
++        y0 = y0.min(c.1);
++        y1 = y1.max(c.1);
++    }
++    (((x1 - x0) as f32 * CELL).powi(2) + ((y1 - y0) as f32 * CELL).powi(2)).sqrt()
++}
++
++/// Adds `cell` to `place`; whether it changed.
++#[cfg(test)]
++fn add_cell(place: &mut Place, cell: (i32, i32)) -> bool {
++    add_cell_as(place, cell, false)
++}
++
++/// [`add_cell`]; `v2` ([`Mode::Atlas`]): general at [`v2::GENERAL_M`], or
++/// when [`MOST_CELLS`] are full.
++fn add_cell_as(place: &mut Place, cell: (i32, i32), v2: bool) -> bool {
++    if place.general || place.cells.contains(&cell) {
++        return false;
++    }
++    if place.cells.len() >= MOST_CELLS {
++        if v2 {
++            place.general = true;
++            place.cells = Vec::new();
++            return true;
++        }
++        return false;
++    }
++    place.cells.push(cell);
++    if spread(&place.cells) >= if v2 { v2::GENERAL_M } else { GENERAL_M } {
++        place.general = true;
++        place.cells = Vec::new();
++    }
++    true
++}
++
++static LEARNED: AtomicU64 = AtomicU64::new(0);
++
++/// A mip handle was handed out for `content` at first level `first`
++/// (`crate::mips::hand_out`): the player's cell is one of its places
++/// ([`Mode::Atlas`]: only at a fine level).
++pub(crate) fn seen(content: Option<crate::mips::Content>, first: u32) {
++    if !on() {
++        return;
++    }
++    let Some(c) = content else { return };
++    let v2 = mode() == Mode::Atlas;
++    if v2 && first > v2::FINE_FIRST {
++        COARSE_SKIPPED.fetch_add(1, Relaxed);
++        return;
++    }
++    let Some((p, _)) = crate::place::player() else { return };
++    let cell = crate::place::cell_xy(p);
++    with_places(|ps| {
++        if v2 && ps.pools.contains(&c.path) {
++            return;
++        }
++        let place = ps.map.entry((c.path, c.index)).or_default();
++        if add_cell_as(place, cell, v2) {
++            ps.changed += 1;
++            LEARNED.fetch_add(1, Relaxed);
++        }
++    });
++}
++
++/// [`Mode::Atlas`]: the handle of `content` grew to first level `first`
++/// (`crate::mips::set_levels`): the object came near, learned as a hand-out.
++pub(crate) fn grown(content: Option<crate::mips::Content>, first: u32) {
++    if mode() == Mode::Atlas {
++        seen(content, first);
++    }
++}
++
++/// [`Mode::Atlas`]: hand-outs at a coarse level, not learned.
++static COARSE_SKIPPED: AtomicU64 = AtomicU64::new(0);
++
++/// The drop classes, in the order they go ([module docs](self)); [`AGE`]
++/// with the order off.
++const FAR: u8 = 0;
++const UNKNOWN: u8 = 1;
++const GENERAL: u8 = 2;
++const NEAR: u8 = 3;
++pub(crate) const AGE: u8 = 4;
++const CLASSES: usize = 5;
++const CLASS_NAMES: [&str; CLASSES] = ["far", "unknown", "general", "near", "by_age"];
++
++/// Where the player is now, for [`Ranker::rank`]: the position, the point
++/// ahead, the keep range. None: no position.
++struct Ranker {
++    at: Option<([f32; 2], Option<[f32; 2]>, f32)>,
++}
++
++impl Ranker {
++    fn now() -> Ranker {
++        // (While a cinematic runs away from the player, its camera's point
++        // stands for the point ahead: `LARP_CAMERA_PLACES`.)
++        let at = crate::place::now()
++            .map(|n| ([n.pos[0], n.pos[1]], crate::place::camera_point().or(n.ahead()), crate::place::keep_m(n.car)));
++        Ranker { at }
++    }
++
++    /// `content`'s class and its sort key within the class (lower goes
++    /// first): far and near by distance, farthest first; the others by
++    /// `since` (least recently kept first).
++    fn rank(&self, places: &Places, content: (u32, u32), since: u64) -> (u8, f32) {
++        let age = since as f32;
++        let Some((p, q, keep)) = self.at else { return (UNKNOWN, age) };
++        let Some(place) = places.map.get(&content) else { return (UNKNOWN, age) };
++        if place.general {
++            return (GENERAL, age);
++        }
++        let mut d = f32::INFINITY;
++        for c in &place.cells {
++            let dp = crate::place::to_cell(*c, p);
++            let dq = q.map_or(f32::INFINITY, |q| crate::place::to_cell(*c, q));
++            d = d.min(dp).min(dq);
++        }
++        let class = if d > keep + CELL * 0.71 { FAR } else { NEAR };
++        (class, -d)
++    }
++}
++
++/// The kept textures `kept` ((content, since), any order) in the order they
++/// go ([module docs](self)), as indexes into `kept`, the first to go last
++/// (to pop), each with its class and its distance (m; NaN unless far or near).
++pub(crate) fn order(kept: &[((u32, u32), u64)]) -> Vec<(usize, u8, f32)> {
++    let began = Instant::now();
++    let out = order_of(kept);
++    // Made under the handles' lock: its cost is said ([`second`]).
++    let us = u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX);
++    ORDERS.fetch_add(1, Relaxed);
++    ORDER_US.fetch_add(us, Relaxed);
++    ORDER_US_MAX.fetch_max(us, Relaxed);
++    ORDER_LEN_MAX.fetch_max(kept.len() as u64, Relaxed);
++    out
++}
++
++/// Orders made, their time (µs, sum and most) and the most kept textures ordered at once.
++static ORDERS: AtomicU64 = AtomicU64::new(0);
++static ORDER_US: AtomicU64 = AtomicU64::new(0);
++static ORDER_US_MAX: AtomicU64 = AtomicU64::new(0);
++static ORDER_LEN_MAX: AtomicU64 = AtomicU64::new(0);
++
++fn order_of(kept: &[((u32, u32), u64)]) -> Vec<(usize, u8, f32)> {
++    let ranker = Ranker::now();
++    let mut ranked: Vec<(u8, f32, usize)> = {
++        let g = PLACES.lock().unwrap_or_else(|e| e.into_inner());
++        match g.as_ref() {
++            Some(places) => kept
++                .iter()
++                .enumerate()
++                .map(|(i, &(content, since))| {
++                    let (class, key) = ranker.rank(places, content, since);
++                    (class, key, i)
++                })
++                .collect(),
++            None => kept.iter().enumerate().map(|(i, &(_, since))| (UNKNOWN, since as f32, i)).collect(),
++        }
++    };
++    ranked.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.total_cmp(&a.1)));
++    ranked
++        .into_iter()
++        .map(|(class, key, i)| (i, class, if class == FAR || class == NEAR { -key } else { f32::NAN }))
++        .collect()
++}
++
++/// [`Mode::Hybrid`]: of `oldest` ((content, since), the oldest kept
++/// textures, oldest first, at most [`window`] of them), the one to drop: the
++/// oldest whose places are not near the player nor the point ahead, else
++/// (all near) the oldest. Its index in `oldest`, its class and distance (m;
++/// NaN unless far or near). None: nothing kept. Work bounded by the window,
++/// timed ([`second`]).
++pub(crate) fn pick(oldest: &[((u32, u32), u64)]) -> Option<(usize, u8, f32)> {
++    let began = Instant::now();
++    let ranker = Ranker::now();
++    let picked = {
++        let g = PLACES.lock().unwrap_or_else(|e| e.into_inner());
++        pick_of(&ranker, g.as_ref(), oldest)
++    };
++    let us = u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX);
++    PICKS.fetch_add(1, Relaxed);
++    PICK_US.fetch_add(us, Relaxed);
++    PICK_US_MAX.fetch_max(us, Relaxed);
++    if picked.is_some_and(|(_, class, _)| class == NEAR) {
++        PICKS_ALL_NEAR.fetch_add(1, Relaxed);
++    }
++    if picked.is_some_and(|(i, _, _)| i > 0) {
++        PICKS_PASSED_OVER.fetch_add(1, Relaxed);
++    }
++    picked
++}
++
++/// Hybrid picks, their time (µs, sum and most), those whose window was all
++/// near (the oldest went), and those that passed the oldest over.
++static PICKS: AtomicU64 = AtomicU64::new(0);
++static PICK_US: AtomicU64 = AtomicU64::new(0);
++static PICK_US_MAX: AtomicU64 = AtomicU64::new(0);
++static PICKS_ALL_NEAR: AtomicU64 = AtomicU64::new(0);
++static PICKS_PASSED_OVER: AtomicU64 = AtomicU64::new(0);
++
++fn pick_of(ranker: &Ranker, places: Option<&Places>, oldest: &[((u32, u32), u64)]) -> Option<(usize, u8, f32)> {
++    let ranked = |&(content, since): &((u32, u32), u64)| {
++        let (class, key) = places.map_or((UNKNOWN, since as f32), |p| ranker.rank(p, content, since));
++        (class, if class == FAR || class == NEAR { -key } else { f32::NAN })
++    };
++    if let Some((i, (class, d))) = oldest.iter().map(ranked).enumerate().find(|(_, (class, _))| *class != NEAR) {
++        return Some((i, class, d));
++    }
++    let (class, d) = ranked(oldest.first()?);
++    Some((0, class, d))
++}
++
++/// Names dropped, by (path, index, first level): the class each went in.
++static DROPPED: Mutex<Option<HashMap<(u32, u32, u32), u8>>> = Mutex::new(None);
++static DROPS: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
++static DROP_BYTES: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
++static AGAIN: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
++
++/// A kept texture of `name` (path, index, first level) left the card in
++/// `class`, its nearest place `d` m away (NaN: none).
++pub(crate) fn dropped(name: (u32, u32, u32), class: u8, bytes: u64, d: f32) {
++    // Neither switch: nothing counted, nothing remembered (the old path).
++    if !log_on() {
++        return;
++    }
++    let i = usize::from(class).min(CLASSES - 1);
++    DROPS[i].fetch_add(1, Relaxed);
++    DROP_BYTES[i].fetch_add(bytes, Relaxed);
++    log_row("drop", name, class, bytes, d);
++    let mut g = DROPPED.lock().unwrap_or_else(|e| e.into_inner());
++    let m = g.get_or_insert_with(HashMap::new);
++    if m.len() >= MOST_DROPPED {
++        m.clear();
++    }
++    m.insert(name, class);
++}
++
++/// A change asked for `name` and found nothing in the store: counted if it
++/// was dropped before.
++pub(crate) fn asked_again(name: (u32, u32, u32)) {
++    if !log_on() {
++        return;
++    }
++    let mut g = DROPPED.lock().unwrap_or_else(|e| e.into_inner());
++    let Some(class) = g.as_mut().and_then(|m| m.remove(&name)) else { return };
++    drop(g);
++    AGAIN[usize::from(class).min(CLASSES - 1)].fetch_add(1, Relaxed);
++    log_row("again", name, class, 0, f32::NAN);
++}
++
++/// `tex-drops.tsv` beside the pipeline library, for checking the order
++/// offline (the mid-layer package's `tools/midlayer_budget.py`): one row per drop
++/// and per name asked for again after its drop, with the player's position.
++/// Written with the order on or with `LARP_TEX_LINKS=1` (the old order's
++/// rows, for A/B); the file is started anew each run.
++const LOG_FILE: &str = "tex-drops.tsv";
++static LOG_ROWS: Mutex<Vec<String>> = Mutex::new(Vec::new());
++static LOG_T0: OnceLock<Instant> = OnceLock::new();
++
++fn log_on() -> bool {
++    on() || crate::texlinks::on()
++}
++
++fn log_row(event: &str, name: (u32, u32, u32), class: u8, bytes: u64, d: f32) {
++    if !log_on() {
++        return;
++    }
++    let t = LOG_T0.get_or_init(Instant::now).elapsed().as_secs_f64();
++    let (x, y, car) = match crate::pipeline::player_position() {
++        Some((p, car)) => (format!("{:.0}", p[0]), format!("{:.0}", p[1]), u8::from(car).to_string()),
++        None => (String::new(), String::new(), String::new()),
++    };
++    let d = if d.is_finite() { format!("{d:.0}") } else { String::new() };
++    let row = format!(
++        "{t:.2}\t{x}\t{y}\t{car}\t{event}\t{:08x}\t{}\t{}\t{}\t{d}\t{bytes}\n",
++        name.0,
++        name.1,
++        name.2,
++        CLASS_NAMES[usize::from(class).min(CLASSES - 1)]
++    );
++    LOG_ROWS.lock().unwrap_or_else(|e| e.into_inner()).push(row);
++}
++
++fn write_log() {
++    static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++    if !log_on() {
++        return;
++    }
++    let Some(dir) = crate::pipeline::cache_dir() else { return };
++    let path = dir.join(LOG_FILE);
++    if !STARTED.swap(true, Relaxed) {
++        let _ = std::fs::write(&path, "t_s\tx\ty\tin_vehicle\tevent\tpath_hash\tindex\tfirst\tclass\tdistance_m\tbytes\n");
++    }
++    let rows = std::mem::take(&mut *LOG_ROWS.lock().unwrap_or_else(|e| e.into_inner()));
++    if rows.is_empty() {
++        return;
++    }
++    use std::io::Write;
++    if std::fs::OpenOptions::new().append(true).open(&path).and_then(|mut f| f.write_all(rows.concat().as_bytes())).is_err() {
++        tracing::warn!("mid-layer budget: {LOG_FILE} rows not written");
++    }
++}
++
++/// Once a second (the frame line's): the line every 30 s, the table written
++/// once a minute when it grew.
++pub(crate) fn second() {
++    static LAST_LINE: Mutex<Option<Instant>> = Mutex::new(None);
++    static LAST_SAVE: Mutex<Option<Instant>> = Mutex::new(None);
++    if !log_on() {
++        return;
++    }
++    let due = |m: &Mutex<Option<Instant>>, every: Duration| {
++        let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
++        let t = g.get_or_insert_with(Instant::now);
++        if t.elapsed() >= every {
++            *t = Instant::now();
++            true
++        } else {
++            false
++        }
++    };
++    write_log();
++    let drops: u64 = DROPS.iter().map(|a| a.load(Relaxed)).sum();
++    if (on() || drops > 0) && due(&LAST_LINE, Duration::from_secs(30)) {
++        let by = |a: &[AtomicU64; CLASSES], mb: bool| {
++            (0..CLASSES)
++                .filter(|&i| DROPS[i].load(Relaxed) > 0)
++                .map(|i| {
++                    let v = a[i].load(Relaxed);
++                    if mb { format!("{} {:.0} MB", CLASS_NAMES[i], v as f64 / 1048576.0) } else { format!("{} {v}", CLASS_NAMES[i]) }
++                })
++                .collect::<Vec<_>>()
++                .join(", ")
++        };
++        let (known, general) = if on() {
++            with_places(|ps| (ps.map.len(), ps.map.values().filter(|p| p.general).count()))
++        } else {
++            (0, 0)
++        };
++        // The A/B's measure, the same in every mode: names asked for again
++        // after their drop, per 1,000 drops, over every class.
++        let again: u64 = AGAIN.iter().map(|a| a.load(Relaxed)).sum();
++        let dropped_mb = DROP_BYTES.iter().map(|a| a.load(Relaxed)).sum::<u64>() as f64 / 1048576.0;
++        let picks = PICKS.load(Relaxed);
++        tracing::info!(
++            order = mode().name(),
++            drops,
++            dropped_mb = format_args!("{dropped_mb:.0}"),
++            asked_again = again,
++            again_per_1000_drops = format_args!("{:.1}", again as f64 * 1000.0 / drops.max(1) as f64),
++            places_known = known,
++            general,
++            cells_learned_this_run = LEARNED.load(Relaxed),
++            orders = ORDERS.load(Relaxed),
++            order_ms_mean = format_args!("{:.2}", ORDER_US.load(Relaxed) as f64 / 1e3 / ORDERS.load(Relaxed).max(1) as f64),
++            order_ms_most = format_args!("{:.2}", ORDER_US_MAX.load(Relaxed) as f64 / 1e3),
++            order_kept_most = ORDER_LEN_MAX.load(Relaxed),
++            picks,
++            pick_ms_mean = format_args!("{:.3}", PICK_US.load(Relaxed) as f64 / 1e3 / picks.max(1) as f64),
++            pick_ms_most = format_args!("{:.2}", PICK_US_MAX.load(Relaxed) as f64 / 1e3),
++            picks_passed_oldest_over = PICKS_PASSED_OVER.load(Relaxed),
++            picks_all_near = PICKS_ALL_NEAR.load(Relaxed),
++            atlas_known = crate::texatlas::known(),
++            coarse_not_learned = COARSE_SKIPPED.load(Relaxed),
++            copy_ms_mean = format_args!("{:.2}", v2::SNAP_US.load(Relaxed) as f64 / 1e3 / ORDERS.load(Relaxed).max(1) as f64),
++            copy_ms_most = format_args!("{:.2}", v2::SNAP_US_MAX.load(Relaxed) as f64 / 1e3),
++            "mid-layer budget: kept textures dropped [{}] ({}); asked again after their drop [{}]",
++            by(&DROPS, false),
++            by(&DROP_BYTES, true),
++            by(&AGAIN, false),
++        );
++    }
++    if on() && due(&LAST_SAVE, Duration::from_secs(60)) {
++        save();
++    }
++}
++
++/// Writes the table if it changed, on a thread of its own.
++fn save() {
++    let Some(dir) = crate::pipeline::cache_dir() else { return };
++    let text = {
++        let mut g = PLACES.lock().unwrap_or_else(|e| e.into_inner());
++        let Some(ps) = g.as_mut() else { return };
++        if ps.changed == 0 {
++            return;
++        }
++        ps.changed = 0;
++        let mut text = String::with_capacity(ps.map.len() * 32);
++        for (k, p) in &ps.map {
++            if p.general || !p.cells.is_empty() {
++                text.push_str(&format(*k, p));
++            }
++        }
++        text
++    };
++    let file = file_for(mode());
++    let path = dir.join(file);
++    let _ = std::thread::Builder::new().name("larp tex places".into()).spawn(move || {
++        let tmp = path.with_extension("tsv.tmp");
++        if std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, &path)).is_err() {
++            tracing::warn!("mid-layer budget: {file} not written");
++        }
++    });
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn budget_is_atlas_unless_another_mode_is_named() {
++        assert_eq!(parse_mode(None), Mode::Atlas);
++        assert_eq!(parse_mode(Some("atlas")), Mode::Atlas);
++        assert_eq!(parse_mode(Some("v2")), Mode::Atlas);
++        assert_eq!(parse_mode(Some("0")), Mode::Off);
++        assert_eq!(parse_mode(Some(" Off ")), Mode::Off);
++        assert_eq!(parse_mode(Some("age")), Mode::Age);
++        assert_eq!(parse_mode(Some("1")), Mode::Place);
++        assert_eq!(parse_mode(Some("hybrid")), Mode::Hybrid);
++    }
++
++    #[test]
++    fn a_place_reads_back() {
++        let p = Place { cells: vec![(-100, -240), (-101, -240)], general: false };
++        let line = format((0xab12, 7), &p);
++        let (k, q) = parse(line.trim_end()).unwrap();
++        assert_eq!(k, (0xab12, 7));
++        assert_eq!(q.cells, p.cells);
++        let (_, g) = parse("0000ab12\t7\tG").unwrap();
++        assert!(g.general);
++    }
++
++    #[test]
++    fn far_apart_cells_make_it_general() {
++        let mut p = Place::default();
++        assert!(add_cell(&mut p, (0, 0)));
++        assert!(!add_cell(&mut p, (0, 0)));
++        assert!(add_cell(&mut p, (10, 10)));
++        assert!(!p.general);
++        assert!(add_cell(&mut p, (40, 0)));
++        assert!(p.general);
++    }
++
++    #[test]
++    fn far_ones_go_first_near_ones_last() {
++        let mut places = Places::default();
++        places.map.insert((1, 0), Place { cells: vec![(40, 0)], general: false }); // 1 km away
++        places.map.insert((1, 1), Place { cells: vec![(1, 0)], general: false }); // 37 m away
++        places.map.insert((1, 2), Place { cells: Vec::new(), general: true });
++        let r = Ranker { at: Some(([0.0, 0.0], None, 300.0)) };
++        assert_eq!(r.rank(&places, (1, 0), 5).0, FAR);
++        assert_eq!(r.rank(&places, (1, 1), 5).0, NEAR);
++        assert_eq!(r.rank(&places, (1, 2), 5).0, GENERAL);
++        assert_eq!(r.rank(&places, (9, 9), 5).0, UNKNOWN);
++        // Ahead of a car: its place near the point ahead is near.
++        let r = Ranker { at: Some(([0.0, 0.0], Some([900.0, 0.0]), 400.0)) };
++        assert_eq!(r.rank(&places, (1, 0), 5).0, NEAR);
++    }
++
++    /// Places for the hybrid tests: (1, 0) 1 km away, (1, 1) 40 m away,
++    /// (1, 2) general, (1, 3) 64 m away.
++    fn hybrid_places() -> Places {
++        let mut places = Places::default();
++        places.map.insert((1, 0), Place { cells: vec![(40, 0)], general: false });
++        places.map.insert((1, 1), Place { cells: vec![(1, 0)], general: false });
++        places.map.insert((1, 2), Place { cells: Vec::new(), general: true });
++        places.map.insert((1, 3), Place { cells: vec![(2, 0)], general: false });
++        places
++    }
++
++    #[test]
++    fn hybrid_passes_over_near_ones_among_the_oldest() {
++        let places = hybrid_places();
++        let r = Ranker { at: Some(([0.0, 0.0], None, 300.0)) };
++        // Oldest first: two near ones, then the far one, which goes.
++        let oldest = [((1, 1), 1), ((1, 3), 2), ((1, 0), 3), ((1, 2), 4)];
++        let (i, class, d) = pick_of(&r, Some(&places), &oldest).unwrap();
++        assert_eq!((i, class), (2, FAR));
++        assert!(d > 900.0);
++        // An unknown or general one is not near: the oldest of those goes.
++        let oldest = [((1, 1), 1), ((9, 9), 2), ((1, 0), 3)];
++        assert_eq!(pick_of(&r, Some(&places), &oldest).unwrap().0, 1);
++        let oldest = [((1, 1), 1), ((1, 2), 2)];
++        assert_eq!(pick_of(&r, Some(&places), &oldest).unwrap().1, GENERAL);
++        // Near the point ahead of a car counts as near: (1, 0) survives.
++        let r = Ranker { at: Some(([0.0, 0.0], Some([1000.0, 0.0]), 400.0)) };
++        let oldest = [((1, 0), 1), ((9, 9), 2)];
++        assert_eq!(pick_of(&r, Some(&places), &oldest).unwrap().0, 1);
++    }
++
++    #[test]
++    fn hybrid_drops_the_oldest_when_all_are_near_or_nothing_is_known() {
++        let places = hybrid_places();
++        let r = Ranker { at: Some(([0.0, 0.0], None, 300.0)) };
++        let oldest = [((1, 1), 1), ((1, 3), 2)];
++        assert_eq!(pick_of(&r, Some(&places), &oldest).map(|p| (p.0, p.1)), Some((0, NEAR)));
++        // No position, or no table: the oldest (the old order).
++        let nowhere = Ranker { at: None };
++        assert_eq!(pick_of(&nowhere, Some(&places), &oldest).map(|p| p.0), Some(0));
++        assert_eq!(pick_of(&r, None, &oldest).map(|p| p.0), Some(0));
++        assert!(pick_of(&r, Some(&places), &[]).is_none());
++    }
++
++    #[test]
++    fn hybrid_window_is_an_eighth_of_the_kept_within_1_to_64() {
++        assert_eq!(window(0), 0);
++        assert_eq!(window(3), 1);
++        assert_eq!(window(100), 12);
++        assert_eq!(window(512), 64);
++        assert_eq!(window(200_000), 64);
++    }
++}
+diff --git a/crates/larp-gpu/src/texplaces/v2.rs b/crates/larp-gpu/src/texplaces/v2.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..7df45027b2d7da9b9848800c708ce495b2b530d6
+--- /dev/null
++++ b/crates/larp-gpu/src/texplaces/v2.rs
+@@ -0,0 +1,289 @@
++//! `LARP_MIDLAYER_BUDGET=atlas` (the default since 1.3 RC4; `=0` turns the budget off): the Atlas package's
++//! mid-layer budget v2 (its updates C36, C37 and C40), the drop order of the
++//! kept textures by the map's places and the play-learned ones, ported from
++//! the Atlas package (GPL-3.0-or-later, CREDITS.md).
++//!
++//! - **The map's places first** (`crate::texatlas`): each texture's cells
++//!   from the map's objects; then the cells learned in play
++//!   ([`super::Places`], `tex-places-v2.tsv`), learned only at fine hand-outs
++//!   and growths (first level [`FINE_FIRST`] or finer: a coarse hand-out of a
++//!   far object says nothing of where it is). Learned `general` (cells
++//!   [`GENERAL_M`] apart or [`super::MOST_CELLS`] of them) wins over one map
++//!   cell: props and terrain the title places at run time.
++//! - **Range by level:** a kept level set whose first level is `f` is wanted
++//!   within `keep_m * 2^min(f, 3)` ([`range_m`]): each band of the title
++//!   doubles the distance, so distant coarse levels are not taken for far.
++//! - **Young ones kept:** a far texture kept for fewer than
++//!   [`MIN_AGE_FRAMES`] frames, and an unknown one kept for fewer than
++//!   [`UNKNOWN_MIN_AGE_FRAMES`], waits at the back of `general` instead.
++//! - **General families:** mip files listed in `tex-general-pools.txt` (peds,
++//!   vehicles, weapons, effects, UI) are general.
++//! - **Tier, then age (C40):** in `general` and `unknown` the fine levels
++//!   (first 0, 1: the large ones) go before the small shared base levels
++//!   (2, 3), least recently kept first within a tier ([`tier_age_key`]).
++//! - **Off the handles' lock:** the order is made on the place thread
++//!   ([`tick`], about four times a second, only when the kept bytes are near
++//!   their cap, the player's cell changed or the last order ran out) from a
++//!   copy of the kept side (`crate::mips::kept_snapshot`); `Store::drop_next`
++//!   takes the newest one ([`take_order`]).
++
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
++use std::sync::Mutex;
++use std::time::{Duration, Instant};
++
++use super::{FAR, GENERAL, NEAR, Places, UNKNOWN};
++
++/// The table of places learned in play under this order (fine levels only).
++pub(super) const FILE: &str = "tex-places-v2.tsv";
++/// Mip files of the general families (`path_hash[<TAB>pool]`, hex).
++pub(super) const POOLS_FILE: &str = "tex-general-pools.txt";
++/// A texture whose learned cells span this many metres is general.
++pub(super) const GENERAL_M: f32 = 300.0;
++/// Hand-outs and growths at this first level or finer teach a place.
++pub(super) const FINE_FIRST: u32 = 1;
++/// Frames a texture is kept before it may go as far (younger: kept back).
++const MIN_AGE_FRAMES: u64 = 150;
++/// Frames an unknown texture is kept before it may go as unknown (~20 s).
++const UNKNOWN_MIN_AGE_FRAMES: u64 = 600;
++/// Seconds between orders when nothing else asks for one.
++const REORDER_S: u64 = 3;
++
++const CELL: f32 = crate::place::CELL_XY;
++
++/// The general families' mip files (`tex-general-pools.txt`): the pipeline
++/// cache folder's if there is one there, else the program's
++/// (`crate::texatlas::embedded_pools`).
++pub(super) fn read_pools() -> std::collections::HashSet<u32> {
++    let text = crate::pipeline::cache_dir()
++        .and_then(|dir| std::fs::read_to_string(dir.join(POOLS_FILE)).ok())
++        .or_else(crate::texatlas::embedded_pools);
++    let mut pools = std::collections::HashSet::new();
++    for line in text.as_deref().unwrap_or("").lines() {
++        if let Some(h) = line.split('\t').next().and_then(|h| u32::from_str_radix(h.trim(), 16).ok()) {
++            pools.insert(h);
++        }
++    }
++    pools
++}
++
++/// The keep range of a kept level set whose first level is `first`.
++pub(super) fn range_m(keep: f32, first: u32) -> f32 {
++    keep * f32::from(1u16 << first.min(3))
++}
++
++/// The sort key in `general` and `unknown` (lower goes first): the mip tier
++/// (first level 0..3), then `since` (least recently kept first).
++fn tier_age_key(first: u32, since: u64) -> f32 {
++    let tier = first.min(3) as f32;
++    tier * 1.0e7 + (since.min(9_999_999) as f32)
++}
++
++/// Squared distance from the centre of cell `c` to `p`.
++fn cell_dist2(c: (i32, i32), p: [f32; 2]) -> f32 {
++    let dx = c.0 as f32 * CELL + CELL * 0.5 - p[0];
++    let dy = c.1 as f32 * CELL + CELL * 0.5 - p[1];
++    dx * dx + dy * dy
++}
++
++/// The class of the kept level set `name` (path, index, first level), kept
++/// `age` frames, and its key within the class (lower goes first), for the
++/// player at `at` (position, point ahead, keep range; none: unknown).
++pub(super) fn rank(
++    at: Option<([f32; 2], Option<[f32; 2]>, f32)>,
++    places: &Places,
++    name: (u32, u32, u32),
++    since: u64,
++    age: u64,
++) -> (u8, f32) {
++    let by_age = tier_age_key(name.2, since);
++    let Some((p, q, keep)) = at else { return (UNKNOWN, by_age) };
++    if places.pools.contains(&name.0) {
++        return (GENERAL, by_age);
++    }
++    let learned = places.map.get(&(name.0, name.1));
++    if learned.is_some_and(|p| p.general) {
++        return (GENERAL, by_age);
++    }
++    let atlas = crate::texatlas::get((name.0, name.1));
++    if atlas.is_some_and(|p| p.general) {
++        return (GENERAL, by_age);
++    }
++    if atlas.is_none() && learned.is_none() {
++        return if age < UNKNOWN_MIN_AGE_FRAMES { (GENERAL, by_age) } else { (UNKNOWN, by_age) };
++    }
++    let mut d2 = f32::INFINITY;
++    for src in [atlas, learned].into_iter().flatten() {
++        for &c in &src.cells {
++            d2 = d2.min(cell_dist2(c, p));
++            if let Some(q) = q {
++                d2 = d2.min(cell_dist2(c, q));
++            }
++        }
++    }
++    let range = range_m(keep, name.2);
++    let limit = range + CELL * 0.71;
++    let d = d2.sqrt();
++    if d2 > limit * limit {
++        if age < MIN_AGE_FRAMES {
++            return (GENERAL, by_age);
++        }
++        return (FAR, -d / range);
++    }
++    (NEAR, -d / range)
++}
++
++/// A drop order: the kept level sets (path, index, first) with their
++/// `since`, class and distance (m; NaN unless far or near), the first to go
++/// last (to pop).
++pub(crate) type Order = Vec<((u32, u32, u32), u64, u8, f32)>;
++
++/// The newest order made on the place thread, not taken yet.
++static ORDER: Mutex<Option<Order>> = Mutex::new(None);
++/// The last order ran out: make one at the next [`tick`].
++static WANT: AtomicBool = AtomicBool::new(true);
++/// Copies of the kept side taken (under the handles' lock): µs, sum and most.
++pub(super) static SNAP_US: AtomicU64 = AtomicU64::new(0);
++pub(super) static SNAP_US_MAX: AtomicU64 = AtomicU64::new(0);
++
++/// The newest order, if one was made since the last take.
++pub(crate) fn take_order() -> Option<Order> {
++    ORDER.lock().unwrap_or_else(|e| e.into_inner()).take()
++}
++
++/// The order in use ran out.
++pub(crate) fn want_order() {
++    WANT.store(true, Relaxed);
++}
++
++/// On the place thread, about four times a second (`crate::place::publish`):
++/// a new order when the player's cell changed, the last ran out, or
++/// [`REORDER_S`] passed, and only while the kept bytes are near their cap
++/// (`crate::mips::kept_near_cap`) or an order was asked for.
++pub(crate) fn tick() {
++    static LAST: Mutex<Option<(u64, Instant)>> = Mutex::new(None);
++    if super::mode() != super::Mode::Atlas {
++        return;
++    }
++    if !WANT.load(Relaxed) && !crate::mips::kept_near_cap() {
++        return;
++    }
++    let generation = crate::place::generation();
++    {
++        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
++        let due = match *last {
++            None => true,
++            Some((g, at)) => g != generation || WANT.load(Relaxed) || at.elapsed() >= Duration::from_secs(REORDER_S),
++        };
++        if !due {
++            return;
++        }
++        *last = Some((generation, Instant::now()));
++    }
++    WANT.store(false, Relaxed);
++    let began = Instant::now();
++    let (kept, ticks, frame) = crate::mips::kept_snapshot();
++    let snap_us = u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX);
++    SNAP_US.fetch_add(snap_us, Relaxed);
++    SNAP_US_MAX.fetch_max(snap_us, Relaxed);
++    if kept.is_empty() {
++        return;
++    }
++    let began = Instant::now();
++    let order = order_of(&kept, &ticks, frame);
++    let us = u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX);
++    super::ORDERS.fetch_add(1, Relaxed);
++    super::ORDER_US.fetch_add(us, Relaxed);
++    super::ORDER_US_MAX.fetch_max(us, Relaxed);
++    super::ORDER_LEN_MAX.fetch_max(kept.len() as u64, Relaxed);
++    *ORDER.lock().unwrap_or_else(|e| e.into_inner()) = Some(order);
++}
++
++/// The frame a texture kept at `since` was kept in, from the (tick, frame)
++/// samples `ticks` (oldest first); none: older than the samples.
++fn frame_of(ticks: &[(u64, u64)], since: u64) -> Option<u64> {
++    let i = ticks.partition_point(|&(t, _)| t <= since);
++    (i > 0).then(|| ticks[i - 1].1)
++}
++
++fn order_of(kept: &[((u32, u32, u32), u64)], ticks: &[(u64, u64)], frame: u64) -> Order {
++    let ranker = super::Ranker::now();
++    let mut ranked: Vec<(u8, f32, usize)> = super::with_places(|places| {
++        kept.iter()
++            .enumerate()
++            .map(|(i, &(name, since))| {
++                let age = frame_of(ticks, since).map_or(u64::MAX, |f| frame.saturating_sub(f));
++                let (class, key) = rank(ranker.at, places, name, since, age);
++                (class, key, i)
++            })
++            .collect()
++    });
++    ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(b.1.total_cmp(&a.1)));
++    let keep = ranker.at.map_or(0.0, |a| a.2);
++    ranked
++        .into_iter()
++        .map(|(class, key, i)| {
++            let (name, since) = kept[i];
++            let d = if class == FAR || class == NEAR { -key * range_m(keep, name.2) } else { f32::NAN };
++            (name, since, class, d)
++        })
++        .collect()
++}
++
++#[cfg(test)]
++mod tests {
++    use super::super::{Place, Places};
++    use super::*;
++
++    #[test]
++    fn ranks_by_range_of_the_level_and_keeps_young_ones() {
++        let mut places = Places::default();
++        places.map.insert((1, 0), Place { cells: vec![(40, 0)], general: false }); // 1 km away
++        places.map.insert((1, 1), Place { cells: vec![(1, 0)], general: false }); // 37 m away
++        places.map.insert((1, 2), Place { cells: Vec::new(), general: true });
++        places.pools.insert(7);
++        let at = Some(([0.0, 0.0], None, 300.0));
++        let old = MIN_AGE_FRAMES;
++        assert_eq!(rank(at, &places, (1, 0, 0), 5, old).0, FAR);
++        // Young far and unknown ones wait in general.
++        assert_eq!(rank(at, &places, (1, 0, 0), 5, 10).0, GENERAL);
++        assert_eq!(rank(at, &places, (9, 9, 0), 5, 10).0, GENERAL);
++        // A coarse set (first 2: range 1,200 m) of the 1 km texture is near.
++        assert_eq!(rank(at, &places, (1, 0, 2), 5, old).0, NEAR);
++        assert_eq!(rank(at, &places, (1, 1, 0), 5, old).0, NEAR);
++        assert_eq!(rank(at, &places, (1, 2, 0), 5, old).0, GENERAL);
++        // A general family's mip file.
++        assert_eq!(rank(at, &places, (7, 3, 0), 5, old).0, GENERAL);
++        assert_eq!(rank(at, &places, (9, 9, 0), 5, 300).0, GENERAL);
++        assert_eq!(rank(at, &places, (9, 9, 0), 5, UNKNOWN_MIN_AGE_FRAMES).0, UNKNOWN);
++        // No position: unknown.
++        assert_eq!(rank(None, &places, (1, 0, 0), 5, old).0, UNKNOWN);
++        // Ahead of a car: near the point ahead is near.
++        let car = Some(([0.0, 0.0], Some([1000.0, 0.0]), 400.0));
++        assert_eq!(rank(car, &places, (1, 0, 0), 5, old).0, NEAR);
++    }
++
++    #[test]
++    fn frames_of_kept_ticks() {
++        let ticks = [(10, 100), (20, 101), (30, 105)];
++        assert_eq!(frame_of(&ticks, 5), None);
++        assert_eq!(frame_of(&ticks, 10), Some(100));
++        assert_eq!(frame_of(&ticks, 25), Some(101));
++        assert_eq!(frame_of(&ticks, 99), Some(105));
++    }
++
++    #[test]
++    fn fine_large_levels_go_before_coarse_base_levels() {
++        assert!(tier_age_key(0, 5000) < tier_age_key(1, 10));
++        assert!(tier_age_key(1, 5000) < tier_age_key(2, 10));
++        assert!(tier_age_key(2, 5000) < tier_age_key(3, 10));
++        assert!(tier_age_key(0, 10) < tier_age_key(0, 5000));
++        assert!(tier_age_key(3, 10) < tier_age_key(3, 5000));
++    }
++
++    #[test]
++    fn range_doubles_per_level_up_to_three() {
++        assert_eq!(range_m(300.0, 0), 300.0);
++        assert_eq!(range_m(300.0, 2), 1200.0);
++        assert_eq!(range_m(300.0, 9), 2400.0);
++    }
++}

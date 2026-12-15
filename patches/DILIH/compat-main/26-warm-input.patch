@@ -1,0 +1,149 @@
+diff --git a/crates/larp-hle/src/modules/gameinput/script.rs b/crates/larp-hle/src/modules/gameinput/script.rs
+index a8a6028a5a292d34c93a123b0ba4e41be496630a..66a88ab19eb51873f0cddf858ba6e0dce60a0d66 100644
+--- a/crates/larp-hle/src/modules/gameinput/script.rs
++++ b/crates/larp-hle/src/modules/gameinput/script.rs
+@@ -11,6 +11,7 @@
+ //! <when> <what>
+ //! <when>: <seconds>s since the process started | f<frame> (frames begun)
+ //!         | i<seconds>s since the title got its input
++//!         | warm+<seconds>s since the first poll that saw input released (DILIH #289)
+ //! <what>: press <button> [<ms>]   down, held <ms> (150), up
+ //!         down <button> | up <button>
+ //!         stick <l|r> <x> <y>     -1 to 1, up positive; held until the
+@@ -65,6 +66,7 @@ enum When {
+     Frame(u64),
+     /// Since the title got its input (`larp_gpu::pipeline::input_given_at`).
+     Input(Duration),
++    AfterWarm(Duration),
+ }
+ 
+ #[derive(Clone, Copy, Debug, PartialEq)]
+@@ -118,23 +120,26 @@ fn when(word: &str) -> Result<When, String> {
+             .map_err(|_| format!("bad frame `{word}`"))
+     } else if let Some(given) = word.strip_prefix('i').and_then(|w| w.strip_suffix('s')) {
+         seconds(given).map(When::Input)
++    } else if let Some(after) = word.strip_prefix("warm+").and_then(|w| w.strip_suffix('s')) {
++        seconds(after).map(When::AfterWarm)
+     } else if let Some(s) = word.strip_suffix('s') {
+         seconds(s).map(When::Seconds)
+     } else {
+         Err(format!(
+-            "`{word}` is no time (`<seconds>s`, `i<seconds>s` or `f<frame>`)"
++            "`{word}` is no time (`<seconds>s`, `i<seconds>s`, `warm+<seconds>s` or `f<frame>`)"
+         ))
+     }
+ }
+ 
+ /// Whether a step at `when` is due, `elapsed` since the process started,
+ /// `frame` frames begun and `given` since the title got its input (`None`
+-/// while it has not).
+-fn is_due(when: When, elapsed: Duration, frame: u64, given: Option<Duration>) -> bool {
++/// while it has not). The first poll to observe release starts the warm clock.
++fn is_due(when: When, elapsed: Duration, frame: u64, given: Option<Duration>, warm: Option<Duration>) -> bool {
+     match when {
+         When::Seconds(at) => elapsed >= at,
+         When::Frame(at) => frame >= at,
+         When::Input(at) => given.is_some_and(|given| given >= at),
++        When::AfterWarm(at) => warm.is_some_and(|warm| warm >= at),
+     }
+ }
+ 
+@@ -201,6 +206,22 @@ mod parse_tests {
+     use super::{A, What, When, X, is_due, parse};
+     use std::time::Duration;
+ 
++    #[test]
++    fn warm_steps_count_from_the_first_poll_after_release() {
++        let steps = parse("warm+0.5s press A\nwarm+0s down X\ni0.5s down A").unwrap();
++        let late = Duration::from_secs(20);
++        let half = Duration::from_millis(500);
++        assert_eq!(steps[0].when, When::AfterWarm(half));
++        assert!(!is_due(steps[1].when, late, 999, None, None));
++        assert!(is_due(steps[1].when, late, 999, Some(late), Some(Duration::ZERO)));
++        assert!(is_due(steps[2].when, late, 999, Some(late), Some(Duration::ZERO)));
++        assert!(!is_due(steps[0].when, late, 999, Some(late), Some(Duration::ZERO)));
++        assert!(is_due(steps[0].when, late, 999, Some(late), Some(half)));
++        for bad in ["warm+", "warm+f10", "warm+i1s", "warm+-1s", "warm+NaNs", "warm+warm+1s"] {
++            assert!(parse(&format!("{bad} press A")).is_err());
++        }
++    }
++
+     #[test]
+     fn an_i_step_counts_from_the_title_getting_its_input() {
+         let steps = parse("i2.5s press A\ni0s down A\n").expect("the script is read");
+@@ -217,12 +238,12 @@ mod parse_tests {
+         let at = When::Input(Duration::from_secs(5));
+         let long = Duration::from_secs(600);
+         // While the title is held at its menu nothing counts, however long.
+-        assert!(!is_due(at, long, 100_000, None));
+-        assert!(!is_due(at, long, 100_000, Some(Duration::from_secs(4))));
+-        assert!(is_due(at, long, 100_000, Some(Duration::from_secs(5))));
++        assert!(!is_due(at, long, 100_000, None, None));
++        assert!(!is_due(at, long, 100_000, Some(Duration::from_secs(4)), None));
++        assert!(is_due(at, long, 100_000, Some(Duration::from_secs(5)), None));
+         // The other kinds do not look at the hold.
+-        assert!(is_due(When::Seconds(Duration::from_secs(1)), long, 0, None));
+-        assert!(is_due(When::Frame(10), Duration::ZERO, 10, None));
++        assert!(is_due(When::Seconds(Duration::from_secs(1)), long, 0, None, None));
++        assert!(is_due(When::Frame(10), Duration::ZERO, 10, None, None));
+     }
+ 
+     /// PowerShell 5's `-Encoding UTF8` and Notepad's "UTF-8 with BOM" start the file
+@@ -250,8 +271,8 @@ struct Scripted {
+     releases: Vec<(Instant, u32)>,
+     sticks: [Option<(f32, f32)>; 2],
+     triggers: [Option<f32>; 2],
+-    /// Whether the end of the hold has been logged for the `i` steps.
+-    input_told: bool,
++    /// First poll that saw the end of the hold, also used to log release once.
++    warm_at: Option<Instant>,
+ }
+ 
+ impl Scripted {
+@@ -274,8 +295,8 @@ impl Scripted {
+         let frame = larp_gpu::frame::current();
+         let given =
+             larp_gpu::pipeline::input_given_at().map(|at| now.saturating_duration_since(at));
+-        if given.is_some() && !self.input_told {
+-            self.input_told = true;
++        if given.is_some() && self.warm_at.is_none() {
++            self.warm_at = Some(now);
+             let waiting = self
+                 .pending
+                 .iter()
+@@ -290,7 +311,8 @@ impl Scripted {
+                 );
+             }
+         }
+-        let due = |s: &Step| is_due(s.when, elapsed, frame, given);
++        let warm = self.warm_at.map(|at| now.saturating_duration_since(at));
++        let due = |s: &Step| is_due(s.when, elapsed, frame, given, warm);
+         let (due, left): (Vec<Step>, Vec<Step>) =
+             std::mem::take(&mut self.pending).into_iter().partition(due);
+         self.pending = left;
+@@ -423,6 +445,7 @@ pub(super) fn wrap(host: Box<dyn Source>) -> Box<dyn Source> {
+                 path = %path.display(),
+                 steps = steps.len(),
+                 after_input = steps.iter().filter(|s| matches!(s.when, When::Input(_))).count(),
++                after_warm = steps.iter().filter(|s| matches!(s.when, When::AfterWarm(_))).count(),
+                 process_age_s = format_args!("{:.1}", started.elapsed().as_secs_f64()),
+                 "input script: played on pad slot 0, which is connected from now on"
+             );
+@@ -434,7 +457,7 @@ pub(super) fn wrap(host: Box<dyn Source>) -> Box<dyn Source> {
+                 releases: Vec::new(),
+                 sticks: [None; 2],
+                 triggers: [None; 2],
+-                input_told: false,
++                warm_at: None,
+             })
+         }
+         Err((line, e)) => {
+@@ -471,7 +494,7 @@ mod tests {
+             releases: Vec::new(),
+             sticks: [None; 2],
+             triggers: [None; 2],
+-            input_told: false,
++            warm_at: None,
+         }
+     }
+ 

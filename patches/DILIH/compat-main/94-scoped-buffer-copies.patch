@@ -1,0 +1,295 @@
+diff --git a/crates/larp-gpu/src/barriers.rs b/crates/larp-gpu/src/barriers.rs
+index 7a8aaa6adcf0cf3e3347a7fdfb750a128d5b7c4e..43bf15d775d8e6c2e8facd3c87a3fd16f35c4638 100644
+--- a/crates/larp-gpu/src/barriers.rs
++++ b/crates/larp-gpu/src/barriers.rs
+@@ -102,18 +102,21 @@ mod rtpar;
+ pub(crate) use clampwait::narrow_indirect;
+ pub(crate) use loom::ListState as LoomState;
+ pub(crate) use loom::{
+-    dispatch as loom_dispatch, flush as loom_flush, layer as loom_layer, on as loom_on, opened as loom_opened,
++    dispatch as loom_dispatch, layer as loom_layer, on as loom_on, opened as loom_opened,
+     second as loom_second, work as loom_work,
+ };
+ 
+ // D3D12_BARRIER_SYNC bits.
+ pub(crate) const SYNC_NONE: u32 = 0;
+ pub(crate) const SYNC_ALL: u32 = 0x1;
++const SYNC_INDEX_INPUT: u32 = 0x4;
+ const SYNC_DEPTH_STENCIL: u32 = 0x20;
+ const SYNC_COMPUTE_SHADING: u32 = 0x80;
+ const SYNC_RAYTRACING: u32 = 0x100;
+ pub(crate) const SYNC_COPY: u32 = 0x200;
+ const SYNC_CLEAR_UAV: u32 = 0x8000;
++const ACCESS_VERTEX_BUFFER: u32 = 0x1;
++const ACCESS_INDEX_BUFFER: u32 = 0x4;
+ const _: () = assert!(SYNC_CLEAR_UAV == windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0 as u32);
+ pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
+ pub(crate) const SYNC_ALL_SHADING: u32 = 0x1000;
+@@ -1107,13 +1110,21 @@ pub(crate) enum Wait {
+     /// Before the clamp's dispatch, with `LARP_NARROW_INDIRECT=1` (`clampwait`): its read of the record
+     /// after the work before.
+     ClampBefore,
+-    /// Before a copy on the card (`crate::list` `copy_owned`, the texture
+-    /// and buffer copies of memory the GPU owns).
++    /// Before a copy on the card that involves a texture (`crate::list`
++    /// `read_back`): everything before.
+     CopyBefore,
+     /// Between the two copies through a list buffer of `copy_owned`.
+     CopyBetween,
+-    /// After a copy on the card.
++    /// After a copy on the card that involves a texture: anything after.
+     CopyAfter,
++    /// Before a copy whose source is a buffer (`crate::list` `copy_owned`,
++    /// `owned_footprint_source`): as [`Wait::CopyBefore`], or with
++    /// `LARP_SCOPED_COPY_BARRIER=1` the buffer stages only, so render target
++    /// and depth work is not drained.
++    BufferCopyBefore,
++    /// After a buffer copy (`copy_owned`, `crate::passrec`'s constant
++    /// copies): as [`Wait::CopyAfter`], or scoped as above.
++    BufferCopyAfter,
+     /// Before a copy of a ray-tracing structure (`crate::rt` `copied`, a
+     /// compaction or a clone).
+     StructureCopyBefore,
+@@ -1147,15 +1158,53 @@ impl Wait {
+     /// D3D12 refuses another (the list does not close; vkd3d-proton takes
+     /// it), so such a wait names what follows by its sync.
+     fn global(self) -> Global {
++        let scoped = matches!(self, Wait::BufferCopyBefore | Wait::BufferCopyAfter) && scoped_copy_barriers();
++        self.global_for(scoped, scoped && crate::rt::active())
++    }
++
++    /// [`Wait::global`] with the switch and whether ray tracing is set up
++    /// given (the scoped waits take its stages then).
++    fn global_for(self, scoped: bool, raytracing: bool) -> Global {
++        let rt = |sync: u32, access: u32| if raytracing { (sync, access) } else { (0, 0) };
++        let (rt_sync, rt_access) =
++            rt(SYNC_RAYTRACING | SYNC_BUILD_RTAS | SYNC_COPY_RTAS, ACCESS_RTAS_READ | ACCESS_RTAS_WRITE);
++        let buffer_sync = SYNC_ALL_SHADING
++            | SYNC_COMPUTE_SHADING
++            | SYNC_COPY
++            | SYNC_INDEX_INPUT
++            | SYNC_EXECUTE_INDIRECT
++            | SYNC_CLEAR_UAV
++            | rt_sync;
++        let buffer_access = ACCESS_VERTEX_BUFFER
++            | ACCESS_CONSTANT_BUFFER
++            | ACCESS_INDEX_BUFFER
++            | ACCESS_UNORDERED_ACCESS
++            | ACCESS_SHADER_RESOURCE
++            | ACCESS_INDIRECT_ARGUMENT
++            | ACCESS_COPY_DEST
++            | ACCESS_COPY_SOURCE
++            | rt_access;
+         match self {
+             Wait::ClampBefore => clampwait::clamp_before(),
+             Wait::ClampAfter => Global {
+                 sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
+                 access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
+             },
+-            Wait::CopyBefore => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
++            Wait::BufferCopyBefore if scoped => Global {
++                sync: [buffer_sync, SYNC_COPY],
++                access: [buffer_access, ACCESS_COPY_SOURCE | ACCESS_COPY_DEST],
++            },
++            Wait::CopyBefore | Wait::BufferCopyBefore => {
++                Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] }
++            }
+             Wait::CopyBetween => Global { sync: [SYNC_COPY, SYNC_COPY], access: [ACCESS_COPY_SOURCE, ACCESS_COPY_DEST] },
+-            Wait::CopyAfter => Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON] },
++            Wait::BufferCopyAfter if scoped => Global {
++                sync: [SYNC_COPY, buffer_sync],
++                access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, buffer_access],
++            },
++            Wait::CopyAfter | Wait::BufferCopyAfter => {
++                Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON] }
++            }
+             Wait::StructureCopyBefore => Global {
+                 sync: [SYNC_BUILD_RTAS | SYNC_COPY_RTAS, SYNC_COPY_RTAS],
+                 access: [ACCESS_RTAS_WRITE, ACCESS_RTAS_READ],
+@@ -1175,8 +1224,10 @@ impl Wait {
+             Wait::ClampBefore => "before a clamp or check",
+             Wait::ClampAfter => "after a clamp",
+             Wait::CopyBefore => "before a copy on the card",
++            Wait::BufferCopyBefore => "before a buffer copy on the card",
+             Wait::CopyBetween => "between the copies through a list buffer",
+             Wait::CopyAfter => "after a copy on the card",
++            Wait::BufferCopyAfter => "after a buffer copy on the card",
+             Wait::StructureCopyBefore => "before a copy of a ray-tracing structure",
+             Wait::StructureCopyAfter => "after a copy of a ray-tracing structure",
+             Wait::Dump => "before the dump's copies of the draw above",
+@@ -1187,9 +1238,9 @@ impl Wait {
+     fn site(self) -> usize {
+         match self {
+             Wait::ClampAfter | Wait::ClampBefore => stats::SITE_CLAMP_AFTER,
+-            Wait::CopyBefore => stats::SITE_COPY_BEFORE,
++            Wait::CopyBefore | Wait::BufferCopyBefore => stats::SITE_COPY_BEFORE,
+             Wait::CopyBetween => stats::SITE_COPY_BETWEEN,
+-            Wait::CopyAfter => stats::SITE_COPY_AFTER,
++            Wait::CopyAfter | Wait::BufferCopyAfter => stats::SITE_COPY_AFTER,
+             Wait::StructureCopyBefore => stats::SITE_STRUCTURE_COPY_BEFORE,
+             Wait::StructureCopyAfter => stats::SITE_STRUCTURE_COPY_AFTER,
+             Wait::Dump => stats::SITE_DUMP,
+@@ -1197,6 +1248,29 @@ impl Wait {
+     }
+ }
+ 
++/// A switch read once: `1`, `on`, `true` or `yes` is on, anything else off.
++fn switch_on(name: &str, at: &std::sync::OnceLock<bool>) -> bool {
++    *at.get_or_init(|| {
++        let on = std::env::var(name).is_ok_and(|v| parse_on(&v));
++        if on {
++            tracing::info!("barriers: {name} on");
++        }
++        on
++    })
++}
++
++fn parse_on(v: &str) -> bool {
++    matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
++}
++
++/// `LARP_SCOPED_COPY_BARRIER=1` (off by default; DelusionFix 1.5.2, by way
++/// of CNF's larp source of 2026-12-07): the waits around buffer copies on
++/// the card name the buffer stages instead of `SYNC_ALL`.
++pub(crate) fn scoped_copy_barriers() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    switch_on("LARP_SCOPED_COPY_BARRIER", &ON)
++}
++
+ /// Records the wait `wait` of the layer's own into `list`: its global
+ /// barrier ([`Wait::global`]).
+ pub(crate) fn wait(list: &HostList, wait: Wait) {
+@@ -2717,6 +2791,43 @@ mod scope_hardware_test;
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn scoped_buffer_copy_waits_leave_targets_and_depth_alone() {
++        const SYNC_DRAW: u32 = 0x2;
++        const SYNC_RENDER_TARGET: u32 = 0x40;
++        const SYNC_RESOLVE: u32 = 0x400;
++        const ACCESS_RENDER_TARGET: u32 = 0x8;
++        const ACCESS_DEPTH_STENCIL_READ: u32 = 0x40;
++        let forbidden_sync = SYNC_ALL | SYNC_DRAW | SYNC_RENDER_TARGET | SYNC_DEPTH_STENCIL | SYNC_RESOLVE;
++        let forbidden_access = ACCESS_RENDER_TARGET | ACCESS_DEPTH_STENCIL_WRITE | ACCESS_DEPTH_STENCIL_READ;
++        let rt_sync = SYNC_RAYTRACING | SYNC_BUILD_RTAS | SYNC_COPY_RTAS;
++        for raytracing in [false, true] {
++            let before = Wait::BufferCopyBefore.global_for(true, raytracing);
++            let after = Wait::BufferCopyAfter.global_for(true, raytracing);
++            assert_eq!(before.sync[1], SYNC_COPY);
++            assert_eq!(after.sync[0], SYNC_COPY);
++            // Read after write and write after read both kept.
++            assert_eq!(after.access[0], ACCESS_COPY_SOURCE | ACCESS_COPY_DEST);
++            assert_eq!(before.sync[0], after.sync[1]);
++            assert_eq!(before.access[0], after.access[1]);
++            assert_eq!(before.sync[0] & forbidden_sync, 0);
++            assert_eq!(before.access[0] & forbidden_access, 0);
++            assert_ne!(before.sync[0] & SYNC_ALL_SHADING, 0);
++            assert_eq!(before.sync[0] & rt_sync, if raytracing { rt_sync } else { 0 });
++            // Off: the full waits, as texture copies always have.
++            for wait in [Wait::BufferCopyBefore, Wait::CopyBefore] {
++                assert_eq!(wait.global_for(false, raytracing), Wait::CopyBefore.global_for(true, raytracing));
++            }
++            for wait in [Wait::BufferCopyAfter, Wait::CopyAfter] {
++                assert_eq!(wait.global_for(false, raytracing), Wait::CopyAfter.global_for(true, raytracing));
++            }
++            assert_eq!(Wait::CopyBefore.global_for(true, raytracing).sync, [SYNC_ALL, SYNC_COPY]);
++            assert_eq!(Wait::CopyAfter.global_for(true, raytracing).sync, [SYNC_COPY, SYNC_ALL]);
++            // Every scoped wait is one D3D12 takes.
++            assert!(before.global_takes() && after.global_takes());
++        }
++    }
++
+     /// The clears of a barrier's range: each named subresource once (each
+     /// takes its own view slot in [`clear_range`], in this order), for all, one
+     /// by index, and a range of mips and slices of an array.
+diff --git a/crates/larp-gpu/src/barriers/drainmap.rs b/crates/larp-gpu/src/barriers/drainmap.rs
+index cbcedda35b68503aa9904131ce6c0952588b8c4c..38ccdb71f17d685593c9e5c40701574e4806eb65 100644
+--- a/crates/larp-gpu/src/barriers/drainmap.rs
++++ b/crates/larp-gpu/src/barriers/drainmap.rs
+@@ -219,9 +219,11 @@ pub(super) fn own_wait(list: &HostList, wait: Wait, g: Global) {
+         Wait::ClampAfter => (crate::drains::CLAMP_AFTER, "own clamp_after"),
+         Wait::ClampBefore => (crate::drains::CLAMP_BEFORE, "own clamp_before"),
+         Wait::CopyBefore => (crate::drains::COPY_BEFORE, "own copy_before"),
++        Wait::BufferCopyBefore => (crate::drains::COPY_BEFORE, "own buffer_copy_before"),
+         Wait::StructureCopyBefore => (crate::drains::COPY_BEFORE, "own structure_copy_before"),
+         Wait::CopyBetween => (crate::drains::COPY_BETWEEN, "own copy_between"),
+         Wait::CopyAfter => (crate::drains::COPY_AFTER, "own copy_after"),
++        Wait::BufferCopyAfter => (crate::drains::COPY_AFTER, "own buffer_copy_after"),
+         Wait::StructureCopyAfter => (crate::drains::COPY_AFTER, "own structure_copy_after"),
+         #[cfg(feature = "diagnostics")]
+         Wait::Dump => (crate::drains::FULL, "own dump"),
+diff --git a/crates/larp-gpu/src/barriers/scope_hardware_test.rs b/crates/larp-gpu/src/barriers/scope_hardware_test.rs
+index ff5d5ff9545137e72894f81e7f793e1cdd95dfba..c21638f273123eaf2058989b212964bca682dbe1 100644
+--- a/crates/larp-gpu/src/barriers/scope_hardware_test.rs
++++ b/crates/larp-gpu/src/barriers/scope_hardware_test.rs
+@@ -128,6 +128,8 @@ fn title_barriers(list: &HostList, entries: &[TextureRecord]) {
+         records: entries.as_ptr().cast(),
+     };
+     title_groups(list, 1, from_ref(&group).cast());
++    // Tests issue raw commands next, outside the title list hooks.
++    super::loom::work(list);
+ }
+ 
+ // Host::execute drains its info queue before returning; observe messages as emitted.
+diff --git a/crates/larp-gpu/src/list.rs b/crates/larp-gpu/src/list.rs
+index 8300d5fef93107be1c33911e0a28a3b3dccc75be..616422926fb77665fe768bd6b077bbaf4ca65b8c 100644
+--- a/crates/larp-gpu/src/list.rs
++++ b/crates/larp-gpu/src/list.rs
+@@ -1654,7 +1654,7 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
+     } else {
+         list.note_op(|| format!("title copy {src:#x} -> {dst:#x} ({len:#x} bytes) on the card, from a buffer object's copy"));
+     }
+-    crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
++    crate::barriers::wait(list, crate::barriers::Wait::BufferCopyBefore);
+     // SAFETY: an open list; the ranges lie in the live buffers (checked
+     // above), which the list keeps.
+     unsafe {
+@@ -1678,7 +1678,7 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
+             list.list.CopyBufferRegion(&to.buffer, into, &from.buffer, at, len);
+         }
+     }
+-    crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
++    crate::barriers::wait(list, crate::barriers::Wait::BufferCopyAfter);
+     true
+ }
+ 
+@@ -2004,7 +2004,7 @@ fn owned_footprint_source(
+     #[cfg(feature = "diagnostics")]
+     crate::regions::on_card(0, data as usize, bytes as usize);
+     let at = shadow.offset(data);
+-    crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
++    crate::barriers::wait(list, crate::barriers::Wait::BufferCopyBefore);
+     if at.is_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT)) {
+         return Some((shadow.buffer.clone(), at));
+     }
+diff --git a/crates/larp-gpu/src/passrec.rs b/crates/larp-gpu/src/passrec.rs
+index 1ec14ed7c7f59d5cf9c83e9055b5b88cdbcb1cb4..82e09a0b04bc6b8f734c5312b96f090dc1025079 100644
+--- a/crates/larp-gpu/src/passrec.rs
++++ b/crates/larp-gpu/src/passrec.rs
+@@ -671,7 +671,7 @@ pub(crate) fn before(
+         }
+         if waited {
+             // The copies' reads done before the execution may write the bytes.
+-            crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
++            crate::barriers::wait(list, crate::barriers::Wait::BufferCopyAfter);
+         }
+         if textures {
+             let mut inputs: Vec<(Arc<crate::resource::HostTexture>, String, usize)> = Vec::new();
+diff --git a/crates/larp-gpu/src/rt.rs b/crates/larp-gpu/src/rt.rs
+index 5764ee84e610d5a3473c7bdb9fab8feee023cd9b..4d67072183cb6975c6bc48b29b6612a83f1b2eda 100644
+--- a/crates/larp-gpu/src/rt.rs
++++ b/crates/larp-gpu/src/rt.rs
+@@ -222,6 +222,12 @@ fn made() -> Option<&'static Ready> {
+     READY.get().and_then(Option::as_ref)
+ }
+ 
++/// Whether host ray tracing is set up (`crate::barriers`' scoped copy
++/// waits take its stages then).
++pub(crate) fn active() -> bool {
++    made().is_some()
++}
++
+ fn make_ready() -> Option<Ready> {
+     let _zone = larp_tracy::zone!("ray tracing: set-up");
+     let host = host()?;

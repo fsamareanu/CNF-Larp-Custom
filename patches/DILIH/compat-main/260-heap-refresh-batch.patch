@@ -1,0 +1,148 @@
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index 85997d851ed2b924ccd2b17353890f2b86e5719d..9212d84d4c874c5ffe554635dc47cd520b2a4a98 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -5307,11 +5307,13 @@ impl State {
+         // last-refreshed frame stamp (`Shadow::whole_due`) so an unwatched
+         // copy is refreshed at most once per strictly newer frame without
+         // keeping a map of past copy IDs.
+-        for (shadow, from, to) in spans.iter() {
+-            if shadow.unwatched() && !shadow.whole_due(frame) {
+-                continue;
++        let due = spans.iter().filter(|(shadow, _, _)| !shadow.unwatched() || shadow.whole_due(frame));
++        if heappass::on() {
++            list.refresh_heap_spans(due);
++        } else {
++            for (shadow, from, to) in due {
++                shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
+             }
+-            shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
+         }
+         pass.finish();
+         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 7e6855ec67106f6f65425398d13580275ecde6f6..38641a2eb36c48b6d4788eea50154ae8c40d8ad2 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -35,6 +35,7 @@ mod fedmap;
+ pub(crate) mod sendprep;
+ pub(crate) mod uploadpool;
+ mod preludes;
++mod heapspans;
+ mod retirebuckets;
+ mod cardwait;
+ mod trims;
+diff --git a/crates/larp-gpu/src/host/heapspans.rs b/crates/larp-gpu/src/host/heapspans.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..642a720fb1a61bad34b5de317c4812df016cb058
+--- /dev/null
++++ b/crates/larp-gpu/src/host/heapspans.rs
+@@ -0,0 +1,85 @@
++//! LarpCeption via DILIH. Batch the list's heap-view refreshes only after
++//! the heap lock is released. The iterator may inspect atomic stamps only.
++
++use std::sync::Arc;
++
++#[cfg(not(feature = "diagnostics"))]
++use super::{Deferred, HELD_LATELY, Step};
++use super::HostList;
++use crate::askwhy::{Ask, Who};
++use crate::shadow::Shadow;
++
++impl HostList {
++    /// The heap pass's ask of each `(copy, from, to)` of `spans`, as
++    /// `Shadow::refresh(self, from, to - from, Ask::sized(Who::HeapViews,
++    /// to - from))` each, under one lock of the list's deferred work instead
++    /// of one each (some 6,000 a pass).
++    pub(crate) fn refresh_heap_spans<'a>(
++        &self,
++        spans: impl Iterator<Item = &'a (Arc<Shadow>, u64, u64)>,
++    ) {
++        #[cfg(feature = "diagnostics")]
++        for (shadow, from, to) in spans {
++            shadow.refresh(
++                self,
++                *from,
++                to - from,
++                Ask::sized(Who::HeapViews, to - from),
++            );
++        }
++        #[cfg(not(feature = "diagnostics"))]
++        {
++            let mut deferred = self.deferred();
++            for (shadow, from, to) in spans {
++                if shadow.only_held() {
++                    self.hold_copy_locked(&mut deferred, shadow);
++                } else {
++                    self.refresh_locked(&mut deferred, shadow, *from, *to);
++                }
++            }
++        }
++    }
++
++    /// `Shadow::owned_use` (without diagnostics) with the lock held:
++    /// [`HostList::hold_copy`], then the open-lock note of its buffer object.
++    #[cfg(not(feature = "diagnostics"))]
++    fn hold_copy_locked(&self, deferred: &mut Deferred, shadow: &Arc<Shadow>) {
++        let copy = Arc::as_ptr(shadow) as usize;
++        let lately = &self.held_lately[(copy >> 6) % HELD_LATELY];
++        if lately.load(std::sync::atomic::Ordering::Relaxed) != copy {
++            deferred
++                .copies_held
++                .entry(copy)
++                .or_insert_with(|| shadow.clone());
++            lately.store(copy, std::sync::atomic::Ordering::Relaxed);
++        }
++        if let Some(object) = shadow.uploaded_object() {
++            Self::open_use_locked(deferred, object);
++        }
++    }
++
++    /// [`HostList::note_open_use`] with the lock held, if the lock is open.
++    #[cfg(not(feature = "diagnostics"))]
++    fn open_use_locked(deferred: &mut Deferred, object: &Arc<crate::bufobj::Object>) {
++        if object.lock_open() && !deferred.open_uses.iter().any(|o| Arc::ptr_eq(o, object)) {
++            deferred.open_uses.push(object.clone());
++        }
++    }
++
++    /// `Shadow::refresh` of a copy that is not only held, with the lock held:
++    /// [`HostList::defer_refresh`] of its bytes in `[from, to)`.
++    #[cfg(not(feature = "diagnostics"))]
++    fn refresh_locked(&self, deferred: &mut Deferred, shadow: &Arc<Shadow>, from: u64, to: u64) {
++        let asked = to - from;
++        let len = shadow.clamp_len(from, asked) as usize;
++        let key = (Arc::as_ptr(shadow) as usize, from as usize, len);
++        if deferred.refreshed.insert(key) {
++            deferred.copies.push(Step::Refresh(
++                shadow.clone(),
++                from as usize,
++                len,
++                Ask::sized(Who::HeapViews, asked),
++            ));
++        }
++    }
++}
+diff --git a/crates/larp-gpu/src/shadow.rs b/crates/larp-gpu/src/shadow.rs
+index 2366633ef43e31616062c86f522578fbca7bd78f..4259f01d0d4903f12488d076bd15f5ce0f059df8 100644
+--- a/crates/larp-gpu/src/shadow.rs
++++ b/crates/larp-gpu/src/shadow.rs
+@@ -2399,6 +2399,18 @@ impl Shadow {
+         self.owned
+     }
+ 
++    /// The buffer object whose copy this is (`crate::bufobj`), if it is one.
++    #[cfg_attr(feature = "diagnostics", allow(dead_code))]
++    pub(crate) fn uploaded_object(&self) -> Option<&Arc<crate::bufobj::Object>> {
++        self.uploaded.as_ref()
++    }
++
++    /// `asked` bytes at `address`, cut at the copy's end (as [`Shadow::refresh`] does).
++    #[cfg_attr(feature = "diagnostics", allow(dead_code))]
++    pub(crate) fn clamp_len(&self, address: u64, asked: u64) -> u64 {
++        asked.min(self.start + self.len - address)
++    }
++
+     /// An ask of `list` for `asked` bytes at `address` (by `ask`) of a copy
+     /// whose card buffer is the layer's ([`Shadow::only_held`]): nothing to
+     /// bring up to date; the copy, and with it its buffer, lives until the

@@ -1,0 +1,85 @@
+diff --git a/crates/larp-gpu/src/planes.rs b/crates/larp-gpu/src/planes.rs
+index 1eac979133fea81814174d4eb7ec399b562ba293..a5a99471b94029a7dcb4657338ac417aa2c91d0d 100644
+--- a/crates/larp-gpu/src/planes.rs
++++ b/crates/larp-gpu/src/planes.rs
+@@ -51,6 +51,25 @@ Corner corner(uint i : SV_VertexID) {
+     c.at = float4(c.uv.x * 2.0 - 1.0, 1.0 - c.uv.y * 2.0, 0.0, 1.0);
+     return c;
+ }
++// (flags & 4, `LARP_PLANE_FILTER`) A plane larger than its place (the 4K UI plane on a
++// 1440p output: 1.5 texels a pixel) is averaged over each pixel's footprint: four bilinear
++// taps a quarter pixel from its centre, on each side that is shrunk. One tap at 1.5:1
++// weighs the texels 0.75, 0.5, 0.75 (thin strokes fade and smear); four weigh them about
++// evenly. At 2:1 the four taps give what one does, and at 1:1 or larger one tap is taken.
++float4 fetch(Texture2D<float4> t, float2 uv) {
++    float2 dx = ddx(uv), dy = ddy(uv);
++    float w, h;
++    t.GetDimensions(w, h);
++    float2 q = float2(abs(dx.x) * w > 1.001 ? 0.25 * dx.x : 0.0, abs(dy.y) * h > 1.001 ? 0.25 * dy.y : 0.0);
++    float4 col;
++    [branch] if ((flags & 4u) == 0u || (q.x == 0.0 && q.y == 0.0)) {
++        col = t.SampleLevel(stretch, uv, 0.0);
++    } else {
++        col = 0.25 * (t.SampleLevel(stretch, uv - q, 0.0) + t.SampleLevel(stretch, uv + float2(q.x, -q.y), 0.0)
++            + t.SampleLevel(stretch, uv + float2(-q.x, q.y), 0.0) + t.SampleLevel(stretch, uv + q, 0.0));
++    }
++    return col;
++}
+ float3 pq_to_linear(float3 pq) {
+     float3 p = pow(max(pq, 0.0), 1.0 / 78.84375);
+     float3 num = max(p - 0.8359375, 0.0);
+@@ -74,7 +93,8 @@ float4 texel(Corner c) : SV_Target {
+     if (bar_u_scale != 0.0) {
+         uv.x = (uv.x - 0.5) * bar_u_scale + 0.5;
+     }
+-    float4 col = plane.Sample(stretch, saturate(uv));
++    // Compute the footprint before clamping. The sampler clamps each tap.
++    float4 col = fetch(plane, uv);
+     if (uv.x < 0.0 || uv.x > 1.0) {
+         float4 l = plane.SampleLevel(stretch, float2(0.0, uv.y), 0);
+         float4 r = plane.SampleLevel(stretch, float2(1.0, uv.y), 0);
+@@ -122,6 +142,21 @@ pub fn exposure_ev() -> f32 {
+     f32::from_bits(EXPOSURE_EV.load(Ordering::Relaxed))
+ }
+ 
++/// `LARP_PLANE_FILTER` (on unless `0`): a plane larger than the window's picture is
++/// averaged over each pixel's footprint (the shader's `fetch`): the 4K UI plane on a
++/// 1440p output (1.5 texels a pixel) stays sharp. `0`: one bilinear tap, 1.2.4's way.
++pub(crate) fn area_filter() -> u32 {
++    static ON: OnceLock<bool> = OnceLock::new();
++    let on = *ON.get_or_init(|| {
++        let on = crate::switch_on("LARP_PLANE_FILTER");
++        if !on {
++            tracing::info!("present planes: one bilinear tap for a plane larger than the picture (LARP_PLANE_FILTER=0)");
++        }
++        on
++    });
++    if on { 4 } else { 0 }
++}
++
+ /// Whether a non-zero exposure offset is currently active.
+ pub(crate) fn exposure_active() -> bool {
+     exposure_ev().abs() > 1e-4
+@@ -466,7 +501,7 @@ pub(crate) fn record(
+         let hdr = crate::hdr::hdr_active();
+         let exposure_mul = if blend { 1.0f32 } else { exposure_ev().exp2() };
+         let paper_white = crate::hdr::paper_white();
+-        let flags: u32 = if hdr && blend {
++        let flags: u32 = area_filter() | if hdr && blend {
+             2
+         } else if hdr {
+             1
+@@ -505,6 +540,13 @@ pub(crate) fn record(
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn presentation_shaders_compile_with_the_area_filter_and_native_bars() {
++        use windows::core::s;
++        crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1")).unwrap();
++        crate::host::compile(SOURCE, s!("texel"), s!("ps_5_1")).unwrap();
++    }
++
+     fn near(a: [f32; 4], b: [f32; 4]) -> bool {
+         a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-5)
+     }

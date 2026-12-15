@@ -1,0 +1,113 @@
+diff --git a/crates/larp-gpu/src/pipeline/host.rs b/crates/larp-gpu/src/pipeline/host.rs
+index a44c8f8a039cfab8bb1c8812f0ed74dc27bcf53f..ef45151b67c90baceb75a9c5d07477f457405c52 100644
+--- a/crates/larp-gpu/src/pipeline/host.rs
++++ b/crates/larp-gpu/src/pipeline/host.rs
+@@ -231,6 +231,16 @@ impl GraphicsState {
+         (n, formats, self.depth_format.0)
+     }
+ 
++    /// Whether the draws are a pass over the screen (DILIH's `screen_pass`):
++    /// no vertex input, no depth or stencil test, a target, triangles.
++    pub(crate) fn screen_pass(&self) -> bool {
++        self.inputs.is_empty()
++            && (self.depth_format == DXGI_FORMAT_UNKNOWN
++                || !self.depth.DepthEnable.as_bool() && !self.depth.StencilEnable.as_bool())
++            && self.targets.NumRenderTargets > 0
++            && self.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
++    }
++
+     /// Whether a draw can set the quad sample mask with this pipeline (the
+     /// title's dithered fade-in, `super::quad_pipeline`): depth-tested,
+     /// depth format 20, triangles, one sample. Every quad mask variant seen
+@@ -2090,6 +2100,22 @@ mod quad_mask_tests {
+         g
+     }
+ 
++    #[test]
++    fn screen_pass_requires_a_target_and_no_depth_or_stencil_test() {
++        let mut g = eligible();
++        g.targets.NumRenderTargets = 1;
++        assert!(!g.screen_pass());
++        g.depth.DepthEnable = false.into();
++        g.depth.StencilEnable = false.into();
++        assert!(g.screen_pass());
++        g.depth.StencilEnable = true.into();
++        assert!(!g.screen_pass());
++        g.depth_format = DXGI_FORMAT_UNKNOWN;
++        assert!(g.screen_pass());
++        g.targets.NumRenderTargets = 0;
++        assert!(!g.screen_pass());
++    }
++
+     #[test]
+     fn target_sets_ignore_unused_slots_and_include_depth() {
+         let mut g = eligible();
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+index 512ab2132ed989c73c363e0cb22c874b5af3eb57..d830fd1a8149a1e85f0e6060c6460ecc11519c7f 100644
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -2408,6 +2408,7 @@ fn listed() {
+             queued,
+             on_demand,
+             quad_mask_variants = variants,
++            premade = warm::PREMADE.load(Ordering::Relaxed),
+             without_a_stored_shader = without_shader,
+             ms = began.elapsed().as_millis() as u64,
+             peak_private_mib = peak_private >> 20,
+diff --git a/crates/larp-gpu/src/pipeline/make/warm.rs b/crates/larp-gpu/src/pipeline/make/warm.rs
+index 03bd5006bdb73054f9e33ccd6dfa449691406f24..ce91a062c6e5aed853d209ee1dbd513b57c9c703 100644
+--- a/crates/larp-gpu/src/pipeline/make/warm.rs
++++ b/crates/larp-gpu/src/pipeline/make/warm.rs
+@@ -47,8 +47,51 @@ pub(super) fn used_keys() -> Option<&'static HashSet<String>> {
+     USED.get_or_init(|| (warm() == Warm::Used).then(super::super::created::used)).as_ref()
+ }
+ 
++/// `LARP_MENU_PREMAKE=1` (off by default): whether `p` is a graphics pipeline that a draw waits
++/// for when it is not made yet (DILIH: a pass over the screen,
++/// `GraphicsState::screen_pass`, or a bake, [`Pending::lasting`]), to be made ahead and kept like
++/// a used one, from the whole list at the menu and at the title's creation in play; then marked
++/// used. Its first draw in play then finds it made instead of waiting for its compile (their PC:
++/// a 1,143 ms stall for 11 such pipelines in one frame; 2,123 made at the menu, 88 MB, none in
++/// 2 minutes of play). The culling chain cannot be told from a pipeline's state and is not
++/// included. From nerr-kodachrome (kodachromez) patch 6, GPL-3.0-or-later.
++fn premade(p: &Pending) -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    let on = *ON.get_or_init(|| {
++        let on = larp_core::switch::on("LARP_MENU_PREMAKE");
++        if on {
++            tracing::info!("LARP_MENU_PREMAKE=1: screen pass and bake pipelines made ahead at the menu and kept, used before or not");
++        }
++        on
++    });
++    let take = on && premakes(p.base.is_some(), p.graphics.as_deref().map(super::super::host::GraphicsState::screen_pass), p.lasting());
++    if take && !p.used.swap(true, Ordering::Relaxed) {
++        PREMADE.fetch_add(1, Ordering::Relaxed);
++    }
++    take
++}
++
++/// [`premade`]'s rule: not a quad mask variant (`variant`), a graphics pipeline (`screen`:
++/// whether it is a pass over the screen; `None` for compute), a screen pass or a bake (`lasting`).
++fn premakes(variant: bool, screen: Option<bool>, lasting: bool) -> bool {
++    !variant && screen.is_some_and(|screen| screen || lasting)
++}
++
++/// Pipelines [`premade`] marked to be made ahead and kept (said with the listed ones' line).
++pub(super) static PREMADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++
++#[cfg(test)]
++#[test]
++fn only_screen_passes_and_bakes_are_premade() {
++    assert!(premakes(false, Some(true), false), "a screen pass");
++    assert!(premakes(false, Some(false), true), "a bake");
++    assert!(!premakes(false, Some(false), false), "an ordinary draw stays skippable");
++    assert!(!premakes(false, None, true), "compute is made at the menu anyway");
++    assert!(!premakes(true, Some(true), false), "a quad mask variant is drawn whole meanwhile");
++}
++
+ pub(super) fn selected(p: &Pending) -> bool {
+-    p.computes() || p.base.is_some() || select_graphics(p, used_keys())
++    p.computes() || p.base.is_some() || premade(p) || select_graphics(p, used_keys())
+ }
+ 
+ fn select_graphics(p: &Pending, keys: Option<&HashSet<String>>) -> bool {

@@ -1,0 +1,173 @@
+diff --git a/crates/larp-gpu/src/pipeline/created.rs b/crates/larp-gpu/src/pipeline/created.rs
+index 33310cb2698b206870c109a9601aba2c71e85681..0f47ed3b107118f489ac009a125f110a158ed22f 100644
+--- a/crates/larp-gpu/src/pipeline/created.rs
++++ b/crates/larp-gpu/src/pipeline/created.rs
+@@ -67,6 +67,7 @@ const QUADS_FILE: &str = "quad-pipelines.txt";
+ const DRAWN_FILE: &str = "drawn-pipelines.txt";
+ /// Base pipelines asked for by a draw or dispatch, compatible with DILIH.
+ const USED_FILE: &str = "used-pipelines.txt";
++const CINEMATIC_FILE: &str = "cinematic-pipelines.txt";
+ 
+ /// The stages a record names, by their number in it.
+ const STAGES: [&str; 8] = ["vertex", "pixel", "domain", "hull", "geometry", "compute", "amplification", "mesh"];
+@@ -165,6 +166,8 @@ struct Noted {
+     fresh_drawn: Vec<String>,
+     used: HashSet<String>,
+     fresh_used: Vec<String>,
++    cinematic: HashSet<String>,
++    fresh_cinematic: Vec<String>,
+ }
+ 
+ impl Noted {
+@@ -222,6 +225,18 @@ pub(crate) fn note_first_use(key: &str, graphics: bool, base: bool) {
+     }
+ }
+ 
++/// First base graphics requests in cinematics, independent of the warm list.
++pub(crate) fn note_cinematic(key: &str) {
++    if super::blobs::dir().is_none() {
++        return;
++    }
++    let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
++    let noted = noted.get_or_insert_with(Noted::default);
++    if noted.cinematic.insert(key.to_owned()) {
++        noted.fresh_cinematic.push(key.to_owned());
++    }
++}
++
+ /// Whether anything waits for a save.
+ pub(crate) fn waiting() -> bool {
+     NOTED
+@@ -234,6 +249,7 @@ pub(crate) fn waiting() -> bool {
+                 || !n.fresh_quads.is_empty()
+                 || !n.fresh_drawn.is_empty()
+                 || !n.fresh_used.is_empty()
++                || !n.fresh_cinematic.is_empty()
+         })
+ }
+ 
+@@ -252,6 +268,8 @@ struct Disk {
+     drawn_whole: u64,
+     used: HashSet<String>,
+     used_whole: u64,
++    cinematic: HashSet<String>,
++    cinematic_whole: u64,
+     /// Seeded ([`Disk::seeded`]) and not yet checked against the files by
+     /// a save ([`Disk::still_seeded`]): the content fingerprints as the seed read them.
+     seed: Option<SeedFingerprints>,
+@@ -348,6 +366,8 @@ impl Disk {
+             drawn_whole: 0,
+             used: HashSet::new(),
+             used_whole: 0,
++            cinematic: HashSet::new(),
++            cinematic_whole: 0,
+             seed: None,
+         })
+     }
+@@ -424,6 +444,8 @@ impl Disk {
+             drawn_whole: 0,
+             used: HashSet::new(),
+             used_whole: 0,
++            cinematic: HashSet::new(),
++            cinematic_whole: 0,
+             seed: Some(fingerprints),
+         })
+     }
+@@ -535,7 +557,7 @@ fn save_to(
+     noted: &Mutex<Option<Noted>>,
+     append_shaders: impl FnOnce(&Path, u64, &[Arc<Shader>]) -> io::Result<u64>,
+ ) -> Option<io::Result<(usize, usize)>> {
+-    let (fresh, fresh_shaders, fresh_quads, fresh_drawn, mut fresh_used) = {
++    let (fresh, fresh_shaders, fresh_quads, fresh_drawn, mut fresh_used, has_cinematic) = {
+         let mut noted = noted.lock().unwrap_or_else(|e| e.into_inner());
+         let noted = noted.as_mut()?;
+         (
+@@ -544,9 +566,16 @@ fn save_to(
+             std::mem::take(&mut noted.fresh_quads),
+             std::mem::take(&mut noted.fresh_drawn),
+             std::mem::take(&mut noted.fresh_used),
++            !noted.fresh_cinematic.is_empty(),
+         )
+     };
+-    if fresh.is_empty() && fresh_shaders.is_empty() && fresh_quads.is_empty() && fresh_drawn.is_empty() && fresh_used.is_empty() {
++    if fresh.is_empty()
++        && fresh_shaders.is_empty()
++        && fresh_quads.is_empty()
++        && fresh_drawn.is_empty()
++        && fresh_used.is_empty()
++        && !has_cinematic
++    {
+         return None;
+     }
+     let put_back = |new_shaders, new, new_quads: Vec<String>, new_drawn: Vec<String>, new_used: Vec<String>| {
+@@ -628,6 +657,22 @@ fn save_to(
+         }
+         disk.used.extend(fresh_used);
+     }
++    // Leave the optional list queued until the ordinary catalog is durable.
++    // A retry here must never write the preceding lists twice.
++    if has_cinematic {
++        let mut pending = {
++            let mut guard = noted.lock().unwrap_or_else(|e| e.into_inner());
++            std::mem::take(&mut guard.as_mut()?.fresh_cinematic)
++        };
++        let path = dir.join(CINEMATIC_FILE);
++        if let Err(e) = Disk::append_history(&path, &mut pending, &mut disk.cinematic, &mut disk.cinematic_whole) {
++            if let Some(n) = noted.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
++                n.fresh_cinematic.extend(pending);
++            }
++            return Some(Err(e));
++        }
++        disk.cinematic.extend(pending);
++    }
+     Some(Ok((count, disk.keys.len())))
+ }
+ 
+@@ -1733,6 +1778,35 @@ mod tests {
+         assert!(failed.len() <= limit, "{} programs do not translate for a 64-lane host", failed.len());
+     }
+ 
++    #[test]
++    fn cinematic_keys_retry_without_rewriting_used_history() {
++        let dir = std::env::temp_dir().join(format!(
++            "larp-cinematic-keys-test-{}-{}",
++            std::process::id(),
++            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
++        ));
++        let file = dir.join(CINEMATIC_FILE);
++        std::fs::create_dir_all(&file).unwrap();
++        let draw = "a".repeat(32);
++        let dispatch = "b".repeat(32);
++        let noted = Mutex::new(Some(Noted {
++            fresh_drawn: vec![draw.clone()],
++            fresh_used: vec![draw.clone()],
++            fresh_cinematic: vec![draw.clone(), dispatch.clone()],
++            ..Noted::default()
++        }));
++        let mut disk = None;
++        assert!(matches!(save_to(&dir, &mut disk, &noted, append_shaders), Some(Err(_))));
++        std::fs::remove_dir(&file).unwrap();
++        std::fs::write(&file, format!("{draw}\nabcd")).unwrap();
++        assert!(matches!(save_to(&dir, &mut disk, &noted, append_shaders), Some(Ok((0, 0)))));
++        assert_eq!(std::fs::read_to_string(&file).unwrap(), format!("{draw}\n{dispatch}\n"));
++        assert_eq!(std::fs::read_to_string(dir.join(DRAWN_FILE)).unwrap(), format!("{draw}\n"));
++        assert_eq!(std::fs::read_to_string(dir.join(USED_FILE)).unwrap(), format!("{draw}\n"));
++        assert!(save_to(&dir, &mut disk, &noted, append_shaders).is_none());
++        std::fs::remove_dir_all(dir).unwrap();
++    }
++
+     #[test]
+     fn used_keys_retry_without_rewriting_drawn_history() {
+         let dir = std::env::temp_dir().join(format!(
+diff --git a/crates/larp-gpu/src/pipeline/cutscene.rs b/crates/larp-gpu/src/pipeline/cutscene.rs
+index fd82e0d756ecf6737f8863e86e2908c173450e64..544eddef6f8212c01e6802782e18bd71aff7e239 100644
+--- a/crates/larp-gpu/src/pipeline/cutscene.rs
++++ b/crates/larp-gpu/src/pipeline/cutscene.rs
+@@ -129,6 +129,7 @@ static FIRST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+ /// First request during this run, before waiting for the worker.
+ pub(crate) fn first_ask(key: &str, made: bool) {
+     if crate::place::cinematic() {
++        super::created::note_cinematic(key);
+         crate::place::note_first_use(made);
+     }
+     if contains(key) {

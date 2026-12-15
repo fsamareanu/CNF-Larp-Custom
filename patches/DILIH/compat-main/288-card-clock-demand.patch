@@ -1,0 +1,83 @@
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index cb91512914f6c139adfc26e3b376b266d7a860ac..1f55ce7c6a35fe028fc6723b6bbdbf99be4d789c 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -2990,6 +2990,41 @@ fn stood(since: std::time::Instant) {
+     CARD_CLOCK_US[2].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+ }
+ 
++/// Whether the card's clock runs ([`Host::card_clock`]): set the first time
++/// it is wanted ([`card_clock_wanted`]), then for the rest of the run.
++static CARD_CLOCK_RUNS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++/// `LARP_CARD_CLOCK=always`: the card's clock runs from the first send, as
++/// before 1.4 (else only once it is wanted, [`card_clock_wanted`]).
++fn card_clock_always() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| std::env::var("LARP_CARD_CLOCK").is_ok_and(|v| v.trim().eq_ignore_ascii_case("always")))
++}
++
++/// The headline can explicitly report an unavailable busy fraction.
++/// Tracy, the GPU recorder, and card timing all opt in via cardzones.
++fn card_clock_wanted() -> bool {
++    card_clock_always()
++        || crate::overlay::perf::ever_shown()
++        || crate::cardzones::on()
++        || tracing::enabled!(tracing::Level::DEBUG)
++}
++
++#[cfg(test)]
++#[test]
++fn explicit_card_clock_runs_before_the_panel_is_shown() {
++    alone_in_process::alone(
++        module_path!(),
++        "explicit_card_clock_runs_before_the_panel_is_shown",
++        &[("LARP_CARD_CLOCK", " Always "), ("LARP_PERF_OVERLAY", "off")],
++        || {
++            assert!(!crate::overlay::perf::ever_shown());
++            assert!(card_clock_always());
++            assert!(card_clock_wanted());
++        },
++    );
++}
++
+ /// What [`CARD_CLOCK_US`] is measured with.
+ struct CardClock {
+     /// A fence per host queue.
+@@ -10405,10 +10440,18 @@ impl Host {
+         }
+     }
+ 
+-    /// The card's clock ([`CARD_CLOCK_US`]), made at the first send.
++    /// The card's clock ([`CARD_CLOCK_US`]), made at the first send once it
++    /// is wanted ([`card_clock_wanted`]; `LARP_CARD_CLOCK=always`: at the
++    /// first send). `None` until then.
+     fn card_clock(&self) -> Option<&'static CardClock> {
+         static CLOCK: OnceLock<Option<CardClock>> = OnceLock::new();
+         static WATCH: std::sync::Once = std::sync::Once::new();
++        if !CARD_CLOCK_RUNS.load(Ordering::Relaxed) {
++            if !card_clock_wanted() {
++                return None;
++            }
++            CARD_CLOCK_RUNS.store(true, Ordering::Relaxed);
++        }
+         let clock = CLOCK
+             .get_or_init(|| {
+                 // SAFETY: plain fences on our device.
+diff --git a/crates/larp-gpu/src/overlay/perf.rs b/crates/larp-gpu/src/overlay/perf.rs
+index 7b7c47eb37409253f041fc6b9668de85a65ffdce..f4f31bcc0e0f8d9086dfd6f2886dcddb8c7f5b56 100644
+--- a/crates/larp-gpu/src/overlay/perf.rs
++++ b/crates/larp-gpu/src/overlay/perf.rs
+@@ -99,6 +99,12 @@ fn poll_key() {
+ /// The time between two readings of F9 by [`poll_key`].
+ const POLL_EVERY_MS: u64 = 50;
+ 
++/// Whether the panel has been shown this run (toggled on at least once, or
++/// shown from the start): the card's clock runs from then on for its GPU row.
++pub(crate) fn ever_shown() -> bool {
++    toggles() > 0
++}
++
+ /// The next size: small, medium, off, and small again.
+ pub fn toggle() {
+     toggles();

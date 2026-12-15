@@ -1,0 +1,114 @@
+diff --git a/crates/larp-gpu/src/fg_hang.rs b/crates/larp-gpu/src/fg_hang.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..2f56052492490558b231a4bd7229bff7949fffaf
+--- /dev/null
++++ b/crates/larp-gpu/src/fg_hang.rs
+@@ -0,0 +1,70 @@
++//! Frame generation's waits that timed out, for the crash line of a device removal (issue #351).
++//! Report recent Streamline fence and pacer timeouts alongside the removal reason.
++//! Their timing is evidence for the investigation and does not establish the cause.
++
++use std::sync::OnceLock;
++use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
++use std::time::Instant;
++
++static START: OnceLock<Instant> = OnceLock::new();
++/// Milliseconds from [`START`] (plus one) of the last timed-out wait; 0: none yet.
++static LAST_MS: AtomicU64 = AtomicU64::new(0);
++/// The timed-out waits so far.
++static COUNT: AtomicU32 = AtomicU32::new(0);
++
++/// A timed-out wait this long before a removal marks it.
++const WITHIN_MS: u64 = 60_000;
++
++fn now_ms() -> u64 {
++    START.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
++}
++
++/// Whether Streamline's log line `text` says one of frame generation's waits timed out.
++fn timed_out(text: &str) -> bool {
++    let text = text.to_ascii_lowercase();
++    text.contains("timed out") && (text.contains("fence") || text.contains("pacer") || text.contains("flush"))
++}
++
++/// A warning or error line of Streamline's (either path's): noted if it is a timed-out wait.
++pub(crate) fn note(text: &str) {
++    if timed_out(text) {
++        COUNT.fetch_add(1, Relaxed);
++        LAST_MS.fetch_max(now_ms(), Release);
++    }
++}
++
++/// For a removal's crash line: the mark, if frame generation's waits timed out shortly before.
++pub(crate) fn mark() -> Option<String> {
++    mark_at(LAST_MS.load(Acquire), COUNT.load(Relaxed), now_ms())
++}
++
++fn mark_at(last: u64, count: u32, now: u64) -> Option<String> {
++    let before = now.checked_sub(last).filter(|&b| last != 0 && b <= WITHIN_MS)?;
++    Some(format!(
++        "Streamline frame generation waits timed out before removal ({count} of them, \
++         the last {:.1} s before)",
++        before as f64 / 1000.0
++    ))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn streamlines_timed_out_waits_mark_a_removal_shortly_after() {
++        assert!(timed_out("[17:50:25][sl.dlss_g] Wait on gpu fence timed out after 500ms"));
++        assert!(timed_out("Pacer flush has timed out"));
++        assert!(!timed_out("Wait on gpu fence took 3 ms"));
++        assert!(!timed_out("request timed out for the network"));
++        assert_eq!(mark_at(0, 0, 5_000), None, "none seen");
++        assert_eq!(
++            mark_at(1_000, 6, 5_600).as_deref(),
++            Some(
++                "Streamline frame generation waits timed out before removal (6 of them, \
++                 the last 4.6 s before)"
++            )
++        );
++        assert_eq!(mark_at(1_000, 6, 1_000 + WITHIN_MS + 1), None, "long before");
++    }
++}
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 8295f05c1917d0f465484f8b16934ee69bceb5dd..2e203796a016df65c8a061876c70086d9531efd4 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -3596,6 +3596,9 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
+         if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
+             removed = true;
+             text.push_str(&format!("; device removed: {e}"));
++            if let Some(hang) = crate::fg_hang::mark() {
++                text.push_str(&format!("; {hang}"));
++            }
+             // A copy/upload/view thread can discover the removal before a
+             // submitting thread does. Collect DRED here too, or that first
+             // failure loses the fault address and command-list breadcrumbs.
+diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
+index d10efe1f842b59d37502774b26c9290eed16088b..dd494d996b950cdc6a30edaf026c3097507d9e0f 100644
+--- a/crates/larp-gpu/src/lib.rs
++++ b/crates/larp-gpu/src/lib.rs
+@@ -99,6 +99,7 @@ pub mod tableslots;
+ pub mod bvh;
+ pub mod dlss;
+ pub mod dlssfg;
++mod fg_hang;
+ mod fgresume;
+ mod gametaa;
+ mod gbuffer;
+diff --git a/crates/larp-gpu/src/slfg.rs b/crates/larp-gpu/src/slfg.rs
+index 5ba1724c4f4b844cf0c6e276c5b3e1db2a68de61..c6b7afd56c3738a2ad5c4a496e4e0ded96d697d3 100644
+--- a/crates/larp-gpu/src/slfg.rs
++++ b/crates/larp-gpu/src/slfg.rs
+@@ -467,6 +467,7 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
+     static SAID: AtomicU64 = AtomicU64::new(0);
+     match kind {
+         abi::LOG_ERROR | abi::LOG_WARN => {
++            crate::fg_hang::note(text);
+             // A bound: Streamline repeats itself every frame when unhappy.
+             let n = SAID.fetch_add(1, Relaxed);
+             if n < 200 || n.is_multiple_of(1000) {

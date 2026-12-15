@@ -1,0 +1,93 @@
+diff --git a/crates/larp-shader/src/emit/lower.rs b/crates/larp-shader/src/emit/lower.rs
+index ac203daa4500d74aea6b7e8bbf4bd8c9a656aa97..8105f18628f2931081750bf23d70df08c65d6584 100644
+--- a/crates/larp-shader/src/emit/lower.rs
++++ b/crates/larp-shader/src/emit/lower.rs
+@@ -4717,6 +4717,16 @@ pub(super) fn push_need_for_test(block: usize) {
+ /// shortcut: a value joined by a phi counts only where every predecessor is a block all lanes
+ /// run (no lane branch can have split the arriving lanes); loop-carried values never do.
+ pub(super) fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> HashSet<Value> {
++    lane_uniform_with(p, st, all, w32_dst_reads())
++}
++
++/// DILIH diagnostic override for the LarpCity #2096 wave32 fixes.
++fn w32_dst_reads() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("LARP_W32_DST_READS").is_none_or(|v| v != "0"))
++}
++
++fn lane_uniform_with(p: &Program, st: &Structured, all: &[bool], exact: bool) -> HashSet<Value> {
+     let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
+     let mut same: HashSet<Value> = HashSet::new();
+     for b in crate::ir::reverse_postorder(&p.blocks) {
+@@ -4735,7 +4745,7 @@ pub(super) fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> HashSe
+                         && v.sdwa.is_none()
+                         && !name.starts_with("v_mbcnt")
+                         && !name.starts_with("v_cmpx")
+-                        && !name.starts_with("v_div_fmas")
++                        && !(exact && name.starts_with("v_div_fmas"))
+                         && !name.contains("lane") =>
+                 {
+                     let reads_dst = matches!(
+@@ -4743,7 +4753,7 @@ pub(super) fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> HashSe
+                         "v_fmac_f32" | "v_mac_f32" | "v_fmac_f16" | "v_mac_f16" | "v_swap_b32" | "v_swap_b16"
+                     ) || name.starts_with("v_dot");
+                     let mut ops = v.src.to_vec();
+-                    if reads_dst && let Some(dst) = v.dst {
++                    if exact && reads_dst && let Some(dst) = v.dst {
+                         ops.push(dst);
+                     }
+                     ops
+@@ -4765,13 +4775,16 @@ pub(super) fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> HashSe
+                         !read.is_empty() && read.iter().all(|x| same.contains(x))
+                     }
+                     // a scalar is one value; a lane mask is not, unless a compare of such values made it
+-                    Operand::Scalar { code, dwords } if code != NULL => {
++                    Operand::Scalar { code, dwords } if code != NULL && exact => {
+                         (code..code.saturating_add(dwords)).all(|c| {
+                             inst.read(Reg::S(c)).is_none_or(|x| !is_mask(x) || same.contains(&x))
+                         })
+                     }
++                    Operand::Scalar { code, .. } if code != NULL => {
++                        inst.read(Reg::S(code)).is_none_or(|x| !is_mask(x) || same.contains(&x))
++                    }
+                     // VCCZ/EXECZ/SCC/LDS_DIRECT and interpolation attributes are not lane-uniform.
+-                    Operand::Const(251..=254) | Operand::Attr { .. } => false,
++                    Operand::Const(251..=254) | Operand::Attr { .. } if exact => false,
+                     _ => true,
+                 });
+             if alike {
+@@ -16128,9 +16141,9 @@ impl<'a> Lower<'a> {
+         }
+         if let Some((rows, banks)) = masks {
+             // Row (16 lanes, 0..3 across the 64-lane console wave) and bank
+-            // (4 lanes of a row) write masks. Must use `console_lane()` so
++            // (4 lanes of a row) write masks. Use `console_lane()` so
+             // lanes 32..63 on wave32 test row_mask bits 2..3 instead of 0..1.
+-            let clane = self.console_lane();
++            let clane = if w32_dst_reads() { self.console_lane() } else { lane };
+             let (four, two, three) = (k(self, 4), k(self, 2), k(self, 3));
+             let ri = self.s.m.bin(c, Bin::LShr, clane, four);
+             let ri = self.s.m.bin(c, Bin::And, ri, three);
+@@ -23633,9 +23646,11 @@ pub(in crate::emit) mod int_image_load_tests {
+         let program = crate::ir::build(&bytes, true, 8).expect("ir");
+         let st = crate::structure::structure(&program).expect("structure");
+         let all = vec![true; program.blocks.len()];
+-        let uniform = super::lane_uniform(&program, &st, &all);
++        let uniform = super::lane_uniform_with(&program, &st, &all, true);
+         let mov_val = program.blocks[0].insts[0].writes[0].1;
+         let fmac_val = program.blocks[0].insts[1].writes[0].1;
++        let legacy = super::lane_uniform_with(&program, &st, &all, false);
++        assert!(legacy.contains(&mov_val));
+         assert!(uniform.contains(&mov_val), "v_mov_b32 of constant should be uniform");
+         assert!(
+             !uniform.contains(&fmac_val),
+diff --git a/crates/larp-shader/src/lib.rs b/crates/larp-shader/src/lib.rs
+index 620fc99326d72e430c868d543f45d4ee09ea5dbe..c038b029ff9c53e776aac9b7f6e73cf928c75b56 100644
+--- a/crates/larp-shader/src/lib.rs
++++ b/crates/larp-shader/src/lib.rs
+@@ -199,4 +199,5 @@ pub const SWITCHES: &[&str] = &[
+     "LARP_SHADER_LOOP_LIMIT",
+     "LARP_SHADER_OPT",
+     "LARP_SMEM_VEC",
++    "LARP_W32_DST_READS",
+ ];

@@ -1,0 +1,89 @@
+diff --git a/crates/larp-gpu/src/barriers.rs b/crates/larp-gpu/src/barriers.rs
+index e25136893d5f531df0bb34de1fa946c991489542..60ee6e8d8f840d5df52c1394f27012850fc6b042 100644
+--- a/crates/larp-gpu/src/barriers.rs
++++ b/crates/larp-gpu/src/barriers.rs
+@@ -590,12 +590,7 @@ impl Global {
+     /// that `other` enforces when both appear in the same `Barrier` call (after
+     /// [`Read::host_access`] has normalized access pairs).
+     fn subsumes(self, other: Global) -> bool {
+-        let sync_covers = |a: u32, b: u32| (a & SYNC_ALL != 0) || (b & !a) == 0;
+-        let access_covers = |a: u32, b: u32| a == ACCESS_COMMON || (b != ACCESS_COMMON && (b & !a) == 0);
+-        sync_covers(self.sync[0], other.sync[0])
+-            && sync_covers(self.sync[1], other.sync[1])
+-            && access_covers(self.access[0], other.access[0])
+-            && access_covers(self.access[1], other.access[1])
++        deep::subsumes(&self, &other)
+     }
+ 
+     #[cfg(feature = "diagnostics")]
+@@ -907,11 +902,6 @@ impl Read {
+         if self.kept.len() <= 1 {
+             return;
+         }
+-        if self.kept.contains(&FULL) {
+-            self.kept.clear();
+-            self.kept.push(FULL);
+-            return;
+-        }
+         let mut write = 0usize;
+         for read in 0..self.kept.len() {
+             let g = self.kept[read];
+@@ -2511,7 +2501,26 @@ mod coalesce_tests {
+     }
+ 
+     #[test]
+-    fn full_barrier_subsumes_all_others() {
++    fn common_preserves_render_depth_resolve_and_structure_edges_in_both_paths() {
++        use super::{ACCESS_DEPTH_STENCIL_WRITE, ACCESS_RTAS_READ, ACCESS_RTAS_WRITE, deep};
++        for access in [[0x8; 2], [ACCESS_DEPTH_STENCIL_WRITE; 2], [0x2000; 2], [ACCESS_RTAS_WRITE, ACCESS_RTAS_READ]] {
++            let other = Global { sync: [SYNC_ALL; 2], access };
++            for pair in [[FULL, other], [other, FULL]] {
++                let mut read = Read { kept: pair.to_vec(), ..Default::default() };
++                read.coalesce_globals();
++                assert_eq!(read.kept, pair);
++                let mut buffered = Vec::new();
++                for g in pair {
++                    deep::push(&mut buffered, g);
++                }
++                deep::subsume(&mut buffered);
++                assert_eq!(buffered, pair);
++            }
++        }
++    }
++
++    #[test]
++    fn full_barrier_subsumes_common_layout_accesses() {
+         let narrow = Global {
+             sync: [SYNC_COMPUTE_SHADING, SYNC_COPY],
+             access: [ACCESS_UNORDERED_ACCESS, ACCESS_COPY_SOURCE],
+diff --git a/crates/larp-gpu/src/barriers/deep.rs b/crates/larp-gpu/src/barriers/deep.rs
+index c33c00cf2397dda8a0cf5d12881e6c32d34882e1..c90bf2cba51b863851658dba30db4e9c324f0249 100644
+--- a/crates/larp-gpu/src/barriers/deep.rs
++++ b/crates/larp-gpu/src/barriers/deep.rs
+@@ -88,6 +88,9 @@ fn sync_covers(big: u32, small: u32) -> bool {
+     if (big | small) & SYNC_SPLIT != 0 {
+         return big == small;
+     }
++    if big & SYNC_ALL != 0 {
++        return true;
++    }
+     let small = expand(small);
+     expand(big) & small == small
+ }
+@@ -96,7 +99,15 @@ fn access_covers(big: u32, small: u32) -> bool {
+     if big == ACCESS_NO_ACCESS || small == ACCESS_NO_ACCESS {
+         return big == small;
+     }
+-    big == ACCESS_COMMON || (small != ACCESS_COMMON && big & small == small)
++    if big == ACCESS_COMMON {
++        // COMMON covers buffers and the common texture layout, not RTAS,
++        // render targets, depth or resolve accesses.
++        use super::{ACCESS_RTAS_READ, ACCESS_RTAS_WRITE, LAYOUTS};
++        const TEXTURES: u32 = LAYOUTS[0] | LAYOUTS[1] | LAYOUTS[2] | LAYOUTS[3] | LAYOUTS[4];
++        const OTHER: u32 = (TEXTURES & !LAYOUTS[0]) | ACCESS_RTAS_READ | ACCESS_RTAS_WRITE;
++        return small & OTHER == 0;
++    }
++    small != ACCESS_COMMON && big & small == small
+ }
+ 
+ /// Whether `big` covers every stage and access of `small`.

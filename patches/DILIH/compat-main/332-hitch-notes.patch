@@ -1,0 +1,288 @@
+diff --git a/crates/larp-gpu/src/dlss.rs b/crates/larp-gpu/src/dlss.rs
+index 7dffdb2a38b529abd4b1e15023f79395736ba79d..020380784d7596d278ab88d2e17f98597aa9e19d 100644
+--- a/crates/larp-gpu/src/dlss.rs
++++ b/crates/larp-gpu/src/dlss.rs
+@@ -1824,6 +1824,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
+         max_upscale = format_args!("{}x{}", ctx.max_upscale[0], ctx.max_upscale[1]),
+         "upscaler: the title made its FidelityFX context"
+     );
++    crate::hitch::note("the title remade its upscaler context (its frame reset)", None);
+     // SAFETY: the title's slot for the context.
+     unsafe { context.write(Box::into_raw(Box::new(ctx)).cast()) };
+     code
+@@ -2063,9 +2064,13 @@ fn make_feature(
+         }
+     };
+     memory("right before the DLSS feature is made");
++    let began = std::time::Instant::now();
+     // SAFETY: an open host list, a map of the core's and its out pointer.
+     let feature = if rr { NGX_FEATURE_RAY_RECONSTRUCTION } else { NGX_FEATURE_SUPER_SAMPLING };
+     let result = unsafe { (ngx.create)(list, feature, params, &mut handle) };
++    let created = if rr { "DLSS Ray Reconstruction feature made" } else { "DLSS feature made" };
++    let note = if succeeded(result) && !handle.is_null() { created } else { "DLSS feature creation failed" };
++    crate::hitch::note(note, Some(began.elapsed()));
+     memory("right after the DLSS feature is made");
+     if !succeeded(result) || handle.is_null() {
+         // SAFETY: a map from `allocate`.
+@@ -2366,11 +2371,13 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
+                     reused = REUSED.fetch_add(1, Relaxed) + 1,
+                     "DLSS: reused a feature from a destroyed context (LARP_DLSS_REUSE)"
+                 );
++                crate::hitch::note("DLSS feature of the last context reused", None);
+                 let old = slot.replace(feature.clone());
+                 (Some(feature), old)
+             } else if let Some(feature) = kept {
+                 reused = true;
+                 tracing::info!("DLSS: reused the context's previous feature (LARP_DLSS_KEEP)");
++                crate::hitch::note("DLSS feature kept from before taken again", None);
+                 let old = slot.replace(feature.clone());
+                 (Some(feature), old)
+             } else if *refused == Some(asked) {
+diff --git a/crates/larp-gpu/src/dlssfg.rs b/crates/larp-gpu/src/dlssfg.rs
+index 7d275f5959c46eb573deedc50aa36691bb6e6a48..34288a3e90a034bd8d93cc9972af697dd14da715 100644
+--- a/crates/larp-gpu/src/dlssfg.rs
++++ b/crates/larp-gpu/src/dlssfg.rs
+@@ -3157,6 +3157,7 @@ fn make_feature(list: &ID3D12GraphicsCommandList, made: Made) -> Option<Feature>
+     };
+     memory("right after the frame generation feature is made");
+     let of = of?;
++    crate::hitch::note("frame generation feature made", None);
+     FEATURES[made.generator.index()].fetch_add(1, Relaxed);
+     match &of {
+         Of::Ngx(_) => tracing::info!(
+@@ -3889,6 +3890,7 @@ pub(crate) fn present(
+         match proxy.ensure_generator(size, inputs.render, format, wanted.flags, swap_chain) {
+             Ok(Some((provider, memory))) => {
+                 FEATURES[generator.index()].fetch_add(1, Relaxed);
++                crate::hitch::note("frame generation feature made", None);
+                 *held(&FSR_RUNS) = Some(provider.clone());
+                 tracing::info!(
+                     picture = format_args!("{}x{} format {}", size[0], size[1], format.0),
+diff --git a/crates/larp-gpu/src/hitch.rs b/crates/larp-gpu/src/hitch.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..cba3cec6be3753b624b2d305ef95d13132f1cd85
+--- /dev/null
++++ b/crates/larp-gpu/src/hitch.rs
+@@ -0,0 +1,184 @@
++//! Hitches: a time between the title's presents of [`threshold`] or more
++//! is said in the log with what the layer did meanwhile, so that a stutter
++//! can be put down to its cause. Parts of the layer that can take the
++//! render or a title thread a long while note what they did ([`note`]: a
++//! DLSS or frame generation feature made, a pipeline waited for, the
++//! title's upscaler context made); a hitch line names the notes made within
++//! it, and says plainly when there were none (then the time was the
++//! title's own, or the card's, or a stall the layer has no note for).
++//!
++//! `LARP_HITCH_MS` sets the threshold (50 by default, a long frame; 0 turns
++//! it off). With no hitch a present costs one compare (and one flag load).
++//! At most [`PER_WINDOW`] hitch lines are written in a second; the others of
++//! that second are counted and said in one line when it ends ([`Fold`]).
++//!
++//! Ported from larp-frontier v2026.12.07.RC1 (hitch.rs), GPL-3.0.
++
++use std::collections::VecDeque;
++use std::sync::Mutex;
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
++use std::time::{Duration, Instant};
++
++/// Notes kept, at most.
++const KEPT: usize = 256;
++
++static NOTES: Mutex<VecDeque<(Instant, String)>> = Mutex::new(VecDeque::new());
++static HITCHES: AtomicU64 = AtomicU64::new(0);
++static FOLD: Mutex<Fold> = Mutex::new(Fold { from: None, said: 0, folded: 0, longest: Duration::ZERO });
++/// Whether [`FOLD`] holds folded hitches to say when their second ends.
++static FOLDED: AtomicBool = AtomicBool::new(false);
++
++/// Hitch lines written in full in one window, at most.
++const PER_WINDOW: u32 = 5;
++const WINDOW: Duration = Duration::from_secs(1);
++
++/// The rate limit: a window starts at a hitch; its first [`PER_WINDOW`]
++/// hitches are said in full, the rest counted, with the longest.
++struct Fold {
++    from: Option<Instant>,
++    said: u32,
++    folded: u32,
++    longest: Duration,
++}
++
++impl Fold {
++    /// Ends the window when `now` is past it: the hitches folded in it and
++    /// the longest of them, if any.
++    fn close(&mut self, now: Instant) -> Option<(u32, Duration)> {
++        let from = self.from?;
++        if now.saturating_duration_since(from) < WINDOW {
++            return None;
++        }
++        let out = (self.folded > 0).then_some((self.folded, self.longest));
++        *self = Fold { from: None, said: 0, folded: 0, longest: Duration::ZERO };
++        out
++    }
++
++    /// A hitch of `gap` at `now` (after [`Fold::close`]): whether to say it
++    /// in full; if not, it is counted.
++    fn hitch(&mut self, now: Instant, gap: Duration) -> bool {
++        self.from.get_or_insert(now);
++        if self.said < PER_WINDOW {
++            self.said += 1;
++            return true;
++        }
++        self.folded += 1;
++        self.longest = self.longest.max(gap);
++        false
++    }
++}
++
++/// The threshold, read once.
++fn threshold() -> Option<Duration> {
++    static AT: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
++    *AT.get_or_init(|| {
++        let ms = std::env::var("LARP_HITCH_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(50);
++        (ms > 0).then(|| Duration::from_millis(ms))
++    })
++}
++
++/// Notes that the layer did `what` (taking `took`, when known) now.
++pub(crate) fn note(what: &str, took: Option<Duration>) {
++    if threshold().is_none() {
++        return;
++    }
++    let text = match took {
++        Some(t) => format!("{what} ({} ms)", t.as_millis()),
++        None => what.to_owned(),
++    };
++    let mut notes = NOTES.lock().unwrap_or_else(|e| e.into_inner());
++    if notes.len() == KEPT {
++        notes.pop_front();
++    }
++    notes.push_back((Instant::now(), text));
++}
++
++/// The present at `now` came `gap` after the one before: a hitch when the
++/// gap is at least the threshold. Called by the frame meter.
++pub(crate) fn presented(now: Instant, gap: Duration) {
++    let Some(at) = threshold() else { return };
++    if gap < at {
++        if FOLDED.load(Relaxed) {
++            say_folded(fold(now, None).0, at);
++        }
++        return;
++    }
++    let (closed, full) = fold(now, Some(gap));
++    say_folded(closed, at);
++    let since = now.checked_sub(gap).unwrap_or(now);
++    let from = since.checked_sub(Duration::from_millis(5)).unwrap_or(since);
++    let what: Vec<String> = {
++        let mut notes = NOTES.lock().unwrap_or_else(|e| e.into_inner());
++        let within: Vec<String> = notes
++            .iter()
++            .filter(|(t, _)| *t >= from && *t <= now)
++            .map(|(t, w)| format!("+{} ms {w}", t.saturating_duration_since(since).as_millis()))
++            .collect();
++        notes.retain(|(t, _)| *t > now);
++        within
++    };
++    let n = HITCHES.fetch_add(1, Relaxed) + 1;
++    if !full {
++        return;
++    }
++    let frame = crate::frame::current();
++    if what.is_empty() {
++        tracing::warn!(
++            ms = gap.as_millis() as u64,
++            frame,
++            hitch = n,
++            "hitch: no present for this long, and the layer noted nothing it did meanwhile (the title's own work, \
++             the card, or loading)"
++        );
++    } else {
++        tracing::warn!(
++            ms = gap.as_millis() as u64,
++            frame,
++            hitch = n,
++            "hitch: no present for this long; meanwhile: {}",
++            what.join("; ")
++        );
++    }
++}
++
++/// Closes [`FOLD`]'s window if `now` is past it, then takes in the hitch
++/// of `gap`, if one: the closed window's folds, and whether to say the hitch.
++fn fold(now: Instant, gap: Option<Duration>) -> (Option<(u32, Duration)>, bool) {
++    let mut fold = FOLD.lock().unwrap_or_else(|e| e.into_inner());
++    let closed = fold.close(now);
++    let full = gap.is_some_and(|gap| fold.hitch(now, gap));
++    FOLDED.store(fold.folded > 0, Relaxed);
++    (closed, full)
++}
++
++/// The line for a window's folded hitches ([`Fold::close`]), if any.
++fn say_folded(closed: Option<(u32, Duration)>, at: Duration) {
++    let Some((folded, longest)) = closed else { return };
++    tracing::warn!(
++        folded,
++        longest_ms = longest.as_millis() as u64,
++        "hitch: ... and {folded} more over {} ms in the last 1 s, longest {} ms",
++        at.as_millis(),
++        longest.as_millis()
++    );
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn hitches_past_five_a_second_fold_into_one_line() {
++        let t0 = Instant::now();
++        let ms = Duration::from_millis;
++        let mut f = Fold { from: None, said: 0, folded: 0, longest: Duration::ZERO };
++        let said: Vec<bool> = (0..9u64).map(|i| f.hitch(t0 + ms(i * 60), ms(50 + i * 10))).collect();
++        assert_eq!(said, [true, true, true, true, true, false, false, false, false]);
++        assert_eq!(f.close(t0 + ms(999)), None, "the second is not over");
++        assert_eq!(f.close(t0 + ms(1000)), Some((4, ms(130))));
++        // A new second says its first five again; one with none folded says nothing at its end.
++        assert!(f.hitch(t0 + ms(1500), ms(60)));
++        assert_eq!(f.close(t0 + ms(2600)), None);
++        assert_eq!(f.from, None);
++    }
++}
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index bb97ff299ea98b26d763ecef28ff140db97e3eb2..68260b1b88ca66a09a15db9ac66e945a2e6a4240 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -18523,6 +18523,7 @@ impl Meter {
+         if let Some(before) = self.presented.replace(now) {
+             let us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
+             self.intervals.push(us);
++            crate::hitch::presented(now, now - before);
+             crate::watch::note_frame_us(u64::from(us));
+             crate::nancount::presented();
+         }
+diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
+index acb1f67a10785e5eaaf337561f1c59a90d9aa30e..2bb187047d79b9b80c868ea2e5d3101cd3099443 100644
+--- a/crates/larp-gpu/src/lib.rs
++++ b/crates/larp-gpu/src/lib.rs
+@@ -66,6 +66,7 @@ mod heaps;
+ mod sparse;
+ pub mod cache_prune;
+ pub mod cardmem;
++mod hitch;
+ mod hostmem;
+ mod heapcount;
+ pub use heapcount::Counted;
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+index 61190e8d72437985c45ab30bfa4d867fea24ae92..290324d58ab4b253e75d39b62bc9780bfad6af4b 100644
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -1887,6 +1887,9 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
+     }
+     let waited = started.elapsed();
+     note_blocked(waited);
++    if waited >= Duration::from_millis(20) {
++        crate::hitch::note("a draw or dispatch waited for its pipeline", Some(waited));
++    }
+     waits().end(waited.as_micros() as u64);
+     if long_in_play(waited, holding_input()) {
+         // Said for the first 16 and then at each power of two: which pipeline

@@ -1,0 +1,124 @@
+diff --git a/crates/larp-shader/src/emit/lower.rs b/crates/larp-shader/src/emit/lower.rs
+index 90386855b8714fbb3752f5163cbe5c67a35135a3..43b107dc24e2b0d31e879f75339f94c1eeac6887 100644
+--- a/crates/larp-shader/src/emit/lower.rs
++++ b/crates/larp-shader/src/emit/lower.rs
+@@ -6110,6 +6110,25 @@ pub fn ps_keep_waterfall_enabled() -> bool {
+     override_val.unwrap_or_else(|| PS_KEEP_WATERFALL_DEFAULT.load(std::sync::atomic::Ordering::Relaxed))
+ }
+ 
++/// The largest magnitude a guarded colour export keeps: the largest 10-bit float (the
++/// blue of R11G11B10), below the largest 11-bit float (65024) and half (65504), so one
++/// bound serves every float target. The console keeps an overflow at the format's
++/// largest; the host makes it an infinity, which the title's temporal passes and
++/// exposure turn into NaNs that spread.
++const HDR_MAX: f32 = 64512.0;
++
++/// What the guard makes of a colour's bits: NaN 0, a magnitude past [`HDR_MAX`] held to it.
++fn guarded_bits(bits: u32) -> u32 {
++    let abs = bits & 0x7FFF_FFFF;
++    if abs > 0x7F80_0000 {
++        0
++    } else if abs > HDR_MAX.to_bits() {
++        bits & 0x8000_0000 | HDR_MAX.to_bits()
++    } else {
++        bits
++    }
++}
++
+ /// Keep #2095's sign-bit moves and exact rounding unless explicitly disabled.
+ fn isa_exact() -> bool {
+     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+@@ -9859,6 +9878,35 @@ impl<'a> Lower<'a> {
+         self.s.m.bin(c, Bin::Add, h, sign)
+     }
+ 
++    /// `LARP_COLOUR_GUARD=1`: a float colour export as [`guarded_bits`] makes it; done on
++    /// the bits, so a host compiler that takes floats as never NaN cannot fold it away.
++    fn colour_guard(&mut self, f: V) -> V {
++        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++        if !*ON.get_or_init(|| std::env::var_os("LARP_COLOUR_GUARD").is_some_and(|v| v == "1")) {
++            return f;
++        }
++        if let Some(k) = self.s.m.float_k(f) {
++            return self.s.m.f32(guarded_bits(k.to_bits()));
++        }
++        let c = self.cur;
++        let bits = self.as_int(f);
++        let mag = self.s.m.i32(0x7FFF_FFFF);
++        let abs = self.s.m.bin(c, Bin::And, bits, mag);
++        let inf = self.s.m.i32(0x7F80_0000);
++        let nan = self.s.m.cmp(c, pred::IUGT, abs, inf);
++        // (Unsigned on the magnitude's bits: the order of non-negative floats; a NaN is
++        // past it too, which the select after this one takes.)
++        let bound = self.s.m.i32(HDR_MAX.to_bits());
++        let over = self.s.m.cmp(c, pred::IUGT, abs, bound);
++        let sign_bit = self.s.m.i32(0x8000_0000);
++        let sign = self.s.m.bin(c, Bin::And, bits, sign_bit);
++        let big = self.s.m.bin(c, Bin::Or, sign, bound);
++        let zero = self.s.m.i32(0);
++        let r = self.s.m.select(c, over, big, bits);
++        let r = self.s.m.select(c, nan, zero, r);
++        self.as_float(r)
++    }
++
+     /// [`Lower::bfe`] with DXIL's bit field extract: `[iu]bfe` takes width and offset
+     /// mod 32, gives 0 for width 0 and `src >> offset` (arithmetic for `Ibfe`) where the
+     /// field runs to or past bit 31, which is the hardware's rule. Only widths from 32 on
+@@ -20838,8 +20886,11 @@ impl<'a> Lower<'a> {
+                     .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
+                 x = self.as_int(f);
+             }
++            let pixel = self.s.pixel;
+             let el = &mut elements(self, primitive)[id];
+             el.usage |= 1 << col;
++            // A pixel program's float colour target (`LARP_COLOUR_GUARD`).
++            let target = !mesh && pixel && el.kind == 16 && el.comp == 9;
+             let (suffix, x) = match el.comp {
+                 9 if half.is_some() => (".f32", self.as_float(x)),
+                 9 => {
+@@ -20851,6 +20902,7 @@ impl<'a> Lower<'a> {
+                 }
+                 _ => (".i32", x),
+             };
++            let x = if target { self.colour_guard(x) } else { x };
+             let mut args = vec![
+                 self.s.m.i32(id as u32),
+                 self.s.m.i32(0),
+@@ -22037,6 +22089,25 @@ mod rcp_tests {
+ mod color_output_tests {
+     use super::*;
+ 
++    #[test]
++    fn a_colour_export_is_held_to_what_every_float_target_keeps() {
++        let colour = |x: f32| f32::from_bits(guarded_bits(x.to_bits()));
++        assert_eq!(colour(1.5), 1.5);
++        assert_eq!(colour(-2.0), -2.0);
++        assert_eq!(colour(HDR_MAX), HDR_MAX);
++        assert_eq!(colour(65500.0), HDR_MAX);
++        assert_eq!(colour(f32::INFINITY), HDR_MAX);
++        assert_eq!(colour(f32::NEG_INFINITY), -HDR_MAX);
++        assert_eq!(colour(-1e30), -HDR_MAX);
++        assert_eq!(guarded_bits(f32::NAN.to_bits()), 0);
++        assert_eq!(guarded_bits(0xFFC0_0001), 0);
++        assert_eq!(guarded_bits(0x8000_0000), 0x8000_0000, "-0 stays");
++        assert_eq!(guarded_bits(1), 1, "denormals stay");
++        // The largest 10-bit float, under the largest 11-bit float and half.
++        assert_eq!(2f32.powi(15) * (1.0 + 31.0 / 32.0), HDR_MAX);
++        assert!(HDR_MAX < 2f32.powi(15) * (1.0 + 63.0 / 64.0));
++    }
++
+     fn routes(rows: &[u32], cb_shader_mask: u32, slots: &[u8]) -> [Option<usize>; 8] {
+         let stage = StageIo::Ps {
+             inputs: vec![],
+diff --git a/crates/larp-shader/src/lib.rs b/crates/larp-shader/src/lib.rs
+index 9a8a5f9424a3a17d0231dbaa8883e19386ace83d..de3055ccc6e434eec62d772bb037562936ec9e82 100644
+--- a/crates/larp-shader/src/lib.rs
++++ b/crates/larp-shader/src/lib.rs
+@@ -177,6 +177,7 @@ pub fn rect_source() -> &'static str {
+ pub const SWITCHES: &[&str] = &[
+     "LARP_BFE_NATIVE",
+     "LARP_BVH_FENCES",
++    "LARP_COLOUR_GUARD",
+     "LARP_COHERENT_VIEWS",
+     "LARP_CVT_SATURATE",
+     "LARP_DEFER_DISCARDS",

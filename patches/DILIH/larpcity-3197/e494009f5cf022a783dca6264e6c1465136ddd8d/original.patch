@@ -1,0 +1,659 @@
+diff --git a/crates/larp-gpu/src/capture.rs b/crates/larp-gpu/src/capture.rs
+index 159e07d3d1..85d3ccbf4e 100644
+--- a/crates/larp-gpu/src/capture.rs
++++ b/crates/larp-gpu/src/capture.rs
+@@ -267,8 +267,131 @@ pub(crate) fn frame_drew(frame: u64, drawn: u64) {
+     }
+ }
+ 
+-/// Whether frame `n` is saved.
++/// Where the one photo there can be at a time stands ([`PhotoSlot`]).
++#[derive(Debug, PartialEq, Eq)]
++enum PhotoState {
++    /// None asked for: a request is taken.
++    Idle,
++    /// Asked for of frame `at`, to be saved in `folder`.
++    Asked { at: u64, folder: PathBuf },
++    /// Its picture was read back and is being written ([`PhotoWriting`]).
++    Writing,
++}
++
++/// The photo asked for ([`photo`]), one at a time, from the request to the
++/// end of its write. The frame and the folder are one value under one
++/// lock, so the picture read back for a request is saved in that
++/// request's folder and no other; and a request is refused until the one
++/// before it is on disk, so there is never more than one picture's raw
++/// and encoded bytes alive.
++struct PhotoSlot(std::sync::Mutex<PhotoState>);
++
++/// Held while a photo is written; the slot takes a request again when it
++/// is dropped, however the write ended.
++struct PhotoWriting<'a>(&'a PhotoSlot);
++
++impl Drop for PhotoWriting<'_> {
++    fn drop(&mut self) {
++        *self.0.state() = PhotoState::Idle;
++    }
++}
++
++impl PhotoSlot {
++    const fn new() -> Self {
++        Self(std::sync::Mutex::new(PhotoState::Idle))
++    }
++
++    fn state(&self) -> std::sync::MutexGuard<'_, PhotoState> {
++        self.0.lock().unwrap_or_else(|e| e.into_inner())
++    }
++
++    /// Asks for a photo of frame `at`, saved in `folder`. `false`, and
++    /// nothing changes, while another is waited for or written.
++    fn request(&self, at: u64, folder: PathBuf) -> bool {
++        let mut state = self.state();
++        if *state != PhotoState::Idle {
++            return false;
++        }
++        *state = PhotoState::Asked { at, folder };
++        true
++    }
++
++    /// Whether frame `n` is in the time of the photo asked for: from its
++    /// frame to [`PHOTO_WAIT`] presents past it. A request older than
++    /// that is given up here.
++    ///
++    /// The wait is not for a copy to come back: the present that finds a
++    /// frame due records the read-back, runs it and saves it before it
++    /// returns (`Host::present`, [`save_read_back`]), so a slow card makes
++    /// that present late and the count does not move meanwhile. A request
++    /// is only given up after this many presents in a row could make no
++    /// read-back at all, and that is said in the log.
++    fn due(&self, n: u64) -> bool {
++        let mut state = self.state();
++        let PhotoState::Asked { at, .. } = *state else { return false };
++        if n < at {
++            return false;
++        }
++        if n - at > PHOTO_WAIT {
++            *state = PhotoState::Idle;
++            tracing::warn!("photo: not taken, no picture could be read back in {PHOTO_WAIT} presents");
++            return false;
++        }
++        true
++    }
++
++    /// Takes the photo frame `n` is due for ([`PhotoSlot::due`]): the
++    /// folder of that request, and the hold on the slot for its write.
++    /// `None` if `n` is not its frame or it was taken already.
++    fn claim(&self, n: u64) -> Option<(PathBuf, PhotoWriting<'_>)> {
++        if !self.due(n) {
++            return None;
++        }
++        let mut state = self.state();
++        // (Asked for of a frame in time still: only `due` and this end a
++        // request, and a new one is not taken before this one is ended.)
++        let PhotoState::Asked { at, .. } = *state else { return None };
++        if n < at {
++            return None;
++        }
++        let PhotoState::Asked { folder, .. } = std::mem::replace(&mut *state, PhotoState::Writing) else {
++            return None;
++        };
++        Some((folder, PhotoWriting(self)))
++    }
++}
++
++static PHOTO: PhotoSlot = PhotoSlot::new();
++/// Presents a photo waits past its frame for a picture it can save,
++/// before it is given up.
++const PHOTO_WAIT: u64 = 30;
++
++/// Takes a photo: the picture shown two presents from now (what the
++/// screen shows, larp's own panel left out) is saved whole as
++/// `<folder>/photo_<date>_<time>_<milliseconds>.png`, whether or not a capture folder is
++/// set. For the title's own photos, which larp cannot hand to the
++/// console's photo store.
++///
++/// `false`, and nothing changes, while an earlier photo is still to be
++/// saved or is being written: the caller must not tell the title this one
++/// was taken.
++#[must_use]
++pub fn photo(folder: PathBuf) -> bool {
++    PHOTO.request(crate::queue::presented() + 2, folder)
++}
++
++/// Whether frame `n` is to be a photo ([`photo`]).
++fn photo_due(n: u64) -> bool {
++    PHOTO.due(n)
++}
++
++/// Whether frame `n` is saved: a photo ([`photo`]) or for the capture folder.
+ pub(crate) fn wanted(n: u64) -> bool {
++    photo_due(n) || folder_wants(n)
++}
++
++/// Whether frame `n` is saved in the capture folder.
++fn folder_wants(n: u64) -> bool {
+     // Before the world, with `LARP_CAPTURE_WORLD`: every 16th frame too
+     // (small pictures of menus, loading screens and title cards).
+     let before_world = world_on() && n.is_multiple_of(16) && WORLD.load(std::sync::atomic::Ordering::Relaxed) == u64::MAX;
+@@ -314,28 +437,154 @@ fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows:
+         }
+     }
+     let path = folder.join(format!("{name}.png"));
+-    let write = move || {
+-        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+-        let mut header = Vec::new();
+-        header.extend(w.to_be_bytes());
+-        header.extend(h.to_be_bytes());
+-        header.extend([8, 2, 0, 0, 0]); // 8-bit RGB
+-        chunk(&mut png, b"IHDR", &header);
+-        let mut compressed = vec![0u8; zlib_rs::compress_bound(raw.len())];
+-        let (idat, rc) = zlib_rs::compress_slice(&mut compressed, &raw, zlib_rs::DeflateConfig::new(3));
+-        debug_assert_eq!(rc, zlib_rs::ReturnCode::Ok);
+-        chunk(&mut png, b"IDAT", idat);
+-        chunk(&mut png, b"IEND", &[]);
+-        match std::fs::write(&path, png) {
+-            Ok(()) => tracing::trace!(path = %path.display(), "capture: picture saved"),
+-            Err(e) => tracing::warn!(error = %e, path = %path.display(), "capture: picture not saved"),
+-        }
++    let write = move || match std::fs::write(&path, png(w, h, &raw)) {
++        Ok(()) => tracing::trace!(path = %path.display(), "capture: picture saved"),
++        Err(e) => tracing::warn!(error = %e, path = %path.display(), "capture: picture not saved"),
+     };
+     if let Err(e) = std::thread::Builder::new().name("capture".into()).spawn(write) {
+         tracing::warn!(error = %e, "capture: picture not saved; no thread for it");
+     }
+ }
+ 
++/// An 8-bit RGB picture of `w` by `h` as a PNG file; `raw` is its rows,
++/// each led by its filter byte (0).
++fn png(w: u32, h: u32, raw: &[u8]) -> Vec<u8> {
++    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
++    let mut header = Vec::new();
++    header.extend(w.to_be_bytes());
++    header.extend(h.to_be_bytes());
++    header.extend([8, 2, 0, 0, 0]); // 8-bit RGB
++    chunk(&mut png, b"IHDR", &header);
++    let mut compressed = vec![0u8; zlib_rs::compress_bound(raw.len())];
++    let (idat, rc) = zlib_rs::compress_slice(&mut compressed, raw, zlib_rs::DeflateConfig::new(3));
++    debug_assert_eq!(rc, zlib_rs::ReturnCode::Ok);
++    chunk(&mut png, b"IDAT", idat);
++    chunk(&mut png, b"IEND", &[]);
++    png
++}
++
++/// How a texel of a picture read back holds its colour.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++enum Texel {
++    Rgba8,
++    Bgra8,
++    /// `R10G10B10A2_UNORM`, red in the low bits.
++    Rgb10,
++}
++
++impl Texel {
++    fn of(format: DXGI_FORMAT) -> Option<Texel> {
++        match format {
++            DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => Some(Texel::Rgba8),
++            DXGI_FORMAT_B8G8R8A8_UNORM
++            | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
++            | DXGI_FORMAT_B8G8R8X8_UNORM
++            | DXGI_FORMAT_B8G8R8X8_UNORM_SRGB => Some(Texel::Bgra8),
++            DXGI_FORMAT_R10G10B10A2_UNORM => Some(Texel::Rgb10),
++            _ => None,
++        }
++    }
++
++    /// The texel's red, green and blue, 8 bits each.
++    fn rgb(self, p: &[u8]) -> [u8; 3] {
++        match self {
++            Texel::Rgba8 => [p[0], p[1], p[2]],
++            Texel::Bgra8 => [p[2], p[1], p[0]],
++            Texel::Rgb10 => {
++                let v = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
++                [v >> 2 & 0xff, v >> 12 & 0xff, v >> 22 & 0xff].map(|c| c as u8)
++            }
++        }
++    }
++}
++
++/// The rows of a picture (`pitch` bytes apart, 4 bytes a texel) as PNG
++/// rows of 8-bit RGB, whole.
++fn photo_rows(width: u32, height: u32, pitch: usize, texel: Texel, rows: &[u8]) -> Vec<u8> {
++    let (w, h) = (width as usize, height as usize);
++    let mut raw = Vec::with_capacity((w * 3 + 1) * h);
++    for y in 0..h {
++        raw.push(0);
++        let row = &rows[y * pitch..][..w * 4];
++        for p in row.chunks_exact(4) {
++            raw.extend(texel.rgb(p));
++        }
++    }
++    raw
++}
++
++/// The local time as `<date>_<time>_<milliseconds>`.
++fn photo_stamp() -> String {
++    let mut t = windows_sys::Win32::Foundation::SYSTEMTIME::default();
++    // SAFETY: a plain query into a structure of ours.
++    unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t) };
++    format!(
++        "{:04}{:02}{:02}_{:02}{:02}{:02}_{:03}",
++        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds
++    )
++}
++
++fn write_photo(
++    _writing: PhotoWriting<'_>,
++    path: &std::path::Path,
++    width: u32,
++    height: u32,
++    raw: &[u8],
++) -> std::io::Result<()> {
++    use std::io::Write;
++
++    // Check the final filename, including any existing links, before
++    // creating anything. The guard releases the slot on every exit.
++    larp_core::ensure_outside_repo(path).map_err(std::io::Error::other)?;
++    if let Some(folder) = path.parent() {
++        std::fs::create_dir_all(folder)?;
++    }
++    let bytes = png(width, height, raw);
++    std::fs::File::create_new(path)?.write_all(&bytes)
++}
++
++/// Saves the photo [`photo`] asked for from rows read back, in `folder`,
++/// the request's own: whole, in a thread of its own. `writing` is held
++/// until the file is written or given up, and only then is another photo
++/// taken.
++fn save_photo(
++    folder: PathBuf,
++    writing: PhotoWriting<'static>,
++    width: u32,
++    height: u32,
++    pitch: usize,
++    format: DXGI_FORMAT,
++    rows: &[u8],
++) {
++    let Some(texel) = Texel::of(format) else {
++        tracing::warn!(
++            format = format.0,
++            "photo: not saved, the picture is not in a colour format larp writes"
++        );
++        return;
++    };
++    if crate::hdr::hdr_active() {
++        tracing::warn!(
++            "photo: the screen is in HDR10; the photo's colours are the screen's PQ values, \
++             not tone mapped"
++        );
++    }
++    let raw = photo_rows(width, height, pitch, texel, rows);
++    let write = move || {
++        // Dropped at the end of the write, or with the closure if no
++        // thread could be started.
++        let path = folder.join(format!("photo_{}.png", photo_stamp()));
++        let written = write_photo(writing, &path, width, height, &raw);
++        match written {
++            Ok(()) => tracing::info!(path = %path.display(), width, height, "photo: saved"),
++            Err(e) => tracing::warn!(error = %e, path = %path.display(), "photo: not saved"),
++        }
++    };
++    if let Err(e) = std::thread::Builder::new().name("photo".into()).spawn(write) {
++        tracing::warn!(error = %e, "photo: not saved; no thread for it");
++    }
++}
++
+ fn chunk(png: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+     png.extend((data.len() as u32).to_be_bytes());
+     let start = png.len();
+@@ -441,31 +690,42 @@ fn read_back_of(
+     }
+ }
+ 
+-/// Saves a frame read back by [`read_back`] (8-bit color only).
++/// Saves a frame read back by [`read_back`] (8-bit color only; a photo,
++/// [`photo`], also 10-bit).
+ pub(crate) fn save_read_back(
+     frame: u64,
+     buffer: &ID3D12Resource,
+     footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+ ) {
+     let f = footprint.Footprint;
+-    let bgra = match f.Format {
+-        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => false,
+-        DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => true,
+-        other => {
+-            tracing::warn!(format = other.0, "capture: picture not saved; not 8-bit colour");
+-            return;
+-        }
+-    };
++    // Both destinations use the same readback. Map it only once, and
++    // release the photo slot on failure even when a capture was due too.
++    let photo = PHOTO.claim(frame);
++    let capture = photo.is_none() || folder_wants(frame);
+     let mut data = std::ptr::null_mut();
+     // SAFETY: the copy finished (every submission is waited for); the
+-    // mapping spans the footprint's rows.
++    // mapping spans the footprint's rows. Both saves copy before Unmap.
+     unsafe {
+         if buffer.Map(0, None, Some(&mut data)).is_err() {
++            tracing::warn!(frame, "capture: could not map the picture for saving");
+             return;
+         }
+         let len = f.RowPitch as usize * f.Height as usize;
+         let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
+-        save(frame, f.Width, f.Height, f.RowPitch as usize, bgra, rows);
++        if let Some((folder, writing)) = photo {
++            save_photo(folder, writing, f.Width, f.Height, f.RowPitch as usize, f.Format, rows);
++        }
++        if capture {
++            match f.Format {
++                DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => {
++                    save(frame, f.Width, f.Height, f.RowPitch as usize, false, rows);
++                }
++                DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => {
++                    save(frame, f.Width, f.Height, f.RowPitch as usize, true, rows);
++                }
++                other => tracing::warn!(format = other.0, "capture: picture not saved; not 8-bit colour"),
++            }
++        }
+         buffer.Unmap(0, None);
+     }
+ }
+@@ -1738,3 +1998,120 @@ mod probe_shape_tests {
+         }
+     }
+ }
++
++#[cfg(test)]
++mod photo_capture_tests {
++    use super::{PHOTO_WAIT, PhotoSlot, PhotoState, Texel, photo_rows, png};
++    use std::path::PathBuf;
++    use windows::Win32::Graphics::Dxgi::Common::*;
++
++    #[test]
++    fn photo_policy_refuses_checkout_and_releases_slot_for_external_save() {
++        let slot = PhotoSlot::new();
++        let name = format!("larp-photo-test-{}-{}", std::process::id(), super::photo_stamp());
++        let local = PathBuf::from(&name);
++        let external = std::env::temp_dir().join(&name);
++        let save = |folder: &PathBuf| {
++            assert!(slot.request(12, folder.clone()));
++            let (folder, writing) = slot.claim(12).unwrap();
++            super::write_photo(writing, &folder.join("test.png"), 1, 1, &[0, 1, 2, 3])
++        };
++        let err = save(&local).unwrap_err();
++        assert!(matches!(
++            err.get_ref().and_then(|e| e.downcast_ref::<larp_core::PolicyError>()),
++            Some(larp_core::PolicyError::InsideRepo { .. })
++        ));
++        assert!(!local.exists());
++        save(&external).unwrap();
++        assert_eq!(save(&external).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
++        assert_eq!(*slot.state(), PhotoState::Idle);
++        let path = external.join("test.png");
++        assert_eq!(std::fs::read(&path).unwrap(), png(1, 1, &[0, 1, 2, 3]));
++        std::fs::remove_file(path).unwrap();
++        std::fs::remove_dir(external).unwrap();
++    }
++
++    #[test]
++    fn a_second_photo_before_the_first_is_read_back_is_refused() {
++        let slot = PhotoSlot::new();
++        assert!(slot.request(12, PathBuf::from("a")));
++        // The first is still waited for: the second is not taken, and
++        // the first keeps its frame and its folder.
++        assert!(!slot.request(13, PathBuf::from("b")));
++        assert_eq!(*slot.state(), PhotoState::Asked { at: 12, folder: PathBuf::from("a") });
++        assert!(!slot.due(11));
++        assert!(slot.claim(11).is_none());
++        assert!(slot.due(12));
++    }
++
++    /// The interleaving of larpcity/larp#3197's review: A is read back,
++    /// and B is asked for before A's file is written. B is refused until
++    /// then, so A's picture goes to A's folder and B's to B's, and only
++    /// one picture's bytes are alive at a time.
++    #[test]
++    fn a_photo_asked_for_while_another_is_written_is_refused_and_each_keeps_its_folder() {
++        let slot = PhotoSlot::new();
++        assert!(slot.request(12, PathBuf::from("a")));
++        let (folder, writing) = slot.claim(12).expect("frame 12 is A's");
++        assert_eq!(folder, PathBuf::from("a"));
++        // A is being written: nothing is due, B is not taken, and a
++        // second read back of the same frame saves nothing.
++        assert_eq!(*slot.state(), PhotoState::Writing);
++        assert!(!slot.request(13, PathBuf::from("b")));
++        assert!(!slot.due(12));
++        assert!(slot.claim(12).is_none());
++        assert_eq!(*slot.state(), PhotoState::Writing);
++        // A's write ends (however it ended): B is taken, with its own folder.
++        drop(writing);
++        assert_eq!(*slot.state(), PhotoState::Idle);
++        assert!(slot.request(40, PathBuf::from("b")));
++        assert!(slot.claim(39).is_none());
++        let (folder, _writing) = slot.claim(40).expect("frame 40 is B's");
++        assert_eq!(folder, PathBuf::from("b"));
++    }
++
++    #[test]
++    fn a_photo_never_read_back_is_given_up_and_frees_the_slot() {
++        let slot = PhotoSlot::new();
++        assert!(slot.request(12, PathBuf::from("a")));
++        assert!(slot.due(12 + PHOTO_WAIT));
++        assert!(!slot.due(12 + PHOTO_WAIT + 1));
++        assert_eq!(*slot.state(), PhotoState::Idle);
++        assert!(slot.claim(12 + PHOTO_WAIT + 1).is_none());
++        assert!(slot.request(60, PathBuf::from("b")));
++    }
++
++    #[test]
++    fn texels_give_red_green_blue() {
++        assert_eq!(Texel::Rgba8.rgb(&[1, 2, 3, 4]), [1, 2, 3]);
++        assert_eq!(Texel::Bgra8.rgb(&[1, 2, 3, 4]), [3, 2, 1]);
++        // Red 1023, green 512, blue 4, alpha 3.
++        let v: u32 = 1023 | 512 << 10 | 4 << 20 | 3 << 30;
++        assert_eq!(Texel::Rgb10.rgb(&v.to_le_bytes()), [255, 128, 1]);
++    }
++
++    #[test]
++    fn formats_photos_take() {
++        assert_eq!(Texel::of(DXGI_FORMAT_R8G8B8A8_UNORM), Some(Texel::Rgba8));
++        assert_eq!(Texel::of(DXGI_FORMAT_B8G8R8X8_UNORM_SRGB), Some(Texel::Bgra8));
++        assert_eq!(Texel::of(DXGI_FORMAT_R10G10B10A2_UNORM), Some(Texel::Rgb10));
++        assert_eq!(Texel::of(DXGI_FORMAT_R16G16B16A16_FLOAT), None);
++    }
++
++    #[test]
++    fn photo_rows_are_whole_and_skip_the_padding() {
++        // 2 by 2, rows 12 bytes apart (4 bytes of padding each).
++        let rows = [1, 2, 3, 0, 4, 5, 6, 0, 9, 9, 9, 9, 7, 8, 9, 0, 10, 11, 12, 0, 9, 9, 9, 9];
++        let raw = photo_rows(2, 2, 12, Texel::Rgba8, &rows);
++        assert_eq!(raw, [0, 1, 2, 3, 4, 5, 6, 0, 7, 8, 9, 10, 11, 12]);
++    }
++
++    #[test]
++    fn png_has_its_header_and_size() {
++        let file = png(2, 1, &[0, 1, 2, 3, 4, 5, 6]);
++        assert_eq!(&file[..8], b"\x89PNG\r\n\x1a\n");
++        assert_eq!(&file[12..16], b"IHDR");
++        assert_eq!(file[16..24], [0, 0, 0, 2, 0, 0, 0, 1]);
++        assert_eq!(&file[file.len() - 8..file.len() - 4], b"IEND");
++    }
++}
+diff --git a/crates/larp-hle/src/modules/display.rs b/crates/larp-hle/src/modules/display.rs
+index 9b987518ac..2dc15ddd55 100644
+--- a/crates/larp-hle/src/modules/display.rs
++++ b/crates/larp-hle/src/modules/display.rs
+@@ -5,7 +5,7 @@
+ use std::ffi::{c_char, c_void};
+ 
+ use super::xgameruntime::{
+-    Guid, HRESULT, Interface, Methods, NOT_SUPPORTED, Object, add_ref, missing, put, text,
++    Guid, HRESULT, Interface, Methods, NOT_SUPPORTED, Object, S_OK, add_ref, missing, put, text,
+ };
+ 
+ /// HDR mode; asked for with this interface id since 2020.
+@@ -133,13 +133,116 @@ fn last_error() -> HRESULT {
+     (0x8007_0000 | (code & 0xffff)) as i32
+ }
+ 
+-// shortcut: screenshots fail as if capture were unavailable. Taking one needs
+-// a hook in the GPU side: the last presented frame read back as BGRA8 (size,
+-// row pitch, bytes) on request, e.g. `larp_gpu::last_frame() ->
+-// Option<Frame>`, copied from the back buffer after `PresentX`.
+-extern "system" fn take_screenshot(_: This, _user: *const c_void, _result: *mut c_void) -> HRESULT {
+-    tracing::debug!("screenshot: not taken");
+-    NOT_SUPPORTED
++/// A screenshot (`XAppCaptureTakeScreenshot`): the picture shown two
++/// presents from now is saved whole as a PNG file in [`photo_folder`]. The
++/// title takes photo mode's photos this way; when this failed it said it
++/// could not save them. One is taken at a time: while an earlier one is
++/// still to be saved this fails with [`PHOTO_BUSY`] and takes nothing.
++/// `S_OK` means only that the request was accepted: a later readback or
++/// disk-write failure is logged, and cannot be reported back to the title.
++/// The result ([`ScreenshotResult`]) names it, in SDR.
++/// The title's own gallery does not see it: nothing here reads a
++/// screenshot back.
++extern "system" fn take_screenshot(_: This, _user: *const c_void, result: *mut c_void) -> HRESULT {
++    use std::sync::atomic::{AtomicU32, Ordering};
++    static TAKEN: AtomicU32 = AtomicU32::new(0);
++    let folder = photo_folder();
++    let accepted = larp_gpu::capture::photo(folder.clone());
++    let n = accepted.then(|| TAKEN.fetch_add(1, Ordering::Relaxed) + 1);
++    match n {
++        Some(n) => tracing::info!(n, folder = %folder.display(), "screenshot: photo request accepted"),
++        None => tracing::warn!("screenshot: not taken, an earlier one is still being saved"),
++    }
++    // SAFETY: null, or the title's result structure to fill in.
++    unsafe { answer_screenshot(n, result.cast()) }
++}
++
++/// `XAppCaptureTakeScreenshotResult`: the local id, a terminated string, and
++/// the formats the screenshot is in (`XAppCaptureScreenshotFormatFlag`, 16
++/// bits wide).
++#[repr(C)]
++struct ScreenshotResult {
++    local_id: [u8; 250],
++    formats: u16,
++}
++
++const _: () = assert!(
++    std::mem::offset_of!(ScreenshotResult, formats) == 250 && size_of::<ScreenshotResult>() == 252
++);
++
++/// Answers a request for a screenshot: names photo `n` in `result`, or
++/// leaves `result` alone when none was taken.
++///
++/// # Safety
++/// `result` is null or valid for writes of a [`ScreenshotResult`].
++unsafe fn answer_screenshot(n: Option<u32>, result: *mut ScreenshotResult) -> HRESULT {
++    const SDR: u16 = 1;
++    let Some(n) = n else {
++        return PHOTO_BUSY;
++    };
++    if !result.is_null() {
++        let id = format!("larp-photo-{n}\0");
++        // SAFETY: as the caller vouches; the id, of at most 22 bytes, fits.
++        unsafe {
++            result.cast::<u8>().copy_from_nonoverlapping(id.as_ptr(), id.len());
++            (&raw mut (*result).formats).write_unaligned(SDR);
++        }
++    }
++    S_OK
++}
++
++/// A screenshot asked for while an earlier one is still to be saved
++/// (`HRESULT_FROM_WIN32(ERROR_BUSY)`).
++const PHOTO_BUSY: HRESULT = 0x8007_00AA_u32 as i32;
++
++/// Where screenshots go: `LARP_PHOTO_DIR`, else `larp photos` in the user's
++/// Pictures folder (where Windows has it, OneDrive's included).
++fn photo_folder() -> std::path::PathBuf {
++    use std::path::PathBuf;
++    static FOLDER: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
++    FOLDER
++        .get_or_init(|| {
++            if let Some(dir) = std::env::var_os("LARP_PHOTO_DIR").filter(|d| !d.is_empty()) {
++                return PathBuf::from(dir);
++            }
++            let pictures = pictures_folder()
++                .or_else(|| {
++                    std::env::var_os("USERPROFILE").map(|home| PathBuf::from(home).join("Pictures"))
++                })
++                .unwrap_or_else(|| PathBuf::from("."));
++            pictures.join("larp photos")
++        })
++        .clone()
++}
++
++/// The user's Pictures folder, as Explorer's shell folders name it.
++fn pictures_folder() -> Option<std::path::PathBuf> {
++    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
++    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
++    let key = wide(r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders");
++    let value = wide("My Pictures");
++    let mut buffer = vec![0u16; 1024];
++    let mut bytes = (buffer.len() * 2) as u32;
++    // SAFETY: terminated strings and a buffer of `bytes` bytes. An
++    // expandable value comes back expanded (`RRF_RT_REG_SZ` without
++    // `RRF_NOEXPAND`).
++    let status = unsafe {
++        RegGetValueW(
++            HKEY_CURRENT_USER,
++            key.as_ptr(),
++            value.as_ptr(),
++            RRF_RT_REG_SZ,
++            std::ptr::null_mut(),
++            buffer.as_mut_ptr().cast(),
++            &mut bytes,
++        )
++    };
++    if status != 0 {
++        return None;
++    }
++    let len = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
++    let path = String::from_utf16_lossy(&buffer[..len]);
++    (!path.is_empty()).then(|| std::path::PathBuf::from(path))
+ }
+ 
+ static HDR_VTABLE: Methods<5> = Methods([
+@@ -167,3 +270,26 @@ static CAPTURE_VTABLE: Methods<6> = Methods([
+     missing::<4> as *const (),    // 0x20 diagnostic clip
+     take_screenshot as *const (), // 0x28
+ ]);
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// The result is 252 bytes, its format flags the last two of them (the
++    /// GDK's `XAppCaptureTakeScreenshotResult`): what the title keeps after
++    /// it stays as it was, and a refused request writes nothing.
++    #[test]
++    fn a_screenshot_result_is_written_within_its_252_bytes() {
++        const FILL: u8 = 0xA5;
++        let mut buffer = [FILL; 256];
++        // SAFETY: 256 bytes, more than the result.
++        assert_eq!(unsafe { answer_screenshot(None, buffer.as_mut_ptr().cast()) }, PHOTO_BUSY);
++        assert_eq!(buffer, [FILL; 256]);
++        // SAFETY: as above.
++        assert_eq!(unsafe { answer_screenshot(Some(7), buffer.as_mut_ptr().cast()) }, S_OK);
++        assert_eq!(&buffer[..13], b"larp-photo-7\0");
++        assert_eq!(&buffer[250..], &[1, 0, FILL, FILL, FILL, FILL]);
++        // SAFETY: a null result is allowed.
++        assert_eq!(unsafe { answer_screenshot(Some(8), std::ptr::null_mut()) }, S_OK);
++    }
++}
+diff --git a/docs/environment-variables.md b/docs/environment-variables.md
+index fc8f614ce5..6f78ff7e7d 100644
+--- a/docs/environment-variables.md
++++ b/docs/environment-variables.md
+@@ -53,6 +53,7 @@ Folder and file variables (`LARP_DATA_DIR`, `LARP_CACHE_DIR`, `LARP_GAME_DIR`, `
+ | `LARP_MOUSE_INVERT_Y` | `0`, `1` | `0` | Inverts vertical mouse look when `1`. |
+ | `LARP_WHEEL_SCROLL_INVERT` | `0`, `1` | `0` | Inverts scroll-wheel weapon/radio cycling direction. |
+ | `LARP_VEHICLE_AUTO_CENTER` | `1`/`on`, `auto`, `0`/`off` | `1` (on) | `0` keeps the vehicle camera where you left it (no auto-center); `auto` holds it free for 1.5 s after mouse motion, then auto-centers smoothly (build 1.0.2.1). Also `vehicle_auto_center` in `controls.ini`. |
++| `LARP_PHOTO_DIR` | folder path | `larp photos` in your Pictures folder | Where screenshots the game takes are saved, photo mode's photos among them, as full-size `photo_<date>_<time>_<milliseconds>.png` files. Existing files are never overwritten. The folder must be outside the source tree and is created on the first save. The game's own photo gallery does not list them. |
+ | `LARP_KEYBOARD_DRIVING` | `0`, `1` | `1` in Classic PC, `0` otherwise | At the wheel, W / S are gas / brake, A / D steer, Space is the handbrake, and Shift / Ctrl lean (build 1.0.2.1). Also `keyboard_driving` in `controls.ini`. |
+ | `LARP_PROMPTS` | `auto`, `playstation`, `nintendo`, `keys`, `xbox` (or `pad`) | `auto` | In-game button icon style. `auto` with `LARP_CONTROLS=auto` follows the last device used (key caps for keyboard/mouse, PlayStation symbols for a DualSense/DS4, Nintendo labels for an SDL Switch Pro or paired Joy-Con, otherwise Xbox), switching prompts already on screen; with `LARP_CONTROLS=mnk`/`pad` it is chosen once at start (key caps with `mnk` or when no controller is connected, PlayStation symbols if a DualSense/DS4 is connected, otherwise Xbox); `nintendo` (aliases `switch`, `switch-pro`) forces Nintendo labels; `keys` = PC keyboard key caps. |
+ | `LARP_DS_TRIGGERS` | `0`/`off`, `1`/`on`, `2`, `3` | auto (active while a PS pad is connected, including late-connected pads) | `1` forces the title's native PS5 adaptive triggers (`ps5_trigger`), dynamic light bar, R2 vehicle throttle notch, and PS5 rumble curve (build 1.0.2.1); `0` disables all hooks; `2` fixed strong test; `3` PS5 preset demo. Triggers are automatically released (`0x05`) and motors stopped on exit. |

@@ -1,0 +1,1348 @@
+diff --git a/apps/larp/src/run.rs b/apps/larp/src/run.rs
+index 476143e171d83afa96331da0c6d7bde446be5470..a502fa12fd61c42631d31be40af810b084672fbe 100644
+--- a/apps/larp/src/run.rs
++++ b/apps/larp/src/run.rs
+@@ -1135,6 +1135,10 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
+             _ => None,
+         }),
+         ("ds_trigger_strength", "LARP_DS_TRIGGER_STRENGTH", |v| match v {
++            "100%" => Some("100%"),
++            "75%" => Some("75%"),
++            "50%" => Some("50%"),
++            "25%" => Some("25%"),
+             "medium" => Some("medium"),
+             "weak" => Some("weak"),
+             "off" => Some("off"),
+@@ -1155,7 +1159,11 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
+             _ => None,
+         }),
+         ("haptics_gain", "LARP_HAPTICS_GAIN_DB", |v| match v {
++            "-12" => Some("-12"),
++            "-8" => Some("-8"),
++            "-4" => Some("-4"),
+             "0" => Some("0"),
++            "2" => Some("2"),
+             "4" => Some("4"),
+             "6" => Some("6"),
+             "8" => Some("8"),
+diff --git a/crates/larp-game/src/settings.rs b/crates/larp-game/src/settings.rs
+index 84cc66c59284f096ebff7ef36b23b73d01969269..4e46742f18aa7cded4959111f50f34b80cdf22f1 100644
+--- a/crates/larp-game/src/settings.rs
++++ b/crates/larp-game/src/settings.rs
+@@ -112,6 +112,9 @@ pub enum Target {
+     Language,
+     /// Title locale at startup, independent of the layer UI.
+     GameLanguage,
++    /// A knob of the DualSense page (StrangerIX's), applied live by `larp_hle`'s gameinput
++    /// (`ds_knob`): [`DsKnob`].
++    DualSense(DsKnob),
+     /// A size, two u32 fields of the title's settings block: the width at
+     /// `width_at`, the height at `height_at`. Its choices' values are
+     /// [`size`]'s.
+@@ -122,6 +125,47 @@ pub enum Target {
+     RtTuning(RtKnob),
+ }
+ 
++/// A knob of the DualSense page (StrangerIX's, with Darner's PS5 handling), live. Each default is the
++/// console's.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum DsKnob {
++    /// No trigger effect, motor rumble or haptics on menus, the map, a pause or the weapon wheel: 0 off, 1 on.
++    MenuQuiet,
++    /// The PS5's "Vibration & Haptics Strength": 0 to 10.
++    Strength,
++    /// The share of every vibration felt (the trigger buzz gets half the cut): 10 to 100 percent.
++    Comfort,
++    /// An upward compressor for quiet steady haptics (engine, road, water): 0 to 200 percent.
++    HapticsBoost,
++    /// The loud hits held down and the lowest thumps cut: 0 off, 1 on.
++    HapticsSoftening,
++    /// In a plane, an air rumble while the left stick is held off centre: 0 to 200 percent.
++    Turbulence,
++    /// The haptics as HID reports to a DualSense on Bluetooth (a test, on by default): 0 off, 1 on.
++    BtHaptics,
++    /// The motors' share of the title's rumble: 0 to 100 percent.
++    MotorRumble,
++    /// The motors' rumble raised over the title's: 100 to 300 percent, each motor at most its full speed.
++    RumbleBoost,
++    /// The PS5 build's "Adaptive Triggers Resistance": 0 off, 1 on.
++    TriggerResistance,
++    /// The PS5 build's "Adaptive Triggers Vibration": 0 off, 1 on.
++    TriggerBuzz,
++    /// Steps added to the title's trigger shapes in a vehicle of this class (vehicle+250: 0 car, 1 plane,
++    /// 5 bicycle, 7 motorbike, 9 boat): -4 to +5.
++    ClassForce(u8),
++    /// On foot, in proportion to the title's force: -3 to +4.
++    FootForce,
++    /// The PS5's "Adaptive Speed Limiter" (the R2 notch): 0 off, 1 on.
++    SpeedLimiter,
++    /// A click at 30-50% of L2 in a vehicle when the title sends no brake shape: 0 off, 1 on.
++    BrakeClick,
++    /// The DualSense diagnosis in the log, F8 marks: 0 off, 1 on.
++    DebugLog,
++    /// Small time-stamped pictures in `data\ds-shots` with the diagnosis: 0 off, 1 on.
++    DebugPictures,
++}
++
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub enum RtKnob {
+     Clarity,
+@@ -161,6 +205,18 @@ impl Target {
+             Target::KeptTextures => Some("a 24th of the target (128 MB to 1 GB)"),
+             Target::KeptAutoCap => Some("on"),
+             Target::NvapiCvv => Some("off"),
++            Target::DualSense(knob) => Some(match knob {
++                DsKnob::MenuQuiet => "on",
++                DsKnob::Strength => "10",
++                DsKnob::Comfort => "100%",
++                DsKnob::HapticsBoost | DsKnob::Turbulence => "off",
++                DsKnob::HapticsSoftening => "off",
++                DsKnob::MotorRumble | DsKnob::RumbleBoost => "100%",
++                DsKnob::TriggerResistance | DsKnob::TriggerBuzz | DsKnob::SpeedLimiter => "on",
++                DsKnob::ClassForce(_) | DsKnob::FootForce => "+0, the game's",
++                DsKnob::BtHaptics => "on",
++                DsKnob::BrakeClick | DsKnob::DebugLog | DsKnob::DebugPictures => "off",
++            }),
+             Target::Language | Target::GameLanguage => Some("auto"),
+             Target::FirstPerson => Some("off"),
+             Target::Vignette | Target::FilmGrain | Target::LensFlares => Some("on"),
+@@ -205,6 +261,7 @@ impl Target {
+             | Target::FilmGrain
+             | Target::LensFlares
+             | Target::Fov(_)
++            | Target::DualSense(_)
+             | Target::Language | Target::GameLanguage => false,
+         }
+     }
+@@ -296,6 +353,19 @@ const fn c(text: &'static str, value: f64) -> Choice {
+     Choice { text, value }
+ }
+ 
++const VEHICLE_STEPS: &[Choice] = &[
++    c("+0", 0.0),
++    c("+1", 1.0),
++    c("+2", 2.0),
++    c("+3", 3.0),
++    c("+4", 4.0),
++    c("+5", 5.0),
++    c("-1", -1.0),
++    c("-2", -2.0),
++    c("-3", -3.0),
++    c("-4", -4.0),
++];
++
+ const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
+ /// The title's quality levels offered in the file and menu. Its enum table
+ /// (`0x146D70D18`) also has `Custom` (4) and `Special` (5), kept in
+@@ -461,6 +531,222 @@ pub const SETTINGS: &[Setting] = &[
+         when: When::Start("the game asks for its language once, at the start"),
+         env: Some("LARP_GAME_LANGUAGE"),
+     },
++    Setting {
++        key: "ds_bt_haptics",
++        page: Page::Picture,
++        label: "Haptics over Bluetooth (test)",
++        about: "With Haptics on, a DualSense on Bluetooth gets the haptic effects too, sent as a PS5 sends them (sound samples in the pad's own reports, 3000 a second), with the same volume, boost, softening, strength and comfort. A test, on by default (off: the motors only): say how it feels. Over USB the audio device plays them as before.",
++        target: Target::DualSense(DsKnob::BtHaptics),
++        choices: &[c("off", 0.0), c("on", 1.0)],
++        when: When::Now,
++        env: Some("LARP_DS_BT_HAPTICS"),
++    },
++    Setting {
++        key: "ds_menu_quiet",
++        page: Page::Picture,
++        label: "Quiet in menus",
++        about: "No trigger effect, motor rumble or haptics on a PlayStation pad while the game shows its pause menu, map, a loading screen, a shop or the weapon wheel, as on the PS5. Off keeps them. Example: on, a weapon drawn under the weapon wheel does not rumble.",
++        target: Target::DualSense(DsKnob::MenuQuiet),
++        choices: &[c("on", 1.0), c("off", 0.0)],
++        when: When::Now,
++        env: Some("LARP_DS_MENU_QUIET"),
++    },
++    Setting {
++        key: "ds_strength",
++        page: Page::Picture,
++        label: "Strength",
++        about: "The PS5's Vibration & Haptics Strength slider: rumble and haptics together, 10 full, 0 none (the triggers keep their own strength). Example: 5 halves both.",
++        target: Target::DualSense(DsKnob::Strength),
++        choices: &[
++            c("10", 10.0), c("9", 9.0), c("8", 8.0), c("7", 7.0), c("6", 6.0), c("5", 5.0),
++            c("4", 4.0), c("3", 3.0), c("2", 2.0), c("1", 1.0), c("0", 0.0),
++        ],
++        when: When::Now,
++        env: Some("LARP_DS_HAPTICS_STRENGTH"),
++    },
++    Setting {
++        key: "ds_comfort",
++        page: Page::Picture,
++        label: "Comfort",
++        about: "The share of all vibration the hand feels: the motors, the haptics and, half as much, the triggers' buzz. Lower it when long drives tire the hand. Example: 35% (StrangerIX's own).",
++        target: Target::DualSense(DsKnob::Comfort),
++        choices: &[
++            c("100%", 100.0), c("90%", 90.0), c("80%", 80.0), c("70%", 70.0), c("60%", 60.0),
++            c("50%", 50.0), c("35%", 35.0), c("25%", 25.0), c("10%", 10.0),
++        ],
++        when: When::Now,
++        env: Some("LARP_DS_COMFORT"),
++    },
++    Setting {
++        key: "ds_haptics_boost",
++        page: Page::Picture,
++        label: "Haptics boost",
++        about: "Lifts the quiet, steady haptics (an engine, the road, a hull on water) that are hardly felt; loud hits are never raised. More in a vehicle. Example: 100%, an engine at -36 dB comes 7 dB up in a car.",
++        target: Target::DualSense(DsKnob::HapticsBoost),
++        choices: &[c("off", 0.0), c("25%", 25.0), c("50%", 50.0), c("75%", 75.0), c("100%", 100.0), c("150%", 150.0), c("200%", 200.0)],
++        when: When::Now,
++        env: Some("LARP_DS_HAPTICS_LIFT"),
++    },
++    Setting {
++        key: "ds_haptics_softening",
++        page: Page::Picture,
++        label: "Haptics softening",
++        about: "Holds the loud haptic hits down (3 to 1 above -14 dB) and cuts the thumps under 30 Hz, so shots, crashes and landings come 6-9 dB softer and the texture stays. Example: on for long sessions.",
++        target: Target::DualSense(DsKnob::HapticsSoftening),
++        choices: &[c("off", 0.0), c("on", 1.0)],
++        when: When::Now,
++        env: Some("LARP_DS_HAPTICS_TAME"),
++    },
++    Setting {
++        key: "ds_turbulence",
++        page: Page::Picture,
++        label: "Plane turbulence",
++        about: "In a plane, a swelling low air rumble on the haptics while the left stick is held off centre (a bank, a climb, a dive), stronger the further it is held. Example: 60%.",
++        target: Target::DualSense(DsKnob::Turbulence),
++        choices: &[c("off", 0.0), c("25%", 25.0), c("60%", 60.0), c("100%", 100.0), c("150%", 150.0), c("200%", 200.0)],
++        when: When::Now,
++        env: Some("LARP_DS_TURBULENCE"),
++    },
++    Setting {
++        key: "ds_motor_rumble",
++        page: Page::Picture,
++        label: "Motor rumble",
++        about: "The two motors' share of the game's rumble on a PlayStation pad (Rumble off still stops every pad). With Haptics on, lower it to feel mostly the haptics; Bluetooth pads have only the motors. Example: 50%.",
++        target: Target::DualSense(DsKnob::MotorRumble),
++        choices: &[c("100%", 100.0), c("75%", 75.0), c("50%", 50.0), c("25%", 25.0), c("0%", 0.0)],
++        when: When::Now,
++        env: Some("LARP_DS_RUMBLE_SCALE"),
++    },
++    Setting {
++        key: "ds_rumble_boost",
++        page: Page::Picture,
++        label: "Rumble boost",
++        about: "Raises the two motors' rumble over the game's, each motor at most its full speed: the strongest rumble stays, the weaker comes up. Example: 150% for a light pad.",
++        target: Target::DualSense(DsKnob::RumbleBoost),
++        choices: &[c("100%", 100.0), c("150%", 150.0), c("200%", 200.0), c("300%", 300.0)],
++        when: When::Now,
++        env: Some("LARP_DS_RUMBLE_BOOST"),
++    },
++    Setting {
++        key: "ds_trigger_resistance",
++        page: Page::Picture,
++        label: "Trigger resistance",
++        about: "The PS5 version's Adaptive Triggers Resistance: the triggers push back (weapons, the brake, the throttle). Off leaves them free and keeps the buzz. Example: off for a plain trigger pull.",
++        target: Target::DualSense(DsKnob::TriggerResistance),
++        choices: &[c("on", 1.0), c("off", 0.0)],
++        when: When::Now,
++        env: Some("LARP_DS_TRIGGER_RESISTANCE"),
++    },
++    Setting {
++        key: "ds_trigger_buzz",
++        page: Page::Picture,
++        label: "Trigger buzz",
++        about: "The PS5 version's Adaptive Triggers Vibration: the triggers buzz (automatic fire, the engine, the trigger rumble). Off keeps the resistance. Example: off if the buzz is too much.",
++        target: Target::DualSense(DsKnob::TriggerBuzz),
++        choices: &[c("on", 1.0), c("off", 0.0)],
++        when: When::Now,
++        env: Some("LARP_DS_TRIGGER_VIBRATION"),
++    },
++    Setting {
++        key: "ds_triggers_cars",
++        page: Page::Picture,
++        label: "Triggers: cars",
++        about: "Steps added to the game's own trigger points in a car (L2's brake point, R2's speed-limit notch); the rest of the pull stays free. Example: +5 (StrangerIX's own) makes the brake point and the notch firm.",
++        target: Target::DualSense(DsKnob::ClassForce(0)),
++        choices: VEHICLE_STEPS,
++        when: When::Now,
++        env: None,
++    },
++    Setting {
++        key: "ds_triggers_motorbikes",
++        page: Page::Picture,
++        label: "Triggers: motorbikes",
++        about: "Steps added to the game's own trigger points on a motorbike; the rest of the pull stays free. Example: +3.",
++        target: Target::DualSense(DsKnob::ClassForce(7)),
++        choices: VEHICLE_STEPS,
++        when: When::Now,
++        env: None,
++    },
++    Setting {
++        key: "ds_triggers_boats",
++        page: Page::Picture,
++        label: "Triggers: boats",
++        about: "Steps added to the game's own trigger points in a boat (an airboat too); the rest of the pull stays free. Example: +3.",
++        target: Target::DualSense(DsKnob::ClassForce(9)),
++        choices: VEHICLE_STEPS,
++        when: When::Now,
++        env: None,
++    },
++    Setting {
++        key: "ds_triggers_planes",
++        page: Page::Picture,
++        label: "Triggers: planes",
++        about: "Steps added to the game's own trigger points in a plane; the rest of the pull stays free. Example: +2.",
++        target: Target::DualSense(DsKnob::ClassForce(1)),
++        choices: VEHICLE_STEPS,
++        when: When::Now,
++        env: None,
++    },
++    Setting {
++        key: "ds_triggers_bicycles",
++        page: Page::Picture,
++        label: "Triggers: bicycles",
++        about: "Steps added to the game's own trigger points on a bicycle; the rest of the pull stays free. Example: +2 (StrangerIX's own).",
++        target: Target::DualSense(DsKnob::ClassForce(5)),
++        choices: VEHICLE_STEPS,
++        when: When::Now,
++        env: None,
++    },
++    Setting {
++        key: "ds_triggers_on_foot",
++        page: Page::Picture,
++        label: "Triggers: on foot",
++        about: "On foot (weapons, the gym, tools; the game does not tell them apart) the trigger force in proportion to the game's: -3 a quarter, +4 double, up to the pad's most. Example: +2, a pistol's 2 becomes 3.",
++        target: Target::DualSense(DsKnob::FootForce),
++        choices: &[c("+0", 0.0), c("+1", 1.0), c("+2", 2.0), c("+3", 3.0), c("+4", 4.0), c("-1", -1.0), c("-2", -2.0), c("-3", -3.0)],
++        when: When::Now,
++        env: Some("LARP_DS_FOOT_FORCE"),
++    },
++    Setting {
++        key: "ds_speed_limiter",
++        page: Page::Picture,
++        label: "Speed limit notch",
++        about: "The PS5 version's Adaptive Speed Limiter: in a car R2 has a notch where the game asks for one (at 70% of the pull, past it full throttle). Example: off for a smooth R2.",
++        target: Target::DualSense(DsKnob::SpeedLimiter),
++        choices: &[c("on", 1.0), c("off", 0.0)],
++        when: When::Now,
++        env: Some("LARP_DS_SPEED_LIMITER"),
++    },
++    Setting {
++        key: "ds_brake_click",
++        page: Page::Picture,
++        label: "Brake click (L2)",
++        about: "In a vehicle, a click at 30-50% of L2 when the game sends no brake shape: brake up to it for a clean stop, past it to lock the wheels. Example: on with Triggers: cars +2.",
++        target: Target::DualSense(DsKnob::BrakeClick),
++        choices: &[c("off", 0.0), c("on", 1.0)],
++        when: When::Now,
++        env: Some("LARP_DS_BRAKE_POINT"),
++    },
++    Setting {
++        key: "ds_debug_log",
++        page: Page::Picture,
++        label: "Debug log",
++        about: "Writes the DualSense's effects, rumble, haptics levels, place and trigger pull to the log; F8 drops a numbered mark. For a report on GitHub. Example: on, then F8 each time you switch weapon or vehicle.",
++        target: Target::DualSense(DsKnob::DebugLog),
++        choices: &[c("off", 0.0), c("on", 1.0)],
++        when: When::Now,
++        env: Some("LARP_DS_DIAG"),
++    },
++    Setting {
++        key: "ds_debug_pictures",
++        page: Page::Picture,
++        label: "Debug pictures",
++        about: "With the debug log on: small time-stamped screenshots in data\\ds-shots on place changes, weapon draws, F8 and every 12 s, named in the log. Stays on this PC. Example: on for one short drive, then off.",
++        target: Target::DualSense(DsKnob::DebugPictures),
++        choices: &[c("off", 0.0), c("on", 1.0)],
++        when: When::Now,
++        env: None,
++    },
+     Setting {
+         key: "resolution",
+         page: Page::Picture,
+diff --git a/crates/larp-hle/src/modules/gameinput.rs b/crates/larp-hle/src/modules/gameinput.rs
+index c51e2eee1f0d1ecddd48a4e0c1bb1a3a164b7c23..371a6a37289a45cf2c47f4c38590b289ebe84de9 100644
+--- a/crates/larp-hle/src/modules/gameinput.rs
++++ b/crates/larp-hle/src/modules/gameinput.rs
+@@ -136,6 +136,34 @@ pub fn set_dualsense_trigger_intensity(spec: &str) {
+     playstation::set_live_trigger_intensity(spec);
+ }
+ 
++/// Gives a knob of the F10 DualSense page its value (StrangerIX's rows; `None`: the default), live.
++/// Percent rows carry percents, the strength 0 to 10, and the trigger rows steps.
++pub fn ds_knob(knob: larp_game::settings::DsKnob, value: Option<f64>) {
++    use larp_game::settings::DsKnob;
++    let on = |default: bool| value.map_or(default, |v| v >= 0.5);
++    let share = |default: f64| (value.unwrap_or(default) / 100.0) as f32;
++    let steps = || value.unwrap_or(0.0).round() as i8;
++    match knob {
++        DsKnob::MenuQuiet => playstation::set_menu_quiet(on(true)),
++        DsKnob::Strength => playstation::set_vibration_strength((value.unwrap_or(10.0) / 10.0) as f32),
++        DsKnob::Comfort => ps5_trigger::set_comfort(share(100.0)),
++        DsKnob::HapticsBoost => haptics::set_lift(share(0.0)),
++        DsKnob::HapticsSoftening => haptics::set_tame(on(false)),
++        DsKnob::BtHaptics => bt_haptics::set_enabled(on(true)),
++        DsKnob::Turbulence => haptics::set_turbulence(share(0.0)),
++        DsKnob::MotorRumble => playstation::set_motor_share(share(100.0)),
++        DsKnob::RumbleBoost => playstation::set_rumble_boost(share(100.0)),
++        DsKnob::TriggerResistance => ps5_trigger::set_switches(Some(on(true)), None),
++        DsKnob::TriggerBuzz => ps5_trigger::set_switches(None, Some(on(true))),
++        DsKnob::ClassForce(class) => ps5_trigger::set_class_force(class, steps()),
++        DsKnob::FootForce => ps5_trigger::set_foot_force(steps()),
++        DsKnob::SpeedLimiter => larp_loader::vehicle_notch::set_speed_limiter(on(true)),
++        DsKnob::BrakeClick => ps5_trigger::set_brake_click(on(false)),
++        DsKnob::DebugLog => playstation::set_diag(on(false)),
++        DsKnob::DebugPictures => larp_gpu::capture::set_snapshots(on(false)),
++    }
++}
++
+ /// Releases DualSense adaptive triggers (`0x05`), stops rumble motors on all
+ /// connected PlayStation and XInput pads, and stops USB PadHaptics streaming.
+ /// Safe to call from any exit path (`lifecycle::end`, `kernel::exit`, crashes).
+diff --git a/crates/larp-hle/src/modules/gameinput/haptics.rs b/crates/larp-hle/src/modules/gameinput/haptics.rs
+index d1cc61e83ab859a6171c231df0a6f67563cb7f2c..5010ac19407163a1eba8e16f2447027f9035b603 100644
+--- a/crates/larp-hle/src/modules/gameinput/haptics.rs
++++ b/crates/larp-hle/src/modules/gameinput/haptics.rs
+@@ -505,7 +505,11 @@ fn linear_gain(db: f32) -> Option<f32> {
+ /// value such as `40` cannot turn every effect into a clipped full-strength
+ /// buzz.
+ fn gain_from_text(text: Option<&str>) -> f32 {
+-    let db = text.and_then(|v| v.trim().parse::<f32>().ok()).filter(|db| db.is_finite());
++    let db = text.and_then(|v| {
++        let v = v.trim();
++        let number = v.strip_suffix("dB").or_else(|| v.strip_suffix("db")).unwrap_or(v);
++        number.trim().parse::<f32>().ok()
++    }).filter(|db| db.is_finite());
+     if let Some(db) = db.filter(|db| !GAIN_DB_RANGE.contains(db)) {
+         tracing::warn!(db, "LARP_HAPTICS_GAIN_DB is outside -24..+24 dB; clamped");
+     }
+@@ -1539,6 +1543,7 @@ mod tests {
+         assert!(close(gain_from_text(Some("40")), db(24.0)));
+         assert!(close(gain_from_text(Some("-100")), db(-24.0)));
+         assert!(close(gain_from_text(Some(" 8 ")), db(8.0)));
++        assert!(close(gain_from_text(Some("+2 dB")), db(2.0)));
+         assert!(close(gain_from_text(Some("0")), 1.0));
+         for junk in [None, Some(""), Some("x"), Some("NaN"), Some("inf")] {
+             assert!(close(gain_from_text(junk), db(DEFAULT_GAIN_DB)), "{junk:?}");
+diff --git a/crates/larp-hle/src/settings.rs b/crates/larp-hle/src/settings.rs
+index bc0adfcf358e62172fff271e86795987783f3238..3090d5582388c948413a3984f57480ece537e36b 100644
+--- a/crates/larp-hle/src/settings.rs
++++ b/crates/larp-hle/src/settings.rs
+@@ -31,7 +31,7 @@ use std::sync::Mutex;
+ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
+ 
+ use larp_game::hooks::SettingsManager;
+-use larp_game::settings::{BLOCK_SIZE, Kind, RtKnob, SETTINGS, Setting, Target, When, size, size_of};
++use larp_game::settings::{BLOCK_SIZE, DsKnob, Kind, RtKnob, SETTINGS, Setting, Target, When, size, size_of};
+ 
+ pub use menu::{
+     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP, from_pad,
+@@ -344,6 +344,60 @@ fn env(s: &Setting, rejected: &mut Vec<String>) -> Option<(String, f64)> {
+     env_with(s, var, &|name| std::env::var(name).ok(), rejected)
+ }
+ 
++/// A DualSense page knob's variable (StrangerIX's spellings): `on`/`off`/`1`/`0` for a switch; a number
++/// (`-2`, `35%`) for the rest, where a percent row also takes a share without `%` (`0.35`).
++fn ds_value(knob: DsKnob, text: &str) -> Option<f64> {
++    let t = text.trim();
++    match knob {
++        DsKnob::MenuQuiet
++        | DsKnob::HapticsSoftening
++        | DsKnob::TriggerResistance
++        | DsKnob::TriggerBuzz
++        | DsKnob::SpeedLimiter
++        | DsKnob::BrakeClick
++        | DsKnob::DebugLog
++        | DsKnob::DebugPictures
++        | DsKnob::BtHaptics => match t.to_ascii_lowercase().as_str() {
++            "1" | "on" | "true" | "yes" => Some(1.0),
++            "0" | "off" | "false" | "no" => Some(0.0),
++            _ => None,
++        },
++        DsKnob::HapticsBoost | DsKnob::Turbulence if t.eq_ignore_ascii_case("off") => Some(0.0),
++        DsKnob::Comfort | DsKnob::HapticsBoost | DsKnob::Turbulence | DsKnob::MotorRumble | DsKnob::RumbleBoost => {
++            let percent = t.ends_with('%');
++            let v = t.trim_end_matches('%').trim().parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0)?;
++            Some(if percent { v } else { v * 100.0 })
++        }
++        DsKnob::Strength | DsKnob::ClassForce(_) | DsKnob::FootForce => {
++            t.trim_start_matches('+').parse::<f64>().ok().filter(|v| v.is_finite())
++        }
++    }
++}
++
++#[cfg(test)]
++#[test]
++fn dualsense_variables_read_in_their_own_spellings() {
++    assert_eq!(ds_value(DsKnob::MenuQuiet, "0"), Some(0.0));
++    assert_eq!(ds_value(DsKnob::BtHaptics, "1"), Some(1.0));
++    assert_eq!(ds_value(DsKnob::BtHaptics, "off"), Some(0.0));
++    assert_eq!(ds_value(DsKnob::DebugLog, " 1 "), Some(1.0));
++    assert_eq!(ds_value(DsKnob::Comfort, "0.35"), Some(35.0));
++    assert_eq!(ds_value(DsKnob::Comfort, "35%"), Some(35.0));
++    assert_eq!(ds_value(DsKnob::Turbulence, "1"), Some(100.0));
++    assert_eq!(ds_value(DsKnob::FootForce, "-3"), Some(-3.0));
++    assert_eq!(ds_value(DsKnob::MotorRumble, "lots"), None);
++    assert_eq!(ds_value(DsKnob::RumbleBoost, "150%"), Some(150.0));
++    assert_eq!(ds_value(DsKnob::RumbleBoost, "2"), Some(200.0));
++    // Every choice of every DualSense row reads back as its own value.
++    for s in SETTINGS.iter() {
++        if let Target::DualSense(knob) = s.target {
++            for choice in s.choices {
++                assert_eq!(ds_value(knob, choice.text), Some(choice.value), "{} {}", s.key, choice.text);
++            }
++        }
++    }
++}
++
+ /// [`env`] with the variable's text taken by `lookup` (a closure, so a test
+ /// can inject it and no process-global variable is set).
+ fn env_with(
+@@ -378,6 +432,7 @@ fn env_with(
+         lookup(var)?
+     };
+     let value = match s.target {
++        Target::DualSense(knob) => ds_value(knob, &text),
+         // One of the option's own values, by its text (as `settings.ini`
+         // takes it), or a part of the output's size.
+         Target::UpscalerScale | Target::OwnScale => {
+@@ -572,6 +627,7 @@ fn env_values(s: &Setting) -> String {
+         Target::FramePacing => names(),
+         Target::Sharpening => "off, or a number from 0 to 1".to_owned(),
+         Target::Exposure => "off, or a number from -2 to 2".to_owned(),
++        Target::DualSense(_) => names(),
+         Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Fov(_) | Target::DrawScale => names(),
+         Target::FrameGeneration => format!("{}, or 0 to 4", names()),
+         Target::OutputSize { .. } => {
+@@ -618,6 +674,7 @@ fn invalid_environment_warning(rejected: &[String]) -> Option<String> {
+ fn ours(target: Target, value: Option<f64>) {
+     use larp_gpu::reflex::{self, Mode};
+     match target {
++        Target::DualSense(knob) => crate::modules::gameinput::ds_knob(knob, value),
+         Target::Reflex => reflex::set(match value {
+             Some(0.0) => Mode::Off,
+             Some(2.0) => Mode::Boost,
+@@ -737,6 +794,7 @@ fn ours_status(target: Target) -> String {
+         Target::VramLimit | Target::KeptTextures | Target::KeptAutoCap => String::new(),
+         Target::NvapiCvv => larp_gpu::nvapi::status(),
+         Target::WeatherFix => crate::weather::status(),
++        Target::DualSense(_) => String::new(),
+         Target::GameLanguage
+         | Target::Language
+         | Target::FirstPerson
+@@ -1469,6 +1527,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
+             | Target::HdrPeakNits
+             | Target::Fov(_)
+             | Target::RtTuning(_)
++            | Target::DualSense(_)
+             | Target::GameLanguage
+             | Target::Language | Target::DrawScale => None,
+         }
+@@ -1535,6 +1594,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
+             | Target::HdrPeakNits
+             | Target::Fov(_)
+             | Target::RtTuning(_)
++            | Target::DualSense(_)
+             | Target::GameLanguage
+             | Target::Language | Target::DrawScale => {}
+         }
+diff --git a/crates/larp-hle/src/settings/extra.rs b/crates/larp-hle/src/settings/extra.rs
+index f4013596c7b92ba73b216f86b584bb7e3fcef028..f55d0caab153d2b27c5b13afe71f18a2fb56e3e6 100644
+--- a/crates/larp-hle/src/settings/extra.rs
++++ b/crates/larp-hle/src/settings/extra.rs
+@@ -78,6 +78,10 @@ pub(super) const STARTS: &[Start] = &[
+         store: Store::Menu,
+         values: &[
+             ("strong", "look.intensity.strong"),
++            ("100%", "100%"),
++            ("75%", "75%"),
++            ("50%", "50%"),
++            ("25%", "25%"),
+             ("medium", "look.intensity.medium"),
+             ("weak", "look.intensity.weak"),
+             ("off", "menu.choice.off"),
+@@ -109,7 +113,11 @@ pub(super) const STARTS: &[Start] = &[
+         store: Store::Menu,
+         values: &[
+             ("8", "+8 dB"),
++            ("-12", "-12 dB"),
++            ("-8", "-8 dB"),
++            ("-4", "-4 dB"),
+             ("0", "0 dB"),
++            ("2", "+2 dB"),
+             ("4", "+4 dB"),
+             ("6", "+6 dB"),
+             ("10", "+10 dB"),
+@@ -319,6 +327,8 @@ fn match_first_value(o: &Start, raw: &str) -> Option<usize> {
+     }
+ 
+     match o.key {
++        "ds_trigger_strength" => find(&format!("{lower}%")),
++        "haptics_gain" => find(lower.trim_end_matches("db").trim().trim_start_matches('+')),
+         "fg_backend" => match lower.as_str() {
+             "sl" => find("streamline"),
+             "larp" => find("ngx"),
+@@ -805,6 +815,10 @@ mod tests {
+             match_first_value(o, raw).map(|idx| o.values[idx].0)
+         };
+ 
++        assert_eq!(val("ds_trigger_strength", "50"), Some("50%"));
++        assert_eq!(val("ds_trigger_strength", "75%"), Some("75%"));
++        assert_eq!(val("haptics_gain", "+2 dB"), Some("2"));
++        assert_eq!(val("haptics_gain", "-12"), Some("-12"));
+         assert_eq!(val("fg_backend", "streamline"), Some("streamline"));
+         assert_eq!(val("fg_backend", " STREAMLINE "), Some("streamline"));
+         assert_eq!(val("fg_backend", "sl"), Some("streamline"));
+diff --git a/crates/larp-hle/src/settings/look.rs b/crates/larp-hle/src/settings/look.rs
+index 1eddb1ed80c2c84e3bfb3418cbfab5396995bc61..8b149446b2b8aa5a4fd47dc85144d848a0ba8ca4 100644
+--- a/crates/larp-hle/src/settings/look.rs
++++ b/crates/larp-hle/src/settings/look.rs
+@@ -100,7 +100,23 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
+             ("look.section.mouse", &["+sensitivity", "+invert_y", "+wheel_invert"]),
+             ("look.section.camera", &["first_person", "+vehicle_auto_center"]),
+             ("look.section.vehicle", &["*keyboard_driving"]),
+-            ("look.section.pad", &["+controls", "+prompts", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain"]),
++            ("look.section.pad", &["+controls", "+prompts"]),
++        ],
++    ),
++    (
++        "look.tab.dualsense",
++        &[
++            ("look.section.pad", &["+ds_lightbar", "ds_menu_quiet", "ds_strength", "ds_comfort"]),
++            ("look.section.actuators", &[
++                "+ds_haptics", "ds_bt_haptics", "+haptics_gain", "ds_haptics_boost",
++                "ds_haptics_softening", "ds_turbulence", "ds_motor_rumble", "ds_rumble_boost",
++            ]),
++            ("look.section.triggers", &[
++                "+ds_triggers", "+ds_trigger_strength", "ds_trigger_resistance", "ds_trigger_buzz",
++                "ds_triggers_cars", "ds_triggers_motorbikes", "ds_triggers_boats", "ds_triggers_planes",
++                "ds_triggers_bicycles", "ds_triggers_on_foot", "ds_speed_limiter", "ds_brake_click",
++            ]),
++            ("look.section.ds_debug", &["ds_debug_log", "ds_debug_pictures"]),
+         ],
+     ),
+     (
+@@ -2072,6 +2088,22 @@ pub(super) mod tests {
+         }
+     }
+ 
++    #[test]
++    fn each_dualsense_control_has_one_live_row() {
++        let sections = LAYOUT.iter().find(|(name, _)| *name == "look.tab.dualsense").unwrap().1;
++        for setting in crate::settings::SETTINGS {
++            if matches!(setting.target, larp_game::settings::Target::DualSense(_)) {
++                assert_eq!(
++                    sections.iter().flat_map(|(_, keys)| keys.iter()).filter(|&&k| k == setting.key).count(),
++                    1,
++                    "{}",
++                    setting.key
++                );
++                assert!(matches!(setting.when, larp_game::settings::When::Now));
++            }
++        }
++    }
++
+     #[test]
+     fn controls_tab_includes_keyboard_driving_toggle() {
+         let controls = LAYOUT
+diff --git a/locales/de.json b/locales/de.json
+index adb759c0ebd446c3fca25650e0530dc5960095bb..0cf54104b988e92618744afd2249a2ec55278a8e 100644
+--- a/locales/de.json
++++ b/locales/de.json
+@@ -544,6 +544,52 @@
+         "setting.hud_scale.label": "HUD-Skalierung",
+         "setting.imposter_quality.about": "Qualität von Impostern (flache Platzhalter für ferne Objekte).",
+         "setting.imposter_quality.label": "Imposter-Qualität",
++        "look.tab.dualsense": "DualSense",
++        "look.section.actuators": "Feedback",
++        "look.section.triggers": "Trigger",
++        "look.section.ds_debug": "Diagnose",
++        "setting.ds_bt_haptics.label": "Bluetooth-Haptik",
++        "setting.ds_bt_haptics.about": "Feedback · Bluetooth-Haptik (Bluetooth · 3000 Hz). Standard = ein.",
++        "setting.ds_menu_quiet.label": "Ruhe in Menüs",
++        "setting.ds_menu_quiet.about": "Feedback · Ruhe in Menüs (L2/R2 + HID). Standard = ein.",
++        "setting.ds_strength.label": "Stärke",
++        "setting.ds_strength.about": "Feedback · Stärke (0–10). Standard = 10.",
++        "setting.ds_comfort.label": "Komfort",
++        "setting.ds_comfort.about": "Feedback · Komfort (10–100%). Standard = 100%.",
++        "setting.ds_haptics_boost.label": "Leise Effekte verstärken",
++        "setting.ds_haptics_boost.about": "Feedback · Leise Effekte verstärken (0–200%). Standard = aus.",
++        "setting.ds_haptics_softening.label": "Stöße dämpfen",
++        "setting.ds_haptics_softening.about": "Feedback · Stöße dämpfen (30 Hz). Standard = aus.",
++        "setting.ds_turbulence.label": "Turbulenzen",
++        "setting.ds_turbulence.about": "Feedback · Turbulenzen (0–200%). Standard = aus.",
++        "setting.ds_motor_rumble.label": "Motoranteil",
++        "setting.ds_motor_rumble.about": "Feedback · Motoranteil (0–100%). Standard = 100%.",
++        "setting.ds_rumble_boost.label": "Vibration verstärken",
++        "setting.ds_rumble_boost.about": "Feedback · Vibration verstärken (100–300%). Standard = 100%.",
++        "setting.ds_trigger_resistance.label": "Widerstand",
++        "setting.ds_trigger_resistance.about": "Trigger · Widerstand (L2/R2). Standard = ein.",
++        "setting.ds_trigger_buzz.label": "Trigger-Vibration",
++        "setting.ds_trigger_buzz.about": "Trigger · Trigger-Vibration (L2/R2). Standard = ein.",
++        "setting.ds_triggers_cars.label": "Autos",
++        "setting.ds_triggers_cars.about": "Trigger · Autos (−4…+5). Standard = 0.",
++        "setting.ds_triggers_motorbikes.label": "Motorräder",
++        "setting.ds_triggers_motorbikes.about": "Trigger · Motorräder (−4…+5). Standard = 0.",
++        "setting.ds_triggers_boats.label": "Boote",
++        "setting.ds_triggers_boats.about": "Trigger · Boote (−4…+5). Standard = 0.",
++        "setting.ds_triggers_planes.label": "Flugzeuge",
++        "setting.ds_triggers_planes.about": "Trigger · Flugzeuge (−4…+5). Standard = 0.",
++        "setting.ds_triggers_bicycles.label": "Fahrräder",
++        "setting.ds_triggers_bicycles.about": "Trigger · Fahrräder (−4…+5). Standard = 0.",
++        "setting.ds_triggers_on_foot.label": "Zu Fuß",
++        "setting.ds_triggers_on_foot.about": "Trigger · Zu Fuß (−3…+4). Standard = 0.",
++        "setting.ds_speed_limiter.label": "Druckpunkt am Tempolimit",
++        "setting.ds_speed_limiter.about": "Trigger · Druckpunkt am Tempolimit (R2 · 70%). Standard = ein.",
++        "setting.ds_brake_click.label": "Bremsklick",
++        "setting.ds_brake_click.about": "Trigger · Bremsklick (L2 · 30–50%). Standard = aus.",
++        "setting.ds_debug_log.label": "Diagnoseprotokoll",
++        "setting.ds_debug_log.about": "Diagnose · Diagnoseprotokoll (F8 · play.log). Standard = aus.",
++        "setting.ds_debug_pictures.label": "Diagnosebilder",
++        "setting.ds_debug_pictures.about": "Diagnose · Diagnosebilder (F8 · ds-shots/*.png). Standard = aus.",
+         "setting.game_language.about": "Sprache für Texte und Untertitel nach dem Neustart. Automatisch verwendet die Windows-Sprache.",
+         "setting.game_language.label": "Spielsprache",
+         "setting.language.about": "Anzeigesprache für Menü, Leistungs-Overlay und Berater. Wirkt sofort.",
+diff --git a/locales/en.json b/locales/en.json
+index 6e93a0d6944c1e0b7f3f80ed8ac0f099626dfb9f..a25ac6fae0edce4a1884016d2e29c4d1f69ddc79 100644
+--- a/locales/en.json
++++ b/locales/en.json
+@@ -271,8 +271,8 @@
+         "look.start.controls.label": "Input mode",
+         "look.start.display_mode.about": "Window or borderless full screen, at once and at every start. Alt+Enter also switches it while playing.",
+         "look.start.display_mode.label": "Window mode",
+-        "look.start.ds_haptics.about": "Routes the game’s PadHaptics audio submix to the DualSense USB actuators (channels 3–4; built-in speaker stays silent). Toggles live when hooked.",
+-        "look.start.ds_haptics.label": "DualSense USB haptics",
++        "look.start.ds_haptics.about": "Routes controller feedback to the USB actuators or, with Bluetooth haptics enabled, wireless reports. Toggles live when hooked.",
++        "look.start.ds_haptics.label": "DualSense haptics",
+         "look.start.ds_lightbar.about": "Controls the DualSense LED light bar live: follow the game’s dynamic light effects, pick a fixed colour, or turn the LED off.",
+         "look.start.ds_lightbar.label": "DualSense light bar",
+         "look.start.ds_trigger_strength.about": "Live strength scaling for DualSense adaptive triggers (Strong, Medium, Weak, or Off), matching the console trigger effect intensity setting.",
+@@ -285,7 +285,7 @@
+         "look.start.fixed_by": "Fixed by {0}: the menu’s choice is not used.",
+         "look.start.graphics_preset.about": "Applies a reversible graphics preset: ultra-performance upscaling and textures two levels down. It leaves resolution, frame generation, memory budgets and other settings unchanged. Press A to apply or restore the previous values.",
+         "look.start.graphics_preset.label": "Performance preset",
+-        "look.start.haptics_gain.about": "Live actuator gain (in dB) for USB DualSense PadHaptics. Default is +8 dB.",
++        "look.start.haptics_gain.about": "Live actuator gain (in dB) for USB and Bluetooth DualSense PadHaptics. Default is +8 dB.",
+         "look.start.haptics_gain.label": "DualSense haptics gain",
+         "look.start.invert_y.about": "Moving the mouse forward looks down.",
+         "look.start.invert_y.label": "Invert mouse Y axis",
+@@ -541,6 +541,52 @@
+         "setting.hud_scale.label": "HUD scale",
+         "setting.imposter_quality.about": "Quality of imposters (flat stand-ins for distant objects).",
+         "setting.imposter_quality.label": "Imposter quality",
++        "look.tab.dualsense": "DualSense",
++        "look.section.actuators": "Feedback",
++        "look.section.triggers": "Triggers",
++        "look.section.ds_debug": "Diagnostics",
++        "setting.ds_bt_haptics.label": "Bluetooth haptics",
++        "setting.ds_bt_haptics.about": "With Haptics on, a DualSense on Bluetooth gets the haptic effects too, sent as a PS5 sends them (sound samples in the pad's own reports, 3000 a second), with the same volume, boost, softening, strength and comfort. A test, on by default (off: the motors only): say how it feels. Over USB the audio device plays them as before.",
++        "setting.ds_menu_quiet.label": "Quiet menus",
++        "setting.ds_menu_quiet.about": "No trigger effect, motor rumble or haptics on a PlayStation pad while the game shows its pause menu, map, a loading screen, a shop or the weapon wheel, as on the PS5. Off keeps them. Example: on, a weapon drawn under the weapon wheel does not rumble.",
++        "setting.ds_strength.label": "Strength",
++        "setting.ds_strength.about": "The PS5's Vibration & Haptics Strength slider: rumble and haptics together, 10 full, 0 none (the triggers keep their own strength). Example: 5 halves both.",
++        "setting.ds_comfort.label": "Comfort",
++        "setting.ds_comfort.about": "The share of all vibration the hand feels: the motors, the haptics and, half as much, the triggers' buzz. Lower it when long drives tire the hand. Example: 35% (StrangerIX's own).",
++        "setting.ds_haptics_boost.label": "Quiet sound boost",
++        "setting.ds_haptics_boost.about": "Lifts the quiet, steady haptics (an engine, the road, a hull on water) that are hardly felt; loud hits are never raised. More in a vehicle. Example: 100%, an engine at -36 dB comes 7 dB up in a car.",
++        "setting.ds_haptics_softening.label": "Soften impacts",
++        "setting.ds_haptics_softening.about": "Holds the loud haptic hits down (3 to 1 above -14 dB) and cuts the thumps under 30 Hz, so shots, crashes and landings come 6-9 dB softer and the texture stays. Example: on for long sessions.",
++        "setting.ds_turbulence.label": "Turbulence",
++        "setting.ds_turbulence.about": "In a plane, a swelling low air rumble on the haptics while the left stick is held off centre (a bank, a climb, a dive), stronger the further it is held. Example: 60%.",
++        "setting.ds_motor_rumble.label": "Motor share",
++        "setting.ds_motor_rumble.about": "The two motors' share of the game's rumble on a PlayStation pad (Rumble off still stops every pad). With Haptics on, lower it to feel mostly the haptics; Bluetooth pads have only the motors. Example: 50%.",
++        "setting.ds_rumble_boost.label": "Rumble boost",
++        "setting.ds_rumble_boost.about": "Raises the two motors' rumble over the game's, each motor at most its full speed: the strongest rumble stays, the weaker comes up. Example: 150% for a light pad.",
++        "setting.ds_trigger_resistance.label": "Resistance",
++        "setting.ds_trigger_resistance.about": "The PS5 version's Adaptive Triggers Resistance: the triggers push back (weapons, the brake, the throttle). Off leaves them free and keeps the buzz. Example: off for a plain trigger pull.",
++        "setting.ds_trigger_buzz.label": "Trigger vibration",
++        "setting.ds_trigger_buzz.about": "The PS5 version's Adaptive Triggers Vibration: the triggers buzz (automatic fire, the engine, the trigger rumble). Off keeps the resistance. Example: off if the buzz is too much.",
++        "setting.ds_triggers_cars.label": "Cars",
++        "setting.ds_triggers_cars.about": "Steps added to the game's own trigger points in a car (L2's brake point, R2's speed-limit notch); the rest of the pull stays free. Example: +5 (StrangerIX's own) makes the brake point and the notch firm.",
++        "setting.ds_triggers_motorbikes.label": "Motorcycles",
++        "setting.ds_triggers_motorbikes.about": "Steps added to the game's own trigger points on a motorbike; the rest of the pull stays free. Example: +3.",
++        "setting.ds_triggers_boats.label": "Boats",
++        "setting.ds_triggers_boats.about": "Steps added to the game's own trigger points in a boat (an airboat too); the rest of the pull stays free. Example: +3.",
++        "setting.ds_triggers_planes.label": "Planes",
++        "setting.ds_triggers_planes.about": "Steps added to the game's own trigger points in a plane; the rest of the pull stays free. Example: +2.",
++        "setting.ds_triggers_bicycles.label": "Bicycles",
++        "setting.ds_triggers_bicycles.about": "Steps added to the game's own trigger points on a bicycle; the rest of the pull stays free. Example: +2 (StrangerIX's own).",
++        "setting.ds_triggers_on_foot.label": "On foot",
++        "setting.ds_triggers_on_foot.about": "On foot (weapons, the gym, tools; the game does not tell them apart) the trigger force in proportion to the game's: -3 a quarter, +4 double, up to the pad's most. Example: +2, a pistol's 2 becomes 3.",
++        "setting.ds_speed_limiter.label": "Speed limit notch",
++        "setting.ds_speed_limiter.about": "The PS5 version's Adaptive Speed Limiter: in a car R2 has a notch where the game asks for one (at 70% of the pull, past it full throttle). Example: off for a smooth R2.",
++        "setting.ds_brake_click.label": "Brake click",
++        "setting.ds_brake_click.about": "In a vehicle, a click at 30-50% of L2 when the game sends no brake shape: brake up to it for a clean stop, past it to lock the wheels. Example: on with Triggers: cars +2.",
++        "setting.ds_debug_log.label": "Debug log",
++        "setting.ds_debug_log.about": "Writes the DualSense's effects, rumble, haptics levels, place and trigger pull to the log; F8 drops a numbered mark. For a report on GitHub. Example: on, then F8 each time you switch weapon or vehicle.",
++        "setting.ds_debug_pictures.label": "Debug pictures",
++        "setting.ds_debug_pictures.about": "With the debug log on: small time-stamped screenshots in data\\ds-shots on place changes, weapon draws, F8 and every 12 s, named in the log. Stays on this PC. Example: on for one short drive, then off.",
+         "setting.game_language.about": "Language for game text and subtitles on next launch. Auto uses the Windows language.",
+         "setting.game_language.label": "Game language",
+         "setting.language.about": "Display language for the menu, performance overlay and advisor. Takes effect immediately.",
+diff --git a/locales/es.json b/locales/es.json
+index 41f1e5ddda28ba7a518a560f7d49b70053aa3bf9..36c7681d2b31c9b67e6e7365f32af75bafa99a89 100644
+--- a/locales/es.json
++++ b/locales/es.json
+@@ -542,6 +542,52 @@
+         "setting.hud_scale.label": "Escala del HUD",
+         "setting.imposter_quality.about": "Calidad de los impostores (sustitutos planos de objetos lejanos).",
+         "setting.imposter_quality.label": "Calidad de impostores",
++        "look.tab.dualsense": "DualSense",
++        "look.section.actuators": "Respuesta",
++        "look.section.triggers": "Gatillos",
++        "look.section.ds_debug": "Diagnóstico",
++        "setting.ds_bt_haptics.label": "Háptica por Bluetooth",
++        "setting.ds_bt_haptics.about": "Respuesta · Háptica por Bluetooth (Bluetooth · 3000 Hz). Por defecto = sí.",
++        "setting.ds_menu_quiet.label": "Silencio en menús",
++        "setting.ds_menu_quiet.about": "Respuesta · Silencio en menús (L2/R2 + HID). Por defecto = sí.",
++        "setting.ds_strength.label": "Intensidad",
++        "setting.ds_strength.about": "Respuesta · Intensidad (0–10). Por defecto = 10.",
++        "setting.ds_comfort.label": "Comodidad",
++        "setting.ds_comfort.about": "Respuesta · Comodidad (10–100%). Por defecto = 100%.",
++        "setting.ds_haptics_boost.label": "Reforzar efectos suaves",
++        "setting.ds_haptics_boost.about": "Respuesta · Reforzar efectos suaves (0–200%). Por defecto = no.",
++        "setting.ds_haptics_softening.label": "Suavizar golpes",
++        "setting.ds_haptics_softening.about": "Respuesta · Suavizar golpes (30 Hz). Por defecto = no.",
++        "setting.ds_turbulence.label": "Turbulencias",
++        "setting.ds_turbulence.about": "Respuesta · Turbulencias (0–200%). Por defecto = no.",
++        "setting.ds_motor_rumble.label": "Nivel de motores",
++        "setting.ds_motor_rumble.about": "Respuesta · Nivel de motores (0–100%). Por defecto = 100%.",
++        "setting.ds_rumble_boost.label": "Refuerzo de vibración",
++        "setting.ds_rumble_boost.about": "Respuesta · Refuerzo de vibración (100–300%). Por defecto = 100%.",
++        "setting.ds_trigger_resistance.label": "Resistencia",
++        "setting.ds_trigger_resistance.about": "Gatillos · Resistencia (L2/R2). Por defecto = sí.",
++        "setting.ds_trigger_buzz.label": "Vibración de gatillos",
++        "setting.ds_trigger_buzz.about": "Gatillos · Vibración de gatillos (L2/R2). Por defecto = sí.",
++        "setting.ds_triggers_cars.label": "Coches",
++        "setting.ds_triggers_cars.about": "Gatillos · Coches (−4…+5). Por defecto = 0.",
++        "setting.ds_triggers_motorbikes.label": "Motos",
++        "setting.ds_triggers_motorbikes.about": "Gatillos · Motos (−4…+5). Por defecto = 0.",
++        "setting.ds_triggers_boats.label": "Barcos",
++        "setting.ds_triggers_boats.about": "Gatillos · Barcos (−4…+5). Por defecto = 0.",
++        "setting.ds_triggers_planes.label": "Aviones",
++        "setting.ds_triggers_planes.about": "Gatillos · Aviones (−4…+5). Por defecto = 0.",
++        "setting.ds_triggers_bicycles.label": "Bicicletas",
++        "setting.ds_triggers_bicycles.about": "Gatillos · Bicicletas (−4…+5). Por defecto = 0.",
++        "setting.ds_triggers_on_foot.label": "A pie",
++        "setting.ds_triggers_on_foot.about": "Gatillos · A pie (−3…+4). Por defecto = 0.",
++        "setting.ds_speed_limiter.label": "Tope de velocidad",
++        "setting.ds_speed_limiter.about": "Gatillos · Tope de velocidad (R2 · 70%). Por defecto = sí.",
++        "setting.ds_brake_click.label": "Clic de freno",
++        "setting.ds_brake_click.about": "Gatillos · Clic de freno (L2 · 30–50%). Por defecto = no.",
++        "setting.ds_debug_log.label": "Registro de diagnóstico",
++        "setting.ds_debug_log.about": "Diagnóstico · Registro de diagnóstico (F8 · play.log). Por defecto = no.",
++        "setting.ds_debug_pictures.label": "Capturas de diagnóstico",
++        "setting.ds_debug_pictures.about": "Diagnóstico · Capturas de diagnóstico (F8 · ds-shots/*.png). Por defecto = no.",
+         "setting.game_language.about": "Idioma de los textos y subtítulos al reiniciar. El modo automático usa el idioma de Windows.",
+         "setting.game_language.label": "Idioma del juego",
+         "setting.language.about": "Idioma del menú, del panel de rendimiento y del asesor. Se aplica al momento.",
+diff --git a/locales/fr.json b/locales/fr.json
+index 23802dcd79c00d62ab9c841a7f51ca1390c6f139..c5083119f05640d9f64fcf810278709c71cda3b2 100644
+--- a/locales/fr.json
++++ b/locales/fr.json
+@@ -544,6 +544,52 @@
+         "setting.hud_scale.label": "Échelle du HUD",
+         "setting.imposter_quality.about": "Qualité des imposteurs (substituts plats pour objets lointains).",
+         "setting.imposter_quality.label": "Qualité imposteurs",
++        "look.tab.dualsense": "DualSense",
++        "look.section.actuators": "Retour haptique",
++        "look.section.triggers": "Gâchettes",
++        "look.section.ds_debug": "Diagnostic",
++        "setting.ds_bt_haptics.label": "Haptique Bluetooth",
++        "setting.ds_bt_haptics.about": "Retour haptique · Haptique Bluetooth (Bluetooth · 3000 Hz). défaut = activé.",
++        "setting.ds_menu_quiet.label": "Silence dans les menus",
++        "setting.ds_menu_quiet.about": "Retour haptique · Silence dans les menus (L2/R2 + HID). défaut = activé.",
++        "setting.ds_strength.label": "Intensité",
++        "setting.ds_strength.about": "Retour haptique · Intensité (0–10). défaut = 10.",
++        "setting.ds_comfort.label": "Confort",
++        "setting.ds_comfort.about": "Retour haptique · Confort (10–100%). défaut = 100%.",
++        "setting.ds_haptics_boost.label": "Amplifier les effets doux",
++        "setting.ds_haptics_boost.about": "Retour haptique · Amplifier les effets doux (0–200%). défaut = désactivé.",
++        "setting.ds_haptics_softening.label": "Atténuer les chocs",
++        "setting.ds_haptics_softening.about": "Retour haptique · Atténuer les chocs (30 Hz). défaut = désactivé.",
++        "setting.ds_turbulence.label": "Turbulences",
++        "setting.ds_turbulence.about": "Retour haptique · Turbulences (0–200%). défaut = désactivé.",
++        "setting.ds_motor_rumble.label": "Part des moteurs",
++        "setting.ds_motor_rumble.about": "Retour haptique · Part des moteurs (0–100%). défaut = 100%.",
++        "setting.ds_rumble_boost.label": "Amplifier les vibrations",
++        "setting.ds_rumble_boost.about": "Retour haptique · Amplifier les vibrations (100–300%). défaut = 100%.",
++        "setting.ds_trigger_resistance.label": "Résistance",
++        "setting.ds_trigger_resistance.about": "Gâchettes · Résistance (L2/R2). défaut = activé.",
++        "setting.ds_trigger_buzz.label": "Vibration des gâchettes",
++        "setting.ds_trigger_buzz.about": "Gâchettes · Vibration des gâchettes (L2/R2). défaut = activé.",
++        "setting.ds_triggers_cars.label": "Voitures",
++        "setting.ds_triggers_cars.about": "Gâchettes · Voitures (−4…+5). défaut = 0.",
++        "setting.ds_triggers_motorbikes.label": "Motos",
++        "setting.ds_triggers_motorbikes.about": "Gâchettes · Motos (−4…+5). défaut = 0.",
++        "setting.ds_triggers_boats.label": "Bateaux",
++        "setting.ds_triggers_boats.about": "Gâchettes · Bateaux (−4…+5). défaut = 0.",
++        "setting.ds_triggers_planes.label": "Avions",
++        "setting.ds_triggers_planes.about": "Gâchettes · Avions (−4…+5). défaut = 0.",
++        "setting.ds_triggers_bicycles.label": "Vélos",
++        "setting.ds_triggers_bicycles.about": "Gâchettes · Vélos (−4…+5). défaut = 0.",
++        "setting.ds_triggers_on_foot.label": "À pied",
++        "setting.ds_triggers_on_foot.about": "Gâchettes · À pied (−3…+4). défaut = 0.",
++        "setting.ds_speed_limiter.label": "Cran du limiteur",
++        "setting.ds_speed_limiter.about": "Gâchettes · Cran du limiteur (R2 · 70%). défaut = activé.",
++        "setting.ds_brake_click.label": "Clic de freinage",
++        "setting.ds_brake_click.about": "Gâchettes · Clic de freinage (L2 · 30–50%). défaut = désactivé.",
++        "setting.ds_debug_log.label": "Journal de diagnostic",
++        "setting.ds_debug_log.about": "Diagnostic · Journal de diagnostic (F8 · play.log). défaut = désactivé.",
++        "setting.ds_debug_pictures.label": "Captures de diagnostic",
++        "setting.ds_debug_pictures.about": "Diagnostic · Captures de diagnostic (F8 · ds-shots/*.png). défaut = désactivé.",
+         "setting.game_language.about": "Langue des textes et sous-titres au prochain lancement. Le mode automatique utilise la langue de Windows.",
+         "setting.game_language.label": "Langue du jeu",
+         "setting.language.about": "Langue d'affichage du menu, de l'overlay de performance et du conseiller. Effet immédiat.",
+diff --git a/locales/it.json b/locales/it.json
+index 1f8e3f6a63e703263dac5a212a8e59ffad9426e6..8fcfb3abf37d4a6b277e9fa7617a6506e379c756 100644
+--- a/locales/it.json
++++ b/locales/it.json
+@@ -541,6 +541,52 @@
+         "setting.hud_scale.label": "Scala dell'HUD",
+         "setting.imposter_quality.about": "Qualità degli imposter (sagome piatte per gli oggetti lontani).",
+         "setting.imposter_quality.label": "Qualità degli imposter",
++        "look.tab.dualsense": "DualSense",
++        "look.section.actuators": "Feedback",
++        "look.section.triggers": "Grilletti",
++        "look.section.ds_debug": "Diagnostica",
++        "setting.ds_bt_haptics.label": "Aptica Bluetooth",
++        "setting.ds_bt_haptics.about": "Feedback · Aptica Bluetooth (Bluetooth · 3000 Hz). predefinito = attivato.",
++        "setting.ds_menu_quiet.label": "Silenzio nei menu",
++        "setting.ds_menu_quiet.about": "Feedback · Silenzio nei menu (L2/R2 + HID). predefinito = attivato.",
++        "setting.ds_strength.label": "Intensità",
++        "setting.ds_strength.about": "Feedback · Intensità (0–10). predefinito = 10.",
++        "setting.ds_comfort.label": "Comfort",
++        "setting.ds_comfort.about": "Feedback · Comfort (10–100%). predefinito = 100%.",
++        "setting.ds_haptics_boost.label": "Amplifica effetti deboli",
++        "setting.ds_haptics_boost.about": "Feedback · Amplifica effetti deboli (0–200%). predefinito = disattivato.",
++        "setting.ds_haptics_softening.label": "Attenua impatti",
++        "setting.ds_haptics_softening.about": "Feedback · Attenua impatti (30 Hz). predefinito = disattivato.",
++        "setting.ds_turbulence.label": "Turbolenza",
++        "setting.ds_turbulence.about": "Feedback · Turbolenza (0–200%). predefinito = disattivato.",
++        "setting.ds_motor_rumble.label": "Livello motori",
++        "setting.ds_motor_rumble.about": "Feedback · Livello motori (0–100%). predefinito = 100%.",
++        "setting.ds_rumble_boost.label": "Amplifica vibrazione",
++        "setting.ds_rumble_boost.about": "Feedback · Amplifica vibrazione (100–300%). predefinito = 100%.",
++        "setting.ds_trigger_resistance.label": "Resistenza",
++        "setting.ds_trigger_resistance.about": "Grilletti · Resistenza (L2/R2). predefinito = attivato.",
++        "setting.ds_trigger_buzz.label": "Vibrazione grilletti",
++        "setting.ds_trigger_buzz.about": "Grilletti · Vibrazione grilletti (L2/R2). predefinito = attivato.",
++        "setting.ds_triggers_cars.label": "Auto",
++        "setting.ds_triggers_cars.about": "Grilletti · Auto (−4…+5). predefinito = 0.",
++        "setting.ds_triggers_motorbikes.label": "Moto",
++        "setting.ds_triggers_motorbikes.about": "Grilletti · Moto (−4…+5). predefinito = 0.",
++        "setting.ds_triggers_boats.label": "Barche",
++        "setting.ds_triggers_boats.about": "Grilletti · Barche (−4…+5). predefinito = 0.",
++        "setting.ds_triggers_planes.label": "Aerei",
++        "setting.ds_triggers_planes.about": "Grilletti · Aerei (−4…+5). predefinito = 0.",
++        "setting.ds_triggers_bicycles.label": "Biciclette",
++        "setting.ds_triggers_bicycles.about": "Grilletti · Biciclette (−4…+5). predefinito = 0.",
++        "setting.ds_triggers_on_foot.label": "A piedi",
++        "setting.ds_triggers_on_foot.about": "Grilletti · A piedi (−3…+4). predefinito = 0.",
++        "setting.ds_speed_limiter.label": "Scatto del limitatore",
++        "setting.ds_speed_limiter.about": "Grilletti · Scatto del limitatore (R2 · 70%). predefinito = attivato.",
++        "setting.ds_brake_click.label": "Clic del freno",
++        "setting.ds_brake_click.about": "Grilletti · Clic del freno (L2 · 30–50%). predefinito = disattivato.",
++        "setting.ds_debug_log.label": "Registro diagnostico",
++        "setting.ds_debug_log.about": "Diagnostica · Registro diagnostico (F8 · play.log). predefinito = disattivato.",
++        "setting.ds_debug_pictures.label": "Immagini diagnostiche",
++        "setting.ds_debug_pictures.about": "Diagnostica · Immagini diagnostiche (F8 · ds-shots/*.png). predefinito = disattivato.",
+         "setting.game_language.about": "Lingua dei testi e dei sottotitoli al prossimo avvio. La modalità automatica usa la lingua di Windows.",
+         "setting.game_language.label": "Lingua di gioco",
+         "setting.language.about": "Lingua di visualizzazione per il menu, l'overlay prestazioni e l'advisor. Ha effetto subito.",
+diff --git a/locales/pending/fa.json b/locales/pending/fa.json
+index fc2562fb2285459467f838b800f120d81b1231a3..c23402fde35f90f6a98e4cd378f10a5a4dad720a 100644
+--- a/locales/pending/fa.json
++++ b/locales/pending/fa.json
+@@ -386,6 +386,52 @@
+     "setting.hud_scale.label": "مقیاس رابط روی تصویر",
+     "setting.imposter_quality.about": "کیفیت تصاویر تختی که جای اشیای دور را می‌گیرند.",
+     "setting.imposter_quality.label": "کیفیت جایگزین اشیای دور",
++    "look.tab.dualsense": "DualSense",
++    "look.section.actuators": "بازخورد",
++    "look.section.triggers": "ماشه‌ها",
++    "look.section.ds_debug": "عیب‌یابی",
++    "setting.ds_bt_haptics.label": "بازخورد بلوتوث",
++    "setting.ds_bt_haptics.about": "بازخورد · بازخورد بلوتوث (Bluetooth · 3000 Hz). پیش‌فرض = روشن.",
++    "setting.ds_menu_quiet.label": "سکوت در منوها",
++    "setting.ds_menu_quiet.about": "بازخورد · سکوت در منوها (L2/R2 + HID). پیش‌فرض = روشن.",
++    "setting.ds_strength.label": "شدت",
++    "setting.ds_strength.about": "بازخورد · شدت (0–10). پیش‌فرض = 10.",
++    "setting.ds_comfort.label": "راحتی",
++    "setting.ds_comfort.about": "بازخورد · راحتی (10–100%). پیش‌فرض = 100%.",
++    "setting.ds_haptics_boost.label": "تقویت اثرهای ضعیف",
++    "setting.ds_haptics_boost.about": "بازخورد · تقویت اثرهای ضعیف (0–200%). پیش‌فرض = خاموش.",
++    "setting.ds_haptics_softening.label": "کاهش شدت ضربه",
++    "setting.ds_haptics_softening.about": "بازخورد · کاهش شدت ضربه (30 Hz). پیش‌فرض = خاموش.",
++    "setting.ds_turbulence.label": "تلاطم",
++    "setting.ds_turbulence.about": "بازخورد · تلاطم (0–200%). پیش‌فرض = خاموش.",
++    "setting.ds_motor_rumble.label": "سهم موتورها",
++    "setting.ds_motor_rumble.about": "بازخورد · سهم موتورها (0–100%). پیش‌فرض = 100%.",
++    "setting.ds_rumble_boost.label": "تقویت لرزش",
++    "setting.ds_rumble_boost.about": "بازخورد · تقویت لرزش (100–300%). پیش‌فرض = 100%.",
++    "setting.ds_trigger_resistance.label": "مقاومت",
++    "setting.ds_trigger_resistance.about": "ماشه‌ها · مقاومت (L2/R2). پیش‌فرض = روشن.",
++    "setting.ds_trigger_buzz.label": "لرزش ماشه‌ها",
++    "setting.ds_trigger_buzz.about": "ماشه‌ها · لرزش ماشه‌ها (L2/R2). پیش‌فرض = روشن.",
++    "setting.ds_triggers_cars.label": "خودرو",
++    "setting.ds_triggers_cars.about": "ماشه‌ها · خودرو (−4…+5). پیش‌فرض = 0.",
++    "setting.ds_triggers_motorbikes.label": "موتورسیکلت",
++    "setting.ds_triggers_motorbikes.about": "ماشه‌ها · موتورسیکلت (−4…+5). پیش‌فرض = 0.",
++    "setting.ds_triggers_boats.label": "قایق",
++    "setting.ds_triggers_boats.about": "ماشه‌ها · قایق (−4…+5). پیش‌فرض = 0.",
++    "setting.ds_triggers_planes.label": "هواپیما",
++    "setting.ds_triggers_planes.about": "ماشه‌ها · هواپیما (−4…+5). پیش‌فرض = 0.",
++    "setting.ds_triggers_bicycles.label": "دوچرخه",
++    "setting.ds_triggers_bicycles.about": "ماشه‌ها · دوچرخه (−4…+5). پیش‌فرض = 0.",
++    "setting.ds_triggers_on_foot.label": "پیاده",
++    "setting.ds_triggers_on_foot.about": "ماشه‌ها · پیاده (−3…+4). پیش‌فرض = 0.",
++    "setting.ds_speed_limiter.label": "آستانهٔ سرعت",
++    "setting.ds_speed_limiter.about": "ماشه‌ها · آستانهٔ سرعت (R2 · 70%). پیش‌فرض = روشن.",
++    "setting.ds_brake_click.label": "کلیک ترمز",
++    "setting.ds_brake_click.about": "ماشه‌ها · کلیک ترمز (L2 · 30–50%). پیش‌فرض = خاموش.",
++    "setting.ds_debug_log.label": "گزارش عیب‌یابی",
++    "setting.ds_debug_log.about": "عیب‌یابی · گزارش عیب‌یابی (F8 · play.log). پیش‌فرض = خاموش.",
++    "setting.ds_debug_pictures.label": "تصاویر عیب‌یابی",
++    "setting.ds_debug_pictures.about": "عیب‌یابی · تصاویر عیب‌یابی (F8 · ds-shots/*.png). پیش‌فرض = خاموش.",
+     "setting.game_language.about": "زبان متن و زیرنویس در اجرای بعدی. حالت خودکار از زبان ویندوز استفاده می‌کند.",
+     "setting.game_language.label": "زبان بازی",
+     "setting.language.about": "زبان نمایش منو، پنل عملکرد و راهنما. بلافاصله اعمال می‌شود.",
+diff --git a/locales/pl.json b/locales/pl.json
+index 25d24335652d14290a675af924536473b36b1aaa..bd457a8db7e78c1972ede5a9097912ba05c0e42c 100644
+--- a/locales/pl.json
++++ b/locales/pl.json
+@@ -540,6 +540,52 @@
+         "setting.hud_scale.label": "Skala HUD",
+         "setting.imposter_quality.about": "Jakość imposterów (płaskich zastępników dalekich obiektów).",
+         "setting.imposter_quality.label": "Jakość imposterów",
++        "look.tab.dualsense": "DualSense",
++        "look.section.actuators": "Wibracje",
++        "look.section.triggers": "Spusty",
++        "look.section.ds_debug": "Diagnostyka",
++        "setting.ds_bt_haptics.label": "Haptyka Bluetooth",
++        "setting.ds_bt_haptics.about": "Wibracje · Haptyka Bluetooth (Bluetooth · 3000 Hz). domyślne = wł..",
++        "setting.ds_menu_quiet.label": "Cisza w menu",
++        "setting.ds_menu_quiet.about": "Wibracje · Cisza w menu (L2/R2 + HID). domyślne = wł..",
++        "setting.ds_strength.label": "Siła",
++        "setting.ds_strength.about": "Wibracje · Siła (0–10). domyślne = 10.",
++        "setting.ds_comfort.label": "Komfort",
++        "setting.ds_comfort.about": "Wibracje · Komfort (10–100%). domyślne = 100%.",
++        "setting.ds_haptics_boost.label": "Wzmocnij słabe efekty",
++        "setting.ds_haptics_boost.about": "Wibracje · Wzmocnij słabe efekty (0–200%). domyślne = wył..",
++        "setting.ds_haptics_softening.label": "Łagodzenie uderzeń",
++        "setting.ds_haptics_softening.about": "Wibracje · Łagodzenie uderzeń (30 Hz). domyślne = wył..",
++        "setting.ds_turbulence.label": "Turbulencje",
++        "setting.ds_turbulence.about": "Wibracje · Turbulencje (0–200%). domyślne = wył..",
++        "setting.ds_motor_rumble.label": "Udział silników",
++        "setting.ds_motor_rumble.about": "Wibracje · Udział silników (0–100%). domyślne = 100%.",
++        "setting.ds_rumble_boost.label": "Wzmocnienie wibracji",
++        "setting.ds_rumble_boost.about": "Wibracje · Wzmocnienie wibracji (100–300%). domyślne = 100%.",
++        "setting.ds_trigger_resistance.label": "Opór",
++        "setting.ds_trigger_resistance.about": "Spusty · Opór (L2/R2). domyślne = wł..",
++        "setting.ds_trigger_buzz.label": "Wibracje spustów",
++        "setting.ds_trigger_buzz.about": "Spusty · Wibracje spustów (L2/R2). domyślne = wł..",
++        "setting.ds_triggers_cars.label": "Samochody",
++        "setting.ds_triggers_cars.about": "Spusty · Samochody (−4…+5). domyślne = 0.",
++        "setting.ds_triggers_motorbikes.label": "Motocykle",
++        "setting.ds_triggers_motorbikes.about": "Spusty · Motocykle (−4…+5). domyślne = 0.",
++        "setting.ds_triggers_boats.label": "Łodzie",
++        "setting.ds_triggers_boats.about": "Spusty · Łodzie (−4…+5). domyślne = 0.",
++        "setting.ds_triggers_planes.label": "Samoloty",
++        "setting.ds_triggers_planes.about": "Spusty · Samoloty (−4…+5). domyślne = 0.",
++        "setting.ds_triggers_bicycles.label": "Rowery",
++        "setting.ds_triggers_bicycles.about": "Spusty · Rowery (−4…+5). domyślne = 0.",
++        "setting.ds_triggers_on_foot.label": "Pieszo",
++        "setting.ds_triggers_on_foot.about": "Spusty · Pieszo (−3…+4). domyślne = 0.",
++        "setting.ds_speed_limiter.label": "Próg ogranicznika",
++        "setting.ds_speed_limiter.about": "Spusty · Próg ogranicznika (R2 · 70%). domyślne = wł..",
++        "setting.ds_brake_click.label": "Klik hamulca",
++        "setting.ds_brake_click.about": "Spusty · Klik hamulca (L2 · 30–50%). domyślne = wył..",
++        "setting.ds_debug_log.label": "Dziennik diagnostyczny",
++        "setting.ds_debug_log.about": "Diagnostyka · Dziennik diagnostyczny (F8 · play.log). domyślne = wył..",
++        "setting.ds_debug_pictures.label": "Zrzuty diagnostyczne",
++        "setting.ds_debug_pictures.about": "Diagnostyka · Zrzuty diagnostyczne (F8 · ds-shots/*.png). domyślne = wył..",
+         "setting.game_language.about": "Język tekstów i napisów po ponownym uruchomieniu. Tryb automatyczny używa języka systemu Windows.",
+         "setting.game_language.label": "Język gry",
+         "setting.language.about": "Język menu, panelu wydajności i doradcy. Działa natychmiast.",
+diff --git a/locales/pt-BR.json b/locales/pt-BR.json
+index 7577e1105711fbc7693df65b0b49ca87cd3be62a..66318773487b23f794ff347129cad439539af18a 100644
+--- a/locales/pt-BR.json
++++ b/locales/pt-BR.json
+@@ -540,6 +540,52 @@
+         "setting.hud_scale.label": "Escala do HUD",
+         "setting.imposter_quality.about": "Qualidade dos impostores (substitutos planos para objetos distantes).",
+         "setting.imposter_quality.label": "Qualidade de impostores",
++        "look.tab.dualsense": "DualSense",
++        "look.section.actuators": "Resposta",
++        "look.section.triggers": "Gatilhos",
++        "look.section.ds_debug": "Diagnóstico",
++        "setting.ds_bt_haptics.label": "Háptica Bluetooth",
++        "setting.ds_bt_haptics.about": "Resposta · Háptica Bluetooth (Bluetooth · 3000 Hz). padrão = ativado.",
++        "setting.ds_menu_quiet.label": "Silêncio nos menus",
++        "setting.ds_menu_quiet.about": "Resposta · Silêncio nos menus (L2/R2 + HID). padrão = ativado.",
++        "setting.ds_strength.label": "Intensidade",
++        "setting.ds_strength.about": "Resposta · Intensidade (0–10). padrão = 10.",
++        "setting.ds_comfort.label": "Conforto",
++        "setting.ds_comfort.about": "Resposta · Conforto (10–100%). padrão = 100%.",
++        "setting.ds_haptics_boost.label": "Reforçar efeitos leves",
++        "setting.ds_haptics_boost.about": "Resposta · Reforçar efeitos leves (0–200%). padrão = desativado.",
++        "setting.ds_haptics_softening.label": "Suavizar impactos",
++        "setting.ds_haptics_softening.about": "Resposta · Suavizar impactos (30 Hz). padrão = desativado.",
++        "setting.ds_turbulence.label": "Turbulência",
++        "setting.ds_turbulence.about": "Resposta · Turbulência (0–200%). padrão = desativado.",
++        "setting.ds_motor_rumble.label": "Nível dos motores",
++        "setting.ds_motor_rumble.about": "Resposta · Nível dos motores (0–100%). padrão = 100%.",
++        "setting.ds_rumble_boost.label": "Reforço da vibração",
++        "setting.ds_rumble_boost.about": "Resposta · Reforço da vibração (100–300%). padrão = 100%.",
++        "setting.ds_trigger_resistance.label": "Resistência",
++        "setting.ds_trigger_resistance.about": "Gatilhos · Resistência (L2/R2). padrão = ativado.",
++        "setting.ds_trigger_buzz.label": "Vibração dos gatilhos",
++        "setting.ds_trigger_buzz.about": "Gatilhos · Vibração dos gatilhos (L2/R2). padrão = ativado.",
++        "setting.ds_triggers_cars.label": "Carros",
++        "setting.ds_triggers_cars.about": "Gatilhos · Carros (−4…+5). padrão = 0.",
++        "setting.ds_triggers_motorbikes.label": "Motos",
++        "setting.ds_triggers_motorbikes.about": "Gatilhos · Motos (−4…+5). padrão = 0.",
++        "setting.ds_triggers_boats.label": "Barcos",
++        "setting.ds_triggers_boats.about": "Gatilhos · Barcos (−4…+5). padrão = 0.",
++        "setting.ds_triggers_planes.label": "Aviões",
++        "setting.ds_triggers_planes.about": "Gatilhos · Aviões (−4…+5). padrão = 0.",
++        "setting.ds_triggers_bicycles.label": "Bicicletas",
++        "setting.ds_triggers_bicycles.about": "Gatilhos · Bicicletas (−4…+5). padrão = 0.",
++        "setting.ds_triggers_on_foot.label": "A pé",
++        "setting.ds_triggers_on_foot.about": "Gatilhos · A pé (−3…+4). padrão = 0.",
++        "setting.ds_speed_limiter.label": "Limite de velocidade",
++        "setting.ds_speed_limiter.about": "Gatilhos · Limite de velocidade (R2 · 70%). padrão = ativado.",
++        "setting.ds_brake_click.label": "Clique do freio",
++        "setting.ds_brake_click.about": "Gatilhos · Clique do freio (L2 · 30–50%). padrão = desativado.",
++        "setting.ds_debug_log.label": "Log de diagnóstico",
++        "setting.ds_debug_log.about": "Diagnóstico · Log de diagnóstico (F8 · play.log). padrão = desativado.",
++        "setting.ds_debug_pictures.label": "Capturas de diagnóstico",
++        "setting.ds_debug_pictures.about": "Diagnóstico · Capturas de diagnóstico (F8 · ds-shots/*.png). padrão = desativado.",
+         "setting.game_language.about": "Idioma dos textos e das legendas na próxima inicialização. O modo automático usa o idioma do Windows.",
+         "setting.game_language.label": "Idioma do jogo",
+         "setting.language.about": "Idioma de exibição do menu, da sobreposição de desempenho e do advisor. Entra em vigor imediatamente.",
+diff --git a/locales/ru.json b/locales/ru.json
+index 3beca6077458c579e7e73819430f742982568bd6..1595d0d8a123a064dc5ba91ee24b4d84f5111842 100644
+--- a/locales/ru.json
++++ b/locales/ru.json
+@@ -538,6 +538,52 @@
+     "setting.hud_scale.label": "Масштаб HUD",
+     "setting.imposter_quality.about": "Качество упрощённых изображений, которыми игра заменяет далёкие объекты.",
+     "setting.imposter_quality.label": "Качество импостеров",
++    "look.tab.dualsense": "DualSense",
++    "look.section.actuators": "Вибрация",
++    "look.section.triggers": "Курки",
++    "look.section.ds_debug": "Диагностика",
++    "setting.ds_bt_haptics.label": "Отклик по Bluetooth",
++    "setting.ds_bt_haptics.about": "Вибрация · Отклик по Bluetooth (Bluetooth · 3000 Hz). по умолч. = вкл.",
++    "setting.ds_menu_quiet.label": "Тишина в меню",
++    "setting.ds_menu_quiet.about": "Вибрация · Тишина в меню (L2/R2 + HID). по умолч. = вкл.",
++    "setting.ds_strength.label": "Сила",
++    "setting.ds_strength.about": "Вибрация · Сила (0–10). по умолч. = 10.",
++    "setting.ds_comfort.label": "Комфорт",
++    "setting.ds_comfort.about": "Вибрация · Комфорт (10–100%). по умолч. = 100%.",
++    "setting.ds_haptics_boost.label": "Усиление слабых эффектов",
++    "setting.ds_haptics_boost.about": "Вибрация · Усиление слабых эффектов (0–200%). по умолч. = выкл.",
++    "setting.ds_haptics_softening.label": "Смягчение ударов",
++    "setting.ds_haptics_softening.about": "Вибрация · Смягчение ударов (30 Hz). по умолч. = выкл.",
++    "setting.ds_turbulence.label": "Турбулентность",
++    "setting.ds_turbulence.about": "Вибрация · Турбулентность (0–200%). по умолч. = выкл.",
++    "setting.ds_motor_rumble.label": "Доля моторов",
++    "setting.ds_motor_rumble.about": "Вибрация · Доля моторов (0–100%). по умолч. = 100%.",
++    "setting.ds_rumble_boost.label": "Усиление вибрации",
++    "setting.ds_rumble_boost.about": "Вибрация · Усиление вибрации (100–300%). по умолч. = 100%.",
++    "setting.ds_trigger_resistance.label": "Сопротивление",
++    "setting.ds_trigger_resistance.about": "Курки · Сопротивление (L2/R2). по умолч. = вкл.",
++    "setting.ds_trigger_buzz.label": "Вибрация курков",
++    "setting.ds_trigger_buzz.about": "Курки · Вибрация курков (L2/R2). по умолч. = вкл.",
++    "setting.ds_triggers_cars.label": "Автомобили",
++    "setting.ds_triggers_cars.about": "Курки · Автомобили (−4…+5). по умолч. = 0.",
++    "setting.ds_triggers_motorbikes.label": "Мотоциклы",
++    "setting.ds_triggers_motorbikes.about": "Курки · Мотоциклы (−4…+5). по умолч. = 0.",
++    "setting.ds_triggers_boats.label": "Лодки",
++    "setting.ds_triggers_boats.about": "Курки · Лодки (−4…+5). по умолч. = 0.",
++    "setting.ds_triggers_planes.label": "Самолёты",
++    "setting.ds_triggers_planes.about": "Курки · Самолёты (−4…+5). по умолч. = 0.",
++    "setting.ds_triggers_bicycles.label": "Велосипеды",
++    "setting.ds_triggers_bicycles.about": "Курки · Велосипеды (−4…+5). по умолч. = 0.",
++    "setting.ds_triggers_on_foot.label": "Пешком",
++    "setting.ds_triggers_on_foot.about": "Курки · Пешком (−3…+4). по умолч. = 0.",
++    "setting.ds_speed_limiter.label": "Порог ограничителя",
++    "setting.ds_speed_limiter.about": "Курки · Порог ограничителя (R2 · 70%). по умолч. = вкл.",
++    "setting.ds_brake_click.label": "Щелчок тормоза",
++    "setting.ds_brake_click.about": "Курки · Щелчок тормоза (L2 · 30–50%). по умолч. = выкл.",
++    "setting.ds_debug_log.label": "Журнал диагностики",
++    "setting.ds_debug_log.about": "Диагностика · Журнал диагностики (F8 · play.log). по умолч. = выкл.",
++    "setting.ds_debug_pictures.label": "Снимки для диагностики",
++    "setting.ds_debug_pictures.about": "Диагностика · Снимки для диагностики (F8 · ds-shots/*.png). по умолч. = выкл.",
+     "setting.game_language.about": "Язык текста и субтитров при следующем запуске. Автоматический режим использует язык Windows.",
+     "setting.game_language.label": "Язык игры",
+     "setting.language.about": "Язык интерфейса меню, оверлея производительности и советника. Применяется сразу.",
+diff --git a/locales/tr.json b/locales/tr.json
+index ede8f148bcd07ed0863bb72123cc748d955ede4d..571ccb7b4f383f9938f44aea83d545889fec5941 100644
+--- a/locales/tr.json
++++ b/locales/tr.json
+@@ -541,6 +541,52 @@
+         "setting.hud_scale.label": "HUD ölçeği",
+         "setting.imposter_quality.about": "Uzak nesneler için düz yedek modellerin (imposter) kalitesi.",
+         "setting.imposter_quality.label": "Imposter kalitesi",
++        "look.tab.dualsense": "DualSense",
++        "look.section.actuators": "Geri bildirim",
++        "look.section.triggers": "Tetikler",
++        "look.section.ds_debug": "Tanılama",
++        "setting.ds_bt_haptics.label": "Bluetooth dokunsal tepki",
++        "setting.ds_bt_haptics.about": "Geri bildirim · Bluetooth dokunsal tepki (Bluetooth · 3000 Hz). varsayılan = açık.",
++        "setting.ds_menu_quiet.label": "Menülerde sessizlik",
++        "setting.ds_menu_quiet.about": "Geri bildirim · Menülerde sessizlik (L2/R2 + HID). varsayılan = açık.",
++        "setting.ds_strength.label": "Güç",
++        "setting.ds_strength.about": "Geri bildirim · Güç (0–10). varsayılan = 10.",
++        "setting.ds_comfort.label": "Konfor",
++        "setting.ds_comfort.about": "Geri bildirim · Konfor (10–100%). varsayılan = 100%.",
++        "setting.ds_haptics_boost.label": "Hafif etkileri artır",
++        "setting.ds_haptics_boost.about": "Geri bildirim · Hafif etkileri artır (0–200%). varsayılan = kapalı.",
++        "setting.ds_haptics_softening.label": "Darbeleri yumuşat",
++        "setting.ds_haptics_softening.about": "Geri bildirim · Darbeleri yumuşat (30 Hz). varsayılan = kapalı.",
++        "setting.ds_turbulence.label": "Türbülans",
++        "setting.ds_turbulence.about": "Geri bildirim · Türbülans (0–200%). varsayılan = kapalı.",
++        "setting.ds_motor_rumble.label": "Motor payı",
++        "setting.ds_motor_rumble.about": "Geri bildirim · Motor payı (0–100%). varsayılan = 100%.",
++        "setting.ds_rumble_boost.label": "Titreşim artışı",
++        "setting.ds_rumble_boost.about": "Geri bildirim · Titreşim artışı (100–300%). varsayılan = 100%.",
++        "setting.ds_trigger_resistance.label": "Direnç",
++        "setting.ds_trigger_resistance.about": "Tetikler · Direnç (L2/R2). varsayılan = açık.",
++        "setting.ds_trigger_buzz.label": "Tetik titreşimi",
++        "setting.ds_trigger_buzz.about": "Tetikler · Tetik titreşimi (L2/R2). varsayılan = açık.",
++        "setting.ds_triggers_cars.label": "Arabalar",
++        "setting.ds_triggers_cars.about": "Tetikler · Arabalar (−4…+5). varsayılan = 0.",
++        "setting.ds_triggers_motorbikes.label": "Motosikletler",
++        "setting.ds_triggers_motorbikes.about": "Tetikler · Motosikletler (−4…+5). varsayılan = 0.",
++        "setting.ds_triggers_boats.label": "Tekneler",
++        "setting.ds_triggers_boats.about": "Tetikler · Tekneler (−4…+5). varsayılan = 0.",
++        "setting.ds_triggers_planes.label": "Uçaklar",
++        "setting.ds_triggers_planes.about": "Tetikler · Uçaklar (−4…+5). varsayılan = 0.",
++        "setting.ds_triggers_bicycles.label": "Bisikletler",
++        "setting.ds_triggers_bicycles.about": "Tetikler · Bisikletler (−4…+5). varsayılan = 0.",
++        "setting.ds_triggers_on_foot.label": "Yaya",
++        "setting.ds_triggers_on_foot.about": "Tetikler · Yaya (−3…+4). varsayılan = 0.",
++        "setting.ds_speed_limiter.label": "Hız sınırı kademesi",
++        "setting.ds_speed_limiter.about": "Tetikler · Hız sınırı kademesi (R2 · 70%). varsayılan = açık.",
++        "setting.ds_brake_click.label": "Fren tıklaması",
++        "setting.ds_brake_click.about": "Tetikler · Fren tıklaması (L2 · 30–50%). varsayılan = kapalı.",
++        "setting.ds_debug_log.label": "Tanılama günlüğü",
++        "setting.ds_debug_log.about": "Tanılama · Tanılama günlüğü (F8 · play.log). varsayılan = kapalı.",
++        "setting.ds_debug_pictures.label": "Tanılama görüntüleri",
++        "setting.ds_debug_pictures.about": "Tanılama · Tanılama görüntüleri (F8 · ds-shots/*.png). varsayılan = kapalı.",
+         "setting.game_language.about": "Bir sonraki açılışta metin ve altyazı dili. Otomatik seçenek Windows dilini kullanır.",
+         "setting.game_language.label": "Oyun dili",
+         "setting.language.about": "Menü, performans paneli ve danışman dili. Hemen etkili olur.",
+diff --git a/locales/zh-CN.json b/locales/zh-CN.json
+index fcb9c969472b4656e069c4c30a22651e79ab0b64..c6b04b54494cbd37f1250e2b1e48c3540c5fbfd6 100644
+--- a/locales/zh-CN.json
++++ b/locales/zh-CN.json
+@@ -544,6 +544,52 @@
+         "setting.hud_scale.label": "HUD 缩放",
+         "setting.imposter_quality.about": "远景平面替代体（Imposter）的品质。",
+         "setting.imposter_quality.label": "远景替代体品质",
++        "look.tab.dualsense": "DualSense",
++        "look.section.actuators": "触觉反馈",
++        "look.section.triggers": "扳机",
++        "look.section.ds_debug": "诊断",
++        "setting.ds_bt_haptics.label": "蓝牙触觉反馈",
++        "setting.ds_bt_haptics.about": "触觉反馈 · 蓝牙触觉反馈 (Bluetooth · 3000 Hz). 默认 = 开.",
++        "setting.ds_menu_quiet.label": "菜单静默",
++        "setting.ds_menu_quiet.about": "触觉反馈 · 菜单静默 (L2/R2 + HID). 默认 = 开.",
++        "setting.ds_strength.label": "强度",
++        "setting.ds_strength.about": "触觉反馈 · 强度 (0–10). 默认 = 10.",
++        "setting.ds_comfort.label": "舒适度",
++        "setting.ds_comfort.about": "触觉反馈 · 舒适度 (10–100%). 默认 = 100%.",
++        "setting.ds_haptics_boost.label": "增强微弱反馈",
++        "setting.ds_haptics_boost.about": "触觉反馈 · 增强微弱反馈 (0–200%). 默认 = 关.",
++        "setting.ds_haptics_softening.label": "减弱冲击",
++        "setting.ds_haptics_softening.about": "触觉反馈 · 减弱冲击 (30 Hz). 默认 = 关.",
++        "setting.ds_turbulence.label": "气流颠簸",
++        "setting.ds_turbulence.about": "触觉反馈 · 气流颠簸 (0–200%). 默认 = 关.",
++        "setting.ds_motor_rumble.label": "马达占比",
++        "setting.ds_motor_rumble.about": "触觉反馈 · 马达占比 (0–100%). 默认 = 100%.",
++        "setting.ds_rumble_boost.label": "增强振动",
++        "setting.ds_rumble_boost.about": "触觉反馈 · 增强振动 (100–300%). 默认 = 100%.",
++        "setting.ds_trigger_resistance.label": "阻力",
++        "setting.ds_trigger_resistance.about": "扳机 · 阻力 (L2/R2). 默认 = 开.",
++        "setting.ds_trigger_buzz.label": "扳机振动",
++        "setting.ds_trigger_buzz.about": "扳机 · 扳机振动 (L2/R2). 默认 = 开.",
++        "setting.ds_triggers_cars.label": "汽车",
++        "setting.ds_triggers_cars.about": "扳机 · 汽车 (−4…+5). 默认 = 0.",
++        "setting.ds_triggers_motorbikes.label": "摩托车",
++        "setting.ds_triggers_motorbikes.about": "扳机 · 摩托车 (−4…+5). 默认 = 0.",
++        "setting.ds_triggers_boats.label": "船只",
++        "setting.ds_triggers_boats.about": "扳机 · 船只 (−4…+5). 默认 = 0.",
++        "setting.ds_triggers_planes.label": "飞机",
++        "setting.ds_triggers_planes.about": "扳机 · 飞机 (−4…+5). 默认 = 0.",
++        "setting.ds_triggers_bicycles.label": "自行车",
++        "setting.ds_triggers_bicycles.about": "扳机 · 自行车 (−4…+5). 默认 = 0.",
++        "setting.ds_triggers_on_foot.label": "步行",
++        "setting.ds_triggers_on_foot.about": "扳机 · 步行 (−3…+4). 默认 = 0.",
++        "setting.ds_speed_limiter.label": "限速挡点",
++        "setting.ds_speed_limiter.about": "扳机 · 限速挡点 (R2 · 70%). 默认 = 开.",
++        "setting.ds_brake_click.label": "刹车挡点",
++        "setting.ds_brake_click.about": "扳机 · 刹车挡点 (L2 · 30–50%). 默认 = 关.",
++        "setting.ds_debug_log.label": "诊断日志",
++        "setting.ds_debug_log.about": "诊断 · 诊断日志 (F8 · play.log). 默认 = 关.",
++        "setting.ds_debug_pictures.label": "诊断截图",
++        "setting.ds_debug_pictures.about": "诊断 · 诊断截图 (F8 · ds-shots/*.png). 默认 = 关.",
+         "setting.game_language.about": "下次启动时使用的游戏文本和字幕语言。自动模式使用 Windows 语言。",
+         "setting.game_language.label": "游戏语言",
+         "setting.language.about": "菜单、性能面板与诊断提示的显示语言。修改后立即生效。",
+diff --git a/locales/zh-TW.json b/locales/zh-TW.json
+index 267776d040f8b68d67d30c7596d860b618fa2246..d7a220a191a90d346df0680bee36270f39bc4f96 100644
+--- a/locales/zh-TW.json
++++ b/locales/zh-TW.json
+@@ -543,6 +543,52 @@
+         "setting.hud_scale.label": "HUD 縮放",
+         "setting.imposter_quality.about": "遠景平面替代體（Imposter）的品質。",
+         "setting.imposter_quality.label": "遠景替代體品質",
++        "look.tab.dualsense": "DualSense",
++        "look.section.actuators": "觸覺回饋",
++        "look.section.triggers": "扳機",
++        "look.section.ds_debug": "診斷",
++        "setting.ds_bt_haptics.label": "藍牙觸覺回饋",
++        "setting.ds_bt_haptics.about": "觸覺回饋 · 藍牙觸覺回饋 (Bluetooth · 3000 Hz). 預設 = 開.",
++        "setting.ds_menu_quiet.label": "選單靜音",
++        "setting.ds_menu_quiet.about": "觸覺回饋 · 選單靜音 (L2/R2 + HID). 預設 = 開.",
++        "setting.ds_strength.label": "強度",
++        "setting.ds_strength.about": "觸覺回饋 · 強度 (0–10). 預設 = 10.",
++        "setting.ds_comfort.label": "舒適度",
++        "setting.ds_comfort.about": "觸覺回饋 · 舒適度 (10–100%). 預設 = 100%.",
++        "setting.ds_haptics_boost.label": "增強微弱回饋",
++        "setting.ds_haptics_boost.about": "觸覺回饋 · 增強微弱回饋 (0–200%). 預設 = 關.",
++        "setting.ds_haptics_softening.label": "減弱衝擊",
++        "setting.ds_haptics_softening.about": "觸覺回饋 · 減弱衝擊 (30 Hz). 預設 = 關.",
++        "setting.ds_turbulence.label": "亂流",
++        "setting.ds_turbulence.about": "觸覺回饋 · 亂流 (0–200%). 預設 = 關.",
++        "setting.ds_motor_rumble.label": "馬達比例",
++        "setting.ds_motor_rumble.about": "觸覺回饋 · 馬達比例 (0–100%). 預設 = 100%.",
++        "setting.ds_rumble_boost.label": "增強震動",
++        "setting.ds_rumble_boost.about": "觸覺回饋 · 增強震動 (100–300%). 預設 = 100%.",
++        "setting.ds_trigger_resistance.label": "阻力",
++        "setting.ds_trigger_resistance.about": "扳機 · 阻力 (L2/R2). 預設 = 開.",
++        "setting.ds_trigger_buzz.label": "扳機震動",
++        "setting.ds_trigger_buzz.about": "扳機 · 扳機震動 (L2/R2). 預設 = 開.",
++        "setting.ds_triggers_cars.label": "汽車",
++        "setting.ds_triggers_cars.about": "扳機 · 汽車 (−4…+5). 預設 = 0.",
++        "setting.ds_triggers_motorbikes.label": "機車",
++        "setting.ds_triggers_motorbikes.about": "扳機 · 機車 (−4…+5). 預設 = 0.",
++        "setting.ds_triggers_boats.label": "船隻",
++        "setting.ds_triggers_boats.about": "扳機 · 船隻 (−4…+5). 預設 = 0.",
++        "setting.ds_triggers_planes.label": "飛機",
++        "setting.ds_triggers_planes.about": "扳機 · 飛機 (−4…+5). 預設 = 0.",
++        "setting.ds_triggers_bicycles.label": "自行車",
++        "setting.ds_triggers_bicycles.about": "扳機 · 自行車 (−4…+5). 預設 = 0.",
++        "setting.ds_triggers_on_foot.label": "步行",
++        "setting.ds_triggers_on_foot.about": "扳機 · 步行 (−3…+4). 預設 = 0.",
++        "setting.ds_speed_limiter.label": "限速阻力點",
++        "setting.ds_speed_limiter.about": "扳機 · 限速阻力點 (R2 · 70%). 預設 = 開.",
++        "setting.ds_brake_click.label": "煞車阻力點",
++        "setting.ds_brake_click.about": "扳機 · 煞車阻力點 (L2 · 30–50%). 預設 = 關.",
++        "setting.ds_debug_log.label": "診斷記錄",
++        "setting.ds_debug_log.about": "診斷 · 診斷記錄 (F8 · play.log). 預設 = 關.",
++        "setting.ds_debug_pictures.label": "診斷截圖",
++        "setting.ds_debug_pictures.about": "診斷 · 診斷截圖 (F8 · ds-shots/*.png). 預設 = 關.",
+         "setting.game_language.about": "下次啟動時使用的遊戲文字和字幕語言。自動模式使用 Windows 語言。",
+         "setting.game_language.label": "遊戲語言",
+         "setting.language.about": "選單、效能面板與診斷提示的顯示語言。修改後立即生效。",

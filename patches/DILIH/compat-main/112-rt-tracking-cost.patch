@@ -1,0 +1,198 @@
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index a7041dd7e17448b203028c9e8f44b26eb2935d50..fbeb223c3ad93dcc5e8b2c3f0ff9e1882d36bf26 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -18394,7 +18394,9 @@ impl Meter {
+             }
+             crate::list::record_priority_line();
+             crate::cardzones::report();
+-            crate::rtbuilds::report(line_frames);
++            if crate::rt::track_builds() {
++                crate::rtbuilds::report(line_frames);
++            }
+             crate::mesh_rest::line(frames);
+             crate::shadow::memory_line();
+             crate::shadow::owned_copy_stats_line();
+diff --git a/crates/larp-gpu/src/rt.rs b/crates/larp-gpu/src/rt.rs
+index 9f870f9133a2d5773af6307c56c6ec395c0ff825..5dd2c4eb632e8d611ed3f159ca6462c47ebb8dfe 100644
+--- a/crates/larp-gpu/src/rt.rs
++++ b/crates/larp-gpu/src/rt.rs
+@@ -1098,7 +1098,7 @@ fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) {
+     let new = bottom(&s);
+     #[cfg(feature = "diagnostics")]
+     with(&ENDED, |e| e.remove(&at));
+-    if !s.top {
++    if !s.top && track_builds() {
+         crate::rtbuilds::bottom_changed();
+     }
+     let old = m.insert(at, s);
+@@ -1111,7 +1111,9 @@ fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) {
+ fn gone(m: &mut BTreeMap<u64, Structure>, at: u64) -> Option<Structure> {
+     let old = m.remove(&at);
+     if old.as_ref().is_some_and(|s| !s.top) {
+-        crate::rtbuilds::bottom_changed();
++        if track_builds() {
++            crate::rtbuilds::bottom_changed();
++        }
+         BOTTOMS.fetch_add(1, Ordering::Relaxed);
+     }
+     old
+@@ -2263,6 +2265,32 @@ struct Job {
+     sources: Vec<Source>,
+ }
+ 
++/// Build signatures, candidate counts and per-kind reports are needed for both
++/// experiments and for profiling. Their switches are fixed for the process.
++#[inline]
++pub(crate) fn track_builds() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        track_builds_for(
++            crate::rtbuilds::refit_on(),
++            crate::rtbuilds::top_batch(),
++            cfg!(feature = "diagnostics") || crate::cardzones::on(),
++        )
++    })
++}
++
++fn track_builds_for(refit: bool, batch: bool, profiling: bool) -> bool {
++    refit || batch || profiling
++}
++
++#[test]
++fn build_signatures_and_reports_are_optional_outside_experiments() {
++    assert!(!track_builds_for(false, false, false));
++    assert!(track_builds_for(true, false, false));
++    assert!(track_builds_for(false, true, false));
++    assert!(track_builds_for(false, false, true));
++}
++
+ /// In place of the DLL's `BuildRaytracingAccelerationStructureBatched2X(list, count, descs)`:
+ /// the title's asks for compacted sizes (the descriptions' post-build information) are
+ /// answered from the host structures.
+@@ -2274,7 +2302,9 @@ struct Job {
+ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
+     let Some(ready) = ready() else { return };
+     C[C_CALL_BUILDS].fetch_add(1, Ordering::Relaxed);
+-    crate::rtbuilds::call();
++    if track_builds() {
++        crate::rtbuilds::call();
++    }
+     let count = u64::from(count.min(4096));
+     // Every description's scratch address (+0x28): each build's range ends where the next of
+     // the call begins.
+@@ -2714,17 +2744,19 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
+         }
+     }
+     COPIES.with(|c| c.borrow_mut().extend(copies));
+-    let decoded: Vec<(usize, u64)> = job.decodes.iter().map(|d| (d.0, d.1.0 + d.1.1)).collect();
+-    job.shape = crate::rtbuilds::shape(&job.geometries, &decoded);
+-    let vertices: Vec<u64> = job
+-        .geometries
+-        .iter()
+-        // SAFETY: triangle descriptions (`geometry` makes only those).
+-        .map(|g| unsafe { g.Anonymous.Triangles.VertexBuffer.StartAddress })
+-        .chain(job.positions.iter().map(|p| p.1.0 + p.1.1))
+-        .collect();
+-    let transforms: Vec<[u32; 12]> = job.transforms.iter().map(|t| t.2).collect();
+-    job.inputs = crate::rtbuilds::inputs(job.shape, &vertices, &transforms);
++    if track_builds() {
++        let decoded: Vec<(usize, u64)> = job.decodes.iter().map(|d| (d.0, d.1.0 + d.1.1)).collect();
++        job.shape = crate::rtbuilds::shape(&job.geometries, &decoded);
++        let vertices: Vec<u64> = job
++            .geometries
++            .iter()
++            // SAFETY: triangle descriptions (`geometry` makes only those).
++            .map(|g| unsafe { g.Anonymous.Triangles.VertexBuffer.StartAddress })
++            .chain(job.positions.iter().map(|p| p.1.0 + p.1.1))
++            .collect();
++        let transforms: Vec<[u32; 12]> = job.transforms.iter().map(|t| t.2).collect();
++        job.inputs = crate::rtbuilds::inputs(job.shape, &vertices, &transforms);
++    }
+     Some(job)
+ }
+ 
+@@ -3482,7 +3514,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
+     // LARP_RT_TOP_BATCH: the call's top levels share one upload of the bottom levels' table
+     // (the same [`Live`] while no bottom level changes) and one barrier before their passes
+     // (each writes its own array; another barrier only before an array written in the call).
+-    let batch = crate::rtbuilds::top_batch();
++    let track = track_builds();
++    let batch = track && crate::rtbuilds::top_batch();
+     let mut uploaded: Option<(Arc<Live>, u64, u64)> = None;
+     let mut barred = Vec::new();
+     for (k, job) in jobs.iter_mut().enumerate() {
+@@ -3514,7 +3547,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
+                 let Some((offsets_gpu, data)) = l.scratch(bytes) else { continue };
+                 // SAFETY: `bytes` of upload memory the list holds; the offsets fit.
+                 unsafe { std::ptr::copy_nonoverlapping(offsets.as_ptr().cast::<u8>(), data, offsets.len() * 4) };
+-                crate::rtbuilds::table_uploaded(table.len() as u64 * 8 + offsets.len() as u64 * 4);
++                if track {
++                    crate::rtbuilds::table_uploaded(table.len() as u64 * 8 + offsets.len() as u64 * 4);
++                }
+                 if batch {
+                     uploaded = Some((live.clone(), table_gpu, offsets_gpu));
+                 }
+@@ -3557,7 +3592,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
+                     // writes to the title's instance input.
+                     l.list.ResourceBarrier(&[uav_barrier()]);
+                 }
+-                crate::rtbuilds::instance_barrier();
++                if track {
++                    crate::rtbuilds::instance_barrier();
++                }
+             }
+             l.list.Dispatch(job.count.div_ceil(64), 1, 1);
+         }
+@@ -3655,7 +3692,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
+                     s.geom_sig,
+                     s.compactable,
+                     (s.shape, s.build_flags, s.refits, s.inputs),
+-                    job.decodes.is_empty() || s.indices.as_ref().is_some_and(|k| k.takes(&job.decodes)),
++                    track && (job.decodes.is_empty() || s.indices.as_ref().is_some_and(|k| k.takes(&job.decodes))),
+                 )
+             });
+             let mut flags = job.flags;
+@@ -3674,7 +3711,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
+             let prior = mapped.as_ref().filter(|s| {
+                 !s.0 && s.4 == job.dest && s.5.is_none() && job.block.is_some()
+             });
+-            let refitted = !update && !job.top && !rehydrate && {
++            let refitted = track && !update && !job.top && !rehydrate && {
+                 let compatible = prior.is_some_and(|s| {
+                     s.10 && update_compatible((s.0, s.1, s.6, s.7), job.top, flags, geom_sig)
+                 }) && job.scratch.as_ref().is_some_and(|s| job.info.UpdateScratchDataSizeInBytes <= s.1);
+@@ -3867,12 +3904,14 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
+                 if updating { (m.get(&job.dest).and_then(|s| s.compacted.clone()), slot) } else { (slot, None) };
+             let refits = match (refitted, updating) {
+                 (true, _) => previous_refits + 1,
+-                (false, true) => m.get(&job.dest).map_or(0, |s| s.refits),
++                (false, true) if track => m.get(&job.dest).map_or(0, |s| s.refits),
+                 _ => 0,
+             };
+-            let kind = crate::rtbuilds::Kind::of(job.top, rehydrate, updating, job.flags);
+-            let prims = if job.top { u64::from(job.count) } else { job.geometries.iter().map(|g| u64::from(triangles_of(g))).sum() };
+-            crate::rtbuilds::counted(kind, prims, size, job.flags, job.dest);
++            if track {
++                let kind = crate::rtbuilds::Kind::of(job.top, rehydrate, updating, job.flags);
++                let prims = if job.top { u64::from(job.count) } else { job.geometries.iter().map(|g| u64::from(triangles_of(g))).sum() };
++                crate::rtbuilds::counted(kind, prims, size, job.flags, job.dest);
++            }
+             put(
+                 m,
+                 job.dest,
+@@ -4081,9 +4120,11 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
+         let mut active_scratch: Vec<(u64, u64)> = Vec::new();
+         let mut active_dest: Vec<(u64, u64)> = Vec::new();
+         for ((desc, k, slot), &(at, need, dest_size)) in descs.iter_mut().zip(&scratch_at) {
+-            let job = &jobs[*k];
+-            let updating = desc.SourceAccelerationStructureData != 0;
+-            crate::cardzones::own(l, crate::rtbuilds::Kind::of(job.top, rehydrate, updating, job.flags).zone());
++            if track {
++                let job = &jobs[*k];
++                let updating = desc.SourceAccelerationStructureData != 0;
++                crate::cardzones::own(l, crate::rtbuilds::Kind::of(job.top, rehydrate, updating, job.flags).zone());
++            }
+             let [s_range, d_range] = build_ranges(desc.DestAccelerationStructureData, (at, need, dest_size), base);
+             let s_addr = s_range.0;
+             if batch_needs_barrier(&mut active_scratch, &mut active_dest, s_range, d_range) {

@@ -1,0 +1,550 @@
+diff --git a/crates/larp-game/src/settings.rs b/crates/larp-game/src/settings.rs
+index ff6f429e643e5140ebe377668decfc67909973e1..c69cdb5a9e1b464ddd5ab215b5ac78a35c58eb8f 100644
+--- a/crates/larp-game/src/settings.rs
++++ b/crates/larp-game/src/settings.rs
+@@ -232,6 +232,10 @@ impl Target {
+             Target::Vignette | Target::FilmGrain | Target::LensFlares => Some("on"),
+             Target::FirstPersonFov => Some("game"),
+             Target::Fov(_) => Some("the title's own"),
++            Target::Perf(Perf::Position) => Some("top left"),
++            Target::Perf(Perf::Size) => Some("100%"),
++            Target::Perf(Perf::Layout) => Some("full"),
++            Target::Perf(Perf::Background) => Some("see-through"),
+             Target::Perf(Perf::Theme) => Some("dark"),
+             Target::Perf(Perf::Accent) => Some("orange"),
+             Target::World(World::Weather | World::Season) => Some("the game's"),
+@@ -382,6 +386,14 @@ const fn c(text: &'static str, value: f64) -> Choice {
+ /// A setting of the performance panel.
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub enum Perf {
++    /// 0 top left to 5 bottom right.
++    Position,
++    /// In percent.
++    Size,
++    /// 0 full, 1 compact.
++    Layout,
++    /// 0 see-through, 1 solid.
++    Background,
+     /// The colours of every panel larp draws (the F10 menu, this panel, the shaders' progress;
+     /// `larp_gpu::overlay::theme`): 0 dark, 1 light, 2 high contrast, 3 OLED black.
+     Theme,
+@@ -1568,6 +1580,53 @@ pub const SETTINGS: &[Setting] = &[
+         when: When::Start("the hook is placed once, before the title starts"),
+         env: Some("LARP_WEATHER_FIX"),
+     },
++    Setting {
++        key: "perf_position",
++        page: Page::Picture,
++        label: "Position",
++        about: "Where the performance panel (F1 or F9) sits on the picture. It moves at once.",
++        target: Target::Perf(Perf::Position),
++        choices: &[
++            c("top left", 0.0),
++            c("top centre", 1.0),
++            c("top right", 2.0),
++            c("bottom left", 3.0),
++            c("bottom centre", 4.0),
++            c("bottom right", 5.0),
++        ],
++        when: When::Now,
++        env: None,
++    },
++    Setting {
++        key: "perf_size",
++        page: Page::Picture,
++        label: "Size",
++        about: "The performance panel's size: its text is drawn at that size, sharp at every one.",
++        target: Target::Perf(Perf::Size),
++        choices: &[c("75%", 75.0), c("100%", 100.0), c("125%", 125.0), c("150%", 150.0), c("175%", 175.0), c("200%", 200.0)],
++        when: When::Now,
++        env: None,
++    },
++    Setting {
++        key: "perf_layout",
++        page: Page::Picture,
++        label: "Layout",
++        about: "Full: frame rate, the frames' graph, lows, the card, the processor (the game's share and the system's), memory and pipelines. Compact: the frame rate, the game's processor share and the frame time.",
++        target: Target::Perf(Perf::Layout),
++        choices: &[c("full", 0.0), c("compact", 1.0)],
++        when: When::Now,
++        env: None,
++    },
++    Setting {
++        key: "perf_background",
++        page: Page::Picture,
++        label: "Background",
++        about: "See-through lets the game show behind the performance panel; solid hides it.",
++        target: Target::Perf(Perf::Background),
++        choices: &[c("see-through", 0.0), c("solid", 1.0)],
++        when: When::Now,
++        env: None,
++    },
+     // The launcher's Theme and Accent colour rows write these (1.4); LARP_THEME and LARP_ACCENT give them at
+     // the start (larp_hle settings `THEME_VARIABLES`) without fixing them: these rows still change them.
+     Setting {
+diff --git a/crates/larp-gpu/src/overlay.rs b/crates/larp-gpu/src/overlay.rs
+index e2003197d970c3baf9c917c1dbae2f8fe4343181..aa6f6ce67ec6e76cd631844a8dda0ddec5e17d0c 100644
+--- a/crates/larp-gpu/src/overlay.rs
++++ b/crates/larp-gpu/src/overlay.rs
+@@ -1009,6 +1009,23 @@ float4 shade(float4 at : SV_Position) : SV_Target {
+     }
+ }
+ 
++/// Where a picture `size` goes on an output `out` at `position` (0 top left,
++/// 1 top centre, 2 top right, 3 bottom left, 4 bottom centre, 5 bottom
++/// right), `inset` pixels in from the edges it is against; `None` if it does
++/// not fit with that inset all round.
++fn corner_place(position: u32, out: (u32, u32), size: (u32, u32), inset: u32) -> Option<(u32, u32)> {
++    if size.0 + 2 * inset > out.0 || size.1 + 2 * inset > out.1 {
++        return None;
++    }
++    let x = match position % 3 {
++        0 => inset,
++        1 => (out.0 - size.0) / 2,
++        _ => out.0 - size.0 - inset,
++    };
++    let y = if position % 6 < 3 { inset } else { out.1 - size.1 - inset };
++    Some((x, y))
++}
++
+ /// The copy of the drawn panel into the back buffer (D3D12).
+ mod copy {
+     use std::sync::{Arc, Mutex};
+@@ -1189,7 +1206,9 @@ mod copy {
+     ) -> Option<Held> {
+         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
+         let sq = squeeze_of(width, height);
+-        let theme = super::theme::word();
++        let style = if place == Place::Corner { super::perf::style() } else { super::perf::Style::default() };
++        // Five low bits for the palette, then 26 for style. The worker adds one blend bit.
++        let theme = super::theme::word() | style.word() << 5;
+         let output = (width, height, format.0, sq, theme);
+         if drawn.as_ref().is_some_and(|d| d.output != output) {
+             *drawn = None;
+@@ -1206,10 +1225,10 @@ mod copy {
+         let can_blend = super::blend::ready(host, format);
+         let system_font = use_system_font(larp_core::i18n::language());
+         let draw = move |panel: &Panel| {
+-            let corner = corner_scale(height);
++            let corner = corner_scale(height) * if place == Place::Corner { style.size() } else { 1.0 };
+             if !system_font && place != Place::Middle {
+                 let palette = super::theme::palette();
+-                let opacity = if place == Place::Top { palette.opacity } else { palette.see_through };
++                let opacity = if place == Place::Top { palette.opacity } else { palette.small_opacity(style.opacity()) };
+                 if let Some((p, inset)) = super::grid::fit(panel, corner, opacity, (width, height), CORNER_INSET) {
+                     let pixels = if can_blend {
+                         Vec::new()
+@@ -1289,6 +1308,9 @@ mod copy {
+         }
+         let (x, y) = match place {
+             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
++            Place::Corner if inset != 0 => super::corner_place(
++                super::perf::style().position(), (width, height), (f.Width, f.Height), inset,
++            )?,
+             Place::Corner => super::panels::place((f.Width, f.Height), (width, height), inset),
+             Place::Top => ((width - f.Width) / 2, inset),
+         };
+@@ -1328,6 +1350,9 @@ mod copy {
+             return None;
+         }
+         let at = match place {
++            Place::Corner if d.inset != 0 => super::corner_place(
++                super::perf::style().position(), (width, height), (f.Width, f.Height), d.inset,
++            )?,
+             Place::Corner => super::panels::place((f.Width, f.Height), (width, height), (14 * height).div_ceil(941)),
+             Place::Top => ((width - f.Width) / 2, d.inset.min(height - f.Height)),
+             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
+@@ -1340,6 +1365,26 @@ mod copy {
+ 
+ #[cfg(test)]
+ mod tests {
++    use super::corner_place;
++
++    #[test]
++    fn the_performance_panel_goes_where_each_position_puts_it() {
++        let out = (2560, 1440);
++        let size = (300, 200);
++        let inset = 12;
++        let want = [(12, 12), (1130, 12), (2248, 12), (12, 1228), (1130, 1228), (2248, 1228)];
++        for (position, want) in want.into_iter().enumerate() {
++            assert_eq!(corner_place(position as u32, out, size, inset), Some(want), "position {position}");
++        }
++        // At 1080p and 4K the right and bottom edges keep the inset.
++        for out in [(1920, 1080), (3840, 2160)] {
++            let (x, y) = corner_place(5, out, size, inset).unwrap();
++            assert_eq!((x + size.0 + inset, y + size.1 + inset), out);
++        }
++        // Too large for the output with its inset: not placed.
++        assert_eq!(corner_place(0, (320, 240), (300, 200), 12), None);
++    }
++
+     use super::{Band, Panel, Row, Span, Tone};
+ 
+     fn row(spans: &[(u16, &str)]) -> Row {
+diff --git a/crates/larp-gpu/src/overlay/perf.rs b/crates/larp-gpu/src/overlay/perf.rs
+index b1131c99a5de2f755c82b7cfaa7775132109549f..802bea9a17d78ff912f727ff462a5326bd3268de 100644
+--- a/crates/larp-gpu/src/overlay/perf.rs
++++ b/crates/larp-gpu/src/overlay/perf.rs
+@@ -40,6 +40,75 @@ impl Size {
+ static TOGGLES: AtomicU32 = AtomicU32::new(UNREAD);
+ const UNREAD: u32 = u32::MAX;
+ 
++/// The panel's settings, packed in one word: its position (0 top left, 1 top
++/// centre, 2 top right, 3 bottom left, 4 bottom centre, 5 bottom right), its
++/// size in percent (75 to 200) from bit 8, compact from bit 24 (the frame
++/// rate and time alone), solid from bit 25 (else see-through).
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(crate) struct Style(u32);
++
++const DEFAULT_STYLE: u32 = 100 << 8;
++static STYLE: AtomicU32 = AtomicU32::new(DEFAULT_STYLE);
++
++impl Default for Style {
++    fn default() -> Style {
++        Style(DEFAULT_STYLE)
++    }
++}
++
++impl Style {
++    pub(crate) fn word(self) -> u32 {
++        self.0
++    }
++
++    pub(crate) fn position(self) -> u32 {
++        (self.0 & 0xFF).min(5)
++    }
++
++    /// The panel's scale over its standard one.
++    pub(crate) fn size(self) -> f32 {
++        ((self.0 >> 8) & 0xFFFF).clamp(75, 200) as f32 / 100.0
++    }
++
++    pub(crate) fn compact(self) -> bool {
++        self.0 & 1 << 24 != 0
++    }
++
++    /// The graphite's opacity: see-through (72%, the look's) or solid.
++    pub(crate) fn opacity(self) -> f32 {
++        if self.0 & 1 << 25 != 0 { 1.0 } else { 0.72 }
++    }
++}
++
++pub(crate) fn style() -> Style {
++    Style(STYLE.load(Ordering::Relaxed))
++}
++
++fn set_style(keep: u32, put: u32) {
++    let _ = STYLE.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |w| Some(w & keep | put));
++}
++
++/// Where the panel goes: 0 top left (its default), 1 top centre, 2 top
++/// right, 3 bottom left, 4 bottom centre, 5 bottom right.
++pub fn ask_position(position: u32) {
++    set_style(!0xFF, position.min(5));
++}
++
++/// The panel's size in percent of its standard one, 75 to 200 (100 its default).
++pub fn ask_size(percent: u32) {
++    set_style(!(0xFFFF << 8), percent.clamp(75, 200) << 8);
++}
++
++/// Compact: frame rate, process CPU share and frame time. Full by default.
++pub fn ask_layout(compact: bool) {
++    set_style(!(1 << 24), u32::from(compact) << 24);
++}
++
++/// Solid graphite behind the panel; else see-through (its default).
++pub fn ask_background(solid: bool) {
++    set_style(!(1 << 25), u32::from(solid) << 25);
++}
++
+ /// [`TOGGLES`], read from the environment the first time.
+ fn toggles() -> u32 {
+     let t = TOGGLES.load(Ordering::Acquire);
+@@ -640,6 +709,8 @@ mod sampler {
+                 _ => None,
+             };
+             let longest = self.times.iter().copied().fold(0.0f32, f32::max);
++            let compact = super::style().compact();
++            let columns = COLUMNS;
+             let mut head = Vec::new();
+             if n > 0 {
+                 let rate = format!("{:.0}", n as f32 * 1000.0 / sum);
+@@ -652,12 +723,20 @@ mod sampler {
+                     after += width + 1;
+                 }
+                 head.push(span(after, "fps", Tone::Dim));
++                // Compact: the game's CPU share after the rate, as the full layout's CPU row has it.
++                if let (true, Some((game, _))) = (compact, self.cpu) {
++                    head.push(span(after + 4, "CPU", Tone::Dim));
++                    head.push(span(after + 8, format!("{game:.0}%"), Tone::Value));
++                }
+                 head.push(right(format!("{:.1} ms", sum / n as f32), Tone::Value));
+             } else {
+                 head.push(span(0, "-", Tone::Dim));
+                 head.push(span(3, "fps", Tone::Dim));
+             }
+             let mut rows = vec![Row { band: Band::Head, spans: head }];
++            if compact {
++                return Panel { columns, rows };
++            }
+             // The frames' times, a bar each, the top of the graph the
+             // longest (at least 33.3 ms, a frame at 30 fps); one more than
+             // half again as long as the median is a hitch.
+@@ -795,6 +874,30 @@ mod sampler {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn the_style_word_keeps_each_setting_apart() {
++        assert_eq!(Style::default().position(), 0);
++        assert_eq!(Style::default().size(), 1.0);
++        assert!(!Style::default().compact());
++        assert_eq!(Style::default().opacity(), 0.72);
++        ask_position(5);
++        ask_size(150);
++        ask_layout(true);
++        ask_background(true);
++        let s = style();
++        assert_eq!((s.position(), s.size(), s.compact(), s.opacity()), (5, 1.5, true, 1.0));
++        ask_size(500);
++        ask_position(9);
++        assert_eq!((style().size(), style().position()), (2.0, 5));
++        ask_size(10);
++        assert_eq!(style().size(), 0.75);
++        ask_position(0);
++        ask_size(100);
++        ask_layout(false);
++        ask_background(false);
++        assert_eq!(style(), Style::default());
++    }
++
+     fn at(process: u64, idle: u64, kernel: u64, user: u64) -> CpuTimes {
+         CpuTimes { process, idle, kernel, user }
+     }
+diff --git a/crates/larp-hle/src/settings.rs b/crates/larp-hle/src/settings.rs
+index ccd0f20c2cfd23b80137edfaa349b64785cca6e6..5d83fb708c2a7f8b344ebc1855e711d5f3b957bd 100644
+--- a/crates/larp-hle/src/settings.rs
++++ b/crates/larp-hle/src/settings.rs
+@@ -879,7 +879,12 @@ fn ours(target: Target, value: Option<f64>) {
+         Target::FirstPersonFov => crate::firstperson::zoom::set_fov(value.map(|v| v as f32)),
+         Target::Fov(view) => crate::fov::set(view, value.map(|v| v as f32)),
+         Target::Perf(part) => {
++            use larp_gpu::overlay::perf;
+             match part {
++                Perf::Position => perf::ask_position(value.unwrap_or(0.0) as u32),
++                Perf::Size => perf::ask_size(value.unwrap_or(100.0) as u32),
++                Perf::Layout => perf::ask_layout(value == Some(1.0)),
++                Perf::Background => perf::ask_background(value == Some(1.0)),
+                 Perf::Theme => larp_gpu::overlay::theme::ask_theme(value.unwrap_or(0.0) as u32),
+                 Perf::Accent => larp_gpu::overlay::theme::ask_accent(value.unwrap_or(0.0) as u32),
+             }
+diff --git a/locales/de.json b/locales/de.json
+index 1a484cc2be4c389ee9cba7f3d3aaf5db7e4fb87f..9fda9802e51a873fd0047b4e412306dccc1780b5 100644
+--- a/locales/de.json
++++ b/locales/de.json
+@@ -802,6 +802,14 @@
+         "setting.water_tessellation_quality.label": "Wasser-Tessellation",
+         "setting.weapon_texture_limit.about": "Höchste Texturqualität von Waffen.",
+         "setting.weapon_texture_limit.label": "Waffen-Texturen",
++        "setting.perf_background.about": "Transparent oder deckend.",
++        "setting.perf_background.label": "Hintergrund",
++        "setting.perf_layout.about": "Kompakt zeigt FPS, CPU-Anteil und Bildzeit.",
++        "setting.perf_layout.label": "Layout",
++        "setting.perf_position.about": "Einen der sechs Ankerpunkte wählen.",
++        "setting.perf_position.label": "Position",
++        "setting.perf_size.about": "Text und Anzeige skalieren.",
++        "setting.perf_size.label": "Größe",
+         "setting.ui_accent.about": "Hebt die Auswahl hervor. Bei hohem Kontrast immer gelb.",
+         "setting.ui_accent.label": "Akzentfarbe",
+         "setting.ui_theme.about": "Farben der Anzeigen. Dunkel, hell, hoher Kontrast oder OLED-Schwarz.",
+diff --git a/locales/en.json b/locales/en.json
+index b062ef54125fc695f8ddba94986931959746a644..f9dfa0611e131a978eeeccf5efc7283fd9a6b6db 100644
+--- a/locales/en.json
++++ b/locales/en.json
+@@ -799,6 +799,14 @@
+         "setting.water_tessellation_quality.label": "Water tessellation",
+         "setting.weapon_texture_limit.about": "Highest texture quality of weapons.",
+         "setting.weapon_texture_limit.label": "Weapon texture limit",
++        "setting.perf_background.about": "Choose a translucent or solid background.",
++        "setting.perf_background.label": "Background",
++        "setting.perf_layout.about": "Compact shows FPS, CPU share and frame time.",
++        "setting.perf_layout.label": "Layout",
++        "setting.perf_position.about": "Choose one of six positions for the performance panel.",
++        "setting.perf_position.label": "Position",
++        "setting.perf_size.about": "Scale the panel and its text.",
++        "setting.perf_size.label": "Size",
+         "setting.ui_accent.about": "Highlights the selection. High contrast always uses yellow.",
+         "setting.ui_accent.label": "Menu accent",
+         "setting.ui_theme.about": "Choose dark, light, high contrast or OLED black for the panels.",
+diff --git a/locales/es.json b/locales/es.json
+index c1f990a005bd1bfa846468b56cd860f29726c95a..c194f4c160496bb29e96057df0c9033a7a8cc083 100644
+--- a/locales/es.json
++++ b/locales/es.json
+@@ -800,6 +800,14 @@
+         "setting.water_tessellation_quality.label": "Teselado del agua",
+         "setting.weapon_texture_limit.about": "Calidad máxima de textura de las armas.",
+         "setting.weapon_texture_limit.label": "Límite de textura de armas",
++        "setting.perf_background.about": "Translúcido u opaco.",
++        "setting.perf_background.label": "Fondo",
++        "setting.perf_layout.about": "Compacto muestra FPS, uso de CPU y tiempo por fotograma.",
++        "setting.perf_layout.label": "Diseño",
++        "setting.perf_position.about": "Elige una de seis posiciones para el panel.",
++        "setting.perf_position.label": "Posición",
++        "setting.perf_size.about": "Ajusta la escala del panel y del texto.",
++        "setting.perf_size.label": "Tamaño",
+         "setting.ui_accent.about": "Resalta la selección. El alto contraste siempre usa amarillo.",
+         "setting.ui_accent.label": "Color de acento",
+         "setting.ui_theme.about": "Elige oscuro, claro, alto contraste o negro OLED para los paneles.",
+diff --git a/locales/fr.json b/locales/fr.json
+index 871defe6c2f045089bad779117aa2407845373f8..0b0126995526f3eb024abba9b732dc0378a78678 100644
+--- a/locales/fr.json
++++ b/locales/fr.json
+@@ -802,6 +802,14 @@
+         "setting.water_tessellation_quality.label": "Tessellation de l'eau",
+         "setting.weapon_texture_limit.about": "Qualité maximale des textures des armes.",
+         "setting.weapon_texture_limit.label": "Textures armes",
++        "setting.perf_background.about": "Translucide ou opaque.",
++        "setting.perf_background.label": "Fond",
++        "setting.perf_layout.about": "Le mode compact affiche les FPS, la charge CPU et la durée des images.",
++        "setting.perf_layout.label": "Disposition",
++        "setting.perf_position.about": "Choisissez une des six positions du panneau.",
++        "setting.perf_position.label": "Position",
++        "setting.perf_size.about": "Réglez la taille du panneau et du texte.",
++        "setting.perf_size.label": "Taille",
+         "setting.ui_accent.about": "Met en évidence la sélection. Le contraste élevé utilise toujours le jaune.",
+         "setting.ui_accent.label": "Couleur d’accentuation",
+         "setting.ui_theme.about": "Choisissez le mode sombre, clair, contraste élevé ou noir OLED pour les panneaux.",
+diff --git a/locales/it.json b/locales/it.json
+index 7bc1b8aae85da21c8e56b8a5aba0bd271781c6d9..3b73ef081c751f5eb77f5e55021712469f722fbc 100644
+--- a/locales/it.json
++++ b/locales/it.json
+@@ -799,6 +799,14 @@
+         "setting.water_tessellation_quality.label": "Tassellazione acqua",
+         "setting.weapon_texture_limit.about": "Massima qualità delle texture delle armi.",
+         "setting.weapon_texture_limit.label": "Limite texture delle armi",
++        "setting.perf_background.about": "Traslucido o opaco.",
++        "setting.perf_background.label": "Sfondo",
++        "setting.perf_layout.about": "La vista compatta mostra FPS, uso CPU e tempo per fotogramma.",
++        "setting.perf_layout.label": "Layout",
++        "setting.perf_position.about": "Scegli una delle sei posizioni del pannello.",
++        "setting.perf_position.label": "Posizione",
++        "setting.perf_size.about": "Ridimensiona il pannello e il testo.",
++        "setting.perf_size.label": "Dimensioni",
+         "setting.ui_accent.about": "Evidenzia la selezione. Il contrasto elevato usa sempre il giallo.",
+         "setting.ui_accent.label": "Colore principale",
+         "setting.ui_theme.about": "Scegli scuro, chiaro, contrasto elevato o nero OLED per i pannelli.",
+diff --git a/locales/pl.json b/locales/pl.json
+index fe40990fb1adbb5ed66d3240632324a71afa1882..1f154836c2dd598be3ccce06a4093bba49edcd92 100644
+--- a/locales/pl.json
++++ b/locales/pl.json
+@@ -798,6 +798,14 @@
+         "setting.water_tessellation_quality.label": "Teselacja wody",
+         "setting.weapon_texture_limit.about": "Najwyższa jakość tekstur broni.",
+         "setting.weapon_texture_limit.label": "Limit tekstur broni",
++        "setting.perf_background.about": "Półprzezroczyste lub nieprzezroczyste.",
++        "setting.perf_background.label": "Tło",
++        "setting.perf_layout.about": "Widok zwarty pokazuje FPS, użycie procesora i czas klatki.",
++        "setting.perf_layout.label": "Układ",
++        "setting.perf_position.about": "Wybierz jedną z sześciu pozycji panelu.",
++        "setting.perf_position.label": "Pozycja",
++        "setting.perf_size.about": "Skaluj panel i tekst.",
++        "setting.perf_size.label": "Rozmiar",
+         "setting.ui_accent.about": "Wyróżnia wybór. Przy wysokim kontraście zawsze żółty.",
+         "setting.ui_accent.label": "Kolor akcentu",
+         "setting.ui_theme.about": "Wybierz ciemny, jasny, wysoki kontrast lub czerń OLED dla paneli.",
+diff --git a/locales/pt-BR.json b/locales/pt-BR.json
+index e0d9f1ef4b8dadf72a07cc24e0d3bf3851c0b557..694e6b6ae28610d40ec8c16b9dd9e8172706e22d 100644
+--- a/locales/pt-BR.json
++++ b/locales/pt-BR.json
+@@ -798,6 +798,14 @@
+         "setting.water_tessellation_quality.label": "Tesselação da água",
+         "setting.weapon_texture_limit.about": "Qualidade máxima de textura de armas.",
+         "setting.weapon_texture_limit.label": "Limite de textura de armas",
++        "setting.perf_background.about": "Translúcido ou opaco.",
++        "setting.perf_background.label": "Fundo",
++        "setting.perf_layout.about": "O modo compacto mostra FPS, uso de CPU e tempo por quadro.",
++        "setting.perf_layout.label": "Layout",
++        "setting.perf_position.about": "Escolha uma das seis posições do painel.",
++        "setting.perf_position.label": "Posição",
++        "setting.perf_size.about": "Ajuste a escala do painel e do texto.",
++        "setting.perf_size.label": "Tamanho",
+         "setting.ui_accent.about": "Destaca a seleção. O alto contraste sempre usa amarelo.",
+         "setting.ui_accent.label": "Cor de destaque",
+         "setting.ui_theme.about": "Escolha escuro, claro, alto contraste ou preto OLED para os painéis.",
+diff --git a/locales/ru.json b/locales/ru.json
+index ccc8186c62cc1ff984156982c49651bc10c22539..83132f052ae5238a9e58e1e779aed99e86bf1074 100644
+--- a/locales/ru.json
++++ b/locales/ru.json
+@@ -796,6 +796,14 @@
+     "setting.water_tessellation_quality.label": "Тесселяция воды",
+     "setting.weapon_texture_limit.about": "Максимальное качество текстур оружия.",
+     "setting.weapon_texture_limit.label": "Текстуры оружия",
++        "setting.perf_background.about": "Полупрозрачный или непрозрачный.",
++        "setting.perf_background.label": "Фон",
++        "setting.perf_layout.about": "Компактный вид показывает FPS, нагрузку на ЦП и время кадра.",
++        "setting.perf_layout.label": "Вид",
++        "setting.perf_position.about": "Выберите одно из шести положений панели.",
++        "setting.perf_position.label": "Положение",
++        "setting.perf_size.about": "Настройте масштаб панели и текста.",
++        "setting.perf_size.label": "Размер",
+         "setting.ui_accent.about": "Выделяет выбранный пункт. При высокой контрастности всегда жёлтый.",
+         "setting.ui_accent.label": "Цвет выделения",
+         "setting.ui_theme.about": "Выберите для панелей тёмную, светлую, контрастную тему или чёрный OLED.",
+diff --git a/locales/tr.json b/locales/tr.json
+index 64a6b133cfe2d6972d457e796fd40982124cead6..62600f6c57d0e8c87a25d8e7ff1c0fc8cc91ec47 100644
+--- a/locales/tr.json
++++ b/locales/tr.json
+@@ -799,6 +799,14 @@
+         "setting.water_tessellation_quality.label": "Su mozaiklemesi",
+         "setting.weapon_texture_limit.about": "Silahların en yüksek doku kalitesi.",
+         "setting.weapon_texture_limit.label": "Silah doku sınırı",
++        "setting.perf_background.about": "Yarı saydam veya opak.",
++        "setting.perf_background.label": "Arka plan",
++        "setting.perf_layout.about": "Kompakt görünüm FPS, CPU kullanımı ve kare süresini gösterir.",
++        "setting.perf_layout.label": "Düzen",
++        "setting.perf_position.about": "Panel için altı konumdan birini seçin.",
++        "setting.perf_position.label": "Konum",
++        "setting.perf_size.about": "Panel ve metin boyutunu ayarlayın.",
++        "setting.perf_size.label": "Boyut",
+         "setting.ui_accent.about": "Seçimi vurgular. Yüksek kontrastta her zaman sarıdır.",
+         "setting.ui_accent.label": "Vurgu rengi",
+         "setting.ui_theme.about": "Paneller için koyu, açık, yüksek kontrast veya OLED siyahı seçin.",
+diff --git a/locales/zh-CN.json b/locales/zh-CN.json
+index 43a756986d164967982da7ea75a87381f50e88b7..4d194ea615fbb67d733f1155e093711322383d4d 100644
+--- a/locales/zh-CN.json
++++ b/locales/zh-CN.json
+@@ -802,6 +802,14 @@
+         "setting.water_tessellation_quality.label": "水面曲面细分",
+         "setting.weapon_texture_limit.about": "武器最高纹理品质。",
+         "setting.weapon_texture_limit.label": "武器纹理上限",
++        "setting.perf_background.about": "选择半透明或不透明背景。",
++        "setting.perf_background.label": "背景",
++        "setting.perf_layout.about": "紧凑模式显示帧率、CPU 占用率和帧时间。",
++        "setting.perf_layout.label": "布局",
++        "setting.perf_position.about": "从六个位置中选择性能面板的位置。",
++        "setting.perf_position.label": "位置",
++        "setting.perf_size.about": "缩放面板及其文字。",
++        "setting.perf_size.label": "大小",
+         "setting.ui_accent.about": "突出显示选中项。高对比度模式始终使用黄色。",
+         "setting.ui_accent.label": "强调色",
+         "setting.ui_theme.about": "面板可选深色、浅色、高对比度或 OLED 纯黑。",
+diff --git a/locales/zh-TW.json b/locales/zh-TW.json
+index 46c8247e76a3a6fdb8133636f4e4cffc906d5612..f23f9fcb369b63cb7e33814e85038de3a5d85591 100644
+--- a/locales/zh-TW.json
++++ b/locales/zh-TW.json
+@@ -801,6 +801,14 @@
+         "setting.water_tessellation_quality.label": "水面曲面細分",
+         "setting.weapon_texture_limit.about": "武器最高紋理品質。",
+         "setting.weapon_texture_limit.label": "武器紋理上限",
++        "setting.perf_background.about": "選擇半透明或不透明背景。",
++        "setting.perf_background.label": "背景",
++        "setting.perf_layout.about": "精簡模式顯示幀率、CPU 使用率和幀時間。",
++        "setting.perf_layout.label": "版面",
++        "setting.perf_position.about": "選擇效能面板的六個位置之一。",
++        "setting.perf_position.label": "位置",
++        "setting.perf_size.about": "縮放面板及其文字。",
++        "setting.perf_size.label": "大小",
+         "setting.ui_accent.about": "標示選取的項目。高對比模式一律使用黃色。",
+         "setting.ui_accent.label": "強調色",
+         "setting.ui_theme.about": "面板可選深色、淺色、高對比或 OLED 純黑。",

@@ -1,0 +1,202 @@
+diff --git a/crates/larp-gpu/src/dlssfg.rs b/crates/larp-gpu/src/dlssfg.rs
+index 17c13f4ad779792b61182d4deaec29f2fa7a36c9..b8b5d9f396cc0c235d4d69055e2cc54053666d9d 100644
+--- a/crates/larp-gpu/src/dlssfg.rs
++++ b/crates/larp-gpu/src/dlssfg.rs
+@@ -4210,11 +4210,22 @@ fn pacer() {
+             None => WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner()),
+             Some(at) => {
+                 let now = Instant::now();
+-                if at > now {
++                // Keep the observation cadence and its interruptible wait on main.
++                let lead = if !observing && at > now && crate::perf_flags::precise_wait() {
++                    Duration::from_micros(1500)
++                } else {
++                    Duration::ZERO
++                };
++                if at > now && at - now <= lead {
++                    // Recheck the queue after yielding without the presentation lock.
++                    drop(presenting);
++                    crate::perf_flags::precise_sleep(at - now);
++                    held(&PRESENTING)
++                } else if at > now {
+                     let wait = if observing {
+                         (at - now).min(Duration::from_micros(500))
+                     } else {
+-                        at - now
++                        at - now - lead
+                     };
+                     WAITING.wait_timeout(presenting, wait).unwrap_or_else(|e| e.into_inner()).0
+                 } else {
+diff --git a/crates/larp-gpu/src/frame.rs b/crates/larp-gpu/src/frame.rs
+index 7a3e483dadc59494f0c10e23f77f7b708d805375..28b4c532eee20e3f009ef2f3e44b9ee4c6446089 100644
+--- a/crates/larp-gpu/src/frame.rs
++++ b/crates/larp-gpu/src/frame.rs
+@@ -220,10 +220,10 @@ pub(crate) extern "system" fn wait(
+     }
+     crate::framewaits::slept(wait.min(limit).as_micros() as u64);
+     let hr = if wait > limit {
+-        std::thread::sleep(limit);
++        crate::perf_flags::frame_sleep(limit);
+         TIMEOUT
+     } else {
+-        std::thread::sleep(wait);
++        crate::perf_flags::frame_sleep(wait);
+         last(kind).fetch_max(tick, Ordering::Relaxed);
+         if even {
+             // The begin kept on the even schedule when on time (the sleep's few hundred
+diff --git a/crates/larp-gpu/src/perf_flags.rs b/crates/larp-gpu/src/perf_flags.rs
+index 147cfbbbc38ef9baa2909f09c2e0fdfee6c2c04b..8d5e9874617eba1eaf8c7cd9b17236612e2b79cf 100644
+--- a/crates/larp-gpu/src/perf_flags.rs
++++ b/crates/larp-gpu/src/perf_flags.rs
+@@ -1,5 +1,5 @@
+ //! Environment-variable feature flags for GPU CPU-overhead optimizations.
+-//! Every optimization defaults to ON; set `<FLAG>=0` or `<FLAG>=off` to
++//! Unless explicitly opt-in, optimizations default to ON; set `<FLAG>=0` or `<FLAG>=off` to
+ //! disable it for A/B testing without rebuilding.
+ 
+ use std::sync::OnceLock;
+@@ -150,6 +150,9 @@ fn record_priority_text(mode: u8) -> Option<&'static str> {
+     }
+ }
+ 
++mod waits;
++pub(crate) use waits::{frame_sleep, precise_sleep, precise_wait, short_spin, wait_until};
++
+ #[cfg(test)]
+ mod tests {
+     use super::flag_on;
+diff --git a/crates/larp-gpu/src/perf_flags/waits.rs b/crates/larp-gpu/src/perf_flags/waits.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..59e1e4b7f8fa89da548df8397bf28a96e1411e9e
+--- /dev/null
++++ b/crates/larp-gpu/src/perf_flags/waits.rs
+@@ -0,0 +1,108 @@
++use super::{OnceLock, env_bool};
++
++/// Whether an opt-in switch is on: `1`, `on` or `true` (trimmed).
++fn opt_in(value: Option<&std::ffi::OsStr>) -> bool {
++    value
++        .and_then(|v| v.to_str())
++        .map(str::trim)
++        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true"))
++}
++
++fn env_opt_in(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
++    *cell.get_or_init(|| {
++        let on = opt_in(std::env::var_os(var).as_deref());
++        if on {
++            tracing::info!("perf: {label} ({var})");
++        }
++        on
++    })
++}
++
++/// `LARP_PRECISE_WAIT=1`: frame waits and frame generation's pacer end by [`precise_sleep`] (to 1.5 ms
++/// short by the coarse wait, then [`wait_until`]; `LARP_SHORT_SPIN=0`: a 1.5 ms spin).
++pub(crate) fn precise_wait() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    env_opt_in(&ON, "LARP_PRECISE_WAIT", "frame waits use a precise tail")
++}
++
++/// `LARP_SHORT_SPIN` (on; `=0` the waits as up to 1.2.4): the paced waits
++/// ([`precise_sleep`], the frame cap's) sleep to [`SHORT_TAIL`] short of
++/// their time and yield the processor for the rest ([`wait_until`]), instead
++/// of spinning the last 1.5 ms: with frame generation that was a spin before
++/// every picture shown, a third of a processor at 240 a second, taken from
++/// the title's threads (its audio among them) on a busy CPU.
++pub(crate) fn short_spin() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    env_bool(&ON, "LARP_SHORT_SPIN", "paced waits sleep to 0.25 ms short, then yield")
++}
++
++/// What [`wait_until`] does not sleep of a wait: std's sleep is a
++/// high-resolution waitable timer (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`,
++/// Rust 1.75 on), which wakes within about this.
++pub(crate) const SHORT_TAIL: std::time::Duration = std::time::Duration::from_micros(250);
++
++/// How much of a wait with `left` to go [`wait_until`] sleeps.
++fn sleep_part(left: std::time::Duration) -> std::time::Duration {
++    left.saturating_sub(SHORT_TAIL)
++}
++
++/// Sleeps to [`SHORT_TAIL`] short of `due`, then yields until it: a thread
++/// ready on this processor runs in the tail where a spin held it.
++pub(crate) fn wait_until(due: std::time::Instant) {
++    let sleep = sleep_part(due.saturating_duration_since(std::time::Instant::now()));
++    if !sleep.is_zero() {
++        std::thread::sleep(sleep);
++    }
++    while std::time::Instant::now() < due {
++        std::thread::yield_now();
++    }
++}
++
++/// Sleeps until 1.5 ms before `dur` is up, yields to 0.25 ms before, then
++/// spins; with [`short_spin`], [`wait_until`].
++pub(crate) fn precise_sleep(dur: std::time::Duration) {
++    use std::time::{Duration, Instant};
++    const SPIN_LEAD: Duration = Duration::from_micros(1500);
++    const YIELD_LEAD: Duration = Duration::from_micros(250);
++    let target = Instant::now() + dur;
++    if short_spin() {
++        return wait_until(target);
++    }
++    if dur > SPIN_LEAD {
++        std::thread::sleep(dur - SPIN_LEAD);
++    }
++    while let Some(left) = target.checked_duration_since(Instant::now()) {
++        if left > YIELD_LEAD {
++            std::thread::yield_now();
++        } else {
++            std::hint::spin_loop();
++        }
++    }
++}
++
++/// [`precise_sleep`] with [`precise_wait`], else a plain sleep.
++pub(crate) fn frame_sleep(dur: std::time::Duration) {
++    if precise_wait() { precise_sleep(dur) } else { std::thread::sleep(dur) }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::opt_in;
++    use std::ffi::OsStr;
++
++    #[test]
++    fn wait_until_sleeps_all_but_the_tail() {
++        use std::time::Duration;
++        let ms = Duration::from_millis;
++        assert_eq!(super::sleep_part(ms(3)), Duration::from_micros(2750));
++        // Inside the tail (or past the time): no sleep, only yields.
++        assert_eq!(super::sleep_part(Duration::from_micros(200)), Duration::ZERO);
++        assert_eq!(super::sleep_part(Duration::ZERO), Duration::ZERO);
++    }
++
++    #[test]
++    fn opt_in_switches_need_a_yes() {
++        assert!(!opt_in(None) && !opt_in(Some(OsStr::new("0"))) && !opt_in(Some(OsStr::new("off"))));
++        assert!(opt_in(Some(OsStr::new(" 1 "))) && opt_in(Some(OsStr::new("ON"))) && opt_in(Some(OsStr::new("true"))));
++    }
++}
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
+index eb9ff3918501d3e199265b5fd4f5c66ccc6ad0f8..f95f69d792916293ab610dd421e56f818241a1cf 100644
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
+@@ -60,6 +60,8 @@ const STALE: &str = "another build's, replaced at the next save";
+ /// run), logging, shader dumps, stall and crash diagnostics, and this switch itself.
+ const RUNTIME_ONLY: &[&str] = &[
+     "LARP_PRELOAD",
++    "LARP_PRECISE_WAIT",
++    "LARP_SHORT_SPIN",
+     "LARP_KEEP_GRAPHICS_PIPELINES",
+     "LARP_KEEP_DRAWN_PIPELINES",
+     "LARP_KEEP_WORLD_LOAD",
+@@ -1149,6 +1151,7 @@ mod tests {
+     #[test]
+     fn the_environment_leaves_out_runtime_knobs() {
+         let vars = [
++            "LARP_PRECISE_WAIT", "LARP_SHORT_SPIN",
+             "LARP_PRELOAD", "LARP_PRELOAD_FLUSH_S", "LARP_KEEP_GRAPHICS_PIPELINES", "LARP_KEEP_DRAWN_PIPELINES",
+             "LARP_KEEP_WORLD_LOAD", "LARP_QUAD_PREWARM", "LARP_QUAD_VARIANT_WAIT", "LARP_PIPELINE_BLOBS_MEMORY_MB",
+             "LARP_PIPELINE_WAIT_MS", "LARP_PIPELINE_HOLD_PRIORITY", "LARP_WORKER_STACK_MB", "LARP_LOG",

@@ -1,0 +1,92 @@
+diff --git a/crates/larp-gpu/src/mips.rs b/crates/larp-gpu/src/mips.rs
+index 48fe13f5bf03d96f4e407e43b2284f6d2362024f..14a380bed12657684812c95019dd7fb2c7800d6b 100644
+--- a/crates/larp-gpu/src/mips.rs
++++ b/crates/larp-gpu/src/mips.rs
+@@ -2362,6 +2362,13 @@ pub(crate) fn kept_bytes() -> u64 {
+     with_mips(|m| m.store.kept_bytes)
+ }
+ 
++/// [`kept_bytes`] for the memory watch (`crate::memwatch`): `None` while
++/// another thread holds the handles' lock, so it never waits.
++pub(crate) fn kept_bytes_now() -> Option<u64> {
++    let g = MIPS.try_lock().ok()?;
++    Some(g.as_ref().map_or(0, |m| m.store.kept_bytes))
++}
++
+ /// The cap the last trim went by (`u64::MAX`: none), and the kept textures'
+ /// bytes dropped since the start by the cap and for the card's budget: for
+ /// the memory watch's lines (`crate::memwatch`).
+diff --git a/crates/larp-gpu/src/overlay.rs b/crates/larp-gpu/src/overlay.rs
+index 2fa568d320d64bc351dce27f9f739f5fdb0587cf..2e4f2545905b5d83958e65d23e357a72124b0e08 100644
+--- a/crates/larp-gpu/src/overlay.rs
++++ b/crates/larp-gpu/src/overlay.rs
+@@ -185,13 +185,14 @@ fn put(place: Place, panel: Panel) {
+     put_content(place, Content::Panel(panel));
+ }
+ 
+-fn put_content(place: Place, panel: Content) {
++fn put_content(place: Place, panel: Content) -> u64 {
+     let slot = &SLOTS[place as usize];
+     let number = NUMBER.fetch_add(1, Ordering::Relaxed) + 1;
+     *slot.panel.lock().unwrap_or_else(|e| e.into_inner()) = Some((number, panel));
+     let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
+     slot.shown.store(true, Ordering::Release);
+     SHOWN.store(true, Ordering::Release);
++    number
+ }
+ 
+ fn take_away(place: Place) {
+@@ -233,10 +234,19 @@ pub(crate) fn hide_corner() {
+     take_away(Place::Corner);
+ }
+ 
+-/// Shows `panel` in the middle of the top from the next present on, in
+-/// place of the one shown there.
+-pub(crate) fn show_at_top(panel: Panel) {
+-    put(Place::Top, panel);
++/// Shows a top panel and returns its number for conditional removal.
++pub(crate) fn show_at_top(panel: Panel) -> u64 {
++    put_content(Place::Top, Content::Panel(panel))
++}
++
++/// Keep the panel locked through removal. A completed notice must not
++/// hide a progress panel that replaced it.
++pub(crate) fn hide_top_if(number: u64) {
++    let slot = &SLOTS[Place::Top as usize];
++    let panel = slot.panel.lock().unwrap_or_else(|e| e.into_inner());
++    if panel.as_ref().is_some_and(|p| p.0 == number) {
++        take_away(Place::Top);
++    }
+ }
+ 
+ /// Shows no panel at the top from the next present on.
+diff --git a/crates/larp-gpu/src/pipeline.rs b/crates/larp-gpu/src/pipeline.rs
+index 6331c5d0692c3c790805a5c797d4805c184ed6a8..a421feb91a550b88f85fb8973ee7c56b883f04a5 100644
+--- a/crates/larp-gpu/src/pipeline.rs
++++ b/crates/larp-gpu/src/pipeline.rs
+@@ -1034,7 +1034,8 @@ static FUNCTIONS: Table<24> = {
+ 
+ mod blobs;
+ pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
+-pub(crate) use make::{SinceReport, since_report};
++pub(crate) use chunks::release_note;
++pub(crate) use make::{SinceReport, created_total, since_report};
+ #[cfg(test)]
+ pub(crate) use make::testing as make_testing;
+ mod catalog;
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+index ac7c1242ed2044f23b88e91360860fe0e85b2520..0ed305f115057297657f85b53eff0b94d2f80ab8 100644
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -2983,6 +2983,11 @@ fn progress_panel(made: u64, of: u64, counts: CacheCounts) -> crate::overlay::Pa
+ /// Title pipelines created (with shaders): graphics and mesh, compute.
+ static CREATED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+ 
++/// Title pipelines created, both kinds (the memory watch, `crate::memwatch`).
++pub(crate) fn created_total() -> u64 {
++    CREATED.iter().map(|c| c.load(Ordering::Relaxed)).sum()
++}
++
+ /// The frame a wait budget belongs to (none before the first wait) and what
+ /// was waited of it, or is taken by a thread waiting now.
+ type FrameSpent = (Option<u64>, Duration);

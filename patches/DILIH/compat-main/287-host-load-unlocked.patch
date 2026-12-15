@@ -1,0 +1,76 @@
+diff --git a/crates/larp-hle/src/host.rs b/crates/larp-hle/src/host.rs
+index 17abe181978989c49c6cc51852c19874db661f60..e214f6f7076ef3ccb85f4ce6e86c76ed2a2b279a 100644
+--- a/crates/larp-hle/src/host.rs
++++ b/crates/larp-hle/src/host.rs
+@@ -165,18 +165,69 @@ mod imp {
+         proc.map(|f| f as *const () as usize)
+     }
+ 
++    /// `LARP_HOST_LOAD_UNLOCKED=1` (off by default; read once): a host DLL
++    /// is loaded with the cache's lock let go. Loading takes the system's
++    /// loader lock, and code that runs under that one (a DLL's thread
++    /// attach, a title TLS callback) may look a function up here while
++    /// another thread holds the cache's lock for its load: each waits for
++    /// the other, and the process hangs (it cannot even exit). A thread that
++    /// loaded the same DLL meanwhile got the same module, which stays loaded.
++    /// From the earlier DILIH runtime (c719d0cf2).
++    fn load_unlocked() -> bool {
++        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++        *ON.get_or_init(|| std::env::var_os("LARP_HOST_LOAD_UNLOCKED").is_some_and(|v| v == "1"))
++    }
++
+     fn module(dll: &str) -> Option<usize> {
+         let key = dll.to_ascii_lowercase();
+         if !super::is_bare_dll_name(&key) {
+             return None;
+         }
+-        let mut cache = MODULES.lock().unwrap_or_else(|e| e.into_inner());
++        cached(&MODULES, key, load_unlocked(), |name| {
++            load_system_library(name, std::ptr::null_mut(), 0) as usize
++        })
++    }
++
++    fn cached(
++        modules: &Mutex<HashMap<String, usize>>,
++        key: String,
++        unlocked: bool,
++        load: impl FnOnce(&str) -> usize,
++    ) -> Option<usize> {
++        let lock = || modules.lock().unwrap_or_else(|e| e.into_inner());
++        let mut cache = lock();
+         if let Some(&m) = cache.get(&key) {
+             return Some(m);
+         }
+-        let handle = load_system_library(&key, std::ptr::null_mut(), 0) as usize;
++        let handle = if unlocked {
++            drop(cache);
++            let loaded = load(&key);
++            cache = lock();
++            // Another resolver can publish first, including one re-entering
++            // during the load. System modules stay loaded for process life.
++            if let Some(&m) = cache.get(&key) {
++                return Some(m);
++            }
++            loaded
++        } else {
++            load(&key)
++        };
+         (handle != 0).then(|| *cache.entry(key).or_insert(handle))
+     }
++
++    #[test]
++    fn unlocked_load_allows_reentry_and_preserves_the_first_result() {
++        let modules = Mutex::new(HashMap::new());
++        let result = cached(&modules, "a".into(), true, |_| {
++            assert!(modules.try_lock().is_ok());
++            assert_eq!(cached(&modules, "a".into(), true, |_| 7), Some(7));
++            0
++        });
++        assert_eq!(result, Some(7));
++        assert_eq!(cached(&modules, "a".into(), true, |_| unreachable!()), Some(7));
++        assert_eq!(cached(&modules, "b".into(), true, |_| 0), None);
++        assert_eq!(cached(&modules, "b".into(), true, |_| 9), Some(9));
++    }
+ }
+ 
+ #[cfg(test)]

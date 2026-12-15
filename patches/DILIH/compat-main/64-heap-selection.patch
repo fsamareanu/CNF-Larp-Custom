@@ -1,0 +1,455 @@
+diff --git a/crates/larp-gpu/d3d12ma/shim.cpp b/crates/larp-gpu/d3d12ma/shim.cpp
+index d65e3393d7b2a8c097b7dbb738ed07c961415aab..eadfd521f7bd65b2c358b014ffee496051a6175f 100644
+--- a/crates/larp-gpu/d3d12ma/shim.cpp
++++ b/crates/larp-gpu/d3d12ma/shim.cpp
+@@ -23,9 +23,69 @@
+ // The piece is the texture's private data, so it goes back to the allocator when the host destroys
+ // the texture, whoever held it last.
+ #include "D3D12MemAlloc.h"
++#include <atomic>
++#include <mutex>
++#include <new>
++#include <unordered_map>
+ 
+ // {5C2E8E1B-93F4-4B0C-A6D1-3E7F0B2A9C44}
+ static const GUID PIECE = { 0x5c2e8e1b, 0x93f4, 0x4b0c, { 0xa6, 0xd1, 0x3e, 0x7f, 0x0b, 0x2a, 0x9c, 0x44 } };
++// {7A1D2F60-4C8B-4E3A-9F5D-6B8C1E0A2D73}
++static const GUID PIECE_SELF = { 0x7a1d2f60, 0x4c8b, 0x4e3a, { 0x9f, 0x5d, 0x6b, 0x8c, 0x1e, 0x0a, 0x2d, 0x73 } };
++
++// After GIMZZY's guide fixes, each off unless the layer sets it (`larp_gpu::texheap`):
++// `LARP_TEXHEAP_PACK=1` best fit (`STRATEGY_MIN_MEMORY`) in the pools; `LARP_KEPT_BY_HEAP=1` the bytes
++// each heap's pieces take, for the kept textures' choice of which heap to empty (`larp_gpu::mips`).
++static std::atomic<int> g_pack{0};
++static std::atomic<int> g_track{0};
++static std::mutex g_used_mutex;
++static std::unordered_map<ID3D12Heap*, UINT64> g_used;
++
++// With `g_track`: a texture's piece and the bytes of its heap it takes, as the texture's private data
++// in place of the allocation, so both go back when the host destroys the texture.
++class Piece final : public IUnknown {
++public:
++    Piece(D3D12MA::Allocation* allocation, ID3D12Heap* heap, UINT64 bytes) : allocation_(allocation), heap_(heap), bytes_(bytes) {
++        if (heap_) {
++            std::lock_guard<std::mutex> lock(g_used_mutex);
++            g_used[heap_] += bytes_;
++        }
++    }
++    ~Piece() {
++        if (heap_) {
++            std::lock_guard<std::mutex> lock(g_used_mutex);
++            auto it = g_used.find(heap_);
++            if (it != g_used.end()) {
++                if (it->second <= bytes_) g_used.erase(it);
++                else it->second -= bytes_;
++            }
++        }
++        allocation_->Release();
++    }
++    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
++        if (!out) return E_POINTER;
++        if (IsEqualIID(iid, IID_IUnknown) || IsEqualIID(iid, PIECE_SELF)) {
++            *out = static_cast<IUnknown*>(this);
++            AddRef();
++            return S_OK;
++        }
++        *out = nullptr;
++        return E_NOINTERFACE;
++    }
++    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
++    ULONG STDMETHODCALLTYPE Release() override {
++        ULONG refs = --refs_;
++        if (!refs) delete this;
++        return refs;
++    }
++    ID3D12Heap* heap() const { return heap_; }
++
++private:
++    std::atomic<ULONG> refs_{1};
++    D3D12MA::Allocation* allocation_;
++    ID3D12Heap* heap_;
++    UINT64 bytes_;
++};
+ 
+ struct Heaps {
+     D3D12MA::Allocator* allocator;
+@@ -103,6 +163,27 @@ static bool on_4k(ID3D12Device* device, D3D12_RESOURCE_DESC* desc, D3D12_RESOURC
+     return false;
+ }
+ 
++// Consume one reference on every path. Tracking is optional even if the
++// driver has already created the resource and the accounting allocation fails.
++static HRESULT attach_piece(D3D12MA::Allocation* piece, ID3D12Resource* texture, bool own) {
++    if (g_track.load(std::memory_order_relaxed)) {
++        Piece* held = nullptr;
++        try {
++            held = new (std::nothrow) Piece(piece, own ? nullptr : piece->GetHeap(), piece->GetSize());
++        } catch (const std::bad_alloc&) {
++            // Fall back to holding the allocation directly.
++        }
++        if (held) {
++            const HRESULT hr = texture->SetPrivateDataInterface(PIECE, held);
++            held->Release();
++            return hr;
++        }
++    }
++    const HRESULT hr = texture->SetPrivateDataInterface(PIECE, piece);
++    piece->Release();
++    return hr;
++}
++
+ // A piece of `info`'s size and alignment of a heap of the pool of targets (`target`), of the textures
+ // on 4 KiB (`on_small`) or of the other textures; `how` as `larp_d3d12ma_texture`'s, without the 4.
+ static HRESULT allocate(Heaps* heaps, const D3D12_RESOURCE_ALLOCATION_INFO* info, bool on_small, int target, BOOL grow,
+@@ -121,10 +202,13 @@ static HRESULT allocate(Heaps* heaps, const D3D12_RESOURCE_ALLOCATION_INFO* info
+     } else {
+         D3D12MA::ALLOCATION_DESC in = {};
+         in.CustomPool = heaps->pools[on_small ? 2 : target];
+-        in.Flags = grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
++        const D3D12MA::ALLOCATION_FLAGS pack = g_pack.load(std::memory_order_relaxed)
++            ? D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY
++            : D3D12MA::ALLOCATION_FLAG_NONE;
++        in.Flags = pack | (grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE);
+         hr = heaps->allocator->AllocateMemory(&in, info, &piece);
+         if (FAILED(hr) && !grow) {
+-            in.Flags = D3D12MA::ALLOCATION_FLAG_NONE;
++            in.Flags = pack;
+             hr = heaps->allocator->AllocateMemory(&in, info, &piece);
+             *how = 1;
+         }
+@@ -145,9 +229,8 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
+     HRESULT hr = allocate(heaps, info, on_small, target, grow, &piece, how);
+     if (FAILED(hr)) return hr;
+     hr = device->CreatePlacedResource(piece->GetHeap(), piece->GetOffset(), desc, state, nullptr, IID_PPV_ARGS(texture));
+-    if (SUCCEEDED(hr)) hr = (*texture)->SetPrivateDataInterface(PIECE, piece);
+-    // The texture holds the piece now; where it does not, this gives the piece back.
+-    piece->Release();
++    if (SUCCEEDED(hr)) hr = attach_piece(piece, *texture, *how == 2);
++    else piece->Release();
+     if (FAILED(hr) && *texture) {
+         (*texture)->Release();
+         *texture = nullptr;
+@@ -192,6 +275,36 @@ extern "C" void larp_d3d12ma_set_keep_empty(Heaps* heaps, int keep) {
+     heaps->allocator->LarpSetKeepEmptyBlocks(keep != 0);
+ }
+ 
++// The heap a texture's piece is in (0: not known, as without `g_track`); `own` 1 for a texture with a
++// heap of its own.
++extern "C" UINT64 larp_d3d12ma_texture_heap(ID3D12Resource* texture, int* own) {
++    *own = 0;
++    IUnknown* data = nullptr;
++    UINT size = sizeof(data);
++    if (!texture || FAILED(texture->GetPrivateData(PIECE, &size, &data)) || !data) return 0;
++    UINT64 at = 0;
++    Piece* piece = nullptr;
++    if (SUCCEEDED(data->QueryInterface(PIECE_SELF, reinterpret_cast<void**>(&piece)))) {
++        at = reinterpret_cast<UINT64>(piece->heap());
++        if (!at) *own = 1;
++        piece->Release();
++    }
++    data->Release();
++    return at;
++}
++
++// The bytes the pieces of `heap` take (with `g_track`).
++extern "C" UINT64 larp_d3d12ma_heap_used(UINT64 heap) {
++    std::lock_guard<std::mutex> lock(g_used_mutex);
++    auto it = g_used.find(reinterpret_cast<ID3D12Heap*>(heap));
++    return it == g_used.end() ? 0 : it->second;
++}
++
++extern "C" void larp_d3d12ma_set_modes(int pack, int track) {
++    g_pack.store(pack != 0, std::memory_order_relaxed);
++    g_track.store(track != 0, std::memory_order_relaxed);
++}
++
+ extern "C" void larp_d3d12ma_bytes(Heaps* heaps, UINT64* all, UINT64* taken) {
+     D3D12MA::Budget own = {};
+     heaps->allocator->GetBudget(&own, nullptr);
+@@ -284,9 +397,7 @@ extern "C" HRESULT larp_d3d12ma_piece(Heaps* heaps, UINT64 size, UINT64 alignmen
+ // `piece` becomes `texture`'s private data, given back when the host destroys the texture; the
+ // caller's reference on the piece goes either way.
+ extern "C" HRESULT larp_d3d12ma_attach(D3D12MA::Allocation* piece, ID3D12Resource* texture) {
+-    const HRESULT hr = texture->SetPrivateDataInterface(PIECE, piece);
+-    piece->Release();
+-    return hr;
++    return attach_piece(piece, texture, false);
+ }
+ 
+ // A piece no texture took.
+diff --git a/crates/larp-gpu/src/mips.rs b/crates/larp-gpu/src/mips.rs
+index e6465b50971d44749bd6c6cd4ec195f86bb37524..cc271ff01c69ad2bf343d90b22a3d8512d6828de 100644
+--- a/crates/larp-gpu/src/mips.rs
++++ b/crates/larp-gpu/src/mips.rs
+@@ -1723,6 +1723,9 @@ struct Stored {
+     /// kept, at `since` in [`Store::kept`], of `bytes`.
+     users: u32,
+     since: u64,
++    /// With [`kept_by_heap`], while kept: the heap it is placed in
++    /// (`crate::texheap::heap_of`).
++    heap: u64,
+     bytes: u64,
+     /// With [`kept_check`]: its pieces' hashes.
+     hashes: Option<Arc<Hashes>>,
+@@ -1735,6 +1738,8 @@ struct Store {
+     by_name: HashMap<Name, Stored>,
+     /// The kept side, least recently kept first: by when, the name.
+     kept: BTreeMap<u64, Name>,
++    /// With [`kept_by_heap`]: the kept side by heap, its kept bytes and ticks.
++    by_heap: HashMap<u64, (u64, BTreeSet<u64>)>,
+     tick: u64,
+     kept_bytes: u64,
+     /// Bytes dropped that the system may count still: submissions started
+@@ -1786,15 +1791,16 @@ impl Store {
+             return None;
+         }
+         self.again.hit(name);
+-        if s.users == 0 {
+-            self.kept.remove(&s.since);
+-            self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
++        let found = (s.hosted.clone(), s.hashes.clone());
++        s.users += 1;
++        if s.users == 1 {
++            let (since, heap, bytes) = (s.since, s.heap, s.bytes);
++            self.unkeep(since, heap, bytes);
+             add(FROM_KEPT, 1);
+         } else {
+             add(FROM_SHOWN, 1);
+         }
+-        s.users += 1;
+-        Some((s.hosted.clone(), s.hashes.clone()))
++        Some(found)
+     }
+ 
+     /// `hosted`, a complete texture of `name` that a handle shows from now
+@@ -1808,11 +1814,10 @@ impl Store {
+                 add(NOT_INDEXED, 1);
+                 return false;
+             }
+-            self.kept.remove(&s.since);
+-            self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
++            self.unkeep(s.since, s.heap, s.bytes);
+             add(SUPERSEDED, 1);
+         }
+-        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
++        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, heap: 0, hashes });
+         true
+     }
+ 
+@@ -1830,9 +1835,15 @@ impl Store {
+             return;
+         };
+         self.tick += 1;
+-        (s.since, s.bytes) = (self.tick, bytes);
++        let heap = if kept_by_heap() { s.hosted.made().map_or(0, crate::texheap::heap_of) } else { 0 };
++        (s.since, s.bytes, s.heap) = (self.tick, bytes, heap);
+         self.kept.insert(self.tick, name);
+         self.kept_bytes += bytes;
++        if kept_by_heap() {
++            let (kept, ticks) = self.by_heap.entry(heap).or_default();
++            *kept += bytes;
++            ticks.insert(self.tick);
++        }
+         add(KEPT_ENTERED, 1);
+         self.trim();
+     }
+@@ -1889,6 +1900,11 @@ impl Store {
+         };
+         let Some([heaps, taken]) = heap_bytes else { return };
+         let mut free = heaps.saturating_sub(taken) + going;
++        if kept_by_heap() && free < asked {
++            let dropped = self.drop_by_heap(frame, asked - free);
++            DROPPED_BY[1].fetch_add(dropped, Relaxed);
++            return;
++        }
+         while free < asked {
+             let Some(bytes) = self.drop_next(frame) else { break };
+             DROPPED_BY[1].fetch_add(bytes, Relaxed);
+@@ -1896,6 +1912,43 @@ impl Store {
+         }
+     }
+ 
++    /// Takes a texture off the kept side.
++    fn unkeep(&mut self, since: u64, heap: u64, bytes: u64) {
++        self.kept.remove(&since);
++        self.forget_bytes(since, heap, bytes);
++    }
++
++    fn forget_bytes(&mut self, since: u64, heap: u64, bytes: u64) {
++        self.kept_bytes = self.kept_bytes.saturating_sub(bytes);
++        if let Some((kept, ticks)) = self.by_heap.get_mut(&heap) {
++            *kept = kept.saturating_sub(bytes);
++            ticks.remove(&since);
++            if ticks.is_empty() {
++                self.by_heap.remove(&heap);
++            }
++        }
++    }
++
++    /// [`kept_by_heap`]: kept textures leave from the emptiest heaps first
++    /// ([`heap_plan`]) until `need` bytes are dropped; the bytes dropped.
++    fn drop_by_heap(&mut self, frame: u64, need: u64) -> u64 {
++        let heaps = self
++            .by_heap
++            .iter()
++            .map(|(&heap, (kept, ticks))| {
++                let used = match heap {
++                    0 => u64::MAX,
++                    crate::texheap::OWN_HEAP => 0,
++                    h => crate::texheap::heap_used(h),
++                };
++                let whole = heap > crate::texheap::OWN_HEAP && used <= *kept;
++                let ticks = ticks.iter().map(|&t| (t, self.kept.get(&t).and_then(|n| self.by_name.get(n)).map_or(0, |s| s.bytes)));
++                (used, whole, ticks.collect())
++            })
++            .collect();
++        heap_plan(heaps, need).into_iter().filter_map(|since| self.drop_at_as(since, frame, crate::texplaces::AGE, f32::NAN)).sum()
++    }
++
+     fn trim_to_limit(&mut self, frame: u64) {
+         CAP_NOW.store(self.limit, Relaxed);
+         if crate::texplaces::mode() == crate::texplaces::Mode::Atlas {
+@@ -1993,11 +2046,18 @@ impl Store {
+     fn drop_at_as(&mut self, since: u64, frame: u64, class: u8, d: f32) -> Option<u64> {
+         let name = self.kept.remove(&since)?;
+         if self.pass_over(name, frame) {
++            if kept_by_heap() {
++                let s = &self.by_name[&name];
++                if let Some((_, ticks)) = self.by_heap.get_mut(&s.heap) {
++                    ticks.remove(&since);
++                    ticks.insert(s.since);
++                }
++            }
+             return Some(0);
+         }
+         let s = self.by_name.remove(&name)?;
+         crate::texplaces::dropped((name.path, name.index, name.first), class, s.bytes, d);
+-        self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
++        self.forget_bytes(since, s.heap, s.bytes);
+         self.going.push_back((crate::host::started(), frame, s.bytes));
+         add(DROPPED, 1);
+         add(DROPPED_BYTES, s.bytes);
+@@ -2022,6 +2082,67 @@ fn a_stale_eviction_order_cannot_select_a_reused_or_replaced_texture() {
+     assert_eq!(store.kept.get(&3), Some(&a));
+ }
+ 
++/// The kept textures to drop for `need` bytes, of `heaps`: each its bytes
++/// in use, whether all of them are kept textures, and its kept textures
++/// (tick, bytes) oldest first. The emptiest heap first, oldest first within
++/// it; a heap all kept is emptied whole (its heap can go back) even past
++/// `need`.
++fn heap_plan(mut heaps: Vec<(u64, bool, Vec<(u64, u64)>)>, mut need: u64) -> Vec<u64> {
++    heaps.sort_unstable_by_key(|h| h.0);
++    let mut plan = Vec::new();
++    for (_, whole, ticks) in heaps {
++        if need == 0 {
++            break;
++        }
++        for (since, bytes) in ticks {
++            if need == 0 && !whole {
++                break;
++            }
++            plan.push(since);
++            need = need.saturating_sub(bytes);
++        }
++    }
++    plan
++}
++
++/// `LARP_KEPT_BY_HEAP=1` (off by default; GIMZZY's guide fixes): kept textures
++/// dropped for the card's budget from the emptiest heaps first, so whole heaps
++/// empty and go back; off, least recently kept first. The cap
++/// (`LARP_KEPT_MAX_MB`, the automatic cap) still drops the oldest.
++pub(crate) fn kept_by_heap() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var("LARP_KEPT_BY_HEAP").is_ok_and(|v| v.trim() == "1"))
++}
++
++#[cfg(test)]
++#[test]
++fn returning_a_kept_texture_forgets_its_heap_only_after_the_last_entry() {
++    let mut store = Store::default();
++    let a = Name { path: 7, index: 5, first: 1 };
++    store.kept.extend([(2, a), (3, Name { first: 2, ..a })]);
++    store.kept_bytes = 12;
++    store.by_heap.insert(11, (12, BTreeSet::from([2, 3])));
++    store.unkeep(2, 11, 4);
++    assert_eq!(store.by_heap[&11], (8, BTreeSet::from([3])));
++    assert_eq!(store.kept_bytes, 8);
++    store.unkeep(3, 11, 8);
++    assert!(store.by_heap.is_empty() && store.kept.is_empty());
++    assert_eq!(store.kept_bytes, 0);
++}
++
++#[cfg(test)]
++#[test]
++fn kept_leave_the_emptiest_heap_first_and_all_kept_heaps_whole() {
++    // (used, whole, [(tick, bytes)])
++    let heaps = || vec![(50, false, vec![(1, 10), (4, 10)]), (10, true, vec![(2, 4), (3, 6)]), (30, false, vec![(5, 20)])];
++    assert_eq!(heap_plan(heaps(), 3), vec![2, 3], "the all-kept heap whole, past the need");
++    assert_eq!(heap_plan(heaps(), 15), vec![2, 3, 5]);
++    assert_eq!(heap_plan(heaps(), 31), vec![2, 3, 5, 1]);
++    assert_eq!(heap_plan(heaps(), 41), vec![2, 3, 5, 1, 4]);
++    assert_eq!(heap_plan(heaps(), 0), Vec::<u64>::new());
++    assert_eq!(heap_plan(vec![(5, false, vec![(9, 10), (7, 10)])], 5), vec![9], "only what is needed");
++}
++
+ /// An explicit launch limit takes precedence over the target-based ceiling,
+ /// with a budget for the card's memory (`target`) or without one (then
+ /// nothing is kept unless the limit asks for it).
+diff --git a/crates/larp-gpu/src/texheap.rs b/crates/larp-gpu/src/texheap.rs
+index 08f0c7e0476218578e14883db0ad659070ac6e12..7a4e6b43f6973e726784b82e206b6af4ea8600ac 100644
+--- a/crates/larp-gpu/src/texheap.rs
++++ b/crates/larp-gpu/src/texheap.rs
+@@ -70,6 +70,9 @@ unsafe extern "C" {
+     ) -> HRESULT;
+     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
+     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64, spare: *mut u64);
++    fn larp_d3d12ma_texture_heap(texture: *mut c_void, own: *mut i32) -> u64;
++    fn larp_d3d12ma_heap_used(heap: u64) -> u64;
++    fn larp_d3d12ma_set_modes(pack: i32, track: i32);
+     fn larp_d3d12ma_empty_bytes(heaps: *mut c_void) -> u64;
+     fn larp_d3d12ma_oldest_empty_ms(heaps: *mut c_void) -> u64;
+     fn larp_d3d12ma_keep_empty(heaps: *mut c_void, max_bytes: u64);
+@@ -118,6 +121,34 @@ pub(crate) fn block() -> u64 {
+     CHOSEN.load(std::sync::atomic::Ordering::Relaxed)
+ }
+ 
++/// `LARP_TEXHEAP_PACK=1` (off by default; GIMZZY's guide fixes): pieces cut
++/// from the pools' heaps by best fit (the allocator's `STRATEGY_MIN_MEMORY`).
++fn pack() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| std::env::var("LARP_TEXHEAP_PACK").is_ok_and(|v| v.trim() == "1"))
++}
++
++/// [`heap_of`] for a texture with a heap of its own.
++pub(crate) const OWN_HEAP: u64 = 1;
++
++/// The heap `texture` is placed in, [`OWN_HEAP`] for one with a heap of its
++/// own; 0 if not known (not the allocator's, or `LARP_KEPT_BY_HEAP` off).
++pub(crate) fn heap_of(texture: &ID3D12Resource) -> u64 {
++    let mut own = 0;
++    // SAFETY: a query of a live texture's private data; the out pointer is ours.
++    let heap = unsafe { larp_d3d12ma_texture_heap(texture.as_raw(), &mut own) };
++    if heap == 0 && own != 0 { OWN_HEAP } else { heap }
++}
++
++/// The bytes the pieces of `heap` (from [`heap_of`]) take.
++pub(crate) fn heap_used(heap: u64) -> u64 {
++    if heap <= OWN_HEAP {
++        return 0;
++    }
++    // SAFETY: a map lookup under the shim's lock.
++    unsafe { larp_d3d12ma_heap_used(heap) }
++}
++
+ /// The allocator and its pools (the shim's `Heaps`), kept for the run.
+ struct Allocator(*mut c_void);
+ // SAFETY: D3D12 Memory Allocator's allocator is made for use from any
+@@ -148,6 +179,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
+                     CHOSEN.store(block, std::sync::atomic::Ordering::Relaxed);
+                     let mut allocator = std::ptr::null_mut();
+                     larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, &mut allocator).ok()?;
++                    larp_d3d12ma_set_modes(i32::from(pack()), i32::from(crate::mips::kept_by_heap()));
+                     // Empty heaps are kept, and given back by the layer's ceiling, on an Intel
+                     // adapter only; other hosts' pools give them back as the allocator does upstream.
+                     larp_d3d12ma_set_keep_empty(allocator, i32::from(crate::host::is_intel_vendor()));

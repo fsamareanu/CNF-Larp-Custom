@@ -1,0 +1,229 @@
+diff --git a/crates/larp-shader/src/emit/bitcode/opt.rs b/crates/larp-shader/src/emit/bitcode/opt.rs
+index 7e4e4d6a44366a15378c0d6e10679f5d533514dd..a01fb4390ce0f482632e501b7d62ee8c3e6e9a10 100644
+--- a/crates/larp-shader/src/emit/bitcode/opt.rs
++++ b/crates/larp-shader/src/emit/bitcode/opt.rs
+@@ -1543,6 +1543,38 @@ impl Module {
+             && (pb.bound.is_some() || single_guard == Some(b) || self.is_pos_normal_f32_const(a))
+     }
+ 
++    /// Whether `v` is taken as a number and no infinity (`LARP_LEGACY_FINITE`, from Darner's
++    /// `assumed_finite`): a finite constant, a constant buffer, texture or buffer read, a sum,
++    /// product or select of such values (an overflow to infinity taken not to happen), or
++    /// another lane's copy of one; `depth` instructions deep at most. An assumption, not a
++    /// proof: a float texture or buffer can hold an infinity or NaN.
++    pub(crate) fn assumed_finite(&self, v: V, depth: u32) -> bool {
++        if self.float_k(v).is_some_and(f32::is_finite) {
++            return true;
++        }
++        let (Some(depth), V::Inst(i)) = (depth.checked_sub(1), v) else { return false };
++        let of = |x: V| self.assumed_finite(x, depth);
++        let opcode = |args: &[V]| args.first().and_then(|a| self.int_k(*a)).map(|k| k.1);
++        let inst = &self.insts[i as usize];
++        // (integer arithmetic on a float's bits makes any bits)
++        let float = self.int_bits(inst.ty).is_none();
++        match &inst.op {
++            Op::Cast(Cast::Bitcast, x) => of(*x),
++            Op::Extract(V::Inst(j), _) => match &self.insts[*j as usize].op {
++                // cbufferLoadLegacy; sample, load and gather; bufferLoad, rawBufferLoad
++                Op::Call(_, args) => matches!(opcode(args), Some(59..=66 | 73 | 68 | 139)),
++                _ => false,
++            },
++            Op::Bin(Bin::Mul | Bin::Add | Bin::Sub, a, b) if float => of(*a) && of(*b),
++            Op::Select(_, a, b) => of(*a) && of(*b),
++            // WaveReadLaneAt/First, QuadReadLaneAt, QuadOp: a lane read moves a value, it makes none.
++            Op::Call(_, args) if args.len() >= 2 && matches!(opcode(args), Some(117 | 118 | 122 | 123)) => {
++                of(args[1])
++            }
++            _ => false,
++        }
++    }
++
+     /// An upper bound on the unsigned value of the 32-bit integer `v` (`u32::MAX` where
+     /// none is known), from constants, clamps (`UMin`), masks, bit field extracts, thread
+     /// numbers, and the shifts, sums and products of those that cannot wrap; `depth`
+diff --git a/crates/larp-shader/src/emit/lower.rs b/crates/larp-shader/src/emit/lower.rs
+index abcc8fad6580898f88797310c0d97c5861324c40..06a90dfffb546f055f7827cc7a7db573bc5dd9f5 100644
+--- a/crates/larp-shader/src/emit/lower.rs
++++ b/crates/larp-shader/src/emit/lower.rs
+@@ -38,6 +38,8 @@ mod perm;
+ mod dot;
+ #[path = "lower/exchange.rs"]
+ mod exchange;
++#[path = "lower/legacy.rs"]
++mod legacy;
+ #[path = "lower/nanexact.rs"]
+ mod nanexact;
+ 
+@@ -10349,6 +10351,9 @@ impl<'a> Lower<'a> {
+         if self.same_fsrc(inst, 0, 1) {
+             return self.s.m.bin(c, Bin::Mul, a, a);
+         }
++        if let Some(r) = self.legacy_mul_lever(a, b) {
++            return r;
++        }
+         // `0 * anything = +0.0` (even for Inf/NaN).
+         let is_zero = |x: V| self.s.m.float_k(x).is_some_and(|k| k == 0.0);
+         if is_zero(a) || is_zero(b) {
+diff --git a/crates/larp-shader/src/emit/lower/legacy.rs b/crates/larp-shader/src/emit/lower/legacy.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..c85417d89f49873295fe5403a82a288bcbad604b
+--- /dev/null
++++ b/crates/larp-shader/src/emit/lower/legacy.rs
+@@ -0,0 +1,135 @@
++//! Optional DILIH legacy product policies, including the Darner finite-input assumption.
++
++use super::{Attr, Bin, Lower, V, pred};
++
++fn switch(name: &str) -> bool {
++    std::env::var_os(name).is_some_and(|v| v == "1")
++}
++
++macro_rules! once {
++    ($name:literal) => {{
++        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++        *ON.get_or_init(|| switch($name))
++    }};
++}
++
++/// The zero test a legacy product keeps ([`Lower::legacy_mul_lever`]).
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++enum ZeroTest {
++    /// None: the plain product.
++    Plain,
++    /// The first factor alone (the second is finite), or the second alone.
++    A,
++    B,
++    /// `min(|a|, |b|) == 0`.
++    Min,
++    /// The lowering's own two tests.
++    Both,
++}
++
++/// What [`ZeroTest`] a legacy product of `a` and `b` takes: `neutral`, `finite`: the
++/// switches; `fa`, `fb`: the factors are taken as finite; `ka`, `kb`: their constants.
++/// The product differs from the plain one only where one factor is 0 and the other an
++/// infinity or NaN (and in the sign of a zero), so two finite factors or a finite constant
++/// other than 0 need no test, and one finite factor is the one to test.
++fn zero_test(neutral: bool, finite: bool, (fa, ka): (bool, Option<f32>), (fb, kb): (bool, Option<f32>)) -> ZeroTest {
++    let nonzero = |k: Option<f32>| k.is_some_and(|k| k != 0.0 && k.is_finite());
++    let (fa, fb) = (finite && fa, finite && fb);
++    if fa && fb || neutral && (nonzero(ka) || nonzero(kb)) {
++        ZeroTest::Plain
++    } else if fa {
++        ZeroTest::A
++    } else if fb {
++        ZeroTest::B
++    } else if neutral {
++        ZeroTest::Min
++    } else {
++        ZeroTest::Both
++    }
++}
++
++impl Lower<'_> {
++    /// `LARP_LEGACY_NEUTRAL=1` / `LARP_LEGACY_FINITE=1`: the legacy product (0 × anything
++    /// = +0) of `a` and `b` with fewer tests ([`zero_test`]); `None`: the lowering's own
++    /// form. A zero may come out as -0 where the console gives +0.
++    pub(super) fn legacy_mul_lever(&mut self, a: V, b: V) -> Option<V> {
++        if legacy_mul_fast() {
++            let c = self.cur;
++            let m = self.s.m.bin(c, Bin::Mul, a, b);
++            let zero = self.s.m.f32(0);
++            let nan = self.s.m.cmp(c, pred::UNO, m, m);
++            return Some(self.s.m.select(c, nan, zero, m));
++        }
++        let (neutral, finite) = (once!("LARP_LEGACY_NEUTRAL"), once!("LARP_LEGACY_FINITE"));
++        if !neutral && !finite {
++            return None;
++        }
++        let m = &self.s.m;
++        let side = |x: V| (finite && m.assumed_finite(x, 8), m.float_k(x));
++        let test = zero_test(neutral, finite, side(a), side(b));
++        let c = self.cur;
++        let tested = match test {
++            ZeroTest::Both => return None,
++            ZeroTest::Plain => return Some(self.s.m.bin(c, Bin::Mul, a, b)),
++            ZeroTest::A => a,
++            ZeroTest::B => b,
++            ZeroTest::Min => {
++                // (DXIL FMin of a NaN and a number is the number: a NaN beside a 0 tests as 0.)
++                let f32t = self.s.t.f32;
++                let aa = self.s.op(c, "unary.f32", Attr::ReadNone, f32t, 6, &[a]);
++                let ab = self.s.op(c, "unary.f32", Attr::ReadNone, f32t, 6, &[b]);
++                self.s.op(c, "binary.f32", Attr::ReadNone, f32t, 36, &[aa, ab])
++            }
++        };
++        let m = self.s.m.bin(c, Bin::Mul, a, b);
++        let zero = self.s.m.f32(0);
++        let z = self.s.m.cmp(c, pred::OEQ, tested, zero);
++        Some(self.s.m.select(c, z, zero, m))
++    }
++}
++
++/// `LARP_LEGACY_MUL=fast` (read once; in `crate::SWITCHES`).
++fn legacy_mul_fast() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var("LARP_LEGACY_MUL").is_ok_and(|v| v.trim().eq_ignore_ascii_case("fast")))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// Every [`ZeroTest`] gives the legacy product (up to the sign of a zero) wherever its
++    /// assumptions hold: factors taken as finite are finite.
++    #[test]
++    fn the_legacy_product_keeps_its_zero() {
++        let legacy = |a: f32, b: f32| if a == 0.0 || b == 0.0 { 0.0 } else { a * b };
++        let made = |t: ZeroTest, a: f32, b: f32| match t {
++            ZeroTest::Plain => a * b,
++            ZeroTest::A => if a == 0.0 { 0.0 } else { a * b },
++            ZeroTest::B => if b == 0.0 { 0.0 } else { a * b },
++            ZeroTest::Min => if a.abs().min(b.abs()) == 0.0 { 0.0 } else { a * b },
++            ZeroTest::Both => legacy(a, b),
++        };
++        let same = |x: f32, y: f32| x == y || x.is_nan() && y.is_nan();
++        let values = [0.0, -0.0, 1.0, -2.5, 1e-40, 3e38, f32::INFINITY, f32::NEG_INFINITY, f32::NAN];
++        for neutral in [false, true] {
++            for finite in [false, true] {
++                for (a, b) in values.iter().flat_map(|&a| values.iter().map(move |&b| (a, b))) {
++                    for (fa, fb) in [(false, false), (true, false), (false, true), (true, true)] {
++                        if fa && !a.is_finite() || fb && !b.is_finite() {
++                            continue;
++                        }
++                        for (ka, kb) in [(None, None), (Some(a), None), (None, Some(b))] {
++                            let t = zero_test(neutral, finite, (fa, ka), (fb, kb));
++                            let r = made(t, a, b);
++                            assert!(same(r, legacy(a, b)), "{t:?} {a} {b}: {r}");
++                        }
++                    }
++                }
++            }
++        }
++        assert_eq!(zero_test(false, false, (true, Some(2.0)), (true, None)), ZeroTest::Both, "both switches off");
++        assert_eq!(zero_test(true, false, (true, None), (true, None)), ZeroTest::Min, "finite off");
++        assert_eq!(zero_test(false, true, (false, Some(2.0)), (true, None)), ZeroTest::B, "neutral off");
++    }
++}
+diff --git a/crates/larp-shader/src/lib.rs b/crates/larp-shader/src/lib.rs
+index 8b7ae8530134cc29c6a9dd32eb16701695e33097..55676a8b29adc14620e5756b4f946e861b8e2f9a 100644
+--- a/crates/larp-shader/src/lib.rs
++++ b/crates/larp-shader/src/lib.rs
+@@ -105,6 +105,7 @@ pub fn sources() -> &'static [&'static str] {
+         include_str!("emit/lower.rs"),
+         include_str!("emit/lower/dot.rs"),
+         include_str!("emit/lower/exchange.rs"),
++        include_str!("emit/lower/legacy.rs"),
+         include_str!("emit/lower/nanexact.rs"),
+         include_str!("emit/lower/split_lds.rs"),
+         include_str!("emit/lower/uav_fences.rs"),
+@@ -200,6 +201,9 @@ pub const SWITCHES: &[&str] = &[
+     "LARP_ISA_EXACT",
+     "LARP_JOIN_EDGES",
+     "LARP_LDS_ONE_HALF",
++    "LARP_LEGACY_FINITE",
++    "LARP_LEGACY_MUL",
++    "LARP_LEGACY_NEUTRAL",
+     "LARP_LOOP_EXIT",
+     "LARP_LOOP_REPORT",
+     "LARP_MESH_EDGE_FLAGS",

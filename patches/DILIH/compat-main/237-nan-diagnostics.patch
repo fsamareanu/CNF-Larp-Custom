@@ -1,0 +1,639 @@
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index e36d44d43643a8b4b1438fadc73b46db0b48200c..0290818a1b6e064fea34796001b5e9480eebb9ed 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -4764,6 +4764,13 @@ impl State {
+                     unsafe { self.sent.set(list, compute, param, Arg::Uav, gpu) };
+                     continue;
+                 }
++                if slot == larp_shader::emit::SLOT_NAN_COUNTS {
++                    // Ours: the NaN counts (`LARP_NAN_COUNT`, `crate::nancount`).
++                    let Some(gpu) = crate::nancount::gpu() else { return false };
++                    // SAFETY: an open list; the buffer lives as long as the process.
++                    unsafe { self.sent.set(list, compute, param, Arg::Uav, gpu) };
++                    continue;
++                }
+                 if slot == larp_shader::emit::SLOT_FAULTS {
+                     // Ours: where shaders note the pages they found empty.
+                     if let Some(m) = &memory {
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 780bd27065064aea49ab1c0a7d9f4f5be0f2742c..dd7a7970e77e7aab30049b82048435a5b6e5140a 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -18144,6 +18144,7 @@ impl Meter {
+             let us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
+             self.intervals.push(us);
+             crate::watch::note_frame_us(u64::from(us));
++            crate::nancount::presented();
+         }
+         #[cfg(feature = "diagnostics")]
+         tracing::trace!(target: "larp_gpu::frame", token = crate::frame::current(), "present: counted");
+diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
+index fbd7d7d5ffe0f3a2ef8616837a081ab7f73a643e..65a2be688964f2504fb4bfa5398f6fc1a33e237c 100644
+--- a/crates/larp-gpu/src/lib.rs
++++ b/crates/larp-gpu/src/lib.rs
+@@ -164,6 +164,7 @@ mod mesh_rest;
+ pub mod list;
+ #[cfg(feature = "diagnostics")]
+ mod loopreport;
++mod nancount;
+ pub mod object;
+ pub mod overlay;
+ mod output_mode;
+diff --git a/crates/larp-gpu/src/nancount.rs b/crates/larp-gpu/src/nancount.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..bb1677ed8ef035469bb40109b69fe3f8f936fe1c
+--- /dev/null
++++ b/crates/larp-gpu/src/nancount.rs
+@@ -0,0 +1,208 @@
++//! Which programs store NaNs (`LARP_NAN_COUNT=1`, off by default; read once).
++//!
++//! With the switch, translated programs count the colour exports and image stores of floats
++//! that hold a NaN (`larp_shader::emit` `lower/nancount.rs`) into a buffer of ours in the PC's
++//! memory, bound at their root UAV `SLOT_NAN_COUNTS`: each program adds to two dwords, one in
++//! each of two tables, picked by two separate parts of its hash. A program's count is the
++//! smaller of its two: another program that shares one of them adds only to that one, so the
++//! count names the program that stored (two programs sharing both are said as such). Every 5 s
++//! of play a line names the programs with the most NaN stores a frame, by the hash a program is
++//! known by, its stage and its name in the container, and says the `LARP_NAN_SCRUB=` value that
++//! scrubs them. A port of the earlier DILIH runtime's `DILIH_NAN_METER`.
++
++use std::collections::HashMap;
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++use std::sync::{Mutex, OnceLock};
++
++use larp_shader::emit::{NAN_TABLE, nan_count_on, nan_slots};
++use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
++
++struct Counts {
++    _buffer: ID3D12Resource,
++    gpu: u64,
++    data: *const u32,
++}
++// SAFETY: a mapped buffer that lives as long as the process; read with volatile loads.
++unsafe impl Send for Counts {}
++// SAFETY: as above.
++unsafe impl Sync for Counts {}
++
++const DWORDS: usize = 2 * NAN_TABLE as usize;
++
++fn counts() -> Option<&'static Counts> {
++    static MADE: OnceLock<Option<Counts>> = OnceLock::new();
++    MADE.get_or_init(|| {
++        if !nan_count_on() {
++            return None;
++        }
++        let host = crate::host::host()?;
++        let (buffer, data) = host.shared_buffer(crate::hostmem::Pool::Diagnostics, DWORDS as u64 * 4)?;
++        // SAFETY: the mapping of a buffer of that many bytes.
++        unsafe { std::ptr::write_bytes(data, 0, DWORDS * 4) };
++        // SAFETY: a live buffer.
++        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
++        tracing::info!(
++            "NaN count on (LARP_NAN_COUNT=1): colour exports and image stores of NaNs counted per program; a line every 5 s"
++        );
++        Some(Counts { _buffer: buffer, gpu, data: data.cast() })
++    })
++    .as_ref()
++}
++
++/// The counts' address for a program's root UAV; `None` (the dispatch or draw is dropped) when
++/// the buffer could not be made.
++pub(crate) fn gpu() -> Option<u64> {
++    counts().map(|c| c.gpu)
++}
++
++/// A program seen: its hash (as logged), stage, name in its container, and its two dwords.
++struct Program {
++    hash: String,
++    stage: &'static str,
++    name: Option<String>,
++    slots: [u32; 2],
++}
++
++static SEEN: Mutex<Vec<Program>> = Mutex::new(Vec::new());
++
++/// The program's name in its container: the first `CS_`, `PS_`, `VS_`, `GS_`, `HS_`, `DS_`,
++/// `MS_` or `AS_` (not inside a longer word) followed by at least four name characters,
++/// `_Wrapped` left off. Pure, for testing.
++fn name_in(container: &[u8]) -> Option<String> {
++    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
++    let mut i = 0;
++    while i + 3 < container.len() {
++        let w = &container[i..i + 3];
++        let start = matches!(w[0], b'C' | b'P' | b'V' | b'G' | b'H' | b'D' | b'M' | b'A')
++            && w[1] == b'S'
++            && w[2] == b'_'
++            && (i == 0 || !word(container[i - 1]));
++        if start {
++            let end = container[i..].iter().position(|&b| !word(b)).map_or(container.len(), |n| i + n);
++            if end - i > 6 {
++                let mut name = String::from_utf8_lossy(&container[i..end]).into_owned();
++                if name.ends_with("_Wrapped") {
++                    name.truncate(name.len() - "_Wrapped".len());
++                }
++                return Some(name);
++            }
++            i = end;
++        }
++        i += 1;
++    }
++    None
++}
++
++/// A program's container was seen (`crate::pipeline`): noted for the names, with the switch on.
++pub(crate) fn seen(hash: &str, stage: &'static str, container: &[u8]) {
++    if !nan_count_on() {
++        return;
++    }
++    let Ok(h) = u64::from_str_radix(hash, 16) else { return };
++    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
++    seen.push(Program { hash: hash.to_owned(), stage, name: name_in(container), slots: nan_slots(h) });
++}
++
++/// Each program's stores since the last report, `(index, stores, those sharing both its dwords)`,
++/// the most first, at most `n`: the smaller of what its two dwords gained. Pure, for testing.
++fn ranked(slots: &[[u32; 2]], gained: impl Fn(u32) -> u32, n: usize) -> Vec<(usize, u32, Vec<usize>)> {
++    let mut out: Vec<(usize, u32, Vec<usize>)> = slots
++        .iter()
++        .enumerate()
++        .filter_map(|(k, s)| {
++            let d = gained(s[0]).min(gained(s[1]));
++            (d > 0).then(|| (k, d, slots.iter().enumerate().filter(|&(j, t)| j != k && t == s).map(|(j, _)| j).collect()))
++        })
++        .collect();
++    out.sort_by_key(|t| std::cmp::Reverse(t.1));
++    out.truncate(n);
++    out
++}
++
++/// The last report's time and frame, and each counted dword's value then.
++type Last = Option<(std::time::Instant, u64, HashMap<u32, u32>)>;
++
++/// Counts a presented frame; every 5 s, the line.
++pub(crate) fn presented() {
++    static FRAMES: AtomicU64 = AtomicU64::new(0);
++    static LAST: Mutex<Last> = Mutex::new(None);
++    let Some(c) = counts() else { return };
++    let frames = FRAMES.fetch_add(1, Relaxed) + 1;
++    let now = std::time::Instant::now();
++    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
++    // SAFETY: the mapping holds DWORDS dwords; the card adds to them meanwhile.
++    let read = |k: u32| unsafe { c.data.add((k as usize).min(DWORDS - 1)).read_volatile() };
++    let Some((since, at_frame, before)) = last.as_ref() else {
++        *last = Some((now, frames, HashMap::new()));
++        return;
++    };
++    if now.duration_since(*since).as_secs_f32() < 5.0 {
++        return;
++    }
++    let seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
++    let slots: Vec<[u32; 2]> = seen.iter().map(|p| p.slots).collect();
++    let values: HashMap<u32, u32> = slots.iter().flatten().map(|&k| (k, read(k))).collect();
++    let gained = |k: u32| values.get(&k).copied().unwrap_or(0).wrapping_sub(before.get(&k).copied().unwrap_or(0));
++    let span = (frames - *at_frame).max(1);
++    let top = ranked(&slots, gained, 12);
++    if top.is_empty() {
++        tracing::info!("NaN count: no NaN stored in the last {span} frames");
++    } else {
++        let named: Vec<String> = top
++            .iter()
++            .map(|(k, stores, twins)| {
++                let p = &seen[*k];
++                let mut who = format!("{} ({}{})", p.hash, p.stage, p.name.as_deref().map(|n| format!(" {n}")).unwrap_or_default());
++                if !twins.is_empty() {
++                    let others: Vec<&str> = twins.iter().map(|&j| seen[j].hash.as_str()).collect();
++                    who += &format!(" [shares both counters with {}]", others.join(", "));
++                }
++                format!("{who}: {:.1}", f64::from(*stores) / span as f64)
++            })
++            .collect();
++        let hashes: Vec<&str> = top.iter().map(|(k, _, _)| seen[*k].hash.as_str()).collect();
++        tracing::info!(
++            "NaN count (stores of NaNs a frame, the most first, over {span} frames): {}; to scrub them: LARP_NAN_SCRUB={}",
++            named.join("; "),
++            hashes.join(",")
++        );
++    }
++    drop(seen);
++    *last = Some((now, frames, values));
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn a_program_counts_the_smaller_of_its_two() {
++        // 0 and 1 share their first dword; only 0 stored (its second gained too).
++        let slots = [[5, 100], [5, 200], [7, 300]];
++        let gained = |k: u32| match k {
++            5 | 100 => 60,
++            7 => 3,
++            300 => 2,
++            _ => 0,
++        };
++        let top = ranked(&slots, gained, 5);
++        assert_eq!(top.iter().map(|t| (t.0, t.1)).collect::<Vec<_>>(), vec![(0, 60), (2, 2)]);
++        assert!(top.iter().all(|t| t.2.is_empty()));
++        // Two programs on the same two dwords are said as such.
++        let both = ranked(&[[1, 9], [1, 9]], |k| u32::from(k == 1 || k == 9), 5);
++        assert_eq!(both.len(), 2);
++        assert_eq!(both[0].2, vec![1]);
++        assert!(ranked(&slots, |_| 0, 5).is_empty());
++    }
++
++    #[test]
++    fn names_from_the_container() {
++        assert_eq!(
++            name_in(b"\0\x01CS_ScreenSpaceBentConesCheckerboard_d66945e6_Wrapped\0more"),
++            Some("CS_ScreenSpaceBentConesCheckerboard_d66945e6".to_owned())
++        );
++        assert_eq!(name_in(b"xx PS_Trail_Static_Geo_1f38d2c5\0"), Some("PS_Trail_Static_Geo_1f38d2c5".to_owned()));
++        assert_eq!(name_in(b"ABCS_no CS_ab"), None);
++        assert_eq!(name_in(b""), None);
++    }
++}
+diff --git a/crates/larp-gpu/src/pipeline.rs b/crates/larp-gpu/src/pipeline.rs
+index 152227c4ab2e7459d1a5d7c3f44910a0ee3ef360..785e494bdc4307ef4459725811ed114920d79741 100644
+--- a/crates/larp-gpu/src/pipeline.rs
++++ b/crates/larp-gpu/src/pipeline.rs
+@@ -118,6 +118,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
+             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+             let hash = full.to_hex()[..16].to_owned();
++            crate::nancount::seen(&hash, stage, bytes);
+             Arc::new(Shader {
+                 stage,
+                 composite: crate::postfx::is_composite(stage, &hash),
+diff --git a/crates/larp-gpu/src/pipeline/host.rs b/crates/larp-gpu/src/pipeline/host.rs
+index a5cc11cf987690db5dc8ca0f9a201fb792fa294d..1da49df3910e4a1985f9677eee1b1d15f32771ed 100644
+--- a/crates/larp-gpu/src/pipeline/host.rs
++++ b/crates/larp-gpu/src/pipeline/host.rs
+@@ -1030,6 +1030,7 @@ impl HostPipeline {
+                     let tabled = if uav {
+                         !(slot == larp_shader::emit::SLOT_FAULTS
+                             || slot == larp_shader::emit::sites::SLOT_RT_COUNTS
++                            || slot == larp_shader::emit::SLOT_NAN_COUNTS
+                             || crate::rt::is_positions_slot(slot))
+                     } else {
+                         kind == D3D12_ROOT_PARAMETER_TYPE_SRV && slot == larp_shader::emit::SLOT_TABLES
+diff --git a/crates/larp-gpu/src/pipeline/host/tests.rs b/crates/larp-gpu/src/pipeline/host/tests.rs
+index 1a9fd659d930b30cdf03aa91996aecf3ff416fb6..c8564423f727a1b5b60a54889e66b5177138d176 100644
+--- a/crates/larp-gpu/src/pipeline/host/tests.rs
++++ b/crates/larp-gpu/src/pipeline/host/tests.rs
+@@ -319,6 +319,7 @@ fn root_descriptor_flags_marks_only_read_only_layer_srvs_static_and_serializes()
+         larp_shader::emit::SLOT_SHIFTS,
+         larp_shader::emit::SLOT_FAULTS,
+         larp_shader::emit::sites::SLOT_RT_COUNTS,
++        larp_shader::emit::SLOT_NAN_COUNTS,
+         crate::rt::SLOT_POOL,
+     ] {
+         assert_eq!(
+diff --git a/crates/larp-shader/src/emit/lower.rs b/crates/larp-shader/src/emit/lower.rs
+index 2e402b3622adf6af71a8aed8d83cde2517ca355d..f8fc474952d4d855f630437ce44af0ba681d7682 100644
+--- a/crates/larp-shader/src/emit/lower.rs
++++ b/crates/larp-shader/src/emit/lower.rs
+@@ -43,6 +43,9 @@ mod legacy;
+ #[path = "lower/nanexact.rs"]
+ mod nanexact;
+ 
++#[path = "lower/nancount.rs"]
++pub(super) mod nancount;
++
+ #[path = "lower/split_lds.rs"]
+ mod split_lds;
+ use split_lds::group_thread;
+@@ -11483,6 +11486,7 @@ impl<'a> Lower<'a> {
+         if v.clamp {
+             f = self.unary(7, f);
+         }
++        f = self.scrub_result(inst.name(), f);
+         let Some(Operand::Vector { reg, .. }) = v.dst else {
+             return Err("a float result outside a VGPR");
+         };
+@@ -16564,6 +16568,7 @@ impl<'a> Lower<'a> {
+             "v_fma_f32" | "v_fmaak_f32" | "v_fmamk_f32" => {
+                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
+                 let r = self.fused(a, bb, cc);
++                let r = self.scrub_sum(r, cc);
+                 float(self, r)
+             }
+             "v_div_scale_f32" => {
+@@ -16739,6 +16744,7 @@ impl<'a> Lower<'a> {
+                         self.s.m.bin(c, Bin::Add, m, acc)
+                     }
+                 };
++                let r = self.scrub_sum(r, acc);
+                 float(self, r)
+             }
+             "v_mad_f32" | "v_madak_f32" | "v_madmk_f32" | "v_mad_legacy_f32" => {
+@@ -16749,6 +16755,7 @@ impl<'a> Lower<'a> {
+                     self.s.m.bin(c, Bin::Mul, a, bb)
+                 };
+                 let r = self.s.m.bin(c, Bin::Add, m, cc);
++                let r = self.scrub_sum(r, cc);
+                 float(self, r)
+             }
+             "v_med3_f32" if self.float_mode.ieee == IeeeMode::Fixed(true) => {
+@@ -19463,6 +19470,10 @@ impl<'a> Lower<'a> {
+             }
+             let h = self.handle(site, src, false, props)?;
+             let at = self.begin_guarded(guard);
++            for value in &mut vals {
++                *value = self.scrub_store(*value);
++            }
++            self.count_nans(&vals);
+             let mut args = vec![h];
+             args.extend(cs);
+             args.extend(vals);
+@@ -21140,6 +21151,10 @@ impl<'a> Lower<'a> {
+                 _ => (".i32", x),
+             };
+             let x = if target { self.colour_guard(x) } else { x };
++            if target {
++                // (`LARP_NAN_COUNT`: `lower/nancount.rs`)
++                self.count_nans(&[x]);
++            }
+             let mut args = vec![
+                 self.s.m.i32(id as u32),
+                 self.s.m.i32(0),
+diff --git a/crates/larp-shader/src/emit/lower/nancount.rs b/crates/larp-shader/src/emit/lower/nancount.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..1120225b0b8f015a6f9b598eeedc030c0ba6aa47
+--- /dev/null
++++ b/crates/larp-shader/src/emit/lower/nancount.rs
+@@ -0,0 +1,231 @@
++//! NaNs: which programs store them (`LARP_NAN_COUNT=1`) and a scrub for named programs
++//! (`LARP_NAN_SCRUB`), both off unless set. A port of the earlier DILIH runtime's
++//! `DILIH_NAN_METER` / `DILIH_NAN_SCRUB` (b497c91dd), made for larp's program hashes.
++//!
++//! - `LARP_NAN_COUNT=1`: every translated pixel program's float colour export and every image
++//!   store of floats counts, where a channel it stores is a NaN, one in each of its program's two
++//!   dwords of the root UAV `u<SLOT_NAN_COUNTS> space1` ([`slots`]: two tables of
++//!   [`NAN_TABLE`] dwords, indexed by two separate parts of the hash a program is known by); the
++//!   host reads them and names the programs (`crate::nancount` in larp-gpu): a program's count is
++//!   the smaller of its two, so a program that only shares one of them with another counts
++//!   nothing it did not store (both shared: about 1 in 2,700 for 20,000 programs). Only
++//!   lanes that store a NaN touch the counters.
++//! - `LARP_NAN_SCRUB=<hash or name>[,...]` or `auto`: in the programs named (16 hex digits: the
++//!   hash a program is known by; anything else: a part of a program name in its container;
++//!   `auto`: DILIH's two, `CS_ScreenSpaceBentConesCheckerboard` and `PS_Trail_Static_Geo`), a
++//!   NaN is stopped where a float operation makes it: a multiply-add whose result is NaN gives its
++//!   addend (a NaN addend: 0), any other operation that can make one from numbers (products, sums,
++//!   `v_rsq`, `v_sqrt`, `v_log`, `v_sin`, `v_cos`, `v_fract`, the division steps) gives 0, and an
++//!   image store of a NaN stores 0.5 (the bent cones pass's "no vector", `0.5 * v + 0.5`).
++//!   Numbers and infinities are left exactly as they were. Why: DILIH's run AO103 found the bent
++//!   cones pass writing about 16,800 NaNs a frame (`0 * inf` in `fma(w * v, rsq(|v|^2), sum)`
++//!   where a neighbour left a zero vector), dark smudges where they spread, and the trail decals
++//!   15 to 45 (black specks).
++//!
++//! Both are in `crate::SWITCHES`, so the shader cache keys on them. A part of `Lower` kept in its
++//! own file to keep `lower.rs` under the repository's file size limit.
++
++#[allow(clippy::wildcard_imports)]
++use super::*;
++
++/// The root UAV the counts go to (`u247 space1`; the slots above are the host's own).
++pub const SLOT_NAN_COUNTS: u8 = 247;
++/// Dwords of each of the two tables of counts ([`slots`]); the buffer holds both.
++pub const NAN_TABLE: u32 = 1 << 20;
++
++/// `LARP_NAN_SCRUB=auto`'s names.
++const AUTO: [&str; 2] = ["CS_ScreenSpaceBentConesCheckerboard", "PS_Trail_Static_Geo"];
++/// What a scrubbed program's image store holds where its value is NaN.
++const NEUTRAL: f32 = 0.5;
++
++/// `LARP_NAN_COUNT=1` (read once; in `crate::SWITCHES`).
++pub fn nan_count_on() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("LARP_NAN_COUNT").is_some_and(|v| v == "1"))
++}
++
++/// A program's two dwords among the counts: in the first table by the hash's low bits, in the
++/// second (from [`NAN_TABLE`] on) by its top bits.
++pub fn slots(hash: u64) -> [u32; 2] {
++    let t = u64::from(NAN_TABLE);
++    [(hash % t) as u32, (t + (hash >> 40) % t) as u32]
++}
++
++/// `LARP_NAN_SCRUB`'s entries (`auto` expanded); empty when unset or `0`. Pure, for testing.
++fn parse_list(value: Option<&str>) -> Vec<String> {
++    match value.map(str::trim) {
++        None | Some("" | "0") => Vec::new(),
++        Some(v) => v
++            .split(',')
++            .map(str::trim)
++            .filter(|e| !e.is_empty())
++            .flat_map(|e| if e.eq_ignore_ascii_case("auto") { AUTO.map(str::to_owned).to_vec() } else { vec![e.to_owned()] })
++            .collect(),
++    }
++}
++
++fn scrub_list() -> &'static [String] {
++    static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
++    LIST.get_or_init(|| parse_list(std::env::var("LARP_NAN_SCRUB").ok().as_deref()))
++}
++
++/// Whether `list` names the program with hash `hash` whose container is `raw`. Pure, for testing.
++fn named(list: &[String], hash: u64, raw: &[u8]) -> bool {
++    list.iter().any(|e| {
++        if e.len() == 16 && e.bytes().all(|b| b.is_ascii_hexdigit()) {
++            u64::from_str_radix(e, 16).is_ok_and(|h| h == hash)
++        } else {
++            raw.windows(e.len()).any(|w| w == e.as_bytes())
++        }
++    })
++}
++
++thread_local! {
++    /// Whether the program being emitted on this thread is scrubbed ([`enter`]).
++    static SCRUB: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++}
++
++/// Restores the scrub flag that held before [`enter`] when dropped.
++pub(in crate::emit) struct Entered(bool);
++
++impl Drop for Entered {
++    fn drop(&mut self) {
++        SCRUB.set(self.0);
++    }
++}
++
++/// Notes whether the program with hash `hash` and container `raw`, about to be emitted on this
++/// thread, is scrubbed, until the result is dropped.
++pub(in crate::emit) fn enter(hash: u64, raw: &[u8]) -> Entered {
++    let list = scrub_list();
++    let on = !list.is_empty() && named(list, hash, raw);
++    Entered(SCRUB.replace(on))
++}
++
++fn scrub_here() -> bool {
++    SCRUB.get()
++}
++
++/// Whether the VALU instruction `name`, writing an f32, can make a NaN from numbers (and is
++/// scrubbed). Not the legacy product (0 times anything is 0), the reciprocal, moves, selects,
++/// maximums, minimums, medians, roundings or conversions: those only pass a NaN on.
++fn makes_nan(name: &str) -> bool {
++    const MAKERS: [&str; 14] = [
++        "v_mul_f32", "v_mad", "v_mac", "v_fma", "v_add_f32", "v_sub_f32", "v_subrev_f32", "v_rsq_", "v_sqrt_", "v_log_",
++        "v_sin_", "v_cos_", "v_fract_", "v_div_",
++    ];
++    MAKERS.iter().any(|m| name.starts_with(m))
++}
++
++impl Lower<'_> {
++    /// (`LARP_NAN_SCRUB`) A multiply-add's result `r` with its addend where `r` is NaN (0 for a
++    /// NaN addend); `r` itself elsewhere and in programs not named.
++    pub(super) fn scrub_sum(&mut self, r: V, addend: V) -> V {
++        if !scrub_here() {
++            return r;
++        }
++        let c = self.cur;
++        let (nan_r, nan_c) = (self.is_nan_f32(r), self.is_nan_f32(addend));
++        let zero = self.s.m.f32(0);
++        let fallback = self.s.m.select(c, nan_c, zero, addend);
++        self.s.m.select(c, nan_r, fallback, r)
++    }
++
++    /// (`LARP_NAN_SCRUB`) The f32 result `f` of the VALU instruction `name` with a NaN made 0
++    /// ([`makes_nan`]); `f` itself elsewhere and in programs not named.
++    pub(super) fn scrub_result(&mut self, name: &str, f: V) -> V {
++        if !scrub_here() || !makes_nan(name) || self.s.m.float_k(f).is_some_and(|k| !k.is_nan()) {
++            return f;
++        }
++        let c = self.cur;
++        let nan = self.is_nan_f32(f);
++        let zero = self.s.m.f32(0);
++        self.s.m.select(c, nan, zero, f)
++    }
++
++    /// (`LARP_NAN_SCRUB`) A value a scrubbed program stores to an image, [`NEUTRAL`] where NaN.
++    pub(super) fn scrub_store(&mut self, f: V) -> V {
++        if !scrub_here() {
++            return f;
++        }
++        let c = self.cur;
++        let nan = self.is_nan_f32(f);
++        let k = self.s.m.f32(NEUTRAL.to_bits());
++        self.s.m.select(c, nan, k, f)
++    }
++
++    /// (`LARP_NAN_COUNT`) Where any of the floats `vals` about to be stored is a NaN, one more in
++    /// the program's counter. Ends in a block of its own (`self.cur`).
++    pub(super) fn count_nans(&mut self, vals: &[V]) {
++        if !nan_count_on() || vals.is_empty() {
++            return;
++        }
++        let c = self.cur;
++        let mut any: Option<V> = None;
++        for &v in vals {
++            let n = self.is_nan_f32(v);
++            any = Some(match any {
++                None => n,
++                Some(a) => self.s.m.bin(c, Bin::Or, a, n),
++            });
++        }
++        let Some(any) = any else { return };
++        let (take, join) = (self.s.m.new_block(), self.s.m.new_block());
++        self.s.m.terminate(c, Term::CondBr(any, take, join));
++        let i32t = self.s.t.i32;
++        let h = self.s.root_uav_handle(SLOT_NAN_COUNTS);
++        let (iu, zero, one) = (self.s.m.undef(i32t), self.s.m.i32(0), self.s.m.i32(1));
++        for slot in slots(crate::emit::by_hash::current_hash()) {
++            let byte = self.s.m.i32(slot * 4);
++            // dx.op.atomicBinOp (78), add.
++            self.s.op(take, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[h, zero, byte, iu, iu, one]);
++        }
++        self.s.m.terminate(take, Term::Br(join));
++        self.cur = join;
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn the_scrub_list_names_programs_by_hash_or_name() {
++        assert!(parse_list(None).is_empty() && parse_list(Some(" 0 ")).is_empty() && parse_list(Some("")).is_empty());
++        let auto = parse_list(Some("auto"));
++        assert_eq!(auto, AUTO.map(str::to_owned).to_vec());
++        assert!(named(&auto, 1, b"..CS_ScreenSpaceBentConesCheckerboard_d66945e6_Wrapped.."));
++        assert!(named(&auto, 1, b"..PS_Trail_Static_Geo_1f38d2c5.."));
++        assert!(!named(&auto, 1, b"..VS_Trail_Static_Geo_1f38d2c5.."));
++        let list = parse_list(Some(" CS_Foo , 00000000000000FF,"));
++        assert_eq!(list, ["CS_Foo", "00000000000000FF"]);
++        assert!(named(&list, 0xFF, b""));
++        assert!(named(&list, 7, b"grp:CS_Foo_1234"));
++        assert!(!named(&list, 7, b"CS_Bar"));
++    }
++
++    #[test]
++    fn the_makers_are_the_operations_that_make_a_nan() {
++        for n in ["v_mul_f32", "v_fmac_f32", "v_mad_legacy_f32", "v_rsq_f32", "v_sqrt_f32", "v_sub_f32"] {
++            assert!(makes_nan(n), "{n}");
++        }
++        for n in ["v_max_f32", "v_med3_f32", "v_mov_b32", "v_cvt_f32_u32", "v_rcp_f32", "v_mul_legacy_f32"] {
++            assert!(!makes_nan(n), "{n}");
++        }
++    }
++
++    #[test]
++    fn two_slots_one_in_each_table() {
++        let h = 0x7b2c_3c1d_b229_8f44u64;
++        let [a, b] = slots(h);
++        assert_eq!(a, (h % (1 << 20)) as u32);
++        assert_eq!(b, NAN_TABLE + ((h >> 40) % (1 << 20)) as u32);
++        for h in [0, u64::MAX, 1 << 40] {
++            let [a, b] = slots(h);
++            assert!(a < NAN_TABLE && (NAN_TABLE..2 * NAN_TABLE).contains(&b));
++        }
++        // Low bits alike, top bits not: the first slot is shared, the second is not.
++        assert_eq!(slots(0x0000_0000_0000_1234)[0], slots(0xFFFF_F000_0000_1234)[0]);
++        assert_ne!(slots(0x0000_0000_0000_1234)[1], slots(0xFFFF_F000_0000_1234)[1]);
++    }
++}
+diff --git a/crates/larp-shader/src/emit/mod.rs b/crates/larp-shader/src/emit/mod.rs
+index e70f608c503a97c3b10f9cf85e8471b1331275ef..62d310f87db7aca46b7f4e31e672eba528abc256 100644
+--- a/crates/larp-shader/src/emit/mod.rs
++++ b/crates/larp-shader/src/emit/mod.rs
+@@ -169,6 +169,7 @@ use larp_core::wine::on_wine;
+ pub use sampler::StaticSampler;
+ pub use bary_gs::{barycentric_gs, reads_emulated_barycentrics};
+ pub use interphigh::{InterpHigh, interp_high_half, interp_high_half_setting, summary as interp_high_half_summary};
++pub use lower::nancount::{NAN_TABLE, SLOT_NAN_COUNTS, nan_count_on, slots as nan_slots};
+ pub use lower::{
+     EMULATED_BARYCENTRICS, INTEL_COMMITTED_GUARD, INTEL_TABLE_ATOMICS, INTEL_LDS_WAVE_FENCE, EMULATED_CORNER, barycentrics_emulated, bvh_fences_enabled,
+     coherent_views_enabled, heap_first_lane_enabled, host_float_bits, host_nvidia,
+@@ -1303,6 +1304,7 @@ fn emit_forms(
+     // the rules of this one program, for every form of it tried below
+     let _rules = by_hash::enter(by_hash::rules(c));
+     let _hash = by_hash::enter_hash(hash);
++    let _scrub = lower::nancount::enter(hash, c.raw);
+     // and its lowering details by its own hash ([`by_hash::Lowering`])
+     let _lowering = by_hash::enter_lowering(by_hash::lowering_of(hash));
+     let mark = LOOP_BARRIER_FORMS.with_borrow(Vec::len);
+diff --git a/crates/larp-shader/src/lib.rs b/crates/larp-shader/src/lib.rs
+index 044e7edd1a7f2d0f3022f77b3f219e6bab095d24..cd72e1f68498838c058225e514a36bf51b6d7e24 100644
+--- a/crates/larp-shader/src/lib.rs
++++ b/crates/larp-shader/src/lib.rs
+@@ -107,6 +107,7 @@ pub fn sources() -> &'static [&'static str] {
+         include_str!("emit/lower/dot.rs"),
+         include_str!("emit/lower/exchange.rs"),
+         include_str!("emit/lower/legacy.rs"),
++        include_str!("emit/lower/nancount.rs"),
+         include_str!("emit/lower/nanexact.rs"),
+         include_str!("emit/lower/split_lds.rs"),
+         include_str!("emit/lower/tminbias.rs"),
+@@ -215,7 +216,9 @@ pub const SWITCHES: &[&str] = &[
+     "LARP_MAD64_CARRY_DWORDS",
+     "LARP_MESH_EDGE_FLAGS",
+     "LARP_MESH_EXACT",
++    "LARP_NAN_COUNT",
+     "LARP_MINMAX_NONZERO",
++    "LARP_NAN_SCRUB",
+     "LARP_MOVREL_WATERFALL",
+     "LARP_NAN_EXACT",
+     "LARP_NV_USER_ZERO",

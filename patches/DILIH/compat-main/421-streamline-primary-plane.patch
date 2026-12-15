@@ -1,0 +1,235 @@
+diff --git a/crates/larp-gpu/src/dlssfg.rs b/crates/larp-gpu/src/dlssfg.rs
+index fb730566e7e5a9888a87aaf81a8e720ff42b55b4..af54a1cf0f03fd7463daa10b5f72e80bdf8e544a 100644
+--- a/crates/larp-gpu/src/dlssfg.rs
++++ b/crates/larp-gpu/src/dlssfg.rs
+@@ -5566,6 +5566,11 @@ fn streamline_rejections_are_named_in_check_order() {
+     );
+ }
+ 
++/// Only inspect the inputs. The present consumes them, including rejected frames.
++pub(crate) fn streamline_colour_wanted() -> bool {
++    asked_count() != 0 && crate::hudless::enabled() && held(&SUBMITTED).is_some()
++}
++
+ /// The inputs of the frame last submitted, taken (each frame's once), for
+ /// Streamline's frame generation. Consume the frame even with generation off.
+ pub(crate) fn for_streamline(enabled: bool, read_now: bool) -> (bool, Result<ForStreamline, crate::fgresume::Why>) {
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index ebefda7200bd91f331542e49553adccd87690d60..5d6aa84481b762fb63319910a8cfe9a61a909a05 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -18608,6 +18608,9 @@ struct Presenter {
+     /// present in the air, and the submission it last flew as (it is used
+     /// again once that one has finished).
+     ahead: Vec<(HostList, u64)>,
++    /// Streamline colour copies, indexed by proxy back buffer and cleared
++    /// after draining on resize. No references to swap-chain buffers.
++    sl_colour: Vec<Option<ID3D12Resource>>,
+     hwnd: HWND,
+     meter: Meter,
+ }
+@@ -22498,6 +22501,7 @@ impl Host {
+             };
+             match resized {
+                 Ok(()) => {
++                    p.sl_colour.clear();
+                     (p.width, p.height, p.format) = (width, height, format);
+                     OUTPUT_SIZE.store(
+                         u64::from(width) << 32 | u64::from(height),
+@@ -22594,6 +22598,16 @@ impl Host {
+                 list.ResourceBarrier(&[transition(&back, *state, next)]);
+                 *state = next;
+             };
++            // The primary plane is still in its read layout and has no
++            // secondary planes or overlay. Reuse this list and its barriers.
++            let sl_colour = if streamline && !read_now && crate::dlssfg::streamline_colour_wanted() {
++                crate::slfg::colour_before_ui(
++                    self, list, texture, [width, height], format, whole,
++                    &mut p.sl_colour, index, p.buffers,
++                )
++            } else {
++                None
++            };
+             if whole {
+                 to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
+                 list.CopyResource(&back, texture);
+@@ -22673,7 +22687,7 @@ impl Host {
+                 crate::framecap::pace(generated, true);
+                 let called = std::time::Instant::now();
+                 if streamline {
+-                    crate::slfg::before_present(crate::reflex::presenting(), [width, height], read_now);
++                    crate::slfg::before_present(crate::reflex::presenting(), [width, height], read_now, sl_colour);
+                 }
+                 crate::handoff::mark("dxgi", called.elapsed().as_micros() as u64, 0, 0);
+                 presented(self.present_swap_chain(&p.swap_chain));
+@@ -22886,6 +22900,7 @@ impl Host {
+                 height,
+                 format,
+                 copy,
++                sl_colour: Vec::new(),
+                 ahead: Vec::new(),
+                 hwnd,
+                 meter: Meter::new(),
+diff --git a/crates/larp-gpu/src/hudless.rs b/crates/larp-gpu/src/hudless.rs
+index d91ce7878caf5c6ee555635926c396c57ab5550c..736656476d3f944d43448400e593fbaf91231764 100644
+--- a/crates/larp-gpu/src/hudless.rs
++++ b/crates/larp-gpu/src/hudless.rs
+@@ -44,6 +44,10 @@ pub(crate) const INTERFACE_COMPOSITE: [&str; 2] = ["0602c2384acbb3b2", "a78d088f
+ /// exactly as it did before this capture existed).
+ #[inline]
+ pub(crate) fn wanted() -> bool {
++    enabled() && crate::dlssfg::generated_each() != 0
++}
++
++pub(crate) fn enabled() -> bool {
+     static OFF: AtomicBool = AtomicBool::new(false);
+     static CHECKED: AtomicBool = AtomicBool::new(false);
+     if !CHECKED.load(Ordering::Relaxed) {
+@@ -56,7 +60,7 @@ pub(crate) fn wanted() -> bool {
+             tracing::info!("hudless: LARP_FG_HUDLESS=0, interface capture off");
+         }
+     }
+-    !OFF.load(Ordering::Relaxed) && crate::dlssfg::generated_each() != 0
++    !OFF.load(Ordering::Relaxed)
+ }
+ 
+ /// The host textures of the last presents (their addresses): the textures
+diff --git a/crates/larp-gpu/src/slfg.rs b/crates/larp-gpu/src/slfg.rs
+index 3d0da07cdfdd8bd2b82714514e9b94983216b56a..cda6cd63ee031b4eba0ddb3df87a835e46ec94e0 100644
+--- a/crates/larp-gpu/src/slfg.rs
++++ b/crates/larp-gpu/src/slfg.rs
+@@ -862,7 +862,7 @@ struct State {
+     /// True after `slDLSSGSetOptions` stepped down from a rejected higher count.
+     stepped_down: bool,
+     /// The input copies tagged last: kept until a later present.
+-    kept: Vec<Box<dyn std::any::Any + Send>>,
++    kept: Vec<(Box<dyn std::any::Any + Send>, Option<ID3D12Resource>)>,
+     /// Render, motion-vector and output sizes of the last usable present.
+     previous_sizes: Option<[[u32; 2]; 3]>,
+     wanted: bool,
+@@ -932,11 +932,74 @@ fn picture_extent(v: &D3D12_VIEWPORT) -> abi::Extent {
+     }
+ }
+ 
++fn colour_tag(resource: Option<&mut abi::Resource>, size: [u32; 2]) -> abi::ResourceTag {
++    abi::ResourceTag::new(
++        resource.map_or(std::ptr::null_mut(), std::ptr::from_mut),
++        abi::BUFFER_HUDLESS_COLOR,
++        abi::VALID_UNTIL_PRESENT,
++        abi::Extent::sized(size),
++    )
++}
++
++/// Record the primary plane at the window size, before interface planes.
++/// Each proxy buffer has a separate destination. The presenter owns it
++/// through queue completion and the proxy keeps tagged inputs across resizes.
++#[allow(clippy::too_many_arguments)]
++pub(crate) fn colour_before_ui(
++    host: &crate::host::Host,
++    list: &ID3D12GraphicsCommandList,
++    source: &ID3D12Resource,
++    size: [u32; 2],
++    format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
++    whole: bool,
++    slots: &mut Vec<Option<ID3D12Resource>>,
++    index: u32,
++    count: u32,
++) -> Option<ID3D12Resource> {
++    use crate::host::transition;
++    if index >= count {
++        return None;
++    }
++    slots.resize_with(count as usize, || None);
++    let slot = &mut slots[index as usize];
++    let rest = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
++    if slot.is_none() {
++        let desc = D3D12_RESOURCE_DESC {
++            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
++            Width: u64::from(size[0]),
++            Height: size[1],
++            DepthOrArraySize: 1,
++            MipLevels: 1,
++            Format: format,
++            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
++            ..Default::default()
++        };
++        *slot = crate::dlssfg::texture(&desc, rest);
++    }
++    let target = slot.as_ref()?;
++    let write = if whole { D3D12_RESOURCE_STATE_COPY_DEST } else { D3D12_RESOURCE_STATE_RENDER_TARGET };
++    // SAFETY: the caller has bracketed the source for the same read as
++    // the present. Restore the tag state even if no draw could be recorded.
++    let recorded = unsafe {
++        list.ResourceBarrier(&[transition(target, rest, write)]);
++        let recorded = if whole {
++            list.CopyResource(target, source);
++            true
++        } else {
++            crate::planes::record(host, list, target, size, format, source, format, false)
++        };
++        list.ResourceBarrier(&[transition(target, write, rest)]);
++        recorded
++    };
++    recorded.then(|| target.clone())
++}
++
+ /// Before the present of frame `frame` (its Reflex number) of a picture of
+ /// `size` (the back buffer's): the frame's constants and tags, and frame
+ /// generation switched as the layer's setting asks. Call only on a swap
+ /// chain that is Streamline's ([`live`]).
+-pub(crate) fn before_present(frame: u64, size: [u32; 2], read_now: bool) {
++pub(crate) fn before_present(frame: u64, size: [u32; 2], read_now: bool, colour: Option<ID3D12Resource>) {
+     if !live() {
+         return;
+     }
+@@ -991,9 +1054,13 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], read_now: bool) {
+         // gets a halo in the generated frames (a 2560x1440 swap chain on a
+         // 3440x1440 monitor: each vector 1.34x too wide).
+         let picture = picture_in(crate::planes::aspect_viewport(size), size);
++        // A null tag drops the previous colour when the copy was unavailable.
++        let mut hudless = colour.as_ref().map(|t| abi::Resource::texture(t.as_raw(), INPUT_STATE));
++        let hudless_tag = colour_tag(hudless.as_mut(), size);
+         let tags = [
+             abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)),
+             abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.vectors_size)),
++            hudless_tag,
+             abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_BACKBUFFER, abi::VALID_UNTIL_PRESENT, picture),
+         ];
+         // SAFETY: tags of live textures of ours in their state of rest;
+@@ -1022,14 +1089,14 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], read_now: bool) {
+     });
+     if !tagged && state.on {
+         // A menu, load or rejected input invalidates the previous tags.
+-        let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_BACKBUFFER]
++        let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_BACKBUFFER, abi::BUFFER_HUDLESS_COLOR]
+             .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
+         // SAFETY: null tags.
+         unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
+     }
+     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
+     if let Some(f) = inputs {
+-        state.kept.push(f.keep);
++        state.kept.push((f.keep, colour));
+         let keep_limit = kept_limit(buffers());
+         while state.kept.len() > keep_limit {
+             let old = state.kept.remove(0);
+@@ -1348,6 +1415,18 @@ pub(crate) fn line(frames: f64) {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn hudless_tag_covers_the_window_and_clears_on_a_miss() {
++        let mut resource = abi::Resource::texture(std::ptr::null_mut(), INPUT_STATE);
++        let size = [3440, 1440];
++        let tag = colour_tag(Some(&mut resource), size);
++        assert_eq!(tag.resource, std::ptr::from_mut(&mut resource));
++        assert_eq!(tag.kind, abi::BUFFER_HUDLESS_COLOR);
++        assert_eq!(tag.lifecycle, abi::VALID_UNTIL_PRESENT);
++        assert_eq!([tag.extent.width, tag.extent.height], size);
++        assert!(colour_tag(None, size).resource.is_null());
++    }
++
+     #[test]
+     fn a_barred_picture_is_its_part_of_the_back_buffer() {
+         // 2560x1440 shown on 3440x1440: 1905.1 wide, centred.

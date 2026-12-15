@@ -1,0 +1,424 @@
+diff --git a/crates/larp-gpu/d3d12ma/D3D12MemAlloc.cpp b/crates/larp-gpu/d3d12ma/D3D12MemAlloc.cpp
+index 20f75d1f7bd6aea41c88491caf5c1a2587b0c25b..a4f85077437d35909bd32f419e08e1b93773a73b 100644
+--- a/crates/larp-gpu/d3d12ma/D3D12MemAlloc.cpp
++++ b/crates/larp-gpu/d3d12ma/D3D12MemAlloc.cpp
+@@ -5848,7 +5848,7 @@ public:
+ 
+     void WriteBlockInfoToJson(JsonWriter& json);
+ 
+-    void SetSpareBlocks(size_t count);
++    size_t SetSpareBlocks(size_t count);
+     // larp: the empty blocks held now.
+     size_t GetEmptyBlockCount();
+     // larp: when the block that has been empty the longest became empty, false if there is none.
+@@ -8936,7 +8936,7 @@ size_t BlockVector::FindOldestEmptyBlock() const
+     return oldest;
+ }
+ 
+-void BlockVector::SetSpareBlocks(size_t count)
++size_t BlockVector::SetSpareBlocks(size_t count)
+ {
+     Vector<NormalBlock*> released(m_hAllocator->GetAllocs());
+     {
+@@ -8963,6 +8963,7 @@ void BlockVector::SetSpareBlocks(size_t count)
+     {
+         D3D12MA_DELETE(m_hAllocator->GetAllocs(), released[i]);
+     }
++    return released.size();
+ }
+ 
+ size_t BlockVector::GetEmptyBlockCount()
+@@ -10316,9 +10317,9 @@ LPCWSTR Pool::GetName() const
+     return m_Pimpl->GetName();
+ }
+ 
+-void Pool::SetSpareBlocks(size_t Count)
++size_t Pool::SetSpareBlocks(size_t Count)
+ {
+-    m_Pimpl->GetBlockVector()->SetSpareBlocks(Count);
++    return m_Pimpl->GetBlockVector()->SetSpareBlocks(Count);
+ }
+ 
+ size_t Pool::GetEmptyBlockCount()
+diff --git a/crates/larp-gpu/d3d12ma/D3D12MemAlloc.h b/crates/larp-gpu/d3d12ma/D3D12MemAlloc.h
+index cb2805573ce75543a9532d2776fe817c87bc3270..3b0a04ea25c122c8dbb3c2a6a4e08343cdcc771f 100644
+--- a/crates/larp-gpu/d3d12ma/D3D12MemAlloc.h
++++ b/crates/larp-gpu/d3d12ma/D3D12MemAlloc.h
+@@ -1038,7 +1038,7 @@ public:
+ 
+     /** \brief larp: sets how many completely empty blocks the pool keeps instead of releasing
+     them, and releases at once the empty blocks past that. The default is one, as upstream. */
+-    void SetSpareBlocks(size_t Count);
++    size_t SetSpareBlocks(size_t Count);
+ 
+     /** \brief larp: number of empty blocks in the pool. The Intel path
+     releases them with ReleaseOldestEmptyBlock instead of a per-pool cap. */
+diff --git a/crates/larp-gpu/d3d12ma/shim.cpp b/crates/larp-gpu/d3d12ma/shim.cpp
+index 18f1d98b87eaef1bc3aad1b71389e46039d0c892..300441163d3f21a5a0e13d700ee09bdccef37efe 100644
+--- a/crates/larp-gpu/d3d12ma/shim.cpp
++++ b/crates/larp-gpu/d3d12ma/shim.cpp
+@@ -345,8 +345,10 @@ extern "C" HRESULT larp_d3d12ma_texture_late(Heaps* heaps, ID3D12Device* device,
+ // How many empty heaps each pool keeps instead of giving them back to the driver (the number is
+ // `crate::cardmem`'s word); the empty heaps of a pool past `count` go back now. A heap given back
+ // the moment it empties had a late read of the title's land in its range.
+-extern "C" void larp_d3d12ma_spares(Heaps* heaps, UINT64 count) {
+-    for (D3D12MA::Pool* pool : heaps->pools) pool->SetSpareBlocks(static_cast<size_t>(count));
++extern "C" UINT64 larp_d3d12ma_spares(Heaps* heaps, UINT64 count) {
++    UINT64 released = 0;
++    for (D3D12MA::Pool* pool : heaps->pools) released += pool->SetSpareBlocks(static_cast<size_t>(count));
++    return released * heaps->block;
+ }
+ 
+ // Intel retains empty blocks until the shared ceiling releases the oldest ones.
+diff --git a/crates/larp-gpu/src/cardmem.rs b/crates/larp-gpu/src/cardmem.rs
+index 451fc5e2c5f50e2f6fa98e7807e495915b5e973b..fccb7e45996b86b6fe8cd698df0db4462af297c7 100644
+--- a/crates/larp-gpu/src/cardmem.rs
++++ b/crates/larp-gpu/src/cardmem.rs
+@@ -476,10 +476,15 @@ fn look() -> (Option<Figures>, u64) {
+     note_over(figures);
+     note_pressure(figures);
+     drop(l);
++    note_spike(figures);
+     if crate::host::is_intel_vendor() {
+         crate::texheap::keep_empty(spare_bytes(figures, crate::texheap::empty_bytes()));
+     } else {
+-        crate::texheap::keep_spares(spare_blocks(figures));
++        let tight = settling();
++        let released = crate::texheap::keep_spares(if tight { SPARES_TIGHT } else { spare_blocks(figures) });
++        if tight && released > 0 {
++            spike_add(SP_TEX_BYTES, released);
++        }
+     }
+     (figures, heaps)
+ }
+@@ -544,6 +549,220 @@ pub(crate) fn over_ms() -> u64 {
+     OVER_MS.load(Relaxed)
+ }
+ 
++// ------------------------------------------------------------ memory back after spikes
++
++// `LARP_SPIKE_GIVE_BACK=0|1` (0, off; 1.4, #318). A burst (the map opened, an
++// interior entered) fills the card's free room: heaps are made ahead for the
++// burst's rate and kept as spares (`crate::heaps`, two empty card heaps for a
++// minute after a kind grew twice, the line of up to 256 MB), the streamed
++// textures' pools keep up to 64 empty heaps while the use is under 85% of the
++// budget (`SPARES_ROOM`), and the reserved buffers keep idle chunks. On 1.3 a
++// 4050 (6 GB) went to 116% with the map open and the frame rate stayed low
++// after it closed. With `1`, a burst is a use past the budget or a rise of a
++// tenth of the budget within [`SPIKE_WINDOW_MS`]; once the use is back under
++// the budget (and down a twentieth of the budget from the burst's peak, or
++// the burst [`BURST_MOST_MS`] old) for [`SETTLE_MS`] in a row, for
++// [`HOLD_MS`] the texture pools keep [`SPARES_TIGHT`] empty heaps, the card
++// heaps keep none and make none ahead, and the reserved buffers' idle chunks
++// are short-held: what the burst left empty goes back, once, instead of
++// standing for the next one. A new burst in the hold starts over.
++
++/// The window a rise of a tenth of the budget counts as a burst in, ms.
++const SPIKE_WINDOW_MS: u64 = 10_000;
++/// How long the use must stay back under the budget before the give-back, ms.
++const SETTLE_MS: u64 = 10_000;
++/// A burst this old with the use under the budget is over even with no fall, ms.
++const BURST_MOST_MS: u64 = 60_000;
++/// How long the give-back holds, ms.
++const HOLD_MS: u64 = 60_000;
++
++/// `LARP_SPIKE_GIVE_BACK` (off unless `1`), read once.
++pub(crate) fn spike_give_back() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = std::env::var("LARP_SPIKE_GIVE_BACK").is_ok_and(|v| v.trim() == "1");
++        if on {
++            tracing::info!(
++                "LARP_SPIKE_GIVE_BACK=1: after a burst of card memory (past the budget, or up a tenth of it within {} s), \
++                 once the use is back under the budget for {} s, for {} s the empty heaps and spares are given back \
++                 (non-Intel texture pools keep {SPARES_TIGHT}, card heaps none, none made ahead, idle chunks short-held)",
++                SPIKE_WINDOW_MS / 1000,
++                SETTLE_MS / 1000,
++                HOLD_MS / 1000
++            );
++        }
++        on
++    })
++}
++
++/// Where the spike rules stand.
++#[derive(Debug, Clone, Copy, PartialEq)]
++enum Phase {
++    /// No burst: the lowest use in the window and when it was seen.
++    Calm { low: u64, low_at: u64 },
++    /// A burst: its peak, when it began, and since when the use has been back
++    /// (none: not back).
++    Burst { peak: u64, began: u64, back_since: Option<u64> },
++    /// The give-back, until then.
++    Hold { until: u64 },
++}
++
++/// What a look did to the spike rules.
++#[derive(Debug, Clone, Copy, PartialEq)]
++enum Step {
++    None,
++    /// A burst began at this use.
++    Began(u64),
++    /// The use is back: the give-back begins, after a burst whose peak this was.
++    Settled(u64),
++}
++
++impl Phase {
++    /// The rules at a look at `now` (ms) with `used` of `budget`.
++    fn step(&mut self, used: u64, budget: u64, now: u64) -> Step {
++        let rise = budget / 10;
++        let burst = |low: u64| used > budget || used >= low.saturating_add(rise);
++        match *self {
++            Phase::Calm { low, low_at } => {
++                if burst(low) {
++                    *self = Phase::Burst { peak: used, began: now, back_since: None };
++                    return Step::Began(used);
++                }
++                *self = if used <= low || now.saturating_sub(low_at) > SPIKE_WINDOW_MS {
++                    Phase::Calm { low: used, low_at: now }
++                } else {
++                    Phase::Calm { low, low_at }
++                };
++                Step::None
++            }
++            Phase::Burst { peak, began, back_since } => {
++                let peak = peak.max(used);
++                let back = used <= budget && (peak - used >= budget / 20 || now.saturating_sub(began) >= BURST_MOST_MS);
++                let back_since = if back { Some(back_since.unwrap_or(now)) } else { None };
++                if back_since.is_some_and(|t| now.saturating_sub(t) >= SETTLE_MS) {
++                    *self = Phase::Hold { until: now + HOLD_MS };
++                    return Step::Settled(peak);
++                }
++                *self = Phase::Burst { peak, began, back_since };
++                Step::None
++            }
++            Phase::Hold { until } => {
++                if used > budget {
++                    *self = Phase::Burst { peak: used, began: now, back_since: None };
++                    return Step::Began(used);
++                }
++                if now >= until {
++                    *self = Phase::Calm { low: used, low_at: now };
++                }
++                Step::None
++            }
++        }
++    }
++}
++
++static SPIKE: Mutex<Option<Phase>> = Mutex::new(None);
++/// Until when (ms) the give-back holds; 0 none.
++static SETTLING_UNTIL: AtomicU64 = AtomicU64::new(0);
++
++/// Whether the give-back after a burst holds now (`LARP_SPIKE_GIVE_BACK=1`):
++/// one atomic load, for `crate::heaps` and the look.
++pub(crate) fn settling() -> bool {
++    let until = SETTLING_UNTIL.load(Relaxed);
++    until != 0 && now_ms() < until
++}
++
++fn note_spike(figures: Option<Figures>) {
++    if !spike_give_back() {
++        return;
++    }
++    let Some(f) = figures else { return };
++    let now = now_ms();
++    let step = {
++        let mut g = SPIKE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
++        let phase = g.get_or_insert(Phase::Calm { low: f.used, low_at: now });
++        let step = phase.step(f.used, f.budget, now);
++        if let Phase::Hold { until } = *phase {
++            SETTLING_UNTIL.store(until, Relaxed);
++        } else {
++            SETTLING_UNTIL.store(0, Relaxed);
++        }
++        step
++    };
++    match step {
++        Step::None => {}
++        Step::Began(used) => {
++            spike_add(SP_BURSTS, 1);
++            tracing::info!(
++                "card memory: a burst ({} of a budget of {} MB): its extra memory goes back once the use is under the \
++                 budget for {} s (LARP_SPIKE_GIVE_BACK)",
++                used >> 20,
++                f.budget >> 20,
++                SETTLE_MS / 1000
++            );
++        }
++        Step::Settled(peak) => {
++            spike_add(SP_SETTLED, 1);
++            tracing::info!(
++                "card memory: back under the budget for {} s after a burst (peak {} MB, now {} of {} MB), for {} s \
++                 reduce empty heap retention (LARP_SPIKE_GIVE_BACK)",
++                SETTLE_MS / 1000,
++                peak >> 20,
++                f.used >> 20,
++                f.budget >> 20,
++                HOLD_MS / 1000,
++            );
++        }
++    }
++}
++
++/// Spike counts, window [0] and run [1]: bursts, give-backs begun, texture
++/// heap spares' bytes and card heaps' bytes given back by them.
++const SP_BURSTS: usize = 0;
++const SP_SETTLED: usize = 1;
++const SP_TEX_BYTES: usize = 2;
++const SP_HEAP_BYTES: usize = 3;
++static SP_COUNTS: [[AtomicU64; 4]; 2] = [const { [const { AtomicU64::new(0) }; 4] }; 2];
++
++fn spike_add(at: usize, n: u64) {
++    for w in &SP_COUNTS {
++        w[at].fetch_add(n, Relaxed);
++    }
++}
++
++/// The heaps' worker released `bytes` of card heaps in a give-back.
++pub(crate) fn spike_heaps_given(bytes: u64) {
++    spike_add(SP_HEAP_BYTES, bytes);
++}
++
++/// The time over the budget and (`LARP_SPIKE_GIVE_BACK=1`) the spike rules'
++/// counts, for the heaps' 5 s line (`crate::heaps`): the last window's, or at
++/// exit (`exit`) the run's.
++pub(crate) fn over_and_spike_part(exit: bool) -> String {
++    static OVER_WAS: AtomicU64 = AtomicU64::new(0);
++    let over = over_ms();
++    let window = if exit { over } else { over - OVER_WAS.swap(over, Relaxed).min(over) };
++    let mut part = format!(
++        "; the card over its budget {:.1} s {} ({:.1} s in the run)",
++        window as f64 / 1000.0,
++        if exit { "in the run" } else { "of the last 5 s" },
++        over as f64 / 1000.0
++    );
++    if spike_give_back() {
++        let c: [u64; 4] =
++            std::array::from_fn(|i| if exit { SP_COUNTS[1][i].load(Relaxed) } else { SP_COUNTS[0][i].swap(0, Relaxed) });
++        part += &format!(
++            "; spikes (LARP_SPIKE_GIVE_BACK=1): bursts {}, given back after them {} (texture heap spares {} MB, card \
++             heaps {} MB), giving back now {}",
++            c[SP_BURSTS],
++            c[SP_SETTLED],
++            c[SP_TEX_BYTES] >> 20,
++            c[SP_HEAP_BYTES] >> 20,
++            if settling() { "yes" } else { "no" },
++        );
++    }
++    part
++}
++
+ /// The share of the budget, percent, at which the card counts as near it
+ /// ([`near_budget`]).
+ pub(crate) const NEAR_PCT: u64 = 90;
+@@ -1618,6 +1837,52 @@ mod tests {
+         assert_eq!(spare_blocks(None), SPARES_TIGHT);
+     }
+ 
++    #[test]
++    fn a_burst_gives_back_once_the_use_is_back_under_the_budget() {
++        use super::{HOLD_MS, Phase, SETTLE_MS, Step};
++        const MB: u64 = 1 << 20;
++        let b = 5_600 * MB; // a 4050 (6 GB)
++        let mut p = Phase::Calm { low: 4_800 * MB, low_at: 0 };
++        // Calm at 86%.
++        assert_eq!(p.step(4_800 * MB, b, 1_000), Step::None);
++        // The map opens: 116%.
++        assert_eq!(p.step(6_500 * MB, b, 2_000), Step::Began(6_500 * MB));
++        // Closed: back under the budget, down from the peak; 10 s later the give-back.
++        assert_eq!(p.step(5_300 * MB, b, 5_000), Step::None);
++        assert_eq!(p.step(5_300 * MB, b, 5_000 + SETTLE_MS - 1), Step::None);
++        assert_eq!(p.step(5_300 * MB, b, 5_000 + SETTLE_MS), Step::Settled(6_500 * MB));
++        assert!(matches!(p, Phase::Hold { until } if until == 5_000 + SETTLE_MS + HOLD_MS));
++        // Over the budget in the hold: a burst again.
++        assert_eq!(p.step(5_700 * MB, b, 20_000), Step::Began(5_700 * MB));
++    }
++
++    #[test]
++    fn a_burst_that_stays_over_the_budget_gives_nothing_back_and_a_rise_counts() {
++        use super::{BURST_MOST_MS, Phase, SETTLE_MS, Step};
++        const MB: u64 = 1 << 20;
++        let b = 7_000 * MB;
++        let mut p = Phase::Calm { low: 5_000 * MB, low_at: 0 };
++        // A rise of a tenth of the budget within the window is a burst, under the budget too.
++        assert_eq!(p.step(5_500 * MB, b, 1_000), Step::None);
++        assert_eq!(p.step(5_700 * MB, b, 2_000), Step::Began(5_700 * MB));
++        // It stays at the new level (an interior): no fall, but past BURST_MOST_MS it counts as back.
++        for t in (3..60).map(|s| s * 1_000) {
++            assert_eq!(p.step(5_700 * MB, b, t), Step::None, "{t}");
++        }
++        assert_eq!(p.step(5_700 * MB, b, 2_000 + BURST_MOST_MS), Step::None);
++        assert_eq!(p.step(5_700 * MB, b, 2_000 + BURST_MOST_MS + SETTLE_MS), Step::Settled(5_700 * MB));
++        // Over the budget for good: never settles.
++        let mut q = Phase::Calm { low: 6_900 * MB, low_at: 0 };
++        assert_eq!(q.step(7_100 * MB, b, 0), Step::Began(7_100 * MB));
++        for t in (1..300).map(|s| s * 1_000) {
++            assert_eq!(q.step(7_050 * MB, b, t), Step::None);
++        }
++        // The hold ends back to calm.
++        let mut h = Phase::Hold { until: 100 };
++        assert_eq!(h.step(5_000 * MB, b, 100), Step::None);
++        assert!(matches!(h, Phase::Calm { .. }));
++    }
++
+     #[test]
+     fn near_the_budget_from_90_percent_or_past_the_target() {
+         use super::near_budget;
+diff --git a/crates/larp-gpu/src/texheap.rs b/crates/larp-gpu/src/texheap.rs
+index 7ca5c32525f637d295c9bb4a1e5b98fede4d9156..127e9577ae3718c2fdfff5be04bccee0c06f615d 100644
+--- a/crates/larp-gpu/src/texheap.rs
++++ b/crates/larp-gpu/src/texheap.rs
+@@ -77,7 +77,7 @@ unsafe extern "C" {
+     fn larp_d3d12ma_oldest_empty_ms(heaps: *mut c_void) -> u64;
+     fn larp_d3d12ma_keep_empty(heaps: *mut c_void, max_bytes: u64);
+     fn larp_d3d12ma_set_keep_empty(heaps: *mut c_void, keep: i32);
+-    fn larp_d3d12ma_spares(heaps: *mut c_void, count: u64);
++    fn larp_d3d12ma_spares(heaps: *mut c_void, count: u64) -> u64;
+     fn larp_d3d12ma_piece(
+         heaps: *mut c_void,
+         size: u64,
+@@ -586,26 +586,28 @@ static SPARES: AtomicU64 = AtomicU64::new(crate::cardmem::SPARES_TIGHT as u64);
+ /// the pools that empties while there are no more than that. The number is
+ /// `crate::cardmem::spare_blocks`'s. Said once a frame, and passed on to
+ /// the pools only when it changes: their locks are not taken every frame.
+-pub(crate) fn keep_spares(count: usize) {
++/// Returns the bytes actually released by this change.
++pub(crate) fn keep_spares(count: usize) -> u64 {
+     // A look racing allocator creation must leave the change pending.
+-    let Some(allocator) = ALLOCATOR.get().and_then(Option::as_ref) else { return };
++    let Some(allocator) = ALLOCATOR.get().and_then(Option::as_ref) else { return 0 };
+     if SPARES.load(Ordering::Relaxed) == count as u64 {
+-        return;
++        return 0;
+     }
+     // Concurrent looks must not interleave changes across pools. A busy
+     // allocator can take the current limit at the next look.
+     static APPLY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+-    let Ok(_guard) = APPLY.try_lock() else { return };
++    let Ok(_guard) = APPLY.try_lock() else { return 0 };
+     let was = SPARES.load(Ordering::Relaxed);
+     if was == count as u64 {
+-        return;
++        return 0;
+     }
+     if (count as u64) < was {
+         CUTS.fetch_add(1, Ordering::Relaxed);
+     }
+     // SAFETY: the allocator is live for the run.
+-    unsafe { larp_d3d12ma_spares(allocator.0, count as u64) };
++    let released = unsafe { larp_d3d12ma_spares(allocator.0, count as u64) };
+     SPARES.store(count as u64, Ordering::Relaxed);
++    released
+ }
+ 
+ /// Times [`keep_spares`] lowered the count (empty heaps past it given back).
+@@ -817,7 +819,7 @@ mod spare_tests {
+         let live = unsafe { place_texture(allocator, &device, &desc) };
+         assert_eq!(heaps_and_empty(allocator), [3, 2]);
+         // SAFETY: the pool may release empty heaps only.
+-        unsafe { larp_d3d12ma_spares(allocator, 0) };
++        assert_eq!(unsafe { larp_d3d12ma_spares(allocator, 0) }, 2 * TEST_BLOCK);
+         assert_eq!(heaps_and_empty(allocator), [1, 0]);
+         drop(live);
+         assert_eq!(heaps_and_empty(allocator), [0, 0]);

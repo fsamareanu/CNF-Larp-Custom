@@ -1,0 +1,202 @@
+diff --git a/crates/larp-hle/src/modules/gameinput.rs b/crates/larp-hle/src/modules/gameinput.rs
+index 9aa4c63d0d9866c4e069aa43341c5f3ba2f76807..f2ce2da08197f94775617a9328c906f3bb2d2d09 100644
+--- a/crates/larp-hle/src/modules/gameinput.rs
++++ b/crates/larp-hle/src/modules/gameinput.rs
+@@ -606,7 +606,7 @@ fn fallback(keys: &[KeyState]) -> PadState {
+ /// its furthest press, each stick the one pushed furthest. It is how the
+ /// title itself joins the devices of one player, so a second pad in the
+ /// player's hands, or lying on the desk, acts as it would there.
+-fn merged(pads: &[Option<PadState>; PADS]) -> PadState {
++fn merged(pads: &[Option<PadState>]) -> PadState {
+     let reach = |x: f32, y: f32| x * x + y * y;
+     let mut all = PadState::default();
+     for pad in pads.iter().flatten() {
+@@ -1170,6 +1170,8 @@ struct State {
+     mapped: bool,
+     drop_pause: drop_pause::DropPause,
+     taps: [taps::Taps; FALLBACK + 1],
++    stick_log: StickLog,
++    trigger_log: TriggerLog,
+     slots: [Slot; DEVICES],
+     callbacks: Vec<Registration>,
+     /// Asynchronous enumerations, delivered by the next poll.
+@@ -1178,6 +1180,114 @@ struct State {
+     running: Vec<(u64, ThreadId)>,
+ }
+ 
++/// `LARP_INPUT_LOG=1` (1.3 RC4 report: R2 did not shoot on a DualShock 4): each second, the peak
++/// of the triggers (left, right) of the host pads joined, of the keyboard/mouse stand-in, of the pad
++/// given to the title, and what native input fed the game's trigger entries.
++#[derive(Default)]
++struct TriggerLog {
++    at: u64,
++    pad: [f32; 2],
++    keys: [f32; 2],
++    given: [f32; 2],
++}
++
++impl TriggerLog {
++    fn on() -> bool {
++        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("LARP_INPUT_LOG").is_some_and(|v| v == "1"));
++        *ON
++    }
++
++    fn poll(&mut self, pad: &PadState, keys: &PadState, given: &PadState, now: u64) {
++        let peak = |a: &mut [f32; 2], p: &PadState| *a = [a[0].max(p.left_trigger), a[1].max(p.right_trigger)];
++        peak(&mut self.pad, pad);
++        peak(&mut self.keys, keys);
++        peak(&mut self.given, given);
++        if now.saturating_sub(self.at) < 1_000_000 {
++            return;
++        }
++        let fed = crate::native::take_pad_trigger_fed_peak();
++        tracing::info!(
++            "input triggers (1 s peak, left/right): host pads {:.2}/{:.2}, keyboard/mouse stand-in {:.2}/{:.2}, given to the title's pad {:.2}/{:.2}; native input {}, pad triggers fed to its trigger entries {:.2}",
++            self.pad[0], self.pad[1], self.keys[0], self.keys[1], self.given[0], self.given[1],
++            if crate::native::enabled() { "on" } else { "off" },
++            fed,
++        );
++        *self = TriggerLog { at: now, ..Default::default() };
++    }
++}
++
++/// Where the host's pads come from ([`host`]), for [`StickLog`]'s line.
++static HOST_SOURCE: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
++
++/// Issue 240 (sticks ignored, buttons fine): every 10 s while a host pad is connected, one line
++/// with how far the sticks went at each step on the way to the title, so a player's log shows
++/// where they stop. Only a missing stick is a warning, so a
++/// `LARP_LOG=warn` log has it too.
++#[derive(Default)]
++struct StickLog {
++    since: Option<Instant>,
++    /// Peak |axis| of the host pads as read, of the pads joined (after the F10 menu and the
++    /// pipeline hold), and of the pad given to the title (keyboard and mouse stand-in on top).
++    read: f32,
++    joined: f32,
++    given: f32,
++    /// Polls in which the stand-in moved a stick axis of the joined pads (added to it, since 1.3
++    /// RC4; before, it replaced it), and the keys held at the last of them.
++    replaced: u32,
++    keys: Vec<u8>,
++}
++
++/// The largest |axis| of `pad`'s sticks.
++fn stick_peak(pad: &PadState) -> f32 {
++    [pad.left_x, pad.left_y, pad.right_x, pad.right_y].iter().fold(0.0, |m, v| m.max(v.abs()))
++}
++
++impl StickLog {
++    fn poll(&mut self, pads: usize, read: f32, joined: &PadState, given: &PadState, keys: &[KeyState]) {
++        if pads == 0 {
++            self.since = None;
++            return;
++        }
++        let now = Instant::now();
++        let since = *self.since.get_or_insert(now);
++        self.read = self.read.max(read);
++        self.joined = self.joined.max(stick_peak(joined));
++        self.given = self.given.max(stick_peak(given));
++        let sticks = |p: &PadState| [p.left_x, p.left_y, p.right_x, p.right_y];
++        if sticks(joined) != sticks(given) {
++            self.replaced += 1;
++            self.keys.clear();
++            self.keys.extend(keys.iter().map(|k| k.virtual_key));
++        }
++        if now.duration_since(since) < Duration::from_secs(10) {
++            return;
++        }
++        let native = crate::native::enabled();
++        let fed = crate::native::take_pad_fed_peak();
++        // With native input the game's stick mappings read its sources, not the pad (`native_input`).
++        let reached = if native { fed } else { self.given };
++        let lost = self.joined > 0.5 && reached < 0.25;
++        let line = format!(
++            "input sticks (10 s): {pads} host pad(s) from {}; peak |axis| read {:.2}, joined {:.2}, given to the title's pad {:.2};              the keyboard/mouse stand-in added to a stick in {} polls (keys held then: {:02x?}); native input {}, pad sticks fed to its sources {:.2}{}",
++            HOST_SOURCE.get().copied().unwrap_or("a script"),
++            self.read,
++            self.joined,
++            self.given,
++            self.replaced,
++            self.keys,
++            if native { "on" } else { "off" },
++            fed,
++            if lost { "; A PUSHED STICK DID NOT REACH THE GAME" } else { "" },
++        );
++        if lost {
++            tracing::warn!("{line}");
++        } else {
++            tracing::info!("{line}");
++        }
++        *self = StickLog { since: Some(now), ..Default::default() };
++    }
++}
++
+ pub struct Hub {
+     object: Object,
+     devices: [Device; DEVICES],
+@@ -1227,6 +1337,8 @@ impl Hub {
+                 mapped: true,
+                 drop_pause: Default::default(),
+                 taps: Default::default(),
++                stick_log: Default::default(),
++                trigger_log: Default::default(),
+                 slots: Default::default(),
+                 callbacks: Vec::new(),
+                 pending: Vec::new(),
+@@ -1369,6 +1481,10 @@ impl State {
+         if !bindings {
+             mouse::retake_after_release();
+         }
++        let input_log = TriggerLog::on().then(|| {
++            let read = pads.iter().flatten().map(stick_peak).fold(0.0, f32::max);
++            (pads.iter().flatten().count(), read)
++        });
+         if blocked {
+             pads = pads.map(|p| p.map(|_| PadState::default()));
+             keys.clear();
+@@ -1419,6 +1535,7 @@ impl State {
+             let typed = if mapped { fallback(&keys) } else { PadState::default() };
+             (typed, mapped && mouse::mouse_captured())
+         };
++        let mut delivered = input_log.map(|_| [None; FALLBACK + 1]);
+         let mut given_buttons = 0;
+         let fallback = (!any_pad && !held_back).then(PadState::default);
+         for (slot, pad) in pads.into_iter().chain([fallback]).enumerate() {
+@@ -1436,12 +1553,21 @@ impl State {
+                 given_buttons |= pad.buttons;
+                 pad
+             });
++            if let Some(delivered) = delivered.as_mut() {
++                delivered[slot] = pad;
++            }
+             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
+         }
+         if bindings && crate::native::enabled() {
+             // Forward the buttons actually delivered, including stretched taps.
+             crate::native::set_pad_buttons(given_buttons);
+         }
++        if let (Some((count, read)), Some(delivered)) = (input_log, delivered.as_ref()) {
++            let joined = merged(&pads);
++            let given = merged(delivered);
++            self.stick_log.poll(count, read, &joined, &given, &keys);
++            self.trigger_log.poll(&joined, &typed, &given, now);
++        }
+         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
+         events
+     }
+@@ -1500,9 +1626,13 @@ impl State {
+ /// way.
+ fn host() -> Box<dyn Source> {
+     match sdl::start() {
+-        Ok(sdl) => sdl,
++        Ok(sdl) => {
++            let _ = HOST_SOURCE.set("SDL3");
++            sdl
++        }
+         Err(why) => {
+             let hid = playstation::mode() != playstation::Mode::Off;
++            let _ = HOST_SOURCE.set(if hid { "XInput and HID" } else { "XInput" });
+             tracing::warn!("{}", no_sdl_note(hid, &why));
+             Box::new(host::Host::default())
+         }

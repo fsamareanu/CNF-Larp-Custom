@@ -1,0 +1,553 @@
+diff --git a/crates/larp-hle/src/modules/gameinput.rs b/crates/larp-hle/src/modules/gameinput.rs
+index d9feb306a0de8922d28429539320c44f9708324b..df31736cc663b65cef94c17e5c5f81a5889af8eb 100644
+--- a/crates/larp-hle/src/modules/gameinput.rs
++++ b/crates/larp-hle/src/modules/gameinput.rs
+@@ -55,7 +55,9 @@ pub(crate) fn playstation_touchpad_map_enabled() -> bool {
+ pub fn stop_playstation_rumble() -> bool {
+     #[cfg(windows)]
+     {
+-        playstation::stop_rumble()
++        let stopped = playstation::stop_rumble();
++        sdl::release();
++        stopped
+     }
+     #[cfg(not(windows))]
+     {
+@@ -164,6 +166,40 @@ pub fn ds_knob(knob: larp_game::settings::DsKnob, value: Option<f64>) {
+     }
+ }
+ 
++/// `LARP_RUMBLE`: the pads' motors, on unless `off` (or `0`).
++fn rumble_on() -> bool {
++    static ON: LazyLock<bool> = LazyLock::new(|| {
++        let given = std::env::var("LARP_RUMBLE").ok();
++        !given.is_some_and(|v| matches!(v.trim(), "off" | "0"))
++    });
++    *ON
++}
++
++/// Silence each active pad once on focus loss and restore its most recent
++/// request on return. Never send an old motor request to another slot.
++fn motor_update(last: &mut (u64, bool), wanted: u64, still: bool) -> Option<u64> {
++    if wanted & RUMBLE_SET != 0 {
++        last.0 = wanted;
++    }
++    let send = if still {
++        (!last.1 && last.0 != 0).then_some(0)
++    } else {
++        (wanted & RUMBLE_SET != 0 || (last.1 && last.0 != 0)).then_some(last.0)
++    };
++    last.1 = still;
++    send
++}
++
++#[test]
++fn rumble_holds_the_latest_request_while_unfocused() {
++    let mut last = (0, false);
++    assert_eq!(motor_update(&mut last, RUMBLE_SET | 1, false), Some(RUMBLE_SET | 1));
++    assert_eq!(motor_update(&mut last, 0, true), Some(0));
++    assert_eq!(motor_update(&mut last, RUMBLE_SET | 2, true), None);
++    assert_eq!(motor_update(&mut last, 0, false), Some(RUMBLE_SET | 2));
++    assert_eq!(motor_update(&mut last, 0, false), None);
++}
++
+ /// Releases DualSense adaptive triggers (`0x05`), stops rumble motors on all
+ /// connected PlayStation and XInput pads, and stops USB PadHaptics streaming.
+ /// Safe to call from any exit path (`lifecycle::end`, `kernel::exit`, crashes).
+@@ -172,6 +208,7 @@ pub fn shutdown() {
+     {
+         haptics::stop();
+         playstation::stop_rumble();
++        sdl::release();
+         host::stop_xinput_rumble();
+     }
+ }
+@@ -1089,9 +1126,10 @@ impl Hub {
+         });
+         std::thread::spawn(move || {
+             larp_tracy::thread_name("gameinput: rumble");
++            let mut last = [(0, false); PADS];
+             loop {
+                 std::thread::sleep(POLL);
+-                hub.rumble();
++                hub.rumble(&mut last);
+             }
+         });
+         hub
+@@ -1099,11 +1137,12 @@ impl Hub {
+ 
+     /// Sets on the host the motor levels the title asked for since the last
+     /// time, the newest per pad.
+-    fn rumble(&self) {
++    fn rumble(&self, last: &mut [(u64, bool); PADS]) {
++        let still = !rumble_on() || playstation::let_go();
+         for (slot, wanted) in self.rumble.iter().enumerate() {
+             let wanted = wanted.swap(0, Ordering::Relaxed);
+-            if wanted & RUMBLE_SET != 0 {
+-                (lock(&self.rumbler))(slot, (wanted >> 16) as u16, wanted as u16);
++            if let Some(levels) = motor_update(&mut last[slot], wanted, still) {
++                (lock(&self.rumbler))(slot, (levels >> 16) as u16, levels as u16);
+             }
+         }
+     }
+@@ -1753,6 +1792,7 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
+         // SAFETY: checked non-null; four motor levels.
+         unsafe { *params }
+     };
++    sdl::trigger_levels(device.index, left_trigger, right_trigger);
+     if playstation::enabled() {
+         playstation::set_levels(left_trigger, right_trigger);
+         playstation::diag_rumble([low, high, left_trigger, right_trigger]);
+@@ -2158,7 +2198,7 @@ mod host {
+     }
+ 
+     /// The foreground window is one of ours (the title's or our fallback).
+-    fn focused() -> bool {
++    pub(super) fn focused() -> bool {
+         let mut process = 0;
+         // SAFETY: plain queries; a null window gives process 0.
+         unsafe {
+diff --git a/crates/larp-hle/src/modules/gameinput/playstation.rs b/crates/larp-hle/src/modules/gameinput/playstation.rs
+index 90aa5b0dcd289aec086bd6305d6d079a54c11edd..b9f94a1f9ddfbe1035fad3eff76ed408736fb04e 100644
+--- a/crates/larp-hle/src/modules/gameinput/playstation.rs
++++ b/crates/larp-hle/src/modules/gameinput/playstation.rs
+@@ -175,6 +175,28 @@ static CONNECTED_NOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
+ /// (`0x05`) and motor stop `(0, 0)` before termination.
+ static RELEASING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+ 
++/// SDL and the HID reader can disconnect independently.
++static SDL_CONNECTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++pub(super) fn sdl_connected(connected: bool) {
++    use std::sync::atomic::Ordering;
++    if SDL_CONNECTED.load(Ordering::Acquire) != connected {
++        SDL_CONNECTED.store(connected, Ordering::Release);
++        sync_active_hooks();
++    }
++}
++
++/// The process is ending (shutdown).
++pub(super) fn releasing() -> bool {
++    RELEASING.load(std::sync::atomic::Ordering::Acquire)
++}
++
++/// Whether the triggers are to be let go now: the game is ending, or it is not the window in front
++/// (no trigger stays stiff while the player is in another window).
++pub(super) fn let_go() -> bool {
++    RELEASING.load(std::sync::atomic::Ordering::Acquire) || !super::host::focused()
++}
++
+ /// Whether the startup trigger/notch/rumble hooks should be placed (active
+ /// immediately if a pad is present or forced on, otherwise in standby until a
+ /// PlayStation pad connects). `false` when `LARP_DS_TRIGGERS=0`, or in auto
+@@ -208,7 +230,9 @@ pub(super) fn enabled() -> bool {
+         TriggerSetting::Auto => {
+             #[cfg(windows)]
+             {
+-                mode() != Mode::Off && CONNECTED_NOW.load(Ordering::Acquire)
++                mode() != Mode::Off
++                    && !releasing()
++                    && (CONNECTED_NOW.load(Ordering::Acquire) || SDL_CONNECTED.load(Ordering::Acquire))
+             }
+             #[cfg(not(windows))]
+             {
+@@ -399,11 +423,71 @@ pub(super) fn set_live_trigger_intensity(spec: &str) {
+     LIVE_TRIGGER_INTENSITY.store(raw, std::sync::atomic::Ordering::Release);
+ }
+ 
++/// Whether `t` holds an effect on either trigger (not just a release).
++pub(super) fn carries_effect(t: Triggers) -> bool {
++    [t.left[0], t.right[0]].iter().any(|&mode| mode != 0 && mode != 0x05)
++}
++
++/// A DualSense's trigger effects in the log, once and then on change (#239): whether they are sent and whether
++/// the write (the HID report, or `SDL_SendGamepadEffect`) went out; and the first effect that reached the pad.
++#[derive(Default)]
++pub(super) struct SendLog {
++    last: Option<(bool, Option<bool>)>,
++    first: bool,
++}
++
++impl SendLog {
++    /// What to log now: the state line when (`on`, `ok`) changed, the first-effect line once. `ok` is `None`
++    /// when nothing was written.
++    fn changes(&mut self, on: bool, carried: bool, ok: Option<bool>) -> (bool, bool) {
++        let state = self.last != Some((on, ok));
++        self.last = Some((on, ok));
++        let first = on && carried && ok == Some(true) && !self.first;
++        self.first |= first;
++        (state, first)
++    }
++
++    /// After a write to the pad through `via` (or none, `ok` `None`): `on`, the trigger effects are forwarded
++    /// to it; `carried`, this write held an effect ([`carries_effect`]); `error`, why a write failed.
++    pub(super) fn note(&mut self, via: &str, on: bool, carried: bool, ok: Option<bool>, error: &str) {
++        let (state, first) = self.changes(on, carried, ok);
++        if state {
++            let sent = if on { "sent" } else { "not sent (ds_triggers off, or no DualSense counted)" };
++            match ok {
++                Some(false) => tracing::warn!(via, error, "DualSense trigger effects: {sent}; the write failed"),
++                Some(true) => tracing::info!(via, "DualSense trigger effects: {sent}; the write went out"),
++                None => tracing::info!(via, "DualSense trigger effects: {sent}; nothing written"),
++            }
++        }
++        if first {
++            tracing::info!(via, "DualSense trigger effects: the first effect reached the pad");
++        }
++    }
++}
++
++
++/// The DualSense effects for `SDL_SendGamepadEffect` (SDL's `DS5EffectsState_t`, the part of the
++/// output report after its id): the trigger effects with their enable bits, nothing else, so
++/// SDL's own rumble and light bar stay as SDL set them.
++pub(super) fn sdl_effect(triggers: Triggers) -> [u8; 32] {
++    let mut e = [0u8; 32];
++    if triggers.right[0] != 0 {
++        e[0] |= 0x04;
++        e[10..21].copy_from_slice(&triggers.right);
++    }
++    if triggers.left[0] != 0 {
++        e[0] |= 0x08;
++        e[21..32].copy_from_slice(&triggers.left);
++    }
++    e
++}
++
++
+ /// The effects to send: the title's own effects (from the hook) when it
+ /// built any this frame, otherwise the trigger levels GameInput's
+ /// `SetRumble` carries, scaled by the active [`selected_strength`].
+ pub(super) fn triggers() -> Triggers {
+-    if RELEASING.load(std::sync::atomic::Ordering::Acquire) || !enabled() {
++    if let_go() || !enabled() {
+         return Triggers::default();
+     }
+     // Debug sanity modes (`LARP_DS_TRIGGERS=2` test, `3` demo) bypass intensity
+@@ -2120,6 +2204,7 @@ mod host {
+         };
+         let mut sent_lightbar: Option<[u8; 3]> = None;
+         let mut write_failed = false;
++        let mut send_log = super::SendLog::default();
+         // Clear any leftover adaptive-trigger resistance from a previous
+         // session before the title sets new effects (#1285).
+         release_adaptive_triggers(handle, wrote, kind, bluetooth, reports.output);
+@@ -2152,7 +2237,17 @@ mod host {
+                     outgoing_triggers,
+                     lightbar,
+                 );
+-                if !write(handle, wrote, &report) && !write_failed && !RELEASING.load(Ordering::Acquire)
++                let ok = write(handle, wrote, &report);
++                if kind == Sony::DualSense {
++                    send_log.note(
++                        if bluetooth { "HID (Bluetooth)" } else { "HID (USB)" },
++                        super::enabled(),
++                        super::carries_effect(outgoing_triggers),
++                        Some(ok),
++                        "",
++                    );
++                }
++                if !ok && kind != Sony::DualSense && !write_failed && !RELEASING.load(Ordering::Acquire)
+                 {
+                     write_failed = true;
+                     tracing::info!(
+@@ -2862,6 +2957,40 @@ mod tests {
+         assert!(r[2..].iter().all(|&b| b == 0));
+     }
+ 
++    #[test]
++    fn the_send_log_speaks_once_and_on_change() {
++        let mut log = super::SendLog::default();
++        assert_eq!(log.changes(false, false, None), (true, false));
++        assert_eq!(log.changes(false, false, None), (false, false));
++        // A DualSense came: a release first, then an effect that went out.
++        assert_eq!(log.changes(true, false, Some(true)), (true, false));
++        assert_eq!(log.changes(true, true, Some(true)), (false, true));
++        assert_eq!(log.changes(true, true, Some(true)), (false, false));
++        // A write failed, then worked again.
++        assert_eq!(log.changes(true, true, Some(false)), (true, false));
++        assert_eq!(log.changes(true, true, Some(true)), (true, false));
++    }
++
++    #[test]
++    fn a_release_is_not_an_effect() {
++        let release = Triggers { left: effect_off(), right: [0; 11] };
++        assert!(!super::carries_effect(release));
++        assert!(!super::carries_effect(Triggers::default()));
++        assert!(super::carries_effect(Triggers { left: effect_off(), right: super::zone_effect(0x21, 3, 0) }));
++    }
++
++    #[test]
++    fn sdl_effects_carry_only_the_triggers() {
++        let weapon = [0x25, 0x44, 0, 7, 0, 0, 0, 0, 0, 0, 0];
++        let e = super::sdl_effect(Triggers { left: effect_off(), right: weapon });
++        assert_eq!(e[0], 0x04 | 0x08);
++        assert_eq!(&e[10..21], &weapon);
++        assert_eq!(&e[21..32], &effect_off());
++        // No rumble, light bar or other enable bit: SDL's own stay.
++        assert!(e[1..10].iter().all(|&b| b == 0));
++        assert_eq!(super::sdl_effect(Triggers::default()), [0; 32]);
++    }
++
+     #[test]
+     fn trigger_levels_use_the_vibration_form_and_release_cleanly() {
+         let eff = vibration(1.0);
+diff --git a/crates/larp-hle/src/modules/gameinput/sdl.rs b/crates/larp-hle/src/modules/gameinput/sdl.rs
+index af12dca8661f6419729fa32a1f8397b1c5a0ffc9..775bc332dee744f45ccf5209a79e452713b4df77 100644
+--- a/crates/larp-hle/src/modules/gameinput/sdl.rs
++++ b/crates/larp-hle/src/modules/gameinput/sdl.rs
+@@ -26,7 +26,7 @@ use std::ffi::{CStr, c_char, c_int, c_void};
+ use std::os::windows::ffi::OsStrExt;
+ use std::path::PathBuf;
+ use std::sync::mpsc::{RecvTimeoutError, SyncSender};
+-use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+ use std::sync::{Arc, Mutex};
+ use std::time::{Duration, Instant};
+ 
+@@ -56,6 +56,30 @@ const RUMBLE_RESEND: Duration = Duration::from_secs(1);
+ /// lines: half way, as XInput's 128 of 255.
+ const TRIGGER_DOWN: i16 = 16384;
+ 
++/// The title's trigger levels (`set_rumble`), as two u16 in one word, for the trigger motors.
++static TRIGGER_LEVELS: [AtomicU32; PADS] = [const { AtomicU32::new(0) }; PADS];
++/// The SDL thread runs, and it has let go of every pad since [`release`] asked.
++static RUNNING: AtomicBool = AtomicBool::new(false);
++static RELEASED: AtomicBool = AtomicBool::new(false);
++
++/// The title's trigger levels, 0 to 1, for an Xbox One or Series pad's trigger motors.
++pub(super) fn trigger_levels(slot: usize, left: f32, right: f32) {
++    let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u32;
++    TRIGGER_LEVELS[slot].store(speed(left) << 16 | speed(right), Ordering::Relaxed);
++}
++
++/// Waits (up to 150 ms) for the SDL thread to release every pad's triggers and stop its motors,
++/// once `super::playstation::stop_rumble` has asked for it; at once without SDL.
++pub(super) fn release() {
++    let end = Instant::now() + Duration::from_millis(150);
++    while RUNNING.load(Ordering::Acquire)
++        && !RELEASED.load(Ordering::Acquire)
++        && Instant::now() < end
++    {
++        std::thread::sleep(Duration::from_millis(2));
++    }
++}
++
+ const SDL_INIT_GAMEPAD: u32 = 0x2000;
+ /// `SDL_GamepadType`s with a word for the log and `larp pads` (the launcher reads these words).
+ const TYPES: [(c_int, &str); 8] = [
+@@ -69,6 +93,7 @@ const TYPES: [(c_int, &str); 8] = [
+     (7, "switch"),
+ ];
+ 
++const TYPE_XBOXONE: c_int = 3;
+ const TYPE_PS4: c_int = 5;
+ const TYPE_PS5: c_int = 6;
+ 
+@@ -164,6 +189,9 @@ api! {
+     get_gamepad_button: c"SDL_GetGamepadButton" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
+     get_gamepad_axis: c"SDL_GetGamepadAxis" => unsafe extern "C" fn(Gamepad, c_int) -> i16,
+     rumble_gamepad: c"SDL_RumbleGamepad" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
++    rumble_gamepad_triggers: c"SDL_RumbleGamepadTriggers" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
++    send_gamepad_effect: c"SDL_SendGamepadEffect" => unsafe extern "C" fn(Gamepad, *const c_void, c_int) -> bool,
++    set_gamepad_led: c"SDL_SetGamepadLED" => unsafe extern "C" fn(Gamepad, u8, u8, u8) -> bool,
+ }
+ 
+ impl Api {
+@@ -425,10 +453,18 @@ struct Pad {
+     id: u32,
+     gamepad: Gamepad,
+     name: String,
++    kind: c_int,
+     input: LastInput,
+     raw: Raw,
+     /// The speeds being held, and when they were last sent.
+     rumble: Option<((u16, u16), Instant)>,
++    /// A DualSense's trigger effects and light bar as last sent.
++    triggers: super::playstation::Triggers,
++    lightbar: Option<[u8; 3]>,
++    /// The trigger effects' sends in the log (#239).
++    send_log: super::playstation::SendLog,
++    /// The trigger motors' speeds as last sent, and when.
++    trigger_rumble: Option<((u16, u16), Instant)>,
+ }
+ 
+ /// A pad's state as SDL gives it: our button bits, the axes.
+@@ -521,6 +557,7 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
+         refused: Vec::new(),
+         rumble_refused: false,
+     };
++    RUNNING.store(true, Ordering::Release);
+     // The first poll sees the pads there are.
+     thread.tick();
+     if ready.send(Ok(what)).is_err() {
+@@ -539,8 +576,104 @@ impl Thread<'_> {
+         // SAFETY: SDL's call, on its thread.
+         unsafe { (self.api.update_gamepads)() };
+         self.plug();
++        super::playstation::sdl_connected(
++            self.pads.iter().flatten().any(|pad| matches!(pad.kind, TYPE_PS4 | TYPE_PS5)),
++        );
+         self.read();
+-        self.rumble();
++        let releasing = super::playstation::releasing();
++        if !releasing {
++            self.rumble();
++        } else if !RELEASED.load(Ordering::Acquire) {
++            for pad in self.pads.iter_mut().flatten() {
++                // SAFETY: an open gamepad.
++                unsafe { (self.api.rumble_gamepad)(pad.gamepad, 0, 0, 0) };
++                pad.rumble = None;
++            }
++        }
++        self.effects();
++        if releasing {
++            RELEASED.store(true, Ordering::Release);
++        }
++    }
++
++    /// A DualSense's trigger effects and light bar, an Xbox One pad's trigger
++    /// motors: sent when they change (the trigger motors held as the motors
++    /// are, [`RUMBLE_RESEND`]); while the game is not in front or ends, let go.
++    fn effects(&mut self) {
++        if self.pads.iter().all(Option::is_none) {
++            return;
++        }
++        let let_go = super::playstation::let_go();
++        for (slot, pad) in self.pads.iter_mut().enumerate() {
++            let Some(pad) = pad else { continue };
++            // A DualShock 4 gets the light bar; a DualSense also the trigger effects.
++            if pad.kind == TYPE_PS4 || pad.kind == TYPE_PS5 {
++                let lightbar = super::playstation::lightbar();
++                if lightbar != pad.lightbar
++                    && let Some([r, g, b]) = lightbar
++                {
++                    // SAFETY: an open gamepad.
++                    unsafe { (self.api.set_gamepad_led)(pad.gamepad, r, g, b) };
++                    pad.lightbar = lightbar;
++                }
++            }
++            if pad.kind == TYPE_PS5 && !super::playstation::enabled() {
++                pad.send_log.note("SDL_SendGamepadEffect", false, false, None, "");
++            }
++            if pad.kind == TYPE_PS5 {
++                let wanted = super::playstation::triggers();
++                if wanted != pad.triggers {
++                    let out = super::playstation::resolve_trigger_transition(pad.triggers, wanted);
++                    let effect = super::playstation::sdl_effect(out);
++                    let ok = effect[0] == 0
++                        // SAFETY: an open gamepad; SDL copies the bytes.
++                        || unsafe {
++                            (self.api.send_gamepad_effect)(
++                                pad.gamepad,
++                                effect.as_ptr().cast(),
++                                effect.len() as c_int,
++                            )
++                        };
++                    if effect[0] != 0 {
++                        let error = if ok { String::new() } else { self.api.error() };
++                        pad.send_log.note(
++                            "SDL_SendGamepadEffect",
++                            true,
++                            super::playstation::carries_effect(out),
++                            Some(ok),
++                            &error,
++                        );
++                    }
++                    if ok {
++                        pad.triggers = wanted;
++                    }
++                }
++            }
++            if pad.kind == TYPE_XBOXONE {
++                let levels = if let_go || !super::rumble_on() {
++                    0
++                } else {
++                    TRIGGER_LEVELS[slot].load(Ordering::Relaxed)
++                };
++                let speeds = ((levels >> 16) as u16, levels as u16);
++                let held = pad.trigger_rumble.is_some_and(|(sent, at)| {
++                    sent == speeds && (speeds == (0, 0) || at.elapsed() < RUMBLE_RESEND)
++                });
++                if !held && (speeds != (0, 0) || pad.trigger_rumble.is_some()) {
++                    let stop = speeds == (0, 0);
++                    // SAFETY: an open gamepad; a pad without trigger motors just refuses.
++                    unsafe {
++                        (self.api.rumble_gamepad_triggers)(
++                            pad.gamepad,
++                            speeds.0,
++                            speeds.1,
++                            if stop { 0 } else { RUMBLE_HOLD_MS },
++                        )
++                    };
++                    pad.trigger_rumble = (!stop).then(|| (speeds, Instant::now()));
++                }
++            }
++        }
+     }
+ 
+     /// Closes the pads that went, opens those that came.
+@@ -560,6 +693,7 @@ impl Thread<'_> {
+             // SAFETY: an open gamepad, closed once.
+             unsafe { (self.api.close_gamepad)(pad.gamepad) };
+             self.pads[slot] = None;
++            trigger_levels(slot, 0.0, 0.0);
+             lock(&self.shared.pads)[slot] = None;
+         }
+         self.refused.retain(|id| listed.contains(id));
+@@ -608,9 +742,14 @@ impl Thread<'_> {
+                 id,
+                 gamepad,
+                 name,
++                kind: gamepad_type,
+                 input,
+                 raw,
+                 rumble: None,
++                triggers: Default::default(),
++                lightbar: None,
++                send_log: Default::default(),
++                trigger_rumble: None,
+             });
+             self.changes[slot] = self.changes[slot].wrapping_add(1);
+             lock(&self.shared.pads)[slot] = Some(Snapshot {
+@@ -663,10 +802,13 @@ impl Thread<'_> {
+                 .rumble
+                 .filter(|(_, sent)| sent.elapsed() >= RUMBLE_RESEND)
+                 .map(|(speeds, _)| speeds);
+-            let Some(speeds @ (low, high)) = asked[slot].or(held) else {
++            let Some(speeds) = asked[slot].or(held) else {
+                 continue;
+             };
+             let stop = speeds == (0, 0);
++            // A PlayStation pad: the DualSense page's motor share and quiet menus.
++            let (low, high) =
++                if pad.kind == TYPE_PS5 || pad.kind == TYPE_PS4 { super::playstation::motors(speeds) } else { speeds };
+             // SAFETY: an open gamepad.
+             let sent = unsafe {
+                 (self.api.rumble_gamepad)(
+@@ -690,6 +832,8 @@ impl Thread<'_> {
+ 
+     /// Closes the pads and stops SDL.
+     fn stop(&mut self) {
++        super::playstation::sdl_connected(false);
++        RUNNING.store(false, Ordering::Release);
+         for pad in self.pads.iter_mut().filter_map(Option::take) {
+             // SAFETY: an open gamepad, closed once.
+             unsafe { (self.api.close_gamepad)(pad.gamepad) };
+@@ -809,6 +953,8 @@ mod tests {
+             if axis == 0 { LEFT_X.get() } else { 0 }
+         }
+         unsafe extern "C" fn rumble(_: Gamepad, _: u16, _: u16, _: u32) -> bool { true }
++        unsafe extern "C" fn led(_: Gamepad, _: u8, _: u8, _: u8) -> bool { true }
++        unsafe extern "C" fn effect(_: Gamepad, _: *const c_void, _: c_int) -> bool { true }
+         unsafe extern "C" fn name_for_id(_: u32) -> *const c_char { std::ptr::null() }
+         unsafe extern "C" fn type_for_id(_: u32) -> c_int { 0 }
+         let api = Api {
+@@ -820,6 +966,7 @@ mod tests {
+             get_gamepad_name_for_id: name_for_id, get_gamepad_type_for_id: type_for_id,
+             get_gamepad_type: gamepad_type, get_gamepad_button: button,
+             get_gamepad_axis: axis, rumble_gamepad: rumble,
++            rumble_gamepad_triggers: rumble, set_gamepad_led: led, send_gamepad_effect: effect,
+         };
+         let shared = Shared { pads: Mutex::new([None; PADS]), rumble: Mutex::new([None; PADS]) };
+         let mut thread = Thread {

@@ -1,0 +1,157 @@
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 19a11b13093fefba0757791eb346520050009314..cb91512914f6c139adfc26e3b376b266d7a860ac 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -1283,7 +1283,7 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
+             }
+             runs.last_mut().unwrap().push(i);
+         }
+-        if run_map.capacity().saturating_mul(std::mem::size_of::<(usize, GenSpans)>()) > KEEP_BYTES {
++        if run_map.capacity().saturating_mul(std::mem::size_of::<(usize, GenSpans)>()) > keep_bytes() {
+             run_map.clear();
+             run_map.shrink_to_fit();
+         }
+@@ -7259,7 +7259,34 @@ impl Deferred {
+ /// through `crate::list`'s idle ones; rtoff1 had 887 alive), and bounds
+ /// what clearing a map costs (it walks the map's whole capacity). Not
+ /// measured: how large lists' containers grow.
+-pub(crate) const KEEP_BYTES: usize = 256 << 10;
++///
++/// Some 50 containers a list and about 1,000 host lists alive put the bound
++/// at gigabytes, reached as more lists record more (N12-memfix-long: the
++/// process heaps 1.7 -> 6.0 GB over 40 minutes, the growth faster from the
++/// evening on, every other kind of memory flat). So the bound is
++/// `LARP_LIST_KEEP_KB` KiB ([`KEEP_KB`] by default; 256 as before).
++pub(crate) fn keep_bytes() -> usize {
++    static KEEP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
++    match KEEP.load(Ordering::Relaxed) {
++        usize::MAX => {
++            let kb = std::env::var("LARP_LIST_KEEP_KB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(KEEP_KB);
++            let bytes = kb_to_bytes(kb);
++            KEEP.store(bytes, Ordering::Relaxed);
++            bytes
++        }
++        bytes => bytes,
++    }
++}
++
++/// The default of [`keep_bytes`], KiB.
++const KEEP_KB: usize = 64;
++
++fn kb_to_bytes(kb: usize) -> usize {
++    kb.saturating_mul(1 << 10).min(usize::MAX - 1)
++}
++
++#[cfg(test)]
++mod keep_tests;
+ 
+ /// The per-list maps' and sets' hasher: their keys are pointers,
+ /// addresses and small numbers the layer makes, each mixed once
+@@ -7268,7 +7295,7 @@ pub(crate) type FastHash = std::hash::BuildHasherDefault<crate::descriptor::stag
+ pub(crate) type FastMap<K, V> = std::collections::HashMap<K, V, FastHash>;
+ pub(crate) type FastSet<K> = std::collections::HashSet<K, FastHash>;
+ 
+-/// Emptied for the next use, with its capacity kept up to [`KEEP_BYTES`].
++/// Emptied for the next use, with its capacity kept up to [`keep_bytes`].
+ /// The elements are dropped in the same order either way.
+ pub(crate) trait Reuse {
+     fn reuse(&mut self);
+@@ -7276,7 +7303,7 @@ pub(crate) trait Reuse {
+ 
+ impl<T> Reuse for Vec<T> {
+     fn reuse(&mut self) {
+-        if self.capacity().saturating_mul(std::mem::size_of::<T>()) > KEEP_BYTES {
++        if self.capacity().saturating_mul(std::mem::size_of::<T>()) > keep_bytes() {
+             *self = Vec::new();
+         } else {
+             self.clear();
+@@ -7286,7 +7313,7 @@ impl<T> Reuse for Vec<T> {
+ 
+ impl<K, V, S: Default> Reuse for std::collections::HashMap<K, V, S> {
+     fn reuse(&mut self) {
+-        if self.capacity().saturating_mul(std::mem::size_of::<(K, V)>()) > KEEP_BYTES {
++        if self.capacity().saturating_mul(std::mem::size_of::<(K, V)>()) > keep_bytes() {
+             *self = Self::default();
+         } else {
+             self.clear();
+@@ -7296,7 +7323,7 @@ impl<K, V, S: Default> Reuse for std::collections::HashMap<K, V, S> {
+ 
+ impl<K, S: Default> Reuse for std::collections::HashSet<K, S> {
+     fn reuse(&mut self) {
+-        if self.capacity().saturating_mul(std::mem::size_of::<K>()) > KEEP_BYTES {
++        if self.capacity().saturating_mul(std::mem::size_of::<K>()) > keep_bytes() {
+             *self = Self::default();
+         } else {
+             self.clear();
+@@ -25153,6 +25180,17 @@ pub(crate) mod pix_test_support {
+ 
+     #[test]
+     fn sent_objects_dedupes_reuses_handles_reentrancy_panic_and_reuse_bound() {
++        // An inherited zero or huge limit would invalidate the reuse test or
++        // make it request a correspondingly huge allocation.
++        super::alone_in_process::alone(
++            module_path!(),
++            "sent_objects_dedupes_reuses_handles_reentrancy_panic_and_reuse_bound",
++            &[("LARP_LIST_KEEP_KB", "64")],
++            sent_objects_body,
++        );
++    }
++
++    fn sent_objects_body() {
+         // Unused guard never allocates or borrows TLS.
+         {
+             let _empty = super::SentObjects::new();
+@@ -25203,16 +25241,16 @@ pub(crate) mod pix_test_support {
+             assert!(sent.insert(0xDEAD));
+         }
+ 
+-        // Oversized capacity above KEEP_BYTES is dropped by `Reuse::reuse()`.
+-        let over_limit = (super::KEEP_BYTES / std::mem::size_of::<usize>()) + 1024;
++        // Oversized capacity above the configured bound is dropped by `Reuse::reuse()`.
++        let over_limit = (super::keep_bytes() / std::mem::size_of::<usize>()) + 1024;
+         {
+             let mut sent = super::SentObjects::new();
+             assert!(sent.insert(0x1));
+             sent.0.as_mut().unwrap().reserve(over_limit);
+-            assert!(sent.0.as_ref().unwrap().capacity() * std::mem::size_of::<usize>() > super::KEEP_BYTES);
++            assert!(sent.0.as_ref().unwrap().capacity() * std::mem::size_of::<usize>() > super::keep_bytes());
+         }
+         let trimmed_cap = super::SENT_OBJECTS.with(|c| c.borrow().capacity());
+-        assert_eq!(trimmed_cap, 0, "expected Reuse::reuse() to drop allocation > KEEP_BYTES");
++        assert_eq!(trimmed_cap, 0, "expected Reuse::reuse() to drop allocation over the bound");
+     }
+ }
+ 
+diff --git a/crates/larp-gpu/src/host/keep_tests.rs b/crates/larp-gpu/src/host/keep_tests.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..b361e1ac2db705176ee55bbdc106271f894db9b8
+--- /dev/null
++++ b/crates/larp-gpu/src/host/keep_tests.rs
+@@ -0,0 +1,27 @@
++use super::{Reuse, keep_bytes, kb_to_bytes};
++
++#[test]
++fn a_container_past_the_bound_starts_empty_one_under_keeps_its_room() {
++    super::alone_in_process::alone(
++        module_path!(),
++        "a_container_past_the_bound_starts_empty_one_under_keeps_its_room",
++        &[("LARP_LIST_KEEP_KB", " 64 ")],
++        check_bound,
++    );
++}
++
++fn check_bound() {
++    assert_eq!(kb_to_bytes(usize::MAX), usize::MAX - 1);
++    assert_eq!(kb_to_bytes(0), 0);
++    assert_eq!(keep_bytes(), 64 << 10);
++    assert_eq!(kb_to_bytes(64), 64 << 10);
++    let bound = keep_bytes();
++    let mut small: Vec<u8> = Vec::with_capacity(bound / 2);
++    small.push(1);
++    small.reuse();
++    assert!(small.is_empty() && small.capacity() >= bound / 2);
++    let mut large: Vec<u8> = Vec::with_capacity(bound + 1);
++    large.push(1);
++    large.reuse();
++    assert_eq!(large.capacity(), 0);
++}

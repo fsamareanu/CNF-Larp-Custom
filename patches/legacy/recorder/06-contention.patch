@@ -1,0 +1,183 @@
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index a20c4518b4dcdb08796648df6668aec712813121..e99a98181bceb19b89a8b2395ef1daafbd007b36 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -1741,6 +1741,9 @@ struct Picked {
+ 
+ mod watches;
+ 
++#[cfg(test)]
++mod contention;
++
+ /// The pass's slots of one host heap, with what names the ones to look at
+ /// again: a release by the entry of the view it ends, a change of host
+ /// copies by the memory it is told for.
+diff --git a/crates/larp-gpu/src/draw/contention.rs b/crates/larp-gpu/src/draw/contention.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..a9ddfb59f0131e7da035fa6fc904824a6804881a
+--- /dev/null
++++ b/crates/larp-gpu/src/draw/contention.rs
+@@ -0,0 +1,147 @@
++//! CPU-only pressure on the actual picks lock and submit worker. Synthetic
++//! placed views have no host copies. Never dereference their address fields.
++//! This isolates index maintenance from D3D12 mirroring and GPU waits.
++use super::{HEAP_PICKS, Picked, Picks, forget_heap_at, joined};
++use crate::descriptor::{View, host::buffer_range};
++use crate::submitahead::{Drain, drain, on, push_call};
++use std::sync::mpsc;
++use std::time::{Duration, Instant};
++
++const KEY: usize = usize::MAX - 8;
++const LIVE: u32 = 80_000;
++const CHANGED: u32 = 2_492;
++const BATCHES: [usize; 7] = [32, 33, 32, 33, 33, 37, 6];
++
++fn pick(i: u32) -> Picked {
++    let mut resource = [0; 14];
++    resource[0] = 1;
++    resource[4] = 16_384;
++    let mut desc = [0; 16];
++    desc[1] = 1;
++    desc[6] = 4096;
++    desc[7] = 4;
++    desc[10] = i * 32768;
++    desc[11] = 1;
++    let (base, size) = buffer_range(&View::Placed(false, resource, desc)).unwrap();
++    Picked {
++        copy: None,
++        watch: (base, base + size),
++        entry: Some(i),
++    }
++}
++
++fn rebuild(picks: &mut Picks, slots: &[u32], same: bool) {
++    for &slot in slots {
++        let now = pick(slot);
++        if same && picks.slots.get(&slot).is_some_and(|old| old.same(&now)) {
++            continue;
++        }
++        drop(picks.take(slot));
++        picks.put(slot, now);
++    }
++}
++
++#[test]
++#[ignore = "CPU timing, run alone in release with --nocapture"]
++fn descriptor_contention() {
++    assert!(on());
++    let caller = std::thread::current().id();
++    let (probe, worker) = mpsc::channel();
++    push_call(move || probe.send(std::thread::current().id()).unwrap());
++    assert_ne!(worker.recv_timeout(Duration::from_secs(5)).unwrap(), caller);
++    drain(Drain::Present);
++    for (indexed, same) in [(false, false), (true, false), (false, true), (true, true)] {
++        run_case(indexed, same);
++    }
++}
++
++fn run_case(indexed: bool, same: bool) {
++    let all: Vec<_> = (0..LIVE).collect();
++    let changed: Vec<_> = (0..CHANGED).map(|i| i * 31).collect();
++    let changes = joined((0..20).map(|i| pick(i * 4000).watch).collect());
++    let mut picks = Picks {
++        by_watch: super::watches::Watches::for_benchmark(indexed),
++        ..Default::default()
++    };
++    rebuild(&mut picks, &all, false);
++    assert_eq!(pick(1).watch.1 - pick(1).watch.0, 16_384);
++    assert!(
++        HEAP_PICKS
++            .lock()
++            .unwrap()
++            .get_or_insert_with(Default::default)
++            .insert(KEY, picks)
++            .is_none()
++    );
++
++    // Vary the unknown amount of preceding work. The full sweep is a
++    // stress bound, not evidence a full sweep happened during gameplay.
++    for previous in [&all[..0], &changed[..], &all[..]] {
++        let mut measurements = Vec::new();
++        for round in 0..23 {
++            let (entered, started) = mpsc::channel();
++            let (done, result) = mpsc::channel();
++            let mut guard = HEAP_PICKS.lock().unwrap();
++            let heap = guard.as_mut().unwrap().get_mut(&KEY).unwrap();
++            let dirty = changed.clone();
++            push_call(move || {
++                let start = Instant::now();
++                entered.send(()).unwrap();
++                let mut guard = HEAP_PICKS.lock().unwrap();
++                let lock = start.elapsed().as_micros();
++                let heap = guard.as_mut().unwrap().get_mut(&KEY).unwrap();
++                // Catch-up always takes and replaces slots, even with PICKS_SAME.
++                rebuild(heap, &dirty, false);
++                drop(guard);
++                done.send((lock, start.elapsed().as_micros() - lock))
++                    .unwrap();
++            });
++            // Only the first batch runs catch-up. Other calls model FIFO
++            // positions, not graphics work. Do not wait for them under the lock.
++            started.recv_timeout(Duration::from_secs(5)).unwrap();
++            let start = Instant::now();
++            let mut slots = previous.to_vec();
++            if previous.len() != all.len() {
++                heap.by_watch.meeting(&changes, &mut slots);
++            }
++            slots.sort_unstable();
++            slots.dedup();
++            let scan = start.elapsed().as_micros();
++            rebuild(heap, &slots, same);
++            let pass = start.elapsed().as_micros();
++            drop(guard);
++            for _ in 1..BATCHES.len() * 2 {
++                push_call(|| {});
++            }
++            drain(Drain::Present);
++            let (lock, update) = result.recv_timeout(Duration::from_secs(5)).unwrap();
++            if round >= 3 {
++                measurements.push([scan, pass, lock, update]);
++            }
++        }
++        let guard = HEAP_PICKS.lock().unwrap();
++        let heap = &guard.as_ref().unwrap()[&KEY];
++        assert_eq!(heap.by_entry.len(), LIVE as usize);
++        assert_eq!(heap.slots.len(), LIVE as usize);
++        assert!(all.iter().all(|&slot| heap.slots[&slot].same(&pick(slot))));
++        let mut hits = Vec::new();
++        heap.by_watch.meeting(&changes, &mut hits);
++        hits.sort_unstable();
++        assert_eq!(hits, (0..20).map(|i| i * 4000).collect::<Vec<_>>());
++        drop(guard);
++        let mut us = [[0; 3]; 4];
++        for i in 0..4 {
++            measurements.sort_unstable_by_key(|row| row[i]);
++            us[i] = [measurements[9][i], measurements[18][i], measurements[19][i]];
++        }
++        println!(
++            "index={indexed} same={same} prior={} n=20 us [median,p95,max] scan={:?} pass={:?} lock={:?} update={:?}",
++            previous.len(),
++            us[0],
++            us[1],
++            us[2],
++            us[3]
++        );
++    }
++    forget_heap_at(KEY);
++}
+diff --git a/crates/larp-gpu/src/draw/watches.rs b/crates/larp-gpu/src/draw/watches.rs
+index ade1c4ba99986da0cfb38d5a76ebb0ae88c38ba5..aea4ba7409880c40c9e6b13758ff274ddecf43ef 100644
+--- a/crates/larp-gpu/src/draw/watches.rs
++++ b/crates/larp-gpu/src/draw/watches.rs
+@@ -36,6 +36,11 @@ impl Watches {
+         Self::with_index(crate::perf_flags::watch_index())
+     }
+ 
++    #[cfg(test)]
++    pub(super) fn for_benchmark(indexed: bool) -> Self {
++        Self::with_index(indexed)
++    }
++
+     fn with_index(indexed: bool) -> Self {
+         Self { indexed, flat: Default::default(), short: BTreeMap::new(), long: Default::default() }
+     }

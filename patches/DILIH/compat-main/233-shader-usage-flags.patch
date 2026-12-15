@@ -1,0 +1,90 @@
+diff --git a/crates/larp-shader/src/emit/bitcode/opt.rs b/crates/larp-shader/src/emit/bitcode/opt.rs
+index 8d1f7b6132b44b8bf3211674cc62afc5a83dc5aa..457752a58848b1aec31f01c848fefc2690a2f1d8 100644
+--- a/crates/larp-shader/src/emit/bitcode/opt.rs
++++ b/crates/larp-shader/src/emit/bitcode/opt.rs
+@@ -264,6 +264,8 @@ pub(crate) struct Usage {
+     pub heap_samplers: bool,
+     /// A 64-bit atomic.
+     pub atomic64: bool,
++    /// A rasterizer ordered view's handle (its annotation's kind has bit 13).
++    pub rovs: bool,
+ }
+ 
+ const EMPTY_SLOT: u32 = u32::MAX;
+@@ -5839,7 +5841,11 @@ impl Module {
+                             |(kind, components)| kind & 0x1000 != 0 && components >> 8 & 0xff > 1,
+                         );
+                     }
+-                    UsageCall::Other => {}
++                    UsageCall::Other => {
++                        if Some(*f) == annotate_id {
++                            u.rovs |= annotation(V::Inst(i)).is_some_and(|(kind, _)| kind & 0x2000 != 0);
++                        }
++                    }
+                 }
+             }
+         }
+diff --git a/crates/larp-shader/src/emit/shader.rs b/crates/larp-shader/src/emit/shader.rs
+index 7404ab08c8a1c74f89988ae8df17c06b3c9393f8..8dfbb2264abb74f8d2ce39fcd1b97a3c553416ef 100644
+--- a/crates/larp-shader/src/emit/shader.rs
++++ b/crates/larp-shader/src/emit/shader.rs
+@@ -366,6 +366,28 @@ pub(crate) struct Shader {
+     pub entry: usize,
+ }
+ 
++/// `LARP_SHADER_FLAGS_EXACT=1` (off; part of the translation, in
++/// [`crate::SWITCHES`]): after the clean-up, the rasterizer-ordered-views
++/// flag is cleared when no ordered view is left in the code, and the wave
++/// operations flag is set when the code has one, so the flags match what
++/// the code uses (the validator's rule). From LarpCeption (f23fa82, from
++/// NoxVI; GPL-3.0).
++fn flags_exact() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var("LARP_SHADER_FLAGS_EXACT").is_ok_and(|v| v.trim() == "1"))
++}
++
++#[test]
++fn ordered_view_usage_distinguishes_coherence_from_ordering() {
++    for (props, ordered) in [(0x1000, false), (0x3000, true), (0x5000, false), (0x7000, true)] {
++        let mut s = Shader::new(false);
++        let raw = s.m.undef(s.t.handle);
++        s.annotate(s.entry, raw, props, 0);
++        s.m.terminate(s.entry, super::bitcode::Term::Ret);
++        assert_eq!(s.m.usage().rovs, ordered);
++    }
++}
++
+ impl Shader {
+     /// Whether a compute shader's thread group is declared as one row (see
+     /// [`Shader::host_threads`]).
+@@ -1013,6 +1035,18 @@ impl Shader {
+                     self.flags &= !flag;
+                 }
+             }
++            if flags_exact() {
++                if !used.rovs {
++                    self.flags &= !flags::ROVS;
++                }
++                if used.wave_ops {
++                    self.flags |= flags::WAVE_OPS;
++                }
++            }
++            // `SCAN`'s lookup is made of wave operations.
++            if passes & super::bitcode::opt::SCAN != 0 && used.wave_ops {
++                self.flags |= flags::WAVE_OPS;
++            }
+         }
+         #[cfg(test)]
+         LISTING.with(|l| l.replace(self.m.listing()));
+diff --git a/crates/larp-shader/src/lib.rs b/crates/larp-shader/src/lib.rs
+index 7a70e05bf98eb4cd46aac6b250c0187cdb70b82d..0c549fb0b8dd9a9ebf847da36cf1076f59770bd0 100644
+--- a/crates/larp-shader/src/lib.rs
++++ b/crates/larp-shader/src/lib.rs
+@@ -219,6 +219,7 @@ pub const SWITCHES: &[&str] = &[
+     "LARP_RT_TMIN_BIAS",
+     "LARP_RT_TMIN_CLAMP",
+     "LARP_SHADER_D2",
++    "LARP_SHADER_FLAGS_EXACT",
+     "LARP_SHADER_LOOP_LIMIT",
+     "LARP_SHADER_OPT",
+     "LARP_SMEM_VEC",

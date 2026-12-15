@@ -1,0 +1,402 @@
+diff --git a/crates/larp-game/src/settings.rs b/crates/larp-game/src/settings.rs
+index 9d5632188d908773ef9c44d34dd8c6982f388b4b..ff6f429e643e5140ebe377668decfc67909973e1 100644
+--- a/crates/larp-game/src/settings.rs
++++ b/crates/larp-game/src/settings.rs
+@@ -96,6 +96,7 @@ pub enum Target {
+     PadViewHold,
+     /// Optional world controls. Leave the title in control at defaults.
+     World(World),
++    Perf(Perf),
+     /// The title's vignette (`larp_hle::screenfx`): 0 left out, 1 as the
+     /// title draws it.
+     Vignette,
+@@ -231,6 +232,8 @@ impl Target {
+             Target::Vignette | Target::FilmGrain | Target::LensFlares => Some("on"),
+             Target::FirstPersonFov => Some("game"),
+             Target::Fov(_) => Some("the title's own"),
++            Target::Perf(Perf::Theme) => Some("dark"),
++            Target::Perf(Perf::Accent) => Some("orange"),
+             Target::World(World::Weather | World::Season) => Some("the game's"),
+             Target::World(World::WeatherHold) => Some("30 min"),
+             Target::World(World::TimeOfDay) => Some("the game's clock"),
+@@ -275,6 +278,7 @@ impl Target {
+             | Target::WeatherFix
+             | Target::NvapiCvv
+             | Target::FirstPerson
++            | Target::Perf(_)
+             | Target::World(_)
+             | Target::PadViewHold
+             | Target::Vignette
+@@ -374,6 +378,17 @@ const fn c(text: &'static str, value: f64) -> Choice {
+     Choice { text, value }
+ }
+ 
++
++/// A setting of the performance panel.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum Perf {
++    /// The colours of every panel larp draws (the F10 menu, this panel, the shaders' progress;
++    /// `larp_gpu::overlay::theme`): 0 dark, 1 light, 2 high contrast, 3 OLED black.
++    Theme,
++    /// Their accent: 0 orange, 1 blue, 2 green, 3 purple, 4 red, 5 pink.
++    Accent,
++}
++
+ /// An option of the World page (Skodar's creative in-game tools), applied by `apps/larp`
+ /// `weather_pick` (in the title's weather update) and `fov`, and the cursor by `larp_hle`'s
+ /// gameinput. Each default leaves the game's own.
+@@ -1553,6 +1568,28 @@ pub const SETTINGS: &[Setting] = &[
+         when: When::Start("the hook is placed once, before the title starts"),
+         env: Some("LARP_WEATHER_FIX"),
+     },
++    // The launcher's Theme and Accent colour rows write these (1.4); LARP_THEME and LARP_ACCENT give them at
++    // the start (larp_hle settings `THEME_VARIABLES`) without fixing them: these rows still change them.
++    Setting {
++        key: "ui_theme",
++        page: Page::Picture,
++        label: "Menu theme",
++        about: "The colours of larp's in-game panels: this menu, the performance panel and the shaders' progress. Dark (the default), light (a light grey, more opaque over bright scenes), high contrast (black, white and yellow) or OLED black. The launcher's Theme row sets the same. It changes at once.",
++        target: Target::Perf(Perf::Theme),
++        choices: &[c("dark", 0.0), c("light", 1.0), c("contrast", 2.0), c("oled", 3.0)],
++        when: When::Now,
++        env: None,
++    },
++    Setting {
++        key: "ui_accent",
++        page: Page::Picture,
++        label: "Menu accent",
++        about: "The accent colour of larp's in-game panels: the selected row, the arrows, the line on top. Orange is the default. High contrast always uses yellow. The launcher's Accent colour row sets the same. It changes at once.",
++        target: Target::Perf(Perf::Accent),
++        choices: &[c("orange", 0.0), c("blue", 1.0), c("green", 2.0), c("purple", 3.0), c("red", 4.0), c("pink", 5.0)],
++        when: When::Now,
++        env: None,
++    },
+     Setting {
+         key: "scaling_mode",
+         page: Page::Picture,
+diff --git a/crates/larp-gpu/src/overlay.rs b/crates/larp-gpu/src/overlay.rs
+index 95bc81d4c54e104fa3731a55f3728ce2256314a8..e2003197d970c3baf9c917c1dbae2f8fe4343181 100644
+--- a/crates/larp-gpu/src/overlay.rs
++++ b/crates/larp-gpu/src/overlay.rs
+@@ -1042,7 +1042,7 @@ mod copy {
+     /// have retired (`Arc::strong_count == 1`), avoiding per-refresh kernel
+     /// resource creation on the Present thread.
+     struct Drawn {
+-        output: (u32, u32, i32, (u32, u32)),
++        output: (u32, u32, i32, (u32, u32), u32),
+         buffer: Option<(Arc<UploadSlot>, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+         pool: Vec<Arc<UploadSlot>>,
+         number: u64,
+@@ -1189,7 +1189,8 @@ mod copy {
+     ) -> Option<Held> {
+         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
+         let sq = squeeze_of(width, height);
+-        let output = (width, height, format.0, sq);
++        let theme = super::theme::word();
++        let output = (width, height, format.0, sq, theme);
+         if drawn.as_ref().is_some_and(|d| d.output != output) {
+             *drawn = None;
+         }
+@@ -1225,7 +1226,7 @@ mod copy {
+         let threaded = place != Place::Middle && super::thread::on();
+         let paint = move |drawn| picture(place, drawn, (width, height), (fx, fy), !can_blend, draw);
+         let made = if threaded {
+-            super::thread::made(place, d.number, (width, height, sq, u32::from(can_blend)), paint)
++            super::thread::made(place, d.number, (width, height, sq, theme << 1 | u32::from(can_blend)), paint)
+         } else {
+             paint(d.number)
+         };
+diff --git a/crates/larp-hle/src/settings.rs b/crates/larp-hle/src/settings.rs
+index a0a857a37134fa031af4375e4125f0efc444d369..ccd0f20c2cfd23b80137edfaa349b64785cca6e6 100644
+--- a/crates/larp-hle/src/settings.rs
++++ b/crates/larp-hle/src/settings.rs
+@@ -41,7 +41,7 @@ use std::sync::Mutex;
+ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
+ 
+ use larp_game::hooks::SettingsManager;
+-use larp_game::settings::{BLOCK_SIZE, DsKnob, Kind, RtKnob, SETTINGS, Setting, Target, When, World, size, size_of};
++use larp_game::settings::{BLOCK_SIZE, DsKnob, Kind, Perf, RtKnob, SETTINGS, Setting, Target, When, World, size, size_of};
+ 
+ pub use menu::{
+     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP, from_pad,
+@@ -569,6 +569,7 @@ fn env_with(
+             t if t.eq_ignore_ascii_case("auto") => Some(1.0),
+             t => t.parse::<f64>().ok().filter(|v| (30.0..=360.0).contains(v)),
+         },
++        Target::Perf(_) => None,
+         Target::World(World::HideCursor) => switch_value(&text),
+         Target::World(w) => world_value(s, w, &text),
+         Target::FramePacing => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+@@ -727,6 +728,7 @@ fn env_values(s: &Setting) -> String {
+         Target::Sharpening => "off, or a number from 0 to 1".to_owned(),
+         Target::Exposure => "off, or a number from -2 to 2".to_owned(),
+         Target::DualSense(_) => names(),
++        Target::Perf(_) => names(),
+         Target::World(_) => names(),
+         Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Fov(_) | Target::FirstPersonFov | Target::DrawScale => names(),
+         Target::FrameGeneration => format!("{}, or 0 to 4", names()),
+@@ -758,6 +760,54 @@ fn env_values(s: &Setting) -> String {
+     }
+ }
+ 
++/// The variables that give the in-game panels' theme at the start (the launcher's Theme and Accent colour
++/// rows, 1.4), by settings.ini's key. Unlike an option's own variable ([`env`]) they fix nothing: F10's
++/// Menu theme and Menu accent rows still change the theme, and save it to the file.
++const THEME_VARIABLES: [(&str, &str); 2] = [("ui_theme", "LARP_THEME"), ("ui_accent", "LARP_ACCENT")];
++
++/// [`THEME_VARIABLES`] over the file's values: a variable set to one of its option's values (`light`, `blue`)
++/// is where the run starts; any other text is said and left alone.
++fn themes_from_the_environment(opts: &mut [Opt]) {
++    for (key, var) in THEME_VARIABLES {
++        let Ok(text) = std::env::var(var) else { continue };
++        let Some(o) = opts.iter_mut().find(|o| o.def.key == key) else { continue };
++        match theme_pick(o.def, &text) {
++            Some(pick) => o.wanted = pick,
++            None => tracing::warn!("settings: {var}={text:?} is not one of {}, keeping the file value", file::values(o.def)),
++        }
++    }
++}
++
++/// `text` (a variable's) as a pick of `def`: one of its values by name, case and spaces aside, or `default`.
++fn theme_pick(def: &Setting, text: &str) -> Option<Pick> {
++    let t = text.trim();
++    if t.eq_ignore_ascii_case("default") {
++        return Some(None);
++    }
++    def.choices.iter().position(|c| c.text.eq_ignore_ascii_case(t)).map(Some)
++}
++
++#[cfg(test)]
++#[test]
++fn the_theme_variables_name_the_overlays_themes_and_fix_nothing() {
++    use larp_gpu::overlay::theme::{ACCENTS, THEMES};
++    let def = |key: &str| SETTINGS.iter().find(|s| s.key == key).unwrap();
++    let (theme, accent) = (def("ui_theme"), def("ui_accent"));
++    // The same names and order as the overlay's (and the launcher's rows).
++    assert_eq!(theme.choices.iter().map(|c| c.text).collect::<Vec<_>>(), THEMES.map(|t| t.name()));
++    assert_eq!(accent.choices.iter().map(|c| c.text).collect::<Vec<_>>(), ACCENTS.map(|a| a.name()));
++    assert!(theme.choices.iter().enumerate().all(|(i, c)| c.value == i as f64));
++    assert!(accent.choices.iter().enumerate().all(|(i, c)| c.value == i as f64));
++    // No variable of their own: F10 shows the rows and changes them whatever the launcher gave.
++    assert_eq!((theme.env, accent.env, theme.when, accent.when), (None, None, When::Now, When::Now));
++    assert_eq!(theme_pick(theme, " Light "), Some(Some(1)));
++    assert_eq!(theme_pick(theme, "OLED"), Some(Some(3)));
++    assert_eq!(theme_pick(theme, "default"), Some(None));
++    assert_eq!(theme_pick(theme, "sepia"), None);
++    assert_eq!(theme_pick(accent, "pink"), Some(Some(5)));
++    assert_eq!(THEME_VARIABLES.map(|(k, _)| k), ["ui_theme", "ui_accent"]);
++}
++
+ /// The single warning emitted for rejected environment overrides; none if there are no rejections.
+ fn invalid_environment_warning(rejected: &[String]) -> Option<String> {
+     if rejected.is_empty() {
+@@ -828,6 +878,12 @@ fn ours(target: Target, value: Option<f64>) {
+         Target::LensFlares => crate::screenfx::set(crate::screenfx::Effect::LensFlares, value == Some(0.0)),
+         Target::FirstPersonFov => crate::firstperson::zoom::set_fov(value.map(|v| v as f32)),
+         Target::Fov(view) => crate::fov::set(view, value.map(|v| v as f32)),
++        Target::Perf(part) => {
++            match part {
++                Perf::Theme => larp_gpu::overlay::theme::ask_theme(value.unwrap_or(0.0) as u32),
++                Perf::Accent => larp_gpu::overlay::theme::ask_accent(value.unwrap_or(0.0) as u32),
++            }
++        }
+         Target::World(w) => match w {
+             World::Weather => crate::world::ask_weather(value),
+             World::Season => crate::world::ask_season(value),
+@@ -907,6 +963,7 @@ fn ours_status(target: Target) -> String {
+         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
+         Target::VramLimit | Target::KeptTextures | Target::KeptAutoCap => String::new(),
+         Target::NvapiCvv => larp_gpu::nvapi::status(),
++        Target::Perf(_) => String::new(),
+         Target::World(World::HideCursor) => String::new(),
+         Target::World(World::Weather | World::Season | World::WeatherHold) => crate::world::status(crate::world::Line::Weather),
+         Target::World(World::TimeOfDay) => crate::world::status(crate::world::Line::Time),
+@@ -1272,6 +1329,7 @@ pub fn load(path: PathBuf) {
+             ),
+         }
+     }
++    themes_from_the_environment(&mut opts);
+     for o in &mut opts {
+         o.running = o.wanted;
+         if o.def.target == Target::GameLanguage {
+@@ -1653,6 +1711,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
+             | Target::WeatherFix
+             | Target::NvapiCvv
+             | Target::FirstPerson
++            | Target::Perf(_)
+             | Target::World(_)
+             | Target::PadViewHold
+             | Target::Vignette
+@@ -1724,6 +1783,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
+             | Target::WeatherFix
+             | Target::NvapiCvv
+             | Target::FirstPerson
++            | Target::Perf(_)
+             | Target::World(_)
+             | Target::PadViewHold
+             | Target::Vignette
+diff --git a/locales/de.json b/locales/de.json
+index b32457655cffbdfcadff0ecc095e274f706e5869..1a484cc2be4c389ee9cba7f3d3aaf5db7e4fb87f 100644
+--- a/locales/de.json
++++ b/locales/de.json
+@@ -802,6 +802,10 @@
+         "setting.water_tessellation_quality.label": "Wasser-Tessellation",
+         "setting.weapon_texture_limit.about": "Höchste Texturqualität von Waffen.",
+         "setting.weapon_texture_limit.label": "Waffen-Texturen",
++        "setting.ui_accent.about": "Hebt die Auswahl hervor. Bei hohem Kontrast immer gelb.",
++        "setting.ui_accent.label": "Akzentfarbe",
++        "setting.ui_theme.about": "Farben der Anzeigen. Dunkel, hell, hoher Kontrast oder OLED-Schwarz.",
++        "setting.ui_theme.label": "Menüdesign",
+         "setting.weather_fix.about": "Experimentell: behebt das festhängende Wetter des Spiels: abgelaufene Wetter-Haltezeiten, von Skripten zurückgelassene Wettersperren und die Jahreszeit des erreichten Story-Kapitels. Das Wetter wechselt weiterhin langsam, nach dem Zeitplan des Spiels. Nur Spielversion 1.0.2.1.",
+         "setting.weather_fix.label": "Wetter-Korrektur",
+         "setting.world_height_shadow_quality.about": "Qualität der Welt-Höhenkarten-Schatten.",
+diff --git a/locales/en.json b/locales/en.json
+index e40ff5ed7fbe97440d2fc54bddfcf431fcb261a9..b062ef54125fc695f8ddba94986931959746a644 100644
+--- a/locales/en.json
++++ b/locales/en.json
+@@ -799,6 +799,10 @@
+         "setting.water_tessellation_quality.label": "Water tessellation",
+         "setting.weapon_texture_limit.about": "Highest texture quality of weapons.",
+         "setting.weapon_texture_limit.label": "Weapon texture limit",
++        "setting.ui_accent.about": "Highlights the selection. High contrast always uses yellow.",
++        "setting.ui_accent.label": "Menu accent",
++        "setting.ui_theme.about": "Choose dark, light, high contrast or OLED black for the panels.",
++        "setting.ui_theme.label": "Menu theme",
+         "setting.weather_fix.about": "Experimental: puts right the title's stuck weather: expired weather holds, weather locks that scripts leave behind, and the season of the story chapter reached. Weather still changes slowly, by the title's own schedule. Game build 1.0.2.1 only.",
+         "setting.weather_fix.label": "Weather fix",
+         "setting.world_height_shadow_quality.about": "Quality of the world height-map shadows.",
+diff --git a/locales/es.json b/locales/es.json
+index 28749842aafe0fdc8d55e6796f8e2d2dd8d26135..c1f990a005bd1bfa846468b56cd860f29726c95a 100644
+--- a/locales/es.json
++++ b/locales/es.json
+@@ -800,6 +800,10 @@
+         "setting.water_tessellation_quality.label": "Teselado del agua",
+         "setting.weapon_texture_limit.about": "Calidad máxima de textura de las armas.",
+         "setting.weapon_texture_limit.label": "Límite de textura de armas",
++        "setting.ui_accent.about": "Resalta la selección. El alto contraste siempre usa amarillo.",
++        "setting.ui_accent.label": "Color de acento",
++        "setting.ui_theme.about": "Elige oscuro, claro, alto contraste o negro OLED para los paneles.",
++        "setting.ui_theme.label": "Tema del menú",
+         "setting.weather_fix.about": "Experimental: corrige el clima atascado del juego: retenciones de clima caducadas, bloqueos de clima que dejan los scripts y la estación del capítulo de la historia alcanzado. El clima sigue cambiando despacio, según el calendario del propio juego. Solo versión 1.0.2.1 del juego.",
+         "setting.weather_fix.label": "Corrección del clima",
+         "setting.world_height_shadow_quality.about": "Calidad de las sombras del mapa de alturas del mundo.",
+diff --git a/locales/fr.json b/locales/fr.json
+index bf05e5cf7f606f379b5e7629884a25fa412db934..871defe6c2f045089bad779117aa2407845373f8 100644
+--- a/locales/fr.json
++++ b/locales/fr.json
+@@ -802,6 +802,10 @@
+         "setting.water_tessellation_quality.label": "Tessellation de l'eau",
+         "setting.weapon_texture_limit.about": "Qualité maximale des textures des armes.",
+         "setting.weapon_texture_limit.label": "Textures armes",
++        "setting.ui_accent.about": "Met en évidence la sélection. Le contraste élevé utilise toujours le jaune.",
++        "setting.ui_accent.label": "Couleur d’accentuation",
++        "setting.ui_theme.about": "Choisissez le mode sombre, clair, contraste élevé ou noir OLED pour les panneaux.",
++        "setting.ui_theme.label": "Thème du menu",
+         "setting.weather_fix.about": "Expérimental : corrige la météo bloquée du jeu : maintiens de météo expirés, verrous de météo laissés par les scripts et saison du chapitre de l'histoire atteint. La météo change toujours lentement, selon le calendrier du jeu. Version 1.0.2.1 du jeu uniquement.",
+         "setting.weather_fix.label": "Correctif météo",
+         "setting.world_height_shadow_quality.about": "Qualité des ombres de carte de hauteur.",
+diff --git a/locales/it.json b/locales/it.json
+index 232cc43d7c6c4a57c8b2af7245ba87eabb67103e..7bc1b8aae85da21c8e56b8a5aba0bd271781c6d9 100644
+--- a/locales/it.json
++++ b/locales/it.json
+@@ -799,6 +799,10 @@
+         "setting.water_tessellation_quality.label": "Tassellazione acqua",
+         "setting.weapon_texture_limit.about": "Massima qualità delle texture delle armi.",
+         "setting.weapon_texture_limit.label": "Limite texture delle armi",
++        "setting.ui_accent.about": "Evidenzia la selezione. Il contrasto elevato usa sempre il giallo.",
++        "setting.ui_accent.label": "Colore principale",
++        "setting.ui_theme.about": "Scegli scuro, chiaro, contrasto elevato o nero OLED per i pannelli.",
++        "setting.ui_theme.label": "Tema del menu",
+         "setting.weather_fix.about": "Sperimentale: corregge il meteo bloccato del gioco: blocchi temporanei del meteo scaduti, blocchi del meteo lasciati dagli script e la stagione del capitolo della storia raggiunto. Il meteo cambia comunque lentamente, secondo il calendario del gioco. Solo versione 1.0.2.1 del gioco.",
+         "setting.weather_fix.label": "Correzione del meteo",
+         "setting.world_height_shadow_quality.about": "Qualità delle ombre generate dalla mappa altimetrica del mondo.",
+diff --git a/locales/pl.json b/locales/pl.json
+index 689caab59c86b119c90114157879083eb511cf3b..fe40990fb1adbb5ed66d3240632324a71afa1882 100644
+--- a/locales/pl.json
++++ b/locales/pl.json
+@@ -798,6 +798,10 @@
+         "setting.water_tessellation_quality.label": "Teselacja wody",
+         "setting.weapon_texture_limit.about": "Najwyższa jakość tekstur broni.",
+         "setting.weapon_texture_limit.label": "Limit tekstur broni",
++        "setting.ui_accent.about": "Wyróżnia wybór. Przy wysokim kontraście zawsze żółty.",
++        "setting.ui_accent.label": "Kolor akcentu",
++        "setting.ui_theme.about": "Wybierz ciemny, jasny, wysoki kontrast lub czerń OLED dla paneli.",
++        "setting.ui_theme.label": "Motyw menu",
+         "setting.weather_fix.about": "Eksperymentalne: naprawia zablokowaną pogodę w grze: wygasłe wstrzymania pogody, blokady pogody pozostawione przez skrypty oraz porę roku osiągniętego rozdziału fabuły. Pogoda nadal zmienia się powoli, według harmonogramu gry. Tylko wersja gry 1.0.2.1.",
+         "setting.weather_fix.label": "Poprawka pogody",
+         "setting.world_height_shadow_quality.about": "Jakość cieni z mapy wysokości świata.",
+diff --git a/locales/pt-BR.json b/locales/pt-BR.json
+index cbdd5ae3a104fe73f269e417bb148bfbb2325298..e0d9f1ef4b8dadf72a07cc24e0d3bf3851c0b557 100644
+--- a/locales/pt-BR.json
++++ b/locales/pt-BR.json
+@@ -798,6 +798,10 @@
+         "setting.water_tessellation_quality.label": "Tesselação da água",
+         "setting.weapon_texture_limit.about": "Qualidade máxima de textura de armas.",
+         "setting.weapon_texture_limit.label": "Limite de textura de armas",
++        "setting.ui_accent.about": "Destaca a seleção. O alto contraste sempre usa amarelo.",
++        "setting.ui_accent.label": "Cor de destaque",
++        "setting.ui_theme.about": "Escolha escuro, claro, alto contraste ou preto OLED para os painéis.",
++        "setting.ui_theme.label": "Tema do menu",
+         "setting.weather_fix.about": "Experimental: corrige o clima travado do jogo: retenções de clima expiradas, bloqueios de clima deixados por scripts e a estação do capítulo da história alcançado. O clima continua mudando devagar, conforme o cronograma do próprio jogo. Somente versão 1.0.2.1 do jogo.",
+         "setting.weather_fix.label": "Correção do clima",
+         "setting.world_height_shadow_quality.about": "Qualidade das sombras do mapa de altura do mundo.",
+diff --git a/locales/ru.json b/locales/ru.json
+index 75b0221def77a4d5b13810d5aa30077b88bf7d1b..ccc8186c62cc1ff984156982c49651bc10c22539 100644
+--- a/locales/ru.json
++++ b/locales/ru.json
+@@ -796,6 +796,10 @@
+     "setting.water_tessellation_quality.label": "Тесселяция воды",
+     "setting.weapon_texture_limit.about": "Максимальное качество текстур оружия.",
+     "setting.weapon_texture_limit.label": "Текстуры оружия",
++        "setting.ui_accent.about": "Выделяет выбранный пункт. При высокой контрастности всегда жёлтый.",
++        "setting.ui_accent.label": "Цвет выделения",
++        "setting.ui_theme.about": "Выберите для панелей тёмную, светлую, контрастную тему или чёрный OLED.",
++        "setting.ui_theme.label": "Тема меню",
+     "setting.weather_fix.about": "Экспериментально: исправляет застрявшую погоду в игре: истёкшие удержания погоды, блокировки погоды, оставленные скриптами, и время года достигнутой главы сюжета. Погода по-прежнему меняется медленно, по расписанию самой игры. Только версия игры 1.0.2.1.",
+     "setting.weather_fix.label": "Исправление погоды",
+     "setting.world_height_shadow_quality.about": "Качество теней по карте высот мира.",
+diff --git a/locales/tr.json b/locales/tr.json
+index 9498b6008a089e533f2444d267106c9f18dad79a..64a6b133cfe2d6972d457e796fd40982124cead6 100644
+--- a/locales/tr.json
++++ b/locales/tr.json
+@@ -799,6 +799,10 @@
+         "setting.water_tessellation_quality.label": "Su mozaiklemesi",
+         "setting.weapon_texture_limit.about": "Silahların en yüksek doku kalitesi.",
+         "setting.weapon_texture_limit.label": "Silah doku sınırı",
++        "setting.ui_accent.about": "Seçimi vurgular. Yüksek kontrastta her zaman sarıdır.",
++        "setting.ui_accent.label": "Vurgu rengi",
++        "setting.ui_theme.about": "Paneller için koyu, açık, yüksek kontrast veya OLED siyahı seçin.",
++        "setting.ui_theme.label": "Menü teması",
+         "setting.weather_fix.about": "Deneysel: oyunun takılı kalan hava durumunu düzeltir: süresi dolmuş hava beklemeleri, betiklerin geride bıraktığı hava kilitleri ve ulaşılan hikâye bölümünün mevsimi. Hava yine yavaş, oyunun kendi takvimine göre değişir. Yalnızca oyun sürümü 1.0.2.1.",
+         "setting.weather_fix.label": "Hava durumu düzeltmesi",
+         "setting.world_height_shadow_quality.about": "Dünya yükseklik haritası gölge kalitesi.",
+diff --git a/locales/zh-CN.json b/locales/zh-CN.json
+index 100e1dead33e831ee8d94674197f96187d62f331..43a756986d164967982da7ea75a87381f50e88b7 100644
+--- a/locales/zh-CN.json
++++ b/locales/zh-CN.json
+@@ -802,6 +802,10 @@
+         "setting.water_tessellation_quality.label": "水面曲面细分",
+         "setting.weapon_texture_limit.about": "武器最高纹理品质。",
+         "setting.weapon_texture_limit.label": "武器纹理上限",
++        "setting.ui_accent.about": "突出显示选中项。高对比度模式始终使用黄色。",
++        "setting.ui_accent.label": "强调色",
++        "setting.ui_theme.about": "面板可选深色、浅色、高对比度或 OLED 纯黑。",
++        "setting.ui_theme.label": "菜单主题",
+         "setting.weather_fix.about": "实验性：修复游戏中卡住的天气：已过期的天气保持、脚本遗留的天气锁定，以及已到达剧情章节对应的季节。天气仍会按游戏自身的日程缓慢变化。仅限游戏版本 1.0.2.1。",
+         "setting.weather_fix.label": "天气修复",
+         "setting.world_height_shadow_quality.about": "世界高度图阴影品质。",
+diff --git a/locales/zh-TW.json b/locales/zh-TW.json
+index 5801b680f702429124e9db8fe6c05ed4f768ebc1..46c8247e76a3a6fdb8133636f4e4cffc906d5612 100644
+--- a/locales/zh-TW.json
++++ b/locales/zh-TW.json
+@@ -801,6 +801,10 @@
+         "setting.water_tessellation_quality.label": "水面曲面細分",
+         "setting.weapon_texture_limit.about": "武器最高紋理品質。",
+         "setting.weapon_texture_limit.label": "武器紋理上限",
++        "setting.ui_accent.about": "標示選取的項目。高對比模式一律使用黃色。",
++        "setting.ui_accent.label": "強調色",
++        "setting.ui_theme.about": "面板可選深色、淺色、高對比或 OLED 純黑。",
++        "setting.ui_theme.label": "選單主題",
+         "setting.weather_fix.about": "實驗性：修正遊戲中卡住的天氣：已過期的天氣保持、腳本遺留的天氣鎖定，以及已到達劇情章節對應的季節。天氣仍會依遊戲本身的排程緩慢變化。僅限遊戲版本 1.0.2.1。",
+         "setting.weather_fix.label": "天氣修正",
+         "setting.world_height_shadow_quality.about": "世界高度圖陰影品質。",

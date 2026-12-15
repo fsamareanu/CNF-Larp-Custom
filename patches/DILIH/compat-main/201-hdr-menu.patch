@@ -1,0 +1,806 @@
+diff --git a/apps/larp/src/precompile.rs b/apps/larp/src/precompile.rs
+index 2210e3a833a312c3ab2a7005e4559d4db660f9fc..e52640c071d490c1792147e0255ea9467dcd7392 100644
+--- a/apps/larp/src/precompile.rs
++++ b/apps/larp/src/precompile.rs
+@@ -31,6 +31,7 @@ pub fn run(paths: Vec<PathBuf>, used_only: bool, if_needed: bool, jobs: Option<u
+     let title = larp_hle::runtime::Title::from_manifest(manifest.as_deref().unwrap_or_default());
+     let settings = cfg.data_dir.join(format!("{:08X}", title.id)).join("settings.ini");
+     larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?, crate::run::pipelines_dir(&cfg, &settings)?);
++    larp_hle::settings::early_hdr(&settings);
+     crate::open_shader_replacements()?;
+     let jobs = precompile::jobs(jobs);
+     let done = precompile::pipelines(used_only, if_needed, jobs, &files_stamp(&paths)?, || {
+diff --git a/apps/larp/src/run.rs b/apps/larp/src/run.rs
+index 0ebb600a506c61b9887de3b133ce386d41f50a9b..cdf40e4a2f4a062f82ab4fbcef348118c65eef61 100644
+--- a/apps/larp/src/run.rs
++++ b/apps/larp/src/run.rs
+@@ -52,6 +52,7 @@ pub fn run(
+     larp_hle::audio_watch::start();
+     let images = cfg.cache_subdir("images")?;
+     larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?, pipelines_dir(&cfg, &settings)?);
++    larp_hle::settings::early_hdr(&settings);
+     // Our replacement shaders, before the title starts.
+     crate::open_shader_replacements()?;
+     // DirectStorage's decoded results, beside the translations.
+diff --git a/crates/larp-game/src/settings.rs b/crates/larp-game/src/settings.rs
+index e81cd4ee7e75da46e01050bb279e4c18227e079f..2bd43c2432a5e688861be12b7d6b0a446824a6f0 100644
+--- a/crates/larp-game/src/settings.rs
++++ b/crates/larp-game/src/settings.rs
+@@ -62,6 +62,10 @@ pub enum Target {
+     /// The peak luminance the title is told the display has, in nits
+     /// (`larp_gpu::hdr`): 200 to 10000.
+     HdrPeakNits,
++    /// One setting of the HDR tone mapping before the interface
++    /// (`larp_gpu::tonemap`, hdr-larp's): `field` its dword
++    /// (`larp_gpu::tonemap::Field`), the tone mapper's with -1 for off.
++    HdrTonemap { field: u8 },
+     HudPlacement,
+     HudScale,
+     /// The pictures frame generation makes to each of the title's frames
+@@ -139,6 +143,9 @@ impl Target {
+             Target::HdrOutput => Some("off"),
+             Target::HdrPaperWhite => Some("150 nits"),
+             Target::HdrPeakNits => Some("the display's own"),
++            Target::HdrTonemap { field: 0 } => Some("off"),
++            Target::HdrTonemap { field: 1 } => Some("the display's peak"),
++            Target::HdrTonemap { .. } => Some("neutral (hdr-larp's Reference preset)"),
+             Target::HudPlacement => Some("centered"),
+             Target::HudScale | Target::DrawScale => Some("100%"),
+             Target::Reflex => Some("on"),
+@@ -179,6 +186,7 @@ impl Target {
+             | Target::HdrOutput
+             | Target::HdrPaperWhite
+             | Target::HdrPeakNits
++            | Target::HdrTonemap { .. }
+             | Target::FrameGeneration
+             | Target::FrameGenerator
+             | Target::TextureDetail
+@@ -681,6 +689,98 @@ pub const SETTINGS: &[Setting] = &[
+         when: When::Start("the display is told to the title once, at start"),
+         env: Some("LARP_HDR_MAX_NITS"),
+     },
++    Setting {
++        key: "hdr_tonemap",
++        page: Page::Picture,
++        label: "HDR tone mapper",
++        about: "Tone mapping and grading of the game's HDR scene before its HUD (hdr-larp's, after RenoDX; built in). RenoDRT is the reference; game keeps the game's own curve with the grading below; off leaves the game's picture untouched. Only with HDR on. Its shaders are read once, at the start: turned on from off it takes effect at the next start (marked for the next start then); in a run that started with one, another tone mapper, off, and the rows below change at once (larp-frontier).",
++        target: Target::HdrTonemap { field: 0 },
++        choices: &[c("off", -1.0), c("game", 0.0), c("renodrt", 1.0), c("aces", 2.0), c("dice", 3.0), c("reinhard", 4.0)],
++        // At once where the run read the tone mapping's shaders, else at the next start
++        // (`larp_hle::settings`, `larp_gpu::tonemap::shaders_read`).
++        when: When::Now,
++        env: Some("LARP_HDR_TONEMAP"),
++    },
++    Setting {
++        key: "hdr_tonemap_peak_nits",
++        page: Page::Picture,
++        label: "HDR tone mapper peak",
++        about: "The brightest the tone mapper lets highlights go, in nits; display: what Windows reports for the monitor (or LARP_HDR_MAX_NITS). Run Windows HDR Calibration for it to be right.",
++        target: Target::HdrTonemap { field: 1 },
++        choices: &[c("display", 0.0), c("400", 400.0), c("600", 600.0), c("800", 800.0), c("1000", 1000.0), c("1500", 1500.0), c("2000", 2000.0), c("4000", 4000.0)],
++        when: When::Now,
++        env: Some("LARP_HDR_PEAK_NITS"),
++    },
++    Setting {
++        key: "hdr_game_nits",
++        page: Page::Picture,
++        label: "HDR scene paper white",
++        about: "How bright the scene's white is, in nits (203 the reference). The HUD's own is LARP_HDR_PAPER_WHITE.",
++        target: Target::HdrTonemap { field: 2 },
++        choices: &[c("150", 150.0), c("175", 175.0), c("203", 203.0), c("250", 250.0), c("300", 300.0)],
++        when: When::Now,
++        env: Some("LARP_HDR_GAME_NITS"),
++    },
++    Setting {
++        key: "hdr_black_floor",
++        page: Page::Picture,
++        label: "HDR black floor",
++        about: "Lowers raised blacks toward true black without crushing shadows (OLEDs: 0.05 to 0.2).",
++        target: Target::HdrTonemap { field: 11 },
++        choices: &[c("0", 0.0), c("0.05", 0.05), c("0.1", 0.1), c("0.15", 0.15), c("0.2", 0.2), c("0.3", 0.3)],
++        when: When::Now,
++        env: Some("LARP_HDR_FLARE"),
++    },
++    Setting {
++        key: "hdr_highlights",
++        page: Page::Picture,
++        label: "HDR highlights",
++        about: "Highlight gain (1 neutral).",
++        target: Target::HdrTonemap { field: 5 },
++        choices: &[c("0.5", 0.5), c("0.75", 0.75), c("0.9", 0.9), c("1", 1.0), c("1.1", 1.1), c("1.25", 1.25), c("1.5", 1.5)],
++        when: When::Now,
++        env: Some("LARP_HDR_HIGHLIGHTS"),
++    },
++    Setting {
++        key: "hdr_shadows",
++        page: Page::Picture,
++        label: "HDR shadows",
++        about: "Shadow lift or depth (1 neutral).",
++        target: Target::HdrTonemap { field: 6 },
++        choices: &[c("0.5", 0.5), c("0.75", 0.75), c("0.9", 0.9), c("1", 1.0), c("1.1", 1.1), c("1.25", 1.25), c("1.5", 1.5)],
++        when: When::Now,
++        env: Some("LARP_HDR_SHADOWS"),
++    },
++    Setting {
++        key: "hdr_contrast",
++        page: Page::Picture,
++        label: "HDR contrast",
++        about: "Contrast around mid grey (1 neutral).",
++        target: Target::HdrTonemap { field: 7 },
++        choices: &[c("0.75", 0.75), c("0.9", 0.9), c("1", 1.0), c("1.1", 1.1), c("1.25", 1.25)],
++        when: When::Now,
++        env: Some("LARP_HDR_CONTRAST"),
++    },
++    Setting {
++        key: "hdr_saturation",
++        page: Page::Picture,
++        label: "HDR saturation",
++        about: "Global saturation (1 neutral).",
++        target: Target::HdrTonemap { field: 8 },
++        choices: &[c("0.75", 0.75), c("0.9", 0.9), c("1", 1.0), c("1.1", 1.1), c("1.25", 1.25)],
++        when: When::Now,
++        env: Some("LARP_HDR_SATURATION"),
++    },
++    Setting {
++        key: "hdr_vignette",
++        page: Page::Picture,
++        label: "HDR vignette",
++        about: "The game's vignette in the tone mapped picture: 0 removed (hdr-larp's reference), 1 as the game draws it.",
++        target: Target::HdrTonemap { field: 14 },
++        choices: &[c("0", 0.0), c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0)],
++        when: When::Now,
++        env: Some("LARP_HDR_VIGNETTE"),
++    },
+     Setting {
+         key: "frame_generation",
+         page: Page::Picture,
+@@ -1085,6 +1185,11 @@ mod picture_effect_tests {
+         assert_eq!((peak.target, peak.env), (Target::HdrPeakNits, Some("LARP_HDR_MAX_NITS")));
+         assert!(matches!(peak.when, When::Start(_)));
+         assert!(peak.choices.iter().all(|c| (200.0..=10_000.0).contains(&c.value)));
++        let mapper_peak = option("hdr_tonemap_peak_nits");
++        assert_eq!(mapper_peak.target, Target::HdrTonemap { field: 1 });
++        assert_eq!(mapper_peak.env, Some("LARP_HDR_PEAK_NITS"));
++        assert_eq!(mapper_peak.when, When::Now);
++        assert_ne!(mapper_peak.env, peak.env);
+         for s in [hdr, white, peak] {
+             assert!(!s.target.in_block());
+         }
+diff --git a/crates/larp-hle/src/settings.rs b/crates/larp-hle/src/settings.rs
+index 66628853f8e0fc50583be1a4978d4bdc653cbea2..87a6dbbfab1ad29933bd5b7b3cdacb37fd7135ae 100644
+--- a/crates/larp-hle/src/settings.rs
++++ b/crates/larp-hle/src/settings.rs
+@@ -76,6 +76,11 @@ impl Opt {
+     /// options does not go through the title's settings manager.
+     fn when(&self, live: bool) -> When {
+         match self.def.when {
++            When::Now if matches!(self.def.target, Target::HdrTonemap { field: 0 })
++                && !larp_gpu::tonemap::shaders_read() =>
++            {
++                When::Start("HDR tone mapping shaders are selected at startup with HDR enabled")
++            }
+             _ if matches!(self.def.target, Target::HudPlacement | Target::HudScale)
+                 && larp_gpu::hud_layout::virtual_hud() =>
+             {
+@@ -444,6 +449,22 @@ fn env_with(
+         // Nits, any number of the variable's range (`larp_gpu::hdr`).
+         Target::HdrPaperWhite => nits_value(&text, 80.0, 500.0),
+         Target::HdrPeakNits => nits_value(&text, 200.0, 10_000.0),
++        // A tone mapper by its name, or a number.
++        Target::HdrTonemap { field: 0 } => {
++            let t = text.trim().to_ascii_lowercase();
++            if t == "off" {
++                Some(-1.0)
++            } else {
++                larp_gpu::tonemap::tone_mapper_of(&t).map(f64::from).or_else(|| t.parse::<f64>().ok().filter(|v| (-1.0..=4.0).contains(v)))
++            }
++        }
++        // The peak: `display` or nits.
++        Target::HdrTonemap { field: 1 } => match text.trim() {
++            t if t.eq_ignore_ascii_case("display") || t == "0" => Some(0.0),
++            t => t.parse::<f64>().ok().filter(|v| (200.0..=4000.0).contains(v)),
++        },
++        Target::HdrTonemap { field: 2 } => text.trim().parse::<f64>().ok().filter(|v| (80.0..=500.0).contains(v)),
++        Target::HdrTonemap { .. } => text.trim().parse::<f64>().ok().filter(|v| v.is_finite() && (0.0..=4.0).contains(v)),
+         Target::Language => {
+             let trimmed = text.trim();
+             if trimmed.eq_ignore_ascii_case("auto") || trimmed.eq_ignore_ascii_case("system") {
+@@ -530,6 +551,10 @@ fn env_values(s: &Setting) -> String {
+         | Target::AntiLag2 => "on, off, 1, 0, true, false, yes, no".to_owned(),
+         Target::HdrPaperWhite => format!("{}, or a number of nits from 80 to 500", names()),
+         Target::HdrPeakNits => format!("{}, or a number of nits from 200 to 10000", names()),
++        Target::HdrTonemap { field: 0 } => format!("{}, or a tone mapper alias", names()),
++        Target::HdrTonemap { field: 1 } => format!("{}, or nits from 200 to 4000", names()),
++        Target::HdrTonemap { field: 2 } => format!("{}, or nits from 80 to 500", names()),
++        Target::HdrTonemap { .. } => format!("{}, or a number from 0 to 4", names()),
+         Target::Language => format!("auto, system, {}", names()),
+     }
+ }
+@@ -583,6 +608,7 @@ fn ours(target: Target, value: Option<f64>) {
+         Target::HdrOutput => larp_gpu::hdr::ask_hdr(value.map(|v| v >= 0.5)),
+         Target::HdrPaperWhite => larp_gpu::hdr::ask_paper_white(value.map(|v| v as f32)),
+         Target::HdrPeakNits => larp_gpu::hdr::ask_max_nits(value.map(|v| v as f32)),
++        Target::HdrTonemap { field } => larp_gpu::tonemap::ask(field, value),
+         Target::HudPlacement => larp_gpu::hud_layout::ask_placement(value.unwrap_or(0.0)),
+         Target::HudScale => larp_gpu::hud_layout::ask_scale(value.unwrap_or(1.0)),
+         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
+@@ -645,6 +671,7 @@ fn display_choice(target: Target, text: &str) -> String {
+ /// for the menu, empty with nothing to say.
+ fn ours_status(target: Target) -> String {
+     match target {
++        Target::HdrTonemap { .. } => larp_gpu::tonemap::status(),
+         Target::Reflex => larp_gpu::reflex::status(),
+         Target::AntiLag2 => larp_gpu::antilag::status(),
+         Target::FrameGeneration => larp_gpu::dlssfg::status(),
+@@ -679,6 +706,55 @@ fn ours_status(target: Target) -> String {
+ 
+ pub use extra::{env_chooses, set_by_menu, shader_heap_is};
+ 
++/// Read the HDR switch and grading before shader selection (DILIH #257).
++/// The regular load reports invalid overrides and applies these options again.
++pub fn early_hdr(path: &Path) {
++    let Ok(text) = read_text(path) else {
++        return;
++    };
++    let file = file::File::parse(&text);
++    let mut given = Vec::new();
++    for def in SETTINGS.iter().filter(|d| matches!(d.target, Target::HdrOutput | Target::HdrTonemap { .. })) {
++        if env(def, &mut Vec::new()).is_some() {
++            continue;
++        }
++        let Some(value) = file.entries().filter(|e| e.key == def.key).last().map(|e| e.value) else {
++            continue;
++        };
++        let Some(Some(i)) = parse(def, value) else {
++            continue;
++        };
++        ours(def.target, Some(def.choices[i].value));
++        given.push(format!("{}={}", def.key, def.choices[i].text));
++    }
++    if !given.is_empty() {
++        tracing::info!(
++            file = %path.display(),
++            options = %given.join(", "),
++            "settings: HDR options read before shader selection"
++        );
++    }
++}
++
++/// A tone mapper chosen in the file reaches `larp_gpu::tonemap` before the
++/// replacement shaders' folder is read (issue #257: it came only with the
++/// whole file's load, after the folder).
++#[cfg(test)]
++#[test]
++fn the_file_tone_mapper_is_read_ahead_of_the_shaders() {
++    let _guard = test_globals();
++    if std::env::var_os("LARP_HDR_TONEMAP").is_some() {
++        return;
++    }
++    let dir = std::env::temp_dir().join(format!("larp-early-hdr-{}", std::process::id()));
++    std::fs::create_dir_all(&dir).unwrap();
++    let path = dir.join("settings.ini");
++    std::fs::write(&path, "hdr_tonemap = aces\n").unwrap();
++    early_hdr(&path);
++    let _ = std::fs::remove_dir_all(&dir);
++    assert!(larp_gpu::tonemap::asked_in_file());
++}
++
+ /// The menu's own file beside the settings file (`menu::menu_file`).
+ fn menu_path(settings: &Path) -> PathBuf {
+     settings.with_file_name("menu_style.ini")
+@@ -1325,6 +1401,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
+             | Target::LensFlares
+             | Target::HdrOutput
+             | Target::HdrPaperWhite
++            | Target::HdrTonemap { .. }
+             | Target::HdrPeakNits
+             | Target::Fov(_)
+             | Target::RtTuning(_)
+@@ -1388,6 +1465,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
+             | Target::LensFlares
+             | Target::HdrOutput
+             | Target::HdrPaperWhite
++            | Target::HdrTonemap { .. }
+             | Target::HdrPeakNits
+             | Target::Fov(_)
+             | Target::RtTuning(_)
+@@ -2326,7 +2404,11 @@ mod tests {
+     fn the_effect_and_hdr_rows_are_at_default_in_a_new_settings_file() {
+         // Nothing is asked of the title or the layer until a player says so.
+         let file = file::File::parse(&file::default_text());
+-        for key in ["vignette", "film_grain", "lens_flares", "motion_blur", "hdr", "hdr_paper_white", "hdr_peak_nits"] {
++        for key in [
++            "vignette", "film_grain", "lens_flares", "motion_blur", "hdr", "hdr_paper_white", "hdr_peak_nits",
++            "hdr_tonemap", "hdr_tonemap_peak_nits", "hdr_game_nits", "hdr_black_floor", "hdr_highlights",
++            "hdr_shadows", "hdr_contrast", "hdr_saturation", "hdr_vignette",
++        ] {
+             let def = SETTINGS.iter().find(|s| s.key == key).unwrap();
+             let entry = file.entries().find(|e| e.key == key).unwrap_or_else(|| panic!("{key} is not in the file"));
+             assert_eq!(parse(def, entry.value), Some(None), "{key} = {}", entry.value);
+diff --git a/crates/larp-hle/src/settings/file.rs b/crates/larp-hle/src/settings/file.rs
+index 10510ec8d8bd0ac7e2d0f6c21a9e5e4ed47af8b4..754ee55d8ba2d7dcdc6fbefaeb6321b7b91900a5 100644
+--- a/crates/larp-hle/src/settings/file.rs
++++ b/crates/larp-hle/src/settings/file.rs
+@@ -234,6 +234,7 @@ fn start_reason_key(why: &str) -> Option<&'static str> {
+         "neither DLSS nor FSR is there, or no hook of the title's frame reset" => "setting.start_reason.no_upscaler_or_reset",
+         "host GPU upload buffers are chosen once at device startup" => "setting.start_reason.upload_buffers",
+         "the experimental HUD frame reset is unavailable" => "setting.start_reason.hud_reset",
++        "HDR tone mapping shaders are selected at startup with HDR enabled" => "setting.start_reason.hdr_tonemap",
+         _ => return None,
+     };
+     Some(key)
+diff --git a/crates/larp-hle/src/settings/look.rs b/crates/larp-hle/src/settings/look.rs
+index 5de3a3a13b983991e4323fedd380fe4aed289224..1eddb1ed80c2c84e3bfb3418cbfab5396995bc61 100644
+--- a/crates/larp-hle/src/settings/look.rs
++++ b/crates/larp-hle/src/settings/look.rs
+@@ -84,7 +84,8 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
+         &[
+             ("look.section.output", &["*console", "+display_mode", "resolution", "frame_rate", "sync_interval"]),
+             ("look.section.image", &["gamma", "exposure"]),
+-            ("look.section.hdr", &["hdr", "hdr_paper_white", "hdr_peak_nits"]),
++            ("look.section.hdr", &["hdr", "hdr_paper_white", "hdr_peak_nits",
++                "hdr_tonemap", "hdr_tonemap_peak_nits", "hdr_game_nits", "hdr_black_floor", "hdr_highlights", "hdr_shadows", "hdr_contrast", "hdr_saturation", "hdr_vignette"]),
+             ("look.section.effects", &["vignette", "film_grain", "lens_flares"]),
+             ("look.section.fov", &["fov_third_on_foot", "fov_third_vehicle", "fov_first_on_foot", "fov_first_vehicle"]),
+             ("look.section.language", &["language"]),
+@@ -2043,9 +2044,14 @@ pub(super) mod tests {
+     fn the_display_tab_has_the_hdr_and_screen_effect_rows_and_each_is_an_option() {
+         let display = LAYOUT.iter().find(|(tab, _)| *tab == "look.tab.display").expect("display tab");
+         let section = |title: &str| display.1.iter().find(|(t, _)| *t == title).map(|(_, keys)| *keys);
+-        assert_eq!(section("look.section.hdr"), Some(&["hdr", "hdr_paper_white", "hdr_peak_nits"][..]));
++        assert_eq!(section("look.section.hdr"), Some(&["hdr", "hdr_paper_white", "hdr_peak_nits",
++            "hdr_tonemap", "hdr_tonemap_peak_nits", "hdr_game_nits", "hdr_black_floor", "hdr_highlights", "hdr_shadows", "hdr_contrast", "hdr_saturation", "hdr_vignette"][..]));
+         assert_eq!(section("look.section.effects"), Some(&["vignette", "film_grain", "lens_flares"][..]));
+-        for key in ["hdr", "hdr_paper_white", "hdr_peak_nits", "vignette", "film_grain", "lens_flares", "motion_blur"] {
++        for key in [
++            "hdr", "hdr_paper_white", "hdr_peak_nits", "hdr_tonemap", "hdr_tonemap_peak_nits", "hdr_game_nits",
++            "hdr_black_floor", "hdr_highlights", "hdr_shadows", "hdr_contrast", "hdr_saturation", "hdr_vignette",
++            "vignette", "film_grain", "lens_flares", "motion_blur",
++        ] {
+             assert!(larp_game::settings::SETTINGS.iter().any(|s| s.key == key), "{key} is no option");
+             assert!(
+                 LAYOUT.iter().flat_map(|(_, sections)| sections.iter()).any(|(_, keys)| keys.contains(&key)),
+diff --git a/locales/de.json b/locales/de.json
+index 849af778c7cf2f342a2a9126c59c67c084c91fff..7e0b5c4b279755dfa17c27c65afccd1be4049c9d 100644
+--- a/locales/de.json
++++ b/locales/de.json
+@@ -520,6 +520,24 @@
+         "setting.hdr_paper_white.label": "HDR-Papierweiß (Nits)",
+         "setting.hdr_peak_nits.about": "Die Spitzenhelligkeit des Bildschirms, wie sie dem Spiel gemeldet wird; darauf zielt sein HDR-Tonemapping. Standard ist der Wert, den der Bildschirm meldet.",
+         "setting.hdr_peak_nits.label": "HDR-Spitzenhelligkeit (Nits)",
++        "setting.hdr_tonemap.about": "Wählt die HDR-Kurve vor der Anzeige der Benutzeroberfläche. Beim ersten Aktivieren neu starten.",
++        "setting.hdr_tonemap.label": "HDR-Tonemapping",
++        "setting.hdr_tonemap_peak_nits.about": "Begrenzt die Lichter in Nits. „display“ übernimmt den Bildschirmwert.",
++        "setting.hdr_tonemap_peak_nits.label": "HDR-Spitzenwert",
++        "setting.hdr_game_nits.about": "Weißpunkt der Szene in Nits, unabhängig von der Oberfläche.",
++        "setting.hdr_game_nits.label": "HDR-Szenenweiß",
++        "setting.hdr_black_floor.about": "Hebt dunkle Bildbereiche an.",
++        "setting.hdr_black_floor.label": "HDR-Schwarzwert",
++        "setting.hdr_highlights.about": "Passt die hellen Bereiche an.",
++        "setting.hdr_highlights.label": "HDR-Lichter",
++        "setting.hdr_shadows.about": "Passt die dunklen Bereiche an.",
++        "setting.hdr_shadows.label": "HDR-Schatten",
++        "setting.hdr_contrast.about": "Ändert den Kontrast der Szene.",
++        "setting.hdr_contrast.label": "HDR-Kontrast",
++        "setting.hdr_saturation.about": "Ändert die Farbintensität.",
++        "setting.hdr_saturation.label": "HDR-Sättigung",
++        "setting.hdr_vignette.about": "0 entfernt die Abdunklung am Rand, 1 behält sie bei.",
++        "setting.hdr_vignette.label": "HDR-Vignette",
+         "setting.hud_placement.about": "Experimentelle Radarpositionierung bei nativer Ultra-Wide-Ausgabe.",
+         "setting.hud_placement.label": "HUD-Position",
+         "setting.hud_scale.about": "Experimentelle Radarskalierung, unten links verankert.",
+@@ -596,6 +614,7 @@
+         "setting.ssro_sample_count.label": "SSRO-Samples",
+         "setting.start_reason.hdr_output": "der HDR-Zustand des Displays wird dem Titel mitgeteilt und der Farbraum der Swapchain einmalig beim Start gewählt",
+         "setting.start_reason.hdr_peak_nits": "die Spitzenhelligkeit des Displays wird dem Titel einmalig beim Start mitgeteilt",
++        "setting.start_reason.hdr_tonemap": "Die Shader werden beim Start mit aktiviertem HDR ausgewählt.",
+         "setting.start_reason.hud_reset": "der experimentelle HUD-Frame-Reset ist nicht verfügbar",
+         "setting.start_reason.no_update_hook": "kein Hook für die Update-Bedingung des Einstellungs-Managers",
+         "setting.start_reason.no_upscaler_or_reset": "weder DLSS noch FSR aktiv, oder kein Hook für den Frame-Reset",
+diff --git a/locales/en.json b/locales/en.json
+index 54dcec57bcf0d1708635e26584a84179f3c1697a..15f2e225aff685cf0d2ea9fa07e5991253ca6f49 100644
+--- a/locales/en.json
++++ b/locales/en.json
+@@ -517,6 +517,24 @@
+         "setting.hdr_paper_white.label": "HDR paper white (nits)",
+         "setting.hdr_peak_nits.about": "The display's peak brightness as the title is told it, which its HDR tone mapping aims at. Default is what the display reports.",
+         "setting.hdr_peak_nits.label": "HDR peak brightness (nits)",
++        "setting.hdr_tonemap.about": "Tone mapping and grading of the game's HDR scene before its HUD (hdr-larp's, after RenoDX; built in). RenoDRT is the reference; game keeps the game's own curve with the grading below; off leaves the game's picture untouched. Only with HDR on. Its shaders are read once, at the start: turned on from off it takes effect at the next start (marked for the next start then); in a run that started with one, another tone mapper, off, and the rows below change at once (larp-frontier).",
++        "setting.hdr_tonemap.label": "HDR tone mapper",
++        "setting.hdr_tonemap_peak_nits.about": "The brightest the tone mapper lets highlights go, in nits; display: what Windows reports for the monitor (or LARP_HDR_MAX_NITS). Run Windows HDR Calibration for it to be right.",
++        "setting.hdr_tonemap_peak_nits.label": "HDR tone mapper peak",
++        "setting.hdr_game_nits.about": "How bright the scene's white is, in nits (203 the reference). The HUD's own is LARP_HDR_PAPER_WHITE.",
++        "setting.hdr_game_nits.label": "HDR scene paper white",
++        "setting.hdr_black_floor.about": "Lowers raised blacks toward true black without crushing shadows (OLEDs: 0.05 to 0.2).",
++        "setting.hdr_black_floor.label": "HDR black floor",
++        "setting.hdr_highlights.about": "Highlight gain (1 neutral).",
++        "setting.hdr_highlights.label": "HDR highlights",
++        "setting.hdr_shadows.about": "Shadow lift or depth (1 neutral).",
++        "setting.hdr_shadows.label": "HDR shadows",
++        "setting.hdr_contrast.about": "Contrast around mid grey (1 neutral).",
++        "setting.hdr_contrast.label": "HDR contrast",
++        "setting.hdr_saturation.about": "Global saturation (1 neutral).",
++        "setting.hdr_saturation.label": "HDR saturation",
++        "setting.hdr_vignette.about": "The game's vignette in the tone mapped picture: 0 removed (hdr-larp's reference), 1 as the game draws it.",
++        "setting.hdr_vignette.label": "HDR vignette",
+         "setting.hud_placement.about": "Experimental radar placement on native ultrawide output.",
+         "setting.hud_placement.label": "HUD placement",
+         "setting.hud_scale.about": "Experimental radar size, anchored at the bottom left.",
+@@ -593,6 +611,7 @@
+         "setting.ssro_sample_count.label": "Screen-space samples",
+         "setting.start_reason.hdr_output": "the display's HDR state is told to the title and the swap chain's colour space is chosen once at start",
+         "setting.start_reason.hdr_peak_nits": "the display's peak brightness is told to the title once at start",
++        "setting.start_reason.hdr_tonemap": "HDR tone mapping shaders are selected at startup with HDR enabled",
+         "setting.start_reason.hud_reset": "the experimental HUD frame reset is unavailable",
+         "setting.start_reason.no_update_hook": "no hook of the condition of the settings manager's update",
+         "setting.start_reason.no_upscaler_or_reset": "neither DLSS nor FSR is there, or no hook of the title's frame reset",
+diff --git a/locales/es.json b/locales/es.json
+index 7331f992dd96fda60ae80dce055f4d4b0b2f50b5..aee8ae55d4c33c7387310a2b754cfcf1a9710a18 100644
+--- a/locales/es.json
++++ b/locales/es.json
+@@ -518,6 +518,24 @@
+         "setting.hdr_paper_white.label": "Blanco de papel HDR (nits)",
+         "setting.hdr_peak_nits.about": "El brillo máximo de la pantalla tal como se le indica al juego, al que apunta su mapeo de tonos HDR. Por defecto es el que informa la pantalla.",
+         "setting.hdr_peak_nits.label": "Brillo máximo HDR (nits)",
++        "setting.hdr_tonemap.about": "Elige la curva HDR antes de dibujar la interfaz. Reinicia al activarla por primera vez.",
++        "setting.hdr_tonemap.label": "Mapeo de tonos HDR",
++        "setting.hdr_tonemap_peak_nits.about": "Limita los brillos en nits. «display» usa el valor del monitor.",
++        "setting.hdr_tonemap_peak_nits.label": "Pico del mapeo HDR",
++        "setting.hdr_game_nits.about": "Blanco de la escena en nits, independiente de la interfaz.",
++        "setting.hdr_game_nits.label": "Blanco de la escena HDR",
++        "setting.hdr_black_floor.about": "Eleva el nivel de los negros.",
++        "setting.hdr_black_floor.label": "Nivel de negro HDR",
++        "setting.hdr_highlights.about": "Ajusta las zonas claras.",
++        "setting.hdr_highlights.label": "Luces HDR",
++        "setting.hdr_shadows.about": "Ajusta las zonas oscuras.",
++        "setting.hdr_shadows.label": "Sombras HDR",
++        "setting.hdr_contrast.about": "Modifica el contraste de la escena.",
++        "setting.hdr_contrast.label": "Contraste HDR",
++        "setting.hdr_saturation.about": "Ajusta la intensidad del color.",
++        "setting.hdr_saturation.label": "Saturación HDR",
++        "setting.hdr_vignette.about": "0 elimina el sombreado de los bordes y 1 lo conserva.",
++        "setting.hdr_vignette.label": "Viñeta HDR",
+         "setting.hud_placement.about": "Posición experimental del radar en salida ultrapanorámica nativa.",
+         "setting.hud_placement.label": "Posición del HUD",
+         "setting.hud_scale.about": "Tamaño experimental del radar, anclado abajo a la izquierda.",
+@@ -594,6 +612,7 @@
+         "setting.ssro_sample_count.label": "Muestras en pantalla",
+         "setting.start_reason.hdr_output": "el estado HDR de la pantalla se comunica al título y el espacio de color de la swap chain se elige al iniciar",
+         "setting.start_reason.hdr_peak_nits": "el brillo máximo de la pantalla se comunica al título al iniciar",
++        "setting.start_reason.hdr_tonemap": "Los sombreadores se seleccionan al iniciar con HDR activo.",
+         "setting.start_reason.hud_reset": "el reinicio de fotograma del HUD experimental no está disponible",
+         "setting.start_reason.no_update_hook": "sin enganche de la condición de actualización del gestor de ajustes",
+         "setting.start_reason.no_upscaler_or_reset": "no hay DLSS ni FSR, o no hay enganche del reinicio de fotograma del juego",
+diff --git a/locales/fr.json b/locales/fr.json
+index 5c6e635008973c90ef9c707d8a6a6abbba378642..6f7317e274eab05bfffbd65a27335094eb643925 100644
+--- a/locales/fr.json
++++ b/locales/fr.json
+@@ -520,6 +520,24 @@
+         "setting.hdr_paper_white.label": "Blanc papier HDR (nits)",
+         "setting.hdr_peak_nits.about": "La luminosité maximale de l'écran telle qu'elle est indiquée au jeu, que vise son mappage tonal HDR. Par défaut, celle que l'écran annonce.",
+         "setting.hdr_peak_nits.label": "Luminosité maximale HDR (nits)",
++        "setting.hdr_tonemap.about": "Choisit la courbe HDR avant le rendu de l’interface. Redémarrez à la première activation.",
++        "setting.hdr_tonemap.label": "Courbe HDR",
++        "setting.hdr_tonemap_peak_nits.about": "Limite les hautes lumières en nits. « display » reprend la valeur de l’écran.",
++        "setting.hdr_tonemap_peak_nits.label": "Pic de la courbe HDR",
++        "setting.hdr_game_nits.about": "Blanc de la scène en nits, indépendant de l’interface.",
++        "setting.hdr_game_nits.label": "Blanc de la scène HDR",
++        "setting.hdr_black_floor.about": "Relève le niveau des noirs.",
++        "setting.hdr_black_floor.label": "Niveau de noir HDR",
++        "setting.hdr_highlights.about": "Ajuste les zones claires.",
++        "setting.hdr_highlights.label": "Hautes lumières HDR",
++        "setting.hdr_shadows.about": "Ajuste les zones sombres.",
++        "setting.hdr_shadows.label": "Ombres HDR",
++        "setting.hdr_contrast.about": "Modifie le contraste de la scène.",
++        "setting.hdr_contrast.label": "Contraste HDR",
++        "setting.hdr_saturation.about": "Règle l’intensité des couleurs.",
++        "setting.hdr_saturation.label": "Saturation HDR",
++        "setting.hdr_vignette.about": "0 supprime le vignettage et 1 le conserve.",
++        "setting.hdr_vignette.label": "Vignettage HDR",
+         "setting.hud_placement.about": "Position expérimentale du radar sur une sortie ultralarge native.",
+         "setting.hud_placement.label": "Position du HUD",
+         "setting.hud_scale.about": "Taille expérimentale du radar, ancré en bas à gauche.",
+@@ -596,6 +614,7 @@
+         "setting.ssro_sample_count.label": "Échantillons SSRO",
+         "setting.start_reason.hdr_output": "l’état HDR de l’écran est communiqué au titre et l’espace colorimétrique de la swap chain est choisi au démarrage",
+         "setting.start_reason.hdr_peak_nits": "la luminosité maximale de l’écran est communiquée au titre au démarrage",
++        "setting.start_reason.hdr_tonemap": "Les shaders sont sélectionnés au démarrage avec le HDR activé.",
+         "setting.start_reason.hud_reset": "la réinitialisation d'image du HUD expérimental est indisponible",
+         "setting.start_reason.no_update_hook": "aucun hook sur la condition de mise à jour des paramètres",
+         "setting.start_reason.no_upscaler_or_reset": "ni DLSS ni FSR actif, ou aucun hook de réinitialisation d'image",
+diff --git a/locales/it.json b/locales/it.json
+index 2010132e740e90ca2c493eb054b65ac9912cba41..d4a1cd2dcb2bb4a3ea51ff3662127a7241357f23 100644
+--- a/locales/it.json
++++ b/locales/it.json
+@@ -517,6 +517,24 @@
+         "setting.hdr_paper_white.label": "Bianco carta HDR (nit)",
+         "setting.hdr_peak_nits.about": "La luminosità di picco dello schermo come viene comunicata al gioco, a cui punta la sua mappatura dei toni HDR. Il valore predefinito è quello dichiarato dallo schermo.",
+         "setting.hdr_peak_nits.label": "Luminosità di picco HDR (nit)",
++        "setting.hdr_tonemap.about": "Sceglie la curva HDR prima di disegnare l’interfaccia. Riavvia alla prima attivazione.",
++        "setting.hdr_tonemap.label": "Mappatura toni HDR",
++        "setting.hdr_tonemap_peak_nits.about": "Limita le alte luci in nit. “display” usa il valore dello schermo.",
++        "setting.hdr_tonemap_peak_nits.label": "Picco mappatura HDR",
++        "setting.hdr_game_nits.about": "Bianco della scena in nit, indipendente dall’interfaccia.",
++        "setting.hdr_game_nits.label": "Bianco scena HDR",
++        "setting.hdr_black_floor.about": "Alza il livello dei neri.",
++        "setting.hdr_black_floor.label": "Livello del nero HDR",
++        "setting.hdr_highlights.about": "Regola le zone luminose.",
++        "setting.hdr_highlights.label": "Alte luci HDR",
++        "setting.hdr_shadows.about": "Regola le zone scure.",
++        "setting.hdr_shadows.label": "Ombre HDR",
++        "setting.hdr_contrast.about": "Modifica il contrasto della scena.",
++        "setting.hdr_contrast.label": "Contrasto HDR",
++        "setting.hdr_saturation.about": "Regola l’intensità dei colori.",
++        "setting.hdr_saturation.label": "Saturazione HDR",
++        "setting.hdr_vignette.about": "0 elimina la vignettatura e 1 la conserva.",
++        "setting.hdr_vignette.label": "Vignettatura HDR",
+         "setting.hud_placement.about": "Posizionamento sperimentale del radar su uscita nativa ultrawide.",
+         "setting.hud_placement.label": "Posizione dell'HUD",
+         "setting.hud_scale.about": "Dimensione sperimentale del radar, ancorato in basso a sinistra.",
+@@ -597,6 +615,7 @@
+         "setting.ssro_sample_count.label": "Campioni screen-space",
+         "setting.start_reason.hdr_output": "lo stato HDR del display viene comunicato al titolo e lo spazio colore della swap chain viene scelto all’avvio",
+         "setting.start_reason.hdr_peak_nits": "la luminosità di picco del display viene comunicata al titolo all’avvio",
++        "setting.start_reason.hdr_tonemap": "Gli shader vengono selezionati all’avvio con HDR attivo.",
+         "setting.start_reason.hud_reset": "il reset dei frame dell'HUD sperimentale non è disponibile",
+         "setting.start_reason.no_update_hook": "nessun hook della condizione di aggiornamento del gestore impostazioni",
+         "setting.start_reason.no_upscaler_or_reset": "non ci sono né DLSS né FSR, oppure manca un hook del reset dei frame del gioco",
+diff --git a/locales/pending/fa.json b/locales/pending/fa.json
+index 6b5f23bc3d25ff6729d1703c687c653967db3b3e..7714fc2ceead06e963ebae874672e661106437a3 100644
+--- a/locales/pending/fa.json
++++ b/locales/pending/fa.json
+@@ -362,6 +362,24 @@
+     "setting.hdr_paper_white.label": "روشنایی سفید مرجع HDR (نیت)",
+     "setting.hdr_peak_nits.about": "اوج روشنایی نمایشگر که به بازی اعلام می‌شود و مبنای نگاشت تُن HDR است. مقدار پیش‌فرض همان عددی است که نمایشگر گزارش می‌دهد.",
+     "setting.hdr_peak_nits.label": "اوج روشنایی HDR (نیت)",
++    "setting.hdr_tonemap.about": "منحنی HDR را پیش از رسم رابط انتخاب می‌کند. برای بار اول بازی را دوباره اجرا کنید.",
++    "setting.hdr_tonemap.label": "نگاشت تُن HDR",
++    "setting.hdr_tonemap_peak_nits.about": "حد روشنایی به نیت. گزینهٔ display از مقدار نمایشگر استفاده می‌کند.",
++    "setting.hdr_tonemap_peak_nits.label": "اوج نگاشت HDR",
++    "setting.hdr_game_nits.about": "سفیدی صحنه به نیت و مستقل از رابط.",
++    "setting.hdr_game_nits.label": "سفیدی صحنه HDR",
++    "setting.hdr_black_floor.about": "سطح سیاه را بالا می‌برد.",
++    "setting.hdr_black_floor.label": "سطح سیاه HDR",
++    "setting.hdr_highlights.about": "بخش‌های روشن را تنظیم می‌کند.",
++    "setting.hdr_highlights.label": "روشنایی‌های HDR",
++    "setting.hdr_shadows.about": "بخش‌های تاریک را تنظیم می‌کند.",
++    "setting.hdr_shadows.label": "سایه‌های HDR",
++    "setting.hdr_contrast.about": "کنتراست صحنه را تغییر می‌دهد.",
++    "setting.hdr_contrast.label": "کنتراست HDR",
++    "setting.hdr_saturation.about": "شدت رنگ‌ها را تغییر می‌دهد.",
++    "setting.hdr_saturation.label": "اشباع HDR",
++    "setting.hdr_vignette.about": "۰ تیرگی لبه را حذف می‌کند و ۱ آن را نگه می‌دارد.",
++    "setting.hdr_vignette.label": "تیرگی لبه HDR",
+     "setting.hud_placement.about": "جای‌گذاری آزمایشی رادار در خروجی عریض بومی.",
+     "setting.hud_placement.label": "جای رابط روی تصویر",
+     "setting.hud_scale.about": "اندازهٔ آزمایشی رادار با تکیه بر گوشهٔ پایین چپ.",
+@@ -438,6 +456,7 @@
+     "setting.ssro_sample_count.label": "نمونه‌های فضای صفحه",
+     "setting.start_reason.hdr_output": "وضعیت HDR نمایشگر در شروع به بازی اعلام می‌شود و فضای رنگی زنجیرهٔ تعویض تصویر همان موقع تعیین می‌شود",
+     "setting.start_reason.hdr_peak_nits": "اوج روشنایی نمایشگر فقط هنگام شروع به بازی اعلام می‌شود",
++    "setting.start_reason.hdr_tonemap": "سایه‌زن‌ها هنگام آغاز با HDR فعال انتخاب می‌شوند.",
+     "setting.start_reason.hud_reset": "بازنشانی آزمایشی فریم HUD در دسترس نیست",
+     "setting.start_reason.no_update_hook": "نقطهٔ اتصال به وضعیت به‌روزرسانی مدیر تنظیمات وجود ندارد",
+     "setting.start_reason.no_upscaler_or_reset": "DLSS و FSR وجود ندارند، یا نقطهٔ اتصال به بازنشانی فریم بازی وجود ندارد",
+diff --git a/locales/pl.json b/locales/pl.json
+index f961acd3f587eb0d9905cd1c109ee4f392b084b9..0b93c5f025b370ef6669fea63baa152375da9893 100644
+--- a/locales/pl.json
++++ b/locales/pl.json
+@@ -516,6 +516,24 @@
+         "setting.hdr_paper_white.label": "Biel papieru HDR (nity)",
+         "setting.hdr_peak_nits.about": "Szczytowa jasność ekranu podawana grze, do której dąży jej mapowanie tonów HDR. Domyślnie jest to wartość zgłaszana przez ekran.",
+         "setting.hdr_peak_nits.label": "Szczytowa jasność HDR (nity)",
++        "setting.hdr_tonemap.about": "Wybiera krzywą HDR przed rysowaniem interfejsu. Przy pierwszym włączeniu uruchom grę ponownie.",
++        "setting.hdr_tonemap.label": "Mapowanie tonów HDR",
++        "setting.hdr_tonemap_peak_nits.about": "Ogranicza jasność w nitach. „display” używa wartości ekranu.",
++        "setting.hdr_tonemap_peak_nits.label": "Szczyt mapowania HDR",
++        "setting.hdr_game_nits.about": "Biel sceny w nitach niezależna od interfejsu.",
++        "setting.hdr_game_nits.label": "Biel sceny HDR",
++        "setting.hdr_black_floor.about": "Podnosi poziom czerni.",
++        "setting.hdr_black_floor.label": "Poziom czerni HDR",
++        "setting.hdr_highlights.about": "Reguluje jasne obszary.",
++        "setting.hdr_highlights.label": "Światła HDR",
++        "setting.hdr_shadows.about": "Reguluje ciemne obszary.",
++        "setting.hdr_shadows.label": "Cienie HDR",
++        "setting.hdr_contrast.about": "Zmienia kontrast sceny.",
++        "setting.hdr_contrast.label": "Kontrast HDR",
++        "setting.hdr_saturation.about": "Reguluje intensywność kolorów.",
++        "setting.hdr_saturation.label": "Nasycenie HDR",
++        "setting.hdr_vignette.about": "0 usuwa winietę, a 1 ją zachowuje.",
++        "setting.hdr_vignette.label": "Winieta HDR",
+         "setting.hud_placement.about": "Eksperymentalne położenie radaru przy natywnym obrazie ultrapanoramicznym.",
+         "setting.hud_placement.label": "Położenie HUD",
+         "setting.hud_scale.about": "Eksperymentalny rozmiar radaru, zakotwiczonego w lewym dolnym rogu.",
+@@ -592,6 +610,7 @@
+         "setting.ssro_sample_count.label": "Próbki odbić i okluzji",
+         "setting.start_reason.hdr_output": "stan HDR wyświetlacza jest przekazywany tytułowi, a przestrzeń barw swap chain jest wybierana przy uruchomieniu",
+         "setting.start_reason.hdr_peak_nits": "szczytowa jasność wyświetlacza jest przekazywana tytułowi przy uruchomieniu",
++        "setting.start_reason.hdr_tonemap": "Shadery są wybierane przy starcie z włączonym HDR.",
+         "setting.start_reason.hud_reset": "eksperymentalny reset klatek HUD jest niedostępny",
+         "setting.start_reason.no_update_hook": "brak hooka warunku aktualizacji menedżera ustawień",
+         "setting.start_reason.no_upscaler_or_reset": "brak DLSS i FSR lub brak hooka resetu klatki gry",
+diff --git a/locales/pt-BR.json b/locales/pt-BR.json
+index 1ff9364f41306374ab9f165d9024f7e1ee754472..a0c9fc10a1dd4956170d11addbfa5f548605d38f 100644
+--- a/locales/pt-BR.json
++++ b/locales/pt-BR.json
+@@ -516,6 +516,24 @@
+         "setting.hdr_paper_white.label": "Branco de papel HDR (nits)",
+         "setting.hdr_peak_nits.about": "O brilho de pico da tela como é informado ao jogo, que o mapeamento de tons HDR dele usa como alvo. O padrão é o que a tela informa.",
+         "setting.hdr_peak_nits.label": "Brilho de pico HDR (nits)",
++        "setting.hdr_tonemap.about": "Escolhe a curva HDR antes de desenhar a interface. Reinicie ao ativar pela primeira vez.",
++        "setting.hdr_tonemap.label": "Mapeamento de tons HDR",
++        "setting.hdr_tonemap_peak_nits.about": "Limita os realces em nits. “display” usa o valor do monitor.",
++        "setting.hdr_tonemap_peak_nits.label": "Pico do mapeamento HDR",
++        "setting.hdr_game_nits.about": "Branco da cena em nits, independente da interface.",
++        "setting.hdr_game_nits.label": "Branco da cena HDR",
++        "setting.hdr_black_floor.about": "Eleva o nível de preto.",
++        "setting.hdr_black_floor.label": "Nível de preto HDR",
++        "setting.hdr_highlights.about": "Ajusta as áreas claras.",
++        "setting.hdr_highlights.label": "Realces HDR",
++        "setting.hdr_shadows.about": "Ajusta as áreas escuras.",
++        "setting.hdr_shadows.label": "Sombras HDR",
++        "setting.hdr_contrast.about": "Altera o contraste da cena.",
++        "setting.hdr_contrast.label": "Contraste HDR",
++        "setting.hdr_saturation.about": "Ajusta a intensidade das cores.",
++        "setting.hdr_saturation.label": "Saturação HDR",
++        "setting.hdr_vignette.about": "0 remove a vinheta e 1 a mantém.",
++        "setting.hdr_vignette.label": "Vinheta HDR",
+         "setting.hud_placement.about": "Posicionamento experimental do radar na saída ultrawide nativa.",
+         "setting.hud_placement.label": "Posição do HUD",
+         "setting.hud_scale.about": "Tamanho experimental do radar, ancorado no canto inferior esquerdo.",
+@@ -592,6 +610,7 @@
+         "setting.ssro_sample_count.label": "Amostras em espaço de tela",
+         "setting.start_reason.hdr_output": "o estado HDR da tela é informado ao título e o espaço de cor da swap chain é escolhido uma vez na inicialização",
+         "setting.start_reason.hdr_peak_nits": "o brilho máximo da tela é informado ao título uma vez na inicialização",
++        "setting.start_reason.hdr_tonemap": "Os shaders são selecionados ao iniciar com o HDR ativo.",
+         "setting.start_reason.hud_reset": "o reinício de quadros do HUD experimental não está disponível",
+         "setting.start_reason.no_update_hook": "sem hook da condição de atualização do gerenciador de configurações",
+         "setting.start_reason.no_upscaler_or_reset": "não há DLSS nem FSR, ou não há hook da reinicialização de quadros do jogo",
+diff --git a/locales/ru.json b/locales/ru.json
+index 55e8afebfe90c889ee2c8d338757a6e4cd329ec8..2809096afbd3e1a660a8d68fe81a8606559e64c9 100644
+--- a/locales/ru.json
++++ b/locales/ru.json
+@@ -514,6 +514,24 @@
+     "setting.hdr_paper_white.label": "Опорный белый HDR (нит)",
+     "setting.hdr_peak_nits.about": "Пиковая яркость дисплея, сообщаемая игре; на неё рассчитано её тональное отображение HDR. По умолчанию — значение, которое сообщает дисплей.",
+     "setting.hdr_peak_nits.label": "Пиковая яркость HDR (нит)",
++    "setting.hdr_tonemap.about": "Выбор кривой HDR до отрисовки интерфейса. При первом включении перезапустите игру.",
++    "setting.hdr_tonemap.label": "Тоновая кривая HDR",
++    "setting.hdr_tonemap_peak_nits.about": "Предел яркости в нитах. Режим display берёт значение монитора.",
++    "setting.hdr_tonemap_peak_nits.label": "Пик кривой HDR",
++    "setting.hdr_game_nits.about": "Белый в сцене в нитах независимо от интерфейса.",
++    "setting.hdr_game_nits.label": "Белый в сцене HDR",
++    "setting.hdr_black_floor.about": "Повышает уровень чёрного.",
++    "setting.hdr_black_floor.label": "Уровень чёрного HDR",
++    "setting.hdr_highlights.about": "Меняет светлые участки.",
++    "setting.hdr_highlights.label": "Светлые тона HDR",
++    "setting.hdr_shadows.about": "Меняет тёмные участки.",
++    "setting.hdr_shadows.label": "Тени HDR",
++    "setting.hdr_contrast.about": "Меняет контраст сцены.",
++    "setting.hdr_contrast.label": "Контраст HDR",
++    "setting.hdr_saturation.about": "Меняет интенсивность цветов.",
++    "setting.hdr_saturation.label": "Насыщенность HDR",
++    "setting.hdr_vignette.about": "0 убирает затемнение краёв, 1 сохраняет его.",
++    "setting.hdr_vignette.label": "Виньетка HDR",
+     "setting.hud_placement.about": "Экспериментальная настройка позиции радара для сверхширокого формата.",
+     "setting.hud_placement.label": "Позиция HUD",
+     "setting.hud_scale.about": "Экспериментальная настройка размера радара. Он остаётся в левом нижнем углу.",
+@@ -590,6 +608,7 @@
+     "setting.ssro_sample_count.label": "Сэмплы SSRO",
+     "setting.start_reason.hdr_output": "состояние HDR дисплея передаётся приложению, а цветовое пространство swap chain выбирается один раз при запуске",
+     "setting.start_reason.hdr_peak_nits": "пиковая яркость дисплея передаётся приложению один раз при запуске",
++    "setting.start_reason.hdr_tonemap": "Шейдеры выбираются при запуске с включённым HDR.",
+     "setting.start_reason.hud_reset": "экспериментальный сброс кадра HUD недоступен",
+     "setting.start_reason.no_update_hook": "изменение этой настройки на ходу недоступно",
+     "setting.start_reason.no_upscaler_or_reset": "масштабирование или обновление графики на ходу недоступно",
+diff --git a/locales/tr.json b/locales/tr.json
+index ff3ec2b1b22d2adb09f92b20c5d7d8460b84ca18..f08ee44ec7fdfa0391706fdd6a6b1134d7985601 100644
+--- a/locales/tr.json
++++ b/locales/tr.json
+@@ -517,6 +517,24 @@
+         "setting.hdr_paper_white.label": "HDR kağıt beyazı (nit)",
+         "setting.hdr_peak_nits.about": "Ekranın oyuna bildirilen en yüksek parlaklığı; oyunun HDR ton eşlemesi bunu hedefler. Varsayılan, ekranın bildirdiği değerdir.",
+         "setting.hdr_peak_nits.label": "HDR en yüksek parlaklık (nit)",
++        "setting.hdr_tonemap.about": "Arayüz çizilmeden önce HDR eğrisini seçer. İlk açışta oyunu yeniden başlatın.",
++        "setting.hdr_tonemap.label": "HDR ton eşleme",
++        "setting.hdr_tonemap_peak_nits.about": "Parlaklığı nit cinsinden sınırlar. “display” ekran değerini kullanır.",
++        "setting.hdr_tonemap_peak_nits.label": "HDR eşleme tepe değeri",
++        "setting.hdr_game_nits.about": "Arayüzden bağımsız sahne beyazı (nit).",
++        "setting.hdr_game_nits.label": "HDR sahne beyazı",
++        "setting.hdr_black_floor.about": "Siyah düzeyini yükseltir.",
++        "setting.hdr_black_floor.label": "HDR siyah düzeyi",
++        "setting.hdr_highlights.about": "Parlak alanları ayarlar.",
++        "setting.hdr_highlights.label": "HDR parlak alanlar",
++        "setting.hdr_shadows.about": "Karanlık alanları ayarlar.",
++        "setting.hdr_shadows.label": "HDR gölgeler",
++        "setting.hdr_contrast.about": "Sahne kontrastını değiştirir.",
++        "setting.hdr_contrast.label": "HDR kontrastı",
++        "setting.hdr_saturation.about": "Renk yoğunluğunu ayarlar.",
++        "setting.hdr_saturation.label": "HDR doygunluğu",
++        "setting.hdr_vignette.about": "0 kenar karartmayı kaldırır, 1 korur.",
++        "setting.hdr_vignette.label": "HDR kenar karartma",
+         "setting.hud_placement.about": "Yerel ultra geniş ekran çıkışında deneysel radar konumu.",
+         "setting.hud_placement.label": "HUD konumu",
+         "setting.hud_scale.about": "Sol alta sabitlenmiş deneysel radar boyutu.",
+@@ -593,6 +611,7 @@
+         "setting.ssro_sample_count.label": "SSRO örnekleri",
+         "setting.start_reason.hdr_output": "ekranın HDR durumu başlığa bildirilir ve takas zincirinin renk alanı başlangıçta bir kez seçilir",
+         "setting.start_reason.hdr_peak_nits": "ekranın en yüksek parlaklığı başlığa başlangıçta bir kez bildirilir",
++        "setting.start_reason.hdr_tonemap": "Gölgelendiriciler HDR açıkken başlangıçta seçilir.",
+         "setting.start_reason.hud_reset": "deneysel HUD kare sıfırlaması kullanılamıyor",
+         "setting.start_reason.no_update_hook": "ayar yöneticisi güncelleme koşulu hook'u yok",
+         "setting.start_reason.no_upscaler_or_reset": "DLSS ve FSR yok veya kare sıfırlama hook'u yok",
+diff --git a/locales/zh-CN.json b/locales/zh-CN.json
+index 7ded1b0b9d55ff80fa1c6cc9e4cd7a2ab6f62167..ee1c8212e6a78dd97a0fd18421a4edfe8785dfab 100644
+--- a/locales/zh-CN.json
++++ b/locales/zh-CN.json
+@@ -520,6 +520,24 @@
+         "setting.hdr_paper_white.label": "HDR 纸白亮度（尼特）",
+         "setting.hdr_peak_nits.about": "告知游戏的显示器峰值亮度，游戏的 HDR 色调映射以此为目标。默认为显示器报告的数值。",
+         "setting.hdr_peak_nits.label": "HDR 峰值亮度（尼特）",
++        "setting.hdr_tonemap.about": "选择绘制界面前使用的 HDR 曲线。首次启用后需重启。",
++        "setting.hdr_tonemap.label": "HDR 色调映射",
++        "setting.hdr_tonemap_peak_nits.about": "限制高光亮度（尼特）。选择 display 可使用显示器的峰值。",
++        "setting.hdr_tonemap_peak_nits.label": "HDR 映射峰值",
++        "setting.hdr_game_nits.about": "场景白色亮度（尼特），独立于界面。",
++        "setting.hdr_game_nits.label": "HDR 场景纸白",
++        "setting.hdr_black_floor.about": "提高黑位。",
++        "setting.hdr_black_floor.label": "HDR 黑位",
++        "setting.hdr_highlights.about": "调整明亮区域。",
++        "setting.hdr_highlights.label": "HDR 高光",
++        "setting.hdr_shadows.about": "调整较暗区域。",
++        "setting.hdr_shadows.label": "HDR 阴影",
++        "setting.hdr_contrast.about": "调整场景对比度。",
++        "setting.hdr_contrast.label": "HDR 对比度",
++        "setting.hdr_saturation.about": "调整色彩浓度。",
++        "setting.hdr_saturation.label": "HDR 饱和度",
++        "setting.hdr_vignette.about": "0 移除暗角，1 保留原有效果。",
++        "setting.hdr_vignette.label": "HDR 暗角",
+         "setting.hud_placement.about": "原生超宽屏输出时的实验性雷达位置。",
+         "setting.hud_placement.label": "HUD 位置",
+         "setting.hud_scale.about": "锚定在左下角的实验性雷达尺寸。",
+@@ -596,6 +614,7 @@
+         "setting.ssro_sample_count.label": "屏幕空间采样",
+         "setting.start_reason.hdr_output": "显示器的 HDR 状态会在启动时告知程序，并选择交换链的色彩空间",
+         "setting.start_reason.hdr_peak_nits": "显示器的峰值亮度会在启动时告知程序",
++        "setting.start_reason.hdr_tonemap": "在启用 HDR 后启动时选择着色器。",
+         "setting.start_reason.hud_reset": "实验性 HUD 帧重置不可用",
+         "setting.start_reason.no_update_hook": "未挂钩设置管理器的更新条件",
+         "setting.start_reason.no_upscaler_or_reset": "DLSS 和 FSR 均不可用，或未挂钩游戏帧重置",
+diff --git a/locales/zh-TW.json b/locales/zh-TW.json
+index d2633a1b50db7b9adc83bdb0cafeb983e32a4370..8f4a9cab9d2bda76aa87aef9c062bad1735999ae 100644
+--- a/locales/zh-TW.json
++++ b/locales/zh-TW.json
+@@ -519,6 +519,24 @@
+         "setting.hdr_paper_white.label": "HDR 紙白亮度（尼特）",
+         "setting.hdr_peak_nits.about": "告知遊戲的顯示器峰值亮度，遊戲的 HDR 色調對應以此為目標。預設為顯示器回報的數值。",
+         "setting.hdr_peak_nits.label": "HDR 峰值亮度（尼特）",
++        "setting.hdr_tonemap.about": "選擇繪製介面前使用的 HDR 曲線。首次啟用後需重新啟動。",
++        "setting.hdr_tonemap.label": "HDR 色調映射",
++        "setting.hdr_tonemap_peak_nits.about": "限制高光亮度（尼特）。選擇 display 可使用顯示器的峰值。",
++        "setting.hdr_tonemap_peak_nits.label": "HDR 映射峰值",
++        "setting.hdr_game_nits.about": "場景白色亮度（尼特），獨立於介面。",
++        "setting.hdr_game_nits.label": "HDR 場景紙白",
++        "setting.hdr_black_floor.about": "提高黑位。",
++        "setting.hdr_black_floor.label": "HDR 黑位",
++        "setting.hdr_highlights.about": "調整明亮區域。",
++        "setting.hdr_highlights.label": "HDR 高光",
++        "setting.hdr_shadows.about": "調整較暗區域。",
++        "setting.hdr_shadows.label": "HDR 陰影",
++        "setting.hdr_contrast.about": "調整場景對比度。",
++        "setting.hdr_contrast.label": "HDR 對比度",
++        "setting.hdr_saturation.about": "調整色彩濃度。",
++        "setting.hdr_saturation.label": "HDR 飽和度",
++        "setting.hdr_vignette.about": "0 移除暗角，1 保留原有效果。",
++        "setting.hdr_vignette.label": "HDR 暗角",
+         "setting.hud_placement.about": "原生超寬螢幕輸出時的實驗性雷達位置。",
+         "setting.hud_placement.label": "HUD 位置",
+         "setting.hud_scale.about": "錨定於左下角的實驗性雷達尺寸。",
+@@ -595,6 +613,7 @@
+         "setting.ssro_sample_count.label": "螢幕空間取樣",
+         "setting.start_reason.hdr_output": "顯示器的 HDR 狀態會在啟動時告知程式，並選擇交換鏈的色彩空間",
+         "setting.start_reason.hdr_peak_nits": "顯示器的峰值亮度會在啟動時告知程式",
++        "setting.start_reason.hdr_tonemap": "在啟用 HDR 後啟動時選擇著色器。",
+         "setting.start_reason.hud_reset": "實驗性 HUD 幀重置無法使用",
+         "setting.start_reason.no_update_hook": "未掛鉤設定管理員的更新條件",
+         "setting.start_reason.no_upscaler_or_reset": "DLSS 和 FSR 皆不可用，或未掛鉤遊戲幀重置",

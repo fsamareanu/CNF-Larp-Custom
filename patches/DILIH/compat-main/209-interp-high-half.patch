@@ -1,0 +1,317 @@
+diff --git a/crates/larp-gpu/src/shader_cache.rs b/crates/larp-gpu/src/shader_cache.rs
+index 6488bd50e92f605f3679f4b1cf2fcd9c87d090da..e093ee3de0c826436bc7f1874d5b66ae4d256cdc 100644
+--- a/crates/larp-gpu/src/shader_cache.rs
++++ b/crates/larp-gpu/src/shader_cache.rs
+@@ -36,6 +36,42 @@ static CACHE: OnceLock<Cache> = OnceLock::new();
+ static HITS: AtomicU64 = AtomicU64::new(0);
+ static MISSES: AtomicU64 = AtomicU64::new(0);
+ 
++/// `LARP_INTERP_HIGH_HALF` (`report` or `1`, GIMZZY's larp fork v3.0.0): the translation
++/// tally (`larp_shader::emit::interp_high_half_summary`) every 20 s while it changes. Started
++/// at the first translation asked for, once; off: nothing (an unknown value said once).
++fn interp_report_start() {
++    static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++    if STARTED.load(Ordering::Relaxed) || STARTED.swap(true, Ordering::Relaxed) {
++        return;
++    }
++    let (mode, unknown) = larp_shader::emit::interp_high_half_setting();
++    if let Some(v) = unknown {
++        tracing::warn!(value = v, "LARP_INTERP_HIGH_HALF: not report, 1 or 0; off");
++    }
++    if mode == larp_shader::emit::InterpHigh::Off {
++        return;
++    }
++    tracing::info!(
++        "interp high half (LARP_INTERP_HIGH_HALF={}): f16 pixel interpolations counted at translation{}; a line every 20 s while it changes",
++        mode.name(),
++        if mode == larp_shader::emit::InterpHigh::Live { " and written into the half op_sel[3] names" } else { "" }
++    );
++    let spawned = std::thread::Builder::new().name("larp-interp-report".into()).spawn(|| {
++        let mut last = None;
++        loop {
++            std::thread::sleep(std::time::Duration::from_secs(20));
++            let line = larp_shader::emit::interp_high_half_summary();
++            if line.is_some() && line != last {
++                tracing::info!("{}", line.as_deref().unwrap_or_default());
++            }
++            last = line;
++        }
++    });
++    if let Err(e) = spawned {
++        tracing::warn!(error = %e, "interp high half: the report thread was not started");
++    }
++}
++
+ /// Keeps translated shaders in `dir` from now on.
+ pub fn use_shader_cache(dir: PathBuf) {
+     match Cache::open(dir) {
+@@ -468,6 +504,7 @@ fn translation(
+     id: &'static str,
+     quad_masked: bool,
+ ) -> Result<(HostShader, NativeMeta), String> {
++    interp_report_start();
+     let c = Container::parse(container).map_err(|e| e.to_string())?;
+     let hash64 = match full_hash {
+         Some(h) if c.raw.len() == container.len() => {
+diff --git a/crates/larp-shader/src/emit/interphigh.rs b/crates/larp-shader/src/emit/interphigh.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..0f529535be2fb9a699b52eb0a9cdacae1712d545
+--- /dev/null
++++ b/crates/larp-shader/src/emit/interphigh.rs
+@@ -0,0 +1,192 @@
++//! `LARP_INTERP_HIGH_HALF`: 16-bit pixel interpolation (`v_interp_p2_f16`)
++//! into the HIGH half of its destination register.
++//!
++//! The VOP3 form carries op_sel in bits 11 to 14 of its first dword; bit 14
++//! (op_sel[3]) is the destination half of a 16-bit result, as for every
++//! other 16-bit VOP3 operation (`write_half`). Distinct from the attribute
++//! half the instruction reads (`high`, bit 8 of its first source field,
++//! `Operand::Attr::high`), which the lowering already honours. Until this
++//! switch the lowering wrote the low half whatever op_sel said, and ignored
++//! the instruction's clamp and output modifier.
++//!
++//! Modes (`0`, `off`: the old translation byte for byte; unset is `1` since 1.3):
++//! - `report`: legacy low-half translation; each program translated this run is
++//!   scanned once and its `v_interp_p2_f16` counted (with op_sel[3], with
++//!   clamp, with an output modifier, reading the attribute's high half),
++//!   by stage, with the programs that have any high-half write ([`summary`],
++//!   printed by `larp-gpu`'s shader cache every 20 s while it changes). A program served from the shader cache is not translated
++//!   and not counted; the switch is part of the cache's key, so the first
++//!   run with it set translates everything it loads.
++//! - `1`: the same count, and the f16 interpolation is lowered as the
++//!   instruction says: the output modifier, then clamp, then one rounding
++//!   to 16 bits, written into the op_sel[3] half with the other kept
++//!   (this covers Darner's fix, VIctory e29391f: without the high half the
++//!   edge-fade alpha of a packed f16 interpolant was never written, and
++//!   smoke, fire and vortices drew as full-opacity rectangles).
++//!
++//! Ported from GIMZZY's larp fork v3.0.0 (GPL-3.0-or-later).
++
++use std::collections::{BTreeMap, HashSet};
++use std::sync::Mutex;
++
++use crate::native::HwStage;
++use crate::gfx10::Fields;
++use crate::ir::Program;
++
++/// The mode of [`interp_high_half`].
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum InterpHigh {
++    Off,
++    Report,
++    Live,
++}
++
++impl InterpHigh {
++    /// The switch's value for this mode.
++    pub fn name(self) -> &'static str {
++        match self {
++            InterpHigh::Off => "0",
++            InterpHigh::Report => "report",
++            InterpHigh::Live => "1",
++        }
++    }
++}
++
++/// The mode of a switch value (`None`: unset); the second is the value
++/// when it is none of the known ones (then off).
++fn parse(v: Option<&str>) -> (InterpHigh, Option<String>) {
++    let Some(v) = v else {
++        // on unless asked off: the fix the larp forks ship (larpcity/larp #2095, 7b6f7c77)
++        return (InterpHigh::Live, None);
++    };
++    let v = v.trim().to_ascii_lowercase();
++    match v.as_str() {
++        "" | "0" | "off" => (InterpHigh::Off, None),
++        "report" => (InterpHigh::Report, None),
++        "1" | "on" => (InterpHigh::Live, None),
++        _ => (InterpHigh::Off, Some(v)),
++    }
++}
++
++/// The switch as set (read once), and the value it was set to when that is
++/// none of the known ones (then off).
++pub fn interp_high_half_setting() -> (InterpHigh, Option<&'static str>) {
++    static SET: std::sync::OnceLock<(InterpHigh, Option<&'static str>)> = std::sync::OnceLock::new();
++    *SET.get_or_init(|| {
++        let v = std::env::var_os("LARP_INTERP_HIGH_HALF");
++        let (mode, unknown) = parse(v.as_ref().map(|v| v.to_string_lossy()).as_deref());
++        (mode, unknown.map(|u| &*Box::leak(u.into_boxed_str())))
++    })
++}
++
++/// The mode translations run in (`LARP_INTERP_HIGH_HALF`, part of the
++/// shader cache's key, `crate::SWITCHES`).
++pub fn interp_high_half() -> InterpHigh {
++    interp_high_half_setting().0
++}
++
++/// Counts by stage: f16 second halves, with op_sel[3], with clamp, with an
++/// output modifier, reading the attribute's high half; programs scanned,
++/// programs with a high-half write.
++#[derive(Default, Clone, Copy)]
++struct Counts {
++    p2_f16: u64,
++    dst_high: u64,
++    clamp: u64,
++    omod: u64,
++    attr_high: u64,
++    programs: u64,
++    programs_high: u64,
++}
++
++struct Tally {
++    by_stage: BTreeMap<HwStage, Counts>,
++    /// The programs scanned (by hash): a program translated twice (its
++    /// quad mask variant, another form) is counted once.
++    seen: HashSet<u64>,
++}
++
++static TALLY: Mutex<Option<Tally>> = Mutex::new(None);
++
++/// Scans program `p` (hash `hash`, of `stage`) once, with the switch on.
++pub(super) fn scan(hash: u64, stage: HwStage, p: &Program) {
++    if interp_high_half() == InterpHigh::Off {
++        return;
++    }
++    {
++        let mut t = TALLY.lock().unwrap_or_else(|e| e.into_inner());
++        let t = t.get_or_insert_with(|| Tally { by_stage: BTreeMap::new(), seen: HashSet::new() });
++        if !t.seen.insert(hash) {
++            return;
++        }
++    }
++    let mut c = Counts { programs: 1, ..Counts::default() };
++    for inst in p.blocks.iter().flat_map(|b| &b.insts) {
++        if inst.name() != "v_interp_p2_f16" {
++            continue;
++        }
++        let Fields::Valu(v) = &inst.fields else { continue };
++        c.p2_f16 += 1;
++        c.dst_high += u64::from(v.opsel >> 3 & 1 != 0);
++        c.clamp += u64::from(v.clamp);
++        c.omod += u64::from(v.omod != 0);
++        c.attr_high += u64::from(matches!(v.src.first(), Some(crate::gfx10::Operand::Attr { high: true, .. })));
++    }
++    c.programs_high = u64::from(c.dst_high > 0);
++    let mut t = TALLY.lock().unwrap_or_else(|e| e.into_inner());
++    let Some(t) = t.as_mut() else { return };
++    let s = t.by_stage.entry(stage).or_default();
++    s.p2_f16 += c.p2_f16;
++    s.dst_high += c.dst_high;
++    s.clamp += c.clamp;
++    s.omod += c.omod;
++    s.attr_high += c.attr_high;
++    s.programs += c.programs;
++    s.programs_high += c.programs_high;
++}
++
++/// The tally as one line (`None` with the switch off).
++pub fn summary() -> Option<String> {
++    let mode = interp_high_half();
++    if mode == InterpHigh::Off {
++        return None;
++    }
++    let t = TALLY.lock().unwrap_or_else(|e| e.into_inner());
++    let stages: Vec<String> = t
++        .as_ref()
++        .map(|t| {
++            t.by_stage
++                .iter()
++                .map(|(stage, c)| {
++                    format!(
++                        "{stage:?}: programs {} (with a high-half write {}), v_interp_p2_f16 {}: op_sel[3] high half {}, \
++                         clamp {}, omod {}, attribute high half read {}",
++                        c.programs, c.programs_high, c.p2_f16, c.dst_high, c.clamp, c.omod, c.attr_high
++                    )
++                })
++                .collect()
++        })
++        .unwrap_or_default();
++    Some(format!(
++        "interp high half (LARP_INTERP_HIGH_HALF={}, {}): programs translated this run by stage: {}",
++        mode.name(),
++        if mode == InterpHigh::Live { "lowered into the op_sel half with clamp and omod" } else { "count only, legacy low-half output" },
++        if stages.is_empty() { "none yet".to_owned() } else { stages.join("; ") }
++    ))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::{InterpHigh, parse};
++
++    #[test]
++    fn the_switch_parses_or_stays_off() {
++        assert_eq!(parse(None).0, InterpHigh::Live);
++        assert_eq!(parse(Some("0")).0, InterpHigh::Off);
++        assert_eq!(parse(Some(" Report ")).0, InterpHigh::Report);
++        assert_eq!(parse(Some("1")).0, InterpHigh::Live);
++        let (mode, unknown) = parse(Some("yes"));
++        assert_eq!(mode, InterpHigh::Off);
++        assert_eq!(unknown.as_deref(), Some("yes"));
++    }
++}
+diff --git a/crates/larp-shader/src/emit/lower.rs b/crates/larp-shader/src/emit/lower.rs
+index 3434abb1ee9a5e8eb601b768e49be1a49511c3e9..b89f8af2ec6f8c69fcdb4e8bf020d332e0e9e1fe 100644
+--- a/crates/larp-shader/src/emit/lower.rs
++++ b/crates/larp-shader/src/emit/lower.rs
+@@ -18698,6 +18698,11 @@ impl<'a> Lower<'a> {
+                     // An f32 result from 16-bit vertex values.
+                     let f = half(self, h)?.ok_or("a packed input half no element holds")?;
+                     self.as_int(f)
++                } else if f16 && super::interphigh::interp_high_half() != super::interphigh::InterpHigh::Live {
++                    // DILIH's off and report modes both use the old low-half translation.
++                    let f = half(self, h)?.ok_or("a packed input half no element holds")?;
++                    let lo = to_f16(self, f);
++                    self.low_half(inst, reg, lo)
+                 } else if f16 {
+                     // omod, then clamp, before the one rounding to 16 bits (as
+                     // `valu16_op` does); op_sel[3] picks the destination half and
+diff --git a/crates/larp-shader/src/emit/mod.rs b/crates/larp-shader/src/emit/mod.rs
+index a12730a837350f4771dd7cfd78df8400e932e4e4..3abb86003d2fce8de8a7280e4500279c4c27823f 100644
+--- a/crates/larp-shader/src/emit/mod.rs
++++ b/crates/larp-shader/src/emit/mod.rs
+@@ -147,6 +147,7 @@ mod fastfp_tests;
+ mod f16host_tests;
+ #[cfg(any(feature = "host", all(test, windows)))]
+ pub mod host;
++mod interphigh;
+ mod lower;
+ mod made;
+ mod own_bits;
+@@ -167,6 +168,7 @@ use larp_core::wine::on_wine;
+ 
+ pub use sampler::StaticSampler;
+ pub use bary_gs::{barycentric_gs, reads_emulated_barycentrics};
++pub use interphigh::{InterpHigh, interp_high_half, interp_high_half_setting, summary as interp_high_half_summary};
+ pub use lower::{
+     EMULATED_BARYCENTRICS, INTEL_COMMITTED_GUARD, INTEL_TABLE_ATOMICS, INTEL_LDS_WAVE_FENCE, EMULATED_CORNER, barycentrics_emulated, bvh_fences_enabled,
+     coherent_views_enabled, heap_first_lane_enabled, host_float_bits, host_nvidia,
+@@ -1101,6 +1103,7 @@ fn emit_hashed(
+     res: &resource::Resources,
+ ) -> Result<HostShader, ShaderError> {
+     let _zone = larp_tracy::zone!("shader: emit");
++    interphigh::scan(hash, native.stage, p);
+     ir::with_gone(by_hash::stripped_gone_of(hash), || {
+         let rewritten = (native.stage == HwStage::Cs)
+             .then(|| ir::reconverge_entry_barrier(p))
+diff --git a/crates/larp-shader/src/lib.rs b/crates/larp-shader/src/lib.rs
+index 45307a8275cdf92ed9b9c3d248f533ae654b9511..c44c1df27b9158080d185640a6588ce72bdbad8e 100644
+--- a/crates/larp-shader/src/lib.rs
++++ b/crates/larp-shader/src/lib.rs
+@@ -97,6 +97,7 @@ pub fn sources() -> &'static [&'static str] {
+         include_str!("emit/container.rs"),
+         include_str!("emit/f16native.rs"),
+         include_str!("emit/halves.rs"),
++        include_str!("emit/interphigh.rs"),
+         include_str!("emit/lower.rs"),
+         include_str!("emit/lower/dot.rs"),
+         include_str!("emit/lower/exchange.rs"),
+@@ -186,6 +187,7 @@ pub const SWITCHES: &[&str] = &[
+     "LARP_GROUP_SYNC",
+     "LARP_HEAP_FIRST_LANE",
+     "LARP_HOST_WAVE",
++    "LARP_INTERP_HIGH_HALF",
+     "LARP_JOIN_EDGES",
+     "LARP_LDS_ONE_HALF",
+     "LARP_LOOP_EXIT",

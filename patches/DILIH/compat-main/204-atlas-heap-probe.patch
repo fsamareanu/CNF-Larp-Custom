@@ -1,0 +1,66 @@
+diff --git a/crates/larp-gpu/src/descriptor/host.rs b/crates/larp-gpu/src/descriptor/host.rs
+index 78e119b81455e184008972aea1b757a48b000852..437670de1f26d7b105443a39c3fbffebe6c96a4b 100644
+--- a/crates/larp-gpu/src/descriptor/host.rs
++++ b/crates/larp-gpu/src/descriptor/host.rs
+@@ -420,7 +420,7 @@ pub(crate) fn probe_view_limit() {
+         // end 606,782, heap view 606,783). Giving AMD `UNCAPPED_VIEWS` (2,097,152) shifted
+         // those slots so lighting & RT shadows read garbage and rendered pitch black!
+         // `LARP_VIEW_HEAP=uncapped` opts back into the larger heap if needed.
+-        let uncapped = larp_core::switch::word("LARP_VIEW_HEAP", &["uncapped"]).is_some();
++        let uncapped = crate::shader_replace::uncapped_requested();
+         // Other vendors keep the larger heap when every replacement has its
+         // variant for it (as before the port).
+         let missing_wide_variants = crate::shader_replace::missing_wide_variants();
+diff --git a/crates/larp-gpu/src/shader_replace.rs b/crates/larp-gpu/src/shader_replace.rs
+index c4ec54e41511d4bf00eb1c2ddfaad0bb43d47a95..117b36d9ea8649a99da6031ff5d0f039293d3108 100644
+--- a/crates/larp-gpu/src/shader_replace.rs
++++ b/crates/larp-gpu/src/shader_replace.rs
+@@ -395,6 +395,16 @@ fn wide_heap() -> bool {
+     larp_shader::emit::view_heap_limit() == (1 << 21) - 1
+ }
+ 
++/// The replacement folder can open before the device probes its heap.
++/// Use the same explicit request here and in the later allocation probe.
++pub(crate) fn uncapped_requested() -> bool {
++    larp_core::switch::word("LARP_VIEW_HEAP", &["uncapped"]).is_some()
++}
++
++fn needs_wide_readers(limit: u32, requested: bool) -> bool {
++    if limit == 0 { requested } else { limit == (1 << 21) - 1 }
++}
++
+ /// [`pick_heap_variant`] for a heap known to be wide (2M slots) or not.
+ fn pick_for_heap<'a>(wide_heap: bool, hash: &str, stage: &str, file: &'a File) -> Option<&'a File> {
+     if wide_heap {
+@@ -655,10 +665,14 @@ fn read(dir: &Path, expected: &str) -> Result<HashMap<(String, &'static str), Fi
+             }
+         }
+     }
++    // The automatic heap probe stays portable if any wide variant is absent.
++    // An explicit uncapped request can override that safeguard before we know
++    // the host, so require both sets in case the wide allocation falls back.
++    let wide = needs_wide_readers(larp_shader::emit::view_heap_limit(), uncapped_requested());
+     // Never turn on the translated writers with a partial set of replacement readers.
+     let complete = atlas && complete_atlas(|hash| {
+         readers.get(&(hash.to_owned(), "compute")).is_some_and(|file| {
+-            !wide_heap() || file.path.file_name().is_some_and(|f| {
++            !wide || file.path.file_name().is_some_and(|f| {
+                 load(&dir.join("heap-2097152").join(f)).is_ok()
+             })
+         })
+@@ -1818,6 +1832,15 @@ mod tests {
+         assert!(rebuilt_pq_taken("76cf21306691cd0c.pixel.dxil", false));
+     }
+ 
++    #[test]
++    fn shadow_readers_follow_the_requested_then_the_actual_heap() {
++        use super::needs_wide_readers;
++        assert!(!needs_wide_readers(0, false));
++        assert!(needs_wide_readers(0, true));
++        assert!(!needs_wide_readers(999_999, true));
++        assert!(needs_wide_readers(2_097_151, false));
++    }
++
+     #[test]
+     fn partial_shadow_sets_keep_the_title_layout() {
+         assert!(complete_atlas(|_| true));

@@ -1,0 +1,609 @@
+diff --git a/crates/larp-gpu/build.rs b/crates/larp-gpu/build.rs
+index b89517c20f6b52e0882989d4959d34928fbfbffa..2bae8f9dfbe77a23ce8cfe5689f844f3528ccfa9 100644
+--- a/crates/larp-gpu/build.rs
++++ b/crates/larp-gpu/build.rs
+@@ -1,5 +1,5 @@
+ //! Compiles D3D12 Memory Allocator and the layer's two C functions over it (`d3d12ma/`), for
+-//! `src/texheap.rs`. Only a Windows target has D3D12.
++//! `src/texheap.rs`, and the MSVC compiler guard. Only a Windows target has D3D12.
+ 
+ mod build_atlas;
+ 
+@@ -14,6 +14,7 @@ fn main() {
+     println!("cargo:rerun-if-changed=d3d12ma/D3D12MemAlloc.cpp");
+     println!("cargo:rerun-if-changed=d3d12ma/D3D12MemAlloc.h");
+     println!("cargo:rerun-if-changed=d3d12ma/shim.cpp");
++    println!("cargo:rerun-if-changed=d3d12ma/seh_guard.cpp");
+     println!("cargo:rerun-if-env-changed=RUSTC");
+     println!("cargo:rerun-if-changed=../../Cargo.lock");
+     let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+@@ -44,6 +45,10 @@ fn main() {
+         build.file("d3d12ma/test_shim.cpp");
+     }
+     build.warnings(false).compile("larp_d3d12ma");
++    // MSVC SEH requires a C translation unit separate from the C++ allocator.
++    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
++        cc::Build::new().file("d3d12ma/seh_guard.cpp").flag("/TC").warnings(false).compile("larp_seh_guard");
++    }
+ }
+ 
+ /// The build's configuration beyond the sources and `rustc`, for the pipeline
+diff --git a/crates/larp-gpu/d3d12ma/seh_guard.cpp b/crates/larp-gpu/d3d12ma/seh_guard.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..89606ff51d2edbc5de5610b8623a57e3fe2b6d09
+--- /dev/null
++++ b/crates/larp-gpu/d3d12ma/seh_guard.cpp
+@@ -0,0 +1,69 @@
++// Structured Exception Handling (SEH) guard around host D3D12 shader compiler
++// calls (`Create*PipelineState`, `LARP_COMPILER_GUARD=1`). Compiled as plain C (`/TC`) so
++// MSVC table-based SEH (`__try`/`__except`) does not conflict with C++ exception
++// handling (`/EHsc`). From larp-amd 4.6.1 (iceboerg00, GPL-3.0-or-later), via
++// larp-frontier v2026.12.08-exp2.
++#include <stdint.h>
++#include <windows.h>
++
++typedef struct LarpSehFault {
++    uint32_t code;
++    uint32_t access_kind;
++    uint64_t address;
++    uint64_t access_address;
++} LarpSehFault;
++
++static int is_compiler_fault(unsigned int code) {
++    switch (code) {
++        case EXCEPTION_ACCESS_VIOLATION:
++        case EXCEPTION_IN_PAGE_ERROR:
++        case EXCEPTION_ILLEGAL_INSTRUCTION:
++        case EXCEPTION_PRIV_INSTRUCTION:
++        case EXCEPTION_INT_DIVIDE_BY_ZERO:
++        case EXCEPTION_ARRAY_BOUNDS_EXCEEDED:
++        case EXCEPTION_DATATYPE_MISALIGNMENT:
++        case 0xE06D7363u: // Uncaught MSVC C++ exception escaping the driver
++            return 1;
++        default:
++            return 0;
++    }
++}
++
++static int filter_seh(unsigned int code, PEXCEPTION_POINTERS ep, LarpSehFault* out) {
++    if (!is_compiler_fault(code)) {
++        return EXCEPTION_CONTINUE_SEARCH;
++    }
++    if (out) {
++        out->code = code;
++        out->address = (ep && ep->ExceptionRecord)
++            ? (uint64_t)(uintptr_t)ep->ExceptionRecord->ExceptionAddress
++            : 0;
++        if ((code == EXCEPTION_ACCESS_VIOLATION || code == EXCEPTION_IN_PAGE_ERROR)
++            && ep && ep->ExceptionRecord && ep->ExceptionRecord->NumberParameters >= 2) {
++            out->access_kind = (uint32_t)ep->ExceptionRecord->ExceptionInformation[0];
++            out->access_address = (uint64_t)ep->ExceptionRecord->ExceptionInformation[1];
++        } else {
++            out->access_kind = 0;
++            out->access_address = 0;
++        }
++    }
++    return EXCEPTION_EXECUTE_HANDLER;
++}
++
++// Invokes `fn(ctx)` inside an SEH frame. Returns 1 on normal return, 0 if a
++// driver compiler fault was caught (filling `*fault`).
++int larp_seh_call(void (*fn)(void*), void* ctx, LarpSehFault* fault) {
++#if defined(_MSC_VER)
++    __try {
++        fn(ctx);
++        return 1;
++    } __except (filter_seh(GetExceptionCode(), GetExceptionInformation(), fault)) {
++        return 0;
++    }
++#else
++    (void)filter_seh;
++    (void)fault;
++    fn(ctx);
++    return 1;
++#endif
++}
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 47fbb8977f65babd706737fefc012d0641e5f3ba..dd33748c2355efe9fef6d41b2bd27db50523b6a2 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -4890,6 +4890,7 @@ fn create() -> windows::core::Result<Host> {
+         // default one when none was picked). Where that cannot be asked, what the pick
+         // stored stays.
+         record_host_vendor(desc.as_ref().map_or(0, |d| d.VendorId));
++        crate::pipeline::say_compiler_guard();
+         INTEL_XE_HPG.store(
+             desc.as_ref().is_some_and(|d| is_xe_hpg_device(d.VendorId, d.DeviceId)),
+             Ordering::Relaxed,
+diff --git a/crates/larp-gpu/src/pipeline.rs b/crates/larp-gpu/src/pipeline.rs
+index a421feb91a550b88f85fb8973ee7c56b883f04a5..f427c7f5e59e80e33a94108d9fcb31900c13e3cf 100644
+--- a/crates/larp-gpu/src/pipeline.rs
++++ b/crates/larp-gpu/src/pipeline.rs
+@@ -1033,7 +1033,7 @@ static FUNCTIONS: Table<24> = {
+ };
+ 
+ mod blobs;
+-pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
++pub(crate) use blobs::{WindowsIdentity, say_compiler_guard, set_windows_identity};
+ pub(crate) use chunks::release_note;
+ pub(crate) use make::{SinceReport, created_total, since_report};
+ #[cfg(test)]
+diff --git a/crates/larp-gpu/src/pipeline/blobs.rs b/crates/larp-gpu/src/pipeline/blobs.rs
+index afd6eb7f3abcdd9f47241aa84d1802dca036fd76..61d15691413217b9a2d2c1c9b49056ca504d04d8 100644
+--- a/crates/larp-gpu/src/pipeline/blobs.rs
++++ b/crates/larp-gpu/src/pipeline/blobs.rs
+@@ -53,6 +53,12 @@ use windows::Win32::Graphics::Direct3D12::*;
+ /// readers.
+ use larp_core::config::parse_saturating_u128;
+ 
++/// `LARP_COMPILER_GUARD`, `LARP_LOG_PIPELINE_COMPILE`: around the host's pipeline creations.
++#[path = "blobs/guard.rs"]
++mod guard;
++/// The compiler guard's line (on or off, and why), said once the host card is known.
++pub(crate) use guard::say as say_compiler_guard;
++
+ #[cfg(test)]
+ #[path = "blobs/hardware_test.rs"]
+ mod hardware_test;
+@@ -777,7 +783,7 @@ fn pipeline_in<T>(
+             let created = Instant::now();
+             let made = {
+                 let _call = call("load", name);
+-                create(Some(&blob))
++                guard::create(name, KINDS[kind], "load", label_now, || create(Some(&blob)))
+             };
+             match made {
+                 Ok(pso) => {
+@@ -826,7 +832,7 @@ fn pipeline_in<T>(
+     let created = Instant::now();
+     let pso = {
+         let _call = call("make", name);
+-        create(None)?
++        guard::create(name, KINDS[kind], "make", label_now, || create(None))?
+     };
+     let driver = created.elapsed();
+     COUNTS.without[kind].add(driver);
+diff --git a/crates/larp-gpu/src/pipeline/blobs/guard.rs b/crates/larp-gpu/src/pipeline/blobs/guard.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..fbf4284a579750e4af7d4fe0ef907fd1eb407728
+--- /dev/null
++++ b/crates/larp-gpu/src/pipeline/blobs/guard.rs
+@@ -0,0 +1,373 @@
++//! The guard around the driver's pipeline compiler (`LARP_COMPILER_GUARD`: on by default on AMD
++//! and Intel cards, off on NVIDIA and others; `=1`/`=0` force it) and the compile log
++//! (`LARP_LOG_PIPELINE_COMPILE`), from larp-amd 4.6.1 (iceboerg00, GPL-3.0-or-later), via
++//! larp-frontier v2026.12.08-exp2 (`d3d12ma/seh_guard.cpp`, built as C).
++//!
++//! With the guard, a fault in the driver's shader compiler while a host pipeline is created (an
++//! access violation, an illegal instruction, a C++ exception leaving the driver: Intel Arc's
++//! `igc-default64.dll`, AMD's `amdxc64`) ends that creation with `E_FAIL` instead of the game;
++//! the pipeline is then left out as any the host refuses. What the fault leaves of the driver's
++//! state is not known: it is said, with the pipeline, so a crash that follows can be put down
++//! to it. A compiler that ends the process itself (a fail-fast) is not caught, and neither is a
++//! fault the driver catches itself and answers with a removed device.
++//!
++//! On by default on AMD and Intel since #296: AMD's `amdxc64.dll` dereferenced null while an
++//! RX 9070 XT built a pipeline at boot, and the game closed. The guard costs one SEH frame
++//! (table-based on x64: nothing on entry), a closure call and a once-read flag per creation,
++//! against the milliseconds to seconds of the compile itself.
++
++use crate::host::INTEL;
++use std::io::Write;
++use std::sync::{Mutex, OnceLock};
++
++const NVIDIA: u32 = 0x10de;
++const AMD: u32 = 0x1002;
++
++fn vendor_name(id: u32) -> &'static str {
++    match id {
++        NVIDIA => "NVIDIA",
++        AMD => "AMD",
++        INTEL => "Intel",
++        0x1414 => "Microsoft (software)",
++        0 => "unknown",
++        _ => "other",
++    }
++}
++
++#[repr(C)]
++#[derive(Default)]
++struct SehFault {
++    code: u32,
++    access_kind: u32,
++    address: u64,
++    access_address: u64,
++}
++
++#[cfg(target_env = "msvc")]
++unsafe extern "C-unwind" {
++    fn larp_seh_call(
++        f: unsafe extern "C-unwind" fn(*mut std::ffi::c_void),
++        ctx: *mut std::ffi::c_void,
++        fault: *mut SehFault,
++    ) -> i32;
++}
++
++// Non-MSVC Windows targets have no linked SEH shim. Only logging is available.
++#[cfg(not(target_env = "msvc"))]
++unsafe fn larp_seh_call(
++    f: unsafe extern "C-unwind" fn(*mut std::ffi::c_void),
++    ctx: *mut std::ffi::c_void,
++    _: *mut SehFault,
++) -> i32 {
++    // SAFETY: same caller contract as the native shim.
++    unsafe { f(ctx) };
++    1
++}
++
++/// What `LARP_COMPILER_GUARD` asks: on for `1`/`on`, off for `0`/`off`, the card's default
++/// (`None`) unset, empty or anything else.
++fn asked(value: Option<&str>) -> Option<bool> {
++    let v = value?.trim();
++    if v == "1" || v.eq_ignore_ascii_case("on") {
++        Some(true)
++    } else if v == "0" || v.eq_ignore_ascii_case("off") {
++        Some(false)
++    } else {
++        None
++    }
++}
++
++/// Whether the guard is on for a card of PCI vendor `vendor` with `LARP_COMPILER_GUARD` set to
++/// `value`, and why (for the log line): the switch forces it either way; else on for AMD and Intel
++/// cards, whose compilers have faulted building the game's pipelines (#296), and off for NVIDIA
++/// and any other or unknown card.
++fn guard_for(vendor: u32, value: Option<&str>) -> (bool, &'static str) {
++    match asked(value) {
++        Some(on) => (on, "forced by LARP_COMPILER_GUARD"),
++        None => (matches!(vendor, AMD | INTEL), vendor_name(vendor)),
++    }
++}
++
++/// `LARP_COMPILER_GUARD` and the host card's maker (read once, said once: [`say`] at the
++/// device, before any pipeline is made).
++fn guard_on() -> bool {
++    #[cfg(test)]
++    if FORCED_FOR_TEST.get() {
++        return true;
++    }
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        if !cfg!(target_env = "msvc") {
++            tracing::info!("compiler guard: off (requires MSVC SEH)");
++            return false;
++        }
++        let (on, why) = guard_for(
++            crate::host::host_vendor(),
++            std::env::var("LARP_COMPILER_GUARD").ok().as_deref(),
++        );
++        tracing::info!(
++            "compiler guard: {} ({why}): a fault in the driver's shader compiler {}",
++            if on { "on" } else { "off" },
++            if on {
++                "leaves that pipeline out, named in the log, and the game goes on"
++            } else {
++                "closes the game (LARP_COMPILER_GUARD=1 catches it)"
++            }
++        );
++        on
++    })
++}
++
++/// Says the guard's line ([`guard_on`]) once the host card is known.
++pub(crate) fn say() {
++    guard_on();
++}
++
++#[cfg(test)]
++thread_local! {
++    /// The guard on for this test thread, whatever the card and the switch.
++    static FORCED_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++}
++
++/// Runs `f` with the guard on for this thread (tests).
++#[cfg(all(test, target_env = "msvc"))]
++pub(super) fn guarded_for_test<R>(f: impl FnOnce() -> R) -> R {
++    struct Reset;
++    impl Drop for Reset {
++        fn drop(&mut self) {
++            FORCED_FOR_TEST.set(false);
++        }
++    }
++    FORCED_FOR_TEST.set(true);
++    let _reset = Reset;
++    f()
++}
++
++enum CompileLog {
++    Off,
++    Stderr,
++    File(Mutex<std::fs::File>),
++}
++
++/// `LARP_LOG_PIPELINE_COMPILE`: `1`/`stderr` or a file's path: a line with the pipeline's
++/// blob name and shaders written and flushed before every host pipeline creation, so that a
++/// crash the guard does not catch still names the pipeline it was compiling.
++fn compile_log() -> &'static CompileLog {
++    static LOG: OnceLock<CompileLog> = OnceLock::new();
++    LOG.get_or_init(|| {
++        let Ok(raw) = std::env::var("LARP_LOG_PIPELINE_COMPILE") else {
++            return CompileLog::Off;
++        };
++        let v = raw.trim();
++        if v.is_empty() || v == "0" || v.eq_ignore_ascii_case("off") {
++            return CompileLog::Off;
++        }
++        if v == "1" || v.eq_ignore_ascii_case("stderr") {
++            tracing::info!("pipelines: each creation said before it is made, on stderr (LARP_LOG_PIPELINE_COMPILE)");
++            return CompileLog::Stderr;
++        }
++        match std::fs::OpenOptions::new().create(true).append(true).open(v) {
++            Ok(f) => {
++                tracing::info!(path = v, "pipelines: each creation said before it is made (LARP_LOG_PIPELINE_COMPILE)");
++                CompileLog::File(Mutex::new(f))
++            }
++            Err(e) => {
++                tracing::warn!(path = v, error = %e, "pipelines: LARP_LOG_PIPELINE_COMPILE not opened, on stderr");
++                CompileLog::Stderr
++            }
++        }
++    })
++}
++
++fn flush_line(line: &str) {
++    match compile_log() {
++        CompileLog::Off => {}
++        CompileLog::Stderr => {
++            let mut err = std::io::stderr().lock();
++            let _ = writeln!(err, "{line}");
++            let _ = err.flush();
++        }
++        CompileLog::File(file) => {
++            let mut f = file.lock().unwrap_or_else(|e| e.into_inner());
++            let _ = writeln!(f, "{line}");
++            let _ = f.flush();
++        }
++    }
++}
++
++/// `module+offset` of a code address, or the address alone.
++fn located(address: usize) -> String {
++    use windows_sys::Win32::Foundation::HMODULE;
++    use windows_sys::Win32::System::LibraryLoader::{
++        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW,
++        GetModuleHandleExW,
++    };
++    let mut module: HMODULE = std::ptr::null_mut();
++    // SAFETY: looks up the module holding `address`, its count unchanged.
++    let found = unsafe {
++        GetModuleHandleExW(
++            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
++            address as *const u16,
++            &mut module,
++        )
++    };
++    if found == 0 {
++        return format!("{address:#x}");
++    }
++    let mut path = [0u16; 260];
++    // SAFETY: a loaded module and the buffer's length.
++    let len = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) };
++    let path = String::from_utf16_lossy(&path[..len as usize]);
++    let name = path.rsplit('\\').next().unwrap_or(&path);
++    format!("{name}+{:#x}", address.saturating_sub(module as usize))
++}
++
++/// Runs `create` (a host `Create*PipelineState` for the blob `name`, of `kind`, `mode` "load"
++/// or "make"), said first with `LARP_LOG_PIPELINE_COMPILE` and guarded when [`guard_on`];
++/// `shaders` names its shaders (stage and hash each) for those lines. A caught fault is said
++/// once, at error, with the blob, the shaders and the faulting module+offset, and ends in
++/// `E_FAIL`: the maker keeps "no host pipeline" as that pipeline's answer for the run
++/// (`super::super::make`), so it is not made again.
++pub(super) fn create<T, F: FnOnce() -> windows::core::Result<T>>(
++    name: &str,
++    kind: &str,
++    mode: &str,
++    shaders: impl Fn() -> String,
++    create: F,
++) -> windows::core::Result<T> {
++    let logging = !matches!(compile_log(), CompileLog::Off);
++    if logging {
++        flush_line(&format!(
++            "pipeline-compile tid={} mode={mode} kind={kind} blob={name} shaders={}",
++            crate::host::thread_id(),
++            shaders()
++        ));
++    }
++    if !guard_on() {
++        return create();
++    }
++    struct Ctx<F, T> {
++        func: Option<F>,
++        result: Option<windows::core::Result<T>>,
++    }
++    // "C-unwind": the guard's handler unwinds through this frame; a plain "C" one would
++    // abort the process there instead.
++    unsafe extern "C-unwind" fn trampoline<F: FnOnce() -> windows::core::Result<T>, T>(raw: *mut std::ffi::c_void) {
++        // SAFETY: `raw` is the `Ctx<F, T>` on `create`'s stack.
++        let ctx = unsafe { &mut *raw.cast::<Ctx<F, T>>() };
++        if let Some(func) = ctx.func.take() {
++            ctx.result = Some(func());
++        }
++    }
++    let mut ctx = Ctx { func: Some(create), result: None };
++    let mut fault = SehFault::default();
++    // SAFETY: `trampoline` runs at once inside `larp_seh_call`'s `__try`, with a pointer to
++    // `ctx`, which outlives the call.
++    let ok = unsafe { larp_seh_call(trampoline::<F, T>, (&raw mut ctx).cast(), &raw mut fault) };
++    if ok != 0 {
++        return ctx.result.unwrap_or_else(|| Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL)));
++    }
++    // The closure's result was never made: forget what is left of it (the driver's, mid-call).
++    std::mem::forget(ctx);
++    let at = located(fault.address as usize);
++    let access = if fault.code == 0xC000_0005 {
++        let op = match fault.access_kind {
++            0 => "read",
++            1 => "write",
++            _ => "execute",
++        };
++        format!(" ({op} {:#x})", fault.access_address)
++    } else {
++        String::new()
++    };
++    tracing::error!(
++        thread = crate::host::thread_id(),
++        mode,
++        kind,
++        blob = name,
++        shaders = %shaders(),
++        exception = %format_args!("{:#010x}", fault.code),
++        at = %format!("{at}{access}"),
++        "host pipeline: the driver's shader compiler faulted, caught (LARP_COMPILER_GUARD): this pipeline is left out; \
++         if the game ends soon after, the fault may have left the driver broken"
++    );
++    if logging {
++        flush_line(&format!(
++            "pipeline-compile-CRASH tid={} mode={mode} kind={kind} blob={name} shaders={} code={:#010x} at={at}{access}",
++            crate::host::thread_id(),
++            shaders(),
++            fault.code
++        ));
++    }
++    Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL))
++}
++
++/// Simulate the exception record of a driver reading address 8 without an invalid Rust load.
++#[cfg(all(test, target_env = "msvc"))]
++pub(super) fn compiler_fault() -> ! {
++    #[link(name = "kernel32")]
++    unsafe extern "system-unwind" {
++        fn RaiseException(code: u32, flags: u32, count: u32, args: *const usize);
++    }
++    let args = [0usize, 8];
++    // SAFETY: valid exception parameters, raised inside the test's native SEH handler.
++    unsafe {
++        RaiseException(0xC000_0005, 0, args.len() as u32, args.as_ptr());
++    }
++    unreachable!("the guard should have handled the exception")
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// Unset: on for AMD and Intel (#296), off for NVIDIA, other and unknown cards.
++    #[test]
++    fn on_by_default_on_amd_and_intel_only() {
++        assert_eq!(guard_for(AMD, None), (true, "AMD"));
++        assert_eq!(guard_for(INTEL, None), (true, "Intel"));
++        assert_eq!(guard_for(NVIDIA, None), (false, "NVIDIA"));
++        assert_eq!(guard_for(0x1414, None), (false, "Microsoft (software)"));
++        assert_eq!(guard_for(0, None), (false, "unknown"));
++        // Empty or not a value it knows: the card's default.
++        assert_eq!(guard_for(AMD, Some("")), (true, "AMD"));
++        assert_eq!(guard_for(NVIDIA, Some("maybe")), (false, "NVIDIA"));
++    }
++
++    /// `LARP_COMPILER_GUARD=1`/`=0` (and on/off) force it on any card.
++    #[test]
++    fn the_switch_forces_it_either_way() {
++        let forced = "forced by LARP_COMPILER_GUARD";
++        for vendor in [AMD, INTEL, NVIDIA, 0] {
++            for on in ["1", " 1 ", "on", "ON"] {
++                assert_eq!(guard_for(vendor, Some(on)), (true, forced), "{vendor:#x} {on:?}");
++            }
++            for off in ["0", "off", " Off "] {
++                assert_eq!(guard_for(vendor, Some(off)), (false, forced), "{vendor:#x} {off:?}");
++            }
++        }
++    }
++
++    /// A fault inside the guard becomes `E_FAIL` and the call returns; a normal call passes its
++    /// result through. (The guard reads `LARP_COMPILER_GUARD` once: this calls the C side
++    /// directly.)
++    #[cfg(target_env = "msvc")]
++    #[test]
++    fn a_fault_is_caught_and_a_result_passes() {
++        unsafe extern "C-unwind" fn faults(_: *mut std::ffi::c_void) {
++            compiler_fault()
++        }
++        unsafe extern "C-unwind" fn sets(raw: *mut std::ffi::c_void) {
++            // SAFETY: a `u32` on the test's stack.
++            unsafe { *raw.cast::<u32>() = 7 };
++        }
++        let mut fault = SehFault::default();
++        // SAFETY: the fault is caught by the guard.
++        let ok = unsafe { larp_seh_call(faults, std::ptr::null_mut(), &raw mut fault) };
++        assert_eq!((ok, fault.code, fault.access_kind, fault.access_address), (0, 0xC000_0005, 0, 8));
++        let mut v = 0u32;
++        // SAFETY: as above, with no fault.
++        let ok = unsafe { larp_seh_call(sets, (&raw mut v).cast(), &raw mut fault) };
++        assert_eq!((ok, v), (1, 7));
++    }
++}
+diff --git a/crates/larp-gpu/src/pipeline/blobs/tests.rs b/crates/larp-gpu/src/pipeline/blobs/tests.rs
+index c67adce686c1583f0c16d12d0044c82bd7e4b465..32bd8e250223f43aa191f44b09aa72a985f298f7 100644
+--- a/crates/larp-gpu/src/pipeline/blobs/tests.rs
++++ b/crates/larp-gpu/src/pipeline/blobs/tests.rs
+@@ -595,3 +595,48 @@ fn a_blob_name_is_its_parts_hashed() {
+     let name = name("compute", root, &places, &[b"dxil"], "state");
+     assert_eq!(name, "d614f05c94c4ccf8a59f1f9ebd83b4e8");
+ }
++
++/// A driver compiler fault under the guard (#296) ends that pipeline's creation in `E_FAIL`, once
++/// per attempt (its cached blob's load, then one make), never in a loop, and writes no entry:
++/// the maker then keeps "no host pipeline" as its answer for the run (`make::Pending::make`).
++#[cfg(target_env = "msvc")]
++#[test]
++fn a_guarded_compiler_fault_fails_once_per_attempt() {
++    use windows::Win32::Foundation::E_FAIL;
++
++    let scratch = Scratch::new();
++    let store = disk(&scratch.0, A);
++    let attempts = std::cell::Cell::new(Vec::new());
++    let faulting = || {
++        guard::guarded_for_test(|| {
++            pipeline_in(
++                Some(&store),
++                PSO,
++                "graphics",
++                |cached| -> windows::core::Result<Arc<[u8]>> {
++                    let mut seen = attempts.take();
++                    seen.push(if cached.is_some() { "load" } else { "make" });
++                    attempts.set(seen);
++                    guard::compiler_fault()
++                },
++                |pso| Ok(pso.clone()),
++            )
++        })
++    };
++    let made_whole = || {
++        pipeline_in(Some(&store), PSO, "graphics", |_| Ok(Arc::<[u8]>::from(BLOB_A)), |pso| {
++            Ok(pso.clone())
++        })
++    };
++    // No blob: one make, caught.
++    assert_eq!(faulting().unwrap_err().code(), E_FAIL);
++    assert_eq!(attempts.take(), ["make"]);
++    assert!(!store.on_disk(PSO), "a faulted pipeline leaves no entry");
++    // A blob from an earlier make: its load faults, then one make, both caught.
++    assert_eq!(&*made_whole().unwrap(), BLOB_A);
++    await_persistence(&store, BLOB_A);
++    assert_eq!(faulting().unwrap_err().code(), E_FAIL);
++    assert_eq!(attempts.take(), ["load", "make"]);
++    // The test override has ended: a normal creation passes its result through.
++    assert_eq!(&*made_whole().unwrap(), BLOB_A);
++}
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
+index a4bcb056710745afffa19ec1df9b50688995235e..3ddf32242ac52305e14fc2e88b13daabd3cfde00 100644
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
+@@ -723,6 +723,7 @@ pub(crate) const PIPELINE_SOURCES: &[(&str, &str)] = &[
+     ("nullviews.rs", include_str!("../nullviews.rs")),
+     ("pipeline.rs", include_str!("../pipeline.rs")),
+     ("pipeline/blobs.rs", include_str!("blobs.rs")),
++    ("pipeline/blobs/guard.rs", include_str!("blobs/guard.rs")),
+     ("pipeline/catalog.rs", include_str!("catalog.rs")),
+     ("pipeline/chunks.rs", include_str!("chunks.rs")),
+     ("pipeline/chunks/atlas.rs", include_str!("chunks/atlas.rs")),

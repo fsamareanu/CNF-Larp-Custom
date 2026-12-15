@@ -1,0 +1,373 @@
+diff --git a/crates/larp-gpu/d3d12ma/shim.cpp b/crates/larp-gpu/d3d12ma/shim.cpp
+index eadfd521f7bd65b2c358b014ffee496051a6175f..8261345ee3746801576f58db71177b071e2f9114 100644
+--- a/crates/larp-gpu/d3d12ma/shim.cpp
++++ b/crates/larp-gpu/d3d12ma/shim.cpp
+@@ -38,6 +38,10 @@ static const GUID PIECE_SELF = { 0x7a1d2f60, 0x4c8b, 0x4e3a, { 0x9f, 0x5d, 0x6b,
+ // each heap's pieces take, for the kept textures' choice of which heap to empty (`larp_gpu::mips`).
+ static std::atomic<int> g_pack{0};
+ static std::atomic<int> g_track{0};
++// After LarpCeption (f23fa82, from NoxVI; GPL-3.0), each off unless the layer sets it
++// (`LARP_TEXHEAP_FAST`, `larp_gpu::texheap`): `g_cache` the device's sizes of a description kept per
++// thread (`requirements`); the late budget check is `larp_d3d12ma_texture_late`'s.
++static std::atomic<int> g_cache{0};
+ static std::mutex g_used_mutex;
+ static std::unordered_map<ID3D12Heap*, UINT64> g_used;
+ 
+@@ -184,10 +188,14 @@ static HRESULT attach_piece(D3D12MA::Allocation* piece, ID3D12Resource* texture,
+     return hr;
+ }
+ 
++// With `late` (not null), `grow` is not used: the heaps there are are tried first, and only where none
++// has room is `late` asked whether a heap may be made (`how` 1 where not: made all the same).
++using LateGrow = int (*)(UINT64 bytes);
++
+ // A piece of `info`'s size and alignment of a heap of the pool of targets (`target`), of the textures
+ // on 4 KiB (`on_small`) or of the other textures; `how` as `larp_d3d12ma_texture`'s, without the 4.
+ static HRESULT allocate(Heaps* heaps, const D3D12_RESOURCE_ALLOCATION_INFO* info, bool on_small, int target, BOOL grow,
+-                        D3D12MA::Allocation** out, UINT32* how) {
++                        LateGrow late, D3D12MA::Allocation** out, UINT32* how) {
+     *out = nullptr;
+     *how = 0;
+     D3D12MA::Allocation* piece = nullptr;
+@@ -205,12 +213,16 @@ static HRESULT allocate(Heaps* heaps, const D3D12_RESOURCE_ALLOCATION_INFO* info
+         const D3D12MA::ALLOCATION_FLAGS pack = g_pack.load(std::memory_order_relaxed)
+             ? D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY
+             : D3D12MA::ALLOCATION_FLAG_NONE;
+-        in.Flags = pack | (grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE);
++        // First try without growing when the budget decision is deferred.
++        const bool try_existing = late || !grow;
++        in.Flags = pack | (try_existing ? D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE : D3D12MA::ALLOCATION_FLAG_NONE);
+         hr = heaps->allocator->AllocateMemory(&in, info, &piece);
+-        if (FAILED(hr) && !grow) {
++        if (FAILED(hr) && try_existing) {
++            // AllocateMemory has returned and no allocator lock is held.
++            const bool may = late && late(heaps->block);
+             in.Flags = pack;
+             hr = heaps->allocator->AllocateMemory(&in, info, &piece);
+-            *how = 1;
++            *how = may ? 0 : 1;
+         }
+     }
+     if (SUCCEEDED(hr)) *out = piece;
+@@ -222,11 +234,11 @@ static HRESULT allocate(Heaps* heaps, const D3D12_RESOURCE_ALLOCATION_INFO* info
+ // `larp_d3d12ma_texture`'s, without the 4.
+ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* desc,
+                      const D3D12_RESOURCE_ALLOCATION_INFO* info, bool on_small, D3D12_RESOURCE_STATES state, BOOL grow,
+-                     ID3D12Resource** texture, UINT32* how) {
++                     LateGrow late, ID3D12Resource** texture, UINT32* how) {
+     *texture = nullptr;
+     const int target = (desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0;
+     D3D12MA::Allocation* piece = nullptr;
+-    HRESULT hr = allocate(heaps, info, on_small, target, grow, &piece, how);
++    HRESULT hr = allocate(heaps, info, on_small, target, grow, late, &piece, how);
+     if (FAILED(hr)) return hr;
+     hr = device->CreatePlacedResource(piece->GetHeap(), piece->GetOffset(), desc, state, nullptr, IID_PPV_ARGS(texture));
+     if (SUCCEEDED(hr)) hr = attach_piece(piece, *texture, *how == 2);
+@@ -238,33 +250,94 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
+     return hr;
+ }
+ 
++// The sizes the device answers for a description (`whole`, and `on4k` placed on 4 KiB where
++// `on_4k` allows it): they depend on the description alone. With `g_cache`, each thread keeps the
++// last 128 descriptions' by hash, so a texture of a description seen before asks the device nothing.
++struct Requirements {
++    const Heaps* owner;
++    D3D12_RESOURCE_DESC desc;
++    D3D12_RESOURCE_ALLOCATION_INFO whole;
++    D3D12_RESOURCE_ALLOCATION_INFO on4k;
++    bool has_small;
++};
++static constexpr UINT32 REQUIREMENT_SLOTS = 128;
++static thread_local Requirements requirements[REQUIREMENT_SLOTS] = {};
++
++static bool same_description(const D3D12_RESOURCE_DESC& a, const D3D12_RESOURCE_DESC& b) {
++    return a.Dimension == b.Dimension && a.Alignment == b.Alignment && a.Width == b.Width && a.Height == b.Height &&
++           a.DepthOrArraySize == b.DepthOrArraySize && a.MipLevels == b.MipLevels && a.Format == b.Format &&
++           a.SampleDesc.Count == b.SampleDesc.Count && a.SampleDesc.Quality == b.SampleDesc.Quality &&
++           a.Layout == b.Layout && a.Flags == b.Flags;
++}
++
++// `desc`'s sizes, as `larp_d3d12ma_texture` asks them: `whole`, then `on_4k`'s (`has_small`).
++static Requirements requirements_of(const Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC& desc) {
++    Requirements* slot = nullptr;
++    if (g_cache.load(std::memory_order_relaxed)) {
++        const UINT64 fields[] = { static_cast<UINT64>(desc.Dimension), desc.Alignment, desc.Width, desc.Height,
++                                  desc.DepthOrArraySize, desc.MipLevels, static_cast<UINT64>(desc.Format),
++                                  desc.SampleDesc.Count, desc.SampleDesc.Quality, static_cast<UINT64>(desc.Layout),
++                                  static_cast<UINT64>(desc.Flags) };
++        UINT64 hash = 14695981039346656037ull;
++        for (UINT64 value : fields) hash = (hash ^ value) * 1099511628211ull;
++        slot = &requirements[(hash ^ (hash >> 32)) & (REQUIREMENT_SLOTS - 1)];
++        if (slot->owner == heaps && same_description(slot->desc, desc)) return *slot;
++    }
++    Requirements made = {};
++    made.owner = heaps;
++    made.desc = desc;
++    made.whole = allocation_info(device, &desc);
++    if (made.whole.SizeInBytes != UINT64_MAX) {
++        D3D12_RESOURCE_DESC small_desc = desc;
++        made.on4k = made.whole;
++        made.has_small = on_4k(device, &small_desc, &made.on4k);
++        if (slot) *slot = made;
++    }
++    return made;
++}
++
+ // A texture of `asked` in `state`, placed in a piece of a heap; `bytes` is the piece's size. With
+ // `grow` its pool may make a heap for it; without, it is placed in the heaps there are, and only
+-// where none has room is a heap made all the same (`how` 1: the texture is needed). A texture
+-// larger than a heap gets a heap of its own (`how` 2). `how` has 4 added for a texture placed on
+-// 4 KiB, and `saved` is what that took less than the default alignment would have. A texture the
+-// device said it places on 4 KiB and then does not is placed at the default alignment.
+-extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* asked,
+-                                           D3D12_RESOURCE_STATES state, BOOL grow, ID3D12Resource** texture,
+-                                           UINT64* bytes, UINT32* how, UINT64* saved) {
++// where none has room is a heap made all the same (`how` 1: the texture is needed); with `late`, as
++// `place` says. A texture larger than a heap gets a heap of its own (`how` 2). `how` has 4 added for
++// a texture placed on 4 KiB, and `saved` is what that took less than the default alignment would
++// have. A texture the device said it places on 4 KiB and then does not is placed at the default
++// alignment.
++static HRESULT texture_with(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* asked,
++                            D3D12_RESOURCE_STATES state, BOOL grow, LateGrow late, ID3D12Resource** texture,
++                            UINT64* bytes, UINT32* how, UINT64* saved) {
+     *texture = nullptr;
+     *how = 0;
+     *saved = 0;
+     D3D12_RESOURCE_DESC desc = *asked;
+-    const D3D12_RESOURCE_ALLOCATION_INFO whole = allocation_info(device, &desc);
+-    if (whole.SizeInBytes == UINT64_MAX) return E_INVALIDARG;
+-    D3D12_RESOURCE_ALLOCATION_INFO info = whole;
+-    if (on_4k(device, &desc, &info)) {
+-        *bytes = info.SizeInBytes;
+-        if (SUCCEEDED(place(heaps, device, &desc, &info, true, state, grow, texture, how))) {
++    const Requirements r = requirements_of(heaps, device, desc);
++    if (r.whole.SizeInBytes == UINT64_MAX) return E_INVALIDARG;
++    if (r.has_small) {
++        desc.Alignment = D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT;
++        *bytes = r.on4k.SizeInBytes;
++        if (SUCCEEDED(place(heaps, device, &desc, &r.on4k, true, state, grow, late, texture, how))) {
+             *how += 4;
+-            *saved = whole.SizeInBytes - info.SizeInBytes;
++            *saved = r.whole.SizeInBytes - r.on4k.SizeInBytes;
+             return S_OK;
+         }
+         desc.Alignment = 0;
+     }
+-    *bytes = whole.SizeInBytes;
+-    return place(heaps, device, &desc, &whole, false, state, grow, texture, how);
++    *bytes = r.whole.SizeInBytes;
++    return place(heaps, device, &desc, &r.whole, false, state, grow, late, texture, how);
++}
++
++extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* asked,
++                                           D3D12_RESOURCE_STATES state, BOOL grow, ID3D12Resource** texture,
++                                           UINT64* bytes, UINT32* how, UINT64* saved) {
++    return texture_with(heaps, device, asked, state, grow, nullptr, texture, bytes, how, saved);
++}
++
++// `larp_d3d12ma_texture` with the budget asked late (`LARP_TEXHEAP_FAST`): `late` is asked whether a
++// heap may be made only where the heaps there are have no room.
++extern "C" HRESULT larp_d3d12ma_texture_late(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* asked,
++                                                D3D12_RESOURCE_STATES state, LateGrow late, ID3D12Resource** texture,
++                                                UINT64* bytes, UINT32* how, UINT64* saved) {
++    return texture_with(heaps, device, asked, state, TRUE, late, texture, bytes, how, saved);
+ }
+ 
+ // The bytes of the allocator's heaps of the card's own memory, and those of them in pieces taken (the
+@@ -275,6 +348,10 @@ extern "C" void larp_d3d12ma_set_keep_empty(Heaps* heaps, int keep) {
+     heaps->allocator->LarpSetKeepEmptyBlocks(keep != 0);
+ }
+ 
++extern "C" void larp_d3d12ma_set_cache(int cache) {
++    g_cache.store(cache != 0, std::memory_order_relaxed);
++}
++
+ // The heap a texture's piece is in (0: not known, as without `g_track`); `own` 1 for a texture with a
+ // heap of its own.
+ extern "C" UINT64 larp_d3d12ma_texture_heap(ID3D12Resource* texture, int* own) {
+@@ -386,7 +463,7 @@ extern "C" HRESULT larp_d3d12ma_piece(Heaps* heaps, UINT64 size, UINT64 alignmen
+     D3D12_RESOURCE_ALLOCATION_INFO info = {};
+     info.SizeInBytes = size;
+     info.Alignment = alignment;
+-    HRESULT hr = allocate(heaps, &info, on_4k_pool != 0, target, grow, piece, how);
++    HRESULT hr = allocate(heaps, &info, on_4k_pool != 0, target, grow, nullptr, piece, how);
+     if (SUCCEEDED(hr)) {
+         *heap = (*piece)->GetHeap();
+         *offset = (*piece)->GetOffset();
+diff --git a/crates/larp-gpu/src/texheap.rs b/crates/larp-gpu/src/texheap.rs
+index 7a4e6b43f6973e726784b82e206b6af4ea8600ac..389252c5ca3d5f5f1991495df20b2a92b981d719 100644
+--- a/crates/larp-gpu/src/texheap.rs
++++ b/crates/larp-gpu/src/texheap.rs
+@@ -91,6 +91,44 @@ unsafe extern "C" {
+     ) -> HRESULT;
+     fn larp_d3d12ma_attach(piece: *mut c_void, texture: *mut c_void) -> HRESULT;
+     fn larp_d3d12ma_let_go(piece: *mut c_void);
++    fn larp_d3d12ma_set_cache(cache: i32);
++    fn larp_d3d12ma_texture_late(
++        heaps: *mut c_void,
++        device: *mut c_void,
++        desc: *const D3D12_RESOURCE_DESC,
++        state: i32,
++        late: extern "C" fn(u64) -> i32,
++        texture: *mut *mut c_void,
++        bytes: *mut u64,
++        how: *mut u32,
++        saved: *mut u64,
++    ) -> HRESULT;
++}
++
++/// `LARP_TEXHEAP_FAST=1|cache|late` (off; A/B; after LarpCeption f23fa82,
++/// from NoxVI): `cache`, the device's sizes of a texture description (and
++/// whether it may be placed on 4 KiB) kept per thread for the last 128
++/// descriptions, instead of one or two `GetResourceAllocationInfo` calls a
++/// texture; `late`, the card's budget (`crate::cardmem::may_grow`) asked
++/// only when the heaps there are have no room for the texture, instead of
++/// before every texture. `1`: both. The textures land where they did.
++fn fast() -> (bool, bool) {
++    static ASKED: OnceLock<(bool, bool)> = OnceLock::new();
++    *ASKED.get_or_init(|| fast_options(std::env::var("LARP_TEXHEAP_FAST").ok().as_deref()))
++}
++
++fn fast_options(raw: Option<&str>) -> (bool, bool) {
++    match raw.map(str::trim) {
++        Some("1") => (true, true),
++        Some("cache") => (true, false),
++        Some("late") => (false, true),
++        _ => (false, false),
++    }
++}
++
++/// `late`'s word, for the shim: whether a heap of `bytes` may be made.
++extern "C" fn may_grow_late(bytes: u64) -> i32 {
++    i32::from(crate::cardmem::may_grow(bytes))
+ }
+ 
+ /// The size of a heap of the pools' on a card of 10 GiB or more: textures of
+@@ -180,6 +218,9 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
+                     let mut allocator = std::ptr::null_mut();
+                     larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, &mut allocator).ok()?;
+                     larp_d3d12ma_set_modes(i32::from(pack()), i32::from(crate::mips::kept_by_heap()));
++                    if fast().0 {
++                        larp_d3d12ma_set_cache(1);
++                    }
+                     // Empty heaps are kept, and given back by the layer's ceiling, on an Intel
+                     // adapter only; other hosts' pools give them back as the allocator does upstream.
+                     larp_d3d12ma_set_keep_empty(allocator, i32::from(crate::host::is_intel_vendor()));
+@@ -193,6 +234,10 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
+                          layer's pools, a heap made while the card's budget allows",
+                         block() >> 20
+                     );
++                    if fast() != (false, false) {
++                        let (cache, late) = fast();
++                        tracing::info!(cache, late, "placed textures: LARP_TEXHEAP_FAST (sizes kept per thread, budget asked late)");
++                    }
+                     Some(allocator)
+                 }
+                 Err(e) => {
+@@ -217,21 +262,39 @@ pub(crate) fn texture(
+     let allocator = allocator(host)?;
+     let mut texture = std::ptr::null_mut();
+     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
+-    let grow = crate::cardmem::may_grow(block());
+     // SAFETY: the allocator and the device are live; `desc` is a whole
+     // description the caller holds; the out pointers are ours.
+-    let made = unsafe {
+-        larp_d3d12ma_texture(
+-            allocator.0,
+-            host.device.as_raw(),
+-            desc,
+-            state.0,
+-            grow.into(),
+-            &mut texture,
+-            &mut bytes,
+-            &mut how,
+-            &mut saved,
+-        )
++    let made = if fast().1 {
++        unsafe {
++            larp_d3d12ma_texture_late(
++                allocator.0,
++                host.device.as_raw(),
++                desc,
++                state.0,
++                may_grow_late,
++                &mut texture,
++                &mut bytes,
++                &mut how,
++                &mut saved,
++            )
++        }
++    } else {
++        let grow = crate::cardmem::may_grow(block());
++        // SAFETY: the allocator and the device are live; `desc` is a whole
++        // description the caller holds; the out pointers are ours.
++        unsafe {
++            larp_d3d12ma_texture(
++                allocator.0,
++                host.device.as_raw(),
++                desc,
++                state.0,
++                grow.into(),
++                &mut texture,
++                &mut bytes,
++                &mut how,
++                &mut saved,
++            )
++        }
+     };
+     if made.is_err() || texture.is_null() {
+         static SAID: std::sync::Once = std::sync::Once::new();
+@@ -661,6 +724,36 @@ mod spare_tests {
+         }
+     }
+ 
++    #[test]
++    #[ignore = "requires a hardware D3D12 adapter"]
++    fn late_budget_is_only_asked_when_a_new_heap_is_needed() {
++        static CALLS: AtomicU64 = AtomicU64::new(0);
++        extern "C" fn deny(_: u64) -> i32 {
++            CALLS.fetch_add(1, Ordering::Relaxed);
++            0
++        }
++        let (device, allocator) = device_and_allocator();
++        let desc = texture_of_four_megabytes(D3D12_RESOURCE_FLAG_NONE);
++        let mut live = Vec::new();
++        for expected in [1, 1, 2] {
++            let mut raw = std::ptr::null_mut();
++            let (mut bytes, mut how, mut saved) = (0, 0, 0);
++            // SAFETY: the test owns the device, description and output storage.
++            unsafe {
++                larp_d3d12ma_texture_late(
++                    allocator, device.as_raw(), &desc, D3D12_RESOURCE_STATE_COMMON.0, deny,
++                    &mut raw, &mut bytes, &mut how, &mut saved,
++                )
++                .ok()
++                .unwrap();
++                assert!(!raw.is_null());
++                live.push(ID3D12Resource::from_raw(raw));
++            }
++            assert_eq!(CALLS.load(Ordering::Relaxed), expected);
++            assert_eq!(how, u32::from(live.len() != 2));
++        }
++    }
++
+     /// The allocator on a real device: no heap goes back as it empties, and
+     /// a ceiling gives back the heaps empty the longest first, down to it.
+     #[test]
+@@ -881,6 +974,16 @@ mod search_tests {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn texture_requirement_cache_and_late_budget_are_independent() {
++        assert_eq!(fast_options(None), (false, false));
++        assert_eq!(fast_options(Some("0")), (false, false));
++        assert_eq!(fast_options(Some(" cache ")), (true, false));
++        assert_eq!(fast_options(Some("late")), (false, true));
++        assert_eq!(fast_options(Some("1")), (true, true));
++        assert_eq!(fast_options(Some("unknown")), (false, false));
++    }
++
+     #[test]
+     fn small_cards_get_smaller_heaps() {
+         assert_eq!(block_for(6 << 30), SMALL_CARD_BLOCK);

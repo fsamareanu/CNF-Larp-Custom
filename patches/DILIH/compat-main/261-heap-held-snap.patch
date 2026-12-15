@@ -1,0 +1,515 @@
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index 9212d84d4c874c5ffe554635dc47cd520b2a4a98..8bc7976bef6ef0e350f796a69f9fb7ba0ab07869 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -2015,6 +2015,7 @@ struct Picks<T = crate::shadow::Shadow> {
+     /// The slots of each watched range.
+     by_watch: crate::host::FastMap<(u64, u64), std::collections::BTreeSet<u32>>,
+     watch_index: Option<Box<heappass::WatchIndex>>,
++    held: Option<Box<heappass::Held>>,
+     /// Per host copy that slots' views read (by the copy's address): what
+     /// they read of it ([`Span`]). Kept as slots are taken and put: a pass
+     /// refreshes each copy over the span its views cover, and working the
+@@ -2041,6 +2042,7 @@ impl<T> Default for Picks<T> {
+             by_entry: Default::default(),
+             by_watch: Default::default(),
+             watch_index: heappass::on().then(Box::default),
++            held: heappass::Held::new(),
+             spans: Default::default(),
+             views: 0,
+             published: None,
+@@ -2495,6 +2497,9 @@ impl<T> Picks<T> {
+                 }
+                 if span.from.is_empty() {
+                     self.spans.remove(&key);
++                    if let Some(held) = &mut self.held {
++                        held.update(key, false);
++                    }
+                     self.published = None;
+                 } else {
+                     if from_removed && *from == span.min_from {
+@@ -2542,6 +2547,9 @@ impl<T> Picks<T> {
+                 from_map.insert(*from, 1);
+                 let mut to_map = std::collections::BTreeMap::new();
+                 to_map.insert(*to, 1);
++                if let Some(held) = &mut self.held {
++                    held.update(key, true);
++                }
+                 self.spans.insert(
+                     key,
+                     Span { shadow: shadow.clone(), from: from_map, to: to_map, min_from: *from, max_to: *to },
+@@ -5298,6 +5306,7 @@ impl State {
+         // Per host copy, the span its picked views cover ([`Picks`]' own).
+         let views = picks.views;
+         let spans = picks.published_spans();
++        let held = picks.held.as_mut().map(|held| held.snapshot(&picks.spans));
+         // Refresh can defer work on the list. Let heap destruction acquire
+         // HEAP_PICKS independently of that work.
+         drop(kept);
+@@ -5307,8 +5316,17 @@ impl State {
+         // last-refreshed frame stamp (`Shadow::whole_due`) so an unwatched
+         // copy is refreshed at most once per strictly newer frame without
+         // keeping a map of past copy IDs.
+-        let due = spans.iter().filter(|(shadow, _, _)| !shadow.unwatched() || shadow.whole_due(frame));
++        let due = spans.iter().filter(|(shadow, _, _)| {
++            (held.is_none() || !shadow.only_held()) && (!shadow.unwatched() || shadow.whole_due(frame))
++        });
+         if heappass::on() {
++            #[cfg(not(feature = "diagnostics"))]
++            if let Some(set) = &held {
++                list.refresh_heap_held(set, due);
++            } else {
++                list.refresh_heap_spans(due);
++            }
++            #[cfg(feature = "diagnostics")]
+             list.refresh_heap_spans(due);
+         } else {
+             for (shadow, from, to) in due {
+diff --git a/crates/larp-gpu/src/draw/heappass.rs b/crates/larp-gpu/src/draw/heappass.rs
+index af8dd0277c1761b6d08c2b9149848a4d191c6226..acc3396a25b0bd1645305a54523d65606ba094bc 100644
+--- a/crates/larp-gpu/src/draw/heappass.rs
++++ b/crates/larp-gpu/src/draw/heappass.rs
+@@ -2,7 +2,7 @@
+ //! Picks snapshot still owns the spans. LarpCeption 53abddc and f4064c7
+ //! via DILIH (GPL-3.0). Keep the linear scan when the switch is off.
+ 
+-use std::sync::OnceLock;
++use std::sync::{Arc, OnceLock};
+ 
+ use crate::host::FastMap;
+ 
+@@ -18,6 +18,92 @@ pub(super) fn on() -> bool {
+     })
+ }
+ 
++/// Whether `LARP_HEAP_HELD_SNAP=1` with [`on`] (asked once; never in
++/// diagnostics builds, whose repeat checks look for each held copy).
++pub(super) fn held_on() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        let asked = std::env::var("LARP_HEAP_HELD_SNAP").is_ok_and(|v| v.trim() == "1");
++        let on = asked && on() && cfg!(not(feature = "diagnostics"));
++        if on {
++            tracing::info!(
++                "LARP_HEAP_HELD_SNAP=1: the heap pass's held copies go to a list as one shared set"
++            );
++        } else if asked {
++            tracing::warn!(
++                "LARP_HEAP_HELD_SNAP=1 needs LARP_FAST_HEAP_PASS=1 (and no diagnostics build): off"
++            );
++        }
++        on
++    })
++}
++
++/// Membership follows the existing spans map. Track keys rather than a
++/// second copy of its strong references. Materialize only changed buckets.
++pub(super) struct Held {
++    buckets: [crate::host::FastSet<usize>; crate::host::heapspans::BUCKETS],
++    dirty: u64,
++    set: Option<Arc<crate::host::heapspans::HeapHeldSet>>,
++}
++
++impl Held {
++    pub(super) fn new() -> Option<Box<Self>> {
++        held_on().then(|| Box::new(Self {
++            buckets: std::array::from_fn(|_| Default::default()),
++            dirty: u64::MAX,
++            set: None,
++        }))
++    }
++
++    pub(super) fn update(&mut self, key: usize, present: bool) {
++        let b = crate::host::heapspans::bucket(key);
++        if present {
++            self.buckets[b].insert(key);
++        } else {
++            self.buckets[b].remove(&key);
++        }
++        self.dirty |= 1 << b;
++    }
++
++    pub(super) fn snapshot(&mut self, spans: &FastMap<usize, super::Span>) -> Arc<crate::host::heapspans::HeapHeldSet> {
++        use crate::host::heapspans::{HeapHeldSet, HeldBucket};
++        if let Some(set) = &self.set
++            && self.dirty == 0
++        {
++            return set.clone();
++        }
++        let mut buckets = self.set.as_ref().map_or_else(
++            || std::array::from_fn(|_| Arc::new(HeldBucket::default())),
++            |set| set.buckets.clone(),
++        );
++        let mut dirty = self.dirty;
++        while dirty != 0 {
++            let b = dirty.trailing_zeros() as usize;
++            dirty &= dirty - 1;
++            let mut bucket = HeldBucket::default();
++            for &key in &self.buckets[b] {
++                let shadow = &spans[&key].shadow;
++                if shadow.only_held() {
++                    bucket.keys.insert(key);
++                    bucket.shadows.push(shadow.clone());
++                    if let Some(object) = shadow.uploaded_object() {
++                        bucket.uploaded.push(object.clone());
++                    }
++                }
++            }
++            buckets[b] = Arc::new(bucket);
++        }
++        let set = Arc::new(HeapHeldSet {
++            has_uploaded: buckets.iter().any(|b| !b.uploaded.is_empty()),
++            total: buckets.iter().map(|b| b.keys.len()).sum(),
++            buckets,
++        });
++        self.set = Some(set.clone());
++        self.dirty = 0;
++        set
++    }
++}
++
+ /// The slots of one watched range: almost always one.
+ enum WatchSlots {
+     One(u32),
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 38641a2eb36c48b6d4788eea50154ae8c40d8ad2..a630f9b6449e1f5f411180c5827fda7d4dccbb9c 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -35,7 +35,7 @@ mod fedmap;
+ pub(crate) mod sendprep;
+ pub(crate) mod uploadpool;
+ mod preludes;
+-mod heapspans;
++pub(crate) mod heapspans;
+ mod retirebuckets;
+ mod cardwait;
+ mod trims;
+@@ -7078,6 +7078,7 @@ struct Deferred {
+     /// Host copies whose card buffer is the layer's that the list's commands
+     /// read or write, each once, by pointer ([`HostList::hold_copy`]).
+     copies_held: FastMap<usize, std::sync::Arc<crate::shadow::Shadow>>,
++    heap_held: Vec<std::sync::Arc<heapspans::HeapHeldSet>>,
+     /// What else the list's commands need alive until it has run: a DLSS
+     /// feature it evaluated (`crate::dlss`).
+     held: Vec<Box<dyn std::any::Any + Send>>,
+@@ -7168,6 +7169,7 @@ impl Deferred {
+             kept_ids,
+             bound_pipelines,
+             copies_held,
++            heap_held,
+             held,
+             refreshed,
+             textures,
+@@ -7195,6 +7197,7 @@ impl Deferred {
+         kept_ids.reuse();
+         bound_pipelines.reuse();
+         copies_held.reuse();
++        heap_held.reuse();
+         held.reuse();
+         refreshed.reuse();
+         textures.reuse();
+@@ -7896,6 +7899,7 @@ struct Touch {
+     /// Copies of memory the GPU owns and buffer objects the lists name
+     /// (read or written: not told apart).
+     held: FastSet<usize>,
++    held_sets: Vec<std::sync::Arc<heapspans::HeapHeldSet>>,
+     /// The host copies the compare in the card's memory reads.
+     card: FastSet<usize>,
+     /// The host copies the fills of [`fill_late`] read in the preludes.
+@@ -7943,6 +7947,7 @@ impl Touch {
+                 for &key in deferred.copies_held.keys() {
+                     t.held.insert(key);
+                 }
++                heapspans::touch_sets(&mut t, &deferred);
+             }
+             for (shadow, address, len) in list.card_declared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                 add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len);
+@@ -7972,6 +7977,7 @@ impl Touch {
+     /// Whether the submission names host copy `shadow` at all.
+     fn names(&self, shadow: usize) -> bool {
+         self.held.contains(&shadow)
++            || self.held_sets.iter().any(|set| set.contains(shadow))
+             || self.reads.contains_key(&shadow)
+             || self.writes.contains_key(&shadow)
+             || self.steps.contains_key(&shadow)
+@@ -8053,7 +8059,9 @@ fn meet(a: &Touch, b: &Touch) -> Shared {
+     if (a.rt_write && (b.rt_read || b.rt_write)) || (b.rt_write && a.rt_read) {
+         s.order = true;
+     }
+-    s.held = a.held.iter().any(|k| b.names(*k)) || b.held.iter().any(|k| a.names(*k));
++    s.held = a.held.iter().any(|k| b.names(*k))
++        || b.held.iter().any(|k| a.names(*k))
++        || heapspans::sets_meet(a, b);
+     s
+ }
+ 
+@@ -11809,7 +11817,9 @@ impl Host {
+                 for (_, t) in &live {
+                     match (t, named.as_mut()) {
+                         (Some(t), Some(n)) => n.extend(
+-                            t.held.iter().chain(t.reads.keys()).chain(t.writes.keys()).chain(t.steps.keys()).chain(t.card.iter()).copied(),
++                            t.held.iter().chain(t.reads.keys()).chain(t.writes.keys()).chain(t.steps.keys()).chain(t.card.iter())
++                                .copied()
++                                .chain(t.held_sets.iter().flat_map(|set| set.keys())),
+                         ),
+                         _ => named = None,
+                     }
+@@ -15629,6 +15639,7 @@ impl HostList {
+                 && deferred.pooled.is_empty()
+                 && deferred.kept.is_empty()
+                 && deferred.copies_held.is_empty()
++                && deferred.heap_held.is_empty()
+                 && deferred.held.is_empty()
+                 && deferred.textures.is_empty()
+                 && deferred.writes.is_empty()
+@@ -16475,6 +16486,7 @@ impl HostList {
+                 && deferred.pooled.is_empty()
+                 && deferred.kept.is_empty()
+                 && deferred.copies_held.is_empty()
++                && deferred.heap_held.is_empty()
+                 && deferred.held.is_empty()
+                 && deferred.textures.is_empty()
+                 && deferred.writes.is_empty()
+diff --git a/crates/larp-gpu/src/host/heapspans.rs b/crates/larp-gpu/src/host/heapspans.rs
+index 642a720fb1a61bad34b5de317c4812df016cb058..bb0a1dcf96de4ddde78e402c3b35ca87ad9fee7c 100644
+--- a/crates/larp-gpu/src/host/heapspans.rs
++++ b/crates/larp-gpu/src/host/heapspans.rs
+@@ -4,11 +4,106 @@
+ use std::sync::Arc;
+ 
+ #[cfg(not(feature = "diagnostics"))]
+-use super::{Deferred, HELD_LATELY, Step};
+-use super::HostList;
++use super::{HELD_LATELY, Step};
++use super::{Deferred, FastSet, HostList, Touch};
+ use crate::askwhy::{Ask, Who};
+ use crate::shadow::Shadow;
+ 
++/// Buckets of a [`HeapHeldSet`]: a copy added or let go rebuilds one.
++pub(crate) const BUCKETS: usize = 64;
++
++/// The bucket of the copy at `key` (its pointer).
++pub(crate) fn bucket(key: usize) -> usize {
++    ((key >> 6).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (usize::BITS - 6)) & (BUCKETS - 1)
++}
++
++/// One bucket of a [`HeapHeldSet`].
++#[derive(Default)]
++pub(crate) struct HeldBucket {
++    /// The copies, kept alive while a list holds the set (not read).
++    #[allow(dead_code)]
++    pub(crate) shadows: Vec<Arc<Shadow>>,
++    pub(crate) keys: FastSet<usize>,
++    /// Their buffer objects (`crate::bufobj`), for the open-lock note.
++    pub(crate) uploaded: Vec<Arc<crate::bufobj::Object>>,
++}
++
++/// The copies whose card buffer is the layer's (`Shadow::only_held`) that a
++/// heap's picked views read, as of a pass: held by a list in one piece
++/// instead of one `copies_held` entry each, and named by its submission's
++/// [`Touch`] the same way. Buckets that did not change are shared with the
++/// set before.
++pub(crate) struct HeapHeldSet {
++    pub(crate) buckets: [Arc<HeldBucket>; BUCKETS],
++    pub(crate) has_uploaded: bool,
++    pub(crate) total: usize,
++}
++
++impl HeapHeldSet {
++    pub(crate) fn contains(&self, key: usize) -> bool {
++        self.buckets[bucket(key)].keys.contains(&key)
++    }
++
++    fn overlaps(&self, other: &Self) -> bool {
++        if self.total == 0 || other.total == 0 {
++            return false;
++        }
++        if std::ptr::eq(self, other) {
++            return true;
++        }
++        self.buckets.iter().zip(&other.buckets).any(|(a, b)| {
++            if a.keys.is_empty() || b.keys.is_empty() {
++                return false;
++            }
++            if Arc::ptr_eq(a, b) {
++                return true;
++            }
++            let (small, big) = if a.keys.len() <= b.keys.len() {
++                (&a.keys, &b.keys)
++            } else {
++                (&b.keys, &a.keys)
++            };
++            small.iter().any(|k| big.contains(k))
++        })
++    }
++
++    pub(crate) fn keys(&self) -> impl Iterator<Item = usize> + '_ {
++        self.buckets.iter().flat_map(|b| b.keys.iter().copied())
++    }
++}
++
++/// Whether a key of `t`'s reads, writes, steps, card or fills is in `set`.
++fn others_meet(t: &Touch, set: &HeapHeldSet) -> bool {
++    t.reads.keys().any(|k| set.contains(*k))
++        || t.writes.keys().any(|k| set.contains(*k))
++        || t.steps.keys().any(|k| set.contains(*k))
++        || t.card.iter().any(|k| set.contains(*k))
++        || t.fills.iter().any(|k| set.contains(*k))
++}
++
++/// [`super::meet`]'s held share for the held sets: one submission's set
++/// meets anything the other names. (Nothing without sets.)
++pub(super) fn sets_meet(a: &Touch, b: &Touch) -> bool {
++    a.held_sets
++        .iter()
++        .any(|s| b.held.iter().any(|k| s.contains(*k)) || others_meet(b, s))
++        || b.held_sets
++            .iter()
++            .any(|s| a.held.iter().any(|k| s.contains(*k)) || others_meet(a, s))
++        || a.held_sets
++            .iter()
++            .any(|s| b.held_sets.iter().any(|t| s.overlaps(t)))
++}
++
++/// The sets `deferred` holds into `t` ([`Touch::of`]), each once.
++pub(super) fn touch_sets(t: &mut Touch, deferred: &Deferred) {
++    for set in &deferred.heap_held {
++        if !t.held_sets.iter().any(|s| Arc::ptr_eq(s, set)) {
++            t.held_sets.push(set.clone());
++        }
++    }
++}
++
+ impl HostList {
+     /// The heap pass's ask of each `(copy, from, to)` of `spans`, as
+     /// `Shadow::refresh(self, from, to - from, Ask::sized(Who::HeapViews,
+@@ -40,6 +135,29 @@ impl HostList {
+         }
+     }
+ 
++    /// The heap pass's held copies as the shared `set` (held once by the
++    /// list, `LARP_HEAP_HELD_SNAP`), its buffer objects' open-lock notes,
++    /// and the refreshes of the other copies of `spans`, under one lock.
++    #[cfg(not(feature = "diagnostics"))]
++    pub(crate) fn refresh_heap_held<'a>(
++        &self,
++        set: &Arc<HeapHeldSet>,
++        others: impl Iterator<Item = &'a (Arc<Shadow>, u64, u64)>,
++    ) {
++        let mut deferred = self.deferred();
++        if set.total > 0 && !deferred.heap_held.iter().any(|s| Arc::ptr_eq(s, set)) {
++            deferred.heap_held.push(set.clone());
++        }
++        if set.has_uploaded {
++            for object in set.buckets.iter().flat_map(|b| b.uploaded.iter()) {
++                Self::open_use_locked(&mut deferred, object);
++            }
++        }
++        for (shadow, from, to) in others {
++            self.refresh_locked(&mut deferred, shadow, *from, *to);
++        }
++    }
++
+     /// `Shadow::owned_use` (without diagnostics) with the lock held:
+     /// [`HostList::hold_copy`], then the open-lock note of its buffer object.
+     #[cfg(not(feature = "diagnostics"))]
+@@ -83,3 +201,99 @@ impl HostList {
+         }
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn set_of(keys: &[usize]) -> HeapHeldSet {
++        let mut raw: Vec<HeldBucket> = (0..BUCKETS).map(|_| HeldBucket::default()).collect();
++        for &k in keys {
++            raw[bucket(k)].keys.insert(k);
++        }
++        let buckets: Vec<Arc<HeldBucket>> = raw.into_iter().map(Arc::new).collect();
++        HeapHeldSet {
++            buckets: buckets.try_into().ok().unwrap(),
++            has_uploaded: false,
++            total: keys.len(),
++        }
++    }
++
++    #[test]
++    fn snapshot_survives_deferred_release_and_meets_each_kind_of_copy() {
++        let key = 128;
++        let set = Arc::new(set_of(&[key]));
++        let mut deferred = Deferred::default();
++        deferred.heap_held.push(set.clone());
++        let mut touch = Touch::default();
++        touch_sets(&mut touch, &deferred);
++        touch_sets(&mut touch, &deferred);
++        drop(deferred);
++        assert_eq!(touch.held_sets.len(), 1);
++        assert!(touch.names(key));
++        assert!(!touch.names(key + 64));
++        for kind in 0..7 {
++            let mut other = Touch::default();
++            match kind {
++                0 => { other.reads.insert(key, vec![(0, 4)]); }
++                1 => { other.writes.insert(key, vec![(0, 4)]); }
++                2 => { other.steps.insert(key, vec![(0, 4)]); }
++                3 => { other.card.insert(key); }
++                4 => { other.fills.insert(key); }
++                5 => { other.held.insert(key); }
++                _ => other.held_sets.push(set.clone()),
++            }
++            assert!(super::super::meet(&touch, &other).held);
++            assert!(super::super::meet(&other, &touch).held);
++        }
++    }
++
++    /// The held share with sets is what it is with their keys put in `held`.
++    #[test]
++    fn sets_meet_as_their_keys_held() {
++        let mut rng = 0xfeed_face_cafe_babe_u64;
++        let mut next = move || {
++            rng ^= rng << 13;
++            rng ^= rng >> 7;
++            rng ^= rng << 17;
++            rng
++        };
++        for _ in 0..2000 {
++            let mut pair = [
++                (Touch::default(), Touch::default()),
++                (Touch::default(), Touch::default()),
++            ];
++            for (t, plain) in &mut pair {
++                for _ in 0..next() % 4 {
++                    let k = ((next() % 40) as usize) << 6;
++                    t.held.insert(k);
++                    plain.held.insert(k);
++                }
++                for _ in 0..next() % 3 {
++                    let k = ((next() % 40) as usize) << 6;
++                    t.reads.entry(k).or_default().push((0, 64));
++                    plain.reads.entry(k).or_default().push((0, 64));
++                }
++                for _ in 0..next() % 3 {
++                    let k = ((next() % 40) as usize) << 6;
++                    t.card.insert(k);
++                    plain.card.insert(k);
++                }
++                if next() % 2 == 0 {
++                    let keys: Vec<usize> = (0..next() % 6)
++                        .map(|_| ((next() % 40) as usize) << 6)
++                        .collect();
++                    plain.held.extend(keys.iter().copied());
++                    t.held_sets.push(Arc::new(set_of(&keys)));
++                }
++            }
++            let [(a, pa), (b, pb)] = &pair;
++            let plain =
++                pa.held.iter().any(|k| pb.names(*k)) || pb.held.iter().any(|k| pa.names(*k));
++            let with_sets = a.held.iter().any(|k| b.names(*k))
++                || b.held.iter().any(|k| a.names(*k))
++                || sets_meet(a, b);
++            assert_eq!(plain, with_sets);
++        }
++    }
++}

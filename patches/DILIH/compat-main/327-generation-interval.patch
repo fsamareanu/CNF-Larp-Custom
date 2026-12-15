@@ -1,0 +1,91 @@
+diff --git a/crates/larp-gpu/src/dlssfg.rs b/crates/larp-gpu/src/dlssfg.rs
+index 9d45acb4fb8f44cebbab795dd837c975fe9ae88b..0c848578d2f1ded7a9bb5dfd0d54dba2ce22c405 100644
+--- a/crates/larp-gpu/src/dlssfg.rs
++++ b/crates/larp-gpu/src/dlssfg.rs
+@@ -3721,10 +3721,7 @@ pub(crate) fn present(
+         if p.step <= Duration::from_millis(100) {
+             p.long_interval_reported = false;
+         }
+-        // Half the last step and half the one before: one long frame does
+-        // not double the next frame's steps.
+-        let step = clamp_step(p.step);
+-        p.interval = (p.interval + step) / 2;
++        p.interval = generation_interval(p.interval, p.step, crate::perf_flags::fg_pace_smooth());
+     }
+     let inputs = held(&SUBMITTED).take();
+     // Why this frame is presented as it is, if it is.
+@@ -3827,7 +3824,10 @@ pub(crate) fn present(
+     let mut failure: Option<String> = None;
+     let mut eval_invalid_param = false;
+     let swap_chain = p.swap_chain.as_raw();
+-    let frame_ms = p.step.as_secs_f32() * 1000.0;
++    let mut frame_ms = p.step.as_secs_f32() * 1000.0;
++    if crate::perf_flags::fg_pace_smooth() {
++        frame_ms = frame_ms.clamp(4.0, 100.0);
++    }
+     #[cfg(feature = "diagnostics")]
+     if let Some(gap) = p
+         .last_generated_shown
+@@ -4582,7 +4582,17 @@ fn anchor_poll(most: Duration, took: Duration) -> Duration {
+ 
+ /// Clamps a measured title frame step before smoothing into `Presenting::interval`.
+ fn clamp_step(step: Duration) -> Duration {
+-    step.clamp(Duration::from_millis(4), Duration::from_millis(160))
++    step.clamp(Duration::from_millis(4), Duration::from_millis(100))
++}
++
++/// A quarter of the last step with smoothing (SomeRandomGame via DILIH).
++fn generation_interval(previous: Duration, step: Duration, smooth: bool) -> Duration {
++    if smooth {
++        let step = step.clamp(Duration::from_millis(8), Duration::from_millis(67));
++        (previous * 3 + step) / 4
++    } else {
++        (previous + clamp_step(step)) / 2
++    }
+ }
+ 
+ /// Maximum fence-wait / schedule-shift budget for `pacer()`'s anchor.
+@@ -5762,13 +5772,23 @@ mod pacing_tests {
+         assert_eq!(clamp_step(Duration::from_millis(1)), Duration::from_millis(4));
+         assert_eq!(clamp_step(Duration::from_micros(33_333)), Duration::from_micros(33_333));
+         assert_eq!(clamp_step(Duration::from_micros(66_667)), Duration::from_micros(66_667));
+-        assert_eq!(clamp_step(Duration::from_millis(120)), Duration::from_millis(120));
+-        assert_eq!(clamp_step(Duration::from_millis(250)), Duration::from_millis(160));
++        assert_eq!(clamp_step(Duration::from_millis(99)), Duration::from_millis(99));
++        assert_eq!(clamp_step(Duration::from_millis(120)), Duration::from_millis(100));
++        assert_eq!(clamp_step(Duration::from_millis(250)), Duration::from_millis(100));
++    }
++
++    #[test]
++    fn generated_picture_interval_follows_the_selected_history_weight() {
++        let ms = Duration::from_millis;
++        assert_eq!(super::generation_interval(ms(20), ms(200), false), ms(60));
++        assert_eq!(super::generation_interval(ms(20), ms(200), true), Duration::from_micros(31_750));
++        assert_eq!(super::generation_interval(ms(20), ms(1), true), ms(17));
++        assert_eq!(super::generation_interval(ms(20), ms(20), true), ms(20));
+     }
+ 
+     #[test]
+     fn anchor_wait_cap_keeps_kept_before_next_present() {
+-        // 15 FPS (~66.7 ms), 30 FPS (~33.3 ms), 60 FPS (~16.7 ms), and clamped 160 ms.
++        // 15 FPS (~66.7 ms), 30 FPS (~33.3 ms), 60 FPS (~16.7 ms), and a 160 ms stall.
+         for interval in [
+             Duration::from_micros(16_667),
+             Duration::from_micros(33_333),
+diff --git a/crates/larp-gpu/src/perf_flags.rs b/crates/larp-gpu/src/perf_flags.rs
+index 8c2f93b8ef809a1599f200f8aa066023282a3ef9..5493d1596e520569ad31339e60d93f69ae27ab0a 100644
+--- a/crates/larp-gpu/src/perf_flags.rs
++++ b/crates/larp-gpu/src/perf_flags.rs
+@@ -22,6 +22,12 @@ pub(crate) fn env_opt_in(cell: &OnceLock<bool>, var: &str, label: &str) -> bool
+     })
+ }
+ 
++/// `LARP_FG_PACE_SMOOTH=1`: frame generation's interval 3/4 history, 1/4 the last step, held to 8-67 ms.
++pub(crate) fn fg_pace_smooth() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    env_opt_in(&ON, "LARP_FG_PACE_SMOOTH", "frame generation interval smoothed 75/25, 8-67 ms")
++}
++
+ /// `LARP_WATCH_INDEX=1`: the heap buffer pass finds the watched ranges a change meets in an ordered
+ /// index, not by asking every range (`crate::draw`'s `Watches`; Dan's Nerr fork, GPL-3.0-or-later).
+ pub(crate) fn watch_index() -> bool {

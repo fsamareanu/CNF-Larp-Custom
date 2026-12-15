@@ -1,0 +1,42 @@
+diff --git a/crates/larp-hle/src/modules/dstorage.rs b/crates/larp-hle/src/modules/dstorage.rs
+index bc8f2daad07dce67e8caefff4d1deebeec1269bf..7eeb0b7c2d1ea4de4359ee4badbf962e77245915 100644
+--- a/crates/larp-hle/src/modules/dstorage.rs
++++ b/crates/larp-hle/src/modules/dstorage.rs
+@@ -166,7 +166,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
+     }
+     // SAFETY: a handle we just opened and nobody else owns.
+     let file = unsafe { std::fs::File::from_raw_handle(handle) };
+-    let seeks = seek_penalty(&file);
++    let seeks = if readers_on() { seek_penalty(&file) } else { None };
+     tracing::debug!(path = name, iid = iid_text(iid), seek_penalty = ?seeks, "dstorage: file opened");
+     let id = store::FileId::of(&name, &file);
+     let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File::new(file, seeks, id));
+@@ -300,6 +300,18 @@ static FACTORY_VTABLE: Methods<16> = Methods([
+ ]);
+ 
+ // Files.
++/// Whether `LARP_DSTORAGE_READERS=1` (read once).
++fn readers_on() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = std::env::var("LARP_DSTORAGE_READERS").is_ok_and(|v| v.trim() == "1");
++        if on {
++            tracing::info!("dstorage: a read handle per worker on drives that do not seek (LARP_DSTORAGE_READERS)");
++        }
++        on
++    })
++}
++
+ 
+ struct File {
+     file: std::fs::File,
+@@ -1965,7 +1977,8 @@ mod queue_tests {
+         assert_eq!(open_file(std::ptr::null(), wide.as_ptr(), std::ptr::null(), &mut raw), 0);
+         // SAFETY: just created and not shared.
+         let state = &unsafe { &*raw.cast::<Instance<File>>() }.state;
+-        assert_eq!(state.no_readers.load(Ordering::Relaxed), seek_penalty(&state.file) != Some(false));
++        let expected = !readers_on() || seek_penalty(&state.file) != Some(false);
++        assert_eq!(state.no_readers.load(Ordering::Relaxed), expected);
+         release::<File>(raw.cast());
+         std::fs::remove_file(&path).unwrap();
+     }

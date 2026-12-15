@@ -1,0 +1,3038 @@
+diff --git a/apps/larp/src/hooks.rs b/apps/larp/src/hooks.rs
+index 85a4b20bdd1c81e694f7129c7e729ba922d8f635..a36514719747353f8c52d6f55853ca84f467fe6b 100644
+--- a/apps/larp/src/hooks.rs
++++ b/apps/larp/src/hooks.rs
+@@ -4113,3 +4113,165 @@ mod tests {
+         }
+     }
+ }
++
++/// `sr_init_reset`, `sr_frame_update`, and `sr_destroy` as they were.
++static SR_INIT_RESET: AtomicUsize = AtomicUsize::new(0);
++static SR_FRAME_UPDATE: AtomicUsize = AtomicUsize::new(0);
++static SR_DESTROY: AtomicUsize = AtomicUsize::new(0);
++
++/// In place of `sr_init_reset(arg)` (Ultra RT 2.0): the Ultra row's guard, decoupled Q3 probes,
++/// and GI High+ before the title reads its RT quality table, the clarity mode and full-res direct
++/// SR switch again after it wrote its own values.
++extern "system" fn sr_init_reset_hook(arg: usize) {
++    larp_hle::rt_clarity::before_sr_reset();
++    // SAFETY: stored before the detour is enabled; the original's signature.
++    let original: extern "system" fn(usize) = unsafe { std::mem::transmute(SR_INIT_RESET.load(Ordering::Acquire)) };
++    original(arg);
++    larp_hle::rt_clarity::after_sr_reset();
++}
++
++/// A pre-hook in place of a title function whose arguments and result are not known (PR #282's
++/// `sr_frame_update` and `sr_destroy`): the flags and every register a caller may pass something
++/// in (rcx, rdx, r8, r9 and xmm0-xmm3, with rax, r10, r11 and xmm4-xmm5) are kept over `$pre`
++/// (called with its shadow space, the stack on 16 bytes), then the function as it was runs with
++/// them and returns straight to its caller (its result in rax or xmm0 untouched). The PR's
++/// `fn(usize, usize, usize, usize) -> usize` forwarders would have dropped float arguments and a
++/// float result.
++macro_rules! pre_hook {
++    ($name:ident, $pre:path, $original:ident) => {
++        #[unsafe(naked)]
++        extern "C" fn $name() {
++            core::arch::naked_asm!(
++                "pushfq",
++                "push rax",
++                "push rcx",
++                "push rdx",
++                "push r8",
++                "push r9",
++                "push r10",
++                "push r11",
++                "sub rsp, 0x88",
++                "movups [rsp + 0x20], xmm0",
++                "movups [rsp + 0x30], xmm1",
++                "movups [rsp + 0x40], xmm2",
++                "movups [rsp + 0x50], xmm3",
++                "movups [rsp + 0x60], xmm4",
++                "movups [rsp + 0x70], xmm5",
++                "call {pre}",
++                "movups xmm0, [rsp + 0x20]",
++                "movups xmm1, [rsp + 0x30]",
++                "movups xmm2, [rsp + 0x40]",
++                "movups xmm3, [rsp + 0x50]",
++                "movups xmm4, [rsp + 0x60]",
++                "movups xmm5, [rsp + 0x70]",
++                "add rsp, 0x88",
++                "pop r11",
++                "pop r10",
++                "pop r9",
++                "pop r8",
++                "pop rdx",
++                "pop rcx",
++                "pop rax",
++                "popfq",
++                "jmp qword ptr [rip + {original}]",
++                pre = sym $pre,
++                original = sym $original,
++            )
++        }
++    };
++}
++
++/// At the entry of `sr_frame_update` (PR #282), once a frame on the render thread: the clarity
++/// values and the Q3 upscale switch put back where the title's timecycle tick put its own back
++/// (`larp_hle::rt_clarity::on_sr_frame_update`; skipped for a frame while larp's own writer runs).
++extern "C" fn sr_frame_updating() {
++    larp_hle::rt_clarity::on_sr_frame_update();
++}
++
++/// At the entry of `sr_destroy` (PR #282): the Ultra row's aliased tile pointers cleared before
++/// the title frees both arrays (`larp_hle::rt_clarity::before_sr_destroy`).
++extern "C" fn sr_destroying() {
++    larp_hle::rt_clarity::before_sr_destroy();
++}
++
++pre_hook!(sr_frame_update_hook, sr_frame_updating, SR_FRAME_UPDATE);
++pre_hook!(sr_destroy_hook, sr_destroying, SR_DESTROY);
++
++/// Ultra RT 2.0 ray-tracing tuning (sov87): detours `sr_init_reset`, `sr_frame_update`, and (when
++/// the Q3 guard is on) `sr_destroy` in the image at `base` only when a part of it is asked at the
++/// start (`rt_clarity`, `gi_high_plus`, `LARP_RT_Q3_NAN_GUARD`, on unless `=0` since 1.4,
++/// `LARP_GI_ULTRA_PROBES`, `LARP_GI_BATCH`); else nothing is placed. Call before the title runs, after the settings
++/// are loaded.
++pub fn rt_clarity(blake3_hex: &str, base: usize, image_size: usize) {
++    larp_hle::rt_clarity::read_env();
++    if !larp_hle::rt_clarity::asked() {
++        tracing::info!("rt tuning: nothing asked (rt_clarity off, gi_high_plus off, LARP_RT_Q3_NAN_GUARD=0, LARP_GI_ULTRA_PROBES and LARP_GI_BATCH unset); no hooks placed");
++        return;
++    }
++    let Some(table) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.rt_clarity.as_ref()) else {
++        tracing::warn!("rt tuning: no table for this build; rt_clarity, gi_high_plus and the Q3 guard do nothing");
++        return;
++    };
++    // Validate every required entry before installing any of the hooks.
++    let functions = [&table.sr_init_reset, &table.sr_frame_update, &table.sr_destroy];
++    let required = if larp_hle::rt_clarity::q3_guard_asked() { &functions[..] } else { &functions[..2] };
++    if base == 0 || base.checked_add(image_size).is_none()
++        || !table.fits_image(image_size)
++        || required.iter().any(|f| {
++            !(5..=19).contains(&f.entry.len()) || !f.rip_relative.is_empty()
++                || f.rva.checked_add(f.entry.len()).is_none_or(|end| end > image_size)
++                || !larp_loader::whole_instructions(f.entry)
++        })
++        || first_other_code(base, required).is_some()
++    {
++        tracing::warn!("rt tuning: required hook entries could not be verified, tuning disabled");
++        return;
++    }
++    let f = &table.sr_init_reset;
++    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title code
++    // runs yet; `detour` checks the entry's bytes first.
++    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, sr_init_reset_hook as *const () as usize, &SR_INIT_RESET) } {
++        Ok(()) => {
++            let fu = &table.sr_frame_update;
++            // SAFETY: as above. The preflight checked that the entry consists of whole
++            // instructions, and the thunk keeps every argument register.
++            match unsafe {
++                larp_loader::detour(base + fu.rva, fu.entry, fu.rip_relative, sr_frame_update_hook as *const () as usize, &SR_FRAME_UPDATE)
++            } {
++                Ok(()) => tracing::debug!("rt tuning: sr_frame_update at title+{:#x} hooked", fu.rva),
++                Err(e) => {
++                    tracing::warn!("rt tuning: sr_frame_update at title+{:#x} not placed: {e}; tuning disabled", fu.rva);
++                    return;
++                }
++            }
++            if larp_hle::rt_clarity::q3_guard_asked() {
++                let fd = &table.sr_destroy;
++                // SAFETY: as above.
++                match unsafe {
++                    larp_loader::detour(base + fd.rva, fd.entry, fd.rip_relative, sr_destroy_hook as *const () as usize, &SR_DESTROY)
++                } {
++                    Ok(()) => tracing::debug!("rt tuning: sr_destroy at title+{:#x} hooked (Q3 double-free guard)", fd.rva),
++                    Err(e) => {
++                        larp_hle::rt_clarity::disable_q3_guard();
++                        tracing::warn!(
++                            "rt tuning: sr_destroy at title+{:#x} not placed: {e}; Q3 guard disabled to avoid double-free",
++                            fd.rva
++                        );
++                    }
++                }
++            }
++            // SAFETY: the pinned image is mapped at base. Publish only after the
++            // required hooks are ready. A failed destroy hook disarmed Q3 above.
++            unsafe { larp_hle::rt_clarity::hooked(base, table) };
++            tracing::info!(
++                clarity = larp_hle::rt_clarity::mode().label(),
++                q3_guard = larp_hle::rt_clarity::q3_guard_asked(),
++                q3_probes = larp_hle::rt_clarity::q3_probes().label(),
++                gi_batch = ?larp_hle::rt_clarity::gi_batch(),
++                "rt tuning: sr_init_reset at title+{:#x} hooked (Ultra RT 2.0; each value checked at the first reflection reset)",
++                f.rva
++            );
++        }
++        Err(e) => tracing::warn!("rt tuning: sr_init_reset at title+{:#x} not placed: {e}; nothing of Ultra RT 2.0 is applied", f.rva),
++    }
++}
+diff --git a/apps/larp/src/run.rs b/apps/larp/src/run.rs
+index 77a7e2ad1e4601ef72c837c8f22b1236d9bafb9b..9f21520e0b3df44585af6b974c09023b65adc49a 100644
+--- a/apps/larp/src/run.rs
++++ b/apps/larp/src/run.rs
+@@ -309,6 +309,7 @@ pub fn run(
+     crate::hooks::settings(&hash, image.base());
+     crate::hooks::lod_scale(&hash, image.base());
+     crate::hooks::first_person(&hash, image.base());
++    crate::hooks::rt_clarity(&hash, image.base(), image.info().size_of_image as usize);
+     // The vignette switch (F10), before the title runs.
+     // SAFETY: the mapped title image; no title thread runs yet.
+     unsafe { larp_hle::screenfx::install(&hash, image.base()) };
+diff --git a/crates/larp-game/src/hooks.rs b/crates/larp-game/src/hooks.rs
+index c0b4f4afd9c5e3abcccdf77f60212295fb5a9d5f..b90cf35b01ee328a6f880ba7171b8a1401463e06 100644
+--- a/crates/larp-game/src/hooks.rs
++++ b/crates/larp-game/src/hooks.rs
+@@ -1354,6 +1354,10 @@ pub struct FenceWait {
+ pub struct Hooks {
+     /// BLAKE3 of the original executable, hex.
+     pub blake3: &'static str,
++    /// PR #248's (sov87) ray-tracing tuning: the Ultra row's QNaN guard, GI High+ and the
++    /// denoisers' clarity (`larp_hle::rt_clarity`), each off unless asked but the Ultra guard (on
++    /// unless `LARP_RT_Q3_NAN_GUARD=0`).
++    pub rt_clarity: Option<RtClarity>,
+     pub pieces: Option<Pieces>,
+     pub streamed: Option<StreamedChunks>,
+     pub stream_pager: Option<StreamPager>,
+@@ -1461,8 +1465,155 @@ pub struct Hooks {
+     pub constant_alignments: &'static [usize],
+ }
+ 
++/// Ultra RT 2.0: the Ultra row's complete QNaN + full-res direct SR + `SR_Destroy` guards,
++/// decoupled Q3 ScreenProbes density, clean GI High+, and the RT denoisers' clarity
++/// (`larp_hle::rt_clarity`; sov87). Offsets in the image; the RT quality table is four rows of
++/// 0x100 bytes from title+0x6B4D760 (Low, Medium, High, Ultra).
++#[derive(Debug, Clone, Copy)]
++pub struct RtClarity {
++    /// The stochastic reflections' target and config init, run at the start and each frame reset:
++    /// it copies the row of the GI quality chosen into the live globals.
++    pub sr_init_reset: Function,
++    /// Per-frame stochastic reflections update on the render thread: re-enforces `sr_upscale_mode`
++    /// and live SR clarity globals so timecycle ticks cannot silently revert them.
++    pub sr_frame_update: Function,
++    /// Stochastic reflections resource teardown: pre-hook clears aliased Q3 tile buffer/view
++    /// pointers (`sr_tile_buf_a == sr_tile_buf_b`) before freeing to avoid a double-free.
++    pub sr_destroy: Function,
++    /// The RT quality table: four rows of 0x100 bytes (Low, Medium, High, Ultra) the reset copies
++    /// the chosen GI tier's row from. Read only, for the log's `rt tiers:` lines (a row's `+0x00`
++    /// probe spacing, `+0x04` probes multiplier, `+0x0C` probe scale, `+0x40` SSR steps, `+0x60`
++    /// and `+0x70` roughness vectors, `+0x80..+0xA0` remap vectors, `+0xF0` radiance atlas).
++    pub tier_table: usize,
++    /// High's row: SSR max march steps (`24`; Ultra's `32`).
++    pub q2_ssr_steps: usize,
++    /// High's row: radiance cache world probe atlas size (`16`; Ultra's `32`).
++    pub q2_atlas_dim: usize,
++    /// High's row: the roughness cutoff's first two values (`[0.5, 0.75]`, `+0x70`), read only: one
++    /// of the values checked before any clarity value is written (as cuddlyblanket/larp-frontier).
++    pub q2_rough: usize,
++    /// Ultra's row: RTGI ScreenProbes spacing (`8` px stock; High's `32`), probes/cell multiplier
++    /// (`1` stock; High's `4`), and probe scale (`4.0` stock; High's `2.0`).
++    pub q3_probe_spacing: usize,
++    pub q3_probe_mult: usize,
++    pub q3_probe_scale: usize,
++    /// Ultra's row: the two `[1, 1, 1, 1]` roughness cutoff vectors (`+0x60/+0x70`).
++    pub q3_rough_table: [usize; 2],
++    /// Ultra's row: the three `[1, 1, 1, 1]` remap vectors (`+0x80..+0xA0`) that divide by zero.
++    pub q3_nan_table: [usize; 3],
++    /// The live copies of the roughness vectors (`0x6B4_DF70..DF90`).
++    pub sr_live_rough: [usize; 3],
++    /// The live copies of the remap vectors the reset makes (`0x876_E160..E180`).
++    pub sr_live_vecs: [usize; 3],
++    /// Active GI quality tier (`i32`, `0..=3`, stock `1`).
++    pub sr_active_gi_tier: usize,
++    /// Stochastic reflections upscaler switch (`u8`, stock `1` = half-res 2x upscaler; `0` =
++    /// full-res direct path required for clean Q3 reflections without the 8x8 dot grid).
++    pub sr_upscale_mode: usize,
++    /// Sticky minimum ScreenProbes spacing clamp (`i32`, stock `32`; lowered to `min(clamp, spacing)`
++    /// on Q3 init, so reset before re-init when decoupling Q3 ScreenProbes).
++    pub rtgi_probe_clamp: usize,
++    /// Stochastic reflections tile buffer/view pointer triplets (`[u64; 3]` each): Q3 aliases
++    /// `A` to `B`; cleared before `sr_destroy` frees both arrays.
++    pub sr_tile_buf_a: usize,
++    pub sr_tile_view_a: usize,
++    pub sr_tile_buf_b: usize,
++    pub sr_tile_view_b: usize,
++    /// Stochastic reflections' min temporal alpha pair (a qword: `[0.025, 0.05]`).
++    pub sr_min_alpha2: usize,
++    /// Stochastic reflections' temporal sample caps (written by the reset: `2` Low to High, `16` Ultra).
++    pub sr_temp_cap: [usize; 2],
++    /// Stochastic reflections' denoiser on (a byte written by the reset; `0` skips the spatial
++    /// filter and history).
++    pub sr_denoiser_enable: usize,
++    /// Stochastic reflections' min temporal blend alpha (`0.05`).
++    pub sr_min_blend_alpha: usize,
++    /// Stochastic reflections' temporal ramp in frames (`8.0`).
++    pub sr_temporal_ramp: usize,
++    /// Stochastic reflections' max trace distances (`[75, 150, 75, 75]`).
++    pub sr_trace_dist4: usize,
++    /// Stochastic reflections' spatial filter steps (written by the reset: `4` Low to High, `16` Ultra).
++    pub sr_spatial_steps: usize,
++    /// GI ScreenProbes filter weight (`8.0`) and temporal hysteresis (`0.995`).
++    pub rtgi_screen_weight: usize,
++    pub rtgi_screen_hyst: usize,
++    /// GI radiance cache probe hysteresis (`[0.995, 0.95, 0.95]`).
++    pub rtgi_hyst: [usize; 3],
++    /// GI probe update iterations (`1`) and batch (`8`).
++    pub rtgi_iters: usize,
++    pub rtgi_batch: usize,
++    /// RT local shadows' blend and two bases (`[1.0, 0.25, 0.75]`; `rt_clarity = max` writes
++    /// `[0.88, 0.35, 0.82]`, cuddlyblanket/larp-frontier's `LS_BLEND`, `LS_BASE1`, `LS_BASE2`).
++    pub ls_blend: [usize; 3],
++}
++
++impl RtClarity {
++    /// The last data touched in the supported build is the three tile view pointers.
++    /// The table checks below verify that this covers all fields and the four rows.
++    pub fn fits_image(&self, bytes: usize) -> bool {
++        self.sr_tile_view_b.checked_add(24).is_some_and(|end| end <= bytes)
++    }
++}
++
+ const HOOKS: &[Hooks] = &[Hooks {
+     blake3: "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93",
++    // Ultra RT 2.0 (sov87; succeeds PR #248): `larp_hle::rt_clarity` checks each value
++    // against this build's stock data before writing.
++    rt_clarity: Some(RtClarity {
++        // push rbp, r15, r14, r13 (then r12, rsi, rdi, rbx). Whole instructions only: the eight
++        // bytes of the 1.3 RC ended on the REX prefix of `push r12` (`41 54`), which then ran as
++        // `push rsp`, so the frame reset that called it got a stack address back in r12 and
++        // called address 0 (owner playtest, 2026-12-09: a crash at the first frame reset after
++        // the hook's first run, with rt_clarity or gi_high_plus on).
++        sr_init_reset: Function {
++            rva: 0x1EE_A9E0,
++            entry: &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55],
++            rip_relative: &[],
++        },
++        // push rsi; push rbx; sub rsp, 28h (6 bytes, whole instructions).
++        sr_frame_update: Function {
++            rva: 0x22_AEE0,
++            entry: &[0x56, 0x53, 0x48, 0x83, 0xEC, 0x28],
++            rip_relative: &[],
++        },
++        // push r15; push r14; push r13; push r12 (8 bytes, whole instructions).
++        sr_destroy: Function {
++            rva: 0x358_D170,
++            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54],
++            rip_relative: &[],
++        },
++        tier_table: 0x6B4_D760,
++        q2_ssr_steps: 0x6B4_D9A0,
++        q2_atlas_dim: 0x6B4_DA50,
++        q2_rough: 0x6B4_D9D0,
++        q3_probe_spacing: 0x6B4_DA60,
++        q3_probe_mult: 0x6B4_DA64,
++        q3_probe_scale: 0x6B4_DA6C,
++        q3_rough_table: [0x6B4_DAC0, 0x6B4_DAD0],
++        q3_nan_table: [0x6B4_DAE0, 0x6B4_DAF0, 0x6B4_DB00],
++        sr_live_rough: [0x6B4_DF70, 0x6B4_DF80, 0x6B4_DF90],
++        sr_live_vecs: [0x876_E160, 0x876_E170, 0x876_E180],
++        sr_active_gi_tier: 0x6B4_DEF4,
++        sr_upscale_mode: 0x6B4_DF58,
++        rtgi_probe_clamp: 0x6B4_DC88,
++        sr_tile_buf_a: 0x876_E640,
++        sr_tile_view_a: 0x876_E660,
++        sr_tile_buf_b: 0x876_E680,
++        sr_tile_view_b: 0x876_E6A0,
++        sr_min_alpha2: 0x6B4_DF00,
++        sr_temp_cap: [0x6B4_DF18, 0x6B4_DF1C],
++        sr_denoiser_enable: 0x6B4_DF28,
++        sr_min_blend_alpha: 0x6B4_DF40,
++        sr_temporal_ramp: 0x6B4_DF48,
++        sr_trace_dist4: 0x6B4_E010,
++        sr_spatial_steps: 0x6B4_E030,
++        rtgi_screen_weight: 0x6B4_DC94,
++        rtgi_screen_hyst: 0x6B4_DC98,
++        rtgi_hyst: [0x6B4_DD94, 0x6B4_DD9C, 0x6B4_DE28],
++        rtgi_iters: 0x6B4_DE20,
++        rtgi_batch: 0x6B4_DE24,
++        ls_blend: [0x6B5_31DC, 0x6B5_321C, 0x6B5_3224],
++    }),
+     fence_wait: Some(FenceWait {
+         wait: Function {
+             rva: 0x4FB_0AD0,
+@@ -2377,6 +2528,111 @@ pub fn hooks(blake3_hex: &str) -> Option<&'static Hooks> {
+ mod tests {
+     use super::*;
+ 
++    #[cfg(windows)]
++    /// `rt_clarity`'s detours displace whole instructions (its eight bytes on `sr_init_reset` in
++    /// the 1.3 RC ended on a prefix and lost the title's r12 at every frame reset).
++    #[test]
++    fn rt_clarity_prologue_is_whole_instructions() {
++        for h in HOOKS {
++            let Some(t) = h.rt_clarity.as_ref() else { continue };
++            for (name, f) in [
++                ("sr_init_reset", &t.sr_init_reset),
++                ("sr_frame_update", &t.sr_frame_update),
++                ("sr_destroy", &t.sr_destroy),
++            ] {
++                let entry = f.entry;
++                assert!((5..=19).contains(&entry.len()), "{name}: detour prologue length {}", entry.len());
++                assert!(larp_loader::whole_instructions(entry), "{name}'s prologue ends inside an instruction");
++                assert!(f.rip_relative.is_empty(), "{name}: unexpected RIP-relative operand");
++            }
++        }
++    }
++
++
++    /// Ultra RT 2.0's table: every hook entry can be displaced cleanly, the High row's fields lie
++    /// in High's row and the Ultra fields in Ultra's, every value in the image's data, apart from
++    /// one another.
++    #[test]
++    fn rt_clarity_table_is_consistent() {
++        let r = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
++            .and_then(|h| h.rt_clarity)
++            .expect("1.0.2.1 rt_clarity entry");
++        for f in [&r.sr_init_reset, &r.sr_frame_update, &r.sr_destroy] {
++            assert!((5..=19).contains(&f.entry.len()));
++            assert!(f.rip_relative.is_empty());
++        }
++        // What `larp_hle::rt_clarity` reads and writes with one atomic access each frame (the
++        // clarity values the timecycle writes, the GI tier) lies on 4 bytes, the tile pointers on 8.
++        for at in [r.sr_min_alpha2, r.sr_min_blend_alpha, r.sr_temporal_ramp, r.sr_trace_dist4, r.sr_active_gi_tier] {
++            assert_eq!(at % 4, 0, "{at:#x} not on 4 bytes");
++        }
++        for at in [r.sr_tile_buf_a, r.sr_tile_view_a, r.sr_tile_buf_b, r.sr_tile_view_b] {
++            assert_eq!(at % 8, 0, "{at:#x} not on 8 bytes");
++        }
++        const TABLE: usize = 0x6B4_D760;
++        assert_eq!(r.tier_table, TABLE);
++        let row = |at: usize| (at - TABLE) / 0x100;
++        assert_eq!(r.q2_ssr_steps - (TABLE + 2 * 0x100), 0x40, "a row's SSR steps at +0x40");
++        assert_eq!(r.q2_atlas_dim - (TABLE + 2 * 0x100), 0xF0, "a row's atlas at +0xF0");
++        assert_eq!(r.q3_probe_spacing - (TABLE + 3 * 0x100), 0x00, "a row's probe spacing at +0x00");
++        assert_eq!(r.q3_probe_mult - (TABLE + 3 * 0x100), 0x04, "a row's probe multiplier at +0x04");
++        assert_eq!(r.q3_probe_scale - (TABLE + 3 * 0x100), 0x0C, "a row's probe scale at +0x0C");
++        assert_eq!(r.q2_rough - (TABLE + 2 * 0x100), 0x70, "a row's roughness cutoff at +0x70");
++        for at in [r.q2_ssr_steps, r.q2_atlas_dim, r.q2_rough] {
++            assert_eq!(row(at), 2, "High's row: {at:#x}");
++        }
++        for at in [r.q3_probe_spacing, r.q3_probe_mult, r.q3_probe_scale] {
++            assert_eq!(row(at), 3, "Ultra's row: {at:#x}");
++        }
++        for at in r.q3_rough_table.into_iter().chain(r.q3_nan_table) {
++            assert_eq!(row(at), 3, "Ultra's row: {at:#x}");
++            assert_eq!((at - TABLE) % 0x10, 0);
++        }
++        // (offset, size) of every value read or written: none overlaps another.
++        let mut all: Vec<(usize, usize)> = vec![
++            (r.q2_ssr_steps, 4),
++            (r.q2_atlas_dim, 4),
++            (r.q2_rough, 8),
++            (r.q3_probe_spacing, 4),
++            (r.q3_probe_mult, 4),
++            (r.q3_probe_scale, 4),
++            (r.sr_active_gi_tier, 4),
++            (r.sr_upscale_mode, 1),
++            (r.rtgi_probe_clamp, 4),
++            (r.sr_tile_buf_a, 24),
++            (r.sr_tile_view_a, 24),
++            (r.sr_tile_buf_b, 24),
++            (r.sr_tile_view_b, 24),
++            (r.sr_min_alpha2, 8),
++            (r.sr_denoiser_enable, 1),
++            (r.sr_min_blend_alpha, 4),
++            (r.sr_temporal_ramp, 4),
++            (r.sr_trace_dist4, 16),
++            (r.sr_spatial_steps, 4),
++            (r.rtgi_screen_weight, 4),
++            (r.rtgi_screen_hyst, 4),
++            (r.rtgi_iters, 4),
++            (r.rtgi_batch, 4),
++        ];
++        all.extend(r.ls_blend.map(|a| (a, 4)));
++        all.extend(r.q3_rough_table.map(|a| (a, 16)));
++        all.extend(r.q3_nan_table.map(|a| (a, 16)));
++        all.extend(r.sr_live_rough.map(|a| (a, 16)));
++        all.extend(r.sr_live_vecs.map(|a| (a, 16)));
++        all.extend(r.sr_temp_cap.map(|a| (a, 4)));
++        all.extend(r.rtgi_hyst.map(|a| (a, 4)));
++        all.sort();
++        for w in all.windows(2) {
++            assert!(w[0].0 + w[0].1 <= w[1].0, "{:#x} overlaps {:#x}", w[0].0, w[1].0);
++        }
++        let end = r.sr_tile_view_b + 24;
++        assert!(r.fits_image(end));
++        assert!(!r.fits_image(end - 1));
++        assert!(r.tier_table + 4 * 0x100 <= end);
++        assert!(all.iter().all(|&(a, size)| a + size <= end));
++        assert!(all.iter().all(|&(a, _)| (0x600_0000..0xAC0_0000).contains(&a)));
++    }
++
+     /// The early return's `je` is retargeted from the plain epilogue to the
+     /// unlocking exit, and nothing else about the instruction changes.
+     #[test]
+diff --git a/crates/larp-game/src/settings.rs b/crates/larp-game/src/settings.rs
+index 3387807b4758a506bb89d4717b8d519ae89576d5..e81cd4ee7e75da46e01050bb279e4c18227e079f 100644
+--- a/crates/larp-game/src/settings.rs
++++ b/crates/larp-game/src/settings.rs
+@@ -110,6 +110,14 @@ pub enum Target {
+     OutputSize { width_at: usize, height_at: usize },
+     /// A composite scale of object LOD, grass LOD and small-object culling.
+     DrawScale,
++    /// The layer's ray-tracing adjustments. Both are off by default.
++    RtTuning(RtKnob),
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum RtKnob {
++    Clarity,
++    HighPlus,
+ }
+ 
+ impl Target {
+@@ -124,6 +132,7 @@ impl Target {
+             Target::Monitor => Some("primary"),
+             Target::FrameCap => Some("off"),
+             Target::FramePacing => Some("off"),
++            Target::RtTuning(_) => Some("off"),
+             Target::Sharpening => Some("off"),
+             Target::UpscalerAutoExposure => Some("off"),
+             Target::Exposure => Some("0.0 EV"),
+@@ -161,6 +170,7 @@ impl Target {
+             | Target::Monitor
+             | Target::FrameCap
+             | Target::FramePacing
++            | Target::RtTuning(_)
+             | Target::Sharpening
+             | Target::UpscalerAutoExposure
+             | Target::HudPlacement
+@@ -549,6 +559,26 @@ pub const SETTINGS: &[Setting] = &[
+         when: When::Now,
+         env: Some("LARP_SHARPENING"),
+     },
++    Setting {
++        key: "rt_clarity",
++        page: Page::Picture,
++        label: "RT denoiser clarity",
++        about: "Off keeps the game's denoisers. Crisp shortens reflection and GI history. GI changes only lighting. Max extends reflections at higher GPU cost. Raw and auto bypass reflection denoising with DLSS Ray Reconstruction and use crisp otherwise.",
++        target: Target::RtTuning(RtKnob::Clarity),
++        choices: &[c("off", 0.0), c("crisp", 1.0), c("gi", 3.0), c("max", 4.0), c("raw", 2.0), c("auto", 5.0)],
++        when: When::Now,
++        env: Some("LARP_RT_CLARITY"),
++    },
++    Setting {
++        key: "gi_high_plus",
++        page: Page::Untested,
++        label: "GI High+ (untested)",
++        about: "At High global illumination, increases reflection steps from 24 to 32 and doubles the probe atlas dimension. Keeps half-resolution reflections. Requires a restart.",
++        target: Target::RtTuning(RtKnob::HighPlus),
++        choices: SWITCH,
++        when: When::Start("the hook is placed once, before the title starts"),
++        env: Some("LARP_GI_HIGH_PLUS"),
++    },
+     Setting {
+         key: "upscaler_auto_exposure",
+         page: Page::Picture,
+@@ -998,6 +1028,22 @@ mod picture_effect_tests {
+         SETTINGS.iter().find(|s| s.key == key).unwrap_or_else(|| panic!("{key} is no option"))
+     }
+ 
++    #[test]
++    fn rt_controls_use_layer_defaults_and_only_clarity_changes_live() {
++        let clarity = option("rt_clarity");
++        let high = option("gi_high_plus");
++        assert!(matches!(clarity.when, When::Now));
++        assert!(matches!(high.when, When::Start(_)));
++        for s in [clarity, high] {
++            assert!(!s.target.in_block());
++            assert_eq!(s.target.layer_default(), Some("off"));
++        }
++        assert_eq!(
++            clarity.choices.iter().map(|c| (c.text, c.value)).collect::<Vec<_>>(),
++            [("off", 0.0), ("crisp", 1.0), ("gi", 3.0), ("max", 4.0), ("raw", 2.0), ("auto", 5.0)]
++        );
++    }
++
+     #[test]
+     fn the_screen_effects_are_switches_of_the_menu_and_the_file_with_no_variable() {
+         for (key, target) in
+diff --git a/crates/larp-gpu/src/dlss.rs b/crates/larp-gpu/src/dlss.rs
+index a3950a5cb88c0a48f00a6ed29ed58ad126da68dc..8b2c4ef9699a395c6f044b5e7928c452cbf73b67 100644
+--- a/crates/larp-gpu/src/dlss.rs
++++ b/crates/larp-gpu/src/dlss.rs
+@@ -223,6 +223,13 @@ pub fn not_used(why: &str) {
+     let _ = NOT_USED.set(why.to_owned());
+ }
+ 
++/// DLSS Ray Reconstruction denoises this run's picture (its context watches the G-buffer and no
++/// ray reconstruction call failed): for `larp_hle::rt_clarity`'s `raw` and `auto` (as
++/// cuddlyblanket/larp-frontier's `dlss::rr_active`).
++pub fn rr_active() -> bool {
++    crate::gbuffer::watching() && !RR_BROKEN.load(Relaxed)
++}
++
+ /// What is asked for is taken while the title runs.
+ pub fn live() -> bool {
+     NOT_USED.get().is_none() && RESET_REQUEST.load(Relaxed) != 0 && RENDER_THREAD.load(Relaxed)
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
+index 51bacaa2d1f737beaaac0ee3cb4ede8d7e435a6c..3ef0c1de881068d6f9502da4afec53dfff9b28fa 100644
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
+@@ -135,6 +135,12 @@ const RUNTIME_ONLY: &[&str] = &[
+     "LARP_FSR_VERSION",
+     // NGX input binding only. The title's pipeline descriptions and shaders are unchanged.
+     "LARP_WATER_MASK",
++    // Runtime RT quality values and dispatch grouping do not change the translated programs.
++    "LARP_RT_Q3_NAN_GUARD",
++    "LARP_GI_ULTRA_PROBES",
++    "LARP_GI_BATCH",
++    "LARP_RT_CLARITY",
++    "LARP_GI_HIGH_PLUS",
+     "LARP_STALL_S",
+     "LARP_STACKS",
+     "LARP_STACKS_AT_KILL",
+@@ -1372,6 +1378,11 @@ mod tests {
+             ("LARP_INLINE_SMALL_COPIES", "1"),
+             ("LARP_UMA_SINGLE_COPY", "1"),
+             ("LARP_FSR_VERSION", "3.1"),
++            ("LARP_RT_Q3_NAN_GUARD", "0"),
++            ("LARP_GI_ULTRA_PROBES", "16"),
++            ("LARP_GI_BATCH", "2x16"),
++            ("LARP_RT_CLARITY", "crisp"),
++            ("LARP_GI_HIGH_PLUS", "1"),
+             ("LARP_WATER_MASK", "0"),
+         ] {
+             assert_eq!(with(Some((key, value))), base, "{key}={value} changed the identity");
+diff --git a/crates/larp-hle/src/lib.rs b/crates/larp-hle/src/lib.rs
+index 8ff078169983d715d582b0cbb89aa23c99ba26a9..3907894e967de885a4b84f3e3b1563134f872bda 100644
+--- a/crates/larp-hle/src/lib.rs
++++ b/crates/larp-hle/src/lib.rs
+@@ -64,6 +64,7 @@ pub mod runtime;
+ pub mod mapmouse;
+ pub mod memcheck;
+ pub mod scriptevents;
++pub mod rt_clarity;
+ pub mod settings;
+ pub mod inputrules;
+ pub mod weather;
+diff --git a/crates/larp-hle/src/rt_clarity.rs b/crates/larp-hle/src/rt_clarity.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..32159a3eb06b1701539cfafa9864b8659790629b
+--- /dev/null
++++ b/crates/larp-hle/src/rt_clarity.rs
+@@ -0,0 +1,2063 @@
++//! Ray-tracing tuning — Ultra RT 2.0 (sov87, after github.com/sov87/larp-rt-ultra; succeeds
++//! PR #248), with cuddlyblanket/larp-frontier's presets and defaults: the Ultra guard is on by default
++//! (since 1.4), every other part off; `rt_clarity = crisp` was 1.4's default, off since 1.4.1 (owner).
++//!
++//! - **Ultra (Q3) full-res safety & clean reflections** (`LARP_RT_Q3_NAN_GUARD`, on by default
++//!   since 1.4 as in cuddlyblanket/larp-frontier; `=0` turns it off unless `LARP_GI_ULTRA_PROBES`
++//!   is set, which needs it). Each part acts only at GI Ultra: the Ultra row is read only there,
++//!   its live copies are `[1, 1, 1, 1]` only there, the switch is already `1` below it and the
++//!   tile pointers alias only there:
++//!   - Guards all five degenerate `[1, 1, 1, 1]` vectors in entry 3 of the title's 4-tier RT
++//!     quality table (`+0x60/+0x70` -> `[1, 2, 1, 1]`; `+0x80..+0xA0` -> High's `[0, 0.25, 0, 0]`)
++//!     and their live copies so `1 / (e1 - e0)` never divides by zero.
++//!   - Syncs `sr_upscale_mode` (`byte_146B4DF58`: `0` when active GI == 3, `1` when <= 2) so Q3
++//!     runs the engine's native full-res direct SR path instead of feeding full-res buffers into
++//!     the half-res 2x upscaler (root cause of Q3's 8x8 neon blue/purple dot grid).
++//!   - Arms Q3-gated indirect dispatch splitting (`larp_gpu::set_q3_indirect_split`) only while
++//!     active GI == 3 so Q0-Q2 pays zero extra indirect clamps or GPU barriers.
++//!   - Clears aliased Q3 tile buffer/view pointers (`E640 == E680`, `E660 == E6A0`) before
++//!     `sr_destroy` frees them, preventing double-free crashes on reset/exit without breaking
++//!     `CS_Tiling_Generate_Opaque`.
++//! - **Decoupled Q3 ScreenProbes density** (`LARP_GI_ULTRA_PROBES=32|16|8`, off by default):
++//!   decouples Q3's 8 px ScreenProbes (`16x` probe tiles vs High's 32 px; ~21 base fps on RTX 5090
++//!   at 4K DLSS Balanced) from Q3's Full-Res reflections, resetting the sticky `rtgi_probe_clamp`
++//!   (`0x6B4_DC88`) before re-init.
++//! - **GI High+** (`gi_high_plus`, `LARP_GI_HIGH_PLUS`): two of Ultra's clean upgrades written into
++//!   High's row (SSR steps 24 -> 32, radiance cache atlas 16 -> 32), preserving High's half-res
++//!   reflections and stock roughness cutoff `[0.5, 0.75, 0.5, 0.5]` (v1.0's roughness override
++//!   triggered bright 16x16 squares on glossy surfaces in High's half-res SR upscaler).
++//! - **RT denoiser clarity** (`rt_clarity`, `LARP_RT_CLARITY`), the presets of
++//!   cuddlyblanket/larp-frontier's `rtultra.rs` (sov87's 2.0 values): `off`, `crisp` (2.0's
++//!   default, for DLSS-SR and DLSS-RR: 2-pass spatial pre-filter, shorter reflection/GI history,
++//!   1.5x trace distance, `1x12` RTGI updates, stock local shadow blends), `max` (1.x's high-end
++//!   values: 1 spatial pass, sample cap 1, 3x trace distance, GI hysteresis 0.86, `3x24` RTGI
++//!   updates, local shadow blends 0.88/0.35/0.82), `raw` (`rr_passthrough`, `rr`: the reflection
++//!   denoiser off, one sample straight to DLSS Ray Reconstruction; only while ray reconstruction
++//!   runs, crisp otherwise, said in the log), `auto` (frontier's rule: raw while ray reconstruction
++//!   runs, else crisp), and ours, `gi` (crisp's GI part alone: ScreenProbes weight and hysteresis,
++//!   radiance cache hysteresis and `1x12` updates; the reflections the title's own, for a clean A/B
++//!   of GI history, #330). `raw` and `auto` follow ray reconstruction at each frame.
++//!   Live, and written again at each frame's `sr_frame_update` wherever a value differs from the
++//!   mode's, whatever the title's timecycle or scene wrote there (as frontier; #330), each made
++//!   from the build's stock values so nothing compounds (the frame never waits: it skips a frame
++//!   while larp's own writer holds the lock; each value one aligned atomic access, so none is torn).
++//!
++//! - **GI radiance cache update rate** (`LARP_GI_BATCH=<batch>` or `<iterations>x<batch>`, off by
++//!   default): the cache's update iterations and batch (`0x6B4_DE20/DE24`, the build's `1x8`) set
++//!   apart from the hysteresis, so more samples per update at the same lag (`16`: `1x16`, `24`:
++//!   `1x24`); over any clarity mode's own. Iterations 1 to 3, batch 8 to 24 (frontier's `max` runs
++//!   `3x24`); anything else is refused with a warning.
++//! - **The GI tiers in the log** (always with the hooks): at the first reflection reset the four
++//!   rows of the RT quality table (`rt tiers: row N (name): ...`), and at each reset that changes
++//!   the GI tier what is in effect (`rt tiers: GI tier N (name) applied: ...`): probe spacing,
++//!   screen probe and radiance cache hysteresis, cache update rate, the reflection settings.
++//!
++//! With the Q3 guard on by default the hooks are placed in every run (so `rt_clarity` and
++//! `gi_high_plus` change live without a restart); with the guard off (`LARP_RT_Q3_NAN_GUARD=0`) and
++//! nothing else asked none is placed.
++//!
++//! Every address is checked before anything is written there: the static table values must be the
++//! build's own at the title's first SR reset, and the three values that reset writes must be ones
++//! it writes. A group whose values differ is left alone, with a warning naming the address. Later
++//! writes check again: the Ultra vectors and their live copies are written only over the exact
++//! `[1, 1, 1, 1]`, the upscale switch only from `0`/`1` with the GI tier one of the title's four,
++//! a tile pointer only where it equals its pair's. The clarity values, once their group is
++//! verified at the start, are written at each frame over whatever differs (frontier's rule); with
++//! the group refused nothing of it is written all run. PR #282 by sov87 (RicerBoy/DropItLikeItsHot), reviewed and changed here.
++
++use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU8, AtomicU32, AtomicUsize, Ordering};
++use std::sync::{Mutex, TryLockError};
++
++use larp_game::hooks::RtClarity;
++
++/// Proven finite replacements for Ultra's degenerate `[1, 1, 1, 1]` table vectors.
++const Q3_SAFE_ROUGH: [f32; 4] = [1.0, 2.0, 1.0, 1.0];
++const Q3_SAFE_REMAP_Q2: [f32; 4] = [0.0, 0.25, 0.0, 0.0];
++const Q3_STOCK_VEC: [f32; 4] = [1.0; 4];
++
++/// The build's own values (1.0.2.1), verified from the title image's `.data`.
++const STOCK_Q2_SSR_STEPS: i32 = 24;
++const STOCK_Q2_ATLAS_DIM: i32 = 16;
++const STOCK_Q2_ROUGH: [f32; 2] = [0.5, 0.75];
++const STOCK_Q3_PROBE_SPACING: i32 = 8;
++const STOCK_Q3_PROBE_MULT: i32 = 1;
++const STOCK_Q3_PROBE_SCALE: f32 = 4.0;
++const STOCK_RTGI_PROBE_CLAMP: i32 = 32;
++const STOCK_SR_UPSCALE_MODE: u8 = 1;
++const STOCK_SR_MIN_ALPHA2: [f32; 2] = [0.025, 0.05];
++const STOCK_SR_MIN_BLEND_ALPHA: f32 = 0.05;
++const STOCK_SR_TEMPORAL_RAMP: f32 = 8.0;
++const STOCK_SR_TRACE_DIST4: [f32; 4] = [75.0, 150.0, 75.0, 75.0];
++const STOCK_RTGI_SCREEN_WEIGHT: f32 = 8.0;
++const STOCK_RTGI_SCREEN_HYST: f32 = 0.995;
++const STOCK_RTGI_HYST: [f32; 3] = [0.995, 0.95, 0.95];
++const STOCK_RTGI_ITERS: i32 = 1;
++const STOCK_RTGI_BATCH: u32 = 8;
++/// RT local shadows: blend and two bases (`0x6B5_31DC`, `0x6B5_321C`, `0x6B5_3224`).
++const STOCK_LS: [f32; 3] = [1.0, 0.25, 0.75];
++/// `max`'s local shadow blends (frontier's, 1.x's).
++const MAX_LS: [f32; 3] = [0.88, 0.35, 0.82];
++
++/// The values the frame writes again ([`Installed::reapply_clarity`]), by field, for its minute line.
++const FIELD_NAMES: [&str; 22] = [
++    "min_alpha[0]",
++    "min_alpha[1]",
++    "min_blend",
++    "ramp",
++    "trace[0]",
++    "trace[1]",
++    "trace[2]",
++    "trace[3]",
++    "cap[0]",
++    "cap[1]",
++    "spatial",
++    "denoiser",
++    "gi_weight",
++    "gi_screen_hyst",
++    "gi_cache_hyst[0]",
++    "gi_cache_hyst[1]",
++    "gi_cache_hyst[2]",
++    "gi_iters",
++    "gi_batch",
++    "ls[0]",
++    "ls[1]",
++    "ls[2]",
++];
++const F_MIN_ALPHA: usize = 0;
++const F_MIN_BLEND: usize = 2;
++const F_RAMP: usize = 3;
++const F_TRACE: usize = 4;
++const F_CAP: usize = 8;
++const F_SPATIAL: usize = 10;
++const F_DENOISER: usize = 11;
++const F_GI_WEIGHT: usize = 12;
++const F_GI_SCREEN_HYST: usize = 13;
++const F_GI_CACHE_HYST: usize = 14;
++const F_GI_ITERS: usize = 17;
++const F_GI_BATCH: usize = 18;
++const F_LS: usize = 19;
++
++/// A field's 32-bit value as text: an integer for the caps, passes, switch, iterations and batch.
++fn field_text(field: usize, bits: u32) -> String {
++    match field {
++        F_CAP | 9 | F_SPATIAL | F_GI_ITERS => bits.cast_signed().to_string(),
++        F_DENOISER | F_GI_BATCH => bits.to_string(),
++        _ => f32::from_bits(bits).to_string(),
++    }
++}
++
++/// The RT quality table's rows (the GI tier's values 0 to 3), 0x100 bytes each.
++const TIERS: [&str; 4] = ["low", "medium", "high", "ultra"];
++const ROW: usize = 0x100;
++/// A row's fields the log names: (offset, name, 32-bit words), the rest is listed by offset.
++const ROW_FIELDS: [(usize, &str, usize); 10] = [
++    (0x00, "probe spacing", 1),
++    (0x04, "probes mult", 1),
++    (0x0C, "probe scale", 1),
++    (0x40, "ssr steps", 1),
++    (0x60, "rough", 4),
++    (0x70, "rough", 4),
++    (0x80, "remap", 4),
++    (0x90, "remap", 4),
++    (0xA0, "remap", 4),
++    (0xF0, "atlas", 1),
++];
++
++/// A 32-bit word of the table as text: an integer where it reads as a small one, else a float.
++fn word_text(bits: u32) -> String {
++    let i = bits.cast_signed();
++    if (-0x1_0000..0x100_0000).contains(&i) {
++        i.to_string()
++    } else {
++        f32::from_bits(bits).to_string()
++    }
++}
++
++/// A row of the RT quality table as a log line: its known fields by name, then every other
++/// non-zero word as `+offset=value`.
++fn row_line(row: &[u8]) -> String {
++    let word = |at: usize| u32::from_le_bytes([row[at], row[at + 1], row[at + 2], row[at + 3]]);
++    let mut parts: Vec<String> = ROW_FIELDS
++        .iter()
++        .map(|&(at, name, n)| {
++            let words: Vec<String> = (0..n).map(|k| word_text(word(at + 4 * k))).collect();
++            if n == 1 { format!("{name} {}", words[0]) } else { format!("{name} [{}]", words.join(", ")) }
++        })
++        .collect();
++    let named = |at: usize| ROW_FIELDS.iter().any(|&(f, _, n)| (f..f + 4 * n).contains(&at));
++    let rest: Vec<String> = (0..row.len() / 4)
++        .map(|k| 4 * k)
++        .filter(|&at| !named(at) && word(at) != 0)
++        .map(|at| format!("+{at:#04x}={}", word_text(word(at))))
++        .collect();
++    if !rest.is_empty() {
++        parts.push(format!("other words {}", rest.join(" ")));
++    }
++    parts.join(", ")
++}
++
++/// The clarity mode.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++#[repr(u8)]
++pub enum Mode {
++    Off = 0,
++    Crisp = 1,
++    /// The reflection denoiser off into DLSS Ray Reconstruction (`rr_passthrough`); crisp without it.
++    Raw = 2,
++    /// Crisp's GI part alone; the reflections the title's own.
++    Gi = 3,
++    /// 1.x's high-end values (frontier's `max`).
++    Max = 4,
++    /// Raw while DLSS Ray Reconstruction runs, else crisp (frontier's `auto`).
++    Auto = 5,
++}
++
++impl Mode {
++    pub fn from_u8(v: u8) -> Self {
++        match v {
++            1 => Self::Crisp,
++            2 => Self::Raw,
++            3 => Self::Gi,
++            4 => Self::Max,
++            5 => Self::Auto,
++            _ => Self::Off,
++        }
++    }
++
++    pub const fn label(self) -> &'static str {
++        match self {
++            Self::Off => "off",
++            Self::Crisp => "crisp",
++            Self::Raw => "raw",
++            Self::Gi => "gi",
++            Self::Max => "max",
++            Self::Auto => "auto",
++        }
++    }
++
++    /// The mode whose values are written while ray reconstruction runs (`rr`) or not: `auto` is
++    /// raw with it and crisp without (frontier's `tune_now`), `raw` is crisp without it.
++    pub const fn effective(self, rr: bool) -> Self {
++        match self {
++            Self::Auto | Self::Raw if rr => Self::Raw,
++            Self::Auto | Self::Raw => Self::Crisp,
++            m => m,
++        }
++    }
++}
++
++/// Whether DLSS Ray Reconstruction runs now (a test sets [`TEST_RR`] in its place).
++fn rr_now() -> bool {
++    if cfg!(test) { TEST_RR.load(Ordering::Relaxed) } else { larp_gpu::dlss::rr_active() }
++}
++
++/// Ray reconstruction as the tests have it.
++static TEST_RR: AtomicBool = AtomicBool::new(false);
++
++/// Optional decoupled RTGI ScreenProbes spacing for GI Ultra (Q3), independent of Full-Res SR.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++#[repr(u8)]
++pub enum Q3Probes {
++    /// Leave Q3's stock `(8, 1, 4.0)` untouched.
++    Stock = 0,
++    /// `32px` `(32, 4, 2.0)`: Full-Res Q3 reflections at High's RTGI ScreenProbes cost.
++    Fast32px = 1,
++    /// `16px` `(16, 2, 2.0)`: 4x denser RTGI than High, 4x fewer probe tiles than native 8 px Q3.
++    Ultra16px = 2,
++    /// `8px` `(8, 1, 4.0)`: Native Q3 ScreenProbes (16x probe tiles vs High; very heavy GPU load).
++    Native8px = 3,
++}
++
++impl Q3Probes {
++    pub fn from_u8(v: u8) -> Self {
++        match v {
++            1 => Self::Fast32px,
++            2 => Self::Ultra16px,
++            3 => Self::Native8px,
++            _ => Self::Stock,
++        }
++    }
++
++    pub fn parse(raw: &str) -> Option<Self> {
++        match raw.trim().to_ascii_lowercase().as_str() {
++            "" | "0" | "off" | "stock" => Some(Self::Stock),
++            "32" | "32px" | "fast" => Some(Self::Fast32px),
++            "16" | "16px" | "ultra" => Some(Self::Ultra16px),
++            "8" | "8px" | "native" => Some(Self::Native8px),
++            _ => None,
++        }
++    }
++
++    pub const fn label(self) -> &'static str {
++        match self {
++            Self::Stock => "stock",
++            Self::Fast32px => "32px",
++            Self::Ultra16px => "16px",
++            Self::Native8px => "8px",
++        }
++    }
++
++    pub const fn params(self) -> Option<(i32, i32, f32)> {
++        match self {
++            Self::Stock => None,
++            Self::Fast32px => Some((32, 4, 2.0)),
++            Self::Ultra16px => Some((16, 2, 2.0)),
++            Self::Native8px => Some((8, 1, 4.0)),
++        }
++    }
++}
++
++static MODE: AtomicU8 = AtomicU8::new(Mode::Off as u8);
++static HIGH_PLUS: AtomicBool = AtomicBool::new(false);
++static NAN_GUARD: AtomicBool = AtomicBool::new(false);
++static Q3_PROBES: AtomicU8 = AtomicU8::new(Q3Probes::Stock as u8);
++/// `LARP_GI_BATCH`'s radiance cache update, `iterations << 8 | batch`; `0`: none asked.
++static GI_BATCH: AtomicU32 = AtomicU32::new(0);
++/// Live Ultra vectors made finite (the first eight said in the log).
++static LIVE_FIXES: AtomicU32 = AtomicU32::new(0);
++
++/// The image and table, and which groups [`Installed::check`] verified, for [`before_sr_destroy`]
++/// (which takes no lock: it touches only the tile pointer arrays, which nothing else of larp's
++/// writes).
++static FRAME_BASE: AtomicUsize = AtomicUsize::new(0);
++static FRAME_TABLE: AtomicPtr<RtClarity> = AtomicPtr::new(std::ptr::null_mut());
++static CHECKED_BITS: AtomicU8 = AtomicU8::new(0);
++
++const BIT_Q3: u8 = 1 << 0;
++const BIT_Q2: u8 = 1 << 1;
++const BIT_CLARITY: u8 = 1 << 2;
++const BIT_Q3_PROBES: u8 = 1 << 3;
++const BIT_LS: u8 = 1 << 4;
++
++/// What the title's three reset-written values were after its last SR reset.
++#[derive(Clone, Copy)]
++struct ResetStock {
++    denoiser: u8,
++    temp_cap: [i32; 2],
++    spatial_steps: i32,
++}
++
++/// Which groups of addresses held what was expected (checked at the first SR reset).
++#[derive(Clone, Copy, Default, Debug, PartialEq)]
++struct Checked {
++    q3: bool,
++    q3_probes: bool,
++    q2: bool,
++    clarity: bool,
++    /// The local shadow blends (`max`'s alone).
++    ls: bool,
++}
++
++impl Checked {
++    fn bits(self) -> u8 {
++        (if self.q3 { BIT_Q3 } else { 0 })
++            | (if self.q2 { BIT_Q2 } else { 0 })
++            | (if self.clarity { BIT_CLARITY } else { 0 })
++            | (if self.q3_probes { BIT_Q3_PROBES } else { 0 })
++            | (if self.ls { BIT_LS } else { 0 })
++    }
++}
++
++struct Installed {
++    base: usize,
++    table: &'static RtClarity,
++    checked: Option<Checked>,
++    /// After the last SR reset, if its values were ones it writes.
++    reset: Option<ResetStock>,
++    /// What is applied now (so Off and High+ off restore only what was changed): the effective
++    /// mode, never `auto` (raw or crisp in its place).
++    clarity_applied: Mode,
++    /// The GI values written (the build's own until something is).
++    gi_applied: Gi,
++    /// The local shadow blends written (the build's own until `max`).
++    ls_applied: [f32; 3],
++    /// `raw` was asked without ray reconstruction (said once a change).
++    said_raw_fallback: bool,
++    high_plus_applied: bool,
++    said_reset_odd: bool,
++    /// Times [`on_sr_frame_update`] put a clarity value back after the title wrote its own (F10).
++    reapplied: u64,
++    /// Since the last minute line: the frame's rewrites by field ([`FIELD_NAMES`]) and what the
++    /// title had written there last.
++    rewrites: [u64; FIELD_NAMES.len()],
++    title_wrote: [u32; FIELD_NAMES.len()],
++    said_at: Option<std::time::Instant>,
++    first_frame: Option<std::time::Instant>,
++    said_tier_odd: bool,
++    /// The GI tier the upscale switch was last logged for.
++    upscale_logged: Option<i32>,
++    /// The GI tier whose values were last logged (`rt tiers: GI tier ...`).
++    tier_logged: Option<i32>,
++}
++
++static INSTALLED: Mutex<Option<Installed>> = Mutex::new(None);
++
++fn installed() -> std::sync::MutexGuard<'static, Option<Installed>> {
++    INSTALLED.lock().unwrap_or_else(|e| e.into_inner())
++}
++
++/// The clarity mode asked (settings, F10, `LARP_RT_CLARITY`); applied at once where verified.
++/// `raw` runs only while DLSS Ray Reconstruction does (crisp otherwise, said in the log).
++pub fn set(mode: Mode) {
++    MODE.store(mode as u8, Ordering::Release);
++    if let Some(inst) = installed().as_mut() {
++        // SAFETY: the image `inst` was installed for.
++        unsafe { inst.apply_clarity() };
++    }
++}
++
++/// GI High+ asked (settings, `LARP_GI_HIGH_PLUS`): written into High's row now, read by the title
++/// at its next SR reset.
++pub fn set_high_plus(on: bool) {
++    HIGH_PLUS.store(on, Ordering::Release);
++    if let Some(inst) = installed().as_mut() {
++        // SAFETY: as above.
++        unsafe { inst.apply_high_plus() };
++    }
++}
++
++pub fn mode() -> Mode {
++    Mode::from_u8(MODE.load(Ordering::Acquire))
++}
++
++pub fn q3_probes() -> Q3Probes {
++    Q3Probes::from_u8(Q3_PROBES.load(Ordering::Acquire))
++}
++
++/// Whether the Q3 full-res safety guards are on (`LARP_RT_Q3_NAN_GUARD`, on unless `=0`; forced on
++/// by `LARP_GI_ULTRA_PROBES`).
++pub fn q3_guard_asked() -> bool {
++    NAN_GUARD.load(Ordering::Acquire)
++}
++
++/// Disables the Q3 guard (e.g. if `sr_destroy` could not be hooked, so Q3 never runs without its
++/// double-free guard).
++pub fn disable_q3_guard() {
++    NAN_GUARD.store(false, Ordering::Release);
++    Q3_PROBES.store(Q3Probes::Stock as u8, Ordering::Release);
++    larp_gpu::set_q3_indirect_split(false);
++}
++
++/// The radiance cache update `LARP_GI_BATCH` asked: `(iterations, batch)`.
++pub fn gi_batch() -> Option<(i32, u32)> {
++    let v = GI_BATCH.load(Ordering::Acquire);
++    (v != 0).then_some(((v >> 8) as i32, v & 0xFF))
++}
++
++/// `LARP_GI_BATCH`'s text: `Some(None)` off (unset words), `Some(Some((iterations, batch)))`, or
++/// `None` where it is not `<batch>` or `<iterations>x<batch>` within iterations 1 to 3, batch 8 to 24.
++fn parse_gi_batch(raw: &str) -> Option<Option<(i32, u32)>> {
++    let raw = raw.trim().to_ascii_lowercase();
++    if matches!(raw.as_str(), "" | "0" | "off") {
++        return Some(None);
++    }
++    let (iters, batch): (i32, u32) = match raw.split_once('x') {
++        Some((i, b)) => (i.trim().parse().ok()?, b.trim().parse().ok()?),
++        None => (1, raw.parse().ok()?),
++    };
++    ((1..=3).contains(&iters) && (8..=24).contains(&batch)).then_some(Some((iters, batch)))
++}
++
++/// Whether anything of this module is asked for: the hooks are placed only then.
++pub fn asked() -> bool {
++    mode() != Mode::Off || HIGH_PLUS.load(Ordering::Acquire) || NAN_GUARD.load(Ordering::Acquire) || gi_batch().is_some()
++}
++
++/// `LARP_RT_Q3_NAN_GUARD` (on unless `=0`) and `LARP_GI_ULTRA_PROBES=32|16|8`, read once at the start.
++pub fn read_env() {
++    let (nan_guard, probes) = env_asks(
++        larp_core::switch::value_on_by_default(
++            "LARP_RT_Q3_NAN_GUARD",
++            std::env::var_os("LARP_RT_Q3_NAN_GUARD").as_deref(),
++        ),
++        std::env::var("LARP_GI_ULTRA_PROBES").ok(),
++    );
++    Q3_PROBES.store(probes as u8, Ordering::Release);
++    NAN_GUARD.store(nan_guard, Ordering::Release);
++    let batch = std::env::var("LARP_GI_BATCH").ok().and_then(|raw| {
++        parse_gi_batch(&raw).unwrap_or_else(|| {
++            tracing::warn!(
++                value = raw.trim(),
++                "rt tuning: LARP_GI_BATCH is not <batch> or <iterations>x<batch> (iterations 1 to 3, batch 8 to 24); the game's 1x8"
++            );
++            None
++        })
++    });
++    GI_BATCH.store(batch.map_or(0, |(i, b)| ((i as u32) << 8) | b), Ordering::Release);
++}
++
++/// The Q3 guard and probes asked by `LARP_RT_Q3_NAN_GUARD` (read as a switch on by default) and
++/// `LARP_GI_ULTRA_PROBES` (its text, if set).
++fn env_asks(mut nan_guard: bool, probes: Option<String>) -> (bool, Q3Probes) {
++    let probes = match probes {
++        Some(raw) => match Q3Probes::parse(&raw) {
++            Some(p) => p,
++            None => {
++                tracing::warn!(
++                    value = raw.trim(),
++                    "rt tuning: unknown LARP_GI_ULTRA_PROBES (expected 32, 16, 8, or off); leaving Q3 probes stock"
++                );
++                Q3Probes::Stock
++            }
++        },
++        None => Q3Probes::Stock,
++    };
++    if probes != Q3Probes::Stock {
++        // Decoupled Q3 probes imply the full Q3 guard suite (QNaN, DF58=0, SR_Destroy, OVER_Q3).
++        if !nan_guard {
++            tracing::warn!("rt tuning: LARP_GI_ULTRA_PROBES needs the Q3 guard; LARP_RT_Q3_NAN_GUARD=0 is overridden");
++        }
++        nan_guard = true;
++    }
++    (nan_guard, probes)
++}
++
++/// A line for the F10 menu.
++pub fn status() -> String {
++    let guard = installed();
++    let Some(inst) = guard.as_ref() else {
++        return if asked() {
++            "Not active: no hook for this build, or its bytes were not the expected ones (see the log).".to_owned()
++        } else {
++            "Off. The hooks are placed at the start unless LARP_RT_Q3_NAN_GUARD=0 and nothing here is asked: restart after choosing.".to_owned()
++        };
++    };
++    match inst.checked {
++        None => "Hooked; checked at the title's first reflection reset.".to_owned(),
++        Some(c) => format!(
++            "Clarity {}{} ({}; put back {} times after the game's own; GI cache updates {}x{}), GI High+ {} ({}), Q3 guard {} ({}, probes {}).",
++            inst.clarity_applied.label(),
++            if mode() == inst.clarity_applied { String::new() } else { format!(" (asked {})", mode().label()) },
++            if c.clarity { "verified" } else { "refused: values not the build's" },
++            inst.reapplied,
++            inst.gi_applied.iters,
++            inst.gi_applied.batch,
++            if inst.high_plus_applied { "on" } else { "off" },
++            if c.q2 { "verified" } else { "refused" },
++            if NAN_GUARD.load(Ordering::Acquire) { "on" } else { "off" },
++            if c.q3 { "verified" } else { "refused" },
++            if q3_probes() == Q3Probes::Stock {
++                "stock"
++            } else if c.q3_probes {
++                q3_probes().label()
++            } else {
++                "refused"
++            },
++        ),
++    }
++}
++
++/// Registers the image and its table once `sr_init_reset` is hooked. Nothing is read or written
++/// until the title's first SR reset (its statics are set by then).
++///
++/// # Safety
++/// `base` is the mapped title image `table` is for.
++pub unsafe fn hooked(base: usize, table: &'static RtClarity) {
++    CHECKED_BITS.store(0, Ordering::Release);
++    FRAME_TABLE.store(std::ptr::from_ref(table).cast_mut(), Ordering::Release);
++    FRAME_BASE.store(base, Ordering::Release);
++    *installed() = Some(Installed {
++        base,
++        table,
++        checked: None,
++        reset: None,
++        clarity_applied: Mode::Off,
++        gi_applied: STOCK_GI,
++        ls_applied: STOCK_LS,
++        said_raw_fallback: false,
++        high_plus_applied: false,
++        said_reset_odd: false,
++        reapplied: 0,
++        rewrites: [0; FIELD_NAMES.len()],
++        title_wrote: [0; FIELD_NAMES.len()],
++        said_at: None,
++        first_frame: None,
++        said_tier_odd: false,
++        upscale_logged: None,
++        tier_logged: None,
++    });
++}
++
++/// Before the title's `sr_init_reset`: the first time, the addresses are checked; then the Ultra
++/// row's guard, decoupled Q3 probes, and High+ are written before the title reads the table.
++pub fn before_sr_reset() {
++    if let Some(inst) = installed().as_mut() {
++        // SAFETY: the image `inst` was installed for, on the title's reset.
++        unsafe {
++            if inst.checked.is_none() {
++                inst.check();
++            }
++            inst.guard_q3();
++            inst.apply_q3_probes();
++            inst.apply_high_plus();
++        }
++    }
++}
++
++/// After the title's `sr_init_reset`: its reset-written values are taken as the stock ones (if
++/// they are values it writes), the live copies and full-res direct SR switch are updated, and the
++/// clarity mode is applied again.
++pub fn after_sr_reset() {
++    if let Some(inst) = installed().as_mut() {
++        // SAFETY: as above.
++        unsafe {
++            let t = inst.table;
++            let r = ResetStock {
++                denoiser: inst.get::<u8>(t.sr_denoiser_enable),
++                temp_cap: [inst.get::<i32>(t.sr_temp_cap[0]), inst.get::<i32>(t.sr_temp_cap[1])],
++                spatial_steps: inst.get::<i32>(t.sr_spatial_steps),
++            };
++            if reset_values_known(r.denoiser, r.temp_cap, r.spatial_steps) {
++                inst.reset = Some(r);
++            } else {
++                inst.reset = None;
++                if !inst.said_reset_odd {
++                    inst.said_reset_odd = true;
++                    tracing::warn!(
++                        denoiser = r.denoiser,
++                        temp_cap = ?r.temp_cap,
++                        spatial_steps = r.spatial_steps,
++                        "rt tuning: the reflection reset's values at title+{:#x}/{:#x}/{:#x}/{:#x} are not ones it writes; \
++                         they are left alone",
++                        t.sr_denoiser_enable,
++                        t.sr_temp_cap[0],
++                        t.sr_temp_cap[1],
++                        t.sr_spatial_steps
++                    );
++                }
++            }
++            inst.guard_live();
++            inst.sync_q3_direct_mode();
++            // The reset wrote its own values: what was applied of them is gone.
++            let applied = inst.clarity_applied;
++            inst.apply_clarity_from(applied, true);
++            inst.log_tier();
++        }
++    }
++}
++
++/// At the entry of `sr_frame_update` (title+0x22AEE0, PR #282; once a frame on the render thread):
++/// the clarity values written again where the title's timecycle tick (`sub_1415EB440`) or a
++/// scene wrote its own, and the Q3 upscale switch kept in step with the GI tier.
++///
++/// Never waits: when larp's own writer holds the lock (F10's [`set`], the SR reset hooks,
++/// [`status`]), this frame is skipped and the next one does it, so a mode change and this can
++/// never interleave (the PR's lock-free form could write a stale mode's values after F10 put the
++/// game's back). Against the title's writers each value is one aligned 32-bit (or 8-bit) atomic
++/// access, so no value is torn ([`Installed::reapply_clarity`]).
++pub fn on_sr_frame_update() {
++    let mut guard = match INSTALLED.try_lock() {
++        Ok(guard) => guard,
++        Err(TryLockError::Poisoned(e)) => e.into_inner(),
++        Err(TryLockError::WouldBlock) => return,
++    };
++    let Some(inst) = guard.as_mut() else { return };
++    if inst.checked.is_none() {
++        return;
++    }
++    // SAFETY: the image `inst` was installed for; verified groups only (each method checks).
++    unsafe {
++        // The live copies of the Ultra row kept finite each frame too (as frontier's `frame`).
++        inst.guard_live();
++        inst.sync_q3_direct_mode();
++        // `raw` and `auto` follow ray reconstruction (it starts, or fails, at any frame).
++        if mode().effective(rr_now()) != inst.clarity_applied {
++            inst.apply_clarity();
++        }
++        inst.reapply_clarity();
++    }
++}
++
++/// At the entry of `sr_destroy` (title+0x358D170, PR #282): clears aliased Q3 tile buffer and view
++/// pointers (`E640[i] == E680[i]`, `E660[i] == E6A0[i]`) before the title frees both arrays, so
++/// GI Ultra does not free one twice on a frame reset or at exit. Only with the Q3 guard asked and
++/// its group verified; a pointer is cleared only where it is the same non-null pointer as its
++/// pair's (a free of it twice). No lock: nothing else of larp's writes these arrays.
++pub fn before_sr_destroy() {
++    if !NAN_GUARD.load(Ordering::Acquire) || CHECKED_BITS.load(Ordering::Acquire) & BIT_Q3 == 0 {
++        return;
++    }
++    let base = FRAME_BASE.load(Ordering::Acquire);
++    let table = FRAME_TABLE.load(Ordering::Acquire);
++    if base == 0 || table.is_null() {
++        return;
++    }
++    // SAFETY: `base` and `table` belong to the live title image; called on the title's own
++    // `sr_destroy` thread right before it releases the two pointer arrays.
++    unsafe {
++        clear_aliased_tile_ptrs(base, &*table);
++    }
++}
++
++/// Clears `A[i]` wherever `A[i] != 0 && A[i] == B[i]` for both tile buffers and tile views.
++unsafe fn clear_aliased_tile_ptrs(base: usize, t: &RtClarity) {
++    // SAFETY: caller guarantees `base` is the image `t` describes.
++    unsafe {
++        let buf_a = (base + t.sr_tile_buf_a) as *mut u64;
++        let view_a = (base + t.sr_tile_view_a) as *mut u64;
++        let buf_b = (base + t.sr_tile_buf_b) as *const u64;
++        let view_b = (base + t.sr_tile_view_b) as *const u64;
++        let mut cleared = 0;
++        for i in 0..3 {
++            let a = buf_a.add(i).read_unaligned();
++            if a != 0 && a == buf_b.add(i).read_unaligned() {
++                buf_a.add(i).write_unaligned(0);
++                cleared += 1;
++            }
++            let va = view_a.add(i).read_unaligned();
++            if va != 0 && va == view_b.add(i).read_unaligned() {
++                view_a.add(i).write_unaligned(0);
++                cleared += 1;
++            }
++        }
++        if cleared > 0 {
++            tracing::info!("rt tuning: {cleared} aliased reflection tile pointers cleared before sr_destroy (Q3 double-free guard)");
++        }
++    }
++}
++
++/// Whether the reflection reset's three values are ones the title writes (denoiser on; sample
++/// caps 2 at Low to High, 16 at Ultra; spatial steps 4 at Low to High, 16 at Ultra).
++fn reset_values_known(denoiser: u8, temp_cap: [i32; 2], spatial_steps: i32) -> bool {
++    denoiser == 1 && temp_cap[0] == temp_cap[1] && matches!(temp_cap[0], 2 | 16) && matches!(spatial_steps, 4 | 16)
++}
++
++/// `[e0, e1, ..]` would divide by zero in `1 / (e1 - e0)` (the guards write only over the exact
++/// `[1, 1, 1, 1]`; this says their replacements are not degenerate).
++#[cfg(test)]
++fn is_degenerate_remap(v: [f32; 4]) -> bool {
++    (v[1] - v[0]).abs() < 1e-4 && v[0] > 0.5
++}
++
++/// A clarity mode's v2.0 reflection values: SR min alpha pair, denoiser, sample caps, min blend
++/// alpha, temporal ramp, trace distances, spatial steps (frontier's `Tune`, its scales applied).
++struct Refl {
++    min_alpha2: [f32; 2],
++    denoiser: u8,
++    temp_cap: i32,
++    min_blend_alpha: f32,
++    temporal_ramp: f32,
++    trace_dist4: [f32; 4],
++    spatial_steps: i32,
++}
++
++/// A clarity mode's GI values: ScreenProbes weight and hysteresis, radiance cache hysteresis, RTGI
++/// (radiance cache update) iterations and batch.
++#[derive(Debug, Clone, Copy, PartialEq)]
++struct Gi {
++    screen_weight: f32,
++    screen_hyst: f32,
++    hyst: [f32; 3],
++    iters: i32,
++    batch: u32,
++}
++
++/// The build's own GI values.
++const STOCK_GI: Gi = Gi {
++    screen_weight: STOCK_RTGI_SCREEN_WEIGHT,
++    screen_hyst: STOCK_RTGI_SCREEN_HYST,
++    hyst: STOCK_RTGI_HYST,
++    iters: STOCK_RTGI_ITERS,
++    batch: STOCK_RTGI_BATCH,
++};
++
++/// crisp's (and `raw`'s and `gi`'s) GI values: v2.0's, RTGI at 1x12 (1.5x stock 1x8).
++const CRISP_GI: Gi = Gi { screen_weight: 5.0, screen_hyst: 0.94, hyst: [0.94, 0.90, 0.90], iters: 1, batch: 12 };
++/// `max`'s GI values (1.x's): RTGI at 3x24 (9x stock 1x8), hysteresis 0.86.
++const MAX_GI: Gi = Gi { screen_weight: 3.5, screen_hyst: 0.86, hyst: [0.90, 0.82, 0.85], iters: 3, batch: 24 };
++
++/// The GI values of `mode`, with `batch` (`LARP_GI_BATCH`: iterations, batch) over its update rate.
++fn gi_values(mode: Mode, batch: Option<(i32, u32)>) -> Gi {
++    let mut gi = match mode {
++        Mode::Off => STOCK_GI,
++        Mode::Crisp | Mode::Raw | Mode::Gi | Mode::Auto => CRISP_GI,
++        Mode::Max => MAX_GI,
++    };
++    if let Some((iters, batch)) = batch {
++        gi.iters = iters;
++        gi.batch = batch;
++    }
++    gi
++}
++
++/// The local shadow blends of `mode`.
++fn ls_values(mode: Mode) -> [f32; 3] {
++    if mode == Mode::Max { MAX_LS } else { STOCK_LS }
++}
++
++/// The reflection values of `mode` (an effective one: `auto` reads as crisp); `None`: the title's own.
++fn refl_values(mode: Mode) -> Option<Refl> {
++    match mode {
++        Mode::Off | Mode::Gi => None,
++        // Recommended for both DLSS-SR and DLSS-RR: keeps a light 2-pass spatial pre-filter so
++        // the pre-RR HDR composite does not feed raw 1-spp noise into RR/FG.
++        Mode::Crisp | Mode::Auto => Some(Refl {
++            min_alpha2: STOCK_SR_MIN_ALPHA2.map(|v| (v * 2.0).clamp(0.005, 0.50)),
++            denoiser: 1,
++            temp_cap: 2,
++            min_blend_alpha: 0.15,
++            temporal_ramp: 3.0,
++            trace_dist4: STOCK_SR_TRACE_DIST4.map(|v| (v * 1.5).clamp(50.0, 600.0)),
++            spatial_steps: 2,
++        }),
++        // 1.x's high-end values: one spatial pass, sample cap 1, 3x trace distance.
++        Mode::Max => Some(Refl {
++            min_alpha2: STOCK_SR_MIN_ALPHA2.map(|v| (v * 3.0).clamp(0.005, 0.50)),
++            denoiser: 1,
++            temp_cap: 1,
++            min_blend_alpha: 0.25,
++            temporal_ramp: 2.0,
++            trace_dist4: STOCK_SR_TRACE_DIST4.map(|v| (v * 3.0).clamp(50.0, 600.0)),
++            spatial_steps: 1,
++        }),
++        // 2.0's raw bypass: the reflection denoiser and its spatial passes off, one sample to
++        // DLSS Ray Reconstruction (written only while it runs: `Mode::effective`).
++        Mode::Raw => Some(Refl {
++            min_alpha2: STOCK_SR_MIN_ALPHA2.map(|v| (v * 4.0).clamp(0.005, 0.50)),
++            denoiser: 0,
++            temp_cap: 1,
++            min_blend_alpha: 0.30,
++            temporal_ramp: 1.5,
++            trace_dist4: STOCK_SR_TRACE_DIST4.map(|v| (v * 1.5).clamp(50.0, 600.0)),
++            spatial_steps: 0,
++        }),
++    }
++}
++
++impl Installed {
++    /// # Safety
++    /// `rva` names a value of `T` in the image's data.
++    unsafe fn get<T: Copy>(&self, rva: usize) -> T {
++        unsafe { ((self.base + rva) as *const T).read_unaligned() }
++    }
++
++    /// # Safety
++    /// As [`Installed::get`], writable.
++    unsafe fn put<T>(&self, rva: usize, v: T) {
++        unsafe { ((self.base + rva) as *mut T).write_unaligned(v) }
++    }
++
++    /// The aligned 32-bit word at `rva`, as one atomic access (never torn by the title's threads);
++    /// `None` where it is not aligned.
++    ///
++    /// # Safety
++    /// As [`Installed::get`], writable.
++    unsafe fn word(&self, rva: usize) -> Option<&'static AtomicU32> {
++        let at = self.base + rva;
++        // SAFETY: the caller's; aligned for `AtomicU32`.
++        at.is_multiple_of(4).then(|| unsafe { AtomicU32::from_ptr(at as *mut u32) })
++    }
++
++    /// Checks each group's addresses against the build's own values; logs what differs.
++    unsafe fn check(&mut self) {
++        let t = self.table;
++        let mut odd: Vec<String> = Vec::new();
++        let mut same = |what: &str, rva: usize, ok: bool| {
++            if !ok {
++                odd.push(format!("{what} at title+{rva:#x}"));
++            }
++            ok
++        };
++        // SAFETY: the table's addresses in the image's data.
++        let c = unsafe {
++            // (every address checked, so the log names each that differs)
++            let q3_rough_ok = t
++                .q3_rough_table
++                .map(|rva| same("Ultra row roughness vector", rva, self.get::<[f32; 4]>(rva) == Q3_STOCK_VEC))
++                .iter()
++                .all(|&b| b);
++            let q3_nan_ok = t
++                .q3_nan_table
++                .map(|rva| same("Ultra row remap vector", rva, self.get::<[f32; 4]>(rva) == Q3_STOCK_VEC))
++                .iter()
++                .all(|&b| b);
++            let q3_tier_ok = same(
++                "SR active GI tier",
++                t.sr_active_gi_tier,
++                (0..=3).contains(&self.get::<i32>(t.sr_active_gi_tier)),
++            );
++            let q3_upscale_ok = same(
++                "SR upscale mode",
++                t.sr_upscale_mode,
++                self.get::<u8>(t.sr_upscale_mode) == STOCK_SR_UPSCALE_MODE,
++            );
++            let q3 = q3_rough_ok && q3_nan_ok && q3_tier_ok && q3_upscale_ok;
++
++            let q3_probes = [
++                same("Ultra row probe spacing", t.q3_probe_spacing, self.get::<i32>(t.q3_probe_spacing) == STOCK_Q3_PROBE_SPACING),
++                same("Ultra row probe mult", t.q3_probe_mult, self.get::<i32>(t.q3_probe_mult) == STOCK_Q3_PROBE_MULT),
++                same("Ultra row probe scale", t.q3_probe_scale, self.get::<f32>(t.q3_probe_scale) == STOCK_Q3_PROBE_SCALE),
++                same("RTGI probe clamp", t.rtgi_probe_clamp, self.get::<i32>(t.rtgi_probe_clamp) == STOCK_RTGI_PROBE_CLAMP),
++            ]
++            .iter()
++            .all(|&b| b);
++
++            let q2 = [
++                same("High row SSR steps", t.q2_ssr_steps, self.get::<i32>(t.q2_ssr_steps) == STOCK_Q2_SSR_STEPS),
++                same("High row atlas", t.q2_atlas_dim, self.get::<i32>(t.q2_atlas_dim) == STOCK_Q2_ATLAS_DIM),
++            ]
++            .iter()
++            .all(|&b| b);
++
++            let clarity = [
++                same("SR min alpha pair", t.sr_min_alpha2, self.get::<[f32; 2]>(t.sr_min_alpha2) == STOCK_SR_MIN_ALPHA2),
++                same("SR min blend alpha", t.sr_min_blend_alpha, self.get::<f32>(t.sr_min_blend_alpha) == STOCK_SR_MIN_BLEND_ALPHA),
++                same("SR temporal ramp", t.sr_temporal_ramp, self.get::<f32>(t.sr_temporal_ramp) == STOCK_SR_TEMPORAL_RAMP),
++                same("SR trace distances", t.sr_trace_dist4, self.get::<[f32; 4]>(t.sr_trace_dist4) == STOCK_SR_TRACE_DIST4),
++                same("ScreenProbes weight", t.rtgi_screen_weight, self.get::<f32>(t.rtgi_screen_weight) == STOCK_RTGI_SCREEN_WEIGHT),
++                same("ScreenProbes hysteresis", t.rtgi_screen_hyst, self.get::<f32>(t.rtgi_screen_hyst) == STOCK_RTGI_SCREEN_HYST),
++                same("radiance cache hysteresis", t.rtgi_hyst[0], t.rtgi_hyst.map(|r| self.get::<f32>(r)) == STOCK_RTGI_HYST),
++                same("RTGI iterations", t.rtgi_iters, self.get::<i32>(t.rtgi_iters) == STOCK_RTGI_ITERS),
++                same("RTGI batch", t.rtgi_batch, self.get::<u32>(t.rtgi_batch) == STOCK_RTGI_BATCH),
++            ]
++            .iter()
++            .all(|&b| b);
++            let ls = same("local shadow blends", t.ls_blend[0], t.ls_blend.map(|r| self.get::<f32>(r)) == STOCK_LS);
++            let q2_rough = same("High row roughness cutoff", t.q2_rough, self.get::<[f32; 2]>(t.q2_rough) == STOCK_Q2_ROUGH);
++            // As strict as frontier's check: any of its stock values differing (the High row's
++            // included) and no clarity value is written.
++            let clarity = clarity && ls && q2 && q2_rough;
++            Checked { q3, q3_probes, q2, clarity, ls }
++        };
++        if odd.is_empty() {
++            tracing::info!("rt tuning: every address holds the build's own value (checked at the first reflection reset)");
++        } else {
++            tracing::warn!(
++                "rt tuning: not the build's values: {}; those groups are left alone (q3 guard {}, q3 probes {}, GI High+ {}, clarity {}, \
++                 max's local shadows {})",
++                odd.join(", "),
++                if c.q3 { "ok" } else { "refused" },
++                if c.q3_probes { "ok" } else { "refused" },
++                if c.q2 { "ok" } else { "refused" },
++                if c.clarity { "ok" } else { "refused" },
++                if c.ls { "ok" } else { "refused" }
++            );
++        }
++        self.checked = Some(c);
++        CHECKED_BITS.store(c.bits(), Ordering::Release);
++        // The four rows as the build has them, before anything of larp's is written there.
++        // SAFETY: the table's four rows in the image's data.
++        let rows = unsafe { std::slice::from_raw_parts((self.base + t.tier_table) as *const u8, TIERS.len() * ROW) };
++        for (i, row) in rows.chunks(ROW).enumerate() {
++            tracing::info!("rt tiers: row {i} ({}): {}", TIERS[i], row_line(row));
++        }
++    }
++
++    /// After a reset that changed the GI tier (and after the first): what is in effect now, the
++    /// title's tier values with larp's clarity mode on top (named at the end).
++    unsafe fn log_tier(&mut self) {
++        let t = self.table;
++        // SAFETY: addresses of the image's data, read only.
++        unsafe {
++            let tier = self.get::<i32>(t.sr_active_gi_tier);
++            if self.tier_logged == Some(tier) {
++                return;
++            }
++            self.tier_logged = Some(tier);
++            let name = usize::try_from(tier).ok().and_then(|i| TIERS.get(i)).copied().unwrap_or("not one of the four");
++            let h = t.rtgi_hyst.map(|r| self.get::<f32>(r));
++            let cap = t.sr_temp_cap.map(|r| self.get::<i32>(r));
++            let range = self.get::<[f32; 4]>(t.sr_trace_dist4);
++            tracing::info!(
++                "rt tiers: GI tier {tier} ({name}) applied: probe spacing {} px; screen probes weight {} hysteresis {}; \
++                 radiance cache hysteresis {}/{}/{}, update {}x{}; reflections denoiser {}, sample cap {}/{}, spatial passes {}, \
++                 upscale {} (0 full-res, 1 half-res), ramp {}, min blend {}, range {}/{}/{}/{}; rt_clarity {}",
++                self.get::<i32>(t.rtgi_probe_clamp),
++                self.get::<f32>(t.rtgi_screen_weight),
++                self.get::<f32>(t.rtgi_screen_hyst),
++                h[0],
++                h[1],
++                h[2],
++                self.get::<i32>(t.rtgi_iters),
++                self.get::<u32>(t.rtgi_batch),
++                self.get::<u8>(t.sr_denoiser_enable),
++                cap[0],
++                cap[1],
++                self.get::<i32>(t.sr_spatial_steps),
++                self.get::<u8>(t.sr_upscale_mode),
++                self.get::<f32>(t.sr_temporal_ramp),
++                self.get::<f32>(t.sr_min_blend_alpha),
++                range[0],
++                range[1],
++                range[2],
++                range[3],
++                self.clarity_applied.label(),
++            );
++        }
++    }
++
++    fn ok(&self) -> Checked {
++        self.checked.unwrap_or_default()
++    }
++
++    /// Guards all 5 degenerate Q3 table vectors (`+0x60/+0x70` -> `[1, 2, 1, 1]`,
++    /// `+0x80..+0xA0` -> `[0, 0.25, 0, 0]`) before `sr_init_reset` copies them.
++    unsafe fn guard_q3(&self) {
++        if !NAN_GUARD.load(Ordering::Acquire) || !self.ok().q3 {
++            return;
++        }
++        let mut n = 0;
++        for &rva in &self.table.q3_rough_table {
++            // SAFETY: checked address of the image's data; written only where it holds the build's
++            // own `[1, 1, 1, 1]`.
++            unsafe {
++                if self.get::<[f32; 4]>(rva) == Q3_STOCK_VEC {
++                    self.put(rva, Q3_SAFE_ROUGH);
++                    n += 1;
++                }
++            }
++        }
++        for &rva in &self.table.q3_nan_table {
++            // SAFETY: as above.
++            unsafe {
++                if self.get::<[f32; 4]>(rva) == Q3_STOCK_VEC {
++                    self.put(rva, Q3_SAFE_REMAP_Q2);
++                    n += 1;
++                }
++            }
++        }
++        if n > 0 {
++            tracing::info!("rt tuning: Ultra row's {n} degenerate vectors made finite (LARP_RT_Q3_NAN_GUARD)");
++        }
++    }
++
++    /// Writes decoupled Q3 ScreenProbes density (`LARP_GI_ULTRA_PROBES=32|16|8`) and resets the
++    /// sticky `rtgi_probe_clamp` (`0x6B4_DC88`) before `sr_init_reset` computes `min(clamp, spacing)`.
++    unsafe fn apply_q3_probes(&self) {
++        let Some((spacing, mult, scale)) = q3_probes().params() else {
++            return;
++        };
++        if !self.ok().q3_probes || !self.ok().q3 {
++            return;
++        }
++        let t = self.table;
++        // SAFETY: checked addresses of the image's data.
++        unsafe {
++            self.put(t.q3_probe_spacing, spacing);
++            self.put(t.q3_probe_mult, mult);
++            self.put(t.q3_probe_scale, scale);
++            // Reset the sticky min(clamp, spacing) accumulator to stock 32 so sub_141EE7BC0
++            // derives the exact chosen spacing (32, 16, or 8) cleanly on every reset.
++            self.put(t.rtgi_probe_clamp, STOCK_RTGI_PROBE_CLAMP);
++        }
++    }
++
++    /// The live copies the reset made of the Ultra row (only where they would divide by zero).
++    unsafe fn guard_live(&self) {
++        if !NAN_GUARD.load(Ordering::Acquire) || !self.ok().q3 {
++            return;
++        }
++        for &rva in &self.table.sr_live_rough {
++            // SAFETY: an address of the image's data, written only where it holds the Ultra row's
++            // `[1, 1, 1, 1]` the reset copied.
++            unsafe {
++                if self.get::<[f32; 4]>(rva) == Q3_STOCK_VEC {
++                    self.put(rva, Q3_SAFE_ROUGH);
++                    if LIVE_FIXES.fetch_add(1, Ordering::Relaxed) < 8 {
++                        tracing::info!("rt tuning: a live roughness vector at title+{rva:#x} made finite (LARP_RT_Q3_NAN_GUARD)");
++                    }
++                }
++            }
++        }
++        for &rva in &self.table.sr_live_vecs {
++            // SAFETY: as above.
++            unsafe {
++                if self.get::<[f32; 4]>(rva) == Q3_STOCK_VEC {
++                    self.put(rva, Q3_SAFE_REMAP_Q2);
++                    if LIVE_FIXES.fetch_add(1, Ordering::Relaxed) < 8 {
++                        tracing::info!("rt tuning: a live reflection vector at title+{rva:#x} made finite (LARP_RT_Q3_NAN_GUARD)");
++                    }
++                }
++            }
++        }
++    }
++
++    /// Syncs `sr_upscale_mode` (`byte_146B4DF58`) and Q3-gated indirect dispatch splitting to the
++    /// active GI tier: `0` (full-res direct SR) at GI Ultra (3), `1` (half-res 2x upscaler) below.
++    /// After each SR reset and at each frame; only with the Q3 guard asked and its group verified,
++    /// only while the tier is one of the title's four and the switch holds `0` or `1` (else left
++    /// alone, said once). One-byte and aligned four-byte atomic accesses.
++    unsafe fn sync_q3_direct_mode(&mut self) {
++        if !NAN_GUARD.load(Ordering::Acquire) || !self.ok().q3 {
++            return;
++        }
++        let t = self.table;
++        let tier_at = self.base + t.sr_active_gi_tier;
++        if !tier_at.is_multiple_of(4) {
++            return;
++        }
++        // SAFETY: checked addresses of the image's data (a 4-byte aligned i32, a byte).
++        let (tier, upscale) = unsafe { (AtomicI32::from_ptr(tier_at as *mut i32), AtomicU8::from_ptr((self.base + t.sr_upscale_mode) as *mut u8)) };
++        let active_gi = tier.load(Ordering::Relaxed);
++        if !(0..=3).contains(&active_gi) {
++            if !self.said_tier_odd {
++                self.said_tier_odd = true;
++                tracing::warn!(active_gi, "rt tuning: the active GI tier at title+{:#x} is not one of the title's four; the SR upscale switch is left alone", t.sr_active_gi_tier);
++            }
++            return;
++        }
++        let is_q3 = active_gi == 3;
++        let want = u8::from(!is_q3);
++        let now = upscale.load(Ordering::Relaxed);
++        if now != want {
++            if now <= 1 {
++                upscale.store(want, Ordering::Relaxed);
++                if self.upscale_logged != Some(active_gi) {
++                    self.upscale_logged = Some(active_gi);
++                    tracing::info!(active_gi, upscale_mode = want, "rt tuning: SR upscale mode synced (0 = Q3 full-res direct, 1 = half-res upscaler)");
++                }
++            } else if !self.said_tier_odd {
++                self.said_tier_odd = true;
++                tracing::warn!(now, "rt tuning: the SR upscale switch at title+{:#x} is not 0 or 1; left alone", t.sr_upscale_mode);
++            }
++        }
++        larp_gpu::set_q3_indirect_split(is_q3);
++    }
++
++    /// At each frame, as cuddlyblanket/larp-frontier's `frame`: every value of the applied mode's
++    /// parts (the reflection values, the reset-written denoiser switch, caps and passes where the
++    /// reset's were ones it writes, the GI values and `max`'s local shadow blends when larp changed
++    /// them) written again wherever it differs from the mode's, whatever the title's timecycle or
++    /// scene put there (#330: a scene wrote 0.0 into the min alpha pair and crisp lapsed). The
++    /// mode's values are made from the build's stock values ([`refl_values`]), never from what is
++    /// live, so nothing compounds. Only with the clarity group verified at the start; `off` (and a
++    /// part left the title's) writes nothing. One aligned access a value; a line a minute counts
++    /// the rewrites by field and what the title had written ([`Installed::say_rewrites`]).
++    unsafe fn reapply_clarity(&mut self) {
++        let ok = self.ok();
++        if !ok.clarity {
++            return;
++        }
++        let t = self.table;
++        // (field, address, the mode's) as 32-bit words; no allocation at the frame.
++        let mut words = [(0usize, 0usize, 0u32); FIELD_NAMES.len()];
++        let mut n = 0;
++        let mut word = |field: usize, rva: usize, ours: u32| {
++            words[n] = (field, rva, ours);
++            n += 1;
++        };
++        let refl = refl_values(self.clarity_applied);
++        if let Some(v) = &refl {
++            for k in 0..2 {
++                word(F_MIN_ALPHA + k, t.sr_min_alpha2 + 4 * k, v.min_alpha2[k].to_bits());
++            }
++            word(F_MIN_BLEND, t.sr_min_blend_alpha, v.min_blend_alpha.to_bits());
++            word(F_RAMP, t.sr_temporal_ramp, v.temporal_ramp.to_bits());
++            for k in 0..4 {
++                word(F_TRACE + k, t.sr_trace_dist4 + 4 * k, v.trace_dist4[k].to_bits());
++            }
++            if self.reset.is_some() {
++                for k in 0..2 {
++                    word(F_CAP + k, t.sr_temp_cap[k], v.temp_cap.cast_unsigned());
++                }
++                word(F_SPATIAL, t.sr_spatial_steps, v.spatial_steps.cast_unsigned());
++            }
++        }
++        let gi = self.gi_applied;
++        if gi != STOCK_GI {
++            word(F_GI_WEIGHT, t.rtgi_screen_weight, gi.screen_weight.to_bits());
++            word(F_GI_SCREEN_HYST, t.rtgi_screen_hyst, gi.screen_hyst.to_bits());
++            for k in 0..3 {
++                word(F_GI_CACHE_HYST + k, t.rtgi_hyst[k], gi.hyst[k].to_bits());
++            }
++            word(F_GI_ITERS, t.rtgi_iters, gi.iters.cast_unsigned());
++            word(F_GI_BATCH, t.rtgi_batch, gi.batch);
++        }
++        if ok.ls && self.ls_applied != STOCK_LS {
++            for k in 0..3 {
++                word(F_LS + k, t.ls_blend[k], self.ls_applied[k].to_bits());
++            }
++        }
++        let mut put = 0u64;
++        for &(field, rva, ours) in &words[..n] {
++            // SAFETY: an address of a verified group.
++            let Some(w) = (unsafe { self.word(rva) }) else { continue };
++            let now = w.load(Ordering::Relaxed);
++            if now != ours {
++                w.store(ours, Ordering::Relaxed);
++                self.rewrites[field] += 1;
++                self.title_wrote[field] = now;
++                put += 1;
++            }
++        }
++        if let (Some(v), Some(_)) = (&refl, self.reset) {
++            // SAFETY: the verified denoiser switch, one byte.
++            let d = unsafe { AtomicU8::from_ptr((self.base + t.sr_denoiser_enable) as *mut u8) };
++            let now = d.load(Ordering::Relaxed);
++            if now != v.denoiser {
++                d.store(v.denoiser, Ordering::Relaxed);
++                self.rewrites[F_DENOISER] += 1;
++                self.title_wrote[F_DENOISER] = u32::from(now);
++                put += 1;
++            }
++        }
++        if put > 0 {
++            if self.reapplied == 0 {
++                tracing::info!("rt tuning: the game wrote over larp's clarity values (its timecycle or scene); written again at the frame (a line a minute says which; F10 counts)");
++            }
++            self.reapplied += put;
++        }
++        self.say_rewrites();
++    }
++
++    /// Once a minute: the rewrites since the last line, by field, with what the title had written
++    /// last (`rt clarity: rewrote min_alpha[0] 3412x (game wrote 0), ...`); and for the first five
++    /// minutes from the first frame the live GI values, to show the GI part held.
++    fn say_rewrites(&mut self) {
++        let now = std::time::Instant::now();
++        let first = *self.first_frame.get_or_insert(now);
++        let since = *self.said_at.get_or_insert(now);
++        if now.duration_since(since) < std::time::Duration::from_secs(60) {
++            return;
++        }
++        self.said_at = Some(now);
++        if self.rewrites.iter().any(|&c| c > 0) {
++            let parts: Vec<String> = (0..FIELD_NAMES.len())
++                .filter(|&f| self.rewrites[f] > 0)
++                .map(|f| format!("{} {}x (game wrote {})", FIELD_NAMES[f], self.rewrites[f], field_text(f, self.title_wrote[f])))
++                .collect();
++            tracing::info!("rt clarity: rewrote {} in the last minute", parts.join(", "));
++            self.rewrites = [0; FIELD_NAMES.len()];
++        }
++        if now.duration_since(first) <= std::time::Duration::from_secs(5 * 60 + 30) && self.ok().clarity {
++            let t = self.table;
++            // SAFETY: verified addresses of the image's data, read only.
++            let (weight, hyst, cache, iters, batch) = unsafe {
++                (
++                    self.get::<f32>(t.rtgi_screen_weight),
++                    self.get::<f32>(t.rtgi_screen_hyst),
++                    t.rtgi_hyst.map(|r| self.get::<f32>(r)),
++                    self.get::<i32>(t.rtgi_iters),
++                    self.get::<u32>(t.rtgi_batch),
++                )
++            };
++            tracing::info!(
++                "rt clarity: live GI screen probes hysteresis {hyst} weight {weight}, radiance cache hysteresis {}/{}/{}, update {iters}x{batch} (rt_clarity {})",
++                cache[0],
++                cache[1],
++                cache[2],
++                self.clarity_applied.label()
++            );
++        }
++    }
++
++    /// Clean GI High+: upgrades SSR steps (`24 -> 32`) and Radiance Cache atlas (`16 -> 32`)
++    /// without touching High's roughness cutoff `[0.5, 0.75, 0.5, 0.5]` (avoiding 16x16 glossy
++    /// squares in the half-res SR upscaler).
++    unsafe fn apply_high_plus(&mut self) {
++        let want = HIGH_PLUS.load(Ordering::Acquire);
++        if !self.ok().q2 || want == self.high_plus_applied {
++            return;
++        }
++        let t = self.table;
++        // SAFETY: checked addresses of the image's data.
++        unsafe {
++            if want {
++                self.put(t.q2_ssr_steps, 32i32);
++                self.put(t.q2_atlas_dim, 32i32);
++            } else {
++                self.put(t.q2_ssr_steps, STOCK_Q2_SSR_STEPS);
++                self.put(t.q2_atlas_dim, STOCK_Q2_ATLAS_DIM);
++            }
++        }
++        self.high_plus_applied = want;
++        tracing::info!("rt tuning: GI High+ {} (High's row; taken at the title's next reflection reset)", if want { "on" } else { "off" });
++    }
++
++    unsafe fn apply_clarity(&mut self) {
++        let was = self.clarity_applied;
++        // SAFETY: as the caller's.
++        unsafe { self.apply_clarity_from(was, false) };
++    }
++
++    /// Applies the mode asked, from `was` (the mode whose values stand; after a reset its
++    /// reset-written ones are the title's again): the GI part where it differs from what is
++    /// written (and again after a reset where it is not the build's own), the reflection part
++    /// where the mode changed or a reset wrote the title's.
++    unsafe fn apply_clarity_from(&mut self, was: Mode, after_reset: bool) {
++        let asked = mode();
++        let rr = rr_now();
++        let want = asked.effective(rr);
++        let ok = self.ok();
++        if !ok.clarity {
++            return;
++        }
++        if asked == Mode::Raw && !rr {
++            if !self.said_raw_fallback {
++                self.said_raw_fallback = true;
++                tracing::info!("rt tuning: rt_clarity raw needs DLSS Ray Reconstruction running; crisp in its place until it runs");
++            }
++        } else {
++            self.said_raw_fallback = false;
++        }
++        let t = self.table;
++        let ls = ls_values(want);
++        if ok.ls && (ls != self.ls_applied || (after_reset && ls != STOCK_LS)) {
++            for k in 0..3 {
++                // SAFETY: checked addresses of the image's data.
++                unsafe { self.put(t.ls_blend[k], ls[k]) };
++            }
++            self.ls_applied = ls;
++        }
++        let gi = gi_values(want, gi_batch());
++        if gi != self.gi_applied || (after_reset && gi != STOCK_GI) {
++            // SAFETY: checked addresses of the image's data.
++            unsafe {
++                self.put(t.rtgi_screen_weight, gi.screen_weight);
++                self.put(t.rtgi_screen_hyst, gi.screen_hyst);
++                for i in 0..3 {
++                    self.put(t.rtgi_hyst[i], gi.hyst[i]);
++                }
++                self.put(t.rtgi_iters, gi.iters);
++                self.put(t.rtgi_batch, gi.batch);
++            }
++            if gi != self.gi_applied {
++                tracing::info!(
++                    "rt tuning: GI screen probes weight {} hysteresis {}, radiance cache hysteresis {}/{}/{}, update {}x{}",
++                    gi.screen_weight,
++                    gi.screen_hyst,
++                    gi.hyst[0],
++                    gi.hyst[1],
++                    gi.hyst[2],
++                    gi.iters,
++                    gi.batch
++                );
++            }
++            self.gi_applied = gi;
++        }
++        let (want_refl, was_refl) = (refl_values(want), refl_values(was));
++        let refl_stands = (want == was && !after_reset) || (want_refl.is_none() && was_refl.is_none());
++        // SAFETY: checked addresses of the image's data (the reset-written three only when the
++        // reset's values were ones it writes).
++        unsafe {
++            match want_refl {
++                _ if refl_stands => {}
++                Some(v) => {
++                    self.put(t.sr_min_alpha2, v.min_alpha2);
++                    self.put(t.sr_min_blend_alpha, v.min_blend_alpha);
++                    self.put(t.sr_temporal_ramp, v.temporal_ramp);
++                    self.put(t.sr_trace_dist4, v.trace_dist4);
++                    if self.reset.is_some() {
++                        self.put(t.sr_denoiser_enable, v.denoiser);
++                        self.put(t.sr_temp_cap[0], v.temp_cap);
++                        self.put(t.sr_temp_cap[1], v.temp_cap);
++                        self.put(t.sr_spatial_steps, v.spatial_steps);
++                    }
++                }
++                None => {
++                    self.put(t.sr_min_alpha2, STOCK_SR_MIN_ALPHA2);
++                    self.put(t.sr_min_blend_alpha, STOCK_SR_MIN_BLEND_ALPHA);
++                    self.put(t.sr_temporal_ramp, STOCK_SR_TEMPORAL_RAMP);
++                    self.put(t.sr_trace_dist4, STOCK_SR_TRACE_DIST4);
++                    // After a reset the title's own stand already.
++                    if let (Some(r), false) = (self.reset, after_reset) {
++                        self.put(t.sr_denoiser_enable, r.denoiser);
++                        self.put(t.sr_temp_cap[0], r.temp_cap[0]);
++                        self.put(t.sr_temp_cap[1], r.temp_cap[1]);
++                        self.put(t.sr_spatial_steps, r.spatial_steps);
++                    }
++                }
++            }
++        }
++        self.clarity_applied = want;
++        if want != was {
++            tracing::info!("rt tuning: denoiser clarity {} (was {}; asked {}, ray reconstruction {})", want.label(), was.label(), asked.label(), if rr { "on" } else { "off" });
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn degenerate_q3_vectors_are_detected_and_safe_replacements_are_finite() {
++        assert!(is_degenerate_remap(Q3_STOCK_VEC));
++        assert!(!is_degenerate_remap(Q3_SAFE_ROUGH));
++        assert!(!is_degenerate_remap(Q3_SAFE_REMAP_Q2));
++        assert!(!is_degenerate_remap([0.0, 0.0, 0.0, 0.0]));
++        let d_rough = Q3_SAFE_ROUGH[1] - Q3_SAFE_ROUGH[0];
++        let d_remap = Q3_SAFE_REMAP_Q2[1] - Q3_SAFE_REMAP_Q2[0];
++        assert!(d_rough > 0.0 && (1.0 / d_rough).is_finite());
++        assert!(d_remap > 0.0 && (1.0 / d_remap).is_finite());
++    }
++
++    #[test]
++    fn mode_and_probe_roundtrip_and_defaults() {
++        assert_eq!(Mode::from_u8(0), Mode::Off);
++        assert_eq!(Mode::from_u8(1), Mode::Crisp);
++        assert_eq!(Mode::from_u8(2), Mode::Raw);
++        assert_eq!(Mode::from_u8(99), Mode::Off);
++
++        assert_eq!(Q3Probes::parse("off"), Some(Q3Probes::Stock));
++        assert_eq!(Q3Probes::parse("32"), Some(Q3Probes::Fast32px));
++        assert_eq!(Q3Probes::parse("16px"), Some(Q3Probes::Ultra16px));
++        assert_eq!(Q3Probes::parse("8"), Some(Q3Probes::Native8px));
++        assert_eq!(Q3Probes::parse("bogus"), None);
++        assert_eq!(Q3Probes::Fast32px.params(), Some((32, 4, 2.0)));
++        assert_eq!(Q3Probes::Ultra16px.params(), Some((16, 2, 2.0)));
++        assert_eq!(Q3Probes::Native8px.params(), Some((8, 1, 4.0)));
++        assert_eq!(Q3Probes::Stock.params(), None);
++    }
++
++    /// A row of the RT quality table in the log: named fields, then every other non-zero word.
++    #[test]
++    fn a_tier_row_reads_as_its_fields() {
++        let mut row = [0u8; ROW];
++        let mut put = |at: usize, bits: u32| row[at..at + 4].copy_from_slice(&bits.to_le_bytes());
++        put(0x00, 32);
++        put(0x04, 4);
++        put(0x0C, 2.0f32.to_bits());
++        put(0x40, 24);
++        for k in 0..4 {
++            put(0x60 + 4 * k, [0.5f32, 0.75, 0.5, 0.5][k].to_bits());
++        }
++        put(0xF0, 16);
++        put(0x14, 0.995f32.to_bits());
++        put(0x18, u32::MAX);
++        let line = row_line(&row);
++        assert!(line.starts_with("probe spacing 32, probes mult 4, probe scale 2, ssr steps 24, rough [0.5, 0.75, 0.5, 0.5], "), "{line}");
++        assert!(line.contains("atlas 16"), "{line}");
++        assert!(line.ends_with("other words +0x14=0.995 +0x18=-1"), "{line}");
++        assert_eq!(word_text(0), "0");
++        assert_eq!(word_text(1.0f32.to_bits()), "1");
++    }
++
++    #[test]
++    fn only_values_the_reset_writes_are_known() {
++        assert!(reset_values_known(1, [2, 2], 4)); // Low to High
++        assert!(reset_values_known(1, [16, 16], 16)); // Ultra
++        assert!(!reset_values_known(0, [2, 2], 4)); // the denoiser off: not the title's
++        assert!(!reset_values_known(1, [2, 16], 4));
++        assert!(!reset_values_known(1, [0, 0], 4));
++        assert!(!reset_values_known(1, [2, 2], 0));
++    }
++
++    #[test]
++    fn the_modes_values_are_v2() {
++        assert!(refl_values(Mode::Off).is_none());
++        assert!(refl_values(Mode::Gi).is_none(), "gi leaves the reflections the title's");
++        let c = refl_values(Mode::Crisp).unwrap();
++        assert_eq!(c.trace_dist4, [112.5, 225.0, 112.5, 112.5]);
++        assert!((c.min_alpha2[0] - 0.05).abs() < 1e-6 && (c.min_alpha2[1] - 0.10).abs() < 1e-6);
++        assert_eq!((c.denoiser, c.temp_cap, c.spatial_steps), (1, 2, 2));
++        let r = refl_values(Mode::Raw).unwrap();
++        assert_eq!(r.trace_dist4, [112.5, 225.0, 112.5, 112.5]);
++        assert!((r.min_alpha2[0] - 0.10).abs() < 1e-6 && (r.min_alpha2[1] - 0.20).abs() < 1e-6);
++        assert_eq!((r.denoiser, r.temp_cap, r.spatial_steps), (0, 1, 0));
++        assert_eq!(gi_values(Mode::Off, None), STOCK_GI);
++        // LARP_GI_BATCH over a mode's update rate, its hysteresis kept.
++        let b = gi_values(Mode::Off, Some((1, 16)));
++        assert_eq!((b.screen_hyst, b.hyst, b.iters, b.batch), (STOCK_RTGI_SCREEN_HYST, STOCK_RTGI_HYST, 1, 16));
++        let b = gi_values(Mode::Crisp, Some((1, 24)));
++        assert_eq!((b.screen_hyst, b.iters, b.batch), (0.94, 1, 24));
++        for m in [Mode::Crisp, Mode::Raw, Mode::Gi, Mode::Auto] {
++            let g = gi_values(m, None);
++            assert_eq!((g.screen_weight, g.screen_hyst, g.hyst, g.iters, g.batch), (5.0, 0.94, [0.94, 0.90, 0.90], 1, 12), "{m:?}");
++        }
++        assert_eq!(Mode::from_u8(3), Mode::Gi);
++        assert_eq!(Mode::Gi.label(), "gi");
++        // frontier's MAX: spatial 1, cap 1, ramp 2, min blend 0.25, min alpha x3, trace x3; GI
++        // 0.86 / 3.5 / [0.90, 0.82, 0.85] / 3x24; local shadows [0.88, 0.35, 0.82].
++        let m = refl_values(Mode::Max).unwrap();
++        assert_eq!((m.denoiser, m.temp_cap, m.spatial_steps, m.temporal_ramp, m.min_blend_alpha), (1, 1, 1, 2.0, 0.25));
++        assert!((m.min_alpha2[0] - 0.075).abs() < 1e-6 && (m.min_alpha2[1] - 0.15).abs() < 1e-6);
++        assert_eq!(m.trace_dist4, [225.0, 450.0, 225.0, 225.0]);
++        let g = gi_values(Mode::Max, None);
++        assert_eq!((g.screen_weight, g.screen_hyst, g.hyst, g.iters, g.batch), (3.5, 0.86, [0.90, 0.82, 0.85], 3, 24));
++        assert_eq!(ls_values(Mode::Max), [0.88, 0.35, 0.82]);
++        for m in [Mode::Off, Mode::Crisp, Mode::Raw, Mode::Gi, Mode::Auto] {
++            assert_eq!(ls_values(m), STOCK_LS, "{m:?}: the local shadows the build's");
++        }
++        // crisp and raw: frontier's CRISP and RAW, value for value (min blend, ramp).
++        let c = refl_values(Mode::Crisp).unwrap();
++        assert_eq!((c.min_blend_alpha, c.temporal_ramp), (0.15, 3.0));
++        let r = refl_values(Mode::Raw).unwrap();
++        assert_eq!((r.min_blend_alpha, r.temporal_ramp), (0.30, 1.5));
++    }
++
++    /// Serialises the tests that use this module's statics (mode, switches, the installed image).
++    static STATICS: Mutex<()> = Mutex::new(());
++
++    fn statics() -> std::sync::MutexGuard<'static, ()> {
++        let guard = STATICS.lock().unwrap_or_else(|e| e.into_inner());
++        reset_statics();
++        guard
++    }
++
++    /// Every switch at its start value and nothing installed.
++    fn reset_statics() {
++        MODE.store(Mode::Off as u8, Ordering::Release);
++        HIGH_PLUS.store(false, Ordering::Release);
++        NAN_GUARD.store(false, Ordering::Release);
++        Q3_PROBES.store(Q3Probes::Stock as u8, Ordering::Release);
++        GI_BATCH.store(0, Ordering::Release);
++        TEST_RR.store(false, Ordering::Release);
++        *installed() = None;
++        FRAME_BASE.store(0, Ordering::Release);
++        FRAME_TABLE.store(std::ptr::null_mut(), Ordering::Release);
++        CHECKED_BITS.store(0, Ordering::Release);
++        larp_gpu::set_q3_indirect_split(false);
++    }
++
++    const EMPTY_FN: larp_game::hooks::Function = larp_game::hooks::Function { rva: 0, entry: &[], rip_relative: &[] };
++    static TABLE: RtClarity = RtClarity {
++        sr_init_reset: EMPTY_FN,
++        sr_frame_update: EMPTY_FN,
++        sr_destroy: EMPTY_FN,
++        tier_table: 0x200,
++        q2_ssr_steps: 0x00,
++        q2_atlas_dim: 0x04,
++        q2_rough: 0x1C0,
++        q3_probe_spacing: 0x08,
++        q3_probe_mult: 0x0C,
++        q3_probe_scale: 0x10,
++        q3_rough_table: [0x20, 0x30],
++        q3_nan_table: [0x40, 0x50, 0x60],
++        sr_live_rough: [0x70, 0x80, 0x90],
++        sr_live_vecs: [0xA0, 0xB0, 0xC0],
++        sr_active_gi_tier: 0xD0,
++        sr_upscale_mode: 0xD4,
++        rtgi_probe_clamp: 0xD8,
++        sr_tile_buf_a: 0xE0,
++        sr_tile_view_a: 0x100,
++        sr_tile_buf_b: 0x120,
++        sr_tile_view_b: 0x140,
++        sr_min_alpha2: 0x160,
++        sr_temp_cap: [0x168, 0x16C],
++        sr_denoiser_enable: 0x170,
++        sr_min_blend_alpha: 0x174,
++        sr_temporal_ramp: 0x178,
++        sr_trace_dist4: 0x180,
++        sr_spatial_steps: 0x190,
++        rtgi_screen_weight: 0x194,
++        rtgi_screen_hyst: 0x198,
++        rtgi_hyst: [0x19C, 0x1A0, 0x1A4],
++        rtgi_iters: 0x1A8,
++        rtgi_batch: 0x1AC,
++        ls_blend: [0x1B0, 0x1B4, 0x1B8],
++    };
++
++    /// A fake image (8-byte aligned) holding the build's own values at [`TABLE`]'s addresses: GI
++    /// tier `tier`, the reset-written three as the title's reset leaves them at that tier, and
++    /// aliased tile pointers in slots 0 and 2.
++    struct Img(Vec<u64>);
++
++    impl Img {
++        fn new(tier: i32) -> Self {
++            // (the RT quality table's four rows at 0x200)
++            let mut img = Img(vec![0u64; 0x600 / 8]);
++            img.put(0x00, STOCK_Q2_SSR_STEPS);
++            img.put(0x04, STOCK_Q2_ATLAS_DIM);
++            img.put(0x08, STOCK_Q3_PROBE_SPACING);
++            img.put(0x0C, STOCK_Q3_PROBE_MULT);
++            img.put(0x10, STOCK_Q3_PROBE_SCALE);
++            for r in [0x20, 0x30, 0x40, 0x50, 0x60] {
++                img.put(r, Q3_STOCK_VEC);
++            }
++            img.put(0xD0, tier);
++            img.put(0xD4, STOCK_SR_UPSCALE_MODE);
++            img.put(0xD8, STOCK_RTGI_PROBE_CLAMP);
++            img.put(0xE0, [0x1111u64, 0x2222, 0x3333]);
++            img.put(0x120, [0x1111u64, 0x9999, 0x3333]);
++            img.put(0x100, [0x4444u64, 0x5555, 0x0]);
++            img.put(0x140, [0x4444u64, 0x8888, 0x0]);
++            img.put(0x160, STOCK_SR_MIN_ALPHA2);
++            let (cap, steps) = if tier == 3 { (16i32, 16i32) } else { (2, 4) };
++            img.put(0x168, [cap, cap]);
++            img.put(0x170, 1u8);
++            img.put(0x174, STOCK_SR_MIN_BLEND_ALPHA);
++            img.put(0x178, STOCK_SR_TEMPORAL_RAMP);
++            img.put(0x180, STOCK_SR_TRACE_DIST4);
++            img.put(0x190, steps);
++            img.put(0x194, STOCK_RTGI_SCREEN_WEIGHT);
++            img.put(0x198, STOCK_RTGI_SCREEN_HYST);
++            img.put(0x19C, STOCK_RTGI_HYST);
++            img.put(0x1A8, STOCK_RTGI_ITERS);
++            img.put(0x1AC, STOCK_RTGI_BATCH);
++            img.put(0x1B0, STOCK_LS);
++            img.put(0x1C0, STOCK_Q2_ROUGH);
++            img
++        }
++
++        fn base(&self) -> usize {
++            self.0.as_ptr() as usize
++        }
++
++        fn put<T>(&mut self, rva: usize, v: T) {
++            assert!(rva + size_of::<T>() <= self.0.len() * 8);
++            // SAFETY: inside the buffer.
++            unsafe { ((self.base() + rva) as *mut T).write_unaligned(v) }
++        }
++
++        fn get<T: Copy>(&self, rva: usize) -> T {
++            assert!(rva + size_of::<T>() <= self.0.len() * 8);
++            // SAFETY: inside the buffer.
++            unsafe { ((self.base() + rva) as *const T).read_unaligned() }
++        }
++    }
++
++    /// With the Q3 guard turned off (`LARP_RT_Q3_NAN_GUARD=0`) and nothing else set nothing is
++    /// asked (so `apps/larp` places no hook), and even with the hooks in place a whole cycle (both
++    /// reset halves, frames, `sr_destroy`) with nothing asked leaves every byte of the image as it
++    /// was and Q3 splitting off.
++    #[test]
++    fn nothing_asked_places_nothing_and_writes_nothing() {
++        let _s = statics();
++        assert_eq!(env_asks(false, None), (false, Q3Probes::Stock));
++        assert_eq!(env_asks(false, Some("off".into())), (false, Q3Probes::Stock));
++        assert_eq!(env_asks(false, Some("bogus".into())), (false, Q3Probes::Stock));
++        assert_eq!(env_asks(false, Some("16".into())), (true, Q3Probes::Ultra16px), "probes imply the Q3 guard");
++        assert_eq!(env_asks(true, None), (true, Q3Probes::Stock));
++        assert!(!asked(), "nothing asked at the start");
++
++        for tier in [2, 3] {
++            let img = Img::new(tier);
++            let before = img.0.clone();
++            // SAFETY: the fake image `TABLE` describes.
++            unsafe { hooked(img.base(), &TABLE) };
++            before_sr_reset();
++            after_sr_reset();
++            for _ in 0..3 {
++                on_sr_frame_update();
++            }
++            before_sr_destroy();
++            after_sr_reset();
++            assert_eq!(img.0, before, "tier {tier}: nothing asked, nothing written");
++            assert!(!larp_gpu::q3_indirect_split());
++            reset_statics();
++        }
++    }
++
++    /// The Q3 guard on by default (1.4): below GI Ultra a whole cycle writes only the Ultra row's
++    /// five vectors (which only GI Ultra reads) and leaves the upscale switch, the live copies, the
++    /// tile pointers and Q3 splitting alone; at GI Ultra every guard acts.
++    #[test]
++    fn the_default_guard_acts_only_at_ultra() {
++        let _s = statics();
++        let switch = |v: Option<&str>| larp_core::switch::value_on_by_default("LARP_RT_Q3_NAN_GUARD", v.map(std::ffi::OsStr::new));
++        assert!(switch(None), "on when unset");
++        assert!(!switch(Some("0")), "=0 turns it off");
++        assert_eq!(env_asks(true, None), (true, Q3Probes::Stock));
++        assert_eq!(env_asks(false, Some("32".into())), (true, Q3Probes::Fast32px), "the probes need the guard");
++        for tier in 0..=2 {
++            let mut img = Img::new(tier);
++            // Below Ultra the title's tile pointers do not alias.
++            img.put(0x120, [0x7777u64, 0x9999, 0x6666]);
++            img.put(0x140, [0xAAAAu64, 0x8888, 0x0]);
++            let mut want = Img(img.0.clone());
++            for r in [0x20, 0x30] {
++                want.put(r, Q3_SAFE_ROUGH);
++            }
++            for r in [0x40, 0x50, 0x60] {
++                want.put(r, Q3_SAFE_REMAP_Q2);
++            }
++            NAN_GUARD.store(true, Ordering::Release);
++            assert!(asked(), "the guard alone places the hooks");
++            // SAFETY: the fake image `TABLE` describes.
++            unsafe { hooked(img.base(), &TABLE) };
++            before_sr_reset();
++            after_sr_reset();
++            for _ in 0..3 {
++                on_sr_frame_update();
++            }
++            before_sr_destroy();
++            assert_eq!(img.0, want.0, "tier {tier}: only the Ultra row's vectors");
++            assert!(!larp_gpu::q3_indirect_split());
++            reset_statics();
++        }
++        let img = Img::new(3);
++        NAN_GUARD.store(true, Ordering::Release);
++        // SAFETY: as above.
++        unsafe { hooked(img.base(), &TABLE) };
++        before_sr_reset();
++        after_sr_reset();
++        on_sr_frame_update();
++        assert_eq!(img.get::<u8>(0xD4), 0, "GI Ultra on the full-res path");
++        assert!(larp_gpu::q3_indirect_split());
++        before_sr_destroy();
++        assert_eq!(img.get::<[u64; 3]>(0xE0), [0, 0x2222, 0], "aliased tile pointers cleared");
++        reset_statics();
++    }
++
++    /// frontier's `auto` rule (`tune_now`): raw while ray reconstruction runs, else crisp; `raw`
++    /// without it is crisp; the others whatever ray reconstruction does.
++    #[test]
++    fn auto_and_raw_follow_ray_reconstruction() {
++        assert_eq!(Mode::Auto.effective(true), Mode::Raw);
++        assert_eq!(Mode::Auto.effective(false), Mode::Crisp);
++        assert_eq!(Mode::Raw.effective(true), Mode::Raw);
++        assert_eq!(Mode::Raw.effective(false), Mode::Crisp, "raw's fallback without ray reconstruction");
++        for m in [Mode::Off, Mode::Crisp, Mode::Gi, Mode::Max] {
++            assert_eq!(m.effective(true), m);
++            assert_eq!(m.effective(false), m);
++        }
++        for v in 0..=5 {
++            assert_eq!(Mode::from_u8(v) as u8, v);
++        }
++    }
++
++    /// On a fake image: `raw` without ray reconstruction writes crisp's values, and the frame
++    /// switches to raw's (the reflection denoiser off) when ray reconstruction starts and back to
++    /// crisp's when it stops; `auto` the same.
++    #[test]
++    fn raw_and_auto_switch_with_ray_reconstruction_at_the_frame() {
++        let _s = statics();
++        let img = Img::new(1);
++        // SAFETY: the fake image `TABLE` describes.
++        unsafe { hooked(img.base(), &TABLE) };
++        before_sr_reset();
++        after_sr_reset();
++        for asked in [Mode::Raw, Mode::Auto] {
++            set(asked);
++            assert_eq!(installed().as_ref().unwrap().clarity_applied, Mode::Crisp, "{asked:?} without RR");
++            assert_eq!((img.get::<u8>(0x170), img.get::<i32>(0x190), img.get::<f32>(0x178)), (1, 2, 3.0));
++            TEST_RR.store(true, Ordering::Release);
++            on_sr_frame_update();
++            assert_eq!(installed().as_ref().unwrap().clarity_applied, Mode::Raw, "{asked:?} with RR");
++            assert_eq!((img.get::<u8>(0x170), img.get::<i32>(0x190), img.get::<f32>(0x178)), (0, 0, 1.5));
++            assert_eq!(img.get::<[i32; 2]>(0x168), [1, 1]);
++            TEST_RR.store(false, Ordering::Release);
++            on_sr_frame_update();
++            assert_eq!((img.get::<u8>(0x170), img.get::<i32>(0x190), img.get::<f32>(0x178)), (1, 2, 3.0));
++        }
++        set(Mode::Off);
++        assert_eq!((img.get::<u8>(0x170), img.get::<i32>(0x190), img.get::<f32>(0x178)), (1, 4, STOCK_SR_TEMPORAL_RAMP));
++        assert_eq!(img.get::<[i32; 2]>(0x168), [2, 2]);
++        reset_statics();
++    }
++
++    /// `max` writes 1.x's values, its local shadow blends included, and off puts every one back.
++    #[test]
++    fn max_writes_its_local_shadow_blends_and_off_restores() {
++        let _s = statics();
++        let mut img = Img::new(2);
++        let before = img.0.clone();
++        // SAFETY: the fake image `TABLE` describes.
++        unsafe { hooked(img.base(), &TABLE) };
++        before_sr_reset();
++        after_sr_reset();
++        set(Mode::Max);
++        assert_eq!(img.get::<[f32; 3]>(0x1B0), MAX_LS);
++        assert_eq!((img.get::<u8>(0x170), img.get::<[i32; 2]>(0x168), img.get::<i32>(0x190)), (1, [1, 1], 1));
++        assert_eq!(img.get::<[f32; 4]>(0x180), [225.0, 450.0, 225.0, 225.0]);
++        assert_eq!((img.get::<f32>(0x198), img.get::<i32>(0x1A8), img.get::<u32>(0x1AC)), (0.86, 3, 24));
++        // The title puts a local shadow blend back: the frame puts max's back.
++        img.put(0x1B4, STOCK_LS[1]);
++        on_sr_frame_update();
++        assert_eq!(img.get::<[f32; 3]>(0x1B0), MAX_LS);
++        set(Mode::Off);
++        assert_eq!(img.0, before, "off: every byte the build's again");
++        reset_statics();
++    }
++
++    /// The whole cycle through the module's entry points on a fake image: refused groups are never
++    /// written, verified ones are guarded, applied and restored, the frame puts back what the
++    /// timecycle restored (and only that), and aliased Q3 tile pointers are cleared.
++    #[test]
++    fn checked_groups_only_restored_and_q3_guards_work() {
++        let _s = statics();
++        let mut img = Img::new(3);
++        // The probe clamp is not the build's: the decoupled Ultra probes are refused.
++        img.put(0xD8, 16i32);
++        NAN_GUARD.store(true, Ordering::Release);
++        Q3_PROBES.store(Q3Probes::Fast32px as u8, Ordering::Release);
++        // SAFETY: the fake image `TABLE` describes.
++        unsafe { hooked(img.base(), &TABLE) };
++        before_sr_reset();
++        assert_eq!(installed().as_ref().unwrap().checked, Some(Checked { q3: true, q3_probes: false, q2: true, clarity: true, ls: true }));
++        assert_eq!((img.get::<i32>(0x08), img.get::<i32>(0x0C), img.get::<f32>(0x10), img.get::<i32>(0xD8)), (8, 1, 4.0, 16), "a refused group is not written");
++        assert_eq!((img.get::<i32>(0x00), img.get::<i32>(0x04)), (STOCK_Q2_SSR_STEPS, STOCK_Q2_ATLAS_DIM), "GI High+ not asked");
++        assert_eq!(img.get::<[f32; 4]>(0x20), Q3_SAFE_ROUGH);
++        assert_eq!(img.get::<[f32; 4]>(0x30), Q3_SAFE_ROUGH);
++        assert_eq!(img.get::<[f32; 4]>(0x40), Q3_SAFE_REMAP_Q2);
++        // The title's reset: live copies of the (stock) Ultra row, its own reset-written three.
++        img.put(0x70, Q3_STOCK_VEC);
++        img.put(0xA0, Q3_STOCK_VEC);
++        img.put(0xB0, [0.0f32, 0.25, 0.0, 0.0]);
++        after_sr_reset();
++        assert_eq!(img.get::<[f32; 4]>(0x70), Q3_SAFE_ROUGH);
++        assert_eq!(img.get::<[f32; 4]>(0xA0), Q3_SAFE_REMAP_Q2);
++        assert_eq!(img.get::<[f32; 4]>(0x80), [0.0; 4], "a live copy not the stock vector is left alone");
++        assert_eq!(img.get::<u8>(0xD4), 0, "GI Ultra switches to full-res direct SR");
++        assert!(larp_gpu::q3_indirect_split());
++
++        set(Mode::Crisp);
++        assert_eq!(img.get::<u8>(0x170), 1);
++        assert_eq!(img.get::<i32>(0x190), 2);
++        assert_eq!(img.get::<f32>(0x178), 3.0);
++
++        // The timecycle puts the game's own back; the frame puts crisp's back.
++        img.put(0xD4, 1u8);
++        img.put(0x178, STOCK_SR_TEMPORAL_RAMP);
++        img.put(0x184, STOCK_SR_TRACE_DIST4[1]);
++        on_sr_frame_update();
++        assert_eq!(img.get::<u8>(0xD4), 0, "frame update re-enforces DF58=0 at Q3");
++        assert_eq!(img.get::<f32>(0x178), 3.0, "frame update re-enforces the temporal ramp");
++        assert_eq!(img.get::<[f32; 4]>(0x180), refl_values(Mode::Crisp).unwrap().trace_dist4);
++        assert_eq!(installed().as_ref().unwrap().reapplied, 2);
++
++        // While larp's own writer holds the lock the frame waits for nothing and writes nothing.
++        img.put(0x178, STOCK_SR_TEMPORAL_RAMP);
++        {
++            let _held = installed();
++            on_sr_frame_update();
++        }
++        assert_eq!(img.get::<f32>(0x178), STOCK_SR_TEMPORAL_RAMP, "skipped while the lock is held");
++        on_sr_frame_update();
++        assert_eq!(img.get::<f32>(0x178), 3.0);
++
++        // A value the title's scene wrote (neither the build's nor larp's) is written over, as
++        // frontier does (#330); an odd upscale switch is left alone.
++        img.put(0x178, 5.0f32);
++        img.put(0xD4, 7u8);
++        on_sr_frame_update();
++        assert_eq!(img.get::<f32>(0x178), 3.0);
++        assert_eq!(img.get::<u8>(0xD4), 7);
++        img.put(0xD4, 0u8);
++
++        // Below Ultra the half-res upscaler is put back and splitting is off.
++        img.put(0xD0, 2i32);
++        on_sr_frame_update();
++        assert_eq!(img.get::<u8>(0xD4), 1);
++        assert!(!larp_gpu::q3_indirect_split());
++
++        // Aliased tile pointers cleared before sr_destroy; distinct pointers stay.
++        before_sr_destroy();
++        assert_eq!(img.get::<[u64; 3]>(0xE0), [0, 0x2222, 0]);
++        assert_eq!(img.get::<[u64; 3]>(0x100), [0, 0x5555, 0]);
++        assert_eq!(img.get::<[u64; 3]>(0x120), [0x1111, 0x9999, 0x3333], "the pair's own pointers are freed once");
++
++        // Off restores the build's values (the reset-written three to the reset's).
++        set(Mode::Off);
++        assert_eq!(img.get::<u8>(0x170), 1);
++        assert_eq!(img.get::<[i32; 2]>(0x168), [16, 16]);
++        assert_eq!(img.get::<i32>(0x190), 16);
++        assert_eq!(img.get::<f32>(0x178), STOCK_SR_TEMPORAL_RAMP);
++        assert_eq!(img.get::<[f32; 4]>(0x180), STOCK_SR_TRACE_DIST4);
++        assert_eq!(img.get::<[f32; 2]>(0x160), STOCK_SR_MIN_ALPHA2);
++        // And the frame no longer writes clarity values.
++        img.put(0x178, 1.0f32);
++        on_sr_frame_update();
++        assert_eq!(img.get::<f32>(0x178), 1.0);
++        reset_statics();
++    }
++
++    /// `gi` writes crisp's GI values and leaves the reflections the title's: from off, from crisp
++    /// (crisp's reflection values put back to the build's), after a reset and at the frame.
++    #[test]
++    fn gi_mode_is_crisps_gi_part_alone() {
++        let _s = statics();
++        let img = Img::new(2);
++        let refl = |img: &Img| {
++            (
++                img.get::<[f32; 2]>(0x160),
++                img.get::<[i32; 2]>(0x168),
++                img.get::<u8>(0x170),
++                img.get::<f32>(0x174),
++                img.get::<f32>(0x178),
++                img.get::<[f32; 4]>(0x180),
++                img.get::<i32>(0x190),
++            )
++        };
++        let gi = |img: &Img| (img.get::<f32>(0x194), img.get::<f32>(0x198), img.get::<[f32; 3]>(0x19C), img.get::<i32>(0x1A8), img.get::<u32>(0x1AC));
++        let stock_refl = refl(&img);
++        // SAFETY: the fake image `TABLE` describes.
++        unsafe { hooked(img.base(), &TABLE) };
++        before_sr_reset();
++        after_sr_reset();
++        set(Mode::Gi);
++        assert_eq!(gi(&img), (5.0, 0.94, [0.94, 0.90, 0.90], 1, 12));
++        assert_eq!(refl(&img), stock_refl, "off -> gi: reflections untouched");
++        set(Mode::Crisp);
++        assert_eq!(img.get::<f32>(0x178), 3.0);
++        set(Mode::Gi);
++        assert_eq!(refl(&img), stock_refl, "crisp -> gi: reflections the build's again");
++        assert_eq!(gi(&img), (5.0, 0.94, [0.94, 0.90, 0.90], 1, 12));
++        // A reset, then the frame: GI written again, the reflections left as the title has them.
++        after_sr_reset();
++        on_sr_frame_update();
++        assert_eq!(refl(&img), stock_refl);
++        assert_eq!(gi(&img).4, 12);
++        set(Mode::Off);
++        assert_eq!(gi(&img), (STOCK_RTGI_SCREEN_WEIGHT, STOCK_RTGI_SCREEN_HYST, STOCK_RTGI_HYST, STOCK_RTGI_ITERS, STOCK_RTGI_BATCH));
++        assert_eq!(refl(&img), stock_refl);
++        reset_statics();
++    }
++
++    #[test]
++    fn gi_batch_reads_its_two_forms_within_bounds() {
++        for off in ["", "0", "off", " OFF "] {
++            assert_eq!(parse_gi_batch(off), Some(None), "{off:?}");
++        }
++        assert_eq!(parse_gi_batch("16"), Some(Some((1, 16))));
++        assert_eq!(parse_gi_batch("24"), Some(Some((1, 24))));
++        assert_eq!(parse_gi_batch("1x24"), Some(Some((1, 24))));
++        assert_eq!(parse_gi_batch("3X24"), Some(Some((3, 24))));
++        assert_eq!(parse_gi_batch("8"), Some(Some((1, 8))));
++        for bad in ["4", "32", "4x16", "0x16", "x16", "1x", "fast", "-8"] {
++            assert_eq!(parse_gi_batch(bad), None, "{bad:?}");
++        }
++    }
++
++    /// `LARP_GI_BATCH` alone places the hooks and writes only the update rate (the hysteresis and
++    /// the reflections stay the build's), and stays over each clarity mode's rate.
++    #[test]
++    fn gi_batch_alone_writes_only_the_update_rate() {
++        let _s = statics();
++        GI_BATCH.store((1 << 8) | 16, Ordering::Release);
++        assert_eq!(gi_batch(), Some((1, 16)));
++        assert!(asked(), "the batch alone places the hooks");
++        let img = Img::new(1);
++        let mut want = Img(img.0.clone());
++        want.put(0x1AC, 16u32);
++        // SAFETY: the fake image `TABLE` describes.
++        unsafe { hooked(img.base(), &TABLE) };
++        before_sr_reset();
++        after_sr_reset();
++        on_sr_frame_update();
++        assert_eq!(img.0, want.0, "only the batch");
++        set(Mode::Crisp);
++        assert_eq!((img.get::<f32>(0x198), img.get::<i32>(0x1A8), img.get::<u32>(0x1AC)), (0.94, 1, 16));
++        set(Mode::Off);
++        assert_eq!((img.get::<f32>(0x198), img.get::<i32>(0x1A8), img.get::<u32>(0x1AC)), (STOCK_RTGI_SCREEN_HYST, 1, 16));
++        reset_statics();
++    }
++
++    /// As strict as frontier: one of its checked stock values differing (here the High row's atlas,
++    /// or a local shadow blend) and no clarity value is written, crisp asked or not; the Ultra guard
++    /// is a group of its own and still acts.
++    #[test]
++    fn any_stock_value_differing_writes_no_clarity_value() {
++        for (rva, odd) in [(0x04usize, 99.0f32.to_bits()), (0x1B4, 0.3f32.to_bits()), (0x1C4, 0.7f32.to_bits())] {
++            let _s = statics();
++            let mut img = Img::new(2);
++            img.put(rva, odd);
++            let before = img.0.clone();
++            // SAFETY: the fake image `TABLE` describes.
++            unsafe { hooked(img.base(), &TABLE) };
++            set(Mode::Crisp);
++            before_sr_reset();
++            after_sr_reset();
++            on_sr_frame_update();
++            set(Mode::Max);
++            on_sr_frame_update();
++            assert!(!installed().as_ref().unwrap().checked.unwrap().clarity, "{rva:#x}");
++            assert_eq!(img.0, before, "{rva:#x}: nothing written");
++            reset_statics();
++        }
++    }
++
++    /// #330: a scene writes 0.0 into the min alpha pair (and odd values elsewhere); the frame writes
++    /// crisp's values again, made from the build's stock values each time (never from what is live,
++    /// so a scaled field cannot compound), and counts the rewrites with what the title wrote.
++    #[test]
++    fn scene_writes_are_written_over_from_stock_never_compounding() {
++        let _s = statics();
++        let mut img = Img::new(1);
++        // SAFETY: the fake image `TABLE` describes.
++        unsafe { hooked(img.base(), &TABLE) };
++        before_sr_reset();
++        after_sr_reset();
++        set(Mode::Crisp);
++        let crisp = refl_values(Mode::Crisp).unwrap();
++        for round in 0..3 {
++            img.put(0x160, [0.0f32, 0.0]);
++            img.put(0x180, [999.0f32, 1.0, 75.0, 0.0]);
++            img.put(0x168, [7i32, 7]);
++            img.put(0x170, 0u8);
++            img.put(0x198, 0.5f32);
++            img.put(0x1AC, 64u32);
++            on_sr_frame_update();
++            assert_eq!(img.get::<[f32; 2]>(0x160), crisp.min_alpha2, "round {round}");
++            assert_eq!(img.get::<[f32; 4]>(0x180), [112.5, 225.0, 112.5, 112.5], "round {round}: x1.5 of stock, not of what was live");
++            assert_eq!((img.get::<[i32; 2]>(0x168), img.get::<u8>(0x170)), ([2, 2], 1), "round {round}");
++            assert_eq!((img.get::<f32>(0x198), img.get::<u32>(0x1AC)), (0.94, 12), "round {round}");
++        }
++        // Frames with nothing changed by the title write nothing.
++        let settled = img.0.clone();
++        on_sr_frame_update();
++        assert_eq!(img.0, settled);
++        {
++            let g = installed();
++            let inst = g.as_ref().unwrap();
++            assert_eq!(inst.rewrites[F_MIN_ALPHA], 3);
++            assert_eq!(inst.title_wrote[F_MIN_ALPHA], 0.0f32.to_bits());
++            assert_eq!(inst.rewrites[F_TRACE], 3);
++            assert_eq!(field_text(F_TRACE, inst.title_wrote[F_TRACE]), "999");
++            assert_eq!(field_text(F_CAP, inst.title_wrote[F_CAP]), "7");
++            assert_eq!(inst.rewrites[F_DENOISER], 3);
++            assert_eq!(inst.rewrites[F_GI_BATCH], 3);
++        }
++        reset_statics();
++    }
++
++    /// `off` (and `gi`'s reflection part) writes nothing over what the title's scene writes.
++    #[test]
++    fn off_writes_nothing_over_scene_writes() {
++        let _s = statics();
++        let mut img = Img::new(1);
++        // SAFETY: the fake image `TABLE` describes.
++        unsafe { hooked(img.base(), &TABLE) };
++        before_sr_reset();
++        after_sr_reset();
++        set(Mode::Crisp);
++        set(Mode::Off);
++        img.put(0x160, [0.0f32, 0.0]);
++        img.put(0x198, 0.5f32);
++        img.put(0x1B0, [0.9f32, 0.3, 0.7]);
++        let scene = img.0.clone();
++        for _ in 0..3 {
++            on_sr_frame_update();
++        }
++        assert_eq!(img.0, scene, "off: the title's values stand");
++        set(Mode::Gi);
++        img.put(0x160, [0.0f32, 0.0]);
++        on_sr_frame_update();
++        assert_eq!(img.get::<[f32; 2]>(0x160), [0.0, 0.0], "gi leaves the reflections to the title");
++        assert_eq!(img.get::<f32>(0x198), 0.94, "gi's own part written");
++        assert_eq!(img.get::<[f32; 3]>(0x1B0), [0.9, 0.3, 0.7], "the local shadows the title's");
++        reset_statics();
++    }
++
++    /// The crisp default turns on none of the experimental parts (frontier's "experimental ray
++    /// tracing": High's 32 march steps and 32 atlas, Ultra's decoupled probes): High's and Ultra's
++    /// rows stay the build's.
++    #[test]
++    fn crisp_turns_on_nothing_experimental() {
++        for tier in [2, 3] {
++            let _s = statics();
++            NAN_GUARD.store(true, Ordering::Release);
++            set(Mode::Crisp);
++            let img = Img::new(tier);
++            // SAFETY: the fake image `TABLE` describes.
++            unsafe { hooked(img.base(), &TABLE) };
++            before_sr_reset();
++            after_sr_reset();
++            on_sr_frame_update();
++            assert_eq!((img.get::<i32>(0x00), img.get::<i32>(0x04)), (STOCK_Q2_SSR_STEPS, STOCK_Q2_ATLAS_DIM), "tier {tier}");
++            assert_eq!((img.get::<i32>(0x08), img.get::<i32>(0x0C), img.get::<f32>(0x10)), (8, 1, 4.0), "tier {tier}");
++            assert_eq!(img.get::<i32>(0x190), 2, "tier {tier}: crisp itself applied");
++            reset_statics();
++        }
++    }
++
++    /// A Q3 group that is not the build's is never written, by the resets, the frame or `sr_destroy`.
++    #[test]
++    fn a_refused_q3_group_is_left_alone() {
++        let _s = statics();
++        let mut img = Img::new(3);
++        img.put(0xD4, 0u8); // the upscale switch not the build's own `1`
++        let before = img.0.clone();
++        NAN_GUARD.store(true, Ordering::Release);
++        // SAFETY: the fake image `TABLE` describes.
++        unsafe { hooked(img.base(), &TABLE) };
++        before_sr_reset();
++        after_sr_reset();
++        on_sr_frame_update();
++        before_sr_destroy();
++        assert!(!installed().as_ref().unwrap().checked.unwrap().q3);
++        assert_eq!(img.0, before);
++        reset_statics();
++    }
++}
+diff --git a/crates/larp-hle/src/settings.rs b/crates/larp-hle/src/settings.rs
+index 9c17a405bb678e3aa218d1768ece41b3867b0d17..66628853f8e0fc50583be1a4978d4bdc653cbea2 100644
+--- a/crates/larp-hle/src/settings.rs
++++ b/crates/larp-hle/src/settings.rs
+@@ -31,7 +31,7 @@ use std::sync::Mutex;
+ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
+ 
+ use larp_game::hooks::SettingsManager;
+-use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
++use larp_game::settings::{BLOCK_SIZE, Kind, RtKnob, SETTINGS, Setting, Target, When, size, size_of};
+ 
+ pub use menu::{
+     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP, from_pad,
+@@ -385,6 +385,16 @@ fn env_with(
+         },
+         Target::FramePacing => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+         // A strength from 0 to 1, or off.
++        Target::RtTuning(RtKnob::Clarity) => match text.trim().to_ascii_lowercase().as_str() {
++            "0" | "off" => Some(0.0),
++            "1" | "crisp" => Some(1.0),
++            "2" | "raw" | "rr_passthrough" | "rr" => Some(2.0),
++            "3" | "gi" => Some(3.0),
++            "4" | "max" => Some(4.0),
++            "5" | "auto" => Some(5.0),
++            _ => None,
++        },
++        Target::RtTuning(RtKnob::HighPlus) => switch_value(&text),
+         Target::Sharpening => match text.trim() {
+             t if t.eq_ignore_ascii_case("off") => Some(0.0),
+             t => t.parse::<f64>().ok().filter(|v| (0.0..=1.0).contains(v)),
+@@ -495,6 +505,8 @@ fn env_values(s: &Setting) -> String {
+         Target::FrameGenerator => format!("{}, or 1 to 4", names()),
+         Target::Monitor => format!("{}, or a display device name", names()),
+         Target::FrameCap => format!("{}, or any number from 30 to 360", names()),
++        Target::RtTuning(RtKnob::Clarity) => format!("{}, rr_passthrough, rr, or 0 to 5", names()),
++        Target::RtTuning(RtKnob::HighPlus) => "on, off, 1, 0, true, false, yes, no".to_owned(),
+         Target::FramePacing => names(),
+         Target::Sharpening => "off, or a number from 0 to 1".to_owned(),
+         Target::Exposure => "off, or a number from -2 to 2".to_owned(),
+@@ -563,6 +575,8 @@ fn ours(target: Target, value: Option<f64>) {
+             Some(1.0) => larp_gpu::framecap::Pacing::Smooth,
+             _ => larp_gpu::framecap::Pacing::Off,
+         }),
++        Target::RtTuning(RtKnob::Clarity) => crate::rt_clarity::set(crate::rt_clarity::Mode::from_u8(value.unwrap_or(0.0) as u8)),
++        Target::RtTuning(RtKnob::HighPlus) => crate::rt_clarity::set_high_plus(value == Some(1.0)),
+         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
+         Target::UpscalerAutoExposure => larp_gpu::dlss::ask_auto_exposure(value == Some(1.0)),
+         Target::Exposure => larp_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
+@@ -638,6 +652,7 @@ fn ours_status(target: Target) -> String {
+         Target::Monitor
+         | Target::FrameCap
+         | Target::FramePacing => String::new(),
++        Target::RtTuning(_) => crate::rt_clarity::status(),
+         Target::Sharpening => larp_gpu::sharpen::status(),
+         Target::UpscalerAutoExposure => String::new(),
+         Target::Exposure => larp_gpu::planes::exposure_status(),
+@@ -1312,6 +1327,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
+             | Target::HdrPaperWhite
+             | Target::HdrPeakNits
+             | Target::Fov(_)
++            | Target::RtTuning(_)
+             | Target::Language | Target::DrawScale => None,
+         }
+     }
+@@ -1374,6 +1390,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
+             | Target::HdrPaperWhite
+             | Target::HdrPeakNits
+             | Target::Fov(_)
++            | Target::RtTuning(_)
+             | Target::Language | Target::DrawScale => {}
+         }
+     }
+@@ -2380,6 +2397,23 @@ mod tests {
+         assert_eq!(super::paced("other", true, Some(60.0)), Some(60.0));
+     }
+ 
++    #[test]
++    fn rt_environment_accepts_named_and_numeric_modes() {
++        let read = |key: &str, value: &str| {
++            let s = SETTINGS.iter().find(|s| s.key == key).unwrap();
++            super::env_with(s, s.env.unwrap(), &|_| Some(value.to_owned()), &mut Vec::new()).map(|(_, v)| v)
++        };
++        for (i, name) in ["off", "crisp", "raw", "gi", "max", "auto"].iter().enumerate() {
++            assert_eq!(read("rt_clarity", name), Some(i as f64));
++            assert_eq!(read("rt_clarity", &i.to_string()), Some(i as f64));
++        }
++        assert_eq!(read("rt_clarity", " RR "), Some(2.0));
++        assert_eq!(read("rt_clarity", "rr_passthrough"), Some(2.0));
++        assert_eq!(read("rt_clarity", "6"), None);
++        assert_eq!(read("gi_high_plus", "yes"), Some(1.0));
++        assert_eq!(read("gi_high_plus", "0"), Some(0.0));
++    }
++
+     #[test]
+     fn env_warning_lists_values_the_variable_takes() {
+         // `resolution` also reads LARP_NATIVE_OUTPUT/LARP_NATIVE_SIZE first.
+diff --git a/locales/de.json b/locales/de.json
+index 84c569be817926713265fad63c93fc353c3a3287..849af778c7cf2f342a2a9126c59c67c084c91fff 100644
+--- a/locales/de.json
++++ b/locales/de.json
+@@ -502,6 +502,8 @@
+         "setting.fur_display_quality.label": "Fellqualität",
+         "setting.gamma.about": "Bildgamma, 2,4 beim Titelstandard 15 (gamma x 0,0533 + 1,6).",
+         "setting.gamma.label": "Gamma",
++        "setting.gi_high_plus.about": "Erhöht bei hoher globaler Beleuchtung die Reflexionsschritte von 24 auf 32 und verdoppelt die Kantenlänge des Sondenatlas. Reflexionen bleiben in halber Auflösung. Neustart erforderlich.",
++        "setting.gi_high_plus.label": "GI Hoch+ (ungetestet)",
+         "setting.global_illumination_quality.about": "Qualität der globalen Beleuchtung.",
+         "setting.global_illumination_quality.label": "Globale Beleuchtung",
+         "setting.graphics_quality_preset.about": "Grafik-Preset-Nummer des Titels; kein Leser gefunden.",
+@@ -562,6 +564,8 @@
+         "setting.reflex.label": "NVIDIA Reflex",
+         "setting.resolution.about": "Ausgabegröße des Titels: Fenster, Backbuffer und davon skalierte Ziele.",
+         "setting.resolution.label": "Auflösung",
++        "setting.rt_clarity.about": "Off nutzt die Filter des Spiels. Crisp verkürzt den Verlauf für Reflexionen und GI. GI ändert nur die Beleuchtung. Max erhöht die Reflexionsreichweite und die GPU-Last. Raw und auto umgehen mit DLSS Ray Reconstruction den Reflexionsfilter, sonst gilt crisp.",
++        "setting.rt_clarity.label": "RT-Entrauschung",
+         "setting.rt_directional_shadows.about": "Raytracing-Schatten der Sonne.",
+         "setting.rt_directional_shadows.label": "RT-Sonnenschatten",
+         "setting.rt_dynamic_shadows.about": "Raytracing-Schatten bewegter Objekte.",
+diff --git a/locales/en.json b/locales/en.json
+index 9cae7de203813cc8341ec7c601943b0981b8aac4..54dcec57bcf0d1708635e26584a84179f3c1697a 100644
+--- a/locales/en.json
++++ b/locales/en.json
+@@ -499,6 +499,8 @@
+         "setting.fur_display_quality.label": "Fur display quality",
+         "setting.gamma.about": "The picture's gamma, 2.4 at the title's default of 15 (gamma x 0.0533 + 1.6).",
+         "setting.gamma.label": "Gamma",
++        "setting.gi_high_plus.about": "At High global illumination, increases reflection steps from 24 to 32 and doubles the probe atlas dimension. Keeps half-resolution reflections. Requires a restart.",
++        "setting.gi_high_plus.label": "GI High+ (untested)",
+         "setting.global_illumination_quality.about": "Quality of the global illumination.",
+         "setting.global_illumination_quality.label": "Global illumination quality",
+         "setting.graphics_quality_preset.about": "The title's graphics preset number; no reader of it was found.",
+@@ -559,6 +561,8 @@
+         "setting.reflex.label": "NVIDIA Reflex",
+         "setting.resolution.about": "Output size the title renders at: its window, its back buffers and the targets sized from the output (the render size is a part of it).",
+         "setting.resolution.label": "Resolution",
++        "setting.rt_clarity.about": "Off keeps the game's denoisers. Crisp shortens reflection and GI history. GI changes only lighting. Max extends reflections at higher GPU cost. Raw and auto bypass reflection denoising with DLSS Ray Reconstruction and use crisp otherwise.",
++        "setting.rt_clarity.label": "RT denoiser clarity",
+         "setting.rt_directional_shadows.about": "Ray-traced shadows of the sun.",
+         "setting.rt_directional_shadows.label": "Ray-traced sun shadows",
+         "setting.rt_dynamic_shadows.about": "Ray-traced shadows of moving objects.",
+diff --git a/locales/es.json b/locales/es.json
+index d2345d5b779bb162b04f33710dd0deed4b9bf99f..7331f992dd96fda60ae80dce055f4d4b0b2f50b5 100644
+--- a/locales/es.json
++++ b/locales/es.json
+@@ -500,6 +500,8 @@
+         "setting.fur_display_quality.label": "Calidad del pelaje",
+         "setting.gamma.about": "La gamma de la imagen, 2,4 con el valor por defecto del juego de 15 (gamma x 0,0533 + 1,6).",
+         "setting.gamma.label": "Gamma",
++        "setting.gi_high_plus.about": "Con la iluminación global en Alta, aumenta los pasos de reflejos de 24 a 32 y duplica el lado del atlas de sondas. Mantiene los reflejos a media resolución. Requiere reiniciar.",
++        "setting.gi_high_plus.label": "GI Alta+ (sin probar)",
+         "setting.global_illumination_quality.about": "Calidad de la iluminación global.",
+         "setting.global_illumination_quality.label": "Calidad de iluminación global",
+         "setting.graphics_quality_preset.about": "Número del preajuste gráfico del juego; no se encontró quién lo lee.",
+@@ -560,6 +562,8 @@
+         "setting.reflex.label": "NVIDIA Reflex",
+         "setting.resolution.about": "Tamaño de salida del juego: su ventana, sus búferes y los objetivos que dependen de la salida (el tamaño de render es una parte).",
+         "setting.resolution.label": "Resolución",
++        "setting.rt_clarity.about": "Off conserva los filtros del juego. Crisp acorta el historial de reflejos e iluminación global. GI solo cambia la iluminación. Max amplía los reflejos con mayor coste de GPU. Raw y auto omiten el filtro de reflejos con DLSS Ray Reconstruction y usan crisp en los demás casos.",
++        "setting.rt_clarity.label": "Nitidez del filtro RT",
+         "setting.rt_directional_shadows.about": "Sombras del sol con trazado de rayos.",
+         "setting.rt_directional_shadows.label": "Sombras del sol con trazado",
+         "setting.rt_dynamic_shadows.about": "Sombras de objetos en movimiento con trazado de rayos.",
+diff --git a/locales/fr.json b/locales/fr.json
+index 3508651c774e4ea41705e269b62d042495df1c8f..5c6e635008973c90ef9c707d8a6a6abbba378642 100644
+--- a/locales/fr.json
++++ b/locales/fr.json
+@@ -502,6 +502,8 @@
+         "setting.fur_display_quality.label": "Qualité fourrure",
+         "setting.gamma.about": "Gamma de l'image, 2,4 à la valeur par défaut 15 (gamma x 0,0533 + 1,6).",
+         "setting.gamma.label": "Gamma",
++        "setting.gi_high_plus.about": "En éclairage global élevé, passe de 24 à 32 étapes de réflexion et double le côté de l’atlas des sondes. Les reflets restent à demi-résolution. Redémarrage requis.",
++        "setting.gi_high_plus.label": "GI Élevée+ (non testé)",
+         "setting.global_illumination_quality.about": "Qualité de l'illumination globale.",
+         "setting.global_illumination_quality.label": "Illumination globale",
+         "setting.graphics_quality_preset.about": "Numéro de préréglage graphique du titre ; aucun lecteur trouvé.",
+@@ -562,6 +564,8 @@
+         "setting.reflex.label": "NVIDIA Reflex",
+         "setting.resolution.about": "Taille de sortie du titre : fenêtre, tampons arrière et cibles associées.",
+         "setting.resolution.label": "Résolution",
++        "setting.rt_clarity.about": "Off conserve les filtres du jeu. Crisp raccourcit l’historique des reflets et de l’éclairage global. GI ne modifie que l’éclairage. Max étend les reflets et sollicite davantage le GPU. Raw et auto désactivent le filtre des reflets avec DLSS Ray Reconstruction et utilisent crisp sinon.",
++        "setting.rt_clarity.label": "Netteté du débruitage RT",
+         "setting.rt_directional_shadows.about": "Ombres solaires en ray tracing.",
+         "setting.rt_directional_shadows.label": "Ombres solaires RT",
+         "setting.rt_dynamic_shadows.about": "Ombres en ray tracing des objets mobiles.",
+diff --git a/locales/it.json b/locales/it.json
+index 41c49cf295bde0c1264c305d9887981226dd6cf8..2010132e740e90ca2c493eb054b65ac9912cba41 100644
+--- a/locales/it.json
++++ b/locales/it.json
+@@ -499,6 +499,8 @@
+         "setting.fur_display_quality.label": "Qualità del pelo",
+         "setting.gamma.about": "Il gamma dell'immagine, 2,4 al valore predefinito del gioco di 15 (gamma x 0,0533 + 1,6).",
+         "setting.gamma.label": "Gamma",
++        "setting.gi_high_plus.about": "Con illuminazione globale alta, aumenta i passi dei riflessi da 24 a 32 e raddoppia il lato dell’atlante delle sonde. I riflessi restano a metà risoluzione. Richiede un riavvio.",
++        "setting.gi_high_plus.label": "GI Alta+ (non testata)",
+         "setting.global_illumination_quality.about": "Qualità dell'illuminazione globale.",
+         "setting.global_illumination_quality.label": "Qualità dell'illuminazione globale",
+         "setting.graphics_quality_preset.about": "Il numero del preset grafico del gioco; non è stato trovato nessun lettore.",
+@@ -563,6 +565,8 @@
+         "setting.reflex.label": "NVIDIA Reflex",
+         "setting.resolution.about": "Dimensione di uscita a cui il gioco renderizza: la sua finestra, i suoi back buffer e i target dimensionati dall'uscita (la dimensione di rendering ne fa parte).",
+         "setting.resolution.label": "Risoluzione",
++        "setting.rt_clarity.about": "Off mantiene i filtri del gioco. Crisp accorcia la cronologia di riflessi e illuminazione globale. GI cambia solo la luce. Max estende i riflessi con un carico maggiore sulla GPU. Raw e auto saltano il filtro dei riflessi con DLSS Ray Reconstruction, altrimenti usano crisp.",
++        "setting.rt_clarity.label": "Nitidezza filtro RT",
+         "setting.rt_directional_shadows.about": "Ombre del sole con ray tracing.",
+         "setting.rt_directional_shadows.label": "Ombre del sole con ray tracing",
+         "setting.rt_dynamic_shadows.about": "Ombre degli oggetti in movimento con ray tracing.",
+diff --git a/locales/pending/fa.json b/locales/pending/fa.json
+index 42ed2d284fbec71a4374c7fb146dc17c392b4ebc..6b5f23bc3d25ff6729d1703c687c653967db3b3e 100644
+--- a/locales/pending/fa.json
++++ b/locales/pending/fa.json
+@@ -344,6 +344,8 @@
+     "setting.fur_display_quality.label": "کیفیت نمایش خز",
+     "setting.gamma.about": "گامای تصویر؛ با مقدار پیش‌فرض بازی یعنی ۱۵ برابر ۲٫۴ است (gamma x 0.0533 + 1.6).",
+     "setting.gamma.label": "گاما",
++    "setting.gi_high_plus.about": "در کیفیت بالای نور سراسری، گام‌های بازتاب را از ۲۴ به ۳۲ می‌رساند و طول ضلع اطلس کاوشگرها را دو برابر می‌کند. بازتاب‌ها در نصف وضوح باقی می‌مانند. نیازمند راه‌اندازی مجدد است.",
++    "setting.gi_high_plus.label": "نور سراسری بالا+ (آزمایشی)",
+     "setting.global_illumination_quality.about": "کیفیت نورپردازی سراسری.",
+     "setting.global_illumination_quality.label": "کیفیت نورپردازی سراسری",
+     "setting.graphics_quality_preset.about": "شمارهٔ پیش‌تنظیم کیفیت گرافیکی بازی؛ کدی که آن را بخواند پیدا نشده است.",
+@@ -404,6 +406,8 @@
+     "setting.reflex.label": "NVIDIA Reflex",
+     "setting.resolution.about": "اندازهٔ خروجی رندر بازی: پنجره، بافرهای پشتی و هدف‌هایی که اندازه‌شان از خروجی تعیین می‌شود. اندازهٔ رندر بخشی از این اندازه است.",
+     "setting.resolution.label": "وضوح تصویر",
++    "setting.rt_clarity.about": "گزینهٔ off فیلتر بازی را نگه می‌دارد. crisp سابقهٔ بازتاب و نور سراسری را کوتاه می‌کند. gi فقط نور را تغییر می‌دهد. max برد بازتاب و بار پردازندهٔ گرافیکی را افزایش می‌دهد. raw و auto با DLSS Ray Reconstruction فیلتر بازتاب را رد می‌کنند و در غیر این صورت از crisp استفاده می‌کنند.",
++    "setting.rt_clarity.label": "وضوح نویزگیری RT",
+     "setting.rt_directional_shadows.about": "سایه‌های خورشید با رهگیری پرتو.",
+     "setting.rt_directional_shadows.label": "سایه‌های خورشید با رهگیری پرتو",
+     "setting.rt_dynamic_shadows.about": "سایه‌های اشیای متحرک با رهگیری پرتو.",
+diff --git a/locales/pl.json b/locales/pl.json
+index 66b3d2c5f3ba72674d7615b7c6336aebe80b697c..f961acd3f587eb0d9905cd1c109ee4f392b084b9 100644
+--- a/locales/pl.json
++++ b/locales/pl.json
+@@ -498,6 +498,8 @@
+         "setting.fur_display_quality.label": "Jakość futra",
+         "setting.gamma.about": "Gamma obrazu: 2,4 przy domyślnej wartości gry 15 (gamma x 0,0533 + 1,6).",
+         "setting.gamma.label": "Gamma",
++        "setting.gi_high_plus.about": "Przy wysokim oświetleniu globalnym zwiększa liczbę kroków odbić z 24 do 32 i podwaja bok atlasu sond. Odbicia pozostają w połowie rozdzielczości. Wymaga restartu.",
++        "setting.gi_high_plus.label": "GI Wysokie+ (bez testów)",
+         "setting.global_illumination_quality.about": "Jakość oświetlenia globalnego.",
+         "setting.global_illumination_quality.label": "Oświetlenie globalne",
+         "setting.graphics_quality_preset.about": "Numer presetu graficznego gry; nie znaleziono miejsca, w którym jest odczytywany.",
+@@ -558,6 +560,8 @@
+         "setting.reflex.label": "NVIDIA Reflex",
+         "setting.resolution.about": "Rozmiar wyjściowy, w jakim renderuje gra: jej okno, bufory tylne i cele renderowania dopasowane do wyjścia (rozmiar renderowania jest jego częścią).",
+         "setting.resolution.label": "Rozdzielczość",
++        "setting.rt_clarity.about": "Off zachowuje filtry gry. Crisp skraca historię odbić i oświetlenia globalnego. GI zmienia tylko oświetlenie. Max zwiększa zasięg odbić i obciążenie GPU. Raw i auto pomijają filtr odbić z DLSS Ray Reconstruction, a w pozostałych przypadkach używają crisp.",
++        "setting.rt_clarity.label": "Ostrość odszumiania RT",
+         "setting.rt_directional_shadows.about": "Cienie słońca z ray tracingiem.",
+         "setting.rt_directional_shadows.label": "Cienie słońca RT",
+         "setting.rt_dynamic_shadows.about": "Cienie ruchomych obiektów z ray tracingiem.",
+diff --git a/locales/pt-BR.json b/locales/pt-BR.json
+index 11826f6828011a627332233f46d99f66d96c7e05..1ff9364f41306374ab9f165d9024f7e1ee754472 100644
+--- a/locales/pt-BR.json
++++ b/locales/pt-BR.json
+@@ -498,6 +498,8 @@
+         "setting.fur_display_quality.label": "Qualidade de pelagem",
+         "setting.gamma.about": "O gama da imagem, 2,4 no padrão 15 do jogo (gama x 0,0533 + 1,6).",
+         "setting.gamma.label": "Gama",
++        "setting.gi_high_plus.about": "Com iluminação global alta, aumenta os passos de reflexo de 24 para 32 e dobra o lado do atlas de sondas. Mantém os reflexos em meia resolução. Requer reinício.",
++        "setting.gi_high_plus.label": "GI Alta+ (sem testes)",
+         "setting.global_illumination_quality.about": "Qualidade da iluminação global.",
+         "setting.global_illumination_quality.label": "Qualidade da iluminação global",
+         "setting.graphics_quality_preset.about": "O número da predefinição gráfica do jogo; não foi encontrado nenhum código que leia esse valor.",
+@@ -558,6 +560,8 @@
+         "setting.reflex.label": "NVIDIA Reflex",
+         "setting.resolution.about": "Tamanho de saída em que o jogo renderiza: a janela, os back buffers e os alvos dimensionados a partir da saída (o tamanho de renderização é uma fração dele).",
+         "setting.resolution.label": "Resolução",
++        "setting.rt_clarity.about": "Off mantém os filtros do jogo. Crisp reduz o histórico de reflexos e iluminação global. GI altera só a iluminação. Max amplia os reflexos com maior custo de GPU. Raw e auto ignoram o filtro de reflexos com DLSS Ray Reconstruction e usam crisp nos demais casos.",
++        "setting.rt_clarity.label": "Nitidez do filtro RT",
+         "setting.rt_directional_shadows.about": "Sombras do sol por ray tracing.",
+         "setting.rt_directional_shadows.label": "Sombras do sol por ray tracing",
+         "setting.rt_dynamic_shadows.about": "Sombras de objetos em movimento por ray tracing.",
+diff --git a/locales/ru.json b/locales/ru.json
+index 6c8bff684c9aedf0b3317d691226f6a203e2c6c3..55e8afebfe90c889ee2c8d338757a6e4cd329ec8 100644
+--- a/locales/ru.json
++++ b/locales/ru.json
+@@ -496,6 +496,8 @@
+     "setting.fur_display_quality.label": "Качество меха",
+     "setting.gamma.about": "Меняет яркость полутонов. Стандартному значению 15 соответствует гамма 2,4.",
+     "setting.gamma.label": "Гамма",
++    "setting.gi_high_plus.about": "При высоком качестве глобального освещения увеличивает число шагов отражений с 24 до 32 и удваивает сторону атласа проб. Отражения сохраняют половинное разрешение. Нужен перезапуск.",
++    "setting.gi_high_plus.label": "GI Высокое+ (без проверки)",
+     "setting.global_illumination_quality.about": "Качество глобального освещения (GI).",
+     "setting.global_illumination_quality.label": "Глобальное освещение",
+     "setting.graphics_quality_preset.about": "Номер графического пресета игры; чтение этой опции в игре не найдено.",
+@@ -556,6 +558,8 @@
+     "setting.reflex.label": "NVIDIA Reflex",
+     "setting.resolution.about": "Размер окна и итогового изображения. Внутреннее разрешение зависит от масштаба рендера.",
+     "setting.resolution.label": "Выходное разрешение",
++    "setting.rt_clarity.about": "Off сохраняет фильтры игры. Crisp сокращает историю отражений и глобального освещения. GI меняет только освещение. Max увеличивает дальность отражений и нагрузку на GPU. Raw и auto отключают фильтр отражений при работе DLSS Ray Reconstruction, иначе используют crisp.",
++    "setting.rt_clarity.label": "Чёткость шумоподавления RT",
+     "setting.rt_directional_shadows.about": "Трассированные тени от солнца.",
+     "setting.rt_directional_shadows.label": "RT-тени солнца",
+     "setting.rt_dynamic_shadows.about": "Трассированные тени от движущихся объектов.",
+diff --git a/locales/tr.json b/locales/tr.json
+index 70a4f9ad5d3017e048d60d6d87de8f1bfada6ca7..ff3ec2b1b22d2adb09f92b20c5d7d8460b84ca18 100644
+--- a/locales/tr.json
++++ b/locales/tr.json
+@@ -499,6 +499,8 @@
+         "setting.fur_display_quality.label": "Kürk kalitesi",
+         "setting.gamma.about": "Görüntü gaması, varsayılan 15 değerinde 2,4 (gamma x 0,0533 + 1,6).",
+         "setting.gamma.label": "Gama",
++        "setting.gi_high_plus.about": "Yüksek genel aydınlatmada yansıma adımlarını 24'ten 32'ye çıkarır ve ışık sondası atlasının kenarını iki katına çıkarır. Yansımalar yarı çözünürlükte kalır. Yeniden başlatma gerekir.",
++        "setting.gi_high_plus.label": "GI Yüksek+ (denenmedi)",
+         "setting.global_illumination_quality.about": "Küresel aydınlatma kalitesi.",
+         "setting.global_illumination_quality.label": "Küresel aydınlatma",
+         "setting.graphics_quality_preset.about": "Oyunun grafik ön ayar numarası; okuyucu bulunamadı.",
+@@ -559,6 +561,8 @@
+         "setting.reflex.label": "NVIDIA Reflex",
+         "setting.resolution.about": "Oyunun işlediği çıktı boyutu: pencere, arka tamponlar ve çıktıya göre boyutlandırılan hedefler (işleme boyutu bunun bir parçasıdır).",
+         "setting.resolution.label": "Çözünürlük",
++        "setting.rt_clarity.about": "Off oyunun filtrelerini korur. Crisp yansıma ve genel aydınlatma geçmişini kısaltır. GI yalnızca ışığı değiştirir. Max yansıma mesafesini ve GPU yükünü artırır. Raw ve auto, DLSS Ray Reconstruction ile yansıma filtresini atlar, aksi hâlde crisp kullanır.",
++        "setting.rt_clarity.label": "RT gürültü giderme netliği",
+         "setting.rt_directional_shadows.about": "Işın izlemeli güneş gölgeleri.",
+         "setting.rt_directional_shadows.label": "RT güneş gölgeleri",
+         "setting.rt_dynamic_shadows.about": "Hareketli nesnelerin ışın izlemeli gölgeleri.",
+diff --git a/locales/zh-CN.json b/locales/zh-CN.json
+index f8c2a6a9648f6a4cb35268f1bc86b0ed1847cb03..7ded1b0b9d55ff80fa1c6cc9e4cd7a2ab6f62167 100644
+--- a/locales/zh-CN.json
++++ b/locales/zh-CN.json
+@@ -502,6 +502,8 @@
+         "setting.fur_display_quality.label": "毛发显示品质",
+         "setting.gamma.about": "画面伽马值，游戏默认 15 对应 2.4（gamma x 0.0533 + 1.6）。",
+         "setting.gamma.label": "伽马值",
++        "setting.gi_high_plus.about": "当全局光照设为高时，将反射步数从 24 提高到 32，探针图集边长加倍。反射保持半分辨率。需要重启。",
++        "setting.gi_high_plus.label": "高+ 全局光照（未测试）",
+         "setting.global_illumination_quality.about": "全局光照品质。",
+         "setting.global_illumination_quality.label": "全局光照品质",
+         "setting.graphics_quality_preset.about": "游戏画质预设编号，未发现读取方。",
+@@ -562,6 +564,8 @@
+         "setting.reflex.label": "NVIDIA Reflex",
+         "setting.resolution.about": "游戏渲染输出尺寸：包含窗口、后台缓冲区及按输出缩放的渲染目标。",
+         "setting.resolution.label": "分辨率",
++        "setting.rt_clarity.about": "off 保留游戏滤镜。crisp 缩短反射和全局光照的历史帧数。gi 仅改变光照。max 扩大反射范围并增加 GPU 负载。raw 和 auto 在使用 DLSS 光线重建时跳过反射降噪，否则使用 crisp。",
++        "setting.rt_clarity.label": "光追降噪清晰度",
+         "setting.rt_directional_shadows.about": "太阳光线追踪阴影。",
+         "setting.rt_directional_shadows.label": "光追太阳阴影",
+         "setting.rt_dynamic_shadows.about": "移动物体的光线追踪阴影。",
+diff --git a/locales/zh-TW.json b/locales/zh-TW.json
+index c0774002c16d8e81bb58c276653b8fe25897ba33..d2633a1b50db7b9adc83bdb0cafeb983e32a4370 100644
+--- a/locales/zh-TW.json
++++ b/locales/zh-TW.json
+@@ -501,6 +501,8 @@
+         "setting.fur_display_quality.label": "毛髮顯示品質",
+         "setting.gamma.about": "畫面伽馬值，遊戲預設 15 對應 2.4（gamma x 0.0533 + 1.6）。",
+         "setting.gamma.label": "伽馬值",
++        "setting.gi_high_plus.about": "全域光照設為高時，將反射步數從 24 提高到 32，探針圖集邊長加倍。反射維持半解析度。需要重新啟動。",
++        "setting.gi_high_plus.label": "高+ 全域光照（未測試）",
+         "setting.global_illumination_quality.about": "全域光照品質。",
+         "setting.global_illumination_quality.label": "全域光照品質",
+         "setting.graphics_quality_preset.about": "遊戲畫質預設編號，未發現讀取方。",
+@@ -561,6 +563,8 @@
+         "setting.reflex.label": "NVIDIA Reflex",
+         "setting.resolution.about": "遊戲算圖輸出尺寸：包含視窗、後台緩衝區及依輸出縮放的算圖目標。",
+         "setting.resolution.label": "解析度",
++        "setting.rt_clarity.about": "off 保留遊戲濾鏡。crisp 縮短反射和全域光照的歷史影格數。gi 只調整光照。max 擴大反射範圍並增加 GPU 負載。raw 和 auto 在使用 DLSS 光線重建時略過反射降噪，否則使用 crisp。",
++        "setting.rt_clarity.label": "光追降噪清晰度",
+         "setting.rt_directional_shadows.about": "太陽光線追蹤陰影。",
+         "setting.rt_directional_shadows.label": "光追太陽陰影",
+         "setting.rt_dynamic_shadows.about": "移動物件的光線追蹤陰影。",

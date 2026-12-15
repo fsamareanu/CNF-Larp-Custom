@@ -1,0 +1,316 @@
+diff --git a/crates/larp-game/src/settings.rs b/crates/larp-game/src/settings.rs
+index 2bd43c2432a5e688861be12b7d6b0a446824a6f0..cc5da683359a5138923e031449247fd73069660b 100644
+--- a/crates/larp-game/src/settings.rs
++++ b/crates/larp-game/src/settings.rs
+@@ -785,9 +785,9 @@ pub const SETTINGS: &[Setting] = &[
+         key: "frame_generation",
+         page: Page::Picture,
+         label: "Frame generation",
+-        about: "Pictures generated between the title's frames: one to five to each (2x to 6x; FSR and DittoSR make one). Needs DLSS, FSR or DittoSR upscaling.",
++        about: "Pictures generated between the title's frames: one to three to each (2x to 4x; FSR and DittoSR make one). Cards under 10 GiB are held to 2x by default. Needs DLSS, FSR or DittoSR upscaling.",
+         target: Target::FrameGeneration,
+-        choices: &[c("off", 0.0), c("2x", 1.0), c("3x", 2.0), c("4x", 3.0), c("5x", 4.0), c("6x", 5.0)],
++        choices: &[c("off", 0.0), c("2x", 1.0), c("3x", 2.0), c("4x", 3.0)],
+         when: When::Now,
+         env: Some("LARP_FRAME_GENERATION"),
+     },
+@@ -795,7 +795,7 @@ pub const SETTINGS: &[Setting] = &[
+         key: "frame_generator",
+         page: Page::Picture,
+         label: "Frame generator",
+-        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation, AMD FSR's, MVFG, the layer's own (any card, up to 6x), or DittoSR's (its ini's frame_gen=1). Each works with each upscaler.",
++        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation, AMD FSR's, MVFG, the layer's own (any card, up to 4x), or DittoSR's (its ini's frame_gen=1). Each works with each upscaler.",
+         target: Target::FrameGenerator,
+         choices: &[c("dlss", 1.0), c("fsr", 2.0), c("mvfg", 3.0), c("ditto", 4.0)],
+         when: When::Now,
+diff --git a/crates/larp-gpu/src/dlssfg.rs b/crates/larp-gpu/src/dlssfg.rs
+index 66905b195f3d552af0fe860161d8f365a2c06ddf..398a09933ab9bf8554b9d30e207e112080a64f50 100644
+--- a/crates/larp-gpu/src/dlssfg.rs
++++ b/crates/larp-gpu/src/dlssfg.rs
+@@ -1,10 +1,10 @@
+ //! Frame generation between the title's presented frames, by one of two
+ //! generators: NVIDIA's DLSS frame generation, or AMD's FSR frame
+ //! generation ([`crate::fsrfg`]). How many frames are generated to each of
+-//! the title's (none, or one to five: 2x to 6x) and by which
++//! the title's (none, or one to three: 2x to 4x) and by which
+ //! generator are asked for at any time ([`ask`], [`ask_generator`], from the
+ //! layer's settings: at the start and from its menu), within what the
+-//! generator offers ([`offered`]: DLSS up to five, FSR one); off until
++//! generator offers ([`offered`]: DLSS up to three, FSR one); off until
+ //! asked. Unless one is named, DLSS generates where NGX offers frame
+ //! generation, else FSR where AMD's runtime does. Either generator works
+ //! with either of the layer's upscalers: both answer the title's upscaler
+@@ -110,8 +110,8 @@ const NGX_FEATURE_FRAME_GENERATION: i32 = 11;
+ /// `NVSDK_NGX_Result_FAIL_InvalidParameter`.
+ const NGX_INVALID_PARAMETER: u32 = 0xBAD0_0005;
+ 
+-/// The most frames generated to one of the title's (a 6x rate).
+-const MOST_GENERATED: u32 = 5;
++/// At most three generated frames per base frame in DILIH (4x).
++const MOST_GENERATED: u32 = 3;
+ 
+ /// The state our input copies are in between the lists that use them.
+ const INPUT_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+@@ -252,6 +252,147 @@ fn can(generator: Generator) -> bool {
+     GAVE_UP[generator.index()].get().is_none() && matches!(OFFERED[generator.index()].get(), Some(Ok(_)))
+ }
+ 
++/// `LARP_FG_UNLOCK_CAP=2` (off): DLSS frame generation on an RTX 40 card held to its own 2x, the MFG
++/// Unlocker or the built-in unlock on or not (issue #351). Read once.
++fn unlock_cap() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = std::env::var("LARP_FG_UNLOCK_CAP").is_ok_and(|v| v.trim() == "2");
++        if on {
++            tracing::info!("frame generation: DLSS held to 2x on RTX 40 cards (LARP_FG_UNLOCK_CAP=2)");
++        }
++        on
++    })
++}
++
++/// `most` held to one generated frame (2x) for DLSS frame generation on an
++/// RTX 40 card (`rtx_40`) with `LARP_FG_UNLOCK_CAP=2` (`cap`); else as it is.
++fn rtx_40_cap(generator: Generator, most: u32, rtx_40: bool, cap: bool) -> u32 {
++    if cap && past_card(generator, most, rtx_40) { 1 } else { most }
++}
++
++/// Whether `count` generated frames by `generator` are past what the card's own DLSS frame
++/// generation makes: more than one (3x, 4x) by DLSS on an RTX 40 card (`rtx_40`), whose
++/// own most is 2x; there they come from the MFG Unlocker or the built-in unlock.
++fn past_card(generator: Generator, count: u32, rtx_40: bool) -> bool {
++    rtx_40 && count > 1 && matches!(generator, Generator::Dlss)
++}
++
++/// The words for [`past_card`]'s case, in the log and the menu.
++const PAST_CARD: &str = "3x/4x on RTX 40 is unsupported by NVIDIA and can hang the card; 2x is the card's own maximum";
++
++/// Frame generation by `generator` turned on at `count` generated to each frame: a warning where
++/// that is past the card's own ([`past_card`]), once a run for each count (issue #351: 4x through
++/// the MFG Unlocker on an RTX 4080 ended in a GPU hang about every half hour).
++fn warn_past_card(generator: Generator, count: u32) {
++    static SAID: AtomicU32 = AtomicU32::new(0);
++    if !past_card(generator, count, crate::vendor::rtx_40_card()) {
++        return;
++    }
++    let bit = 1 << count.min(31);
++    if SAID.fetch_or(bit, Relaxed) & bit == 0 {
++        tracing::warn!(
++            generated_each = count,
++            "{} frame generation at {}x: {PAST_CARD} (LARP_FG_UNLOCK_CAP=2 holds it to 2x)",
++            generator.name(),
++            count + 1
++        );
++    }
++}
++
++/// `most` held to one generated frame (2x) for DLSS frame generation on an
++/// RTX 20/30 card (`turing_or_ampere`): DLSS frame generation runs there only through the MFG Unlocker
++/// (NGX then says it is available), and at most 2x (owner, 1.4: "RTX 20/30 with the unlocker, then at
++/// most 2x"), whatever the unlocked model reports. The layer's other generators keep their own most.
++fn rtx_20_30(generator: Generator, most: u32, turing_or_ampere: bool) -> u32 {
++    if turing_or_ampere && matches!(generator, Generator::Dlss) { most.min(1) } else { most }
++}
++
++/// Below this much of the card's own memory frame generation shows at most 2x.
++pub(crate) const SMALL_CARD_MB: u32 = 10 * 1024;
++
++/// `most` held to one generated frame (2x) on a card with less than [`SMALL_CARD_MB`] of its own
++/// memory (`own_mb`, 0: not known yet), said once: 3x and 4x keep more full-size frames on the card,
++/// and a card that reports 8 GB filled its memory with them (and Ray Reconstruction) and was reset
++/// by the driver every few minutes (a player's three logs, 1.2.4.2). The owner's rule: no setting
++/// may break the game. Kept in 1.4, when the other limits on frame generation went, as a safety net
++/// against that device removal (#322 and #323 too: DLSS frame generation on cards at their memory
++/// budget). `LARP_FG_SMALL_CARD_ANY=1` lifts it (testing).
++fn small_card(most: u32, own_mb: u32) -> u32 {
++    if most <= 1 || own_mb == 0 || own_mb >= SMALL_CARD_MB || small_card_lifted() {
++        return most;
++    }
++    // Only report an actual clamp, once per requested rate, without formatting a message on each present.
++    let asked = ASKED.load(Relaxed);
++    if asked > 1 {
++        static SAID: AtomicU32 = AtomicU32::new(0);
++        let bit = 1 << asked.min(31);
++        if SAID.load(Relaxed) & bit == 0 && SAID.fetch_or(bit, Relaxed) & bit == 0 {
++            larp_core::sense::fixed(
++                "frame_generation",
++                format!("{}x", asked + 1),
++                &format!("the card has {own_mb} MiB of dedicated memory and higher rates can reset the driver"),
++                "2x",
++            );
++        }
++    }
++    1
++}
++
++/// `LARP_FG_SMALL_CARD_ANY=1`: [`small_card`] holds nothing back (testing).
++fn small_card_lifted() -> bool {
++    static LIFTED: OnceLock<bool> = OnceLock::new();
++    *LIFTED.get_or_init(|| larp_core::switch::on("LARP_FG_SMALL_CARD_ANY"))
++}
++
++/// Apply the same limits to NGX, Streamline (including late provider loads) and the menu.
++fn card_limit(generator: Generator, most: u32) -> u32 {
++    if most <= 1 {
++        return most;
++    }
++    let older = crate::vendor::turing_or_ampere(crate::vendor::vendor(), crate::vendor::device());
++    let most = rtx_40_cap(generator, most.min(MOST_GENERATED), crate::vendor::rtx_40_card(), unlock_cap());
++    small_card(rtx_20_30(generator, most, older), crate::vendor::own_mb())
++}
++
++pub(crate) fn dlss_limit(native: u32) -> u32 {
++    card_limit(Generator::Dlss, crate::mfg::effective_max_generated(native).max(1))
++}
++
++pub(crate) fn warn_dlss_count(count: u32) {
++    warn_past_card(Generator::Dlss, count);
++}
++
++#[cfg(test)]
++#[test]
++fn dlss_frame_generation_on_rtx_20_30_is_2x_at_most() {
++    use Generator::*;
++    // The MFG Unlocker's model may say 3x or 4x: an RTX 20/30 card is held to 2x.
++    assert_eq!(rtx_20_30(Dlss, 3, true), 1);
++    assert_eq!(rtx_20_30(Dlss, 1, true), 1);
++    // The other generators keep theirs; RTX 40/50 keep DLSS's.
++    assert_eq!(rtx_20_30(Mvfg, 3, true), 3);
++    assert_eq!(rtx_20_30(Fsr, 1, true), 1);
++    assert_eq!(rtx_20_30(Dlss, 3, false), 3);
++}
++
++#[cfg(test)]
++#[test]
++fn dlss_3x_and_4x_on_rtx_40_are_past_the_card_and_held_only_when_asked() {
++    use Generator::*;
++    // RTX 40's own DLSS frame generation is 2x: 3x and 4x by DLSS are past it (#351).
++    assert!(past_card(Dlss, 3, true));
++    assert!(!past_card(Dlss, 1, true), "2x is the card's own");
++    assert!(!past_card(Mvfg, 3, true) && !past_card(Fsr, 3, true), "other generators");
++    assert!(!past_card(Dlss, 3, false), "RTX 50 and others");
++    // LARP_FG_UNLOCK_CAP=2 holds them to 2x; off (the default) the unlocked most stays.
++    assert_eq!(rtx_40_cap(Dlss, 3, true, true), 1);
++    assert_eq!(rtx_40_cap(Dlss, 3, true, false), 3);
++    assert_eq!(rtx_40_cap(Mvfg, 3, true, true), 3);
++    assert_eq!(rtx_40_cap(Dlss, 3, false, true), 3);
++    assert_eq!(rtx_40_cap(Dlss, 1, true, true), 1);
++}
++
+ /// The most frames `generator` can generate to one of the title's, or why
+ /// it cannot in this run.
+ fn offered_by(generator: Generator) -> Result<u32, String> {
+@@ -260,8 +401,8 @@ fn offered_by(generator: Generator) -> Result<u32, String> {
+     }
+     let raw = OFFERED[generator.index()].get().cloned().unwrap_or_else(|| Err(not_prepared(generator)))?;
+     Ok(match generator {
+-        Generator::Dlss => crate::mfg::effective_max_generated(raw).clamp(1, MOST_GENERATED),
+-        _ => raw,
++        Generator::Dlss => dlss_limit(raw),
++        _ => card_limit(generator, raw),
+     })
+ }
+ 
+@@ -346,6 +487,9 @@ pub fn status() -> String {
+             Generator::Ditto => larp_core::i18n::format("status.fg_ditto_active", &[&count, &(count + 1)]),
+         }
+     };
++    if past_card(generator, count, crate::vendor::rtx_40_card()) {
++        said.push_str(&format!(" {PAST_CARD}."));
++    }
+     if asked > most {
+         said.push(' ');
+         said.push_str(&larp_core::i18n::format("status.fg_most", &[&(most + 1)]));
+@@ -3103,6 +3247,7 @@ fn switch(
+     if wanted == current && (wanted == 0 || running() == Some(generator)) {
+         return current;
+     }
++    warn_past_card(generator, wanted);
+     if wanted == 0 {
+         if let Some(mut p) = presenting.take() {
+             // The last frame's own picture before the caller presents this
+@@ -4402,7 +4547,7 @@ pub(crate) fn report(frames: f64) {
+ 
+ 
+ /// The frames asked to be generated to each of the title's (0 off, up to
+-/// five), as asked, whether or not a generator can make them: Streamline's
++/// three), as asked, whether or not a generator can make them: Streamline's
+ /// frame generation (`crate::slfg`) says itself what the card gives, and
+ /// the swap chain's back buffers count frame generation that is asked for.
+ pub(crate) fn asked_count() -> u32 {
+diff --git a/crates/larp-gpu/src/slfg.rs b/crates/larp-gpu/src/slfg.rs
+index 444b5cb37dec24a8120566e26212305dcc710b5c..26e2335f2562e6faed2c614563ffa47c85cb2c95 100644
+--- a/crates/larp-gpu/src/slfg.rs
++++ b/crates/larp-gpu/src/slfg.rs
+@@ -1044,10 +1044,10 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
+         crate::mfg::try_unlock_loaded_providers();
+         let native_most = if code == 0 { s.num_frames_to_generate_max.clamp(1, 5) } else { 1 };
+         state.native_most = native_most;
+-        state.most = crate::mfg::effective_max_generated(native_most).clamp(1, 5);
++        state.most = crate::dlssfg::dlss_limit(native_most);
+         tracing::info!(most = state.most, native_most, code, "Streamline: DLSS Frame Generation: most frames generated to each on this card");
+     } else if on && state.native_most != 0 && !state.stepped_down {
+-        let refreshed = crate::mfg::effective_max_generated(state.native_most).clamp(1, 5);
++        let refreshed = crate::dlssfg::dlss_limit(state.native_most);
+         if refreshed != state.most {
+             state.most = refreshed;
+         }
+@@ -1057,6 +1057,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
+         return;
+     }
+     if on {
++        crate::dlssfg::warn_dlss_count(generated);
+         crate::mfg::try_unlock_loaded_providers();
+     }
+     let try_set = |enable: bool, gen_count: u32| -> i32 {
+@@ -1081,7 +1082,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
+         state.generated = generated;
+         if on && !crate::mfg::gate_patched() {
+             crate::mfg::try_unlock_loaded_providers();
+-            let unlocked = crate::mfg::effective_max_generated(state.native_most.max(1)).clamp(1, 5);
++            let unlocked = crate::dlssfg::dlss_limit(state.native_most.max(1));
+             if unlocked > state.most {
+                 state.most = unlocked;
+                 tracing::info!(most = state.most, "Streamline: DLSS Frame Generation: Ada MFG gate unlocked after provider load");
+diff --git a/crates/larp-hle/src/settings.rs b/crates/larp-hle/src/settings.rs
+index 87a6dbbfab1ad29933bd5b7b3cdacb37fd7135ae..f346ae3158f131a3a55cc6ca9db415bd8b73a991 100644
+--- a/crates/larp-hle/src/settings.rs
++++ b/crates/larp-hle/src/settings.rs
+@@ -411,14 +411,12 @@ fn env_with(
+         // One of the option's own values, by its text.
+         Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Fov(_) | Target::DrawScale => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
+-        // to each frame, 3 two, 4 three, 5 four, 6 five.
++        // to each frame, 3 two, 4 three.
+         Target::FrameGeneration => match text.trim() {
+             "0" => Some(0.0),
+             "1" | "2" => Some(1.0),
+             "3" => Some(2.0),
+             "4" => Some(3.0),
+-            "5" => Some(4.0),
+-            "6" => Some(5.0),
+             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
+         },
+         // One of the title's sizes, by its text (`2560x1440`) or shorthand (`1440p`).
+@@ -532,7 +530,7 @@ fn env_values(s: &Setting) -> String {
+         Target::Sharpening => "off, or a number from 0 to 1".to_owned(),
+         Target::Exposure => "off, or a number from -2 to 2".to_owned(),
+         Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Fov(_) | Target::DrawScale => names(),
+-        Target::FrameGeneration => format!("{}, or 0 to 6", names()),
++        Target::FrameGeneration => format!("{}, or 0 to 4", names()),
+         Target::OutputSize { .. } => {
+             format!("{}, 4k, 2160p, 1440p, 1080p, 936p, 720p", names())
+         }
+@@ -2549,9 +2547,11 @@ mod tests {
+             Some(("4".to_owned(), 4.0))
+         );
+         assert_eq!(
+-            own_env(by_key("frame_generation"), "6"),
+-            Some(("6".to_owned(), 5.0))
++            own_env(by_key("frame_generation"), "4"),
++            Some(("4".to_owned(), 3.0))
+         );
++        assert_eq!(own_env(by_key("frame_generation"), "6"), None);
++        assert_eq!(own_env(by_key("frame_generation"), "5x"), None);
+         assert_eq!(
+             own_env(by_key("texture_detail"), "2"),
+             Some(("2".to_owned(), 2.0))

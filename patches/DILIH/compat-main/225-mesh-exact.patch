@@ -1,0 +1,158 @@
+diff --git a/crates/larp-shader/src/emit/buffer_tests.rs b/crates/larp-shader/src/emit/buffer_tests.rs
+index 5e2aa72d4ce2db6f67e759ce9bef84b5c8cb94cf..df28dce25234909c6cd9c023ccac282c0f03911c 100644
+--- a/crates/larp-shader/src/emit/buffer_tests.rs
++++ b/crates/larp-shader/src/emit/buffer_tests.rs
+@@ -2690,6 +2690,40 @@ pub(super) mod gpu {
+         handles
+     }
+ 
++    /// `LARP_MESH_EXACT` (on unless disabled): thread 0 of a mesh program asks for 2 vertices and
++    /// 1 primitive (`m0 = 2 | 1 << 12`, `s_sendmsg` 9 behind `v0 == 0`); with the switch the
++    /// counts are the program's own, without it the maxima; both validate.
++    #[test]
++    fn a_mesh_program_takes_its_own_counts_with_mesh_exact() {
++        use super::super::lower::{TEST_MESH_EXACT, TEST_MESH_TOOK};
++        let body = [
++            s_mov_b32(20, 128 + 2),
++            s_mov_b32(21, 128 + 1),
++            // s_lshl_b32 s22, s21, 12
++            0x8000_0000 | 0x1E << 23 | 22 << 16 | (128 + 12) << 8 | 21,
++            // s_or_b32 s23, s20, s22
++            0x8000_0000 | 0x10 << 23 | 23 << 16 | 22 << 8 | 20,
++            v_cmp_eq_v0(0),
++            s_and_saveexec_vcc(24),
++            s_cbranch_execz(2),
++            // s_mov_b32 m0, s23
++            s_mov_b32(124, 23),
++            // s_sendmsg 9 (the allocation request)
++            0xBF90_0009,
++            s_or_exec(24),
++        ];
++        for on in [false, true] {
++            let handles = crate::scope::with_cell(&TEST_MESH_EXACT, Some(on), || {
++                crate::scope::with_cell(&TEST_MESH_TOOK, false, || {
++                    let handles = mesh_handles_of(&body);
++                    assert_eq!(TEST_MESH_TOOK.get(), on, "switch {on}");
++                    handles
++                })
++            });
++            assert!(all_uniform(&handles), "{handles:?}");
++        }
++    }
++
+     /// A console mesh program of `threads` lanes (waves of 64 lanes with `wave64`) that
+     /// numbers its lanes with `v_mbcnt_lo/hi_u32_b32 v0, -1, ...` and exports `v0` as its
+     /// position and as its primitive's indices, translated as `emit` does on a host whose
+diff --git a/crates/larp-shader/src/emit/lower.rs b/crates/larp-shader/src/emit/lower.rs
+index 660e772fea7ea989d1e8ecd0835b5a90e8c43a5d..6b2fa839e2c9df13636202d04eec0ad5a577bea0 100644
+--- a/crates/larp-shader/src/emit/lower.rs
++++ b/crates/larp-shader/src/emit/lower.rs
+@@ -1033,6 +1033,25 @@ fn lower_with_ieee(parts: &Parts, fixed: &Fixed, ieee: &IeeeUses) -> Result<Lowe
+     }
+ }
+ 
++#[cfg(test)]
++thread_local! {
++    /// The switch on this thread, over the environment (tests).
++    pub(crate) static TEST_MESH_EXACT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
++    /// Whether the last mesh program lowered on this thread took its own counts.
++    pub(crate) static TEST_MESH_TOOK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++}
++
++/// `LARP_MESH_EXACT` (on since 1.4.1; `0` turns it off, and mesh programs keep the declared
++/// maxima as in 1.4). Part of the translation: in [`crate::SWITCHES`].
++fn mesh_exact_on() -> bool {
++    #[cfg(test)]
++    if let Some(on) = TEST_MESH_EXACT.get() {
++        return on;
++    }
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| super::on_by_default(std::env::var("LARP_MESH_EXACT").ok().as_deref()))
++}
++
+ const TWO_PI: f32 = std::f32::consts::TAU;
+ /// `s_sendmsg` id of a mesh or NGG stage's output allocation request.
+ const GS_ALLOC_REQ: u16 = 9;
+@@ -6975,21 +6994,25 @@ impl<'a> Lower<'a> {
+                     no_barrier.insert(b);
+                 }
+             }
+-            mesh_alloc = find_mesh_alloc(
+-                p,
+-                x.st,
+-                x.io,
+-                x.res,
+-                bad,
+-                fixed,
+-                &order,
+-                &index,
+-                &idom,
+-                x.native.wave64,
+-                ms.threads,
+-                ms.max_primitives,
+-                s.lds_dwords,
+-            );
++            // Use the existing guarded count planner. A rejected plan or an explicit
++            // opt-out takes the static maxima path, without reserving extra LDS.
++            if mesh_exact_on() {
++                mesh_alloc = find_mesh_alloc(
++                    p,
++                    x.st,
++                    x.io,
++                    x.res,
++                    bad,
++                    fixed,
++                    &order,
++                    &index,
++                    &idom,
++                    x.native.wave64,
++                    ms.threads,
++                    ms.max_primitives,
++                    s.lds_dwords,
++                );
++            }
+             if let Some(plan) = &mesh_alloc
+                 && let Some(slot) = plan.lds_slot
+             {
+@@ -11866,6 +11889,8 @@ impl<'a> Lower<'a> {
+         self.s
+             .op(c_emit, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[out_v, out_p]);
+         self.mesh_counts = Some((out_v, out_p));
++        #[cfg(test)]
++        TEST_MESH_TOOK.set(true);
+         if plan.early_return_empty {
+             // `out_v` is threadgroup-uniform (either uniform across group or broadcast
+             // post-barrier via `lds_slot`), so all threads take `ret void` together.
+diff --git a/crates/larp-shader/src/emit/mod.rs b/crates/larp-shader/src/emit/mod.rs
+index 0633f58459c5b8d486f0723995806f44e25f36b5..610b06570eb059841356922ae130b20b536d568e 100644
+--- a/crates/larp-shader/src/emit/mod.rs
++++ b/crates/larp-shader/src/emit/mod.rs
+@@ -376,11 +376,15 @@ thread_local! {
+     pub(crate) static TEST_SHADER_OPT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+ }
+ 
++fn on_by_default(value: Option<&str>) -> bool {
++    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "" | "0" | "off" | "false" | "no"))
++}
++
+ /// `LARP_VODKA_PASSES` (on since 1.4.1; `0` or `off` turns it off): [`shader_opt`] adds every pass
+ /// ported from vodka (`bitcode::opt::VODKA`) to what `LARP_SHADER_OPT` gives. With `0`, the
+ /// passes are 1.4's (or the number's). Part of the translation: in [`crate::SWITCHES`].
+ fn vodka_passes_on(value: Option<&str>) -> bool {
+-    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "" | "0" | "off" | "false" | "no"))
++    on_by_default(value)
+ }
+ 
+ #[cfg(test)]
+diff --git a/crates/larp-shader/src/lib.rs b/crates/larp-shader/src/lib.rs
+index 10f8fbd72f1187e2e7388538ce187b7baaaad7e3..087ce403d836d96536b90d6117ad69bc3e7b283a 100644
+--- a/crates/larp-shader/src/lib.rs
++++ b/crates/larp-shader/src/lib.rs
+@@ -202,6 +202,7 @@ pub const SWITCHES: &[&str] = &[
+     "LARP_LOOP_EXIT",
+     "LARP_LOOP_REPORT",
+     "LARP_MESH_EDGE_FLAGS",
++    "LARP_MESH_EXACT",
+     "LARP_MINMAX_NONZERO",
+     "LARP_MOVREL_WATERFALL",
+     "LARP_NAN_EXACT",

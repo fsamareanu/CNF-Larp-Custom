@@ -1,0 +1,124 @@
+diff --git a/crates/larp-gpu/src/dlss.rs b/crates/larp-gpu/src/dlss.rs
+index 69e854db8eb100a54ac31ca8138f8b2eeb700639..46fe42f29d9d04085ed799c5b0b20227320719d2 100644
+--- a/crates/larp-gpu/src/dlss.rs
++++ b/crates/larp-gpu/src/dlss.rs
+@@ -559,9 +559,9 @@ const DLSS_MV_LOW_RES: i32 = 1 << 1;
+ const DLSS_MV_JITTERED: i32 = 1 << 2;
+ const DLSS_DEPTH_INVERTED: i32 = 1 << 3;
+ const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
+-/// `NVSDK_NGX_DLSS_Hint_Render_Preset_K`: the first transformer model, asked
+-/// by default on RTX 20/30, whose tensor cores have no FP8 math: there K runs
+-/// faster than M.
++/// DILIH requests the CNN model on Turing and Ampere.
++const PRESET_E: u32 = 5;
++/// The first transformer model, used for DLAA on newer cards.
+ const PRESET_K: u32 = 11;
+ /// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: the second transformer model, asked
+ /// by default from Ada on (FP8 tensor math starts there) and on any adapter
+@@ -945,6 +945,7 @@ pub(crate) struct Ngx {
+     pub(crate) release: ReleaseFeature,
+     pub(crate) layout: Layout,
+     preset: u32,
++    dlaa_preset: u32,
+     rr: bool,
+     rr_preset: u32,
+     negate_jitter: bool,
+@@ -1116,13 +1117,12 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
+     None
+ }
+ 
+-/// The preset NGX is asked when `LARP_DLSS_PRESET` names none: K before Ada,
+-/// M from Ada on and on any other adapter.
+-fn default_preset(arch: crate::mfg::Arch) -> u32 {
++/// The upscaling and DLAA presets respectively, unless the user names one for both.
++fn default_presets(arch: crate::mfg::Arch) -> (u32, u32) {
+     use crate::mfg::Arch;
+     match arch {
+-        Arch::AmpereTuring => PRESET_K,
+-        Arch::Ada | Arch::Blackwell | Arch::Other => PRESET_M,
++        Arch::AmpereTuring => (PRESET_E, PRESET_E),
++        Arch::Ada | Arch::Blackwell | Arch::Other => (PRESET_M, PRESET_K),
+     }
+ }
+ 
+@@ -1302,7 +1302,9 @@ pub fn prepare() -> Result<String, String> {
+         ));
+     }
+     let arch = crate::mfg::arch();
+-    let (preset, named) = preset(default_preset(arch));
++    let (default, dlaa_default) = default_presets(arch);
++    let (preset, named) = preset(default);
++    let dlaa_preset = if named { preset } else { dlaa_default };
+     let source = match (named, arch) {
+         (true, _) => "LARP_DLSS_PRESET",
+         (false, crate::mfg::Arch::AmpereTuring) => "default for RTX 20/30",
+@@ -1338,14 +1340,16 @@ pub fn prepare() -> Result<String, String> {
+         release,
+         layout,
+         preset,
++        dlaa_preset,
+         rr: rr_why.is_none(),
+         rr_preset,
+         negate_jitter,
+     });
+     Ok(format!(
+-        "NGX core {core}, model folder {}, preset {} ({source}), parameter maps with {}{}",
++        "NGX core {core}, model folder {}, preset {} ({source}), DLAA {}, parameter maps with {}{}",
+         model.as_deref().unwrap_or("none (the program's own)"),
+         preset_name(preset),
++        preset_name(dlaa_preset),
+         layout.name,
+         if negate_jitter { ", jitter negated (LARP_DLSS_JITTER=negate)" } else { "" }
+     ))
+@@ -1935,6 +1939,12 @@ fn make_feature(
+     for hint in hints {
+         map.set_u32(hint, preset);
+     }
++    // NGX takes the hint of the mode `PerfQualityValue` names: DLAA's (the
++    // first) has a preset of its own.
++    if !rr {
++        map.set_u32(hints[0], ngx.dlaa_preset);
++    }
++    let preset = if !rr && quality == 5 { ngx.dlaa_preset } else { preset };
+     let mut handle = std::ptr::null_mut();
+     // (What the feature takes of the card is in no pool of the account:
+     // the system's figures around its making say it.)
+@@ -2600,7 +2610,7 @@ mod nan_guard_tests {
+ 
+ #[cfg(test)]
+ mod tests {
+-    use super::{History, default_preset, parse_negate_jitter, parse_preset};
++    use super::{History, default_presets, parse_negate_jitter, parse_preset};
+     use crate::mfg::Arch;
+ 
+     const NGX_SUCCESS: u32 = 1;
+@@ -2682,20 +2692,19 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn default_preset_is_k_before_ada_and_m_from_ada_on() {
+-        // NGX's render-preset hint numbers: K is 11, M is 13.
+-        assert_eq!(default_preset(Arch::AmpereTuring), 11);
+-        assert_eq!(default_preset(Arch::Ada), 13);
+-        assert_eq!(default_preset(Arch::Blackwell), 13);
+-        assert_eq!(default_preset(Arch::Other), 13);
++    fn defaults_select_upscaling_and_dlaa_by_card() {
++        assert_eq!(default_presets(Arch::AmpereTuring), (5, 5));
++        assert_eq!(default_presets(Arch::Ada), (13, 11));
++        assert_eq!(default_presets(Arch::Blackwell), (13, 11));
++        assert_eq!(default_presets(Arch::Other), (13, 11));
+     }
+ 
+     #[test]
+     fn an_asked_preset_wins_over_the_architecture_default() {
+-        let k = default_preset(Arch::AmpereTuring);
+-        assert_eq!(parse_preset(Some("M"), k), Ok(13));
+-        assert_eq!(parse_preset(Some("0"), k), Ok(0));
+-        assert_eq!(parse_preset(Some("K"), default_preset(Arch::Ada)), Ok(11));
++        let (e, _) = default_presets(Arch::AmpereTuring);
++        assert_eq!(parse_preset(Some("M"), e), Ok(13));
++        assert_eq!(parse_preset(Some("0"), e), Ok(0));
++        assert_eq!(parse_preset(Some("K"), default_presets(Arch::Ada).0), Ok(11));
+     }
+ }
+ 

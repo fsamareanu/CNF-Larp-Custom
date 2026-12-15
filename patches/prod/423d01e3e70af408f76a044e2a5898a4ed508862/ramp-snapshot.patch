@@ -1,0 +1,176 @@
+diff --git a/apps/larp/src/mips.rs b/apps/larp/src/mips.rs
+index e2f7a5c..10b241d 100644
+--- a/apps/larp/src/mips.rs
++++ b/apps/larp/src/mips.rs
+@@ -2218,7 +2218,7 @@ extern "system" fn ramp_address(memory: u64, resource: u64) -> u64 {
+     if let Some(image) = RAMP_IMAGES.read().unwrap_or_else(|e| e.into_inner()).get(&handle) {
+         return image.as_ptr() as u64;
+     }
+-    let Some(image) = layer::level_image(handle, 0) else {
++    let Some(image) = layer::ramp_image(handle) else {
+         warn(Warn::RampTexture, || format!("the colour ramp's texture at handle {handle:#x} has no plain image: not sampled"));
+         return 0;
+     };
+diff --git a/crates/larp-gpu/src/mips.rs b/crates/larp-gpu/src/mips.rs
+index 6c19350..9516070 100644
+--- a/crates/larp-gpu/src/mips.rs
++++ b/crates/larp-gpu/src/mips.rs
+@@ -2499,8 +2499,50 @@ pub struct Loaded {
+     pub row_prefix_len: usize,
+ }
+ 
++// Bound retained placement bytes, including concurrent detiles. No eviction
++// or waiting on a full cache. The regular upload/readback path handles misses.
++static RAMP_BYTES: AtomicU64 = AtomicU64::new(0);
++struct RampBudget(u64);
++
++impl RampBudget {
++    fn reserve(width: u32, height: u32) -> Option<Self> {
++        let bytes = (u64::from(width) * u64::from(height)).checked_mul(4)?;
++        if bytes == 0 || bytes > 1 << 20 {
++            return None;
++        }
++        RAMP_BYTES.fetch_update(Relaxed, Relaxed, |used| {
++            (used + bytes <= 32 << 20).then_some(used + bytes)
++        }).ok()?;
++        Some(Self(bytes))
++    }
++}
++
++impl Drop for RampBudget {
++    fn drop(&mut self) {
++        RAMP_BYTES.fetch_sub(self.0, Relaxed);
++    }
++}
++
++struct Ramp {
++    pixels: Arc<[u8]>,
++    _budget: RampBudget,
++}
++
++#[test]
++fn ramp_reservation_is_bounded_and_released() {
++    assert!(RampBudget::reserve(0, 1).is_none());
++    assert!(RampBudget::reserve(u32::MAX, u32::MAX).is_none());
++    assert!(RampBudget::reserve(512, 513).is_none());
++    let full: Vec<_> = (0..32).map(|_| RampBudget::reserve(512, 512).unwrap()).collect();
++    assert!(RampBudget::reserve(1, 1).is_none());
++    drop(full);
++    assert!(RampBudget::reserve(512, 512).is_some());
++}
++
+ /// A loaded handle's own part of its record.
+ struct Loading {
++    // A resource object invalidates the original pixels permanently.
++    ramp: Option<Ramp>,
+     /// The texture's memory field names the handle ([`field_names`]), and
+     /// whether the front end has said so once (before that the handle lives
+     /// whatever names it: the title is creating its resource).
+@@ -2584,13 +2626,26 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
+         next_change: 0,
+         cpu_slices: BTreeMap::new(),
+         cpu_image: None,
+-        loaded: Some(Box::new(Loading { field: false, told: false, objects: 0, row_prefix, unsent: None, sent: false })),
++        loaded: Some(Box::new(Loading { field: false, told: false, objects: 0, row_prefix, ramp: None, unsent: None, sent: false })),
+     };
+     let mut ops = Vec::new();
+     match (&shape, &hosted) {
+         (Some(shape), Some(hosted)) if !bytes.is_empty() => {
+             let mips = shape.layout().desc.mips;
+-            let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false);
++            // The colour-ramp reader needs tight RGBA8 rows after the
++            // upload has retired. Use the existing CPU detile at placement.
++            let desc = hosted.desc();
++            let layout = shape.layout();
++            let reservation = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
++                && desc.DepthOrArraySize == 1 && layout.slices == 1
++                && layout.desc.element_bytes == 4 && shape.levels().0 == 0
++                && matches!(desc.Format.0, 27..=29) // R8G8B8A8 typeless, UNORM, sRGB
++            {
++                RampBudget::reserve(layout.desc.width, layout.desc.height)
++            } else {
++                None
++            };
++            let d = detile(shape, hosted, (0, mips), 0, bytes, reservation.is_some(), None, LOADED_BYTES, false);
+             if d.upload.is_some() && crate::texearly::on() {
+                 crate::texearly::give(hosted);
+             }
+@@ -2610,6 +2665,13 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
+                 && let Some(loading) = record.loaded.as_mut()
+             {
+                 loading.unsent = Some(Unsent { _buffer: buffer.clone(), base: d.base, copies: copies.clone() });
++                if let Some(budget) = reservation
++                    && !d.misplaced && missing == 0
++                    && let Some((0, pixels)) = d.cpu.into_iter().next()
++                    && pixels.len() as u64 == budget.0
++                {
++                    loading.ramp = Some(Ramp { pixels: pixels.into(), _budget: budget });
++                }
+             }
+             ops.extend(d.upload);
+             ops.push(Op::Shows { handle: 0, hosted: hosted.clone() });
+@@ -2764,6 +2826,7 @@ pub(crate) fn object_asked(handle: u64, words: &[u32; 14], layout: u32) -> AtHan
+                     && let Some(l) = r.loaded.as_mut()
+                 {
+                     l.row_prefix = None;
++                    l.ramp = None;
+                 }
+             });
+             add(OBJECTS_MADE, 1);
+@@ -2896,9 +2959,20 @@ pub(crate) fn sent(handle: u64) {
+ /// None, with the premise said: not a live loaded handle, a texture with a
+ /// resource object (its state is the title's lists'), a level not held.
+ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
++    loaded_image(handle, level, false)
++}
++
++/// Only the colour ramp reads the immutable RGBA8 snapshot. Other readers
++/// still follow the original subresource and GPU ordering rules.
++pub fn ramp_image(handle: u64) -> Option<CpuImage> {
++    loaded_image(handle, 0, true)
++}
++
++fn loaded_image(handle: u64, level: u32, ramp: bool) -> Option<CpuImage> {
+     let _zone = larp_tracy::zone!("mips: a loaded level's image");
+     enum Got {
+         Image(CpuImage),
++        Snapshot(CpuImage),
+         Card(Arc<Hosted>, Plan),
+     }
+     let got = with_mips(|m| {
+@@ -2928,6 +3002,21 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
+             premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} asked for: it does not hold it"));
+             return None;
+         };
++        if ramp && level == 0 && l.sent
++            && let Some(snapshot) = &l.ramp
++            && plan.depth == 1 && plan.rows == plan.height
++            && plan.width.checked_mul(4) == Some(plan.row_bytes)
++            && u64::from(plan.row_bytes) * u64::from(plan.rows) == snapshot._budget.0
++        {
++            return Some(Got::Snapshot(CpuImage {
++                bytes: snapshot.pixels.clone(),
++                width: plan.width,
++                height: plan.height,
++                depth: 1,
++                row_bytes: plan.row_bytes,
++                rows: plan.rows,
++            }));
++        }
+         match &l.unsent {
+             Some(u) => {
+                 // Each piece where the detiling put it.
+@@ -2956,6 +3045,13 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
+     })?;
+     let (hosted, plan) = match got {
+         Got::Image(image) => return Some(image),
++        Got::Snapshot(image) => {
++            if crate::handoff::recording("mip") {
++                static FIRST: std::sync::Once = std::sync::Once::new();
++                FIRST.call_once(|| tracing::info!("colour ramp: serving level zero from immutable placement pixels"));
++            }
++            return Some(image);
++        }
+         Got::Card(hosted, plan) => (hosted, plan),
+     };
+     let began = std::time::Instant::now();

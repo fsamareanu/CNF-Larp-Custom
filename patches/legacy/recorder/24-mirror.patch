@@ -1,0 +1,155 @@
+diff --git a/crates/larp-gpu/src/descriptor/host.rs b/crates/larp-gpu/src/descriptor/host.rs
+index fabf7f1..1cc9048 100644
+--- a/crates/larp-gpu/src/descriptor/host.rs
++++ b/crates/larp-gpu/src/descriptor/host.rs
+@@ -1701,7 +1701,11 @@ impl HostHeap {
+     pub(crate) fn pass_mirror(&self, index: u32, handle: u64, times: &mut Option<PassTimes>) -> Option<View> {
+         let Some(times) = times else { return self.mirror(index, handle, true) };
+         let start = std::time::Instant::now();
++        times.slot = index;
++        times.stage = Some((0, start));
+         let view = self.make_from(index, handle, By::Draw, false, Some(times));
++        times.split(0);
++        times.stage = None;
+         times.add(0, start);
+         view
+     }
+@@ -1780,6 +1784,7 @@ impl HostHeap {
+         let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
+         if let (Some(clock), Some(start)) = (times.as_deref_mut(), lookup) {
+             clock.add(2, start);
++            clock.split(1);
+         }
+         // A slot the title freed while it showed a texture of
+         // `crate::texevents`' registry keeps showing it until the title's
+@@ -1794,6 +1799,7 @@ impl HostHeap {
+         let Some(view) = view else {
+             // Not a view of ours (never written, or of a resource the
+             // title released): nothing to read.
++            if let Some(clock) = times.as_deref_mut() { clock.split(2); }
+             if prev_made != 0 {
+                 #[cfg(feature = "diagnostics")]
+                 {
+@@ -1873,10 +1879,14 @@ impl HostHeap {
+                     if self.sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV },
+                     std::sync::atomic::Ordering::Relaxed,
+                 );
++                if let Some(clock) = times.as_deref_mut() { clock.split(3); }
+                 self.make_null(index);
++                if let Some(clock) = times.as_deref_mut() { clock.split(4); }
+                 self.note_buffer(index, None);
++                if let Some(clock) = times.as_deref_mut() { clock.split(5); }
+                 crate::texevents::not_shown(handle);
+             } else if for_draw {
++                if let Some(clock) = times.as_deref_mut() { clock.split(6); }
+                 // Left for later and stale since: out of the sets and the stride table.
+                 self.note_buffer(index, None);
+             } else {
+@@ -1897,6 +1907,7 @@ impl HostHeap {
+             // have run before a list that reads this slot: the slot keeps
+             // showing the same texture at its old levels until it has
+             // (`crate::texevents::hold`; made then by the drain).
++            if let Some(clock) = times.as_deref_mut() { clock.split(7); }
+             let event = crate::texevents::takes(&view);
+             let mut making = None;
+             // (What the registry had for the record when that was decided:
+@@ -1931,7 +1942,9 @@ impl HostHeap {
+                     crate::texevents::not_shown(handle);
+                 }
+             }
++            if let Some(clock) = times.as_deref_mut() { clock.split(8); }
+             self.note_buffer(index, Some(&view));
++            if let Some(clock) = times.as_deref_mut() { clock.split(9); }
+             // A view of a texture object that has no host copy yet waits
+             // for it, as buffer views wait for a draw: the slot is made
+             // when the texture gets its copy (`super::make_waiting`), or
+@@ -1992,6 +2005,7 @@ impl HostHeap {
+                 n::path(if for_draw { n::PATH_DRAW } else { n::PATH_WRITTEN });
+             }
+             // With the bytes a raw buffer view begins early by.
++            if let Some(clock) = times.as_deref_mut() { clock.split(10); }
+             let kept = if later {
+                 None
+             } else if let Some(title) = super::structure_address(&view) {
+@@ -2026,7 +2040,7 @@ impl HostHeap {
+             } else {
+                 let start = times.as_ref().map(|_| std::time::Instant::now());
+                 let answer = make_timed(&view, self.cpu(index), times.as_deref_mut());
+-                if let (Some(clock), Some(start)) = (times, start) {
++                if let (Some(clock), Some(start)) = (times.as_deref_mut(), start) {
+                     let kind = match &view {
+                         View::Constant(..) => 10,
+                         View::Shader(..) => 11,
+@@ -2040,6 +2054,7 @@ impl HostHeap {
+                 }
+                 answer
+             };
++            if let Some(clock) = times.as_deref_mut() { clock.split(11); }
+             let mut skip_keep_none = false;
+             let mut stand_in: Option<&'static ID3D12Resource> = None;
+             if kept.is_none() && !self.sampler {
+@@ -2080,6 +2095,7 @@ impl HostHeap {
+                 let pinned = kept.as_ref().is_some_and(Option::is_some);
+                 k.store(if pinned { null_kind_for(&view) } else { NULL_KIND_OTHER }, std::sync::atomic::Ordering::Relaxed);
+             }
++            if let Some(clock) = times { clock.split(12); }
+             if !skip_keep_none {
+                 match (kept.flatten(), stand_in) {
+                     (Some(resource), _) => self.keep(index, Some(resource)),
+@@ -2423,6 +2439,11 @@ pub(crate) fn buffer_copy_watched(
+ /// creation are nested in mirror. The watched-copy lookup follows mirror.
+ #[derive(Default)]
+ pub(crate) struct PassTimes {
++    // Only the longest contiguous section per pass survives. No allocation,
++    // output or thread-cycle syscall while holding a slot stripe.
++    slot: u32,
++    stage: Option<(u32, std::time::Instant)>,
++    slowest: (u64, u32, u32),
+     resolution: crate::shadow::LookupTimes,
+     ns: [u64; 16],
+     peaks: [u64; 16],
+@@ -2437,6 +2458,16 @@ impl PassTimes {
+             .then(Self::default)
+     }
+ 
++    fn split(&mut self, next: u32) {
++        let now = std::time::Instant::now();
++        if let Some((kind, start)) = self.stage.replace((next, now)) {
++            let ns = now.duration_since(start).as_nanos() as u64;
++            if ns > self.slowest.0 {
++                self.slowest = (ns, kind, self.slot);
++            }
++        }
++    }
++
+     fn add(&mut self, kind: usize, start: std::time::Instant) {
+         let ns = start.elapsed().as_nanos() as u64;
+         self.ns[kind] += ns;
+@@ -2445,6 +2476,14 @@ impl PassTimes {
+     }
+ 
+     pub(crate) fn report(&self, path: &str, ticket: u64, held_us: u64, post_us: u64) {
++        let (ns, section, slot) = self.slowest;
++        if ns >= 1_000_000 {
++            if crate::handoff::recording("mirrorpeak") {
++                crate::handoff::mark("mirrorpeak", ticket, (u64::from(section) << 32) | u64::from(slot), ns);
++            }
++            tracing::info!(target: "larp_gpu::host::meter", frame = crate::frame::current(), path, ticket,
++                slot, section, ns, "descriptor mirror peak");
++        }
+         if crate::handoff::recording("resolve") {
+             for (i, ns) in self.ns.iter().take(10).enumerate() {
+                 if *ns > 0 { crate::handoff::mark("resolve", ticket, i as u64, *ns); }
+diff --git a/crates/larp-gpu/src/handoff.rs b/crates/larp-gpu/src/handoff.rs
+index 2e64cf3..d891e03 100644
+--- a/crates/larp-gpu/src/handoff.rs
++++ b/crates/larp-gpu/src/handoff.rs
+@@ -80,7 +80,7 @@ fn selected(kind: &str, bits: usize) -> bool {
+         "bind" => return bits & ((1 << 5) | (1 << 12) | (1 << 14)) != 0,
+         "bindpeak" => return bits & (1 << 14) != 0,
+         "mip" | "ready" | "retire" | "pressure" => 6,
+-        "pick" | "resolve" | "heap" | "publish" => 7,
++        "pick" | "resolve" | "mirrorpeak" | "heap" | "publish" => 7,
+         "pso" | "blob" | "compile" => 8,
+         "request" | "read" | "unpack" | "storage" | "landing" => 9,
+         "host" | "dxgi" | "reflex" | "call" | "cap" => 10,

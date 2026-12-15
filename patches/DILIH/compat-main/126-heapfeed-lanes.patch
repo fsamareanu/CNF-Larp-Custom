@@ -1,0 +1,698 @@
+diff --git a/crates/larp-gpu/src/heapfeed.rs b/crates/larp-gpu/src/heapfeed.rs
+index 750a17e832b674097c2723a66b35c88eb521a015..486ec5d219b8dfac25f430247755bd32022fcfb5 100644
+--- a/crates/larp-gpu/src/heapfeed.rs
++++ b/crates/larp-gpu/src/heapfeed.rs
+@@ -59,6 +59,7 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+ #[cfg(feature = "diagnostics")]
+ mod air;
+ pub(crate) mod direct;
++mod lanes;
+ 
+ use crate::host::{CopyClass, CopyRef};
+ use crate::shadow::Shadow;
+@@ -207,6 +208,7 @@ pub(crate) fn test_upload(buffer: ID3D12Resource, len: u64) -> Queued {
+ }
+ 
+ /// The card buffer and what it is of.
++#[derive(Clone)]
+ struct Heap {
+     /// Title memory `[start, end)`: the heap's title buffer.
+     start: usize,
+@@ -521,24 +523,28 @@ struct Feed {
+     follow: Follow,
+ }
+ 
+-static FEED: Mutex<Feed> = Mutex::new(Feed {
+-    heap: None,
+-    queued: Vec::new(),
+-    pending_small: Vec::new(),
+-    pending_min_at: u64::MAX,
+-    pending_max_end: 0,
+-    coalesced_blocks: Vec::new(),
+-    scratch: Vec::new(),
+-    block_buf: Vec::new(),
+-    staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
+-    cards_own: Vec::new(),
+-    #[cfg(feature = "diagnostics")]
+-    regions: Vec::new(),
+-    #[cfg(feature = "diagnostics")]
+-    model: None,
+-    #[cfg(feature = "diagnostics")]
+-    follow: Follow::new(),
+-});
++static FEED: Mutex<Feed> = Mutex::new(empty_feed());
++
++const fn empty_feed() -> Feed {
++    Feed {
++        heap: None,
++        queued: Vec::new(),
++        pending_small: Vec::new(),
++        pending_min_at: u64::MAX,
++        pending_max_end: 0,
++        coalesced_blocks: Vec::new(),
++        scratch: Vec::new(),
++        block_buf: Vec::new(),
++        staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
++        cards_own: Vec::new(),
++        #[cfg(feature = "diagnostics")]
++        regions: Vec::new(),
++        #[cfg(feature = "diagnostics")]
++        model: None,
++        #[cfg(feature = "diagnostics")]
++        follow: Follow::new(),
++    }
++}
+ 
+ /// The transient pool's title range `[from, to)` ([`transient_pool`]).
+ static TRANSIENT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+@@ -563,6 +569,7 @@ fn feed() -> std::sync::MutexGuard<'static, Feed> {
+ }
+ 
+ pub(crate) fn trim_uploads(finished: u64, now: u64) {
++    lanes::trim_uploads(finished, now);
+     let released = match FEED.try_lock() {
+         Ok(mut feed) => feed.staging.trim(finished, now),
+         Err(_) => return,
+@@ -926,11 +933,14 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
+         if check_on() {
+             feed.model = Some(vec![0; end - start]);
+         }
++        // Hold every lane from the first snapshot through publication of RANGE.
++        let mut lanes = lanes::hold_all();
+         if let Err(want) = feed.queue(start, start, end, &mut made) {
+             #[cfg(feature = "diagnostics")]
+             {
+                 feed.model = None;
+             }
++            drop(lanes);
+             drop(feed);
+             drop(made.take());
+             match want.make() {
+@@ -951,14 +961,18 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
+                  each list's submission over the ranges its binds read"
+             );
+         }
+-        if shadow.fed_mapping().is_some() {
++        if lanes.is_empty() && shadow.fed_mapping().is_some() {
+             direct::start(end - start);
+         }
+         feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
++        for lane in &mut lanes {
++            lane.heap = feed.heap.clone();
++        }
+         // (Before the range: a caller that finds the range finds the copy.)
+         let _ = FED.set(shadow.clone());
+         RANGE[0].store(start as u64, Ordering::Release);
+         RANGE[1].store(end as u64, Ordering::Release);
++        drop(lanes);
+         drop(feed);
+         drop(made);
+         tracing::info!(
+@@ -1130,7 +1144,8 @@ pub fn written(address: usize, len: usize, event: Event) {
+     }
+     let end = address.saturating_add(len);
+     // Outside the heap, once its range is known: no lock.
+-    let (start, stop) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
++    let stop = RANGE[1].load(Ordering::Acquire) as usize;
++    let start = RANGE[0].load(Ordering::Acquire) as usize;
+     if stop != 0 && (address >= stop || end <= start) {
+         return;
+     }
+@@ -1138,6 +1153,9 @@ pub fn written(address: usize, len: usize, event: Event) {
+     if stop != 0 {
+         air::announced(stop - start, address.max(start) - start, end.min(stop) - start);
+     }
++    if lanes::count_in_use() > 1 {
++        return lanes::written(address, end, len, event);
++    }
+     // Where the bytes not yet queued begin, and upload memory made for the
+     // range there.
+     let mut at = address;
+@@ -1244,7 +1262,13 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
+             _ => joined.push((a, b)),
+         }
+     }
+-    feed().cards_own = joined;
++    // The fill, changes to GPU-owned ranges and drains take locks in the same order.
++    let mut feed = feed();
++    let mut lanes = lanes::hold_all();
++    for lane in &mut lanes {
++        lane.cards_own.clone_from(&joined);
++    }
++    feed.cards_own = joined;
+ }
+ 
+ /// The heap's named parts are now `named` (the title's frame heaps' buffers
+@@ -2286,6 +2310,9 @@ fn take_queued_pieces<T>(
+ /// Drains `pending_small` into `queued` (allocating upload memory unlocked if
+ /// needed) and returns `(queued, card_buffer)` for submission `number`.
+ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
++    if lanes::count_in_use() > 1 {
++        return lanes::drain(number);
++    }
+     let mut made: Option<Made> = None;
+     let (mut guard, held) = loop {
+         let mut guard = feed();
+diff --git a/crates/larp-gpu/src/heapfeed/direct.rs b/crates/larp-gpu/src/heapfeed/direct.rs
+index b0089cff1e77f97bfb598e296122464b6a6036d2..3d9ca705ac6eb03603c3bd3c49d28546ab8e9085 100644
+--- a/crates/larp-gpu/src/heapfeed/direct.rs
++++ b/crates/larp-gpu/src/heapfeed/direct.rs
+@@ -75,7 +75,12 @@ pub(crate) fn wanted() -> bool {
+     static ON: OnceLock<bool> = OnceLock::new();
+     *ON.get_or_init(|| {
+         const NAME: &str = "LARP_HEAP_DIRECT";
+-        larp_core::switch::value_on_by_default(NAME, std::env::var_os(NAME).as_deref())
++        let wanted = larp_core::switch::value_on_by_default(NAME, std::env::var_os(NAME).as_deref());
++        if wanted && super::lanes::count_in_use() > 1 {
++            tracing::warn!("LARP_HEAP_DIRECT: not used with LARP_HEAPFEED_SHARDS; the heap is fed through the copy queue");
++            return false;
++        }
++        wanted
+     })
+ }
+ 
+diff --git a/crates/larp-gpu/src/heapfeed/lanes.rs b/crates/larp-gpu/src/heapfeed/lanes.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..cef76b4c5e8fabd85eccb373715d3b294d2e4732
+--- /dev/null
++++ b/crates/larp-gpu/src/heapfeed/lanes.rs
+@@ -0,0 +1,519 @@
++//! `LARP_HEAPFEED_SHARDS=<n>` (2 to [`MOST`]; 0, 1 or unset: the feed's one
++//! lock, as before): announcements queue their copies under one of `n`
++//! locks, the lane of each [`SPAN`]-byte stripe of the heap's title range
++//! (stripe number modulo `n`), so title threads that announce different
++//! parts of the heap no longer wait for each other.
++//!
++//! What the one lock kept is kept per byte: a stripe always goes to the same
++//! lane, and a lane takes a range's bytes and queues its copy in one section
++//! of its lock, so the copies of any one byte are queued in the order their
++//! bytes were taken. Copies in different lanes go to different bytes of the
++//! card buffer, so their order against each other does not matter, with one
++//! exception: the first fill covers the whole heap. It is queued on the
++//! feed's own list with the feed's lock and every lane's held, and a send
++//! takes the feed's list first and the lanes after it, all under the feed's
++//! lock ([`drain`]): a lane's copy is never sent ahead of the fill.
++//!
++//! An announcement is dropped before the heap is made, as with the one lock:
++//! one that finds the heap's range not yet set waits for a fill in progress
++//! (which holds every lane) and looks again.
++//!
++//! Not with the heap check (`LARP_HEAP_CHECK=1`, diagnostics builds): its
++//! model is the feed's, so the one lock is used.
++
++use std::sync::atomic::Ordering;
++use std::sync::{Mutex, MutexGuard, OnceLock};
++
++use super::{DROPPED, Event, Feed, HELD_US, QUEUED, QUEUED_BYTES, Queued, RANGE, REFUSED, count, outside};
++use crate::staging::{Made, Want};
++use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
++
++/// Bytes of a stripe: the heap's title range is cut into stripes of this
++/// size from address 0, and each goes to one lane.
++pub(super) const SPAN: usize = super::direct::SPAN;
++
++/// The most lanes.
++pub(super) const MOST: usize = 16;
++
++/// The lanes in use: 1 for the feed's one lock.
++pub(super) fn count_in_use() -> usize {
++    static N: OnceLock<usize> = OnceLock::new();
++    *N.get_or_init(|| {
++        let asked = std::env::var("LARP_HEAPFEED_SHARDS").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0);
++        #[cfg(feature = "diagnostics")]
++        if asked > 1 && super::check_on() {
++            tracing::info!("LARP_HEAPFEED_SHARDS={asked}: not with LARP_HEAP_CHECK=1, the feed keeps its one lock");
++            return 1;
++        }
++        let n = asked.clamp(1, MOST);
++        if n > 1 {
++            tracing::info!("the fed graphics heap: announcements under {n} locks by {} KiB stripe (LARP_HEAPFEED_SHARDS)", SPAN >> 10);
++        }
++        n
++    })
++}
++
++/// `[from, to)` cut at stripe boundaries: each piece with its lane of `n`.
++pub(super) fn stripes(from: usize, to: usize, n: usize) -> impl Iterator<Item = (usize, usize, usize)> {
++    let mut at = from;
++    std::iter::from_fn(move || {
++        if at >= to {
++            return None;
++        }
++        let stripe = at / SPAN;
++        let end = to.min((stripe + 1).saturating_mul(SPAN));
++        let piece = (stripe % n, at, end);
++        at = end;
++        Some(piece)
++    })
++}
++
++/// Where a lane's copies go: bytes `[from, to)` of title memory taken and
++/// their copy queued (`start`: the heap's start), with upload memory made
++/// for an earlier `Err` taken first.
++pub(super) trait Store {
++    type Made;
++    type Want;
++    fn cards_own(&self) -> &[(usize, usize)];
++    fn put(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Self::Made>) -> Result<(), Self::Want>;
++}
++
++/// What an announcement through the lanes queued and passed over.
++#[derive(Default, Debug, PartialEq, Eq)]
++pub(super) struct Tally {
++    pub(super) copies: u64,
++    pub(super) bytes: u64,
++    /// Bytes in the card's own ranges.
++    pub(super) refused: u64,
++    pub(super) held_us: u64,
++}
++
++pub(super) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
++    m.lock().unwrap_or_else(|e| e.into_inner())
++}
++
++/// Bytes `[from, to)` of the heap `[start, ..)` (cut to it by the caller)
++/// through `lanes`, as the one lock's announcement does each range: the
++/// card's own ranges left out under the lane's lock, each piece taken and
++/// queued in that section; where a piece needs upload memory, the lock is
++/// let go while `make` makes it, and the stripe goes on from that piece.
++/// False if `make` made none (what was queued stays queued).
++pub(super) fn announce<S: Store>(
++    lanes: &[Mutex<S>],
++    start: usize,
++    from: usize,
++    to: usize,
++    make: impl Fn(S::Want) -> Option<S::Made>,
++    tally: &mut Tally,
++) -> bool {
++    let mut made: Option<S::Made> = None;
++    for (lane, mut a, b) in stripes(from, to, lanes.len()) {
++        loop {
++            let mut guard = lock(&lanes[lane]);
++            let held = std::time::Instant::now();
++            let store = &mut *guard;
++            let mut wanted = None;
++            let mut kept = 0;
++            for (x, y) in outside(a, b, store.cards_own()) {
++                match store.put(start, x, y, &mut made) {
++                    Ok(()) => {
++                        kept += y - x;
++                        tally.copies += 1;
++                        tally.bytes += (y - x) as u64;
++                    }
++                    Err(want) => {
++                        wanted = Some((want, x));
++                        break;
++                    }
++                }
++            }
++            let passed = wanted.as_ref().map_or(b, |w| w.1) - a;
++            tally.refused += (passed - kept) as u64;
++            drop(guard);
++            tally.held_us += held.elapsed().as_micros() as u64;
++            // Made for a piece that came out otherwise: dropped unlocked.
++            drop(made.take());
++            let Some((want, x)) = wanted else { break };
++            match make(want) {
++                Some(m) => made = Some(m),
++                None => return false,
++            }
++            a = x;
++        }
++    }
++    true
++}
++
++// Every lane uses the same small-write snapshots, cap, retry logic and
++// staging accounting as the one-lock path. Two different stripes in a
++// lane are separated by at least SPAN bytes, wider than any bridged gap.
++const _: () = assert!(super::COALESCE_GAP < SPAN as u64);
++
++impl Store for Feed {
++    type Made = Made;
++    type Want = Want;
++
++    fn cards_own(&self) -> &[(usize, usize)] {
++        &self.cards_own
++    }
++
++    fn put(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
++        self.queue(start, from, to, made)
++    }
++}
++
++static LANES: [Mutex<Feed>; MOST] = [const { Mutex::new(super::empty_feed()) }; MOST];
++
++fn lanes() -> &'static [Mutex<Feed>] {
++    let n = count_in_use();
++    &LANES[..if n > 1 { n } else { 0 }]
++}
++
++/// [`super::written`] with more than one lane: `[address, end)` of `len`
++/// bytes, already found to touch the heap if its range is known.
++pub(super) fn written(address: usize, end: usize, len: usize, event: Event) {
++    let lanes = lanes();
++    let range = || {
++        // The fill publishes the end last. Acquire it before reading the base.
++        let stop = RANGE[1].load(Ordering::Acquire) as usize;
++        (RANGE[0].load(Ordering::Acquire) as usize, stop)
++    };
++    let mut heap = range();
++    if heap.1 == 0 {
++        // A fill holds every lane while it sets the range: after it, or
++        // before it and dropped (the fill carries the bytes).
++        let _behind = lock(&lanes[0]);
++        heap = range();
++        if heap.1 == 0 {
++            count(DROPPED, 1);
++            count(DROPPED + 1, len as u64);
++            return;
++        }
++    }
++    let (start, stop) = heap;
++    let (from, to) = (address.max(start), end.min(stop));
++    if from >= to {
++        return;
++    }
++    let mut tally = Tally::default();
++    if !announce(lanes, start, from, to, Want::make, &mut tally) {
++        super::no_upload_memory();
++    }
++    count(2 * event as usize, tally.copies);
++    count(2 * event as usize + 1, tally.bytes);
++    if tally.refused > 0 {
++        count(REFUSED, 1);
++        count(REFUSED + 1, tally.refused);
++    }
++    count(HELD_US, tally.held_us);
++    super::try_early(QUEUED_BYTES.load(Ordering::Relaxed), crate::host::heap_early);
++}
++
++/// Call with the feed lock held. Acquisition order is always feed, then
++/// lanes in ascending order. An announcement holds only its own lane.
++pub(super) fn hold_all() -> Vec<MutexGuard<'static, Feed>> {
++    lanes().iter().map(lock).collect()
++}
++
++pub(super) fn trim_uploads(finished: u64, now: u64) {
++    for lane in lanes() {
++        let released = match lane.try_lock() {
++            Ok(mut lane) => lane.staging.trim(finished, now),
++            Err(_) => continue,
++        };
++        drop(released);
++    }
++}
++
++/// The first fill is queue zero. Take a single cut over it and the lanes,
++/// including the queued flag, byte estimate and per-arena waiting counts.
++/// Upload allocations and releases happen outside all locks.
++pub(super) fn drain(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
++    let mut group = Vec::with_capacity(1 + lanes().len());
++    let mut made: Option<Made> = None;
++    let mut failed = false;
++    loop {
++        group.push(super::feed());
++        group.extend(lanes().iter().map(lock));
++        let held = std::time::Instant::now();
++        if !failed && let Err(want) = group.iter_mut().try_for_each(|lane| lane.flush_pending(&mut made)) {
++            group.clear();
++            count(HELD_US, held.elapsed().as_micros() as u64);
++            drop(made.take());
++            made = want.make();
++            if made.is_none() {
++                super::no_upload_memory();
++                failed = true;
++            }
++            continue;
++        }
++        let mut pending = false;
++        for guard in &mut group {
++            if !guard.pending_small.is_empty() {
++                let Feed { pending_small, scratch, .. } = &mut **guard;
++                super::compact_pending_writes(pending_small, scratch);
++                pending = true;
++            }
++        }
++        // Even a tiny heap's first fill may still be a pending snapshot.
++        // Never put a later lane copy ahead of it after allocation failure.
++        if !group[0].pending_small.is_empty() {
++            QUEUED.store(true, Ordering::Release);
++            return None;
++        }
++        QUEUED_BYTES.store(0, Ordering::Relaxed);
++        QUEUED.store(pending, Ordering::Release);
++        let mut queued = Vec::new();
++        for guard in &mut group {
++            let Feed { queued: theirs, staging, .. } = &mut **guard;
++            super::take_queued_pieces(theirs, |q| (q.arena, q.pieces), |arena| staging.taken(arena, number));
++            queued.append(theirs);
++        }
++        let out = if queued.is_empty() {
++            None
++        } else {
++            let heap = group[0].heap.as_ref().expect("the first fill published its heap");
++            #[cfg(feature = "diagnostics")]
++            super::air::sent(heap.end - heap.start, &queued, number);
++            Some((queued, heap.shadow.buffer.clone()))
++        };
++        group.clear();
++        count(HELD_US, held.elapsed().as_micros() as u64);
++        return out;
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::sync::atomic::AtomicU8;
++    use std::sync::{Arc, Barrier};
++
++    #[test]
++    #[ignore = "isolated D3D12 process, LARP_HEAPFEED_SHARDS=2, heap check off"]
++    fn first_fill_precedes_small_writes_on_both_sides_of_a_stripe() {
++        use crate::heapfeed;
++        assert!(count_in_use() > 1);
++        let bytes = vec![0x53; 3 * SPAN].leak();
++        let start = bytes.as_ptr() as usize;
++        let edge = (start + SPAN).next_multiple_of(SPAN);
++        heapfeed::hooked();
++        let shadow = crate::shadow::Shadow::test_fed(bytes);
++        assert!(shadow.fed_mapping().is_none());
++        assert!(heapfeed::fill(&shadow));
++        heapfeed::cards_own(&[(edge - 1, edge + 1)]);
++        heapfeed::written(edge - 32, 64, Event::WriteBack);
++        let (copies, _) = heapfeed::take_for_send(crate::host::finished()).unwrap();
++        assert_eq!((copies[0].at, copies[0].len), (0, 3 * SPAN as u64));
++        let mut rest: Vec<_> = copies[1..].iter().map(|q| (start + q.at as usize, q.len)).collect();
++        rest.sort_unstable();
++        assert_eq!(rest, [(edge - 32, 31), (edge + 1, 31)]);
++        assert!(!heapfeed::queued());
++        assert_eq!(heapfeed::queued_bytes(), 0);
++    }
++
++    struct Rng(u64);
++    impl Rng {
++        fn next(&mut self) -> u64 {
++            self.0 ^= self.0 << 13;
++            self.0 ^= self.0 >> 7;
++            self.0 ^= self.0 << 17;
++            self.0
++        }
++        fn below(&mut self, n: usize) -> usize {
++            (self.next() % n as u64) as usize
++        }
++    }
++
++    /// Title memory of the tests, from address `BASE`.
++    const BASE: usize = 3 * SPAN + 4096;
++    const BYTES: usize = 20 * SPAN;
++
++    /// A lane of the tests: copies of title memory `mem` (from `BASE`), with
++    /// room for `room` pieces before upload memory must be made (four more
++    /// pieces each).
++    struct Mem {
++        mem: Arc<Vec<AtomicU8>>,
++        queued: Vec<(usize, Vec<u8>)>,
++        room: usize,
++        cards_own: Vec<(usize, usize)>,
++    }
++
++    impl Store for Mem {
++        type Made = ();
++        type Want = ();
++        fn cards_own(&self) -> &[(usize, usize)] {
++            &self.cards_own
++        }
++        fn put(&mut self, start: usize, from: usize, to: usize, made: &mut Option<()>) -> Result<(), ()> {
++            if made.take().is_some() {
++                self.room += 4;
++            }
++            if self.room == 0 {
++                return Err(());
++            }
++            self.room -= 1;
++            let bytes = (from..to).map(|a| self.mem[a - BASE].load(Ordering::Relaxed)).collect();
++            self.queued.push((from - start, bytes));
++            Ok(())
++        }
++    }
++
++    fn lanes_of(n: usize, mem: &Arc<Vec<AtomicU8>>, own: &[(usize, usize)]) -> Arc<Vec<Mutex<Mem>>> {
++        Arc::new(
++            (0..n)
++                .map(|_| Mutex::new(Mem { mem: mem.clone(), queued: Vec::new(), room: 2, cards_own: own.to_vec() }))
++                .collect(),
++        )
++    }
++
++    /// A send: under the feed's lock, every lane's copies in lane order, applied to `card`.
++    fn send(feed: &Mutex<()>, lanes: &[Mutex<Mem>], card: &mut [u8]) {
++        let _feed = lock(feed);
++        for lane in lanes {
++            for (at, bytes) in lock(lane).queued.drain(..) {
++                card[at..at + bytes.len()].copy_from_slice(&bytes);
++            }
++        }
++    }
++
++    /// Several threads write overlapping and apart ranges of title memory,
++    /// each followed by its announcement, while a sender sends: the card
++    /// ends as title memory but in the card's own ranges (never copied), for
++    /// one lane (the one lock) and for several.
++    #[test]
++    fn concurrent_announcements_end_as_title_memory() {
++        let own = [(BASE + 5 * SPAN + 100, BASE + 5 * SPAN + 9000), (BASE + 11 * SPAN - 50, BASE + 12 * SPAN + 70)];
++        for n in [1, 2, 3, 4, 7, 16] {
++            let mem: Arc<Vec<AtomicU8>> = Arc::new((0..BYTES).map(|_| AtomicU8::new(0)).collect());
++            let lanes = lanes_of(n, &mem, &own);
++            let feed = Arc::new(Mutex::new(()));
++            let card = Arc::new(Mutex::new(vec![0u8; BYTES]));
++            let threads = 6;
++            let go = Arc::new(Barrier::new(threads + 1));
++            let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
++            let sender = {
++                let (lanes, feed, card, done) = (lanes.clone(), feed.clone(), card.clone(), done.clone());
++                std::thread::spawn(move || {
++                    while !done.load(Ordering::Acquire) {
++                        send(&feed, &lanes, &mut lock(&card));
++                        std::thread::yield_now();
++                    }
++                })
++            };
++            let writers: Vec<_> = (0..threads)
++                .map(|t| {
++                    let (lanes, mem, go) = (lanes.clone(), mem.clone(), go.clone());
++                    std::thread::spawn(move || {
++                        let mut rng = Rng(0x9E37_79B9 ^ ((t as u64 + 1) * 0x1234_5678_9ABC));
++                        go.wait();
++                        for i in 0..150 {
++                            // Hot ranges every thread writes, and ranges of its own.
++                            let (from, len) = if i % 3 == 0 {
++                                (BASE + 4 * SPAN - 300 + rng.below(600), 1 + rng.below(3 * SPAN))
++                            } else {
++                                (BASE + rng.below(BYTES - 1), 1 + rng.below(SPAN / 2))
++                            };
++                            let to = (from + len).min(BASE + BYTES);
++                            let value = (t * 37 + i) as u8 | 1;
++                            for a in from..to {
++                                mem[a - BASE].store(value, Ordering::Relaxed);
++                            }
++                            let mut tally = Tally::default();
++                            assert!(announce(&lanes, BASE, from, to, |()| Some(()), &mut tally));
++                            let refused: usize =
++                                own.iter().map(|&(a, b)| b.min(to).saturating_sub(a.max(from))).sum();
++                            assert_eq!(tally.bytes as usize + tally.refused as usize, to - from);
++                            assert_eq!(tally.refused as usize, refused);
++                        }
++                    })
++                })
++                .collect();
++            go.wait();
++            for w in writers {
++                w.join().unwrap();
++            }
++            done.store(true, Ordering::Release);
++            sender.join().unwrap();
++            let mut card = lock(&card);
++            send(&feed, &lanes, &mut card);
++            for (i, &byte) in card.iter().enumerate() {
++                let a = BASE + i;
++                let in_own = own.iter().any(|&(x, y)| (x..y).contains(&a));
++                let want = if in_own { 0 } else { mem[i].load(Ordering::Relaxed) };
++                assert_eq!(byte, want, "{n} lanes: byte {a:#x}");
++            }
++        }
++    }
++
++    /// A stripe always goes to the same lane, the pieces cover the range in
++    /// order with nothing missed or doubled, and none crosses a stripe.
++    #[test]
++    fn stripes_cover_in_order() {
++        let mut rng = Rng(0xDEAD_BEEF);
++        for _ in 0..5000 {
++            let n = 1 + rng.below(MOST);
++            let from = rng.below(40 * SPAN);
++            let to = from + rng.below(6 * SPAN);
++            let mut at = from;
++            for (lane, a, b) in stripes(from, to, n) {
++                assert_eq!(a, at);
++                assert!(a < b && b <= to);
++                assert_eq!(a / SPAN, (b - 1) / SPAN, "a piece crosses a stripe");
++                assert_eq!(lane, (a / SPAN) % n);
++                at = b;
++            }
++            assert_eq!(at, from.max(to));
++        }
++    }
++
++    /// `outside`: what is left of a range without the skipped ranges is
++    /// sorted, apart, inside the range, and with the skipped bytes makes the
++    /// whole range.
++    #[test]
++    fn outside_leaves_exactly_the_rest() {
++        let mut rng = Rng(0x0BAD_CAFE);
++        for _ in 0..5000 {
++            let mut skip: Vec<(usize, usize)> = (0..rng.below(6))
++                .map(|_| {
++                    let a = rng.below(4000);
++                    (a, a + 1 + rng.below(500))
++                })
++                .collect();
++            skip.sort_unstable();
++            // Joined as `super::cards_own` joins them.
++            let mut joined: Vec<(usize, usize)> = Vec::new();
++            for (a, b) in skip {
++                match joined.last_mut() {
++                    Some(last) if a <= last.1 => last.1 = last.1.max(b),
++                    _ => joined.push((a, b)),
++                }
++            }
++            let from = rng.below(4000);
++            let to = from + rng.below(1500);
++            let rest = outside(from, to, &joined);
++            let mut last = from;
++            for &(a, b) in rest.iter() {
++                assert!(a >= last && a < b && b <= to);
++                last = b;
++            }
++            for x in from..to {
++                let skipped = joined.iter().any(|&(a, b)| (a..b).contains(&x));
++                let kept = rest.iter().any(|&(a, b)| (a..b).contains(&x));
++                assert_ne!(skipped, kept, "byte {x}");
++            }
++        }
++    }
++
++    /// Where upload memory cannot be made, the announcement stops and says
++    /// so; what it queued before stays queued.
++    #[test]
++    fn no_upload_memory_stops() {
++        let mem: Arc<Vec<AtomicU8>> = Arc::new((0..BYTES).map(|_| AtomicU8::new(7)).collect());
++        let lanes = lanes_of(1, &mem, &[]);
++        let mut tally = Tally::default();
++        assert!(!announce(&lanes, BASE, BASE, BASE + 5 * SPAN, |()| None, &mut tally));
++        assert_eq!(tally.copies, 2);
++        assert_eq!(lock(&lanes[0]).queued.len(), 2);
++    }
++}

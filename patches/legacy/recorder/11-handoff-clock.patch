@@ -1,0 +1,125 @@
+diff --git a/crates/larp-gpu/src/framewaits.rs b/crates/larp-gpu/src/framewaits.rs
+index 158abae449c31f6d400862ee00cee61c484b93ac..ca123224d1828cbab0d0ba3df71f5fc9ee6b7608 100644
+--- a/crates/larp-gpu/src/framewaits.rs
++++ b/crates/larp-gpu/src/framewaits.rs
+@@ -119,10 +119,17 @@ thread_local! {
+ /// A call being timed ([`call`]).
+ pub(crate) struct Timed(Option<(Call, Instant)>);
+ 
++// Isolated handoff capture. Keep individual calls distinct: waits on
++// different threads can overlap and must not be summed as frame time.
++pub(crate) fn handoff() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| larp_core::switch::on("LARP_LOG_HANDOFF"))
++}
++
+ /// The title made the call `what` on this thread: timed until what this
+ /// returns is dropped.
+ pub(crate) fn call(what: Call) -> Timed {
+-    if !crate::cardzones::times() || INSIDE.replace(true) {
++    if !(crate::cardzones::times() || handoff()) || INSIDE.replace(true) {
+         return Timed(None);
+     }
+     match what {
+@@ -138,6 +145,14 @@ impl Drop for Timed {
+         let Some((what, since)) = self.0 else { return };
+         INSIDE.set(false);
+         let us = since.elapsed().as_micros() as u64;
++        if handoff() && us >= 4_000 {
++            tracing::info!(target: "larp_gpu::host::meter", frame = crate::frame::current(),
++                thread = ?std::thread::current().id(), kind = NAMES[what as usize], us,
++                "handoff call");
++        }
++        if !crate::cardzones::times() {
++            return;
++        }
+         let sum = &IN[what as usize];
+         sum[0].fetch_add(1, Relaxed);
+         sum[1].fetch_add(us, Relaxed);
+@@ -251,7 +266,7 @@ pub fn title_sleep(at: usize, ms: u32, sleep: impl FnOnce()) {
+     let times = crate::cardzones::times();
+     // `LARP_WAIT_PROFILE`: the loops' exits against the fence's sets (`crate::waitprof`).
+     let profile = crate::waitprof::on();
+-    if !times && !profile {
++    if !times && !profile && !handoff() {
+         return sleep();
+     }
+     let key = at + 1;
+@@ -268,6 +283,11 @@ pub fn title_sleep(at: usize, ms: u32, sleep: impl FnOnce()) {
+     }
+     sleep();
+     let returned = Instant::now();
++    if handoff() && returned.duration_since(began) >= Duration::from_millis(4) {
++        tracing::info!(target: "larp_gpu::host::meter", frame = crate::frame::current(),
++            thread = ?std::thread::current().id(), requested_ms = ms,
++            us = returned.duration_since(began).as_micros() as u64, "handoff sleep");
++    }
+     if let Some(sums) = sums {
+         sums[0].fetch_add(1, Relaxed);
+         sums[1].fetch_add(returned.duration_since(began).as_nanos() as u64, Relaxed);
+diff --git a/crates/larp-gpu/src/host/present.rs b/crates/larp-gpu/src/host/present.rs
+index 2c3d3076fdbdceaa0e79280a7f75f7d1ba8e0ce5..1eaf711c6c6b42547e1be6d9d0e23f7901962254 100644
+--- a/crates/larp-gpu/src/host/present.rs
++++ b/crates/larp-gpu/src/host/present.rs
+@@ -22,6 +22,7 @@ impl Host {
+         frame: u64,
+     ) -> Option<bool> {
+         let _zone = larp_tracy::zone!("present: copy and Present");
++        let handoff = crate::framewaits::handoff().then(std::time::Instant::now);
+         let texture = &shown.texture;
+         // SAFETY: a live resource.
+         let desc = unsafe { texture.GetDesc() };
+@@ -252,7 +253,17 @@ impl Host {
+                 let called = std::time::Instant::now();
+                 // The frame cap and pacing (`crate::framecap`): with Streamline's or Skodar's frame generation one present is all of a frame's pictures.
+                 crate::framecap::pace((crate::streamline::active() || crate::skodar::ready()) && crate::dlssfg::running().is_some(), true);
++                let dxgi = handoff.map(|_| std::time::Instant::now());
+                 presented(p.swap_chain.Present(0, present_flags()));
++                if let (Some(start), Some(dxgi)) = (handoff, dxgi) {
++                    let returned = std::time::Instant::now();
++                    tracing::info!(target: "larp_gpu::host::meter", frame = crate::frame::current(),
++                        thread = ?std::thread::current().id(),
++                        setup_us = called.duration_since(start).as_micros() as u64,
++                        pace_us = dxgi.duration_since(called).as_micros() as u64,
++                        dxgi_us = returned.duration_since(dxgi).as_micros() as u64,
++                        "handoff host present");
++                }
+                 crate::mousetrace::present();
+                 if flown != 0 {
+                     present_ahead(flown, air, called.elapsed());
+diff --git a/crates/larp-gpu/src/queue.rs b/crates/larp-gpu/src/queue.rs
+index b6c49b53ebdb3663ee5b3632b075e94572507f95..3a1eff3bce95d572cb172857fbb966c8b7aaeb34 100644
+--- a/crates/larp-gpu/src/queue.rs
++++ b/crates/larp-gpu/src/queue.rs
+@@ -1015,6 +1015,20 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
+         return;
+     }
+     let _timed = crate::framewaits::call(crate::framewaits::Call::Execute);
++    if crate::framewaits::handoff() {
++        // A gap between calls on this thread says nothing about other queues.
++        thread_local! {
++            static PREVIOUS: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
++        }
++        let now = std::time::Instant::now();
++        if let Some(before) = PREVIOUS.replace(Some(now)) {
++            let us = now.duration_since(before).as_micros() as u64;
++            if us >= 8_000 {
++                tracing::info!(target: "larp_gpu::host::meter", frame = crate::frame::current(),
++                    thread = ?std::thread::current().id(), count, us, "handoff execute interval");
++            }
++        }
++    }
+     crate::cardzones::title_called();
+     if let Some(host) = crate::host::host() {
+         // SAFETY: the title passes `count` lists.
+@@ -1367,6 +1381,10 @@ extern "system" fn present(
+     larp_tracy::title_thread_name("title: presents");
+     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
+     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
++    if crate::framewaits::handoff() {
++        tracing::info!(target: "larp_gpu::host::meter", frame = crate::frame::current(),
++            thread = ?std::thread::current().id(), "handoff title present");
++    }
+     // `LARP_SUBMIT_AHEAD`: the frame's calls have run before it is shown.
+     crate::submitahead::drain(crate::submitahead::Drain::Present);
+     crate::cardzones::title_called();

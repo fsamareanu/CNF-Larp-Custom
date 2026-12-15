@@ -1,0 +1,203 @@
+diff --git a/crates/larp-gpu/src/descriptor.rs b/crates/larp-gpu/src/descriptor.rs
+index 4f4cdfe9ab268e76b79343628e47d9b096f83c23..c1f8a9b8171f77987a7483c9c00276e577b6bb59 100644
+--- a/crates/larp-gpu/src/descriptor.rs
++++ b/crates/larp-gpu/src/descriptor.rs
+@@ -636,6 +636,10 @@ const CONSTANT_ADDRESS_BITS: u32 = 47;
+ const PLACED_ADDRESS_BITS: u32 = 40;
+ const SHAPES: usize = 1 << (62 - PLACED_ADDRESS_BITS);
+ 
++/// Views of placed memory that are table entries all the same, since the
++/// start: their address at or above 1 TiB, their shape with no number.
++static PLACED_IN_TABLE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
++
+ /// A view of placed memory without its address: whether it is unordered
+ /// access, the resource description, and the view's words but the two that
+ /// hold the address (10 and 11).
+@@ -1018,6 +1022,7 @@ impl Views {
+             let current = self.list.get(i).is_some_and(|(_, g)| g == generation);
+             if current && self.asked_again.get(word).is_some_and(|bits| bits & bit != 0) {
+                 self.asked_again[word] &= !bit;
++                entries::count(entries::KEPT_AS_USED);
+                 self.ownerless.push_back((i, generation));
+             } else {
+                 self.free_ownerless(i, generation);
+@@ -1045,6 +1050,7 @@ impl Views {
+         let view = view.clone();
+         self.index.remove(&view);
+         self.list.remove(i);
++        entries::count(entries::AGED_OUT);
+     }
+ 
+     /// Return the record and whether it was newly inserted in one index walk.
+@@ -1093,12 +1099,71 @@ fn words_for(view: View) -> [u32; 2] {
+                 NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                 return placed_words(shape, address);
+             }
++            let no_shape = address >> PLACED_ADDRESS_BITS == 0;
++            PLACED_IN_TABLE[usize::from(no_shape)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+         }
+         _ => {}
+     }
+     VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry(view)
+ }
+ 
++/// For the minute line (`crate::memline`), every build.
++pub(crate) struct TableFigures {
++    /// Entries ever made (the most alive at once), those free for reuse,
++    /// the pages of entries held.
++    pub(crate) entries: u64,
++    pub(crate) free: u64,
++    pub(crate) pages: u64,
++    /// Bytes held for the table: its pages and its index (an estimate).
++    pub(crate) bytes: u64,
++    /// Views of placed memory that became entries all the same since the
++    /// start: address at or above 1 TiB, shape none.
++    pub(crate) placed_high: u64,
++    pub(crate) placed_shape_none: u64,
++    /// Entries of views without a resource kept under [`ownerless_cap`]
++    /// (0 while it is off).
++    pub(crate) ownerless: u64,
++    /// Bytes of the shapes of placed views ([`SHAPE_PAGES`]).
++    pub(crate) shape_bytes: u64,
++}
++
++/// Since the start (`LARP_VIEWS_TABLE_TRIM`): entries freed as their
++/// resource was released, views without a resource aged out, of those kept
++/// a round more as in use, pages of free entries given back, made again.
++pub(crate) fn table_counts() -> [u64; 5] {
++    entries::counts()
++}
++
++/// The bytes of a page of the views' table's entries.
++pub(crate) fn table_page_bytes() -> u64 {
++    entries::page_bytes()
++}
++
++/// Whether `LARP_VIEWS_TABLE_TRIM` is on.
++pub(crate) fn table_trim() -> bool {
++    entries::trim()
++}
++
++/// Skip a busy table instead of queuing behind descriptor updates.
++pub(crate) fn table_figures() -> Option<TableFigures> {
++    use std::sync::atomic::Ordering::Relaxed;
++    let views = VIEWS.try_lock().ok()?;
++    // An index entry: its view and number, with its share of a tree node.
++    let indexed = (size_of::<View>() + size_of::<u32>()) as u64 * 3 / 2;
++    let by_resource: u64 = views.by_resource.values().map(|v| 32 + v.capacity() as u64 * 4).sum();
++    Some(TableFigures {
++        entries: u64::from(views.list.len()),
++        free: views.list.free_len() as u64,
++        pages: views.list.pages_held() as u64,
++        bytes: views.list.bytes() + views.index.len() as u64 * indexed + by_resource
++            + views.ownerless.capacity() as u64 * 8 + views.asked_again.capacity() as u64 * 8,
++        placed_high: PLACED_IN_TABLE[0].load(Relaxed),
++        placed_shape_none: PLACED_IN_TABLE[1].load(Relaxed),
++        ownerless: views.ownerless.len() as u64,
++        shape_bytes: (views.shapes.next_multiple_of(SHAPE_PAGE) * size_of::<std::sync::OnceLock<Shape>>()) as u64,
++    })
++}
++
+ /// Release only empty descriptor pages during a memory watch trim.
+ pub(crate) fn give_back_table_spares() -> usize {
+     VIEWS.lock().unwrap_or_else(|e| e.into_inner()).list.give_back_spares()
+@@ -1585,6 +1650,7 @@ pub(crate) fn forget(resource: usize) {
+         views.index.remove(&view);
+         // The other resource may still name this slot after the page is released.
+         views.list.remove(i);
++        entries::count(entries::FREED_WITH_RESOURCE);
+         if ended.len() == ENDED_LOG {
+             ended.pop_front();
+         }
+diff --git a/crates/larp-gpu/src/descriptor/entries.rs b/crates/larp-gpu/src/descriptor/entries.rs
+index d3eebdd8c527e3fa0ad1fbdf0421e2e755be2660..f750caeee08a2ce4dad60f25c123e822d8e8170d 100644
+--- a/crates/larp-gpu/src/descriptor/entries.rs
++++ b/crates/larp-gpu/src/descriptor/entries.rs
+@@ -36,6 +36,7 @@
+ 
+ use std::collections::VecDeque;
+ use std::sync::OnceLock;
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+ 
+ use super::{GENERATIONS, View};
+ 
+@@ -157,7 +158,25 @@ enum Page {
+     Given(u32),
+ }
+ 
+-#[cfg(any(test, feature = "diagnostics"))]
++/// Since the start: entries freed as the resource their view named was
++/// released, views without a resource aged out, of those looked at a second
++/// time because they had been used, pages given back, pages made again.
++static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
++pub(super) const FREED_WITH_RESOURCE: usize = 0;
++pub(super) const AGED_OUT: usize = 1;
++pub(super) const KEPT_AS_USED: usize = 2;
++const PAGES_GIVEN: usize = 3;
++const PAGES_REMADE: usize = 4;
++
++pub(super) fn count(what: usize) {
++    COUNTS[what].fetch_add(1, Relaxed);
++}
++
++/// [`COUNTS`], in their order.
++pub(crate) fn counts() -> [u64; 5] {
++    std::array::from_fn(|i| COUNTS[i].load(Relaxed))
++}
++
+ /// The bytes of a page's entries.
+ pub(crate) fn page_bytes() -> u64 {
+     (PAGE * size_of::<Slot>() + size_of::<Free>()) as u64
+@@ -215,13 +234,11 @@ impl Entries {
+         self.give_back.unwrap_or_else(trim)
+     }
+ 
+-    #[cfg(any(test, feature = "diagnostics"))]
+     /// Entries ever made.
+     pub(super) fn len(&self) -> u32 {
+         self.len
+     }
+ 
+-    #[cfg(any(test, feature = "diagnostics"))]
+     /// Entries free for reuse.
+     pub(super) fn free_len(&self) -> usize {
+         self.free_len
+@@ -289,6 +306,7 @@ impl Entries {
+             }
+             let p = self.low * 64 + bits.trailing_zeros() as usize;
+             if let Page::Given(start) = self.pages[p] {
++                count(PAGES_REMADE);
+                 // Every entry of it made so far is free.
+                 self.pages[p] = Self::made(start, Free::first((self.len as usize - p * PAGE).min(PAGE)));
+             }
+@@ -378,6 +396,7 @@ impl Entries {
+             if *live == 0 {
+                 // Every generation has moved past the records made of it.
+                 self.pages[p] = Page::Given(*top);
++                count(PAGES_GIVEN);
+             }
+         }
+     }
+@@ -391,7 +410,6 @@ impl Entries {
+         before - self.pages_held()
+     }
+ 
+-    #[cfg(any(test, feature = "diagnostics"))]
+     /// The bytes held for the entries (pages, the list of pages, the bits
+     /// of free entries, an estimate).
+     pub(super) fn bytes(&self) -> u64 {
+@@ -487,12 +505,14 @@ mod tests {
+         let pages = 5;
+         let made: Vec<(u32, u32)> = (0..(PAGE * pages) as u64).map(|n| e.add(view(n))).collect();
+         assert_eq!(e.pages_held(), pages);
++        let gives = counts()[PAGES_GIVEN];
+         // Empty the last three pages, the highest first.
+         for &(i, _) in made[PAGE * 2..].iter().rev() {
+             e.remove(i);
+         }
+         // The first two emptied (pages 4 and 3) are held; page 2 pushed out page 4.
+         assert_eq!(e.pages_held(), 4);
++        assert!(counts()[PAGES_GIVEN] > gives);
+         assert!(matches!(e.pages[4], Page::Given(_)));
+         assert!(matches!(e.pages[3], Page::Made { .. }) && matches!(e.pages[2], Page::Made { .. }));
+         // No entry of them names its old view.

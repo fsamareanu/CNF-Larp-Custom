@@ -1,0 +1,53 @@
+diff --git a/crates/larp-gpu/src/mips.rs b/crates/larp-gpu/src/mips.rs
+index f2ad2d67909bcd898d45ed9a33a2360ca2ffcd70..b90c38dcd815f856e7c9cb530d6f3ecd3c58ced4 100644
+--- a/crates/larp-gpu/src/mips.rs
++++ b/crates/larp-gpu/src/mips.rs
+@@ -433,6 +433,8 @@ struct Buffer {
+ struct Memory {
+     at: *mut u8,
+     len: usize,
++    // Local correlation only. Never expose a pointer or a resource identifier.
++    sample: u64,
+ }
+ 
+ // SAFETY: plain heap memory, written by the storage workers through their
+@@ -444,8 +446,16 @@ unsafe impl Sync for Memory {}
+ impl Memory {
+     /// `len` zeroed bytes.
+     fn zeroed(len: usize) -> Arc<Memory> {
++        let started = crate::handoff::active().then(std::time::Instant::now);
+         let at = Box::into_raw(vec![0u8; len].into_boxed_slice()).cast::<u8>();
+-        Arc::new(Memory { at, len })
++        let sample = started.map_or(0, |start| {
++            let us = start.elapsed().as_micros() as u64;
++            static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
++            let id = SEQUENCE.fetch_add(1, Relaxed);
++            crate::handoff::mark("mip", len as u64, id, us);
++            id
++        });
++        Arc::new(Memory { at, len, sample })
+     }
+ 
+     /// The bytes, to read.
+@@ -463,6 +473,9 @@ impl Drop for Memory {
+     fn drop(&mut self) {
+         // SAFETY: the box `zeroed` made, freed only here.
+         drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.at, self.len)) });
++        if self.sample != 0 {
++            crate::handoff::mark("retire", self.len as u64, self.sample, 0);
++        }
+     }
+ }
+ 
+@@ -738,7 +751,11 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
+     }
+     add(READS, 1);
+     add(READ_BYTES, len);
++    let waiting = crate::handoff::active().then(std::time::Instant::now);
+     with_mips(|m| {
++        if let Some(start) = waiting {
++            crate::handoff::mark("miplock", len, 0, start.elapsed().as_micros() as u64);
++        }
+         let mut check = None;
+         let change = match mip_record(m, handle) {
+             Err(kind) => {

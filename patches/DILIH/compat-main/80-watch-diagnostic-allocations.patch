@@ -1,0 +1,93 @@
+diff --git a/apps/larp/src/main.rs b/apps/larp/src/main.rs
+index 8c722283e58e661c97680f894c0c869a78987d16..41fc4f3cf91e82848e481b2ddd7e29a9d7125714 100644
+--- a/apps/larp/src/main.rs
++++ b/apps/larp/src/main.rs
+@@ -83,9 +83,8 @@ static HEAP: larp_gpu::Counted<mimalloc::MiMalloc> = larp_gpu::Counted(mimalloc:
+ 
+ /// In diagnostics builds every block of ours is counted on its way to
+ /// mimalloc (`larp_gpu` `copystat`'s memory lines). Only this binary's own
+-/// `diagnostics` feature selects it: other binaries and the tests, and a
+-/// build that turns on just `larp-gpu/diagnostics` (feature unification
+-/// included), leave their allocator uncounted and those counters at zero.
++/// `diagnostics` feature selects it. With only `larp-gpu/diagnostics`
++/// enabled, the binary still uses Counted and copystat stays at zero.
+ #[cfg(feature = "diagnostics")]
+ #[global_allocator]
+ static HEAP: larp_gpu::Counting<mimalloc::MiMalloc> = larp_gpu::Counting(mimalloc::MiMalloc);
+diff --git a/crates/larp-gpu/src/copystat.rs b/crates/larp-gpu/src/copystat.rs
+index c8e6308d2f5bf61328a2ce2d9f7262ff5081d54d..c01fb21038295eb12492af4bb08d10a32a438062 100644
+--- a/crates/larp-gpu/src/copystat.rs
++++ b/crates/larp-gpu/src/copystat.rs
+@@ -390,6 +390,15 @@ pub(crate) fn range(src: usize, len: usize, us: u64, kind: u32) {
+ /// ours.
+ static OWN: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+ 
++/// The first four counters measure bytes. The last four count blocks.
++fn allocation_bytes(own: &[u64; 8]) -> u64 {
++    own[..4].iter().sum()
++}
++
++pub(crate) fn live_bytes() -> u64 {
++    allocation_bytes(&snapshot(&OWN))
++}
++
+ /// The class of [`OWN`] a block of `size` bytes counts in.
+ fn block_class(size: usize) -> usize {
+     match size {
+@@ -873,7 +882,7 @@ fn log_memory() {
+         views[0],
+         views[1],
+         mb(views[2]),
+-        mb(own[..4].iter().sum()),
++        mb(allocation_bytes(&own)),
+         own[4..].iter().sum::<u64>(),
+         mb(own[0]),
+         own[4],
+@@ -1782,7 +1791,7 @@ mod tests {
+ 
+ #[cfg(test)]
+ mod snapshot_tests {
+-    use super::{format_big_blocks, snapshot};
++    use super::{allocation_bytes, format_big_blocks, snapshot};
+     use std::sync::atomic::AtomicU64;
+     use std::time::Instant;
+ 
+@@ -1804,6 +1813,7 @@ mod snapshot_tests {
+     fn snapshots_read_fixed_counter_arrays() {
+         let counters: [AtomicU64; 8] =
+             std::array::from_fn(|i| AtomicU64::new((i as u64 + 1) * 10));
++        assert_eq!(allocation_bytes(&snapshot(&counters)), 100);
+         assert_eq!(
+             snapshot(&counters),
+             [10, 20, 30, 40, 50, 60, 70, 80]
+diff --git a/crates/larp-gpu/src/memwatch.rs b/crates/larp-gpu/src/memwatch.rs
+index 40ec250a16428d886d1646f7d958b52917a46f01..80cda08210be5a1ea6261d6008c2abf51827318f 100644
+--- a/crates/larp-gpu/src/memwatch.rs
++++ b/crates/larp-gpu/src/memwatch.rs
+@@ -688,19 +688,17 @@ fn read(at: u64, kept: &mut u64) -> Sample {
+     s.cats[n + 1] = a.free[0] + a.free[1];
+     s.cats[n + 2] = s.card[1].saturating_sub(a.total(Place::Card));
+     s.cats[n + 3] = ours;
+-    s.cats[n + 4] = s.private.saturating_sub(ours + a.total(Place::Pc));
++    s.cats[n + 4] = s.private.saturating_sub(ours).saturating_sub(a.total(Place::Pc));
+     s
+ }
+ 
+-#[cfg(not(feature = "diagnostics"))]
++/// The binary selects one global allocator. Feature unification may enable
++/// copystat in this crate while the binary still uses Counted.
+ fn own_allocations() -> u64 {
+-    crate::heapcount::live()
+-}
+-
+-/// Diagnostics builds count the layer's allocations with their own allocator.
+-#[cfg(feature = "diagnostics")]
+-fn own_allocations() -> u64 {
+-    0
++    let bytes = crate::heapcount::live();
++    #[cfg(feature = "diagnostics")]
++    let bytes = bytes.saturating_add(crate::copystat::live_bytes());
++    bytes
+ }
+ 
+ #[cfg(test)]

@@ -1,0 +1,273 @@
+diff --git a/crates/larp-gpu/src/rt.rs b/crates/larp-gpu/src/rt.rs
+index 1b0d51b7c37f83965031c41117ec33cd26139ba0..d6e4610281d82f30b83b58b2f2a837f3c0b88287 100644
+--- a/crates/larp-gpu/src/rt.rs
++++ b/crates/larp-gpu/src/rt.rs
+@@ -2548,7 +2548,11 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
+     // Every description's scratch address (+0x28): each build's range ends where the next of
+     // the call begins.
+     let scratches: Vec<u64> = (0..count).map(|i| read::<u64>(descs as u64 + i * 80 + 0x28).unwrap_or(0)).collect();
+-    let mut jobs = Vec::new();
++    // Preserve descriptor order. A duplicate start never ends a scratch range.
++    let mut sorted = scratches.clone();
++    sorted.sort_unstable();
++    sorted.dedup();
++    let mut jobs = Vec::with_capacity(count as usize);
+     for i in 0..count {
+         let d = descs as u64 + i * 80;
+         let Some(dest) = read::<u64>(d).filter(|&a| a != 0) else { continue };
+@@ -2570,7 +2574,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
+                 None => (job.info.ResultDataMaxSizeInBytes, "a build"),
+             };
+             let Some((block, span, range)) = placed(dest, need, what) else { continue };
+-            let Some(scratch) = title_scratch(dest, scratches[i as usize], &scratches) else { continue };
++            let Some(scratch) = title_scratch(dest, scratches[i as usize], &sorted) else { continue };
+             job.block = Some(block);
+             job.span = span.map(|s| (s, need));
+             job.range = range;
+@@ -2581,6 +2585,11 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
+     record(list, jobs, false);
+ }
+ 
++/// Smallest address strictly greater than the start in a sorted scratch list.
++fn next_scratch(at: u64, sorted: &[u64]) -> Option<u64> {
++    sorted.get(sorted.partition_point(|&s| s <= at)).copied()
++}
++
+ /// The scratch the title gave the build of the structure at `dest`: its address `at` in the
+ /// title's scratch buffer (`rt_BuildBvhBatch_dup` hands each build of a batch the next range
+ /// of it, on 256 bytes, of the size its prebuild returned, the host's), as the host address
+@@ -2612,7 +2621,7 @@ fn title_scratch(dest: u64, at: u64, all: &[u64]) -> Option<(u64, u64, Option<ID
+         return refuse(C_SCRATCH_NOT_OWNED);
+     };
+     let left = copy.left(at);
+-    let range = all.iter().filter(|&&s| s > at).min().map_or(left, |&next| (next - at).min(left));
++    let range = next_scratch(at, all).map_or(left, |next| (next - at).min(left));
+     let gpu = copy.gpu(at);
+     // D3D12 wants a build's scratch on 256 bytes; the title's are (its cursor steps by 256 from
+     // its buffer's start), so the host's are when the copy begins where the title's buffer does.
+@@ -3026,6 +3035,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
+         COPIES.with(|c| c.borrow_mut().push((copy, at, len)));
+         return Some(job);
+     }
++    job.geometries.reserve(count.min(MOST_GEOMETRIES) as usize);
+     let mut copies = Vec::new();
+     for i in 0..u64::from(count.min(MOST_GEOMETRIES)) {
+         match geometry(at + i * 56, &mut copies) {
+@@ -3072,23 +3082,28 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
+ /// build sets later (transforms, decoded indices and positions, the instances) present.
+ fn size_job(ready: &Ready, job: &mut Job) {
+     let stand_in = ready.empty_gpu;
+-    let mut geometries = job.geometries.clone();
+-    for g in job.transforms.iter().map(|t| t.0) {
+-        geometries[g].Anonymous.Triangles.Transform3x4 = stand_in;
+-    }
+-    for g in job.decodes.iter().map(|d| d.0) {
+-        geometries[g].Anonymous.Triangles.IndexBuffer = stand_in;
+-    }
+-    for g in job.positions.iter().map(|p| p.0) {
+-        geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = stand_in;
+-    }
++    // Only deferred fields of freshly built jobs are temporarily nonzero.
++    set_deferred_addresses(job, stand_in);
+     let instances = if job.top && job.count > 0 { stand_in } else { 0 };
+-    let inputs = host_inputs(job.top, job.flags & !0x20, job.count, &geometries, instances);
++    let inputs = host_inputs(job.top, job.flags & !0x20, job.count, &job.geometries, instances);
+     // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
+     unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
+     if !job.top {
+         crate::posfetch::note_prebuild(&ready.device, &inputs, &job.info);
+     }
++    set_deferred_addresses(job, 0);
++}
++
++fn set_deferred_addresses(job: &mut Job, address: u64) {
++    for g in job.transforms.iter().map(|t| t.0) {
++        job.geometries[g].Anonymous.Triangles.Transform3x4 = address;
++    }
++    for g in job.decodes.iter().map(|d| d.0) {
++        job.geometries[g].Anonymous.Triangles.IndexBuffer = address;
++    }
++    for g in job.positions.iter().map(|p| p.0) {
++        job.geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = address;
++    }
+ }
+ 
+ thread_local! {
+@@ -3141,18 +3156,25 @@ struct Header {
+     descs: u64,
+ }
+ 
+-fn header(at: u64) -> Result<Header, Refusal> {
+-    let (Some(kind), Some(flags), Some(count), Some(layout), Some(descs)) =
+-        (read::<u32>(at), read::<u32>(at + 4), read::<u32>(at + 8), read::<u32>(at + 12), read::<u64>(at + 16))
+-    else {
+-        return Err(Refusal::Unreadable);
+-    };
++#[inline]
++fn u64_at(words: &[u32], i: usize) -> u64 {
++    u64::from(words[i]) | (u64::from(words[i + 1]) << 32)
++}
++
++fn parse_header_words(words: &[u32; 6]) -> Result<Header, Refusal> {
++    let (kind, flags, count, layout, descs) =
++        (words[0], words[1], words[2], words[3], u64_at(words, 4));
+     if count > 0 && layout != 0 {
+         return Err(Refusal::Layout);
+     }
+     Ok(Header { top: kind == 0, flags: flags & 0x3F, count, descs })
+ }
+ 
++fn header(at: u64) -> Result<Header, Refusal> {
++    let words = read::<[u32; 6]>(at).ok_or(Refusal::Unreadable)?;
++    parse_header_words(&words)
++}
++
+ /// A geometry description as the host builds it, from its 56 bytes alone ([`describe`]), and
+ /// the title's side of it that the build reads buffers by.
+ struct Described {
+@@ -3181,18 +3203,16 @@ struct Described {
+ /// null and at nothing behind it: each address the build will have (a transform where the
+ /// field is not 0, an index buffer where there is an index format, a vertex buffer where there
+ /// are vertices) is `stand_in` here, the others 0.
+-fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
+-    let r = |at: u64| read::<u32>(at).ok_or(Refusal::Unreadable);
+-    let r64 = |at: u64| read::<u64>(at).ok_or(Refusal::Unreadable);
+-    if r(g)? != 0 {
++fn parse_describe_words(words: &[u32; 14], stand_in: u64) -> Result<Described, Refusal> {
++    if words[0] != 0 {
+         return Err(Refusal::Procedural);
+     }
+-    let flags = r(g + 4)?;
+-    let transform = r64(g + 8)?;
+-    let (index_format, vertex_format) = (r(g + 16)?, r(g + 20)?);
+-    let (indices, vertices) = (r(g + 24)?, r(g + 28)?);
+-    let (ib, vb) = (r64(g + 32)?, r64(g + 40)?);
+-    let stride_word = r64(g + 48)?;
++    let flags = words[1];
++    let transform = u64_at(words, 2);
++    let (index_format, vertex_format) = (words[4], words[5]);
++    let (indices, vertices) = (words[6], words[7]);
++    let (ib, vb) = (u64_at(words, 8), u64_at(words, 10));
++    let stride_word = u64_at(words, 12);
+     // The console's stride is the low 15 bits; bit 15 swaps corners 0 and 2 of a packed
+     // index buffer's triangles.
+     let stride = stride_word & 0x7FFF;
+@@ -3232,6 +3252,18 @@ fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
+     Ok(Described { desc, index_format, vertex_format, transform, indices, vertices, ib, vb, stride, swap })
+ }
+ 
++fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
++    // Only a triangle promises a complete triangle description. Keep the
++    // short refusal before reading the remaining thirteen words together.
++    if read::<u32>(g).ok_or(Refusal::Unreadable)? != 0 {
++        return Err(Refusal::Procedural);
++    }
++    let tail = read::<[u32; 13]>(g + 4).ok_or(Refusal::Unreadable)?;
++    let mut words = [0; 14];
++    words[1..].copy_from_slice(&tail);
++    parse_describe_words(&words, stand_in)
++}
++
+ /// D3D12 inputs of a structure: `count` instances at `instances` for a top level, `geometries`
+ /// for a bottom level. The prebuild and the build make theirs here.
+ fn host_inputs(
+@@ -7450,6 +7482,99 @@ mod helper_shader_gpu_tests {
+     }
+ }
+ 
++#[cfg(test)]
++mod preparation_tests {
++    #[test]
++    fn scratch_successor_matches_linear_scan() {
++        let original = [7, 1, 0, 5, 5, 12, 1, u64::MAX];
++        let mut sorted = original.to_vec();
++        sorted.sort_unstable();
++        sorted.dedup();
++        for at in [0, 1, 3, 5, 6, 7, 12, u64::MAX - 1, u64::MAX] {
++            assert_eq!(super::next_scratch(at, &sorted), original.iter().copied().filter(|&x| x > at).min());
++        }
++        assert_eq!(super::next_scratch(0, &[]), None);
++    }
++
++    #[test]
++    fn coalesced_header_and_describe_match_field_layout() {
++        use super::{Refusal, parse_describe_words, parse_header_words};
++
++        let mut hw = [0u32; 6];
++        hw[0] = 1; // bottom level
++        hw[1] = 0x1234_0015; // flags masked to 0x3F -> 0x15
++        hw[2] = 7;
++        hw[3] = 0; // array layout
++        hw[4] = 0xDEAD_BEEF;
++        hw[5] = 0x0000_0042;
++        let h = parse_header_words(&hw).expect("valid bottom-level header");
++        assert!(!h.top);
++        assert_eq!(h.flags, 0x15);
++        assert_eq!(h.count, 7);
++        assert_eq!(h.descs, 0x0000_0042_DEAD_BEEF);
++
++        hw[3] = 1; // non-array layout refused when count > 0
++        assert!(matches!(parse_header_words(&hw), Err(Refusal::Layout)));
++
++        // 56-byte triangle geometry desc (format 16 quantised positions + format 53 packed indices + corner swap).
++        let mut gw = [0u32; 14];
++        gw[0] = 0; // triangles
++        gw[1] = 0xFF; // flags masked to & 3 -> 3
++        gw[2] = 0x1111_2222; // transform lo
++        gw[3] = 0x0000_0001; // transform hi
++        gw[4] = 53; // packed index format
++        gw[5] = 16; // quantised position vertex format
++        gw[6] = 11; // 11 indices -> 9 (3 triangles)
++        gw[7] = 64; // vertices
++        gw[8] = 0x3333_4444; // ib lo
++        gw[9] = 0x0000_0002; // ib hi
++        gw[10] = 0x5555_6666; // vb lo
++        gw[11] = 0x0000_0003; // vb hi
++        gw[12] = 0x8008; // stride 8 + corner swap bit 15
++        gw[13] = 0;
++        let d = parse_describe_words(&gw, 0x9000).expect("valid geometry desc");
++        assert_eq!(d.transform, 0x0000_0001_1111_2222);
++        assert_eq!(d.ib, 0x0000_0002_3333_4444);
++        assert_eq!(d.vb, 0x0000_0003_5555_6666);
++        assert_eq!(d.stride, 8);
++        assert!(d.swap);
++        // SAFETY: triangles geometry built above.
++        let tri = unsafe { d.desc.Anonymous.Triangles };
++        assert_eq!(tri.Transform3x4, 0x9000);
++        assert_eq!(tri.IndexBuffer, 0x9000);
++        assert_eq!(tri.VertexBuffer.StartAddress, 0x9000);
++        assert_eq!(tri.VertexBuffer.StrideInBytes, 12);
++        assert_eq!(tri.IndexCount, 9);
++
++        gw[0] = 1; // procedural refused
++        assert!(matches!(parse_describe_words(&gw, 0x9000), Err(Refusal::Procedural)));
++    }
++
++    #[test]
++    fn coalesced_reads_keep_short_refusals_and_unaligned_fields() {
++        use super::{Refusal, describe, header};
++
++        assert!(matches!(header(0), Err(Refusal::Unreadable)));
++        assert!(matches!(describe(0, 0), Err(Refusal::Unreadable)));
++        let procedural = 1u32;
++        assert!(matches!(describe((&raw const procedural) as u64, 0), Err(Refusal::Procedural)));
++        let mut bytes = [0u8; 25];
++        bytes[17..].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
++        let h = header(bytes[1..].as_ptr() as u64).unwrap();
++        assert_eq!(h.descs, 0x1122_3344_5566_7788);
++        let mut geom = [0u32; 14];
++        geom[4] = 53;
++        geom[5] = 16;
++        geom[6] = 11;
++        geom[7] = 64;
++        geom[11] = 3;
++        geom[12] = 0x8008;
++        let d = describe(geom.as_ptr() as u64, 0x9000).unwrap();
++        assert_eq!(d.vb, 3u64 << 32);
++        assert!(d.swap && d.stride == 8);
++    }
++}
++
+ #[cfg(test)]
+ mod live_parts_tests {
+     use super::live_parts;

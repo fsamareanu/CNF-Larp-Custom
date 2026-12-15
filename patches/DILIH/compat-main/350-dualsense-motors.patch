@@ -1,0 +1,270 @@
+diff --git a/crates/larp-hle/src/modules/gameinput/playstation.rs b/crates/larp-hle/src/modules/gameinput/playstation.rs
+index ded93b368cca2b099abf8ace9f65fddce1b016b5..131b3a2e40731476337314f05f92122de491a526 100644
+--- a/crates/larp-hle/src/modules/gameinput/playstation.rs
++++ b/crates/larp-hle/src/modules/gameinput/playstation.rs
+@@ -413,6 +413,10 @@ pub(super) fn triggers() -> Triggers {
+         TriggerSetting::Demo => return title_demo_effect(),
+         _ => {}
+     }
++    // Nothing on the title's menus, map, pause or weapon wheel (`ds_menu_quiet`).
++    if menu_quiet() {
++        return Triggers::default();
++    }
+     let (intensity, percent) = selected_strength();
+     if intensity == super::ps5_trigger::Intensity::Off {
+         return Triggers::default();
+@@ -799,6 +803,63 @@ unsafe fn capture(base: usize, list: *const std::ffi::c_void) {
+     *TITLE_EFFECTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = found;
+ }
+ 
++/// A knob of the DualSense page kept as f32 bits.
++struct Share(std::sync::atomic::AtomicU32);
++
++impl Share {
++    const fn new(v: f32) -> Share {
++        Share(std::sync::atomic::AtomicU32::new(v.to_bits()))
++    }
++    fn get(&self) -> f32 {
++        f32::from_bits(self.0.load(std::sync::atomic::Ordering::Relaxed))
++    }
++    fn set(&self, v: f32) {
++        self.0.store(v.to_bits(), std::sync::atomic::Ordering::Relaxed);
++    }
++}
++
++/// The PS5's "Vibration & Haptics Strength" (`ds_strength`, 0 to 10, default 10) as a share, and the motors'
++/// share of the title's rumble (`ds_motor_rumble`, default all of it): StrangerIX.
++static STRENGTH: Share = Share::new(1.0);
++static MOTORS: Share = Share::new(1.0);
++/// The motors raised over the title's (`ds_rumble_boost`, 1 to 3, default 1): a player's ask, for pads whose
++/// motors feel weak at the title's levels.
++static BOOST: Share = Share::new(1.0);
++
++/// The vibration and haptics share now, 0 to 1.
++pub(super) fn vibration_strength() -> f32 {
++    STRENGTH.get()
++}
++
++pub(super) fn set_vibration_strength(share: f32) {
++    STRENGTH.set(share.clamp(0.0, 1.0));
++}
++
++pub(super) fn set_motor_share(share: f32) {
++    MOTORS.set(share.clamp(0.0, 1.0));
++}
++
++/// `ds_rumble_boost` as a share, 1 to 3 (100% to 300%).
++pub(super) fn set_rumble_boost(share: f32) {
++    BOOST.set(if share.is_finite() { share.clamp(1.0, 3.0) } else { 1.0 });
++}
++
++/// The motor speeds a PlayStation pad gets for the title's `wanted`: none on the title's menus
++/// (`ds_menu_quiet`), else times the motor share, the boost, the strength and the comfort.
++pub(super) fn motors(wanted: (u16, u16)) -> (u16, u16) {
++    if wanted == (0, 0) || menu_quiet() {
++        return (0, 0);
++    }
++    scale_motors(wanted, MOTORS.get() * BOOST.get() * vibration_strength() * super::ps5_trigger::comfort())
++}
++
++/// `wanted` times `share`, each motor at most its full speed (a boost raises the weaker rumble, the strongest
++/// stays full).
++fn scale_motors(wanted: (u16, u16), share: f32) -> (u16, u16) {
++    let scale = |v: u16| (f32::from(v) * share.max(0.0)).min(f32::from(u16::MAX)) as u16;
++    (scale(wanted.0), scale(wanted.1))
++}
++
+ /// `ds_debug_log` (`LARP_DS_DIAG=1`; StrangerIX): the title's trigger effects, its motor and trigger
+ /// rumble, the vehicle class, the haptics' levels and a state line are logged, and F8 drops a numbered
+ /// mark in the log.
+@@ -821,9 +882,60 @@ pub(super) fn set_diag(on: bool) {
+     }
+ }
+ 
++/// `ds_menu_quiet` (on by default).
++static MENU_QUIET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
++
++pub(super) fn set_menu_quiet(on: bool) {
++    MENU_QUIET.store(on, std::sync::atomic::Ordering::Relaxed);
++}
++
+ /// The title's screen [`menu_quiet`] last saw: `None` in play.
+ static WHY: std::sync::Mutex<Option<&'static str>> = std::sync::Mutex::new(None);
+ 
++/// The title is on a menu, its map, a pause, a loading screen, a shop, a modal
++/// (`crate::mousehook::menu_or_paused`) or the weapon wheel, with `ds_menu_quiet` on: no trigger effect,
++/// motor rumble or haptics on a PlayStation pad then, as on the PS5 (StrangerIX). Looked up at most every
++/// 20 ms; each change is logged with `ds_debug_log`.
++pub(crate) fn menu_quiet() -> bool {
++    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
++    static START: std::sync::LazyLock<std::time::Instant> = std::sync::LazyLock::new(std::time::Instant::now);
++    static AT_MS: AtomicU64 = AtomicU64::new(u64::MAX);
++    static QUIET: AtomicBool = AtomicBool::new(false);
++    if !MENU_QUIET.load(Ordering::Relaxed) {
++        return false;
++    }
++    let now = START.elapsed().as_millis() as u64;
++    let at = AT_MS.load(Ordering::Relaxed);
++    if at == u64::MAX || now.saturating_sub(at) >= 20 {
++        AT_MS.store(now, Ordering::Relaxed);
++        // The weapon wheel too: the title rumbles as each weapon is drawn under it (not on the PS5).
++        let why = crate::mousehook::menu_or_paused(true);
++        QUIET.store(why.is_some(), Ordering::Relaxed);
++        let mut last = WHY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
++        if *last != why {
++            *last = why;
++            if diag() {
++                tracing::info!(screen = why.unwrap_or("play"), "DualSense: menu quiet (effects, rumble and haptics held off outside play)");
++            }
++        }
++    }
++    QUIET.load(Ordering::Relaxed)
++}
++
++/// The left stick of the PlayStation pad, as f32 bits (x, y): the haptics' plane turbulence follows it.
++static PAD_LEFT_STICK: [std::sync::atomic::AtomicU32; 2] = [const { std::sync::atomic::AtomicU32::new(0) }; 2];
++
++pub(super) fn set_left_stick(x: f32, y: f32) {
++    PAD_LEFT_STICK[0].store(x.to_bits(), std::sync::atomic::Ordering::Relaxed);
++    PAD_LEFT_STICK[1].store(y.to_bits(), std::sync::atomic::Ordering::Relaxed);
++}
++
++/// The left stick now, -1 to 1 each (0, 0 without a PlayStation pad).
++pub(super) fn left_stick() -> (f32, f32) {
++    let v = |i: usize| f32::from_bits(PAD_LEFT_STICK[i].load(std::sync::atomic::Ordering::Relaxed));
++    (v(0), v(1))
++}
++
+ /// F8 marks with `ds_debug_log`: a thread that watches the key (read only, nothing is sent).
+ #[cfg(windows)]
+ fn start_marker() {
+@@ -1999,23 +2111,24 @@ mod host {
+                 break 'pad "no event";
+             }
+             let wanted_triggers = triggers();
+-            super::diag_state(pulls, wanted_triggers, wanted);
++            let speeds = super::motors(wanted);
++            super::diag_state(pulls, wanted_triggers, speeds);
+             let lightbar = lightbar();
+             let need_lightbar = lightbar.is_some() && lightbar != sent_lightbar;
+-            if (wanted != sent || wanted_triggers != sent_triggers || need_lightbar)
++            if (speeds != sent || wanted_triggers != sent_triggers || need_lightbar)
+                 && reports.output > 0
+                 && !wrote.is_null()
+             {
+                 let outgoing_triggers = resolve_trigger_transition(sent_triggers, wanted_triggers);
+-                sent = wanted;
++                sent = speeds;
+                 sent_triggers = wanted_triggers;
+                 sent_lightbar = lightbar;
+                 let report = rumble_report_with_lightbar(
+                     kind,
+                     bluetooth,
+                     reports.output,
+-                    wanted.0,
+-                    wanted.1,
++                    speeds.0,
++                    speeds.1,
+                     outgoing_triggers,
+                     lightbar,
+                 );
+@@ -2145,7 +2258,9 @@ mod host {
+             if let Some(state) = state
+                 && let Some(asked) = set(state, pulse_update)
+             {
+-                pulls = state.map_or((0.0, 0.0), |pad| (pad.left_trigger, pad.right_trigger));
++                let pad = state.unwrap_or_default();
++                pulls = (pad.left_trigger, pad.right_trigger);
++                super::set_left_stick(pad.left_x, pad.left_y);
+                 wanted = asked;
+             }
+         };
+@@ -2667,6 +2782,17 @@ mod tests {
+         assert_eq!(crc32(&[b"1234", b"56789"]), 0xCBF4_3926);
+     }
+ 
++    #[test]
++    fn the_rumble_boost_raises_the_motors_up_to_full() {
++        use super::scale_motors;
++        assert_eq!(scale_motors((10_000, 40_000), 1.0), (10_000, 40_000));
++        assert_eq!(scale_motors((10_000, 40_000), 1.5), (15_000, 60_000));
++        // Each motor at most full speed.
++        assert_eq!(scale_motors((10_000, 40_000), 3.0), (30_000, u16::MAX));
++        assert_eq!(scale_motors((u16::MAX, 0), 2.0), (u16::MAX, 0));
++        assert_eq!(scale_motors((10_000, 40_000), 0.5), (5_000, 20_000));
++    }
++
+     #[test]
+     fn rumble_reports_put_the_motors_where_sony_reads_them() {
+         let r = rumble_report(Sony::DualSense, false, 48, 0xFF00, 0x8000, Triggers::default());
+diff --git a/crates/larp-hle/src/mousehook.rs b/crates/larp-hle/src/mousehook.rs
+index 822824b854a71264478a85b5964610c5db98374d..72a42e9f2e47f06212589d58cf84dcf8d7c42a63 100644
+--- a/crates/larp-hle/src/mousehook.rs
++++ b/crates/larp-hle/src/mousehook.rs
+@@ -36,6 +36,8 @@ const UI_FRONTEND_ACTIVE: usize = 0x0984_8c01;
+ const USER_PAUSE: usize = 0x0abb_e2e0;
+ const MENU_PAUSE: usize = 0x0abb_e2e1;
+ const SYS_PAUSE: usize = 0x0744_6278;
++const EXTRA_PAUSE: usize = 0x0745_3ed0;
++const UI_MODAL_MGR: usize = 0x09e2_4df8;
+ const LOCAL_PLAYER: usize = 0x0ab5_6e38;
+ const UI_HUD_MGR: usize = 0x0999_abd8;
+ const HUD_STD_STATE_VFN: usize = 0x04df_8430;
+@@ -318,6 +320,57 @@ fn hud_query_base() -> usize {
+     IMAGE_BASE.load(Ordering::Acquire)
+ }
+ 
++/// Why the mouse is not the look's now, of the title's screens: frontend,
++/// pause, no player yet, the pause or shop menu, a modal; `None` in the
++/// world (unless the caller also requests the weapon wheel).
++pub(crate) fn menu_or_paused(include_wheel: bool) -> Option<&'static str> {
++    let base = hud_query_base();
++    if base == 0 || crate::runtime::main_image() != Some(base) || image_size(base) <= MENU_PAUSE {
++        return None;
++    }
++    if crate::mapmouse::is_map_active() {
++        return Some("map");
++    }
++    // SAFETY: the verified look prologue and mapped image cover these data fields.
++    unsafe {
++        let byte = |rva: usize| *((base + rva) as *const u8);
++        if byte(UI_FRONTEND_ACTIVE) != 0 {
++            return Some("frontend");
++        }
++        if byte(USER_PAUSE) != 0 {
++            return Some("user_pause");
++        }
++        if byte(MENU_PAUSE) != 0 {
++            return Some("menu_pause");
++        }
++        if byte(SYS_PAUSE) != 0 {
++            return Some("sys_pause");
++        }
++        if ((base + LOCAL_PLAYER) as *const u64).read_unaligned() == 0 {
++            return Some("no_local_player");
++        }
++        if let Some((entries, count)) = hud_table(base) {
++            if hud_comp_visible(base, entries, count, HUD_PAUSE_MENU) {
++                return Some("pause_menu");
++            }
++            if hud_comp_visible(base, entries, count, HUD_SHOP_MENU) {
++                return Some("shop_menu");
++            }
++            if hud_comp_visible(base, entries, count, HUD_QUICK_SELECT) {
++                return include_wheel.then_some("weapon_wheel");
++            }
++        }
++        if ((base + EXTRA_PAUSE) as *const u32).read_unaligned() != 0 {
++            return Some("extra_pause");
++        }
++        let modal = ((base + UI_MODAL_MGR) as *const u64).read_unaligned();
++        if ptr_ok(modal) && ((modal + 0x14) as *const u32).read_unaligned() != 0 {
++            return Some("modal");
++        }
++    }
++    None
++}
++
+ /// Whether the title shows its weapon / equipment / radio wheel
+ /// (`hud_quick_select`), and no pause or shop menu.
+ pub fn is_radial_wheel_active() -> bool {

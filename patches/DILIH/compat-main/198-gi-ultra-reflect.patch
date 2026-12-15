@@ -1,0 +1,1647 @@
+diff --git a/crates/larp-shader/src/emit/by_hash.rs b/crates/larp-shader/src/emit/by_hash.rs
+index f9f593c8a5e770e81130480e16470687365de544..9032ba6dc0174df094bff80edef2ae4d4cb2fec4 100644
+--- a/crates/larp-shader/src/emit/by_hash.rs
++++ b/crates/larp-shader/src/emit/by_hash.rs
+@@ -97,6 +97,53 @@ const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
+ 
+ const S_NOP: u32 = 0xBF80_0000;
+ 
++/// `LARP_GI_ULTRA_REFLECT_FIX` (on unless `=0`): entries of [`CODE`]'s kind for GI Ultra's reflections (see the file):
++/// the two temporal resolves' cache of reflection texels made to hold what a group reads at the screen's
++/// resolution (with [`LDS_BYTES`]), and the two spatial filters' stores and tiles at that resolution.
++/// zeldapkmn/larp-RT (60d5d4a16, GPL-3.0-or-later). On since 1.4, as with the fog tile bounds check.
++const GI_ULTRA_REFLECT: &[Code] = include!("by_hash/gi_ultra_reflect.rs");
++
++/// Whether [`GI_ULTRA_REFLECT`] and [`LDS_BYTES`] apply: on since 1.4; `LARP_GI_ULTRA_REFLECT_FIX=0`
++/// turns it off.
++pub fn gi_ultra_reflect_fix() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("LARP_GI_ULTRA_REFLECT_FIX").is_none_or(|v| v != "0"))
++}
++
++/// Compute programs that get more LDS than their header allocates
++/// (`native::ComputeIo::lds_bytes`), with [`gi_ultra_reflect_fix`]: (the length and the FNV-1a of the
++/// program's code as stored, the bytes of thread-group shared memory the program has on the host). For
++/// code that [`GI_ULTRA_REFLECT`] changes, on every host, to keep more in LDS than the title's build of
++/// the program does, and keyed as those rules are so that the two cannot part: the lowering takes an
++/// LDS address to be inside the program's LDS (the shortcut at `lower`'s `ds_*` instructions). What
++/// each program keeps there: with the entries.
++const LDS_BYTES: &[(usize, u64, u32)] = include!("by_hash/lds_bytes.rs");
++
++/// [`LDS_BYTES`]' entry for a program's code as stored, where the switch is on.
++fn lds_rule(code: &[u8]) -> Option<u32> {
++    lds_rule_in(code, gi_ultra_reflect_fix())
++}
++
++fn lds_rule_in(code: &[u8], on: bool) -> Option<u32> {
++    let len = code.len();
++    if !on || !LDS_BYTES.iter().any(|e| e.0 == len) {
++        return None;
++    }
++    let fnv = code_key(code);
++    lds_for_key(len, fnv)
++}
++
++/// The warm manifest already holds the length and FNV of the unmodified program.
++fn lds_for_key(len: usize, fnv: u64) -> Option<u32> {
++    LDS_BYTES.iter().find(|e| e.0 == len && e.1 == fnv).map(|e| e.2)
++}
++
++/// The LDS of a compute program, in bytes: [`LDS_BYTES`]' for its code (as stored), or what
++/// its header allocates.
++pub(super) fn lds_bytes(code: &[u8], cs: &crate::native::ComputeIo) -> u32 {
++    lds_rule(code).unwrap_or_else(|| cs.lds_bytes())
++}
++
+ /// All four bounds-check edits to CS_GenerateRayCoords must change together.
+ const FOG_TILES: (usize, u64) = (2240, 0x344d95a200f626b7);
+ 
+@@ -121,6 +168,7 @@ fn code_rules_for_key(len: usize, fnv: u64) -> impl Iterator<Item = &'static Cod
+         (asked.gradient, NO_SCREEN_GRADIENT_DM),
+         (no_lens_flare(), NO_LENS_FLARE),
+         (shadow_atlas_layout(), SHADOW_ATLAS),
++        (gi_ultra_reflect_fix(), GI_ULTRA_REFLECT),
+     ];
+     CODE.iter()
+         .chain(opt_in.into_iter().filter(|&(on, _)| on).flat_map(|(_, entries)| entries))
+@@ -156,7 +204,7 @@ pub fn code_key(bytes: &[u8]) -> u64 {
+ pub fn has_code_rule(code: Option<CodeKey>) -> bool {
+     let Some((len, fnv)) = code else { return false };
+     // A different switch value can change the instruction features of this program.
+-    CODE.iter().chain(NO_VIGNETTE).chain(NO_SCREEN_GRADIENT_DM).chain(NO_LENS_FLARE).chain(SHADOW_ATLAS).any(|r| r.len == len as usize && r.fnv == fnv)
++    CODE.iter().chain(NO_VIGNETTE).chain(NO_SCREEN_GRADIENT_DM).chain(NO_LENS_FLARE).chain(SHADOW_ATLAS).chain(GI_ULTRA_REFLECT).any(|r| r.len == len as usize && r.fnv == fnv)
+ }
+ 
+ /// What is overridden for one program. The default overrides nothing.
+@@ -952,6 +1000,14 @@ fn rules_digest_with_scoped(
+         f.bool(*every_host);
+         any = true;
+     }
++    if let Some((len, fnv)) = code
++        && gi_ultra_reflect_fix()
++        && let Some(bytes) = lds_for_key(len as usize, fnv)
++    {
++        push_tag!(0x4c44_535f_4259_5445); // "LDS_BYTE"
++        f.u32(bytes);
++        any = true;
++    }
+     let (fed, has_site) = feed_static(h, r, &mut f, &mut log);
+     any |= fed;
+     // (tag 11 for scoped `emit/rayquery.rs` and `emit/sites/plan.rs`)
+@@ -1146,6 +1202,52 @@ mod tests {
+         assert_eq!(texts(&ghosts, Some(&NO_LENS_FLARE[0]))[0], "s_mov_b64 s[48:49], 0");
+     }
+ 
++    /// An entry of [`LDS_BYTES`] goes with code [`GI_ULTRA_REFLECT`] replaces on every host (the
++    /// header's LDS is right for the title's own code), in a header's 512-byte steps and inside the
++    /// 32 KiB a host group may have; it applies only with the switch, and no other table replaces
++    /// code in those programs.
++    #[test]
++    fn gi_ultra_lds_bytes_go_with_its_replaced_code() {
++        for &(len, fnv, bytes) in LDS_BYTES {
++            assert!(
++                GI_ULTRA_REFLECT.iter().any(|r| r.len == len && r.fnv == fnv && r.every_host),
++                "{len} bytes, {fnv:#018x}: LDS for code no rule of GI_ULTRA_REFLECT replaces on every host"
++            );
++            assert!(bytes.is_multiple_of(512) && bytes <= 32 * 1024, "{fnv:#018x}: {bytes} bytes of LDS");
++            assert_eq!(LDS_BYTES.iter().filter(|e| e.0 == len && e.1 == fnv).count(), 1);
++        }
++        let others = CODE
++            .iter()
++            .chain(NO_VIGNETTE)
++            .chain(NO_SCREEN_GRADIENT_DM)
++            .chain(NO_LENS_FLARE)
++            .chain(SHADOW_ATLAS);
++        for r in others {
++            assert!(
++                !GI_ULTRA_REFLECT.iter().any(|g| g.len == r.len && g.fnv == r.fnv),
++                "{:#018x}: another table replaces code in a GI Ultra program",
++                r.fnv
++            );
++        }
++        // Each stretch of the switch's rules inside its program's code and apart from the others.
++        for (i, a) in GI_ULTRA_REFLECT.iter().enumerate() {
++            assert!(a.from < a.to && a.to <= a.len && a.from % 4 == 0 && a.to % 4 == 0, "{:#x}", a.from);
++            assert!(a.words.len() * 4 <= a.to - a.from, "{:#018x} at {:#x}: too many words", a.fnv, a.from);
++            for b in &GI_ULTRA_REFLECT[i + 1..] {
++                assert!(
++                    a.fnv != b.fnv || a.to <= b.from || b.to <= a.from,
++                    "{:#018x}: {:#x} and {:#x} overlap",
++                    a.fnv,
++                    a.from,
++                    b.from
++                );
++            }
++        }
++        let code = vec![0u8; 8512];
++        assert_eq!(lds_rule_in(&code, true), None, "an unlisted program of a listed length");
++        assert_eq!(lds_rule_in(&code, false), None);
++    }
++
+     #[test]
+     fn fog_bounds_switch_covers_the_whole_classifier() {
+         let (len, fnv) = FOG_TILES;
+@@ -1739,7 +1841,7 @@ mod tests {
+         let check = || {
+             assert!(!has_code_rule(None));
+             assert!(!has_code_rule(Some((0, 0))));
+-            for rule in CODE.iter().chain(NO_VIGNETTE).chain(NO_SCREEN_GRADIENT_DM).chain(NO_LENS_FLARE).chain(SHADOW_ATLAS) {
++            for rule in CODE.iter().chain(NO_VIGNETTE).chain(NO_SCREEN_GRADIENT_DM).chain(NO_LENS_FLARE).chain(SHADOW_ATLAS).chain(GI_ULTRA_REFLECT) {
+                 let len = u32::try_from(rule.len).expect("CODE entry length fits u32");
+                 assert!(
+                     has_code_rule(Some((len, rule.fnv))),
+diff --git a/crates/larp-shader/src/emit/by_hash/gi_ultra_reflect.rs b/crates/larp-shader/src/emit/by_hash/gi_ultra_reflect.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..b114849f5516180bc563f9c8fddb898b230a0ce8
+--- /dev/null
++++ b/crates/larp-shader/src/emit/by_hash/gi_ultra_reflect.rs
+@@ -0,0 +1,724 @@
++// The entries of `by_hash::GI_ULTRA_REFLECT` (`LARP_GI_ULTRA_REFLECT_FIX`, on unless `=0`): data only, read by the
++// code there; not part of the translator's identity (`crate::sources`): each program's cache key takes
++// what applies to it (`crate::emit::rules_for`), and only with the switch on.
++//
++// Ported from zeldapkmn/larp-RT (branch v1.3.0-patched, commit 60d5d4a16, GPL-3.0-or-later): GI Ultra's
++// reflections (larpcity/larp issue #1474: dark hatched lines every 8 pixels, multicoloured vertical lines,
++// ghosting). The words and the reasoning for them are that fork's, which read them from the title's code;
++// not checked here against it beyond the tests (`tests/reflection_cache.rs`, `tests/reflection_filter.rs`).
++// The LDS the two temporal resolves need for it is in `lds_bytes.rs`, under the same switch.
++&[
++    // The reflections' temporal resolves, CS_TemporalResolve2_Opaque_FrameStatistics
++    // (71883e40620a567a) and TemporalResolve1_Alpha (34992f2b65a789a5): the cache of reflection
++    // texels a thread group keeps in LDS, made to hold what a group reads when the reflections
++    // are traced at the screen's resolution (`global_illumination_quality` ultra). The console
++    // runs both with the reflections at half resolution only, and its builds of them have the
++    // cache that fits that.
++    //
++    // 71883e40620a567a. A group is 8 x 8 pixels, a quarter of a tile. `s46` is
++    // `round(screen width / reflection width)` (0x168-0x198): 2 on the console, 1 at ultra. The
++    // cache starts at texel `v8, v9 = (pixel & -8) / s46 - 2` (0x16c-0x25c): the group's texels
++    // and two more on each side, for the neighbourhood a pixel filters. The fill (0x2a0-0x48c,
++    // `for (i = thread; i < 64; i += 64)`: one pass) takes the texel at (x, y) = (i & 7, i >> 3)
++    // from there and stores it as entry `x * 8 + y`: the colour's three dwords at
++    // 260 + 12 * entry, the sample's position at 4 + 4 * entry. A pixel then reads the entry of
++    // its own texel, `x, y = v12, v11 = texel - v8, v9` (0x624, 0x630; the read at 0x668-0x684,
++    // made by every pixel when `s52 == s40`, 0x58c), and those of the texels up to two away
++    // (0x6c4-0xc1c: `s12` = -2..2 on x, five reads on y), each as `(x << 3) + y`.
++    //
++    // At half resolution a group lies on 4 x 4 texels: x and y are 2..5, with the neighbours
++    // 0..7, the 64 entries. At full resolution it lies on 8 x 8: x and y are 2..9, with the
++    // neighbours 0..11. A pixel in the group's columns 6 and 7 then reads entries 66 and up,
++    // which nothing wrote, as its own texel, and one in rows 6 and 7 reads
++    // `(x + 1) * 8 + (y - 8)`, the texel a column on and eight rows up; a position read at
++    // 4 + 4 * entry from entry 64 on is a colour's dword. On the screen: dark vertical lines and
++    // fainter horizontal ones every 8 pixels of the render resolution, on every surface with
++    // reflections (issue #1474).
++    //
++    // The layer's cache has 16 entries a column: entry `x * 16 + y`, with (x, y) =
++    // (i & 15, i >> 4) for i below 192 (three passes: x 0..15, y 0..11), which holds the texels
++    // either resolution reads, each at the (x, y) the console's code has it at. The colours stay
++    // at 260 + 12 * entry (entries to 255: up to byte 3332) and the positions go behind them, at
++    // 3332 + 4 * entry (up to 4356); `LDS_BYTES` gives both programs the 4,608 bytes that takes
++    // (their headers allocate 1,536). The words changed are the fill's two that make (x, y), its
++    // test, every `<< 3` that makes an entry of an x (not the `<< 3` of `entry * 12`, which
++    // follows a `v_lshlrev_b32 .., 2, entry` each time), and the offset of every access to a
++    // position; the stores and reads of colours, and LDS[0], are as they were.
++    //
++    // The fill's test, `v_cmpx_gt_u32 exec, 0xffffffc0, v7` (0x480), puts in EXEC the threads
++    // that leave the loop (those whose index plus 64 does not wrap: all, after the first pass);
++    // `v_cmpx_le_u32 exec, 128, v7` puts them there in the pass of index 128 + thread, so every
++    // thread makes three passes. `v7` then holds that index, and is next written at 0x4a4 with
++    // nothing reading it before. A group fills 192 entries where it filled 64, at half
++    // resolution too, where it reads 64 of them.
++    //
++    // 34992f2b65a789a5: the same cache and layout, filled at 0x2c8-0x484 ((x, y) at 0x2d0 and
++    // 0x2d4, the entry at 0x39c, the test at 0x478; `v6`, the index, is next written at 0x490).
++    // Its texels are the reflection's (`s10`, 0x150-0x194, is the screen's width over the
++    // reflection's), or every second one of them when LDS[0], a bit for each 2 x 2 block of the
++    // group's pixels (0x110-0x138), has fewer than five bits set (`s30` = 2, 0x164-0x198). The
++    // cache starts at `v1, v10 = (pixel & -8) / (s10 * s30) - 2` (0x19c-0x270), and a pixel's own
++    // entry is at `x, y = v7, v8 = (texel >> (s30 - 1)) - v1, v10` (0x770-0x79c): 2..9 when
++    // `s10 * s30` is 1. The reads: the pixel's own (0x8c8); three a pass of `s10` = -1..1 (0xa48,
++    // 0xb6c, 0xc98: x and y up to two away); and those of the passes of `s14` and `s10` = -1..1
++    // at 0xdc0-0x1340 (one or two away: `v26` and `v25` are a pass's two `x << 3`, 0xdd8 and
++    // 0xddc, and the position's entry is made at 0x1008 and 0x12b8).
++    //
++    // 71883e40620a567a: the fill's (x, y).
++    Code {
++        len: 8512,
++        fnv: 0x425f_4f8e_ab8c_7578,
++        from: 0x2a8,
++        to: 0x2b0,
++        every_host: true,
++        words: &[
++            0x3616_0E8F, // 2a8 v_and_b32 v11, 15, v7 (7): x
++            0x2C18_0E84, // 2ac v_lshrrev_b32 v12, 4, v7 (3): y
++        ],
++    },
++    Code {
++        len: 8512,
++        fnv: 0x425f_4f8e_ab8c_7578,
++        from: 0x3a8,
++        to: 0x3b0,
++        every_host: true,
++        words: &[
++            0xD746_000B, // 3a8 v_lshl_add_u32 v11, v11, 4, v12 (3): the entry written
++            0x0431_090B,
++        ],
++    },
++    // The position's store, and the fill's test: three passes.
++    Code {
++        len: 8512,
++        fnv: 0x425f_4f8e_ab8c_7578,
++        from: 0x478,
++        to: 0x488,
++        every_host: true,
++        words: &[
++            0xD834_0D04, // 478 ds_write_b32 v19, v12 offset:3332 (offset:4): the position
++            0x0000_0C13,
++            0x7DA6_0EFF, // 480 v_cmpx_le_u32 exec, 128, v7 (v_cmpx_gt_u32 exec, 0xffffffc0, v7)
++            0x0000_0080,
++        ],
++    },
++    // The reads.
++    Code {
++        len: 8512,
++        fnv: 0x425f_4f8e_ab8c_7578,
++        from: 0x668,
++        to: 0x670,
++        every_host: true,
++        words: &[
++            0xD746_0006, // 668 v_lshl_add_u32 v6, v12, 4, v11 (3): the pixel's own entry
++            0x042D_090C,
++        ],
++    },
++    Code {
++        len: 8512,
++        fnv: 0x425f_4f8e_ab8c_7578,
++        from: 0x7e8,
++        to: 0x7f0,
++        every_host: true,
++        words: &[
++            0xD747_0027, // 7e8 v_add_lshl_u32 v39, s12, v12, 4 (3): the entries of column x + s12
++            0x0212_180C,
++        ],
++    },
++    Code {
++        len: 8512,
++        fnv: 0x425f_4f8e_ab8c_7578,
++        from: 0x868,
++        to: 0x870,
++        every_host: true,
++        words: &[
++            0xD8D8_0D04, // 868 ds_read_b32 v43, v43 offset:3332 (offset:4)
++            0x2B00_002B,
++        ],
++    },
++    Code {
++        len: 8512,
++        fnv: 0x425f_4f8e_ab8c_7578,
++        from: 0x938,
++        to: 0x940,
++        every_host: true,
++        words: &[
++            0xD8D8_0D04, // 938 ds_read_b32 v43, v43 offset:3332 (offset:4)
++            0x2B00_002B,
++        ],
++    },
++    Code {
++        len: 8512,
++        fnv: 0x425f_4f8e_ab8c_7578,
++        from: 0xa08,
++        to: 0xa10,
++        every_host: true,
++        words: &[
++            0xD8D8_0D04, // a08 ds_read_b32 v43, v43 offset:3332 (offset:4)
++            0x2B00_002B,
++        ],
++    },
++    Code {
++        len: 8512,
++        fnv: 0x425f_4f8e_ab8c_7578,
++        from: 0xad8,
++        to: 0xae0,
++        every_host: true,
++        words: &[
++            0xD8D8_0D04, // ad8 ds_read_b32 v43, v43 offset:3332 (offset:4)
++            0x2B00_002B,
++        ],
++    },
++    Code {
++        len: 8512,
++        fnv: 0x425f_4f8e_ab8c_7578,
++        from: 0xba4,
++        to: 0xbac,
++        every_host: true,
++        words: &[
++            0xD8D8_0D04, // ba4 ds_read_b32 v42, v42 offset:3332 (offset:4)
++            0x2A00_002A,
++        ],
++    },
++    // 34992f2b65a789a5: the fill's (x, y).
++    Code {
++        len: 9728,
++        fnv: 0x4a91_3b36_d8c4_f41d,
++        from: 0x2d0,
++        to: 0x2d8,
++        every_host: true,
++        words: &[
++            0x361C_0C8F, // 2d0 v_and_b32 v14, 15, v6 (7): x
++            0x2C1E_0C84, // 2d4 v_lshrrev_b32 v15, 4, v6 (3): y
++        ],
++    },
++    Code {
++        len: 9728,
++        fnv: 0x4a91_3b36_d8c4_f41d,
++        from: 0x39c,
++        to: 0x3a4,
++        every_host: true,
++        words: &[
++            0xD746_000E, // 39c v_lshl_add_u32 v14, v14, 4, v15 (3): the entry written
++            0x043D_090E,
++        ],
++    },
++    // The position's store, and the fill's test: three passes.
++    Code {
++        len: 9728,
++        fnv: 0x4a91_3b36_d8c4_f41d,
++        from: 0x470,
++        to: 0x480,
++        every_host: true,
++        words: &[
++            0xD834_0D04, // 470 ds_write_b32 v21, v15 offset:3332 (offset:4): the position
++            0x0000_0F15,
++            0x7DA6_0CFF, // 478 v_cmpx_le_u32 exec, 128, v6 (v_cmpx_gt_u32 exec, 0xffffffc0, v6)
++            0x0000_0080,
++        ],
++    },
++    // The reads.
++    Code {
++        len: 9728,
++        fnv: 0x4a91_3b36_d8c4_f41d,
++        from: 0x8c8,
++        to: 0x8d0,
++        every_host: true,
++        words: &[
++            0xD746_0009, // 8c8 v_lshl_add_u32 v9, v7, 4, v8 (3): the pixel's own entry
++            0x0421_0907,
++        ],
++    },
++    Code {
++        len: 9728,
++        fnv: 0x4a91_3b36_d8c4_f41d,
++        from: 0xa48,
++        to: 0xa50,
++        every_host: true,
++        words: &[
++            0xD747_001B, // a48 v_add_lshl_u32 v27, v27, v7, 4 (3)
++            0x0212_0F1B,
++        ],
++    },
++    Code {
++        len: 9728,
++        fnv: 0x4a91_3b36_d8c4_f41d,
++        from: 0xab0,
++        to: 0xab8,
++        every_host: true,
++        words: &[
++            0xD8D8_0D04, // ab0 ds_read_b32 v30, v30 offset:3332 (offset:4)
++            0x1E00_001E,
++        ],
++    },
++    Code {
++        len: 9728,
++        fnv: 0x4a91_3b36_d8c4_f41d,
++        from: 0xb6c,
++        to: 0xb74,
++        every_host: true,
++        words: &[
++            0xD746_001E, // b6c v_lshl_add_u32 v30, v27, 4, v8 (3)
++            0x0421_091B,
++        ],
++    },
++    Code {
++        len: 9728,
++        fnv: 0x4a91_3b36_d8c4_f41d,
++        from: 0xbd0,
++        to: 0xbd8,
++        every_host: true,
++        words: &[
++            0xD8D8_0D04, // bd0 ds_read_b32 v30, v30 offset:3332 (offset:4)
++            0x1E00_001E,
++        ],
++    },
++    Code {
++        len: 9728,
++        fnv: 0x4a91_3b36_d8c4_f41d,
++        from: 0xc98,
++        to: 0xca0,
++        every_host: true,
++        words: &[
++            0xD747_001C, // c98 v_add_lshl_u32 v28, v28, v7, 4 (3)
++            0x0212_0F1C,
++        ],
++    },
++    Code {
++        len: 9728,
++        fnv: 0x4a91_3b36_d8c4_f41d,
++        from: 0xd00,
++        to: 0xd08,
++        every_host: true,
++        words: &[
++            0xD8D8_0D04, // d00 ds_read_b32 v30, v30 offset:3332 (offset:4)
++            0x1E00_001E,
++        ],
++    },
++    Code {
++        len: 9728,
++        fnv: 0x4a91_3b36_d8c4_f41d,
++        from: 0xdd8,
++        to: 0xde0,
++        every_host: true,
++        words: &[
++            0x3434_2E84, // dd8 v_lshlrev_b32 v26, 4, v23 (3): column x + s14
++            0x3432_3084, // ddc v_lshlrev_b32 v25, 4, v24 (3): column x + 2 * s14
++        ],
++    },
++    Code {
++        len: 9728,
++        fnv: 0x4a91_3b36_d8c4_f41d,
++        from: 0x1008,
++        to: 0x100c,
++        every_host: true,
++        words: &[
++            0x343E_3E84, // 1008 v_lshlrev_b32 v31, 4, v31 (3): the column of the position read
++        ],
++    },
++    Code {
++        len: 9728,
++        fnv: 0x4a91_3b36_d8c4_f41d,
++        from: 0x1020,
++        to: 0x1028,
++        every_host: true,
++        words: &[
++            0xD8D8_0D04, // 1020 ds_read_b32 v27, v27 offset:3332 (offset:4)
++            0x1B00_001B,
++        ],
++    },
++    Code {
++        len: 9728,
++        fnv: 0x4a91_3b36_d8c4_f41d,
++        from: 0x12b8,
++        to: 0x12bc,
++        every_host: true,
++        words: &[
++            0x343E_3E84, // 12b8 v_lshlrev_b32 v31, 4, v31 (3): the same in the pass's second half
++        ],
++    },
++    Code {
++        len: 9728,
++        fnv: 0x4a91_3b36_d8c4_f41d,
++        from: 0x12d0,
++        to: 0x12d8,
++        every_host: true,
++        words: &[
++            0xD8D8_0D04, // 12d0 ds_read_b32 v27, v27 offset:3332 (offset:4)
++            0x1B00_001B,
++        ],
++    },
++    // The reflections' spatial filters, SpatialFilter_Std (63381c3250b287fa) and SpatialFilter
++    // (ff6fdf23ce0b9048): where they store a texel's filtered colour when the reflections are
++    // traced at the screen's resolution (`global_illumination_quality` ultra), which the console
++    // does not do. The two builds have the same head and the same end; the offsets are
++    // SpatialFilter_Std's, with SpatialFilter's in brackets.
++    //
++    // A thread is one reflection texel, `v0, v1` (0x118, 0x124), of a group of 8 x 8: one group
++    // for a 16 x 16 tile of the screen at half resolution and, as these builds read the group's
++    // number, four at full (`s6` = 1 or 2, 0x50-0x60, from the reflection's width against the
++    // screen's; the number is taken apart with it, 0x64-0x124. The tiles the title runs them
++    // for at full resolution are another rule's, below). The filter stores two things:
++    // - at the texel, `v0, v1`, its hit distance and hit vector (0x14d4 [0x3764]);
++    // - at the screen's pixels, its colour (0x13a4-0x14b4 [0x3634-0x3744]): it gathers a word
++    //   of each of four pixels at `(v0 + 0.5, v1 + 0.5) / reflection size` (0x23c-0x264), at
++    //   half resolution the texel's 2 x 2 pixels, and stores the colour at each of them whose
++    //   word is set without its bit 2: at `(2 * v0 + i, 2 * v1 + j)`.
++    // CS_TemporalResolve2_Opaque_FrameStatistics (71883e40620a567a, above) loads both: the hit
++    // distance and vector at a pixel's texel, `pixel / s46` (its 0x55c), and a texel's colour
++    // at `texel * s46 + the texel's sample offset` (its 0x2dc-0x390), which at half resolution
++    // is the pixel of the texel's four that was traced. (That the resolve's two are the
++    // filter's two is read from what the chain's programs store and load, not from the title's
++    // tables of views, which no shader holds: before the resolve, the filters alone store a
++    // colour by the screen's pixels; every other store of the opaque reflections' programs is
++    // by texels.)
++    //
++    // At full resolution `s46` is 1, a texel is a pixel, and the resolve loads texel (x, y)'s
++    // colour at (x, y), while these builds still store it at `(2 * x + i, 2 * y + j)`. The
++    // resolve then takes, for pixel (x, y), the colour filtered for texel (x / 2, y / 2), or,
++    // where nothing stored one this frame, what an earlier frame left there. The hit distance
++    // and vector it takes are the pixel's own.
++    //
++    // The rule: `s90`, which neither build writes or reads, is `2 - s6`, 1 at half resolution
++    // and 0 at full. It is made where a `s_waitcnt` was (0xcc: after `s6` is read from its
++    // lane, 0x60, and before 1 is taken from it, 0xfc; SCC, which `s_sub_i32` sets, is next
++    // written at 0xd4 with nothing reading it before; the first branch is at 0x144). The eight
++    // shifts and ors of the four stores' coordinates take `s90` where they took 1:
++    // `(v << s90) | s90` and `v << s90`. At half resolution that is the title's code. At full
++    // resolution each of the four stores is at `(v0, v1)`: the texel's colour is stored at the
++    // texel if any of the four gathered words is set without its bit 2. (The four are then the
++    // texel's own pixel and three beside it; which three, those after it or those before it,
++    // is the sampler's rounding of a coordinate on the pixel's centre, so no one of the four
++    // can be taken for the texel's own.)
++    //
++    // 63381c3250b287fa: `s90`.
++    Code {
++        len: 5504,
++        fnv: 0x5760_82ff_a6c8_171c,
++        from: 0xcc,
++        to: 0xd0,
++        every_host: true,
++        words: &[
++            0x81DA_0682, // cc s_sub_i32 s90, 2, s6 (s_waitcnt vmcnt(0))
++        ],
++    },
++    // The four stores' coordinates, in the title's order: (0, 1), (1, 1), (1, 0), (0, 0).
++    Code {
++        len: 5504,
++        fnv: 0x5760_82ff_a6c8_171c,
++        from: 0x13dc,
++        to: 0x13e8,
++        every_host: true,
++        words: &[
++            0xD76F_0008, // 13dc v_lshl_or_b32 v8, v1, s90, s90 (1, 1)
++            0x0168_B501,
++            0x340E_005A, // 13e4 v_lshlrev_b32 v7, s90, v0 (1)
++        ],
++    },
++    Code {
++        len: 5504,
++        fnv: 0x5760_82ff_a6c8_171c,
++        from: 0x1410,
++        to: 0x1420,
++        every_host: true,
++        words: &[
++            0xD76F_0003, // 1410 v_lshl_or_b32 v3, v1, s90, s90 (1, 1)
++            0x0168_B501,
++            0xD76F_0002, // 1418 v_lshl_or_b32 v2, v0, s90, s90 (1, 1)
++            0x0168_B500,
++        ],
++    },
++    Code {
++        len: 5504,
++        fnv: 0x5760_82ff_a6c8_171c,
++        from: 0x145c,
++        to: 0x1468,
++        every_host: true,
++        words: &[
++            0x3406_025A, // 145c v_lshlrev_b32 v3, s90, v1 (1)
++            0xD76F_0002, // 1460 v_lshl_or_b32 v2, v0, s90, s90 (1, 1)
++            0x0168_B500,
++        ],
++    },
++    Code {
++        len: 5504,
++        fnv: 0x5760_82ff_a6c8_171c,
++        from: 0x14a4,
++        to: 0x14ac,
++        every_host: true,
++        words: &[
++            0x3406_025A, // 14a4 v_lshlrev_b32 v3, s90, v1 (1)
++            0x3404_005A, // 14a8 v_lshlrev_b32 v2, s90, v0 (1)
++        ],
++    },
++    // ff6fdf23ce0b9048: the same.
++    Code {
++        len: 14336,
++        fnv: 0x0af3_8db4_05c5_9ec3,
++        from: 0xcc,
++        to: 0xd0,
++        every_host: true,
++        words: &[
++            0x81DA_0682, // cc s_sub_i32 s90, 2, s6 (s_waitcnt vmcnt(0))
++        ],
++    },
++    Code {
++        len: 14336,
++        fnv: 0x0af3_8db4_05c5_9ec3,
++        from: 0x366c,
++        to: 0x3678,
++        every_host: true,
++        words: &[
++            0xD76F_000C, // 366c v_lshl_or_b32 v12, v1, s90, s90 (1, 1)
++            0x0168_B501,
++            0x3416_005A, // 3674 v_lshlrev_b32 v11, s90, v0 (1)
++        ],
++    },
++    Code {
++        len: 14336,
++        fnv: 0x0af3_8db4_05c5_9ec3,
++        from: 0x36a0,
++        to: 0x36b0,
++        every_host: true,
++        words: &[
++            0xD76F_0003, // 36a0 v_lshl_or_b32 v3, v1, s90, s90 (1, 1)
++            0x0168_B501,
++            0xD76F_0002, // 36a8 v_lshl_or_b32 v2, v0, s90, s90 (1, 1)
++            0x0168_B500,
++        ],
++    },
++    Code {
++        len: 14336,
++        fnv: 0x0af3_8db4_05c5_9ec3,
++        from: 0x36ec,
++        to: 0x36f8,
++        every_host: true,
++        words: &[
++            0x3406_025A, // 36ec v_lshlrev_b32 v3, s90, v1 (1)
++            0xD76F_0002, // 36f0 v_lshl_or_b32 v2, v0, s90, s90 (1, 1)
++            0x0168_B500,
++        ],
++    },
++    Code {
++        len: 14336,
++        fnv: 0x0af3_8db4_05c5_9ec3,
++        from: 0x3734,
++        to: 0x373c,
++        every_host: true,
++        words: &[
++            0x3406_025A, // 3734 v_lshlrev_b32 v3, s90, v1 (1)
++            0x3404_005A, // 3738 v_lshlrev_b32 v2, s90, v0 (1)
++        ],
++    },
++    // The same two filters: the tiles they are run for when the reflections are traced at the
++    // screen's resolution. (Offsets as above: SpatialFilter_Std's, SpatialFilter's in brackets.)
++    //
++    // CS_Tiling_Generate_Opaque (2cc4c197ee29e291) lists the 16 x 16 tiles of the screen that
++    // hold a pixel with reflections, in two forms: a tile's corner in pixels over two, counted
++    // once a tile, and its corner in pixels, counted four times a tile. It makes them for the
++    // passes that take every tile (its table +0x100 and +0x160, counted at +0x80 +64 and +0:
++    // 0x4fc-0x6d0, the first only at half resolution, 0x520-0x52c) and, at either resolution,
++    // for each of the tiles' two kinds (LDS[0], 0x474-0x488; 0x73c-0x858: the lists at +0x120
++    // and +0x60, counted at +0x140 +0 and +32, and those at +0xa0 and +0xe0, counted at +64 and
++    // +96). A pass that goes by tiles takes a tile's corner from its list as its texels' and
++    // its group's number as `tile * s6 * s6 + the group in the tile` (here 0x64-0x124): the
++    // first form fits it at half resolution, the second at full.
++    //
++    // The list and the count are the title's to give. At full resolution it gives every other
++    // such pass of the reflections the second form, and these two the first, as at half. (A
++    // diagnostics capture of a frame at `global_illumination_quality` high and of one at ultra,
++    // 2656 x 1104, names each pass's views and the address of its dispatch's arguments. At
++    // ultra the prepass, the budget, the ray bins and the resolve have the tiling's +0x160 list
++    // and the count at +0x80 +0, the shader bins the count at +32, the alpha chain's passes
++    // their tiling's likewise; SpatialFilter_Std and SpatialFilter have the lists at +0x120 and
++    // +0x60 and the counts at +0x140 +0 and +32, at ultra as at high. No pass has the lists at
++    // +0xa0 and +0xe0.) At full resolution a filter then runs a quarter of the groups its
++    // tiles take, for the first quarter of its list, and a group filters 8 x 8 texels of the
++    // 16 x 16 at half of its tile's place. A texel with reflections has its colour stored in
++    // a frame that lists, in that quarter, a tile at twice the texel's place, and keeps an
++    // earlier frame's in every other: no other program stores the colour of a pixel with
++    // reflections (34fb51b8a0312e82, before the filters, stores that of a pixel without, its
++    // 0x11ec-0x1750: by bit 2 of the word the filters gather). The texels of the screen's
++    // right and lower halves are never filtered. On the screen: a reflection stays as it was
++    // until something with reflections is at twice its place.
++    //
++    // The rule: a group is one tile at either resolution, as the title lists and counts them,
++    // and at full resolution a thread filters four texels, one of each 8 x 8 of the tile, in
++    // four passes of the program. Registers neither build names hold what a pass needs of the
++    // one before: `s91` the pass; `s92` the group's number (`s10`, which the title's head
++    // also uses as scratch, 0x9c, and the body loads over, 0x148); `s93` the passes,
++    // `s6 * s6`; `s[94:95]` EXEC as the program is entered; `s96` the title's `s4` (`s5` is 0
++    // from the head on, and the body loads over both).
++    // - 0x0-0x18: the head's three moves (the title's 0x1c-0x24), then those registers. (The 28
++    //   bytes before 0x1c were two `v_nop` of three words and an `s_inst_prefetch`.)
++    // - 0x28-0x60, the title's, starts a pass: the constants, and `s6`.
++    // - 0x64-0x6c: `s93`; the tile, `s9`, is the group's number. (The title's division of the
++    //   number by `s6 * s6`, 0x64-0xbc, is gone; at half resolution its quotient was the number.)
++    // - 0x70-0x94, jumped over on the way in and reached from the program's two ends (0x29c
++    //   [0x2a8], where no pixel of the group's texels has reflections, and 0x14dc [0x376c]:
++    //   each an `s_endpgm` in the title's code): the next pass, or the end. For a pass EXEC is
++    //   the entry's again, `v0, v1` are the thread's place in its group again (`& 7`, with
++    //   EXEC restored first: they hold the texel from 0x118 and 0x124, nothing else writes
++    //   them, and a group's first texel is a multiple of 8 on both axes) and `s4, s5` are
++    //   the head's.
++    // - 0xf0-0xfc: the group in the tile, `s0`, is the pass, where the title had the
++    //   division's remainder, and the tile's corner, `s3, s2`, is shifted left by `s6 - 1`
++    //   (the title's `s6 - 1`, moved up from 0xfc): by 1 at full resolution, to texels.
++    // At half resolution `s93` is 1 and the shift 0: one pass, the title's code. A pass reads
++    // nothing an earlier one wrote but the registers above and the table's address, `s[64:65]`
++    // [`s[76:77]`], which only the head writes: the title's code, one pass, reads no register
++    // it has not written but its inputs (`s4`, `s5`, `s10`, `v0`, `v1`), and the two reads of
++    // a lane's value for the wave (0x60, 0xd0) are of values every lane and every pass has
++    // alike. With the list in the second form and its count the rule would be wrong: the
++    // title gives these two programs that at neither setting.
++    //
++    // 63381c3250b287fa.
++    Code {
++        len: 5504,
++        fnv: 0x5760_82ff_a6c8_171c,
++        from: 0x0,
++        to: 0x28,
++        every_host: true,
++        words: &[
++            0xBEC0_0305, // 0 s_mov_b32 s64, s5 (the title's 0x1c)
++            0xBE85_0380, // 4 s_mov_b32 s5, 0 (0x20)
++            0xBEC1_0380, // 8 s_mov_b32 s65, 0 (0x24)
++            0xBEE0_0304, // c s_mov_b32 s96, s4
++            0xBEDE_047E, // 10 s_mov_b64 s[94:95], exec
++            0xBEDC_030A, // 14 s_mov_b32 s92, s10: the group
++            0xBEDB_0380, // 18 s_mov_b32 s91, 0: the pass
++        ],
++    },
++    // The tile and the passes; then, jumped over, what follows a pass.
++    Code {
++        len: 5504,
++        fnv: 0x5760_82ff_a6c8_171c,
++        from: 0x64,
++        to: 0xc0,
++        every_host: true,
++        words: &[
++            0x935D_0606, // 64 s_mul_i32 s93, s6, s6: the passes, 1 or 4
++            0xBE89_035C, // 68 s_mov_b32 s9, s92: the tile is the group
++            0xBF82_0014, // 6c s_branch 0xc0
++            0x815B_815B, // 70 s_add_i32 s91, s91, 1
++            0xBF0A_5D5B, // 74 s_cmp_lt_u32 s91, s93
++            0xBF84_0006, // 78 s_cbranch_scc0 0x94
++            0xBEFE_045E, // 7c s_mov_b64 exec, s[94:95]
++            0x3600_0087, // 80 v_and_b32 v0, 7, v0: the thread in its group again
++            0x3602_0287, // 84 v_and_b32 v1, 7, v1
++            0xBE84_0360, // 88 s_mov_b32 s4, s96
++            0xBE85_0380, // 8c s_mov_b32 s5, 0
++            0xBF82_FFE5, // 90 s_branch 0x28
++            0xBF81_0000, // 94 s_endpgm
++        ],
++    },
++    // The group in the tile is the pass, and the tile's corner is in texels.
++    Code {
++        len: 5504,
++        fnv: 0x5760_82ff_a6c8_171c,
++        from: 0xf0,
++        to: 0x100,
++        every_host: true,
++        words: &[
++            0xBE80_035B, // f0 s_mov_b32 s0, s91
++            0x8106_C106, // f4 s_add_i32 s6, s6, -1 (the title's 0xfc)
++            0x8F03_0603, // f8 s_lshl_b32 s3, s3, s6: x
++            0x8F02_0602, // fc s_lshl_b32 s2, s2, s6: y
++        ],
++    },
++    // The program's two ends.
++    Code {
++        len: 5504,
++        fnv: 0x5760_82ff_a6c8_171c,
++        from: 0x29c,
++        to: 0x2a0,
++        every_host: true,
++        words: &[
++            0xBF82_FF74, // 29c s_branch 0x70 (s_endpgm)
++        ],
++    },
++    Code {
++        len: 5504,
++        fnv: 0x5760_82ff_a6c8_171c,
++        from: 0x14dc,
++        to: 0x14e0,
++        every_host: true,
++        words: &[
++            0xBF82_FAE4, // 14dc s_branch 0x70 (s_endpgm)
++        ],
++    },
++    // ff6fdf23ce0b9048: the same, its table's address in `s[76:77]`.
++    Code {
++        len: 14336,
++        fnv: 0x0af3_8db4_05c5_9ec3,
++        from: 0x0,
++        to: 0x28,
++        every_host: true,
++        words: &[
++            0xBECC_0305, // 0 s_mov_b32 s76, s5 (the title's 0x1c)
++            0xBE85_0380, // 4 s_mov_b32 s5, 0 (0x20)
++            0xBECD_0380, // 8 s_mov_b32 s77, 0 (0x24)
++            0xBEE0_0304, // c s_mov_b32 s96, s4
++            0xBEDE_047E, // 10 s_mov_b64 s[94:95], exec
++            0xBEDC_030A, // 14 s_mov_b32 s92, s10: the group
++            0xBEDB_0380, // 18 s_mov_b32 s91, 0: the pass
++        ],
++    },
++    // The tile and the passes; then, jumped over, what follows a pass.
++    Code {
++        len: 14336,
++        fnv: 0x0af3_8db4_05c5_9ec3,
++        from: 0x64,
++        to: 0xc0,
++        every_host: true,
++        words: &[
++            0x935D_0606, // 64 s_mul_i32 s93, s6, s6: the passes, 1 or 4
++            0xBE89_035C, // 68 s_mov_b32 s9, s92: the tile is the group
++            0xBF82_0014, // 6c s_branch 0xc0
++            0x815B_815B, // 70 s_add_i32 s91, s91, 1
++            0xBF0A_5D5B, // 74 s_cmp_lt_u32 s91, s93
++            0xBF84_0006, // 78 s_cbranch_scc0 0x94
++            0xBEFE_045E, // 7c s_mov_b64 exec, s[94:95]
++            0x3600_0087, // 80 v_and_b32 v0, 7, v0: the thread in its group again
++            0x3602_0287, // 84 v_and_b32 v1, 7, v1
++            0xBE84_0360, // 88 s_mov_b32 s4, s96
++            0xBE85_0380, // 8c s_mov_b32 s5, 0
++            0xBF82_FFE5, // 90 s_branch 0x28
++            0xBF81_0000, // 94 s_endpgm
++        ],
++    },
++    // The group in the tile is the pass, and the tile's corner is in texels.
++    Code {
++        len: 14336,
++        fnv: 0x0af3_8db4_05c5_9ec3,
++        from: 0xf0,
++        to: 0x100,
++        every_host: true,
++        words: &[
++            0xBE80_035B, // f0 s_mov_b32 s0, s91
++            0x8106_C106, // f4 s_add_i32 s6, s6, -1 (the title's 0xfc)
++            0x8F03_0603, // f8 s_lshl_b32 s3, s3, s6: x
++            0x8F02_0602, // fc s_lshl_b32 s2, s2, s6: y
++        ],
++    },
++    // The program's two ends.
++    Code {
++        len: 14336,
++        fnv: 0x0af3_8db4_05c5_9ec3,
++        from: 0x2a8,
++        to: 0x2ac,
++        every_host: true,
++        words: &[
++            0xBF82_FF71, // 2a8 s_branch 0x70 (s_endpgm)
++        ],
++    },
++    Code {
++        len: 14336,
++        fnv: 0x0af3_8db4_05c5_9ec3,
++        from: 0x376c,
++        to: 0x3770,
++        every_host: true,
++        words: &[
++            0xBF82_F240, // 376c s_branch 0x70 (s_endpgm)
++        ],
++    },
++]
+diff --git a/crates/larp-shader/src/emit/by_hash/lds_bytes.rs b/crates/larp-shader/src/emit/by_hash/lds_bytes.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..a8e716140aadf4236986118958c339799a78cafd
+--- /dev/null
++++ b/crates/larp-shader/src/emit/by_hash/lds_bytes.rs
+@@ -0,0 +1,15 @@
++// The entries of `by_hash::LDS_BYTES` (`LARP_GI_ULTRA_REFLECT_FIX`, on unless `=0`): data only, read by the code
++// there (which says what an entry means); not part of the translator's identity (`crate::sources`):
++// each program's cache key takes what applies to it (`crate::emit::rules_for`). From zeldapkmn/larp-RT
++// (60d5d4a16, GPL-3.0-or-later), with the rules of `gi_ultra_reflect.rs`.
++&[
++    // The reflections' temporal resolves, whose cache of reflection texels `GI_ULTRA_REFLECT`
++    // widens from 8 to 16 entries a column (the layout and the reason: with the rules there).
++    // LDS[0] is the group's flag or mask, the colours are at 260 + 12 * entry and the positions
++    // at 3332 + 4 * entry, for entries 0..255: 4,356 bytes, in the 512-byte steps of a header.
++    // Both headers allocate 1,536 (the 8 x 8 entries end at byte 1028).
++    // 71883e40620a567a, CS_TemporalResolve2_Opaque_FrameStatistics
++    (8512, 0x425f_4f8e_ab8c_7578, 4608),
++    // 34992f2b65a789a5, TemporalResolve1_Alpha
++    (9728, 0x4a91_3b36_d8c4_f41d, 4608),
++]
+diff --git a/crates/larp-shader/src/emit/lower.rs b/crates/larp-shader/src/emit/lower.rs
+index 74d18f65fdd94cba299f26542fcf4d934a02d963..38cebeef81cde95a76a09ddde250b54441415731 100644
+--- a/crates/larp-shader/src/emit/lower.rs
++++ b/crates/larp-shader/src/emit/lower.rs
+@@ -6680,7 +6680,7 @@ impl<'a> Lower<'a> {
+         let mut gone_slot: Option<u32> = None;
+         if let StageIo::Cs(cs) = x.native.io {
+             s.threads = Some(cs.threads);
+-            s.lds_dwords = cs.lds_bytes() / 4;
++            s.lds_dwords = super::by_hash::lds_bytes(&x.native.code, &cs) / 4;
+             // by hash: the LDS the program's own arrays take, short of what the console allocates
+             let own_barriers = super::by_hash::current_lowering().own_barriers;
+             if let Some(own) = own_barriers {
+@@ -12276,7 +12276,7 @@ impl<'a> Lower<'a> {
+                 return None;
+             }
+             let bytes = at.checked_add(off)?;
+-            if bytes % 4 != 0 || bytes / 4 >= cs.lds_bytes() / 4 {
++            if bytes % 4 != 0 || bytes / 4 >= super::by_hash::lds_bytes(&self.x.native.code, &cs) / 4 {
+                 return None;
+             }
+             out.push((bytes, constant(data.get(e)?)?));
+diff --git a/crates/larp-shader/tests/reflection_cache.rs b/crates/larp-shader/tests/reflection_cache.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..ae67d41d00de12eb92be7fcff70d8e32410bef15
+--- /dev/null
++++ b/crates/larp-shader/tests/reflection_cache.rs
+@@ -0,0 +1,152 @@
++// From zeldapkmn/larp-RT (60d5d4a16, GPL-3.0-or-later): the tests of LARP_GI_ULTRA_REFLECT_FIX's rules,
++// which live in `gi_ultra_reflect.rs` here (`code.rs` there).
++//! Issue #1474: the reflections' two temporal resolves keep a cache of reflection
++//! texels in LDS that the console's builds index as `x * 8 + y`, which holds what
++//! a thread group reads at half resolution only. The rules of `gi_ultra_reflect.rs` make it
++//! `x * 16 + y`, filled in three passes, with the samples' positions moved behind
++//! the colours, and `lds_bytes.rs` gives both programs the LDS that takes.
++//!
++//! Here, not in `src/`, and read from the text of the two data files, as
++//! `shadow_atlas.rs` does and for the reason it gives; the same layout of
++//! `gi_ultra_reflect.rs` is assumed (`Code {`, `fnv: 0x..,` on one line, `words: &[` closed
++//! by `]` outside comments), and of `lds_bytes.rs` one entry a line.
++
++use std::path::Path;
++
++const OPAQUE: &str = "0x425f_4f8e_ab8c_7578"; // 71883e40620a567a
++const ALPHA: &str = "0x4a91_3b36_d8c4_f41d"; // 34992f2b65a789a5
++
++fn data(name: &str) -> String {
++    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/emit/by_hash").join(name);
++    std::fs::read_to_string(path).unwrap()
++}
++
++/// The words of every rule of `gi_ultra_reflect.rs` whose `fnv` is `fnv`, in table order.
++fn rule_words(fnv: &str) -> Vec<u32> {
++    let text = data("gi_ultra_reflect.rs");
++    let mut words = Vec::new();
++    for rule in text.split("Code {").skip(1) {
++        if !rule.contains(&format!("fnv: {fnv},")) {
++            continue;
++        }
++        let list = rule.split("words: &[").nth(1).unwrap();
++        for line in list.lines().map(|l| l.split("//").next().unwrap().trim()) {
++            let (line, end) = match line.split_once(']') {
++                Some((line, _)) => (line, true),
++                None => (line, false),
++            };
++            for word in line.split(',').map(str::trim).filter(|w| !w.is_empty()) {
++                let hex = word.trim_start_matches("0x").replace('_', "");
++                words.push(u32::from_str_radix(&hex, 16).unwrap());
++            }
++            if end {
++                break;
++            }
++        }
++    }
++    assert!(!words.is_empty(), "no rule with fnv {fnv}");
++    words
++}
++
++/// `words` in SP3 syntax (both programs are of 64-lane waves).
++fn text(words: &[u32]) -> Vec<String> {
++    let mut bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
++    bytes.extend(0xBF81_0000u32.to_le_bytes()); // s_endpgm, so the decoder ends there
++    let insts = larp_shader::gfx10::decode(&bytes).unwrap();
++    insts[..insts.len() - 1].iter().map(|i| i.text(true)).collect()
++}
++
++/// The LDS `lds_bytes.rs` gives the program whose code has `fnv`.
++fn lds_bytes(fnv: &str) -> u32 {
++    let text = data("lds_bytes.rs");
++    let line = text
++        .lines()
++        .map(|l| l.split("//").next().unwrap())
++        .find(|l| l.contains(fnv))
++        .unwrap_or_else(|| panic!("no LDS for fnv {fnv}"));
++    let fields: Vec<&str> = line.split(',').map(|f| f.trim().trim_matches(['(', ')'])).collect();
++    fields[2].parse().unwrap()
++}
++
++#[test]
++fn the_cache_has_sixteen_entries_a_column() {
++    // 71883e40620a567a: the fill's (x, y) and entry, the position's store and the
++    // test of three passes, then the reads (the pixel's own entry, a column's, and
++    // the five positions).
++    assert_eq!(
++        text(&rule_words(OPAQUE)),
++        [
++            "v_and_b32 v11, 15, v7",
++            "v_lshrrev_b32 v12, 4, v7",
++            "v_lshl_add_u32 v11, v11, 4, v12",
++            "ds_write_b32 v19, v12 offset:3332",
++            "v_cmpx_le_u32 exec, lit(0x00000080), v7",
++            "v_lshl_add_u32 v6, v12, 4, v11",
++            "v_add_lshl_u32 v39, s12, v12, 4",
++            "ds_read_b32 v43, v43 offset:3332",
++            "ds_read_b32 v43, v43 offset:3332",
++            "ds_read_b32 v43, v43 offset:3332",
++            "ds_read_b32 v43, v43 offset:3332",
++            "ds_read_b32 v42, v42 offset:3332",
++        ]
++    );
++    // The words they replace: the title's 8 entries a column, positions at 4, one pass.
++    assert_eq!(
++        text(&[
++            0x3616_0E87, 0x2C18_0E83, 0xD746_000B, 0x0431_070B, 0xD834_0004, 0x0000_0C13,
++            0x7DA8_0EFF, 0xFFFF_FFC0,
++        ]),
++        [
++            "v_and_b32 v11, 7, v7",
++            "v_lshrrev_b32 v12, 3, v7",
++            "v_lshl_add_u32 v11, v11, 3, v12",
++            "ds_write_b32 v19, v12 offset:4",
++            "v_cmpx_gt_u32 exec, lit(0xffffffc0), v7",
++        ]
++    );
++    // 34992f2b65a789a5: the same, with its nine `<< 3` of an x.
++    assert_eq!(
++        text(&rule_words(ALPHA)),
++        [
++            "v_and_b32 v14, 15, v6",
++            "v_lshrrev_b32 v15, 4, v6",
++            "v_lshl_add_u32 v14, v14, 4, v15",
++            "ds_write_b32 v21, v15 offset:3332",
++            "v_cmpx_le_u32 exec, lit(0x00000080), v6",
++            "v_lshl_add_u32 v9, v7, 4, v8",
++            "v_add_lshl_u32 v27, v27, v7, 4",
++            "ds_read_b32 v30, v30 offset:3332",
++            "v_lshl_add_u32 v30, v27, 4, v8",
++            "ds_read_b32 v30, v30 offset:3332",
++            "v_add_lshl_u32 v28, v28, v7, 4",
++            "ds_read_b32 v30, v30 offset:3332",
++            "v_lshlrev_b32 v26, 4, v23",
++            "v_lshlrev_b32 v25, 4, v24",
++            "v_lshlrev_b32 v31, 4, v31",
++            "ds_read_b32 v27, v27 offset:3332",
++            "v_lshlrev_b32 v31, 4, v31",
++            "ds_read_b32 v27, v27 offset:3332",
++        ]
++    );
++}
++
++/// The positions start behind the colours of entries 0..255 (three dwords each from
++/// byte 260, which the rules leave where they are) and end inside the program's LDS.
++#[test]
++fn the_cache_fits_its_lds() {
++    for fnv in [OPAQUE, ALPHA] {
++        let offsets: Vec<u32> = text(&rule_words(fnv))
++            .iter()
++            .filter(|t| t.starts_with("ds_"))
++            .map(|t| t.rsplit("offset:").next().unwrap().parse().unwrap())
++            .collect();
++        let positions = offsets[0];
++        assert_eq!(offsets.len(), 6, "{fnv}: one store and five reads of a position");
++        assert!(offsets.iter().all(|&o| o == positions), "{fnv}: {offsets:?}");
++        assert!(
++            positions.is_multiple_of(4) && positions >= 260 + 12 * 256,
++            "{fnv}: positions at {positions}"
++        );
++        assert!(positions + 4 * 256 <= lds_bytes(fnv), "{fnv}: {} bytes of LDS", lds_bytes(fnv));
++    }
++}
+diff --git a/crates/larp-shader/tests/reflection_filter.rs b/crates/larp-shader/tests/reflection_filter.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..6cebc0e084d8c339461a6eed1751d061f74164be
+--- /dev/null
++++ b/crates/larp-shader/tests/reflection_filter.rs
+@@ -0,0 +1,558 @@
++// From zeldapkmn/larp-RT (60d5d4a16, GPL-3.0-or-later): the tests of LARP_GI_ULTRA_REFLECT_FIX's rules,
++// which live in `gi_ultra_reflect.rs` here (`code.rs` there).
++//! The reflections' two spatial filters when the reflections are traced at the
++//! screen's resolution (`global_illumination_quality` ultra), by the rules of
++//! `gi_ultra_reflect.rs`. Two things, each a set of rules:
++//!
++//! - Where a texel's colour is stored (the rules that name `s90`). The filters
++//!   store it at the screen's pixels of the texel, `(2 * x + i, 2 * y + j)`,
++//!   which is where the temporal resolve loads it at half resolution only. The
++//!   rules make the 2 a shift by `s90`, which they set to 1 at half resolution
++//!   and to 0 at full, where a texel is a pixel and the resolve loads the colour
++//!   at `(x, y)`.
++//! - Which texels a group filters (the other rules). The title lists the tiles
++//!   for these two programs by their corners in pixels over two and runs one
++//!   group a tile at either resolution, where the programs take a list in
++//!   texels and four groups a tile at full resolution. The rules make a group a
++//!   tile at both, its corner in texels, and the program four passes at full
++//!   resolution: one for each 8 x 8 of the tile's 16 x 16 texels.
++//!
++//! Here, not in `src/`, and read from the text of the data file, as
++//! `shadow_atlas.rs` and `reflection_cache.rs` do and for the reason the first
++//! gives; the same layout of `gi_ultra_reflect.rs` is assumed (`Code {`, `fnv: 0x..,` and
++//! `from: 0x..,` each on one line, `words: &[` closed by `]` outside comments).
++
++use std::path::Path;
++
++const STD: &str = "0x5760_82ff_a6c8_171c"; // 63381c3250b287fa
++const FULL: &str = "0x0af3_8db4_05c5_9ec3"; // ff6fdf23ce0b9048
++
++/// The rules of `gi_ultra_reflect.rs` whose `fnv` is `fnv`, in table order: where each starts in
++/// the program and its words.
++fn rules(fnv: &str) -> Vec<(usize, Vec<u32>)> {
++    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/emit/by_hash/gi_ultra_reflect.rs");
++    let text = std::fs::read_to_string(path).unwrap();
++    let mut rules = Vec::new();
++    for rule in text.split("Code {").skip(1) {
++        if !rule.contains(&format!("fnv: {fnv},")) {
++            continue;
++        }
++        let from = rule
++            .split("from: 0x")
++            .nth(1)
++            .unwrap()
++            .split(',')
++            .next()
++            .unwrap();
++        let from = usize::from_str_radix(from, 16).unwrap();
++        let mut words = Vec::new();
++        let list = rule.split("words: &[").nth(1).unwrap();
++        for line in list.lines().map(|l| l.split("//").next().unwrap().trim()) {
++            let (line, end) = match line.split_once(']') {
++                Some((line, _)) => (line, true),
++                None => (line, false),
++            };
++            for word in line.split(',').map(str::trim).filter(|w| !w.is_empty()) {
++                let hex = word.trim_start_matches("0x").replace('_', "");
++                words.push(u32::from_str_radix(&hex, 16).unwrap());
++            }
++            if end {
++                break;
++            }
++        }
++        rules.push((from, words));
++    }
++    assert!(!rules.is_empty(), "no rule with fnv {fnv}");
++    rules
++}
++
++/// Whether a rule is one of the stores': it names `s90`.
++fn of_the_stores(words: &[u32]) -> bool {
++    text(words).iter().any(|t| t.contains("s90"))
++}
++
++/// The words of the rules of the stores (`s90`), in table order.
++fn rule_words(fnv: &str) -> Vec<u32> {
++    rules(fnv)
++        .into_iter()
++        .filter(|(_, w)| of_the_stores(w))
++        .flat_map(|(_, w)| w)
++        .collect()
++}
++
++/// The rules of the tiles: where each starts, and its instructions ([`text_at`]).
++fn tile_rules(fnv: &str) -> Vec<(usize, Vec<String>)> {
++    rules(fnv)
++        .into_iter()
++        .filter(|(_, w)| !of_the_stores(w))
++        .map(|(at, w)| (at, text_at(at, &w)))
++        .collect()
++}
++
++/// `words` in SP3 syntax (both programs are of 64-lane waves).
++fn text(words: &[u32]) -> Vec<String> {
++    text_at(0, words)
++}
++
++/// `words`, which start at `at` in their program, in SP3 syntax, with a branch as its
++/// name and its target's place in the program (`s_branch 0xc0`): a branch's word holds
++/// the distance in words from the instruction after it.
++fn text_at(at: usize, words: &[u32]) -> Vec<String> {
++    const S_NOP: u32 = 0xBF80_0000;
++    let own = |w: u32| matches!(w >> 16, 0xBF81 | 0xBF82 | 0xBF84 | 0xBF85);
++    // None of these rules' words is an instruction's second: each is decoded alone.
++    let plain: Vec<u32> = words
++        .iter()
++        .map(|&w| if own(w) { S_NOP } else { w })
++        .collect();
++    let mut bytes: Vec<u8> = plain.iter().flat_map(|w| w.to_le_bytes()).collect();
++    bytes.extend(0xBF81_0000u32.to_le_bytes()); // s_endpgm, so the decoder ends there
++    let insts = larp_shader::gfx10::decode(&bytes).unwrap();
++    let mut out: Vec<String> = insts[..insts.len() - 1]
++        .iter()
++        .map(|i| i.text(true))
++        .collect();
++    // A word of the decoder's own text for each word that is an instruction of its own;
++    // a two-word instruction (the stores' rules have them) is one line, and none of
++    // those rules has a branch.
++    if words.iter().any(|&w| own(w)) {
++        assert_eq!(
++            out.len(),
++            words.len(),
++            "a branch among instructions of two words"
++        );
++        for (k, &w) in words.iter().enumerate().filter(|(_, w)| own(**w)) {
++            let to = (at + 4 * k + 4).wrapping_add_signed(4 * isize::from(w as u16 as i16));
++            out[k] = match w >> 16 {
++                0xBF81 => "s_endpgm".to_owned(),
++                0xBF82 => format!("s_branch {to:#x}"),
++                0xBF84 => format!("s_cbranch_scc0 {to:#x}"),
++                _ => format!("s_cbranch_scc1 {to:#x}"),
++            };
++        }
++    }
++    out
++}
++
++/// What the rules' coordinate instructions give a texel `(v0, v1)` when `s90` is
++/// `s`: the destination register and its value, in the rules' order. (The only
++/// instructions of the rules besides the one that makes `s90`.)
++fn coordinates(rule: &[String], s: u32, v0: u32, v1: u32) -> Vec<(String, u32)> {
++    let value = |op: &str| match op {
++        "v0" => v0,
++        "v1" => v1,
++        "s90" => s,
++        _ => panic!("operand {op}"),
++    };
++    rule.iter()
++        .filter(|t| !t.starts_with("s_sub_i32"))
++        .map(|t| {
++            let (name, ops) = t.split_once(' ').unwrap();
++            let ops: Vec<&str> = ops.split(", ").collect();
++            let r = match name {
++                // dst = (a << b) | c
++                "v_lshl_or_b32" => (value(ops[1]) << value(ops[2])) | value(ops[3]),
++                // dst = b << a
++                "v_lshlrev_b32" => value(ops[2]) << value(ops[1]),
++                _ => panic!("instruction {t}"),
++            };
++            (ops[0].to_owned(), r)
++        })
++        .collect()
++}
++
++#[test]
++fn the_stores_shift_by_s90() {
++    // 63381c3250b287fa: `s90`, then the coordinates of the four stores, each y then
++    // x: the pixels (0, 1), (1, 1), (1, 0) and (0, 0) of the texel.
++    assert_eq!(
++        text(&rule_words(STD)),
++        [
++            "s_sub_i32 s90, 2, s6",
++            "v_lshl_or_b32 v8, v1, s90, s90",
++            "v_lshlrev_b32 v7, s90, v0",
++            "v_lshl_or_b32 v3, v1, s90, s90",
++            "v_lshl_or_b32 v2, v0, s90, s90",
++            "v_lshlrev_b32 v3, s90, v1",
++            "v_lshl_or_b32 v2, v0, s90, s90",
++            "v_lshlrev_b32 v3, s90, v1",
++            "v_lshlrev_b32 v2, s90, v0",
++        ]
++    );
++    // The words they replace: a wait, and the title's shifts by 1.
++    assert_eq!(
++        text(&[
++            0xBF8C_3F70,
++            0xD76F_0008,
++            0x0205_0301,
++            0x340E_0081,
++            0xD76F_0003,
++            0x0205_0301,
++            0xD76F_0002,
++            0x0205_0300,
++            0x3406_0281,
++            0xD76F_0002,
++            0x0205_0300,
++            0x3406_0281,
++            0x3404_0081,
++        ]),
++        [
++            "s_waitcnt vmcnt(0)",
++            "v_lshl_or_b32 v8, v1, 1, 1",
++            "v_lshlrev_b32 v7, 1, v0",
++            "v_lshl_or_b32 v3, v1, 1, 1",
++            "v_lshl_or_b32 v2, v0, 1, 1",
++            "v_lshlrev_b32 v3, 1, v1",
++            "v_lshl_or_b32 v2, v0, 1, 1",
++            "v_lshlrev_b32 v3, 1, v1",
++            "v_lshlrev_b32 v2, 1, v0",
++        ]
++    );
++    // ff6fdf23ce0b9048: the same, with its first store's registers.
++    assert_eq!(
++        text(&rule_words(FULL)),
++        [
++            "s_sub_i32 s90, 2, s6",
++            "v_lshl_or_b32 v12, v1, s90, s90",
++            "v_lshlrev_b32 v11, s90, v0",
++            "v_lshl_or_b32 v3, v1, s90, s90",
++            "v_lshl_or_b32 v2, v0, s90, s90",
++            "v_lshlrev_b32 v3, s90, v1",
++            "v_lshl_or_b32 v2, v0, s90, s90",
++            "v_lshlrev_b32 v3, s90, v1",
++            "v_lshlrev_b32 v2, s90, v0",
++        ]
++    );
++}
++
++/// With `s90` = 1 (half resolution: `s6` is 1) the four stores are at the texel's four
++/// pixels, as in the title's code; with `s90` = 0 (full: `s6` is 2) all four are at the
++/// texel.
++#[test]
++fn a_texel_is_stored_at_its_pixels() {
++    for fnv in [STD, FULL] {
++        let rule = text(&rule_words(fnv));
++        for (x, y) in [(0, 0), (1, 0), (257, 129), (1327, 551), (2655, 1103)] {
++            let pairs = |s| -> Vec<(u32, u32)> {
++                let c = coordinates(&rule, s, x, y);
++                assert_eq!(c.len(), 8, "{fnv}: four stores' coordinates");
++                // A store's y, then its x: (x, y).
++                c.chunks(2)
++                    .map(|p| {
++                        assert!(
++                            ["v8", "v12", "v3"].contains(&p[0].0.as_str()),
++                            "{fnv}: y in {p:?}"
++                        );
++                        assert!(
++                            ["v7", "v11", "v2"].contains(&p[1].0.as_str()),
++                            "{fnv}: x in {p:?}"
++                        );
++                        (p[1].1, p[0].1)
++                    })
++                    .collect()
++            };
++            assert_eq!(
++                pairs(1),
++                [
++                    (2 * x, 2 * y + 1),
++                    (2 * x + 1, 2 * y + 1),
++                    (2 * x + 1, 2 * y),
++                    (2 * x, 2 * y)
++                ],
++                "{fnv}: half resolution"
++            );
++            assert_eq!(pairs(0), [(x, y); 4], "{fnv}: full resolution");
++        }
++    }
++}
++
++/// The tiles' rules, as instructions: the head that keeps what a pass needs, the tile
++/// and the passes with what follows a pass, the group in the tile and the corner in
++/// texels, and the program's two ends.
++#[test]
++fn a_group_is_a_tile_and_four_passes() {
++    for (fnv, table, early, last) in [(STD, 64, 0x29c, 0x14dc), (FULL, 76, 0x2a8, 0x376c)] {
++        let rules = tile_rules(fnv);
++        let at: Vec<usize> = rules.iter().map(|r| r.0).collect();
++        assert_eq!(at, [0x0, 0x64, 0xf0, early, last], "{fnv}");
++        assert_eq!(
++            rules[0].1,
++            [
++                format!("s_mov_b32 s{table}, s5").as_str(),
++                "s_mov_b32 s5, 0",
++                format!("s_mov_b32 s{}, 0", table + 1).as_str(),
++                "s_mov_b32 s96, s4",
++                "s_mov_b64 s[94:95], exec",
++                "s_mov_b32 s92, s10",
++                "s_mov_b32 s91, 0",
++            ],
++            "{fnv}"
++        );
++        assert_eq!(
++            rules[1].1,
++            [
++                "s_mul_i32 s93, s6, s6",
++                "s_mov_b32 s9, s92",
++                "s_branch 0xc0",
++                "s_add_i32 s91, s91, 1",
++                "s_cmp_lt_u32 s91, s93",
++                "s_cbranch_scc0 0x94",
++                "s_mov_b64 exec, s[94:95]",
++                "v_and_b32 v0, 7, v0",
++                "v_and_b32 v1, 7, v1",
++                "s_mov_b32 s4, s96",
++                "s_mov_b32 s5, 0",
++                "s_branch 0x28",
++                "s_endpgm",
++            ],
++            "{fnv}"
++        );
++        // The program's end is the word at 0x94 and what follows a pass starts at 0x70.
++        assert_eq!(rules[1].0 + 4 * 12, 0x94, "{fnv}");
++        assert_eq!(rules[1].0 + 4 * 3, 0x70, "{fnv}");
++        assert_eq!(
++            rules[2].1,
++            [
++                "s_mov_b32 s0, s91",
++                "s_add_i32 s6, s6, -1",
++                "s_lshl_b32 s3, s3, s6",
++                "s_lshl_b32 s2, s2, s6"
++            ],
++            "{fnv}"
++        );
++        assert_eq!(rules[3].1, ["s_branch 0x70"], "{fnv}");
++        assert_eq!(rules[4].1, ["s_branch 0x70"], "{fnv}");
++    }
++    // What the rules replace, where it is not `s_nop` or an end: the title's head of
++    // SpatialFilter_Std from 0x1c (SpatialFilter's has `s76`, `s77` for `s64`, `s65`), its
++    // division of the group's number by `s6 * s6`, and the remainder's last step with `s6 - 1`.
++    assert_eq!(
++        text(&[0xBEC0_0305, 0xBE85_0380, 0xBEC1_0380]),
++        ["s_mov_b32 s64, s5", "s_mov_b32 s5, 0", "s_mov_b32 s65, 0"]
++    );
++    assert_eq!(
++        text(&[
++            0x9307_0606,
++            0x7E04_0C07,
++            0x8189_0780,
++            0x7E04_5702,
++            0x0E04_04FF,
++            0x4F7F_FFFE,
++            0x7E04_0F02,
++            0x7E10_0502,
++            0x9309_0809,
++            0x9A89_0908,
++            0x8108_0908,
++            0x9A89_080A,
++            0x9308_0709,
++            0x8188_080A,
++            0x810A_8109,
++            0xBF0B_0807,
++            0x8509_090A,
++            0x818A_0708,
++            0xBF0B_0807,
++            0x8508_080A,
++            0x810A_8109,
++            0xBF0B_0807,
++            0x8509_090A,
++        ]),
++        [
++            "s_mul_i32 s7, s6, s6",
++            "v_cvt_f32_u32 v2, s7",
++            "s_sub_i32 s9, 0, s7",
++            "v_rcp_iflag_f32 v2, v2",
++            "v_mul_legacy_f32 v2, lit(0x4f7ffffe), v2",
++            "v_cvt_u32_f32 v2, v2",
++            "v_readfirstlane_b32 s8, v2",
++            "s_mul_i32 s9, s9, s8",
++            "s_mul_hi_u32 s9, s8, s9",
++            "s_add_i32 s8, s8, s9",
++            "s_mul_hi_u32 s9, s10, s8",
++            "s_mul_i32 s8, s9, s7",
++            "s_sub_i32 s8, s10, s8",
++            "s_add_i32 s10, s9, 1",
++            "s_cmp_le_u32 s7, s8",
++            "s_cselect_b32 s9, s10, s9",
++            "s_sub_i32 s10, s8, s7",
++            "s_cmp_le_u32 s7, s8",
++            "s_cselect_b32 s8, s10, s8",
++            "s_add_i32 s10, s9, 1",
++            "s_cmp_le_u32 s7, s8",
++            "s_cselect_b32 s9, s10, s9",
++        ]
++    );
++    assert_eq!(
++        text(&[0x8180_0708, 0xBF0B_0807, 0x8500_0800, 0x8106_C106]),
++        [
++            "s_sub_i32 s0, s8, s7",
++            "s_cmp_le_u32 s7, s8",
++            "s_cselect_b32 s0, s0, s8",
++            "s_add_i32 s6, s6, -1"
++        ]
++    );
++}
++
++/// The registers of a wave as a pass's scalar code and one thread's `v0`, `v1`, `v3` see
++/// them, and the few instructions of the rules and of the title's code after them.
++#[derive(Default)]
++struct Lane {
++    r: std::collections::HashMap<String, u32>,
++    scc: bool,
++}
++
++impl Lane {
++    fn get(&self, op: &str) -> u32 {
++        match op.parse::<i64>() {
++            Ok(n) => n as u32,
++            Err(_) => *self
++                .r
++                .get(op)
++                .unwrap_or_else(|| panic!("{op} read before it is written")),
++        }
++    }
++
++    fn run(&mut self, text: &str) {
++        let (name, ops) = text.split_once(' ').unwrap();
++        let ops: Vec<&str> = ops.split(", ").collect();
++        if name == "s_mov_b64" {
++            // The masks: nothing of a lane's own.
++            return;
++        }
++        let (a, b) = (
++            ops.get(1).map(|o| self.get(o)),
++            ops.get(2).map(|o| self.get(o)),
++        );
++        let value = match name {
++            "s_mov_b32" => a.unwrap(),
++            "s_mul_i32" => a.unwrap().wrapping_mul(b.unwrap()),
++            "s_add_i32" | "v_add_nc_u32" => a.unwrap().wrapping_add(b.unwrap()),
++            "s_lshl_b32" => a.unwrap() << b.unwrap(),
++            "s_and_b32" | "v_and_b32" => a.unwrap() & b.unwrap(),
++            // dst = b << a, dst = b >> a
++            "v_lshlrev_b32" => b.unwrap() << a.unwrap(),
++            "v_lshrrev_b32" => b.unwrap() >> a.unwrap(),
++            "s_cmp_lt_u32" => {
++                self.scc = self.get(ops[0]) < a.unwrap();
++                return;
++            }
++            _ => panic!("instruction {text}"),
++        };
++        self.r.insert(ops[0].to_owned(), value);
++    }
++}
++
++/// A group of the title's dispatch filters its tile, the one the list names at the
++/// group's number: at half resolution in one pass, the 8 x 8 texels at the list's
++/// corner; at full resolution in four, the 16 x 16 texels at twice it, each once.
++#[test]
++fn a_group_filters_its_tile() {
++    // The title's code between the rules and the texel, SpatialFilter_Std's 0x100-0x124
++    // without the conversion at 0x120 (SpatialFilter's is the same): `v3` is 1 at full
++    // resolution and 0 at half (0xe0-0xe8), `s3, s2` the tile's corner from the list
++    // (0xd4, 0xdc).
++    let title = text(&[
++        0xD516_0003,
++        0x0000_0103,
++        0x8701_0600,
++        0x8F01_8301,
++        0x3406_0683,
++        0x8101_0301,
++        0x4A00_0001,
++        0x4A06_0602,
++        0x4A02_0303,
++    ]);
++    assert_eq!(
++        title,
++        [
++            "v_lshrrev_b32 v3, v3, s0",
++            "s_and_b32 s1, s0, s6",
++            "s_lshl_b32 s1, s1, 3",
++            "v_lshlrev_b32 v3, 3, v3",
++            "s_add_i32 s1, s1, s3",
++            "v_add_nc_u32 v0, s1, v0",
++            "v_add_nc_u32 v3, s2, v3",
++            "v_add_nc_u32 v1, v3, v1",
++        ]
++    );
++    for fnv in [STD, FULL] {
++        let rules = tile_rules(fnv);
++        let (head, tile, corner) = (&rules[0].1, &rules[1].1, &rules[2].1);
++        for (s6, group, (x, y)) in [
++            (1u32, 7u32, (40u32, 16u32)),
++            (2, 7, (40, 16)),
++            (2, 0, (0, 0)),
++            (2, 11_453, (1320, 544)),
++        ] {
++            let mut texels = Vec::new();
++            for thread in 0..64u32 {
++                let mut lane = Lane::default();
++                for (reg, value) in [
++                    ("s4", 0x1000),
++                    ("s5", 0x2000),
++                    ("s10", group),
++                    ("v0", thread & 7),
++                    ("v1", thread >> 3),
++                ] {
++                    lane.r.insert(reg.to_owned(), value);
++                }
++                head.iter().for_each(|t| lane.run(t));
++                let mut passes = 0;
++                loop {
++                    // 0x28-0x60, the title's: `s6`.
++                    lane.r.insert("s6".to_owned(), s6);
++                    lane.run(&tile[0]);
++                    lane.run(&tile[1]);
++                    assert_eq!(tile[2], "s_branch 0xc0");
++                    // 0xc0-0xec, the title's: the list's entry at `s9`, and `v3`.
++                    assert_eq!(
++                        lane.get("s9"),
++                        group,
++                        "{fnv}: the list's entry is the group's"
++                    );
++                    for (reg, value) in [("s3", x), ("s2", y), ("v3", s6 - 1)] {
++                        lane.r.insert(reg.to_owned(), value);
++                    }
++                    corner.iter().chain(&title).for_each(|t| lane.run(t));
++                    texels.push((lane.get("v0"), lane.get("v1")));
++                    passes += 1;
++                    // The body loads over `s4`, `s5` and the group's number.
++                    for reg in ["s4", "s5", "s10"] {
++                        lane.r.insert(reg.to_owned(), 0xDEAD_BEEF);
++                    }
++                    // The program's end: 0x70.
++                    lane.run(&tile[3]);
++                    lane.run(&tile[4]);
++                    assert_eq!(tile[5], "s_cbranch_scc0 0x94");
++                    if !lane.scc {
++                        assert_eq!(tile[12], "s_endpgm");
++                        break;
++                    }
++                    tile[6..11].iter().for_each(|t| lane.run(t));
++                    assert_eq!(tile[11], "s_branch 0x28");
++                    assert_eq!(
++                        (lane.get("v0"), lane.get("v1")),
++                        (thread & 7, thread >> 3),
++                        "{fnv}: the thread again"
++                    );
++                    assert_eq!(
++                        (lane.get("s4"), lane.get("s5")),
++                        (0x1000, 0),
++                        "{fnv}: the head's"
++                    );
++                }
++                assert_eq!(passes, s6 * s6, "{fnv}: passes");
++            }
++            let side = 8 * s6;
++            let (x0, y0) = (x << (s6 - 1), y << (s6 - 1));
++            let mut want: Vec<(u32, u32)> = (0..side)
++                .flat_map(|j| (0..side).map(move |i| (x0 + i, y0 + j)))
++                .collect();
++            want.sort_unstable();
++            texels.sort_unstable();
++            assert_eq!(
++                texels, want,
++                "{fnv}: s6 {s6}, group {group}, corner ({x}, {y})"
++            );
++        }
++    }
++}

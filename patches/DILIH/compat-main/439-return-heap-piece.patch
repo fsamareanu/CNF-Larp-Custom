@@ -1,0 +1,69 @@
+diff --git a/crates/larp-gpu/src/heaps.rs b/crates/larp-gpu/src/heaps.rs
+index 914a8083357c750a77d82cd7a0aefc35168c98b5..d8171367018e070bdea93cb7f4d1fe2b857050c9 100644
+--- a/crates/larp-gpu/src/heaps.rs
++++ b/crates/larp-gpu/src/heaps.rs
+@@ -268,6 +268,18 @@ enum HeapRequest<T> {
+ }
+ 
+ impl<T: Clone> Pool<T> {
++    fn return_piece(&mut self, heap: usize, at: u64, len: u64, keep: usize) -> Option<Heap<T>> {
++        let Some(Some(h)) = self.heaps.get_mut(heap) else { return None };
++        h.free.give_back(at, len);
++        let other_empty =
++            || self.heaps.iter().enumerate().filter(|&(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty)).count() >= keep;
++        if self.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
++            self.heaps[heap].take()
++        } else {
++            None
++        }
++    }
++
+     fn existing(&mut self, len: u64, best: bool) -> Option<(T, usize, u64)> {
+         let heaps = self.heaps.iter().enumerate().filter_map(|(i, h)| {
+             let h = h.as_ref()?;
+@@ -500,7 +512,6 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
+     let released = {
+         let mut pools = pools();
+         let pool = &mut pools[kind];
+-        let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
+         // Spares kept: one, or (`LARP_HEAP_AHEAD=1`) two for a kind that grew
+         // twice in a minute ([`spares`]).
+         let keep = if ahead_mode() == 2 { spares(kind) } else { 1 };
+@@ -513,14 +524,7 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
+         } else {
+             keep
+         };
+-        let other_empty =
+-            || pool.heaps.iter().enumerate().filter(|&(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty)).count() >= keep;
+-        let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
+-        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
+-            pool.heaps[heap].take()
+-        } else {
+-            None
+-        }
++        pool.return_piece(heap, at, len, keep)
+     };
+     // Dropped outside the lock: the host's release of the heap.
+     if let Some(h) = released {
+@@ -1823,6 +1827,21 @@ fn budget_part(exit: bool) -> String {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn return_merges_adjacent_pieces_and_keeps_the_requested_spares() {
++        let make = |len| Some(Heap { heap: 1u8, size: HEAP, free: Free::first_taken(HEAP, len) });
++        let mut pool = Pool { heaps: vec![make(2 * STEP), make(0)], creation: HeapCreation::Ready(0) };
++        assert!(pool.return_piece(0, STEP, STEP, 1).is_none());
++        assert_eq!(pool.heaps[0].as_ref().unwrap().free.fit(HEAP - STEP), Some((STEP, HEAP - STEP)));
++        assert!(pool.return_piece(0, 0, STEP, 2).is_none());
++        assert!(pool.heaps[0].as_ref().unwrap().empty());
++        pool.heaps.push(make(STEP));
++        assert!(pool.return_piece(2, 0, STEP, 2).is_some());
++        assert!(pool.heaps[2].is_none());
++        pool.heaps.push(make(STEP));
++        assert!(pool.return_piece(3, 0, STEP, usize::MAX).is_none());
++    }
++
+     #[test]
+     fn spares_near_the_budget_and_not() {
+         // Not near the budget, or give-back off: the old rule (one, or two for a kind that grew twice).

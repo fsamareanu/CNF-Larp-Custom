@@ -1,0 +1,112 @@
+diff --git a/crates/larp-shader/src/emit/lower.rs b/crates/larp-shader/src/emit/lower.rs
+index f00f3f036c8156decde5f6325c1e49365afeadd3..abcc8fad6580898f88797310c0d97c5861324c40 100644
+--- a/crates/larp-shader/src/emit/lower.rs
++++ b/crates/larp-shader/src/emit/lower.rs
+@@ -9674,7 +9674,26 @@ impl<'a> Lower<'a> {
+     // set it differently join, or a write of a register), rounds to nearest even; the
+     // title has neither.
+     fn f16_narrow(&mut self, f: V) -> V {
++        self.f16_narrow_exact(f, false)
++    }
++
++    /// [`Self::f16_narrow`] of `f` that is a half already (`exact`: an infinity, a NaN or
++    /// a value with no more than a half's bits, as a maximum, minimum, median or rounding of
++    /// halves is, clamped or not): with `LARP_F16_NATIVE=1` and `LARP_DXIL_EXACT=1`, without
++    /// the rounding, which leaves such a value as it is (GIMZZY's exact `f16_short`, by way of
++    /// larpcity/larp PR #272).
++    fn f16_narrow_exact(&mut self, f: V, exact: bool) -> V {
+         let rtz = self.float_mode.round16 == Some(3);
++        if super::fast_fp() {
++            return self.f16_legacy(f);
++        }
++        // An exact half is the same whichever way it would round.
++        if exact && super::f16_host_round() {
++            return self.f16_host(f);
++        }
++        if exact && super::dxil_exact_on() && super::f16native::f16_native_live() {
++            return self.f16_short(f, rtz, true);
++        }
+         self.f16_bits(f, rtz)
+     }
+ 
+@@ -17694,7 +17713,8 @@ impl<'a> Lower<'a> {
+             let f = self.half_fsrc(inst, 0)?;
+             return self.write_f(inst, f, guard);
+         }
+-        let float_result = |l: &mut Self, mut f: V| -> Result<(), Why> {
++        // `exact`: `f` is a half already (`Self::f16_narrow_exact`), with no output modifier.
++        let float_result = |l: &mut Self, mut f: V, exact: bool| -> Result<(), Why> {
+             match v.omod {
+                 0 => {}
+                 k => {
+@@ -17706,13 +17726,13 @@ impl<'a> Lower<'a> {
+             if v.clamp {
+                 f = l.unary(7, f);
+             }
+-            // Rounded as MODE says ([`Self::f16_narrow`]).
+-            let h = l.f16_narrow(f);
++            // Rounded as MODE says ([`Self::f16_narrow`]); a clamp keeps a half a half.
++            let h = l.f16_narrow_exact(f, exact && v.omod == 0);
+             l.write_half(inst, h, guard)
+         };
+         if name == "v_cvt_f16_f32" {
+             let f = self.fsrc(inst, 0)?;
+-            return float_result(self, f);
++            return float_result(self, f, false);
+         }
+         if float2.contains(&name) {
+             let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
+@@ -17724,7 +17744,7 @@ impl<'a> Lower<'a> {
+                 "v_max_f16" => self.max_min(true, a, b),
+                 _ => self.max_min(false, a, b),
+             };
+-            return float_result(self, r);
++            return float_result(self, r, matches!(name, "v_max_f16" | "v_min_f16"));
+         }
+         if float3.contains(&name) {
+             let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
+@@ -17761,7 +17781,8 @@ impl<'a> Lower<'a> {
+                 }
+                 _ => self.med3(a, b, acc),
+             };
+-            return float_result(self, r);
++            let exact = !matches!(name, "v_fma_f16" | "v_fmac_f16" | "v_mad_f16" | "v_mac_f16");
++            return float_result(self, r, exact);
+         }
+         if float1.contains(&name) {
+             let r = match name {
+@@ -17805,7 +17826,8 @@ impl<'a> Lower<'a> {
+                     }
+                 }
+             };
+-            return float_result(self, r);
++            let exact = matches!(name, "v_rndne_f16" | "v_floor_f16" | "v_ceil_f16" | "v_trunc_f16");
++            return float_result(self, r, exact);
+         }
+         if matches!(name, "v_cvt_u16_f16" | "v_cvt_i16_f16") {
+             if v.clamp || v.omod != 0 {
+@@ -18047,7 +18069,7 @@ impl<'a> Lower<'a> {
+                 if v.clamp {
+                     f = self.unary(7, f);
+                 }
+-                self.f16_narrow(f)
++                self.f16_narrow_exact(f, matches!(op, "min_f16" | "max_f16"))
+             } else {
+                 let k16 = self.s.m.i32(16);
+                 let sext = |l: &mut Self, x: V| {
+@@ -18103,8 +18125,13 @@ impl<'a> Lower<'a> {
+                     }
+                 }
+             };
+-            let m = self.s.m.i32(0xFFFF);
+-            halves.push(self.s.m.bin(c, Bin::And, r, m));
++            if float && super::dxil_exact_on() {
++                // (the narrowing gives 16 bits and no more)
++                halves.push(r);
++            } else {
++                let m = self.s.m.i32(0xFFFF);
++                halves.push(self.s.m.bin(c, Bin::And, r, m));
++            }
+         }
+         let k16 = self.s.m.i32(16);
+         let hi = self.s.m.bin(c, Bin::Shl, halves[1], k16);

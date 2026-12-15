@@ -1,0 +1,189 @@
+diff --git a/apps/larp/src/hooks.rs b/apps/larp/src/hooks.rs
+index 0dcb7ed6da75225864aa045d87f7647a5850af70..6ce6af4390e68832fd57662b9467328933f22669 100644
+--- a/apps/larp/src/hooks.rs
++++ b/apps/larp/src/hooks.rs
+@@ -3666,6 +3666,94 @@ pub fn rain_height_range(blake3_hex: &str, base: usize) {
+     }
+ }
+ 
++/// The population getters as they were (`larp_game::hooks::Population`).
++static PED_DESIRED_SCALE: AtomicUsize = AtomicUsize::new(0);
++static PED_DENSITY: AtomicUsize = AtomicUsize::new(0);
++static PED_SCENARIO_DENSITY: AtomicUsize = AtomicUsize::new(0);
++static VEHICLE_DENSITY: AtomicUsize = AtomicUsize::new(0);
++static VEHICLE_PARKED_DENSITY: AtomicUsize = AtomicUsize::new(0);
++
++/// In place of a population getter (vodka's, skuza-oss 225e47f): the getter as it was, then its
++/// `f32` in `xmm0` times the scale (`larp_hle::population`; 1.0, the title's own, unless asked).
++/// The flags are kept; the getter gets its shadow space and the stack on 16 bytes, and every
++/// register it was given.
++macro_rules! density_hook {
++    ($name:ident, $original:ident, $scale:path) => {
++        #[unsafe(naked)]
++        extern "C" fn $name() {
++            core::arch::naked_asm!(
++                "pushfq",
++                "sub rsp, 0x20",
++                "call qword ptr [rip + {original}]",
++                "vmulss xmm0, xmm0, dword ptr [rip + {scale}]",
++                "add rsp, 0x20",
++                "popfq",
++                "ret",
++                original = sym $original,
++                scale = sym $scale,
++            )
++        }
++    };
++}
++
++density_hook!(ped_desired_scale_hook, PED_DESIRED_SCALE, larp_hle::population::CROWD);
++density_hook!(ped_density_hook, PED_DENSITY, larp_hle::population::CROWD);
++density_hook!(ped_scenario_density_hook, PED_SCENARIO_DENSITY, larp_hle::population::CROWD);
++density_hook!(vehicle_density_hook, VEHICLE_DENSITY, larp_hle::population::TRAFFIC);
++density_hook!(vehicle_parked_density_hook, VEHICLE_PARKED_DENSITY, larp_hle::population::TRAFFIC);
++
++/// Detours the title's population density getters in the image at `base`, if it is a build we
++/// have them for, so the crowd and traffic density options (`crowd_density`, `traffic_density`;
++/// `LARP_CROWD_DENSITY`, `LARP_TRAFFIC_DENSITY`) scale its people and vehicles. Only when a
++/// density under 100% is asked at the start: at 100% nothing is placed, the title's own as
++/// before. Each getter's first bytes are compared before its detour; a group (people, vehicles)
++/// whose getters are not all placed stays at the title's own. vodka (skuza-oss), 225e47f; issue
++/// #340. Call before the title runs, after the settings are loaded.
++pub fn population(blake3_hex: &str, base: usize) {
++    if !larp_hle::population::placing() {
++        tracing::debug!("population: crowd and traffic density at 100%, the game's own: no hooks placed");
++        return;
++    }
++    let Some(p) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.population.as_ref()) else {
++        tracing::warn!("population: no hooks for this build: crowd and traffic density stay the game's own");
++        larp_hle::population::hooked(false, false);
++        return;
++    };
++    let place = |name: &str, f: &larp_game::hooks::Function, hook: usize, original: &AtomicUsize| {
++        // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
++        // code runs yet; `detour` compares the entry's bytes and checks they are whole
++        // instructions before it writes anything.
++        match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
++            Ok(()) => {
++                tracing::debug!("population: {name} at title+{:#x} hooked", f.rva);
++                true
++            }
++            Err(e) => {
++                tracing::warn!("population: {name} at title+{:#x} not placed: {e}", f.rva);
++                false
++            }
++        }
++    };
++    // Each group stops at its first getter not placed: a group is scaled all or not at all.
++    let crowd = place("ped desired scale", &p.ped_desired_scale, ped_desired_scale_hook as *const () as usize, &PED_DESIRED_SCALE)
++        && place("ped density", &p.ped_density, ped_density_hook as *const () as usize, &PED_DENSITY)
++        && place("ped scenario density", &p.ped_scenario_density, ped_scenario_density_hook as *const () as usize, &PED_SCENARIO_DENSITY);
++    let traffic = place("vehicle density", &p.vehicle_density, vehicle_density_hook as *const () as usize, &VEHICLE_DENSITY)
++        && place(
++            "vehicle parked density",
++            &p.vehicle_parked_density,
++            vehicle_parked_density_hook as *const () as usize,
++            &VEHICLE_PARKED_DENSITY,
++        );
++    larp_hle::population::hooked(crowd, traffic);
++    let said = |ok: bool, v: f32| if ok { format!("{:.0}%", v * 100.0) } else { "not placed, the game's own".to_owned() };
++    tracing::info!(
++        "population: crowd density {}, traffic density {} (F10 World changes them at once)",
++        said(crowd, larp_hle::population::crowd()),
++        said(traffic, larp_hle::population::traffic())
++    );
++}
++
+ /// Detours the title's settings apply and its settings manager's update
+ /// in the image at `base`, if it is a build we have them for: the layer's
+ /// settings (the settings file and the menu, `larp_hle::settings`,
+diff --git a/apps/larp/src/run.rs b/apps/larp/src/run.rs
+index ecee1e939824eeb27c248f4d9ec71020045f2bb8..0e247fa8ddae5af7a0a43bf9b9fabf1d60baa791 100644
+--- a/apps/larp/src/run.rs
++++ b/apps/larp/src/run.rs
+@@ -326,6 +326,7 @@ pub fn run(
+     }
+     crate::hooks::view_pool_free(&hash, image.base());
+     crate::hooks::stream_band_choice(&hash, image.base());
++    crate::hooks::population(&hash, image.base());
+     crate::hooks::settings(&hash, image.base());
+     crate::hooks::lod_scale(&hash, image.base());
+     crate::hooks::first_person(&hash, image.base());
+diff --git a/crates/larp-game/src/hooks.rs b/crates/larp-game/src/hooks.rs
+index b90cf35b01ee328a6f880ba7171b8a1401463e06..562127ad8a0dc333f7efbee231321bfa047f3798 100644
+--- a/crates/larp-game/src/hooks.rs
++++ b/crates/larp-game/src/hooks.rs
+@@ -16,6 +16,23 @@ pub struct Function {
+     pub rip_relative: &'static [usize],
+ }
+ 
++/// The title's population density getters (vodka by skuza-oss, 225e47f): each returns an `f32`
++/// in `xmm0` that the title's population code multiplies its spawn targets by. The crowd and
++/// traffic density options scale what they return (`larp_hle::population`).
++#[derive(Debug, Clone, Copy)]
++pub struct Population {
++    /// The share of the people pool the title wants active (0 to 1).
++    pub ped_desired_scale: Function,
++    /// The ambient people density.
++    pub ped_density: Function,
++    /// The scenario people density (people in scenes: sitting, working, standing about).
++    pub ped_scenario_density: Function,
++    /// The road vehicle density.
++    pub vehicle_density: Function,
++    /// The parked vehicle density.
++    pub vehicle_parked_density: Function,
++}
++
+ /// Streamed buffers on the card as pieces of the layer's buffers
+ /// (`larp_gpu` `pieces`, `apps/larp` `pieces.rs`): the title functions
+ /// that give a buffer object its GPU address or read one, replaced whole
+@@ -1358,6 +1375,9 @@ pub struct Hooks {
+     /// denoisers' clarity (`larp_hle::rt_clarity`), each off unless asked but the Ultra guard (on
+     /// unless `LARP_RT_Q3_NAN_GUARD=0`).
+     pub rt_clarity: Option<RtClarity>,
++    /// The title's population density getters, which the crowd and traffic density options scale
++    /// (`apps/larp` `hooks.rs` `population`; vodka's, skuza-oss 225e47f).
++    pub population: Option<Population>,
+     pub pieces: Option<Pieces>,
+     pub streamed: Option<StreamedChunks>,
+     pub stream_pager: Option<StreamPager>,
+@@ -2441,6 +2461,39 @@ const HOOKS: &[Hooks] = &[Hooks {
+             director_override_at: 0xE9,
+         },
+     }),
++    // vodka (skuza-oss) 225e47f's addresses for this build, each entry compared before its detour.
++    population: Some(Population {
++        // sub rsp, 48h; vmovaps [rsp+30h], xmm7.
++        ped_desired_scale: Function {
++            rva: 0x4_0580,
++            entry: &[0x48, 0x83, 0xEC, 0x48, 0xC5, 0xF8, 0x29, 0x7C, 0x24, 0x30],
++            rip_relative: &[],
++        },
++        // vmovss xmm0, [rip+disp32] (a leaf: the density in xmm0).
++        ped_density: Function {
++            rva: 0x4ED_4F00,
++            entry: &[0xC5, 0xFA, 0x10, 0x05, 0x78, 0x09, 0xF0, 0x01],
++            rip_relative: &[4],
++        },
++        // vmovss xmm0, [rip+disp32].
++        ped_scenario_density: Function {
++            rva: 0xE_9F40,
++            entry: &[0xC5, 0xFA, 0x10, 0x05, 0x3C, 0xB9, 0xCE, 0x06],
++            rip_relative: &[4],
++        },
++        // vmovss xmm0, [rip+disp32].
++        vehicle_density: Function {
++            rva: 0x513_F300,
++            entry: &[0xC5, 0xFA, 0x10, 0x05, 0x0C, 0x8A, 0x36, 0x05],
++            rip_relative: &[4],
++        },
++        // vmovss xmm0, [rip+disp32].
++        vehicle_parked_density: Function {
++            rva: 0x4F5_66A0,
++            entry: &[0xC5, 0xFA, 0x10, 0x05, 0x78, 0x16, 0x55, 0x05],
++            rip_relative: &[4],
++        },
++    }),
+ }];
+ 
+ /// Byte offsets of fields inside the title's view-state object.

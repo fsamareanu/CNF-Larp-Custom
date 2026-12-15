@@ -1,0 +1,287 @@
+diff --git a/crates/larp-gpu/src/frame.rs b/crates/larp-gpu/src/frame.rs
+index c89f5d27249e111ca28bc7a68a8ff730a66cccdd..bcc82e07cad3d2e6ba631f9414231acb8423cfff 100644
+--- a/crates/larp-gpu/src/frame.rs
++++ b/crates/larp-gpu/src/frame.rs
+@@ -309,6 +309,7 @@ pub(crate) extern "system" fn wait(
+         crate::host::tick();
+         crate::stall::start();
+         crate::handoff::prepare(current, larp_core::config::USER_DIR);
++        crate::mips::read_reserve::start();
+         crate::reflex::submit_begin();
+         if !token.is_null() {
+             // SAFETY: checked non-null; the title passes its token.
+diff --git a/crates/larp-gpu/src/mips.rs b/crates/larp-gpu/src/mips.rs
+index 5c2d4ee07f06d08a5a6998f866ed9feba846f127..6fd19daed27d543ca2cef78526bf470a147ee054 100644
+--- a/crates/larp-gpu/src/mips.rs
++++ b/crates/larp-gpu/src/mips.rs
+@@ -235,6 +235,8 @@ use windows::Win32::Graphics::Direct3D12::*;
+ use crate::descriptor::View;
+ use crate::texevents::{Hosted, Shape};
+ 
++pub(crate) mod read_reserve;
++
+ /// The bit every handle has set and no address has.
+ pub const HANDLE: u64 = 1 << 62;
+ 
+@@ -433,6 +435,8 @@ struct Buffer {
+ struct Memory {
+     at: *mut u8,
+     len: usize,
++    // Zero for ordinary allocations. Logical bounds always use len.
++    slot_len: usize,
+     // Local correlation only. Never expose a pointer or a resource identifier.
+     sample: u64,
+ }
+@@ -447,15 +451,21 @@ impl Memory {
+     /// `len` zeroed bytes.
+     fn zeroed(len: usize) -> Arc<Memory> {
+         let started = crate::handoff::recording("mip").then(std::time::Instant::now);
+-        let at = Box::into_raw(vec![0u8; len].into_boxed_slice()).cast::<u8>();
++        let ready = read_reserve::take(len);
++        let slot_len = ready.as_ref().map_or(0, |b| b.len());
++        let bytes = ready.unwrap_or_else(|| vec![0u8; len].into_boxed_slice());
++        let at = Box::into_raw(bytes).cast::<u8>();
+         let sample = started.map_or(0, |start| {
+             let us = start.elapsed().as_micros() as u64;
+             static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+             let id = SEQUENCE.fetch_add(1, Relaxed);
+             crate::handoff::mark("mip", len as u64, id, us);
++            if slot_len != 0 {
++                crate::handoff::mark("ready", len as u64, id, slot_len as u64);
++            }
+             id
+         });
+-        Arc::new(Memory { at, len, sample })
++        Arc::new(Memory { at, len, sample, slot_len })
+     }
+ 
+     /// The bytes, to read.
+@@ -471,14 +481,42 @@ impl Memory {
+ 
+ impl Drop for Memory {
+     fn drop(&mut self) {
+-        // SAFETY: the box `zeroed` made, freed only here.
+-        drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.at, self.len)) });
++        // SAFETY: only the last Arc can reclaim the original full allocation.
++        // Storage requests and detiling keep their own references until done.
++        let full = if self.slot_len == 0 { self.len } else { self.slot_len };
++        let bytes = unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.at, full)) };
++        if self.slot_len != 0 {
++            read_reserve::retire(bytes);
++        } else {
++            drop(bytes);
++        }
+         if self.sample != 0 {
+             crate::handoff::mark("retire", self.len as u64, self.sample, 0);
+         }
+     }
+ }
+ 
++#[test]
++fn a_padded_read_stays_live_and_exposes_only_the_request() {
++    let bytes = vec![0u8; 704 << 10].into_boxed_slice();
++    let len = 700416;
++    let slot_len = bytes.len();
++    let at = Box::into_raw(bytes).cast::<u8>();
++    // Use a local owner to avoid returning a fabricated slot to a global pool.
++    let memory = Arc::new(Memory { at, len, slot_len, sample: 0 });
++    let mut hold = memory.clone();
++    drop(memory);
++    // SAFETY: this test has exclusive access and there are no pending writes.
++    unsafe {
++        hold.at.add(len - 1).write(5);
++        assert_eq!(hold.bytes().len(), len);
++        assert_eq!(hold.bytes()[len - 1], 5);
++    }
++    let owned = Arc::get_mut(&mut hold).unwrap();
++    owned.len = slot_len;
++    owned.slot_len = 0;
++}
++
+ /// What a storage request whose destination lies in a transient buffer
+ /// holds, from its enqueue ([`destination`]) to its end ([`landed`], or the
+ /// request dropped unrun): the buffer's memory, and the bytes of it the
+diff --git a/crates/larp-gpu/src/mips/read_reserve.rs b/crates/larp-gpu/src/mips/read_reserve.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d38d2c6535d5200e5a07c0475e573414d9b03b6f
+--- /dev/null
++++ b/crates/larp-gpu/src/mips/read_reserve.rs
+@@ -0,0 +1,178 @@
++//! Opt-in CPU read destinations. Slots include boxes on loan and in transit.
++//! Only the worker creates and clears slots. Never wait for capacity on a read.
++use std::sync::{
++    Mutex, OnceLock,
++    atomic::{AtomicBool, Ordering::Relaxed},
++    mpsc,
++};
++use std::time::{Duration, Instant};
++
++type Bytes = Box<[u8]>;
++// Round the expensive medium requests to 64 KiB boundaries. Larger reads
++// already take a cheap allocator path. Do not borrow from another class.
++const BINS: [(usize, usize); 3] = [(704 << 10, 110), (384 << 10, 40), (192 << 10, 24)];
++const SLOTS: usize = BINS[0].1 + BINS[1].1 + BINS[2].1;
++const _: () =
++    assert!(BINS[0].0 * BINS[0].1 + BINS[1].0 * BINS[1].1 + BINS[2].0 * BINS[2].1 <= 96 << 20);
++static POOL: OnceLock<Option<Pool>> = OnceLock::new();
++
++struct Pool {
++    ready: [Mutex<Vec<Bytes>>; 3],
++    dirty: mpsc::SyncSender<Bytes>,
++    demand: AtomicBool,
++}
++
++fn class(len: usize) -> Option<usize> {
++    if len < 128 << 10 {
++        return None;
++    }
++    BINS.iter().rposition(|&(size, _)| len <= size)
++}
++
++impl Pool {
++    fn new() -> (Self, mpsc::Receiver<Bytes>) {
++        let (dirty, rx) = mpsc::sync_channel(SLOTS);
++        (
++            Self {
++                ready: BINS.map(|(_, n)| Mutex::new(Vec::with_capacity(n))),
++                dirty,
++                demand: AtomicBool::new(false),
++            },
++            rx,
++        )
++    }
++
++    fn take(&self, len: usize) -> Option<Bytes> {
++        let i = class(len)?;
++        self.demand.store(true, Relaxed);
++        self.ready[i].try_lock().ok()?.pop()
++    }
++
++    fn publish(&self, i: usize, mut bytes: Bytes) {
++        // Clear page contents including padding before making the box visible.
++        bytes.fill(0);
++        self.ready[i]
++            .lock()
++            .unwrap_or_else(|e| e.into_inner())
++            .push(bytes);
++    }
++
++    fn trim(&self, made: &mut [usize; 3]) {
++        for (i, bin) in self.ready.iter().enumerate() {
++            let mut q = bin.lock().unwrap_or_else(|e| e.into_inner());
++            while let Some(bytes) = q.pop() {
++                made[i] -= 1;
++                drop(q);
++                drop(bytes);
++                q = bin.lock().unwrap_or_else(|e| e.into_inner());
++            }
++        }
++    }
++
++    fn run(&self, rx: mpsc::Receiver<Bytes>) {
++        let mut made = [0; 3];
++        let mut last = None;
++        let mut allowed = false;
++        let mut check = Instant::now();
++        loop {
++            if Instant::now() >= check {
++                let now = Instant::now();
++                if self.demand.swap(false, Relaxed) {
++                    last = Some(now)
++                }
++                allowed = last.is_some_and(|t| t.elapsed() < Duration::from_secs(5))
++                    && crate::host::available_physical_ram().is_some_and(|n| n >= 2 << 30);
++                if !allowed {
++                    self.trim(&mut made)
++                }
++                check = now + Duration::from_millis(200);
++                if allowed {
++                    for (i, &(size, n)) in BINS.iter().enumerate() {
++                        while made[i] < n {
++                            let mut v = Vec::new();
++                            if v.try_reserve_exact(size).is_err() {
++                                break;
++                            }
++                            v.resize(size, 0);
++                            self.publish(i, v.into_boxed_slice());
++                            made[i] += 1;
++                        }
++                    }
++                }
++            }
++            match rx.recv_timeout(check.saturating_duration_since(Instant::now())) {
++                Ok(bytes) => {
++                    // Only boxes from take() enter this channel.
++                    let i = class(bytes.len()).expect("known slot");
++                    if allowed {
++                        self.publish(i, bytes)
++                    } else {
++                        made[i] -= 1;
++                    }
++                }
++                Err(mpsc::RecvTimeoutError::Timeout) => continue,
++                Err(mpsc::RecvTimeoutError::Disconnected) => return,
++            }
++        }
++    }
++}
++
++pub(crate) fn start() {
++    POOL.get_or_init(|| {
++        if !larp_core::switch::on("LARP_MIP_READ_RESERVE") {
++            return None;
++        }
++        let (pool, rx) = Pool::new();
++        std::thread::Builder::new()
++            .name("mip-read-reserve".into())
++            .spawn(move || {
++                if let Some(p) = POOL.wait() {
++                    p.run(rx)
++                }
++            })
++            .ok()?;
++        Some(pool)
++    });
++}
++pub(super) fn take(len: usize) -> Option<Bytes> {
++    POOL.get()?.as_ref()?.take(len)
++}
++pub(super) fn retire(bytes: Bytes) {
++    if let Some(Some(p)) = POOL.get() {
++        // At most SLOTS boxes exist. A full channel cannot coexist with a loan.
++        let _ = p.dirty.try_send(bytes);
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn boundaries_and_contention() {
++        assert_eq!(class(0), None);
++        assert_eq!(class(128 << 10), Some(2));
++        assert_eq!(class(192 << 10), Some(2));
++        assert_eq!(class(352256), Some(1));
++        assert_eq!(class(700416), Some(0));
++        assert_eq!(class((704 << 10) + 1), None);
++        let (pool, _rx) = Pool::new();
++        let _held = pool.ready[0].lock().unwrap();
++        assert!(pool.take(700416).is_none());
++    }
++    #[test]
++    fn dirty_storage_is_unavailable_until_cleared_and_trim_excludes_loans() {
++        let (pool, rx) = Pool::new();
++        let mut made = [1, 0, 0];
++        let dirty = vec![0xa5; BINS[0].0].into_boxed_slice();
++        pool.dirty.try_send(dirty).unwrap();
++        assert!(pool.take(700416).is_none());
++        pool.publish(0, rx.recv().unwrap());
++        let loan = pool.take(700416).unwrap();
++        assert!(loan.iter().all(|v| *v == 0));
++        pool.trim(&mut made);
++        assert_eq!(made, [1, 0, 0]);
++        pool.publish(0, loan);
++        pool.trim(&mut made);
++        assert_eq!(made, [0; 3]);
++    }
++}

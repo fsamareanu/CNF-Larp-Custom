@@ -1,0 +1,323 @@
+diff --git a/apps/larp/src/run.rs b/apps/larp/src/run.rs
+index cdf40e4a2f4a062f82ab4fbcef348118c65eef61..57acfb44939984711a9641cf653e0a51ec5148f0 100644
+--- a/apps/larp/src/run.rs
++++ b/apps/larp/src/run.rs
+@@ -355,6 +355,17 @@ pub fn run(
+     // Start only after setup succeeds, immediately before title code can run.
+     // The guard joins its worker before the mapped image is released.
+     let _title_watchdog = quiet_title_watchdog(image.base(), &original_hash);
++    let stall_feed = larp_loader::watchdog_heartbeat(image.base(), &original_hash).and_then(|heartbeat| {
++        larp_hle::stallfeed::our_waits_from(larp_hle::stallfeed::layer_waits);
++        let owner = image.clone();
++        larp_hle::stallfeed::start(move || {
++            use std::sync::atomic::{AtomicU64, Ordering};
++            let _mapped = &owner;
++            // SAFETY: the loader checked the build and supplied an aligned writable
++            // heartbeat. The closure holds the mapping until its last access.
++            unsafe { (*(heartbeat as *const AtomicU64)).fetch_add(1, Ordering::Relaxed) };
++        })
++    });
+     // SAFETY: imports are bound; from here on we run title code.
+     let main =
+         unsafe { image.clone().spawn_main(dlls, larp_hle::modules::placement::title_thread)? };
+@@ -362,6 +373,7 @@ pub fn run(
+     let code = main
+         .join()
+         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
++    drop(stall_feed);
+     drop(_title_watchdog);
+     println!("title exited with {code}");
+     Ok(())
+diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
+index b346fb46ce76a09c63cb6070c8e24f249332c016..06b926d18bee2ddc666439c03a35417400e1a475 100644
+--- a/crates/larp-gpu/src/lib.rs
++++ b/crates/larp-gpu/src/lib.rs
+@@ -214,6 +214,7 @@ mod texture;
+ mod titleviews;
+ pub mod planes;
+ mod stall;
++pub use stall::our_wait_open;
+ pub mod streamed;
+ pub mod tablefill;
+ mod vmcalls;
+diff --git a/crates/larp-gpu/src/stall.rs b/crates/larp-gpu/src/stall.rs
+index 38651a05177ef164c9e5a1bb509861365943ed62..eb5e64cb9858dac4c2520113a512c720c49c3e73 100644
+--- a/crates/larp-gpu/src/stall.rs
++++ b/crates/larp-gpu/src/stall.rs
+@@ -292,6 +292,15 @@ mod tests {
+     }
+ }
+ 
++/// Whether a thread of ours is in one of the layer's own waits now: any slot
++/// noting something other than [`Doing::Nothing`] or [`Doing::Idle`]. For
++/// the title's watchdog feed (`larp-hle` stallfeed, `LARP_FEED_ON_STALL`,
++/// cnf-extras): relaxed loads of at most [`SLOTS`] words, once a second.
++pub fn our_wait_open() -> bool {
++    let taken = (TAKEN.load(Relaxed) as usize).min(SLOTS);
++    SLOT[..taken].iter().any(|s| !matches!(Doing::from(s.what.load(Relaxed)), Doing::Nothing | Doing::Idle))
++}
++
+ /// The layer's end-of-run summary lines ([`on_exit`]; cnf-extras).
+ static EXIT_FNS: std::sync::Mutex<Vec<fn()>> = std::sync::Mutex::new(Vec::new());
+ 
+diff --git a/crates/larp-hle/src/lib.rs b/crates/larp-hle/src/lib.rs
+index d7f14322aacc680c4539c9d2894624f52c8e21cc..7ae40d8e909bb10427283e8e6b58aba093fa73f0 100644
+--- a/crates/larp-hle/src/lib.rs
++++ b/crates/larp-hle/src/lib.rs
+@@ -69,6 +69,7 @@ pub mod settings;
+ pub mod inputrules;
+ pub mod weather;
+ pub mod audio_watch;
++pub mod stallfeed;
+ pub mod spatial_fallback;
+ pub mod vehicle;
+ pub mod actionnames;
+diff --git a/crates/larp-hle/src/stallfeed.rs b/crates/larp-hle/src/stallfeed.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..b9339f6515d56fffecf16ab7612a6da7ccbc0e95
+--- /dev/null
++++ b/crates/larp-hle/src/stallfeed.rs
+@@ -0,0 +1,243 @@
++//! `LARP_FEED_ON_STALL=report|1` (off by default): the title's 30 s
++//! watchdog fed from a stall watcher too, not only while a pipeline wait is
++//! under way (`larp_gpu::pipeline`, `feed_watchdog_at`, which `run.rs`
++//! starts).
++//!
++//! The watchdog (`larp_loader::watchdog_heartbeat`) ends the title when its
++//! heartbeat has not changed for 30 looks a second apart. A long wait of
++//! ours (the card, the line of submissions, a lock) with no frame begun is
++//! not the title hanging, and should not end it.
++//!
++//! A thread of ours looks once a second. When no frame has begun for
++//! [`AFTER_S`] seconds AND a wait of ours is open (the probe registered
++//! with [`our_waits_from`]):
++//! - `report`: nothing is written; the stall and what `1` would feed are
++//!   counted and said once per stall.
++//! - `1`: the heartbeat is raised by one, as the pipeline feeder does, for
++//!   at most [`FEED_MOST_S`] seconds of one stall (a wait of ours stuck for
++//!   good still ends the title then).
++//!
++//! The probe: whether a wait of ours is open lives in the graphics crate's
++//! stall slots (`larp_gpu::our_wait_open`, registered in `run.rs`), looked
++//! at each second: the feed stops the second no wait of ours is open, so a
++//! title thread stuck on its own is never fed. With no probe registered,
++//! `1` feeds nothing and says so once (the stall is still counted as in
++//! `report`). When frames come again after a stall that was said, a line
++//! gives the seconds fed (or, under `report`, that `1` would have fed).
++//!
++//! No must-be-zero counter: the `stall feed:` line says the stalls seen,
++//! the seconds fed and the longest stall.
++
++use std::sync::OnceLock;
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++use std::time::{Duration, Instant};
++
++/// Seconds without a frame before the feed is considered.
++pub const AFTER_S: u64 = 10;
++/// The most seconds one stall is fed.
++pub const FEED_MOST_S: u64 = 300;
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum Mode {
++    Report,
++    Act,
++}
++
++pub(crate) fn parse(v: Option<&str>) -> Option<Mode> {
++    match v.map(str::trim).unwrap_or("") {
++        "report" => Some(Mode::Report),
++        "1" | "on" => Some(Mode::Act),
++        _ => None,
++    }
++}
++
++static PROBE: OnceLock<fn() -> bool> = OnceLock::new();
++static STALLS: AtomicU64 = AtomicU64::new(0);
++static FED: AtomicU64 = AtomicU64::new(0);
++static WOULD: AtomicU64 = AtomicU64::new(0);
++static LONGEST_S: AtomicU64 = AtomicU64::new(0);
++static CAPPED: AtomicU64 = AtomicU64::new(0);
++static STARTED: AtomicU64 = AtomicU64::new(0);
++
++/// The probe `run.rs` registers: a wait of the graphics crate's open now
++/// (`larp_gpu::our_wait_open`: a lock of ours, the card, the line, a wide
++/// refresh, a pipeline).
++pub fn layer_waits() -> bool {
++    larp_gpu::our_wait_open()
++}
++
++/// Registers `f`: true while a wait of ours is open (a thread of ours
++/// noted as waiting at a lock, the card, the line or a pipeline).
++pub fn our_waits_from(f: fn() -> bool) {
++    let _ = PROBE.set(f);
++}
++
++/// Dropping the session stops the watcher, including on failed title startup.
++#[must_use]
++pub struct Watcher {
++    stop: std::sync::mpsc::Sender<()>,
++    worker: Option<std::thread::JoinHandle<()>>,
++}
++
++impl Drop for Watcher {
++    fn drop(&mut self) {
++        let _ = self.stop.send(());
++        if let Some(worker) = self.worker.take() {
++            if worker.join().is_err() {
++                tracing::warn!("stall feed: watcher panicked");
++            }
++        }
++        at_exit();
++    }
++}
++
++/// The caller supplies a feed operation owning the mapped image for its lifetime.
++pub fn start(feed: impl Fn() + Send + 'static) -> Option<Watcher> {
++    let mode = parse(std::env::var("LARP_FEED_ON_STALL").ok().as_deref())?;
++    if STARTED.swap(1, Relaxed) != 0 {
++        return None;
++    }
++    tracing::info!(
++        "stall feed (LARP_FEED_ON_STALL={}): after {AFTER_S} s with no frame begun and a wait of ours open, {}; probe of our waits {}",
++        if mode == Mode::Act { "1" } else { "report" },
++        if mode == Mode::Act { format!("the title's watchdog is fed once a second, at most {FEED_MOST_S} s a stall") } else { "counted and said only".into() },
++        if PROBE.get().is_some() { "registered" } else { "NOT registered (nothing is fed; stalls are still counted)" }
++    );
++    let (stop, rx) = std::sync::mpsc::channel();
++    let worker = std::thread::Builder::new().name("larp-stall-feed".into()).spawn(move || watch(mode, rx, feed));
++    match worker {
++        Ok(worker) => Some(Watcher { stop, worker: Some(worker) }),
++        Err(error) => {
++            STARTED.store(0, Relaxed);
++            tracing::warn!(%error, "stall feed: could not start watcher");
++            None
++        }
++    }
++}
++
++fn watch(mode: Mode, stop: std::sync::mpsc::Receiver<()>, feed: impl Fn()) {
++    let mut frame = larp_gpu::frame::current();
++    let mut since = Instant::now();
++    let mut fed_this = 0u64;
++    let mut would_this = 0u64;
++    let mut said = false;
++    let mut said_no_probe = false;
++    while matches!(stop.recv_timeout(Duration::from_secs(1)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
++        let now = larp_gpu::frame::current();
++        if now != frame {
++            if said {
++                tracing::info!(
++                    "stall feed: frames again after {} s (frame {frame}); fed {fed_this} s, `1` would have fed {would_this} s (report)",
++                    since.elapsed().as_secs()
++                );
++            }
++            frame = now;
++            since = Instant::now();
++            fed_this = 0;
++            would_this = 0;
++            said = false;
++            continue;
++        }
++        let s = since.elapsed().as_secs();
++        if s < AFTER_S {
++            continue;
++        }
++        LONGEST_S.fetch_max(s, Relaxed);
++        let ours = PROBE.get().map(|f| f());
++        if !said {
++            STALLS.fetch_add(1, Relaxed);
++        }
++        match (mode, ours) {
++            (Mode::Act, Some(true)) => {
++                if fed_this < FEED_MOST_S {
++                    feed();
++                    fed_this += 1;
++                    FED.fetch_add(1, Relaxed);
++                    if !said {
++                        tracing::warn!("stall feed: no frame begun for {s} s (frame {frame}) with a wait of ours open: the title's watchdog is fed (at most {FEED_MOST_S} s)");
++                    }
++                } else if fed_this == FEED_MOST_S {
++                    fed_this += 1;
++                    CAPPED.fetch_add(1, Relaxed);
++                    tracing::warn!("stall feed: fed for {FEED_MOST_S} s of this stall; no longer (the watchdog may end the title)");
++                }
++            }
++            (Mode::Act, None) => {
++                if !said_no_probe {
++                    said_no_probe = true;
++                    tracing::warn!("stall feed: no frame begun for {s} s; no probe of our waits is registered, so nothing is fed");
++                }
++            }
++            (Mode::Report, Some(true)) | (Mode::Report, None) => {
++                // As `1` would: at most `FEED_MOST_S` a stall.
++                if would_this < FEED_MOST_S {
++                    would_this += 1;
++                    WOULD.fetch_add(1, Relaxed);
++                }
++                if !said {
++                    tracing::info!(
++                        "stall feed (report): no frame begun for {s} s (frame {frame}); a wait of ours open: {}; `1` would feed the watchdog{}",
++                        match ours {
++                            Some(true) => "yes",
++                            _ => "unknown (no probe)",
++                        },
++                        if ours.is_some() { "" } else { " only with a probe" }
++                    );
++                }
++            }
++            (_, Some(false)) => {
++                if !said {
++                    tracing::info!("stall feed: no frame begun for {s} s (frame {frame}) and no wait of ours open: not fed (the title's own stall)");
++                }
++            }
++        }
++        said = true;
++    }
++}
++
++/// The summary's text.
++pub fn text() -> String {
++    format!(
++        "stalls over {AFTER_S} s seen {}, seconds fed {}, seconds `1` would feed (report) {}, stalls fed to the cap {}, longest stall {} s, probe {}",
++        STALLS.load(Relaxed),
++        FED.load(Relaxed),
++        WOULD.load(Relaxed),
++        CAPPED.load(Relaxed),
++        LONGEST_S.load(Relaxed),
++        if PROBE.get().is_some() { "registered" } else { "not registered" }
++    )
++}
++
++/// The end-of-run summary (nothing when not started).
++pub fn at_exit() {
++    if STARTED.load(Relaxed) != 0 {
++        tracing::info!("stall feed: summary: {}", text());
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn stopping_the_watcher_releases_its_owner_without_feeding() {
++        let owner = std::sync::Arc::new(AtomicU64::new(0));
++        let held = owner.clone();
++        let (stop, rx) = std::sync::mpsc::channel();
++        stop.send(()).unwrap();
++        let worker = std::thread::spawn(move || watch(Mode::Act, rx, || {
++            held.fetch_add(1, Relaxed);
++        }));
++        drop(Watcher { stop, worker: Some(worker) });
++        assert_eq!(std::sync::Arc::strong_count(&owner), 1);
++        assert_eq!(owner.load(Relaxed), 0);
++    }
++
++    #[test]
++    fn modes() {
++        assert_eq!(parse(None), None);
++        assert_eq!(parse(Some("report")), Some(Mode::Report));
++        assert_eq!(parse(Some("1")), Some(Mode::Act));
++        assert_eq!(parse(Some("2")), None);
++    }
++}

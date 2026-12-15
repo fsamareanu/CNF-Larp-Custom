@@ -1,0 +1,386 @@
+diff --git a/crates/larp-gpu/src/dlssfg.rs b/crates/larp-gpu/src/dlssfg.rs
+index 38e775d0ee155a4dbaa9c46950735f2cdb0cac32..6c8a4240d74bde63d96bab2fbe2b5cfbac134858 100644
+--- a/crates/larp-gpu/src/dlssfg.rs
++++ b/crates/larp-gpu/src/dlssfg.rs
+@@ -154,10 +154,16 @@ pub enum Generator {
+     Mvfg,
+     /// DittoSR's, through its runtime, on the same path as AMD's.
+     Ditto,
++    /// NVIDIA through the Skodar Streamline swap chain, selected at startup.
++    Skodar,
+ }
+ 
++/// The generators.
++const GENERATORS: usize = 5;
++
+ impl Generator {
+-    const ALL: [Generator; 4] = [Generator::Dlss, Generator::Fsr, Generator::Mvfg, Generator::Ditto];
++    const ALL: [Generator; GENERATORS] =
++        [Generator::Dlss, Generator::Fsr, Generator::Mvfg, Generator::Ditto, Generator::Skodar];
+ 
+     fn index(self) -> usize {
+         self as usize
+@@ -169,6 +175,7 @@ impl Generator {
+             Generator::Fsr => "FSR",
+             Generator::Mvfg => "MVFG",
+             Generator::Ditto => "DittoSR",
++            Generator::Skodar => "Skodar",
+         }
+     }
+ 
+@@ -180,6 +187,7 @@ impl Generator {
+             Generator::Fsr => "layer: FSR frame generation",
+             Generator::Mvfg => "layer: MVFG frame generation",
+             Generator::Ditto => "layer: DittoSR frame generation",
++            Generator::Skodar => "layer: Skodar frame generation",
+         }
+     }
+ 
+@@ -196,14 +204,14 @@ impl Generator {
+ static ASKED: AtomicU32 = AtomicU32::new(0);
+ 
+ /// The generator last given to [`ask_generator`]: 1 DLSS, 2 FSR, 3 MVFG,
+-/// 4 DittoSR, 0 the default.
++/// 4 DittoSR, 5 Skodar, 0 the default.
+ static ASKED_GENERATOR: AtomicU32 = AtomicU32::new(0);
+ 
+ /// [`prepare`]'s findings by generator: the raw hardware/driver most frames
+ /// each generates to one of the title's, or why it is not there.
+ /// (`crate::mfg::effective_max_generated` is applied dynamically so late
+ /// `nvngx_dlssg.dll` loads on Ada/Blackwell are never frozen at 2x.)
+-static OFFERED: [OnceLock<Result<u32, String>>; 4] = [const { OnceLock::new() }; 4];
++static OFFERED: [OnceLock<Result<u32, String>>; GENERATORS] = [const { OnceLock::new() }; GENERATORS];
+ 
+ /// The swap chain's back buffers for frame generation that shows up to
+ /// `most` generated frames and the title's own for each of its frames:
+@@ -214,9 +222,15 @@ fn buffers_for(most: u32) -> u32 {
+     if most > 1 { most + 2 } else { 2 }
+ }
+ 
++/// The swap chain's back buffers with Skodar.
++const SKODAR_BUFFERS: u32 = 3;
++
+ /// Size once from the startup offer, even if generation is first enabled in the menu.
+ /// The host separately accounts for the configured minimum and Wine UMA.
+ pub(crate) fn offered_buffers() -> u32 {
++    if skodar_asked() && crate::skodar::reflex_ready() {
++        return SKODAR_BUFFERS;
++    }
+     let generator = if ASKED_GENERATOR.load(Relaxed) == 3 { Generator::Mvfg } else { Generator::Dlss };
+     let most = OFFERED[generator.index()].get().and_then(|r| r.as_ref().ok().copied()).unwrap_or(1);
+     buffers_for(most.min(MOST_GENERATED))
+@@ -244,7 +258,7 @@ static FSR_VERSIONS: OnceLock<Vec<String>> = OnceLock::new();
+ static FSR_RUNS: Mutex<Option<String>> = Mutex::new(None);
+ 
+ /// Why a generator was given up for the run, once it was.
+-static GAVE_UP: [OnceLock<String>; 4] = [const { OnceLock::new() }; 4];
++static GAVE_UP: [OnceLock<String>; GENERATORS] = [const { OnceLock::new() }; GENERATORS];
+ 
+ /// Frame generation does without [`prepare`] only where the layer does not
+ /// answer the title's upscaler.
+@@ -262,7 +276,7 @@ fn not_prepared(generator: Generator) -> String {
+         Generator::Dlss => Some(crate::dlss::DLSS),
+         Generator::Fsr => Some(crate::dlss::FSR),
+         Generator::Ditto => Some(crate::dlss::DITTO),
+-        Generator::Mvfg => None,
++        Generator::Mvfg | Generator::Skodar => None,
+     };
+     no_upscaler(upscaler.and_then(crate::dlss::why_missing))
+ }
+@@ -275,9 +289,27 @@ fn no_upscaler(runtime: Option<&str>) -> String {
+     }
+ }
+ 
++/// The most frames Skodar's frame generation makes to one of the title's,
++/// or why it is not there. Needs no camera of the title's: its constants
++/// come from the upscaler dispatch alone.
++fn available_skodar() -> Result<u32, String> {
++    crate::skodar::offered().map(|most| most.clamp(1, MOST_GENERATED))
++}
++
++/// What [`prepare`] found for `generator`; Skodar's asked anew where it
++/// found it (the driver says its most once the swap chain is made, and the
++/// swap chain's proxy may fail after).
++fn found(generator: Generator) -> Option<Result<u32, String>> {
++    let found = OFFERED[generator.index()].get().cloned();
++    match found {
++        Some(Ok(_)) if generator == Generator::Skodar => Some(available_skodar()),
++        found => found,
++    }
++}
++
+ /// `generator` can generate in this run.
+ fn can(generator: Generator) -> bool {
+-    GAVE_UP[generator.index()].get().is_none() && matches!(OFFERED[generator.index()].get(), Some(Ok(_)))
++    GAVE_UP[generator.index()].get().is_none() && matches!(found(generator), Some(Ok(_)))
+ }
+ 
+ /// `LARP_FG_UNLOCK_CAP=2` (off): DLSS frame generation on an RTX 40 card held to its own 2x, the MFG
+@@ -303,7 +335,7 @@ fn rtx_40_cap(generator: Generator, most: u32, rtx_40: bool, cap: bool) -> u32 {
+ /// generation makes: more than one (3x, 4x) by DLSS on an RTX 40 card (`rtx_40`), whose
+ /// own most is 2x; there they come from the MFG Unlocker or the built-in unlock.
+ fn past_card(generator: Generator, count: u32, rtx_40: bool) -> bool {
+-    rtx_40 && count > 1 && matches!(generator, Generator::Dlss)
++    rtx_40 && count > 1 && matches!(generator, Generator::Dlss | Generator::Skodar)
+ }
+ 
+ /// The words for [`past_card`]'s case, in the log and the menu.
+@@ -333,7 +365,7 @@ fn warn_past_card(generator: Generator, count: u32) {
+ /// (NGX then says it is available), and at most 2x (owner, 1.4: "RTX 20/30 with the unlocker, then at
+ /// most 2x"), whatever the unlocked model reports. The layer's other generators keep their own most.
+ fn rtx_20_30(generator: Generator, most: u32, turing_or_ampere: bool) -> u32 {
+-    if turing_or_ampere && matches!(generator, Generator::Dlss) { most.min(1) } else { most }
++    if turing_or_ampere && matches!(generator, Generator::Dlss | Generator::Skodar) { most.min(1) } else { most }
+ }
+ 
+ /// Below this much of the card's own memory frame generation shows at most 2x.
+@@ -427,26 +459,121 @@ fn offered_by(generator: Generator) -> Result<u32, String> {
+     if let Some(why) = GAVE_UP[generator.index()].get() {
+         return Err(format!("given up for the rest of the run: {why}"));
+     }
+-    let raw = OFFERED[generator.index()].get().cloned().unwrap_or_else(|| Err(not_prepared(generator)))?;
++    let raw = found(generator).unwrap_or_else(|| Err(not_prepared(generator)))?;
+     Ok(match generator {
+         Generator::Dlss => dlss_limit(raw),
+         _ => card_limit(generator, raw),
+     })
+ }
+ 
+-/// The generator [`ask_generator`] named; unless it named one, DLSS where it
+-/// can generate, else FSR where it can.
++/// [`chosen`] said that the generator named needs an NVIDIA card.
++static SAID_NOT_NVIDIA: AtomicBool = AtomicBool::new(false);
++
++/// The generator [`ask_generator`] named, where it can run; else (and unless it named one) DLSS where
++/// it can generate, else FSR where it can ([`pick`]).
+ fn chosen() -> Generator {
+-    match ASKED_GENERATOR.load(Relaxed) {
+-        1 => Generator::Dlss,
++    let asked = ASKED_GENERATOR.load(Relaxed);
++    let vendor = crate::vendor::vendor();
++    let skodar_ok = crate::vendor::nvidia_only().is_ok();
++    // DLSS or Skodar named on a card that is not NVIDIA's: the default's choice, said once.
++    if ((asked == 1 && vendor != 0 && vendor != crate::vendor::NVIDIA) || (asked == 5 && !skodar_ok))
++        && !SAID_NOT_NVIDIA.swap(true, Relaxed)
++    {
++        let why = format!("needs an NVIDIA card; this one is {}'s", crate::vendor::name(vendor));
++        larp_core::sense::fixed("frame_generator", if asked == 1 { "dlss" } else { "skodar" }, &why, "automatic");
++    }
++    let nvidia = vendor == crate::vendor::NVIDIA;
++    let missing = |g: Generator| matches!(found(g), Some(Err(_)));
++    let generator = pick(asked, nvidia, skodar_ok, can, missing);
++    // DLSS or Skodar named where it cannot run (an RTX 20/30 card without the MFG Unlocker, Streamline
++    // refusing the card): what runs in its place, said once.
++    if matches!(asked, 1 | 5) && nvidia && generator.index() + 1 != asked as usize && !SAID_IN_PLACE.swap(true, Relaxed) {
++        let named = if asked == 1 { Generator::Dlss } else { Generator::Skodar };
++        tracing::warn!(
++            "frame generation: {} is not there on this card ({}); {} generates in its place",
++            named.name(),
++            offered_by(named).err().unwrap_or_default(),
++            generator.name()
++        );
++    }
++    generator
++}
++
++/// [`chosen`] said that another generator runs in place of the one named.
++static SAID_IN_PLACE: AtomicBool = AtomicBool::new(false);
++
++/// The generator for `asked` ([`ask_generator`]'s number) on a card that is NVIDIA's (`nvidia`), where
++/// NVIDIA's features may be tried (`skodar_ok`), with what `can` generate and what is `missing` in this
++/// run (what NGX, Streamline and AMD's runtime said, not the card's name). Automatic (0): DLSS where it
++/// can (an RTX 40/50 card, or an RTX 20/30 one with the MFG Unlocker loaded), else FSR; Skodar is
++/// Automatic's at the start where it loads (`crate::skodar::init`). DLSS or Skodar named where it is not
++/// there (NGX says no on an RTX 20/30 card without the unlocker; Streamline, which checks the card
++/// itself, refused it): what Automatic gives, where that can run; else the one named, which says why it
++/// is not there. One that was there and was given up stays (no other generator over Streamline's swap
++/// chain).
++fn pick(asked: u32, nvidia: bool, skodar_ok: bool, can: impl Fn(Generator) -> bool, missing: impl Fn(Generator) -> bool) -> Generator {
++    let automatic = if !can(Generator::Dlss) && can(Generator::Fsr) { Generator::Fsr } else { Generator::Dlss };
++    match asked {
++        1 if nvidia && !missing(Generator::Dlss) => Generator::Dlss,
++        5 if skodar_ok && !missing(Generator::Skodar) => Generator::Skodar,
++        1 | 5 if can(automatic) => automatic,
++        1 if nvidia => Generator::Dlss,
+         2 => Generator::Fsr,
+         3 => Generator::Mvfg,
+         4 => Generator::Ditto,
+-        _ if !can(Generator::Dlss) && can(Generator::Fsr) => Generator::Fsr,
+-        _ => Generator::Dlss,
++        5 if skodar_ok => Generator::Skodar,
++        _ => automatic,
+     }
+ }
+ 
++#[cfg(test)]
++#[test]
++fn generators_by_their_settings_number() {
++    // The settings' frame_generator values: 1 dlss, 2 fsr, 3 mvfg, 4 dittosr, 5 skodar.
++    for (n, g) in [(1, Generator::Dlss), (2, Generator::Fsr), (3, Generator::Mvfg), (4, Generator::Ditto), (5, Generator::Skodar)] {
++        assert_eq!(Generator::ALL[n - 1], g);
++        assert_eq!(g.index() + 1, n);
++    }
++    assert_eq!(crate::mvfg::MOST, MOST_GENERATED);
++}
++
++#[cfg(test)]
++#[test]
++fn dlss_frame_generation_named_where_it_is_not_there_is_automatics() {
++    use Generator::*;
++    let all = |_: Generator| true;
++    let nothing_missing = |_: Generator| false;
++    // NGX's DLSS frame generation is not there (RTX 20/30 without the MFG Unlocker, GTX): Streamline
++    // refuses Skodar too; FSR's is there.
++    let no_dlss = |g: Generator| g != Dlss && g != Skodar;
++    let dlss_missing = |g: Generator| g == Dlss || g == Skodar;
++    // RTX 40/50, and RTX 20/30 with the MFG Unlocker (NGX says DLSS frame generation is there): as named.
++    for (asked, g) in [(0, Dlss), (1, Dlss), (2, Fsr), (3, Mvfg), (4, Ditto), (5, Skodar)] {
++        assert_eq!(pick(asked, true, true, all, nothing_missing), g, "DLSS there, {asked}");
++    }
++    // RTX 20/30 without the unlocker, GTX: DLSS and Skodar named, and Automatic, are FSR's; others as named.
++    for (asked, g) in [(0, Fsr), (1, Fsr), (2, Fsr), (3, Mvfg), (4, Ditto), (5, Fsr)] {
++        assert_eq!(pick(asked, true, true, no_dlss, dlss_missing), g, "no DLSS, {asked}");
++    }
++    // RTX 20/30 with the unlocker: NGX says yes, Streamline refuses Skodar (#247): Skodar named is DLSS's.
++    let no_skodar = |g: Generator| g != Skodar;
++    let skodar_missing = |g: Generator| g == Skodar;
++    assert_eq!(pick(5, true, true, no_skodar, skodar_missing), Dlss);
++    assert_eq!(pick(0, true, true, no_skodar, skodar_missing), Dlss);
++    assert_eq!(pick(1, true, true, no_skodar, skodar_missing), Dlss);
++    // Not known yet (before NGX and AMD's runtime are asked), or nothing else there: as named, which says why.
++    let none = |_: Generator| false;
++    assert_eq!(pick(1, true, true, none, nothing_missing), Dlss);
++    assert_eq!(pick(5, true, true, none, nothing_missing), Skodar);
++    assert_eq!(pick(1, true, true, none, dlss_missing), Dlss);
++    assert_eq!(pick(5, true, true, none, dlss_missing), Skodar);
++    // Given up in the run (there, but no longer can): it stays, nothing over Streamline's swap chain.
++    assert_eq!(pick(5, true, true, no_skodar, nothing_missing), Skodar);
++    // AMD and Intel: FSR.
++    assert_eq!(pick(1, false, false, no_dlss, dlss_missing), Fsr);
++    assert_eq!(pick(5, false, false, no_dlss, dlss_missing), Fsr);
++}
++
+ /// The generator that generates when frames are asked for, and the most
+ /// frames it can generate to one of the title's (DLSS 1 to 3, FSR 1); or
+ /// why there is no frame generation in this run (no upscaler of the
+@@ -472,13 +599,13 @@ pub fn ask(count: u32) -> u32 {
+     wanted().1
+ }
+ 
+-/// Asks for a generator (1 DLSS, 2 FSR, 3 MVFG, 4 DittoSR; `None`: the
++/// Asks for a generator (1 DLSS, 2 FSR, 3 MVFG, 4 DittoSR, 5 Skodar; `None`: the
+ /// default, DLSS where it can generate, else FSR), from any thread at any
+ /// time; taken at the title's next present.
+ pub fn ask_generator(which: Option<u32>) {
+     ASKED_GENERATOR.store(
+         match which {
+-            Some(n @ (1..=4)) => n,
++            Some(n @ (1..=5)) => n,
+             _ => 0,
+         },
+         Relaxed,
+@@ -514,6 +641,14 @@ pub fn status() -> String {
+             Generator::Fsr => larp_core::i18n::format("status.fg_fsr_active", &[&count, &(count + 1), &fsr_version()]),
+             Generator::Mvfg => larp_core::i18n::format("status.fg_mvfg_active", &[&count, &(count + 1)]),
+             Generator::Ditto => larp_core::i18n::format("status.fg_ditto_active", &[&count, &(count + 1)]),
++            Generator::Skodar => {
++                let each = count.min(crate::skodar::generating().max(1));
++                format!(
++                    "Skodar generates {each} to each frame ({}x); the driver showed {} for the last.",
++                    each + 1,
++                    crate::skodar::shown_each()
++                )
++            }
+         }
+     };
+     if past_card(generator, count, crate::vendor::rtx_40_card()) {
+@@ -656,14 +791,21 @@ pub fn prepare() -> Vec<String> {
+             Generator::Fsr => available_fsr(),
+             Generator::Mvfg => available_mvfg(),
+             Generator::Ditto => available_ditto(),
++                Generator::Skodar => available_skodar(),
+         });
+         let found = offered_by(generator);
+         let name = generator.name();
+         lines.push(match found {
++            // Streamline says its most once the swap chain is made; 1 until then.
++            Ok(_) if generator == Generator::Skodar && !crate::skodar::most_known() => format!(
++                "frame generation by {name} available: how many it generates to each frame is known once Streamline's \
++                 swap chain is made; frames shown by Streamline's swap chain"
++            ),
+             Ok(most) => format!(
+                 "frame generation by {name} available: at most {most} generated to each frame of the title ({}x){}",
+                 most + 1,
+                 match generator {
++                    Generator::Skodar => "; frames shown by Streamline's swap chain".to_owned(),
+                     Generator::Dlss | Generator::Mvfg | Generator::Ditto => String::new(),
+                     Generator::Fsr => format!("; versions {}", FSR_VERSIONS.get().map_or(String::new(), |v| v.join(", "))),
+                 }
+@@ -1400,11 +1542,11 @@ static SUBMITTED: Mutex<Option<Inputs>> = Mutex::new(None);
+ 
+ // Since the last report.
+ /// By generator ([`Generator::index`]).
+-static GENERATED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
++static GENERATED: [AtomicU64; GENERATORS] = [const { AtomicU64::new(0) }; GENERATORS];
+ static PRESENTED: AtomicU64 = AtomicU64::new(0);
+ static TITLE_FRAMES: AtomicU64 = AtomicU64::new(0);
+ /// By generator.
+-static FAILED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
++static FAILED: [AtomicU64; GENERATORS] = [const { AtomicU64::new(0) }; GENERATORS];
+ static NO_INPUTS: AtomicU64 = AtomicU64::new(0);
+ static NO_CAMERA: AtomicU64 = AtomicU64::new(0);
+ static STEPPED_ASIDE: AtomicU64 = AtomicU64::new(0);
+@@ -1414,7 +1556,7 @@ static DROPPED: AtomicU64 = AtomicU64::new(0);
+ static COPIED: AtomicU64 = AtomicU64::new(0);
+ static UNSUBMITTED: AtomicU64 = AtomicU64::new(0);
+ /// Since the start; by generator.
+-static FEATURES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
++static FEATURES: [AtomicU64; GENERATORS] = [const { AtomicU64::new(0) }; GENERATORS];
+ static COPIES_MADE: AtomicU64 = AtomicU64::new(0);
+ 
+ fn describe(texture: &ID3D12Resource) -> (D3D12_RESOURCE_DESC, (u64, u32, i32)) {
+@@ -2957,6 +3099,7 @@ fn make_feature(list: &ID3D12GraphicsCommandList, made: Made) -> Option<Feature>
+     };
+     memory("right before the frame generation feature is made");
+     let of = match made.generator {
++        Generator::Skodar => None, // Streamline owns its contexts and presents.
+         Generator::Dlss => make_ngx(list, picture, render).map(Of::Ngx),
+         generator @ (Generator::Fsr | Generator::Ditto) => match crate::fsrfg::Context::make(
+             generator.library(),
+@@ -3644,7 +3787,7 @@ pub(crate) fn present(
+         picture,
+         render: inputs.render,
+         flags: match generator {
+-            Generator::Dlss | Generator::Mvfg => 0,
++            Generator::Dlss | Generator::Mvfg | Generator::Skodar => 0,
+             Generator::Fsr | Generator::Ditto => {
+                 crate::fsrfg::flags(inputs.depth_inverted, inputs.vectors_jittered, inputs.vectors_at_output, format)
+             }
+@@ -3927,7 +4070,7 @@ pub(crate) fn present(
+             if eval_invalid_param {
+                 warn_if_dlss_version_mismatch();
+             }
+-            static SAID: [AtomicBool; 4] = [const { AtomicBool::new(false) }; 4];
++            static SAID: [AtomicBool; GENERATORS] = [const { AtomicBool::new(false) }; GENERATORS];
+             if !SAID[generator.index()].swap(true, Relaxed) {
+                 tracing::error!(
+                     "{} frame generation: {why}; the frame is presented as it is (said once; counted)",
+@@ -4721,8 +4864,8 @@ pub(crate) fn report(frames: f64) {
+     }
+     let take = |v: &AtomicU64| v.swap(0, Relaxed) as f64;
+     let per_second = |v: f64| if seconds > 0.0 { v / seconds } else { 0.0 };
+-    let [dlss, fsr, mvfg, ditto] = Generator::ALL.map(|g| g.index());
+-    for (name, index) in [("MVFG", mvfg), ("DittoSR", ditto)] {
++    let [dlss, fsr, mvfg, ditto, skodar] = Generator::ALL.map(|g| g.index());
++    for (name, index) in [("MVFG", mvfg), ("DittoSR", ditto), ("Skodar", skodar)] {
+         tracing::debug!(
+             "  frame generation by {name}: per second {:.1} frames generated; per frame of the title {:.2} failed; \
+              since the start {} contexts made",
+@@ -5372,6 +5515,7 @@ mod card_time_tests {
+             "layer: FSR frame generation",
+             "layer: MVFG frame generation",
+             "layer: DittoSR frame generation",
++            "layer: Skodar frame generation",
+             "layer: frame generation's copies of the title's picture",
+             "layer: frame generation's pictures into the window",
+         ];

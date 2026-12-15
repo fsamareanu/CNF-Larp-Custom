@@ -1,0 +1,249 @@
+diff --git a/crates/larp-gpu/src/pipeline/blobs.rs b/crates/larp-gpu/src/pipeline/blobs.rs
+index a7f9be696a671c58fb23bddfaecd4bf2606d26e9..a7cd67366ba32c594796d61dd5460cc1c85844ef 100644
+--- a/crates/larp-gpu/src/pipeline/blobs.rs
++++ b/crates/larp-gpu/src/pipeline/blobs.rs
+@@ -570,11 +570,44 @@ pub(crate) fn unless_on_disk<T>(warming: bool, make: impl FnOnce() -> T) -> (T,
+     (made, passed)
+ }
+ 
++thread_local! {
++    /// [`blob_only`] is on for this thread, and whether [`pipeline`] left a
++    /// pipeline unmade for want of a usable blob.
++    static BLOB_ONLY: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
++    /// The kind and milliseconds of the last pipeline [`pipeline`] compiled
++    /// without a blob on this thread ([`take_scratch`]).
++    static SCRATCH: std::cell::Cell<Option<(&'static str, f64)>> = const { std::cell::Cell::new(None) };
++}
++
++/// `make`'s result and whether it was left unmade: with `on`, a pipeline
++/// [`pipeline`] is asked for on this thread meanwhile is created only from
++/// its blob, never compiled from scratch (no entry, a damaged one or one the
++/// host refuses); `make` then sees the creation fail ([`passed_over`]).
++pub(crate) fn blob_only<T>(on: bool, make: impl FnOnce() -> T) -> (T, bool) {
++    // A worker can recover from a panicking driver call and accept another job.
++    // Never let its next job inherit the previous variant's blob-only policy.
++    struct Restore((bool, bool));
++    impl Drop for Restore {
++        fn drop(&mut self) {
++            BLOB_ONLY.set(self.0);
++        }
++    }
++    let _restore = Restore(BLOB_ONLY.replace((on, false)));
++    let made = make();
++    (made, BLOB_ONLY.get().1)
++}
++
++/// The kind and milliseconds of the pipeline [`pipeline`] last compiled from
++/// scratch on this thread, if it did since the last take.
++pub(crate) fn take_scratch() -> Option<(&'static str, f64)> {
++    SCRATCH.take()
++}
++
+ /// Whether [`pipeline`] passed over the creation it was last asked for on
+-/// this thread ([`unless_on_disk`]): not a failure, and not to be tried
+-/// another way.
++/// this thread ([`unless_on_disk`], [`blob_only`]): not a failure, and not to
++/// be tried another way.
+ pub(crate) fn passed_over() -> bool {
+-    WARMING.get().1
++    WARMING.get().1 || BLOB_ONLY.get().1
+ }
+ 
+ /// Runs `f`, which makes one pipeline, and counts the creation it did (if
+@@ -823,7 +856,7 @@ fn pipeline_in<T>(
+     let began = Instant::now();
+     let (found, replace) = match store.map_or(Found::Absent, |store| read(store, name)) {
+         Found::Blob(blob) => {
+-            if KINDS[kind] != "compute" && driver_cache_at_menu() {
++            if KINDS[kind] != "compute" && !BLOB_ONLY.get().0 && driver_cache_at_menu() {
+                 open_driver_cache(name, KINDS[kind], &create);
+             }
+             let created = Instant::now();
+@@ -875,6 +908,10 @@ fn pipeline_in<T>(
+             ("its blob damaged".to_owned(), true)
+         }
+     };
++    if BLOB_ONLY.get().0 {
++        BLOB_ONLY.set((true, true));
++        return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
++    }
+     let created = Instant::now();
+     let pso = {
+         let _call = call("make", name);
+@@ -883,6 +920,7 @@ fn pipeline_in<T>(
+     let driver = created.elapsed();
+     COUNTS.without[kind].add(driver);
+     note_created(false, driver);
++    SCRATCH.set(Some((KINDS[kind], driver.as_secs_f64() * 1e3)));
+     MADE.fetch_add(1, Relaxed);
+     crate::host::trail(|| {
+         format!(
+diff --git a/crates/larp-gpu/src/pipeline/blobs/tests.rs b/crates/larp-gpu/src/pipeline/blobs/tests.rs
+index 32bd8e250223f43aa191f44b09aa72a985f298f7..3341086220a93cb4914c4242f9be4cd161304d55 100644
+--- a/crates/larp-gpu/src/pipeline/blobs/tests.rs
++++ b/crates/larp-gpu/src/pipeline/blobs/tests.rs
+@@ -640,3 +640,60 @@ fn a_guarded_compiler_fault_fails_once_per_attempt() {
+     // The test override has ended: a normal creation passes its result through.
+     assert_eq!(&*made_whole().unwrap(), BLOB_A);
+ }
++
++#[test]
++fn a_missing_quad_blob_defers_only_the_variant_and_never_calls_the_driver() {
++    let (result, missed) = blob_only(true, || {
++        let made = pipeline_in::<()>(None, PSO, "mesh", |_| panic!("unexpected compile"), |_| unreachable!());
++        assert!(passed_over());
++        made
++    });
++    assert!(missed);
++    assert_eq!(result.unwrap_err().code(), E_ABORT);
++    assert!(!passed_over());
++    assert!(!BLOB_ONLY.get().0);
++}
++
++#[test]
++fn a_nested_or_unwinding_variant_cannot_change_the_next_workers_policy() {
++    let (_, skipped) = blob_only(true, || {
++        blob_only(false, || assert!(!BLOB_ONLY.get().0));
++        assert!(BLOB_ONLY.get().0);
++    });
++    assert!(!skipped);
++    let failure = std::panic::catch_unwind(|| {
++        blob_only(true, || {
++            panic!("driver failure");
++        });
++    });
++    assert!(failure.is_err());
++    assert_eq!(BLOB_ONLY.get(), (false, false));
++}
++
++#[test]
++fn a_quad_blob_can_load_but_a_refused_blob_never_falls_through_to_compile() {
++    let scratch = Scratch::new();
++    let driver = Driver::default();
++    let store = disk(&scratch.0, A);
++    assert!(!driver.request(&store, BLOB_A, false));
++    await_persistence(&store, BLOB_A);
++    driver.assert_calls(&[Call::Compiled]);
++    let (_, missed) = blob_only(true, || driver.request(&store, BLOB_A, false));
++    assert!(!missed);
++    driver.assert_calls(&[Call::Accepted(BLOB_A)]);
++    let (result, refused) = blob_only(true, || {
++        pipeline_in::<()>(
++            Some(&store),
++            PSO,
++            "graphics",
++            |cached| {
++                assert_eq!(cached, Some(BLOB_A));
++                Err(E_INVALIDARG.into())
++            },
++            |_| unreachable!(),
++        )
++    });
++    assert!(refused);
++    assert_eq!(result.unwrap_err().code(), E_ABORT);
++    assert!(!passed_over());
++}
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+index d52c30f3b52e4bd4da370a8ef92053ee9cedb36f..0ffb48b837d65042a86f9f4eeabb47173129b789 100644
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -256,7 +256,7 @@ impl Pending {
+             done.notify_all();
+             return;
+         }
+-        let host = || {
++        let build = || {
+             // A released manifest hit skips this closure. A draw can ask
+             // during lookup, so check urgency again just before host work.
+             #[cfg(all(windows, target_arch = "x86_64"))]
+@@ -276,6 +276,21 @@ impl Pending {
+                 }
+             }
+         };
++        // Both an ordinary lookup and a draw racing a manifest skip reach this closure.
++        let host = || {
++            let only = self.base.is_some() && scratch_async() && in_play();
++            let _ = super::blobs::take_scratch();
++            let (made, no_blob) = super::blobs::blob_only(only, build);
++            if no_blob {
++                note_no_blob(&self.key);
++            }
++            if let Some((kind, ms)) = super::blobs::take_scratch()
++                && in_play()
++            {
++                note_scratch(&self.key, kind, ms, self.base.is_some());
++            }
++            made
++        };
+         // A graphics pipeline nothing has asked for is made only for its
+         // blob (released below), so not at all when its blob is there
+         // already (`super::blobs::unless_on_disk`): at a start after the
+@@ -371,7 +386,7 @@ impl Pending {
+             done.notify_all();
+             return;
+         };
+-        meshwarm::after_make(made.as_ref(), LISTED_QUEUED.load(Ordering::Relaxed) && !HOLD.load(Ordering::Relaxed));
++        meshwarm::after_make(made.as_ref(), in_play());
+         // A worker or the progress thread can pause retention while the driver builds.
+         // A draw that asked meanwhile still wins under the queue lock in release_if_unasked.
+         let keep_finished = always_keep
+@@ -820,6 +835,59 @@ fn warm_or_make<T>(
+     Some(host())
+ }
+ 
++/// Whether the title is in play: the start's hold is over (not the menu's
++/// making, not a precompile, which holds nothing).
++fn in_play() -> bool {
++    LISTED_QUEUED.load(Ordering::Relaxed) && !HOLD.load(Ordering::Relaxed)
++}
++
++/// `LARP_SCRATCH_ASYNC=1` (off unless set): in play, a quad mask variant
++/// with no blob on disk is not compiled; it stays drawn whole with its base
++/// pipeline for the session (as while one is made, `State::quad_pipeline`),
++/// and the quad list names it for the next precompile. One mesh variant
++/// compiled from scratch in play took the driver 8 s, and two blob loads of
++/// other pipelines waited 7.3 s behind it in the driver, one on a title
++/// thread (2026-12-08): no lock of ours is held around the creations; the
++/// driver maps a new cache file at a session's first compile without a blob.
++fn scratch_async() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = larp_core::switch::on("LARP_SCRATCH_ASYNC");
++        if on {
++            tracing::info!("pipelines: in play a quad mask variant without a blob is drawn whole, not compiled (LARP_SCRATCH_ASYNC)");
++        }
++        on
++    })
++}
++
++/// Pipelines compiled from scratch in play, and quad mask variants left
++/// unmade for want of a blob ([`scratch_async`]).
++static SCRATCH: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
++
++/// A pipeline compiled from scratch (no usable blob) in play: said each time,
++/// with the count so far, so a test shows how many.
++fn note_scratch(key: &str, kind: &str, ms: f64, quad_mask: bool) {
++    let n = SCRATCH[0].fetch_add(1, Ordering::Relaxed) + 1;
++    tracing::info!(
++        key,
++        kind,
++        ms = format_args!("{ms:.1}"),
++        quad_mask,
++        in_play_so_far = n,
++        "pipelines: compiled from scratch in play (no blob)"
++    );
++}
++
++fn note_no_blob(key: &str) {
++    let n = SCRATCH[1].fetch_add(1, Ordering::Relaxed) + 1;
++    tracing::info!(
++        key,
++        so_far = n,
++        "pipelines: a quad mask variant without a blob is drawn whole this session, not compiled (LARP_SCRATCH_ASYNC)"
++    );
++}
++
++
+ /// Which counters a pipeline [`warm_or_make`] passed over adds to:
+ /// `super::blobs::PASSED_OVER`, and `super::manifest::SKIPPED` when the warm
+ /// manifest passed it over (`skip`). Neither unless it was `released`: one a

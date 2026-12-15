@@ -1,0 +1,54 @@
+diff --git a/crates/larp-shader/tests/fog_tile_bounds.rs b/crates/larp-shader/tests/fog_tile_bounds.rs
+index 06245f20427d485550924d57406bda1778ad9210..1cbf9ea1035eb3c6e84d6b47bd0698c5905780ab 100644
+--- a/crates/larp-shader/tests/fog_tile_bounds.rs
++++ b/crates/larp-shader/tests/fog_tile_bounds.rs
+@@ -167,6 +167,49 @@ fn largest_fog_grid_keeps_both_lists_addressable() {
+     assert_eq!(stride.checked_add(stride - 1), Some(8_388_607));
+ }
+ 
++/// The early exits jump from 0x708 and 0x758 to 0x7b4: a wave of only padding lanes skips that
++/// stretch, so it must hold no `s_barrier` (the group's other waves would wait at it for good).
++/// The program (022eb4531da1421b CS_GenerateRayCoords) is not in the repository: checked when
++/// `LARP_CREATED_SHADERS` names a local `created-shaders.bin` (larp's own copy of the
++/// containers the title created, in its cache's `pipelines` folder) that has it.
++#[test]
++fn fog_early_exits_skip_no_barrier() {
++    const LEN: usize = 2240;
++    const FNV: u64 = 0x344d_95a2_00f6_26b7;
++    assert!(fog_stretches().iter().flat_map(|c| c.words).all(|w| w >> 16 != 0xbf8a));
++    let Some(path) = std::env::var_os("LARP_CREATED_SHADERS") else {
++        return;
++    };
++    let file = std::fs::read(path).unwrap();
++    assert!(file.starts_with(b"VICPSHD1"));
++    let fnv = |b: &[u8]| b.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
++    let mut at = 8;
++    let mut code = None;
++    while code.is_none() && at + 4 <= file.len() {
++        let len = u32::from_le_bytes(file[at..at + 4].try_into().unwrap()) as usize;
++        let Some(container) = file.get(at + 4..at + 4 + len) else { break };
++        at += 4 + len;
++        let Some(dxil) = larp_shader::Container::parse(container).ok().and_then(|c| c.part(larp_shader::FourCC::DXIL).map(|p| p.data.to_vec()))
++        else {
++            continue;
++        };
++        code = larp_shader::native_programs(&dxil)
++            .unwrap_or_default()
++            .into_iter()
++            .map(|p| p.code)
++            .find(|c| c.len() == LEN && fnv(c) == FNV);
++    }
++    let code = code.expect("LARP_CREATED_SHADERS does not contain the fog classifier");
++    let skipped = |i: &&gfx10::Instruction| (0x708..EXIT).contains(&i.offset);
++    let ins = gfx10::decode(&code).unwrap();
++    for i in ins.iter().filter(skipped) {
++        eprintln!("{:#05x} {}", i.offset, i.text(false));
++    }
++    assert!(ins.iter().filter(skipped).all(|i| !i.name().is_some_and(|n| n.contains("barrier"))));
++    // And by the words: s_barrier is SOPP opcode 0x0a.
++    assert!(code[0x708..EXIT].chunks(4).all(|w| u32::from_le_bytes(w.try_into().unwrap()) >> 16 != 0xbf8a));
++}
++
+ // These tests pin the table's entries (their spans) and what its comments state (the exit,
+ // each word's decoded operands); they do not run `replace_code` (padding, the host filter),
+ // which only acts on code of this program's length and FNV-1a, and the program is not in

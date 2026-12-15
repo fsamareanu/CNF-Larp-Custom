@@ -1,0 +1,541 @@
+diff --git a/crates/larp-game/src/settings.rs b/crates/larp-game/src/settings.rs
+index 27af8718caa4c0a328641a06ecbf7f7b2ecbf78c..84cc66c59284f096ebff7ef36b23b73d01969269 100644
+--- a/crates/larp-game/src/settings.rs
++++ b/crates/larp-game/src/settings.rs
+@@ -110,6 +110,8 @@ pub enum Target {
+     /// Display language for the layer's menu, overlay and advisor
+     /// (`larp_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
+     Language,
++    /// Title locale at startup, independent of the layer UI.
++    GameLanguage,
+     /// A size, two u32 fields of the title's settings block: the width at
+     /// `width_at`, the height at `height_at`. Its choices' values are
+     /// [`size`]'s.
+@@ -159,7 +161,7 @@ impl Target {
+             Target::KeptTextures => Some("a 24th of the target (128 MB to 1 GB)"),
+             Target::KeptAutoCap => Some("on"),
+             Target::NvapiCvv => Some("off"),
+-            Target::Language => Some("auto"),
++            Target::Language | Target::GameLanguage => Some("auto"),
+             Target::FirstPerson => Some("off"),
+             Target::Vignette | Target::FilmGrain | Target::LensFlares => Some("on"),
+             Target::Fov(_) => Some("the title's own"),
+@@ -203,7 +205,7 @@ impl Target {
+             | Target::FilmGrain
+             | Target::LensFlares
+             | Target::Fov(_)
+-            | Target::Language => false,
++            | Target::Language | Target::GameLanguage => false,
+         }
+     }
+ }
+@@ -434,6 +436,31 @@ pub const SETTINGS: &[Setting] = &[
+         when: When::Now,
+         env: Some("LARP_LANGUAGE"),
+     },
++    Setting {
++        key: "game_language",
++        page: Page::Picture,
++        label: "Game language",
++        about: "The language of the game's text and subtitles: the locale it is given where it asks for the user's (auto: Windows' language, as before). Taken at the next start. From skuza-oss/vodka 0.5.5.",
++        target: Target::GameLanguage,
++        choices: &[
++            c("auto", 0.0),
++            c("en-US", 1.0),
++            c("fr-FR", 2.0),
++            c("de-DE", 3.0),
++            c("it-IT", 4.0),
++            c("es-ES", 5.0),
++            c("es-MX", 6.0),
++            c("pt-BR", 7.0),
++            c("pt-PT", 8.0),
++            c("ru-RU", 9.0),
++            c("pl-PL", 10.0),
++            c("ko-KR", 11.0),
++            c("zh-CN", 12.0),
++            c("zh-TW", 13.0),
++        ],
++        when: When::Start("the game asks for its language once, at the start"),
++        env: Some("LARP_GAME_LANGUAGE"),
++    },
+     Setting {
+         key: "resolution",
+         page: Page::Picture,
+diff --git a/crates/larp-hle/src/modules/kernel.rs b/crates/larp-hle/src/modules/kernel.rs
+index 05841f2921991da5b8e78de415b9ecbd37d77a25..4e48d714545b2a98ad01028b3af402b73e59754f 100644
+--- a/crates/larp-hle/src/modules/kernel.rs
++++ b/crates/larp-hle/src/modules/kernel.rs
+@@ -11,6 +11,7 @@ use std::ffi::{CStr, c_void};
+ use std::sync::atomic::{AtomicU64, Ordering};
+ use windows_sys::Win32::Globalization::{CP_ACP, WideCharToMultiByte};
+ 
++use super::language::GetUserDefaultLocaleName;
+ use crate::modules::files::host;
+ use crate::{HleModule, HostPolicy, hle_export, registry, runtime};
+ 
+@@ -692,6 +693,7 @@ pub(crate) fn module() -> HleModule {
+             hle_export!(GetModuleHandleA),
+             hle_export!(GetModuleFileNameW),
+             hle_export!(GetModuleFileNameA),
++            hle_export!(GetUserDefaultLocaleName),
+             hle_export!(LoadLibraryExA),
+             hle_export!(LoadLibraryExW),
+             hle_export!(LoadLibraryA),
+diff --git a/crates/larp-hle/src/modules/language.rs b/crates/larp-hle/src/modules/language.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..4e1e3b22e6794c1c4a241a3e83759a4cd8052760
+--- /dev/null
++++ b/crates/larp-hle/src/modules/language.rs
+@@ -0,0 +1,178 @@
++//! The game's language: `LARP_GAME_LANGUAGE` (or settings.ini's `game_language`, F10's Picture
++//! page) puts a locale such as `fr-FR` in place of Windows' own where
++//! the title asks for the user's locale: `GetUserDefaultLocaleName` (which it follows with
++//! `LocaleNameToLCID` to pick its text and subtitles) and XPackage's user locale. Unset, `auto`,
++//! `default` or `system`: Windows' language, as before.
++//!
++//! From skuza-oss/vodka 0.5.5 (GPL-3.0-or-later; its #231, after megumiss's language work in
++//! PR #137 there), the override read once and said once.
++#![allow(clippy::not_unsafe_ptr_arg_deref)]
++
++use std::sync::OnceLock;
++use std::sync::atomic::{AtomicBool, Ordering};
++
++/// The locales the title has text for (the launcher's and F10's list, `auto` first; larp-game
++/// settings.rs `game_language` has them, the test below checks).
++#[cfg(test)]
++const LOCALES: [&str; 14] = [
++    "auto", "en-US", "fr-FR", "de-DE", "it-IT", "es-ES", "es-MX", "pt-BR", "pt-PT", "ru-RU",
++    "pl-PL", "ko-KR", "zh-CN", "zh-TW",
++];
++
++/// `raw` as a locale to give the title: `None` for none, empty, `auto`, `default` or `system`
++/// (Windows' own), and for a value that is not a locale tag (warned). `_` becomes `-`.
++fn parse(raw: Option<&str>) -> Option<String> {
++    let tag = raw?.trim();
++    if tag.is_empty()
++        || ["auto", "default", "system"]
++            .iter()
++            .any(|w| tag.eq_ignore_ascii_case(w))
++    {
++        return None;
++    }
++    if valid_tag(tag)
++    {
++        Some(tag.replace('_', "-"))
++    } else {
++        tracing::warn!(
++            value = tag,
++            "game language: not a locale tag (e.g. fr-FR), Windows' language is used"
++        );
++        None
++    }
++}
++
++static FILE_LOCALE: OnceLock<Option<&'static str>> = OnceLock::new();
++
++pub(crate) fn configure(value: Option<&'static str>) {
++    let _ = FILE_LOCALE.set(value);
++}
++
++pub(crate) fn valid_tag(tag: &str) -> bool {
++    !tag.is_empty()
++        && tag.len() <= 32
++        && tag.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
++}
++
++/// The locale given to the title in place of Windows' (`LARP_GAME_LANGUAGE`, else settings.ini's
++/// `game_language`), read at the first ask.
++pub(crate) fn chosen() -> Option<&'static str> {
++    static CHOSEN: OnceLock<Option<String>> = OnceLock::new();
++    CHOSEN
++        .get_or_init(|| {
++            let text = std::env::var("LARP_GAME_LANGUAGE").ok().or_else(|| FILE_LOCALE.get().copied().flatten().map(str::to_owned));
++            let locale = parse(text.as_deref());
++            if let Some(locale) = &locale {
++                tracing::info!(locale = %locale, "game language: the title is given this locale in place of Windows' (game_language)");
++            }
++            locale
++        })
++        .as_deref()
++}
++
++/// Writes `locale` with a NUL into `out` (room for `cap` UTF-16 units): the units written with the
++/// NUL, or 0 when it does not fit or there is no buffer.
++fn write_wide(locale: &str, out: *mut u16, cap: i32) -> i32 {
++    let wide: Vec<u16> = locale.encode_utf16().chain(Some(0)).collect();
++    if out.is_null() || cap <= 0 || (cap as usize) < wide.len() {
++        return 0;
++    }
++    // SAFETY: the caller's buffer, writable for `cap` units, which hold `wide`.
++    unsafe { std::ptr::copy_nonoverlapping(wide.as_ptr(), out, wide.len()) };
++    wide.len() as i32
++}
++
++/// `int GetUserDefaultLocaleName(LPWSTR name, int room)`: the chosen locale ([`chosen`]), else
++/// Windows' own.
++#[allow(non_snake_case)]
++pub extern "system" fn GetUserDefaultLocaleName(out: *mut u16, cap: i32) -> i32 {
++    static SAID: AtomicBool = AtomicBool::new(false);
++    if !SAID.swap(true, Ordering::Relaxed) {
++        tracing::debug!(
++            given = chosen().unwrap_or("Windows' own"),
++            "game language: the title asked for the user's locale"
++        );
++    }
++    if let Some(locale) = chosen() {
++        let written = write_wide(locale, out, cap);
++        if written == 0 {
++            // SAFETY: a plain call.
++            unsafe {
++                windows_sys::Win32::Foundation::SetLastError(
++                    windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER,
++                )
++            };
++        }
++        return written;
++    }
++    // SAFETY: the title's own arguments, to the host's function of the same name.
++    unsafe { windows_sys::Win32::Globalization::GetUserDefaultLocaleName(out, cap) }
++}
++
++/// The locale XPackage's user locale gives: the chosen one, else Windows' (`en-US` where it
++/// cannot be read).
++pub(crate) fn user_locale() -> String {
++    if let Some(locale) = chosen() {
++        return locale.to_owned();
++    }
++    let mut buf = [0u16; 85];
++    // SAFETY: a buffer of the length given.
++    let len = unsafe {
++        windows_sys::Win32::Globalization::GetUserDefaultLocaleName(
++            buf.as_mut_ptr(),
++            buf.len() as i32,
++        )
++    };
++    if len > 1 {
++        String::from_utf16_lossy(&buf[..len as usize - 1])
++    } else {
++        "en-US".to_owned()
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn a_locale_tag_is_taken_and_auto_or_junk_is_windows_own() {
++        for none in [
++            None,
++            Some(""),
++            Some(" "),
++            Some("auto"),
++            Some("Default"),
++            Some("SYSTEM"),
++        ] {
++            assert_eq!(parse(none), None, "{none:?}");
++        }
++        assert_eq!(parse(Some("es-MX")).as_deref(), Some("es-MX"));
++        assert_eq!(parse(Some(" zh_CN ")).as_deref(), Some("zh-CN"));
++        assert_eq!(parse(Some("bad locale!")), None);
++        assert_eq!(parse(Some(&"a".repeat(33))), None);
++        for l in &LOCALES[1..] {
++            assert_eq!(parse(Some(l)).as_deref(), Some(*l));
++        }
++    }
++
++    #[test]
++    fn the_locale_is_written_with_its_nul_when_it_fits() {
++        let mut buf = [0u16; 16];
++        assert_eq!(write_wide("fr-FR", buf.as_mut_ptr(), buf.len() as i32), 6);
++        assert_eq!(String::from_utf16_lossy(&buf[..5]), "fr-FR");
++        assert_eq!(buf[5], 0);
++        assert_eq!(write_wide("fr-FR", buf.as_mut_ptr(), 5), 0);
++        assert_eq!(write_wide("fr-FR", std::ptr::null_mut(), 16), 0);
++    }
++
++    #[test]
++    fn the_settings_list_is_this_list() {
++        let def = larp_game::settings::SETTINGS
++            .iter()
++            .find(|s| s.key == "game_language")
++            .expect("game_language");
++        let texts: Vec<&str> = def.choices.iter().map(|c| c.text).collect();
++        assert_eq!(texts, LOCALES);
++        assert_eq!(def.env, Some("LARP_GAME_LANGUAGE"));
++    }
++}
+diff --git a/crates/larp-hle/src/modules/mod.rs b/crates/larp-hle/src/modules/mod.rs
+index 4cde3dd8242371f4a54365c6634d2c4a9b7754e1..c42a9e3f5080ec014acb69bd5809415031b3b9d2 100644
+--- a/crates/larp-hle/src/modules/mod.rs
++++ b/crates/larp-hle/src/modules/mod.rs
+@@ -19,6 +19,7 @@ pub mod files;
+ pub mod gameinput;
+ pub mod heapkeep;
+ pub mod kernel;
++pub(crate) mod language;
+ pub mod lifecycle;
+ pub mod media;
+ pub mod net;
+diff --git a/crates/larp-hle/src/modules/xpackage.rs b/crates/larp-hle/src/modules/xpackage.rs
+index 1b4373d2725e621254438b327914f93a9633969d..602433b82b894529c253593bf06a83fd88a39659 100644
+--- a/crates/larp-hle/src/modules/xpackage.rs
++++ b/crates/larp-hle/src/modules/xpackage.rs
+@@ -277,6 +277,16 @@ extern "system" fn enumerate(
+     S_OK
+ }
+ 
++/// `XPackageGetUserLocale(size, locale)`: the game's language (`super::language`), else Windows'.
++extern "system" fn user_locale(_: This, size: usize, out: *mut c_char) -> HRESULT {
++    put_string(
++        &super::language::user_locale(),
++        size,
++        out.cast::<u8>(),
++        std::ptr::null_mut(),
++    )
++}
++
+ static VTABLE: Methods<40> = Methods([
+     missing::<0> as *const (),
+     add_ref as *const (),
+@@ -289,7 +299,7 @@ static VTABLE: Methods<40> = Methods([
+     missing::<8> as *const (),          // 0x40 update a monitor
+     register_progress as *const (),     // 0x48
+     missing::<10> as *const (),         // 0x50 unregister it
+-    missing::<11> as *const (),         // 0x58 user locale
++    user_locale as *const (),           // 0x58 user locale
+     find_availability as *const (),     // 0x60
+     missing::<13> as *const (),         // 0x68 enumerate chunk availability
+     change_order as *const (),          // 0x70
+diff --git a/crates/larp-hle/src/settings.rs b/crates/larp-hle/src/settings.rs
+index 75e5b1e63b11c82ded014340d36f34a5c5c74ca8..bc0adfcf358e62172fff271e86795987783f3238 100644
+--- a/crates/larp-hle/src/settings.rs
++++ b/crates/larp-hle/src/settings.rs
+@@ -493,6 +493,19 @@ fn env_with(
+         },
+         Target::HdrTonemap { field: 2 } => text.trim().parse::<f64>().ok().filter(|v| (80.0..=500.0).contains(v)),
+         Target::HdrTonemap { .. } => text.trim().parse::<f64>().ok().filter(|v| v.is_finite() && (0.0..=4.0).contains(v)),
++        Target::GameLanguage => {
++            let tag = text.trim().replace('_', "-");
++            if tag.is_empty() {
++                None
++            } else if tag.eq_ignore_ascii_case("system") || tag.eq_ignore_ascii_case("default") {
++                Some(0.0)
++            } else if let Some(choice) = s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(&tag)) {
++                Some(choice.value)
++            } else {
++                // The title also accepts locale tags outside the menu list.
++                crate::modules::language::valid_tag(&tag).then_some(-1.0)
++            }
++        }
+         Target::Language => {
+             let trimmed = text.trim();
+             if trimmed.eq_ignore_ascii_case("auto") || trimmed.eq_ignore_ascii_case("system") {
+@@ -583,6 +596,7 @@ fn env_values(s: &Setting) -> String {
+         Target::HdrTonemap { field: 1 } => format!("{}, or nits from 200 to 4000", names()),
+         Target::HdrTonemap { field: 2 } => format!("{}, or nits from 80 to 500", names()),
+         Target::HdrTonemap { .. } => format!("{}, or a number from 0 to 4", names()),
++        Target::GameLanguage => format!("system, default, a locale tag, or {}", names()),
+         Target::Language => format!("auto, system, {}", names()),
+     }
+ }
+@@ -664,6 +678,7 @@ fn ours(target: Target, value: Option<f64>) {
+             };
+             larp_core::i18n::set_language(tag);
+         }
++        Target::GameLanguage => {} // Applied once at startup.
+         Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => {}
+     }
+ }
+@@ -722,7 +737,8 @@ fn ours_status(target: Target) -> String {
+         Target::VramLimit | Target::KeptTextures | Target::KeptAutoCap => String::new(),
+         Target::NvapiCvv => larp_gpu::nvapi::status(),
+         Target::WeatherFix => crate::weather::status(),
+-        Target::Language
++        Target::GameLanguage
++        | Target::Language
+         | Target::FirstPerson
+         | Target::Vignette
+         | Target::FilmGrain
+@@ -1067,6 +1083,9 @@ pub fn load(path: PathBuf) {
+     }
+     for o in &mut opts {
+         o.running = o.wanted;
++        if o.def.target == Target::GameLanguage {
++            crate::modules::language::configure(o.running.map(|i| o.def.choices[i].text));
++        }
+         if o.def.target != Target::Language || o.written().is_some() {
+             ours(o.def.target, o.written());
+         }
+@@ -1450,6 +1469,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
+             | Target::HdrPeakNits
+             | Target::Fov(_)
+             | Target::RtTuning(_)
++            | Target::GameLanguage
+             | Target::Language | Target::DrawScale => None,
+         }
+     }
+@@ -1515,6 +1535,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
+             | Target::HdrPeakNits
+             | Target::Fov(_)
+             | Target::RtTuning(_)
++            | Target::GameLanguage
+             | Target::Language | Target::DrawScale => {}
+         }
+     }
+diff --git a/locales/de.json b/locales/de.json
+index ab0bce94c9fedb35368001bec5d3b205fb28ab98..adb759c0ebd446c3fca25650e0530dc5960095bb 100644
+--- a/locales/de.json
++++ b/locales/de.json
+@@ -544,6 +544,8 @@
+         "setting.hud_scale.label": "HUD-Skalierung",
+         "setting.imposter_quality.about": "Qualität von Impostern (flache Platzhalter für ferne Objekte).",
+         "setting.imposter_quality.label": "Imposter-Qualität",
++        "setting.game_language.about": "Sprache für Texte und Untertitel nach dem Neustart. Automatisch verwendet die Windows-Sprache.",
++        "setting.game_language.label": "Spielsprache",
+         "setting.language.about": "Anzeigesprache für Menü, Leistungs-Overlay und Berater. Wirkt sofort.",
+         "setting.language.label": "Sprache",
+         "setting.lens_flares.about": "Experimentell: die Linsenreflexe heller Lichter und der Sonne. Aus entfernt sie. Im Spiel noch nicht bestätigt. Nur Spielversion 1.0.2.1.",
+diff --git a/locales/en.json b/locales/en.json
+index 9c5d0d36baad3c72206f878a7a02d5fa952ca243..6e93a0d6944c1e0b7f3f80ed8ac0f099626dfb9f 100644
+--- a/locales/en.json
++++ b/locales/en.json
+@@ -541,6 +541,8 @@
+         "setting.hud_scale.label": "HUD scale",
+         "setting.imposter_quality.about": "Quality of imposters (flat stand-ins for distant objects).",
+         "setting.imposter_quality.label": "Imposter quality",
++        "setting.game_language.about": "Language for game text and subtitles on next launch. Auto uses the Windows language.",
++        "setting.game_language.label": "Game language",
+         "setting.language.about": "Display language for the menu, performance overlay and advisor. Takes effect immediately.",
+         "setting.language.label": "Language",
+         "setting.lens_flares.about": "Experimental: the flares bright lights and the sun leave on the lens. Off removes them. Not yet confirmed in game. Game build 1.0.2.1 only.",
+diff --git a/locales/es.json b/locales/es.json
+index 3d53d820e69063389571e5d361f011f7a84c0287..41f1e5ddda28ba7a518a560f7d49b70053aa3bf9 100644
+--- a/locales/es.json
++++ b/locales/es.json
+@@ -542,6 +542,8 @@
+         "setting.hud_scale.label": "Escala del HUD",
+         "setting.imposter_quality.about": "Calidad de los impostores (sustitutos planos de objetos lejanos).",
+         "setting.imposter_quality.label": "Calidad de impostores",
++        "setting.game_language.about": "Idioma de los textos y subtítulos al reiniciar. El modo automático usa el idioma de Windows.",
++        "setting.game_language.label": "Idioma del juego",
+         "setting.language.about": "Idioma del menú, del panel de rendimiento y del asesor. Se aplica al momento.",
+         "setting.language.label": "Idioma",
+         "setting.lens_flares.about": "Experimental: los destellos que las luces intensas y el sol dejan en la lente. Desactivado los quita. Aún sin confirmar en el juego. Solo versión 1.0.2.1 del juego.",
+diff --git a/locales/fr.json b/locales/fr.json
+index f910357e3f4f61c18cf43b03592c2fc7ffde5059..23802dcd79c00d62ab9c841a7f51ca1390c6f139 100644
+--- a/locales/fr.json
++++ b/locales/fr.json
+@@ -544,6 +544,8 @@
+         "setting.hud_scale.label": "Échelle du HUD",
+         "setting.imposter_quality.about": "Qualité des imposteurs (substituts plats pour objets lointains).",
+         "setting.imposter_quality.label": "Qualité imposteurs",
++        "setting.game_language.about": "Langue des textes et sous-titres au prochain lancement. Le mode automatique utilise la langue de Windows.",
++        "setting.game_language.label": "Langue du jeu",
+         "setting.language.about": "Langue d'affichage du menu, de l'overlay de performance et du conseiller. Effet immédiat.",
+         "setting.language.label": "Langue",
+         "setting.lens_flares.about": "Expérimental : les reflets que les lumières vives et le soleil laissent sur l'objectif. Désactivé les retire. Pas encore confirmé en jeu. Version 1.0.2.1 du jeu uniquement.",
+diff --git a/locales/it.json b/locales/it.json
+index 6d271bae3b2f16a19bc6d3e6e1f72a05b5f4a015..1f8e3f6a63e703263dac5a212a8e59ffad9426e6 100644
+--- a/locales/it.json
++++ b/locales/it.json
+@@ -541,6 +541,8 @@
+         "setting.hud_scale.label": "Scala dell'HUD",
+         "setting.imposter_quality.about": "Qualità degli imposter (sagome piatte per gli oggetti lontani).",
+         "setting.imposter_quality.label": "Qualità degli imposter",
++        "setting.game_language.about": "Lingua dei testi e dei sottotitoli al prossimo avvio. La modalità automatica usa la lingua di Windows.",
++        "setting.game_language.label": "Lingua di gioco",
+         "setting.language.about": "Lingua di visualizzazione per il menu, l'overlay prestazioni e l'advisor. Ha effetto subito.",
+         "setting.language.label": "Lingua",
+         "setting.lens_flares.about": "Sperimentale: i riflessi che le luci intense e il sole lasciano sull'obiettivo. Disattivato li rimuove. Non ancora confermato in gioco. Solo versione 1.0.2.1 del gioco.",
+diff --git a/locales/pending/fa.json b/locales/pending/fa.json
+index f17e646efa50678ecb87281512077afeb61e73e5..fc2562fb2285459467f838b800f120d81b1231a3 100644
+--- a/locales/pending/fa.json
++++ b/locales/pending/fa.json
+@@ -386,6 +386,8 @@
+     "setting.hud_scale.label": "مقیاس رابط روی تصویر",
+     "setting.imposter_quality.about": "کیفیت تصاویر تختی که جای اشیای دور را می‌گیرند.",
+     "setting.imposter_quality.label": "کیفیت جایگزین اشیای دور",
++    "setting.game_language.about": "زبان متن و زیرنویس در اجرای بعدی. حالت خودکار از زبان ویندوز استفاده می‌کند.",
++    "setting.game_language.label": "زبان بازی",
+     "setting.language.about": "زبان نمایش منو، پنل عملکرد و راهنما. بلافاصله اعمال می‌شود.",
+     "setting.language.label": "زبان",
+     "setting.lens_flares.about": "آزمایشی است. درخشش‌هایی را کنترل می‌کند که نورهای قوی و خورشید روی لنز ایجاد می‌کنند. با خاموش‌کردن این گزینه، درخشش‌ها حذف می‌شوند. عملکرد آن در بازی هنوز تأیید نشده است. فقط برای بیلد 1.0.2.1 بازی.",
+diff --git a/locales/pl.json b/locales/pl.json
+index 38aaa28dfe7ef36d47e1533e9dd00f019b610b53..25d24335652d14290a675af924536473b36b1aaa 100644
+--- a/locales/pl.json
++++ b/locales/pl.json
+@@ -540,6 +540,8 @@
+         "setting.hud_scale.label": "Skala HUD",
+         "setting.imposter_quality.about": "Jakość imposterów (płaskich zastępników dalekich obiektów).",
+         "setting.imposter_quality.label": "Jakość imposterów",
++        "setting.game_language.about": "Język tekstów i napisów po ponownym uruchomieniu. Tryb automatyczny używa języka systemu Windows.",
++        "setting.game_language.label": "Język gry",
+         "setting.language.about": "Język menu, panelu wydajności i doradcy. Działa natychmiast.",
+         "setting.language.label": "Język",
+         "setting.lens_flares.about": "Eksperymentalne: flary, które jasne światła i słońce zostawiają na obiektywie. Wyłączenie je usuwa. Jeszcze niepotwierdzone w grze. Tylko wersja gry 1.0.2.1.",
+diff --git a/locales/pt-BR.json b/locales/pt-BR.json
+index 2eeb797f5cdd849c4ae4f1d747b1e283b291c6c3..7577e1105711fbc7693df65b0b49ca87cd3be62a 100644
+--- a/locales/pt-BR.json
++++ b/locales/pt-BR.json
+@@ -540,6 +540,8 @@
+         "setting.hud_scale.label": "Escala do HUD",
+         "setting.imposter_quality.about": "Qualidade dos impostores (substitutos planos para objetos distantes).",
+         "setting.imposter_quality.label": "Qualidade de impostores",
++        "setting.game_language.about": "Idioma dos textos e das legendas na próxima inicialização. O modo automático usa o idioma do Windows.",
++        "setting.game_language.label": "Idioma do jogo",
+         "setting.language.about": "Idioma de exibição do menu, da sobreposição de desempenho e do advisor. Entra em vigor imediatamente.",
+         "setting.language.label": "Idioma",
+         "setting.lens_flares.about": "Experimental: os reflexos que luzes fortes e o sol deixam na lente. Desligado os remove. Ainda não confirmado no jogo. Apenas versão 1.0.2.1 do jogo.",
+diff --git a/locales/ru.json b/locales/ru.json
+index dac967a3d41e0f70c5556060a78e7847f8caf7ac..3beca6077458c579e7e73819430f742982568bd6 100644
+--- a/locales/ru.json
++++ b/locales/ru.json
+@@ -538,6 +538,8 @@
+     "setting.hud_scale.label": "Масштаб HUD",
+     "setting.imposter_quality.about": "Качество упрощённых изображений, которыми игра заменяет далёкие объекты.",
+     "setting.imposter_quality.label": "Качество импостеров",
++    "setting.game_language.about": "Язык текста и субтитров при следующем запуске. Автоматический режим использует язык Windows.",
++    "setting.game_language.label": "Язык игры",
+     "setting.language.about": "Язык интерфейса меню, оверлея производительности и советника. Применяется сразу.",
+     "setting.language.label": "Язык / Language",
+     "setting.lens_flares.about": "Экспериментально: блики, которые яркие огни и солнце оставляют на объективе. «Выкл» убирает их. В игре пока не проверено. Только версия игры 1.0.2.1.",
+diff --git a/locales/tr.json b/locales/tr.json
+index 5154a7ecbb7b46da3f2dc86ca57d3ae948059991..ede8f148bcd07ed0863bb72123cc748d955ede4d 100644
+--- a/locales/tr.json
++++ b/locales/tr.json
+@@ -541,6 +541,8 @@
+         "setting.hud_scale.label": "HUD ölçeği",
+         "setting.imposter_quality.about": "Uzak nesneler için düz yedek modellerin (imposter) kalitesi.",
+         "setting.imposter_quality.label": "Imposter kalitesi",
++        "setting.game_language.about": "Bir sonraki açılışta metin ve altyazı dili. Otomatik seçenek Windows dilini kullanır.",
++        "setting.game_language.label": "Oyun dili",
+         "setting.language.about": "Menü, performans paneli ve danışman dili. Hemen etkili olur.",
+         "setting.language.label": "Dil",
+         "setting.lens_flares.about": "Deneysel: parlak ışıkların ve güneşin mercekte bıraktığı parlamalar. Kapalı, onları kaldırır. Oyunda henüz doğrulanmadı. Yalnızca oyun sürümü 1.0.2.1.",
+diff --git a/locales/zh-CN.json b/locales/zh-CN.json
+index b26d58d77c40776be43ea0152475027ca817aefe..fcb9c969472b4656e069c4c30a22651e79ab0b64 100644
+--- a/locales/zh-CN.json
++++ b/locales/zh-CN.json
+@@ -544,6 +544,8 @@
+         "setting.hud_scale.label": "HUD 缩放",
+         "setting.imposter_quality.about": "远景平面替代体（Imposter）的品质。",
+         "setting.imposter_quality.label": "远景替代体品质",
++        "setting.game_language.about": "下次启动时使用的游戏文本和字幕语言。自动模式使用 Windows 语言。",
++        "setting.game_language.label": "游戏语言",
+         "setting.language.about": "菜单、性能面板与诊断提示的显示语言。修改后立即生效。",
+         "setting.language.label": "语言",
+         "setting.lens_flares.about": "实验性：强光和太阳在镜头上留下的光晕。关闭即可去除。尚未在游戏中确认。仅限游戏版本 1.0.2.1。",
+diff --git a/locales/zh-TW.json b/locales/zh-TW.json
+index 9f89a997ae37c378bae9118deb1d11a1fc23fa8a..267776d040f8b68d67d30c7596d860b618fa2246 100644
+--- a/locales/zh-TW.json
++++ b/locales/zh-TW.json
+@@ -543,6 +543,8 @@
+         "setting.hud_scale.label": "HUD 縮放",
+         "setting.imposter_quality.about": "遠景平面替代體（Imposter）的品質。",
+         "setting.imposter_quality.label": "遠景替代體品質",
++        "setting.game_language.about": "下次啟動時使用的遊戲文字和字幕語言。自動模式使用 Windows 語言。",
++        "setting.game_language.label": "遊戲語言",
+         "setting.language.about": "選單、效能面板與診斷提示的顯示語言。修改後立即生效。",
+         "setting.language.label": "語言",
+         "setting.lens_flares.about": "實驗性：強光與太陽在鏡頭上留下的光暈。關閉即可移除。尚未在遊戲中確認。僅限遊戲版本 1.0.2.1。",

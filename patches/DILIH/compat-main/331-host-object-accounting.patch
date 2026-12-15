@@ -1,0 +1,95 @@
+diff --git a/crates/larp-gpu/src/allocators.rs b/crates/larp-gpu/src/allocators.rs
+index 22bd42d945020e5aa6adc1407501002a0ef4d0c0..8e5b9c36dff203cfd17083b2a28b09b8bcb69a42 100644
+--- a/crates/larp-gpu/src/allocators.rs
++++ b/crates/larp-gpu/src/allocators.rs
+@@ -466,11 +466,16 @@ pub(crate) fn skipped_untouched() {
+     UNTOUCHED.fetch_add(1, Relaxed);
+ }
+ 
++/// Live command allocators and how many are free across all pools.
++pub(crate) fn alive() -> (u64, usize) {
++    (COUNTS[ALIVE].load(Relaxed), FREE_COUNT.load(Relaxed))
++}
++
+ /// The report's line, per frame (every build, beside the host objects
+ /// made).
+ pub(crate) fn log(frames: f64) {
+     let [used, reset, lists, skipped] = [USED, RESET, LISTS, SKIPPED].map(|i| COUNTS[i].swap(0, Relaxed));
+-    let free = FREE_COUNT.load(Relaxed);
++    let (alive, free) = alive();
+     #[cfg(feature = "diagnostics")]
+     let untouched = format!(
+         "; host lists skipped as untouched (no work or barriers) {:.1}",
+@@ -485,7 +490,7 @@ pub(crate) fn log(frames: f64) {
+         lists as f64 / frames,
+         lists as f64 / used.max(1) as f64,
+         reset as f64 / frames,
+-        COUNTS[ALIVE].load(Relaxed),
++        alive,
+         skipped as f64 / frames,
+     );
+ }
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 58da7d3393181336848dce4c9f12278886c0318c..bb97ff299ea98b26d763ecef28ff140db97e3eb2 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -3411,6 +3411,51 @@ fn count_wide_wall(counter: &std::sync::atomic::AtomicU64, wall: u64) {
+     counter.fetch_add(wall, Ordering::Relaxed);
+ }
+ 
++fn objects_due(now: u64, last: u64, every: u64) -> bool {
++    every != 0 && now.saturating_sub(last) >= every
++}
++
++#[cfg(test)]
++#[test]
++fn object_reporting_is_periodic_and_zero_disables_it() {
++    assert!(!objects_due(100, 0, 0));
++    assert!(!objects_due(119, 60, 60));
++    assert!(objects_due(120, 60, 60));
++    assert!(!objects_due(1, 60, u64::MAX));
++}
++
++/// `LARP_OBJECTS_LINE`: seconds between info lines of the host objects
++/// made since the start and alive now (lists, their allocators, scratch
++/// chunks and upload buffers, objects waiting for a submission), 0 for none
++/// (default 60). Two lines apart show what is made, reused and let go a
++/// minute in a release build; the debug lines say it per frame.
++fn objects_line() {
++    static EVERY: OnceLock<u64> = OnceLock::new();
++    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++    let every = *EVERY.get_or_init(|| {
++        std::env::var("LARP_OBJECTS_LINE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(60)
++    });
++    let now = now_ms() / 1000;
++    if !objects_due(now, LAST.load(Ordering::Relaxed), every) {
++        return;
++    }
++    LAST.store(now, Ordering::Relaxed);
++    let made = MADE.each_ref().map(|v| v.load(Ordering::Relaxed));
++    let alive = ALIVE.each_ref().map(|v| v.load(Ordering::Relaxed));
++    let gone = RETIREMENTS.each_ref().map(|v| v.load(Ordering::Relaxed));
++    // Includes both queues and in-transit entries, without taking either lock.
++    let waiting = RETIRED_QUEUED.load(Ordering::Relaxed);
++    let (allocators, free) = crate::allocators::alive();
++    let mb = |b: u64| b >> 20;
++    tracing::info!(
++        "host objects since startup: {} uploads ({} MiB), {} shared ({} MiB), {} on card ({} MiB), {} immediate and {} deferred retirements;\n  \
++         alive: {} lists, {allocators} allocators ({free} free), {} scratch chunks ({} MiB), {} spare ({} MiB), {} reused since startup;\n  \
++         {} other uploads ({} MiB), {waiting} retirement entries queued",
++        made[0], mb(made[1]), made[2], mb(made[3]), made[4], mb(made[5]), gone[0], gone[1],
++        alive[0], alive[1], mb(alive[2]), alive[3], mb(alive[4]), alive[5], alive[6], mb(alive[7]),
++    );
++}
++
+ /// Host buffers made since the start, as (count, bytes): in the upload heap
+ /// (staging, list scratch), shared with the processor (host copies of title
+ /// memory) and the graphics card's own (indirect arguments, twins' copies).
+@@ -18612,6 +18657,7 @@ impl Meter {
+         );
+         crate::overlay::perf::second(busy, copy_mb);
+         crate::hostmem::second();
++        objects_line();
+         crate::texlinks::second();
+         crate::texplaces::second();
+         crate::memwatch::start();

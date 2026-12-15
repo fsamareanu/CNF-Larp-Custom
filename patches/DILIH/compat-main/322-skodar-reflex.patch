@@ -1,0 +1,86 @@
+diff --git a/crates/larp-gpu/src/reflex.rs b/crates/larp-gpu/src/reflex.rs
+index cc51cb8ba6f8e1dcee815d7fcd9fffd3cfeb1dba..e4e7cfc612e1164fd4e5e4b59601374c3ce968c9 100644
+--- a/crates/larp-gpu/src/reflex.rs
++++ b/crates/larp-gpu/src/reflex.rs
+@@ -174,12 +174,24 @@ fn wanted_now() -> u8 {
+     if wanted == Mode::Off as u8 && crate::slfg::live() && crate::dlssfg::asked_count() != 0 { Mode::On as u8 } else { wanted }
+ }
+ 
+-fn api() -> Option<&'static Api> {
++#[derive(Clone, Copy)]
++enum Backend {
++    Host(&'static Api),
++    Skodar,
++}
++
++fn api() -> Option<Backend> {
+     let wanted = wanted_now();
+     if GIVEN.load(Relaxed) != wanted {
+         give(wanted);
+     }
+-    if ACTIVE.load(Relaxed) { API.get()?.as_ref().ok() } else { None }
++    if !ACTIVE.load(Relaxed) {
++        return None;
++    }
++    if crate::skodar::reflex_ready() {
++        return Some(Backend::Skodar);
++    }
++    API.get()?.as_ref().ok().map(Backend::Host)
+ }
+ 
+ /// Gives the mode asked for to the driver: one thread at a time.
+@@ -190,6 +202,23 @@ fn give(wanted: u8) {
+     if GIVEN.load(Relaxed) == wanted {
+         return;
+     }
++    if crate::skodar::reflex_ready() {
++        // Through Skodar's Streamline, whose frame generation sees only its
++        // own sleep and markers: given with the mode off too.
++        let status = crate::skodar::reflex_mode(u32::from(wanted));
++        let given = status == 0;
++        if given {
++            tracing::info!(
++                mode = ?[Mode::Off, Mode::On, Mode::Boost][usize::from(wanted.min(2))],
++                "Reflex: through Skodar's Streamline; the update thread sleeps before each game tick as it says"
++            );
++        } else {
++            tracing::warn!(status, "Reflex: Skodar's Streamline refused the mode (slReflexSetOptions); no sleep and no markers");
++        }
++        ACTIVE.store(given, Relaxed);
++        GIVEN.store(wanted, Relaxed);
++        return;
++    }
+     let on = wanted != Mode::Off as u8;
+     // Off with NVAPI never loaded: nothing to tell the driver.
+     let api = if on { Some(API.get_or_init(load)) } else { API.get() };
+@@ -346,7 +375,13 @@ static NOT_BEGUN: AtomicU64 = AtomicU64::new(0);
+ static NOT_RUN: AtomicU64 = AtomicU64::new(0);
+ static REFUSED: AtomicU64 = AtomicU64::new(0);
+ 
+-fn mark(api: &Api, frame: u64, kind: Kind) {
++fn mark(api: Backend, frame: u64, kind: Kind) {
++    let Backend::Host(api) = api else {
++        if crate::skodar::reflex_marker(kind as u32, frame) != 0 {
++            REFUSED.fetch_add(1, Relaxed);
++        }
++        return;
++    };
+     if api.streamline {
+         if crate::slfg::pcl_marker(frame, kind as u32) != 0 {
+             REFUSED.fetch_add(1, Relaxed);
+@@ -390,11 +425,11 @@ pub fn tick_begin() {
+     if sleep_enabled() {
+         let _zone = larp_tracy::zone!("Reflex: the driver's sleep before the game tick");
+         let before = Instant::now();
+-        let refused = if api.streamline {
+-            crate::slfg::reflex_sleep(frame) != 0
+-        } else {
++        let refused = match api {
++            Backend::Skodar => crate::skodar::reflex_sleep(frame) != 0,
++            Backend::Host(api) if api.streamline => crate::slfg::reflex_sleep(frame) != 0,
+             // SAFETY: the host device.
+-            unsafe { (api.sleep)(api.device as *mut c_void) != 0 }
++            Backend::Host(api) => unsafe { (api.sleep)(api.device as *mut c_void) != 0 },
+         };
+         if refused {
+             REFUSED.fetch_add(1, Relaxed);

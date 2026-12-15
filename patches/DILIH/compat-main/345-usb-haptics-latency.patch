@@ -1,0 +1,84 @@
+diff --git a/crates/larp-hle/src/modules/gameinput/haptics.rs b/crates/larp-hle/src/modules/gameinput/haptics.rs
+index 4850e57521bdafb779d39d8d88e985483af27731..441c079484281691fda7c03ffcb39890136bc786 100644
+--- a/crates/larp-hle/src/modules/gameinput/haptics.rs
++++ b/crates/larp-hle/src/modules/gameinput/haptics.rs
+@@ -63,8 +63,21 @@ const FRAME: usize = 256;
+ const RATE: u32 = 48_000;
+ /// Ring capacity in stereo frames (~85 ms); older audio is dropped beyond it.
+ const RING: usize = 4096;
+-/// Most frames kept waiting for the player (~43 ms).
+-const BACKLOG: usize = 2048;
++
++fn latency_ms(text: Option<&str>) -> u32 {
++    text.and_then(|v| v.trim().parse::<u32>().ok()).map_or(10, |v| v.clamp(4, 40))
++}
++
++/// How far ahead of the pad the player keeps the endpoint, in frames (`LARP_HAPTICS_MS`, 4 to 40, default
++/// 10; StrangerIX: the player kept 25 ms and up to 43 ms more waiting, so a haptic sound came up to ~70 ms
++/// late). The ring keeps this and two mixer frames more waiting.
++fn latency_frames() -> u32 {
++    static MS: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| {
++        latency_ms(std::env::var("LARP_HAPTICS_MS").ok().as_deref())
++    });
++    RATE / 1000 * *MS
++}
++
+ const DEFAULT_GAIN_DB: f32 = 8.0;
+ 
+ static IMAGE: AtomicUsize = AtomicUsize::new(0);
+@@ -579,7 +592,7 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
+ /// Plays the ring on the controller's audio endpoint.
+ #[cfg(windows)]
+ mod player {
+-    use super::{BACKLOG, GAIN, LOG, RATE, STOPPING, interleave, lock};
++    use super::{FRAME, GAIN, LOG, RATE, STOPPING, interleave, latency_frames, lock};
+     use std::sync::atomic::Ordering;
+     use std::time::{Duration, Instant};
+ 
+@@ -602,8 +615,8 @@ mod player {
+         pid: 14,
+     };
+     /// Buffer asked of WASAPI and how full we keep it (100 ns units / frames).
+-    const BUFFER_HNS: i64 = 400_000;
+-    const TARGET_FRAMES: u32 = RATE / 1000 * 25;
++    /// (StrangerIX: 20 ms asked; the player keeps [`latency_frames`] of it filled.)
++    const BUFFER_HNS: i64 = 200_000;
+     /// `WAVE_FORMAT_IEEE_FLOAT` and `WAVE_FORMAT_EXTENSIBLE`.
+     const FLOAT_TAG: u16 = 3;
+     const EXTENSIBLE_TAG: u16 = 0xfffe;
+@@ -793,7 +806,8 @@ mod player {
+                 buffer = size,
+                 "haptics: playing on the controller's channels 3 and 4"
+             );
+-            let target = TARGET_FRAMES.min(size);
++            let target = latency_frames().min(size);
++            let backlog = target as usize + 2 * FRAME;
+             let mut frames = vec![[0f32; 2]; size as usize];
+             let mut mixed = vec![0f32; size as usize * channels];
+             let mut logged = Instant::now();
+@@ -813,7 +827,7 @@ mod player {
+                     let Some(ring) = guard.as_mut() else {
+                         return Ok(());
+                     };
+-                    ring.trim(BACKLOG);
++                    ring.trim(backlog);
+                     let got = ring.pop_into(&mut frames[..want]);
+                     let stats = (ring.frames, ring.dropped, ring.peak);
+                     if LOG.load(Ordering::Relaxed) && logged.elapsed() >= Duration::from_secs(5) {
+@@ -883,6 +897,16 @@ pub(super) fn install() {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn haptics_fill_respects_the_endpoint_and_bounds_the_software_queue() {
++        assert_eq!(latency_ms(None), 10);
++        assert_eq!(latency_ms(Some("bad")), 10);
++        assert_eq!(latency_ms(Some("0")), 4);
++        assert_eq!(latency_ms(Some(" 12 ")), 12);
++        assert_eq!(latency_ms(Some("41")), 40);
++        assert!((RATE / 1000 * latency_ms(Some("100"))) as usize + 2 * FRAME <= RING);
++    }
++
+     #[test]
+     fn ring_keeps_order_and_drops_oldest() {
+         let mut r = Ring::new(4);

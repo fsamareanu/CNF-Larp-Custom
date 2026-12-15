@@ -1,0 +1,186 @@
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 118dfe7ea19bba8f284c8725002d8e12939439af..8111603e1d6275b55ed11dd8184156a98026941f 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -18202,16 +18202,21 @@ impl Meter {
+         {
+             let m = |i: usize| crate::shadow::MAPPED[i].load(Ordering::Relaxed);
+             let c = |i: usize| SCRATCH_ON_CARD[i].load(Ordering::Relaxed);
++            let st = |i: usize| crate::shadow::STAGED[i].load(Ordering::Relaxed);
+             tracing::debug!(
+                 "buffers in the card's memory that the CPU maps (GPU upload heaps), since the start: windows outside buffers \
+                  {} MB alive ({} made, {} left in the PC's memory for room), {} declarations of \
+-                 shader writes to them (the CPU reads those over the bus); list scratch {} chunks {} MB",
++                 shader writes to them (the CPU reads those over the bus); list scratch {} chunks {} MB; windows staged \
++                 (LARP_STAGE_WINDOWS) {} MB alive ({} made, {} left read over the bus for room)",
+                 m(0) >> 20,
+                 m(1),
+                 m(2),
+                 m(3),
+                 c(0),
+-                c(1) >> 20
++                c(1) >> 20,
++                st(0) >> 20,
++                st(1),
++                st(2),
+             );
+             let r = crate::shadow::MAPPED_READ.each_ref().map(|r| r.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
+             tracing::debug!(
+diff --git a/crates/larp-gpu/src/shadow.rs b/crates/larp-gpu/src/shadow.rs
+index 9170386a1777eff640278cbc1fa07c24ab661bb9..2366633ef43e31616062c86f522578fbca7bd78f 100644
+--- a/crates/larp-gpu/src/shadow.rs
++++ b/crates/larp-gpu/src/shadow.rs
+@@ -521,6 +521,62 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+     made
+ }
+ 
++/// `LARP_STAGE_WINDOWS=1` (off by default): a window outside buffers that
++/// is not mapped in the card's memory ([`window_mapped_for`] gave none: no
++/// GPU upload heaps, `LARP_CARD_MAP=off`, or no room) gets a side in the
++/// card's own memory, as a big title buffer's copy has ([`card_for`],
++/// [`Card`]): its buffer in the PC's memory becomes the CPU's side, which
++/// the refresh fills as before, the ranges it changed are copied up before
++/// each submission (`Host::card_before`), and shaders read the card's side
++/// in the card's memory instead of the PC's over the bus. What shaders
++/// write to it is found by the card's compare of the declared ranges, as
++/// for those copies. Read once.
++pub(crate) fn stage_windows() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| larp_core::switch::on("LARP_STAGE_WINDOWS"))
++}
++
++/// Staged windows ([`stage_windows`]), since the start: bytes alive of
++/// their card sides, windows staged, windows left read over the bus (no
++/// room by the layer's budget or past [`WINDOW_MAPPED_MOST`] staged).
++pub(crate) static STAGED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
++
++/// The card's side of a staged window of `size` bytes (a multiple of
++/// 64 KiB), if it is to have one ([`stage_windows`]): under 1 GiB (the
++/// compare counts in 32 bits), the compare pass made, room by the layer's
++/// budget, and staged windows' card sides under [`WINDOW_MAPPED_MOST`]
++/// (the mapped windows' limit, which a host without the heaps does not
++/// use). Counted apart from [`CARD_BYTES`], so that windows never take
++/// the title buffers' room ([`CARD_MOST`]).
++fn window_staged_for(size: u64) -> Option<ID3D12Resource> {
++    if !stage_windows() || size >= 1 << 30 {
++        return None;
++    }
++    let host = host()?;
++    if (uma_single_copy() && host.is_uma()) || !host.card_ready() || !crate::host::host_ram_ok() {
++        return None;
++    }
++    let most = window_most();
++    let room = crate::cardmem::may_place(size);
++    if !room || STAGED[0].fetch_add(size, Ordering::Relaxed) + size > most {
++        if room {
++            STAGED[0].fetch_sub(size, Ordering::Relaxed);
++        }
++        STAGED[2].fetch_add(1, Ordering::Relaxed);
++        return None;
++    }
++    let buffer = host.uav_buffer(crate::hostmem::Pool::Copies, size);
++    if buffer.is_none() {
++        STAGED[0].fetch_sub(size, Ordering::Relaxed);
++    } else if STAGED[1].fetch_add(1, Ordering::Relaxed) == 0 {
++        tracing::info!(
++            "LARP_STAGE_WINDOWS=1: windows outside buffers not mapped in the card's memory are staged: filled in the \
++             PC's memory, the changed ranges copied to a side in the card's memory before each submission, read there"
++        );
++    }
++    buffer
++}
++
+ /// The copies in the card's memory whose CPU side changed since they were
+ /// last asked: each with the changed offsets, in order and joined where
+ /// they touch. The ranges are taken: the caller copies them to the card's
+@@ -1872,7 +1928,12 @@ impl Drop for Shadow {
+             crate::copyslab::alive(self.len.next_multiple_of(1 << 16), false); // `LARP_COPY_SLABS`
+         }
+         if let Some(card) = &mut self.card {
+-            CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
++            // A staged window's side is counted apart (`window_staged_for`).
++            if window {
++                STAGED[0].fetch_sub(card.size, Ordering::Relaxed);
++            } else {
++                CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
++            }
+             if card.before.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
+                 CARD_BYTES[1].fetch_sub(card_hash_bytes(card.size), Ordering::Relaxed);
+             }
+@@ -5937,6 +5998,25 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
+         None => host()?.shared_buffer(crate::hostmem::Pool::Copies, len)?,
+     };
+     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
++    // `LARP_STAGE_WINDOWS`: the buffer in the PC's memory is the CPU's side
++    // of one in the card's memory that shaders see.
++    let staged = if is_mapped { None } else { window_staged_for(len) };
++    let (buffer, card) = match staged {
++        Some(on_card) => {
++            crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} on the card (staged)"));
++            let card = Card {
++                staging: buffer,
++                before: Mutex::default(),
++                dirty: Mutex::default(),
++                has_dirty: AtomicBool::new(false),
++                sent: Mutex::default(),
++                has_sent: AtomicBool::new(false),
++                size: len,
++            };
++            (on_card, Some(card))
++        }
++        None => (buffer, None),
++    };
+     // SAFETY: a live buffer.
+     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+     tracing::trace!(
+@@ -5951,7 +6031,13 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
+     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+     shadow.window = true;
+     shadow.mapped = is_mapped;
++    shadow.card = card;
+     let shadow = Arc::new(shadow);
++    // As for registered buffers, register before publication so a concurrent
++    // refresh cannot lose its dirty hint. Only refreshes mark ranges for upload.
++    if shadow.card.is_some() {
++        note_carded_in(&CARDED, &shadow);
++    }
+     note(&shadow);
+     map.insert((start, len), shadow.clone());
+     crate::descriptor::stage::changed(start, start + len);
+@@ -6681,6 +6767,36 @@ mod owned_copy_stats_tests {
+ mod card_dirty_tests {
+     use super::*;
+ 
++    #[test]
++    fn staged_window_upload_leaves_direct_writes_between_refreshes_alone() {
++        let carded = Mutex::default();
++        let dirty = Arc::new(Mutex::new(Vec::<(usize, usize)>::new()));
++        let has_dirty = AtomicBool::new(false);
++        let any_dirty = AtomicBool::new(false);
++        let sent = Mutex::default();
++        let has_sent = AtomicBool::new(false);
++        let active = AtomicUsize::new(0);
++        note_carded_in(&carded, &dirty);
++
++        // Two refreshed regions flank a direct write at offsets 8..12.
++        // Neither registration nor joining may expand the upload into it.
++        assert!(!card_sweep_due(&any_dirty, &active));
++        for (a, b) in [(12, 16), (4, 8), (0, 4)] {
++            mark_card_dirty(&dirty, &has_dirty, &any_dirty, a, b);
++        }
++        assert!(card_sweep_due(&any_dirty, &active));
++        let sweep = |fetched| {
++            card_dirty_from(&carded, |ranges| {
++                take_card_dirty(ranges, &has_dirty, &sent, &has_sent, &active, fetched, fetched + 1)
++            })
++        };
++        let uploads = sweep(0);
++        assert_eq!(uploads.len(), 1);
++        assert_eq!(uploads[0].1, [(0, 8), (12, 16)]);
++        assert!(sweep(1).is_empty());
++        assert!(!card_sweep_due(&any_dirty, &active));
++    }
++
+     #[test]
+     fn take_card_dirty_tracks_dirty_sent_and_active_counter_lifecycle() {
+         let dirty = Mutex::new(Vec::new());

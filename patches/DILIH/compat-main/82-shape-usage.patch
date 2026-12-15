@@ -1,0 +1,104 @@
+diff --git a/crates/larp-gpu/src/descriptor.rs b/crates/larp-gpu/src/descriptor.rs
+index c1f8a9b8171f77987a7483c9c00276e577b6bb59..795a48d209aff82c6bce7f91d0f794fa58015f48 100644
+--- a/crates/larp-gpu/src/descriptor.rs
++++ b/crates/larp-gpu/src/descriptor.rs
+@@ -15,6 +15,7 @@ pub(crate) mod host;
+ #[cfg(test)]
+ mod read_tests;
+ pub(crate) mod stage;
++pub(crate) mod usage;
+ 
+ /// Offline translation as on a host whose view heap ends in the null slot
+ /// `null_slot`: the translator gets the two clamps the game sets from its
+@@ -731,9 +732,10 @@ fn shape_number(shape: Shape) -> Option<u32> {
+         Some(Some((s, n))) if *s == shape => Some(*n),
+         _ => None,
+     });
+-    if known.is_some() {
++    if let Some(n) = known {
+         #[cfg(feature = "diagnostics")]
+         had(0);
++        usage::stamp(n);
+         return known;
+     }
+     let n = match shape_indexed(&shape, h) {
+@@ -754,6 +756,7 @@ fn shape_number(shape: Shape) -> Option<u32> {
+         }
+         kept[at] = Some((shape, n));
+     });
++    usage::stamp(n);
+     Some(n)
+ }
+ 
+diff --git a/crates/larp-gpu/src/descriptor/usage.rs b/crates/larp-gpu/src/descriptor/usage.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..c7a591e50499cc51fd33699a1ec621db6d942ea2
+--- /dev/null
++++ b/crates/larp-gpu/src/descriptor/usage.rs
+@@ -0,0 +1,66 @@
++//! Two sampling intervals of placed view activity for the optional memory line.
++//! A shape number is permanent. Only the sampler allocates or rotates the maps.
++
++use std::sync::OnceLock;
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++
++static CURRENT: OnceLock<Box<[AtomicU64]>> = OnceLock::new();
++
++/// The driver's memory sampler is the sole reader.
++pub(crate) struct Samples {
++    previous: Box<[u64]>,
++}
++
++impl Samples {
++    pub(crate) fn start() -> Self {
++        let words = super::SHAPES.div_ceil(64);
++        CURRENT.get_or_init(|| (0..words).map(|_| AtomicU64::new(0)).collect());
++        Self { previous: vec![0; words].into_boxed_slice() }
++    }
++
++    pub(crate) fn take(&mut self) -> [u64; 2] {
++        let used = rotate(CURRENT.get().expect("initialized by start"), &mut self.previous);
++        [used, super::FILL[0].load(Relaxed)]
++    }
++}
++
++#[inline]
++pub(super) fn stamp(n: u32) {
++    if let Some(current) = CURRENT.get() {
++        mark(current, n as usize);
++    }
++}
++
++fn mark(current: &[AtomicU64], n: usize) {
++    let word = &current[n / 64];
++    let bit = 1u64 << (n % 64);
++    if word.load(Relaxed) & bit == 0 {
++        word.fetch_or(bit, Relaxed);
++    }
++}
++
++fn rotate(current: &[AtomicU64], previous: &mut [u64]) -> u64 {
++    let mut used = 0;
++    for (word, last) in current.iter().zip(previous) {
++        let now = word.swap(0, Relaxed);
++        used += u64::from((now | *last).count_ones());
++        *last = now;
++    }
++    used
++}
++
++#[test]
++fn repeated_shapes_count_once_and_old_shapes_do_not_return_after_255_samples() {
++    let current = [AtomicU64::new(0), AtomicU64::new(0)];
++    let mut previous = [0; 2];
++    for n in [0, 63, 64, 127, 127] {
++        mark(&current, n);
++    }
++    assert_eq!(rotate(&current, &mut previous), 4);
++    mark(&current, 64);
++    assert_eq!(rotate(&current, &mut previous), 4);
++    assert_eq!(rotate(&current, &mut previous), 1);
++    for _ in 0..260 {
++        assert_eq!(rotate(&current, &mut previous), 0);
++    }
++}

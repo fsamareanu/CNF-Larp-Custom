@@ -1,0 +1,154 @@
+diff --git a/crates/larp-formats/src/texture.rs b/crates/larp-formats/src/texture.rs
+index 9eb3d37e78e095c2b202d81ca1eb0faa4b6d4ccb..87f44074e3befcd96701b767848c98a4059cba3c 100644
+--- a/crates/larp-formats/src/texture.rs
++++ b/crates/larp-formats/src/texture.rs
+@@ -185,6 +185,26 @@ pub struct Layout {
+     table: Option<TableRef>,
+ }
+ 
++/// `LARP_DETILE_LUT=1` (off): [`Layout::detile`] and [`Layout::tile`] copy
++/// a mip outside the tail one macro-tile (block) at a time with the block's
++/// precomputed offset tables, rows that share a 64-byte line copied
++/// together (the macro-tile detile series, upstream #1716, by way of
++/// uwutaube's PR #272). The same bytes as the per-row runs (tested against
++/// them); off, the per-row runs for every mip, as before.
++fn detile_lut() -> bool {
++    #[cfg(test)]
++    if let Some(on) = TEST_LUT.get() {
++        return on;
++    }
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("LARP_DETILE_LUT").is_some_and(|v| v == "1"))
++}
++
++#[cfg(test)]
++thread_local! {
++    static TEST_LUT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
++}
++
+ /// Coalesced multi-row strip geometry inside a macro-tile.
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ enum StripKind {
+@@ -986,6 +1006,38 @@ impl Layout {
+         let tile_rows = (m.height as usize).div_ceil(bh);
+         let tile_cols = (m.width as usize).div_ceil(bw);
+ 
++        // DILIH's row runs use the same validated addresses, slab layout
++        // and parallel band limits as the macro-tile path. Build them once
++        // per mip on the calling thread, then share only borrowed slices.
++        thread_local! {
++            static RUNS: std::cell::Cell<Vec<(usize, usize, usize)>> =
++                const { std::cell::Cell::new(Vec::new()) };
++        }
++        let lut = detile_lut();
++        let mut runs = if lut { Vec::new() } else { RUNS.take() };
++        if !lut {
++            runs.clear();
++            let mut first_linear = 0;
++            let mut first_tiled = self.column(m, 0) as usize;
++            for x in 1..m.width {
++                let offset = self.column(m, x) as usize;
++                let at = x as usize * n;
++                if offset != first_tiled + (at - first_linear) {
++                    runs.push((first_tiled, first_linear, at - first_linear));
++                    first_tiled = offset;
++                    first_linear = at;
++                }
++            }
++            runs.push((first_tiled, first_linear, bytes - first_linear));
++        }
++        // A mip can end partway through the last run. Check the other runs
++        // once so each row can copy them as fixed-size chunks.
++        let (body, last) = runs.split_at(runs.len().saturating_sub(1));
++        let chunk_size = body.first().map(|run| run.2).filter(|&size| {
++            body.iter()
++                .all(|&(offset, _, len)| len == size && offset.is_multiple_of(size))
++        });
++
+         // One row of macro-tiles (`by`) of slice `z`, into or out of `dst`,
+         // whose first byte is linear offset `dst_at` (0: all of it).
+         let tile_row = |src: &[u8], dst: &mut [u8], dst_at: usize, z: u32, by: usize| {
+@@ -995,6 +1047,32 @@ impl Layout {
+             let linear_z = z as usize * depth_pitch;
+             let y0 = by * bh;
+             let tile_h = (m.height as usize - y0).min(bh);
++            if !lut {
++                for y in y0..y0 + tile_h {
++                    let linear_row = linear_z + y * row_pitch - dst_at;
++                    let tiled_row = base + self.row(m, y as u32, inner) as usize;
++                    match chunk_size {
++                        Some(8) if tiled_row.is_multiple_of(8) => {
++                            copy_runs::<8, DETILE>(src, dst, body, tiled_row, linear_row)
++                        }
++                        Some(16) if tiled_row.is_multiple_of(16) => {
++                            copy_runs::<16, DETILE>(src, dst, body, tiled_row, linear_row)
++                        }
++                        Some(32) if tiled_row.is_multiple_of(32) => {
++                            copy_runs::<32, DETILE>(src, dst, body, tiled_row, linear_row)
++                        }
++                        Some(64) if tiled_row.is_multiple_of(64) => {
++                            copy_runs::<64, DETILE>(src, dst, body, tiled_row, linear_row)
++                        }
++                        Some(128) if tiled_row.is_multiple_of(128) => {
++                            copy_runs::<128, DETILE>(src, dst, body, tiled_row, linear_row)
++                        }
++                        _ => copy_runs::<0, DETILE>(src, dst, body, tiled_row, linear_row),
++                    }
++                    copy_runs::<0, DETILE>(src, dst, last, tiled_row, linear_row);
++                }
++                return;
++            }
+             let tile_row_base = base + ((by * blocks_per_row) << block_log2);
+             for bx in 0..tile_cols {
+                 let x0 = bx * bw;
+@@ -1045,6 +1123,9 @@ impl Layout {
+             for u in 0..units {
+                 tile_row(src, dst, 0, (u / tile_rows) as u32, u % tile_rows);
+             }
++            if !lut {
++                RUNS.set(runs);
++            }
+             return Ok(());
+         }
+         let per_band = units.div_ceil(workers);
+@@ -1076,6 +1157,9 @@ impl Layout {
+             }
+         });
+         drop(helpers);
++        if !lut {
++            RUNS.set(runs);
++        }
+         Ok(())
+     }
+ }
+@@ -1715,6 +1799,30 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn detile_switch_keeps_odd_edges_and_slab_addresses() {
++        for lut in [false, true] {
++            TEST_LUT.set(Some(lut));
++            for (dimension, depth) in [(Dimension::Tex2d, 1), (Dimension::Tex3d, 33)] {
++                let desc = Desc {
++                    dimension,
++                    width: 131,
++                    height: 77,
++                    depth,
++                    mips: 4,
++                    element_bytes: 4,
++                    block: 1,
++                    samples: 1,
++                    swizzle: Swizzle::SW_64KB_S,
++                };
++                for mip in 0..4 {
++                    verify_roundtrip(desc, mip, 0, 17);
++                }
++            }
++        }
++        TEST_LUT.set(None);
++    }
++
+     #[test]
+     fn detile_and_tile_match_offset_for_small_odd_and_large_parallel_mips() {
+         // Small BC7 with non-power-of-two width (exercises body + partial trailing run).

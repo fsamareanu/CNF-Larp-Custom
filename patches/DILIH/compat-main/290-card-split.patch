@@ -1,0 +1,186 @@
+diff --git a/crates/larp-gpu/src/cardzones.rs b/crates/larp-gpu/src/cardzones.rs
+index 4df2da661baf839eea45921984822eb5b9f5ca79..a2d310fbf2ea541ed2b9f9a297b987fa834a5b3a 100644
+--- a/crates/larp-gpu/src/cardzones.rs
++++ b/crates/larp-gpu/src/cardzones.rs
+@@ -411,6 +411,64 @@ pub(crate) fn own(list: &HostList, name: &'static str) {
+     mark(list, name.as_ptr() as u64, || Cow::Borrowed(name));
+ }
+ 
++/// `LARP_CARD_SPLIT=<hash>,<hash>` (read once).
++fn split_hashes() -> &'static [String] {
++    static HASHES: OnceLock<Vec<String>> = OnceLock::new();
++    HASHES.get_or_init(|| split_list(&std::env::var("LARP_CARD_SPLIT").unwrap_or_default()))
++}
++
++fn split_list(value: &str) -> Vec<String> {
++    value
++        .split(',')
++        .map(|h| h.trim().to_ascii_lowercase())
++        .filter(|h| !h.is_empty())
++        .collect()
++}
++
++/// `LARP_CARD_SPLIT=<hash>,<hash>` with the sums on ([`times`]; Nipeno, PR
++/// #289): the draws of pipelines with one of these programs take a mark just
++/// before the draw call and one just after, so the draw's own time ("...: the
++/// draw") stands apart from what its pipeline's stretch otherwise holds: the
++/// bind's preparation after its mark, the targets made ready, and what the
++/// title records after the draw up to the next pipeline ("...: after the
++/// draw"). Only the named pipelines: a mark around every draw would fill the
++/// lists' marks ([`limit`]). Callers ask [`times`] first.
++pub(crate) fn split(p: &crate::pipeline::host::HostPipeline) -> bool {
++    let hashes = split_hashes();
++    times() && !hashes.is_empty() && p.stages.iter().any(|s| hashes.iter().any(|h| s.shader.hash.eq_ignore_ascii_case(h)))
++}
++
++/// The marks of [`split`]: `after` false just before the draw call, true
++/// just after it.
++pub(crate) fn around_draw(list: &HostList, p: &crate::pipeline::host::HostPipeline, after: bool) {
++    static NAMES: Mutex<Vec<(u64, bool, &'static str)>> = Mutex::new(Vec::new());
++    let raw = p.pso.as_raw() as u64;
++    let key = raw ^ if after { 0x5a5a_0000_0000_0000 } else { 0xa5a5_0000_0000_0000 };
++    mark(list, key, || {
++        let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
++        if let Some(&(_, _, n)) = names.iter().find(|(k, a, _)| *k == raw && *a == after) {
++            return Cow::Borrowed(n);
++        }
++        let n: &'static str =
++            Box::leak(format!("{}: {}", pipeline(p), if after { "after the draw" } else { "the draw" }).into_boxed_str());
++        names.push((raw, after, n));
++        Cow::Borrowed(n)
++    });
++}
++
++/// Avoid even a pipeline lookup when the selection is empty.
++#[inline(always)]
++pub(crate) fn splitting() -> bool {
++    times() && !split_hashes().is_empty()
++}
++
++#[cfg(test)]
++#[test]
++fn split_list_ignores_blanks_and_normalizes_case() {
++    assert!(split_list("  , ").is_empty());
++    assert_eq!(split_list("ABcd, , 1234 "), ["abcd", "1234"]);
++}
++
+ /// A mark of `zones`, the marks of `list`, open.
+ fn marked(
+     list: &ID3D12GraphicsCommandList,
+@@ -1044,6 +1102,31 @@ fn sum(queue: usize, marks: &[Mark], t: &[u64]) {
+     let entry = guard.get_or_insert_with(Default::default);
+     add_marks(&mut entry.marks, marks, t);
+     accumulate_phase_spans(&mut entry.phases, marks, t);
++    drop(guard);
++    if !split_hashes().is_empty() {
++        split_ends(queue, marks, t);
++    }
++}
++
++/// `LARP_CARD_SPLIT`: what ends a split draw's "after" stretch, for the
++/// first twelve (the stretch holds what no mark names).
++fn split_ends(queue: usize, marks: &[Mark], t: &[u64]) {
++    static SAID: AtomicU64 = AtomicU64::new(0);
++    for (k, mark) in marks.iter().enumerate().filter(|(_, m)| m.name.ends_with(": after the draw")) {
++        if SAID.fetch_add(1, Ordering::Relaxed) >= 12 {
++            return;
++        }
++        let ticks = t[k + 1].saturating_sub(t[k]);
++        let next = marks.get(k + 1).map_or("the list's close", |m| m.name.as_ref());
++        tracing::info!(
++            mark = %mark.name,
++            ms = crate::host::host().and_then(|h| h.queue_clock(queue)).map_or(0.0, |(_, hz)| ticks as f64 * 1e3 / hz.max(1) as f64),
++            ended_by = next,
++            mark_in_list = k,
++            marks_in_list = marks.len(),
++            "card split: what ends a split draw's stretch (LARP_CARD_SPLIT)"
++        );
++    }
+ }
+ 
+ /// Adds the stretches of `marks` (mark `k` from timestamp `k` to `k + 1`)
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index 8940107495800525c6e9dba6d7d70f225c66a601..ed1afd3ccb983bf87971eba9cd34cd8138dbe244 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -8057,11 +8057,22 @@ impl State {
+             if let Some(viewport) = frontend {
+                 viewports(list, &[viewport]);
+             }
++            // `LARP_CARD_SPLIT` (with `LARP_CARD_TIMES` only): marks around a named pipeline's draw.
++            let split = crate::cardzones::splitting()
++                .then(|| crate::pipeline::peek_host_pipeline(self.pipeline as This))
++                .flatten()
++                .filter(|p| crate::cardzones::split(p));
++            if let Some(p) = &split {
++                crate::cardzones::around_draw(list, p, false);
++            }
+             // SAFETY: an open list with everything set.
+             unsafe {
+                 list.list
+                     .DrawInstanced(count, instances, from, first_instance)
+             };
++            if let Some(p) = &split {
++                crate::cardzones::around_draw(list, p, true);
++            }
+             if hud.is_some() { scissors(list, &self.scissors); }
+             if frontend.is_some() {
+                 viewports(list, &self.viewports);
+@@ -8324,11 +8335,22 @@ impl State {
+                 self.set_hud_scissors(list, viewport);
+                 viewports(list, &[viewport]);
+             }
++            // `LARP_CARD_SPLIT` (with `LARP_CARD_TIMES` only): marks around a named pipeline's draw.
++            let split = crate::cardzones::splitting()
++                .then(|| crate::pipeline::peek_host_pipeline(self.pipeline as This))
++                .flatten()
++                .filter(|p| crate::cardzones::split(p));
++            if let Some(p) = &split {
++                crate::cardzones::around_draw(list, p, false);
++            }
+             // SAFETY: an open list with everything set.
+             unsafe {
+                 list.list
+                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
+             };
++            if let Some(p) = &split {
++                crate::cardzones::around_draw(list, p, true);
++            }
+             if hud.is_some() {
+                 scissors(list, &self.scissors);
+                 viewports(list, &self.viewports);
+@@ -8579,6 +8601,24 @@ impl State {
+         let recorded = self.record_before(list, kind == DISPATCH, || {
+             format!("indirect kind {kind} max {max} stride {stride} at {arguments:#x}{}", if parts.is_some() { " in parts" } else { "" })
+         });
++        // `LARP_CARD_SPLIT` (with `LARP_CARD_TIMES` only): marks around the
++        // execution of a named draw pipeline, its shape said for the first ones.
++        let split = (kind != DISPATCH && crate::cardzones::times() && crate::cardzones::split(&p)).then_some(&*p);
++        if let Some(p) = split {
++            static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
++            if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
++                tracing::info!(
++                    pipeline = %crate::cardzones::pipeline(p),
++                    kind,
++                    max,
++                    stride,
++                    counted = counter.is_some(),
++                    in_parts = parts.is_some(),
++                    "card split: an indirect execution of a named pipeline (LARP_CARD_SPLIT)"
++                );
++            }
++            crate::cardzones::around_draw(list, p, false);
++        }
+         if kind != DISPATCH {
+             list.work.before_indirect();
+         }
+@@ -8606,6 +8646,9 @@ impl State {
+                 )
+             }
+         };
++        if let Some(p) = split {
++            crate::cardzones::around_draw(list, p, true);
++        }
+         if kind == MESH && (crate::mesh_rest::fenced() || crate::mesh_rest::rest_direct()) {
+             list.leave_mesh();
+         }

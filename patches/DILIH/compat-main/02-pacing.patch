@@ -1,0 +1,1234 @@
+diff --git a/crates/larp-game/src/settings.rs b/crates/larp-game/src/settings.rs
+index 0810b5f6d73f06b2443f158c4c631a05c044999a..43743e394acf1cc4ea157d6efdaf5d0366b5f4a6 100644
+--- a/crates/larp-game/src/settings.rs
++++ b/crates/larp-game/src/settings.rs
+@@ -41,6 +41,15 @@ pub enum Target {
+     /// The upscaled picture's sharpening (`larp_gpu::sharpen`): 0 off
+     /// to 1.
+     Sharpening,
++    /// The monitor the window opens on (`larp_gpu::monitor`): 0 the primary
++    /// one, else its number in Windows' order.
++    Monitor,
++    /// The layer's cap on pictures shown a second (`larp_gpu::framecap`):
++    /// 0 off, 1 auto (just under the monitor's refresh), else the number.
++    FrameCap,
++    /// The layer's frame pacing (`larp_gpu::framecap`): 0 the cap alone,
++    /// 1 smooth, 2 off.
++    FramePacing,
+     /// Live exposure brightness offset in EV (`larp_gpu::planes`): -2.0 to +2.0.
+     Exposure,
+     /// HDR10 output (`larp_gpu::hdr`): 0 off, 1 on.
+@@ -102,6 +111,9 @@ impl Target {
+             Target::Field { .. } | Target::OutputSize { .. } => None,
+             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
+             Target::UpscalerScale => Some("performance"),
++            Target::Monitor => Some("primary"),
++            Target::FrameCap => Some("off"),
++            Target::FramePacing => Some("off"),
+             Target::Sharpening => Some("off"),
+             Target::Exposure => Some("0.0 EV"),
+             Target::HdrOutput => Some("off"),
+@@ -132,6 +144,9 @@ impl Target {
+             | Target::Reflex
+             | Target::AntiLag2
+             | Target::Upscaler
++            | Target::Monitor
++            | Target::FrameCap
++            | Target::FramePacing
+             | Target::Sharpening
+             | Target::HudPlacement
+             | Target::HudScale
+@@ -426,6 +441,47 @@ pub const SETTINGS: &[Setting] = &[
+         when: When::Now,
+         env: Some("LARP_FRAME_RATE"),
+     },
++    Setting {
++        key: "frame_cap",
++        page: Page::Picture,
++        label: "Pictures-shown cap",
++        about: "The layer's cap on the pictures the screen shows a second, frame generation's included, with either frame pacing (with pacing at cap the Frame-rate cap above holds the game's frames too): off; auto, just under the monitor's refresh (144 Hz: 138) so variable refresh (G-SYNC, FreeSync) stays in its range; or a number. LARP_FRAME_CAP also takes any number from 30 to 360 (larp-frontier).",
++        target: Target::FrameCap,
++        choices: &[
++            c("off", 0.0),
++            c("auto", 1.0),
++            c("60", 60.0),
++            c("90", 90.0),
++            c("120", 120.0),
++            c("138", 138.0),
++            c("144", 144.0),
++            c("165", 165.0),
++            c("225", 225.0),
++            c("240", 240.0),
++        ],
++        when: When::Start("read once, at the first present"),
++        env: Some("LARP_FRAME_CAP"),
++    },
++    Setting {
++        key: "frame_pacing",
++        page: Page::Picture,
++        label: "Frame pacing",
++        about: "off (the default): no frame-rate cap and no smoothing, the game runs as fast as it can and each frame shows as soon as it is ready. smooth: no frame-rate cap either; a frame that comes out clearly quicker than the last ones (under 0.92 of their median) is held a little (a tenth of that median at most), so frame times stay even. cap: the game's frames held to the Frame-rate cap, at even steps of it (what the benches use). The pictures-shown cap holds with any of them.",
++        target: Target::FramePacing,
++        choices: &[c("off", 2.0), c("smooth", 1.0), c("cap", 0.0)],
++        when: When::Start("read once, at the start"),
++        env: Some("LARP_FRAME_PACING"),
++    },
++    Setting {
++        key: "monitor",
++        page: Page::Picture,
++        label: "Monitor",
++        about: "The monitor the game's window opens on, in its middle: primary (where Windows puts it), or its number in Windows' order (Settings > System > Display). LARP_MONITOR also takes a device name such as \\\\.\\DISPLAY2.",
++        target: Target::Monitor,
++        choices: &[c("primary", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0)],
++        when: When::Start("the window is made once, at the start"),
++        env: Some("LARP_MONITOR"),
++    },
+     Setting {
+         key: "upscaler",
+         page: Page::Picture,
+diff --git a/crates/larp-gpu/src/dlssfg.rs b/crates/larp-gpu/src/dlssfg.rs
+index b8b5d9f396cc0c235d4d69055e2cc54053666d9d..24282393deb57147b28dc241450a010f135d496c 100644
+--- a/crates/larp-gpu/src/dlssfg.rs
++++ b/crates/larp-gpu/src/dlssfg.rs
+@@ -2395,6 +2395,7 @@ impl Presenting {
+         // Serialize Present against concurrent GRAPHICS queue submissions
+         // (`Host::graphics_queue_lock`) to avoid driver-internal queue races
+         // (`nvwgf2umx.dll` crash #4785 / #2568).
++        crate::framecap::pace(false, false);
+         if crate::host::presented(host.present_swap_chain(&self.swap_chain)) {
+             PRESENTED.fetch_add(1, Relaxed);
+             #[cfg(feature = "diagnostics")]
+diff --git a/crates/larp-gpu/src/framecap.rs b/crates/larp-gpu/src/framecap.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..a82bff3506944d1cb6373114a1340e4fb20aa474
+--- /dev/null
++++ b/crates/larp-gpu/src/framecap.rs
+@@ -0,0 +1,504 @@
++//! The layer's pictures-shown cap and frame pacing.
++//!
++//! `frame_cap` (settings.ini, F10's Display page; `LARP_FRAME_CAP`): `off`
++//! (the default), `auto` (just
++//! under the monitor's refresh, `refresh - refresh * refresh / 3600`: 240 Hz
++//! 224, 144 Hz 138.24, 120 Hz 116, so a screen of variable refresh stays in
++//! its range), or a number of pictures a second (30 to 360). The cap counts
++//! what the screen shows: with frame generation the game's own frames are
++//! held to the cap over the pictures shown for each. The presents are held
++//! to it here ([`pace`]): sleep to 0.25 ms short of the time, then yield
++//! (`LARP_SHORT_SPIN=0`: sleep to 1.5 ms short, then spin, as up to 1.2.4).
++//! It holds with either frame pacing.
++//!
++//! `frame_pacing` (`LARP_FRAME_PACING`), 1.4 (owner: "smooth shouldn't be fps
++//! limited and cap should be"):
++//!
++//! - `off` (the default since dilih-stable 1.4.1, owner): no frame-rate cap and
++//!   no smoothing. The title's cap is put at [`UNCAPPED_FPS`] as with smooth,
++//!   and each frame is presented as soon as it is ready.
++//! - `cap`: the game's frames are held to the frame-rate cap (`frame_rate`:
++//!   the title's own interval and the layer's frame clock, `crate::frame`, at
++//!   even steps of it). What the benches run.
++//! - `smooth` (the default from the 1.3 playtest to 1.4): no frame-rate cap. The title's cap is put at the
++//!   highest it takes (`larp_hle::settings`, [`UNCAPPED_FPS`]), so the game
++//!   runs as fast as it can, and only a frame that comes out clearly quicker
++//!   than the game's last ones is held a little before its present
++//!   ([`smooth_hold`]: to 0.92 of the median of the last 31 frames, by at most
++//!   a tenth of that median). The median follows the game's own frame time
++//!   (the pacing's waits taken off), so it comes down within half a second of
++//!   a heavy scene and follows the game as it gets faster. Up to 1.3 smooth
++//!   held every frame to about the slowest tenth of the last 120 (and 3 %
++//!   more) under the frame-rate cap as well, so with room to spare it still
++//!   held frames below the cap (#341), and it came down from a heavy scene
++//!   over half a minute.
++//!
++//! Smooth pacing follows the frames the layer presents itself (no frame
++//! generation, or Streamline's and Skodar's, whose pacing then spreads the
++//! held frame's pictures); with the layer's own frame generation (NGX, FSR,
++//! MVFG) its pacer spreads the pictures over the title's frame time itself
++//! (`crate::dlssfg`) and only the pictures-shown cap holds here. Neither
++//! frame generation needs a frame-rate cap: both measure the title's frames.
++//!
++//! From cuddlyblanket/larp-frontier (70710131f, 9eda4bcbe, 3e28436d7,
++//! b5214a66d). Theirs gives the cap to Reflex's own limit where Reflex is
++//! on; here the presents are always paced.
++//! shortcut: no Reflex frame limit (it waits before the game's tick, no
++//! latency added); give `cap_interval_us` to NVAPI/Streamline if the cap
++//! leaves A/B tests with a latency cost.
++
++use std::collections::VecDeque;
++use std::sync::atomic::Ordering::Relaxed;
++use std::sync::{Mutex, OnceLock};
++use std::time::{Duration, Instant};
++
++/// The monitor's refresh now (`crate::monitor`'s, else the primary one's),
++/// Hz (0: not known).
++fn refresh_hz() -> u32 {
++    use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
++    let mut mode = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
++    let device: Option<Vec<u16>> = crate::monitor::chosen_device().map(|d| d.encode_utf16().chain(std::iter::once(0)).collect());
++    let name = device.as_ref().map_or(windows::core::PCWSTR::null(), |d| windows::core::PCWSTR(d.as_ptr()));
++    // SAFETY: a structure of the size it names; a NUL-ended device name, or
++    // none: the primary display's current settings.
++    let ok = unsafe { EnumDisplaySettingsW(name, ENUM_CURRENT_SETTINGS, &mut mode) };
++    // (0 and 1 are "the hardware's default".)
++    if ok.as_bool() && mode.dmDisplayFrequency > 1 { mode.dmDisplayFrequency } else { 0 }
++}
++
++/// `refresh - refresh * (refresh / 3600)`.
++fn under_refresh(refresh: f64) -> f64 {
++    refresh - refresh * (refresh / 3600.0)
++}
++
++/// What a `frame_cap` text asks for: `None` off, `Some(None)` auto, else a
++/// number of pictures a second; `Err` for a text it does not take.
++fn parse_cap(text: &str) -> Result<Option<Option<f64>>, ()> {
++    match text.trim().to_ascii_lowercase().as_str() {
++        "" | "off" | "0" | "none" => Ok(None),
++        "auto" => Ok(Some(None)),
++        n => match n.parse::<f64>() {
++            Ok(cap) if (30.0..=360.0).contains(&cap) => Ok(Some(Some(cap))),
++            _ => Err(()),
++        },
++    }
++}
++
++/// The settings file's choices (`larp_hle::settings`), given at its load,
++/// before the first present; the variables win.
++static ASKED_CAP: Mutex<Option<String>> = Mutex::new(None);
++/// The file's `frame_pacing`: off by default since dilih-stable 1.4.1 (owner; smooth from the
++/// 1.3 playtest to 1.4).
++static ASKED_PACING: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(Pacing::Off as u8);
++
++/// What `frame_pacing` asks for.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub enum Pacing {
++    /// The game's frames held to the frame-rate cap.
++    Cap,
++    /// No frame-rate cap; a frame clearly quicker than the last ones held a little.
++    Smooth,
++    /// No frame-rate cap and no smoothing.
++    Off,
++}
++
++impl Pacing {
++    /// `LARP_FRAME_PACING`'s text: `cap`, `off`, else smooth (any other text was smooth up to 1.4).
++    fn of_env(text: &str) -> Pacing {
++        match text.trim().to_ascii_lowercase().as_str() {
++            "cap" => Pacing::Cap,
++            "off" => Pacing::Off,
++            _ => Pacing::Smooth,
++        }
++    }
++}
++
++/// The settings file's `frame_cap`, as its text (`None`: off).
++pub fn ask_cap(text: Option<String>) {
++    *ASKED_CAP.lock().unwrap_or_else(|e| e.into_inner()) = text;
++}
++
++/// The settings file's `frame_pacing`.
++pub fn ask_pacing(pacing: Pacing) {
++    ASKED_PACING.store(pacing as u8, Relaxed);
++}
++
++/// The cap in pictures shown a second (0: none), found once.
++fn cap_fps() -> f64 {
++    static CAP: OnceLock<f64> = OnceLock::new();
++    *CAP.get_or_init(|| {
++        let asked = std::env::var("LARP_FRAME_CAP")
++            .ok()
++            .or_else(|| ASKED_CAP.lock().unwrap_or_else(|e| e.into_inner()).clone())
++            .unwrap_or_default();
++        match parse_cap(&asked) {
++            Ok(None) => 0.0,
++            Ok(Some(None)) => match refresh_hz() {
++                0 => {
++                    tracing::warn!("frame cap: auto, but the monitor's refresh is not known; no cap");
++                    0.0
++                }
++                hz => {
++                    let cap = under_refresh(f64::from(hz));
++                    tracing::info!(refresh_hz = hz, cap = format_args!("{cap:.2}"), "frame cap: auto, just under the monitor's refresh");
++                    cap
++                }
++            },
++            Ok(Some(Some(cap))) => {
++                tracing::info!(cap, "frame cap: pictures shown a second");
++                cap
++            }
++            Err(()) => {
++                tracing::warn!(value = asked.trim(), "frame cap: off, auto or 30 to 360 (LARP_FRAME_CAP); no cap");
++                0.0
++            }
++        }
++    })
++}
++
++/// The frame-rate cap the title is given with smooth or no pacing (`larp_hle::settings`): the highest
++/// `frame_rate` takes, so its frame clock never holds the game (`crate::frame`: 3.3 ms steps).
++pub const UNCAPPED_FPS: u32 = 300;
++
++/// The frame pacing asked for (`LARP_FRAME_PACING`, else the file's), read once.
++pub fn pacing() -> Pacing {
++    static PACING: OnceLock<Pacing> = OnceLock::new();
++    *PACING.get_or_init(|| {
++        let pacing = match std::env::var("LARP_FRAME_PACING") {
++            Ok(v) => Pacing::of_env(&v),
++            Err(_) => match ASKED_PACING.load(Relaxed) {
++                0 => Pacing::Cap,
++                1 => Pacing::Smooth,
++                _ => Pacing::Off,
++            },
++        };
++        match pacing {
++            Pacing::Off => tracing::info!("frame pacing: off, no frame-rate cap and no smoothing"),
++            Pacing::Smooth => {
++                tracing::info!("frame pacing: smooth, no frame-rate cap; a frame clearly quicker than the last ones is held a little")
++            }
++            Pacing::Cap => tracing::info!("frame pacing: cap, the game's frames held to the frame-rate cap"),
++        }
++        pacing
++    })
++}
++
++/// Whether the title's frame-rate cap is left unused (pacing off or smooth): then it is put at
++/// [`UNCAPPED_FPS`] (`larp_hle::settings`).
++pub fn uncapped() -> bool {
++    pacing() != Pacing::Cap
++}
++
++/// The pictures the screen shows for each of the game's frames now.
++fn shown_each() -> u32 {
++    if crate::dlssfg::running().is_some() { crate::dlssfg::generated_each() + 1 } else { 1 }
++}
++
++/// The pictures-shown cap's least time between the game's frames, microseconds (0: none), for a
++/// cap of `cap` pictures a second (0: none) and `shown_each` pictures a frame. Smooth pacing adds
++/// none: it never waits for an interval.
++fn cap_interval_us(cap: f64, shown_each: u32) -> u32 {
++    if cap <= 0.0 { 0 } else { (1_000_000.0 * f64::from(shown_each.max(1)) / cap).round() as u32 }
++}
++
++/// When the present after one due at `next` (none yet) may go, `now`, at
++/// steps of `step`: at `next`, or now where that is past by more than a
++/// step (a load, a hitch: the steps start again from now). The next one is
++/// due a step after it, so the presents come at even steps of the cap.
++fn cap_due(next: Option<Instant>, now: Instant, step: Duration) -> Instant {
++    match next {
++        Some(due) if due + step > now => due,
++        _ => now,
++    }
++}
++
++/// Smooth pacing: the frames it looks at, the game's last [`SMOOTH_FRAMES`].
++const SMOOTH_FRAMES: usize = 31;
++/// Smooth pacing holds nothing before it has this many frames.
++const SMOOTH_FIRST: usize = 8;
++/// A frame quicker than this part of the median is held, to it.
++const SMOOTH_TO: f64 = 0.92;
++/// The most a frame is held, as a part of the median.
++const SMOOTH_MOST: f64 = 0.10;
++/// Frames slower than this (loads, hitches) are left out, microseconds.
++const SMOOTH_LOAD_US: u32 = 250_000;
++
++/// How long smooth pacing holds a frame the game made in `own` microseconds
++/// (its waits taken off), the median of its last frames being `median`: up
++/// to [`SMOOTH_TO`] of the median where the frame is quicker, by at most
++/// [`SMOOTH_MOST`] of it; else nothing.
++fn smooth_hold(own: u32, median: u32) -> u32 {
++    let to = (f64::from(median) * SMOOTH_TO) as u32;
++    let most = (f64::from(median) * SMOOTH_MOST) as u32;
++    to.saturating_sub(own).min(most)
++}
++
++/// Smooth pacing's look at the game's last frames.
++struct Smoother {
++    /// The game's own time of its last frames, microseconds, oldest first.
++    recent: VecDeque<u32>,
++}
++
++impl Smoother {
++    const fn new() -> Smoother {
++        Smoother { recent: VecDeque::new() }
++    }
++
++    /// The median of the last frames (`None`: too few yet).
++    fn median(&self) -> Option<u32> {
++        if self.recent.len() < SMOOTH_FIRST {
++            return None;
++        }
++        let mut sorted: Vec<u32> = self.recent.iter().copied().collect();
++        sorted.sort_unstable();
++        Some(sorted[sorted.len() / 2])
++    }
++
++    /// The game made a frame in `own` microseconds: how long to hold its
++    /// present ([`smooth_hold`] against the frames before it), microseconds.
++    fn frame(&mut self, own: u32) -> u32 {
++        let hold = self.median().map_or(0, |median| smooth_hold(own, median));
++        if own <= SMOOTH_LOAD_US {
++            if self.recent.len() == SMOOTH_FRAMES {
++                self.recent.pop_front();
++            }
++            self.recent.push_back(own);
++        }
++        hold
++    }
++}
++
++/// The time [`pace`] waited since the game's last frame, microseconds: taken off
++/// that frame's time, so smooth pacing follows the game's own frame time and not
++/// its own holds (measuring them ratcheted the 1.2.4 limit up to the 20 fps floor,
++/// with or without frame generation: a player's report on 1.2.4.2).
++static WAITED_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++
++/// Waits until `due` (from `now`), counted in [`WAITED_US`].
++fn wait(due: Instant, now: Instant) {
++    if due <= now {
++        return;
++    }
++    if crate::perf_flags::short_spin() {
++        crate::perf_flags::wait_until(due);
++    } else {
++        let coarse = Duration::from_micros(1500);
++        if due - now > coarse {
++            std::thread::sleep(due - now - coarse);
++        }
++        while Instant::now() < due {
++            std::hint::spin_loop();
++        }
++    }
++    WAITED_US.fetch_add(Instant::now().saturating_duration_since(now).as_micros().min(u128::from(u32::MAX)) as u64, Relaxed);
++}
++
++/// Before a present: holds it as smooth pacing and the pictures-shown cap ask.
++/// `all_pictures`: the present is all of a game frame's pictures
++/// (Streamline's or Skodar's swap chain with frame generation), else one
++/// picture. `game_frame`: the present ends one of the game's frames (the
++/// layer's own present of it, not a generated picture's).
++pub(crate) fn pace(all_pictures: bool, game_frame: bool) {
++    let smooth = game_frame && pacing() == Pacing::Smooth;
++    let cap = cap_fps();
++    if cap <= 0.0 && !smooth {
++        return;
++    }
++    let _zone = larp_tracy::zone!("frame cap: wait");
++    if smooth {
++        static LAST_GAME: Mutex<Option<Instant>> = Mutex::new(None);
++        static SMOOTHER: Mutex<Smoother> = Mutex::new(Smoother::new());
++        let now = Instant::now();
++        let waited = Duration::from_micros(WAITED_US.swap(0, Relaxed));
++        let last = LAST_GAME.lock().unwrap_or_else(|e| e.into_inner()).replace(now);
++        if let Some(last) = last {
++            let own = (now - last).saturating_sub(waited).as_micros().min(u128::from(u32::MAX)) as u32;
++            let hold = SMOOTHER.lock().unwrap_or_else(|e| e.into_inner()).frame(own);
++            if hold > 0 {
++                wait(now + Duration::from_micros(u64::from(hold)), now);
++            }
++        }
++    }
++    let each = shown_each();
++    let frame = cap_interval_us(cap, each);
++    let interval = u64::from(if all_pictures { frame } else { frame / each.max(1) });
++    if interval == 0 {
++        return;
++    }
++    static NEXT: Mutex<Option<Instant>> = Mutex::new(None);
++    let mut next = NEXT.lock().unwrap_or_else(|e| e.into_inner());
++    let now = Instant::now();
++    let step = Duration::from_micros(interval);
++    let due = cap_due(*next, now, step);
++    *next = Some(due + step);
++    drop(next);
++    wait(due, now);
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn auto_is_just_under_the_refresh() {
++        assert!((under_refresh(240.0) - 224.0).abs() < 1e-9);
++        assert!((under_refresh(144.0) - 138.24).abs() < 1e-9);
++        assert!((under_refresh(120.0) - 116.0).abs() < 1e-9);
++        assert!((under_refresh(60.0) - 59.0).abs() < 1e-9);
++    }
++
++    #[test]
++    fn pacing_texts() {
++        assert_eq!(Pacing::of_env("cap"), Pacing::Cap);
++        assert_eq!(Pacing::of_env(" Off "), Pacing::Off);
++        assert_eq!(Pacing::of_env("smooth"), Pacing::Smooth);
++        assert_eq!(Pacing::of_env("1"), Pacing::Smooth, "any other text: smooth, as up to 1.4");
++        assert_eq!(ASKED_PACING.load(Relaxed), Pacing::Off as u8, "off by default");
++    }
++
++    #[test]
++    fn cap_texts() {
++        assert_eq!(parse_cap("off"), Ok(None));
++        assert_eq!(parse_cap(""), Ok(None));
++        assert_eq!(parse_cap(" Auto "), Ok(Some(None)));
++        assert_eq!(parse_cap("141"), Ok(Some(Some(141.0))));
++        assert_eq!(parse_cap("10"), Err(()));
++        assert_eq!(parse_cap("fast"), Err(()));
++    }
++
++    /// The holds smooth pacing gives a fresh run of frames of these own times, microseconds.
++    fn holds(frames: impl IntoIterator<Item = u32>) -> Vec<u32> {
++        let mut s = Smoother::new();
++        frames.into_iter().map(|own| s.frame(own)).collect()
++    }
++
++    /// `n` frame times around `mean` microseconds, up to `spread` of it either way (a fixed
++    /// pseudo-random series).
++    fn uneven(n: usize, mean: u32, spread: f64) -> Vec<u32> {
++        let mut x: u64 = 0x2545_f491_4f6c_dd1d;
++        (0..n)
++            .map(|_| {
++                x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
++                let u = (x >> 11) as f64 / (1u64 << 53) as f64;
++                (f64::from(mean) * (1.0 + spread * (2.0 * u - 1.0))) as u32
++            })
++            .collect()
++    }
++
++    #[test]
++    fn smooth_never_waits_for_a_cap_interval() {
++        // Even frames at any rate: nothing held, so nothing holds them at 30, 40 or 60
++        // (#341: with room to spare, 1.3's smooth held frames below a cap of 30).
++        for us in [4_000, 7_000, 10_000, 16_667, 22_000, 25_000, 33_333, 48_000] {
++            assert!(holds(std::iter::repeat_n(us, 300)).iter().all(|&h| h == 0), "{us}");
++        }
++        // Frames 3 % either way are not held either.
++        for mean in [8_000, 12_000, 22_000] {
++            assert!(holds(uneven(600, mean, 0.035)).iter().all(|&h| h == 0), "{mean}");
++        }
++        // Uneven frames at 45 fps (16 to 31 ms): a held frame comes out at most at 0.92 of the
++        // median (of frames of 31 ms at most), never at the 33.3 ms of a cap of 30.
++        let frames = uneven(600, 22_000, 0.4);
++        let held = holds(frames.iter().copied());
++        assert!(held.iter().any(|&h| h > 0));
++        assert!(frames.iter().zip(&held).filter(|(_, h)| **h > 0).all(|(f, h)| f + h <= 30_800 * 92 / 100));
++    }
++
++    #[test]
++    fn smooth_holds_little() {
++        // A frame much quicker than the median: held a tenth of the median at most.
++        assert_eq!(smooth_hold(1_000, 20_000), 2_000);
++        // A little quicker: to 0.92 of the median.
++        assert_eq!(smooth_hold(18_000, 20_000), 400);
++        // Within 8 % of it, or slower: nothing.
++        assert_eq!(smooth_hold(18_400, 20_000), 0);
++        assert_eq!(smooth_hold(19_000, 20_000), 0);
++        assert_eq!(smooth_hold(40_000, 20_000), 0);
++        // Nothing before it has seen a few frames.
++        assert!(holds([20_000; SMOOTH_FIRST].into_iter().chain([1_000])).iter().take(SMOOTH_FIRST).all(|&h| h == 0));
++        // Very uneven frames (10 to 30 ms): each hold within a tenth of the median, a few %
++        // of the time in all.
++        let frames = uneven(2_000, 20_000, 0.5);
++        let held = holds(frames.iter().copied());
++        assert!(held.iter().all(|&h| h <= 3_000), "{:?}", held.iter().max());
++        let cost = held.iter().map(|&h| f64::from(h)).sum::<f64>() / frames.iter().map(|&f| f64::from(f)).sum::<f64>();
++        assert!(cost < 0.05, "{cost}");
++        // Steady frames, 10 % either way: held well under 1 % of the time.
++        let frames = uneven(2_000, 16_667, 0.1);
++        let held = holds(frames.iter().copied());
++        let cost = held.iter().map(|&h| f64::from(h)).sum::<f64>() / frames.iter().map(|&f| f64::from(f)).sum::<f64>();
++        assert!(cost < 0.01, "{cost}");
++        // A load or hitch (over 250 ms) is left out of the median.
++        let mut s = Smoother::new();
++        for _ in 0..SMOOTH_FRAMES {
++            s.frame(20_000);
++        }
++        s.frame(900_000);
++        assert_eq!(s.median(), Some(20_000));
++    }
++
++    #[test]
++    fn smooth_comes_down_within_half_a_second_of_a_heavy_scene() {
++        // A menu at 48 ms, then the world at 16 ms: held a tenth of 48 ms for at most 16
++        // frames (a third of a second), then not at all (1.3: ~48 ms for ~30 s).
++        let held = holds(std::iter::repeat_n(48_000, 300).chain(std::iter::repeat_n(16_000, 300)));
++        let after = &held[300..];
++        assert!(after[..SMOOTH_FRAMES / 2 + 1].iter().all(|&h| h <= 4_800), "{after:?}");
++        assert!(after[SMOOTH_FRAMES / 2 + 1..].iter().all(|&h| h == 0), "{after:?}");
++        // Over those 300 frames, under 2 % of their time.
++        let held_us: u32 = after.iter().sum();
++        assert!(held_us < after.len() as u32 * 16_000 / 50, "{held_us}");
++    }
++
++    #[test]
++    fn smooth_follows_the_game_as_it_gets_faster() {
++        let mut s = Smoother::new();
++        for _ in 0..100 {
++            s.frame(20_000);
++        }
++        for _ in 0..=SMOOTH_FRAMES / 2 {
++            s.frame(10_000);
++        }
++        assert_eq!(s.median(), Some(10_000));
++        // Speeding up half a percent every frame (30 ms to 10 ms over 220 frames): the median
++        // stays within a few frames of the game, and nothing is held.
++        let mut s = Smoother::new();
++        let mut us = 30_000.0f64;
++        while us > 10_000.0 {
++            assert_eq!(s.frame(us as u32), 0, "{us}");
++            us *= 0.995;
++        }
++        assert!(s.median().is_some_and(|m| f64::from(m) < us * 1.1), "{:?} {us}", s.median());
++    }
++
++    #[test]
++    fn cap_holds_its_interval() {
++        assert_eq!(cap_interval_us(60.0, 1), 16_667);
++        assert_eq!(cap_interval_us(30.0, 1), 33_333);
++        // With frame generation the game's frames over the pictures shown for each.
++        assert_eq!(cap_interval_us(60.0, 2), 33_333);
++        assert_eq!(cap_interval_us(0.0, 2), 0);
++        // A game far quicker than the cap: the presents go at even steps of it.
++        let step = Duration::from_micros(16_667);
++        let t0 = Instant::now();
++        let mut next = None;
++        let mut now = t0;
++        let mut dues = Vec::new();
++        for _ in 0..10 {
++            let due = cap_due(next, now, step);
++            dues.push(due);
++            next = Some(due + step);
++            // The present waited until `due`; the game's next frame is ready 2 ms later.
++            now = due.max(now) + Duration::from_millis(2);
++        }
++        for (n, due) in dues.iter().enumerate() {
++            assert_eq!(*due, t0 + step * n as u32);
++        }
++        // A frame a little late: it goes at once (its time is past) and the steps keep their place.
++        let late = t0 + step * 10 + Duration::from_millis(5);
++        assert_eq!(cap_due(next, late, step), t0 + step * 10);
++        // Behind by more than a step (a load): from now.
++        let loaded = t0 + step * 30;
++        assert_eq!(cap_due(next, loaded, step), loaded);
++    }
++}
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index e8ebe5abd731a741920b675d5d879126ca9191a1..026ba08167fbc92de20b6eead0d3a2689007351a 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -21678,6 +21678,7 @@ impl Host {
+             }
+             {
+                 let _zone = larp_tracy::zone!("swap chain Present");
++                crate::framecap::pace(streamline && crate::dlssfg::running().is_some(), true);
+                 let called = std::time::Instant::now();
+                 if streamline {
+                     crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
+@@ -23709,13 +23710,14 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
+             bottom: height as i32,
+         };
+         AdjustWindowRect(&mut rect, WS_OVERLAPPEDWINDOW, false)?;
++        let (x, y) = crate::monitor::window_origin(rect.right - rect.left, rect.bottom - rect.top).unwrap_or((CW_USEDEFAULT, CW_USEDEFAULT));
+         CreateWindowExW(
+             WINDOW_EX_STYLE(0),
+             CLASS,
+             w!("larp"),
+             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+-            CW_USEDEFAULT,
+-            CW_USEDEFAULT,
++            x,
++            y,
+             rect.right - rect.left,
+             rect.bottom - rect.top,
+             None,
+diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
+index f51205a3163010194f62bc81eb620178c321f215..7551147f40c4b4a77ed9a5823c5825a68b602fd9 100644
+--- a/crates/larp-gpu/src/lib.rs
++++ b/crates/larp-gpu/src/lib.rs
+@@ -108,6 +108,8 @@ mod perf_flags;
+ pub use perf_flags::opt_fence_wait;
+ pub mod dxgi;
+ pub mod fence;
++pub mod monitor;
++pub mod framecap;
+ pub mod frame;
+ mod finals;
+ pub mod cardzones;
+diff --git a/crates/larp-gpu/src/monitor.rs b/crates/larp-gpu/src/monitor.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..8ae632cb732dc3ba41f2c391cb575510f7e47bd4
+--- /dev/null
++++ b/crates/larp-gpu/src/monitor.rs
+@@ -0,0 +1,131 @@
++//! The monitor the game's window opens on (`monitor` in settings.ini, F10's
++//! Display page; `LARP_MONITOR`): `primary` (the default: where Windows
++//! puts it), a number in Windows' order (1, 2, ...), or with the variable a
++//! device name (`\\.\DISPLAY2`). The window opens in that monitor's middle;
++//! Alt+Enter's borderless window then covers it.
++//!
++//! From cuddlyblanket/larp-frontier (c1a7ca039).
++
++use std::sync::OnceLock;
++use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
++
++use windows::Win32::Foundation::{LPARAM, RECT};
++use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW};
++use windows::core::BOOL;
++
++/// A monitor: its device name and its area on the desktop.
++#[derive(Clone, Debug)]
++struct Monitor {
++    device: String,
++    area: RECT,
++    primary: bool,
++}
++
++/// The settings file's choice (`crate`'s users: `larp_hle::settings`): 0
++/// primary, else a number in Windows' order. `LARP_MONITOR` wins.
++static ASKED: AtomicU32 = AtomicU32::new(0);
++
++/// The settings file's choice, at its load (before the window is made).
++pub fn ask(number: u32) {
++    ASKED.store(number, Relaxed);
++}
++
++/// Every monitor, in Windows' order.
++fn all() -> Vec<Monitor> {
++    unsafe extern "system" fn each(monitor: HMONITOR, _: HDC, _: *mut RECT, list: LPARAM) -> BOOL {
++        // SAFETY: `list` is the Vec passed below, alive for the call.
++        let list = unsafe { &mut *(list.0 as *mut Vec<Monitor>) };
++        let mut info = MONITORINFOEXW::default();
++        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
++        // SAFETY: a structure of the size it names.
++        if unsafe { GetMonitorInfoW(monitor, std::ptr::from_mut(&mut info).cast::<MONITORINFO>()) }.as_bool() {
++            let len = info.szDevice.iter().position(|&c| c == 0).unwrap_or(info.szDevice.len());
++            list.push(Monitor {
++                device: String::from_utf16_lossy(&info.szDevice[..len]),
++                area: info.monitorInfo.rcMonitor,
++                primary: info.monitorInfo.dwFlags & 1 != 0,
++            });
++        }
++        BOOL(1)
++    }
++    let mut list: Vec<Monitor> = Vec::new();
++    // SAFETY: the callback writes only into `list`, which outlives the call.
++    unsafe {
++        let _ = EnumDisplayMonitors(None, None, Some(each), LPARAM(std::ptr::from_mut(&mut list) as isize));
++    }
++    list
++}
++
++/// Which of `devices` (Windows' order) `asked` names: a number from 1, or a
++/// device name; `None` for the primary one (`primary`, empty, `0`).
++fn pick(asked: &str, devices: &[&str]) -> Option<Option<usize>> {
++    let asked = asked.trim();
++    if asked.is_empty() || asked == "0" || asked.eq_ignore_ascii_case("primary") {
++        return Some(None);
++    }
++    match asked.parse::<usize>() {
++        Ok(n) => (1..=devices.len()).contains(&n).then_some(Some(n - 1)),
++        Err(_) => devices.iter().position(|d| d.eq_ignore_ascii_case(asked)).map(Some),
++    }
++}
++
++/// The monitor asked for; `None`: the primary one (or one asked for that is
++/// not there, said once).
++fn chosen() -> Option<&'static Monitor> {
++    static CHOSEN: OnceLock<Option<Monitor>> = OnceLock::new();
++    CHOSEN
++        .get_or_init(|| {
++            let asked = std::env::var("LARP_MONITOR").unwrap_or_else(|_| ASKED.load(Relaxed).to_string());
++            let monitors = all();
++            let devices: Vec<&str> = monitors.iter().map(|m| m.device.as_str()).collect();
++            match pick(&asked, &devices) {
++                Some(None) => None,
++                Some(Some(i)) => {
++                    let m = &monitors[i];
++                    tracing::info!(
++                        asked = asked.trim(),
++                        device = %m.device,
++                        area = format_args!("{}x{} at {},{}", m.area.right - m.area.left, m.area.bottom - m.area.top, m.area.left, m.area.top),
++                        primary = m.primary,
++                        "monitor: the game's window opens on this one (settings monitor, LARP_MONITOR)"
++                    );
++                    Some(m.clone())
++                }
++                None => {
++                    tracing::warn!(asked = asked.trim(), there = ?devices, "monitor: no such monitor; the primary one is used");
++                    None
++                }
++            }
++        })
++        .as_ref()
++}
++
++/// The chosen monitor's device name (`\\.\DISPLAY2`); `None`: the primary one.
++pub(crate) fn chosen_device() -> Option<&'static str> {
++    chosen().map(|m| m.device.as_str())
++}
++
++/// Where a window of `width` x `height` (its outer size) goes so that it is
++/// in the middle of the chosen monitor; `None`: where Windows puts it.
++pub(crate) fn window_origin(width: i32, height: i32) -> Option<(i32, i32)> {
++    let m = chosen()?;
++    let (w, h) = (m.area.right - m.area.left, m.area.bottom - m.area.top);
++    Some((m.area.left + ((w - width) / 2).max(0), m.area.top + ((h - height) / 2).max(0)))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::pick;
++
++    #[test]
++    fn a_monitor_by_number_or_name() {
++        let d = [r"\\.\DISPLAY1", r"\\.\DISPLAY2"];
++        assert_eq!(pick("primary", &d), Some(None));
++        assert_eq!(pick("0", &d), Some(None));
++        assert_eq!(pick("", &d), Some(None));
++        assert_eq!(pick("2", &d), Some(Some(1)));
++        assert_eq!(pick(r" \\.\display2 ", &d), Some(Some(1)));
++        assert_eq!(pick("3", &d), None);
++        assert_eq!(pick(r"\\.\DISPLAY9", &d), None);
++    }
++}
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
+index f95f69d792916293ab610dd421e56f818241a1cf..5e8626ee5eec04b3aa39a49ebee17ec746740852 100644
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
+@@ -60,6 +60,7 @@ const STALE: &str = "another build's, replaced at the next save";
+ /// run), logging, shader dumps, stall and crash diagnostics, and this switch itself.
+ const RUNTIME_ONLY: &[&str] = &[
+     "LARP_PRELOAD",
++    "LARP_FRAME_PACING", "LARP_FRAME_CAP", "LARP_MONITOR",
+     "LARP_PRECISE_WAIT",
+     "LARP_SHORT_SPIN",
+     "LARP_KEEP_GRAPHICS_PIPELINES",
+@@ -1151,6 +1152,7 @@ mod tests {
+     #[test]
+     fn the_environment_leaves_out_runtime_knobs() {
+         let vars = [
++            "LARP_FRAME_PACING", "LARP_FRAME_CAP", "LARP_MONITOR",
+             "LARP_PRECISE_WAIT", "LARP_SHORT_SPIN",
+             "LARP_PRELOAD", "LARP_PRELOAD_FLUSH_S", "LARP_KEEP_GRAPHICS_PIPELINES", "LARP_KEEP_DRAWN_PIPELINES",
+             "LARP_KEEP_WORLD_LOAD", "LARP_QUAD_PREWARM", "LARP_QUAD_VARIANT_WAIT", "LARP_PIPELINE_BLOBS_MEMORY_MB",
+diff --git a/crates/larp-hle/src/settings.rs b/crates/larp-hle/src/settings.rs
+index 82ad57c9d1dcf37abd9e7dcf93b68c97c9085c3e..c6c3b9bee27da72ed71a2ed1aa28da01719eca3c 100644
+--- a/crates/larp-hle/src/settings.rs
++++ b/crates/larp-hle/src/settings.rs
+@@ -362,6 +362,17 @@ fn env_with(
+             "4" if s.target == Target::FrameGenerator => Some(4.0),
+             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
+         },
++        Target::Monitor => match text.trim() {
++            t if t.eq_ignore_ascii_case("primary") => Some(0.0),
++            t if t.starts_with(r"\\.\") => Some(-1.0),
++            t => t.parse::<u32>().ok().map(f64::from),
++        },
++        Target::FrameCap => match text.trim() {
++            t if t.eq_ignore_ascii_case("off") || t.eq_ignore_ascii_case("none") || t == "0" => Some(0.0),
++            t if t.eq_ignore_ascii_case("auto") => Some(1.0),
++            t => t.parse::<f64>().ok().filter(|v| (30.0..=360.0).contains(v)),
++        },
++        Target::FramePacing => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+         // A strength from 0 to 1, or off.
+         Target::Sharpening => match text.trim() {
+             t if t.eq_ignore_ascii_case("off") => Some(0.0),
+@@ -463,6 +474,9 @@ fn env_values(s: &Setting) -> String {
+         Target::Field { .. } => "a whole number from 1 to 1000".to_owned(),
+         Target::Upscaler => format!("{}, or 0 to 3", names()),
+         Target::FrameGenerator => format!("{}, or 1 to 4", names()),
++        Target::Monitor => format!("{}, or a display device name", names()),
++        Target::FrameCap => format!("{}, or any number from 30 to 360", names()),
++        Target::FramePacing => names(),
+         Target::Sharpening => "off, or a number from 0 to 1".to_owned(),
+         Target::Exposure => "off, or a number from -2 to 2".to_owned(),
+         Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Fov(_) | Target::DrawScale => names(),
+@@ -513,6 +527,19 @@ fn ours(target: Target, value: Option<f64>) {
+         }
+         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
+         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
++        Target::Monitor => larp_gpu::monitor::ask(value.filter(|v| *v >= 0.0).map_or(0, |v| v as u32)),
++        // Read at the first present; the variables there win.
++        Target::FrameCap => larp_gpu::framecap::ask_cap(match value {
++            Some(1.0) => Some("auto".to_owned()),
++            Some(v) if v >= 30.0 => Some(format!("{v}")),
++            _ => None,
++        }),
++        // Off unless `cap` or `smooth` is chosen: "default" (None) is off since dilih-stable 1.4.1 (owner).
++        Target::FramePacing => larp_gpu::framecap::ask_pacing(match value {
++            Some(0.0) => larp_gpu::framecap::Pacing::Cap,
++            Some(1.0) => larp_gpu::framecap::Pacing::Smooth,
++            _ => larp_gpu::framecap::Pacing::Off,
++        }),
+         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
+         Target::Exposure => larp_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
+         Target::HdrOutput => larp_gpu::hdr::ask_hdr(value.map(|v| v >= 0.5)),
+@@ -581,6 +608,9 @@ fn ours_status(target: Target) -> String {
+         Target::AntiLag2 => larp_gpu::antilag::status(),
+         Target::FrameGeneration => larp_gpu::dlssfg::status(),
+         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
++        Target::Monitor
++        | Target::FrameCap
++        | Target::FramePacing => String::new(),
+         Target::Sharpening => larp_gpu::sharpen::status(),
+         Target::Exposure => larp_gpu::planes::exposure_status(),
+         Target::HudPlacement | Target::HudScale => String::new(),
+@@ -1229,6 +1259,9 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
+             | Target::Reflex
+             | Target::AntiLag2
+             | Target::Upscaler
++            | Target::Monitor
++            | Target::FrameCap
++            | Target::FramePacing
+             | Target::Sharpening
+             | Target::HudPlacement
+             | Target::HudScale
+@@ -1284,6 +1317,9 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
+             | Target::Reflex
+             | Target::AntiLag2
+             | Target::Upscaler
++            | Target::Monitor
++            | Target::FrameCap
++            | Target::FramePacing
+             | Target::Sharpening
+             | Target::HudPlacement
+             | Target::HudScale
+@@ -1343,7 +1379,7 @@ pub unsafe fn applying(block: *mut u8) {
+         if first {
+             own.push((o.def.key, o.number(was)));
+         }
+-        match o.written() {
++        match paced(o.def.key, larp_gpu::framecap::uncapped(), o.written()) {
+             None => {
+                 if first || o.title.is_none() || !(draw_scale.is_some() && is_draw_scale_controlled(o.def.key)) {
+                     o.title = Some(was);
+@@ -1363,7 +1399,7 @@ pub unsafe fn applying(block: *mut u8) {
+                         o.number(was)
+                     ));
+                 }
+-                if o.def.env == Some("LARP_FRAME_RATE") && o.env.is_some() && was != v {
++                if o.def.env == Some("LARP_FRAME_RATE") && o.env.is_some() && was != v && !larp_gpu::framecap::uncapped() {
+                     println!(
+                         "frame rate     the title's settings held a cap of {was} frames a second: made {v} (LARP_FRAME_RATE)"
+                     );
+@@ -1399,6 +1435,11 @@ pub unsafe fn applying(block: *mut u8) {
+     }
+ }
+ 
++/// Off and smooth leave pacing to the host. Cap preserves the title setting.
++fn paced(key: &str, uncapped: bool, floored: Option<f64>) -> Option<f64> {
++    if key == "frame_rate" && uncapped { Some(f64::from(larp_gpu::framecap::UNCAPPED_FPS)) } else { floored }
++}
++
+ /// The line of the title's own value of every option at its first apply,
+ /// `key=value` in the options' order, for a launcher to show as "the
+ /// game's value". The separator is `", "`; a choice word may hold spaces
+@@ -1523,7 +1564,7 @@ unsafe fn hand_over(manager: usize) {
+                 pick.map_or("default", |i| o.def.choices[i].text)
+             ));
+         } else if o.def.target.in_block()
+-            && let Some(v) = pick.map(|i| o.def.choices[i].value).or(o.title)
++            && let Some(v) = paced(o.def.key, larp_gpu::framecap::uncapped(), pick.map(|i| o.def.choices[i].value).or(o.title))
+         {
+             // SAFETY: our copy, BLOCK_SIZE bytes.
+             unsafe { put(block, o.def.target, v) };
+@@ -2274,6 +2315,14 @@ mod tests {
+ 
+     /// Every value a variable's warning lists by name is one the variable
+     /// takes, and a blank variable counts as unset.
++    #[test]
++    fn pacing_only_overrides_the_title_rate_without_a_title_cap() {
++        assert_eq!(super::paced("frame_rate", false, Some(60.0)), Some(60.0));
++        assert_eq!(super::paced("frame_rate", false, None), None);
++        assert_eq!(super::paced("frame_rate", true, Some(60.0)), Some(300.0));
++        assert_eq!(super::paced("other", true, Some(60.0)), Some(60.0));
++    }
++
+     #[test]
+     fn env_warning_lists_values_the_variable_takes() {
+         // `resolution` also reads LARP_NATIVE_OUTPUT/LARP_NATIVE_SIZE first.
+diff --git a/crates/larp-hle/src/settings/file.rs b/crates/larp-hle/src/settings/file.rs
+index e6523081ec841d0930da6da027539e389770ec81..10510ec8d8bd0ac7e2d0f6c21a9e5e4ed47af8b4 100644
+--- a/crates/larp-hle/src/settings/file.rs
++++ b/crates/larp-hle/src/settings/file.rs
+@@ -214,6 +214,9 @@ pub(super) fn when_localized(when: When) -> String {
+ 
+ fn start_reason_key(why: &str) -> Option<&'static str> {
+     let key = match why {
++        "read once, at the first present"
++        | "read once, at the start"
++        | "the window is made once, at the start" => "setting.start_reason.pacing",
+         "the title makes its window and back buffers at this size once, at start" => "setting.start_reason.resolution",
+         "the display is told to the title, and the swap chain's colour space chosen, once at start" => {
+             "setting.start_reason.hdr_output"
+diff --git a/locales/de.json b/locales/de.json
+index 1adce3137b113fa261685018669536579a0f7315..0ef7b391eeb8eddcc46c7ed9bebb812e5d341a5b 100644
+--- a/locales/de.json
++++ b/locales/de.json
+@@ -490,6 +490,12 @@
+         "setting.frame_generation.label": "Frame-Generierung",
+         "setting.frame_generator.about": "Erzeuger für Zwischenbilder: NVIDIA DLSS oder AMD FSR. Beide funktionieren mit jedem Upscaler.",
+         "setting.frame_generator.label": "Frame-Generator",
++        "setting.frame_cap.about": "Begrenzt die Ausgabe inklusive erzeugter Bilder. Automatisch bleibt knapp unter der Bildwiederholrate.",
++        "setting.frame_cap.label": "Bildratenlimit der Ausgabe",
++        "setting.frame_pacing.about": "Aus hebt das Spiellimit auf. Glatt verzögert kurze Bilder. Limit nutzt die Bildrate des Spiels.",
++        "setting.frame_pacing.label": "Bildtakt",
++        "setting.monitor.about": "Bildschirm für das Spielfenster beim Start.",
++        "setting.monitor.label": "Monitor",
+         "setting.frame_rate.about": "Angestrebte Bilder pro Sekunde: setzt das Frame-Intervall und den kleinsten Spielzeitschritt.",
+         "setting.frame_rate.label": "FPS-Limit",
+         "setting.fur_display_quality.about": "Qualität von Fell.",
+@@ -589,6 +595,7 @@
+         "setting.start_reason.hud_reset": "der experimentelle HUD-Frame-Reset ist nicht verfügbar",
+         "setting.start_reason.no_update_hook": "kein Hook für die Update-Bedingung des Einstellungs-Managers",
+         "setting.start_reason.no_upscaler_or_reset": "weder DLSS noch FSR aktiv, oder kein Hook für den Frame-Reset",
++        "setting.start_reason.pacing": "Einmal beim Start oder bei der ersten Ausgabe gelesen.",
+         "setting.start_reason.resolution": "der Titel erstellt Fenster und Backbuffer einmalig beim Start in dieser Größe",
+         "setting.start_reason.rt_local_shadows": "der Titel übernimmt den Wert im Betrieb, zeichnet aber erst damit, wenn seine Renderer-Ressourcen neu erstellt sind",
+         "setting.start_reason.upload_buffers": "GPU-Upload-Buffer des Hosts werden einmal bei der Geräteinitialisierung gewählt",
+diff --git a/locales/en.json b/locales/en.json
+index 077ae53fe902f6feb9d89a1179468d40133b598f..6261d2735753c3a8bd83ecfaba0fd429c03c0846 100644
+--- a/locales/en.json
++++ b/locales/en.json
+@@ -487,6 +487,12 @@
+         "setting.frame_generation.label": "Frame generation",
+         "setting.frame_generator.about": "What generates the pictures between the title's frames: NVIDIA DLSS frame generation, AMD FSR's, MVFG, the layer's own (any card, up to 6x), or DittoSR's (its ini's frame_gen=1). Each works with each upscaler.",
+         "setting.frame_generator.label": "Frame generator",
++        "setting.frame_cap.about": "Limit displayed FPS including generated frames. Auto stays just below the refresh rate.",
++        "setting.frame_cap.label": "Pictures-shown cap",
++        "setting.frame_pacing.about": "Off removes the title cap. Smooth delays unusually short frames. Cap uses the title frame-rate limit.",
++        "setting.frame_pacing.label": "Frame pacing",
++        "setting.monitor.about": "Choose the screen for the game window at startup.",
++        "setting.monitor.label": "Monitor",
+         "setting.frame_rate.about": "Frames a second the title aims for: the frame interval it asks for and the least step of its game clock.",
+         "setting.frame_rate.label": "Frame-rate cap",
+         "setting.fur_display_quality.about": "Quality of fur.",
+@@ -586,6 +592,7 @@
+         "setting.start_reason.hud_reset": "the experimental HUD frame reset is unavailable",
+         "setting.start_reason.no_update_hook": "no hook of the condition of the settings manager's update",
+         "setting.start_reason.no_upscaler_or_reset": "neither DLSS nor FSR is there, or no hook of the title's frame reset",
++        "setting.start_reason.pacing": "Read once at startup or first presentation.",
+         "setting.start_reason.resolution": "the title makes its window and back buffers at this size once, at start",
+         "setting.start_reason.rt_local_shadows": "the title takes the value while it runs, but draws with it only once its renderer's resources are made again",
+         "setting.start_reason.upload_buffers": "host GPU upload buffers are chosen once at device startup",
+diff --git a/locales/es.json b/locales/es.json
+index a734628d40bcee8c07472eb4b0aaf917bd4a9608..68e1c2e7a6377429c7822d2e60587323b1c7bcfa 100644
+--- a/locales/es.json
++++ b/locales/es.json
+@@ -488,6 +488,12 @@
+         "setting.frame_generation.label": "Generación de fotogramas",
+         "setting.frame_generator.about": "Elige DLSS de NVIDIA, FSR de AMD, MVFG de LARP (hasta 6× en cualquier GPU) o DittoSR (con frame_gen=1 en su archivo .ini). Puedes combinar cualquier generador con cualquier escalador compatible.",
+         "setting.frame_generator.label": "Generador de fotogramas",
++        "setting.frame_cap.about": "Incluye fotogramas generados. Auto limita justo por debajo de la frecuencia de refresco.",
++        "setting.frame_cap.label": "Límite de FPS mostrados",
++        "setting.frame_pacing.about": "Desactivado quita el límite del juego. Suave retrasa los fotogramas muy cortos. Límite usa el del juego.",
++        "setting.frame_pacing.label": "Ritmo de fotogramas",
++        "setting.monitor.about": "Pantalla donde se abre la ventana del juego.",
++        "setting.monitor.label": "Monitor",
+         "setting.frame_rate.about": "Fotogramas por segundo que busca el juego: el intervalo que pide y el paso mínimo de su reloj.",
+         "setting.frame_rate.label": "Límite de fotogramas",
+         "setting.fur_display_quality.about": "Calidad del pelaje.",
+@@ -587,6 +593,7 @@
+         "setting.start_reason.hud_reset": "el reinicio de fotograma del HUD experimental no está disponible",
+         "setting.start_reason.no_update_hook": "sin enganche de la condición de actualización del gestor de ajustes",
+         "setting.start_reason.no_upscaler_or_reset": "no hay DLSS ni FSR, o no hay enganche del reinicio de fotograma del juego",
++        "setting.start_reason.pacing": "Se lee al iniciar o al mostrar la primera imagen.",
+         "setting.start_reason.resolution": "el juego crea su ventana y búferes a este tamaño una vez, al iniciar",
+         "setting.start_reason.rt_local_shadows": "el juego toma el valor mientras se ejecuta, pero solo dibuja con él cuando sus recursos de renderizado se crean de nuevo",
+         "setting.start_reason.upload_buffers": "los búferes de subida de la GPU del anfitrión se eligen una vez al iniciar el dispositivo",
+diff --git a/locales/fr.json b/locales/fr.json
+index 7cc24a1415a69210690c8e28b273a245beb58efb..6d286b283e011303f15d10e1f233a2e2fe26a256 100644
+--- a/locales/fr.json
++++ b/locales/fr.json
+@@ -490,6 +490,12 @@
+         "setting.frame_generation.label": "Génération d'images",
+         "setting.frame_generator.about": "Générateur d'images intermédiaires : NVIDIA DLSS ou AMD FSR. Compatible avec les deux upscalers.",
+         "setting.frame_generator.label": "Générateur d'images",
++        "setting.frame_cap.about": "Inclut les images générées. Auto reste juste sous la fréquence de rafraîchissement.",
++        "setting.frame_cap.label": "Limite des images affichées",
++        "setting.frame_pacing.about": "Désactivé retire la limite du jeu. Lissage retarde les images très courtes. Limite utilise le plafond du jeu.",
++        "setting.frame_pacing.label": "Cadence des images",
++        "setting.monitor.about": "Écran où ouvrir la fenêtre du jeu au démarrage.",
++        "setting.monitor.label": "Écran",
+         "setting.frame_rate.about": "Images par seconde visées : définit l'intervalle d'image et le pas minimal de l'horloge du jeu.",
+         "setting.frame_rate.label": "Limite d'IPS",
+         "setting.fur_display_quality.about": "Qualité de la fourrure.",
+@@ -589,6 +595,7 @@
+         "setting.start_reason.hud_reset": "la réinitialisation d'image du HUD expérimental est indisponible",
+         "setting.start_reason.no_update_hook": "aucun hook sur la condition de mise à jour des paramètres",
+         "setting.start_reason.no_upscaler_or_reset": "ni DLSS ni FSR actif, ou aucun hook de réinitialisation d'image",
++        "setting.start_reason.pacing": "Lu une fois au démarrage ou au premier affichage.",
+         "setting.start_reason.resolution": "le titre crée sa fenêtre et ses tampons arrière à cette taille une fois au démarrage",
+         "setting.start_reason.rt_local_shadows": "le jeu prend la valeur pendant l'exécution, mais ne dessine avec elle qu'une fois ses ressources de rendu recréées",
+         "setting.start_reason.upload_buffers": "les tampons de transmission GPU de l'hôte sont choisis une fois à l'initialisation de l'appareil",
+diff --git a/locales/it.json b/locales/it.json
+index 22e7a99a84f00c60c9d048bfc1ac3cbbbb0293bf..8b9d1bfb4990939151774e0fc660c1c88da720ec 100644
+--- a/locales/it.json
++++ b/locales/it.json
+@@ -487,6 +487,12 @@
+         "setting.frame_generation.label": "Generazione di frame",
+         "setting.frame_generator.about": "Cosa genera le immagini tra i frame del gioco: la generazione di frame NVIDIA DLSS, quella di AMD FSR, MVFG, quella del layer (qualsiasi scheda, fino a 6x) o quella di DittoSR (frame_gen=1 nel suo ini). Ognuna funziona con ogni upscaler.",
+         "setting.frame_generator.label": "Generatore di frame",
++        "setting.frame_cap.about": "Include i fotogrammi generati. Auto resta appena sotto la frequenza di aggiornamento.",
++        "setting.frame_cap.label": "Limite FPS visualizzati",
++        "setting.frame_pacing.about": "Off rimuove il limite del gioco. Fluido ritarda i fotogrammi molto brevi. Limite usa il tetto del gioco.",
++        "setting.frame_pacing.label": "Cadenza dei fotogrammi",
++        "setting.monitor.about": "Schermo su cui aprire la finestra di gioco.",
++        "setting.monitor.label": "Monitor",
+         "setting.frame_rate.about": "Frame al secondo a cui punta il gioco: l'intervallo tra i frame che richiede e il passo minimo del suo orologio di gioco.",
+         "setting.frame_rate.label": "Limite di frame rate",
+         "setting.fur_display_quality.about": "Qualità del pelo.",
+@@ -590,6 +596,7 @@
+         "setting.start_reason.hud_reset": "il reset dei frame dell'HUD sperimentale non è disponibile",
+         "setting.start_reason.no_update_hook": "nessun hook della condizione di aggiornamento del gestore impostazioni",
+         "setting.start_reason.no_upscaler_or_reset": "non ci sono né DLSS né FSR, oppure manca un hook del reset dei frame del gioco",
++        "setting.start_reason.pacing": "Letto una volta al primo avvio o alla prima presentazione.",
+         "setting.start_reason.resolution": "il gioco crea la sua finestra e i suoi back buffer a questa dimensione una sola volta, all'avvio",
+         "setting.start_reason.rt_local_shadows": "il gioco applica il valore mentre è in esecuzione, ma lo usa nel disegno solo quando le sue risorse di rendering vengono ricreate",
+         "setting.start_reason.upload_buffers": "i buffer di upload GPU dell'host vengono scelti una sola volta all'avvio del dispositivo",
+diff --git a/locales/pl.json b/locales/pl.json
+index 9c003f4f37a6ae898c89f861da729f584d35084c..ff00786cf01f800478bde8648e366c7c6510eb97 100644
+--- a/locales/pl.json
++++ b/locales/pl.json
+@@ -486,6 +486,12 @@
+         "setting.frame_generation.label": "Generowanie klatek",
+         "setting.frame_generator.about": "Co generuje klatki między klatkami gry: generowanie klatek NVIDIA DLSS, AMD FSR, MVFG, własne generowanie warstwy (dowolna karta, do 6x) lub DittoSR (frame_gen=1 w jego pliku ini). Każde działa z każdym skalerem.",
+         "setting.frame_generator.label": "Generator klatek",
++        "setting.frame_cap.about": "Uwzględnia generowane klatki. Auto utrzymuje liczbę klatek nieco poniżej częstotliwości odświeżania.",
++        "setting.frame_cap.label": "Limit wyświetlanych klatek",
++        "setting.frame_pacing.about": "Wył. usuwa limit gry. Wygładzanie opóźnia bardzo krótkie klatki. Limit stosuje ustawienie gry.",
++        "setting.frame_pacing.label": "Rytm klatek",
++        "setting.monitor.about": "Ekran, na którym otwiera się okno gry.",
++        "setting.monitor.label": "Monitor",
+         "setting.frame_rate.about": "Docelowa liczba klatek na sekundę gry: ustala żądany interwał klatki i najmniejszy krok zegara gry.",
+         "setting.frame_rate.label": "Limit klatek",
+         "setting.fur_display_quality.about": "Jakość futra.",
+@@ -585,6 +591,7 @@
+         "setting.start_reason.hud_reset": "eksperymentalny reset klatek HUD jest niedostępny",
+         "setting.start_reason.no_update_hook": "brak hooka warunku aktualizacji menedżera ustawień",
+         "setting.start_reason.no_upscaler_or_reset": "brak DLSS i FSR lub brak hooka resetu klatki gry",
++        "setting.start_reason.pacing": "Odczyt przy uruchomieniu lub wyświetleniu pierwszej klatki.",
+         "setting.start_reason.resolution": "gra tworzy okno i bufory tylne w tym rozmiarze tylko raz, przy uruchomieniu",
+         "setting.start_reason.rt_local_shadows": "gra pobiera wartość w trakcie działania, ale rysuje z nią dopiero po odtworzeniu zasobów renderera",
+         "setting.start_reason.upload_buffers": "bufory wysyłkowe GPU hosta wybierane są raz przy inicjalizacji urządzenia",
+diff --git a/locales/pt-BR.json b/locales/pt-BR.json
+index 2aff9e683903d4d70fb559d7bfe1cbd3382ad493..cb560f4a47cc42088cc2be6a6b3a931b63b307d8 100644
+--- a/locales/pt-BR.json
++++ b/locales/pt-BR.json
+@@ -486,6 +486,12 @@
+         "setting.frame_generation.label": "Geração de quadros",
+         "setting.frame_generator.about": "O que gera os quadros entre os quadros do jogo: geração de quadros NVIDIA DLSS, a do AMD FSR, MVFG, a própria da camada (qualquer placa, até 6x) ou a do DittoSR (frame_gen=1 no ini dele). Todas funcionam com qualquer upscaler.",
+         "setting.frame_generator.label": "Gerador de quadros",
++        "setting.frame_cap.about": "Inclui os quadros gerados. Auto fica logo abaixo da taxa de atualização.",
++        "setting.frame_cap.label": "Limite de FPS exibidos",
++        "setting.frame_pacing.about": "Desligado remove o limite do jogo. Suave atrasa quadros muito curtos. Limite usa o teto do jogo.",
++        "setting.frame_pacing.label": "Ritmo de quadros",
++        "setting.monitor.about": "Tela onde a janela do jogo abre ao iniciar.",
++        "setting.monitor.label": "Monitor",
+         "setting.frame_rate.about": "Quadros por segundo que o jogo pretende atingir: o intervalo de quadros solicitado e o menor incremento do relógio do jogo.",
+         "setting.frame_rate.label": "Limite de taxa de quadros",
+         "setting.fur_display_quality.about": "Qualidade da pelagem.",
+@@ -585,6 +591,7 @@
+         "setting.start_reason.hud_reset": "o reinício de quadros do HUD experimental não está disponível",
+         "setting.start_reason.no_update_hook": "sem hook da condição de atualização do gerenciador de configurações",
+         "setting.start_reason.no_upscaler_or_reset": "não há DLSS nem FSR, ou não há hook da reinicialização de quadros do jogo",
++        "setting.start_reason.pacing": "Lido na inicialização ou na primeira apresentação.",
+         "setting.start_reason.resolution": "o jogo cria a janela e os back buffers neste tamanho uma vez, na inicialização",
+         "setting.start_reason.rt_local_shadows": "o jogo aplica o valor enquanto roda, mas só desenha com ele depois que os recursos do renderizador são recriados",
+         "setting.start_reason.upload_buffers": "os buffers de upload da GPU do host são escolhidos uma vez na inicialização do dispositivo",
+diff --git a/locales/ru.json b/locales/ru.json
+index 36b55b5d35b8e2467caed3abc541496c00f56a08..9840c59554831e199e228b7eed861af95808e7b9 100644
+--- a/locales/ru.json
++++ b/locales/ru.json
+@@ -484,6 +484,12 @@
+     "setting.frame_generation.label": "Генерация кадров",
+     "setting.frame_generator.about": "Выбирает генератор кадров: DLSS FG, FSR, MVFG (до 6× на любой видеокарте) или DittoSR (frame_gen=1 в его .ini). Выбор генератора не привязан к апскейлеру.",
+     "setting.frame_generator.label": "Генератор кадров",
++    "setting.frame_cap.about": "Учитывает сгенерированные кадры. Авто удерживает частоту чуть ниже частоты обновления.",
++    "setting.frame_cap.label": "Предел частоты вывода",
++    "setting.frame_pacing.about": "Выкл. снимает ограничение игры. Сглаживание задерживает короткие кадры. Лимит использует предел игры.",
++    "setting.frame_pacing.label": "Ритм кадров",
++    "setting.monitor.about": "Экран, на котором откроется окно игры.",
++    "setting.monitor.label": "Монитор",
+     "setting.frame_rate.about": "Задаёт предел FPS и влияет на минимальный шаг игрового таймера.",
+     "setting.frame_rate.label": "Лимит FPS",
+     "setting.fur_display_quality.about": "Качество отображения меха.",
+@@ -583,6 +589,7 @@
+     "setting.start_reason.hud_reset": "экспериментальный сброс кадра HUD недоступен",
+     "setting.start_reason.no_update_hook": "изменение этой настройки на ходу недоступно",
+     "setting.start_reason.no_upscaler_or_reset": "масштабирование или обновление графики на ходу недоступно",
++    "setting.start_reason.pacing": "Считывается при запуске или первом показе кадра.",
+     "setting.start_reason.resolution": "окно и буферы вывода создаются при запуске",
+     "setting.start_reason.rt_local_shadows": "игра принимает значение на ходу, но рисует с ним только после пересоздания ресурсов рендерера",
+     "setting.start_reason.upload_buffers": "буферы загрузки GPU хоста выбираются 1 раз при инициализации устройства",
+diff --git a/locales/tr.json b/locales/tr.json
+index d211c730122aada1c377181cd8cd858768c99af4..6a93cc9f9778fa2a734681f99a69048330e9f4be 100644
+--- a/locales/tr.json
++++ b/locales/tr.json
+@@ -487,6 +487,12 @@
+         "setting.frame_generation.label": "Kare üretimi",
+         "setting.frame_generator.about": "Oyun kareleri arasına ara kare üreten yöntem: NVIDIA DLSS kare üretimi, AMD FSR, katmanın kendi üreteci MVFG (her kartta 6x'e kadar) veya DittoSR (kendi ini dosyasındaki frame_gen=1). Hepsi her ölçekleyiciyle çalışır.",
+         "setting.frame_generator.label": "Kare üreteci",
++        "setting.frame_cap.about": "Üretilen kareleri de kapsar. Otomatik, yenileme hızının hemen altında kalır.",
++        "setting.frame_cap.label": "Gösterilen FPS sınırı",
++        "setting.frame_pacing.about": "Kapalı oyun sınırını kaldırır. Yumuşak çok kısa kareleri geciktirir. Sınır oyun ayarını kullanır.",
++        "setting.frame_pacing.label": "Kare zamanlaması",
++        "setting.monitor.about": "Başlangıçta oyun penceresinin açılacağı ekran.",
++        "setting.monitor.label": "Monitör",
+         "setting.frame_rate.about": "Oyunun hedeflediği saniyedeki kare sayısı: kare aralığını ve saat adımını belirler.",
+         "setting.frame_rate.label": "FPS sınırı",
+         "setting.fur_display_quality.about": "Kürk görüntü kalitesi.",
+@@ -586,6 +592,7 @@
+         "setting.start_reason.hud_reset": "deneysel HUD kare sıfırlaması kullanılamıyor",
+         "setting.start_reason.no_update_hook": "ayar yöneticisi güncelleme koşulu hook'u yok",
+         "setting.start_reason.no_upscaler_or_reset": "DLSS ve FSR yok veya kare sıfırlama hook'u yok",
++        "setting.start_reason.pacing": "Başlangıçta veya ilk kare gösterilirken okunur.",
+         "setting.start_reason.resolution": "oyun penceresini ve arka tamponlarını başlangıçta bir kez bu boyutta oluşturur",
+         "setting.start_reason.rt_local_shadows": "oyun değeri çalışırken alır, ancak çizimi yalnızca oluşturucu kaynakları yeniden oluşturulduğunda yapar",
+         "setting.start_reason.upload_buffers": "ana bilgisayar GPU yükleme tamponları aygıt başlatılışında bir kez seçilir",
+diff --git a/locales/zh-CN.json b/locales/zh-CN.json
+index ddce665051b208664fe53baddf44a8a1a7b6b34f..fbd4bf959d7ac48a420e2c247382b1247a3f5335 100644
+--- a/locales/zh-CN.json
++++ b/locales/zh-CN.json
+@@ -490,6 +490,12 @@
+         "setting.frame_generation.label": "帧生成",
+         "setting.frame_generator.about": "选择生成中间帧的技术：NVIDIA DLSS 帧生成、AMD FSR、MVFG（兼容层自带，任意显卡，最高 6x）或 DittoSR（在其 ini 中设置 frame_gen=1）。每种都可与任意超分搭配。",
+         "setting.frame_generator.label": "帧生成器",
++        "setting.frame_cap.about": "包括生成帧。自动模式将帧率限制在略低于刷新率的水平。",
++        "setting.frame_cap.label": "显示帧率上限",
++        "setting.frame_pacing.about": "关闭时取消游戏帧率上限。平滑模式会延迟耗时极短的帧。限制模式使用游戏的帧率上限。",
++        "setting.frame_pacing.label": "帧节奏",
++        "setting.monitor.about": "选择启动时显示游戏窗口的屏幕。",
++        "setting.monitor.label": "显示器",
+         "setting.frame_rate.about": "游戏目标每秒帧数：决定请求的帧间隔与游戏时钟最小步长。",
+         "setting.frame_rate.label": "帧率上限",
+         "setting.fur_display_quality.about": "毛发显示品质。",
+@@ -589,6 +595,7 @@
+         "setting.start_reason.hud_reset": "实验性 HUD 帧重置不可用",
+         "setting.start_reason.no_update_hook": "未挂钩设置管理器的更新条件",
+         "setting.start_reason.no_upscaler_or_reset": "DLSS 和 FSR 均不可用，或未挂钩游戏帧重置",
++        "setting.start_reason.pacing": "启动或首次显示时读取一次。",
+         "setting.start_reason.resolution": "游戏仅在启动时按此尺寸创建窗口与后台缓冲区",
+         "setting.start_reason.rt_local_shadows": "游戏运行时会读取该值，但要等渲染器资源重新创建后才会按它绘制",
+         "setting.start_reason.upload_buffers": "主机 GPU 上传缓冲区在设备启动时选定一次",
+diff --git a/locales/zh-TW.json b/locales/zh-TW.json
+index 86a6e16804d8c4e009ed0e52e25078cf4af3adf9..b118184e6d58ebb92cec3433efe8b0513edf5c34 100644
+--- a/locales/zh-TW.json
++++ b/locales/zh-TW.json
+@@ -489,6 +489,12 @@
+         "setting.frame_generation.label": "幀生成",
+         "setting.frame_generator.about": "選擇生成中間幀的技術：NVIDIA DLSS 幀生成、AMD FSR、MVFG（相容層內建，任意顯示卡，最高 6x）或 DittoSR（在其 ini 中設定 frame_gen=1）。每種都可與任意超分搭配。",
+         "setting.frame_generator.label": "幀生成器",
++        "setting.frame_cap.about": "包括生成的影格。自動模式將幀率限制在略低於更新率的水平。",
++        "setting.frame_cap.label": "顯示幀率上限",
++        "setting.frame_pacing.about": "關閉時取消遊戲的幀率上限。平滑模式會延遲耗時極短的影格。限制模式使用遊戲的幀率上限。",
++        "setting.frame_pacing.label": "影格節奏",
++        "setting.monitor.about": "選擇啟動時顯示遊戲視窗的螢幕。",
++        "setting.monitor.label": "顯示器",
+         "setting.frame_rate.about": "遊戲目標每秒幀數：決定請求的幀間隔與遊戲時鐘最小步長。",
+         "setting.frame_rate.label": "幀率上限",
+         "setting.fur_display_quality.about": "毛髮顯示品質。",
+@@ -588,6 +594,7 @@
+         "setting.start_reason.hud_reset": "實驗性 HUD 幀重置無法使用",
+         "setting.start_reason.no_update_hook": "未掛鉤設定管理員的更新條件",
+         "setting.start_reason.no_upscaler_or_reset": "DLSS 和 FSR 皆不可用，或未掛鉤遊戲幀重置",
++        "setting.start_reason.pacing": "啟動或首次顯示時讀取一次。",
+         "setting.start_reason.resolution": "遊戲僅在啟動時依此尺寸建立視窗與後台緩衝區",
+         "setting.start_reason.rt_local_shadows": "遊戲執行時會讀取此值，但要等渲染器資源重新建立後才會依它繪製",
+         "setting.start_reason.upload_buffers": "主機 GPU 上傳緩衝區在裝置啟動時選定一次",

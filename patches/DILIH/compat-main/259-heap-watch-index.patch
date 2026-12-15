@@ -1,0 +1,337 @@
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index 033c3ebdcee12c4c2cda328b7d9b31475bc5724b..85997d851ed2b924ccd2b17353890f2b86e5719d 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -15,6 +15,7 @@ use larp_shader::{ResourceType, RootType, UsedResource};
+ 
+ mod drainsbind;
+ pub(crate) mod entrycache;
++mod heappass;
+ pub(crate) mod emptywork;
+ mod refresh_cache;
+ 
+@@ -2013,6 +2014,7 @@ struct Picks<T = crate::shadow::Shadow> {
+     by_entry: std::collections::BTreeSet<(u32, u32)>,
+     /// The slots of each watched range.
+     by_watch: crate::host::FastMap<(u64, u64), std::collections::BTreeSet<u32>>,
++    watch_index: Option<Box<heappass::WatchIndex>>,
+     /// Per host copy that slots' views read (by the copy's address): what
+     /// they read of it ([`Span`]). Kept as slots are taken and put: a pass
+     /// refreshes each copy over the span its views cover, and working the
+@@ -2038,6 +2040,7 @@ impl<T> Default for Picks<T> {
+             slots: Default::default(),
+             by_entry: Default::default(),
+             by_watch: Default::default(),
++            watch_index: heappass::on().then(Box::default),
+             spans: Default::default(),
+             views: 0,
+             published: None,
+@@ -2455,6 +2458,10 @@ impl<T> Picks<T> {
+             return;
+         }
+         let changes = joined(changes);
++        if let Some(index) = &self.watch_index {
++            index.meeting(&changes, slots);
++            return;
++        }
+         for (watch, at) in &self.by_watch {
+             if meets(&changes, *watch) {
+                 slots.extend(at.iter().copied());
+@@ -2502,7 +2509,9 @@ impl<T> Picks<T> {
+                 self.views -= 1;
+             }
+         }
+-        if let Some(at) = self.by_watch.get_mut(&was.watch) {
++        if let Some(index) = &mut self.watch_index {
++            index.remove(was.watch, slot);
++        } else if let Some(at) = self.by_watch.get_mut(&was.watch) {
+             at.remove(&slot);
+             if at.is_empty() {
+                 self.by_watch.remove(&was.watch);
+@@ -2541,7 +2550,11 @@ impl<T> Picks<T> {
+             }
+             self.views += 1;
+         }
+-        self.by_watch.entry(picked.watch).or_default().insert(slot);
++        if let Some(index) = &mut self.watch_index {
++            index.insert(picked.watch, slot);
++        } else {
++            self.by_watch.entry(picked.watch).or_default().insert(slot);
++        }
+         self.slots.insert(slot, picked);
+     }
+ 
+diff --git a/crates/larp-gpu/src/draw/heappass.rs b/crates/larp-gpu/src/draw/heappass.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..af8dd0277c1761b6d08c2b9149848a4d191c6226
+--- /dev/null
++++ b/crates/larp-gpu/src/draw/heappass.rs
+@@ -0,0 +1,268 @@
++//! Index the watched ranges of a heap's buffer views by start. The existing
++//! Picks snapshot still owns the spans. LarpCeption 53abddc and f4064c7
++//! via DILIH (GPL-3.0). Keep the linear scan when the switch is off.
++
++use std::sync::OnceLock;
++
++use crate::host::FastMap;
++
++/// Whether `LARP_FAST_HEAP_PASS=1` (asked once).
++pub(super) fn on() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = std::env::var("LARP_FAST_HEAP_PASS").is_ok_and(|v| v.trim() == "1");
++        if on {
++            tracing::info!("LARP_FAST_HEAP_PASS=1: the heap's buffer view pass searches watched ranges by index");
++        }
++        on
++    })
++}
++
++/// The slots of one watched range: almost always one.
++enum WatchSlots {
++    One(u32),
++    Many(Vec<u32>),
++}
++
++impl WatchSlots {
++    fn insert(&mut self, slot: u32) {
++        match self {
++            WatchSlots::One(s) if *s == slot => {}
++            WatchSlots::One(s) => *self = WatchSlots::Many(vec![*s, slot]),
++            WatchSlots::Many(v) => {
++                if !v.contains(&slot) {
++                    v.push(slot);
++                }
++            }
++        }
++    }
++
++    /// Takes `slot` out; whether none is left.
++    fn remove(&mut self, slot: u32) -> bool {
++        match self {
++            WatchSlots::One(s) => *s == slot,
++            WatchSlots::Many(v) => {
++                if let Some(at) = v.iter().position(|&x| x == slot) {
++                    v.swap_remove(at);
++                }
++                if v.len() == 1 {
++                    *self = WatchSlots::One(v[0]);
++                    false
++                } else {
++                    v.is_empty()
++                }
++            }
++        }
++    }
++
++    fn extend_to(&self, out: &mut Vec<u32>) {
++        match self {
++            WatchSlots::One(s) => out.push(*s),
++            WatchSlots::Many(v) => out.extend_from_slice(v),
++        }
++    }
++}
++
++const SMALL: u64 = 64 << 10;
++const MEDIUM: u64 = 4 << 20;
++
++/// The watched ranges `(start, end)` and their slots in three tiers by
++/// length: up to 64 KiB and up to 4 MiB by start (with the longest each has
++/// held, so a range that meets a change starts at most that far before
++/// it), longer ones looked at one by one.
++#[derive(Default)]
++pub(super) struct WatchIndex {
++    small: std::collections::BTreeMap<(u64, u64), WatchSlots>,
++    longest_small: u64,
++    medium: std::collections::BTreeMap<(u64, u64), WatchSlots>,
++    longest_medium: u64,
++    large: FastMap<(u64, u64), WatchSlots>,
++}
++
++impl WatchIndex {
++    pub(super) fn insert(&mut self, watch: (u64, u64), slot: u32) {
++        let len = watch.1.saturating_sub(watch.0);
++        let at = if len <= SMALL {
++            self.longest_small = self.longest_small.max(len);
++            self.small.entry(watch)
++        } else if len <= MEDIUM {
++            self.longest_medium = self.longest_medium.max(len);
++            self.medium.entry(watch)
++        } else {
++            match self.large.entry(watch) {
++                std::collections::hash_map::Entry::Occupied(mut o) => o.get_mut().insert(slot),
++                std::collections::hash_map::Entry::Vacant(v) => {
++                    v.insert(WatchSlots::One(slot));
++                }
++            }
++            return;
++        };
++        match at {
++            std::collections::btree_map::Entry::Occupied(mut o) => o.get_mut().insert(slot),
++            std::collections::btree_map::Entry::Vacant(v) => {
++                v.insert(WatchSlots::One(slot));
++            }
++        }
++    }
++
++    pub(super) fn remove(&mut self, watch: (u64, u64), slot: u32) {
++        let len = watch.1.saturating_sub(watch.0);
++        if len <= SMALL {
++            if let Some(at) = self.small.get_mut(&watch)
++                && at.remove(slot)
++            {
++                self.small.remove(&watch);
++            }
++        } else if len <= MEDIUM {
++            if let Some(at) = self.medium.get_mut(&watch)
++                && at.remove(slot)
++            {
++                self.medium.remove(&watch);
++            }
++        } else if let Some(at) = self.large.get_mut(&watch)
++            && at.remove(slot)
++        {
++            self.large.remove(&watch);
++        }
++    }
++
++    /// The slots of the ranges that meet one of `changes` (sorted and
++    /// joined, `draw::joined`) onto `out`, as `draw::meets` finds them.
++    pub(super) fn meeting(&self, changes: &[(u64, u64)], out: &mut Vec<u32>) {
++        for (tier, longest) in [
++            (&self.small, self.longest_small),
++            (&self.medium, self.longest_medium),
++        ] {
++            if tier.is_empty() {
++                continue;
++            }
++            for &(start, end) in changes {
++                // A range meets [start, end) when it begins before `end` and
++                // ends after `start`, so it begins after `start - longest`.
++                let lo = start.saturating_sub(longest);
++                for (&(_, w_end), at) in tier.range((lo, 0)..(end, 0)) {
++                    if w_end > start {
++                        at.extend_to(out);
++                    }
++                }
++            }
++        }
++        for (&watch, at) in &self.large {
++            if super::meets(changes, watch) {
++                at.extend_to(out);
++            }
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn indexed_pass_replaces_moves_and_releases_shared_slots() {
++        use super::super::{Picked, Picks};
++
++        let mut picks = Picks::<u32> { watch_index: Some(Box::default()), ..Default::default() };
++        let pick = |watch| Some(Picked { copy: None, watch, entry: None });
++        picks.update(3, pick((10, 20)));
++        picks.update(4, pick((10, 20)));
++        picks.update(3, pick((100, 200)));
++        let mut slots = Vec::new();
++        picks.name_changed(&mut slots, vec![(10, 11)]);
++        assert_eq!(slots, [4]);
++        slots.clear();
++        picks.update(4, None);
++        picks.name_changed(&mut slots, vec![(10, 11), (110, 111)]);
++        assert_eq!(slots, [3]);
++        picks.update(3, None);
++        slots.clear();
++        picks.name_changed(&mut slots, vec![(0, u64::MAX)]);
++        assert!(slots.is_empty());
++    }
++
++    /// The index finds what a look at every range with `draw::meets` finds.
++    #[test]
++    fn index_meets_as_the_linear_look() {
++        let mut index = WatchIndex::default();
++        let mut all: Vec<((u64, u64), u32)> = Vec::new();
++        let mut state = 0x1234_5678_9abc_def0u64;
++        let mut next = move || {
++            state ^= state << 13;
++            state ^= state >> 7;
++            state ^= state << 17;
++            state
++        };
++        let edges = [
++            (0, 1),
++            (0, SMALL),
++            (0, SMALL + 1),
++            (100, 100),
++            (1000, 1000 + MEDIUM),
++            (1000, 1000 + MEDIUM + 1),
++            (u64::MAX - 10, u64::MAX),
++            (u64::MAX - SMALL, u64::MAX),
++            (500, 600),
++            (600, 700),
++        ];
++        for (slot, &w) in edges.iter().enumerate() {
++            index.insert(w, slot as u32);
++            all.push((w, slot as u32));
++        }
++        for slot in 10..3010u32 {
++            let base = (next() % 100_000_000) & !0xfff;
++            let len = match next() % 3 {
++                0 => (next() % SMALL).max(1),
++                1 => SMALL + 1 + next() % (MEDIUM - SMALL),
++                _ => MEDIUM + 1 + next() % (8 << 20),
++            };
++            let w = (base, base.saturating_add(len));
++            // Some ranges shared by two slots.
++            let w = if slot % 17 == 0 {
++                all[all.len() - 1].0
++            } else {
++                w
++            };
++            index.insert(w, slot);
++            all.push((w, slot));
++        }
++        for _ in 0..700 {
++            let k = (next() % all.len() as u64) as usize;
++            let (w, slot) = all.swap_remove(k);
++            index.remove(w, slot);
++        }
++        let mut sets: Vec<Vec<(u64, u64)>> = vec![
++            vec![(0, 0)],
++            vec![(0, 1)],
++            vec![(100, 100)],
++            vec![(599, 600)],
++            vec![(600, 601)],
++            vec![(u64::MAX - 1, u64::MAX)],
++        ];
++        for _ in 0..200 {
++            sets.push(
++                (0..1 + next() % 12)
++                    .map(|_| {
++                        let s = (next() % 100_000_000) & !0xfff;
++                        (s, s.saturating_add((next() % (2 << 20)).max(1)))
++                    })
++                    .collect(),
++            );
++        }
++        for raw in sets {
++            let changes = super::super::joined(raw);
++            let mut found = Vec::new();
++            index.meeting(&changes, &mut found);
++            found.sort_unstable();
++            found.dedup();
++            let mut want: Vec<u32> = all
++                .iter()
++                .filter(|(w, _)| super::super::meets(&changes, *w))
++                .map(|&(_, slot)| slot)
++                .collect();
++            want.sort_unstable();
++            want.dedup();
++            assert_eq!(found, want, "changes {changes:?}");
++        }
++    }
++}

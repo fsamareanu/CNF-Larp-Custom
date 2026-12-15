@@ -1,0 +1,140 @@
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+index dd3358029bd5b4697f684ca014fdb7f0b03c0603..78daffc5e0342ceaf1b4f7fe0dd754d533d702ea 100644
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -45,6 +45,7 @@ use super::Shader;
+ use super::host::{GraphicsState, HostPipeline};
+ 
+ mod deferred;
++mod holdcap;
+ mod holdorder;
+ mod warm;
+ 
+@@ -2707,6 +2708,7 @@ fn progress() {
+         let mut warm_at: Option<Instant> = None;
+         let mut last_commit_sample = Instant::now();
+         let mut commit_warning_active = false;
++        let mut cap = holdcap::Watch::start(FINISHED.load(Ordering::Relaxed));
+         loop {
+             std::thread::sleep(Duration::from_millis(250));
+             let paused = DRAWN_COMMIT_LOW.load(Ordering::Relaxed);
+@@ -2738,7 +2740,13 @@ fn progress() {
+             let of = made + waiting;
+             let totals = CacheCounts::read();
+             let counts = totals.since(previous);
+-            let hold = HOLD.load(Ordering::Relaxed);
++            let mut hold = HOLD.load(Ordering::Relaxed);
++            if hold && let Some(watch) = &mut cap
++                && watch.stalled(LISTED_QUEUED.load(Ordering::Relaxed), finished, waiting, Instant::now())
++            {
++                end_hold();
++                hold = false;
++            }
+             // Say once whether this start is reusing the blobs on disk, so a
+             // long queue from a one-time rebuild is not mistaken for a hang:
+             // at the first drain, or every 30 s while a long rebuild runs,
+diff --git a/crates/larp-gpu/src/pipeline/make/holdcap.rs b/crates/larp-gpu/src/pipeline/make/holdcap.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..6d0c1eb217853c28da410f621c56ae64bf9d24ac
+--- /dev/null
++++ b/crates/larp-gpu/src/pipeline/make/holdcap.rs
+@@ -0,0 +1,99 @@
++//! Limit the menu hold only. Never change job counts or the render-phase barrier.
++
++use std::sync::OnceLock;
++use std::time::{Duration, Instant};
++
++/// `LARP_MENU_HOLD_CAP=1` (off by default; Nerr 4.0 r5's bounded startup
++/// wait, `stalled_tail`): the menu's hold ends when the listed pipelines are
++/// queued, 1 to [`STALLED_MAX`] are left, and none was made for
++/// [`STALLED_FOR`]: a driver compile that never ends no longer keeps the
++/// title at its menu. Those left are made beside the title, as later ones
++/// are. Read once.
++fn menu_hold_cap() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = larp_core::switch::on("LARP_MENU_HOLD_CAP");
++        if on {
++            tracing::info!(
++                "pipelines: the menu's hold ends after {} s with no pipeline made and 1-{STALLED_MAX} left (LARP_MENU_HOLD_CAP=1)",
++                STALLED_FOR.as_secs()
++            );
++        }
++        on
++    })
++}
++
++/// [`menu_hold_cap`]: how long with none made, and how many left at most.
++const STALLED_FOR: Duration = Duration::from_secs(90);
++const STALLED_MAX: u64 = 16;
++
++/// Whether the hold's tail is stalled ([`menu_hold_cap`]): the listed ones
++/// queued, `waiting` between 1 and [`STALLED_MAX`], none made for
++/// `without_progress`.
++fn stalled_tail(listed_queued: bool, waiting: u64, without_progress: Duration) -> bool {
++    listed_queued && (1..=STALLED_MAX).contains(&waiting) && without_progress >= STALLED_FOR
++}
++
++#[cfg(test)]
++#[test]
++fn the_menu_hold_ends_only_for_a_short_queued_tail_with_no_progress_for_ninety_seconds() {
++    assert!(!stalled_tail(false, 1, STALLED_FOR));
++    assert!(!stalled_tail(true, 0, STALLED_FOR));
++    assert!(!stalled_tail(true, STALLED_MAX + 1, STALLED_FOR));
++    assert!(!stalled_tail(true, STALLED_MAX, STALLED_FOR - Duration::from_millis(1)));
++    assert!(stalled_tail(true, 1, STALLED_FOR));
++    assert!(stalled_tail(true, STALLED_MAX, STALLED_FOR));
++}
++
++pub(super) struct Watch {
++    finished: u64,
++    since: Instant,
++    said: Instant,
++}
++
++impl Watch {
++    pub(super) fn start(finished: u64) -> Option<Self> {
++        // Offline preload exits from the normal drain path. Releasing its
++        // hold here would prevent preload_done from ever seeing that drain.
++        if super::preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref()) || !menu_hold_cap() {
++            return None;
++        }
++        let now = Instant::now();
++        Some(Self { finished, since: now, said: now })
++    }
++
++    pub(super) fn stalled(&mut self, listed: bool, finished: u64, waiting: u64, now: Instant) -> bool {
++        if !listed || self.finished != finished {
++            self.finished = finished;
++            self.since = now;
++        }
++        let still = now.duration_since(self.since);
++        if stalled_tail(listed, waiting, still) {
++            tracing::warn!(
++                waiting,
++                s_without_progress = still.as_secs(),
++                "pipelines: ending menu hold with outstanding work (LARP_MENU_HOLD_CAP)"
++            );
++            return true;
++        }
++        if now.duration_since(self.said) >= Duration::from_secs(30) {
++            self.said = now;
++            tracing::info!(
++                waiting,
++                s_without_progress = still.as_secs(),
++                "pipelines: menu hold active (LARP_MENU_HOLD_CAP)"
++            );
++        }
++        false
++    }
++}
++
++#[test]
++fn listing_and_a_completion_restart_the_clock() {
++    let now = Instant::now();
++    let mut watch = Watch { finished: 0, since: now, said: now };
++    assert!(!watch.stalled(false, 0, 1, now + STALLED_FOR));
++    assert!(!watch.stalled(true, 0, 1, now + STALLED_FOR + Duration::from_secs(1)));
++    assert!(!watch.stalled(true, 1, 1, now + 2 * STALLED_FOR));
++    assert!(watch.stalled(true, 1, 1, now + 3 * STALLED_FOR));
++}

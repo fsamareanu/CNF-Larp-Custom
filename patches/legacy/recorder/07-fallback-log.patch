@@ -1,0 +1,89 @@
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index e99a98181bceb19b89a8b2395ef1daafbd007b36..112891cf2d2d32767b5b2c18dce4f517143993fa 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -3985,7 +3985,10 @@ impl State {
+         // copies of its memory changed (`descriptor::stage::changes_in`).
+         // At a heap's first pass, and after more releases or changes than
+         // their logs keep, it looks at all of them.
++        let trace = crate::submitzones::log_slow();
++        let mark = || if trace { started.elapsed().as_micros() as u64 } else { 0 };
+         let mut kept = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
++        let locked = mark();
+         let picks = kept
+             .get_or_insert_with(Default::default)
+             .entry(std::ptr::from_ref(host) as usize)
+@@ -4000,6 +4003,13 @@ impl State {
+         let ended = crate::descriptor::ended_count();
+         let changes = crate::descriptor::stage::changes_in(picks.seq, seq);
+         let entries = crate::descriptor::ended_in(picks.ended, ended);
++        // Only the result of the history lookup proves a gap. Writers may
++        // advance either log between reading its sequence and acquiring it.
++        let first = picks.passes == 0;
++        let changes_lost = !first && changes.is_none();
++        let entries_lost = !first && entries.is_none();
++        let change_count = seq.saturating_sub(picks.seq);
++        let ended_count = ended.saturating_sub(picks.ended);
+         let mut slots = host.buffer_changes();
+         let mut why = [0u64; 5];
+         let all = match (picks.passes, changes, entries) {
+@@ -4064,6 +4074,7 @@ impl State {
+         for (count, n) in HEAP_PASS_WHY.iter().zip(why) {
+             count.fetch_add(n, Ordering::Relaxed);
+         }
++        let selected = mark();
+         // Whether the device was there before the pass: a view that removes
+         // it is named below.
+         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+@@ -4166,10 +4177,23 @@ impl State {
+             }
+         }
+         // Per host copy, the span its picked views cover ([`Picks`]' own).
++        let resolved = mark();
++        let report = |released: u64| {
++            let total = mark();
++            if trace && (all || total >= 5_000 || frame % 240 == 0) {
++                tracing::info!(target: "larp_gpu::host::meter",
++                    frame, current = crate::frame::current(), first, full = all, changes_lost, entries_lost,
++                    change_count, ended_count, slots = slots.len(), lock_us = locked,
++                    select_us = selected - locked, resolve_us = resolved - selected,
++                    finish_us = released - resolved, after_unlock_us = total - released, total_us = total,
++                    "heap pass diagnostic");
++            }
++        };
+         let views = picks.views;
+         if let Some(fast) = picks.fast.as_deref_mut() {
+             let (copies, bytes) = Self::heap_pass_fast(fast, list, frame);
+             drop(kept);
++            report(mark());
+             Self::heap_pass_said(slots.len(), views, copies, bytes, started);
+             return;
+         }
+@@ -4179,6 +4203,7 @@ impl State {
+             .filter_map(|span| Some((span.shadow.clone(), *span.from.keys().next()?, *span.to.keys().next_back()?)))
+             .collect();
+         drop(kept);
++        let released = mark();
+         let bytes: u64 = spans.iter().map(|s| s.2 - s.1).sum();
+         // Memory that is not write-watched is copied whole by every refresh.
+         // It was once refreshed only every 120 frames (unmapped pages read
+@@ -4190,8 +4215,8 @@ impl State {
+         // Only this frame's refreshes matter (`EVERY` is 1): the map starts
+         // over each frame, where it once kept every copy's number for the run.
+         static WHOLE: std::sync::Mutex<Option<(u64, crate::host::FastMap<usize, u64>)>> = std::sync::Mutex::new(None);
+-        let mut whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
+-        let (seen_frame, whole) = whole.get_or_insert_with(Default::default);
++        let mut whole_guard = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
++        let (seen_frame, whole) = whole_guard.get_or_insert_with(Default::default);
+         if *seen_frame != frame {
+             *seen_frame = frame;
+             whole.clear();
+@@ -4212,6 +4237,8 @@ impl State {
+             }
+             shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
+         }
++        drop(whole_guard);
++        report(released);
+         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
+         HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
+         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);

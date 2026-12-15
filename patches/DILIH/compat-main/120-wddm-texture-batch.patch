@@ -1,0 +1,316 @@
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index dd33748c2355efe9fef6d41b2bd27db50523b6a2..bced4197bb3094de3bc98dee700ccf694e9cb667 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -33,6 +33,7 @@ mod opensend;
+ mod fedmap;
+ pub(crate) mod sendprep;
+ pub(crate) mod uploadpool;
++mod preludes;
+ mod trims;
+ use trims::reaper_budget;
+ pub(crate) use trims::{retire_all, retire_one};
+@@ -11074,11 +11075,13 @@ impl Host {
+         let _zone = larp_tracy::zone!("texture_send");
+         // The mip handles' first: a handle's slots are made again after its
+         // texture's copies, under the same holds.
+-        let did_mips = self.mips_send(number);
++        let mut held = None;
++        let did_mips = self.mips_send(number, &mut held);
+         let did_events = if let Some(drained) = crate::texevents::take() {
+-            self.texture_drain(number, drained);
++            self.texture_drain(number, drained, held);
+             true
+         } else {
++            preludes::submit(self, number, held, None);
+             false
+         };
+         #[cfg(feature = "diagnostics")]
+@@ -11115,7 +11118,7 @@ impl Host {
+     }
+ 
+     /// [`Host::texture_send`]'s drain of what the events queued.
+-    fn texture_drain(&self, number: u64, drained: crate::texevents::Drained) {
++    fn texture_drain(&self, number: u64, drained: crate::texevents::Drained, held: Option<preludes::Mips>) {
+         #[cfg(feature = "diagnostics")]
+         let began = std::time::Instant::now();
+         // Slots showing a texture whose memory was released keep it for
+@@ -11156,7 +11159,7 @@ impl Host {
+             // upload buffers (retired below, held by the drain until then),
+             // footprints inside them.
+             let sent = unsafe {
+-                (|| -> windows::core::Result<()> {
++                (|| -> windows::core::Result<ID3D12CommandList> {
+                     if !to_copy.is_empty() {
+                         list.ResourceBarrier(&to_copy);
+                     }
+@@ -11181,22 +11184,20 @@ impl Host {
+                         list.ResourceBarrier(&to_read);
+                     }
+                     crate::cardzones::layer_close(&list);
+-                    crate::submitzones::host(|| -> windows::core::Result<()> {
++                    crate::submitzones::host(|| {
+                         list.Close()?;
+-                        let cmd: ID3D12CommandList = list.cast()?; self.with_queue(crate::queues::GRAPHICS, |q| q.ExecuteCommandLists(&[Some(cmd)]));
+-                        Ok(())
+-                    })?;
+-                    Ok(())
++                        list.cast::<ID3D12CommandList>()
++                    })
+                 })()
+             };
+-            if let Err(e) = sent {
+-                fail(format_args!("the texture events' uploads could not be sent ({e})"));
+-            }
++            let cmd = sent.unwrap_or_else(|e| fail(format_args!("the texture events' uploads could not be sent ({e})")));
++            preludes::submit(self, number, held, Some(cmd));
+             for (h, _) in &textures {
+                 h.set_sent(number);
+             }
+             keep_small(number, (lease, list), Vec::new());
+-            self.card_sent(crate::queues::GRAPHICS);
++        } else {
++            preludes::submit(self, number, held, None);
+         }
+         // Until this submission has finished (it is counted started).
+         retire_unique_upload_buffers(
+@@ -11223,7 +11224,7 @@ impl Host {
+     /// showing the handle are made again ([`crate::texevents::hold`] keeps
+     /// each on its old texture until the new one's copies run before every
+     /// list that can read it). Whether there was anything to send.
+-    fn mips_send(&self, number: u64) -> bool {
++    fn mips_send(&self, number: u64, held: &mut Option<preludes::Mips>) -> bool {
+         use crate::mips::Op;
+         use crate::texevents::Hosted;
+         // The kept textures' look at the card's memory, once a submission.
+@@ -11325,7 +11326,7 @@ impl Host {
+         // upload buffers (retired below, held until then), footprints and
+         // subresources inside them.
+         let sent = unsafe {
+-            (|| -> windows::core::Result<()> {
++            (|| -> windows::core::Result<ID3D12CommandList> {
+                 let mut d3d_barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
+                 if !steps.is_empty() {
+                     let mut states: Vec<D3D12_RESOURCE_STATES> = seen.iter().map(|s| s.state).collect();
+@@ -11389,42 +11390,29 @@ impl Host {
+                     list.ResourceBarrier(&d3d_barriers);
+                 }
+                 crate::cardzones::layer_close(&list);
+-                crate::submitzones::host(|| -> windows::core::Result<()> {
++                crate::submitzones::host(|| {
+                     list.Close()?;
+-                    let cmd: ID3D12CommandList = list.cast()?; self.with_queue(crate::queues::GRAPHICS, |q| q.ExecuteCommandLists(&[Some(cmd)]));
+-                    Ok(())
+-                })?;
+-                Ok(())
++                    list.cast::<ID3D12CommandList>()
++                })
+             })()
+         };
+-        if let Err(e) = sent {
+-            fail(format_args!("the mip handles' copies could not be sent ({e})"));
+-        }
++        let cmd = sent.unwrap_or_else(|e| fail(format_args!("the mip handles' copies could not be sent ({e})")));
+         for s in &seen {
+             s.hosted.drained();
+         }
+-        for (handle, hosted) in &shows {
+-            hosted.set_sent(number);
+-            // One exchanged with no drain's copies behind it waited behind
+-            // the handle's entry: it is the entry from here on, before the
+-            // handle's slots are made again below.
+-            crate::texevents::handle_sent(*handle, hosted);
+-            // A loaded handle's upload is on the queue ahead of anything
+-            // sent from here on (`crate::mips::level_image`).
+-            crate::mips::sent(*handle);
+-        }
++        // Keep the allocator closed and reserved for this submission while
++        // the event list is recorded. No reader may see the handles as sent yet.
+         keep_small(number, (lease, list), Vec::new());
+-        self.card_sent(crate::queues::GRAPHICS);
++        let mips = preludes::Mips { cmd, shows };
++        if preludes::on() {
++            *held = Some(mips);
++        } else {
++            preludes::submit(self, number, Some(mips), None);
++        }
+         // Until this submission has finished (it is counted started).
+         retire_unique_upload_buffers(buffers);
+         drop(seen);
+         drop(ops);
+-        let handles: Vec<u64> = shows.into_iter().map(|(handle, _)| handle).collect();
+-        let slots = crate::texevents::slots_showing_batch(&handles);
+-        crate::mips::remade(slots.len() as u64);
+-        for slot in slots {
+-            crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
+-        }
+         #[cfg(feature = "diagnostics")]
+         crate::texevents::record_drain_ns(crate::texevents::elapsed_ns(began));
+         true
+@@ -18191,6 +18179,7 @@ impl Meter {
+         crate::drivercache::second();
+         crate::drains::second();
+         crate::barriers::loom_second(frames);
++        preludes::report(frames);
+         crate::vrs::cache_report(frames);
+         crate::barriers::copy_batch_report(frames);
+         uploadpool::second();
+diff --git a/crates/larp-gpu/src/host/preludes.rs b/crates/larp-gpu/src/host/preludes.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..0722ec9cfe7c096f2cc90c1bef09cff1c59e37d7
+--- /dev/null
++++ b/crates/larp-gpu/src/host/preludes.rs
+@@ -0,0 +1,153 @@
++//! `LARP_WDDM_BATCH` (on by default, `0` turns it off): the lists of the layer's own that
++//! [`Host::texture_send`] closes for the graphics queue (the mip handles'
++//! copies, [`Host::mips_send`], and the texture events' uploads,
++//! [`Host::texture_drain`]) go to the queue in one `ExecuteCommandLists`
++//! call at the end of the texture events' drain, in the order they were
++//! closed, instead of one call each: one kernel submission and one clock
++//! signal instead of two. Both graphics ordering checks precede the batch.
++//! A loaded mip's readback can start only after the batch reaches the queue.
++//!
++//! From the Atlas package's Loom C63 (GPL-3.0-or-later), narrowed: its
++//! batching of the title objects' uploads ([`Host::object_send`]) and its
++//! prepending of the held lists onto the title's own submission are left
++//! out (sends to the graphics queue are made between those).
++//!
++//! [`Host::texture_send`]: super::Host::texture_send
++//! [`Host::mips_send`]: super::Host::mips_send
++//! [`Host::texture_drain`]: super::Host::texture_drain
++//! [`Host::object_send`]: super::Host::object_send
++
++use std::sync::OnceLock;
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++
++use windows::Win32::Graphics::Direct3D12::ID3D12CommandList;
++
++/// Whether `LARP_WDDM_BATCH` is on (unless `0` or `off`); logged once.
++pub(super) fn on() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = larp_core::switch::value_on_by_default("LARP_WDDM_BATCH", std::env::var_os("LARP_WDDM_BATCH").as_deref());
++        if on {
++            tracing::info!(
++                "LARP_WDDM_BATCH (on by default): the texture events' graphics lists sent in one call (Atlas Loom C63)"
++            );
++        }
++        on
++    })
++}
++
++/// `ExecuteCommandLists` calls the batching left out, since the last report.
++static SAVED: AtomicU64 = AtomicU64::new(0);
++
++/// Only the first of the two lists can wait. Keep the handle exchanges
++/// with it so level_image cannot submit a readback ahead of the upload.
++pub(super) struct Mips {
++    pub(super) cmd: ID3D12CommandList,
++    pub(super) shows: Vec<(u64, std::sync::Arc<crate::texevents::Hosted>)>,
++}
++
++/// A single queue call, in recording order, without allocating a list vector.
++fn dispatch<T>(mips: Option<T>, events: Option<T>, execute: impl FnOnce(&[Option<T>])) -> usize {
++    match (mips, events) {
++        (None, None) => 0,
++        (Some(list), None) | (None, Some(list)) => {
++            execute(&[Some(list)]);
++            1
++        }
++        (Some(first), Some(second)) => {
++            execute(&[Some(first), Some(second)]);
++            2
++        }
++    }
++}
++
++/// Both recording paths close their direct lists before passing them here.
++/// Take the graphics turn for ExecuteCommandLists alone. The clock signal
++/// takes its own graphics turn, after the execution turn has been released.
++pub(super) fn submit(host: &super::Host, number: u64, mips: Option<Mips>, events: Option<ID3D12CommandList>) {
++    let (first, shows) = match mips {
++        Some(Mips { cmd, shows }) => (Some(cmd), Some(shows)),
++        None => (None, None),
++    };
++    let count = dispatch(first, events, |lists| {
++        crate::submitzones::host(|| {
++            host.with_queue(crate::queues::GRAPHICS, |q| {
++                // SAFETY: closed direct lists and live allocators for this submission.
++                unsafe { q.ExecuteCommandLists(lists) };
++            });
++        });
++    });
++    if count == 0 {
++        return;
++    }
++    if count == 2 {
++        SAVED.fetch_add(1, Relaxed);
++    }
++    host.card_sent(crate::queues::GRAPHICS);
++    if let Some(shows) = shows {
++        for (handle, hosted) in &shows {
++            hosted.set_sent(number);
++            // One exchanged with no drain's copies behind it waited behind
++            // the handle's entry: it is the entry from here on, before the
++            // handle's slots are made again below.
++            crate::texevents::handle_sent(*handle, hosted);
++            // A loaded handle's upload is on the queue ahead of anything
++            // sent from here on (`crate::mips::level_image`).
++            crate::mips::sent(*handle);
++        }
++        let handles: Vec<u64> = shows.into_iter().map(|(handle, _)| handle).collect();
++        let slots = crate::texevents::slots_showing_batch(&handles);
++        crate::mips::remade(slots.len() as u64);
++        for slot in slots {
++            crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
++        }
++    }
++}
++
++/// Called once a second with that second's `frames`: every 30 s, with the
++/// switch on, an INFO line with the calls left out per frame.
++pub(crate) fn report(frames: f64) {
++    if !on() {
++        return;
++    }
++    static SPAN: std::sync::Mutex<Option<(std::time::Instant, f64)>> = std::sync::Mutex::new(None);
++    let mut span = SPAN.lock().unwrap_or_else(|e| e.into_inner());
++    let (since, total) = span.get_or_insert_with(|| (std::time::Instant::now(), 0.0));
++    *total += frames;
++    if since.elapsed().as_secs() < 30 {
++        return;
++    }
++    let saved = SAVED.swap(0, Relaxed);
++    tracing::info!(
++        "LARP_WDDM_BATCH: {:.2} ExecuteCommandLists calls a frame left out over the last 30 s",
++        saved as f64 / total.max(1.0)
++    );
++    *span = None;
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn an_empty_batch_sends_nothing() {
++        assert_eq!(dispatch::<u8>(None, None, |_| panic!("empty execution")), 0);
++    }
++
++    #[test]
++    fn singletons_and_pairs_are_sent_once_in_mip_first_order() {
++        for (mips, events, expected) in [
++            (Some(1), None, vec![Some(1)]),
++            (None, Some(2), vec![Some(2)]),
++            (Some(1), Some(2), vec![Some(1), Some(2)]),
++        ] {
++            let mut calls = 0;
++            let count = dispatch(mips, events, |batch| {
++                calls += 1;
++                assert_eq!(batch, expected.as_slice());
++            });
++            assert_eq!(calls, 1);
++            assert_eq!(count, expected.len());
++        }
++    }
++}

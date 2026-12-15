@@ -1,0 +1,379 @@
+diff --git a/crates/larp-hle/src/modules/dstorage.rs b/crates/larp-hle/src/modules/dstorage.rs
+index 7b0a556fec8b092275f31ffc889f7c28c948c976..d00b9472d14d3fea2f72a2cb7035bc2e29a5f708 100644
+--- a/crates/larp-hle/src/modules/dstorage.rs
++++ b/crates/larp-hle/src/modules/dstorage.rs
+@@ -39,6 +39,7 @@ mod inflate; // LARP_INFLATE=fast: zlib streams by libdeflate
+ mod reads;
+ mod stats;
+ mod store;
++mod same; // LARP_DSTORAGE_SAME: a repeat into a destination that holds it completes at once
+ 
+ use stats::{Phase, Served, Stamp};
+ 
+@@ -1642,6 +1643,32 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
+         .map_err(|hr| fail(hr, "copying"));
+     }
+     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
++    // (`LARP_DSTORAGE_SAME`) The destination holds it already: done; else
++    // noted once written.
++    let same = same::key(request, file_id(request));
++    if let Some(key) = &same
++        && same::holds(request, into, key)
++    {
++        return Ok(Served::Same);
++    }
++    let mut full = true;
++    let served = compressed(request, into, bc, size, tables, &mut full)?;
++    if full && let Some(key) = same {
++        same::wrote(request, into, key);
++    }
++    Ok(served)
++}
++
++/// [`execute`] for a compressed request that runs: from the store, or
++/// decoded.
++fn compressed(
++    request: &Request,
++    into: Option<&Destination>,
++    bc: u8,
++    size: usize,
++    tables: Option<&'static Tables>,
++    full: &mut bool,
++) -> Result<Served, HRESULT> {
+     // The store: a BCPack request from a file it holds is written from
+     // there, through the same destination path as a decode.
+     let file = file_id(request);
+@@ -1673,6 +1700,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
+             wanted.checked(request, bytes, n.map(|n| &decoded[..n]));
+         }
+         let n = bytes.len().min(size);
++        *full = n == size;
+         stats::timed(Phase::Write, || {
+             into_destination(request, into, size, |out| {
+                 out[..n].copy_from_slice(&bytes[..n]);
+@@ -1686,6 +1714,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
+     stats::timed(Phase::Write, || {
+         into_destination(request, into, size, |out| {
+             let n = unpack(request, bc, tables, &source, out, file)?;
++            *full = n == size;
+             if let Some(wanted) = &wanted {
+                 kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
+             }
+diff --git a/crates/larp-hle/src/modules/dstorage/same.rs b/crates/larp-hle/src/modules/dstorage/same.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..25741d1811f98c48efed1585351d0e4d8c1fc382
+--- /dev/null
++++ b/crates/larp-hle/src/modules/dstorage/same.rs
+@@ -0,0 +1,256 @@
++//! (`LARP_DSTORAGE_SAME=1`, off unless set; read once) A compressed request
++//! from a file read before (the same file, offset, sizes and decoding) into
++//! the same destination, whose bytes there still hash (BLAKE3) to what the
++//! read before left, is not read nor inflated nor unpacked: the destination
++//! holds what it would get. What a write tells is still told (a title
++//! address's guards opened and the write noted, as [`super::into_destination`]
++//! does), so the GPU side's copies are taken again as after a real write.
++//!
++//! Ported from DropItLikeItsHot's `DILIH_DSTORAGE_SAME` (36749795e), itself
++//! from readmet3xt-lab/foxhound's DSTORAGE_SAME switch (0433dc9, ad49c2d,
++//! d406463; GPL-3.0). There 77-96 % of the requests while the camera turned
++//! were such repeats (AO232/AO236/AO237), but with it on (AO256) the one
++//! lock every request takes and the hashing of the destination after every
++//! write cost more than they saved: off by default, an experiment.
++//!
++//! A piece's first read only notes its destination; from its second on, the
++//! destination's hash after the write. Only destinations at an address of
++//! the title or of a transient buffer; others always run. At most 2^18
++//! pieces (then those without a hash go, then all). Line every 10 s while
++//! on (`larp_hle::modules::dstorage::same`).
++
++use std::collections::HashMap;
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++use std::sync::{Mutex, OnceLock};
++
++use larp_gpu::mips::Destination;
++
++use super::Request;
++use super::store::{self, FileId};
++
++#[derive(Clone, Copy, Hash, PartialEq, Eq)]
++pub(super) struct Key(store::Key, [u8; 32]);
++
++pub(super) fn on() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| std::env::var("LARP_DSTORAGE_SAME").is_ok_and(|v| v.trim() == "1"))
++}
++
++/// A request's key, while on and its source is a file the store can tell
++/// apart.
++pub(super) fn key(request: &Request, file: Option<&FileId>) -> Option<Key> {
++    file.filter(|_| on() && !store::check()).map(|f| {
++        Key(store::Key::of(f, request), *blake3::hash(f.path().as_bytes()).as_bytes())
++    })
++}
++
++#[derive(Clone, Copy)]
++struct Left {
++    at: usize,
++    hash: Option<[u8; 32]>,
++}
++
++static LEFT: Mutex<Option<HashMap<Key, Left>>> = Mutex::new(None);
++/// Done at once, their bytes, run as the destination differs, as its bytes
++/// differ, hashing ns.
++static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
++const MOST: usize = 1 << 18;
++
++fn hash(at: usize, len: usize) -> Option<[u8; 32]> {
++    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
++    use windows_sys::Win32::System::Threading::GetCurrentProcess;
++    let started = std::time::Instant::now();
++    let mut hasher = blake3::Hasher::new();
++    let mut scratch = [0u8; 16 << 10];
++    let mut done = 0;
++    // A repeat may target guarded or recycled memory. Only hash bytes
++    // returned by the OS. An inaccessible region means a regular decode.
++    while done < len {
++        let count = (len - done).min(scratch.len());
++        let from = at.checked_add(done)?;
++        let mut read = 0;
++        // SAFETY: the OS validates the read, and scratch holds count bytes.
++        let ok = unsafe {
++            ReadProcessMemory(GetCurrentProcess(), from as _, scratch.as_mut_ptr().cast(), count, &mut read)
++        };
++        if ok == 0 || read != count {
++            return None;
++        }
++        hasher.update(&scratch[..count]);
++        done += count;
++    }
++    COUNTS[4].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
++    Some(*hasher.finalize().as_bytes())
++}
++
++#[derive(Debug, PartialEq, Eq)]
++enum Verdict {
++    /// Done: the destination holds it.
++    Holds,
++    /// Not seen, or seen once: run.
++    New,
++    /// Run: another destination (2) or bytes that differ (3).
++    Differs(usize),
++}
++
++fn judge(left: Option<Left>, at: usize, now: impl FnOnce() -> Option<[u8; 32]>) -> Verdict {
++    match left {
++        None | Some(Left { hash: None, .. }) => Verdict::New,
++        Some(l) if l.at != at => Verdict::Differs(2),
++        Some(Left {
++            hash: Some(want), ..
++        }) => {
++            if now() == Some(want) {
++                Verdict::Holds
++            } else {
++                Verdict::Differs(3)
++            }
++        }
++    }
++}
++
++/// The destination's address and length, if it is memory to look at.
++fn place(request: &Request, into: Option<&Destination>) -> Option<(usize, usize)> {
++    matches!(into, Some(Destination::Title | Destination::Buffer(_))).then_some((
++        request.destination as usize,
++        request.destination_size as usize,
++    ))
++}
++
++/// Whether `request` (of key `key`) is done already: its destination holds
++/// what it would get. Then what a write tells is told.
++pub(super) fn holds(request: &Request, into: Option<&Destination>, key: &Key) -> bool {
++    let Some((at, len)) = place(request, into) else {
++        return false;
++    };
++    if !holds_at(key, at, len) {
++        return false;
++    }
++    // A transient buffer is our own memory, with nothing to tell.
++    if matches!(into, Some(Destination::Title)) {
++        larp_gpu::kernel_write_begins(at, len);
++        larp_gpu::kernel_wrote(at, len);
++    }
++    true
++}
++
++fn holds_at(key: &Key, at: usize, len: usize) -> bool {
++    let left = LEFT
++        .lock()
++        .unwrap_or_else(|e| e.into_inner())
++        .as_ref()
++        .and_then(|m| m.get(key).copied());
++    let verdict = judge(left, at, || hash(at, len));
++    line();
++    match verdict {
++        Verdict::Holds => {
++            COUNTS[0].fetch_add(1, Relaxed);
++            COUNTS[1].fetch_add(len as u64, Relaxed);
++            true
++        }
++        Verdict::New => false,
++        Verdict::Differs(i) => {
++            COUNTS[i].fetch_add(1, Relaxed);
++            false
++        }
++    }
++}
++
++/// `request` (key `key`) has written its destination: noted; hashed from
++/// the piece's second read on.
++pub(super) fn wrote(request: &Request, into: Option<&Destination>, key: Key) {
++    if let Some((at, len)) = place(request, into) {
++        wrote_at(key, at, len);
++    }
++}
++
++fn wrote_at(key: Key, at: usize, len: usize) {
++    let seen = LEFT
++        .lock()
++        .unwrap_or_else(|e| e.into_inner())
++        .as_ref()
++        .is_some_and(|m| m.contains_key(&key));
++    let hash = seen.then(|| hash(at, len)).flatten();
++    let mut left = LEFT.lock().unwrap_or_else(|e| e.into_inner());
++    let map = left.get_or_insert_with(HashMap::new);
++    if map.len() >= MOST && !map.contains_key(&key) {
++        map.retain(|_, l| l.hash.is_some());
++        if map.len() >= MOST {
++            map.clear();
++        }
++    }
++    map.insert(key, Left { at, hash });
++}
++
++fn line() {
++    static SAID: AtomicU64 = AtomicU64::new(0);
++    static START: OnceLock<std::time::Instant> = OnceLock::new();
++    let now = START
++        .get_or_init(std::time::Instant::now)
++        .elapsed()
++        .as_millis() as u64
++        + 1;
++    let said = SAID.load(Relaxed);
++    if now < said + 10_000 || SAID.compare_exchange(said, now, Relaxed, Relaxed).is_err() {
++        return;
++    }
++    let c = COUNTS.each_ref().map(|n| n.load(Relaxed));
++    tracing::info!(
++        "dstorage: repeats into a destination holding what they would get (LARP_DSTORAGE_SAME), since the start: \
++         {} completed at once ({} MB not read nor decoded); run anyway: {} to another destination, {} whose bytes \
++         differ; hashing {} ms in all",
++        c[0],
++        c[1] >> 20,
++        c[2],
++        c[3],
++        c[4] / 1_000_000
++    );
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn only_a_hashed_repeat_into_the_same_bytes_is_done() {
++        let h = [7u8; 32];
++        let left = |at, hash| Some(Left { at, hash });
++        assert_eq!(judge(left(0x1000, Some(h)), 0x1000, || None), Verdict::Differs(3));
++        assert_eq!(judge(None, 0x1000, || Some(h)), Verdict::New, "first read");
++        assert_eq!(
++            judge(left(0x1000, None), 0x1000, || Some(h)),
++            Verdict::New,
++            "second: run, then hashed"
++        );
++        assert_eq!(judge(left(0x1000, Some(h)), 0x1000, || Some(h)), Verdict::Holds);
++        assert_eq!(
++            judge(left(0x1000, Some(h)), 0x1000, || Some([8; 32])),
++            Verdict::Differs(3)
++        );
++        assert_eq!(
++            judge(left(0x1000, Some(h)), 0x2000, || Some(h)),
++            Verdict::Differs(2)
++        );
++    }
++
++    /// A destination left alone is held after two reads; a changed byte runs.
++    #[test]
++    fn a_destination_left_alone_is_held_after_two_reads() {
++        let mut out = vec![5u8; 4096];
++        let (at, len) = (out.as_ptr() as usize, out.len());
++        let mut key = [0u8; 48];
++        key[..8].copy_from_slice(&(at as u64).to_le_bytes());
++        let key = Key(store::Key::for_test(key), [0; 32]);
++        assert!(!holds_at(&key, at, len));
++        wrote_at(key, at, len);
++        assert!(!holds_at(&key, at, len), "seen once: not hashed yet");
++        wrote_at(key, at, len);
++        assert!(holds_at(&key, at, len));
++        assert!(!holds_at(&key, at + 1, len - 1), "another destination");
++        out[100] = 6;
++        assert!(
++            !holds_at(&key, out.as_ptr() as usize, len),
++            "the bytes changed"
++        );
++    }
++}
+diff --git a/crates/larp-hle/src/modules/dstorage/stats.rs b/crates/larp-hle/src/modules/dstorage/stats.rs
+index 71ab0c48d41d19aff7940234720ac16fb592286c..4fca845474738eaae9069b1fb11c40afd2cb0188 100644
+--- a/crates/larp-hle/src/modules/dstorage/stats.rs
++++ b/crates/larp-hle/src/modules/dstorage/stats.rs
+@@ -34,6 +34,8 @@ pub(super) enum Served {
+     Decoded,
+     /// Its decoded bytes came from the store.
+     Stored,
++    /// Its destination held them already (`LARP_DSTORAGE_SAME`).
++    Same,
+     Failed,
+ }
+ 
+@@ -353,6 +355,8 @@ mod on {
+             Served::Plain => 0,
+             Served::Decoded => 1,
+             Served::Stored => 2,
++            // Counted by its own line (`same`).
++            Served::Same => return,
+             Served::Failed => {
+                 FAILED.fetch_add(1, Relaxed);
+                 return;
+diff --git a/crates/larp-hle/src/modules/dstorage/store.rs b/crates/larp-hle/src/modules/dstorage/store.rs
+index 81b93d6c2c9448b0c9d85c60c44158e0a1d96ca0..a3a6063dcca22dad7bfc9654c91ba3acf1e90cfc 100644
+--- a/crates/larp-hle/src/modules/dstorage/store.rs
++++ b/crates/larp-hle/src/modules/dstorage/store.rs
+@@ -612,7 +612,7 @@ fn fnv(bytes: &[u8]) -> u64 {
+ 
+ /// What decides a request's decoded bytes.
+ #[derive(Clone, Copy, PartialEq, Eq)]
+-struct Key([u8; KEY]);
++pub(super) struct Key([u8; KEY]);
+ 
+ impl Hash for Key {
+     #[inline]
+@@ -624,7 +624,7 @@ impl Hash for Key {
+ }
+ 
+ impl Key {
+-    fn of(file: &FileId, request: &Request) -> Key {
++    pub(super) fn of(file: &FileId, request: &Request) -> Key {
+         let mut key = [0u8; KEY];
+         let decoding = request.options & (ZLIB | BCPACK);
+         let intermediate = if decoding & ZLIB != 0 { request.intermediate_size } else { 0 };
+@@ -638,6 +638,11 @@ impl Key {
+         }
+         Key(key)
+     }
++
++    #[cfg(test)]
++    pub(crate) fn for_test(bytes: [u8; KEY]) -> Key {
++        Key(bytes)
++    }
+ }
+ 
+ /// A request the store could serve or keep.

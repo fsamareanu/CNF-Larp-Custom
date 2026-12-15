@@ -1,0 +1,274 @@
+diff --git a/apps/larp/src/main.rs b/apps/larp/src/main.rs
+index 9b5882c5261f9072777ee6bdfaa281214f187be3..8c722283e58e661c97680f894c0c869a78987d16 100644
+--- a/apps/larp/src/main.rs
++++ b/apps/larp/src/main.rs
+@@ -79,7 +79,7 @@ fn open_shader_replacements() -> Result<()> {
+ /// does not promise the memory back.
+ #[cfg(not(feature = "diagnostics"))]
+ #[global_allocator]
+-static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
++static HEAP: larp_gpu::Counted<mimalloc::MiMalloc> = larp_gpu::Counted(mimalloc::MiMalloc);
+ 
+ /// In diagnostics builds every block of ours is counted on its way to
+ /// mimalloc (`larp_gpu` `copystat`'s memory lines). Only this binary's own
+diff --git a/crates/larp-gpu/src/heapcount.rs b/crates/larp-gpu/src/heapcount.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..36ac8b4febc11672d92da9eb0e7b57ff4f924213
+--- /dev/null
++++ b/crates/larp-gpu/src/heapcount.rs
+@@ -0,0 +1,242 @@
++//! The layer's own heap allocations, counted in release builds, for the
++//! `memory, last minute` line (`crate::memline`).
++//!
++//! N12-memfix-long: the process heaps grew 1.7 -> 6.0 GB in 40 minutes, in
++//! steps that doubled (+344 MB at 33 min, +683 MB at 37: a table or vector
++//! that doubles), while every other kind of memory stayed flat. The process
++//! heaps are ours, the graphics runtime's and the driver's alike; this says
++//! which part is ours, and where each of our blocks of [`BIG`] bytes and
++//! more was allocated (the return addresses of the allocation, as module
++//! and offset: `larp.exe+0x...` resolves against the build's `larp.pdb`
++//! with `llvm-symbolizer --obj=larp.exe 0x...`).
++//!
++//! Costs: per allocation and release, one compare and one relaxed add on
++//! one of 64 counters (by the stack's address, so threads seldom share
++//! one); a block of [`BIG`] bytes or more also takes its stack (a few
++//! microseconds, a few such blocks a minute). Diagnostics builds have their
++//! own counting allocator (`crate::copystat`) and leave this one out.
++
++use std::alloc::{GlobalAlloc, Layout};
++use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
++
++/// Blocks of this many bytes and more are kept with their stacks.
++const BIG: usize = 16 << 20;
++const SHARDS: usize = 64;
++const SLOTS: usize = 64;
++const FRAMES: usize = 20;
++
++#[repr(align(64))]
++struct Shard(AtomicU64);
++
++/// Bytes alive, spread over shards (a sum mod 2^64 is exact even when a
++/// block is freed on another shard than it was counted on).
++static LIVE: [Shard; SHARDS] = [const { Shard(AtomicU64::new(0)) }; SHARDS];
++
++/// Big blocks alive: address (0: a free slot), bytes, return addresses.
++static AT: [AtomicUsize; SLOTS] = [const { AtomicUsize::new(0) }; SLOTS];
++static BYTES: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
++static STACKS: [[AtomicUsize; FRAMES]; SLOTS] = [const { [const { AtomicUsize::new(0) }; FRAMES] }; SLOTS];
++/// Big blocks that found no free slot.
++static UNKEPT: AtomicU64 = AtomicU64::new(0);
++
++fn shard() -> &'static AtomicU64 {
++    let probe = 0u8;
++    let at = std::hint::black_box(&probe) as *const u8 as usize;
++    &LIVE[(at >> 20) % SHARDS].0
++}
++
++fn made(at: *mut u8, size: usize) {
++    shard().fetch_add(size as u64, Relaxed);
++    if size >= BIG {
++        keep(at as usize, size);
++    }
++}
++
++fn gone(at: *mut u8, size: usize) {
++    shard().fetch_sub(size as u64, Relaxed);
++    if size >= BIG {
++        forget(at as usize);
++    }
++}
++
++fn keep(at: usize, size: usize) {
++    use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
++    let mut frames = [std::ptr::null_mut(); FRAMES];
++    // SAFETY: room for that many frames; takes no lock and allocates nothing.
++    let n = unsafe { RtlCaptureStackBackTrace(2, FRAMES as u32, frames.as_mut_ptr(), std::ptr::null_mut()) } as usize;
++    for (i, slot) in AT.iter().enumerate() {
++        if slot.compare_exchange(0, at, Relaxed, Relaxed).is_ok() {
++            BYTES[i].store(size as u64, Relaxed);
++            for (f, &frame) in STACKS[i].iter().zip(frames.iter().take(n)) {
++                f.store(frame as usize, Relaxed);
++            }
++            return;
++        }
++    }
++    UNKEPT.fetch_add(1, Relaxed);
++}
++
++fn forget(at: usize) {
++    for (i, slot) in AT.iter().enumerate() {
++        if slot.load(Relaxed) == at {
++            BYTES[i].store(0, Relaxed);
++            for f in &STACKS[i] {
++                f.store(0, Relaxed);
++            }
++            slot.store(0, Relaxed);
++            return;
++        }
++    }
++}
++
++/// Count allocations made through the executable's chosen allocator.
++pub struct Counted<A>(pub A);
++
++// SAFETY: every operation delegates to the same inner allocator. The
++// accounting uses preallocated atomic storage and never allocates.
++unsafe impl<A: GlobalAlloc> GlobalAlloc for Counted<A> {
++    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
++        // SAFETY: the caller's contract, passed on.
++        let at = unsafe { self.0.alloc(layout) };
++        if !at.is_null() {
++            made(at, layout.size());
++        }
++        at
++    }
++
++    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
++        // SAFETY: the caller's contract, passed on.
++        let at = unsafe { self.0.alloc_zeroed(layout) };
++        if !at.is_null() {
++            made(at, layout.size());
++        }
++        at
++    }
++
++    unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
++        gone(at, layout.size());
++        // SAFETY: the caller's contract, passed on.
++        unsafe { self.0.dealloc(at, layout) };
++    }
++
++    unsafe fn realloc(&self, at: *mut u8, layout: Layout, size: usize) -> *mut u8 {
++        // As in copystat::Counting, retire the address while it is ours.
++        // Another thread can reuse it before a moving realloc returns.
++        if layout.size() >= BIG {
++            forget(at as usize);
++        }
++        // SAFETY: the caller's contract, passed on.
++        let moved = unsafe { self.0.realloc(at, layout, size) };
++        if moved.is_null() {
++            if layout.size() >= BIG {
++                keep(at as usize, layout.size());
++            }
++        } else {
++            shard().fetch_sub(layout.size() as u64, Relaxed);
++            made(moved, size);
++        }
++        moved
++    }
++}
++
++/// Bytes of the layer's own allocations alive.
++pub(crate) fn live() -> u64 {
++    LIVE.iter().fold(0u64, |sum, s| sum.wrapping_add(s.0.load(Relaxed)))
++}
++
++/// The big blocks alive, largest first: MB and where each was allocated.
++pub(crate) fn big_blocks() -> String {
++    let mut blocks: Vec<(u64, Vec<usize>)> = (0..SLOTS)
++        .filter_map(|i| {
++            let bytes = BYTES[i].load(Relaxed);
++            (bytes != 0 && AT[i].load(Relaxed) != 0)
++                .then(|| (bytes, STACKS[i].iter().map(|f| f.load(Relaxed)).filter(|&f| f != 0).collect()))
++        })
++        .collect();
++    blocks.sort_by_key(|b| std::cmp::Reverse(b.0));
++    let unkept = UNKEPT.load(Relaxed);
++    if blocks.is_empty() {
++        return format!("none{}", if unkept > 0 { format!(" ({unkept} not kept)") } else { String::new() });
++    }
++    let text: Vec<String> = blocks
++        .iter()
++        .take(8)
++        .map(|(bytes, frames)| format!("{} MB at {}", bytes >> 20, frames.iter().map(|&f| place(f)).collect::<Vec<_>>().join(" < ")))
++        .collect();
++    format!("{} blocks {} MB{}: {}", blocks.len(), blocks.iter().map(|b| b.0).sum::<u64>() >> 20,
++        if unkept > 0 { format!(" ({unkept} more not kept)") } else { String::new() }, text.join("; "))
++}
++
++/// `module+0xoffset` of a code address.
++fn place(address: usize) -> String {
++    use windows_sys::Win32::System::LibraryLoader::{
++        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW,
++        GetModuleHandleExW,
++    };
++    let mut module = std::ptr::null_mut();
++    // SAFETY: a lookup by address that takes no reference.
++    unsafe {
++        GetModuleHandleExW(
++            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
++            address as *const u16,
++            &mut module,
++        )
++    };
++    let module = module as usize;
++    if module == 0 {
++        return format!("{address:#x}");
++    }
++    let mut name = [0u16; 260];
++    // SAFETY: a module of the process and a buffer of that many characters.
++    let n = unsafe { GetModuleFileNameW(module as _, name.as_mut_ptr(), name.len() as u32) } as usize;
++    let path = String::from_utf16_lossy(&name[..n]);
++    let file = path.rsplit(['\\', '/']).next().unwrap_or("?");
++    format!("{file}+{:#x}", address - module)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    use std::alloc::System;
++
++    struct FailsResize;
++
++    // SAFETY: allocations and frees use System. A null realloc keeps ownership unchanged.
++    unsafe impl GlobalAlloc for FailsResize {
++        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
++            // SAFETY: caller supplies a valid layout.
++            unsafe { System.alloc(layout) }
++        }
++
++        unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
++            // SAFETY: caller returns the same allocation with its original layout.
++            unsafe { System.dealloc(at, layout) }
++        }
++
++        unsafe fn realloc(&self, _: *mut u8, _: Layout, _: usize) -> *mut u8 {
++            std::ptr::null_mut()
++        }
++    }
++
++    #[test]
++    fn a_big_block_is_kept_with_its_stack_and_forgotten() {
++        let heap = Counted(FailsResize);
++        let layout = Layout::from_size_align(BIG + 4096, 16).unwrap();
++        let before = live();
++        // SAFETY: nonzero layout. The failed resize leaves the initial block live.
++        unsafe {
++            let at = heap.alloc(layout);
++            assert!(!at.is_null());
++            assert_eq!(live().wrapping_sub(before), layout.size() as u64);
++            assert!(heap.realloc(at, layout, BIG * 2).is_null());
++            assert_eq!(live().wrapping_sub(before), layout.size() as u64);
++            let text = big_blocks();
++            assert!(text.contains(&format!("{} MB at ", layout.size() >> 20)), "{text}");
++            assert!(text.contains(".exe+0x"), "{text}");
++            heap.dealloc(at, layout);
++            assert!(AT.iter().all(|a| a.load(Relaxed) != at as usize));
++        }
++        assert_eq!(live(), before);
++    }
++}
+diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
+index 81447736707fce0f2ad48ab85de73f5a17b06fd9..0a6870956063cf56c7ef2516d40a2e7f9766805d 100644
+--- a/crates/larp-gpu/src/lib.rs
++++ b/crates/larp-gpu/src/lib.rs
+@@ -59,6 +59,8 @@ mod heaps;
+ mod sparse;
+ pub mod cardmem;
+ mod hostmem;
++mod heapcount;
++pub use heapcount::Counted;
+ mod vkqueue;
+ mod poolheap;
+ mod placedrt;

@@ -1,0 +1,414 @@
+diff --git a/crates/larp-gpu/src/descriptor/host.rs b/crates/larp-gpu/src/descriptor/host.rs
+index 5efe945d0c..16a9981d62 100644
+--- a/crates/larp-gpu/src/descriptor/host.rs
++++ b/crates/larp-gpu/src/descriptor/host.rs
+@@ -1532,19 +1532,26 @@ impl HostHeap {
+         if key == 0 {
+             return;
+         }
+-        match view_at(key as u32, (key >> 32) as u32) {
++        // A plain 2D texture's slot samples grey, not zeros: zeros read through the
++        // title's YCoCg and two-channel normals are green, and a car painted
++        // from them in that frame stays green (0c155d3).
++        let stand_in = match view_at(key as u32, (key >> 32) as u32) {
+             Some(view) => {
+-                null_for(&view, self.cpu(index));
+                 self.null_kind[index as usize]
+                     .store(null_kind_for(&view), std::sync::atomic::Ordering::Relaxed);
++                neutral_for(&view, self.cpu(index))
+             }
+             None => {
+                 null_view(self.cpu(index));
+                 self.null_kind[index as usize]
+                     .store(NULL_KIND_DEFAULT_SRV, std::sync::atomic::Ordering::Relaxed);
++                None
+             }
++        };
++        match stand_in {
++            Some(texture) => self.keep_shown(index, texture),
++            None => self.keep(index, None),
+         }
+-        self.keep(index, None);
+     }
+ 
+     /// The title slots that hold buffer views.
+@@ -1803,7 +1810,10 @@ impl HostHeap {
+             make(view, self.cpu(index))
+         };
+         if kept.is_none() {
+-            null_for(view, self.cpu(index));
++            // Plain 2D SRVs bind `Host`'s `'static` neutral texture instead of
++            // null zeros; `Host` owns it for the process lifetime, so command
++            // lists do not need to clone or retain it in `HostList::held`.
++            let _ = neutral_for(view, self.cpu(index));
+         }
+         let stride_word = if kept.is_some() { view_stride_word(view) } else { 0 };
+         let shift = shift_for_stride(kept.as_ref().map_or(0, |k| k.1), stride_word);
+@@ -2334,6 +2344,7 @@ impl HostHeap {
+                 make(&view, self.cpu(index))
+             };
+             let mut skip_keep_none = false;
++            let mut stand_in: Option<&'static ID3D12Resource> = None;
+             if kept.is_none() && !self.sampler {
+                 let wanted = null_kind_for(&view);
+                 if crate::perf_flags::opt_view_mirror()
+@@ -2343,7 +2354,9 @@ impl HostHeap {
+                 {
+                     skip_keep_none = true;
+                 } else {
+-                    null_for(&view, self.cpu(index));
++                    // A plain 2D texture waiting for its upload samples grey meanwhile,
++                    // not zeros (see `unmake`).
++                    stand_in = neutral_for(&view, self.cpu(index));
+                     self.null_kind[index as usize].store(wanted, std::sync::atomic::Ordering::Relaxed);
+                 }
+             } else if kept.is_some() {
+@@ -2367,7 +2380,11 @@ impl HostHeap {
+             #[cfg(feature = "diagnostics")]
+             self.set_null_why(index, Some(crate::nullviews::last()).filter(|&w| w != crate::nullviews::NOT_FILLED).unwrap_or(0));
+             if !skip_keep_none {
+-                self.keep(index, kept.flatten());
++                match (kept.flatten(), stand_in) {
++                    (Some(resource), _) => self.keep(index, Some(resource)),
++                    (None, Some(texture)) => self.keep_shown(index, texture),
++                    (None, None) => self.keep(index, None),
++                }
+             }
+         }
+         Some(view)
+@@ -4582,6 +4599,51 @@ pub(crate) mod texture_check {
+     }
+ }
+ 
++/// Whether `view` can use `Host`'s cached 1x1 mid-grey stand-in. Only a live,
++/// plain 2D `R8G8B8A8_UNORM` SRV is compatible; null resources, other formats
++/// and other dimensions must retain their matching null descriptor.
++fn neutral_compatible(view: &View) -> bool {
++    const TEXTURE2D: u32 = 4;
++    let format = u32::try_from(DXGI_FORMAT_R8G8B8A8_UNORM.0)
++        .expect("DXGI format fits the view descriptor word");
++    match view {
++        View::Shader(resource, Some(desc)) => {
++            *resource != 0 && desc[0] == format && desc[1] == TEXTURE2D
++        }
++        View::Placed(false, resource, desc) if resource[0] != 0 && resource[0] != 1 => {
++            desc[0] == format && desc[1] == TEXTURE2D
++        }
++        _ => false,
++    }
++}
++
++fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<&'static ID3D12Resource> {
++    if !neutral_compatible(view) {
++        null_for(view, at);
++        return None;
++    }
++    let Some(host) = host() else {
++        null_for(view, at);
++        return None;
++    };
++    let Some(texture) = host.neutral_texture() else {
++        null_for(view, at);
++        return None;
++    };
++    let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
++        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
++        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
++        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
++        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
++            Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
++        },
++    };
++    // SAFETY: a slot of our heap, a live `'static` texture in shader-read state.
++    unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
++    crate::shows::wrote(at, Some(texture), "neutral");
++    Some(texture)
++}
++
+ /// A null view of the kind `view` is, for a slot whose view the host
+ /// cannot make: unordered access (to a buffer or a 2D texture) or a shader
+ /// view. Writes to it are dropped, reads give zeros.
+@@ -4928,6 +4990,40 @@ fn give_back<T>(
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn neutral_stand_in_requires_a_live_rgba8_2d_srv() {
++        const TEXTURE2D: u32 = 4;
++        const TEXTURE2D_ARRAY: u32 = 5;
++        let rgba8 = u32::try_from(DXGI_FORMAT_R8G8B8A8_UNORM.0)
++            .expect("DXGI format fits the view descriptor word");
++        let r32 = u32::try_from(DXGI_FORMAT_R32_UINT.0)
++            .expect("DXGI format fits the view descriptor word");
++        let srv = |resource, format, dimension| {
++            View::Shader(resource, Some([format, dimension, 0, 0, 0, 0, 0, 0, 0, 0]))
++        };
++        assert!(neutral_compatible(&srv(0x10, rgba8, TEXTURE2D)));
++        assert!(!neutral_compatible(&srv(0, rgba8, TEXTURE2D)));
++        assert!(!neutral_compatible(&srv(0x10, r32, TEXTURE2D)));
++        assert!(!neutral_compatible(&srv(0x10, rgba8, TEXTURE2D_ARRAY)));
++
++        let mut texture_resource = [0; 14];
++        texture_resource[0] = 3;
++        let mut texture_desc = [0; 16];
++        texture_desc[0] = rgba8;
++        texture_desc[1] = TEXTURE2D;
++        assert!(neutral_compatible(&View::Placed(
++            false,
++            texture_resource,
++            texture_desc,
++        )));
++
++        let null_resource = [0; 14];
++        let mut null_desc = [0; 16];
++        null_desc[0] = rgba8;
++        null_desc[1] = TEXTURE2D;
++        assert!(!neutral_compatible(&View::Placed(false, null_resource, null_desc)));
++    }
++
+     /// A view of an object shows it until it ends; one of an address only
+     /// while the slot's resource is still the copy of what lies there.
+     #[test]
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 8d2a511420..4fb4d78bba 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -306,6 +306,8 @@ pub(crate) struct Host {
+     uma: Option<bool>,
+     /// Whether the UMA adapter supports cache-coherent CPU/GPU access.
+     cache_coherent_uma: bool,
++    /// Process-lifetime 1x1 neutral texture created before the host is published.
++    neutral: OnceLock<ID3D12Resource>,
+     /// The Vulkan queues in the family behind `queues[GRAPHICS]`, or why
+     /// the count is not known ([`Host::graphics_queues`]).
+     graphics_queues: Result<crate::vkqueue::GraphicsQueues, String>,
+@@ -5107,6 +5109,18 @@ fn create() -> windows::core::Result<Host> {
+             "copy queue: single-list enhanced barrier batching"
+         );
+         tracing::info!("host device: D3D12 device made");
++        // No other thread can submit or present before this Host is published.
++        // Create the stand-in now so its first use never stalls a frame.
++        let neutral = OnceLock::new();
++        match make_neutral_texture(&device, &queue) {
++            Ok(texture) => {
++                let _ = neutral.set(texture);
++            }
++            Err(error) => tracing::warn!(
++                error = %error,
++                "neutral stand-in texture: startup initialization failed; compatible unmade SRVs will use typed null descriptors"
++            ),
++        }
+         Ok(Host {
+             device,
+             queues: [queue, compute],
+@@ -5135,6 +5149,7 @@ fn create() -> windows::core::Result<Host> {
+             nvidia_driver,
+             uma,
+             cache_coherent_uma,
++            neutral,
+             graphics_queues,
+         })
+     }
+@@ -17289,6 +17304,57 @@ fn wait_card_bounded(
+     CardWaitOutcome::LongWait
+ }
+ 
++fn wait_card_for_device(
++    device: &ID3D12Device,
++    event: HANDLE,
++    what: &'static str,
++) -> windows::core::Result<()> {
++    let started = std::time::Instant::now();
++    let mut warned = false;
++    loop {
++        let outcome = wait_card_bounded(
++            60,
++            |slice| {
++                // SAFETY: event belongs to this fence operation and stays open until it signals.
++                let result = WaitSlice::from_win32(unsafe { WaitForSingleObject(event, 1_000) });
++                if result == WaitSlice::TimedOut && slice == 9 && !warned {
++                    warned = true;
++                    tracing::warn!(what, "card wait: not ended after 10 s");
++                }
++                result
++            },
++            || {
++                // SAFETY: querying the live device for its removal reason is read-only.
++                unsafe { device.GetDeviceRemovedReason() }.is_err()
++            },
++        );
++        match outcome {
++            CardWaitOutcome::Signaled => {
++                if warned {
++                    tracing::warn!(what, ms = started.elapsed().as_millis() as u64, "card wait: ended after all");
++                }
++                return Ok(());
++            }
++            CardWaitOutcome::DeviceRemoved => {
++                // SAFETY: device remains alive for the duration of this wait.
++                return match unsafe { device.GetDeviceRemovedReason() } {
++                    Err(error) => Err(error),
++                    Ok(()) => Err(windows::core::Error::empty()),
++                };
++            }
++            CardWaitOutcome::WaitFailed(code) => {
++                return Err(windows::core::Error::new(
++                    windows::core::HRESULT(0x80004005u32 as i32),
++                    format!("WaitForSingleObject failed (status {code:#x}) while {what} waited for the card"),
++                ));
++            }
++            CardWaitOutcome::LongWait => {
++                tracing::warn!(what, secs = started.elapsed().as_secs(), "card wait: still not ended; the device is still present, waiting on");
++            }
++        }
++    }
++}
++
+ fn wait_long(event: HANDLE, what: &str) {
+     loop {
+         match wait_card_bounded(
+@@ -17647,6 +17713,12 @@ impl Host {
+         }
+     }
+ 
++    /// The 1x1 mid-grey stand-in texture created during host startup, before
++    /// the host is shared with submission and frame-generation threads.
++    pub(crate) fn neutral_texture(&self) -> Option<&ID3D12Resource> {
++        self.neutral.get()
++    }
++
+     /// A buffer in the upload heap, mapped for writing, counted in `pool`
+     /// (`crate::hostmem`).
+     #[track_caller]
+@@ -23884,6 +23956,119 @@ fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], do
+     text
+ }
+ 
++/// Shader-read state in which [`make_neutral_texture`] leaves the 1x1 stand-in.
++pub(crate) const NEUTRAL_SHADER_READ: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATES(
++    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0,
++);
++
++/// Creates the 1x1 `R8G8B8A8_UNORM` mid-grey (`0x80`) stand-in texture on
++/// `device`, uploads its single texel via a `DIRECT` command list on
++/// `direct_queue`, explicitly transitions it from `COPY_DEST` to
++/// [`NEUTRAL_SHADER_READ`], and waits for the fence before returning.
++pub(crate) fn make_neutral_texture(
++    device: &ID3D12Device,
++    direct_queue: &ID3D12CommandQueue,
++) -> windows::core::Result<ID3D12Resource> {
++    // SAFETY: plain D3D12 resource/upload creation and synchronous direct-queue
++    // copy + transition; `from` and `made` stay alive until the fence finishes.
++    unsafe {
++        let mut made: Option<ID3D12Resource> = None;
++        device.CreateCommittedResource(
++            &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
++            D3D12_HEAP_FLAG_NONE,
++            &D3D12_RESOURCE_DESC {
++                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
++                Width: 1,
++                Height: 1,
++                DepthOrArraySize: 1,
++                MipLevels: 1,
++                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
++                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++                ..Default::default()
++            },
++            D3D12_RESOURCE_STATE_COPY_DEST,
++            None,
++            &mut made,
++        )?;
++        let made = made.ok_or_else(windows::core::Error::empty)?;
++
++        let mut from: Option<ID3D12Resource> = None;
++        device.CreateCommittedResource(
++            &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
++            D3D12_HEAP_FLAG_NONE,
++            &D3D12_RESOURCE_DESC {
++                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
++                Width: 256,
++                Height: 1,
++                DepthOrArraySize: 1,
++                MipLevels: 1,
++                Format: DXGI_FORMAT_UNKNOWN,
++                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
++                ..Default::default()
++            },
++            D3D12_RESOURCE_STATE_GENERIC_READ,
++            None,
++            &mut from,
++        )?;
++        let from = from.ok_or_else(windows::core::Error::empty)?;
++        let mut data = std::ptr::null_mut();
++        from.Map(0, None, Some(&mut data))?;
++        std::ptr::write_bytes(data.cast::<u8>(), 0x80, 256);
++        from.Unmap(0, None);
++
++        let allocator: ID3D12CommandAllocator =
++            device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
++        let list: ID3D12GraphicsCommandList =
++            device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
++
++        let to = D3D12_TEXTURE_COPY_LOCATION {
++            pResource: std::mem::ManuallyDrop::new(Some(made.clone())),
++            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
++            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
++        };
++        let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
++            Offset: 0,
++            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
++                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
++                Width: 1,
++                Height: 1,
++                Depth: 1,
++                RowPitch: 256,
++            },
++        };
++        let source = D3D12_TEXTURE_COPY_LOCATION {
++            pResource: std::mem::ManuallyDrop::new(Some(from.clone())),
++            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
++            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
++        };
++        list.CopyTextureRegion(&to, 0, 0, 0, &source, None);
++        let _ = std::mem::ManuallyDrop::into_inner(to.pResource);
++        let _ = std::mem::ManuallyDrop::into_inner(source.pResource);
++        list.ResourceBarrier(&[transition(
++            &made,
++            D3D12_RESOURCE_STATE_COPY_DEST,
++            NEUTRAL_SHADER_READ,
++        )]);
++        list.Close()?;
++
++        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
++        let command_list: ID3D12CommandList = Interface::cast(&list)?;
++        // Register the event before submitting so a registration failure cannot
++        // leave an in-flight copy without a completion wait.
++        let event = CreateEventW(None, false, false, None)?;
++        let completion = (|| {
++            fence.SetEventOnCompletion(1, event)?;
++            direct_queue.ExecuteCommandLists(&[Some(command_list)]);
++            direct_queue.Signal(&fence, 1)?;
++            wait_card_for_device(device, event, "neutral stand-in texture")
++        })();
++        let _ = windows::Win32::Foundation::CloseHandle(event);
++        completion?;
++        Ok(made)
++    }
++}
++
+ pub(crate) fn transition(
+     resource: &ID3D12Resource,
+     before: D3D12_RESOURCE_STATES,
+diff --git a/crates/larp-gpu/src/host/safe_stamp_tests.rs b/crates/larp-gpu/src/host/safe_stamp_tests.rs
+index a4d8575a37..9bd36c92e3 100644
+--- a/crates/larp-gpu/src/host/safe_stamp_tests.rs
++++ b/crates/larp-gpu/src/host/safe_stamp_tests.rs
+@@ -455,6 +455,7 @@ mod mock_host {
+                 ],
+                 submitted: Mutex::new([0; 2]),
+                 graphics_turn: GraphicsTurn::default(),
++                neutral: std::sync::OnceLock::new(),
+                 graphics_queues: Err("mock has no Vulkan queue information".into()),
+                 signalled: [const { AtomicU64::new(0) }; 2],
+                 waited: Mutex::new([0; 2]),

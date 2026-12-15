@@ -1,0 +1,160 @@
+diff --git a/crates/larp-hle/src/modules/apu.rs b/crates/larp-hle/src/modules/apu.rs
+index d6326049e48af17f28354935d6426b3839a8b76a..b45927802fb2f7de9ffa873d430caaf7c81486c8 100644
+--- a/crates/larp-hle/src/modules/apu.rs
++++ b/crates/larp-hle/src/modules/apu.rs
+@@ -151,6 +151,8 @@ struct State {
+     dequeued: u32,
+     /// Reusable Opus decode scratch buffer shared across commands on this connection.
+     pcm_scratch: Vec<f32>,
++    /// Reset Opus decoders, matched by channel count on activation.
++    spare: Vec<OpusDecoder>,
+ }
+ 
+ fn lock(c: &Connection) -> std::sync::MutexGuard<'_, State> {
+@@ -225,6 +227,7 @@ pub extern "system" fn XApuConnect(
+             commands: 0,
+             dequeued: 0,
+             pcm_scratch: Vec::new(),
++            spare: Vec::new(),
+         }),
+     });
+     // SAFETY: checked non-null.
+@@ -292,8 +295,14 @@ pub extern "system" fn XApuEnqueueCommand(
+             let activate = unsafe { command.cast::<Activate>().read_unaligned() };
+             let (channels, start_pitch) = (activate.channels, activate.start_pitch);
+             tracing::debug!(stream, channels, process = connection.process, "audio stream activated");
++            let spare = state_ref.spare.iter().position(|d| d.channels() == channels as usize);
+             result.error = if slot.is_some() {
+                 ALREADY_ACTIVE
++            } else if connection.process == DECODE_OPUS
++                && let Some(i) = spare
++            {
++                *slot = Some(Stream { decoder: Some(state_ref.spare.swap_remove(i)), converter: None });
++                S_OK
+             } else {
+                 match Stream::new(connection.process, channels, start_pitch) {
+                     Some(s) => {
+@@ -308,7 +317,11 @@ pub extern "system" fn XApuEnqueueCommand(
+             };
+         }
+         DEACTIVATE => {
+-            *slot = None;
++            if let Some(Stream { decoder: Some(mut d), converter: None }) = slot.take()
++                && d.reset_state().is_ok()
++            {
++                state_ref.spare.push(d);
++            }
+             #[cfg(feature = "diagnostics")]
+             opus_log(handle, stream, None);
+         }
+@@ -319,6 +332,8 @@ pub extern "system" fn XApuEnqueueCommand(
+         }
+         NOTIFY => {}
+         PROCESS => {
++            super::audio::title_audio_work();
++            let at = std::time::Instant::now();
+             // SAFETY: a process command is this struct.
+             let command = unsafe { command.cast::<Process>().read_unaligned() };
+             match slot {
+@@ -328,6 +343,7 @@ pub extern "system" fn XApuEnqueueCommand(
+                 Some(s) => s.convert(connection, &command, &mut state_ref.pcm_scratch, &mut result),
+                 None => result.error = INVALID_STREAM,
+             }
++            super::audio::count::OPUS.add(at);
+             #[cfg(feature = "diagnostics")]
+             opus_log(handle, stream, Some(result.frames));
+         }
+@@ -349,16 +365,17 @@ pub extern "system" fn XApuEnqueueCommand(
+ }
+ 
+ /// The first commands of each outcome are logged (CodeFloe #243: music silent while voices and
+-/// effects play, with nothing in the log): the first packet decoded, and the first 16 refused
+-/// with what they were.
++/// effects play, with nothing in the log): the first packet decoded of each processing kind
++/// (a phone call's voice is the first of kind 2 or 3), and the first 16 refused with what they were.
+ fn report(id: &CommandId, process: u32, result: &ApuResult) {
+-    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+-    static DECODED: AtomicBool = AtomicBool::new(false);
++    use std::sync::atomic::{AtomicU32, Ordering};
++    static DECODED: AtomicU32 = AtomicU32::new(0);
+     static REFUSED: AtomicU32 = AtomicU32::new(0);
+     let (kind, stream, error) = (id.kind, id.stream, result.error);
+     let (frames, bytes, input) = (result.frames, result.input_length, result.input);
+     if error == S_OK {
+-        if kind == PROCESS && frames > 0 && !DECODED.swap(true, Ordering::Relaxed) {
++        let bit = 1u32 << process.min(31);
++        if kind == PROCESS && frames > 0 && DECODED.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+             tracing::info!(process, frames, bytes, "audio decoder: first packet decoded");
+         }
+         return;
+@@ -488,10 +505,15 @@ impl Stream {
+         // Room: a deinterleaved output has its second channel at `chunk`.
+         let room = output_length as usize / 4;
+         give = give.min(if deinterleaved { room.saturating_sub(chunk).min(chunk) } else { room / channels });
++        let gain = super::audio::output_gain();
+         // SAFETY: inside the title's output buffer of `output_length` bytes
+         // (checked against `room` above), written as bytes: it need not be
+         // aligned.
+-        let write = |at: usize, v: f32| unsafe { output.add(at * 4).cast::<[u8; 4]>().write_unaligned(v.to_le_bytes()) };
++        let write = |at: usize, v: f32| {
++            let sample = gain.map_or(v, |g| super::audio::apply_gain(v, g));
++            // SAFETY: the byte range is checked above.
++            unsafe { output.add(at * 4).cast::<[u8; 4]>().write_unaligned(sample.to_le_bytes()) };
++        };
+         if deinterleaved {
+             let mut out = converter.output.drain(..give * 2);
+             for i in 0..give {
+@@ -724,6 +746,8 @@ fn process(
+         return;
+     };
+     let frames = kept.len() / channels;
++    let gain = super::audio::output_gain();
++    let scaled = |v| gain.map_or(v, |g| super::audio::apply_gain(v, g));
+     let bytes = kept.len() * 4;
+     if bytes > 0 {
+         // SAFETY: `output` is non-null and holds at least `bytes <= output_length` bytes;
+@@ -734,12 +758,12 @@ fn process(
+             let (left, _) = left.as_chunks_mut::<4>();
+             let (right, _) = right.as_chunks_mut::<4>();
+             for (i, frame) in kept.as_chunks::<2>().0.iter().enumerate() {
+-                left[i] = frame[0].to_le_bytes();
+-                right[i] = frame[1].to_le_bytes();
++                left[i] = scaled(frame[0]).to_le_bytes();
++                right[i] = scaled(frame[1]).to_le_bytes();
+             }
+         } else {
+             for (dst, &sample) in out.as_chunks_mut::<4>().0.iter_mut().zip(kept) {
+-                *dst = sample.to_le_bytes();
++                *dst = scaled(sample).to_le_bytes();
+             }
+         }
+     }
+@@ -1221,6 +1245,28 @@ mod tests {
+         // SAFETY: written above.
+         let error = unsafe { result.assume_init() }.error;
+         assert_eq!(error, INVALID_STREAM);
++
++        // A stream activated after another was deactivated takes its decoder, reset: the same
++        // packet decodes to the same samples as on the fresh one.
++        let first_pcm = pcm.to_vec();
++        let deactivate = id(DEACTIVATE, 3);
++        let mut again = activate;
++        again.id.stream = 5;
++        let mut reused = process;
++        reused.id.stream = 5;
++        reused.output = base.wrapping_add(0x18000);
++        for command in [(&raw const deactivate).cast(), (&raw const again).cast(), (&raw const reused).cast::<CommandId>()] {
++            assert_eq!(XApuEnqueueCommand(handle, command, &mut total), S_OK);
++            assert_eq!(XApuDequeueResult(handle, result.as_mut_ptr()), S_OK);
++            // SAFETY: written above.
++            let error = unsafe { result.assume_init() }.error;
++            assert_eq!(error, S_OK);
++        }
++        // SAFETY: the decoder wrote 960 stereo frames there.
++        let second = unsafe { std::slice::from_raw_parts(base.wrapping_add(0x18000).cast::<f32>(), 1920) };
++        assert_eq!(second, &first_pcm[..], "a reused decoder starts as a new one");
++        // SAFETY: a connection from `XApuConnect`.
++        assert!(lock(unsafe { &*handle }).spare.is_empty(), "taken");
+         assert_eq!(XApuDisconnect(handle), S_OK);
+     }
+ 

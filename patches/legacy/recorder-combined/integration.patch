@@ -1,0 +1,4161 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 2d5c9234158a1278a32884b9d48c0b0d5eaae46e..f9162b6a93982acc3bf10d404a7d5cc75a6a682c 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -283,6 +283,7 @@ dependencies = [
+  "larp-core",
+  "larp-formats",
+  "larp-pipeline",
++ "larp-recorder",
+  "larp-shader",
+  "larp-tracy",
+  "tracing",
+@@ -345,6 +346,14 @@ dependencies = [
+  "tracing",
+ ]
+ 
++[[package]]
++name = "larp-recorder"
++version = "0.1.0"
++dependencies = [
++ "tracing",
++ "windows-sys",
++]
++
+ [[package]]
+ name = "larp-shader"
+ version = "0.1.0"
+diff --git a/crates/larp-gpu/Cargo.toml b/crates/larp-gpu/Cargo.toml
+index b7e8018251bb28f5df5c32ef39482f34f3a4f924..eae43cacead6f467f7f5b40cc6bd432ec2098368 100644
+--- a/crates/larp-gpu/Cargo.toml
++++ b/crates/larp-gpu/Cargo.toml
+@@ -8,6 +8,7 @@ license.workspace = true
+ publish.workspace = true
+ 
+ [dependencies]
++larp-recorder = { path = "../larp-recorder" }
+ blake3.workspace = true
+ zlib-rs.workspace = true
+ tracing.workspace = true
+diff --git a/crates/larp-gpu/src/allocators.rs b/crates/larp-gpu/src/allocators.rs
+index f09efc6908a8af3ae9f38ad467d3a2a0983fb0c9..250a51b61ebc4922e8a880f3d886c5de9f711cd5 100644
+--- a/crates/larp-gpu/src/allocators.rs
++++ b/crates/larp-gpu/src/allocators.rs
+@@ -115,6 +115,7 @@ static FREE: Mutex<[Vec<Arc<Pooled>>; 2]> = Mutex::new([Vec::new(), Vec::new()])
+ /// Resets an allocator no lease and no thread holds and keeps it for reuse.
+ /// (Nothing else can reach it: no thread takes it, no list is on it.)
+ fn free(pooled: Arc<Pooled>) {
++    let _time = crate::handoff::RecycleClock::start(11);
+     // SAFETY: every list recorded from it since its reset gave its lease
+     // back: none is recording, and none the card may still run.
+     if let Err(e) = unsafe { pooled.allocator.Reset() } {
+@@ -234,6 +235,7 @@ fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
+ /// thread's allocators: the lease it holds until its recording is done
+ /// with. The list's earlier submission need not have finished.
+ pub(crate) fn open(kind: usize, list: &ID3D12GraphicsCommandList) -> windows::core::Result<Lease> {
++    let _time = crate::handoff::RecycleClock::start(12);
+     // SAFETY: a closed list of ours, onto an allocator of its type no other
+     // list is recording on.
+     open_with(kind, |allocator| unsafe { list.Reset(allocator, None) }).map(|(lease, ())| lease)
+diff --git a/crates/larp-gpu/src/cardzones.rs b/crates/larp-gpu/src/cardzones.rs
+index a7707c231c08b49b27f633ce9e2a5903461fdefa..7662af649c34483973da93e666604ff007c07acd 100644
+--- a/crates/larp-gpu/src/cardzones.rs
++++ b/crates/larp-gpu/src/cardzones.rs
+@@ -106,7 +106,7 @@ pub(crate) const START: &str = "list start, before a draw or dispatch";
+ /// set and not 0).
+ pub fn times() -> bool {
+     static ON: OnceLock<bool> = OnceLock::new();
+-    *ON.get_or_init(|| std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
++    *ON.get_or_init(|| crate::handoff::requested("gpu") || std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
+ }
+ 
+ /// The GPU profiler (`LARP_GPU_PROF` set and not 0, `crate::gpuprof`): the
+@@ -858,6 +858,9 @@ static SUMS: [Mutex<Option<std::collections::HashMap<String, Sum>>>; 2] = [const
+ 
+ /// Adds a landed list's stretches to the sums of `queue`.
+ fn sum(queue: usize, marks: &[Mark], t: &[u64]) {
++    if let (Some(&first), Some(&last)) = (t.first(), t.last()) {
++        crate::handoff::mark("gpu", queue as u64, first, last);
++    }
+     let mut sums = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner());
+     add_marks(sums.get_or_insert_with(Default::default), marks, t);
+     drop(sums);
+diff --git a/crates/larp-gpu/src/descriptor/host.rs b/crates/larp-gpu/src/descriptor/host.rs
+index daaa222be29c7f2e6a8f6e49b591b0e1bdfc46d5..1cc9048eada99f90e462e1b71ff781c5c19d0ead 100644
+--- a/crates/larp-gpu/src/descriptor/host.rs
++++ b/crates/larp-gpu/src/descriptor/host.rs
+@@ -1681,7 +1681,7 @@ impl HostHeap {
+     pub(crate) fn remake(&self, index: u32, handle: u64, by: By) {
+         #[cfg(feature = "diagnostics")]
+         super::RECORDS[super::REMADE].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+-        let _ = self.make_from(index, handle, by, true);
++        let _ = self.make_from(index, handle, by, true, None);
+     }
+ 
+     /// [`HostHeap::mirror_by`] for a draw (`for_draw`), else as at the
+@@ -1695,7 +1695,19 @@ impl HostHeap {
+     /// views are made only for draws ([`By::Draw`]), which also copy their
+     /// data: a host copy of a buffer is made on first use.
+     pub(crate) fn mirror_by(&self, index: u32, handle: u64, by: By) -> Option<View> {
+-        self.make_from(index, handle, by, false)
++        self.make_from(index, handle, by, false, None)
++    }
++
++    pub(crate) fn pass_mirror(&self, index: u32, handle: u64, times: &mut Option<PassTimes>) -> Option<View> {
++        let Some(times) = times else { return self.mirror(index, handle, true) };
++        let start = std::time::Instant::now();
++        times.slot = index;
++        times.stage = Some((0, start));
++        let view = self.make_from(index, handle, By::Draw, false, Some(times));
++        times.split(0);
++        times.stage = None;
++        times.add(0, start);
++        view
+     }
+ 
+     /// [`HostHeap::mirror_by`]; `again`: the record is taken for changed
+@@ -1713,7 +1725,7 @@ impl HostHeap {
+     /// another texture now (kept on it by a hold, `crate::texevents::hold`):
+     /// any making of the record makes the slot, and a record of no view
+     /// makes it null.
+-    fn make_from(&self, index: u32, handle: u64, by: By, again: bool) -> Option<View> {
++    fn make_from(&self, index: u32, handle: u64, by: By, again: bool, mut times: Option<&mut PassTimes>) -> Option<View> {
+         let _zone = larp_tracy::zone_fine!("views: mirror a title slot");
+         let for_draw = by == By::Draw;
+         // Diagnostics: the title slots device calls write (they must lie
+@@ -1743,6 +1755,7 @@ impl HostHeap {
+         // `LARP_BUFFER_AHEAD`: a draw's making, for its buffer fetches' account. Off: none.
+         let _drawing = if for_draw { crate::bufahead::drawing() } else { None };
+         let stripe = &self.made_locks[self.stripes.at(index)].0;
++        let stripe_start = times.as_ref().map(|_| std::time::Instant::now());
+         #[cfg(not(feature = "diagnostics"))]
+         let _made_guard = stripe.lock().unwrap_or_else(|e| e.into_inner());
+         // For a draw, the wait is timed only when another thread holds
+@@ -1760,11 +1773,19 @@ impl HostHeap {
+                 stripe.lock().unwrap_or_else(|e| e.into_inner())
+             })
+         };
++        if let (Some(clock), Some(start)) = (times.as_deref_mut(), stripe_start) {
++            clock.add(1, start);
++        }
++        let lookup = times.as_ref().map(|_| std::time::Instant::now());
+         let prev_made = self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed);
+         let [tag, i, generation] = super::read_record::<3>(handle);
+         // Generations start at 1, so a made slot's key is never 0.
+         let key = u64::from(generation) << 32 | u64::from(i);
+         let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
++        if let (Some(clock), Some(start)) = (times.as_deref_mut(), lookup) {
++            clock.add(2, start);
++            clock.split(1);
++        }
+         // A slot the title freed while it showed a texture of
+         // `crate::texevents`' registry keeps showing it until the title's
+         // pool has it back, for the lists that may pick it by an index from
+@@ -1778,6 +1799,7 @@ impl HostHeap {
+         let Some(view) = view else {
+             // Not a view of ours (never written, or of a resource the
+             // title released): nothing to read.
++            if let Some(clock) = times.as_deref_mut() { clock.split(2); }
+             if prev_made != 0 {
+                 #[cfg(feature = "diagnostics")]
+                 {
+@@ -1857,10 +1879,14 @@ impl HostHeap {
+                     if self.sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV },
+                     std::sync::atomic::Ordering::Relaxed,
+                 );
++                if let Some(clock) = times.as_deref_mut() { clock.split(3); }
+                 self.make_null(index);
++                if let Some(clock) = times.as_deref_mut() { clock.split(4); }
+                 self.note_buffer(index, None);
++                if let Some(clock) = times.as_deref_mut() { clock.split(5); }
+                 crate::texevents::not_shown(handle);
+             } else if for_draw {
++                if let Some(clock) = times.as_deref_mut() { clock.split(6); }
+                 // Left for later and stale since: out of the sets and the stride table.
+                 self.note_buffer(index, None);
+             } else {
+@@ -1881,6 +1907,7 @@ impl HostHeap {
+             // have run before a list that reads this slot: the slot keeps
+             // showing the same texture at its old levels until it has
+             // (`crate::texevents::hold`; made then by the drain).
++            if let Some(clock) = times.as_deref_mut() { clock.split(7); }
+             let event = crate::texevents::takes(&view);
+             let mut making = None;
+             // (What the registry had for the record when that was decided:
+@@ -1915,7 +1942,9 @@ impl HostHeap {
+                     crate::texevents::not_shown(handle);
+                 }
+             }
++            if let Some(clock) = times.as_deref_mut() { clock.split(8); }
+             self.note_buffer(index, Some(&view));
++            if let Some(clock) = times.as_deref_mut() { clock.split(9); }
+             // A view of a texture object that has no host copy yet waits
+             // for it, as buffer views wait for a draw: the slot is made
+             // when the texture gets its copy (`super::make_waiting`), or
+@@ -1976,6 +2005,7 @@ impl HostHeap {
+                 n::path(if for_draw { n::PATH_DRAW } else { n::PATH_WRITTEN });
+             }
+             // With the bytes a raw buffer view begins early by.
++            if let Some(clock) = times.as_deref_mut() { clock.split(10); }
+             let kept = if later {
+                 None
+             } else if let Some(title) = super::structure_address(&view) {
+@@ -2008,8 +2038,23 @@ impl HostHeap {
+             } else if !self.sampler && sampler_in_views(&view, "a title slot mirrored") {
+                 None
+             } else {
+-                make(&view, self.cpu(index))
++                let start = times.as_ref().map(|_| std::time::Instant::now());
++                let answer = make_timed(&view, self.cpu(index), times.as_deref_mut());
++                if let (Some(clock), Some(start)) = (times.as_deref_mut(), start) {
++                    let kind = match &view {
++                        View::Constant(..) => 10,
++                        View::Shader(..) => 11,
++                        View::Unordered(..) => 12,
++                        View::Placed(_, resource, _) if resource[0] == 1 => 13,
++                        View::Placed(..) => 14,
++                        _ => 15,
++                    };
++                    clock.add(kind, start);
++                    clock.add(3, start);
++                }
++                answer
+             };
++            if let Some(clock) = times.as_deref_mut() { clock.split(11); }
+             let mut skip_keep_none = false;
+             let mut stand_in: Option<&'static ID3D12Resource> = None;
+             if kept.is_none() && !self.sampler {
+@@ -2050,6 +2095,7 @@ impl HostHeap {
+                 let pinned = kept.as_ref().is_some_and(Option::is_some);
+                 k.store(if pinned { null_kind_for(&view) } else { NULL_KIND_OTHER }, std::sync::atomic::Ordering::Relaxed);
+             }
++            if let Some(clock) = times { clock.split(12); }
+             if !skip_keep_none {
+                 match (kept.flatten(), stand_in) {
+                     (Some(resource), _) => self.keep(index, Some(resource)),
+@@ -2389,6 +2435,90 @@ pub(crate) fn buffer_copy_watched(
+     Some((found, watch))
+ }
+ 
++/// Per-pass totals, never logged under descriptor locks. Stripe, lookup and
++/// creation are nested in mirror. The watched-copy lookup follows mirror.
++#[derive(Default)]
++pub(crate) struct PassTimes {
++    // Only the longest contiguous section per pass survives. No allocation,
++    // output or thread-cycle syscall while holding a slot stripe.
++    slot: u32,
++    stage: Option<(u32, std::time::Instant)>,
++    slowest: (u64, u32, u32),
++    resolution: crate::shadow::LookupTimes,
++    ns: [u64; 16],
++    peaks: [u64; 16],
++    calls: [u32; 16],
++}
++
++impl PassTimes {
++    pub(crate) fn start() -> Option<Self> {
++        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++        (crate::handoff::recording("resolve") || (crate::submitzones::log_slow()
++            && *ON.get_or_init(|| larp_core::switch::on("LARP_LOG_PICK_TIMES"))))
++            .then(Self::default)
++    }
++
++    fn split(&mut self, next: u32) {
++        let now = std::time::Instant::now();
++        if let Some((kind, start)) = self.stage.replace((next, now)) {
++            let ns = now.duration_since(start).as_nanos() as u64;
++            if ns > self.slowest.0 {
++                self.slowest = (ns, kind, self.slot);
++            }
++        }
++    }
++
++    fn add(&mut self, kind: usize, start: std::time::Instant) {
++        let ns = start.elapsed().as_nanos() as u64;
++        self.ns[kind] += ns;
++        self.calls[kind] += 1;
++        self.peaks[kind] = self.peaks[kind].max(ns);
++    }
++
++    pub(crate) fn report(&self, path: &str, ticket: u64, held_us: u64, post_us: u64) {
++        let (ns, section, slot) = self.slowest;
++        if ns >= 1_000_000 {
++            if crate::handoff::recording("mirrorpeak") {
++                crate::handoff::mark("mirrorpeak", ticket, (u64::from(section) << 32) | u64::from(slot), ns);
++            }
++            tracing::info!(target: "larp_gpu::host::meter", frame = crate::frame::current(), path, ticket,
++                slot, section, ns, "descriptor mirror peak");
++        }
++        if crate::handoff::recording("resolve") {
++            for (i, ns) in self.ns.iter().take(10).enumerate() {
++                if *ns > 0 { crate::handoff::mark("resolve", ticket, i as u64, *ns); }
++            }
++        }
++        if held_us < 2_000 {
++            return;
++        }
++        // 5..10 split the work inside make. 10..16 classify the same
++        // time by outer view, so never add those groups together.
++        let us = self.ns.map(|ns| ns / 1000);
++        let [mirror, stripe, lookup, make, watched, ..] = us;
++        tracing::info!(target: "larp_gpu::host::meter",
++            frame = crate::frame::current(), path, ticket, post_us, thread = ?std::thread::current().id(),
++            name = std::thread::current().name().unwrap_or("unnamed"), held_us,
++            mirror_us = mirror, stripe_us = stripe, lookup_us = lookup, make_us = make,
++            watched_us = watched, calls = ?self.calls, max_us = ?self.peaks.map(|ns| ns / 1000),
++            shadow_us = us[5], write_us = us[6], placed_us = us[7], object_us = us[8],
++            srv_on_us = us[9], by_view_us = ?&us[10..],
++            resolve_us = ?self.resolution.ns.map(|n| n / 1000),
++            resolve_calls = ?self.resolution.counts, plan_bytes = ?self.resolution.bytes,
++            "descriptor lock owner");
++    }
++}
++
++pub(crate) fn pass_copy(view: &View, times: &mut Option<PassTimes>)
++    -> Option<(Option<((crate::shadow::Found, u64, u64), (u64, u64))>, (u64, u64))>
++{
++    let Some(times) = times else { return buffer_copy_watched(view) };
++    let start = std::time::Instant::now();
++    let answer = buffer_copy_watched(view);
++    times.add(4, start);
++    answer
++}
++
+ /// [`buffer_range`] of an unordered access view of memory at `base`.
+ fn unordered_range(base: u64, words: &[u32; 10]) -> Option<(u64, u64)> {
+     let desc = uav_desc(words);
+@@ -2953,24 +3083,40 @@ pub(crate) fn find_in_list(address: u64, len: u64) -> Option<std::sync::Arc<crat
+     })
+ }
+ 
++#[track_caller]
++fn pass_shadow(address: u64, len: u64, times: &mut Option<&mut PassTimes>) -> Option<crate::shadow::Found> {
++    let start = times.as_ref().map(|_| std::time::Instant::now());
++    let answer = if copy_memo() {
++        find_in_list(address, len).map(crate::shadow::Found::Shared)
++    } else {
++        crate::shadow::found_measured(address, len, times.as_deref_mut().map(|t| &mut t.resolution))
++    };
++    if let (Some(t), Some(start)) = (times, start) {
++        t.add(5, start);
++    }
++    answer
++}
++
+ fn buffer_srv(
+     address: u64,
+     len: u64,
+     desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
+     at: D3D12_CPU_DESCRIPTOR_HANDLE,
++    mut times: Option<&mut PassTimes>,
+ ) -> Option<(Kept, u32)> {
+     let ahead = crate::bufahead::fetch_begin();
+-    let shadow = if copy_memo() {
+-        find_in_list(address, len).map(crate::shadow::Found::Shared)
+-    } else {
+-        crate::shadow::found(address, len)
+-    };
++    let shadow = pass_shadow(address, len, &mut times);
+     crate::bufahead::fetch_end(ahead, address, len, shadow.as_ref().map_or(0, |s| std::sync::Arc::as_ptr(&**s) as usize));
+     let Some(shadow) = shadow else {
+         null_buffer(buffer_null::NO_COPY);
+         return None;
+     };
+-    let (on_grid, shift) = buffer_srv_on(&shadow, address, len, desc, at)?;
++    let start = times.as_ref().map(|_| std::time::Instant::now());
++    let result = buffer_srv_on(&shadow, address, len, desc, at, times.as_deref_mut());
++    if let (Some(clock), Some(start)) = (times, start) {
++        clock.add(9, start); // Includes the SRV write.
++    }
++    let (on_grid, shift) = result?;
+     Some((Some(on_grid.unwrap_or_else(|| shadow.buffer.clone())), shift))
+ }
+ 
+@@ -3044,6 +3190,7 @@ fn buffer_srv_on(
+     len: u64,
+     mut desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
+     at: D3D12_CPU_DESCRIPTOR_HANDLE,
++    mut times: Option<&mut PassTimes>,
+ ) -> Option<(Option<ID3D12Resource>, u32)> {
+     use buffer_null as w;
+     let offset = shadow.offset(address);
+@@ -3166,7 +3313,9 @@ fn buffer_srv_on(
+         () if stride > 0 => u64::from(stride),
+         () => crate::resource::element(desc.Format.0 as u32).map_or(0, |e| e.0),
+     };
+-    crate::byteviews::srv(&host.device, on_grid.as_ref().unwrap_or(&shadow.buffer), &desc, bytes, at);
++    timed_part(&mut times, 6, || {
++        crate::byteviews::srv(&host.device, on_grid.as_ref().unwrap_or(&shadow.buffer), &desc, bytes, at)
++    });
+     #[cfg(feature = "diagnostics")]
+     made_how(
+         false,
+@@ -3188,14 +3337,11 @@ fn buffer_uav(
+     len: u64,
+     mut desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
+     at: D3D12_CPU_DESCRIPTOR_HANDLE,
++    mut times: Option<&mut PassTimes>,
+ ) -> Option<(Kept, u32)> {
+     use buffer_null as w;
+     let ahead = crate::bufahead::fetch_begin();
+-    let shadow = if copy_memo() {
+-        find_in_list(address, len).map(crate::shadow::Found::Shared)
+-    } else {
+-        crate::shadow::found(address, len)
+-    };
++    let shadow = pass_shadow(address, len, &mut times);
+     crate::bufahead::fetch_end(ahead, address, len, shadow.as_ref().map_or(0, |s| std::sync::Arc::as_ptr(&**s) as usize));
+     let Some(shadow) = shadow else {
+         null_buffer(w::NO_COPY);
+@@ -3283,10 +3429,10 @@ fn buffer_uav(
+     }
+     let host = host()?;
+     // SAFETY: a live buffer and a slot of our heap.
+-    unsafe {
++    timed_part(&mut times, 6, || unsafe {
+         host.device
+             .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), at)
+-    };
++    });
+     crate::shows::wrote(at, Some(&shadow.buffer), "as an unordered buffer view");
+     #[cfg(feature = "diagnostics")]
+     made_how(
+@@ -3637,12 +3783,24 @@ fn ahead_range(view: &View) -> Option<(u64, u64)> {
+ }
+ 
+ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept, u32)> {
++    make_timed(view, at, None)
++}
++
++fn timed_part<T>(times: &mut Option<&mut PassTimes>, kind: usize, work: impl FnOnce() -> T) -> T {
++    let Some(clock) = times else { return work() };
++    let start = std::time::Instant::now();
++    let result = work();
++    clock.add(kind, start);
++    result
++}
++
++fn make_timed(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, mut times: Option<&mut PassTimes>) -> Option<(Kept, u32)> {
+     let host = host()?;
+     let device = &host.device;
+     match view {
+         &View::Constant(address, size) => {
+             let ahead = crate::bufahead::fetch_begin();
+-            let shadow = find_in_list(address, u64::from(size));
++            let shadow = timed_part(&mut times, 5, || find_in_list(address, u64::from(size)));
+             crate::bufahead::fetch_end(
+                 ahead,
+                 address,
+@@ -3663,13 +3821,13 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
+                 SizeInBytes: constant_bytes(size),
+             };
+             // SAFETY: a slot of our heap; the range lies in the host copy.
+-            unsafe { device.CreateConstantBufferView(Some(&desc), at) };
++            timed_part(&mut times, 6, || unsafe { device.CreateConstantBufferView(Some(&desc), at) });
+             crate::shows::wrote(at, Some(&shadow.buffer), "as a constant view");
+             Some((Some(shadow.buffer.clone()), 0))
+         }
+         View::Shader(resource, desc) => {
+             let resource = *resource as crate::object::This;
+-            if let Some(copy) = crate::resource::host_copy(resource) {
++            if let Some(copy) = timed_part(&mut times, 8, || crate::resource::host_copy(resource)) {
+                 let texture = &copy.texture;
+                 // The title's views of textures with a stencil plane, as it
+                 // describes them (format, dimension, component mapping, a
+@@ -3705,29 +3863,29 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
+                     return None;
+                 }
+                 // SAFETY: a live texture and a slot of our heap.
+-                unsafe {
++                timed_part(&mut times, 6, || unsafe {
+                     device.CreateShaderResourceView(
+                         texture,
+                         desc.as_ref().map(std::ptr::from_ref),
+                         at,
+                     )
+-                };
++                });
+                 crate::shows::wrote(at, Some(texture), "as a shader view of an object");
+                 Some((Some(texture.clone()), 0))
+             } else if let (Some((data, len)), Some(desc)) =
+                 (crate::resource::buffer_bytes(resource), desc)
+             {
+-                buffer_srv(data as u64, len, srv_desc(desc), at)
++                buffer_srv(data as u64, len, srv_desc(desc), at, times)
+             } else {
+                 None
+             }
+         }
+         View::Unordered(resource, _counter, desc) => {
+             let resource = *resource as crate::object::This;
+-            let Some(texture) = crate::resource::host_resource(resource) else {
++            let Some(texture) = timed_part(&mut times, 8, || crate::resource::host_resource(resource)) else {
+                 return match (crate::resource::buffer_bytes(resource), desc) {
+                     (Some((data, len)), Some(desc)) => {
+-                        buffer_uav(data as u64, len, uav_desc(desc), at)
++                        buffer_uav(data as u64, len, uav_desc(desc), at, times)
+                     }
+                     _ => None,
+                 };
+@@ -3772,14 +3930,14 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
+                 return None;
+             }
+             // SAFETY: a live texture and a slot of our heap.
+-            unsafe {
++            timed_part(&mut times, 6, || unsafe {
+                 device.CreateUnorderedAccessView(
+                     texture,
+                     None::<&ID3D12Resource>,
+                     desc.as_ref().map(std::ptr::from_ref),
+                     at,
+                 )
+-            };
++            });
+             crate::shows::wrote(at, Some(texture), "as an unordered view of an object");
+             Some((Some(texture.clone()), 0))
+         }
+@@ -3804,8 +3962,8 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
+             if crate::texevents::takes(view) {
+                 return make_event(view, at).map(|(kept, _)| (kept, 0));
+             }
+-            if let Some(view) = placed_texture_with(view, true) {
+-                let made = make(&view, at);
++            if let Some(view) = timed_part(&mut times, 7, || placed_texture_with(view, true)) {
++                let made = make_timed(&view, at, times);
+                 #[cfg(feature = "diagnostics")]
+                 if made.is_none()
+                     && let View::Shader(r, _) = view
+@@ -3835,9 +3993,9 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
+             let (address, len) = buffer_extent(view)?;
+             let words: &[u32; 10] = desc[..10].try_into().unwrap_or(&[0; 10]);
+             if *unordered {
+-                buffer_uav(address, len, uav_desc(words), at)
++                buffer_uav(address, len, uav_desc(words), at, times)
+             } else {
+-                buffer_srv(address, len, srv_desc(words), at)
++                buffer_srv(address, len, srv_desc(words), at, times)
+             }
+         }
+     }
+diff --git a/crates/larp-gpu/src/descriptor/viewbench.rs b/crates/larp-gpu/src/descriptor/viewbench.rs
+index a528e7f547c656b78dc0ffd32d00480aeb144b46..892a2198fbd503fa57900e81db63a97c55241845 100644
+--- a/crates/larp-gpu/src/descriptor/viewbench.rs
++++ b/crates/larp-gpu/src/descriptor/viewbench.rs
+@@ -262,3 +262,66 @@ fn round() -> (Vec<(&'static str, f64)>, usize) {
+ 
+     (rows, views.index.len())
+ }
++
++/// CPU control for a slow Present drain. Keep the observed batch sizes and
++/// intervening calls, varying the unknown descriptor pressure independently.
++/// Callbacks exercise the actual FIFO, without issuing any D3D12 commands.
++#[test]
++#[ignore = "release timing, run alone with --ignored --nocapture --test-threads=1"]
++fn submission_burst_timing() {
++    use crate::submitahead::{Drain, drain, on, push_call};
++    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
++    use std::sync::{Arc, Mutex};
++
++    const BATCHES: [usize; 7] = [32, 32, 32, 32, 33, 33, 20];
++    assert!(on(), "this benchmark requires the submit worker");
++    let mut table = fresh();
++    let (live, _, _) = filled(&mut table);
++    let keys: Vec<_> = live.into_iter().map(|(_, key)| key).collect();
++    let shared = Arc::new((Mutex::new(table), keys, AtomicUsize::new(0)));
++    let caller = std::thread::current().id();
++    let (tx, rx) = std::sync::mpsc::channel();
++    push_call(move || tx.send(std::thread::current().id()).unwrap());
++    assert_ne!(caller, rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(), "synchronous fallback");
++    drain(Drain::Present);
++
++    for reads in [0, 16, 128, 512] {
++        let mut elapsed = Vec::new();
++        let mut waits = Vec::new();
++        for turn in 0..110 {
++            shared.2.store(0, Relaxed);
++            let start = Instant::now();
++            for (i, lists) in BATCHES.into_iter().enumerate() {
++                let work = Arc::clone(&shared);
++                push_call(move || {
++                    let mut rng = Rng(0x2545_f491_4f6c_dd1d ^ (turn * 7 + i as u64));
++                    if reads > 0 {
++                        let mut table = work.0.lock().unwrap();
++                        for _ in 0..lists * reads {
++                            let key = work.1[rng.below(work.1.len())];
++                            black_box(read(&mut table, key).expect("live descriptor"));
++                        }
++                    }
++                    work.2.fetch_add(lists, Relaxed);
++                });
++                push_call(|| {});
++            }
++            let wait = Instant::now();
++            drain(Drain::Present);
++            let drain_us = wait.elapsed().as_micros();
++            let total_us = start.elapsed().as_micros();
++            assert_eq!(shared.2.load(Relaxed), BATCHES.iter().sum::<usize>());
++            if turn >= 10 {
++                elapsed.push(total_us);
++                waits.push(drain_us);
++            }
++        }
++        elapsed.sort_unstable();
++        waits.sort_unstable();
++        println!(
++            "reads/list={reads} n=100 total_us p50={} p95={} p99={} max={} drain_us p95={} max={} over35ms={}",
++            elapsed[49], elapsed[94], elapsed[98], elapsed[99], waits[94], waits[99],
++            elapsed.iter().filter(|&&us| us > 35_000).count()
++        );
++    }
++}
+diff --git a/crates/larp-gpu/src/dlss.rs b/crates/larp-gpu/src/dlss.rs
+index 95b67aa1365abf27790de0629bcaa2be61391d91..27946b2aa8159395c24df68f6f2d615486712882 100644
+--- a/crates/larp-gpu/src/dlss.rs
++++ b/crates/larp-gpu/src/dlss.rs
+@@ -1743,6 +1743,7 @@ fn make_feature(
+         ray_reconstruction = rr,
+         "DLSS: feature made"
+     );
++    crate::handoff::begin();
+     Some(Feature {
+         handle: handle as usize,
+         params: params as usize,
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index 2480e8da9bee6b6ca4a0d4e9dd0997fe6ab3194e..353b4e149f24b07e8b423996674aae14b8bc48fb 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -1741,6 +1741,9 @@ struct Picked {
+ 
+ mod watches;
+ 
++#[cfg(test)]
++mod contention;
++
+ /// The pass's slots of one host heap, with what names the ones to look at
+ /// again: a release by the entry of the view it ends, a change of host
+ /// copies by the memory it is told for.
+@@ -1809,6 +1812,10 @@ impl Picked {
+ /// passes, slots, spans and copies.
+ static HEAP_PICKS: std::sync::Mutex<Option<std::collections::HashMap<usize, Picks>>> = std::sync::Mutex::new(None);
+ 
++// Sequence the successful pass and catch-up acquisitions while the lock is held.
++// A gap means an unreported acquisition, so do not infer ownership across it.
++static PICK_SEQUENCE: AtomicU64 = AtomicU64::new(0);
++
+ /// A title descriptor heap's `HostHeap` is destroyed (`crate::descriptor::Heap`'s drop):
+ /// its buffer views' picks go.
+ pub(crate) fn forget_heap(host: &crate::descriptor::host::HostHeap) {
+@@ -3346,6 +3353,8 @@ impl State {
+     /// False if the draw or dispatch must not run: a root SRV it reads
+     /// could not be given a view.
+     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
++        use crate::handoff::BindPhase;
++        let mut bind_timer = crate::handoff::slow_bind(compute, p.pso.as_raw() as u64);
+         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
+         // Scope thread-local weak shadow lookups (`descriptor::host::find_in_list`)
+         // to this list while binding this draw/dispatch (zero TLS traffic when off).
+@@ -3369,6 +3378,7 @@ impl State {
+         CAST_USE.with_borrow_mut(CastUse::clear);
+         #[cfg(feature = "diagnostics")]
+         self.watch_picks(p, compute);
++        bind_timer.phase(BindPhase::Heaps);
+         // Heaps first: a root signature with directly indexed heaps must be
+         // set after them.
+         if self.host_heaps != self.heaps {
+@@ -3385,6 +3395,7 @@ impl State {
+             self.host_heaps = self.heaps;
+             self.host_roots = [0; 2];
+         }
++        bind_timer.phase(BindPhase::Signature);
+         let root = p.root.as_raw() as usize;
+         if self.host_roots[usize::from(compute)] != root {
+             // SAFETY: an open list and a live root signature.
+@@ -3403,7 +3414,7 @@ impl State {
+         let changed_pipeline = self.host_pipeline != p.pso.as_raw() as usize;
+         if changed_pipeline {
+             // SAFETY: an open list and a live pipeline.
+-            unsafe { l.SetPipelineState(&p.pso) };
++            bind_timer.observe_pipeline(&p.bind_uses, p.pso.as_raw() as u64, || unsafe { l.SetPipelineState(&p.pso) });
+             self.host_pipeline = p.pso.as_raw() as usize;
+             // (Once per list each: `crate::bindfast`.)
+             // (`LARP_LOCK_TRIMS=1` skips them as `LARP_BIND_FAST=1` does.)
+@@ -3430,6 +3441,7 @@ impl State {
+             self.host_depth_bias = Some(bias);
+         }
+         for stage in &p.stages {
++            bind_timer.phase(BindPhase::Stage);
+             let t = stage.translated();
+             let plan = &stage.plan;
+             // Diagnostics, with the fed heap's check: what the stage's roots
+@@ -3458,6 +3470,7 @@ impl State {
+             crate::nullviews::begin();
+             // A stage that reads a view descriptor through a table reads
+             // its view tables through lists (`t<SLOT_TABLES>`).
++            bind_timer.phase(BindPhase::Tables);
+             let mut made = std::mem::take(&mut self.scratch.made);
+             made.clear();
+             let list_view = if plan.lists {
+@@ -3479,6 +3492,7 @@ impl State {
+             };
+             #[cfg(feature = "diagnostics")]
+             crate::nullviews::end(stage.shader.stage, &stage.shader.hash);
++            bind_timer.phase(BindPhase::Memory);
+             STORES.set(true);
+             if made.iter().any(|m| m.1 == u32::MAX) {
+                 once!(
+@@ -3504,6 +3518,7 @@ impl State {
+             } else {
+                 None
+             };
++            bind_timer.phase(BindPhase::Constants);
+             if let Some((param, dwords)) = stage.user_data {
+                 let mut values = std::mem::take(&mut self.scratch.values);
+                 values.clear();
+@@ -3544,6 +3559,7 @@ impl State {
+                 // SAFETY: an open list; `values` covers the parameter.
+                 unsafe { self.sent.constants(list, compute, param, &values) };
+             }
++            bind_timer.phase(BindPhase::Views);
+             self.scratch.made = made;
+             // The instance arrays of the top levels bound to the structure views (`crate::rt`).
+             let mut arrays = [None; larp_shader::emit::sites::RTAS_VIEWS as usize];
+@@ -3639,6 +3655,7 @@ impl State {
+                     unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
+                 }
+             }
++            bind_timer.phase(BindPhase::Uavs);
+             for &(slot, param) in &stage.root_uavs {
+                 if crate::rt::is_positions_slot(slot) {
+                     // (written by the structure builds: `crate::host`'s wait for those on the compute queue)
+@@ -3982,7 +3999,13 @@ impl State {
+         // copies of its memory changed (`descriptor::stage::changes_in`).
+         // At a heap's first pass, and after more releases or changes than
+         // their logs keep, it looks at all of them.
++        let trace = crate::submitzones::log_slow();
++        let mut times = crate::descriptor::host::PassTimes::start();
++        let capture = crate::handoff::recording("pick") || crate::handoff::recording("heaplock");
++        let mark = || if trace || capture { started.elapsed().as_micros() as u64 } else { 0 };
+         let mut kept = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
++        let locked = mark();
++        let ticket = if capture || times.is_some() { PICK_SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1 } else { 0 };
+         let picks = kept
+             .get_or_insert_with(Default::default)
+             .entry(std::ptr::from_ref(host) as usize)
+@@ -3997,6 +4020,13 @@ impl State {
+         let ended = crate::descriptor::ended_count();
+         let changes = crate::descriptor::stage::changes_in(picks.seq, seq);
+         let entries = crate::descriptor::ended_in(picks.ended, ended);
++        // Only the result of the history lookup proves a gap. Writers may
++        // advance either log between reading its sequence and acquiring it.
++        let first = picks.passes == 0;
++        let changes_lost = !first && changes.is_none();
++        let entries_lost = !first && entries.is_none();
++        let change_count = seq.saturating_sub(picks.seq);
++        let ended_count = ended.saturating_sub(picks.ended);
+         let mut slots = host.buffer_changes();
+         let mut why = [0u64; 5];
+         let all = match (picks.passes, changes, entries) {
+@@ -4061,6 +4091,7 @@ impl State {
+         for (count, n) in HEAP_PASS_WHY.iter().zip(why) {
+             count.fetch_add(n, Ordering::Relaxed);
+         }
++        let selected = mark();
+         // Whether the device was there before the pass: a view that removes
+         // it is named below.
+         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+@@ -4075,7 +4106,7 @@ impl State {
+             let swept = (n >= named)
+                 .then(|| (host.buffer_changed(index), crate::descriptor::stage::seq(), crate::descriptor::ended_count()));
+             let handle = heap.handle(index);
+-            let view = handle.and_then(|handle| host.mirror(index, handle, true));
++            let view = handle.and_then(|handle| host.pass_mirror(index, handle, &mut times));
+             let now = match (&view, handle) {
+                 (Some(view), Some(handle)) => {
+                     // Every 64 views while the device lives (a cheap query).
+@@ -4095,7 +4126,7 @@ impl State {
+                     }
+                     // The copy the slot shows (`buffer_copy`), not the one
+                     // the view's range alone would find.
+-                    crate::descriptor::host::buffer_copy_watched(view).map(|(found, watch)| {
++                    crate::descriptor::host::pass_copy(view, &mut times).map(|(found, watch)| {
+                         let copy = found.map(|((shadow, address, len), _)| {
+                             #[cfg(feature = "diagnostics")]
+                             if host.shows(index, &shadow.buffer) == Some(false) {
+@@ -4163,10 +4194,32 @@ impl State {
+             }
+         }
+         // Per host copy, the span its picked views cover ([`Picks`]' own).
++        let resolved = mark();
++        let report = |released: u64| {
++            let total = mark();
++            if capture {
++                crate::handoff::mark("heaplock", locked, released - locked, ticket);
++                crate::handoff::mark("pick", selected - locked, resolved - selected, ticket);
++                crate::handoff::mark("publish", released - resolved, total - released, ticket);
++                crate::handoff::mark("heap", slots.len() as u64, change_count as u64, ticket);
++            }
++            if let Some(stats) = &times {
++                stats.report("pass", ticket, released - locked, total - released);
++            }
++            if trace && (all || total >= 5_000 || frame % 240 == 0) {
++                tracing::info!(target: "larp_gpu::host::meter",
++                    frame, current = crate::frame::current(), first, full = all, changes_lost, entries_lost,
++                    change_count, ended_count, slots = slots.len(), lock_us = locked,
++                    select_us = selected - locked, resolve_us = resolved - selected,
++                    finish_us = released - resolved, after_unlock_us = total - released, total_us = total,
++                    "heap pass diagnostic");
++            }
++        };
+         let views = picks.views;
+         if let Some(fast) = picks.fast.as_deref_mut() {
+             let (copies, bytes) = Self::heap_pass_fast(fast, list, frame);
+             drop(kept);
++            report(mark());
+             Self::heap_pass_said(slots.len(), views, copies, bytes, started);
+             return;
+         }
+@@ -4176,6 +4229,7 @@ impl State {
+             .filter_map(|span| Some((span.shadow.clone(), *span.from.keys().next()?, *span.to.keys().next_back()?)))
+             .collect();
+         drop(kept);
++        let released = mark();
+         let bytes: u64 = spans.iter().map(|s| s.2 - s.1).sum();
+         // Memory that is not write-watched is copied whole by every refresh.
+         // It was once refreshed only every 120 frames (unmapped pages read
+@@ -4187,8 +4241,8 @@ impl State {
+         // Only this frame's refreshes matter (`EVERY` is 1): the map starts
+         // over each frame, where it once kept every copy's number for the run.
+         static WHOLE: std::sync::Mutex<Option<(u64, crate::host::FastMap<usize, u64>)>> = std::sync::Mutex::new(None);
+-        let mut whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
+-        let (seen_frame, whole) = whole.get_or_insert_with(Default::default);
++        let mut whole_guard = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
++        let (seen_frame, whole) = whole_guard.get_or_insert_with(Default::default);
+         if *seen_frame != frame {
+             *seen_frame = frame;
+             whole.clear();
+@@ -4209,6 +4263,8 @@ impl State {
+             }
+             shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
+         }
++        drop(whole_guard);
++        report(released);
+         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
+         HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
+         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
+@@ -4243,6 +4299,9 @@ impl State {
+         wait: bool,
+     ) -> Option<usize> {
+         let _zone = larp_tracy::zone_fine!("draw: heap buffer views catch-up");
++        let mut times = crate::descriptor::host::PassTimes::start();
++        let start = ((wait || times.is_some()) && crate::submitzones::log_slow()).then(std::time::Instant::now);
++        let mark = || start.map_or(0, |t| t.elapsed().as_micros() as u64);
+         let mut kept = if wait {
+             HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner())
+         } else {
+@@ -4252,10 +4311,12 @@ impl State {
+                 Err(std::sync::TryLockError::WouldBlock) => return None,
+             }
+         };
++        let ticket = times.as_ref().map_or(0, |_| PICK_SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1);
+         let picks = kept.as_mut()?.get_mut(&(std::ptr::from_ref(host) as usize))?;
+         if picks.passes == 0 {
+             return None;
+         }
++        let locked = mark();
+         // Taken under the picks' lock, as the pass takes them.
+         let mut slots = host.buffer_changes();
+         if slots.is_empty() {
+@@ -4263,12 +4324,13 @@ impl State {
+         }
+         slots.sort_unstable();
+         slots.dedup();
++        let sorted = mark();
+         let mut asks = Vec::with_capacity(slots.len());
+         for &index in &slots {
+             drop(picks.take(index));
+             let Some(handle) = heap.handle(index) else { continue };
+-            let Some(view) = host.mirror(index, handle, true) else { continue };
+-            let Some((found, watch)) = crate::descriptor::host::buffer_copy_watched(&view) else { continue };
++            let Some(view) = host.pass_mirror(index, handle, &mut times) else { continue };
++            let Some((found, watch)) = crate::descriptor::host::pass_copy(&view, &mut times) else { continue };
+             let copy = found.map(|((shadow, address, len), _)| (shadow.shared(), address, address + len));
+             if let Some((shadow, from, to)) = &copy {
+                 asks.push((shadow.clone(), *from, *to));
+@@ -4276,9 +4338,25 @@ impl State {
+             picks.put(index, Picked { copy, watch, entry: crate::descriptor::entry_at(handle) });
+         }
+         drop(kept);
++        let mirrored = mark();
++        let copies = asks.len();
++        let mut requested = 0u64;
+         for (shadow, from, to) in asks {
++            if start.is_some() {
++                requested = requested.saturating_add(to - from);
++            }
+             shadow.refresh(list, from, to - from, Ask::sized(Who::HeapViews, to - from));
+         }
++        let end = mark();
++        if let Some(stats) = &times {
++            stats.report(if wait { "submit" } else { "record" }, ticket, mirrored - locked, end - mirrored);
++        }
++        if end >= 3_000 {
++            tracing::info!(target: "larp_gpu::host::meter",
++                frame = crate::frame::current(), wait, ticket, slots = slots.len(), copies, requested,
++                lock_us = locked, changes_us = sorted - locked, mirror_us = mirrored - sorted,
++                refresh_us = end - mirrored, "slow submission catchup");
++        }
+         Some(slots.len())
+     }
+ 
+@@ -4493,6 +4571,7 @@ impl State {
+         self.note_program(list, "dispatch");
+         #[cfg(feature = "diagnostics")]
+         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
++        let issue = crate::handoff::issue_sample();
+         match group_base(p) {
+             Some((param, dword)) if x > crate::indirect::PART => {
+                 // More than the host runs in one dimension: in parts.
+@@ -4512,6 +4591,11 @@ impl State {
+             // SAFETY: an open list with everything set.
+             _ => unsafe { list.list.Dispatch(x, y, z) },
+         }
++        if let Some(start) = issue {
++            let end = std::time::Instant::now();
++            crate::handoff::mark_at(end, "dispatchprobe", end.duration_since(start).as_nanos() as u64,
++                u64::from(x), p.pso.as_raw() as u64);
++        }
+         // (`LARP_AMBIENT_BAND`, `LARP_AMBIENT_BAND_LOG`) the bounce light band's passes after its two programs.
+         if crate::ambient::active() && crate::ambient::after_dispatch(list, p, || self.record_views(p, true)) {
+             self.after_foreign(list);
+diff --git a/crates/larp-gpu/src/draw/contention.rs b/crates/larp-gpu/src/draw/contention.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..a9ddfb59f0131e7da035fa6fc904824a6804881a
+--- /dev/null
++++ b/crates/larp-gpu/src/draw/contention.rs
+@@ -0,0 +1,147 @@
++//! CPU-only pressure on the actual picks lock and submit worker. Synthetic
++//! placed views have no host copies. Never dereference their address fields.
++//! This isolates index maintenance from D3D12 mirroring and GPU waits.
++use super::{HEAP_PICKS, Picked, Picks, forget_heap_at, joined};
++use crate::descriptor::{View, host::buffer_range};
++use crate::submitahead::{Drain, drain, on, push_call};
++use std::sync::mpsc;
++use std::time::{Duration, Instant};
++
++const KEY: usize = usize::MAX - 8;
++const LIVE: u32 = 80_000;
++const CHANGED: u32 = 2_492;
++const BATCHES: [usize; 7] = [32, 33, 32, 33, 33, 37, 6];
++
++fn pick(i: u32) -> Picked {
++    let mut resource = [0; 14];
++    resource[0] = 1;
++    resource[4] = 16_384;
++    let mut desc = [0; 16];
++    desc[1] = 1;
++    desc[6] = 4096;
++    desc[7] = 4;
++    desc[10] = i * 32768;
++    desc[11] = 1;
++    let (base, size) = buffer_range(&View::Placed(false, resource, desc)).unwrap();
++    Picked {
++        copy: None,
++        watch: (base, base + size),
++        entry: Some(i),
++    }
++}
++
++fn rebuild(picks: &mut Picks, slots: &[u32], same: bool) {
++    for &slot in slots {
++        let now = pick(slot);
++        if same && picks.slots.get(&slot).is_some_and(|old| old.same(&now)) {
++            continue;
++        }
++        drop(picks.take(slot));
++        picks.put(slot, now);
++    }
++}
++
++#[test]
++#[ignore = "CPU timing, run alone in release with --nocapture"]
++fn descriptor_contention() {
++    assert!(on());
++    let caller = std::thread::current().id();
++    let (probe, worker) = mpsc::channel();
++    push_call(move || probe.send(std::thread::current().id()).unwrap());
++    assert_ne!(worker.recv_timeout(Duration::from_secs(5)).unwrap(), caller);
++    drain(Drain::Present);
++    for (indexed, same) in [(false, false), (true, false), (false, true), (true, true)] {
++        run_case(indexed, same);
++    }
++}
++
++fn run_case(indexed: bool, same: bool) {
++    let all: Vec<_> = (0..LIVE).collect();
++    let changed: Vec<_> = (0..CHANGED).map(|i| i * 31).collect();
++    let changes = joined((0..20).map(|i| pick(i * 4000).watch).collect());
++    let mut picks = Picks {
++        by_watch: super::watches::Watches::for_benchmark(indexed),
++        ..Default::default()
++    };
++    rebuild(&mut picks, &all, false);
++    assert_eq!(pick(1).watch.1 - pick(1).watch.0, 16_384);
++    assert!(
++        HEAP_PICKS
++            .lock()
++            .unwrap()
++            .get_or_insert_with(Default::default)
++            .insert(KEY, picks)
++            .is_none()
++    );
++
++    // Vary the unknown amount of preceding work. The full sweep is a
++    // stress bound, not evidence a full sweep happened during gameplay.
++    for previous in [&all[..0], &changed[..], &all[..]] {
++        let mut measurements = Vec::new();
++        for round in 0..23 {
++            let (entered, started) = mpsc::channel();
++            let (done, result) = mpsc::channel();
++            let mut guard = HEAP_PICKS.lock().unwrap();
++            let heap = guard.as_mut().unwrap().get_mut(&KEY).unwrap();
++            let dirty = changed.clone();
++            push_call(move || {
++                let start = Instant::now();
++                entered.send(()).unwrap();
++                let mut guard = HEAP_PICKS.lock().unwrap();
++                let lock = start.elapsed().as_micros();
++                let heap = guard.as_mut().unwrap().get_mut(&KEY).unwrap();
++                // Catch-up always takes and replaces slots, even with PICKS_SAME.
++                rebuild(heap, &dirty, false);
++                drop(guard);
++                done.send((lock, start.elapsed().as_micros() - lock))
++                    .unwrap();
++            });
++            // Only the first batch runs catch-up. Other calls model FIFO
++            // positions, not graphics work. Do not wait for them under the lock.
++            started.recv_timeout(Duration::from_secs(5)).unwrap();
++            let start = Instant::now();
++            let mut slots = previous.to_vec();
++            if previous.len() != all.len() {
++                heap.by_watch.meeting(&changes, &mut slots);
++            }
++            slots.sort_unstable();
++            slots.dedup();
++            let scan = start.elapsed().as_micros();
++            rebuild(heap, &slots, same);
++            let pass = start.elapsed().as_micros();
++            drop(guard);
++            for _ in 1..BATCHES.len() * 2 {
++                push_call(|| {});
++            }
++            drain(Drain::Present);
++            let (lock, update) = result.recv_timeout(Duration::from_secs(5)).unwrap();
++            if round >= 3 {
++                measurements.push([scan, pass, lock, update]);
++            }
++        }
++        let guard = HEAP_PICKS.lock().unwrap();
++        let heap = &guard.as_ref().unwrap()[&KEY];
++        assert_eq!(heap.by_entry.len(), LIVE as usize);
++        assert_eq!(heap.slots.len(), LIVE as usize);
++        assert!(all.iter().all(|&slot| heap.slots[&slot].same(&pick(slot))));
++        let mut hits = Vec::new();
++        heap.by_watch.meeting(&changes, &mut hits);
++        hits.sort_unstable();
++        assert_eq!(hits, (0..20).map(|i| i * 4000).collect::<Vec<_>>());
++        drop(guard);
++        let mut us = [[0; 3]; 4];
++        for i in 0..4 {
++            measurements.sort_unstable_by_key(|row| row[i]);
++            us[i] = [measurements[9][i], measurements[18][i], measurements[19][i]];
++        }
++        println!(
++            "index={indexed} same={same} prior={} n=20 us [median,p95,max] scan={:?} pass={:?} lock={:?} update={:?}",
++            previous.len(),
++            us[0],
++            us[1],
++            us[2],
++            us[3]
++        );
++    }
++    forget_heap_at(KEY);
++}
+diff --git a/crates/larp-gpu/src/draw/watches.rs b/crates/larp-gpu/src/draw/watches.rs
+index ade1c4ba99986da0cfb38d5a76ebb0ae88c38ba5..aea4ba7409880c40c9e6b13758ff274ddecf43ef 100644
+--- a/crates/larp-gpu/src/draw/watches.rs
++++ b/crates/larp-gpu/src/draw/watches.rs
+@@ -36,6 +36,11 @@ impl Watches {
+         Self::with_index(crate::perf_flags::watch_index())
+     }
+ 
++    #[cfg(test)]
++    pub(super) fn for_benchmark(indexed: bool) -> Self {
++        Self::with_index(indexed)
++    }
++
+     fn with_index(indexed: bool) -> Self {
+         Self { indexed, flat: Default::default(), short: BTreeMap::new(), long: Default::default() }
+     }
+diff --git a/crates/larp-gpu/src/frame.rs b/crates/larp-gpu/src/frame.rs
+index c563578d75622da93d73b3cfb463eb5bd79aa477..bcc82e07cad3d2e6ba631f9414231acb8423cfff 100644
+--- a/crates/larp-gpu/src/frame.rs
++++ b/crates/larp-gpu/src/frame.rs
+@@ -308,7 +308,8 @@ pub(crate) extern "system" fn wait(
+         larp_tracy::frame_mark_named!("title frame (origin event)");
+         crate::host::tick();
+         crate::stall::start();
+-        crate::cpusample::start();
++        crate::handoff::prepare(current, larp_core::config::USER_DIR);
++        crate::mips::read_reserve::start();
+         crate::reflex::submit_begin();
+         if !token.is_null() {
+             // SAFETY: checked non-null; the title passes its token.
+diff --git a/crates/larp-gpu/src/framecap.rs b/crates/larp-gpu/src/framecap.rs
+index 71eff130740b6593bda55adb6ef212002f5baa24..1f4ca3d507e46f50f88fa1043d7f25d6b68678eb 100644
+--- a/crates/larp-gpu/src/framecap.rs
++++ b/crates/larp-gpu/src/framecap.rs
+@@ -240,6 +240,7 @@ static WAITED_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
+ 
+ /// Waits until `due` (from `now`), counted in [`WAITED_US`].
+ fn wait(due: Instant, now: Instant) {
++    let _cap = crate::handoff::span("cap", 0, 0);
+     if due <= now {
+         return;
+     }
+diff --git a/crates/larp-gpu/src/framewaits.rs b/crates/larp-gpu/src/framewaits.rs
+index 158abae449c31f6d400862ee00cee61c484b93ac..6a1940a532ba6374db08384d258439e8a7425276 100644
+--- a/crates/larp-gpu/src/framewaits.rs
++++ b/crates/larp-gpu/src/framewaits.rs
+@@ -119,10 +119,17 @@ thread_local! {
+ /// A call being timed ([`call`]).
+ pub(crate) struct Timed(Option<(Call, Instant)>);
+ 
++// Isolated handoff capture. Keep individual calls distinct: waits on
++// different threads can overlap and must not be summed as frame time.
++pub(crate) fn handoff() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| larp_core::switch::on("LARP_LOG_HANDOFF"))
++}
++
+ /// The title made the call `what` on this thread: timed until what this
+ /// returns is dropped.
+ pub(crate) fn call(what: Call) -> Timed {
+-    if !crate::cardzones::times() || INSIDE.replace(true) {
++    if !(crate::cardzones::times() || handoff() || crate::handoff::recording("call")) || INSIDE.replace(true) {
+         return Timed(None);
+     }
+     match what {
+@@ -138,6 +145,15 @@ impl Drop for Timed {
+         let Some((what, since)) = self.0 else { return };
+         INSIDE.set(false);
+         let us = since.elapsed().as_micros() as u64;
++        crate::handoff::mark("call", us, what as u64, 0);
++        if handoff() && us >= 4_000 {
++            tracing::info!(target: "larp_gpu::host::meter", frame = crate::frame::current(),
++                thread = ?std::thread::current().id(), kind = NAMES[what as usize], us,
++                "handoff call");
++        }
++        if !crate::cardzones::times() {
++            return;
++        }
+         let sum = &IN[what as usize];
+         sum[0].fetch_add(1, Relaxed);
+         sum[1].fetch_add(us, Relaxed);
+@@ -171,6 +187,7 @@ const PENDING_MOST: usize = 4096;
+ 
+ /// The title called a queue's `Signal` of `fence` to `value`.
+ pub(crate) fn signalled(fence: usize, value: u64) {
++    crate::handoff::mark("signal", fence as u64, value, 0);
+     if !crate::cardzones::times() {
+         return;
+     }
+@@ -184,6 +201,7 @@ pub(crate) fn signalled(fence: usize, value: u64) {
+ /// `fence` has taken `value`: the title's signals of it up to there have
+ /// what they asked for.
+ pub(crate) fn reached(fence: usize, value: u64) {
++    crate::handoff::mark("reach", fence as u64, value, 0);
+     if !crate::cardzones::times() {
+         return;
+     }
+@@ -251,7 +269,7 @@ pub fn title_sleep(at: usize, ms: u32, sleep: impl FnOnce()) {
+     let times = crate::cardzones::times();
+     // `LARP_WAIT_PROFILE`: the loops' exits against the fence's sets (`crate::waitprof`).
+     let profile = crate::waitprof::on();
+-    if !times && !profile {
++    if !times && !profile && !handoff() {
+         return sleep();
+     }
+     let key = at + 1;
+@@ -268,6 +286,15 @@ pub fn title_sleep(at: usize, ms: u32, sleep: impl FnOnce()) {
+     }
+     sleep();
+     let returned = Instant::now();
++    let elapsed_us = returned.duration_since(began).as_micros() as u64;
++    if elapsed_us >= 100 {
++        crate::handoff::mark("sleep", elapsed_us, u64::from(ms), 0);
++    }
++    if handoff() && returned.duration_since(began) >= Duration::from_millis(4) {
++        tracing::info!(target: "larp_gpu::host::meter", frame = crate::frame::current(),
++            thread = ?std::thread::current().id(), requested_ms = ms,
++            us = returned.duration_since(began).as_micros() as u64, "handoff sleep");
++    }
+     if let Some(sums) = sums {
+         sums[0].fetch_add(1, Relaxed);
+         sums[1].fetch_add(returned.duration_since(began).as_nanos() as u64, Relaxed);
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 11f9780ce4981cdb7a76522bb21f948dc7c970df..2c4096f8d93d762982d574c0ea94e38ea0ca6ef8 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -6239,6 +6239,7 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
+     working(was_working);
+     let us = waiting.elapsed().as_micros() as u64;
+     LATE_STATS[12].fetch_add(us, Ordering::Relaxed);
++    crate::handoff::mark("relay", us, why as u64, 0);
+     LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
+     SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
+ }
+@@ -6566,6 +6567,7 @@ impl Host {
+     /// A new list, open for recording on one of this thread's allocators.
+     #[track_caller]
+     pub(crate) fn new_list(&self) -> windows::core::Result<HostList> {
++        let _time = crate::handoff::RecycleClock::start(13);
+         self.counted_list(true)
+     }
+ 
+@@ -9805,7 +9807,9 @@ impl Host {
+         }
+         // One submission at a time from preparation to copy-back: snapshots
+         // and the ranges shaders write are per host copy, not per submission.
++        let acquiring = crate::handoff::span("submitlock", 0, 0);
+         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
++        drop(acquiring);
+         #[cfg(feature = "diagnostics")]
+         let locked = std::time::Instant::now();
+         crate::submitzones::to(crate::submitzones::Place::Plan);
+@@ -10857,6 +10861,7 @@ impl HostList {
+     /// with nothing recorded since: it is opened, and holds nothing of what
+     /// it held before.
+     pub(crate) fn open(&self) {
++        let _time = crate::handoff::RecycleClock::start(14);
+         if let Err(e) = self.open_side(LEASE_LIST, &self.list) {
+             fail(format_args!("a host command list did not reset ({e})"));
+         }
+@@ -10869,7 +10874,11 @@ impl HostList {
+     /// allocators back. It stays closed and holds nothing to run
+     /// ([`HostList::released`]) until it is opened again.
+     pub(crate) fn release(&self) {
+-        self.clear();
++        {
++            let _time = crate::handoff::RecycleClock::start(8);
++            self.clear();
++        }
++        let _leases = crate::handoff::RecycleClock::start(9);
+         if crate::perf_flags::submit_trims() {
+             // (`LARP_SUBMIT_TRIMS=1`: the allocators given back with the lock let go, PR #272)
+             let old = std::mem::take(&mut *self.leases.lock().unwrap_or_else(|e| e.into_inner()));
+@@ -10914,6 +10923,7 @@ impl HostList {
+         self._alive.used();
+         self.id.store(fresh_id(), Ordering::Relaxed);
+         {
++            let _time = crate::handoff::RecycleClock::start(10);
+             let _zone = larp_tracy::zone!("list reset: deferred");
+             let mut deferred = self.deferred();
+             deferred.clear();
+diff --git a/crates/larp-gpu/src/host/meter.rs b/crates/larp-gpu/src/host/meter.rs
+index c7d52106d3bf32fb0653a860b2152b53e392711f..23d474f38cbe67cc6557f4d211a14f7b37acf03b 100644
+--- a/crates/larp-gpu/src/host/meter.rs
++++ b/crates/larp-gpu/src/host/meter.rs
+@@ -37,6 +37,12 @@ impl Meter {
+     pub(super) fn intervals_line(&mut self) {
+         let mut times = std::mem::take(&mut self.intervals);
+         if times.len() >= 2 {
++            // Emit before sorting. The minimal log retains this module after world entry.
++            static LOG_INTERVALS: OnceLock<bool> = OnceLock::new();
++            if *LOG_INTERVALS.get_or_init(|| larp_core::switch::on("LARP_LOG_FRAME_INTERVALS")) {
++                let intervals = times.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
++                tracing::info!("base frame intervals us: {intervals}");
++            }
+             let mut steps: Vec<u32> = times.windows(2).map(|w| w[0].abs_diff(w[1])).collect();
+             times.sort_unstable();
+             steps.sort_unstable();
+diff --git a/crates/larp-gpu/src/host/present.rs b/crates/larp-gpu/src/host/present.rs
+index 2c3d3076fdbdceaa0e79280a7f75f7d1ba8e0ce5..dd570d8409bac152004e36681be472c87d8b2a5b 100644
+--- a/crates/larp-gpu/src/host/present.rs
++++ b/crates/larp-gpu/src/host/present.rs
+@@ -22,6 +22,8 @@ impl Host {
+         frame: u64,
+     ) -> Option<bool> {
+         let _zone = larp_tracy::zone!("present: copy and Present");
++        crate::handoff::mark("host", 0, 0, 0);
++        let handoff = crate::framewaits::handoff().then(std::time::Instant::now);
+         let texture = &shown.texture;
+         // SAFETY: a live resource.
+         let desc = unsafe { texture.GetDesc() };
+@@ -252,7 +254,19 @@ impl Host {
+                 let called = std::time::Instant::now();
+                 // The frame cap and pacing (`crate::framecap`): with Streamline's or Skodar's frame generation one present is all of a frame's pictures.
+                 crate::framecap::pace((crate::streamline::active() || crate::skodar::ready()) && crate::dlssfg::running().is_some(), true);
++                let dxgi = handoff.map(|_| std::time::Instant::now());
++                crate::handoff::mark("dxgi", called.elapsed().as_micros() as u64, 0, 0);
+                 presented(p.swap_chain.Present(0, present_flags()));
++                crate::handoff::mark("returned", 0, 0, 0);
++                if let (Some(start), Some(dxgi)) = (handoff, dxgi) {
++                    let returned = std::time::Instant::now();
++                    tracing::info!(target: "larp_gpu::host::meter", frame = crate::frame::current(),
++                        thread = ?std::thread::current().id(),
++                        setup_us = called.duration_since(start).as_micros() as u64,
++                        pace_us = dxgi.duration_since(called).as_micros() as u64,
++                        dxgi_us = returned.duration_since(dxgi).as_micros() as u64,
++                        "handoff host present");
++                }
+                 crate::mousetrace::present();
+                 if flown != 0 {
+                     present_ahead(flown, air, called.elapsed());
+diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
+index 988f491ef5a0e26c6f249a9227ccb2af21c829b7..873a6e278b8338a7e7aed484a416f5f09ae498a1 100644
+--- a/crates/larp-gpu/src/lib.rs
++++ b/crates/larp-gpu/src/lib.rs
+@@ -21,6 +21,7 @@ mod hitch;
+ /// The heartbeat line every 5 minutes and the shader cache's counts (1.3).
+ pub mod heartbeat;
+ pub mod framewaits;
++pub use larp_recorder as handoff;
+ pub mod waitprof;
+ pub mod monitor;
+ pub mod mfg_unlock;
+@@ -110,7 +111,7 @@ mod constcheck;
+ pub mod passrec;
+ #[cfg(feature = "diagnostics")]
+ mod copystat;
+-mod cpusample;
++use larp_recorder::cpusample;
+ pub mod descriptor;
+ pub mod device;
+ mod bindfast;
+diff --git a/crates/larp-gpu/src/list.rs b/crates/larp-gpu/src/list.rs
+index af32f527a5da314a33d69a0794c4dc15378d9a52..05d08075ede139596b1fdc95e22d147dd7ff53c7 100644
+--- a/crates/larp-gpu/src/list.rs
++++ b/crates/larp-gpu/src/list.rs
+@@ -352,12 +352,17 @@ static SPARE_STATES: std::sync::Mutex<Vec<crate::draw::State>> = std::sync::Mute
+ 
+ /// A cleared draw state ([`SPARE_STATES`]), or a new one.
+ fn spare_state() -> crate::draw::State {
+-    SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner()).pop().unwrap_or_default()
++    let mut clock = crate::handoff::RecycleClock::start(0);
++    let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
++    clock.acquired();
++    spare.pop().unwrap_or_default()
+ }
+ 
+ /// A host list that has run and was given back ([`IDLE`]), if one is kept.
+ fn idle_list() -> Option<crate::host::HostList> {
++    let mut clock = crate::handoff::RecycleClock::start(1);
+     let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
++    clock.acquired();
+     let Idle(list, bytes) = idle.0.pop()?;
+     idle.1 -= bytes;
+     Some(list)
+@@ -399,6 +404,7 @@ pub(crate) fn spare_list() -> Option<crate::host::HostList> {
+ /// (their allocators with them) and kept for [`fresh_list`] and
+ /// [`spare_list`].
+ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
++    let _batch = crate::handoff::RecycleClock::start(4);
+     if crate::perf_flags::opt_list_reuse() {
+         let mut states = Vec::with_capacity(lists.len());
+         let mut to_idle = Vec::with_capacity(lists.len());
+@@ -406,10 +412,14 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
+         let mut projected = idle_len;
+         for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
+             if let Some(mut state) = _state {
++                let _time = crate::handoff::RecycleClock::start(5);
+                 state.clear();
+                 states.push(state);
+             }
+-            drop(_uploads);
++            {
++                let _time = crate::handoff::RecycleClock::start(6);
++                drop(_uploads);
++            }
+             if !ran.contains(&i) {
+                 #[cfg(feature = "diagnostics")]
+                 crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
+@@ -420,13 +430,16 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
+                 crate::copystat::add(crate::copystat::C::HostListsOver, 1);
+                 continue;
+             }
++            let _time = crate::handoff::RecycleClock::start(7);
+             host.release();
+             let bytes = host.scratch_kept();
+             to_idle.push((host, bytes));
+             projected += 1;
+         }
+         if !states.is_empty() {
++            let mut clock = crate::handoff::RecycleClock::start(2);
+             let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
++            clock.acquired();
+             for state in states {
+                 if spare.len() < IDLE_MOST.0 {
+                     spare.push(state);
+@@ -436,7 +449,9 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
+             }
+         }
+         if !to_idle.is_empty() {
++            let mut clock = crate::handoff::RecycleClock::start(3);
+             let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
++            clock.acquired();
+             for (host, bytes) in to_idle {
+                 if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+                     idle.0.push(Idle(host, bytes));
+@@ -1059,10 +1074,16 @@ extern "system" fn list_type(this: This) -> u32 {
+ }
+ extern "system" fn close(this: This) -> HRESULT {
+     let _zone = larp_tracy::zone!("list: close");
++    let began = crate::handoff::recording("closed").then(std::time::Instant::now);
+     if let Some(host) = host_list(this) {
+         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
+         host.close();
+     }
++    if let Some(began) = began {
++        crate::handoff::mark("closed", began.elapsed().as_micros() as u64, this as u64, 0);
++        // Counts belong to the recording thread since its previous close.
++        crate::handoff::mark("commands", this as u64, DRAW_COUNT.replace(0), DISPATCH_COUNT.replace(0));
++    }
+     S_OK
+ }
+ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {
+@@ -1071,6 +1092,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
+     }
+     larp_tracy::title_thread_name("title: records lists");
+     let _zone = larp_tracy::zone!("list: reset");
++    crate::handoff::mark("reset", this as u64, allocator as u64, 0);
+     // Every submission of the list has run (submissions are waited for).
+     // SAFETY: the title passes one of our lists.
+     let uploads = unsafe { &(*this.cast::<List>()).uploads };
+@@ -2578,7 +2600,13 @@ mod state {
+     }
+ }
+ 
++thread_local! {
++    static DRAW_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
++    static DISPATCH_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
++}
++
+ fn count_draw() {
++    if crate::handoff::requested("closed") { DRAW_COUNT.set(DRAW_COUNT.get() + 1); }
+     // Only the debug report of attempted commands reads these counters.
+     // Leave the native-frame and optional card timing measurements alone.
+     if cfg!(feature = "diagnostics") { DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+@@ -2674,6 +2702,7 @@ pub(crate) fn take_indirect() -> u64 {
+ }
+ static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+ fn count_dispatch() {
++    if crate::handoff::requested("closed") { DISPATCH_COUNT.set(DISPATCH_COUNT.get() + 1); }
+     if cfg!(feature = "diagnostics") { DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+ }
+ static DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+diff --git a/crates/larp-gpu/src/mips.rs b/crates/larp-gpu/src/mips.rs
+index f2ad2d67909bcd898d45ed9a33a2360ca2ffcd70..6fd19daed27d543ca2cef78526bf470a147ee054 100644
+--- a/crates/larp-gpu/src/mips.rs
++++ b/crates/larp-gpu/src/mips.rs
+@@ -235,6 +235,8 @@ use windows::Win32::Graphics::Direct3D12::*;
+ use crate::descriptor::View;
+ use crate::texevents::{Hosted, Shape};
+ 
++pub(crate) mod read_reserve;
++
+ /// The bit every handle has set and no address has.
+ pub const HANDLE: u64 = 1 << 62;
+ 
+@@ -433,6 +435,10 @@ struct Buffer {
+ struct Memory {
+     at: *mut u8,
+     len: usize,
++    // Zero for ordinary allocations. Logical bounds always use len.
++    slot_len: usize,
++    // Local correlation only. Never expose a pointer or a resource identifier.
++    sample: u64,
+ }
+ 
+ // SAFETY: plain heap memory, written by the storage workers through their
+@@ -444,8 +450,22 @@ unsafe impl Sync for Memory {}
+ impl Memory {
+     /// `len` zeroed bytes.
+     fn zeroed(len: usize) -> Arc<Memory> {
+-        let at = Box::into_raw(vec![0u8; len].into_boxed_slice()).cast::<u8>();
+-        Arc::new(Memory { at, len })
++        let started = crate::handoff::recording("mip").then(std::time::Instant::now);
++        let ready = read_reserve::take(len);
++        let slot_len = ready.as_ref().map_or(0, |b| b.len());
++        let bytes = ready.unwrap_or_else(|| vec![0u8; len].into_boxed_slice());
++        let at = Box::into_raw(bytes).cast::<u8>();
++        let sample = started.map_or(0, |start| {
++            let us = start.elapsed().as_micros() as u64;
++            static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
++            let id = SEQUENCE.fetch_add(1, Relaxed);
++            crate::handoff::mark("mip", len as u64, id, us);
++            if slot_len != 0 {
++                crate::handoff::mark("ready", len as u64, id, slot_len as u64);
++            }
++            id
++        });
++        Arc::new(Memory { at, len, sample, slot_len })
+     }
+ 
+     /// The bytes, to read.
+@@ -461,9 +481,40 @@ impl Memory {
+ 
+ impl Drop for Memory {
+     fn drop(&mut self) {
+-        // SAFETY: the box `zeroed` made, freed only here.
+-        drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.at, self.len)) });
++        // SAFETY: only the last Arc can reclaim the original full allocation.
++        // Storage requests and detiling keep their own references until done.
++        let full = if self.slot_len == 0 { self.len } else { self.slot_len };
++        let bytes = unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.at, full)) };
++        if self.slot_len != 0 {
++            read_reserve::retire(bytes);
++        } else {
++            drop(bytes);
++        }
++        if self.sample != 0 {
++            crate::handoff::mark("retire", self.len as u64, self.sample, 0);
++        }
++    }
++}
++
++#[test]
++fn a_padded_read_stays_live_and_exposes_only_the_request() {
++    let bytes = vec![0u8; 704 << 10].into_boxed_slice();
++    let len = 700416;
++    let slot_len = bytes.len();
++    let at = Box::into_raw(bytes).cast::<u8>();
++    // Use a local owner to avoid returning a fabricated slot to a global pool.
++    let memory = Arc::new(Memory { at, len, slot_len, sample: 0 });
++    let mut hold = memory.clone();
++    drop(memory);
++    // SAFETY: this test has exclusive access and there are no pending writes.
++    unsafe {
++        hold.at.add(len - 1).write(5);
++        assert_eq!(hold.bytes().len(), len);
++        assert_eq!(hold.bytes()[len - 1], 5);
+     }
++    let owned = Arc::get_mut(&mut hold).unwrap();
++    owned.len = slot_len;
++    owned.slot_len = 0;
+ }
+ 
+ /// What a storage request whose destination lies in a transient buffer
+@@ -508,8 +559,17 @@ struct Mips {
+ static MIPS: Mutex<Option<Mips>> = Mutex::new(None);
+ 
+ fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
++    let start = crate::handoff::recording("mipsowner").then(std::time::Instant::now);
+     let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
+-    f(g.get_or_insert_with(Mips::default))
++    let acquired = start.map(|_| std::time::Instant::now());
++    let result = f(g.get_or_insert_with(Mips::default));
++    drop(g);
++    if let (Some(start), Some(acquired)) = (start, acquired) {
++        let wait = (acquired - start).as_micros() as u64;
++        let held = acquired.elapsed().as_micros() as u64;
++        if wait + held >= 10 { crate::handoff::mark("mipsowner", wait, held, 0); }
++    }
++    result
+ }
+ 
+ /// Buffers registered and not landed: with none, a request's destination
+@@ -738,7 +798,11 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
+     }
+     add(READS, 1);
+     add(READ_BYTES, len);
++    let waiting = crate::handoff::recording("miplock").then(std::time::Instant::now);
+     with_mips(|m| {
++        if let Some(start) = waiting {
++            crate::handoff::mark("miplock", len, 0, start.elapsed().as_micros() as u64);
++        }
+         let mut check = None;
+         let change = match mip_record(m, handle) {
+             Err(kind) => {
+diff --git a/crates/larp-gpu/src/mips/read_reserve.rs b/crates/larp-gpu/src/mips/read_reserve.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d38d2c6535d5200e5a07c0475e573414d9b03b6f
+--- /dev/null
++++ b/crates/larp-gpu/src/mips/read_reserve.rs
+@@ -0,0 +1,178 @@
++//! Opt-in CPU read destinations. Slots include boxes on loan and in transit.
++//! Only the worker creates and clears slots. Never wait for capacity on a read.
++use std::sync::{
++    Mutex, OnceLock,
++    atomic::{AtomicBool, Ordering::Relaxed},
++    mpsc,
++};
++use std::time::{Duration, Instant};
++
++type Bytes = Box<[u8]>;
++// Round the expensive medium requests to 64 KiB boundaries. Larger reads
++// already take a cheap allocator path. Do not borrow from another class.
++const BINS: [(usize, usize); 3] = [(704 << 10, 110), (384 << 10, 40), (192 << 10, 24)];
++const SLOTS: usize = BINS[0].1 + BINS[1].1 + BINS[2].1;
++const _: () =
++    assert!(BINS[0].0 * BINS[0].1 + BINS[1].0 * BINS[1].1 + BINS[2].0 * BINS[2].1 <= 96 << 20);
++static POOL: OnceLock<Option<Pool>> = OnceLock::new();
++
++struct Pool {
++    ready: [Mutex<Vec<Bytes>>; 3],
++    dirty: mpsc::SyncSender<Bytes>,
++    demand: AtomicBool,
++}
++
++fn class(len: usize) -> Option<usize> {
++    if len < 128 << 10 {
++        return None;
++    }
++    BINS.iter().rposition(|&(size, _)| len <= size)
++}
++
++impl Pool {
++    fn new() -> (Self, mpsc::Receiver<Bytes>) {
++        let (dirty, rx) = mpsc::sync_channel(SLOTS);
++        (
++            Self {
++                ready: BINS.map(|(_, n)| Mutex::new(Vec::with_capacity(n))),
++                dirty,
++                demand: AtomicBool::new(false),
++            },
++            rx,
++        )
++    }
++
++    fn take(&self, len: usize) -> Option<Bytes> {
++        let i = class(len)?;
++        self.demand.store(true, Relaxed);
++        self.ready[i].try_lock().ok()?.pop()
++    }
++
++    fn publish(&self, i: usize, mut bytes: Bytes) {
++        // Clear page contents including padding before making the box visible.
++        bytes.fill(0);
++        self.ready[i]
++            .lock()
++            .unwrap_or_else(|e| e.into_inner())
++            .push(bytes);
++    }
++
++    fn trim(&self, made: &mut [usize; 3]) {
++        for (i, bin) in self.ready.iter().enumerate() {
++            let mut q = bin.lock().unwrap_or_else(|e| e.into_inner());
++            while let Some(bytes) = q.pop() {
++                made[i] -= 1;
++                drop(q);
++                drop(bytes);
++                q = bin.lock().unwrap_or_else(|e| e.into_inner());
++            }
++        }
++    }
++
++    fn run(&self, rx: mpsc::Receiver<Bytes>) {
++        let mut made = [0; 3];
++        let mut last = None;
++        let mut allowed = false;
++        let mut check = Instant::now();
++        loop {
++            if Instant::now() >= check {
++                let now = Instant::now();
++                if self.demand.swap(false, Relaxed) {
++                    last = Some(now)
++                }
++                allowed = last.is_some_and(|t| t.elapsed() < Duration::from_secs(5))
++                    && crate::host::available_physical_ram().is_some_and(|n| n >= 2 << 30);
++                if !allowed {
++                    self.trim(&mut made)
++                }
++                check = now + Duration::from_millis(200);
++                if allowed {
++                    for (i, &(size, n)) in BINS.iter().enumerate() {
++                        while made[i] < n {
++                            let mut v = Vec::new();
++                            if v.try_reserve_exact(size).is_err() {
++                                break;
++                            }
++                            v.resize(size, 0);
++                            self.publish(i, v.into_boxed_slice());
++                            made[i] += 1;
++                        }
++                    }
++                }
++            }
++            match rx.recv_timeout(check.saturating_duration_since(Instant::now())) {
++                Ok(bytes) => {
++                    // Only boxes from take() enter this channel.
++                    let i = class(bytes.len()).expect("known slot");
++                    if allowed {
++                        self.publish(i, bytes)
++                    } else {
++                        made[i] -= 1;
++                    }
++                }
++                Err(mpsc::RecvTimeoutError::Timeout) => continue,
++                Err(mpsc::RecvTimeoutError::Disconnected) => return,
++            }
++        }
++    }
++}
++
++pub(crate) fn start() {
++    POOL.get_or_init(|| {
++        if !larp_core::switch::on("LARP_MIP_READ_RESERVE") {
++            return None;
++        }
++        let (pool, rx) = Pool::new();
++        std::thread::Builder::new()
++            .name("mip-read-reserve".into())
++            .spawn(move || {
++                if let Some(p) = POOL.wait() {
++                    p.run(rx)
++                }
++            })
++            .ok()?;
++        Some(pool)
++    });
++}
++pub(super) fn take(len: usize) -> Option<Bytes> {
++    POOL.get()?.as_ref()?.take(len)
++}
++pub(super) fn retire(bytes: Bytes) {
++    if let Some(Some(p)) = POOL.get() {
++        // At most SLOTS boxes exist. A full channel cannot coexist with a loan.
++        let _ = p.dirty.try_send(bytes);
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn boundaries_and_contention() {
++        assert_eq!(class(0), None);
++        assert_eq!(class(128 << 10), Some(2));
++        assert_eq!(class(192 << 10), Some(2));
++        assert_eq!(class(352256), Some(1));
++        assert_eq!(class(700416), Some(0));
++        assert_eq!(class((704 << 10) + 1), None);
++        let (pool, _rx) = Pool::new();
++        let _held = pool.ready[0].lock().unwrap();
++        assert!(pool.take(700416).is_none());
++    }
++    #[test]
++    fn dirty_storage_is_unavailable_until_cleared_and_trim_excludes_loans() {
++        let (pool, rx) = Pool::new();
++        let mut made = [1, 0, 0];
++        let dirty = vec![0xa5; BINS[0].0].into_boxed_slice();
++        pool.dirty.try_send(dirty).unwrap();
++        assert!(pool.take(700416).is_none());
++        pool.publish(0, rx.recv().unwrap());
++        let loan = pool.take(700416).unwrap();
++        assert!(loan.iter().all(|v| *v == 0));
++        pool.trim(&mut made);
++        assert_eq!(made, [1, 0, 0]);
++        pool.publish(0, loan);
++        pool.trim(&mut made);
++        assert_eq!(made, [0; 3]);
++    }
++}
+diff --git a/crates/larp-gpu/src/pipeline/blobs.rs b/crates/larp-gpu/src/pipeline/blobs.rs
+index 34a037280035c649543197ba7458f47a7f2e0f8b..5a4464fda74906e4fee38e21ca97496866d31089 100644
+--- a/crates/larp-gpu/src/pipeline/blobs.rs
++++ b/crates/larp-gpu/src/pipeline/blobs.rs
+@@ -681,7 +681,16 @@ pub(crate) fn pipeline(
+     kind: &str,
+     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
+ ) -> windows::core::Result<ID3D12PipelineState> {
+-    pipeline_in(store(), name, kind, create, cached_blob)
++    if !crate::handoff::recording("pso") {
++        return pipeline_in(store(), name, kind, create, cached_blob);
++    }
++    // Stable FNV-1a of the cache key. Never export the blob.
++    let key = name.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100000001b3));
++    let _total = crate::handoff::span("pso", key, u64::from(kind == "compute"));
++    pipeline_in(store(), name, kind, |bytes| {
++        let _driver = crate::handoff::span(if bytes.is_some() { "blob" } else { "compile" }, key, bytes.map_or(0, |b| b.len() as u64));
++        create(bytes)
++    }, cached_blob)
+ }
+ 
+ fn pipeline_in<T>(
+diff --git a/crates/larp-gpu/src/pipeline/host.rs b/crates/larp-gpu/src/pipeline/host.rs
+index 82e593ec179dd5a983ce86ea89310c946a28855e..a80d8641fd98244ffd5b140ae8f85f561c1ee307 100644
+--- a/crates/larp-gpu/src/pipeline/host.rs
++++ b/crates/larp-gpu/src/pipeline/host.rs
+@@ -569,6 +569,7 @@ impl Stage {
+ }
+ 
+ pub(crate) struct HostPipeline {
++    pub(crate) bind_uses: crate::handoff::PipelineUses,
+     /// The depth bias the list sets for this pipeline (`LARP_DYNAMIC_DEPTH_BIAS`).
+     pub(crate) depth_bias: Option<[f32; 3]>,
+     /// The host pipeline it shares with other biased ones ([`shadow_pipeline`]).
+@@ -1118,6 +1119,7 @@ impl HostPipeline {
+             tracing::trace!(?shaders, "host pipeline: made");
+             crate::host::name(&pso, || format!("{shaders:?}"));
+             return Some(HostPipeline {
++                bind_uses: Default::default(),
+                 depth_bias: None,
+                 _shared_shadow: None,
+                 compute: true,
+@@ -1199,6 +1201,7 @@ impl HostPipeline {
+             tracing::trace!(?shaders, "host mesh pipeline: made");
+             crate::host::name(&pso, || format!("{shaders:?}"));
+             return Some(HostPipeline {
++                bind_uses: Default::default(),
+                 depth_bias,
+                 _shared_shadow: shared,
+                 compute: false,
+@@ -1346,6 +1349,7 @@ impl HostPipeline {
+             "host pipeline: graphics state"
+         );
+         Some(HostPipeline {
++            bind_uses: Default::default(),
+             depth_bias,
+             _shared_shadow: shared,
+             compute: false,
+diff --git a/crates/larp-gpu/src/queue.rs b/crates/larp-gpu/src/queue.rs
+index 0926ab97312bbe6c74ebfd72840f55f26c65fa74..920b8d0ea652f92702e7b69fb199bdfcd3dc734d 100644
+--- a/crates/larp-gpu/src/queue.rs
++++ b/crates/larp-gpu/src/queue.rs
+@@ -251,7 +251,14 @@ fn submit_cut(this: This, lists: &[This]) {
+         let began = std::time::Instant::now();
+         let ahead = Ahead::take(this, lists);
+         crate::dlssfg::submitted(lists);
+-        crate::submitahead::push_lists(ahead, began);
++        let ticket = crate::submitahead::push_lists(ahead, began);
++        // Record only identities in the original call after notification, outside the FIFO lock.
++        // Never dereference a list or retain a reference for diagnostics.
++        if ticket != 0 && crate::handoff::recording("ticketlist") {
++            for (index, &list) in lists.iter().enumerate() {
++                crate::handoff::mark("ticketlist", ticket, list as usize as u64, index as u64);
++            }
++        }
+         return;
+     }
+     // `LARP_VIEW_PASS_AHEAD`: the frame's pass over the heap's buffer views, made ahead in a
+@@ -422,17 +429,23 @@ impl Ahead {
+             return;
+         };
+         crate::cardzones::set_called(self.called);
+-        if self.asks
+-            && let Some(list) = crate::viewpass::before_asked()
+-        {
++        // Cumulative marks cover gaps outside the nested Host::submit timers.
++        let start = crate::submitzones::log_slow().then(std::time::Instant::now);
++        let mark = || start.map_or(0, |t| t.elapsed().as_micros() as u64);
++        let own = if self.asks { crate::viewpass::before_asked() } else { None };
++        let view = mark();
++        if let Some(list) = own {
+             submit_own(this, host, list);
+         }
++        let sent = mark();
+         // The lists before the first cut one run at once if the queue holds nothing,
+         // else go behind what it holds.
+         let (now, behind) = if lock(&queue(this).held).is_empty() { (self.head, Vec::new()) } else { (Vec::new(), self.head) };
++        let ready = mark();
+         for (taken, order) in now {
+             host.execute_late(taken, order, self.to, [0; 2]);
+         }
++        let head = mark();
+         let mut pushed = false;
+         {
+             let mut held = lock(&queue(this).held);
+@@ -452,7 +465,15 @@ impl Ahead {
+                 waiting.push(this as usize);
+             }
+         }
++        let held = mark();
+         release_held(false, Releaser::Queue);
++        let end = mark();
++        if end >= 8_000 {
++            tracing::info!(target: "larp_gpu::host::meter",
++                frame = crate::frame::current(), lists = self.lists, view_us = view, own_us = sent - view,
++                lock_us = ready - sent, head_us = head - ready, held_us = held - head, release_us = end - held,
++                "slow submission phases");
++        }
+     }
+ }
+ 
+@@ -1001,6 +1022,21 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
+         return;
+     }
+     let _timed = crate::framewaits::call(crate::framewaits::Call::Execute);
++    crate::handoff::mark("execute", u64::from(count), 0, 0);
++    if crate::framewaits::handoff() {
++        // A gap between calls on this thread says nothing about other queues.
++        thread_local! {
++            static PREVIOUS: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
++        }
++        let now = std::time::Instant::now();
++        if let Some(before) = PREVIOUS.replace(Some(now)) {
++            let us = now.duration_since(before).as_micros() as u64;
++            if us >= 8_000 {
++                tracing::info!(target: "larp_gpu::host::meter", frame = crate::frame::current(),
++                    thread = ?std::thread::current().id(), count, us, "handoff execute interval");
++            }
++        }
++    }
+     crate::cardzones::title_called();
+     if let Some(host) = crate::host::host() {
+         // SAFETY: the title passes `count` lists.
+@@ -1353,6 +1389,11 @@ extern "system" fn present(
+     larp_tracy::title_thread_name("title: presents");
+     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
+     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
++    crate::handoff::mark("present", 0, 0, 0);
++    if crate::framewaits::handoff() {
++        tracing::info!(target: "larp_gpu::host::meter", frame = crate::frame::current(),
++            thread = ?std::thread::current().id(), "handoff title present");
++    }
+     // `LARP_SUBMIT_AHEAD`: the frame's calls have run before it is shown.
+     crate::submitahead::drain(crate::submitahead::Drain::Present);
+     crate::cardzones::title_called();
+diff --git a/crates/larp-gpu/src/reflex.rs b/crates/larp-gpu/src/reflex.rs
+index bf976cd920ff71341db25186fc2c3a040cf52de4..4b9b9c3afd994904bad92907769f7ecfe1a92117 100644
+--- a/crates/larp-gpu/src/reflex.rs
++++ b/crates/larp-gpu/src/reflex.rs
+@@ -436,6 +436,7 @@ pub fn tick_begin() {
+         }
+         let slept = before.elapsed().as_micros() as u64;
+         SLEEPS.fetch_add(1, Relaxed);
++        crate::handoff::mark("reflex", slept, frame as u64, slept_ok as u64);
+         SLEPT_US.fetch_add(slept, Relaxed);
+         LONGEST_US.fetch_max(slept, Relaxed);
+     }
+diff --git a/crates/larp-gpu/src/rt.rs b/crates/larp-gpu/src/rt.rs
+index b673273834e4c86f70c90d594ee531d80139502b..c3f494c9c526367e1fd0e417a1d99449053a3734 100644
+--- a/crates/larp-gpu/src/rt.rs
++++ b/crates/larp-gpu/src/rt.rs
+@@ -2180,6 +2180,32 @@ struct Job {
+     sources: Vec<Source>,
+ }
+ 
++// Per-hook totals. Count unsuccessful input translations too. Each timer
++// lives on the recording worker and is absent outside the requested window.
++struct PrepClock {
++    start: std::time::Instant,
++    inputs: u64,
++    sizing: u64,
++    placement: u64,
++    attempts: u64,
++}
++
++impl PrepClock {
++    fn start() -> Option<Self> {
++        crate::handoff::recording("rtprep").then(|| Self {
++            start: std::time::Instant::now(), inputs: 0, sizing: 0, placement: 0, attempts: 0,
++        })
++    }
++
++    fn finish(self, list: usize, jobs: usize) {
++        let end = std::time::Instant::now();
++        let total = end.duration_since(self.start).as_nanos() as u64;
++        crate::handoff::mark_at(end, "rtprep", total, jobs as u64, list as u64);
++        crate::handoff::mark_at(end, "rtinputs", self.inputs, self.attempts, list as u64);
++        crate::handoff::mark_at(end, "rtsize", self.sizing, self.placement, list as u64);
++    }
++}
++
+ /// In place of the DLL's `BuildRaytracingAccelerationStructureBatched2X(list, count, descs)`:
+ /// the title's asks for compacted sizes (the descriptions' post-build information) are
+ /// answered from the host structures.
+@@ -2190,6 +2216,7 @@ struct Job {
+ /// the scratch the title gave it ([`title_scratch`]).
+ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
+     let Some(ready) = ready() else { return };
++    let mut prep = PrepClock::start();
+     C[C_CALL_BUILDS].fetch_add(1, Ordering::Relaxed);
+     crate::rtbuilds::call();
+     let count = u64::from(count.min(4096));
+@@ -2201,14 +2228,25 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
+         let d = descs as u64 + i * 80;
+         let Some(dest) = read::<u64>(d).filter(|&a| a != 0) else { continue };
+         let posts = post_asks(d);
+-        if let Some(mut job) = job(dest, d + 8) {
++        let start = prep.as_ref().map(|_| std::time::Instant::now());
++        let input = job(dest, d + 8);
++        if let (Some(p), Some(at)) = (&mut prep, start) {
++            p.inputs += at.elapsed().as_nanos() as u64;
++            p.attempts += 1;
++        }
++        if let Some(mut job) = input {
+             job.posts = posts;
++            let start = prep.as_ref().map(|_| std::time::Instant::now());
+             size_job(ready, &mut job);
++            if let (Some(p), Some(at)) = (&mut prep, start) {
++                p.sizing += at.elapsed().as_nanos() as u64;
++            }
+             // An update writes where its source stands and needs the source's bytes (D3D12: "the
+             // memory requirement for the output acceleration structure is the same as in the
+             // input"), not a full build's: the title updates a compacted structure in the range
+             // it allocated at the compacted size. An update with no structure to update is made
+             // a full build ([`record_jobs`]) and needs a full build's.
++            let place_start = prep.as_ref().map(|_| std::time::Instant::now());
+             let standing = (job.flags & 0x20 != 0)
+                 .then(|| map_read().as_ref().and_then(|m| m.get(&dest)).filter(|s| s.top == job.top && s.updatable).map(|s| s.size))
+                 .flatten();
+@@ -2217,14 +2255,20 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
+                 None if job.flags & 0x20 != 0 => (job.info.ResultDataMaxSizeInBytes, "an update with no structure, a full build"),
+                 None => (job.info.ResultDataMaxSizeInBytes, "a build"),
+             };
+-            let Some((block, span)) = placed(dest, need, what) else { continue };
+-            let Some(scratch) = title_scratch(dest, scratches[i as usize], &scratches) else { continue };
++            let placement = placed(dest, need, what).and_then(|block| {
++                title_scratch(dest, scratches[i as usize], &scratches).map(|scratch| (block, scratch))
++            });
++            if let (Some(p), Some(at)) = (&mut prep, place_start) {
++                p.placement += at.elapsed().as_nanos() as u64;
++            }
++            let Some(((block, span), scratch)) = placement else { continue };
+             job.block = Some(block);
+             job.span = span.map(|s| (s, need));
+             job.scratch = Some(scratch);
+             jobs.push(job);
+         }
+     }
++    if let Some(p) = prep { p.finish(list, jobs.len()); }
+     record(list, jobs, false);
+ }
+ 
+@@ -2309,6 +2353,7 @@ fn post_asks(d: u64) -> Vec<u64> {
+ /// bits of the dehydrated leaves against the geometries' flags ([`leaf_flags`]).
+ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const u64) {
+     let Some(ready) = ready() else { return };
++    let mut prep = PrepClock::start();
+     C[C_CALL_REHYDRATES].fetch_add(1, Ordering::Relaxed);
+     #[cfg(not(feature = "diagnostics"))]
+     let _ = cpu;
+@@ -2338,10 +2383,20 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const
+             reuse(dest, hit);
+             continue;
+         }
+-        if let Some(mut job) = job(dest, d + 8) {
++        let start = prep.as_ref().map(|_| std::time::Instant::now());
++        let input = job(dest, d + 8);
++        if let (Some(p), Some(at)) = (&mut prep, start) {
++            p.inputs += at.elapsed().as_nanos() as u64;
++            p.attempts += 1;
++        }
++        if let Some(mut job) = input {
+             job.flags &= !0x20;
+             job.compact = slim::compact_at_build(slim::slim().compact, job.top, job.flags);
++            let start = prep.as_ref().map(|_| std::time::Instant::now());
+             size_job(ready, &mut job);
++            if let (Some(p), Some(at)) = (&mut prep, start) {
++                p.sizing += at.elapsed().as_nanos() as u64;
++            }
+             #[cfg(feature = "diagnostics")]
+             leaf_flags(&job, d, cpu as u64, i);
+             if let Some(k) = key {
+@@ -2350,6 +2405,7 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const
+             jobs.push(job);
+         }
+     }
++    if let Some(p) = prep { p.finish(list, jobs.len()); }
+     record_then(list, jobs, true, move |t| {
+         for (dest, k, bytes) in keyed {
+             cache::built(t, dest, k, bytes);
+@@ -3191,12 +3247,26 @@ fn record_then(list: usize, jobs: Vec<Job>, rehydrate: bool, then: impl FnOnce(&
+     let mut jobs = Some(jobs);
+     let mut then = Some(then);
+     let mut on = |l: &HostList| {
++        let refresh = crate::handoff::recording("rtrefresh").then(std::time::Instant::now);
+         for (copy, at, len) in &copies {
+             copy.refresh(l, *at, *len, Ask::sized(Who::RtRange, *len));
+         }
+-        let passes = record_jobs(ready, l, jobs.take().unwrap_or_default(), rehydrate);
++        if let Some(at) = refresh {
++            let end = std::time::Instant::now();
++            crate::handoff::mark_at(end, "rtrefresh", end.duration_since(at).as_nanos() as u64, copies.len() as u64, list as u64);
++        }
++        let mut timing = crate::handoff::recording("rtbatch").then(BuildTiming::new);
++        let passes = record_jobs(ready, l, jobs.take().unwrap_or_default(), rehydrate, timing.as_mut());
++        if let Some(timing) = timing {
++            timing.finish(list as u64);
++        }
+         if let Some(then) = then.take() {
++            let start = refresh.map(|_| std::time::Instant::now());
+             then(l);
++            if let Some(at) = start {
++                let end = std::time::Instant::now();
++                crate::handoff::mark_at(end, "rtfinish", end.duration_since(at).as_nanos() as u64, u64::from(rehydrate), list as u64);
++            }
+         }
+         passes
+     };
+@@ -3221,8 +3291,72 @@ fn record_then(list: usize, jobs: Vec<Job>, rehydrate: bool, then: impl FnOnce(&
+     }
+ }
+ 
++/// CPU recording time only. Keep the hot loop allocation-free and emit
++/// one group after record_jobs returns, including on an early return.
++struct BuildTiming {
++    start: std::time::Instant,
++    first_ns: Option<u64>,
++    calls: u64,
++    sum_ns: u64,
++    peak_ns: u64,
++    shape: u64,
++}
++
++impl BuildTiming {
++    fn new() -> Self {
++        Self { start: std::time::Instant::now(), first_ns: None, calls: 0, sum_ns: 0, peak_ns: 0, shape: 0 }
++    }
++
++    fn add(&mut self, at: std::time::Instant, ns: u64, inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS) {
++        if self.calls == 0 {
++            self.first_ns = Some(at.duration_since(self.start).as_nanos() as u64);
++        }
++        if self.calls == 0 || ns > self.peak_ns {
++            self.peak_ns = ns;
++            let top = inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
++            self.shape = (u64::from(top) << 63) | ((inputs.Flags.0 as u64 & 0x7fff_ffff) << 32) | u64::from(inputs.NumDescs);
++        }
++        self.calls += 1;
++        self.sum_ns += ns;
++    }
++
++    fn finish(self, list: u64) {
++        let end = std::time::Instant::now();
++        let total = end.duration_since(self.start).as_nanos() as u64;
++        if total >= 100_000 {
++            crate::handoff::mark_at(end, "rtbatch", total, self.first_ns.unwrap_or(u64::MAX), list);
++            crate::handoff::mark_at(end, "rtcalls", self.sum_ns, self.calls, list);
++            if self.calls != 0 {
++                crate::handoff::mark_at(end, "rtpeak", self.peak_ns, self.shape, list);
++            }
++        }
++    }
++}
++
++#[test]
++fn rtbuild_peak_tracks_shape_and_preserves_first_offset() {
++    let mut clock = BuildTiming::new();
++    let at = clock.start + std::time::Duration::from_nanos(90);
++    let mut inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS::default();
++    inputs.NumDescs = 9;
++    inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
++    clock.add(at, 20, &inputs);
++    inputs.NumDescs = 4;
++    inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
++    inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE;
++    clock.add(at + std::time::Duration::from_nanos(30), 50, &inputs);
++    assert_eq!(clock.first_ns, Some(90));
++    assert_eq!((clock.calls, clock.sum_ns, clock.peak_ns, clock.shape), (2, 70, 50, (1 << 32) | 4));
++}
++
+ /// [`record`] on the host list `l`; whether a pass of ours ran.
+-fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool) -> bool {
++fn record_jobs(
++    ready: &Ready,
++    l: &HostList,
++    mut jobs: Vec<Job>,
++    rehydrate: bool,
++    mut timing: Option<&mut BuildTiming>,
++) -> bool {
+     let _zone = larp_tracy::zone!("ray tracing: host structure builds recorded");
+     let l4 = &l.list7;
+     // (`LARP_RT_REHYDRATE_SLIM`: once a frame, the compactions of rehydrates built earlier)
+@@ -3832,7 +3966,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
+                 DestBuffer: post_gpu + 8 * u64::from(s),
+                 InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+             });
++            let start = timing.as_ref().map(|_| std::time::Instant::now());
+             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
++            if let (Some(clock), Some(start)) = (timing.as_deref_mut(), start) {
++                let ns = start.elapsed().as_nanos() as u64;
++                clock.add(start, ns, &desc.Inputs);
++            }
+         }
+         // (`LARP_RT_NARROW_BARRIERS=1`: on what the builds, the position copies and the
+         // post-build information wrote alone; `LARP_RT_ENHANCED_BARRIERS=1`: one global barrier
+diff --git a/crates/larp-gpu/src/shadow.rs b/crates/larp-gpu/src/shadow.rs
+index d128ed96cb21f33bf0d1eed87618a9d6c09c1493..3f93a0ade0d671fb6d4c58522d27f2f43cfbccc2 100644
+--- a/crates/larp-gpu/src/shadow.rs
++++ b/crates/larp-gpu/src/shadow.rs
+@@ -4533,6 +4533,47 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
+ /// ask that uses the copy and lets it go.
+ #[track_caller]
+ pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
++    found_measured(address, len, None)
++}
++
++// Caller-owned totals. Each interval belongs to one stage, including
++// early returns. No shared counters or logging under the locks.
++#[derive(Default)]
++pub(crate) struct LookupTimes {
++    pub ns: [u64; 17],
++    pub counts: [u32; 17],
++    pub bytes: [u64; 4],
++}
++
++struct LookupClock<'a> {
++    totals: Option<&'a mut LookupTimes>,
++    last: Option<std::time::Instant>,
++    stage: usize,
++}
++
++impl LookupClock<'_> {
++    fn enter(&mut self, next: usize) {
++        if let (Some(t), Some(last)) = (&mut self.totals, &mut self.last) {
++            let now = std::time::Instant::now();
++            t.ns[self.stage] += now.duration_since(*last).as_nanos() as u64;
++            t.counts[self.stage] += 1;
++            *last = now;
++            self.stage = next;
++        }
++    }
++}
++
++#[track_caller]
++pub(crate) fn found_measured(address: u64, len: u64, totals: Option<&mut LookupTimes>) -> Option<Found> {
++    let last = totals.as_ref().map(|_| std::time::Instant::now());
++    let mut clock = LookupClock { totals, last, stage: 0 };
++    let answer = resolve(address, len, &mut clock);
++    clock.enter(0);
++    answer
++}
++
++#[track_caller]
++fn resolve(address: u64, len: u64, clock: &mut LookupClock<'_>) -> Option<Found> {
+     let end = address.checked_add(len.max(1))?;
+     // A piece's address (`crate::pieces`): its buffer's host copy object.
+     if crate::pieces::holds(address, len) {
+@@ -4559,7 +4600,7 @@ pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
+             kept.retain(|k| k.opened == opened);
+         }
+     });
+-    lookup(address, len, end).map(Found::Shared)
++    lookup(address, len, end, clock).map(Found::Shared)
+ }
+ 
+ /// The first 64 KiB of the address space: never mapped on Windows (nor
+@@ -4960,7 +5001,7 @@ static LOST: AtomicU64 = AtomicU64::new(0);
+ /// alive, the bytes of copies in the card's memory, the small copies) its
+ /// drop takes back (`impl Drop for Shadow`).
+ #[track_caller]
+-fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
++fn lookup(address: u64, len: u64, end: u64, clock: &mut LookupClock<'_>) -> Option<Arc<Shadow>> {
+     // Upload memory made for a copy's first upload ([`first_sends`]),
+     // carried to the next try. Declared before the table's guards: what is
+     // left of it is dropped after they are let go.
+@@ -4973,9 +5014,12 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
+         // under the read lock, which all recording threads share. Else what
+         // to make is decided there.
+         let (key, seen, plan) = {
++            clock.enter(1); // Read lock.
+             let map = buffers();
++            clock.enter(2); // Find the holder and long-lived copies.
+             let Some((key, from, until)) = holding_span(&map, address, end) else {
+-                return missed(map, address, end, len);
++                clock.enter(3);
++                return missed(map, address, end, len, clock);
+             };
+             let entry = &map[&key];
+             if let Some(shadow) = &entry.shadow {
+@@ -5040,6 +5084,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
+         // asks again; the maker holds `_maker` until its copy is stored or
+         // lost (the end of this pass of 'ask). The fed heap has a lock of
+         // its own ([`fed_for`]).
++        clock.enter(4); // Contention with a concurrent maker.
+         let _maker = if matches!(plan, Plan::Fed(..)) {
+             None
+         } else {
+@@ -5054,6 +5099,16 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
+         };
+         // Made with no lock held.
+         let copy = {
++            if let Some(t) = &mut clock.totals {
++                let kind = match &plan {
++                    Plan::Uploaded(_) => 0,
++                    Plan::Owned => 1,
++                    Plan::Fed(..) => 2,
++                    Plan::Mirrored => 3,
++                };
++                t.bytes[kind] += bytes;
++                clock.enter(5 + kind);
++            }
+             // `LARP_BUFFER_AHEAD`: this fetch makes a copy.
+             crate::bufahead::creating();
+             match plan {
+@@ -5071,7 +5126,9 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
+         let mut no_memory = false;
+         // Stored under the write lock, the entry found again.
+         loop {
++            clock.enter(9);
+             let mut map = buffers_mut();
++            clock.enter(10); // Revalidate and publish.
+             let entry = match holding(&map, address, end) {
+                 Some(k) if k == key => map.get_mut(&key).filter(|e| seen.holds(e)),
+                 _ => None,
+@@ -5104,12 +5161,14 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
+             let fill = copy.slab_fill();
+             let first = title_first || fill.is_some();
+             let sends = if first && !no_memory {
++                clock.enter(11);
+                 match first_sends(fill.unwrap_or(copy.len), &mut upload) {
+                     Ok(sends) => Some(sends),
+                     Err(want) => {
+                         // Nothing stored: both locks let go while it is made.
+                         drop(map);
+                         drop(upload.take());
++                        clock.enter(12);
+                         match want.make() {
+                             Some(made) => upload = Some(made),
+                             None => no_memory = true,
+@@ -5120,6 +5179,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
+             } else {
+                 None
+             };
++            clock.enter(10);
+             if let Some(object) = &copy.uploaded {
+                 object.first_use();
+             }
+@@ -5135,6 +5195,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
+             }
+             entry.shadow = Some(copy.clone());
+             drop(map);
++            clock.enter(16); // Initial fill and bookkeeping after publication.
+             match sends {
+                 Some((sends, piece)) => {
+                     match fill {
+@@ -5307,7 +5368,7 @@ fn slab_copy(start: u64, len: u64, size: u64, slab: crate::copyslab::Slab) -> Sh
+ /// lookup read it, is let go first): no copy in the first 64 KiB, else the
+ /// window outside buffers ([`loose`]).
+ #[track_caller]
+-fn missed<M: std::ops::Deref<Target = Buffers>>(map: M, address: u64, end: u64, len: u64) -> Option<Arc<Shadow>> {
++fn missed<M: std::ops::Deref<Target = Buffers>>(map: M, address: u64, end: u64, len: u64, clock: &mut LookupClock<'_>) -> Option<Arc<Shadow>> {
+     // The miss count (`crate::bufobj`): an ask in the two heaps that
+     // finds no registered object, and whether it begins inside a
+     // registered buffer and ends beyond it.
+@@ -5331,7 +5392,7 @@ fn missed<M: std::ops::Deref<Target = Buffers>>(map: M, address: u64, end: u64,
+         let what = if crossing { Miss::Crossing } else { Miss::Unknown };
+         crate::bufobj::missed(address as usize, (end - address) as usize, std::panic::Location::caller(), what);
+     }
+-    loose(address, end, len <= 1)
++    loose(address, end, len <= 1, clock)
+ }
+ 
+ /// Titles also use memory outside any buffer object as GPU memory (
+@@ -5387,8 +5448,10 @@ fn cover(windows: impl Iterator<Item = (u64, u64)>) -> u64 {
+ static LOOSE: Mutex<BTreeMap<(u64, u64), Arc<Shadow>>> = Mutex::new(BTreeMap::new());
+ 
+ #[track_caller]
+-fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
++fn loose(address: u64, end: u64, unsized_ask: bool, clock: &mut LookupClock<'_>) -> Option<Arc<Shadow>> {
++    clock.enter(13);
+     let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
++    clock.enter(14);
+     let (start, len) = window_of(address, end, WINDOW);
+     // A window that would begin in the first 64 KiB, for an ask above it
+     // ([`NULL_PAGE`]): none either. One run refused every ask below
+@@ -5420,6 +5483,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
+         note(shadow);
+         return Some(shadow.clone());
+     }
++    clock.enter(15);
+     // Memory the GPU owns: a window of its own in the card's memory, kept
+     // for the run. Outside buffers there it shows bytes no buffer's copy
+     // shares (said once: no such ask is expected, the title's pool holds
+diff --git a/crates/larp-gpu/src/submitahead.rs b/crates/larp-gpu/src/submitahead.rs
+index 9f0a70ce41472b3a3ab923cc5853670bca1ae424..61787068d570ea67d0b1f2108a233610e31d45a0 100644
+--- a/crates/larp-gpu/src/submitahead.rs
++++ b/crates/larp-gpu/src/submitahead.rs
+@@ -151,7 +151,7 @@ pub(crate) fn busy() -> bool {
+ }
+ 
+ /// Where the title's thread waits for the calls made so far ([`drain`]).
+-#[derive(Clone, Copy)]
++#[derive(Clone, Copy, Debug)]
+ pub(crate) enum Drain {
+     Present = 0,
+     Fence = 1,
+@@ -203,10 +203,11 @@ fn started() -> bool {
+ }
+ 
+ /// Gives the thread a call, behind those given before.
+-fn push(work: Work) {
++// FIFO tickets start at one. Synchronous fallback has no ticket.
++fn push(work: Work) -> u64 {
+     if !started() {
+         run(work);
+-        return;
++        return 0;
+     }
+     let mut line = lock();
+     if line.queue.len() >= MOST_QUEUED {
+@@ -221,16 +222,21 @@ fn push(work: Work) {
+     line.pushed += 1;
+     PUSHED.store(line.pushed, SeqCst);
+     STATS[QUEUED_MOST].fetch_max(line.queue.len() as u64, Relaxed);
++    let ticket = line.pushed;
++    let depth = line.queue.len();
+     drop(line);
+     GIVEN.notify_one();
++    crate::handoff::mark("queued", ticket, depth as u64, 0);
++    ticket
+ }
+ 
+ /// A title submission whose lists' host sides were taken (from `began`).
+-pub(crate) fn push_lists(ahead: crate::queue::Ahead, began: Instant) {
++pub(crate) fn push_lists(ahead: crate::queue::Ahead, began: Instant) -> u64 {
+     add(CALLS, 1);
+     add(LISTS, ahead.lists() as u64);
+-    push(Work::Lists(ahead));
++    let ticket = push(Work::Lists(ahead));
+     add(TAKE_US, began.elapsed().as_micros() as u64);
++    ticket
+ }
+ 
+ /// A queue's `Signal` or `Wait` behind the calls not run yet ([`busy`]).
+@@ -261,7 +267,13 @@ fn wait_all(why: Drain) {
+     }
+     drop(line);
+     add(DRAINS + 2 * why as usize, 1);
+-    add(DRAINS + 2 * why as usize + 1, began.elapsed().as_micros() as u64);
++    let us = began.elapsed().as_micros() as u64;
++    add(DRAINS + 2 * why as usize + 1, us);
++    crate::handoff::mark("drain", us, target, why as u64);
++    if us >= 30_000 && crate::submitzones::log_slow() {
++        tracing::info!(target: "larp_gpu::host::meter",
++            frame = crate::frame::current(), ?why, target, us, "slow submission drain");
++    }
+ }
+ 
+ fn run(work: Work) {
+@@ -317,19 +329,34 @@ fn worker() {
+         if delay > LATE_US {
+             add(LATE, 1);
+         }
++        let lists = match &work {
++            Work::Lists(batch) => batch.lists(),
++            Work::Call(_) => 0,
++        };
++        crate::submitzones::begin_batch();
+         let began = Instant::now();
+         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(work))).is_err() {
+             // As on the title's thread, where it could not unwind out of the call.
+             tracing::error!("submit ahead (LARP_SUBMIT_AHEAD): a title's queue call failed on larp-submit-ahead; ending");
+             std::process::abort();
+         }
+-        add(RUN_US, began.elapsed().as_micros() as u64);
+-        {
++        let run_us = began.elapsed().as_micros() as u64;
++        add(RUN_US, run_us);
++        let completed = {
+             let mut line = lock();
+             line.done += taken;
+             DONE.store(line.done, SeqCst);
+-        }
++            line.done
++        };
+         RAN.notify_all();
++        // Publish completion before tracing so a waiting title thread can already resume.
++        crate::handoff::mark("finished", run_us, completed, delay);
++        crate::submitzones::finish_batch(completed, taken as u64, lists as u64);
++        if (run_us >= 12_000 || delay >= 32_000) && crate::submitzones::log_slow() {
++            tracing::info!(target: "larp_gpu::host::meter",
++                frame = crate::frame::current(), completed, taken, lists, delay_us = delay, run_us,
++                "slow submission worker");
++        }
+     }
+ }
+ 
+diff --git a/crates/larp-gpu/src/submitzones.rs b/crates/larp-gpu/src/submitzones.rs
+index cad7c1235d953e045cc65fe0362f8d8339bc50fa..5ba1dc8505d755bf0ee4e4662ed464e441b7852f 100644
+--- a/crates/larp-gpu/src/submitzones.rs
++++ b/crates/larp-gpu/src/submitzones.rs
+@@ -121,7 +121,28 @@ thread_local! {
+     static CLOCK: std::cell::Cell<(Option<Place>, Option<std::time::Instant>)> = const { std::cell::Cell::new((None, None)) };
+ }
+ 
+-/// How many [`Place`]s there are.
++// Only the FIFO worker opens a batch. Count exclusive stage time in ns,
++// retaining tiny jobs without emitting an event on every transition.
++thread_local! {
++    static BATCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++    static PARTS: [std::cell::Cell<u64>; PLACES] = const { [const { std::cell::Cell::new(0) }; PLACES] };
++}
++
++pub(crate) fn begin_batch() {
++    BATCH.set(crate::handoff::recording("phase"));
++}
++
++pub(crate) fn finish_batch(ticket: u64, taken: u64, lists: u64) {
++    if !BATCH.replace(false) { return; }
++    crate::handoff::mark("batch", ticket, taken, lists);
++    PARTS.with(|parts| {
++        for (i, part) in parts.iter().enumerate() {
++            let ns = part.replace(0);
++            if ns != 0 { crate::handoff::mark("phase", ticket, i as u64, ns); }
++        }
++    });
++}
++
+ const PLACES: usize = Place::MipsRemake as usize + 1;
+ 
+ /// Since the last [`times_line`]: microseconds in each place or stage,
+@@ -135,10 +156,16 @@ pub(crate) fn timed() -> bool {
+     *ON.get_or_init(|| std::env::var("LARP_SUBMIT_TIMES").is_ok_and(|v| !v.is_empty() && v != "0"))
+ }
+ 
++/// Keep queue diagnostics on the same opt-in as the nested stage clock.
++pub(crate) fn log_slow() -> bool {
++    static LOG_SLOW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    timed() && *LOG_SLOW.get_or_init(|| larp_core::switch::on("LARP_LOG_SLOW_SUBMIT"))
++}
++
+ /// Whether the places are clocked: for [`times_line`] (`LARP_SUBMIT_TIMES`)
+ /// or for `crate::preptimes`' line (`LARP_PREP_TIMES`).
+ fn clocked() -> bool {
+-    timed() || crate::preptimes::on()
++    timed() || crate::preptimes::on() || BATCH.get()
+ }
+ 
+ /// As [`US`], for `crate::preptimes`' line every 30 s ([`prep_stages`]).
+@@ -151,8 +178,22 @@ fn mark(next: Option<Place>) {
+     let (was, since) = CLOCK.get();
+     if let (Some(place), Some(since)) = (was, since) {
+         let us = (now - since).as_micros() as u64;
++        if BATCH.get() {
++            PARTS.with(|p| {
++                let v = &p[place as usize];
++                v.set(v.get() + (now - since).as_nanos() as u64);
++            });
++        }
+         if timed() {
+             US[place as usize].fetch_add(us, Relaxed);
++            // Include exceptional waits outside Host::submit without logging normal pacing.
++            if us >= (if of_submission(place) { 8_000 } else { 32_000 }) && log_slow() {
++                tracing::info!(
++                    target: "larp_gpu::host::meter",
++                    frame = crate::frame::current(), stage = ?place, us,
++                    "slow submission stage"
++                );
++            }
+         }
+         if crate::preptimes::on() {
+             PREP_US[place as usize].fetch_add(us, Relaxed);
+diff --git a/crates/larp-gpu/src/viewpass.rs b/crates/larp-gpu/src/viewpass.rs
+index b4fe0d96aee853879dde065187b22fae4166bef5..e7c9e04364f56ec0ead1ec39afb49a743adb2d21 100644
+--- a/crates/larp-gpu/src/viewpass.rs
++++ b/crates/larp-gpu/src/viewpass.rs
+@@ -511,14 +511,19 @@ pub(crate) fn before_asked() -> Option<Detached> {
+     if !wanted() {
+         return None;
+     }
++    let start = crate::submitzones::log_slow().then(Instant::now);
++    let mark = || start.map_or(0, |t| t.elapsed().as_micros() as u64);
++    let mut wait_us = 0;
+     let mut st = state();
++    let locked = mark();
+     if st.running || st.asked {
+         let began = Instant::now();
+         while st.running || st.asked {
+             st = MADE.wait_timeout(st, Duration::from_millis(20)).unwrap_or_else(|e| e.into_inner()).0;
+         }
++        let us = began.elapsed().as_micros() as u64;
++        wait_us = us;
+         if counting() {
+-            let us = began.elapsed().as_micros() as u64;
+             STATS[STOOD].fetch_add(1, Relaxed);
+             STATS[STOOD_US].fetch_add(us, Relaxed);
+             STATS[STOOD_MOST].fetch_max(us, Relaxed);
+@@ -528,6 +533,7 @@ pub(crate) fn before_asked() -> Option<Detached> {
+     let failed = list.is_none() && std::mem::take(&mut st.failed);
+     let heap = hold(&st);
+     drop(st);
++    let ready = mark();
+     let list = match list {
+         Some(list) => {
+             // `LARP_VIEW_PASS_CATCHUP`: what the title wrote since the pass's look.
+@@ -538,13 +544,22 @@ pub(crate) fn before_asked() -> Option<Detached> {
+         None if failed => make(heap as This),
+         None => None,
+     };
++    let caught = mark();
+     let_go(heap);
++    let released = mark();
+     if let Some(list) = &list {
+         close(list);
+         if counting() {
+             STATS[SENT].fetch_add(1, Relaxed);
+         }
+     }
++    let end = mark();
++    if end >= 5_000 {
++        tracing::info!(target: "larp_gpu::host::meter",
++            frame = crate::frame::current(), lock_us = locked, wait_us, ready_us = ready,
++            failed, catch_or_make_us = caught - ready, release_us = released - caught, close_us = end - released,
++            "slow submission view pass");
++    }
+     list
+ }
+ 
+diff --git a/crates/larp-gpu/src/waitprof.rs b/crates/larp-gpu/src/waitprof.rs
+index aa4a0d9255cc02fb366030136b46d4a563302825..319d982fe0d7ca9259f2808a3d9e05074be94bda 100644
+--- a/crates/larp-gpu/src/waitprof.rs
++++ b/crates/larp-gpu/src/waitprof.rs
+@@ -40,7 +40,7 @@ use std::time::Instant;
+ pub fn on() -> bool {
+     static ON: OnceLock<bool> = OnceLock::new();
+     *ON.get_or_init(|| {
+-        let on = larp_core::switch::on("LARP_WAIT_PROFILE");
++        let on = larp_core::switch::on("LARP_WAIT_PROFILE") || crate::handoff::requested("wait");
+         if on {
+             tracing::info!("LARP_WAIT_PROFILE=1: the title's waits are profiled by place (a line every 5 s)");
+         }
+@@ -183,6 +183,7 @@ pub(crate) fn asked(event: usize, value: u64, current: u64, reached: bool) {
+         return;
+     }
+     note_ask(event, value, current, reached.then(now));
++    crate::handoff::mark("ask", event as u64, value, current);
+ }
+ 
+ /// [`asked`]'s record (`set_at`: when the event was set, if it was at once).
+@@ -207,6 +208,11 @@ pub(crate) fn set(events: &[usize]) {
+         SETS[2].fetch_add(ns, Relaxed);
+     }
+     note_set(events, at, relay_ns);
++    if crate::handoff::recording("set") {
++        for &event in events {
++            crate::handoff::mark("set", event as u64, relay_ns.unwrap_or(0) / 1000, 0);
++        }
++    }
+ }
+ 
+ /// [`set`]'s record of the events set at `at`.
+@@ -231,13 +237,31 @@ pub(crate) fn polled(caller: usize) {
+ 
+ /// The title waits on `handle` from `place` (an offset in its image), and
+ /// `wait` makes the wait.
+-pub fn title_wait(place: usize, handle: usize, wait: impl FnOnce() -> u32) -> u32 {
++pub fn title_wait(
++    place: usize,
++    handle: usize,
++    timeout_ms: u32,
++    alertable: bool,
++    wait: impl FnOnce() -> u32,
++) -> u32 {
+     if !on() {
+         return wait();
+     }
+     let began = now();
+     let result = wait();
+-    note_wait(place, handle, now() - began);
++    // Preserve the host error across profiling, including WAIT_FAILED.
++    // SAFETY: these functions access only the current thread's error slot.
++    let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
++    let end = Instant::now();
++    let ns = ns_at(end) - began;
++    if ns >= 100_000 && crate::handoff::recording("wait") {
++        let flags = u64::from(timeout_ms) | (u64::from(alertable) << 32);
++        crate::handoff::mark_at(end, "wait", ns / 1000, handle as u64, u64::from(result));
++        crate::handoff::mark_at(end, "site", place as u64, handle as u64, flags);
++    }
++    note_wait(place, handle, ns);
++    // SAFETY: restore this thread's saved host error.
++    unsafe { windows_sys::Win32::Foundation::SetLastError(error) };
+     result
+ }
+ 
+diff --git a/crates/larp-hle/src/modules/dstorage.rs b/crates/larp-hle/src/modules/dstorage.rs
+index 7eebe45ab16c2cf731034c702006c46a76942e48..27f01c2f66bfd99ebf6fd00c10be8a03bcd34eed 100644
+--- a/crates/larp-hle/src/modules/dstorage.rs
++++ b/crates/larp-hle/src/modules/dstorage.rs
+@@ -670,8 +670,13 @@ fn work(scheduler: &'static Scheduler) {
+         };
+         drop(lanes);
+         larp_gpu::cpus::bulk_thread("dstorage");
++        if larp_gpu::handoff::recording("request") {
++            larp_gpu::handoff::mark("request", job.lane, job.seq, job.queued.delay());
++        }
++        let service = larp_gpu::handoff::span("storage", job.request.source_size as u64, job.request.destination_size as u64);
+         stats::started(job.queued);
+         let result = execute(&job.request, job.into.as_ref());
++        drop(service);
+         // Release source staging budget before synchronous mip landing so another
+         // queued read can enter staging without waiting on GPU upload scheduling.
+         if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
+@@ -688,6 +693,7 @@ fn work(scheduler: &'static Scheduler) {
+         // names a level whose copy is not queued. Its hold on the buffer's
+         // memory goes with it.
+         if let Some(into) = job.into.take() {
++            let _landing = larp_gpu::handoff::span("landing", job.lane, job.seq);
+             larp_gpu::mips::landed(into, result.is_ok());
+         }
+         stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
+@@ -1424,6 +1430,7 @@ fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRES
+ /// The last stage into `out` (the destination's size): BCPack with
+ /// `tables`, else zlib. Returns the bytes it produced.
+ fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
++    let _unpack = larp_gpu::handoff::span("unpack", source.len() as u64, out.len() as u64);
+     match tables {
+         Some(tables) => stats::timed(Phase::Unpack, || bcpack::decode(bc, source, out, tables))
+             .map(|()| out.len())
+@@ -1546,6 +1553,7 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
+ }
+ 
+ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
++    let _read = larp_gpu::handoff::span("read", out.len() as u64, 0);
+     if request.options & MEMORY_SOURCE != 0 {
+         // SAFETY: the title's source holds `out.len()` bytes until completion.
+         out.copy_from_slice(unsafe { std::slice::from_raw_parts(request.source.cast(), out.len()) });
+diff --git a/crates/larp-hle/src/modules/dstorage/stats.rs b/crates/larp-hle/src/modules/dstorage/stats.rs
+index fc0c313c7131f5b0a2ed68d35b96119dae121be1..fb745fc9a06f0f2f5488fddb5efc5737d827f15c 100644
+--- a/crates/larp-hle/src/modules/dstorage/stats.rs
++++ b/crates/larp-hle/src/modules/dstorage/stats.rs
+@@ -51,17 +51,22 @@ mod off {
+ 
+     /// When a request or status entry was submitted (nothing kept).
+     #[derive(Clone, Copy)]
+-    pub(crate) struct Stamp;
++    pub(crate) struct Stamp(Option<std::time::Instant>);
+ 
+     impl Stamp {
+         pub(crate) fn now() -> Stamp {
+-            Stamp
++            Stamp(larp_gpu::handoff::recording("request").then(std::time::Instant::now))
+         }
+     }
+ 
+     pub(crate) fn timed<T>(_: Phase, f: impl FnOnce() -> T) -> T {
+         f()
+     }
++    impl Stamp {
++        pub(crate) fn delay(self) -> u64 {
++            self.0.map_or(u64::MAX, |at| at.elapsed().as_micros() as u64)
++        }
++    }
+     pub(crate) fn started(_: Stamp) {}
+     pub(crate) fn finished(_: &super::super::Request, _: Served) {}
+     pub(crate) fn status_written(_: Stamp) {}
+@@ -203,6 +208,9 @@ mod on {
+     }
+ 
+     /// A worker takes a request submitted at `queued`.
++    impl Stamp {
++        pub(crate) fn delay(self) -> u64 { self.0.elapsed().as_micros() as u64 }
++    }
+     pub(crate) fn started(queued: Stamp) {
+         if stages() {
+             FAULTS_AT.set(process_faults());
+diff --git a/crates/larp-hle/src/modules/waits.rs b/crates/larp-hle/src/modules/waits.rs
+index 767768c4bfeb44fd255147ae6e3ba32ffd88faa3..1320385fa081085202bd535e8bb5fabf852a0f36 100644
+--- a/crates/larp-hle/src/modules/waits.rs
++++ b/crates/larp-hle/src/modules/waits.rs
+@@ -163,7 +163,7 @@ extern "system" fn WaitForSingleObject(_handle: HANDLE, _timeout_ms: u32) -> u32
+ 
+ /// [`WaitForSingleObject`] called from `caller`.
+ extern "system" fn wait_from(handle: HANDLE, timeout_ms: u32, caller: usize) -> u32 {
+-    larp_gpu::waitprof::title_wait(place_of(caller), handle as usize, || {
++    larp_gpu::waitprof::title_wait(place_of(caller), handle as usize, timeout_ms, false, || {
+         wait_with_spin(timeout_ms, wait_spin_us(), |timeout| unsafe {
+             host_wait_for_single_object(handle, timeout)
+         })
+@@ -178,13 +178,69 @@ extern "system" fn WaitForSingleObjectEx(_handle: HANDLE, _timeout_ms: u32, _ale
+ 
+ /// [`WaitForSingleObjectEx`] called from `caller`.
+ extern "system" fn wait_ex_from(handle: HANDLE, timeout_ms: u32, alertable: i32, caller: usize) -> u32 {
+-    larp_gpu::waitprof::title_wait(place_of(caller), handle as usize, || {
++    larp_gpu::waitprof::title_wait(place_of(caller), handle as usize, timeout_ms, alertable != 0, || {
+         wait_ex_with_spin(timeout_ms, wait_spin_us(), alertable, |timeout, alertable| unsafe {
+             host_wait_for_single_object_ex(handle, timeout, alertable)
+         })
+     })
+ }
+ 
++// Follow the wait hooks' Windows x64 ABI. Pass the saved return address
++// in the next unused argument register, preserving the original arguments.
++#[unsafe(naked)]
++extern "system" fn SetEvent(_handle: HANDLE) -> i32 {
++    core::arch::naked_asm!("mov rdx, [rsp]", "jmp {from}", from = sym set_from)
++}
++
++#[unsafe(naked)]
++extern "system" fn ReleaseMutex(_handle: HANDLE) -> i32 {
++    core::arch::naked_asm!("mov rdx, [rsp]", "jmp {from}", from = sym mutex_from)
++}
++
++#[unsafe(naked)]
++extern "system" fn ReleaseSemaphore(_handle: HANDLE, _count: i32, _prev: *mut i32) -> i32 {
++    core::arch::naked_asm!("mov r9, [rsp]", "jmp {from}", from = sym semaphore_from)
++}
++
++fn signal(kind: &'static str, handle: HANDLE, caller: usize, call: impl FnOnce() -> i32) -> i32 {
++    if !larp_gpu::handoff::recording(kind) {
++        return call();
++    }
++    let at = Instant::now();
++    let result = call();
++    if result != 0 {
++        // SAFETY: preserve the successful call's thread-local last error.
++        let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
++        let us = at.elapsed().as_micros() as u64;
++        larp_gpu::handoff::mark_at(at, kind, handle as u64, place_of(caller) as u64, us);
++        // SAFETY: restore only the current thread's error slot.
++        unsafe { windows_sys::Win32::Foundation::SetLastError(error) };
++    }
++    result
++}
++
++extern "system" fn set_from(handle: HANDLE, caller: usize) -> i32 {
++    // SAFETY: forward the original handle unchanged. Windows validates it.
++    signal("eventset", handle, caller, || unsafe {
++        windows_sys::Win32::System::Threading::SetEvent(handle)
++    })
++}
++
++extern "system" fn mutex_from(handle: HANDLE, caller: usize) -> i32 {
++    // SAFETY: ownership and handle checks remain with Windows.
++    signal("mutex", handle, caller, || unsafe {
++        windows_sys::Win32::System::Threading::ReleaseMutex(handle)
++    })
++}
++
++extern "system" fn semaphore_from(handle: HANDLE, count: i32, prev: *mut i32, caller: usize) -> i32 {
++    // SAFETY: synchronously forward the caller's optional output pointer
++    // exactly once. Neither the recorder nor the wrapper dereferences it.
++    signal("semaphore", handle, caller, || unsafe {
++        windows_sys::Win32::System::Threading::ReleaseSemaphore(handle, count, prev)
++    })
++}
++
+ pub(crate) fn module() -> HleModule {
+     let mut exports = vec![hle_export!(Sleep)];
+     // Do not install wait hooks at all unless explicitly enabled. The default
+@@ -194,6 +250,12 @@ pub(crate) fn module() -> HleModule {
+         exports.push(hle_export!(WaitForSingleObjectEx));
+     }
+ 
++    if larp_gpu::handoff::requested("site") {
++        exports.push(hle_export!(SetEvent));
++        exports.push(hle_export!(ReleaseSemaphore));
++        exports.push(hle_export!(ReleaseMutex));
++    }
++
+     HleModule {
+         name: "waits",
+         dlls: &["kernel32.dll", "kernelbase.dll", "api-ms-win-core-synch-*"],
+@@ -209,6 +271,30 @@ mod tests {
+         CreateEventW, CreateMutexW, ReleaseMutex, SetEvent,
+     };
+ 
++    #[test]
++    fn signal_hooks_forward_handles_and_outputs() {
++        use windows_sys::Win32::System::Threading::CreateSemaphoreW;
++        // SAFETY: unnamed test objects with valid outputs and no other users.
++        unsafe {
++            let event = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
++            let sem = CreateSemaphoreW(std::ptr::null(), 0, 2, std::ptr::null());
++            let mutex = CreateMutexW(std::ptr::null(), 1, std::ptr::null());
++            assert!(!event.is_null() && !sem.is_null() && !mutex.is_null());
++            assert_ne!(super::SetEvent(event), 0);
++            assert_eq!(host_wait_for_single_object(event, 0), WAIT_OBJECT_0);
++            assert_eq!(host_wait_for_single_object(event, 0), WAIT_TIMEOUT);
++            let mut old = -1;
++            assert_ne!(super::ReleaseSemaphore(sem, 2, &mut old), 0);
++            assert_eq!(old, 0);
++            assert_eq!(super::ReleaseSemaphore(sem, 1, std::ptr::null_mut()), 0);
++            assert_ne!(super::ReleaseMutex(mutex), 0);
++            assert_eq!(super::ReleaseMutex(mutex), 0);
++            for h in [event, sem, mutex] {
++                assert_ne!(CloseHandle(h), 0);
++            }
++        }
++    }
++
+     #[test]
+     fn spin_setting_is_off_by_default_and_bounded() {
+         assert_eq!(parse_wait_spin_us(None), 0);
+diff --git a/crates/larp-recorder/Cargo.toml b/crates/larp-recorder/Cargo.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..3a0747e9f8278fbd1a827d1eabf1a59cffe263f6
+--- /dev/null
++++ b/crates/larp-recorder/Cargo.toml
+@@ -0,0 +1,24 @@
++[package]
++name = "larp-recorder"
++version = "0.1.0"
++edition = "2024"
++rust-version = "1.88"
++license = "GPL-3.0-or-later"
++publish = false
++description = "Standalone flight recorder and CPU sampler for private Windows x64 builds"
++
++[dependencies]
++tracing = "0.1.44"
++windows-sys = { version = "0.61.2", features = [
++    "Wdk_System_Threading",
++    "Win32_Foundation",
++    "Win32_System_Diagnostics_Debug",
++    "Win32_System_Diagnostics_ToolHelp",
++    "Win32_System_Kernel",
++    "Win32_System_LibraryLoader",
++    "Win32_System_Memory",
++    "Win32_System_ProcessStatus",
++    "Win32_System_SystemInformation",
++    "Win32_System_Threading",
++    "Win32_System_WindowsProgramming",
++] }
+diff --git a/crates/larp-recorder/src/capture_dir.rs b/crates/larp-recorder/src/capture_dir.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d752c18a8b12427098368ba8aa3dbed15742d342
+--- /dev/null
++++ b/crates/larp-recorder/src/capture_dir.rs
+@@ -0,0 +1,77 @@
++//! Reserve a private output directory before starting either producer.
++//! Atomic creation also covers concurrent launches and a clock moving backwards.
++use std::io::{self, ErrorKind};
++use std::path::{Path, PathBuf};
++use std::time::{SystemTime, UNIX_EPOCH};
++
++pub(crate) fn allocate(template: &Path) -> io::Result<PathBuf> {
++    let millis = SystemTime::now()
++        .duration_since(UNIX_EPOCH)
++        .unwrap_or_default()
++        .as_millis();
++    reserve(template, millis, std::process::id())
++}
++
++fn reserve(template: &Path, millis: u128, pid: u32) -> io::Result<PathBuf> {
++    let name = template
++        .file_name()
++        .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "expected a CSV filename"))?;
++    if !template
++        .extension()
++        .is_some_and(|ext| ext.eq_ignore_ascii_case(std::ffi::OsStr::new("csv")))
++    {
++        return Err(io::Error::new(
++            ErrorKind::InvalidInput,
++            "capture template must end in .csv",
++        ));
++    }
++    let parent = std::path::absolute(template)?
++        .parent()
++        .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "missing capture parent"))?
++        .to_path_buf();
++    std::fs::create_dir_all(&parent)?;
++    for attempt in 0..1024 {
++        let dir = parent.join(format!("run-{millis}-{pid}-{attempt:03}"));
++        match std::fs::create_dir(&dir) {
++            Ok(()) => return Ok(dir.join(name)),
++            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
++            Err(e) => return Err(e),
++        }
++    }
++    Err(io::Error::new(
++        ErrorKind::AlreadyExists,
++        "capture directory collision limit reached",
++    ))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn fresh_nested_paths_and_same_clock_collision() {
++        let root = std::env::temp_dir().join(format!(
++            "recorder-test-{}-{}",
++            std::process::id(),
++            SystemTime::now()
++                .duration_since(UNIX_EPOCH)
++                .unwrap()
++                .as_nanos()
++        ));
++        let template = root.join("nested/handoff.csv");
++        let first = reserve(&template, 123, 456).unwrap();
++        std::fs::write(&first, b"original").unwrap();
++        let second = reserve(&template, 123, 456).unwrap();
++        assert_ne!(first.parent(), second.parent());
++        assert!(second.parent().unwrap().is_dir());
++        assert!(!second.exists());
++        assert_eq!(std::fs::read(&first).unwrap(), b"original");
++        assert!(reserve(&root.join("cpu-clock.txt"), 123, 456).is_err());
++        std::fs::remove_file(&first).unwrap();
++        for file in [first, second] {
++            std::fs::remove_dir(file.parent().unwrap()).unwrap();
++        }
++        std::fs::remove_dir(root.join("nested")).unwrap();
++        std::fs::remove_dir(root).unwrap();
++    }
++}
+diff --git a/crates/larp-gpu/src/cpusample.rs b/crates/larp-recorder/src/cpusample.rs
+similarity index 85%
+rename from crates/larp-gpu/src/cpusample.rs
+rename to crates/larp-recorder/src/cpusample.rs
+index dac27c64f28f297b558997c7e10b275eab5ad432..91579890088deffa2e251f2df5b494e66cd98f71 100644
+--- a/crates/larp-gpu/src/cpusample.rs
++++ b/crates/larp-recorder/src/cpusample.rs
+@@ -154,7 +154,7 @@ fn asked(get: &dyn Fn(&str) -> Option<String>) -> Option<Asked> {
+ static STOPPING: AtomicU8 = AtomicU8::new(0);
+ 
+ /// Runs `f`, which stops other threads (a stack dump), between the sampler's looks.
+-pub(crate) fn alone(f: fn()) {
++pub fn alone(f: fn()) {
+     while STOPPING
+         .compare_exchange(0, 2, Ordering::SeqCst, Ordering::SeqCst)
+         .is_err()
+@@ -171,7 +171,15 @@ pub(crate) fn start() {
+     if STARTED.load(Ordering::Relaxed) || STARTED.swap(true, Ordering::Relaxed) {
+         return;
+     }
+-    let Some(asked) = asked(&|name| std::env::var(name).ok()) else {
++    let recorder = crate::handoff::requested("sample");
++    if std::env::var_os("LARP_HANDOFF_CAPTURE").is_some_and(|p| !p.is_empty())
++        && (!recorder || crate::handoff::profile().is_none())
++    {
++        return;
++    }
++    let Some(asked) = asked(&|name| std::env::var(name).ok().or_else(|| {
++        (recorder && name == "LARP_CPU_SAMPLE").then(|| "250".to_owned())
++    })) else {
+         return;
+     };
+     if std::env::var_os("LARP_STACKS").is_some_and(|v| !v.is_empty()) {
+@@ -196,6 +204,11 @@ fn run(asked: Asked) {
+                 std::thread::sleep(Duration::from_millis(250));
+             }
+         }
++        None if crate::handoff::requested("sample") => {
++            while !crate::handoff::active() {
++                std::thread::sleep(Duration::from_millis(10));
++            }
++        }
+         None => std::thread::sleep(asked.from.saturating_sub(age())),
+     }
+     let from = age().as_secs_f64();
+@@ -204,13 +217,21 @@ fn run(asked: Asked) {
+         asked.hz,
+         asked.length
+     );
+-    let (mut tally, modules) = collect(asked.hz, asked.length, &crate::frame::current);
++    let length = if crate::handoff::requested("sample") && std::env::var_os("LARP_CPU_SAMPLE_SECONDS").is_none() {
++        crate::handoff::window()
++    } else { asked.length };
++    let (mut tally, modules) = collect(asked.hz, length, &crate::current_frame);
+     tally.from = from;
+     let file = out();
+-    let written = file
+-        .parent()
+-        .map_or(Ok(()), std::fs::create_dir_all)
+-        .and_then(|()| std::fs::write(&file, tally.text(&modules.all)));
++    let written = if crate::handoff::profile().is_some() {
++        use std::io::Write;
++        std::fs::File::create_new(&file).and_then(|mut f| f.write_all(tally.text(&modules.all).as_bytes()))
++    } else {
++        file
++            .parent()
++            .map_or(Ok(()), std::fs::create_dir_all)
++            .and_then(|()| std::fs::write(&file, tally.text(&modules.all)))
++    };
+     tracing::warn!(
+         "LARP_CPU_SAMPLE: CPU ms a frame by thread group and module ({} frames in {:.1} s; {} samples in {} looks; the \
+          sampler itself {:.0} ms a second): {}",
+@@ -236,6 +257,7 @@ fn run(asked: Asked) {
+ 
+ /// Where the file goes (the module's doc).
+ fn out() -> PathBuf {
++    if let Some(file) = crate::handoff::profile() { return file; }
+     let var = |name: &str| {
+         std::env::var_os(name)
+             .filter(|v| !v.is_empty())
+@@ -245,7 +267,7 @@ fn out() -> PathBuf {
+         return file;
+     }
+     let cache = var("LARP_CACHE_DIR")
+-        .or_else(|| var("LOCALAPPDATA").map(|l| l.join(larp_core::config::USER_DIR).join("cache")))
++        .or_else(|| var("LOCALAPPDATA").map(|l| l.join(crate::user_dir()).join("cache")))
+         .unwrap_or_else(std::env::temp_dir);
+     let now = std::time::SystemTime::now()
+         .duration_since(std::time::UNIX_EPOCH)
+@@ -256,7 +278,7 @@ fn out() -> PathBuf {
+ }
+ 
+ /// A thread's description.
+-pub(crate) fn name(handle: HANDLE) -> String {
++pub fn name(handle: HANDLE) -> String {
+     let mut text: windows_sys::core::PWSTR = std::ptr::null_mut();
+     // SAFETY: an open handle; the text is freed below.
+     if unsafe { GetThreadDescription(handle, &mut text) } < 0 || text.is_null() {
+@@ -275,7 +297,7 @@ pub(crate) fn name(handle: HANDLE) -> String {
+ }
+ 
+ /// The process's thread ids now.
+-pub(crate) fn thread_ids() -> Vec<u32> {
++pub fn thread_ids() -> Vec<u32> {
+     // SAFETY: a plain snapshot, closed below.
+     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+     if snapshot == INVALID_HANDLE_VALUE {
+@@ -392,6 +414,41 @@ fn block_and_start(handle: HANDLE) -> (u64, u64) {
+     (basic[1], start)
+ }
+ 
++/// Sample a pause only once, and only after observed work. A flat cycle
++/// counter can also mean the thread is ready but has not been scheduled.
++#[derive(Default)]
++struct Quiet {
++    since: Option<Instant>,
++}
++
++impl Quiet {
++    fn due(&mut self, now: Instant, advanced: bool) -> bool {
++        if advanced {
++            self.since = Some(now);
++        } else if self.since.is_some_and(|at| now.duration_since(at) >= Duration::from_millis(12)) {
++            self.since = None;
++            return true;
++        }
++        false
++    }
++}
++
++#[test]
++fn quiet_requires_new_work_before_each_snapshot() {
++    let mut q = Quiet::default();
++    let start = Instant::now();
++    let at = |n| start + Duration::from_millis(n);
++    assert!(!q.due(at(0), false));
++    assert!(!q.due(at(1), true));
++    assert!(!q.due(at(12), false));
++    assert!(q.due(at(13), false));
++    assert!(!q.due(at(30), false));
++    assert!(!q.due(at(31), true));
++    assert!(!q.due(at(40), true));
++    assert!(!q.due(at(51), false));
++    assert!(q.due(at(52), false));
++}
++
+ /// A thread that is looked at.
+ struct Known {
+     id: u32,
+@@ -405,6 +462,7 @@ struct Known {
+     first: u64,
+     first_cpu: u64,
+     last: u64,
++    quiet: Quiet,
+     samples: u32,
+ }
+ 
+@@ -452,6 +510,7 @@ fn look_for_threads(known: &mut Vec<Known>, modules: &Modules, first: bool) {
+             first: if first { now } else { 0 },
+             first_cpu: if first { cpu(handle) } else { 0 },
+             last: now,
++            quiet: Quiet::default(),
+             samples: 0,
+         });
+     }
+@@ -665,6 +724,7 @@ fn collect(hz: f64, length: Duration, frames: &dyn Fn() -> u64) -> (Tally, Modul
+             continue;
+         }
+         tally.rounds += 1;
++        let quiet_at = crate::handoff::recording("quiet").then(Instant::now);
+         // Beginning with another thread each time: the last ones are seen a little later.
+         let n = known.len().max(1);
+         let turn = random as usize % n;
+@@ -672,6 +732,26 @@ fn collect(hz: f64, length: Duration, frames: &dyn Fn() -> u64) -> (Tally, Modul
+             let index = (i + turn) % n;
+             let k = &mut known[index];
+             let before = cycles(k.handle);
++            // Limit extra snapshots to unnamed threads started in our own image.
++            // Reuse the existing bounded context capture, then unwind after resume.
++            if let Some(now) = quiet_at
++                && k.name.is_empty()
++                && k.start_module.is_some_and(|m| modules.all[m].kind == Kind::Ours)
++                && k.quiet.due(now, before != k.last)
++            {
++                let ok = take(k.handle, k.block, &modules.title, &mut shot);
++                k.last = cycles(k.handle);
++                if ok {
++                    let stack = stack_of(&shot, &mut modules);
++                    let pair = |hi: u32, lo: u32| (u64::from(hi) << 32) | u64::from(lo);
++                    crate::handoff::mark("quiet", u64::from(k.id),
++                        pair(u32::from(stack.module), stack.rva), u64::from(stack.callers[0]));
++                    crate::handoff::mark("quietstack", u64::from(k.id),
++                        pair(stack.callers[1], stack.callers[2]), u64::from(stack.callers[3]));
++                }
++                // Never charge a stationary sample to the CPU-work histogram.
++                continue;
++            }
+             if before == k.last {
+                 continue;
+             }
+@@ -680,9 +760,28 @@ fn collect(hz: f64, length: Duration, frames: &dyn Fn() -> u64) -> (Tally, Modul
+                 continue;
+             }
+             k.samples += 1;
++            let stack = stack_of(&shot, &mut modules);
++            // The target has resumed. Correlate the existing sample with the
++            // handoff clock without storing stack bytes or absolute addresses.
++            // The event's own tid belongs to the sampler, not the sampled thread.
++            if crate::handoff::recording("sample") {
++                let location = (u64::from(stack.module) << 32) | u64::from(stack.rva);
++                crate::handoff::mark(
++                    "sample",
++                    u64::from(k.id),
++                    location,
++                    u64::from(stack.callers[0]),
++                );
++                crate::handoff::mark("stack", u64::from(k.id),
++                    (u64::from(stack.callers[1]) << 32) | u64::from(stack.callers[2]),
++                    u64::from(stack.callers[3]));
++                if crate::handoff::recording("thread") {
++                    crate::handoff::mark("thread", u64::from(k.id), before, cpu(k.handle));
++                }
++            }
+             *tally
+                 .counts
+-                .entry((index as u16, stack_of(&shot, &mut modules)))
++                .entry((index as u16, stack))
+                 .or_default() += 1;
+         }
+         STOPPING.store(0, Ordering::SeqCst);
+diff --git a/crates/larp-gpu/src/cpusample/modules.rs b/crates/larp-recorder/src/cpusample/modules.rs
+similarity index 100%
+rename from crates/larp-gpu/src/cpusample/modules.rs
+rename to crates/larp-recorder/src/cpusample/modules.rs
+diff --git a/crates/larp-gpu/src/cpusample/tally.rs b/crates/larp-recorder/src/cpusample/tally.rs
+similarity index 100%
+rename from crates/larp-gpu/src/cpusample/tally.rs
+rename to crates/larp-recorder/src/cpusample/tally.rs
+diff --git a/crates/larp-gpu/src/cpusample/tests.rs b/crates/larp-recorder/src/cpusample/tests.rs
+similarity index 100%
+rename from crates/larp-gpu/src/cpusample/tests.rs
+rename to crates/larp-recorder/src/cpusample/tests.rs
+diff --git a/crates/larp-gpu/src/cpusample/unwind.rs b/crates/larp-recorder/src/cpusample/unwind.rs
+similarity index 100%
+rename from crates/larp-gpu/src/cpusample/unwind.rs
+rename to crates/larp-recorder/src/cpusample/unwind.rs
+diff --git a/crates/larp-recorder/src/handoff.rs b/crates/larp-recorder/src/handoff.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..4fd7701ccf1f930525655029e41ad3ae6ee33db3
+--- /dev/null
++++ b/crates/larp-recorder/src/handoff.rs
+@@ -0,0 +1,878 @@
++//! One-shot flight recorder. Producers never wait for free space or do file I/O.
++//! Timestamps, not arrival order, establish the cross-thread timeline.
++use std::io::{BufWriter, Write};
++use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
++use std::sync::{
++    Mutex, OnceLock,
++    mpsc::{Receiver, SyncSender, sync_channel},
++};
++use std::time::{Duration, Instant};
++const GROUPS: [&str; 21] = [
++    "cpu",
++    "scheduler",
++    "locks",
++    "submission",
++    "gpu",
++    "recording",
++    "memory",
++    "descriptors",
++    "shaders",
++    "storage",
++    "presentation",
++    "wakes",
++    "pipelinebind",
++    "listlinks",
++    "bindphases",
++    "dispatchsample",
++    "quiet",
++    "psouse",
++    "rtbuild",
++    "recycle",
++    "rtprep",
++];
++const ALL: usize = (1 << GROUPS.len()) - 1;
++fn parse(s: &str) -> Result<usize, &str> {
++    if s.trim().is_empty() || s.trim().eq_ignore_ascii_case("all") {
++        return Ok(ALL);
++    }
++    if s.trim().eq_ignore_ascii_case("none") {
++        return Ok(0);
++    }
++    let mut mask = 0;
++    for name in s.split(',').map(str::trim) {
++        let i = GROUPS
++            .iter()
++            .position(|x| x.eq_ignore_ascii_case(name))
++            .ok_or(name)?;
++        mask |= 1 << i;
++    }
++    Ok(mask)
++}
++
++fn mask() -> usize {
++    static MASK: OnceLock<usize> = OnceLock::new();
++    *MASK.get_or_init(|| {
++        if !std::env::var_os("LARP_HANDOFF_CAPTURE").is_some_and(|p| !p.is_empty()) {
++            return 0;
++        }
++        let raw = std::env::var("LARP_RECORDER_FEATURES").unwrap_or_default();
++        let bits = parse(&raw).unwrap_or_else(|bad| {
++            tracing::warn!(bad, "invalid LARP_RECORDER_FEATURES, recorder disabled");
++            0
++        });
++        let groups = GROUPS
++            .iter()
++            .enumerate()
++            .filter_map(|(i, s)| (bits & (1 << i) != 0).then_some(*s))
++            .collect::<Vec<_>>();
++        tracing::info!(?groups, bits, "handoff recorder selection");
++        bits
++    })
++}
++
++fn selected(kind: &str, bits: usize) -> bool {
++    let group = match kind {
++        "sample" | "stack" => 0,
++        "quiet" | "quietstack" => return bits & 1 != 0 && bits & (1 << 16) != 0,
++        "ask" | "set" | "wait" => return bits & ((1 << 1) | (1 << 11)) != 0,
++        "sleep" | "thread" => 1,
++        "site" | "eventset" | "semaphore" | "mutex" => 11,
++        "miplock" | "submitlock" | "heaplock" | "mipsowner" => 2,
++        "queued" | "drain" | "finished" | "batch" | "phase" | "execute" => return bits & ((1 << 3) | (1 << 13)) != 0,
++        "recycle" => 19,
++        "rtprep" | "rtinputs" | "rtsize" | "rtrefresh" | "rtfinish" => 20,
++        "psouse" => 17,
++        "rtbatch" | "rtcalls" | "rtpeak" => 18,
++        "bindprobe" | "dispatchprobe" => 15,
++        "ticketlist" => 13,
++        "signal" | "reach" | "relay" | "gpu" => 4,
++        "reset" | "closed" | "commands" => 5,
++        "bind" => return bits & ((1 << 5) | (1 << 12) | (1 << 14)) != 0,
++        "bindpeak" => return bits & (1 << 14) != 0,
++        "mip" | "ready" | "retire" | "pressure" => 6,
++        "pick" | "resolve" | "mirrorpeak" | "heap" | "publish" => 7,
++        "pso" | "blob" | "compile" => 8,
++        "request" | "read" | "unpack" | "storage" | "landing" => 9,
++        "host" | "dxgi" | "reflex" | "call" | "cap" => 10,
++        // Clock anchors are shared by all reports.
++        "returned" | "present" => return bits != 0,
++        _ => return false,
++    };
++    bits & (1 << group) != 0
++}
++
++pub fn requested(kind: &str) -> bool {
++    selected(kind, mask())
++}
++pub fn recording(kind: &str) -> bool {
++    active() && requested(kind)
++}
++
++// Numeric values are the offline report schema. Measure contiguous sections,
++// including early returns, without writing per-stage events on the hot path.
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++#[repr(u64)]
++pub enum BindPhase {
++    Setup = 0,
++    Heaps = 1,
++    Signature = 2,
++    Pipeline = 3,
++    Retention = 4,
++    Stage = 5,
++    Tables = 6,
++    Memory = 7,
++    Constants = 8,
++    Views = 9,
++    Uavs = 10,
++}
++// Sample ordinary compute binds below the slow-event threshold. Separate
++// counters avoid pairing a failed bind with a later dispatch. No global RMW.
++thread_local! {
++    static BIND_STEP: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
++    static ISSUE_STEP: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
++}
++fn due(step: &std::cell::Cell<u8>) -> bool {
++    let pick = step.get() == 0;
++    step.set(if pick { 60 } else { step.get() - 1 });
++    pick
++}
++
++#[inline]
++pub fn issue_sample() -> Option<Instant> {
++    (requested("dispatchprobe") && ISSUE_STEP.with(due) && active()).then(Instant::now)
++}
++
++struct Breakdown {
++    sampled: bool,
++    since: Instant,
++    phase: BindPhase,
++    peak: (BindPhase, Duration),
++    pipeline: u64,
++}
++impl Breakdown {
++    fn finish(&mut self, now: Instant) {
++        let elapsed = now.duration_since(self.since);
++        if elapsed > self.peak.1 {
++            self.peak = (self.phase, elapsed);
++        }
++        self.since = now;
++    }
++}
++// Per host wrapper, not per address. Count before the delayed window too.
++// Low 48 bits: starts. High 16: calls not yet returned. Neither counter
++// can wrap in a capture (even 1 billion starts/s for 600 s fits).
++#[derive(Default)]
++pub struct PipelineUses(std::sync::atomic::AtomicU64);
++
++const BUSY: u64 = 1 << 48;
++
++impl PipelineUses {
++    #[inline]
++    fn track(&self, set: impl FnOnce()) -> u64 {
++        // No data is published through this count. The modification order
++        // of this one atomic gives the ordinal and overlap in one snapshot.
++        let prior = self.0.fetch_add(BUSY + 1, Relaxed);
++        set();
++        self.0.fetch_sub(BUSY, Relaxed);
++        prior
++    }
++}
++
++pub struct Bind(Option<Instant>, bool, u64, Option<Breakdown>);
++pub fn slow_bind(compute: bool, pipeline: u64) -> Bind {
++    let sampled = compute && requested("bindprobe") && BIND_STEP.with(due);
++    let start = ((sampled || requested("bind") || requested("psouse")) && active()).then(Instant::now);
++    let bits = if start.is_some() { mask() } else { 0 };
++    let detail = sampled || bits & ((1 << 12) | (1 << 14) | (1 << 17)) != 0;
++    let parts = start.filter(|_| sampled || bits & (1 << 14) != 0).map(|since| Breakdown {
++        sampled,
++        since,
++        phase: BindPhase::Setup,
++        peak: (BindPhase::Setup, Duration::ZERO),
++        pipeline,
++    });
++    Bind(start, compute, u64::from(detail), parts)
++}
++impl Bind {
++    #[inline]
++    pub fn phase(&mut self, next: BindPhase) {
++        if let Some(parts) = &mut self.3 {
++            parts.finish(Instant::now());
++            parts.phase = next;
++        }
++    }
++    #[inline]
++    pub fn observe_pipeline(&mut self, uses: &PipelineUses, id: u64, set: impl FnOnce()) {
++        if !requested("psouse") {
++            return self.pipeline(set);
++        }
++        let prior = uses.track(|| self.pipeline(set));
++        if self.2 >= 102 {
++            mark_at(Instant::now(), "psouse", self.2 - 2, prior, id);
++        }
++    }
++
++    #[inline]
++    fn pipeline(&mut self, set: impl FnOnce()) {
++        if self.2 == 0 {
++            return set();
++        }
++        self.phase(BindPhase::Pipeline);
++        let start = Instant::now();
++        set();
++        // 0 = unknown, 1 = unchanged, 2 + wall microseconds = one SetPipelineState.
++        self.2 = 2 + start.elapsed().as_micros() as u64;
++        self.phase(BindPhase::Retention);
++    }
++}
++impl Drop for Bind {
++    fn drop(&mut self) {
++        if let Some(start) = self.0 {
++            let now = Instant::now();
++            let us = now.duration_since(start).as_micros() as u64;
++            if let Some(parts) = &mut self.3 {
++                parts.finish(now);
++                if parts.sampled {
++                    let (phase, peak) = parts.peak;
++                    // Nanoseconds in the low 56 bits, phase ID in the high byte.
++                    let packed = ((phase as u64) << 56) | (peak.as_nanos().min((1 << 56) - 1) as u64);
++                    mark_at(now, "bindprobe", now.duration_since(start).as_nanos() as u64, packed, parts.pipeline);
++                }
++            }
++            if us >= 100 {
++                mark_at(now, "bind", us, self.1 as u64, self.2);
++                if let Some(parts) = &mut self.3 {
++                    let (phase, duration) = parts.peak;
++                    mark_at(now, "bindpeak", phase as u64, duration.as_micros() as u64, parts.pipeline);
++                }
++            }
++        }
++    }
++}
++
++pub struct Span(Option<(Instant, &'static str, u64, u64)>);
++pub fn span(kind: &'static str, b: u64, c: u64) -> Span {
++    Span(recording(kind).then(|| (Instant::now(), kind, b, c)))
++}
++impl Drop for Span {
++    fn drop(&mut self) {
++        if let Some((start, kind, b, c)) = self.0 {
++            mark(kind, start.elapsed().as_micros() as u64, b, c)
++        }
++    }
++}
++
++const WINDOW: Duration = Duration::from_secs(15);
++static LENGTH: OnceLock<Duration> = OnceLock::new();
++pub fn window() -> Duration {
++    *LENGTH.get().unwrap_or(&WINDOW)
++}
++
++struct Event {
++    at: u64,
++    frame: u64,
++    cycles: u64,
++    tid: u32,
++    kind: &'static str,
++    a: u64,
++    b: u64,
++    c: u64,
++}
++
++// One bank per process. Keep hot producers on separate cache lines. The
++// exporter owns the buffers even after short-lived producer threads exit.
++const LANES: usize = 128;
++const BLOCK: usize = 1024;
++#[repr(align(64))]
++struct Lane(Mutex<Vec<Event>>);
++
++struct Bank {
++    lanes: Vec<Lane>,
++    next_lane: AtomicUsize,
++    sender: SyncSender<Event>,
++    lost: AtomicUsize,
++}
++impl Bank {
++    fn new(n: usize) -> (Self, Receiver<Event>) {
++        // Reserve at least half the queue for bursts and overflow threads.
++        let count = LANES.min(n / (2 * BLOCK));
++        let (sender, rx) = sync_channel(n - count * BLOCK);
++        (
++            Self {
++                lanes: (0..count)
++                    .map(|_| Lane(Mutex::new(Vec::with_capacity(BLOCK))))
++                    .collect(),
++                next_lane: AtomicUsize::new(0),
++                sender,
++                lost: AtomicUsize::new(0),
++            },
++            rx,
++        )
++    }
++    fn put(&self, event: Event) {
++        thread_local! {
++            static INDEX: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
++        }
++        let index = INDEX.get().unwrap_or_else(|| {
++            let i = self.next_lane.fetch_add(1, Relaxed);
++            INDEX.set(Some(i));
++            i
++        });
++        if let Some(lane) = self.lanes.get(index)
++            && let Ok(mut buffer) = lane.0.try_lock()
++            && buffer.len() < BLOCK
++        {
++            buffer.push(event);
++            return;
++        }
++        // Never wait for an exporter, including one descheduled mid-swap.
++        if self.sender.try_send(event).is_err() {
++            self.lost.fetch_add(1, Relaxed);
++        }
++    }
++    fn save(&self, rx: Receiver<Event>, out: &mut impl Write, end: Instant) -> std::io::Result<()> {
++        self.save_until(rx, out, || Instant::now() >= end)
++    }
++    fn save_until(
++        &self,
++        rx: Receiver<Event>,
++        out: &mut impl Write,
++        finished: impl Fn() -> bool,
++    ) -> std::io::Result<()> {
++        writeln!(out, "us,frame,tid,cycles,kind,a,b,c")?;
++        let mut count = 0u64;
++        let mut next = Instant::now();
++        let mut scratch = Vec::with_capacity(BLOCK);
++        loop {
++            let last = finished();
++            if Instant::now() >= next && recording("pressure") {
++                use windows_sys::Win32::System::SystemInformation::{
++                    GlobalMemoryStatusEx, MEMORYSTATUSEX,
++                };
++                // SAFETY: plain integer fields, with the required size initialized.
++                let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
++                m.dwLength = std::mem::size_of_val(&m) as u32;
++                if unsafe { GlobalMemoryStatusEx(&mut m) } != 0 {
++                    mark(
++                        "pressure",
++                        m.ullAvailPhys,
++                        m.ullAvailPageFile,
++                        m.dwMemoryLoad as u64,
++                    )
++                }
++                next = Instant::now() + Duration::from_millis(250);
++            }
++            let mut write_event = |e: Event| -> std::io::Result<()> {
++                writeln!(
++                    out,
++                    "{},{},{},{},{},{},{},{}",
++                    e.at, e.frame, e.tid, e.cycles, e.kind, e.a, e.b, e.c
++                )?;
++                count += 1;
++                Ok(())
++            };
++            for lane in &self.lanes {
++                {
++                    let mut buffer = if last {
++                        lane.0.lock().unwrap_or_else(|e| e.into_inner())
++                    } else if let Ok(buffer) = lane.0.try_lock() {
++                        buffer
++                    } else {
++                        continue;
++                    };
++                    if buffer.is_empty() {
++                        continue;
++                    }
++                    std::mem::swap(&mut *buffer, &mut scratch);
++                }
++                // Only the writer touches scratch during formatting and I/O.
++                for event in scratch.drain(..) {
++                    write_event(event)?;
++                }
++            }
++            for event in rx.try_iter().take(if last { usize::MAX } else { 32768 }) {
++                write_event(event)?;
++            }
++            if last {
++                break;
++            }
++            std::thread::sleep(Duration::from_millis(10));
++        }
++        writeln!(
++            out,
++            "0,0,0,0,complete,{count},{},{}",
++            self.lost.load(Relaxed),
++            mask()
++        )?;
++        out.flush()
++    }
++}
++#[path = "capture_dir.rs"]
++mod capture_dir;
++static OUTPUT: OnceLock<std::path::PathBuf> = OnceLock::new();
++
++pub fn profile() -> Option<std::path::PathBuf> {
++    OUTPUT.get().map(|dir| dir.join("cpu-clock.txt"))
++}
++
++static BANK: OnceLock<Bank> = OnceLock::new();
++static START: OnceLock<Instant> = OnceLock::new();
++static DELAY: OnceLock<Duration> = OnceLock::new();
++
++pub(crate) fn prepare() {
++    static READY: OnceLock<()> = OnceLock::new();
++    READY.get_or_init(|| {
++        let Some(path) = std::env::var_os("LARP_HANDOFF_CAPTURE") else {
++            return;
++        };
++        if path.is_empty() || mask() == 0 {
++            return;
++        }
++        let path = match capture_dir::allocate(std::path::Path::new(&path)) {
++            Ok(path) => path,
++            Err(error) => {
++                tracing::error!(%error, "cannot reserve recorder capture folder");
++                return;
++            }
++        };
++        let Some(dir) = path.parent() else { return };
++        OUTPUT.get_or_init(|| dir.to_path_buf());
++        tracing::info!("Recorder capture folder: {}", dir.display());
++        DELAY.get_or_init(|| {
++            let ms = std::env::var("LARP_HANDOFF_DELAY_MS")
++                .ok()
++                .and_then(|s| s.trim().parse::<u64>().ok())
++                .unwrap_or(0);
++            Duration::from_millis(ms.min(3_600_000))
++        });
++
++        let seconds = std::env::var("LARP_HANDOFF_SECONDS")
++            .ok()
++            .and_then(|s| s.trim().parse::<u64>().ok())
++            .unwrap_or(15)
++            .clamp(1, 600);
++        LENGTH.get_or_init(|| Duration::from_secs(seconds));
++        let (bank, rx) = Bank::new(262144);
++        // Publish before returning to the host. An immediate begin must not race
++        // the export thread's first time slice.
++        let bank = BANK.get_or_init(|| bank);
++        let task = std::thread::Builder::new()
++            .name("handoff-export".into())
++            .spawn(move || {
++                let start = loop {
++                    if let Some(start) = START.get() {
++                        break *start;
++                    }
++                    std::thread::sleep(Duration::from_millis(100));
++                };
++
++                let saved = std::fs::File::create_new(path).and_then(|f| {
++                    bank.save(
++                        rx,
++                        &mut BufWriter::with_capacity(1 << 20, f),
++                        start + window() + Duration::from_millis(500),
++                    )
++                });
++                if let Err(error) = saved {
++                    tracing::error!(%error,"handoff trace export failed");
++                }
++            });
++        if let Err(error) = task {
++            tracing::error!(%error,"handoff recorder could not start");
++        }
++    });
++}
++
++pub fn begin() {
++    if BANK.get().is_some() {
++        START.get_or_init(|| Instant::now() + DELAY.get().copied().unwrap_or_default());
++    }
++}
++
++fn in_window(start: Instant, now: Instant) -> Option<Duration> {
++    now.checked_duration_since(start)
++        .filter(|&age| age < window())
++}
++
++pub fn active() -> bool {
++    START
++        .get()
++        .is_some_and(|&start| in_window(start, Instant::now()).is_some())
++}
++
++pub fn mark(kind: &'static str, a: u64, b: u64, c: u64) {
++    let Some(start) = START.get() else { return };
++    if !requested(kind) {
++        return;
++    }
++    record_at(*start, Instant::now(), kind, a, b, c);
++}
++
++/// A slow list lifecycle operation, measured only inside the requested window.
++/// Declare before the lock guard so the report is emitted after unlocking.
++/// The two elapsed portions include time descheduled. Nested spans overlap.
++pub struct RecycleClock {
++    op: u64,
++    start: Option<Instant>,
++    acquired: Option<Instant>,
++}
++
++impl RecycleClock {
++    pub fn start(op: u64) -> Self {
++        Self { op, start: (requested("recycle") && active()).then(Instant::now), acquired: None }
++    }
++
++    pub fn acquired(&mut self) {
++        self.acquired = self.start.map(|_| Instant::now());
++    }
++
++    fn parts(&self, end: Instant) -> Option<(u64, u64)> {
++        let start = self.start?;
++        let total = end.duration_since(start).as_nanos() as u64;
++        let wait = self.acquired.map_or(0, |at| at.duration_since(start).as_nanos() as u64);
++        (total >= 100_000).then_some((total, wait))
++    }
++}
++
++impl Drop for RecycleClock {
++    fn drop(&mut self) {
++        if self.start.is_some() {
++            let end = Instant::now();
++            if let Some((total, wait)) = self.parts(end) {
++                mark_at(end, "recycle", total, wait, self.op);
++            }
++        }
++    }
++}
++
++/// Timestamp a successful signal at entry, since its waiter can return
++/// before the signaling thread next runs. Cycles are sampled at emission.
++pub fn mark_at(at: Instant, kind: &'static str, a: u64, b: u64, c: u64) {
++    if let Some(&start) = START.get()
++        && requested(kind)
++    {
++        record_at(start, at, kind, a, b, c);
++    }
++}
++
++fn record_at(start: Instant, at: Instant, kind: &'static str, a: u64, b: u64, c: u64) {
++    let Some(elapsed) = in_window(start, at) else {
++        return;
++    };
++    let Some(bank) = BANK.get() else { return };
++    use windows_sys::Win32::System::{
++        Threading::{GetCurrentThread, GetCurrentThreadId},
++        WindowsProgramming::QueryThreadCycleTime,
++    };
++    let mut cycles = 0;
++    // SAFETY: the current thread's pseudo-handle stays valid throughout.
++    // The cycle count is a work indicator, never a duration in ms.
++    let tid = unsafe {
++        QueryThreadCycleTime(GetCurrentThread(), &mut cycles);
++        GetCurrentThreadId()
++    };
++
++    bank.put(Event {
++        at: elapsed.as_micros() as u64,
++        frame: crate::current_frame(),
++        cycles,
++        tid,
++        kind,
++        a,
++        b,
++        c,
++    });
++}
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn delayed_window_includes_start_and_excludes_end() {
++        let now = Instant::now();
++        let start = now + Duration::from_millis(113_000);
++        assert_eq!(in_window(start, now), None);
++        assert_eq!(in_window(start, start), Some(Duration::ZERO));
++        assert!(in_window(start, start + WINDOW - Duration::from_micros(1)).is_some());
++        assert_eq!(in_window(start, start + WINDOW), None);
++    }
++    #[test]
++
++    fn pipeline_breakdown_is_opt_in_and_forwards_once() {
++        let bits = parse("pipelinebind").unwrap();
++        assert_eq!(bits, 1 << 12);
++        assert!(selected("bind", bits));
++        assert!(!selected("closed", bits));
++        assert!(selected("bind", parse("recording").unwrap()));
++        assert!(!selected("bind", 0));
++        let mut calls = 0;
++        for detail in [0, 1] {
++            let mut guard = Bind(None, false, detail, None);
++            guard.pipeline(|| calls += 1);
++            assert_eq!(guard.2 >= 2, detail != 0);
++        }
++        assert_eq!(calls, 2);
++    }
++    #[test]
++    fn recycle_selection_threshold_and_nested_wait() {
++        assert!(selected("recycle", parse("all").unwrap()));
++        assert!(selected("recycle", parse("recycle").unwrap()));
++        assert!(!selected("recycle", parse("recording,locks").unwrap()));
++        let t = Instant::now();
++        let mut clock = RecycleClock { op: 1, start: Some(t), acquired: Some(t + Duration::from_micros(70)) };
++        assert_eq!(clock.parts(t + Duration::from_nanos(99_999)), None);
++        assert_eq!(clock.parts(t + Duration::from_micros(100)), Some((100_000, 70_000)));
++        clock.start = None;
++        assert_eq!(clock.parts(t + Duration::from_millis(1)), None);
++    }
++    #[test]
++    fn pipeline_use_tracks_before_window_and_separates_wrappers() {
++        assert!(selected("psouse", parse("all").unwrap()));
++        for kind in ["rtbatch", "rtcalls", "rtpeak"] {
++            assert!(selected(kind, parse("all").unwrap()));
++            assert!(selected(kind, parse("rtbuild").unwrap()));
++            assert!(!selected(kind, parse("gpu,recording").unwrap()));
++        }
++        assert!(selected("psouse", parse("psouse").unwrap()));
++        assert!(!selected("psouse", parse("bindphases,pipelinebind").unwrap()));
++        let a = PipelineUses::default();
++        let b = PipelineUses::default();
++        assert_eq!(a.track(|| assert_eq!(a.track(|| {}), BUSY + 1)), 0);
++        assert_eq!(a.track(|| {}), 2);
++        assert_eq!(b.track(|| {}), 0);
++    }
++
++    #[test]
++    fn bind_phases_report_the_longest_contiguous_section() {
++        let bits = parse("bindphases").unwrap();
++        assert!(selected("bind", bits) && selected("bindpeak", bits));
++        assert!(!selected("bindpeak", parse("recording,pipelinebind").unwrap()));
++        let since = Instant::now();
++        let mut detail = Breakdown {
++            sampled: false, since, phase: BindPhase::Tables, peak: (BindPhase::Setup, Duration::ZERO), pipeline: 42,
++        };
++        detail.finish(since + Duration::from_micros(750));
++        detail.phase = BindPhase::Views;
++        detail.finish(since + Duration::from_micros(1050));
++        assert_eq!(detail.peak, (BindPhase::Tables, Duration::from_micros(750)));
++    }
++    #[test]
++    fn rt_preparation_is_independent_of_driver_timing() {
++        for kind in ["rtprep", "rtinputs", "rtsize", "rtrefresh", "rtfinish"] {
++            assert!(selected(kind, parse("rtprep").unwrap()));
++            assert!(selected(kind, parse("all").unwrap()));
++            assert!(!selected(kind, parse("rtbuild").unwrap()));
++        }
++    }
++    #[test]
++    fn sparse_compute_probes_are_independent() {
++        let step = std::cell::Cell::new(0);
++        let picks: Vec<_> = (0..124).filter(|_| due(&step)).collect();
++        assert_eq!(picks, [0, 61, 122]);
++        for kind in ["bindprobe", "dispatchprobe"] {
++            assert!(selected(kind, parse("dispatchsample").unwrap()));
++            assert!(selected(kind, ALL));
++            assert!(!selected(kind, parse("recording,bindphases").unwrap()));
++        }
++    }
++    #[test]
++    fn selectors() {
++        assert_eq!(parse(""), Ok(ALL));
++        assert_eq!(parse("ALL"), Ok(ALL));
++        assert_eq!(parse("none"), Ok(0));
++        let wakes = parse("wakes").unwrap();
++        let scheduler = parse("scheduler").unwrap();
++        for kind in ["wait", "ask", "set"] {
++            assert!(selected(kind, wakes) && selected(kind, scheduler));
++        }
++        for kind in ["site", "eventset", "semaphore", "mutex"] {
++            assert!(selected(kind, wakes) && selected(kind, ALL));
++            assert!(!selected(kind, scheduler) && !selected(kind, 0));
++        }
++        for k in ["quiet", "quietstack"] {
++            assert!(selected(k, ALL) && selected(k, parse("cpu,quiet").unwrap()));
++            assert!(!selected(k, parse("cpu").unwrap()) && !selected(k, parse("quiet").unwrap()));
++        }
++        assert!(parse("cpu,unknown").is_err());
++        let bits = parse(" GPU, submission,gpu ").unwrap();
++        assert!(selected("phase", bits) && selected("signal", bits) && selected("returned", bits));
++        assert!(!selected("sample", bits) && !selected("wait", bits));
++        for (i, k) in [
++            "sample", "sleep", "miplock", "phase", "relay", "closed", "ready", "pick", "pso",
++            "read", "dxgi", "site",
++        ]
++        .iter()
++        .enumerate()
++        {
++            if i == 3 {
++                let links = parse("listlinks").unwrap();
++                assert!(selected("ticketlist", links) && selected("phase", links));
++                assert!(selected("phase", 1 << i) && !selected("ticketlist", 1 << i));
++                assert!(!selected("phase", ALL ^ (links | (1 << i))));
++                continue;
++            }
++            assert!(selected(k, 1 << i));
++            assert!(!selected(k, ALL ^ (1 << i)));
++        }
++    }
++    #[test]
++    fn blocked_export_does_not_block_producers_or_lose_the_tail() {
++        // Pause midway through the first row, after the writer has detached
++        // a batch. The original producer must be able to reuse the same lane.
++        struct Sink {
++            bytes: Vec<u8>,
++            ready: SyncSender<()>,
++            resume: Receiver<()>,
++            paused: bool,
++        }
++        impl Write for Sink {
++            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
++                if !self.paused && self.bytes.contains(&b'\n') {
++                    self.paused = true;
++                    self.ready.send(()).unwrap();
++                    self.resume.recv_timeout(Duration::from_secs(5)).unwrap();
++                }
++                self.bytes.extend_from_slice(bytes);
++                Ok(bytes.len())
++            }
++            fn flush(&mut self) -> std::io::Result<()> {
++                Ok(())
++            }
++        }
++        let (bank, rx) = Bank::new(16 * BLOCK);
++        let (ready, writing) = sync_channel(1);
++        let (resume, wait) = sync_channel(1);
++        let mut sink = Sink {
++            bytes: Vec::new(),
++            ready,
++            resume: wait,
++            paused: false,
++        };
++        let emit = |id| {
++            bank.put(Event {
++                at: id,
++                frame: 1,
++                cycles: 2,
++                tid: 3,
++                kind: "test",
++                a: 0,
++                b: 0,
++                c: 0,
++            })
++        };
++        let done = std::sync::atomic::AtomicBool::new(false);
++        std::thread::scope(|s| {
++            let flag = &done;
++            s.spawn(move || {
++                emit(0);
++                writing.recv_timeout(Duration::from_secs(5)).unwrap();
++                // Include a burst large enough to use the shared fallback.
++                for id in 1..=BLOCK as u64 + 1 {
++                    emit(id);
++                }
++                std::thread::scope(|workers| {
++                    for i in 0..6 {
++                        workers.spawn(move || {
++                            for j in 0..37 {
++                                emit(BLOCK as u64 + 2 + i * 37 + j);
++                            }
++                        });
++                    }
++                });
++                flag.store(true, std::sync::atomic::Ordering::Release);
++                resume.send(()).unwrap();
++            });
++            bank.save_until(rx, &mut sink, || {
++                done.load(std::sync::atomic::Ordering::Acquire)
++            })
++            .unwrap();
++        });
++        let count = BLOCK + 2 + 6 * 37;
++        let csv = String::from_utf8(sink.bytes).unwrap();
++        assert!(
++            csv.lines()
++                .last()
++                .unwrap()
++                .contains(&format!("complete,{count},0,"))
++        );
++        let mut ids = csv
++            .lines()
++            .skip(1)
++            .take(count)
++            .map(|row| row.split(',').next().unwrap().parse::<usize>().unwrap())
++            .collect::<Vec<_>>();
++        ids.sort_unstable();
++        assert_eq!(ids, (0..count).collect::<Vec<_>>());
++    }
++    #[test]
++    fn partial_lane_and_busy_lane_survive_producer_exit() {
++        let (bank, rx) = Bank::new(2 * BLOCK);
++        let event = |i| Event {
++            at: i,
++            tid: 7,
++            frame: 2,
++            cycles: 3,
++            kind: "test",
++            a: 0,
++            b: 0,
++            c: 0,
++        };
++        std::thread::scope(|s| {
++            s.spawn(|| {
++                bank.put(event(1));
++                let locked = bank.lanes[0].0.lock().unwrap();
++                assert_eq!(locked.len(), 1);
++                bank.put(event(2));
++                assert_eq!(locked.len(), 1);
++            });
++        });
++        let mut bytes = Vec::new();
++        bank.save(rx, &mut bytes, Instant::now()).unwrap();
++        let csv = String::from_utf8(bytes).unwrap();
++        assert!(csv.contains("\n1,2,7,3,test,"));
++        assert!(csv.contains("\n2,2,7,3,test,"));
++        assert!(csv.contains("complete,2,0,"));
++    }
++    #[test]
++    fn parallel_chunks_and_overflow() {
++        const CHUNK: usize = 1024;
++        let (bank, rx) = Bank::new(4 * CHUNK);
++        std::thread::scope(|s| {
++            for tid in 1..=4 {
++                let bank = &bank;
++                s.spawn(move || {
++                    for i in 0..CHUNK {
++                        bank.put(Event {
++                            tid,
++                            at: i as u64,
++                            frame: 1,
++                            cycles: 1,
++                            kind: "record",
++                            a: 0,
++                            b: 0,
++                            c: 0,
++                        });
++                    }
++                });
++            }
++        });
++        assert_eq!(bank.lost.load(Relaxed), 0);
++        // All lanes are full, including the shared overflow queue.
++        bank.put(Event {
++            tid: 5,
++            at: 0,
++            frame: 1,
++            cycles: 1,
++            kind: "extra",
++            a: 0,
++            b: 0,
++            c: 0,
++        });
++        let mut bytes = Vec::new();
++        bank.save(rx, &mut bytes, Instant::now()).unwrap();
++        let text = String::from_utf8(bytes).unwrap();
++        assert!(text.contains("complete,4096,1,"));
++        for tid in 1..=4 {
++            assert_eq!(text.matches(&format!(",{tid},1,record,")).count(), CHUNK);
++        }
++    }
++}
+diff --git a/crates/larp-recorder/src/lib.rs b/crates/larp-recorder/src/lib.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..a66e21e2620a1ea3b0dcd4cfa8033552a85cb9d5
+--- /dev/null
++++ b/crates/larp-recorder/src/lib.rs
+@@ -0,0 +1,35 @@
++//! Windows x64 recorder for a single process. No renderer or game dependencies.
++//! Adapted from LarpCity v1.3.1, DropItLikeItsHot v1.4 and the private recorder.
++//! A host supplies only its frame counter and the directory name for CPU profiles.
++
++pub mod cpusample;
++mod handoff;
++pub use handoff::*;
++
++use std::sync::OnceLock;
++
++struct Host {
++    frame: fn() -> u64,
++    user_dir: &'static str,
++}
++
++static HOST: OnceLock<Host> = OnceLock::new();
++
++/// Register once at frame start. The first registration owns the process-wide
++/// capture. Call before `begin`. The frame callback must never block or log.
++pub fn prepare(frame: fn() -> u64, user_dir: &'static str) {
++    static STARTED: OnceLock<()> = OnceLock::new();
++    STARTED.get_or_init(|| {
++        let _ = HOST.set(Host { frame, user_dir });
++        handoff::prepare();
++        cpusample::start();
++    });
++}
++
++fn current_frame() -> u64 {
++    HOST.get().map_or(0, |h| (h.frame)())
++}
++
++fn user_dir() -> &'static str {
++    HOST.get().expect("sampler started before registration").user_dir
++}
+\ No newline at end of file

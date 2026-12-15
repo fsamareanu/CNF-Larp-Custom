@@ -1,0 +1,310 @@
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index 6ac7ebc7f32277ef1e57e88d98c30929242b7a56..d041c04ba7f2d77b63ba7f2dfb6b831f08c94c7c 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -8146,12 +8146,13 @@ impl State {
+         let pipeline = crate::pipeline::host_pipeline(self.pipeline as This)?;
+         // A stencil quad begins the radar background group. Identify its
+         // geometry as well as its shader, since menus use the same shader.
+-        if pipeline.stages.iter().any(|s| s.shader.hash == "2372f66e8b65736f") {
++        let stencil = pipeline.stages.iter().any(|s| s.shader.hash == "2372f66e8b65736f");
++        if stencil {
+             self.hud_radar_group = (|| {
+                 let Root::Table(table) = self.roots_ref(false).first()? else { return None };
+                 let View::Constant(address, 768) = crate::descriptor::view(*table)? else { return None };
+                 let mut bytes = [0u8; 16];
+-                if !crate::host::read_into(address as *const u8, &mut bytes) { return None; }
++                crate::host::preview_constants(address as usize, &mut bytes)?;
+                 let x = f32::from_le_bytes(bytes[..4].try_into().ok()?);
+                 let translation = f32::from_le_bytes(bytes[12..].try_into().ok()?);
+                 Some((x - 0.3229167).abs() < 0.0001 && (translation + 0.97083336).abs() < 0.0001)
+@@ -8176,8 +8177,66 @@ impl State {
+             // The adjacent clock and mouse glyph are submitted after the
+             // radar texture, until the next stencil group starts.
+             self.hud_radar_group = 2;
++            crate::hud_layout::radar_drawn();
++        }
++        // The radar's stencil quad and texture move; another draw of their
++        // group only when its own transform puts it in the radar's region
++        // (the crosshair, drawn in the group too, stays centred).
++        let moves = minimap
++            || (radar_group && (stencil || {
++                let placement = self.hud_placement(&pipeline);
++                let moves = crate::hud_layout::moves_with_radar(placement.map(|(p, _)| p));
++                let old = crate::hud_layout::old_group();
++                if crate::hud_layout::log_on() {
++                    let shaders: Vec<&str> = pipeline.stages.iter().map(|s| s.shader.hash.as_str()).collect();
++                    let source = placement.map_or("none", |(_, source)| source);
++                    crate::hud_layout::log_draw(&shaders.join("+"), source, placement.map(|(p, _)| p), moves, old);
++                }
++                moves || old
++            }));
++        crate::hud_layout::viewport(*viewport, moves)
++    }
++
++    /// The 2D transform at the start of a HUD draw's vertex constants
++    /// (`crate::hud_layout::Placement`), and where it was found: the vertex
++    /// stage's first constant buffer read through a table or as a root
++    /// view, else the first table's first view (where the radar's stencil
++    /// quad has it).
++    fn hud_placement(&self, pipeline: &HostPipeline) -> Option<(crate::hud_layout::Placement, &'static str)> {
++        let roots = self.roots_ref(false);
++        let read = |address: u64| {
++            let mut bytes = [0u8; 32];
++            crate::host::preview_constants(address as usize, &mut bytes).is_some()
++                .then(|| crate::hud_layout::Placement::from_bytes(&bytes))
++        };
++        let constant = |handle: u64| match crate::descriptor::view(handle)? {
++            View::Constant(address, size) if size >= 32 && address != 0 => Some(address),
++            _ => None,
++        };
++        if let Some(vertex) = pipeline.stages.first().filter(|_| !pipeline.compute) {
++            let table = vertex
++                .plan
++                .table_used
++                .iter()
++                .filter(|u| u.kind == ResourceType::Cbv)
++                .min_by_key(|u| u.lower_bound)
++                .and_then(|u| match roots.get(usize::from(u.slot))? {
++                    &Root::Table(table) => constant(table.checked_add(u64::from(u.table_offset_dwords) * 4)?),
++                    _ => None,
++                });
++            if let Some(placement) = table.and_then(read) {
++                return Some((placement, "vertex-table-cbv"));
++            }
++            let root = vertex.root_cbvs.iter().find_map(|&(slot, _)| match roots.get(usize::from(slot))? {
++                &Root::View(address, size) if address != 0 && (size == 0 || size >= 32) => Some(address),
++                _ => None,
++            });
++            if let Some(placement) = root.and_then(read) {
++                return Some((placement, "vertex-root-cbv"));
++            }
+         }
+-        crate::hud_layout::viewport(*viewport, minimap || radar_group)
++        let Root::Table(table) = roots.first()? else { return None };
++        Some((read(constant(*table)?)?, "first-table"))
+     }
+ 
+     fn native_frontend_viewport(&self) -> Option<D3D12_VIEWPORT> {
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 234df6c786dd2532c279b7ba8b05bc04b15441dc..b1d01a88e98463d05e485de0f1304d6b67ba309b 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -17734,7 +17734,12 @@ pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
+ #[cfg(any(feature = "diagnostics", test))]
+ pub(crate) fn constant_preview(at: usize) -> Option<[f32; 4]> {
+     let mut words = [[0u8; 4]; 4];
+-    let bytes = words.as_flattened_mut();
++    preview_constants(at, words.as_flattened_mut())?;
++    Some(words.map(f32::from_le_bytes))
++}
++
++/// Do not infer HUD placement or log constants from GPU-owned bytes.
++pub(crate) fn preview_constants(at: usize, bytes: &mut [u8]) -> Option<()> {
+     let ownership = crate::regions::guard_cpu_read(at, bytes.len())?;
+     if !read_through_kernel(at as *const u8, bytes.as_mut_ptr(), bytes.len()) {
+         return None;
+@@ -17742,7 +17747,7 @@ pub(crate) fn constant_preview(at: usize) -> Option<[f32; 4]> {
+     drop(ownership);
+     #[cfg(feature = "diagnostics")]
+     crate::regions::read_any(at, bytes.len());
+-    Some(words.map(f32::from_le_bytes))
++    Some(())
+ }
+ 
+ /// [`read_into`] with no count of reads inside buffers the GPU owns: for
+diff --git a/crates/larp-gpu/src/hud_layout.rs b/crates/larp-gpu/src/hud_layout.rs
+index 54fe491edc863bfcca7b546c8704627200805a14..4ebff7a2a6706591ee364bf4a953efa513b24f05 100644
+--- a/crates/larp-gpu/src/hud_layout.rs
++++ b/crates/larp-gpu/src/hud_layout.rs
+@@ -130,9 +130,167 @@ fn viewport_rect(
+     ))
+ }
+ 
++/// Where a HUD draw sits on the 16:9 stage, from the 2D transform at the start
++/// of its vertex constants: x scale (word 0), x translation (word 3), y scale
++/// (word 5), y translation (word 7), in clip space. The radar's stencil quad
++/// has x scale 0.3229167 and translation -0.97083336 (a unit quad at the
++/// stage's left edge).
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub(crate) struct Placement {
++    pub(crate) sx: f32,
++    pub(crate) tx: f32,
++    pub(crate) sy: f32,
++    pub(crate) ty: f32,
++}
++
++impl Placement {
++    pub(crate) fn from_bytes(bytes: &[u8; 32]) -> Self {
++        let word = |i: usize| f32::from_le_bytes([bytes[i * 4], bytes[i * 4 + 1], bytes[i * 4 + 2], bytes[i * 4 + 3]]);
++        Self { sx: word(0), tx: word(3), sy: word(5), ty: word(7) }
++    }
++
++    /// The draw's middle in clip space: a scale of a quad's size (a unit
++    /// quad from the translation) adds half of it; a scale of pixels (under
++    /// 0.01) leaves the translation, the object's origin.
++    pub(crate) fn centre(&self) -> (f32, f32) {
++        let middle = |s: f32, t: f32| if s.abs() >= 0.01 { t + s / 2.0 } else { t };
++        (middle(self.sx, self.tx), middle(self.sy, self.ty))
++    }
++}
++
++/// The right end of the radar's region: a draw whose middle lies in the left
++/// 37.5% of the stage (clip x below -0.25) is the radar's. The radar itself
++/// spans -0.97 to -0.65; the crosshair, reticle, hit markers and weapon
++/// wheel sit around 0.
++const RADAR_RIGHT: f32 = -0.25;
++/// The radar sits low: a draw in the stage's top quarter (clip y above 0.5)
++/// is not the radar's.
++const RADAR_TOP: f32 = 0.5;
++
++/// Whether a draw submitted in the radar's group (after the radar's stencil
++/// quad or texture, until the next stencil group) moves with the radar: only
++/// when its transform puts it in the radar's region, the bottom-left of the
++/// 16:9 stage (the clock and mouse glyph beside the radar). A draw with no
++/// transform to read, or one that is not finite, keeps the centred stage, as
++/// the crosshair must.
++pub(crate) fn moves_with_radar(placement: Option<Placement>) -> bool {
++    let Some(placement) = placement else { return false };
++    let (x, y) = placement.centre();
++    if !x.is_finite() || x >= RADAR_RIGHT || x < -1.5 {
++        return false;
++    }
++    // A y row that does not look like a transform says nothing either way.
++    let y_known = y.is_finite() && placement.sy.abs() <= 4.0 && placement.ty.abs() <= 2.0;
++    !(y_known && y > RADAR_TOP)
++}
++
++/// `LARP_HUD_GROUP=old`: every draw of the radar's group moves with it, as
++/// before 1.3 (the crosshair too, on an ultrawide output with the radar at the
++/// edge); for comparison.
++pub(crate) fn old_group() -> bool {
++    static OLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *OLD.get_or_init(|| std::env::var("LARP_HUD_GROUP").is_ok_and(|v| v.trim().eq_ignore_ascii_case("old")))
++}
++
++/// `LARP_HUD_LOG=1`: what the radar's group does with each of its draws.
++pub(crate) fn log_on() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var("LARP_HUD_LOG").is_ok_and(|v| v.trim() == "1"))
++}
++
++/// Radar textures drawn so far (a frame each): the log's frame count.
++static RADAR_FRAMES: AtomicU32 = AtomicU32::new(0);
++
++pub(crate) fn radar_drawn() {
++    if log_on() {
++        RADAR_FRAMES.fetch_add(1, Ordering::Relaxed);
++    }
++}
++
++/// Frames logged whole after the radar is found; after them, only a draw
++/// unlike any logged before (shaders, rounded place, verdict), up to
++/// [`LOG_DISTINCT`] lines, so a crosshair that shows up later is still seen.
++const LOG_FRAMES: u32 = 10;
++const LOG_DISTINCT: usize = 300;
++
++/// `LARP_HUD_LOG=1`: one line for a draw of the radar's group.
++pub(crate) fn log_draw(shaders: &str, source: &str, placement: Option<Placement>, moves: bool, old: bool) {
++    let frame = RADAR_FRAMES.load(Ordering::Relaxed);
++    let place = match placement {
++        Some(p) => {
++            let (x, y) = p.centre();
++            format!("sx {:.5} tx {:.5} sy {:.5} ty {:.5} centre ({x:.3}, {y:.3})", p.sx, p.tx, p.sy, p.ty)
++        }
++        None => "no transform".to_owned(),
++    };
++    let key = match placement {
++        Some(p) => {
++            let (x, y) = p.centre();
++            format!("{shaders} {:.1} {:.1} {moves}", x, y)
++        }
++        None => format!("{shaders} none {moves}"),
++    };
++    static SEEN: std::sync::Mutex<Option<std::collections::HashSet<String>>> = std::sync::Mutex::new(None);
++    let Ok(mut seen) = SEEN.lock() else { return };
++    let seen = seen.get_or_insert_with(Default::default);
++    let new = seen.len() < LOG_DISTINCT && seen.insert(key);
++    if frame > LOG_FRAMES && !new {
++        return;
++    }
++    let rule = if old { "old (LARP_HUD_GROUP=old: moves)" } else if moves { "moves" } else { "stays centred" };
++    tracing::info!(
++        "hud group: radar frame {frame} shaders {shaders} constants {source} {place}: new rule {} -> {rule}",
++        if moves { "moves" } else { "keeps" }
++    );
++}
++
++
+ #[cfg(test)]
+ mod tests {
+-    use super::{viewport_rect, virtual_hud_said, virtual_size};
++    use super::{Placement, moves_with_radar, viewport_rect, virtual_hud_said, virtual_size};
++
++    fn at(sx: f32, tx: f32, sy: f32, ty: f32) -> Option<Placement> {
++        Some(Placement { sx, tx, sy, ty })
++    }
++
++    #[test]
++    fn radar_region_draws_move_and_centred_ones_stay() {
++        // The radar's stencil quad: a unit quad at the stage's left edge, low.
++        assert!(moves_with_radar(at(0.3229167, -0.97083336, 0.4, -0.95)));
++        // A clock beside the radar, its scale in pixels: its origin decides.
++        assert!(moves_with_radar(at(2.0 / 3840.0, -0.9, -2.0 / 2160.0, -0.4)));
++        // The crosshair: a small quad on the middle, or its origin on the middle.
++        assert!(!moves_with_radar(at(0.02, -0.01, 0.035, -0.0175)));
++        assert!(!moves_with_radar(at(2.0 / 3840.0, 0.0, -2.0 / 2160.0, 0.0)));
++        // A hit marker just off the middle; the weapon wheel around it.
++        assert!(!moves_with_radar(at(0.05, -0.08, 0.09, 0.02)));
++        assert!(!moves_with_radar(at(0.6, -0.3, 1.0, -0.5)));
++        // A full-stage overlay (damage tint) is centred.
++        assert!(!moves_with_radar(at(2.0, -1.0, 2.0, -1.0)));
++        // Left but at the top of the stage: not the radar's.
++        assert!(!moves_with_radar(at(0.2, -0.95, 0.1, 0.8)));
++    }
++
++    #[test]
++    fn unreadable_transforms_stay_centred() {
++        assert!(!moves_with_radar(None));
++        assert!(!moves_with_radar(at(f32::NAN, f32::NAN, 0.0, 0.0)));
++        assert!(!moves_with_radar(at(0.1, f32::INFINITY, 0.0, 0.0)));
++        // Far off the stage: not a placement.
++        assert!(!moves_with_radar(at(0.1, -40.0, 0.1, -0.5)));
++        // A y row that is not a transform does not stop a left draw moving.
++        assert!(moves_with_radar(at(0.3229167, -0.97083336, f32::NAN, 1.0e9)));
++    }
++
++    #[test]
++    fn placement_reads_the_rows_words() {
++        let mut bytes = [0u8; 32];
++        for (i, v) in [0.5f32, 9.0, 9.0, -0.75, 9.0, -0.25, 9.0, 0.125].iter().enumerate() {
++            bytes[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
++        }
++        assert_eq!(Placement::from_bytes(&bytes), Placement { sx: 0.5, tx: -0.75, sy: -0.25, ty: 0.125 });
++        assert_eq!(Placement::from_bytes(&bytes).centre(), (-0.5, 0.0));
++    }
+ 
+     /// cmd keeps the space in `set LARP_EXPERIMENTAL_VIRTUAL_HUD=1 && larp ...`.
+     #[test]
+diff --git a/crates/larp-gpu/src/regions.rs b/crates/larp-gpu/src/regions.rs
+index f23b89137a71b71ac98300b05364feda6f38e72a..a695a6012a1f16e89496da2764adca370917a079 100644
+--- a/crates/larp-gpu/src/regions.rs
++++ b/crates/larp-gpu/src/regions.rs
+@@ -336,7 +336,6 @@ impl OwnedIndex {
+         self.table.write().unwrap_or_else(|e| e.into_inner())
+     }
+ 
+-    #[cfg(any(feature = "diagnostics", test))]
+     fn guard_cpu_read(&self, at: usize, len: usize) -> Option<impl Drop + '_> {
+         let end = at.checked_add(len)?;
+         let owned = self.read();
+@@ -896,8 +895,7 @@ pub(crate) fn touches_taken(at: usize, len: usize) -> bool {
+     OWNED.touches_taken(at, len)
+ }
+ 
+-/// Holds off ownership changes during a diagnostic preview of CPU bytes.
+-#[cfg(any(feature = "diagnostics", test))]
++/// Holds off ownership changes while previewing CPU constants.
+ pub(crate) fn guard_cpu_read(at: usize, len: usize) -> Option<impl Drop> {
+     OWNED.guard_cpu_read(at, len)
+ }

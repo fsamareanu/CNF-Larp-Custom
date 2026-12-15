@@ -1,0 +1,444 @@
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+index 92ef3144851946619d89a1df11a815ccb2772646..9723c6fa61305a62357ec3c5f42ca62571bbea9a 100644
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -44,6 +44,7 @@ use crate::affinity;
+ use super::Shader;
+ use super::host::{GraphicsState, HostPipeline};
+ 
++mod chunked;
+ mod deferred;
+ mod holdcap;
+ mod holdorder;
+@@ -51,6 +52,8 @@ mod made;
+ mod playcap;
+ mod warm;
+ 
++pub(super) use chunked::{graved, held_for_draws, release_idle, release_oldest, usage, window};
++
+ /// Whether a draw of an earlier run used the pipeline with `key` (the used
+ /// list, under `Warm::Used`).
+ pub(super) fn used_before(key: &str) -> bool {
+@@ -73,6 +76,8 @@ pub(crate) struct Pending {
+     /// priority a thread that waits for it raises ([`boost_maker`]).
+     maker: AtomicU32,
+     made: made::Made<HostPipeline>,
++    /// Its use, for the pipeline chunks ([`chunked::used`]).
++    chunk: chunked::Use,
+     /// What identifies it across runs (shader containers and state).
+     key: String,
+     /// The frame a draw or dispatch first asked for it in ([`first_ask`]).
+@@ -147,6 +152,7 @@ impl Pending {
+             used: AtomicBool::new(false),
+             maker: AtomicU32::new(0),
+             made: made::Made::new(),
++            chunk: chunked::Use::default(),
+             key,
+             asked: AtomicU64::new(u64::MAX),
+             warmed: AtomicBool::new(false),
+@@ -171,6 +177,7 @@ impl Pending {
+             used: AtomicBool::new(false),
+             maker: AtomicU32::new(0),
+             made: made::Made::new(),
++            chunk: chunked::Use::default(),
+             key: quad_key(&base.key),
+             asked: AtomicU64::new(u64::MAX),
+             warmed: AtomicBool::new(false),
+@@ -570,8 +577,7 @@ pub(crate) fn key_of<'a>(shaders: impl Iterator<Item = (&'a str, &'a str)>, grap
+ }
+ 
+ /// The title's name of a shader (`PS_<name>_<hash>_Wrapped`), as its
+-/// container holds it (diagnostics).
+-#[cfg(feature = "diagnostics")]
++/// container holds it (diagnostics and pipeline usage lists).
+ fn entry_name(container: &[u8]) -> Option<&str> {
+     const END: &[u8] = b"_Wrapped";
+     let end = container.windows(END.len()).position(|w| w == END)? + END.len();
+diff --git a/crates/larp-gpu/src/pipeline/make/chunked.rs b/crates/larp-gpu/src/pipeline/make/chunked.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..29caaff1072b8d3ccc57e1134716e04af3ea914c
+--- /dev/null
++++ b/crates/larp-gpu/src/pipeline/make/chunked.rs
+@@ -0,0 +1,345 @@
++//! The pipeline maker's side of the pipeline chunks (`super::super::chunks`,
++//! `LARP_CHUNKS=1`): pipelines queued ahead of their first draw by place,
++//! the use counters, and the release of host pipelines out of range. From the
++//! pipeline chunks package (larp v2.1.3 based, 2026-12-07), given by the owner.
++
++use std::collections::{HashMap, VecDeque};
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
++use std::sync::{Arc, Mutex, OnceLock};
++
++use super::{KEPT_FOR_DRAWS, MAKING, NOT_QUEUED, Pending, QUEUE, entry_name};
++use crate::pipeline::host::HostPipeline;
++
++/// A pipeline's use, for the chunks: the last frame a draw or dispatch asked
++/// for it and in how many frames one did; times released out of range and
++/// whether the next ask after a release is still to be counted; its
++/// shaders' names, worked out once.
++#[derive(Default)]
++pub(super) struct Use {
++    last_used: AtomicU64Max,
++    frames_used: AtomicU64,
++    released: AtomicU64,
++    back: AtomicBool,
++    /// Released under memory pressure (`chunks::pressure`): its next ask
++    /// waits for it to be made again from its blob instead of skipping the draw.
++    pressed: AtomicBool,
++    /// Released out of range with `LARP_PIPELINES_REASK` on
++    /// (`chunks::reask`): waited for at its next ask as [`Use::pressed`].
++    reask: AtomicBool,
++    name: OnceLock<String>,
++}
++
++/// An `AtomicU64` that starts at `u64::MAX` (never used).
++struct AtomicU64Max(AtomicU64);
++
++impl Default for AtomicU64Max {
++    fn default() -> Self {
++        AtomicU64Max(AtomicU64::new(u64::MAX))
++    }
++}
++
++/// Pipelines a draw or dispatch has asked for, in the order first asked
++/// ([`first_ask`]): what the chunks count and release.
++static ASKED: Mutex<Vec<Arc<Pending>>> = Mutex::new(Vec::new());
++
++/// Host pipelines released out of range, with the frame of their release:
++/// dropped (through `crate::host::retire`) once [`GRAVE_FRAMES`] have
++/// begun since, past any draw that took one from `ready` before.
++static GRAVE: Mutex<VecDeque<(u64, Graved)>> = Mutex::new(VecDeque::new());
++const GRAVE_FRAMES: u64 = 300;
++
++// Retain the GPU retirement delay as well as the reader ownership in made.rs.
++struct Graved(#[allow(dead_code)] Arc<HostPipeline>);
++
++impl Pending {
++    /// Its shaders' names (`PS_<name>_Wrapped`, else stage and hash), joined.
++    fn name(&self) -> &str {
++        self.chunk.name.get_or_init(|| {
++            let names: Vec<String> = self
++                .shaders
++                .iter()
++                .map(|s| {
++                    entry_name(&s.container)
++                        .map_or_else(|| format!("{} {}", s.stage, s.hash), str::to_owned)
++                })
++                .collect();
++            let mut name = names.join(" + ");
++            if self.base.is_some() {
++                name.push_str(" (quad mask)");
++            }
++            name
++        })
++    }
++}
++
++/// One asked pipeline's use, for the chunks' lists.
++pub(crate) struct Usage {
++    pub(crate) key: String,
++    pub(crate) name: String,
++    pub(crate) compute: bool,
++    pub(crate) frames_used: u64,
++    pub(crate) first: u64,
++    pub(crate) last: u64,
++    pub(crate) held: bool,
++    pub(crate) released: u64,
++}
++
++/// Every asked pipeline's use so far.
++pub(crate) fn usage() -> Vec<Usage> {
++    let asked: Vec<Arc<Pending>> = ASKED.lock().unwrap_or_else(|e| e.into_inner()).clone();
++    asked
++        .iter()
++        .map(|p| Usage {
++            key: p.key.clone(),
++            name: p.name().to_owned(),
++            compute: p.computes(),
++            frames_used: p.chunk.frames_used.load(Ordering::Relaxed),
++            first: p.asked.load(Ordering::Relaxed),
++            last: p.chunk.last_used.0.load(Ordering::Relaxed),
++            held: matches!(p.made.get(), Some(Some(_))),
++            released: p.chunk.released.load(Ordering::Relaxed),
++        })
++        .collect()
++}
++
++/// A window's counts ([`window`]).
++#[derive(Default)]
++pub(crate) struct Window {
++    /// Asked pipelines held made: graphics, compute.
++    pub(crate) held: [u64; 2],
++    /// Pipelines used in the window at all, in 95 % or more of its frames,
++    /// in half or more.
++    pub(crate) used: u64,
++    pub(crate) always: u64,
++    pub(crate) half: u64,
++    pub(crate) asked: u64,
++}
++
++/// Counts over the window since the last call (`frames` long), with `prev`
++/// each pipeline's frames used at that call (by address).
++pub(crate) fn window(prev: &mut HashMap<usize, u64>, frames: u64) -> Window {
++    let asked: Vec<Arc<Pending>> = ASKED.lock().unwrap_or_else(|e| e.into_inner()).clone();
++    let mut w = Window {
++        asked: asked.len() as u64,
++        ..Window::default()
++    };
++    for p in &asked {
++        if matches!(p.made.get(), Some(Some(_))) {
++            w.held[usize::from(p.computes())] += 1;
++        }
++        let now = p.chunk.frames_used.load(Ordering::Relaxed);
++        let before = prev.insert(Arc::as_ptr(p) as usize, now).unwrap_or(0);
++        let n = now.saturating_sub(before);
++        if n == 0 || frames == 0 {
++            continue;
++        }
++        w.used += 1;
++        if n * 100 >= frames * 95 {
++            w.always += 1;
++        }
++        if n * 2 >= frames {
++            w.half += 1;
++        }
++    }
++    w
++}
++
++/// Releases the host pipelines of graphics pipelines asked for and idle
++/// for `idle_frames` or more that `keep` does not keep (by key, frames
++/// used, first frame asked): each stands as not queued again, and its next
++/// ask makes it again from its blob, as at a first use (or the chunks make
++/// it ahead when the player comes back). Never compute pipelines, nor
++/// those whose loss would last (`Pending::lasting`). `wait`
++/// (`LARP_PIPELINES_REASK`): each is marked so that its next ask waits for
++/// it instead of skipping its draw ([`waits_back`]). Returns the keys.
++pub(crate) fn release_idle(
++    keep: &mut dyn FnMut(&str, u64, u64) -> bool,
++    idle_frames: u64,
++    wait: bool,
++) -> Vec<String> {
++    let frame = crate::frame::current();
++    bury(frame);
++    let asked: Vec<Arc<Pending>> = ASKED.lock().unwrap_or_else(|e| e.into_inner()).clone();
++    let mut released = Vec::new();
++    for p in &asked {
++        if !matches!(p.made.get(), Some(Some(_))) || p.computes() || p.lasting() {
++            continue;
++        }
++        let last = p.chunk.last_used.0.load(Ordering::Relaxed);
++        if last == u64::MAX || frame.saturating_sub(last) < idle_frames {
++            continue;
++        }
++        if keep(
++            &p.key,
++            p.chunk.frames_used.load(Ordering::Relaxed),
++            p.asked.load(Ordering::Relaxed),
++        ) {
++            continue;
++        }
++        if !wait {
++            if take_back(p, frame) {
++                released.push(p.key.clone());
++            }
++            continue;
++        }
++        // Marked before it is taken (as `release_oldest`): an ask between the two finds it made or waits.
++        let was = p.chunk.reask.swap(true, Ordering::Relaxed);
++        if take_back(p, frame) {
++            released.push(p.key.clone());
++        } else {
++            p.chunk.reask.store(was, Ordering::Relaxed);
++        }
++    }
++    released
++}
++
++/// Takes `p`'s host pipeline back (made and kept: `MAKING`, no worker or
++/// title thread has it) into [`GRAVE`]: it stands as not queued again and
++/// its next ask makes it again from its blob. Whether it was taken.
++fn take_back(p: &Pending, frame: u64) -> bool {
++    let taken = {
++        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
++        if p.queue_state.load(Ordering::Relaxed) != MAKING {
++            return false;
++        }
++        // MAKING also covers an active compile and a refused pipeline.
++        // Neither owns a resident object or a unit of KEPT_FOR_DRAWS.
++        let Some(taken) = p.made.take_ready() else { return false };
++        p.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
++        p.chunk.back.store(true, Ordering::Relaxed);
++        // Made once: its blob is on disk now ([`ahead`] may make it again).
++        p.warmed.store(true, Ordering::Relaxed);
++        taken
++    };
++    p.chunk.released.fetch_add(1, Ordering::Relaxed);
++    KEPT_FOR_DRAWS.fetch_sub(1, Ordering::Relaxed);
++    GRAVE
++        .lock()
++        .unwrap_or_else(|e| e.into_inner())
++        .push_back((frame, Graved(taken)));
++    true
++}
++
++/// The candidates [`release_oldest`] takes: of `cands` (the frame each was
++/// last used in, and whether it is kept), the indices of those not kept and
++/// last used in frame `cutoff` or before, oldest first, at most `max`.
++pub(crate) fn pick_oldest(cands: &[(u64, bool)], cutoff: u64, max: usize) -> Vec<usize> {
++    let mut picked: Vec<usize> = (0..cands.len())
++        .filter(|&i| {
++            let (last, kept) = cands[i];
++            !kept && last != u64::MAX && last <= cutoff
++        })
++        .collect();
++    picked.sort_by_key(|&i| cands[i].0);
++    picked.truncate(max);
++    picked
++}
++
++/// The release under memory pressure (`chunks::pressure`): the host
++/// pipelines of graphics pipelines last used in frame `cutoff` or before
++/// that `keep` does not keep (by key), oldest first, at most `max`, taken
++/// back as [`release_idle`] does. Never compute pipelines, those whose loss
++/// would last, nor quad mask variants (one not made is drawn whole with its
++/// base, which shows). Each is marked so that its next ask waits for it to be
++/// made again from its blob instead of skipping its draw ([`waits_back`]).
++pub(crate) fn release_oldest(keep: &mut dyn FnMut(&str) -> bool, cutoff: u64, max: usize) -> Vec<String> {
++    let frame = crate::frame::current();
++    bury(frame);
++    let asked: Vec<Arc<Pending>> = ASKED.lock().unwrap_or_else(|e| e.into_inner()).clone();
++    let idle: Vec<&Arc<Pending>> = asked
++        .iter()
++        .filter(|p| {
++            let last = p.chunk.last_used.0.load(Ordering::Relaxed);
++            matches!(p.made.get(), Some(Some(_)))
++                && !p.computes()
++                && !p.lasting()
++                && p.base.is_none()
++                && last != u64::MAX
++                && last <= cutoff
++        })
++        .collect();
++    let cands: Vec<(u64, bool)> =
++        idle.iter().map(|p| (p.chunk.last_used.0.load(Ordering::Relaxed), keep(&p.key))).collect();
++    let mut released = Vec::new();
++    for i in pick_oldest(&cands, cutoff, max) {
++        let p = idle[i];
++        // Marked before it is taken: an ask between the two finds it made
++        // or waits, never skips.
++        p.chunk.pressed.store(true, Ordering::Relaxed);
++        if take_back(p, frame) {
++            released.push(p.key.clone());
++        } else {
++            p.chunk.pressed.store(false, Ordering::Relaxed);
++        }
++    }
++    released
++}
++
++/// Graphics pipelines a draw asked for whose host pipeline is held made now
++/// (`chunks::cap`, `LARP_PIPELINES_CAP`): what the cap bounds.
++pub(crate) fn held_for_draws() -> usize {
++    let asked: Vec<Arc<Pending>> = ASKED.lock().unwrap_or_else(|e| e.into_inner()).clone();
++    asked.iter().filter(|p| !p.computes() && matches!(p.made.get(), Some(Some(_)))).count()
++}
++
++/// Drops the released host pipelines [`GRAVE_FRAMES`] old (frame `now`).
++fn bury(now: u64) {
++    let mut grave = GRAVE.lock().unwrap_or_else(|e| e.into_inner());
++    while grave
++        .front()
++        .is_some_and(|(at, _)| now.saturating_sub(*at) >= GRAVE_FRAMES)
++    {
++        if let Some((_, g)) = grave.pop_front() {
++            crate::host::retire(g);
++        }
++    }
++}
++
++/// Released host pipelines not dropped yet ([`GRAVE`]).
++pub(crate) fn graved() -> usize {
++    GRAVE.lock().unwrap_or_else(|e| e.into_inner()).len()
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn pending() -> Arc<Pending> {
++        Arc::new(Pending::new(Vec::new(), None))
++    }
++
++    #[test]
++    fn eviction_preserves_an_active_compile_or_refusal() {
++        let p = pending();
++        p.queue_state.store(MAKING, Ordering::Relaxed);
++        assert!(!take_back(&p, 20));
++        assert_eq!(p.queue_state.load(Ordering::Relaxed), MAKING);
++        assert!(p.made.set(None).is_ok());
++        assert!(!take_back(&p, 21));
++        assert!(matches!(p.made.get(), Some(None)));
++        assert!(!p.chunk.back.load(Ordering::Relaxed));
++    }
++
++    #[test]
++    fn the_pressure_release_takes_the_oldest_unkept_first_in_a_batch() {
++        // (last used frame, kept)
++        let cands = [(500, false), (100, false), (300, true), (200, false), (u64::MAX, false), (900, false)];
++        assert_eq!(pick_oldest(&cands, 600, 10), vec![1, 3, 0], "oldest first; kept, never used and too recent left");
++        assert_eq!(pick_oldest(&cands, 600, 2), vec![1, 3], "at most the batch");
++        assert_eq!(pick_oldest(&cands, 600, 0), Vec::<usize>::new());
++        assert_eq!(pick_oldest(&cands, 50, 10), Vec::<usize>::new(), "nothing idle long enough");
++        assert_eq!(pick_oldest(&cands, 1000, 10), vec![1, 3, 0, 5]);
++    }
++
++    #[test]
++    fn made_is_set_once_and_taken_back() {
++        let m = super::super::made::Made::<u8>::new();
++        assert!(m.get().is_none());
++        let _ = m.set(None);
++        assert!(matches!(m.get(), Some(None)));
++        let _ = m.set(None);
++        assert!(m.take().is_some());
++        assert!(m.get().is_none());
++        assert!(m.take().is_none());
++    }
++}
+diff --git a/crates/larp-gpu/src/pipeline/make/made.rs b/crates/larp-gpu/src/pipeline/make/made.rs
+index 15e2fbc6ae873803db6ab736111bb558f61e2147..420152c25a91ab743e0b4cd2d6935c897fdd0bd7 100644
+--- a/crates/larp-gpu/src/pipeline/make/made.rs
++++ b/crates/larp-gpu/src/pipeline/make/made.rs
+@@ -33,6 +33,11 @@ impl<T> Made<T> {
+ 
+     /// Move the cache's reference to the retirement queue. Existing readers
+     /// retain their generation even if the same key is immediately republished.
++    pub(super) fn take_ready(&self) -> Option<Arc<T>> {
++        self.0.write().unwrap_or_else(|e| e.into_inner()).take_if(|v| v.is_some()).flatten()
++    }
++
++    #[cfg(test)]
+     pub(super) fn take(&self) -> Option<Option<Arc<T>>> {
+         self.0.write().unwrap_or_else(|e| e.into_inner()).take()
+     }
+@@ -61,7 +66,7 @@ mod tests {
+         let old = Arc::downgrade(&reader);
+         std::thread::scope(|s| {
+             s.spawn(|| {
+-                drop(made.take());
++                drop(made.take_ready());
+                 made.set(Some(2)).unwrap();
+             });
+         });
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
+index c85268aa0c065a6441fdf29c8426f04d0a97143a..8c6a217eb60e443b26a0232c5245a08381fea4b2 100644
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
+@@ -733,6 +733,7 @@ pub(crate) const PIPELINE_SOURCES: &[(&str, &str)] = &[
+     ("pipeline/host.rs", include_str!("host.rs")),
+     ("pipeline/known.rs", include_str!("known.rs")),
+     ("pipeline/make.rs", include_str!("make.rs")),
++    ("pipeline/make/chunked.rs", include_str!("make/chunked.rs")),
+     ("pipeline/make/deferred.rs", include_str!("make/deferred.rs")),
+     ("pipeline/make/holdcap.rs", include_str!("make/holdcap.rs")),
+     ("pipeline/make/holdorder.rs", include_str!("make/holdorder.rs")),

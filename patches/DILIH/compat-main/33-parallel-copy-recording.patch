@@ -1,0 +1,452 @@
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index ebdf4bcbea73b16cfc8907ba4971ba98cf7b33b7..bcd258940f2f25c2741632b295375af2199b46b8 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -28,6 +28,7 @@ use crate::hostmem::Pool;
+ use crate::pipeline::{WindowsIdentity, set_windows_identity};
+ 
+ mod copykick;
++mod copyrec;
+ mod fedmap;
+ pub(crate) mod sendprep;
+ pub(crate) mod uploadpool;
+@@ -10829,6 +10830,9 @@ impl Host {
+         if count == 0 {
+             return;
+         }
++        if opt && crate::perf_flags::copy_parallel() && copyrec::try_send(self, number, copies, &mut runs, info) {
++            return;
++        }
+         let mut emit_run = |list: &ID3D12GraphicsCommandList, k: usize, local: &mut [u64; 2 * COPY_CLASSES]| {
+             runs.emit(k, info, opt, |i, len| {
+                 let c = &copies[i];
+diff --git a/crates/larp-gpu/src/host/copyrec.rs b/crates/larp-gpu/src/host/copyrec.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..bfee095659c3742ca39429c9d406e1dd6aad8c64
+--- /dev/null
++++ b/crates/larp-gpu/src/host/copyrec.rs
+@@ -0,0 +1,406 @@
++//! `LARP_COPY_PARALLEL=1` (off by default; uwutaube, PR #272 "Wave 15"): a large run of
++//! copy-queue copies recorded on up to four threads.
++//!
++//! A submission's fed-heap and small uploads come to the copy queue as runs
++//! ([`super::copy_runs`]): every copy of the first run writes bytes no other
++//! copy of it writes, so its copies may run in any order (the single-thread
++//! path already sorts them, `Host::copy_send_refs`). A first run of at least
++//! [`PARALLEL_THRESHOLD`] copies after coalescing is cut into 2 to 4 chunks:
++//! the submitting thread records the first on a copy list of the pool
++//! ([`Host::copy_list`]), up to three persistent workers the others, each on
++//! copy lists of its own (no lock between them). The later runs, which may
++//! overlap the first, follow on one more list behind an enhanced barrier
++//! (as the single-thread path orders them). All the lists go to the copy
++//! queue in one `ExecuteCommandLists` call. Anything else (a small batch, no
++//! enhanced barriers for the later runs) takes the single-thread path.
++
++use std::sync::OnceLock;
++use std::sync::atomic::Ordering;
++use std::sync::mpsc::{self, Receiver, SyncSender};
++
++use windows::Win32::Graphics::Direct3D12::*;
++use windows::core::Interface;
++
++use super::{
++    COPIES_UNSIGNALLED, COPY_CLASSES, copy_pending, copy_stream, record_copy_stats, CopyList, CopyRef, FINISHED, Host, Small,
++    fail, frame_thread, keep_copy,
++};
++
++const WORKERS: usize = 3;
++const MAX_CHUNKS: usize = WORKERS + 1;
++const MIN_PER_CHUNK: usize = 128;
++const PARALLEL_THRESHOLD: usize = MIN_PER_CHUNK * 2;
++
++/// The chunks for `merged` coalesced copies: one (the single-thread path) under
++/// [`PARALLEL_THRESHOLD`], else one per [`MIN_PER_CHUNK`], 2 to [`MAX_CHUNKS`].
++fn chunk_count(merged: usize) -> usize {
++    if merged < PARALLEL_THRESHOLD { 1 } else { (merged / MIN_PER_CHUNK).clamp(2, MAX_CHUNKS) }
++}
++
++type Counts = [u64; 2 * COPY_CLASSES];
++type ChunkResult = Result<(ID3D12CommandList, Counts), windows::core::Error>;
++
++/// A worker's chunk: what [`try_send`] lends it, by address (it waits for every worker before
++/// it returns, so all of it lives while a worker reads it).
++struct ChunkTask {
++    host: usize,
++    number: u64,
++    copies: (usize, usize),
++    merged: (usize, usize),
++    start: usize,
++    end: usize,
++    reply: SyncSender<ChunkResult>,
++}
++
++/// All workers must start before lending the first chunk. A failed
++/// launch disconnects the other receivers and leaves serial recording.
++fn workers() -> Option<&'static [SyncSender<ChunkTask>]> {
++    static POOL: OnceLock<Option<Vec<SyncSender<ChunkTask>>>> = OnceLock::new();
++    POOL.get_or_init(|| {
++        let mut pool = Vec::with_capacity(WORKERS);
++        for w in 0..WORKERS {
++            let (send, recv) = mpsc::sync_channel(1);
++            let thread = std::thread::Builder::new().name(format!("larp-copy-rec-{}", w + 1));
++            if let Err(e) = thread.spawn(move || worker(recv)) {
++                tracing::warn!(error = %e, "copy recorder unavailable, keeping serial copies");
++                return None;
++            }
++            pool.push(send);
++        }
++        Some(pool)
++    }).as_deref()
++}
++
++/// Each worker owns the only sender of its reply until it has finished
++/// reading its chunk. Joining on drop also covers a panic on the submitter.
++struct Reply(Option<Receiver<ChunkResult>>);
++
++impl Reply {
++    fn join(&mut self) -> Option<ChunkResult> {
++        self.0.take()?.recv().ok()
++    }
++}
++
++impl Drop for Reply {
++    fn drop(&mut self) {
++        let _ = self.join();
++    }
++}
++
++fn worker(recv: Receiver<ChunkTask>) {
++    frame_thread();
++    let mut lists: Vec<CopyList> = Vec::with_capacity(16);
++    while let Ok(task) = recv.recv() {
++        let mut given_back: Option<crate::allocators::Lease> = None;
++        {
++            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++                // SAFETY: `try_send` keeps the host, the copies and the merged list alive and
++                // unchanged until every worker is done, including during unwinding (Reply::drop).
++                unsafe {
++                    let host = &*(task.host as *const Host);
++                    let copies = std::slice::from_raw_parts(task.copies.0 as *const CopyRef<'_>, task.copies.1);
++                    let merged = std::slice::from_raw_parts(task.merged.0 as *const (usize, u64), task.merged.1);
++                    record_worker_chunk(host, task.number, &mut lists, &mut given_back, copies, &merged[task.start..task.end])
++                }
++            }));
++            let result = result.unwrap_or_else(|_| Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL)));
++            let _ = task.reply.send(result);
++        }
++        // Allocators given back after the chunk is counted done: off the submitting thread's way.
++        drop(given_back);
++        // Acquire pairs with retirement publishing completed submissions.
++        let finished = FINISHED.load(Ordering::Acquire);
++        for (n, lease, _) in &mut lists {
++            if *n <= finished {
++                lease.take();
++            }
++        }
++    }
++}
++
++fn record_worker_chunk(
++    host: &Host,
++    number: u64,
++    lists: &mut Vec<CopyList>,
++    given_back: &mut Option<crate::allocators::Lease>,
++    copies: &[CopyRef<'_>],
++    chunk: &[(usize, u64)],
++) -> ChunkResult {
++    // Acquire pairs with retirement publishing completed submissions.
++    let finished = FINISHED.load(Ordering::Acquire);
++    let list = match lists.iter().position(|(n, ..)| *n <= finished).map(|i| lists.swap_remove(i)) {
++        Some((_, lease, list)) => {
++            *given_back = lease;
++            list
++        }
++        None => host
++            .closed_list(crate::allocators::COPY)
++            .ok_or_else(|| windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL))?,
++    };
++    let lease = crate::allocators::open(crate::allocators::COPY, &list)?;
++    let counts = record(&list, copies, chunk)?;
++    lease.closed();
++    let cmd: ID3D12CommandList = list.cast()?;
++    lists.push((number, Some(lease), list));
++    Ok((cmd, counts))
++}
++
++/// `chunk`'s copies recorded on the open `list`, which is closed: the counts by class.
++fn record(list: &ID3D12GraphicsCommandList, copies: &[CopyRef<'_>], chunk: &[(usize, u64)]) -> windows::core::Result<Counts> {
++    let mut counts = [0u64; 2 * COPY_CLASSES];
++    record_open(list, copies, chunk, &mut counts)?;
++    // SAFETY: an open list of ours.
++    unsafe { list.Close()? };
++    Ok(counts)
++}
++
++/// `chunk`'s copies recorded on the open `list`, counted by class into `counts`.
++fn record_open(
++    list: &ID3D12GraphicsCommandList,
++    copies: &[CopyRef<'_>],
++    chunk: &[(usize, u64)],
++    counts: &mut Counts,
++) -> windows::core::Result<()> {
++    for &(idx, len) in chunk {
++        let c = &copies[idx];
++        // SAFETY: an open copy list; the buffers live until the submission has finished (the
++        // caller's).
++        unsafe { list.CopyBufferRegion(c.to, c.at, c.from, c.offset, len) };
++        counts[2 * c.class as usize] += 1;
++        counts[2 * c.class as usize + 1] += len;
++    }
++    Ok(())
++}
++
++/// The disjoint first run, then any overlapping runs behind barriers.
++/// On fallback nothing has been executed and the caller keeps all runs.
++pub(super) fn try_send(
++    host: &Host,
++    number: u64,
++    copies: &[CopyRef<'_>],
++    runs: &mut copy_stream::Runs,
++    info: impl Fn(usize) -> copy_stream::Info + Copy,
++) -> bool {
++    if copies.len() < PARALLEL_THRESHOLD {
++        return false;
++    }
++    let mut merged = Vec::with_capacity(copies.len());
++    runs.emit(0, info, true, |i, len| merged.push((i, len)));
++    let chunks = chunk_count(merged.len());
++    if chunks < 2 {
++        return false;
++    }
++    let Some(pool) = workers() else { return false };
++    let active = chunks - 1;
++    let per = merged.len().div_ceil(chunks);
++    // Drop before merged, on every return. Only shared input crosses the
++    // thread boundary and each receiver is installed before sending.
++    fn shared<T: Sync>(_: &T) {}
++    shared(host);
++    shared(&copies);
++    let mut replies: [Reply; WORKERS] = std::array::from_fn(|_| Reply(None));
++    for (w, slot) in replies.iter_mut().enumerate().take(active) {
++        let (reply, recv) = mpsc::sync_channel(1);
++        slot.0 = Some(recv);
++        let task = ChunkTask {
++            host: std::ptr::from_ref(host) as usize,
++            number,
++            copies: (copies.as_ptr() as usize, copies.len()),
++            merged: (merged.as_ptr() as usize, merged.len()),
++            start: ((w + 1) * per).min(merged.len()),
++            end: ((w + 2) * per).min(merged.len()),
++            reply,
++        };
++        if pool[w].send(task).is_err() {
++            return false;
++        }
++    }
++    // The first chunk here, while the workers record theirs.
++    let head: Result<(Small, Counts), windows::core::Error> = match host.copy_list() {
++        Some((lease, list)) => record(&list, copies, &merged[..per.min(merged.len())]).map(|c| ((lease, list), c)),
++        None => Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL)),
++    };
++    // The later runs, which may overlap the first, behind a barrier on one more list.
++    let mut tail: Option<(Small, Counts)> = None;
++    if runs.len() > 1 {
++        let Some((lease, list)) = host.copy_list() else {
++            fail(format_args!("no list for the copy queue"));
++        };
++        if let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() {
++            let global = D3D12_GLOBAL_BARRIER {
++                SyncBefore: D3D12_BARRIER_SYNC_COPY,
++                SyncAfter: D3D12_BARRIER_SYNC_COPY,
++                AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
++                AccessAfter: D3D12_BARRIER_ACCESS_COPY_DEST,
++            };
++            let group = D3D12_BARRIER_GROUP {
++                Type: D3D12_BARRIER_TYPE_GLOBAL,
++                NumBarriers: 1,
++                Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &global },
++            };
++            let mut counts = [0u64; 2 * COPY_CLASSES];
++            // The barrier orders the first run's lists, sent before it in the same call, and
++            // each later run.
++            let mut later = Vec::new();
++            for k in 1..runs.len() {
++                // SAFETY: an open copy list ordering overlapping runs.
++                unsafe { list7.Barrier(&[group]) };
++                later.clear();
++                runs.emit(k, info, true, |i, len| later.push((i, len)));
++                if let Err(e) = record_open(&list, copies, &later, &mut counts) {
++                    fail(format_args!("copies could not be recorded on the copy queue ({e})"));
++                }
++            }
++            // SAFETY: an open list of ours.
++            if let Err(e) = unsafe { list.Close() } {
++                fail(format_args!("copies could not be recorded on the copy queue ({e})"));
++            }
++            tail = Some(((lease, list), counts));
++        } else {
++            // No enhanced barriers: the later runs go after, by the single-thread path.
++            // SAFETY: an open list of ours.
++            let _ = unsafe { list.Close() };
++            keep_copy(number, (lease, list));
++            return false;
++        }
++    }
++    let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(MAX_CHUNKS + 1);
++    let mut kept: Vec<Small> = Vec::with_capacity(2);
++    let mut counts = [0u64; 2 * COPY_CLASSES];
++    let mut add = |c: Counts| counts.iter_mut().zip(c).for_each(|(t, n)| *t += n);
++    let mut take = |small: Small, c: Counts, lists: &mut Vec<Option<ID3D12CommandList>>| {
++        match small.1.cast::<ID3D12CommandList>() {
++            Ok(cmd) => lists.push(Some(cmd)),
++            Err(e) => fail(format_args!("a copy list could not be sent ({e})")),
++        }
++        kept.push(small);
++        add(c);
++    };
++    match head {
++        Ok((small, c)) => take(small, c, &mut lists),
++        Err(e) => fail(format_args!("copies could not be recorded on the copy queue ({e})")),
++    }
++    let mut worker_counts = Vec::with_capacity(active);
++    for reply in replies.iter_mut().take(active) {
++        let Some(result) = reply.join() else { return false };
++        match result {
++            Ok((cmd, c)) => {
++                lists.push(Some(cmd));
++                worker_counts.push(c);
++            }
++            Err(e) => fail(format_args!("a copy recorder failed ({e})")),
++        }
++    }
++    if let Some((small, c)) = tail {
++        take(small, c, &mut lists);
++    }
++    for c in worker_counts {
++        counts.iter_mut().zip(c).for_each(|(t, n)| *t += n);
++    }
++    // SAFETY: closed copy lists of ours; live buffers (the caller's).
++    crate::submitzones::host(|| unsafe { host.copy_queue.ExecuteCommandLists(&lists) });
++    for small in kept {
++        keep_copy(number, small);
++    }
++    copy_pending(&counts);
++    record_copy_stats(counts, lists.len() as u64);
++    COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
++    true
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn abandoned_reply_joins_the_worker() {
++        let (tx, rx) = mpsc::sync_channel(1);
++        let (sent, done) = mpsc::channel();
++        let worker = std::thread::spawn(move || {
++            sent.send(()).unwrap();
++            tx.send(Err(windows::core::Error::empty())).is_ok()
++        });
++        drop(Reply(Some(rx)));
++        done.try_recv().unwrap();
++        assert!(worker.join().unwrap());
++        let (tx, rx) = mpsc::sync_channel(1);
++        drop(tx);
++        assert!(Reply(Some(rx)).join().is_none());
++    }
++
++    #[test]
++    #[ignore = "fresh D3D12 process with LARP_COPY_PARALLEL=1"]
++    fn parallel_copy_orders_overlapping_tail() {
++        use super::super::{COPY_COUNTS, COPY_LIST_COUNT, CopyClass, Pool, check_feed_debug_layer, host};
++        let Some(h) = host() else {
++            eprintln!("skipped: no host GPU here");
++            return;
++        };
++        assert!(crate::perf_flags::copy_parallel());
++        let (src, ptr) = h.upload_buffer(Pool::FedHeap, 4096).unwrap();
++        let dst = h.uav_buffer(Pool::FedHeap, 2048).unwrap();
++        let read = h.read_back_buffer(Pool::FedHeap, 2048).unwrap();
++        // SAFETY: the fresh upload is mapped for all 512 pairs of dwords.
++        unsafe {
++            for (i, byte) in std::slice::from_raw_parts_mut(ptr, 4096).iter_mut().enumerate() {
++                *byte = (i / 4 % 251) as u8;
++            }
++        }
++        let span = |at, offset| CopyRef {
++            class: CopyClass::Heap, to: &dst, from: &src, offset, at, len: 4,
++        };
++        let mut writes: Vec<_> = (0..512).map(|i| span(i * 4, i * 8)).collect();
++        let lists = || COPY_COUNTS[COPY_LIST_COUNT].load(Ordering::Relaxed);
++        let before = lists();
++        h.copy_send_refs(1, &writes);
++        let linear = lists() - before;
++        // A full overwrite is culled, then the replacement coalesces with
++        // its neighbour. A partial overwrite needs a real barrier instead.
++        writes.push(span(0, 4));
++        h.copy_send_refs(1, &writes);
++        let culled = lists() - before - linear;
++        writes.last_mut().unwrap().len = 2;
++        h.copy_send_refs(1, &writes);
++        let indexed = lists() - before - linear - culled;
++        h.copy_send_refs(1, &[CopyRef {
++            class: CopyClass::Heap, to: &read, from: &dst, offset: 0, at: 0, len: 2048,
++        }]);
++        h.signal_copies();
++        // Acquire pairs with signal_copies publishing the submitted fence.
++        let end = h.copy_sent.load(Ordering::Acquire);
++        let start = std::time::Instant::now();
++        // SAFETY: the host owns the fence and all buffers stay live until completion.
++        while unsafe { h.copy_fence.GetCompletedValue() } < end {
++            assert!(start.elapsed().as_secs() < 10, "parallel copy fence {end} timed out");
++            std::thread::yield_now();
++        }
++        assert_eq!((linear, culled, indexed), (4, 3, 5));
++        let mut data = std::ptr::null_mut();
++        // SAFETY: the completed readback spans 512 dwords.
++        unsafe {
++            read.Map(0, None, Some(&mut data)).unwrap();
++            let bytes = std::slice::from_raw_parts(data.cast::<u8>(), 2048);
++            for (i, chunk) in bytes.chunks_exact(4).enumerate() {
++                if i == 0 {
++                    assert_eq!(chunk, [1, 1, 0, 0]);
++                    continue;
++                }
++                let expected = (i * 2 % 251) as u8;
++                assert_eq!(chunk, [expected; 4], "dword {i}");
++            }
++            read.Unmap(0, None);
++        }
++        check_feed_debug_layer(h);
++    }
++
++    #[test]
++    fn chunk_count_scales_with_the_batch() {
++        assert_eq!(chunk_count(0), 1);
++        assert_eq!(chunk_count(255), 1);
++        assert_eq!(chunk_count(256), 2);
++        assert_eq!(chunk_count(383), 2);
++        assert_eq!(chunk_count(384), 3);
++        assert_eq!(chunk_count(512), 4);
++        assert_eq!(chunk_count(4000), 4);
++    }
++}
+diff --git a/crates/larp-gpu/src/perf_flags.rs b/crates/larp-gpu/src/perf_flags.rs
+index 5245470413bab0924b4755f0196f5aa9af788446..7808abd56777c9e01f7784286cac8b3a830d6f32 100644
+--- a/crates/larp-gpu/src/perf_flags.rs
++++ b/crates/larp-gpu/src/perf_flags.rs
+@@ -30,6 +30,13 @@ pub(crate) fn early_copy_kick() -> bool {
+     env_opt_in(&ON, "LARP_EARLY_COPY_KICK", "early copy-queue kick ahead of submission prep")
+ }
+ 
++/// `LARP_COPY_PARALLEL=1`: a large run of disjoint copy-queue copies is recorded on up to four
++/// threads, each on a list of its own (`crate::host::copyrec`; PR #272 "Wave 15").
++pub(crate) fn copy_parallel() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    env_opt_in(&ON, "LARP_COPY_PARALLEL", "copy-queue copies recorded on four threads")
++}
++
+ /// `LARP_BIG_CARD_COPIES=1`: host copies of title buffers in the card's memory up to 4 GiB (from
+ /// 1 GiB) and mapped windows up to 8 GiB (from 4 GiB), still under the card budget (PR #272, for
+ /// 16-24 GB cards).

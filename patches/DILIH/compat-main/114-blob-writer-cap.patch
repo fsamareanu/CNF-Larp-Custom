@@ -1,0 +1,144 @@
+diff --git a/crates/larp-gpu/src/pipeline/blobs.rs b/crates/larp-gpu/src/pipeline/blobs.rs
+index e64e437743c102820a8515c172a872fb233092c9..afd6eb7f3abcdd9f47241aa84d1802dca036fd76 100644
+--- a/crates/larp-gpu/src/pipeline/blobs.rs
++++ b/crates/larp-gpu/src/pipeline/blobs.rs
+@@ -870,14 +870,101 @@ fn cached_blob(pso: &ID3D12PipelineState) -> windows::core::Result<Arc<[u8]>> {
+ enum Job {
+     /// An entry: written unless one is there already, or over it
+     /// (`replace`: the one there was refused or damaged).
+-    Entry { dir: PathBuf, pending: Arc<Pending>, name: String, blob: Arc<[u8]>, replace: bool },
++    Entry { dir: PathBuf, pending: Arc<Pending>, name: String, blob: Arc<[u8]>, replace: bool, charge: Option<Charge> },
+     /// The list of the title's creations, and the counts' line after it.
+     Created,
+ }
+ 
++/// `LARP_BLOB_QUEUE_MB` (off by default): most bytes of blobs waiting for
++/// the writer; past them an entry is not written this run (the pipeline is
++/// made again next time) instead of the queue growing without bound while
++/// the disk is slow. `1`: 128 MB; `<n>`: n MB. `larp precompile` waits for
++/// room instead ([`wait_for_room`]). From larp frontier RC1 (after a
++/// DelusionFix 1.5.2 fix via CNF's larp 2026-12-07).
++fn queue_limit(value: Option<&str>) -> Option<u64> {
++    match value.and_then(parse_saturating_u128)? {
++        0 => None,
++        1 => Some(128 << 20),
++        n => Some(n.saturating_mul(1 << 20).min(u128::from(u64::MAX)) as u64),
++    }
++}
++
++fn writer_cap() -> Option<u64> {
++    static CAP: OnceLock<Option<u64>> = OnceLock::new();
++    *CAP.get_or_init(|| queue_limit(std::env::var("LARP_BLOB_QUEUE_MB").ok().as_deref()))
++}
++
++static WRITER_BYTES: AtomicU64 = AtomicU64::new(0);
++static WRITER_SKIPPED: AtomicU64 = AtomicU64::new(0);
++static OFFLINE: AtomicU64 = AtomicU64::new(0);
++
++/// Scope the blocking policy to offline producers, including their worker threads.
++pub(super) struct OfflineWriter;
++
++pub(super) fn wait_for_room() -> OfflineWriter {
++    OFFLINE.fetch_add(1, Relaxed);
++    OfflineWriter
++}
++
++impl Drop for OfflineWriter {
++    fn drop(&mut self) {
++        OFFLINE.fetch_sub(1, Relaxed);
++    }
++}
++
++/// Held through the write. A disconnected channel drops its charge too.
++struct Charge(&'static AtomicU64, u64);
++
++impl Drop for Charge {
++    fn drop(&mut self) {
++        self.0.fetch_sub(self.1, Relaxed);
++    }
++}
++
++fn reserve_bytes(counter: &'static AtomicU64, bytes: u64, cap: u64, wait: bool) -> Option<Charge> {
++    loop {
++        let taken = counter.fetch_update(Relaxed, Relaxed, |used| {
++            used.checked_add(bytes).filter(|&total| total <= cap || used == 0)
++        });
++        if taken.is_ok() {
++            return Some(Charge(counter, bytes));
++        }
++        if !wait {
++            return None;
++        }
++        std::thread::sleep(Duration::from_millis(5));
++    }
++}
++
++#[test]
++fn writer_limit_allows_one_oversized_entry_and_releases_its_charge() {
++    static USED: AtomicU64 = AtomicU64::new(0);
++    assert_eq!(queue_limit(Some("0")), None);
++    assert_eq!(queue_limit(Some("1")), Some(128 << 20));
++    assert_eq!(queue_limit(Some("2")), Some(2 << 20));
++    assert_eq!(queue_limit(Some("18446744073709551615")), Some(u64::MAX));
++    let charge = reserve_bytes(&USED, 9, 8, false).unwrap();
++    assert!(reserve_bytes(&USED, 1, 8, false).is_none());
++    drop(charge);
++    let full = reserve_bytes(&USED, 8, 8, false).unwrap();
++    assert!(reserve_bytes(&USED, u64::MAX, 8, false).is_none());
++    drop(full);
++    assert_eq!(USED.load(Relaxed), 0);
++}
++
+ /// Publishes the blob for this process and, when scoped, for later runs;
+ /// with no folder for them, retained in process within a cap ([`retain`]).
+ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
++    // The writer takes the pending lock. Never wait for room while holding it.
++    let charge = if let Some(cap) = store.entries.as_ref().and_then(|_| writer_cap()) {
++        let Some(charge) = reserve_bytes(&WRITER_BYTES, blob.len() as u64, cap, OFFLINE.load(Relaxed) != 0) else {
++            WRITER_SKIPPED.fetch_add(1, Relaxed);
++            return;
++        };
++        Some(charge)
++    } else {
++        None
++    };
+     let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
+     let Some(dir) = &store.entries else {
+         let mut retained = store.retained.lock().unwrap_or_else(|e| e.into_inner());
+@@ -887,6 +974,7 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
+     pending.insert(name.to_owned(), blob.clone());
+     COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
+     if !send(Job::Entry {
++        charge,
+         dir: dir.clone(),
+         pending: store.pending.clone(),
+         name: name.to_owned(),
+@@ -949,7 +1037,7 @@ fn send(job: Job) -> bool {
+             }
+             for job in jobs {
+                 match job {
+-                    Job::Entry { dir, pending, name, blob, replace } => {
++                    Job::Entry { dir, pending, name, blob, replace, charge: _charge } => {
+                         write(&dir, &name, &blob, replace);
+                         forget(&pending, &name, &blob);
+                     }
+@@ -1070,6 +1158,7 @@ fn say(at: &str) {
+         write_failed = COUNTS.write_failed.load(Relaxed),
+         no_blob_from_host = COUNTS.blob_failed.load(Relaxed),
+         queue_now = COUNTS.queue.load(Relaxed),
++        skipped_at_writer_cap = WRITER_SKIPPED.load(Relaxed),
+         queue_peak = COUNTS.queue_peak.load(Relaxed),
+         writes = %COUNTS.write.text(),
+         get_cached_blob = %COUNTS.get_blob.text(),
+diff --git a/crates/larp-gpu/src/pipeline/precompile.rs b/crates/larp-gpu/src/pipeline/precompile.rs
+index 5ec5c38ac76427ed404c9ddfafed5d15b9f15f52..16d77423447bad29952c86130231ae3ef7303425 100644
+--- a/crates/larp-gpu/src/pipeline/precompile.rs
++++ b/crates/larp-gpu/src/pipeline/precompile.rs
+@@ -249,6 +249,7 @@ pub fn pipelines(
+ ) -> Result<Done, String> {
+     let began = Instant::now();
+     let jobs = jobs.max(1);
++    let _writer = super::blobs::wait_for_room();
+     super::blobs::prepare_host();
+     let (key, folder) = key().ok_or("no host device or no cache folder")?;
+     let dir = super::blobs::dir().ok_or("no cache folder")?;

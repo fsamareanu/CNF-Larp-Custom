@@ -1,0 +1,726 @@
+diff --git a/crates/larp-gpu/src/fence.rs b/crates/larp-gpu/src/fence.rs
+index 0c8c44d4b96e04090e8c94b535676397eedb49e7..93e5e3a6f7a335ed336adee4b5bc0c1648519a63 100644
+--- a/crates/larp-gpu/src/fence.rs
++++ b/crates/larp-gpu/src/fence.rs
+@@ -166,9 +166,17 @@ impl Drop for FenceRef {
+         release(self.as_this());
+     }
+ }
+-/// The title's call: the value.
+-extern "system" fn completed(this: This) -> u64 {
++/// The title's call: the value. The return address is the caller's place
++/// for `LARP_WAIT_PROFILE` (`crate::waitprof`), on the stack only here.
++#[unsafe(naked)]
++extern "system" fn completed(_this: This) -> u64 {
++    core::arch::naked_asm!("mov rdx, [rsp]", "jmp {from}", from = sym completed_from)
++}
++
++/// [`completed`] called from `caller`.
++extern "system" fn completed_from(this: This, caller: usize) -> u64 {
+     let _zone = larp_tracy::zone_fine!("fence: completed value");
++    crate::waitprof::polled(caller);
+     fence(this).value.load(Ordering::Acquire)
+ }
+ /// The value, for the layer's own looks.
+@@ -213,7 +221,10 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
+         });
+     }
+     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
+-    if fence.value.load(Ordering::Acquire) >= value {
++    let current = fence.value.load(Ordering::Acquire);
++    let reached = current >= value;
++    crate::waitprof::asked(event as usize, value, current, reached);
++    if reached {
+         set_event(event as usize);
+         return S_OK;
+     }
+@@ -229,6 +240,11 @@ pub(crate) fn set(this: This, value: u64) {
+     fence.value.store(value, Ordering::Release);
+     wake_address((&raw const fence.value).cast());
+     crate::framewaits::reached(this as usize, value);
++    // `LARP_WAIT_PROFILE`: the events about to be set, before they are.
++    if crate::waitprof::on() {
++        let events: Vec<usize> = waiters.iter().filter(|w| w.0 <= value).map(|w| w.1).collect();
++        crate::waitprof::set(&events);
++    }
+     waiters.retain(|&(wanted, event)| {
+         let reached = wanted <= value;
+         if reached {
+diff --git a/crates/larp-gpu/src/frame.rs b/crates/larp-gpu/src/frame.rs
+index 89f179b7cf048075e7720496ddcc029041777057..41717c0715cc08ec102e4f6aee2a52f350b65529 100644
+--- a/crates/larp-gpu/src/frame.rs
++++ b/crates/larp-gpu/src/frame.rs
+@@ -221,6 +221,7 @@ pub(crate) extern "system" fn wait(
+     } else {
+         crate::framewaits::Call::EventWait
+     });
++    let _profiled = crate::waitprof::frame_event(origin);
+     // A blocking wait for an event that has happened since the last wait
+     // for it ended (a frame took longer than a tick) ends at once, on the
+     // tick that passed: sleeping on to the next one cost 17 ms of every
+diff --git a/crates/larp-gpu/src/framewaits.rs b/crates/larp-gpu/src/framewaits.rs
+index 57078ecd36191818f364c163801759aa593f59b2..dce98763ce171bfc7c0fd944a529ae90802e8832 100644
+--- a/crates/larp-gpu/src/framewaits.rs
++++ b/crates/larp-gpu/src/framewaits.rs
+@@ -266,13 +266,17 @@ thread_local! {
+ /// The title called `Sleep(ms)` from `at` (the return address's offset in
+ /// its image; 0: from below it), and `sleep` makes the call.
+ pub fn title_sleep(at: usize, ms: u32, sleep: impl FnOnce()) {
+-    if !crate::cardzones::times() {
++    let times = crate::cardzones::times();
++    // `LARP_WAIT_PROFILE`: the loops' exits against the fence's sets (`crate::waitprof`).
++    let profile = crate::waitprof::on();
++    if !times && !profile {
+         return sleep();
+     }
+     let key = at + 1;
+-    let sums = place(key);
+     let began = Instant::now();
+-    if let Some((last, returned)) = LAST_SLEEP.get()
++    let sums = times.then(|| place(key));
++    if let Some(sums) = sums
++        && let Some((last, returned)) = LAST_SLEEP.get()
+         && last == key
+     {
+         let gap = began.duration_since(returned);
+@@ -282,10 +286,15 @@ pub fn title_sleep(at: usize, ms: u32, sleep: impl FnOnce()) {
+     }
+     sleep();
+     let returned = Instant::now();
+-    sums[0].fetch_add(1, Relaxed);
+-    sums[1].fetch_add(returned.duration_since(began).as_nanos() as u64, Relaxed);
+-    sums[3].fetch_max(u64::from(ms), Relaxed);
+-    LAST_SLEEP.set(Some((key, returned)));
++    if let Some(sums) = sums {
++        sums[0].fetch_add(1, Relaxed);
++        sums[1].fetch_add(returned.duration_since(began).as_nanos() as u64, Relaxed);
++        sums[3].fetch_max(u64::from(ms), Relaxed);
++        LAST_SLEEP.set(Some((key, returned)));
++    }
++    if profile {
++        crate::waitprof::slept(key, ms, began, returned);
++    }
+ }
+ 
+ /// The report's line for the title's `Sleep` calls.
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index f67d3ab6889c06624ddde97fce323daafd3fc197..6ff2428300b0782d1807728b08005e84c52d8ea3 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -9570,7 +9570,11 @@ fn relay_worker() {
+             }
+         };
+         match next {
+-            Ok(items) => host.relay_land(items, &mut fetch),
++            Ok(items) => {
++                // `LARP_WAIT_PROFILE`: the fences this sets count from here (the card's fence just seen passing).
++                let _landing = crate::waitprof::relay_landing();
++                host.relay_land(items, &mut fetch);
++            }
+             Err((queue, target)) => {
+                 let waiting = std::time::Instant::now();
+                 // SAFETY: the flight's queue's fence and this thread's event.
+@@ -18363,6 +18367,7 @@ impl Meter {
+             self.intervals_line();
+             opensend::line(line_frames);
+             crate::queue::submit_line::log(line_frames);
++            crate::waitprof::report(line_frames);
+             #[cfg(feature = "diagnostics")]
+             crate::descriptor::makings_line();
+             #[cfg(feature = "diagnostics")]
+diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
+index 65a2be688964f2504fb4bfa5398f6fc1a33e237c..1a9a58acc3f25d7761f8e8ca6ec697786ce70bb4 100644
+--- a/crates/larp-gpu/src/lib.rs
++++ b/crates/larp-gpu/src/lib.rs
+@@ -38,6 +38,7 @@ macro_rules! eprintln {
+ mod submitahead;
+ mod submitzones;
+ pub mod framewaits;
++pub mod waitprof;
+ pub use larp_recorder as handoff;
+ #[cfg(feature = "aftermath")]
+ mod aftermath;
+diff --git a/crates/larp-gpu/src/waitprof.rs b/crates/larp-gpu/src/waitprof.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..351abba5a3604e3eacc73f4d09b916c9b3a51f87
+--- /dev/null
++++ b/crates/larp-gpu/src/waitprof.rs
+@@ -0,0 +1,482 @@
++//! `LARP_WAIT_PROFILE=1` (off by default): what the title's threads wait
++//! for, by the place in the title that waits, so that the waits on the
++//! frame's path can be told from the rest (the architecture study's "fence-
++//! wait profiler", Part 4).
++//!
++//! Four kinds of wait are seen:
++//!
++//! - **a wait on a handle** (`WaitForSingleObject(Ex)`, hooked in
++//!   `larp-hle`'s waits module with the caller's return address): a
++//!   **fence event** when the handle was last given to a fence's
++//!   `SetEventOnCompletion` ([`asked`]), with how many values ahead of the
++//!   fence it asked and, once [`set`] set it, whether the card had finished
++//!   the work before the layer set the fence (the relay's share: from the
++//!   relay seeing the card's fence pass to the title fence's value, see
++//!   [`relay_landing`]); else **another handle** (a semaphore, event or
++//!   thread of the title's own);
++//! - **a frame event**: the device's wait for the origin or another frame
++//!   event (`crate::frame`'s `wait`);
++//! - **a `Sleep` loop** (`crate::framewaits::title_sleep`): passes of one
++//!   loop are `Sleep` calls from one place on one thread less than 100 µs
++//!   apart; a loop is a **memory poll on the fence** when at least 80% of
++//!   its exits come within 200 µs of a fence being set (the share of exits
++//!   with a set during the loop's last sleep is given too: a `Sleep(1)` or
++//!   `Sleep(2)` poll wakes later than 200 µs after the set it waited for);
++//! - **`GetCompletedValue` polls**, counted by caller.
++//!
++//! Every 5 s (the meter's report, over the frames of those 5 s) one line
++//! gives, per place and kind, the calls and the milliseconds waited a frame.
++//! The cost when on: two clock reads and a short lock per wait (a few dozen
++//! a frame), one atomic per `GetCompletedValue`, thread-local work per
++//! `Sleep`. When off: one cached flag read per hook.
++
++use std::cell::Cell;
++use std::collections::HashMap;
++use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
++use std::sync::{Mutex, OnceLock};
++use std::time::Instant;
++
++/// Whether the profiler is on (`LARP_WAIT_PROFILE`, read once).
++pub fn on() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = larp_core::switch::on("LARP_WAIT_PROFILE");
++        if on {
++            tracing::info!("LARP_WAIT_PROFILE=1: the title's waits are profiled by place (a line every 5 s)");
++        }
++        on
++    })
++}
++
++/// The first look at the clock here.
++fn first() -> Instant {
++    static FIRST: OnceLock<Instant> = OnceLock::new();
++    *FIRST.get_or_init(Instant::now)
++}
++
++/// Nanoseconds since [`first`] (never 0).
++fn now() -> u64 {
++    ns_at(Instant::now())
++}
++
++/// `at` in [`now`]'s nanoseconds.
++fn ns_at(at: Instant) -> u64 {
++    at.saturating_duration_since(first()).as_nanos() as u64 + 1
++}
++
++/// Where the title's main image is mapped, for the places of polls
++/// (`larp-hle` sets it with its own).
++static IMAGE: AtomicUsize = AtomicUsize::new(0);
++
++/// The title's main image is mapped at `base`.
++pub fn set_title_image(base: usize) {
++    IMAGE.store(base, Relaxed);
++}
++
++/// The place of a return address: its offset in the title's image, or the
++/// address itself where it is not past the image's start.
++fn place_of(caller: usize) -> usize {
++    caller.checked_sub(IMAGE.load(Relaxed)).unwrap_or(caller)
++}
++
++/// When the newest fence was set ([`now`]; 0: none yet).
++static LAST_SET: AtomicU64 = AtomicU64::new(0);
++
++/// A fence event asked for: when, how many values ahead of the fence, and
++/// once set, when and the relay's share (ns; `None`: not set by the relay).
++#[derive(Clone, Copy)]
++struct Ask {
++    lag: u64,
++    set_at: u64,
++    relay_ns: Option<u64>,
++}
++
++/// The kinds of wait, for the report.
++#[derive(Clone, Copy, PartialEq, Eq, Hash)]
++enum Kind {
++    FenceEvent,
++    OtherHandle,
++    FrameEvent,
++}
++
++/// Sums of one (place, kind) since the last report.
++#[derive(Default, Clone, Copy)]
++struct Sums {
++    calls: u64,
++    ns: u64,
++    /// Fence events: those whose ask was found, the values ahead summed.
++    asks: u64,
++    lag: u64,
++    /// Fence events set by the relay, and their relay shares summed (ns).
++    by_relay: u64,
++    relay_ns: u64,
++}
++
++/// A loop of `Sleep` calls, since the last report: loops ended, their
++/// nanoseconds from the first sleep's call to the last one's return, the
++/// sleeps, exits within 200 µs of a fence set, exits with a set during the
++/// last sleep (or 200 µs before it), the most milliseconds asked.
++#[derive(Default, Clone, Copy)]
++struct Loops {
++    loops: u64,
++    ns: u64,
++    sleeps: u64,
++    near: u64,
++    during: u64,
++    most_ms: u32,
++}
++
++/// Fence sets since the last report: all, by the relay, the relay's share
++/// summed (ns).
++static SETS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
++
++#[derive(Default)]
++struct State {
++    asks: HashMap<usize, Ask>,
++    waits: HashMap<(usize, Kind), Sums>,
++    loops: HashMap<usize, Loops>,
++    polls: HashMap<usize, u64>,
++}
++
++fn state() -> std::sync::MutexGuard<'static, State> {
++    static STATE: OnceLock<Mutex<State>> = OnceLock::new();
++    STATE.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner())
++}
++
++/// An exit this close after a fence set is the title seeing the value.
++const NEAR_NS: u64 = 200_000;
++
++thread_local! {
++    /// On the relay thread while it lands what the card has run: when it
++    /// saw the card's fence pass ([`relay_landing`]).
++    static RELAY_SEEN: Cell<u64> = const { Cell::new(0) };
++    /// This thread's `Sleep` loop: place key, when its first sleep was
++    /// called, when its last sleep was called and returned, and the newest
++    /// fence set as of that return; its sleeps; the most ms asked.
++    static LOOP: Cell<Option<(usize, u64, u64, u64, u64, u64, u32)>> = const { Cell::new(None) };
++}
++
++/// The relay is about to land what the card has run (it has just seen the
++/// card's fence pass): fences set until the guard drops count the time
++/// since as the relay's share.
++pub(crate) fn relay_landing() -> RelayLanding {
++    if on() {
++        RELAY_SEEN.set(now());
++    }
++    RelayLanding
++}
++
++/// See [`relay_landing`].
++pub(crate) struct RelayLanding;
++
++impl Drop for RelayLanding {
++    fn drop(&mut self) {
++        RELAY_SEEN.set(0);
++    }
++}
++
++/// The title gave `event` to `SetEventOnCompletion` of a fence at `current`
++/// for `value` (`reached`: the fence had it already, the event is set at
++/// once).
++pub(crate) fn asked(event: usize, value: u64, current: u64, reached: bool) {
++    if !on() || event == 0 {
++        return;
++    }
++    note_ask(event, value, current, reached.then(now));
++}
++
++/// [`asked`]'s record (`set_at`: when the event was set, if it was at once).
++fn note_ask(event: usize, value: u64, current: u64, set_at: Option<u64>) {
++    let ask = Ask { lag: value.saturating_sub(current), set_at: set_at.unwrap_or(0), relay_ns: None };
++    state().asks.insert(event, ask);
++}
++
++/// A fence is being set; `events` are the events it is about to set
++/// (called before they are, so that a woken waiter finds its answer).
++pub(crate) fn set(events: &[usize]) {
++    if !on() {
++        return;
++    }
++    let at = now();
++    LAST_SET.store(at, Relaxed);
++    let seen = RELAY_SEEN.get();
++    let relay_ns = (seen != 0).then(|| at.saturating_sub(seen));
++    SETS[0].fetch_add(1, Relaxed);
++    if let Some(ns) = relay_ns {
++        SETS[1].fetch_add(1, Relaxed);
++        SETS[2].fetch_add(ns, Relaxed);
++    }
++    note_set(events, at, relay_ns);
++}
++
++/// [`set`]'s record of the events set at `at`.
++fn note_set(events: &[usize], at: u64, relay_ns: Option<u64>) {
++    if events.is_empty() {
++        return;
++    }
++    let mut state = state();
++    for event in events {
++        let ask = state.asks.entry(*event).or_insert(Ask { lag: 0, set_at: 0, relay_ns: None });
++        ask.set_at = at;
++        ask.relay_ns = relay_ns;
++    }
++}
++
++/// `GetCompletedValue` called from `caller` (a return address).
++pub(crate) fn polled(caller: usize) {
++    if on() {
++        *state().polls.entry(place_of(caller)).or_default() += 1;
++    }
++}
++
++/// The title waits on `handle` from `place` (an offset in its image), and
++/// `wait` makes the wait.
++pub fn title_wait(place: usize, handle: usize, wait: impl FnOnce() -> u32) -> u32 {
++    if !on() {
++        return wait();
++    }
++    let began = now();
++    let result = wait();
++    // A timeout or an alertable return can race with a later signal. Only
++    // WAIT_OBJECT_0 consumed the event. Keep the other durations too.
++    note_wait(place, handle, now() - began, result == 0);
++    result
++}
++
++/// [`title_wait`]'s record of a wait of `ns` on `handle` from `place`.
++fn note_wait(place: usize, handle: usize, ns: u64, signaled: bool) {
++    let mut state = state();
++    let ask = state.asks.get(&handle).copied();
++    let kind = if ask.is_some() { Kind::FenceEvent } else { Kind::OtherHandle };
++    let sums = state.waits.entry((place, kind)).or_default();
++    sums.calls += 1;
++    sums.ns += ns;
++    if let Some(ask) = ask
++        && signaled
++        && ask.set_at != 0
++    {
++        sums.asks += 1;
++        sums.lag += ask.lag;
++        if let Some(ns) = ask.relay_ns {
++            sums.by_relay += 1;
++            sums.relay_ns += ns;
++        }
++        // Answered: the next ask of the event starts afresh.
++        state.asks.remove(&handle);
++    }
++}
++
++/// A frame-event wait being timed ([`frame_event`]).
++pub(crate) struct FrameWait(Option<(bool, u64)>);
++
++/// The title waits for a frame event (`origin`: the origin event).
++pub(crate) fn frame_event(origin: bool) -> FrameWait {
++    FrameWait(on().then(|| (origin, now())))
++}
++
++impl Drop for FrameWait {
++    fn drop(&mut self) {
++        let Some((origin, began)) = self.0 else { return };
++        let ns = now() - began;
++        let mut state = state();
++        let sums = state.waits.entry((usize::from(origin), Kind::FrameEvent)).or_default();
++        sums.calls += 1;
++        sums.ns += ns;
++    }
++}
++
++/// The title's `Sleep(ms)` from the place `key` was called at `began` and
++/// returned at `returned` (`Instant`s; see `crate::framewaits`).
++pub(crate) fn slept(key: usize, ms: u32, began: Instant, returned: Instant) {
++    if !on() {
++        return;
++    }
++    let (began, returned) = (ns_at(began), ns_at(returned));
++    let newest_set = LAST_SET.load(Relaxed);
++    let next = match LOOP.get() {
++        Some((k, first, _, last_ret, _, sleeps, most)) if k == key && began.saturating_sub(last_ret) < LOOP_GAP_NS => {
++            (k, first, began, returned, newest_set, sleeps + 1, most.max(ms))
++        }
++        previous => {
++            if let Some(previous) = previous {
++                end_loop(previous);
++            }
++            (key, began, began, returned, newest_set, 1, ms)
++        }
++    };
++    LOOP.set(Some(next));
++}
++
++/// Two `Sleep` calls from one place less than this apart are one loop's
++/// (as `crate::framewaits`' `LOOP_GAP`).
++const LOOP_GAP_NS: u64 = 100_000;
++
++/// A loop of [`LOOP`]'s ended at its last sleep's return.
++fn end_loop((key, first, last_began, last_ret, newest_set, sleeps, most): (usize, u64, u64, u64, u64, u64, u32)) {
++    let near = newest_set != 0 && last_ret.saturating_sub(newest_set) <= NEAR_NS;
++    let during = newest_set != 0 && newest_set + NEAR_NS >= last_began;
++    let mut state = state();
++    let loops = state.loops.entry(key).or_default();
++    loops.loops += 1;
++    loops.ns += last_ret.saturating_sub(first);
++    loops.sleeps += sleeps;
++    loops.near += u64::from(near);
++    loops.during += u64::from(during);
++    loops.most_ms = loops.most_ms.max(most);
++}
++
++/// The share of `part` in `all`, in percent.
++fn pct(part: u64, all: u64) -> f64 {
++    part as f64 * 100.0 / all.max(1) as f64
++}
++
++/// A place's text: `+0x...`, its offset in the title's image.
++fn place_text(offset: usize) -> String {
++    format!("+{offset:#x}")
++}
++
++/// The report, `frames` being the frames since the last one (the meter's
++/// 5 s).
++pub(crate) fn report(frames: f64) {
++    if !on() {
++        return;
++    }
++    let frames = frames.max(1.0);
++    let (waits, loops, polls) = {
++        let mut state = state();
++        (std::mem::take(&mut state.waits), std::mem::take(&mut state.loops), std::mem::take(&mut state.polls))
++    };
++    let [sets, by_relay, relay_ns] = SETS.each_ref().map(|c| c.swap(0, Relaxed));
++    let ms = |ns: u64| ns as f64 / 1e6 / frames;
++    let mut waits: Vec<((usize, Kind), Sums)> = waits.into_iter().collect();
++    waits.sort_by_key(|w| std::cmp::Reverse(w.1.ns));
++    let waits: Vec<String> = waits
++        .iter()
++        .take(16)
++        .map(|&((place, kind), s)| {
++            let head = match kind {
++                Kind::FrameEvent => {
++                    format!("frame event ({})", if place == 1 { "origin" } else { "another" })
++                }
++                Kind::FenceEvent => format!("{} fence event", place_text(place)),
++                Kind::OtherHandle => format!("{} other handle (semaphore, event or thread)", place_text(place)),
++            };
++            let mut text = format!("{head} {:.1} calls {:.3} ms", s.calls as f64 / frames, ms(s.ns));
++            if kind == Kind::FenceEvent && s.asks > 0 {
++                text += &format!(
++                    " (asked {:.1} values ahead; set by the relay in {:.0}%, {:.3} ms after it saw the card finish)",
++                    s.lag as f64 / s.asks as f64,
++                    pct(s.by_relay, s.asks),
++                    s.relay_ns as f64 / 1e6 / s.by_relay.max(1) as f64,
++                );
++            }
++            text
++        })
++        .collect();
++    let mut loops: Vec<(usize, Loops)> = loops.into_iter().collect();
++    loops.sort_by_key(|l| std::cmp::Reverse(l.1.ns));
++    let loops: Vec<String> = loops
++        .iter()
++        .take(12)
++        .map(|&(key, l)| {
++            let near = pct(l.near, l.loops);
++            let during = pct(l.during, l.loops);
++            let class = if near >= 80.0 {
++                "memory poll on the fence"
++            } else if during >= 80.0 {
++                "memory poll on the fence (woken later than 200 µs)"
++            } else {
++                "other"
++            };
++            format!(
++                "{} Sleep({}) {:.1} loops {:.3} ms ({:.1} sleeps a loop), exits within 200 µs of a fence set {near:.0}%, \
++                 with a set during the last sleep {during:.0}%: {class}",
++                place_text(key.saturating_sub(1)),
++                l.most_ms,
++                l.loops as f64 / frames,
++                ms(l.ns),
++                l.sleeps as f64 / l.loops.max(1) as f64,
++            )
++        })
++        .collect();
++    let mut polls: Vec<(usize, u64)> = polls.into_iter().collect();
++    polls.sort_by_key(|p| std::cmp::Reverse(p.1));
++    let polls: Vec<String> =
++        polls.iter().take(8).map(|&(place, n)| format!("{} {:.1}", place_text(place), n as f64 / frames)).collect();
++    if waits.is_empty() && loops.is_empty() && polls.is_empty() && sets == 0 {
++        return;
++    }
++    tracing::info!(
++        "the title's waits (LARP_WAIT_PROFILE), per frame over {frames:.0} frames, by the place in the title that waited \
++         (calls, ms waited a frame; threads added up): handles and frame events: {}; Sleep loops: {}; GetCompletedValue \
++         polls a frame: {}; fence sets {:.1} a frame, {:.1} by the relay ({:.3} ms on average after it saw the card finish)",
++        if waits.is_empty() { "none".to_owned() } else { waits.join("; ") },
++        if loops.is_empty() { "none".to_owned() } else { loops.join("; ") },
++        if polls.is_empty() { "none".to_owned() } else { polls.join("; ") },
++        sets as f64 / frames,
++        by_relay as f64 / frames,
++        relay_ns as f64 / 1e6 / by_relay.max(1) as f64,
++    );
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn a_loop_exit_is_near_a_fence_set_within_200_us() {
++        // (key, first, last_began, last_ret, newest_set, sleeps, most)
++        let before = state().loops.remove(&77);
++        assert!(before.is_none());
++        end_loop((77, 1_000, 5_000_000, 5_100_000, 4_950_000, 40, 0));
++        end_loop((77, 1_000, 5_000_000, 5_100_000, 1_000_000, 40, 0));
++        end_loop((77, 1_000, 5_000_000, 7_000_000, 5_500_000, 2, 2));
++        let l = state().loops.remove(&77).unwrap_or_default();
++        assert_eq!((l.loops, l.sleeps, l.most_ms), (3, 82, 2));
++        // The first: 150 µs after the set. The third: the set came during a 2 ms sleep, 1.5 ms before its return.
++        assert_eq!((l.near, l.during), (1, 2));
++    }
++
++    #[test]
++    fn a_timeout_cannot_claim_a_racing_signal() {
++        let (place, event) = (0xabc_0001, 0x5150_0003);
++        note_ask(event, 24, 21, None);
++        note_set(&[event], 100, Some(50));
++        note_wait(place, event, 100, false);
++        assert!(state().asks.contains_key(&event));
++        note_wait(place, event, 20, true);
++        let mut state = state();
++        let sums = state.waits.remove(&(place, Kind::FenceEvent)).unwrap();
++        assert_eq!((sums.calls, sums.ns, sums.asks, sums.by_relay), (2, 120, 1, 1));
++        assert!(!state.asks.contains_key(&event));
++    }
++
++    #[test]
++    fn a_wait_on_an_event_a_fence_was_given_is_a_fence_event() {
++        let (place, event, other) = (0xabc_0000, 0x5150_0001, 0x5150_0002);
++        note_ask(event, 12, 9, None);
++        note_set(&[event], 1_000, Some(400_000));
++        note_wait(place, event, 2_000_000, true);
++        // Answered: the same event without a new ask is another handle's wait.
++        note_wait(place, event, 1_000, true);
++        note_wait(place, other, 3_000, true);
++        // Asked when the fence had the value: answered at once, not by the relay.
++        note_ask(event, 20, 20, Some(5));
++        note_wait(place, event, 10, true);
++        let mut state = state();
++        let fence = state.waits.remove(&(place, Kind::FenceEvent)).unwrap_or_default();
++        let other = state.waits.remove(&(place, Kind::OtherHandle)).unwrap_or_default();
++        assert_eq!((fence.calls, fence.ns, fence.asks, fence.lag), (2, 2_000_010, 2, 3));
++        assert_eq!((fence.by_relay, fence.relay_ns), (1, 400_000));
++        assert_eq!((other.calls, other.ns), (2, 4_000));
++        assert!(!state.asks.contains_key(&event));
++    }
++
++    #[test]
++    fn places_are_offsets_in_the_title_image() {
++        IMAGE.store(0x1_4000_0000, Relaxed);
++        assert_eq!(place_of(0x1_4000_1234), 0x1234);
++        assert_eq!(place_of(0x1000), 0x1000);
++        IMAGE.store(0, Relaxed);
++    }
++}
+diff --git a/crates/larp-hle/src/modules/waits.rs b/crates/larp-hle/src/modules/waits.rs
+index 9ce8cbb4da49782f4a33e739538fe1fc9de6c405..cb5385ed24b08e346d83257fd3b329ba542c5772 100644
+--- a/crates/larp-hle/src/modules/waits.rs
++++ b/crates/larp-hle/src/modules/waits.rs
+@@ -28,13 +28,18 @@ extern "system" fn Sleep(_ms: u32) {
+     core::arch::naked_asm!("mov rdx, [rsp]", "jmp {from}", from = sym sleep_from)
+ }
+ 
++/// The place of a return address `caller`: its offset in the title's
++/// image. An offset past the image's end is a caller above the title, and
++/// reads as one.
++fn place_of(caller: usize) -> usize {
++    runtime::main_image()
++        .and_then(|base| caller.checked_sub(base))
++        .unwrap_or(0)
++}
++
+ /// `Sleep(ms)` called from `caller`.
+ extern "system" fn sleep_from(ms: u32, caller: usize) {
+-    // An offset past the image's end is a caller above the title, and
+-    // reads as one.
+-    let place = runtime::main_image()
+-        .and_then(|base| caller.checked_sub(base))
+-        .unwrap_or(0);
++    let place = place_of(caller);
+     // SAFETY: plain wait.
+     larp_gpu::framewaits::title_sleep(place, ms, || unsafe {
+         windows_sys::Win32::System::Threading::Sleep(ms)
+@@ -149,28 +154,42 @@ fn wait_ex_with_spin(
+     wait_with_spin(timeout_ms, spin_us, |timeout| wait(timeout, alertable))
+ }
+ 
+-/// The title's WaitForSingleObject, with the optional poll-before-block path.
+-extern "system" fn WaitForSingleObject(handle: HANDLE, timeout_ms: u32) -> u32 {
+-    wait_with_spin(timeout_ms, wait_spin_us(), |timeout| unsafe {
+-        host_wait_for_single_object(handle, timeout)
++/// The title's WaitForSingleObject, with the optional poll-before-block path:
++/// the return address is the place (`LARP_WAIT_PROFILE`), as for `Sleep`.
++#[unsafe(naked)]
++extern "system" fn WaitForSingleObject(_handle: HANDLE, _timeout_ms: u32) -> u32 {
++    core::arch::naked_asm!("mov r8, [rsp]", "jmp {from}", from = sym wait_from)
++}
++
++/// [`WaitForSingleObject`] called from `caller`.
++extern "system" fn wait_from(handle: HANDLE, timeout_ms: u32, caller: usize) -> u32 {
++    larp_gpu::waitprof::title_wait(place_of(caller), handle as usize, || {
++        wait_with_spin(timeout_ms, wait_spin_us(), |timeout| unsafe {
++            host_wait_for_single_object(handle, timeout)
++        })
+     })
+ }
+ 
+ /// The title's WaitForSingleObjectEx; alertable waits are never polled.
+-extern "system" fn WaitForSingleObjectEx(handle: HANDLE, timeout_ms: u32, alertable: i32) -> u32 {
+-    wait_ex_with_spin(
+-        timeout_ms,
+-        wait_spin_us(),
+-        alertable,
+-        |timeout, alertable| unsafe { host_wait_for_single_object_ex(handle, timeout, alertable) },
+-    )
++#[unsafe(naked)]
++extern "system" fn WaitForSingleObjectEx(_handle: HANDLE, _timeout_ms: u32, _alertable: i32) -> u32 {
++    core::arch::naked_asm!("mov r9, [rsp]", "jmp {from}", from = sym wait_ex_from)
++}
++
++/// [`WaitForSingleObjectEx`] called from `caller`.
++extern "system" fn wait_ex_from(handle: HANDLE, timeout_ms: u32, alertable: i32, caller: usize) -> u32 {
++    larp_gpu::waitprof::title_wait(place_of(caller), handle as usize, || {
++        wait_ex_with_spin(timeout_ms, wait_spin_us(), alertable, |timeout, alertable| unsafe {
++            host_wait_for_single_object_ex(handle, timeout, alertable)
++        })
++    })
+ }
+ 
+ pub(crate) fn module() -> HleModule {
+     let mut exports = vec![hle_export!(Sleep)];
+     // Do not install wait hooks at all unless explicitly enabled. The default
+     // path therefore adds no per-wait branch or atomic read.
+-    if wait_spin_us() != 0 {
++    if wait_spin_us() != 0 || larp_gpu::waitprof::on() {
+         exports.push(hle_export!(WaitForSingleObject));
+         exports.push(hle_export!(WaitForSingleObjectEx));
+     }
+diff --git a/crates/larp-hle/src/runtime.rs b/crates/larp-hle/src/runtime.rs
+index 567d9de78788c0f990ebd8376f2b99f5c613c8de..ff47253b23bdb8daa43df898e5ed58db65ec1129 100644
+--- a/crates/larp-hle/src/runtime.rs
++++ b/crates/larp-hle/src/runtime.rs
+@@ -10,6 +10,8 @@ static MAIN_IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
+ /// `GetModuleHandle(NULL)` and friends to return this, not our own exe.
+ pub fn set_main_image(base: usize) {
+     MAIN_IMAGE_BASE.store(base, Ordering::Release);
++    // The places of `GetCompletedValue` polls (`LARP_WAIT_PROFILE`).
++    larp_gpu::waitprof::set_title_image(base);
+ }
+ 
+ pub fn main_image() -> Option<usize> {

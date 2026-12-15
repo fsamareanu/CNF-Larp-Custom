@@ -1,0 +1,74 @@
+diff --git a/crates/larp-loader/src/windows.rs b/crates/larp-loader/src/windows.rs
+index dd1b03bbc7431c75c95ca063720564d4031cb956..928105c3b9ac3a565cc607cbbc020e66417bedb7 100644
+--- a/crates/larp-loader/src/windows.rs
++++ b/crates/larp-loader/src/windows.rs
+@@ -264,12 +264,41 @@ fn staging_path(path: &Path, pid: u32) -> PathBuf {
+     path.with_file_name(format!("{}.{pid}.tmp", name.unwrap_or_default()))
+ }
+ 
+-/// Stages `bytes` in [`staging_path`] and renames it over `path`. The staging
++/// `LARP_STAGE_PER_WRITER=1` (off by default; read once): a prepared image
++/// is staged in a file of this process and call (`.<name>.<pid>.<n>.tmp`),
++/// instead of sharing a process-wide staging file. Concurrent writers in
++/// one process cannot truncate or rename each other's staged images.
++/// Failed publications retain the existing cleanup and equality checks.
++/// An interrupted process may still leave a private temporary file.
++/// From the earlier DILIH runtime (7a4f0018b).
++fn per_writer_staging() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("LARP_STAGE_PER_WRITER").is_some_and(|v| v == "1"))
++}
++
++fn writer_path(path: &Path) -> PathBuf {
++    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++    let sequence = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++    let mut name = std::ffi::OsString::from(".");
++    name.push(path.file_name().unwrap_or_default());
++    name.push(format!(".{}.{sequence}.tmp", std::process::id()));
++    path.with_file_name(name)
++}
++
++/// Stages `bytes` beside the target and renames it over `path`. The staging
+ /// file is removed on any failure. If the rename fails but `path` already
+ /// holds exactly `bytes` (another launch published the same image and has it
+ /// mapped), that copy is accepted.
+ fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
+-    let tmp = staging_path(path, std::process::id());
++    let tmp = if per_writer_staging() {
++        writer_path(path)
++    } else {
++        staging_path(path, std::process::id())
++    };
++    publish_from(path, bytes, tmp)
++}
++
++fn publish_from(path: &Path, bytes: &[u8], tmp: PathBuf) -> Result<()> {
+     let written = std::fs::write(&tmp, bytes)
+         .with_context(|| format!("writing {}", tmp.display()))
+         .and_then(|()| {
+@@ -808,6 +837,25 @@ mod tests {
+         std::fs::remove_dir_all(&dir).ok();
+     }
+ 
++    #[test]
++    fn concurrent_writers_do_not_share_a_staging_file() {
++        let dir = tmp_dir("per-writer");
++        let path = dir.join("image.dll");
++        let first = super::writer_path(&path);
++        let second = super::writer_path(&path);
++        assert_ne!(first, second);
++        let bytes = pattern(7, 4096);
++        std::thread::scope(|scope| {
++            for tmp in [first, second] {
++                let (path, bytes) = (&path, &bytes);
++                scope.spawn(move || super::publish_from(path, bytes, tmp).unwrap());
++            }
++        });
++        assert_eq!(std::fs::read(&path).unwrap(), bytes);
++        assert!(tmp_siblings(&dir).is_empty());
++        std::fs::remove_dir_all(&dir).unwrap();
++    }
++
+     #[test]
+     fn staging_path_appends_pid_to_whole_file_name() {
+         let dll = staging_path(std::path::Path::new("image.dll"), 42);

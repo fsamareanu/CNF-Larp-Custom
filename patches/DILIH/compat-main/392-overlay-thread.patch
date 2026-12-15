@@ -1,0 +1,256 @@
+diff --git a/crates/larp-gpu/src/overlay.rs b/crates/larp-gpu/src/overlay.rs
+index e6069245c5d718d0600656f80ad1080252f3beee..c944362fa452a28428a8d217dc4c0aa13209b077 100644
+--- a/crates/larp-gpu/src/overlay.rs
++++ b/crates/larp-gpu/src/overlay.rs
+@@ -18,6 +18,7 @@ mod font;
+ pub mod perf;
+ mod painted;
+ pub mod panels;
++mod thread;
+ 
+ use std::sync::Mutex;
+ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+@@ -1198,11 +1199,21 @@ mod copy {
+         let (fx, fy) = (sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
+         let can_blend = super::blend::ready(host, format);
+         let system_font = use_system_font(larp_core::i18n::language());
+-        let draw = |panel: &Panel| {
++        let draw = move |panel: &Panel| {
+             let (picture, inset) = draw_place(place, panel, (width, height), corner_scale(height), system_font)?;
+             Some((squeeze(picture, fx, fy), inset))
+         };
+-        if let Some((number, picture, inset)) = picture(place, d.number, (width, height), (fx, fy), !can_blend, draw) {
++        let threaded = place != Place::Middle && super::thread::on();
++        let paint = move |drawn| picture(place, drawn, (width, height), (fx, fy), !can_blend, draw);
++        let made = if threaded {
++            super::thread::made(place, d.number, (width, height, sq, u32::from(can_blend)), paint)
++        } else {
++            paint(d.number)
++        };
++        if threaded && !super::thread::current(place, made.as_ref().map_or(d.number, |p| p.0)) {
++            return None;
++        }
++        if let Some((number, picture, inset)) = made {
+             if let Some(rgba) = picture.rgba.as_ref().filter(|_| can_blend) {
+                 let pitch = u64::from(picture.width) * 4;
+                 let need = pitch * u64::from(picture.height);
+diff --git a/crates/larp-gpu/src/overlay/painted.rs b/crates/larp-gpu/src/overlay/painted.rs
+index 7c7cee807f0fd7dbf671c3cf2b1ccc3745526cac..e372cfca1a52f55739ef79550445e3b5a789624c 100644
+--- a/crates/larp-gpu/src/overlay/painted.rs
++++ b/crates/larp-gpu/src/overlay/painted.rs
+@@ -90,7 +90,8 @@ pub(super) fn sized(size: super::perf::Size) {
+     if size != super::perf::Size::Small {
+         *held = None;
+     }
+-    if size == super::perf::Size::Off {
++    // Do not reuse a previous size while the next panel is being drawn.
++    if size == super::perf::Size::Off || super::thread::on() {
+         super::hide_corner();
+     }
+ }
+diff --git a/crates/larp-gpu/src/overlay/thread.rs b/crates/larp-gpu/src/overlay/thread.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..788b4ba2da177ba61e35b8f6933de1db333391cf
+--- /dev/null
++++ b/crates/larp-gpu/src/overlay/thread.rs
+@@ -0,0 +1,188 @@
++//! `LARP_OVERLAY_THREAD=1` (test switch, off by default): the small panels
++//! (the performance panel in its corner, the pipelines' progress and the
++//! notices at the top) are rasterized on a thread of the overlay's own, and
++//! the present draws the last finished picture of the panel shown now, not
++//! one it rasterizes itself (after ninjsi's larpcity #2505; GPL-3.0-or-later).
++//! The menu in the middle is still drawn on the present, at once.
++//!
++//! A finished picture is drawn only if it is of the panel the place shows
++//! now (its number: one more at every show, over all places) and of the
++//! output now; any other is dropped and the current one asked for. A panel
++//! shown or changed is so drawn one present or so later than on the present.
++//! If the thread cannot be started the present draws as before.
++
++use std::sync::{Condvar, Mutex};
++
++use super::{Picture, Place, SLOTS};
++
++/// Output width, height, squeeze and whether the host can blend RGBA.
++type Output = (u32, u32, (u32, u32), u32);
++
++/// Whether the switch is on (read once; one INFO line then).
++pub(super) fn on() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = std::env::var("LARP_OVERLAY_THREAD").is_ok_and(|v| v.trim() == "1");
++        if on {
++            tracing::info!("LARP_OVERLAY_THREAD=1: the performance panel and the top panels are drawn on the overlay's own thread");
++        }
++        on
++    })
++}
++
++/// A previous upload may outlive a hide, resize or a newer panel publication.
++pub(super) fn current(place: Place, number: u64) -> bool {
++    still_shown(&SLOTS[place as usize], number)
++}
++
++fn still_shown(slot: &super::Slot, number: u64) -> bool {
++    let panel = slot.panel.lock().unwrap_or_else(|e| e.into_inner());
++    slot.shown.load(std::sync::atomic::Ordering::Acquire) && panel.as_ref().is_some_and(|p| p.0 == number)
++}
++
++/// A picture finished on the thread: for `output`, of panel `number`.
++struct Ready {
++    output: Output,
++    number: u64,
++    picture: Picture,
++    inset: u32,
++}
++
++static READY: [Mutex<Option<Ready>>; 3] = [const { Mutex::new(None) }; 3];
++/// The panel and output last asked of the thread, per place.
++static ASKED: [Mutex<Option<(u64, Output)>>; 3] = [const { Mutex::new(None) }; 3];
++
++type Job = Box<dyn FnOnce() + Send>;
++
++/// One job waiting per place at most: a later one takes its place.
++static JOBS: Mutex<[Option<Job>; 3]> = Mutex::new([None, None, None]);
++static WAKE: Condvar = Condvar::new();
++
++/// Whether the thread runs, started at the first ask.
++fn running() -> bool {
++    static UP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *UP.get_or_init(|| {
++        let spawned = std::thread::Builder::new().name("larp overlay".into()).spawn(|| {
++            loop {
++                let job = {
++                    let mut jobs = JOBS.lock().unwrap_or_else(|e| e.into_inner());
++                    loop {
++                        if let Some(job) = jobs.iter_mut().find_map(Option::take) {
++                            break job;
++                        }
++                        jobs = WAKE.wait(jobs).unwrap_or_else(|e| e.into_inner());
++                    }
++                };
++                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err() {
++                    tracing::warn!("overlay: a panel's drawing panicked on the overlay's thread");
++                }
++            }
++        });
++        match spawned {
++            Ok(_) => true,
++            Err(e) => {
++                tracing::warn!(error = %e, "overlay: its thread could not be started; panels are drawn on the present");
++                false
++            }
++        }
++    })
++}
++
++/// What the present takes of a finished picture `ready`, with the place
++/// showing panel `now` on `output` and having drawn panel `drawn`.
++fn takes(ready: (u64, Output), now: Option<u64>, output: Output, drawn: u64) -> bool {
++    let (number, made_for) = ready;
++    made_for == output && now == Some(number) && number != drawn
++}
++
++/// Whether a picture is to be asked of the thread: the place shows panel
++/// `now`, `drawn` is drawn, and `asked` was asked last.
++fn asks(now: Option<u64>, output: Output, drawn: u64, asked: Option<(u64, Output)>) -> bool {
++    now.is_some_and(|n| n != drawn && asked != Some((n, output)))
++}
++
++/// The picture for `place` to draw now in place of panel `drawn`, as
++/// `picture` gives it, if the thread has finished one of the panel
++/// shown; else none, and the panel shown is asked for if it was not yet.
++/// `draw` draws a content (on the thread).
++pub(super) fn made(
++    place: Place,
++    drawn: u64,
++    output: Output,
++    draw: impl FnOnce(u64) -> Option<(u64, Picture, u32)> + Send + 'static,
++) -> Option<(u64, Picture, u32)> {
++    let i = place as usize;
++    let now = SLOTS[i].panel.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|p| p.0);
++    let ready = READY[i].lock().unwrap_or_else(|e| e.into_inner()).take();
++    if let Some(r) = ready
++        && takes((r.number, r.output), now, output, drawn)
++    {
++        // A failed GPU upload must be able to request the same picture again.
++        *ASKED[i].lock().unwrap_or_else(|e| e.into_inner()) = None;
++        return Some((r.number, r.picture, r.inset));
++    }
++    let mut asked = ASKED[i].lock().unwrap_or_else(|e| e.into_inner());
++    if !asks(now, output, drawn, *asked) {
++        return None;
++    }
++    if !running() {
++        return draw(drawn);
++    }
++    *asked = now.map(|n| (n, output));
++    drop(asked);
++    // Nothing to draw (gone, or does not fit): asked again at its next change.
++    let job: Job = Box::new(move || {
++        if let Some((number, picture, inset)) = draw(0) {
++            *READY[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(Ready { output, number, picture, inset });
++        }
++    });
++    JOBS.lock().unwrap_or_else(|e| e.into_inner())[i] = Some(job);
++    WAKE.notify_one();
++    None
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    const OUT: Output = (2560, 1440, (4096, 4096), 0);
++    const OTHER: Output = (1920, 1080, (4096, 4096), 0);
++
++    #[test]
++    fn a_hidden_or_replaced_upload_cannot_return_after_a_resize() {
++        use std::sync::atomic::{AtomicBool, Ordering};
++        use super::super::{Content, Slot};
++
++        let panel = || Content::Painted(std::sync::Arc::new(|_, _| None));
++        let slot = Slot { shown: AtomicBool::new(true), panel: Mutex::new(Some((7, panel()))) };
++        assert!(still_shown(&slot, 7));
++        slot.shown.store(false, Ordering::Release);
++        assert!(!still_shown(&slot, 7));
++        *slot.panel.lock().unwrap() = Some((8, panel()));
++        slot.shown.store(true, Ordering::Release);
++        assert!(!still_shown(&slot, 7));
++        assert!(still_shown(&slot, 8));
++    }
++
++    /// A finished picture is drawn only for the panel shown now and the
++    /// output now, and not again once drawn.
++    #[test]
++    fn only_the_current_panel_is_taken() {
++        assert!(takes((7, OUT), Some(7), OUT, 3));
++        assert!(!takes((7, OUT), Some(8), OUT, 3), "an older panel");
++        assert!(!takes((7, OUT), None, OUT, 3), "the place is empty");
++        assert!(!takes((7, OTHER), Some(7), OUT, 3), "another output");
++        assert!(!takes((7, OUT), Some(7), OUT, 7), "drawn already");
++    }
++
++    /// The panel shown is asked for once per output, not at every present.
++    #[test]
++    fn each_panel_is_asked_for_once() {
++        assert!(asks(Some(7), OUT, 3, None));
++        assert!(!asks(Some(7), OUT, 3, Some((7, OUT))));
++        assert!(asks(Some(8), OUT, 3, Some((7, OUT))));
++        assert!(asks(Some(7), OTHER, 3, Some((7, OUT))));
++        assert!(!asks(Some(7), OUT, 7, None), "drawn already");
++        assert!(!asks(None, OUT, 3, None));
++    }
++}
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
+index 2ed300f5c8ca73ae957fc3a23d0e9f5fa10d26c0..e101d94f7d2e9260b2decc55bb48e906b7aca342 100644
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
+@@ -64,6 +64,7 @@ const RUNTIME_ONLY: &[&str] = &[
+     "LARP_FIRST_PERSON_KEY",
+     "LARP_LOD_HOLD",
+     "LARP_OVERLAY",
++    "LARP_OVERLAY_THREAD",
+     "LARP_PRELOAD",
+     "LARP_FRAME_PACING", "LARP_FRAME_CAP", "LARP_MONITOR",
+     "LARP_PRECISE_WAIT",

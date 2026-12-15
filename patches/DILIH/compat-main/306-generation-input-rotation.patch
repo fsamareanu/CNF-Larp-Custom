@@ -1,0 +1,181 @@
+diff --git a/crates/larp-core/src/live.rs b/crates/larp-core/src/live.rs
+index d71eb023211ca01645ed26aa13ec4beaae758009..e925167a34d49d9434c65962b043cfcdbf5832bd 100644
+--- a/crates/larp-core/src/live.rs
++++ b/crates/larp-core/src/live.rs
+@@ -122,6 +122,7 @@ pub static RT_UPDATE_NO_SIZE: Switch = Switch::off("LARP_RT_UPDATE_NO_SIZE");
+ pub static DESC_SWEEP_OUTSIDE: Switch = Switch::off("LARP_DESC_SWEEP_OUTSIDE");
+ pub static INDIRECT_SPLIT: Switch = Switch::on("LARP_INDIRECT_SPLIT");
+ pub static FENCE_WAITONADDRESS: Switch = Switch::on("LARP_FENCE_WAITONADDRESS");
++pub static FG_COPIES_FREE_ONLY: Switch = Switch::off("LARP_FG_COPIES_FREE_ONLY");
+ 
+ /// Every live switch.
+ pub static ALL: &[&Switch] = &[
+@@ -134,6 +135,7 @@ pub static ALL: &[&Switch] = &[
+     &DESC_SWEEP_OUTSIDE,
+     &INDIRECT_SPLIT,
+     &FENCE_WAITONADDRESS,
++    &FG_COPIES_FREE_ONLY,
+ ];
+ 
+ /// The file was read with a change not yet in force.
+diff --git a/crates/larp-gpu/src/dlssfg.rs b/crates/larp-gpu/src/dlssfg.rs
+index afe79beb129bfa2d80abd0675853db11c7550e27..5b7dde99555bc3b4651b6eaf3a3f2d71e18659cb 100644
+--- a/crates/larp-gpu/src/dlssfg.rs
++++ b/crates/larp-gpu/src/dlssfg.rs
+@@ -1351,7 +1351,22 @@ struct Inputs {
+     camera: Option<Camera>,
+ }
+ 
+-static COPIES: Mutex<Option<Arc<InputCopies>>> = Mutex::new(None);
++/// Pairs of copies taken in turn, one a frame ([`input_copies`]).
++const COPY_SETS: usize = 4;
++
++/// Our copies, all made for the same two textures of the title, and the
++/// next to write. A frame's copies are written while the work of an
++/// earlier frame may still read its own: Streamline's frame generation
++/// reads its tags on the card in work of its own, on its own queue and
++/// later than the present when frames run long, and a pair written again
++/// under that read races it across queues. Taken in turn, a pair is
++/// written again only [`COPY_SETS`] frames after it was last given.
++struct CopySets {
++    sets: Vec<Arc<InputCopies>>,
++    next: usize,
++}
++
++static COPIES: Mutex<CopySets> = Mutex::new(CopySets { sets: Vec::new(), next: 0 });
+ 
+ /// Inputs by the title list their dispatch was recorded into, until that
+ /// list is submitted; and whether there are any.
+@@ -1419,8 +1434,41 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
+     let (depth_desc, depth_key) = describe(depth);
+     let (vectors_desc, vectors_key) = describe(vectors);
+     let mut slot = held(&COPIES);
+-    if let Some(copies) = slot.as_ref().filter(|c| c.made_for == [depth_key, vectors_key]) {
+-        return Some(copies.clone());
++    if slot.sets.first().is_some_and(|c| c.made_for != [depth_key, vectors_key]) {
++        // Made for other textures: let go here; whoever still holds a pair
++        // keeps it (the lists, Streamline or outstanding presents).
++        slot.sets.clear();
++        slot.next = 0;
++    }
++    let free_only = copies_free_only();
++    if free_only {
++        let mut busy = [false; COPY_SETS_MOST];
++        for (flag, set) in busy.iter_mut().zip(&slot.sets) {
++            *flag = Arc::strong_count(set) > 1;
++        }
++        match free_set(&busy[..slot.sets.len()], slot.next, COPY_SETS) {
++            Some(at) => {
++                slot.next = (at + 1) % slot.sets.len();
++                return Some(slot.sets[at].clone());
++            }
++            None if slot.sets.len() >= COPY_SETS_MOST => {
++                // Every set held: the oldest in turn, as without the switch.
++                if COPY_SETS_ALL_HELD.fetch_add(1, Relaxed) == 0 {
++                    tracing::warn!(
++                        "frame generation: all {COPY_SETS_MOST} pairs of input copies still held; one written again in \
++                         turn (LARP_FG_COPIES_FREE_ONLY; said once)"
++                    );
++                }
++                let at = slot.next % slot.sets.len();
++                slot.next = (at + 1) % slot.sets.len();
++                return Some(slot.sets[at].clone());
++            }
++            None => {} // one more is made below
++        }
++    } else if slot.sets.len() >= COPY_SETS {
++        let at = slot.next % COPY_SETS;
++        slot.next = at + 1;
++        return Some(slot.sets[at].clone());
+     }
+     // As the title's, less what only its own use needs: a copy is written
+     // by copies and read by the feature.
+@@ -1440,10 +1488,76 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
+         motion_vectors = format_args!("{}x{} format {}", vectors_key.0, vectors_key.1, vectors_key.2),
+         "frame generation: copies of the frame's depth and motion vectors made"
+     );
+-    *slot = Some(made.clone());
++    slot.sets.push(made.clone());
++    slot.next = if free_only { 0 } else { slot.sets.len() % COPY_SETS };
++    if free_only && slot.sets.len() > COPY_SETS {
++        tracing::info!(
++            sets = slot.sets.len(),
++            "frame generation: every pair of input copies was still held; one more made (LARP_FG_COPIES_FREE_ONLY)"
++        );
++    }
+     Some(made)
+ }
+ 
++/// With [`copies_free_only`], the most pairs of input copies made: past
++/// [`COPY_SETS`] only while every pair is still held. Each pair is some 30
++/// to 45 MB at 1440p.
++const COPY_SETS_MOST: usize = 6;
++
++/// Frames that found every one of [`COPY_SETS_MOST`] pairs still held and
++/// wrote one anyway (`LARP_FG_COPIES_FREE_ONLY`; the first is said).
++static COPY_SETS_ALL_HELD: AtomicU64 = AtomicU64::new(0);
++
++/// `LARP_FG_COPIES_FREE_ONLY=1` (off; after vodka 0.5.2): a pair of input
++/// copies is written again only when nothing of ours holds it any more (a
++/// list not yet done on the card, a present's retirement, Skodar's kept
++/// presents), not by turn alone: where every pair is held one more is made,
++/// up to [`COPY_SETS_MOST`]. Without it, a pair is written again
++/// [`COPY_SETS`] frames after it was given whatever still reads it. Live (`larp_core::live`):
++/// off again, pairs made past [`COPY_SETS`] stay unused until the copies are made anew.
++fn copies_free_only() -> bool {
++    larp_core::live::FG_COPIES_FREE_ONLY.on_or(copies_free_only_env)
++}
++
++fn copies_free_only_env() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = std::env::var("LARP_FG_COPIES_FREE_ONLY").is_ok_and(|v| v.trim() == "1");
++        if on {
++            tracing::info!(
++                "LARP_FG_COPIES_FREE_ONLY=1: frame generation's input copies are written again preferably when no list or present holds them (round-robin fallback at {COPY_SETS_MOST} pairs)"
++            );
++        }
++        on
++    })
++}
++
++/// The pair to write again of those made (`held`: whether each is still
++/// held), from `next` in turn: the first not held, once `ready` pairs are
++/// made; none if every one is held or fewer than `ready` are made (one
++/// more is made then, up to [`COPY_SETS_MOST`]).
++fn free_set(held: &[bool], next: usize, ready: usize) -> Option<usize> {
++    let n = held.len();
++    if n < ready {
++        return None;
++    }
++    (0..n).map(|i| (next + i) % n).find(|&at| !held[at])
++}
++
++#[cfg(test)]
++#[test]
++fn a_held_pair_of_input_copies_is_not_written_again() {
++    // Fewer than four made: another is made.
++    assert_eq!(free_set(&[false, false], 0, 4), None);
++    // In turn from `next`, past held pairs.
++    assert_eq!(free_set(&[false; 4], 2, 4), Some(2));
++    assert_eq!(free_set(&[false, true, true, false], 1, 4), Some(3));
++    assert_eq!(free_set(&[false, true, true, true], 1, 4), Some(0));
++    // All held: none (one more made, or the oldest at the most).
++    assert_eq!(free_set(&[true; 5], 3, 4), None);
++    assert_eq!(free_set(&[true, true, true, true, true, false], 0, 4), Some(5));
++}
++
+ /// What the card's time in [`dispatched`]'s copies goes under
+ /// (`crate::cardzones`).
+ pub(crate) const CARD_INPUTS: &str = "layer: frame generation's copies of depth and motion vectors";
+@@ -3258,7 +3372,9 @@ fn forget_inputs() {
+         PENDING_ANY.store(false, Relaxed);
+     }
+     *held(&SUBMITTED) = None;
+-    *held(&COPIES) = None;
++    let mut copies = held(&COPIES);
++    copies.sets.clear();
++    copies.next = 0;
+ }
+ 
+ /// Takes up `wanted`, the generator and count asked for, at this present

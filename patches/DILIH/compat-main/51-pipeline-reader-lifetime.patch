@@ -1,0 +1,456 @@
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index adc6ee1410d7d94d987efbe4bfd5e035167931c6..84939029603a753251d30d9e1b2ea06ae74e67ae 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -1668,6 +1668,7 @@ fn table_constants(
+ #[cfg(feature = "diagnostics")]
+ fn program_of(pipeline: usize, t: &crate::pipeline::Translated) -> String {
+     crate::pipeline::host_pipeline(pipeline as This)
++        .as_deref()
+         .and_then(|p| p.stages.iter().find(|s| std::ptr::eq(s.translated(), t)))
+         .map_or_else(|| "?".to_owned(), |s| s.shader.hash.to_string())
+ }
+@@ -3492,7 +3493,7 @@ impl State {
+         let Some(p) = crate::pipeline::peek_host_pipeline(self.pipeline as This) else {
+             return false;
+         };
+-        self.is_masked_out(p)
++        self.is_masked_out(&p)
+     }
+ 
+     /// The host pipeline a draw with `p`, the bound pipeline's, runs with:
+@@ -3500,12 +3501,12 @@ impl State {
+     /// sample mask leaves out pixels of the quad, with their bits for its
+     /// pixel stage; `p` itself otherwise, and while the variant is being made
+     /// or when it cannot be (drawn whole, as without the mask).
+-    fn quad_pipeline<'p>(&mut self, p: &'p HostPipeline) -> &'p HostPipeline {
++    fn quad_pipeline(&mut self, p: std::sync::Arc<HostPipeline>) -> std::sync::Arc<HostPipeline> {
+         #[cfg(feature = "diagnostics")]
+         if self.quad_mask.is_some() {
+             self.quad_used();
+         }
+-        let Quad::Pixels(pixels, _partial) = self.quad_class(p) else {
++        let Quad::Pixels(pixels, _partial) = self.quad_class(&p) else {
+             return p;
+         };
+         #[cfg(feature = "diagnostics")]
+@@ -4035,7 +4036,7 @@ impl State {
+         // Re-check quad mask immediately after cold resolution to preserve exact
+         // warm/cold parity with the pre-check in `draw`/`draw_indexed`/`dispatch_mesh`
+         // (mesh pipelines normally carry no quad mask).
+-        if self.is_masked_out(p) {
++        if self.is_masked_out(&p) {
+             return Prepare::MaskedOut;
+         }
+         if p.compute || p.mesh != mesh {
+@@ -4054,7 +4055,7 @@ impl State {
+             once!("rectangle pipeline: drawn with another topology");
+         }
+         let p = self.quad_pipeline(p);
+-        if !self.bind(list, p, false) {
++        if !self.bind(list, &p, false) {
+             return Prepare::Dropped;
+         }
+         if !self.input_buffers(list, p.slots, indexed) {
+@@ -5315,12 +5316,12 @@ impl State {
+             once!("dispatch: dropped, with a graphics pipeline");
+             return;
+         }
+-        if !self.bind(list, p, true) {
++        if !self.bind(list, &p, true) {
+             list.draw_counts.dropped();
+             return;
+         }
+         let asked = [x, y, z];
+-        let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
++        let [x, y, z] = if threads { groups_of(&p, asked) } else { asked };
+         #[cfg(feature = "diagnostics")]
+         if threads {
+             let all = |n: [u32; 3]| n.iter().map(|n| u64::from(*n)).product();
+@@ -5336,7 +5337,7 @@ impl State {
+         list.note_program(|| self.program_text("dispatch"));
+         #[cfg(feature = "diagnostics")]
+         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
+-        match group_base(p) {
++        match group_base(&p) {
+             Some((param, dword)) if x > crate::indirect::PART => {
+                 // More than the host runs in one dimension: in parts.
+                 // SAFETY: an open list with everything set; the parameter
+@@ -5374,7 +5375,7 @@ impl State {
+         let p = crate::pipeline::host_pipeline(self.pipeline as This)?;
+         let (targets, depth): (&[usize], _) =
+             if compute { (&[], None) } else { (&self.targets, Some((self.depth, self.depth_state != DEPTH_READ))) };
+-        crate::passrec::before(list, p, what, || self.record_views(p, compute), targets, depth)
++        crate::passrec::before(list, &p, what, || self.record_views(&p, compute), targets, depth)
+     }
+ 
+     /// The views the tables of `p`'s stages name, as the title's records
+@@ -7532,7 +7533,7 @@ impl State {
+         if p.compute || p.mesh {
+             return;
+         }
+-        crate::hudless::before_target_draw(list, target as This, p, triangle);
++        crate::hudless::before_target_draw(list, target as This, &p, triangle);
+     }
+ 
+     pub(crate) fn draw(
+@@ -7931,7 +7932,7 @@ impl State {
+         };
+         // Re-check quad mask once a cold pipeline resolves synchronously,
+         // matching the warm fast-path above without a second `host_pipeline` call.
+-        if kind != DISPATCH && self.is_masked_out(p) {
++        if kind != DISPATCH && self.is_masked_out(&p) {
+             return Prepare::MaskedOut;
+         }
+         // Indirect rectangles (the title's tiled lighting, 256
+@@ -7992,7 +7993,7 @@ impl State {
+         // in parts if its program's record can pass that
+         // (`crate::indirect::bounded` says no), else as the title made it.
+         let based = if kind == DISPATCH && max == 1 && count.is_none() {
+-            group_base(p)
++            group_base(&p)
+         } else {
+             None
+         };
+@@ -8031,7 +8032,7 @@ impl State {
+                 return Prepare::Dropped;
+             };
+             #[cfg(feature = "diagnostics")]
+-            note_based(exempt, parts.is_some().then_some(p));
++            note_based(exempt, parts.is_some().then_some(&p));
+             // Diagnostics: whether a record executed as made by its count's
+             // bound asks more than the host runs.
+             #[cfg(feature = "diagnostics")]
+@@ -8054,7 +8055,7 @@ impl State {
+             DRAW | INDEXED => self.prepare(list, kind == INDEXED),
+             MESH => self.prepare_for(list, false, true),
+             DISPATCH => {
+-                if self.bind(list, p, true) {
++                if self.bind(list, &p, true) {
+                     Prepare::Ready
+                 } else {
+                     Prepare::Dropped
+diff --git a/crates/larp-gpu/src/pipeline.rs b/crates/larp-gpu/src/pipeline.rs
+index b5a257bf550b0831b3ee8baf7945136bc308d03d..f733af6794275b558f3cf1f6d8713cfb07d92291 100644
+--- a/crates/larp-gpu/src/pipeline.rs
++++ b/crates/larp-gpu/src/pipeline.rs
+@@ -647,7 +647,7 @@ pub(crate) fn bound(this: This) {
+ /// The host pipeline of a title pipeline; `None` if one of its shaders does
+ /// not translate, the host refuses it, or it is still being made (its first
+ /// use starts that, see [`make`]).
+-pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
++pub(crate) fn host_pipeline(this: This) -> Option<Arc<host::HostPipeline>> {
+     if this.is_null() {
+         return None;
+     }
+@@ -658,7 +658,7 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
+ /// if it is already made, without queuing, waiting, or advancing drop tracking.
+ /// Used by read-only draw probes so a single draw call never invokes
+ /// [`make::ready`] twice before `prepare`.
+-pub(crate) fn peek_host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
++pub(crate) fn peek_host_pipeline(this: This) -> Option<Arc<host::HostPipeline>> {
+     if this.is_null() {
+         return None;
+     }
+@@ -670,7 +670,7 @@ pub(crate) fn peek_host_pipeline<'a>(this: This) -> Option<&'a host::HostPipelin
+ /// pixel stage that kills by the mask where it has none, and the sample mask
+ /// all enabled (the quad mask takes the pipeline's place). Queued on first use;
+ /// `None` while it is being made, or if it cannot be made.
+-pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
++pub(crate) fn quad_pipeline(this: This) -> Option<Arc<host::HostPipeline>> {
+     if this.is_null() {
+         return None;
+     }
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+index 8daf0583c1be6c4556556bda85b6f0991022b3da..92ef3144851946619d89a1df11a815ccb2772646 100644
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -47,6 +47,7 @@ use super::host::{GraphicsState, HostPipeline};
+ mod deferred;
+ mod holdcap;
+ mod holdorder;
++mod made;
+ mod playcap;
+ mod warm;
+ 
+@@ -71,7 +72,7 @@ pub(crate) struct Pending {
+     /// is ([`Queue::pop`] sets it, the worker clears it when done): whose
+     /// priority a thread that waits for it raises ([`boost_maker`]).
+     maker: AtomicU32,
+-    made: OnceLock<Option<HostPipeline>>,
++    made: made::Made<HostPipeline>,
+     /// What identifies it across runs (shader containers and state).
+     key: String,
+     /// The frame a draw or dispatch first asked for it in ([`first_ask`]).
+@@ -145,7 +146,7 @@ impl Pending {
+             deferred: AtomicBool::new(false),
+             used: AtomicBool::new(false),
+             maker: AtomicU32::new(0),
+-            made: OnceLock::new(),
++            made: made::Made::new(),
+             key,
+             asked: AtomicU64::new(u64::MAX),
+             warmed: AtomicBool::new(false),
+@@ -169,7 +170,7 @@ impl Pending {
+             deferred: AtomicBool::new(false),
+             used: AtomicBool::new(false),
+             maker: AtomicU32::new(0),
+-            made: OnceLock::new(),
++            made: made::Made::new(),
+             key: quad_key(&base.key),
+             asked: AtomicU64::new(u64::MAX),
+             warmed: AtomicBool::new(false),
+@@ -206,7 +207,7 @@ impl Pending {
+         }
+         let (lock, done) = &DONE;
+         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+-        let unavailable = if self.made.get().is_some() {
++        let unavailable = if self.made.is_set() {
+             matches!(self.made.get(), Some(None))
+         } else {
+             self.made.set(None).is_ok()
+@@ -216,7 +217,7 @@ impl Pending {
+     }
+ 
+     fn make_inner(&self, worker_cpu: Option<usize>) {
+-        if self.made.get().is_some() {
++        if self.made.is_set() {
+             return;
+         }
+         // The driver's compiler crashed on this pipeline before: never made,
+@@ -1192,13 +1193,13 @@ pub(crate) fn waiting() -> u64 {
+ 
+ /// Non-blocking peek of `p`'s host pipeline: returns `Some` only if already
+ /// made, without queuing, waiting, or updating drop state.
+-pub(crate) fn peek(p: &Pending) -> Option<&HostPipeline> {
+-    p.made.get()?.as_ref()
++pub(crate) fn peek(p: &Pending) -> Option<Arc<HostPipeline>> {
++    p.made.get().flatten()
+ }
+ 
+ /// The host pipeline if it is made (or is made within the frame's budget);
+ /// queues it on first use.
+-pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
++pub(crate) fn ready(p: &Arc<Pending>) -> Option<Arc<HostPipeline>> {
+     let frame = crate::frame::current();
+     if p.asked.load(Ordering::Relaxed) == u64::MAX
+         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+@@ -1207,17 +1208,17 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+             // The next start makes the variant with its pipeline ([`listed`]).
+             super::created::note_quad(&base.key);
+         } else if !p.computes() {
+-            super::cutscene::first_ask(&p.key, p.made.get().is_some());
++            super::cutscene::first_ask(&p.key, p.made.is_set());
+         }
+         super::created::note_first_use(&p.key, !p.computes(), p.base.is_none());
+     }
+-    if p.made.get().is_none() {
++    if !p.made.is_set() {
+         start(p, REQUESTED);
+         // Each wait below marks it waited for only once it actually waits
+         // ([`waiting_for`]): a frame's budget used up returns without.
+         // When worker spawning failed (`!workers()`), `start` already built `p`
+         // synchronously; re-check before applying any budget/wait path.
+-        if p.made.get().is_none() {
++        if !p.made.is_set() {
+             match run_budgeted_wait(
+                 p.lasting(),
+                 p.base.is_some(),
+@@ -1226,7 +1227,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+                 pipeline_wait_budget(),
+                 quad_variant_waits(),
+                 |budget| wait_budgeted(p, frame, budget),
+-                || p.made.get().is_some(),
++                || p.made.is_set(),
+             ) {
+                 BudgetedWait::SkipQuadVariant => {
+                     // `quad_mask` variant: `draw::State::quad_pipeline` seamlessly falls
+@@ -1248,18 +1249,18 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+                         wait_for(p, frame);
+                     } else {
+                         wait(p, frame);
+-                        if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
++                        if !p.made.is_set() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
+                             wait_lasting(p, frame);
+                         }
+                     }
+                 }
+             }
+         }
+-        if p.made.get().is_none() && p.deferred.load(Ordering::Relaxed) {
++        if !p.made.is_set() && p.deferred.load(Ordering::Relaxed) {
+             deferred::note_deferred_drop(p, frame);
+         }
+     }
+-    p.made.get()?.as_ref()
++    p.made.get().flatten()
+ }
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+@@ -1737,7 +1738,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
+         let (lock, done) = &DONE;
+         let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+         let mut said = Duration::from_secs(60);
+-        while p.made.get().is_none() {
++        while !p.made.is_set() {
+             held = done.wait_timeout(held, Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner()).0;
+             if started.elapsed() >= said {
+                 said *= 2;
+@@ -2081,7 +2082,7 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
+             *banked = (*banked + (left - waited)).min(LASTING_BANK);
+         }
+     }
+-    let kept = p.made.get().is_some();
++    let kept = p.made.is_set();
+     static ONCE: std::sync::Once = std::sync::Once::new();
+     ONCE.call_once(|| {
+         tracing::debug!(
+@@ -2114,7 +2115,7 @@ fn until_made(p: &Pending, left: Duration) {
+     loop {
+         boost_maker(p);
+         let held = lock.lock().unwrap_or_else(|e| e.into_inner());
+-        if p.made.get().is_some() {
++        if p.made.is_set() {
+             break;
+         }
+         let rest = left.saturating_sub(started.elapsed());
+@@ -2191,7 +2192,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
+     }
+     if warm::first_draw()
+         && !warming_up()
+-        && p.made.get().is_none()
++        && !p.made.is_set()
+         && !p.shaders.is_empty()
+         && super::skipped_shader(&p.shaders).is_none()
+     {
+@@ -2217,7 +2218,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
+         && g.takes_quad_mask()
+     {
+         let q = shared(Pending::quad_of(&p));
+-        if q.made.get().is_none() {
++        if !q.made.is_set() {
+             queue(&q);
+             QUAD_AT_CREATION.fetch_add(1, Ordering::Relaxed);
+         }
+@@ -3660,7 +3661,7 @@ fn boost_on_pop(lock: &Mutex<()>, mark: &AtomicU8, p: &Pending, raise: impl FnOn
+ /// Its maker is looked at again under the lock, so a worker that finished
+ /// `p` or gave it up to another meanwhile is left as it is.
+ fn boost_maker_in(p: &Pending, locks: &[Mutex<()>], marks: &[AtomicU8], raise: impl FnOnce(usize) -> bool) -> bool {
+-    let target = || boost_target(p.maker.load(Ordering::SeqCst), p.made.get().is_some());
++    let target = || boost_target(p.maker.load(Ordering::SeqCst), p.made.is_set());
+     let Some(i) = target() else { return false };
+     let (Some(lock), Some(mark)) = (locks.get(i), marks.get(i)) else { return false };
+     raise_marked(lock, mark, || target() == Some(i), || raise(i))
+@@ -5058,10 +5059,10 @@ mod tests {
+                 let held = lock.lock().unwrap_or_else(|e| e.into_inner());
+                 waiting_tx.send(()).unwrap();
+                 let held = done
+-                    .wait_while(held, |_| p.made.get().is_none())
++                    .wait_while(held, |_| !p.made.is_set())
+                     .unwrap_or_else(|e| e.into_inner());
+                 drop(held);
+-                p.made.get().is_some()
++                p.made.is_set()
+             })
+         };
+         waiting_rx.recv().unwrap();
+@@ -5383,7 +5384,7 @@ mod tests {
+                 Some(Duration::from_millis(2)),
+                 false,
+                 |budget| wait_budgeted(p, frame, budget),
+-                || p.made.get().is_some(),
++                || p.made.is_set(),
+             )
+         };
+         // The first ask waits out its budget and misses: marked.
+diff --git a/crates/larp-gpu/src/pipeline/make/made.rs b/crates/larp-gpu/src/pipeline/make/made.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..15e2fbc6ae873803db6ab736111bb558f61e2147
+--- /dev/null
++++ b/crates/larp-gpu/src/pipeline/make/made.rs
+@@ -0,0 +1,73 @@
++//! A published pipeline can be evicted while another thread records a list.
++//! A frame delay cannot bound a reader's lifetime. Keep an owned reference
++//! until binding has retained the host objects needed by the list.
++
++use std::sync::{Arc, RwLock};
++
++/// Empty while compiling, Some(None) after refusal, Some(Some(_)) on success.
++/// The lock protects publication only. No lock spans a compile, bind or drop.
++pub(super) struct Made<T>(RwLock<Option<Option<Arc<T>>>>);
++
++impl<T> Made<T> {
++    pub(super) const fn new() -> Self {
++        Self(RwLock::new(None))
++    }
++
++    pub(super) fn get(&self) -> Option<Option<Arc<T>>> {
++        self.0.read().unwrap_or_else(|e| e.into_inner()).clone()
++    }
++
++    /// Checking the queue state does not need a strong reference.
++    pub(super) fn is_set(&self) -> bool {
++        self.0.read().unwrap_or_else(|e| e.into_inner()).is_some()
++    }
++
++    pub(super) fn set(&self, value: Option<T>) -> Result<(), Option<T>> {
++        let mut slot = self.0.write().unwrap_or_else(|e| e.into_inner());
++        if slot.is_some() {
++            return Err(value);
++        }
++        *slot = Some(value.map(Arc::new));
++        Ok(())
++    }
++
++    /// Move the cache's reference to the retirement queue. Existing readers
++    /// retain their generation even if the same key is immediately republished.
++    pub(super) fn take(&self) -> Option<Option<Arc<T>>> {
++        self.0.write().unwrap_or_else(|e| e.into_inner()).take()
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn refusal_is_published_once_until_taken() {
++        let made = Made::new();
++        assert!(!made.is_set());
++        made.set(None).unwrap();
++        assert!(made.is_set());
++        assert_eq!(made.set(Some(7)), Err(Some(7)));
++        assert_eq!(made.take(), Some(None));
++        assert_eq!(made.take(), None);
++    }
++
++    #[test]
++    fn eviction_and_republication_do_not_invalidate_a_delayed_reader() {
++        let made = Made::new();
++        made.set(Some(1)).unwrap();
++        let reader = made.get().flatten().unwrap();
++        let old = Arc::downgrade(&reader);
++        std::thread::scope(|s| {
++            s.spawn(|| {
++                drop(made.take());
++                made.set(Some(2)).unwrap();
++            });
++        });
++        assert_eq!(*reader, 1);
++        assert_eq!(made.get().flatten().as_deref(), Some(&2));
++        drop(reader);
++        assert!(old.upgrade().is_none());
++    }
++}
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
+index 4569a598e2df78b8f2f6313638bac417e50410af..c85268aa0c065a6441fdf29c8426f04d0a97143a 100644
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
+@@ -736,6 +736,7 @@ pub(crate) const PIPELINE_SOURCES: &[(&str, &str)] = &[
+     ("pipeline/make/deferred.rs", include_str!("make/deferred.rs")),
+     ("pipeline/make/holdcap.rs", include_str!("make/holdcap.rs")),
+     ("pipeline/make/holdorder.rs", include_str!("make/holdorder.rs")),
++    ("pipeline/make/made.rs", include_str!("make/made.rs")),
+     ("pipeline/make/playcap.rs", include_str!("make/playcap.rs")),
+     ("pipeline/make/warm.rs", include_str!("make/warm.rs")),
+     ("pipeline/precompile.rs", include_str!("precompile.rs")),

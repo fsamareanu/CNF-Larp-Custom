@@ -1,0 +1,708 @@
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 8111603e1d6275b55ed11dd8184156a98026941f..780bd27065064aea49ab1c0a7d9f4f5be0f2742c 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -4099,14 +4099,12 @@ pub(crate) fn native_16bit_ops() -> Option<bool> {
+     NATIVE_16BIT.get().copied().flatten()
+ }
+ 
+-/// Reads the host device's native 16-bit shader operations once and says
+-/// when they are missing. Only shader replacements compiled with 16-bit
+-/// types need them (the translation never emits such code), so this is no
+-/// startup gate: each such replacement is refused at its program's first use
+-/// and the translation runs in its place (`crate::shader_replace::apply`).
++/// Unsupported or unknown devices keep portable rounding. Replacement
++/// shaders retain the independent device policy in crate::shader_replace.
+ fn note_native_16bit(device: &ID3D12Device) {
+     let supported = native_16bit_supported(device);
+     let _ = NATIVE_16BIT.set(supported);
++    larp_shader::emit::note_native_half(supported);
+     if supported == Some(false) {
+         tracing::warn!("{}", native_16bit_missing(on_wine()));
+     }
+diff --git a/crates/larp-gpu/src/shader_cache.rs b/crates/larp-gpu/src/shader_cache.rs
+index 174f02bed2675cacc96cfce50f18f85c9f7b7b41..6488bd50e92f605f3679f4b1cf2fcd9c87d090da 100644
+--- a/crates/larp-gpu/src/shader_cache.rs
++++ b/crates/larp-gpu/src/shader_cache.rs
+@@ -74,6 +74,7 @@ struct SettingsKeyInputs<'a> {
+     heap_first_lane_enabled: bool,
+     coherent_views_enabled: bool,
+     loop_exit: bool,
++    f16_host_round: bool,
+     join_edges: bool,
+     defer_pixel_discards: bool,
+     single_return: bool,
+@@ -168,6 +169,7 @@ fn hash_settings(hash: &mut blake3::Hasher, settings: &SettingsKeyInputs<'_>) {
+         u8::from(settings.heap_first_lane_enabled),
+         u8::from(settings.coherent_views_enabled),
+         u8::from(settings.loop_exit),
++        u8::from(settings.f16_host_round),
+         u8::from(settings.join_edges),
+         u8::from(settings.defer_pixel_discards),
+         u8::from(settings.single_return),
+@@ -238,6 +240,7 @@ fn with_current_settings<R>(f: impl FnOnce(&SettingsKeyInputs<'_>) -> R) -> R {
+         heap_first_lane_enabled: larp_shader::emit::heap_first_lane_enabled(),
+         coherent_views_enabled: larp_shader::emit::coherent_views_enabled(),
+         loop_exit: larp_shader::emit::loop_exit(),
++        f16_host_round: larp_shader::emit::f16_host_round(),
+         join_edges: larp_shader::emit::join_edges(),
+         defer_pixel_discards: larp_shader::emit::defer_pixel_discards(),
+         single_return: larp_shader::emit::single_return(),
+diff --git a/crates/larp-gpu/src/shader_cache/tests.rs b/crates/larp-gpu/src/shader_cache/tests.rs
+index de4415ed0570510e880423bb917d8e7a84a73c8b..127220b2845c055aaf0b9ad71d042266427e69ee 100644
+--- a/crates/larp-gpu/src/shader_cache/tests.rs
++++ b/crates/larp-gpu/src/shader_cache/tests.rs
+@@ -84,6 +84,7 @@ fn base_settings() -> SettingsKeyInputs<'static> {
+         heap_first_lane_enabled: false,
+         coherent_views_enabled: false,
+         loop_exit: false,
++        f16_host_round: false,
+         join_edges: false,
+         defer_pixel_discards: false,
+         single_return: false,
+@@ -1637,6 +1638,7 @@ fn resolved_host_settings_change_both_keys() {
+     check(SettingsKeyInputs { heap_first_lane_enabled: true, ..base.settings });
+     check(SettingsKeyInputs { coherent_views_enabled: true, ..base.settings });
+     check(SettingsKeyInputs { loop_exit: true, ..base.settings });
++    check(SettingsKeyInputs { f16_host_round: true, ..base.settings });
+     check(SettingsKeyInputs { join_edges: true, ..base.settings });
+     check(SettingsKeyInputs { defer_pixel_discards: true, ..base.settings });
+     check(SettingsKeyInputs { single_return: true, ..base.settings });
+diff --git a/crates/larp-shader/src/emit/bitcode.rs b/crates/larp-shader/src/emit/bitcode.rs
+index 124299bb20ca8d7e1597b6067ae43c497c2a3fe4..df25473b1af5a6a674d9d5b9e10354b3a6bc3433 100644
+--- a/crates/larp-shader/src/emit/bitcode.rs
++++ b/crates/larp-shader/src/emit/bitcode.rs
+@@ -91,6 +91,7 @@ pub(crate) struct Ty(u32);
+ enum TypeDef {
+     Void,
+     Int(u32),
++    Half,
+     Float,
+     Double,
+     /// Pointee and address space.
+@@ -170,6 +171,7 @@ pub(crate) enum Cast {
+     FpToSi = 4,
+     UiToFp = 5,
+     SiToFp = 6,
++    FpTrunc = 7,
+     Bitcast = 11,
+ }
+ 
+@@ -351,6 +353,9 @@ impl Module {
+         }
+         self.ty(TypeDef::Float)
+     }
++    pub fn half(&mut self) -> Ty {
++        self.ty(TypeDef::Half)
++    }
+     pub fn double(&mut self) -> Ty {
+         self.ty(TypeDef::Double)
+     }
+@@ -2657,6 +2662,7 @@ impl Module {
+         for t in &self.types {
+             match t {
+                 TypeDef::Void => w.record(2, &[]),
++                TypeDef::Half => w.record(10, &[]),
+                 TypeDef::Float => w.record(3, &[]),
+                 TypeDef::Double => w.record(4, &[]),
+                 TypeDef::Int(b) => w.record(7, &[u64::from(*b)]),
+diff --git a/crates/larp-shader/src/emit/bitcode/opt.rs b/crates/larp-shader/src/emit/bitcode/opt.rs
+index b637d0658cf52ba2b2c182b44f81a46f90b45dab..5155d6305658ed0e3c67f85caafb03c2ed81d6a0 100644
+--- a/crates/larp-shader/src/emit/bitcode/opt.rs
++++ b/crates/larp-shader/src/emit/bitcode/opt.rs
+@@ -159,6 +159,8 @@ pub(crate) struct Usage {
+     pub wave_ops: bool,
+     /// A 64-bit integer, as a result or an operand.
+     pub int64: bool,
++    /// A native half or i16, as a result or an operand.
++    pub native16: bool,
+     /// A typed load of several components from a UAV.
+     pub typed_uav_loads: bool,
+     /// A handle from the view heap.
+@@ -4986,6 +4988,7 @@ impl Module {
+         let mut u = Usage::default();
+         let reached = self.reached();
+         let wide = |ty: Ty| self.types[ty.0 as usize] == TypeDef::Int(64);
++        let narrow = |ty: Ty| matches!(self.types[ty.0 as usize], TypeDef::Half | TypeDef::Int(16));
+         let mut call_kind = Vec::with_capacity(self.funcs.len());
+         let mut annotate_id = None;
+         for (idx, f) in self.funcs.iter().enumerate() {
+@@ -5036,7 +5039,12 @@ impl Module {
+             for &i in blk.phis.iter().chain(&blk.body) {
+                 let inst = &self.insts[i as usize];
+                 u.int64 |= wide(inst.ty);
+-                for_each_operand(&inst.op, |v| u.int64 |= wide(self.type_of(v)));
++                u.native16 |= narrow(inst.ty);
++                for_each_operand(&inst.op, |v| {
++                    let ty = self.type_of(v);
++                    u.int64 |= wide(ty);
++                    u.native16 |= narrow(ty);
++                });
+                 let Op::Call(f, args) = &inst.op else {
+                     continue;
+                 };
+diff --git a/crates/larp-shader/src/emit/buffer_tests.rs b/crates/larp-shader/src/emit/buffer_tests.rs
+index 69a01523da2e0bb3a4121e6fd809bf012230a8a0..0598d58ffb661c85fd561c81f721819fc63364f1 100644
+--- a/crates/larp-shader/src/emit/buffer_tests.rs
++++ b/crates/larp-shader/src/emit/buffer_tests.rs
+@@ -4658,6 +4658,58 @@ pub(super) mod gpu {
+         }
+     }
+ 
++    /// `LARP_F16_HOST_ROUND` end to end: a console `v_cvt_f16_f32` translated with the switch
++    /// and run on the hardware card (not WARP: the switch is proven per card) gives the
++    /// emulation's bits on NaNs, infinities, overflow, ties, half denormals, f32 denormals and a
++    /// spread of numbers. The whole f32 range is tested in f16host_tests.
++    #[test]
++    #[ignore = "requires hardware supporting native 16-bit operations"]
++    fn f16_host_round_end_to_end() {
++        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
++        let host = device(false).expect("a hardware SM 6.6 device");
++        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
++        // SAFETY: options is a writable OPTIONS4 structure of the supplied size.
++        unsafe {
++            host.device.CheckFeatureSupport(
++                D3D12_FEATURE_D3D12_OPTIONS4,
++                (&raw mut options).cast(),
++                size_of_val(&options) as u32,
++            )
++        }.expect("query native 16-bit operation support");
++        assert!(options.Native16BitShaderOpsSupported.as_bool());
++        super::super::TEST_HOST_ROUND.set(Some(true));
++        let shader = build_valu_cs(&[vop1(0x0A, 0, vgpr(1))]);
++        super::super::TEST_HOST_ROUND.set(None);
++        let c = crate::dxbc::Container::parse(&shader.dxil).expect("a container");
++        let sfi0 = c.part(crate::dxbc::FourCC(*b"SFI0")).expect("SFI0").data;
++        let features = u64::from_le_bytes(sfi0[..8].try_into().unwrap());
++        assert_ne!(features & 0x4_0000, 0, "the translation does not use native 16-bit operations");
++        let mut xs: Vec<u32> = vec![
++            0, 0x8000_0000, 1, 0x8000_0001, 0x007F_FFFF, 0x0080_0000, 0x3380_0000, 0x3380_0001, 0x3300_0000,
++            0x3300_0001, 0x387F_E000, 0x387F_F000, 0x3880_0000, 0x3F80_1000, 0x3F80_3000, 0x477F_E000,
++            0x477F_EFFF, 0x477F_F000, 0x4780_0000, 0x7F7F_FFFF, 0x7F80_0000, 0xFF80_0000, 0x7F80_0001,
++            0x7FC0_0000, 0x7FFF_FFFF, 0xFFC0_1234, 0xFF80_2000, 0x7FA0_0000,
++        ];
++        let mut r = 0x1234_5678u32;
++        for _ in 0..4000 {
++            r ^= r << 13;
++            r ^= r >> 17;
++            r ^= r << 5;
++            xs.push(r);
++        }
++        let cases: Vec<[u32; 4]> = xs.iter().map(|&x| [x, 0, 0, 0]).collect();
++        let got = run(&host, &shader, &cases, None).expect("run");
++        let wrong: Vec<String> = xs
++            .iter()
++            .zip(got)
++            .filter_map(|(&x, g)| {
++                let want = super::super::f16native::model::emulated(x, false);
++                (g & 0xFFFF != want).then(|| format!("{x:#010x}: got {:#06x}, want {want:#06x}", g & 0xFFFF))
++            })
++            .collect();
++        assert!(wrong.is_empty(), "{} of {} differ:\n{}", wrong.len(), xs.len(), wrong.join("\n"));
++    }
++
+     /// `v_cvt_f16_f32` (to nearest even) through the emitter, on the hardware adapter and
+     /// WARP: the conversion-free lowering (`lower.rs` `f16_bits_rne`) gives the bits of its
+     /// CPU model (which `rne_tests` holds to the bit path) for every f16 tie and its
+diff --git a/crates/larp-shader/src/emit/f16host_prove.hlsl b/crates/larp-shader/src/emit/f16host_prove.hlsl
+new file mode 100644
+index 0000000000000000000000000000000000000000..776cf6d9f62ed40c397b696a80c388be1ebbe2b7
+--- /dev/null
++++ b/crates/larp-shader/src/emit/f16host_prove.hlsl
+@@ -0,0 +1,85 @@
++// `LARP_F16_HOST_ROUND`'s proof on a card (`f16host_tests`): the host's own conversion of an
++// f32 to a half (`(half)` here, `fptrunc float to half` in DXIL, the same instruction the
++// translation emits) against the emulation's round to nearest even (`Lower::f16_bits`), ported
++// to 32-bit integer operations, whose results D3D fixes. Compile with
++// `dxc -T cs_6_6 -E main -enable-16bit-types`.
++//
++// mode 0: every f32 from `base`, 64 per thread. The translation's sequence: the host's
++//         conversion, with a NaN given the emulation's NaN (the sign, the payload's top 10 bits,
++//         quieted) by a select, as the host gives its own NaN. A mismatch of that adds 1 to
++//         out[0] and records the input and its bits at out[4 + 2i], out[5 + 2i] (the first
++//         1,000); out[1] counts the inputs that are not NaN where the bare conversion differs,
++//         out[2] the thread groups that ran, out[3] the inputs where the bare conversion
++//         differs (NaNs: shows the comparison saw them).
++// mode 1: the ported emulation alone for inputs `base + i` (i < 2^16) at out[i], to check the
++//         port against the Rust model (`f16native::model::emulated`).
++
++RWByteAddressBuffer outb : register(u0);
++cbuffer Case : register(b0) {
++    uint base;
++    uint mode;
++};
++
++uint emulated(uint x) {
++    uint t = x >> 16;
++    uint sign = t & 0x8000;
++    uint a = x & 0x7FFFFFFF;
++    uint rebased = a - 0x38000000;
++    uint lsb = (rebased >> 13) & 1;
++    uint up = rebased + 0xFFF + lsb;
++    uint normal = up >> 13;
++    normal = normal >= 0x7C00 ? 0x7C00 : normal;
++    normal = a == 0x7F800000 ? 0x7C00 : normal;
++    uint e = a >> 23;
++    uint s = 126 - e;
++    s = s > 31 ? 31 : s;
++    uint mant = (a & 0x7FFFFF) | 0x800000;
++    mant = e == 0 ? 0 : mant;
++    uint q = mant >> s;
++    uint s1 = s - 1;
++    uint halfbit = (mant >> (s1 & 31)) & 1;
++    uint below = (1u << (s1 & 31)) - 1;
++    uint rest = (mant & below) != 0 ? 1 : 0;
++    uint tie = rest | (q & 1);
++    uint den = q + (halfbit & tie);
++    uint r = a < 0x38800000 ? den : normal;
++    uint nan = ((a >> 13) & 0x3FF) | 0x7E00;
++    r = a > 0x7F800000 ? nan : r;
++    return r | sign;
++}
++
++[numthreads(1024, 1, 1)]
++void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex) {
++    uint thread = group.x * 1024 + index;
++    if (mode == 1) {
++        if (thread < 65536) {
++            outb.Store(thread * 4, emulated(base + thread));
++        }
++        return;
++    }
++    for (uint k = 0; k < 64; k++) {
++        uint x = base + thread * 64 + k;
++        uint host = (uint)asuint16((half)asfloat(x));
++        uint t = x >> 13;
++        uint nan = ((t >> 3) & 0x8000) | (t & 0x3FF) | 0x7E00;
++        bool is_nan = (x & 0x7FFFFFFF) > 0x7F800000;
++        uint r = is_nan ? nan : host;
++        uint want = emulated(x);
++        if (host != want) {
++            outb.InterlockedAdd(12, 1);
++            if (!is_nan) {
++                outb.InterlockedAdd(4, 1);
++            }
++        }
++        if (r != want) {
++            uint i;
++            outb.InterlockedAdd(0, 1, i);
++            if (i < 1000) {
++                outb.Store2(16 + 8 * i, uint2(x, r));
++            }
++        }
++    }
++    if (index == 0) {
++        outb.InterlockedAdd(8, 1);
++    }
++}
+diff --git a/crates/larp-shader/src/emit/f16host_tests.rs b/crates/larp-shader/src/emit/f16host_tests.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..b092a14374ae47b663d170c4505922bd8f522f28
+--- /dev/null
++++ b/crates/larp-shader/src/emit/f16host_tests.rs
+@@ -0,0 +1,252 @@
++//! `LARP_F16_HOST_ROUND`'s proof on the card: the host's own f32 -> half conversion against the
++//! emulation's round to nearest even (`Lower::f16_bits`), for every f32. D3D does not fix how
++//! that conversion rounds, so the switch is exact only on a card (and driver) where this
++//! passes. `f16host_prove.hlsl` does the work on the GPU; it is compiled by a `dxc` that signs
++//! (the Windows SDK's, beside its `dxil.dll`; `LARP_DXC` names another) in each f32 denormal
++//! mode, since the translation declares none (the driver's choice).
++//!
++//! `cargo test -p larp-shader --release f16host -- --ignored --nocapture`
++
++use std::path::PathBuf;
++
++use windows::Win32::Graphics::Direct3D::*;
++use windows::Win32::Graphics::Direct3D12::*;
++use windows::Win32::Graphics::Dxgi::Common::*;
++use windows::Win32::Graphics::Dxgi::*;
++use windows::core::Interface;
++
++fn dxc() -> Option<PathBuf> {
++    if let Some(p) = std::env::var_os("LARP_DXC") {
++        return Some(p.into());
++    }
++    let kits = PathBuf::from(r"C:\Program Files (x86)\Windows Kits\10\bin");
++    let mut found: Vec<PathBuf> = std::fs::read_dir(&kits)
++        .ok()?
++        .filter_map(Result::ok)
++        .map(|e| e.path().join(r"x64\dxc.exe"))
++        .filter(|p| p.exists() && p.with_file_name("dxil.dll").exists())
++        .collect();
++    found.sort();
++    found.pop()
++}
++
++fn compile(denorm: Option<&str>) -> Vec<u8> {
++    let dxc = dxc().expect("no dxc that signs (Windows SDK, or LARP_DXC)");
++    let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/emit/f16host_prove.hlsl");
++    let out = std::env::temp_dir().join(format!("larp-f16host-{}-{}.cso", std::process::id(), denorm.unwrap_or("any")));
++    let mut cmd = std::process::Command::new(dxc);
++    cmd.args(["-T", "cs_6_6", "-E", "main", "-enable-16bit-types"]);
++    if let Some(d) = denorm {
++        cmd.args(["-denorm", d]);
++    }
++    let status = cmd.arg("-Fo").arg(&out).arg(&src).status().expect("dxc runs");
++    assert!(status.success(), "dxc failed");
++    let bytes = std::fs::read(&out).expect("dxc's output");
++    let _ = std::fs::remove_file(&out);
++    bytes
++}
++
++struct Gpu {
++    device: ID3D12Device,
++    queue: ID3D12CommandQueue,
++    root: ID3D12RootSignature,
++    name: String,
++}
++
++fn gpu() -> Gpu {
++    // SAFETY: plain D3D12/DXGI calls with valid descriptions and out pointers.
++    unsafe {
++        let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
++        let mut device: Option<ID3D12Device> = None;
++        D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).unwrap();
++        let device = device.unwrap();
++        let adapter: IDXGIAdapter1 = factory.EnumAdapterByLuid(device.GetAdapterLuid()).unwrap();
++        let desc = adapter.GetDesc1().unwrap();
++        let name = String::from_utf16_lossy(&desc.Description).trim_end_matches('\0').to_owned();
++        let mut o4 = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
++        device
++            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS4, (&raw mut o4).cast(), size_of_val(&o4) as u32)
++            .unwrap();
++        assert!(o4.Native16BitShaderOpsSupported.as_bool(), "{name}: no native 16-bit shader operations");
++        let queue: ID3D12CommandQueue = device
++            .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
++            .unwrap();
++        let params = [
++            D3D12_ROOT_PARAMETER {
++                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
++                Anonymous: D3D12_ROOT_PARAMETER_0 {
++                    Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 2 },
++                },
++                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
++            },
++            D3D12_ROOT_PARAMETER {
++                ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
++                Anonymous: D3D12_ROOT_PARAMETER_0 {
++                    Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 0, RegisterSpace: 0 },
++                },
++                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
++            },
++        ];
++        let desc = D3D12_ROOT_SIGNATURE_DESC {
++            NumParameters: params.len() as u32,
++            pParameters: params.as_ptr(),
++            ..Default::default()
++        };
++        let mut blob = None;
++        D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None).unwrap();
++        let blob = blob.unwrap();
++        let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
++        let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes).unwrap();
++        Gpu { device, queue, root, name }
++    }
++}
++
++fn buffer(device: &ID3D12Device, bytes: u64, heap: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES) -> ID3D12Resource {
++    let props = D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() };
++    let desc = D3D12_RESOURCE_DESC {
++        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
++        Width: bytes,
++        Height: 1,
++        DepthOrArraySize: 1,
++        MipLevels: 1,
++        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
++        Flags: if heap == D3D12_HEAP_TYPE_DEFAULT {
++            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
++        } else {
++            D3D12_RESOURCE_FLAG_NONE
++        },
++        ..Default::default()
++    };
++    let mut r: Option<ID3D12Resource> = None;
++    // SAFETY: valid descriptions and out pointer.
++    unsafe { device.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut r) }.unwrap();
++    r.unwrap()
++}
++
++/// Runs the proof shader: `(base, mode)` per dispatch of `groups` groups, in order; the
++/// buffer's first `words` dwords after.
++fn run(g: &Gpu, cso: &[u8], dispatches: &[(u32, u32)], groups: u32, words: usize) -> Vec<u32> {
++    // SAFETY: D3D12 calls on live objects; everything the list uses outlives its execution
++    // (waited for below).
++    unsafe {
++        let d = &g.device;
++        let pso: ID3D12PipelineState = d
++            .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
++                pRootSignature: std::mem::transmute_copy(&g.root),
++                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: cso.as_ptr().cast(), BytecodeLength: cso.len() },
++                ..Default::default()
++            })
++            .unwrap();
++        let bytes = (words * 4) as u64;
++        let out = buffer(d, bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
++        let zero = buffer(d, bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
++        let mut p = std::ptr::null_mut();
++        zero.Map(0, None, Some(&mut p)).unwrap();
++        std::ptr::write_bytes(p.cast::<u8>(), 0, bytes as usize);
++        zero.Unmap(0, None);
++        let back = buffer(d, bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
++        let alloc: ID3D12CommandAllocator = d.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
++        let list: ID3D12GraphicsCommandList = d.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
++        let barrier = |from, to| D3D12_RESOURCE_BARRIER {
++            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
++            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
++            Anonymous: D3D12_RESOURCE_BARRIER_0 {
++                Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
++                    pResource: std::mem::transmute_copy(&out),
++                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
++                    StateBefore: from,
++                    StateAfter: to,
++                }),
++            },
++        };
++        list.CopyBufferRegion(&out, 0, &zero, 0, bytes);
++        list.ResourceBarrier(&[barrier(D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
++        list.SetComputeRootSignature(&g.root);
++        list.SetPipelineState(&pso);
++        list.SetComputeRootUnorderedAccessView(1, out.GetGPUVirtualAddress());
++        for &(base, mode) in dispatches {
++            list.SetComputeRoot32BitConstants(0, 2, [base, mode].as_ptr().cast(), 0);
++            list.Dispatch(groups, 1, 1);
++            let uav = D3D12_RESOURCE_BARRIER {
++                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
++                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
++                Anonymous: D3D12_RESOURCE_BARRIER_0 {
++                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::transmute_copy(&out) }),
++                },
++            };
++            list.ResourceBarrier(&[uav]);
++        }
++        list.ResourceBarrier(&[barrier(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
++        list.CopyBufferRegion(&back, 0, &out, 0, bytes);
++        list.Close().unwrap();
++        g.queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
++        let fence: ID3D12Fence = d.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
++        g.queue.Signal(&fence, 1).unwrap();
++        let start = std::time::Instant::now();
++        while fence.GetCompletedValue() < 1 {
++            d.GetDeviceRemovedReason().unwrap();
++            assert!(start.elapsed().as_secs() < 300, "the dispatches did not complete");
++            std::thread::yield_now();
++        }
++        let mut p = std::ptr::null_mut();
++        back.Map(0, None, Some(&mut p)).unwrap();
++        let v = std::slice::from_raw_parts(p.cast::<u32>(), words).to_vec();
++        back.Unmap(0, None);
++        v
++    }
++}
++
++/// The emulation's port in the shader equals the Rust model (`f16native::model::emulated`,
++/// itself proven equal to the emitted emulation) on every input around each power of two's
++/// boundaries, the half range's edges, infinities and NaNs.
++fn port_matches_model(g: &Gpu, cso: &[u8]) {
++    let mut bases: Vec<u32> = Vec::new();
++    for e in 0..256u32 {
++        for sign in [0, 0x8000_0000] {
++            bases.push((sign | e << 23).wrapping_sub(0x8000));
++        }
++    }
++    for b in bases {
++        let got = run(g, cso, &[(b, 1)], 64, 65536);
++        for (i, &v) in got.iter().enumerate() {
++            let x = b.wrapping_add(i as u32);
++            assert_eq!(v, super::f16native::model::emulated(x, false), "port vs model at {x:#010x}");
++        }
++    }
++}
++
++#[test]
++#[ignore = "runs every f32 on the GPU (seconds on an RTX 4090); needs a dxc that signs"]
++fn f16host_round_matches_the_emulation_for_every_f32() {
++    let _one = super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
++    let g = gpu();
++    for denorm in [None, Some("preserve"), Some("ftz")] {
++        let cso = compile(denorm);
++        if denorm.is_none() {
++            port_matches_model(&g, &cso);
++            println!("{}: the shader's port of the emulation equals the model", g.name);
++        }
++        // 2^32 inputs: 64 per thread, 1,024 threads a group, 16,384 groups a dispatch, 4 dispatches.
++        let dispatches: Vec<(u32, u32)> = (0..4u32).map(|k| (k << 30, 0)).collect();
++        let out = run(&g, &cso, &dispatches, 16_384, 4 + 2 * 1000);
++        let misses = out[0];
++        let shown: Vec<String> = out[4..4 + 2 * (misses.min(16) as usize)]
++            .chunks(2)
++            .map(|p| format!("{:#010x}: host {:#06x}, emulation {:#06x}", p[0], p[1], super::f16native::model::emulated(p[0], false)))
++            .collect();
++        println!(
++            "{} (f32 denormals {}): {} groups ran; {misses} of 2^32 differ with the NaN select; without it {} differ, {} of them not NaN {shown:#?}",
++            g.name,
++            denorm.unwrap_or("any"),
++            out[2],
++            out[3],
++            out[1]
++        );
++        assert_eq!(out[2], 4 * 16_384, "not every thread group ran");
++        // Every NaN but those whose emulated bits are the host's own NaN: the comparison ran.
++        assert!(out[3] > 16_000_000, "the bare conversion matched on NaNs: the comparison did not run");
++        assert_eq!(out[1], 0, "the host's conversion differs from the emulation on a number");
++        assert_eq!(misses, 0, "the host's conversion with the NaN select differs from the emulation");
++    }
++}
+diff --git a/crates/larp-shader/src/emit/lower.rs b/crates/larp-shader/src/emit/lower.rs
+index 9486f913862e288e410efe59a30779234745b638..28a92551416500ab3470d59aa52d205fdce48625 100644
+--- a/crates/larp-shader/src/emit/lower.rs
++++ b/crates/larp-shader/src/emit/lower.rs
+@@ -9533,6 +9533,9 @@ impl<'a> Lower<'a> {
+     /// to a zero either way); an overflow is infinity to nearest, the largest half toward
+     /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
+     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
++        if !rtz && super::f16_host_round() {
++            return self.f16_host(f);
++        }
+         if super::f16native::f16_native_live() {
+             return self.f16_short(f, rtz, false);
+         }
+@@ -9612,6 +9615,38 @@ impl<'a> Lower<'a> {
+         self.s.m.bin(c, Bin::Or, r, sign)
+     }
+ 
++    /// `LARP_F16_HOST_ROUND`: [`Self::f16_bits`] rounding to nearest even by the host's own
++    /// conversion (`fptrunc` to `half`), the NaN as the emulation's (the sign, the payload's top
++    /// 10 bits, quieted) by a select: the host gives its own NaN (0x7FFF on an RTX 4090). Equal to
++    /// the emulation for every f32 where `f16host_tests` passes (RTX 4090, driver 621.47, each
++    /// f32 denormal mode). About 12 instructions for the emulation's 23.
++    fn f16_host(&mut self, f: V) -> V {
++        let c = self.cur;
++        self.s.flags |= flags::NATIVE_16;
++        let x = self.as_int(f);
++        let xf = self.as_float(x);
++        let (half, i16t, i32t) = (self.s.m.half(), self.s.m.int(16), self.s.t.i32);
++        let h = self.s.m.cast(c, Cast::FpTrunc, xf, half);
++        let h = self.s.m.cast(c, Cast::Bitcast, h, i16t);
++        let host = self.s.m.cast(c, Cast::ZExt, h, i32t);
++        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
++        let (k3, k13) = (k(self, 3), k(self, 13));
++        let t = self.s.m.bin(c, Bin::LShr, x, k13);
++        let sign = self.s.m.bin(c, Bin::LShr, t, k3);
++        let m = k(self, 0x8000);
++        let sign = self.s.m.bin(c, Bin::And, sign, m);
++        let m = k(self, 0x3FF);
++        let payload = self.s.m.bin(c, Bin::And, t, m);
++        let nan = self.s.m.bin(c, Bin::Or, sign, payload);
++        let quiet = k(self, 0x7E00);
++        let nan = self.s.m.bin(c, Bin::Or, nan, quiet);
++        let m = k(self, 0x7FFF_FFFF);
++        let a = self.s.m.bin(c, Bin::And, x, m);
++        let inf = k(self, 0x7F80_0000);
++        let is_nan = self.s.m.cmp(c, pred::IUGT, a, inf);
++        self.s.m.select(c, is_nan, nan, host)
++    }
++
+     /// `LARP_F16_NATIVE=1`: [`Self::f16_bits`]'s result by a shorter sequence of operations
+     /// D3D fixes exactly (integers, bit casts, `Round_ne`/`Round_z` to an integer, `fptoui`
+     /// of an integer under 2^11): the normal halves as there; below the smallest normal half
+diff --git a/crates/larp-shader/src/emit/mod.rs b/crates/larp-shader/src/emit/mod.rs
+index 1502128b7e8379dfa34e02fa2316569919d5ba38..3de3dd5ca3952455c3bd12ac3c74a759e8ef6a47 100644
+--- a/crates/larp-shader/src/emit/mod.rs
++++ b/crates/larp-shader/src/emit/mod.rs
+@@ -140,6 +140,9 @@ mod container;
+ mod bary_gs;
+ mod counted;
+ mod f16native;
++/// `LARP_F16_HOST_ROUND`'s proof on the card (every f32, `--ignored`).
++#[cfg(all(test, windows))]
++mod f16host_tests;
+ #[cfg(any(feature = "host", all(test, windows)))]
+ pub mod host;
+ mod lower;
+@@ -256,6 +259,33 @@ pub fn loop_exit() -> bool {
+     *ON.get_or_init(|| windows_switch("LARP_LOOP_EXIT"))
+ }
+ 
++/// The device and the translation cache share this decision. If translation or keying
++/// starts before the feature query, stay portable for the lifetime of this process.
++static NATIVE_HALF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++
++/// Record the result of D3D12_OPTIONS4 once, before opening shader caches.
++pub fn note_native_half(supported: Option<bool>) {
++    let _ = NATIVE_HALF.set(supported == Some(true));
++}
++
++#[cfg(test)]
++thread_local! {
++    static TEST_HOST_ROUND: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
++}
++
++/// `LARP_F16_HOST_ROUND=1` enables fptrunc for nearest-even when native 16-bit
++/// operations are available. D3D does not prescribe rounding. Run the exhaustive
++/// ignored f16host tests on the target card and driver before opting in.
++pub fn f16_host_round() -> bool {
++    #[cfg(test)]
++    if let Some(on) = TEST_HOST_ROUND.get() {
++        return on;
++    }
++    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ASKED.get_or_init(|| std::env::var("LARP_F16_HOST_ROUND").is_ok_and(|v| v.trim() == "1"))
++        && *NATIVE_HALF.get_or_init(|| false)
++}
++
+ /// `LARP_JOIN_EDGES`: empty edge blocks are left out of the module
+ /// ([`bitcode::Module::skip_empty_edges`]), so that a loop whose exits all lead to one join
+ /// has one exit block, as DXC's code has, not one empty block per exit, which the AMD
+diff --git a/crates/larp-shader/src/emit/shader.rs b/crates/larp-shader/src/emit/shader.rs
+index 3a15bea7c71d4a338f8d56737482ae30e7817bf8..e61b0979fef18875ff1ada18c92d0eff2e02d926 100644
+--- a/crates/larp-shader/src/emit/shader.rs
++++ b/crates/larp-shader/src/emit/shader.rs
+@@ -234,6 +234,9 @@ pub(crate) mod flags {
+     pub const TYPED_UAV_LOADS: u64 = 1 << 13;
+     pub const WAVE_OPS: u64 = 1 << 19;
+     pub const BARYCENTRICS: u64 = 1 << 22;
++    /// LowPrecisionPresent with UseNativeLowPrecision: 16-bit types (`half`, `i16`) in the
++    /// module (`LARP_F16_HOST_ROUND`). `SFI0`: native 16-bit operations.
++    pub const NATIVE_16: u64 = (1 << 5) | (1 << 23);
+     pub const INT64: u64 = 1 << 20;
+     pub const ATOMIC_TYPED64: u64 = 1 << 27;
+     pub const ATOMIC_HEAP64: u64 = 1 << 32;
+@@ -979,6 +982,7 @@ impl Shader {
+             for (flag, used) in [
+                 (flags::WAVE_OPS, used.wave_ops),
+                 (flags::INT64, used.int64),
++                (flags::NATIVE_16, used.native16),
+                 (flags::TYPED_UAV_LOADS, used.typed_uav_loads),
+                 (flags::RESOURCE_HEAP, used.heap_views),
+                 (flags::SAMPLER_HEAP, used.heap_samplers),
+@@ -1349,6 +1353,9 @@ impl Shader {
+         if self.flags & flags::BARYCENTRICS != 0 {
+             features |= 0x2_0000;
+         }
++        if self.flags & flags::NATIVE_16 != 0 {
++            features |= 0x4_0000;
++        }
+         if self.flags & flags::RESOURCE_HEAP != 0 {
+             features |= 0x200_0000;
+         }
+diff --git a/crates/larp-shader/src/lib.rs b/crates/larp-shader/src/lib.rs
+index e0eb8ebb5f6db83d0d35679325cacb616cba7d09..5bfa14a275f8fc94c4b9dee67bbe0384735d18ef 100644
+--- a/crates/larp-shader/src/lib.rs
++++ b/crates/larp-shader/src/lib.rs
+@@ -150,6 +150,7 @@ pub fn aux_sources() -> &'static [&'static str] {
+         include_str!("emit/buffer_tests.rs"),
+         include_str!("emit/buffer_tests/compute.rs"),
+         include_str!("emit/host.rs"),
++        include_str!("emit/f16host_tests.rs"),
+         include_str!("emit/partial_wave_tests.rs"),
+         RECT_SOURCE,
+         include_str!("emit/tail_tests.rs"),
+@@ -176,6 +177,7 @@ pub const SWITCHES: &[&str] = &[
+     "LARP_CVT_SATURATE",
+     "LARP_DEFER_DISCARDS",
+     "LARP_EXCHANGE_OPT",
++    "LARP_F16_HOST_ROUND",
+     "LARP_F16_NATIVE",
+     "LARP_GROUP_SYNC",
+     "LARP_HEAP_FIRST_LANE",

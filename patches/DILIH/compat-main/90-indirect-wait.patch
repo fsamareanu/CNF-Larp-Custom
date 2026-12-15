@@ -1,0 +1,268 @@
+diff --git a/crates/larp-gpu/src/barriers.rs b/crates/larp-gpu/src/barriers.rs
+index ecc790651052e9ad066f88f0a79228a543881804..26b080f15a4d3bd17513c65c686865039ef7c157 100644
+--- a/crates/larp-gpu/src/barriers.rs
++++ b/crates/larp-gpu/src/barriers.rs
+@@ -78,8 +78,8 @@
+ //! waits for ends its `ExecuteCommandLists` call
+ //! (`crate::host::Host::send_groups`), the waiter's list is sent after it,
+ //! and D3D12 finishes and flushes a call's work at its completion
+-//! (DirectX-Specs `D3D12EnhancedBarriers.md`). The layer orders only what it
+-//! writes itself, the clamp's scratch ([`Wait::ClampAfter`]).
++//! (DirectX-Specs `D3D12EnhancedBarriers.md`). The layer orders the
++//! clamp's read when needed and its scratch write before the fetch.
+ //!
+ //! With diagnostics each call and each wait of the layer's own is a line of
+ //! the frame dump's ops file, and the diagnostics report counts them.
+@@ -93,9 +93,12 @@ use windows::core::Interface;
+ 
+ use crate::host::HostList;
+ 
++mod clampwait;
+ mod deep;
+ mod drainmap;
+ 
++pub(crate) use clampwait::narrow_indirect;
++
+ // D3D12_BARRIER_SYNC bits.
+ pub(crate) const SYNC_NONE: u32 = 0;
+ pub(crate) const SYNC_ALL: u32 = 0x1;
+@@ -103,6 +106,8 @@ const SYNC_DEPTH_STENCIL: u32 = 0x20;
+ const SYNC_COMPUTE_SHADING: u32 = 0x80;
+ const SYNC_RAYTRACING: u32 = 0x100;
+ pub(crate) const SYNC_COPY: u32 = 0x200;
++const SYNC_CLEAR_UAV: u32 = 0x8000;
++const _: () = assert!(SYNC_CLEAR_UAV == windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0 as u32);
+ pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
+ pub(crate) const SYNC_ALL_SHADING: u32 = 0x1000;
+ const SYNC_BUILD_RTAS: u32 = 0x80_0000;
+@@ -1090,6 +1095,9 @@ pub(crate) enum Wait {
+     /// After the clamp's dispatch, before the executions read its scratch
+     /// (`crate::indirect`).
+     ClampAfter,
++    /// Before the clamp's dispatch, with `LARP_NARROW_INDIRECT=1` (`clampwait`): its read of the record
++    /// after the work before.
++    ClampBefore,
+     /// Before a copy on the card (`crate::list` `copy_owned`, the texture
+     /// and buffer copies of memory the GPU owns).
+     CopyBefore,
+@@ -1131,6 +1139,7 @@ impl Wait {
+     /// it), so such a wait names what follows by its sync.
+     fn global(self) -> Global {
+         match self {
++            Wait::ClampBefore => clampwait::clamp_before(),
+             Wait::ClampAfter => Global {
+                 sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
+                 access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
+@@ -1154,6 +1163,7 @@ impl Wait {
+     #[cfg(feature = "diagnostics")]
+     fn name(self) -> &'static str {
+         match self {
++            Wait::ClampBefore => "before a clamp or check",
+             Wait::ClampAfter => "after a clamp",
+             Wait::CopyBefore => "before a copy on the card",
+             Wait::CopyBetween => "between the copies through a list buffer",
+@@ -1167,7 +1177,7 @@ impl Wait {
+     #[cfg(feature = "diagnostics")]
+     fn site(self) -> usize {
+         match self {
+-            Wait::ClampAfter => stats::SITE_CLAMP_AFTER,
++            Wait::ClampAfter | Wait::ClampBefore => stats::SITE_CLAMP_AFTER,
+             Wait::CopyBefore => stats::SITE_COPY_BEFORE,
+             Wait::CopyBetween => stats::SITE_COPY_BETWEEN,
+             Wait::CopyAfter => stats::SITE_COPY_AFTER,
+@@ -1345,7 +1355,9 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
+         // SAFETY: a plain query on a live list.
+         read.direct = unsafe { list.list7.GetType() } == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_DIRECT;
+         self::read(count, groups, read);
+-        read.widen();
++        if !narrow_indirect() {
++            read.widen();
++        }
+         read.host_access();
+         read.coalesce_globals();
+         #[cfg(feature = "diagnostics")]
+@@ -2657,7 +2669,7 @@ pub(crate) mod stats {
+         tracing::debug!(
+             "  host barrier calls per frame by site: {:.1} for the title's groups, {:.1} before, {:.1} between and \
+              {:.1} after copies on the card, {:.1} before and {:.1} after copies of ray-tracing structures, {:.1} \
+-             before the dump's copies, {:.1} for pipeline syncs, {:.1} after a clamp; {:.1} of these between \
++             before the dump's copies, {:.1} for pipeline syncs, {:.1} around a clamp; {:.1} of these between \
+              two draws of one target set in a host list (an upper bound on the render passes they end); pipeline \
+              syncs seen: {:.1} 0x420, {:.1} 0x418",
+             c[SITE_TITLE],
+diff --git a/crates/larp-gpu/src/barriers/clampwait.rs b/crates/larp-gpu/src/barriers/clampwait.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..3d2d304a4a82e20ea6adbcc05e15827f616925ce
+--- /dev/null
++++ b/crates/larp-gpu/src/barriers/clampwait.rs
+@@ -0,0 +1,86 @@
++//! Three barrier pieces of 1.2's Loom that 1.4's has no counterpart for, each
++//! behind its own switch (read once; the first on by default, the others off):
++//!
++//! - `LARP_NARROW_INDIRECT` (1.2's C24, C15 G1; `0` turns it off): the title's barriers that
++//!   order execute-indirect keep their own scopes (`Read::widen` is skipped).
++//!   Widened, SyncAfter COMPUTE_SHADING makes every compute dispatch after
++//!   such a barrier wait for it too, though the clamp it is for runs only for
++//!   some executions; the clamp then orders its own read of the record with
++//!   [`Wait::ClampBefore`] (`crate::indirect`).
++//! - `LARP_CLAMP_WAIT_NARROW=1` (1.2's C51C, with `LARP_NARROW_INDIRECT`):
++//!   that wait names what can write the record before it (compute, copies,
++//!   UAV clears) instead of all work.
++//! - `LARP_SYNC_AFTER_COPY=1` (1.2's C67B, with `LARP_SYNC_AFTER_COMPUTE`): a
++//!   buffered global barrier right before a dispatch whose SyncAfter is
++//!   shading and copy is narrowed to compute shading and copy (the graphics
++//!   side owed, as for shading alone); and the clamp's wait flushes buffered
++//!   barriers as before a dispatch.
++
++use super::{
++    ACCESS_COMMON, ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS, Global, SYNC_ALL, SYNC_CLEAR_UAV,
++    SYNC_COMPUTE_SHADING, SYNC_COPY, Wait,
++};
++
++fn switch(name: &'static str, said: &'static str) -> bool {
++    let on = std::env::var(name).is_ok_and(|v| matches!(v.trim(), "1" | "on"));
++    if on {
++        tracing::info!("barriers: {said} ({name}=1)");
++    }
++    on
++}
++
++/// `LARP_NARROW_INDIRECT` (C24): on unless `0` or `off`.
++pub(crate) fn narrow_indirect() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = larp_core::switch::asked("LARP_NARROW_INDIRECT").unwrap_or(true);
++        if on {
++            tracing::info!(
++                "barriers: execute-indirect barriers keep their scopes; the clamp waits for its own read (LARP_NARROW_INDIRECT, on by default)"
++            );
++        }
++        on
++    })
++}
++
++/// `LARP_CLAMP_WAIT_NARROW=1` (C51C): only with [`narrow_indirect`].
++fn clamp_wait_narrow() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| narrow_indirect() && switch("LARP_CLAMP_WAIT_NARROW", "the clamp's wait names what writes records"))
++}
++
++/// `LARP_SYNC_AFTER_COPY=1` (C67B).
++pub(super) fn sync_after_copy() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| switch("LARP_SYNC_AFTER_COPY", "SyncAfter of shading and copy narrowed before a dispatch"))
++}
++
++/// [`Wait::ClampBefore`]'s barrier: all work before the clamp's compute read, or (C51C) the stages that
++/// can write an indirect record.
++pub(super) fn clamp_before() -> Global {
++    if clamp_wait_narrow() {
++        Global {
++            sync: [SYNC_COMPUTE_SHADING | SYNC_COPY | SYNC_CLEAR_UAV, SYNC_COMPUTE_SHADING],
++            access: [ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS],
++        }
++    } else {
++        Global { sync: [SYNC_ALL, SYNC_COMPUTE_SHADING], access: [ACCESS_COMMON, ACCESS_COMMON] }
++    }
++}
++
++/// Whether a wait of the layer's flushes buffered barriers as before a dispatch (C67B: the clamp's).
++pub(super) fn before_dispatch(wait: Wait) -> bool {
++    wait == Wait::ClampBefore && sync_after_copy()
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn the_clamp_wait_orders_its_compute_read() {
++        let g = clamp_before();
++        assert_ne!(g.sync[1] & SYNC_COMPUTE_SHADING, 0);
++        assert_ne!(g.sync[0], 0);
++    }
++}
+diff --git a/crates/larp-gpu/src/barriers/drainmap.rs b/crates/larp-gpu/src/barriers/drainmap.rs
+index 1043298c9ee98f50c3b483fff6715b0f4c27e2c3..cbcedda35b68503aa9904131ce6c0952588b8c4c 100644
+--- a/crates/larp-gpu/src/barriers/drainmap.rs
++++ b/crates/larp-gpu/src/barriers/drainmap.rs
+@@ -217,6 +217,7 @@ pub(super) fn own_wait(list: &HostList, wait: Wait, g: Global) {
+     }
+     let (what, kind) = match wait {
+         Wait::ClampAfter => (crate::drains::CLAMP_AFTER, "own clamp_after"),
++        Wait::ClampBefore => (crate::drains::CLAMP_BEFORE, "own clamp_before"),
+         Wait::CopyBefore => (crate::drains::COPY_BEFORE, "own copy_before"),
+         Wait::StructureCopyBefore => (crate::drains::COPY_BEFORE, "own structure_copy_before"),
+         Wait::CopyBetween => (crate::drains::COPY_BETWEEN, "own copy_between"),
+diff --git a/crates/larp-gpu/src/indirect.rs b/crates/larp-gpu/src/indirect.rs
+index c73d9e3b5144f4b5344e78d5c28a4f7e34b74e76..f847342e4f6fe800c73d720eaab8f8099ecafbeb 100644
+--- a/crates/larp-gpu/src/indirect.rs
++++ b/crates/larp-gpu/src/indirect.rs
+@@ -10,10 +10,9 @@
+ //!
+ //! Each clamp of a recording writes a place of the list's scratch buffer
+ //! of its own (`HostList::indirect_slot`), which stays in the common state
+-//! as the host copies do: what orders the record's write before the
+-//! clamp's read is the title's barrier to execute-indirect, widened to the
+-//! clamp's compute read (`crate::barriers` `Read::widen`), and the clamp's
+-//! write before the fetch one global barrier after it
++//! as the host copies do. A wait before the clamp or the title's widened
++//! barrier orders the record's write before the clamp's compute read.
++//! One global barrier orders the scratch write before the fetch
+ //! (`crate::barriers::Wait::ClampAfter`). The budget's words are touched
+ //! by atomics only (in the source below), between clamps unordered. The
+ //! executions that read the scratch record no barrier of their own.
+@@ -619,9 +618,8 @@ pub(crate) fn bounded(hash: &str) -> Option<Bound> {
+ /// program [`bounded`] exempts, one group of the clamp's pipeline that reads
+ /// the record and notes in the list's budget words whether a dimension
+ /// passes [`PART`] (word 7) and the largest x (word 8). It writes no record
+-/// and charges no budget: no barrier after it. The title's barrier that
+-/// orders the clamp's read of a record (`crate::barriers` `Read::widen`)
+-/// orders it. Replaces the list's compute root signature and pipeline
++/// and charges no budget: no barrier after it. Order the record's read
++/// just as for a clamp. Replaces the list's compute root signature and pipeline
+ /// (callers bind theirs after). False, with nothing recorded, if the
+ /// record or the clamp is not there.
+ #[cfg(feature = "diagnostics")]
+@@ -638,6 +636,9 @@ pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource,
+         return false;
+     }
+     list.note_op(|| "check (ours, the group counts of a record executed as made by its count's bound)".to_owned());
++    if crate::barriers::narrow_indirect() {
++        crate::barriers::wait(list, crate::barriers::Wait::ClampBefore);
++    }
+     let constants = [2u32, 12, 1, args_offset, CHECK, tag];
+     // SAFETY: an open list; our root signature and pipeline; the record's
+     // buffer and the list's budget words, live. Nothing is written but the
+@@ -668,7 +669,7 @@ pub(crate) static EXEMPT_ASKED: [std::sync::atomic::AtomicU64; 3] =
+ /// The clamp into `list`'s scratch buffer `dst` from `at` bytes on, a place
+ /// no earlier clamp of the recording wrote (`HostList::indirect_slot`):
+ /// the scratch stays common, nothing orders the clamp's write after earlier
+-/// work (the title's barrier, widened, orders the record it reads), and one
++/// work (the pre-dispatch wait or widened title barrier orders the read), and one
+ /// global barrier orders it before the fetch.
+ #[allow(clippy::too_many_arguments)]
+ fn clamp_into_at(
+@@ -681,6 +682,9 @@ fn clamp_into_at(
+     spec: (u32, u32, u32),
+     how: u32,
+ ) -> bool {
++    if crate::barriers::narrow_indirect() {
++        crate::barriers::wait(list, crate::barriers::Wait::ClampBefore);
++    }
+     let recorded = record_clamp_at(c, &list.list, (dst, at), budget, src, count, spec, how);
+     if recorded {
+         crate::barriers::wait(list, crate::barriers::Wait::ClampAfter);
+diff --git a/crates/larp-gpu/src/passes.rs b/crates/larp-gpu/src/passes.rs
+index ace9bc2c54a88eda4007d82bfa5e7dd83bd3dd93..c144647a5b085be212ef17d0d987b3d8099fe37e 100644
+--- a/crates/larp-gpu/src/passes.rs
++++ b/crates/larp-gpu/src/passes.rs
+@@ -66,7 +66,7 @@ const CAUSES: usize = 18;
+ const CAUSE: [&str; CAUSES] = [
+     "the title's barrier groups",
+     "the title's wait for earlier work (0x420)",
+-    "our wait after the clamp",
++    "our waits around the clamp",
+     "our wait before a copy",
+     "our wait between copies",
+     "our wait after a copy",

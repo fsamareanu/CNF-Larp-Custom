@@ -1,0 +1,262 @@
+diff --git a/crates/larp-gpu/src/heapfeed.rs b/crates/larp-gpu/src/heapfeed.rs
+index bb17c86eeca22789796d599c3f7ebc63da3c0f58..750a17e832b674097c2723a66b35c88eb521a015 100644
+--- a/crates/larp-gpu/src/heapfeed.rs
++++ b/crates/larp-gpu/src/heapfeed.rs
+@@ -582,7 +582,7 @@ static QUEUED: AtomicBool = AtomicBool::new(false);
+ /// The bytes of the copies queued since they last went to the copy queue.
+ static QUEUED_BYTES: AtomicU64 = AtomicU64::new(0);
+ 
+-#[cfg(test)]
++/// A scheduling estimate only. Draining still checks the queue under its lock.
+ pub(crate) fn queued_bytes() -> u64 {
+     QUEUED_BYTES.load(Ordering::Relaxed)
+ }
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 9adae057855a512faa1d737ddd6407cb37ba6af3..ebdf4bcbea73b16cfc8907ba4971ba98cf7b33b7 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -10372,9 +10372,13 @@ impl Host {
+     /// Unified path (`LARP_OPT_COPY_BATCH`): drains disjoint `pieces_send`,
+     /// `small_send` (non-readback), and `heapfeed` copies into a single
+     /// `copy_send_refs` submission with zero per-copy COM clones and batched retirement.
+-    fn small_and_heap_send(&self, number: u64, queue: usize, late: bool) {
+-        let _zone = larp_tracy::zone!("small_and_heap_send");
+-        let pieces = crate::pieces::take();
++    fn drain_uploads(
++        &self,
++        number: u64,
++        pieces: Vec<CopyUp>,
++        allow_inline: bool,
++        direct: u64,
++    ) -> Vec<crate::shadow::OwnedSend> {
+         let owned_all = if crate::shadow::owned_sends_waiting() {
+             crate::shadow::owned_sends(number)
+         } else {
+@@ -10391,7 +10395,7 @@ impl Host {
+         let total = pieces.len() + up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
+         if total > 0 {
+             // The switch first: with it off (the default) nothing else is read.
+-            let can_inline = queue == crate::queues::GRAPHICS && inline_small_copies(self) && {
++            let can_inline = allow_inline && inline_small_copies(self) && {
+                 let total_bytes: u64 = pieces
+                     .iter()
+                     .map(|c| c.len)
+@@ -10452,7 +10456,7 @@ impl Host {
+                     });
+                 }
+             }
+-            let direct = self.direct_copy_limit(queue, late);
++
+             if direct != 0 {
+                 self.send_direct_batch(number, &copies, pieces.len(), direct);
+             } else if !can_inline || !self.copy_send_inline_graphics(number, &copies) {
+@@ -10497,6 +10501,24 @@ impl Host {
+                 );
+             }
+         }
++        owned
++    }
++
++    fn small_and_heap_send(&self, number: u64, queue: usize, late: bool, mut owned: Vec<crate::shadow::OwnedSend>) {
++        let _zone = larp_tracy::zone!("small_and_heap_send");
++        let current = self.drain_uploads(
++            number,
++            crate::pieces::take(),
++            queue == crate::queues::GRAPHICS,
++            self.direct_copy_limit(queue, late),
++        );
++        // Readback uploads must retain publication order and the normal
++        // graphics-side writer waits even when the first drain ran early.
++        if owned.is_empty() {
++            owned = current;
++        } else {
++            owned.extend(current);
++        }
+         if owned.is_empty() {
+             return;
+         }
+@@ -13683,6 +13705,11 @@ impl Host {
+         self.object_send(this_submission);
+         // The ranges shaders write are counted for it (with the relay).
+         crate::shadow::preparing(this_submission);
++        let early_readback = if crate::perf_flags::opt_copy_batch() && crate::perf_flags::early_copy_kick() {
++            self.early_copy_send(this_submission, queue, late)
++        } else {
++            Vec::new()
++        };
+         let started = std::time::Instant::now();
+         #[cfg(feature = "diagnostics")]
+         let (lock, before) = ((locked - called).as_micros() as u64, (started - locked).as_micros() as u64);
+@@ -13961,7 +13988,7 @@ impl Host {
+         // (`crate::shadow::owned_sends`): up ahead of everything.
+         crate::submitzones::to(crate::submitzones::Place::SmallSend);
+         if crate::perf_flags::opt_copy_batch() {
+-            self.small_and_heap_send(this_submission, queue, late);
++            self.small_and_heap_send(this_submission, queue, late, early_readback);
+         } else {
+             if crate::shadow::owned_sends_waiting() {
+                 self.small_send(this_submission);
+diff --git a/crates/larp-gpu/src/host/copykick.rs b/crates/larp-gpu/src/host/copykick.rs
+index c9fa9ad2ac605144927d6c2359a5de3d5e109624..a2738702889b38632462b6505abf6f50d96a2158 100644
+--- a/crates/larp-gpu/src/host/copykick.rs
++++ b/crates/larp-gpu/src/host/copykick.rs
+@@ -5,6 +5,31 @@ use std::sync::atomic::Ordering;
+ use windows::Win32::Graphics::Direct3D12::*;
+ 
+ impl Host {
++    /// Overlap outstanding uploads with list preparation. The estimates
++    /// only select a route. The drain rechecks sparse mappings after taking
++    /// the pieces, since producers may queue more between the two checks.
++    pub(super) fn early_copy_send(&self, number: u64, queue: usize, late: bool) -> Vec<crate::shadow::OwnedSend> {
++        let has_heap = crate::heapfeed::queued();
++        let has_owned = crate::shadow::owned_sends_waiting();
++        let pieces_ready = crate::pieces::has_copies() && !crate::sparse::pending() && !self.tiles_fence_pending();
++        if !has_heap && !has_owned && !pieces_ready {
++            return Vec::new();
++        }
++        let direct_limit = self.direct_copy_limit(queue, late);
++        if direct_limit > 0 {
++            let waiting = (if has_heap { crate::heapfeed::queued_bytes() } else { 0 })
++                .saturating_add(crate::shadow::owned_pending_bytes())
++                .saturating_add(if pieces_ready { crate::pieces::pending_bytes() } else { 0 });
++            if waiting <= direct_limit {
++                return Vec::new();
++            }
++        }
++        let pieces = if pieces_ready { crate::pieces::take() } else { Vec::new() };
++        let readback = self.drain_uploads(number, pieces, false, 0);
++        self.signal_copies();
++        readback
++    }
++
+     /// Whether tile mappings sent to the graphics queue are not yet mapped
+     /// and the copy queue does not wait for them yet ([`Host::copies_behind_tiles`]
+     /// would put it behind graphics work in the air).
+@@ -82,6 +107,47 @@ fn create<T>(
+ 
+ #[cfg(test)]
+ mod tests {
++    #[test]
++    #[ignore = "fresh D3D12 process with isolated device caches"]
++    fn early_kick_respects_direct_limit_and_signals_once() {
++        use super::super::{check_feed_debug_layer, host};
++        use super::Ordering;
++        use crate::heapfeed::{self, Event};
++        use crate::queues::GRAPHICS;
++
++        let Some(h) = host() else {
++            eprintln!("skipped: no host GPU here");
++            return;
++        };
++        assert!(crate::perf_flags::early_copy_kick());
++        assert_eq!(h.direct_copy_limit(GRAPHICS, true), 8192);
++        // The global heap holds this mapping for the isolated process.
++        let bytes = vec![0x5a; 65536].leak();
++        let start = bytes.as_ptr() as usize;
++        heapfeed::hooked();
++        assert!(heapfeed::fill(&crate::shadow::Shadow::test_fed(bytes)));
++        drop(heapfeed::take_for_send(1).unwrap());
++        let sent = || h.copy_sent.load(Ordering::Acquire);
++        let before = sent();
++        for (offset, expected) in [(0, 8192), (8192, 0)] {
++            heapfeed::written(start + offset, 8192, Event::WriteBack);
++            assert!(h.early_copy_send(1, GRAPHICS, true).is_empty());
++            assert_eq!(heapfeed::queued_bytes(), expected);
++        }
++        assert_eq!(sent(), before + 1);
++        h.small_and_heap_send(1, GRAPHICS, true, Vec::new());
++        h.signal_copies();
++        assert_eq!(sent(), before + 1);
++        assert!(!heapfeed::queued());
++        let start = std::time::Instant::now();
++        // SAFETY: host and heap stay alive through copy completion.
++        while unsafe { h.copy_fence.GetCompletedValue() } < before + 1 {
++            assert!(start.elapsed().as_secs() < 10, "early copy timed out");
++            std::thread::yield_now();
++        }
++        check_feed_debug_layer(h);
++    }
++
+     #[test]
+     #[ignore = "fresh D3D12 process with isolated device caches"]
+     fn direct_upload_between_copy_writes() {
+diff --git a/crates/larp-gpu/src/perf_flags.rs b/crates/larp-gpu/src/perf_flags.rs
+index 900e87370a3384732fbcd3c13b8398b448974290..25aa3aa45d316b09a56410bdac2f49e991ad118d 100644
+--- a/crates/larp-gpu/src/perf_flags.rs
++++ b/crates/larp-gpu/src/perf_flags.rs
+@@ -22,6 +22,14 @@ pub(crate) fn env_opt_in(cell: &OnceLock<bool>, var: &str, label: &str) -> bool
+     })
+ }
+ 
++/// `LARP_EARLY_COPY_KICK=1` (off by default): large waiting uploads go to the
++/// copy queue at the start of a submission, so the bus copies while the CPU
++/// prepares the rest of it (`Host::early_copy_send`).
++pub(crate) fn early_copy_kick() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    env_opt_in(&ON, "LARP_EARLY_COPY_KICK", "early copy-queue kick ahead of submission prep")
++}
++
+ /// `LARP_COPY_QUEUE_HIGH_PRIO=1` (off by default): the copy queue made at
+ /// high priority (normal if the driver refuses).
+ pub(crate) fn copy_queue_high_prio() -> bool {
+diff --git a/crates/larp-gpu/src/pieces.rs b/crates/larp-gpu/src/pieces.rs
+index c948fdd217bc3b95eb37ce992e506a0108a38313..0509223cb529883ddc2496da0d762415a8b97f8a 100644
+--- a/crates/larp-gpu/src/pieces.rs
++++ b/crates/larp-gpu/src/pieces.rs
+@@ -367,6 +367,19 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
+     STATE.lock().unwrap_or_else(|e| e.into_inner())
+ }
+ 
++/// (`LARP_EARLY_COPY_KICK`) Whether copies wait for the next submission.
++pub(crate) fn has_copies() -> bool {
++    HAS_COPIES.load(Ordering::Acquire)
++}
++
++/// (`LARP_EARLY_COPY_KICK`) The bytes waiting for the next submission, not taken.
++pub(crate) fn pending_bytes() -> u64 {
++    if !has_copies() {
++        return 0;
++    }
++    state().as_ref().map_or(0, |s| s.bytes)
++}
++
+ /// The host copy object of each slot (an own buffer's in each of its
+ /// slots), read at every bind without the state's lock.
+ static SHADOWS: RwLock<Vec<Option<Arc<Shadow>>>> = RwLock::new(Vec::new());
+diff --git a/crates/larp-gpu/src/shadow.rs b/crates/larp-gpu/src/shadow.rs
+index a0ab0abf6f15ab99699415a6de31f36ab08a1250..ac15b579b50b5f0ddb7e74887168c85bfb828ee9 100644
+--- a/crates/larp-gpu/src/shadow.rs
++++ b/crates/larp-gpu/src/shadow.rs
+@@ -4682,6 +4682,16 @@ pub(crate) fn owned_sends_waiting() -> bool {
+     OWNED_WAITING.load(Ordering::Acquire)
+ }
+ 
++/// (`LARP_EARLY_COPY_KICK`) The bytes of the uploads waiting that are not
++/// readback objects', not taken.
++pub(crate) fn owned_pending_bytes() -> u64 {
++    if !owned_sends_waiting() {
++        return 0;
++    }
++    let s = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
++    s.sends.iter().filter(|send| send.copy.readback().is_none()).fold(0u64, |acc, send| acc.saturating_add(send.len).saturating_add(send.tail))
++}
++
+ /// The uploads waiting, in the order they were made, taken by submission
+ /// `number`: the caller copies each ahead of the submission's lists and
+ /// retires the upload buffers of their own once they are on the queue. The
+diff --git a/crates/larp-gpu/src/sparse.rs b/crates/larp-gpu/src/sparse.rs
+index bdb39e85526b5a5635b94912aafba3f172b5b98a..2d8008dca9db10700f694d6d64339c40c047edd4 100644
+--- a/crates/larp-gpu/src/sparse.rs
++++ b/crates/larp-gpu/src/sparse.rs
+@@ -182,6 +182,11 @@ fn registry() -> std::sync::MutexGuard<'static, Registry> {
+ /// Whether [`send`] has work: set under [`SPARSE`]'s lock, read without it.
+ static PENDING: AtomicBool = AtomicBool::new(false);
+ 
++/// (`LARP_EARLY_COPY_KICK`) Whether tile mappings wait for [`send`].
++pub(crate) fn pending() -> bool {
++    PENDING.load(Ordering::Acquire)
++}
++
+ /// The device's tiled resources tier, asked once (-1: not yet).
+ static TIER: AtomicI32 = AtomicI32::new(-1);
+ 

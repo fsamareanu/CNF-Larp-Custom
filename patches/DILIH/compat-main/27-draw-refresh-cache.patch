@@ -1,0 +1,316 @@
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index 2bdedb0a423f32de1d87ab21a6f476a7ac9ac140..adc6ee1410d7d94d987efbe4bfd5e035167931c6 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -13,6 +13,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
+ 
+ use larp_shader::{ResourceType, RootType, UsedResource};
+ 
++mod refresh_cache;
++
++use refresh_cache::RefreshCache;
+ use crate::askwhy::{Ask, Who};
+ use crate::descriptor::View;
+ use windows::Win32::Foundation::RECT;
+@@ -507,6 +510,7 @@ pub(crate) struct State {
+     scratch: Scratch,
+     /// Host copies the list's draws found by address ([`Memo`]).
+     memo: Memo,
++    refreshes: RefreshCache,
+     /// What the host list's vertex buffers and its index buffer were recorded
+     /// from ([`InputKey`]); none: the next draw that reads them records them.
+     input_vertex: Option<InputKey>,
+@@ -2638,7 +2642,7 @@ pub(crate) fn dispatched() -> u64 {
+ /// (cut at their buffer's end).
+ ///
+ /// `size`: what the engine's setter stored for the view (0: nothing).
+-fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Option<u64> {
++fn root_view(list: &HostList, memo: &mut Memo, refreshes: &mut RefreshCache, address: u64, size: u64) -> Option<u64> {
+     // A root view at a null address: a buffer of zeros, what a null view
+     // reads, and no copy of the memory from 0 on.
+     if crate::shadow::in_null_page(address) {
+@@ -2653,13 +2657,13 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Optio
+     // Who asks: with the engine's size, it is what the reader may read.
+     let ask = if size != 0 { Ask::sized(Who::RootCbv, size) } else { Ask::sizeless(Who::RootCbv) };
+     if gpu % 256 == 0 {
+-        shadow.refresh(list, address, len, ask);
++        refreshes.refresh(list, &shadow, address, len, ask);
+         return Some(gpu);
+     }
+     // Memory the GPU owns: from its host copy, on the card where the list
+     // stands.
+     if shadow.owned() {
+-        shadow.refresh(list, address, len, ask);
++        refreshes.refresh(list, &shadow, address, len, ask);
+         if let Some(gpu) = list.card_constants(&shadow, address, len) {
+             crate::host::CARD_CONSTANTS[6].fetch_add(1, Ordering::Relaxed);
+             return Some(gpu);
+@@ -2701,7 +2705,14 @@ fn view_bias(
+ /// that many bytes, copied whole at submission with nothing asked of the
+ /// guards (`Shadow::refresh_exact`); without one `len` bytes from there,
+ /// as root views always were. Counted either way (diagnostics).
+-fn refresh_root_srv(list: &HostList, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: u64, size: u64, len: u64) {
++fn refresh_root_srv(
++    list: &HostList,
++    refreshes: &mut RefreshCache,
++    shadow: &std::sync::Arc<crate::shadow::Shadow>,
++    address: u64,
++    size: u64,
++    len: u64,
++) {
+     let left = shadow.left(address);
+     if size != 0 {
+         let len = size.min(left);
+@@ -2710,12 +2721,12 @@ fn refresh_root_srv(list: &HostList, shadow: &std::sync::Arc<crate::shadow::Shad
+             crate::rootsize::used(false, address, size, len, left);
+             crate::finals::view_bound(address as usize, len as usize);
+         }
+-        shadow.refresh_exact(list, address, len, Ask::sized(Who::RootSrvSized, size));
++        refreshes.refresh_exact(list, shadow, address, len, Ask::sized(Who::RootSrvSized, size));
+         return;
+     }
+     #[cfg(feature = "diagnostics")]
+     crate::rootsize::used(false, address, size, len, left);
+-    shadow.refresh(list, address, len, Ask::sizeless(Who::RootSrv));
++    refreshes.refresh(list, shadow, address, len, Ask::sizeless(Who::RootSrv));
+ }
+ 
+ /// The address a root view reads: `resolved`, where the title's view came to in a host copy,
+@@ -3259,6 +3270,7 @@ impl State {
+             part,
+             scratch,
+             memo,
++            refreshes,
+             input_vertex,
+             input_index,
+             input_copies,
+@@ -3331,6 +3343,7 @@ impl State {
+         *part = 0;
+         scratch.clear();
+         memo.clear();
++        refreshes.clear();
+         *input_vertex = None;
+         *input_index = None;
+         input_copies.reuse();
+@@ -4115,8 +4128,9 @@ impl State {
+                 if size < v.size {
+                     once!("vertex buffer view: cut to the bytes its host copy has");
+                 }
+-                shadow.refresh(
++                self.refreshes.refresh(
+                     list,
++                    &shadow,
+                     v.address,
+                     u64::from(size),
+                     Ask::sized(Who::Vertex, u64::from(size)),
+@@ -4157,8 +4171,9 @@ impl State {
+             if size < v.size {
+                 once!("index buffer view: cut to the bytes its host copy has");
+             }
+-            shadow.refresh(
++            self.refreshes.refresh(
+                 list,
++                &shadow,
+                 v.address,
+                 u64::from(size),
+                 Ask::sized(Who::Index, u64::from(size)),
+@@ -4551,7 +4566,7 @@ impl State {
+                         .upload_view(list, address)
+                         .map(|(_, _, gpu, _)| gpu)
+                         .filter(|gpu| gpu % 256 == 0);
+-                    let gpu = block.or_else(|| root_view(list, &mut self.memo, address, size));
++                    let gpu = block.or_else(|| root_view(list, &mut self.memo, &mut self.refreshes, address, size));
+                     if gpu.is_none() {
+                         // No host copy of the address, or no scratch memory for its bytes.
+                         once!(
+@@ -4639,11 +4654,11 @@ impl State {
+             }
+             Some(s)
+         };
+-        let ready = |a: u64, s: &std::sync::Arc<crate::shadow::Shadow>| {
++        let ready = |refreshes: &mut RefreshCache, a: u64, s: &std::sync::Arc<crate::shadow::Shadow>| {
+             let len = s.left(a);
+             #[cfg(feature = "diagnostics")]
+             crate::rootsize::used(true, a, 0, len, s.left(a));
+-            s.refresh(list, a, len, Ask::sizeless(Who::RootUav));
++            refreshes.refresh(list, s, a, len, Ask::sizeless(Who::RootUav));
+             if writes {
+                 s.gpu_writes(list, a, len);
+             }
+@@ -4693,7 +4708,7 @@ impl State {
+             }
+         };
+         if let Some((a, s)) = &shadow {
+-            ready(*a, s);
++            ready(&mut self.refreshes, *a, s);
+         }
+         let handle = host.gpu_handle(index);
+         // SAFETY: an open list; the slot is in the bound view heap.
+@@ -4748,7 +4763,7 @@ impl State {
+             let left = s.left(address);
+             #[cfg(feature = "diagnostics")]
+             crate::copystat::ROOT_WINDOW_REACH.note(s.window(), size, left);
+-            refresh_root_srv(list, &s, address, size, left);
++            refresh_root_srv(list, &mut self.refreshes, &s, address, size, left);
+             // SAFETY: a live buffer.
+             let base = unsafe { s.buffer.GetGPUVirtualAddress() };
+             (s.gpu(address), s.gpu(address) - base)
+@@ -7988,9 +8003,9 @@ impl State {
+             .filter(|_| exempt.is_none())
+             .zip(host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
+         let (bounded, at) = {
+-            args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
++            self.refreshes.refresh(list, &args, arguments, len, Ask::sized(Who::Indirect, len));
+             if let Some((s, at)) = &counter {
+-                s.refresh(list, *at, 4, Ask::sized(Who::Indirect, 4));
++                self.refreshes.refresh(list, s, *at, 4, Ask::sized(Who::Indirect, 4));
+             }
+             // The title's own record is executed where it is, in its host
+             // copy: an indirect execution as the title made it. By the
+diff --git a/crates/larp-gpu/src/draw/refresh_cache.rs b/crates/larp-gpu/src/draw/refresh_cache.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..f2c27f975149e251e1ed3756ad9f49fa22f8f75f
+--- /dev/null
++++ b/crates/larp-gpu/src/draw/refresh_cache.rs
+@@ -0,0 +1,141 @@
++//! DILIH #272 (sozialamt). LarpCity already deduplicates fixed state and
++//! root words. Cache only requests the list itself would fold into one.
++use super::{Ask, HostList};
++
++fn enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = opt_in(std::env::var_os("LARP_DRAW_DEDUP").as_deref());
++        if on {
++            tracing::info!("perf: repeated buffer refreshes cached per list (LARP_DRAW_DEDUP)");
++        }
++        on
++    })
++}
++
++/// Whether an opt-in switch is on: `1`, `on` or `true` (trimmed).
++fn opt_in(value: Option<&std::ffi::OsStr>) -> bool {
++    value
++        .and_then(|v| v.to_str())
++        .map(str::trim)
++        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true"))
++}
++
++/// Slots of a [`RefreshCache`].
++const REFRESH_SLOTS: usize = 64;
++
++/// `LARP_DRAW_DEDUP=1` (PR #272): the refreshes of copies that are not only held a list's draws
++/// asked for under the list's [`HostList::refresh_key`], one per slot by a hash (a later ask
++/// takes the slot). While the key stands, an ask in it is in the list's `refreshed` already, and
++/// [`HostList::defer_refresh`] would do nothing: such an ask skips the list's lock and its set.
++/// Off: every ask goes to the copy, as before.
++pub(super) struct RefreshCache {
++    key: (u64, u64),
++    slots: Option<Box<[(usize, u64, u64); REFRESH_SLOTS]>>,
++}
++
++impl Default for RefreshCache {
++    fn default() -> Self {
++        Self { key: (u64::MAX, u64::MAX), slots: None }
++    }
++}
++
++impl RefreshCache {
++    pub(super) fn clear(&mut self) {
++        self.key = (u64::MAX, u64::MAX);
++        if let Some(slots) = &mut self.slots {
++            slots.fill((0, 0, 0));
++        }
++    }
++
++    fn slot(ptr: usize, address: u64, tag: u64) -> usize {
++        let h = (ptr as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ address.rotate_left(17) ^ tag.rotate_left(37);
++        ((h ^ (h >> 32)) as usize) & (REFRESH_SLOTS - 1)
++    }
++
++    /// Whether `(ptr, address, tag)` was asked under `key` already; noted if not.
++    fn hit_or_record(&mut self, key: (u64, u64), ptr: usize, address: u64, tag: u64) -> bool {
++        if self.key != key {
++            self.clear();
++            self.key = key;
++        }
++        let entry = (ptr, address, tag);
++        let slots = self.slots.get_or_insert_with(|| Box::new([(0, 0, 0); REFRESH_SLOTS]));
++        let slot = &mut slots[Self::slot(ptr, address, tag)];
++        if *slot == entry {
++            return true;
++        }
++        *slot = entry;
++        false
++    }
++
++    /// [`crate::shadow::Shadow::refresh`], skipped when asked already under the list's key.
++    pub(super) fn refresh(&mut self, list: &HostList, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: u64, len: u64, ask: Ask) {
++        if enabled() && !shadow.only_held() {
++            let len = len.min(shadow.left(address));
++            if self.hit_or_record(list.refresh_key(), std::sync::Arc::as_ptr(shadow) as usize, address, len) {
++                return;
++            }
++        }
++        shadow.refresh(list, address, len, ask);
++    }
++
++    /// [`crate::shadow::Shadow::refresh_exact`], skipped when asked already under the list's key.
++    pub(super) fn refresh_exact(&mut self, list: &HostList, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: u64, len: u64, ask: Ask) {
++        if enabled() && !shadow.only_held() {
++            let len = len.min(shadow.left(address));
++            // (apart from a plain refresh of the same range, as `defer_exact` keys it)
++            if self.hit_or_record(list.refresh_key(), std::sync::Arc::as_ptr(shadow) as usize, address, len | 1 << 63) {
++                return;
++            }
++        }
++        shadow.refresh_exact(list, address, len, ask);
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn cache_storage_is_lazy_and_collisions_only_evict() {
++        let mut cache = RefreshCache::default();
++        cache.clear();
++        assert!(cache.slots.is_none());
++        let ptr = 42;
++        let first = RefreshCache::slot(ptr, 0, 8);
++        let other = (1..10000).find(|&a| RefreshCache::slot(ptr, a, 8) == first).unwrap();
++        assert!(!cache.hit_or_record((1, 0), ptr, 0, 8));
++        assert!(!cache.hit_or_record((1, 0), ptr, other, 8));
++        assert!(!cache.hit_or_record((1, 0), ptr, 0, 8));
++        assert!(!cache.hit_or_record((2, 0), ptr, 0, 8));
++    }
++
++    #[test]
++    fn refresh_cache_is_opt_in() {
++        assert!(!opt_in(None));
++        for word in ["1", "on", "TRUE", " On "] {
++            assert!(opt_in(Some(word.as_ref())));
++        }
++        for word in ["", "off", "0", "false", "yes"] {
++            assert!(!opt_in(Some(word.as_ref())));
++        }
++    }
++
++    /// `LARP_DRAW_DEDUP`'s refresh cache: a repeat under one key hits, an exact refresh is apart
++    /// from a plain one of the same range, and a new key forgets what was asked.
++    #[test]
++    fn refresh_cache_dedups_and_forgets_on_a_new_key() {
++        let mut cache = RefreshCache::default();
++        let (k1, k2) = ((1, 0), (1, 1));
++        let (ptr, address, len) = (0x1234_5678usize, 0x7FFF_0000u64, 4096u64);
++        assert!(!cache.hit_or_record(k1, ptr, address, len));
++        assert!(cache.hit_or_record(k1, ptr, address, len));
++        assert!(!cache.hit_or_record(k1, ptr, address, len | 1 << 63));
++        assert!(cache.hit_or_record(k1, ptr, address, len | 1 << 63));
++        assert!(!cache.hit_or_record(k2, ptr, address, len));
++        assert!(cache.hit_or_record(k2, ptr, address, len));
++        cache.clear();
++        assert!(!cache.hit_or_record(k2, ptr, address, len));
++    }
++}

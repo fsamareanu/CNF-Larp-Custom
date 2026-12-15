@@ -1,0 +1,218 @@
+diff --git a/crates/larp-gpu/src/bindfast.rs b/crates/larp-gpu/src/bindfast.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..492e46fe66436d55287c6d337fd088b88dd45b2a
+--- /dev/null
++++ b/crates/larp-gpu/src/bindfast.rs
+@@ -0,0 +1,141 @@
++//! `LARP_BIND_FAST=1` (off): a bind that changes the host list's pipeline
++//! back to one the list already had skips the list's notes of it.
++//!
++//! HostList::keep_pipeline keeps both objects under one lock and reports
++//! the first PSO bind for hang diagnostics. An exact repeat in the same
++//! recording already owns the pair, so it can skip that lock altogether.
++//! Name and root changes still go through the existing first-bind check.
++//!
++//! The same as without it: the list's names and kept objects are only ever
++//! added to until its reset, which gives it a new number (`HostList::id`),
++//! and a new number empties [`Noted`]. A pipeline and root signature the
++//! list keeps cannot be released before that reset, so their addresses
++//! name them while it lasts; the name is compared whole.
++
++use std::sync::OnceLock;
++
++use crate::host::FastMap;
++
++/// Whether `LARP_BIND_FAST=1` (asked once).
++pub(crate) fn on() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = std::env::var_os("LARP_BIND_FAST").is_some_and(|v| v == "1");
++        if on {
++            tracing::info!("draw: a list's notes of a pipeline it had already skipped (LARP_BIND_FAST=1)");
++        }
++        on
++    })
++}
++
++/// The pipelines (with root signature and name) one host list was told of
++/// since its reset.
++#[derive(Default)]
++pub(crate) struct Noted {
++    list: u64,
++    told: FastMap<(usize, usize), Box<str>>,
++}
++
++impl Noted {
++    /// Release copied names when the title recording state returns to its pool.
++    pub(crate) fn clear(&mut self) {
++        self.told.clear();
++        self.list = 0;
++    }
++
++    /// Whether list number `list` must be told of pipeline `pso` with root
++    /// signature `root` named `name`: not if it was, under this number.
++    pub(crate) fn first(&mut self, list: u64, pso: usize, root: usize, name: &str) -> bool {
++        if self.list != list {
++            self.told.clear();
++            self.list = list;
++        }
++        match self.told.get(&(pso, root)) {
++            Some(told) if **told == *name => false,
++            _ => {
++                self.told.insert((pso, root), name.into());
++                true
++            }
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::collections::{BTreeSet, HashSet};
++
++    #[test]
++    fn once_per_list_and_pipeline() {
++        let mut n = Noted::default();
++        assert!(n.first(7, 0x100, 0x200, "a"));
++        assert!(!n.first(7, 0x100, 0x200, "a"));
++        // Another pipeline, root signature or name misses.
++        assert!(n.first(7, 0x101, 0x200, "a"));
++        assert!(n.first(7, 0x100, 0x201, "a"));
++        assert!(n.first(7, 0x100, 0x200, "b"));
++        // A new list number (a reset) misses everything.
++        assert!(n.first(8, 0x101, 0x200, "a"));
++        assert!(n.first(8, 0x100, 0x201, "a"));
++        assert!(!n.first(8, 0x101, 0x200, "a"));
++        // And back: list 7's number is gone.
++        assert!(n.first(7, 0x101, 0x200, "a"));
++        n.clear();
++        assert!(n.first(7, 0x101, 0x200, "a"));
++    }
++
++    /// What a list ends up with (names, kept objects) for a sequence of
++    /// binds is the same with and without the skip: the old path tells the
++    /// list at every change of pipeline, the new one only where `first`.
++    #[test]
++    fn same_notes_as_every_change() {
++        struct Rng(u64);
++        impl Rng {
++            fn below(&mut self, n: u64) -> u64 {
++                self.0 ^= self.0 << 13;
++                self.0 ^= self.0 >> 7;
++                self.0 ^= self.0 << 17;
++                self.0 % n
++            }
++        }
++        #[derive(Default)]
++        struct List {
++            names: BTreeSet<String>,
++            kept: HashSet<usize>,
++        }
++        impl List {
++            fn tell(&mut self, pso: usize, root: usize, name: &str) {
++                self.names.insert(name.to_owned());
++                self.kept.insert(pso);
++                self.kept.insert(root);
++            }
++        }
++        let mut rng = Rng(0x1357_9BDF);
++        let mut noted = Noted::default();
++        let (mut old, mut new) = (List::default(), List::default());
++        let mut fewer = 0;
++        let mut list = 1;
++        let mut host_pipeline = 0;
++        for _ in 0..20_000 {
++            if rng.below(500) == 0 {
++                // A reset: the list's notes go, with a new number.
++                (old, new, list, host_pipeline) = (List::default(), List::default(), list + 1, 0);
++            }
++            // A few pipelines, some sharing a pipeline object or root under another name.
++            let k = rng.below(12) as usize;
++            let (pso, root, name) = (0x1000 + (k % 9) * 64, 0x9000 + (k % 4) * 64, format!("pipeline {}", k % 10));
++            if host_pipeline == pso {
++                continue;
++            }
++            host_pipeline = pso;
++            old.tell(pso, root, &name);
++            if noted.first(list, pso, root, &name) {
++                new.tell(pso, root, &name);
++            } else {
++                fewer += 1;
++            }
++            assert_eq!((&old.names, &old.kept), (&new.names, &new.kept));
++        }
++        assert!(fewer > 1000, "the skip took {fewer}");
++    }
++}
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index 36d6349bb1ac6ce52445e6b2ea01a9cce4abdeba..15c0e7daca314fb6fd300220e8d69779035902f4 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -451,6 +451,8 @@ pub(crate) struct State {
+     views: Views,
+     /// What the host list has: pipeline, root signature, heaps.
+     host_pipeline: usize,
++    /// Pipeline notes for this host recording only.
++    noted: crate::bindfast::Noted,
+     /// Last observed `HostList::rests()` count (`crate::mesh_rest`).
+     host_rests: u64,
+     /// Graphics, compute.
+@@ -3261,6 +3263,7 @@ impl State {
+             #[cfg(feature = "diagnostics")]
+             views,
+             host_pipeline,
++            noted,
+             host_rests,
+             host_roots,
+             sent: _,
+@@ -3329,6 +3332,7 @@ impl State {
+         #[cfg(feature = "diagnostics")]
+         views.reuse();
+         *host_pipeline = 0;
++        noted.clear();
+         *host_rests = 0;
+         *host_roots = [0; 2];
+         *host_heaps = [0; 2];
+@@ -4453,7 +4457,8 @@ impl State {
+             // reports whether `pso` is bound on this list for the first time
+             // since reset (tracked separately from `kept_ids` so an earlier
+             // `keep` cannot hide a pipeline from hang/TDR reports).
+-            if list.keep_pipeline(&p.pso, &p.root) {
++            let repeat = crate::bindfast::on() && !self.noted.first(list.id(), self.host_pipeline, root, &p.name);
++            if !repeat && list.keep_pipeline(&p.pso, &p.root) {
+                 list.used_pipeline(&p.name);
+             }
+         }
+diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
+index fa27f966ffa032413aecfe3beef2511b90c82dac..7cbc320932c4e446808591aa12579f0650bd659b 100644
+--- a/crates/larp-gpu/src/lib.rs
++++ b/crates/larp-gpu/src/lib.rs
+@@ -52,6 +52,7 @@ mod texearly;
+ mod texheap;
+ mod barriers;
+ mod bgidle;
++mod bindfast;
+ mod byteviews;
+ mod pix;
+ mod made;
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
+index 3ddf32242ac52305e14fc2e88b13daabd3cfde00..4ab4cb1b3c1c64bade86e674f1f5f14a8b1c90c7 100644
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
+@@ -90,6 +90,7 @@ const RUNTIME_ONLY: &[&str] = &[
+     // or translation follows from it.
+     "LARP_FG_MIDFRAME",
+     "LARP_SWEEP_SETTLE",
++    "LARP_BIND_FAST",
+     "LARP_INLINE_SMALL_COPIES",
+     "LARP_UMA_SINGLE_COPY",
+     // How many unused mip levels are kept (`mips` `kept_cap`): a residency
+@@ -1296,6 +1297,7 @@ mod tests {
+             ("LARP_SWAP_BUFFERS", "3"),
+             ("LARP_EVEN_PACING", "1"),
+             ("LARP_SWEEP_SETTLE", "1"),
++            ("LARP_BIND_FAST", "1"),
+             ("LARP_INLINE_SMALL_COPIES", "1"),
+             ("LARP_UMA_SINGLE_COPY", "1"),
+             ("LARP_FSR_VERSION", "3.1"),

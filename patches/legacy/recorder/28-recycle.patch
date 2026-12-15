@@ -1,0 +1,227 @@
+diff --git a/crates/larp-gpu/src/allocators.rs b/crates/larp-gpu/src/allocators.rs
+index f09efc6..250a51b 100644
+--- a/crates/larp-gpu/src/allocators.rs
++++ b/crates/larp-gpu/src/allocators.rs
+@@ -115,6 +115,7 @@ static FREE: Mutex<[Vec<Arc<Pooled>>; 2]> = Mutex::new([Vec::new(), Vec::new()])
+ /// Resets an allocator no lease and no thread holds and keeps it for reuse.
+ /// (Nothing else can reach it: no thread takes it, no list is on it.)
+ fn free(pooled: Arc<Pooled>) {
++    let _time = crate::handoff::RecycleClock::start(11);
+     // SAFETY: every list recorded from it since its reset gave its lease
+     // back: none is recording, and none the card may still run.
+     if let Err(e) = unsafe { pooled.allocator.Reset() } {
+@@ -234,6 +235,7 @@ fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
+ /// thread's allocators: the lease it holds until its recording is done
+ /// with. The list's earlier submission need not have finished.
+ pub(crate) fn open(kind: usize, list: &ID3D12GraphicsCommandList) -> windows::core::Result<Lease> {
++    let _time = crate::handoff::RecycleClock::start(12);
+     // SAFETY: a closed list of ours, onto an allocator of its type no other
+     // list is recording on.
+     open_with(kind, |allocator| unsafe { list.Reset(allocator, None) }).map(|(lease, ())| lease)
+diff --git a/crates/larp-gpu/src/handoff.rs b/crates/larp-gpu/src/handoff.rs
+index 67acf0c..2cf6df9 100644
+--- a/crates/larp-gpu/src/handoff.rs
++++ b/crates/larp-gpu/src/handoff.rs
+@@ -7,7 +7,7 @@ use std::sync::{
+     mpsc::{Receiver, SyncSender, sync_channel},
+ };
+ use std::time::{Duration, Instant};
+-const GROUPS: [&str; 19] = [
++const GROUPS: [&str; 20] = [
+     "cpu",
+     "scheduler",
+     "locks",
+@@ -27,6 +27,7 @@ const GROUPS: [&str; 19] = [
+     "quiet",
+     "psouse",
+     "rtbuild",
++    "recycle",
+ ];
+ const ALL: usize = (1 << GROUPS.len()) - 1;
+ fn parse(s: &str) -> Result<usize, &str> {
+@@ -77,6 +78,7 @@ fn selected(kind: &str, bits: usize) -> bool {
+         "site" | "eventset" | "semaphore" | "mutex" => 11,
+         "miplock" | "submitlock" | "heaplock" | "mipsowner" => 2,
+         "queued" | "drain" | "finished" | "batch" | "phase" | "execute" => return bits & ((1 << 3) | (1 << 13)) != 0,
++        "recycle" => 19,
+         "psouse" => 17,
+         "rtbatch" | "rtcalls" | "rtpeak" => 18,
+         "bindprobe" | "dispatchprobe" => 15,
+@@ -502,6 +504,43 @@ pub fn mark(kind: &'static str, a: u64, b: u64, c: u64) {
+     record_at(*start, Instant::now(), kind, a, b, c);
+ }
+ 
++/// A slow list lifecycle operation, measured only inside the requested window.
++/// Declare before the lock guard so the report is emitted after unlocking.
++/// The two elapsed portions include time descheduled. Nested spans overlap.
++pub(crate) struct RecycleClock {
++    op: u64,
++    start: Option<Instant>,
++    acquired: Option<Instant>,
++}
++
++impl RecycleClock {
++    pub(crate) fn start(op: u64) -> Self {
++        Self { op, start: (requested("recycle") && active()).then(Instant::now), acquired: None }
++    }
++
++    pub(crate) fn acquired(&mut self) {
++        self.acquired = self.start.map(|_| Instant::now());
++    }
++
++    fn parts(&self, end: Instant) -> Option<(u64, u64)> {
++        let start = self.start?;
++        let total = end.duration_since(start).as_nanos() as u64;
++        let wait = self.acquired.map_or(0, |at| at.duration_since(start).as_nanos() as u64);
++        (total >= 100_000).then_some((total, wait))
++    }
++}
++
++impl Drop for RecycleClock {
++    fn drop(&mut self) {
++        if self.start.is_some() {
++            let end = Instant::now();
++            if let Some((total, wait)) = self.parts(end) {
++                mark_at(end, "recycle", total, wait, self.op);
++            }
++        }
++    }
++}
++
+ /// Timestamp a successful signal at entry, since its waiter can return
+ /// before the signaling thread next runs. Cycles are sampled at emission.
+ pub fn mark_at(at: Instant, kind: &'static str, a: u64, b: u64, c: u64) {
+@@ -570,6 +609,18 @@ mod tests {
+         assert_eq!(calls, 2);
+     }
+     #[test]
++    fn recycle_selection_threshold_and_nested_wait() {
++        assert!(selected("recycle", parse("all").unwrap()));
++        assert!(selected("recycle", parse("recycle").unwrap()));
++        assert!(!selected("recycle", parse("recording,locks").unwrap()));
++        let t = Instant::now();
++        let mut clock = RecycleClock { op: 1, start: Some(t), acquired: Some(t + Duration::from_micros(70)) };
++        assert_eq!(clock.parts(t + Duration::from_nanos(99_999)), None);
++        assert_eq!(clock.parts(t + Duration::from_micros(100)), Some((100_000, 70_000)));
++        clock.start = None;
++        assert_eq!(clock.parts(t + Duration::from_millis(1)), None);
++    }
++    #[test]
+     fn pipeline_use_tracks_before_window_and_separates_wrappers() {
+         assert!(selected("psouse", parse("all").unwrap()));
+         for kind in ["rtbatch", "rtcalls", "rtpeak"] {
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 9d3b0f0..2c4096f 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -6567,6 +6567,7 @@ impl Host {
+     /// A new list, open for recording on one of this thread's allocators.
+     #[track_caller]
+     pub(crate) fn new_list(&self) -> windows::core::Result<HostList> {
++        let _time = crate::handoff::RecycleClock::start(13);
+         self.counted_list(true)
+     }
+ 
+@@ -10860,6 +10861,7 @@ impl HostList {
+     /// with nothing recorded since: it is opened, and holds nothing of what
+     /// it held before.
+     pub(crate) fn open(&self) {
++        let _time = crate::handoff::RecycleClock::start(14);
+         if let Err(e) = self.open_side(LEASE_LIST, &self.list) {
+             fail(format_args!("a host command list did not reset ({e})"));
+         }
+@@ -10872,7 +10874,11 @@ impl HostList {
+     /// allocators back. It stays closed and holds nothing to run
+     /// ([`HostList::released`]) until it is opened again.
+     pub(crate) fn release(&self) {
+-        self.clear();
++        {
++            let _time = crate::handoff::RecycleClock::start(8);
++            self.clear();
++        }
++        let _leases = crate::handoff::RecycleClock::start(9);
+         if crate::perf_flags::submit_trims() {
+             // (`LARP_SUBMIT_TRIMS=1`: the allocators given back with the lock let go, PR #272)
+             let old = std::mem::take(&mut *self.leases.lock().unwrap_or_else(|e| e.into_inner()));
+@@ -10917,6 +10923,7 @@ impl HostList {
+         self._alive.used();
+         self.id.store(fresh_id(), Ordering::Relaxed);
+         {
++            let _time = crate::handoff::RecycleClock::start(10);
+             let _zone = larp_tracy::zone!("list reset: deferred");
+             let mut deferred = self.deferred();
+             deferred.clear();
+diff --git a/crates/larp-gpu/src/list.rs b/crates/larp-gpu/src/list.rs
+index 24dd1cd..05d0807 100644
+--- a/crates/larp-gpu/src/list.rs
++++ b/crates/larp-gpu/src/list.rs
+@@ -352,12 +352,17 @@ static SPARE_STATES: std::sync::Mutex<Vec<crate::draw::State>> = std::sync::Mute
+ 
+ /// A cleared draw state ([`SPARE_STATES`]), or a new one.
+ fn spare_state() -> crate::draw::State {
+-    SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner()).pop().unwrap_or_default()
++    let mut clock = crate::handoff::RecycleClock::start(0);
++    let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
++    clock.acquired();
++    spare.pop().unwrap_or_default()
+ }
+ 
+ /// A host list that has run and was given back ([`IDLE`]), if one is kept.
+ fn idle_list() -> Option<crate::host::HostList> {
++    let mut clock = crate::handoff::RecycleClock::start(1);
+     let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
++    clock.acquired();
+     let Idle(list, bytes) = idle.0.pop()?;
+     idle.1 -= bytes;
+     Some(list)
+@@ -399,6 +404,7 @@ pub(crate) fn spare_list() -> Option<crate::host::HostList> {
+ /// (their allocators with them) and kept for [`fresh_list`] and
+ /// [`spare_list`].
+ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
++    let _batch = crate::handoff::RecycleClock::start(4);
+     if crate::perf_flags::opt_list_reuse() {
+         let mut states = Vec::with_capacity(lists.len());
+         let mut to_idle = Vec::with_capacity(lists.len());
+@@ -406,10 +412,14 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
+         let mut projected = idle_len;
+         for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
+             if let Some(mut state) = _state {
++                let _time = crate::handoff::RecycleClock::start(5);
+                 state.clear();
+                 states.push(state);
+             }
+-            drop(_uploads);
++            {
++                let _time = crate::handoff::RecycleClock::start(6);
++                drop(_uploads);
++            }
+             if !ran.contains(&i) {
+                 #[cfg(feature = "diagnostics")]
+                 crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
+@@ -420,13 +430,16 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
+                 crate::copystat::add(crate::copystat::C::HostListsOver, 1);
+                 continue;
+             }
++            let _time = crate::handoff::RecycleClock::start(7);
+             host.release();
+             let bytes = host.scratch_kept();
+             to_idle.push((host, bytes));
+             projected += 1;
+         }
+         if !states.is_empty() {
++            let mut clock = crate::handoff::RecycleClock::start(2);
+             let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
++            clock.acquired();
+             for state in states {
+                 if spare.len() < IDLE_MOST.0 {
+                     spare.push(state);
+@@ -436,7 +449,9 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
+             }
+         }
+         if !to_idle.is_empty() {
++            let mut clock = crate::handoff::RecycleClock::start(3);
+             let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
++            clock.acquired();
+             for (host, bytes) in to_idle {
+                 if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+                     idle.0.push(Idle(host, bytes));

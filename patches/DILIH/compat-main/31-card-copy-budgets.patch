@@ -1,0 +1,80 @@
+diff --git a/crates/larp-gpu/src/perf_flags.rs b/crates/larp-gpu/src/perf_flags.rs
+index 25aa3aa45d316b09a56410bdac2f49e991ad118d..5245470413bab0924b4755f0196f5aa9af788446 100644
+--- a/crates/larp-gpu/src/perf_flags.rs
++++ b/crates/larp-gpu/src/perf_flags.rs
+@@ -30,6 +30,14 @@ pub(crate) fn early_copy_kick() -> bool {
+     env_opt_in(&ON, "LARP_EARLY_COPY_KICK", "early copy-queue kick ahead of submission prep")
+ }
+ 
++/// `LARP_BIG_CARD_COPIES=1`: host copies of title buffers in the card's memory up to 4 GiB (from
++/// 1 GiB) and mapped windows up to 8 GiB (from 4 GiB), still under the card budget (PR #272, for
++/// 16-24 GB cards).
++pub(crate) fn big_card_copies() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    env_opt_in(&ON, "LARP_BIG_CARD_COPIES", "more title copies and windows in the card's memory")
++}
++
+ /// `LARP_COPY_QUEUE_HIGH_PRIO=1` (off by default): the copy queue made at
+ /// high priority (normal if the driver refuses).
+ pub(crate) fn copy_queue_high_prio() -> bool {
+diff --git a/crates/larp-gpu/src/shadow.rs b/crates/larp-gpu/src/shadow.rs
+index ac15b579b50b5f0ddb7e74887168c85bfb828ee9..2081cbd49e21530464e8212cc1ff14192f60efc4 100644
+--- a/crates/larp-gpu/src/shadow.rs
++++ b/crates/larp-gpu/src/shadow.rs
+@@ -302,6 +302,14 @@ const CARD_LEAST: u64 = 1 << 20;
+ /// The most bytes of copies in the card's memory (their "before" twins not
+ /// counted: a copy shaders write takes its size twice).
+ const CARD_MOST: u64 = 1024 << 20;
++/// [`CARD_MOST`] with `LARP_BIG_CARD_COPIES=1`: 4 GiB, for 16-24 GB cards (PR #272; still under
++/// the card budget, `crate::cardmem::may_place`).
++const CARD_MOST_BIG: u64 = 4096 << 20;
++
++/// [`CARD_MOST`], or [`CARD_MOST_BIG`] with `LARP_BIG_CARD_COPIES=1`.
++fn card_most() -> u64 {
++    if crate::perf_flags::big_card_copies() { CARD_MOST_BIG } else { CARD_MOST }
++}
+ 
+ /// Bytes alive of copies' card sides, and of their "before" twins.
+ static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+@@ -356,7 +364,7 @@ fn uma_single_copy() -> bool {
+ /// and below 1 GiB (the compare counts in 32 bits), and the
+ /// host has what it takes (`Host::card_ready`).
+ fn card_for(size: u64) -> Option<ID3D12Resource> {
+-    let (least, most) = (CARD_LEAST, CARD_MOST);
++    let (least, most) = (CARD_LEAST, card_most());
+     if size < least || size >= 1 << 30 {
+         return None;
+     }
+@@ -414,6 +422,23 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
+ /// A window is mapped while the bytes are under this number and the card
+ /// has room by the layer's budget, as for title buffers (`card_for`).
+ const WINDOW_MAPPED_MOST: u64 = 4096 << 20;
++/// [`WINDOW_MAPPED_MOST`] with `LARP_BIG_CARD_COPIES=1`: 8 GiB (PR #272), so a 16-24 GB card keeps
++/// the title's windows in its memory (still under the card budget).
++const WINDOW_MAPPED_MOST_BIG: u64 = 8192 << 20;
++
++fn window_most() -> u64 {
++    if crate::perf_flags::big_card_copies() { WINDOW_MAPPED_MOST_BIG } else { WINDOW_MAPPED_MOST }
++}
++
++#[cfg(test)]
++#[test]
++fn card_copy_limits_follow_the_opt_in() {
++    let big = std::env::var_os("LARP_BIG_CARD_COPIES");
++    let enabled = crate::perf_flags::opt_in(big.as_deref());
++    let gib = 1u64 << 30;
++    assert_eq!(card_most(), if enabled { 4 * gib } else { gib });
++    assert_eq!(window_most(), if enabled { 8 * gib } else { 4 * gib });
++}
+ 
+ /// Mapped windows ([`WINDOW_MAPPED_MOST`]): bytes alive, windows made,
+ /// windows left in the PC's memory for room, and declarations of shader
+@@ -477,7 +502,7 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
+ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+     let host = host()?;
+     let room = crate::cardmem::may_place(size);
+-    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > WINDOW_MAPPED_MOST {
++    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > window_most() {
+         if room {
+             MAPPED[0].fetch_sub(size, Ordering::Relaxed);
+         }

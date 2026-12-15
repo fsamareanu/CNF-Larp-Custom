@@ -1,0 +1,137 @@
+diff --git a/crates/larp-gpu/src/cpusample.rs b/crates/larp-gpu/src/cpusample.rs
+index 6328116..2531a3b 100644
+--- a/crates/larp-gpu/src/cpusample.rs
++++ b/crates/larp-gpu/src/cpusample.rs
+@@ -413,6 +413,41 @@ fn block_and_start(handle: HANDLE) -> (u64, u64) {
+     (basic[1], start)
+ }
+ 
++/// Sample a pause only once, and only after observed work. A flat cycle
++/// counter can also mean the thread is ready but has not been scheduled.
++#[derive(Default)]
++struct Quiet {
++    since: Option<Instant>,
++}
++
++impl Quiet {
++    fn due(&mut self, now: Instant, advanced: bool) -> bool {
++        if advanced {
++            self.since = Some(now);
++        } else if self.since.is_some_and(|at| now.duration_since(at) >= Duration::from_millis(12)) {
++            self.since = None;
++            return true;
++        }
++        false
++    }
++}
++
++#[test]
++fn quiet_requires_new_work_before_each_snapshot() {
++    let mut q = Quiet::default();
++    let start = Instant::now();
++    let at = |n| start + Duration::from_millis(n);
++    assert!(!q.due(at(0), false));
++    assert!(!q.due(at(1), true));
++    assert!(!q.due(at(12), false));
++    assert!(q.due(at(13), false));
++    assert!(!q.due(at(30), false));
++    assert!(!q.due(at(31), true));
++    assert!(!q.due(at(40), true));
++    assert!(!q.due(at(51), false));
++    assert!(q.due(at(52), false));
++}
++
+ /// A thread that is looked at.
+ struct Known {
+     id: u32,
+@@ -426,6 +461,7 @@ struct Known {
+     first: u64,
+     first_cpu: u64,
+     last: u64,
++    quiet: Quiet,
+     samples: u32,
+ }
+ 
+@@ -473,6 +509,7 @@ fn look_for_threads(known: &mut Vec<Known>, modules: &Modules, first: bool) {
+             first: if first { now } else { 0 },
+             first_cpu: if first { cpu(handle) } else { 0 },
+             last: now,
++            quiet: Quiet::default(),
+             samples: 0,
+         });
+     }
+@@ -686,6 +723,7 @@ fn collect(hz: f64, length: Duration, frames: &dyn Fn() -> u64) -> (Tally, Modul
+             continue;
+         }
+         tally.rounds += 1;
++        let quiet_at = crate::handoff::recording("quiet").then(Instant::now);
+         // Beginning with another thread each time: the last ones are seen a little later.
+         let n = known.len().max(1);
+         let turn = random as usize % n;
+@@ -693,6 +731,26 @@ fn collect(hz: f64, length: Duration, frames: &dyn Fn() -> u64) -> (Tally, Modul
+             let index = (i + turn) % n;
+             let k = &mut known[index];
+             let before = cycles(k.handle);
++            // Limit extra snapshots to unnamed threads started in our own image.
++            // Reuse the existing bounded context capture, then unwind after resume.
++            if let Some(now) = quiet_at
++                && k.name.is_empty()
++                && k.start_module.is_some_and(|m| modules.all[m].kind == Kind::Ours)
++                && k.quiet.due(now, before != k.last)
++            {
++                let ok = take(k.handle, k.block, &modules.title, &mut shot);
++                k.last = cycles(k.handle);
++                if ok {
++                    let stack = stack_of(&shot, &mut modules);
++                    let pair = |hi: u32, lo: u32| (u64::from(hi) << 32) | u64::from(lo);
++                    crate::handoff::mark("quiet", u64::from(k.id),
++                        pair(u32::from(stack.module), stack.rva), u64::from(stack.callers[0]));
++                    crate::handoff::mark("quietstack", u64::from(k.id),
++                        pair(stack.callers[1], stack.callers[2]), u64::from(stack.callers[3]));
++                }
++                // Never charge a stationary sample to the CPU-work histogram.
++                continue;
++            }
+             if before == k.last {
+                 continue;
+             }
+diff --git a/crates/larp-gpu/src/handoff.rs b/crates/larp-gpu/src/handoff.rs
+index d891e03..a95c5aa 100644
+--- a/crates/larp-gpu/src/handoff.rs
++++ b/crates/larp-gpu/src/handoff.rs
+@@ -7,7 +7,7 @@ use std::sync::{
+     mpsc::{Receiver, SyncSender, sync_channel},
+ };
+ use std::time::{Duration, Instant};
+-const GROUPS: [&str; 16] = [
++const GROUPS: [&str; 17] = [
+     "cpu",
+     "scheduler",
+     "locks",
+@@ -24,6 +24,7 @@ const GROUPS: [&str; 16] = [
+     "listlinks",
+     "bindphases",
+     "dispatchsample",
++    "quiet",
+ ];
+ const ALL: usize = (1 << GROUPS.len()) - 1;
+ fn parse(s: &str) -> Result<usize, &str> {
+@@ -68,6 +69,7 @@ fn mask() -> usize {
+ fn selected(kind: &str, bits: usize) -> bool {
+     let group = match kind {
+         "sample" | "stack" => 0,
++        "quiet" | "quietstack" => return bits & 1 != 0 && bits & (1 << 16) != 0,
+         "ask" | "set" | "wait" => return bits & ((1 << 1) | (1 << 11)) != 0,
+         "sleep" | "thread" => 1,
+         "site" | "eventset" | "semaphore" | "mutex" => 11,
+@@ -571,6 +573,10 @@ mod tests {
+             assert!(selected(kind, wakes) && selected(kind, ALL));
+             assert!(!selected(kind, scheduler) && !selected(kind, 0));
+         }
++        for k in ["quiet", "quietstack"] {
++            assert!(selected(k, ALL) && selected(k, parse("cpu,quiet").unwrap()));
++            assert!(!selected(k, parse("cpu").unwrap()) && !selected(k, parse("quiet").unwrap()));
++        }
+         assert!(parse("cpu,unknown").is_err());
+         let bits = parse(" GPU, submission,gpu ").unwrap();
+         assert!(selected("phase", bits) && selected("signal", bits) && selected("returned", bits));

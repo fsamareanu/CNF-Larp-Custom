@@ -1,0 +1,843 @@
+diff --git a/crates/larp-gpu/src/fillclose.rs b/crates/larp-gpu/src/fillclose.rs
+index 5a4277fbff8690a6ca425b95eada01745d2ae01b..cfaeccdabec191f1315c5c71254d02c2d521c8a3 100644
+--- a/crates/larp-gpu/src/fillclose.rs
++++ b/crates/larp-gpu/src/fillclose.rs
+@@ -88,6 +88,7 @@ impl AtClose {
+             return;
+         }
+         let _zone = larp_tracy::zone!("list: fills of table constant views at the close");
++        let _prep = crate::preptimes::Timed::tables(closed, &self.fills);
+         #[cfg(feature = "diagnostics")]
+         {
+             let started = std::time::Instant::now();
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 8989d75ce71d902fa15ba6ba821d6d2ee7bc6ed8..c73bf6c1df1b75e09813c087d042594b3e3992bd 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -7015,6 +7015,32 @@ enum Step {
+     Exact(std::sync::Arc<crate::shadow::Shadow>, usize, usize, Ask),
+ }
+ 
++impl Step {
++    /// Its kind and the bytes it moves, for `crate::preptimes`.
++    fn prep(&self) -> (crate::preptimes::Kind, usize) {
++        use crate::preptimes::Kind;
++        match self {
++            &Step::Copy(_, _, len, from) | &Step::Fill(_, _, len, from) => (Kind::of(from), len),
++            Step::Refresh(..) => (Kind::Refresh, 0),
++            Step::Exact(..) => (Kind::Exact, 0),
++            Step::Run(_) => (Kind::Run, 0),
++            Step::Host(_) => (Kind::Host, 0),
++            &Step::HostRead(_, len, _) => (Kind::HostRead, len),
++            Step::GpuWrite(..) => (Kind::GpuWrite, 0),
++        }
++    }
++}
++
++/// With `LARP_SUBMIT_TIMES`: a title submission's host lists and when its
++/// `execute_late` began, counted when it ends (`crate::submitzones::sized`).
++struct TimedSubmission(usize, std::time::Instant);
++
++impl Drop for TimedSubmission {
++    fn drop(&mut self) {
++        crate::submitzones::sized(self.0, self.1.elapsed().as_micros() as u64);
++    }
++}
++
+ /// What a list does on the CPU when it is submitted: copies between host
+ /// memory regions (title buffers, upload buffers and buffer copies), and
+ /// the upload buffers its GPU commands read, kept until the list is reset.
+@@ -10419,6 +10445,8 @@ impl Host {
+         direct: u64,
+         take_heap: bool,
+     ) -> Vec<crate::shadow::OwnedSend> {
++        let _drain = crate::submitzones::enter(crate::submitzones::Place::SmallTake);
++        crate::submitzones::to(crate::submitzones::Place::TakeOwned);
+         let owned_all = if crate::shadow::owned_sends_waiting() {
+             crate::shadow::owned_sends(number)
+         } else {
+@@ -10427,6 +10455,7 @@ impl Host {
+         let (owned, up): (Vec<_>, Vec<_>) = owned_all
+             .into_iter()
+             .partition(|send| send.copy.readback().is_some());
++        crate::submitzones::to(crate::submitzones::Place::TakeHeap);
+         let heap = if take_heap && crate::heapfeed::queued() {
+             crate::heapfeed::take_for_send(number)
+         } else {
+@@ -10452,9 +10481,11 @@ impl Host {
+             };
+ 
+             if !pieces.is_empty() {
++                crate::submitzones::to(crate::submitzones::Place::SmallTiles);
+                 crate::sparse::send(self);
+ 
+             }
++            crate::submitzones::to(crate::submitzones::Place::SmallCopies);
+             let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
+             for c in &pieces {
+                 copies.push(CopyRef {
+@@ -10532,6 +10563,7 @@ impl Host {
+                 let _scatter = crate::submitzones::enter(crate::submitzones::Place::SmallScatter);
+                 self.scatter_send(number, buffer, &mut scattered);
+             }
++            crate::submitzones::to(crate::submitzones::Place::SmallRest);
+             drop(scattered);
+             drop(copies);
+             if !pieces.is_empty() {
+@@ -10573,6 +10605,7 @@ impl Host {
+ 
+     fn small_and_heap_send(&self, number: u64, queue: usize, late: bool, mut owned: Vec<crate::shadow::OwnedSend>) {
+         let _zone = larp_tracy::zone!("small_and_heap_send");
++        crate::submitzones::to(crate::submitzones::Place::SmallTake);
+         let current = self.drain_uploads(
+             number,
+             crate::pieces::take(),
+@@ -11117,11 +11150,14 @@ impl Host {
+     /// copy now runs before every list that may read them, or whose texture
+     /// left the registry.
+     fn texture_send(&self, number: u64) {
++        let _texture = crate::submitzones::enter(crate::submitzones::Place::TextureSend);
+         let _zone = larp_tracy::zone!("texture_send");
+         // The mip handles' first: a handle's slots are made again after its
+         // texture's copies, under the same holds.
+         let mut held = None;
++        crate::submitzones::to(crate::submitzones::Place::TexMips);
+         let did_mips = self.mips_send(number, &mut held);
++        crate::submitzones::to(crate::submitzones::Place::TexDrain);
+         let did_events = if let Some(drained) = crate::texevents::take() {
+             self.texture_drain(number, drained, held);
+             true
+@@ -11135,6 +11171,7 @@ impl Host {
+         }
+         #[cfg(not(feature = "diagnostics"))]
+         let _ = (did_mips, did_events);
++        crate::submitzones::to(crate::submitzones::Place::TexDue);
+         let due = crate::texevents::due();
+         if !due.is_empty() {
+             let began = std::time::Instant::now();
+@@ -11144,6 +11181,7 @@ impl Host {
+             }
+             crate::texevents::flips_took(began.elapsed().as_micros() as u64);
+         }
++        crate::submitzones::to(crate::submitzones::Place::TexLinger);
+         // Last, so that a slot held on a released texture is flipped
+         // first: the slots whose released texture no list reads any more.
+         for (handle, hosted) in crate::texevents::lingered(finished()) {
+@@ -11273,8 +11311,10 @@ impl Host {
+         use crate::mips::Op;
+         use crate::texevents::Hosted;
+         // The kept textures' look at the card's memory, once a submission.
++        crate::submitzones::to(crate::submitzones::Place::MipsTrim);
+         crate::mips::submission();
+         let ops = crate::mips::take();
++        crate::submitzones::to(crate::submitzones::Place::TexMips);
+         if ops.is_empty() {
+             return false;
+         }
+@@ -13405,6 +13445,7 @@ impl Host {
+         }
+         // The profiler's zones of what is done here around the submission.
+         let _zones = crate::submitzones::enter(crate::submitzones::Place::Join);
++        let _timed = crate::submitzones::timed().then(|| TimedSubmission(order.len(), std::time::Instant::now()));
+         late_threads();
+         let n_lists = order.len();
+         let sent = {
+@@ -16444,6 +16485,13 @@ impl HostList {
+             return false;
+         }
+         for step in &self.deferred().copies {
++            // `LARP_PREP_TIMES`: the step timed by kind until it is done.
++            let _prep = if crate::preptimes::on() {
++                let (kind, bytes) = step.prep();
++                crate::preptimes::Timed::submission(kind, bytes)
++            } else {
++                None
++            };
+             // The profiler's zone of the step, by kind (fine zones).
+             let _zone = if larp_tracy::fine() {
+                 use larp_tracy::location as at;
+@@ -18258,6 +18306,8 @@ impl Meter {
+                 r[7],
+             );
+         }
++        crate::submitzones::times_line(frames);
++        crate::preptimes::second(frames);
+         late_line(frames);
+         #[cfg(feature = "diagnostics")]
+         crate::queues::line(frames);
+diff --git a/crates/larp-gpu/src/host/preludes.rs b/crates/larp-gpu/src/host/preludes.rs
+index 0722ec9cfe7c096f2cc90c1bef09cff1c59e37d7..c8b8ff527149c80d652713f8338d1f05fda0fea6 100644
+--- a/crates/larp-gpu/src/host/preludes.rs
++++ b/crates/larp-gpu/src/host/preludes.rs
+@@ -85,6 +85,7 @@ pub(super) fn submit(host: &super::Host, number: u64, mips: Option<Mips>, events
+     }
+     host.card_sent(crate::queues::GRAPHICS);
+     if let Some(shows) = shows {
++        let _remake = crate::submitzones::enter(crate::submitzones::Place::MipsRemake);
+         for (handle, hosted) in &shows {
+             hosted.set_sent(number);
+             // One exchanged with no drain's copies behind it waited behind
+diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
+index 1a9a58acc3f25d7761f8e8ca6ec697786ce70bb4..ea68eaaf57435d87693ccb4746c671f9e417ea57 100644
+--- a/crates/larp-gpu/src/lib.rs
++++ b/crates/larp-gpu/src/lib.rs
+@@ -139,6 +139,7 @@ pub mod frame;
+ mod finals;
+ pub mod cardzones;
+ mod fillclose;
++mod preptimes;
+ mod formatviews;
+ mod halves;
+ pub mod hdr;
+diff --git a/crates/larp-gpu/src/preptimes.rs b/crates/larp-gpu/src/preptimes.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..ab58a08fd2c1b8661c43a792bd445226ae019933
+--- /dev/null
++++ b/crates/larp-gpu/src/preptimes.rs
+@@ -0,0 +1,296 @@
++//! `LARP_PREP_TIMES=1` (off; measuring only): where submit-time preparing
++//! goes, a line every 30 s.
++//!
++//! The frame line's "preparing" is one number: the time a submission takes
++//! from its first step to its send, on the thread that submits (the title's
++//! queue thread, or submit-ahead's worker). This splits it two ways:
++//! - by stage of `Host::submit` (`crate::submitzones`' places: the steps,
++//!   preludes, flushes, snapshots, the texture, piece and copy-queue sends,
++//!   the copies in the card's memory), threads added up;
++//! - the steps of each list (`crate::host` `Step`) by kind: title buffer
++//!   copies, fills of upload memory by what made them, refreshes and exact
++//!   refreshes gathered, work that may write title memory, host work,
++//!   shader writes declared.
++//!
++//! And what is done at a list's close on the recording thread instead
++//! (`crate::fillclose`; more of it with `LARP_PREP_AT_CLOSE=1`), by kind,
++//! summed over those threads: the ms a frame moved off the submitting
++//! thread.
++//!
++//! Every count is taken only by the 30 s line and divided by the frames of
++//! those 30 s (the meter's one-second frame counts added up over the same
++//! window), not by the last second's.
++//!
++//! While on: two clock reads per step (some 14,000 a frame in the world) on
++//! the submitting thread. Off: one load per step.
++
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++use std::sync::{Mutex, OnceLock};
++
++/// Whether the times are taken (`LARP_PREP_TIMES=1`).
++pub(crate) fn on() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = larp_core::switch::on("LARP_PREP_TIMES");
++        if on {
++            tracing::info!("submit-time preparing timed by stage and step kind, a line every 30 s (LARP_PREP_TIMES)");
++        }
++        on
++    })
++}
++
++/// A step's kind, for the times.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub(crate) enum Kind {
++    /// The title's buffer-region copy (`Step::Copy`).
++    CopyRegion,
++    /// The title's copy of a whole buffer (`Step::Copy`).
++    CopyResource,
++    /// A fill for a table's constant view (`Step::Fill`).
++    FillTable,
++    /// A fill for a root constant view not on 256 bytes.
++    FillRoot,
++    /// A fill of a block the list handed out to the title.
++    FillUpload,
++    /// A fill of a texture copy's source footprint.
++    FillFootprint,
++    /// A refresh gathered into the submission's batch (`Step::Refresh`; its
++    /// reads are the flush's, a stage).
++    Refresh,
++    /// An exact refresh gathered (`Step::Exact`).
++    Exact,
++    /// Work that may write title memory (`Step::Run`).
++    Run,
++    /// Work that writes host memory only (`Step::Host`).
++    Host,
++    /// Host work reading title memory (`Step::HostRead`: rectangles'
++    /// vertices expanded).
++    HostRead,
++    /// Shader writes declared (`Step::GpuWrite`, with its copy's pending
++    /// refresh flushed).
++    GpuWrite,
++}
++
++const KINDS: usize = Kind::GpuWrite as usize + 1;
++
++const ALL: [Kind; KINDS] = [
++    Kind::CopyRegion,
++    Kind::CopyResource,
++    Kind::FillTable,
++    Kind::FillRoot,
++    Kind::FillUpload,
++    Kind::FillFootprint,
++    Kind::Refresh,
++    Kind::Exact,
++    Kind::Run,
++    Kind::Host,
++    Kind::HostRead,
++    Kind::GpuWrite,
++];
++
++impl Kind {
++    /// The kind of a copy or fill step made by `from`.
++    pub(crate) fn of(from: crate::host::StepFrom) -> Kind {
++        use crate::host::StepFrom;
++        match from {
++            StepFrom::CopyRegion => Kind::CopyRegion,
++            StepFrom::CopyResource => Kind::CopyResource,
++            StepFrom::FillTable => Kind::FillTable,
++            StepFrom::FillRoot => Kind::FillRoot,
++            StepFrom::FillUpload => Kind::FillUpload,
++            StepFrom::FillFootprint => Kind::FillFootprint,
++        }
++    }
++
++    fn name(self) -> &'static str {
++        match self {
++            Kind::CopyRegion => "title buffer-region copies",
++            Kind::CopyResource => "title whole-buffer copies",
++            Kind::FillTable => "fills for table constant views",
++            Kind::FillRoot => "fills for root constant views",
++            Kind::FillUpload => "fills of upload blocks",
++            Kind::FillFootprint => "fills of texture copy footprints",
++            Kind::Refresh => "refreshes gathered",
++            Kind::Exact => "exact refreshes gathered",
++            Kind::Run => "work that may write title memory",
++            Kind::Host => "host work",
++            Kind::HostRead => "host work reading title memory",
++            Kind::GpuWrite => "shader writes declared",
++        }
++    }
++}
++
++/// Since the last line, per kind: steps, nanoseconds, bytes; at the
++/// submission ([`AT_SUBMISSION`]) and at the list's close ([`AT_CLOSE`]).
++type Counts = [[AtomicU64; 3]; KINDS];
++
++static AT_SUBMISSION: Counts = [const { [const { AtomicU64::new(0) }; 3] }; KINDS];
++static AT_CLOSE: Counts = [const { [const { AtomicU64::new(0) }; 3] }; KINDS];
++
++/// A step being timed: counted when it goes.
++#[must_use]
++pub(crate) struct Timed {
++    into: &'static [AtomicU64; 3],
++    steps: u64,
++    bytes: u64,
++    since: std::time::Instant,
++}
++
++impl Timed {
++    /// Time the existing batched span check once, keeping the actual number of fills.
++    pub(crate) fn tables(closed: bool, fills: &[(usize, usize, usize)]) -> Option<Timed> {
++        if !on() {
++            return None;
++        }
++        let bytes = fills.iter().map(|&(_, _, len)| len).sum();
++        let mut batch = if closed {
++            Self::close(Kind::FillTable, bytes)?
++        } else {
++            Self::submission(Kind::FillTable, bytes)?
++        };
++        batch.steps = fills.len() as u64;
++        Some(batch)
++    }
++
++    /// A step of `kind` (moving `bytes`) done by the submission; `None`
++    /// while off.
++    pub(crate) fn submission(kind: Kind, bytes: usize) -> Option<Timed> {
++        Self::of(&AT_SUBMISSION, kind, bytes)
++    }
++
++    /// A step of `kind` done at its list's close, on the recording thread.
++    pub(crate) fn close(kind: Kind, bytes: usize) -> Option<Timed> {
++        Self::of(&AT_CLOSE, kind, bytes)
++    }
++
++    fn of(counts: &'static Counts, kind: Kind, bytes: usize) -> Option<Timed> {
++        on().then(|| Timed { into: &counts[kind as usize], steps: 1, bytes: bytes as u64, since: std::time::Instant::now() })
++    }
++}
++
++impl Drop for Timed {
++    fn drop(&mut self) {
++        self.into[0].fetch_add(self.steps, Relaxed);
++        self.into[1].fetch_add(self.since.elapsed().as_nanos() as u64, Relaxed);
++        self.into[2].fetch_add(self.bytes, Relaxed);
++    }
++}
++
++/// The line's window: frames counted so far and when it began.
++static WINDOW: Mutex<Option<(std::time::Instant, f64)>> = Mutex::new(None);
++
++/// How long a window is.
++const WINDOW_SECS: u64 = 30;
++
++/// The meter's one-second line: `frames` were presented in its second. Every
++/// 30 s, the line over the frames of those 30 s.
++pub(crate) fn second(frames: f64) {
++    if !on() {
++        return;
++    }
++    let (secs, frames) = {
++        let mut window = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
++        let (since, counted) = window.get_or_insert((std::time::Instant::now(), 0.0));
++        *counted += frames;
++        if since.elapsed() < std::time::Duration::from_secs(WINDOW_SECS) {
++            return;
++        }
++        let out = (since.elapsed().as_secs_f64(), counted.max(1.0));
++        *window = Some((std::time::Instant::now(), 0.0));
++        out
++    };
++    let take = |counts: &Counts| -> [[u64; 3]; KINDS] {
++        std::array::from_fn(|k| std::array::from_fn(|i| counts[k][i].swap(0, Relaxed)))
++    };
++    let stages = crate::submitzones::prep_stages(frames);
++    let (text, _) = text(&take(&AT_SUBMISSION), &take(&AT_CLOSE), frames);
++    tracing::info!(
++        "submit-time preparing (LARP_PREP_TIMES), ms a frame over {frames:.0} frames ({secs:.0} s), threads added up: \
++         by stage {stages}; {text}"
++    );
++}
++
++/// The line's text past the stages, and the ms a frame done at a close: the
++/// steps at submission by kind (ms, steps a frame, MB a frame), then those
++/// done at their list's close.
++fn text(submission: &[[u64; 3]; KINDS], close: &[[u64; 3]; KINDS], frames: f64) -> (String, f64) {
++    let part = |counts: &[[u64; 3]; KINDS]| -> (Vec<String>, f64) {
++        let mut rows: Vec<(f64, String)> = ALL
++            .iter()
++            .filter(|&&k| counts[k as usize][0] > 0)
++            .map(|&k| {
++                let [n, ns, bytes] = counts[k as usize];
++                let ms = ns as f64 / 1e6 / frames;
++                let mb = bytes as f64 / 1e6 / frames;
++                let mb = if bytes > 0 { format!(", {mb:.2} MB") } else { String::new() };
++                (ms, format!("{} {ms:.3} ({:.0}{mb})", k.name(), n as f64 / frames))
++            })
++            .collect();
++        rows.sort_by(|a, b| b.0.total_cmp(&a.0));
++        // (A fold from 0: an empty sum of floats is -0.)
++        let all = rows.iter().fold(0.0, |all, r| all + r.0);
++        (rows.into_iter().map(|r| r.1).collect(), all)
++    };
++    let (at_submission, submitted_ms) = part(submission);
++    let (at_close, closed_ms) = part(close);
++    let list = |rows: Vec<String>| if rows.is_empty() { "none".to_owned() } else { rows.join(", ") };
++    (
++        format!(
++            "a list's steps at submission {submitted_ms:.3} ms (ms, steps a frame, MB): {}; done at their list's close \
++             on the recording threads instead (moved off the submitting thread) {closed_ms:.3} ms: {}",
++            list(at_submission),
++            list(at_close),
++        ),
++        closed_ms,
++    )
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn counts(rows: &[(Kind, [u64; 3])]) -> [[u64; 3]; KINDS] {
++        let mut c = [[0u64; 3]; KINDS];
++        for &(k, v) in rows {
++            c[k as usize] = v;
++        }
++        c
++    }
++
++    #[test]
++    fn divides_by_the_windows_frames() {
++        // 30 s at 30 fps: 900 frames; 900 ms of fills at the close is 1 ms a frame.
++        let close = counts(&[(Kind::FillTable, [9000, 900_000_000, 9_000_000])]);
++        let (text, moved) = text(&[[0; 3]; KINDS], &close, 900.0);
++        assert!((moved - 1.0).abs() < 1e-9, "{moved}");
++        assert!(text.contains("fills for table constant views 1.000 (10, 0.01 MB)"), "{text}");
++        assert!(text.contains("a list's steps at submission 0.000 ms (ms, steps a frame, MB): none"), "{text}");
++    }
++
++    #[test]
++    fn heaviest_kind_first() {
++        let submission = counts(&[
++            (Kind::Refresh, [1000, 1_000_000, 0]),
++            (Kind::GpuWrite, [100, 5_000_000, 0]),
++            (Kind::CopyRegion, [10, 2_000_000, 4096]),
++        ]);
++        let (text, _) = text(&submission, &[[0; 3]; KINDS], 10.0);
++        let at = |s: &str| text.find(s).unwrap_or_else(|| panic!("{s} in {text}"));
++        assert!(at("shader writes declared") < at("title buffer-region copies"));
++        assert!(at("title buffer-region copies") < at("refreshes gathered"));
++        // Bytes only where a kind moves any.
++        assert!(text.contains("refreshes gathered 0.100 (100)"), "{text}");
++        assert!(text.contains("steps at submission 0.800 ms"), "{text}");
++    }
++
++    #[test]
++    fn every_fill_maker_has_its_kind() {
++        use crate::host::StepFrom;
++        assert_eq!(Kind::of(StepFrom::FillTable), Kind::FillTable);
++        assert_eq!(Kind::of(StepFrom::FillRoot), Kind::FillRoot);
++        assert_eq!(Kind::of(StepFrom::FillUpload), Kind::FillUpload);
++        assert_eq!(Kind::of(StepFrom::FillFootprint), Kind::FillFootprint);
++        assert_eq!(Kind::of(StepFrom::CopyRegion), Kind::CopyRegion);
++        assert_eq!(Kind::of(StepFrom::CopyResource), Kind::CopyResource);
++    }
++}
+diff --git a/crates/larp-gpu/src/submitzones.rs b/crates/larp-gpu/src/submitzones.rs
+index 3f09588e189d0520dbf13c9d5ae3261a8e5bba64..c863828426b529ec0fd359aa9b48d43e3cd2a81d 100644
+--- a/crates/larp-gpu/src/submitzones.rs
++++ b/crates/larp-gpu/src/submitzones.rs
+@@ -13,10 +13,11 @@
+ //! A reader of the trace finds the frames by "the title's present".
+ 
+ use std::cell::RefCell;
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+ use larp_tracy::Zone;
+ 
+ /// A place or stage that has a zone.
+-#[derive(Clone, Copy)]
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+ pub(crate) enum Place {
+     // `Host::submit`, stage by stage.
+     /// Waiting for the submission lock.
+@@ -42,10 +43,6 @@ pub(crate) enum Place {
+     PiecesSend,
+     TextureSend,
+     SmallSend,
+-    /// Make the fed heap's overlapping copies disjoint for scatter.
+-    SmallPaint,
+-    /// Dispatch a batch of fed heap uploads.
+-    SmallScatter,
+     CardBefore,
+     /// The host's `ExecuteCommandLists` of the lists, its `Signal`, the
+     /// card clock's signal.
+@@ -74,6 +71,35 @@ pub(crate) enum Place {
+     Wait,
+     /// The frame event wait (`frame::wait`, sleeping to the tick).
+     FrameWait,
++    // Parts of `TextureSend` and `SmallSend` (with `LARP_SUBMIT_TIMES`).
++    /// `mips_send`.
++    TexMips,
++    /// `texture_drain`.
++    TexDrain,
++    /// The due handles' mirrors.
++    TexDue,
++    /// The lingered slots.
++    TexLinger,
++    /// `small_and_heap_send`: taking the pieces, owned sends and heap copies.
++    SmallTake,
++    /// `small_and_heap_send`: `sparse::send` and the copies behind tiles.
++    SmallTiles,
++    /// `small_and_heap_send`: `copy_send_refs`.
++    SmallCopies,
++    /// `small_and_heap_send`: the heap's copies made apart (`LARP_COPY_SCATTER`).
++    SmallPaint,
++    /// `small_and_heap_send`: `scatter_send` (`LARP_COPY_SCATTER`).
++    SmallScatter,
++    /// `small_and_heap_send`: retiring, the readback objects' list.
++    SmallRest,
++    /// `small_and_heap_send`: taking the owned sends (`crate::shadow::owned_sends`, its lock).
++    TakeOwned,
++    /// `small_and_heap_send`: taking the fed heap's copies (`crate::heapfeed::take_for_send`, its lock).
++    TakeHeap,
++    /// `mips_send`: the kept store's look (`crate::mips::submission`, the handles' lock) and the ops' taking.
++    MipsTrim,
++    /// `mips_send`: the slots showing the handles made again.
++    MipsRemake,
+ }
+ 
+ /// A wait or host call inside a place ([`within`]).
+@@ -91,8 +117,174 @@ pub(crate) enum Kind {
+ thread_local! {
+     /// The zone of the stage this thread is in.
+     static STAGE: RefCell<Option<Zone>> = const { RefCell::new(None) };
++    /// With [`timed`]: the place or stage this thread is in and since when.
++    static CLOCK: std::cell::Cell<(Option<Place>, Option<std::time::Instant>)> = const { std::cell::Cell::new((None, None)) };
++}
++
++/// How many [`Place`]s there are.
++const PLACES: usize = Place::MipsRemake as usize + 1;
++
++/// Since the last [`times_line`]: microseconds in each place or stage,
++/// threads added up, the time in a place inside another going to the inner.
++static US: [AtomicU64; PLACES] = [const { AtomicU64::new(0) }; PLACES];
++
++/// `LARP_SUBMIT_TIMES=1`: the submit path's time by place and stage, a line
++/// with each frame line ([`times_line`]); without the profiler.
++pub(crate) fn timed() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var("LARP_SUBMIT_TIMES").is_ok_and(|v| !v.is_empty() && v != "0"))
++}
++
++/// Whether the places are clocked: for [`times_line`] (`LARP_SUBMIT_TIMES`)
++/// or for `crate::preptimes`' line (`LARP_PREP_TIMES`).
++fn clocked() -> bool {
++    timed() || crate::preptimes::on()
++}
++
++/// As [`US`], for `crate::preptimes`' line every 30 s ([`prep_stages`]).
++static PREP_US: [AtomicU64; PLACES] = [const { AtomicU64::new(0) }; PLACES];
++
++/// The time since this thread's last mark goes to the place it was in; it
++/// is in `next` from now.
++fn mark(next: Option<Place>) {
++    let now = std::time::Instant::now();
++    let (was, since) = CLOCK.get();
++    if let (Some(place), Some(since)) = (was, since) {
++        let us = (now - since).as_micros() as u64;
++        if timed() {
++            US[place as usize].fetch_add(us, Relaxed);
++        }
++        if crate::preptimes::on() {
++            PREP_US[place as usize].fetch_add(us, Relaxed);
++        }
++    }
++    CLOCK.set((next, Some(now)));
++}
++
++/// Whether `place` is a stage of `Host::submit` (or a part of one), not a
++/// place outside it.
++fn of_submission(place: Place) -> bool {
++    !matches!(
++        place,
++        Place::Queue
++            | Place::Join
++            | Place::Most
++            | Place::Land
++            | Place::Release
++            | Place::Present
++            | Place::Signal
++            | Place::Wait
++            | Place::FrameWait
++    )
+ }
+ 
++/// `crate::preptimes`' line: the stages of `Host::submit` since its last,
++/// ms a frame over `frames`, the heaviest first ("Steps 0.21, ..."), every
++/// count taken.
++pub(crate) fn prep_stages(frames: f64) -> String {
++    let mut by: Vec<(f64, Place)> =
++        ALL.iter().map(|&p| (PREP_US[p as usize].swap(0, Relaxed) as f64 / 1e3 / frames, p)).collect();
++    by.retain(|b| of_submission(b.1) && b.0 >= 0.005);
++    by.sort_by(|a, b| b.0.total_cmp(&a.0));
++    let all = by.iter().fold(0.0, |all, b| all + b.0);
++    let text: Vec<String> = by.iter().map(|(ms, p)| format!("{p:?} {ms:.2}")).collect();
++    format!("{all:.2} ms ({})", if text.is_empty() { "none".to_owned() } else { text.join(", ") })
++}
++
++/// Since the last [`times_line`], title submissions sent ahead by their
++/// host lists (up to 4, 16, 64, more): how many, and their microseconds in
++/// `execute_late`; then the longest one's microseconds and its lists.
++static SIZES: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
++
++/// With [`timed`]: a title submission of `lists` host lists took `us` in
++/// `execute_late`.
++pub(crate) fn sized(lists: usize, us: u64) {
++    let bucket = match lists {
++        0..=4 => 0,
++        5..=16 => 1,
++        17..=64 => 2,
++        _ => 3,
++    };
++    SIZES[2 * bucket].fetch_add(1, Relaxed);
++    SIZES[2 * bucket + 1].fetch_add(us, Relaxed);
++    if SIZES[8].fetch_max(us, Relaxed) < us {
++        SIZES[9].store(lists as u64, Relaxed);
++    }
++}
++
++/// The line of [`US`] over `frames` frames (with [`timed`]): ms a frame by
++/// place, the heaviest first.
++pub(crate) fn times_line(frames: f64) {
++    if !timed() {
++        return;
++    }
++    let mut by: Vec<(f64, Place)> = ALL.iter().map(|&p| (US[p as usize].swap(0, Relaxed) as f64 / 1e3 / frames, p)).collect();
++    by.sort_by(|a, b| b.0.total_cmp(&a.0));
++    let text: Vec<String> = by.iter().filter(|b| b.0 >= 0.005).map(|(ms, p)| format!("{p:?} {ms:.2}")).collect();
++    tracing::info!(
++        "submit path by place (LARP_SUBMIT_TIMES), ms a frame over {frames:.0} frames, threads added up (Land is the lander's, FrameWait the title's sleep): {}",
++        text.join(", ")
++    );
++    let z: Vec<f64> = SIZES.iter().map(|s| s.swap(0, Relaxed) as f64).collect();
++    tracing::info!(
++        "title submissions sent ahead by host lists (LARP_SUBMIT_TIMES), a frame: up to 4 lists {:.1} ({:.2} ms), 5-16 {:.1} ({:.2} ms), 17-64 {:.1} ({:.2} ms), more {:.1} ({:.2} ms); the longest {:.2} ms with {} lists",
++        z[0] / frames,
++        z[1] / 1e3 / frames,
++        z[2] / frames,
++        z[3] / 1e3 / frames,
++        z[4] / frames,
++        z[5] / 1e3 / frames,
++        z[6] / frames,
++        z[7] / 1e3 / frames,
++        z[8] / 1e3,
++        z[9],
++    );
++}
++
++/// Every [`Place`], for [`times_line`].
++const ALL: [Place; PLACES] = [
++    Place::Lock,
++    Place::Plan,
++    Place::Blocked,
++    Place::Sweep,
++    Place::Begin,
++    Place::AskOnce,
++    Place::Steps,
++    Place::Preludes,
++    Place::Flush,
++    Place::Snapshots,
++    Place::PiecesSend,
++    Place::TextureSend,
++    Place::SmallSend,
++    Place::CardBefore,
++    Place::Execute,
++    Place::After,
++    Place::Sync,
++    Place::Queue,
++    Place::Join,
++    Place::Most,
++    Place::Land,
++    Place::Release,
++    Place::Present,
++    Place::Signal,
++    Place::Wait,
++    Place::FrameWait,
++    Place::TexMips,
++    Place::TexDrain,
++    Place::TexDue,
++    Place::TexLinger,
++    Place::SmallTake,
++    Place::SmallTiles,
++    Place::SmallCopies,
++    Place::SmallPaint,
++    Place::SmallScatter,
++    Place::SmallRest,
++    Place::TakeOwned,
++    Place::TakeHeap,
++    Place::MipsTrim,
++    Place::MipsRemake,
++];
++
+ fn of(place: Place) -> Zone {
+     use larp_tracy::location as at;
+     if !larp_tracy::connected() {
+@@ -112,8 +304,6 @@ fn of(place: Place) -> Zone {
+         Place::PiecesSend => at!("submit: pieces_send"),
+         Place::TextureSend => at!("submit: texture_send"),
+         Place::SmallSend => at!("submit: small_send"),
+-        Place::SmallPaint => at!("submit: scatter paint"),
+-        Place::SmallScatter => at!("submit: scatter dispatch"),
+         Place::CardBefore => at!("submit: card_before"),
+         Place::Execute => at!("submit: execute and signal"),
+         Place::After => at!("submit: after the send"),
+@@ -127,6 +317,20 @@ fn of(place: Place) -> Zone {
+         Place::Signal => at!("the title's queue Signal"),
+         Place::Wait => at!("the title's queue Wait"),
+         Place::FrameWait => at!("frame event wait"),
++        Place::TexMips => at!("texture_send: mips"),
++        Place::TexDrain => at!("texture_send: drain"),
++        Place::TexDue => at!("texture_send: due mirrors"),
++        Place::TexLinger => at!("texture_send: lingered"),
++        Place::SmallTake => at!("small_and_heap_send: take"),
++        Place::SmallTiles => at!("small_and_heap_send: tiles"),
++        Place::SmallCopies => at!("small_and_heap_send: copies"),
++        Place::SmallPaint => at!("small_and_heap_send: paint"),
++        Place::SmallScatter => at!("small_and_heap_send: scatter"),
++        Place::SmallRest => at!("small_and_heap_send: rest"),
++        Place::TakeOwned => at!("small_and_heap_send: take owned sends"),
++        Place::TakeHeap => at!("small_and_heap_send: take heap copies"),
++        Place::MipsTrim => at!("mips_send: trim and take"),
++        Place::MipsRemake => at!("mips_send: slots made again"),
+     })
+ }
+ 
+@@ -135,30 +339,46 @@ fn of(place: Place) -> Zone {
+ pub(crate) struct Opened {
+     zone: Option<Zone>,
+     outer: Option<Zone>,
++    /// With [`clocked`]: the place this one interrupted, `Some` either way.
++    was: Option<Option<Place>>,
+ }
+ 
+ /// In `place` until the guard goes.
+ pub(crate) fn enter(place: Place) -> Opened {
++    let was = clocked().then(|| {
++        let was = CLOCK.get().0;
++        mark(Some(place));
++        was
++    });
+     if !larp_tracy::ON {
+-        return Opened { zone: None, outer: None };
++        return Opened { zone: None, outer: None, was };
+     }
+     let zone = of(place);
+     let outer = STAGE.with(|s| s.take());
+-    Opened { zone: Some(zone), outer }
++    Opened { zone: Some(zone), outer, was }
+ }
+ 
+ /// `Host::submit` until the guard goes: its first stage is the lock.
+ pub(crate) fn submission() -> Opened {
++    let was = clocked().then(|| {
++        let was = CLOCK.get().0;
++        mark(Some(Place::Lock));
++        was
++    });
+     if !larp_tracy::ON {
+-        return Opened { zone: None, outer: None };
++        return Opened { zone: None, outer: None, was };
+     }
+     let zone = larp_tracy::zone!("submission");
+     let outer = STAGE.with(|s| s.replace(Some(of(Place::Lock))));
+-    Opened { zone: Some(zone), outer }
++    Opened { zone: Some(zone), outer, was }
+ }
+ 
+ impl Drop for Opened {
++    #[allow(clippy::drop_non_drop)] // zones need drop with feature `tracy`; the drops end them in order
+     fn drop(&mut self) {
++        if let Some(was) = self.was {
++            mark(was);
++        }
+         if !larp_tracy::ON {
+             return;
+         }
+@@ -172,7 +392,11 @@ impl Drop for Opened {
+ }
+ 
+ /// The next stage of a submission (or the next part of a place).
++#[allow(clippy::drop_non_drop)] // zones need drop with feature `tracy`; the drops end them in order
+ pub(crate) fn to(place: Place) {
++    if clocked() {
++        mark(Some(place));
++    }
+     if !larp_tracy::ON {
+         return;
+     }
+@@ -199,3 +423,17 @@ pub(crate) fn host<R>(f: impl FnOnce() -> R) -> R {
+     let _host = within(Kind::Host);
+     f()
+ }
++
++#[cfg(test)]
++mod stage_tests {
++    use super::*;
++
++    #[test]
++    fn each_stage_has_one_counter_and_one_report_entry() {
++        for (index, place) in ALL.into_iter().enumerate() {
++            assert_eq!(place as usize, index);
++        }
++        assert!(of_submission(Place::MipsRemake));
++        assert!(!of_submission(Place::Present));
++    }
++}

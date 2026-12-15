@@ -1,0 +1,113 @@
+diff --git a/crates/larp-gpu/src/dlss.rs b/crates/larp-gpu/src/dlss.rs
+index cf8c98222fa27676c9e7178bca6c4faf3d755af8..40ab7e524f363e1ab5035ba7f6d41012f6ad02d4 100644
+--- a/crates/larp-gpu/src/dlss.rs
++++ b/crates/larp-gpu/src/dlss.rs
+@@ -175,7 +175,27 @@ fn ray_reconstruction_is_explicit_and_prefers_dlss_fallback() {
+ }
+ 
+ fn asked_for() -> u64 {
+-    u64::from(ASKED_SCALE.load(Relaxed)) | u64::from(asked_upscaler()) << UPSCALER_SHIFT
++    let upscaler = asked_upscaler();
++    let own = if upscaler == OWN { own_bits(OWN_SCALE.load(Relaxed)) } else { 0 };
++    asked_as(upscaler, ASKED_SCALE.load(Relaxed), own)
++}
++
++/// Keep the host's exact integer ratio for sizing. Only the reset key needs the float.
++fn own_bits(packed: u64) -> u32 {
++    if packed == 0 {
++        return (2.0f32 / 3.0).to_bits();
++    }
++    ((packed >> 32) as f32 / packed as u32 as f32).to_bits()
++}
++
++/// What is asked for, as [`TAKEN`] holds it, from `upscaler`, the scale's bits for DLSS or FSR
++/// (`scale`) and for the title's own (`own`). Only the scale of the upscaler asked is part of it:
++/// Upscaler mode changed with the upscaler off asks for no frame reset (larp-dilih 1.3: it flashed
++/// the screen) and is taken once DLSS or FSR is; the render scale for the title's own, changed
++/// with it off, likewise.
++fn asked_as(upscaler: u32, scale: u32, own: u32) -> u64 {
++    let scale = if upscaler == OWN { own } else { scale };
++    u64::from(scale) | u64::from(upscaler) << UPSCALER_SHIFT
+ }
+ 
+ /// Asks for an upscaler: [`OWN`], [`DLSS`] or [`FSR`]; `None` (or any other
+@@ -426,6 +446,27 @@ pub fn render_size(width: i32, height: i32) -> (i32, i32) {
+     size
+ }
+ 
++/// The scene scale the title's own upscaler is to render at as the title was last told (at its
++/// last frame reset; before its first question, as asked): `None` while DLSS or FSR answers, whose
++/// render size is not the title's scene scale. Where the layer answers nothing (no DLSS, FSR or
++/// hook: [`not_used`]) the title's own always runs.
++pub fn own_scale() -> Option<f32> {
++    let current = match TAKEN.load(Relaxed) {
++        NOT_TAKEN => asked_for(),
++        taken => taken,
++    };
++    own_scale_of(NOT_USED.get().is_some(), current, own_bits(OWN_SCALE.load(Relaxed)))
++}
++
++/// [`own_scale`] from whether the layer answers nothing (`not_used`), what the title was told
++/// (`current`, as [`TAKEN`] holds it) and the own scale asked (`own`, bits).
++fn own_scale_of(not_used: bool, current: u64, own: u32) -> Option<f32> {
++    if not_used {
++        return Some(f32::from_bits(own));
++    }
++    (upscaler_of(current) == OWN).then(|| f32::from_bits(current as u32))
++}
++
+ /// The title's render scale as the settings set it, for its own temporal
+ /// upscaler (TAA2): the numerator in the high half, the denominator in the
+ /// low; 0 while the settings leave it at the title's, which is two thirds
+@@ -475,7 +516,50 @@ fn own_sizes_at(packed: u64, width: i32, height: i32) -> Option<((i32, i32), (i3
+ 
+ #[cfg(test)]
+ mod own_scale_tests {
+-    use super::{DLSS, OWN, own_scale_waits, own_sizes_at};
++    use super::{DITTO, DLSS, DLSS_RR, FSR, OWN, asked_as, own_bits, own_scale_of, own_scale_waits, own_sizes_at};
++
++    const DEFAULT_BITS: u32 = (2.0f32 / 3.0).to_bits();
++
++    /// Upscaler mode asked with the title's own upscaler is no change, so no frame reset is raised
++    /// for it; with DLSS or FSR it is, and turning one on takes the scale asked meanwhile. The
++    /// render scale for the title's own is the other way round.
++    #[test]
++    fn only_the_scale_of_the_upscaler_asked_is_a_change() {
++        let (quality, ultra, native) = ((2.0f32 / 3.0).to_bits(), 0.77f32.to_bits(), 1.0f32.to_bits());
++        assert_eq!(asked_as(OWN, quality, DEFAULT_BITS), asked_as(OWN, ultra, DEFAULT_BITS));
++        assert_eq!(asked_as(OWN, 0.5f32.to_bits(), native), asked_as(OWN, 1.0f32.to_bits(), native));
++        // Upscaler off: the render scale is what is asked (a frame reset makes the targets again).
++        assert_ne!(asked_as(OWN, quality, DEFAULT_BITS), asked_as(OWN, quality, native));
++        assert_eq!(asked_as(OWN, quality, native) as u32, native);
++        for upscaler in [DLSS, FSR, DLSS_RR, DITTO] {
++            assert_ne!(asked_as(upscaler, quality, DEFAULT_BITS), asked_as(upscaler, ultra, DEFAULT_BITS), "{upscaler}");
++            assert_ne!(asked_as(OWN, ultra, ultra), asked_as(upscaler, ultra, ultra), "{upscaler}");
++            assert_eq!(asked_as(upscaler, ultra, native) as u32, ultra, "{upscaler}");
++            // With DLSS or FSR the title's own render scale changes nothing.
++            assert_eq!(asked_as(upscaler, ultra, native), asked_as(upscaler, ultra, DEFAULT_BITS), "{upscaler}");
++        }
++    }
++
++    /// The scene scale written into the title: the one asked while its own upscaler answers
++    /// (native at 1.0), none while DLSS or FSR does, and always the own one where the layer
++    /// answers nothing.
++    #[test]
++    fn the_titles_scene_scale_follows_the_upscaler_taken() {
++        let native = 1.0f32.to_bits();
++        assert_eq!(own_scale_of(false, asked_as(OWN, DEFAULT_BITS, native), native), Some(1.0));
++        assert_eq!(own_scale_of(false, asked_as(OWN, native, DEFAULT_BITS), DEFAULT_BITS), Some(2.0 / 3.0));
++        for upscaler in [DLSS, FSR, DLSS_RR, DITTO] {
++            assert_eq!(own_scale_of(false, asked_as(upscaler, native, native), native), None, "{upscaler}");
++            assert_eq!(own_scale_of(true, asked_as(upscaler, native, native), 0.75f32.to_bits()), Some(0.75), "{upscaler}");
++        }
++    }
++
++    #[test]
++    fn default_and_explicit_two_thirds_have_the_same_ratio_but_different_resolution_policy() {
++        assert_eq!(own_bits(0), DEFAULT_BITS);
++        assert_eq!(own_bits(packed(2, 3)), DEFAULT_BITS);
++        assert!(own_scale_waits(OWN, 0, packed(2, 3)));
++    }
+ 
+     #[test]
+     fn a_scale_change_the_block_does_not_show_still_resets_the_frame() {

@@ -1,0 +1,311 @@
+diff --git a/crates/larp-shader/src/emit/buffer_tests.rs b/crates/larp-shader/src/emit/buffer_tests.rs
+index d86a7d93ab3085f6597eeed6c046a87f44934a16..fec68a6cc9850f73485edb56a73571f4c4639aed 100644
+--- a/crates/larp-shader/src/emit/buffer_tests.rs
++++ b/crates/larp-shader/src/emit/buffer_tests.rs
+@@ -215,7 +215,11 @@ fn normalized_quotients_are_nearest_for_every_code() {
+ }
+ 
+ #[cfg(windows)]
++#[path = "buffer_tests"]
+ pub(super) mod gpu {
++    #[cfg(test)]
++    mod compute;
++
+     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+     use windows::Win32::Graphics::Direct3D12::*;
+     use windows::Win32::Graphics::Dxgi::Common::*;
+diff --git a/crates/larp-shader/src/emit/buffer_tests/compute.rs b/crates/larp-shader/src/emit/buffer_tests/compute.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..c53e48bbc3308502f342e58b669196cc44099f51
+--- /dev/null
++++ b/crates/larp-shader/src/emit/buffer_tests/compute.rs
+@@ -0,0 +1,36 @@
++use super::*;
++
++/// The first store still meets the other wave. Only a second store under
++/// the same single-thread guard may omit its own meeting.
++#[test]
++fn split_lds_one_half_keeps_cross_half_meetings() {
++    let stores = |second: Option<u32>, threads| {
++        let mut body = vec![
++            // Read the full lane mask to require split wave64 even in multi-wave groups.
++            0xD765_0005, 126 | 128 << 9, // v_mbcnt_lo_u32_b32 v5, exec_lo, 0
++            0xD766_0005, 127 | 261 << 9, // v_mbcnt_hi_u32_b32 v5, exec_hi, v5
++            0x340A_0A82, // v_lshlrev_b32 v5, 2, v5
++            v_cmp_eq_v0(0),
++            s_and_saveexec_vcc64(20),
++            0xD834_0000, 0x0000_0005, // ds_write_b32 v5, v0
++        ];
++        if let Some(k) = second {
++            body.extend([s_or_exec64(20), v_cmp_eq_v0(k), s_and_saveexec_vcc64(20)]);
++        }
++        body.extend([0xD834_0004, 0x0000_0005, s_or_exec64(20), 0xBF8C_C07F]);
++        build_cs_full(
++            &body, false, test_cs_io([threads, 1, 1]), true, true, None, 260, (|_| {}, |_| {}),
++        ).lds_meetings
++    };
++    let was = lower::TEST_HOST_WAVE32.replace(Some(true));
++    let same = stores(None, 128);
++    let other = stores(Some(32), 128);
++    let unknown = stores(None, 64);
++    lower::TEST_HOST_WAVE32.set(Some(false));
++    let native = stores(None, 128);
++    lower::TEST_HOST_WAVE32.set(was);
++    assert_eq!(same, if crate::emit::lds_one_half() { [1, 1] } else { [2, 0] });
++    assert_eq!(other, [2, 0]);
++    assert_eq!(unknown, [2, 0]);
++    assert_eq!(native, [0, 0]);
++}
+diff --git a/crates/larp-shader/src/emit/compute_options.rs b/crates/larp-shader/src/emit/compute_options.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..13db8bec01e64824748b86f5d76a65810264e928
+--- /dev/null
++++ b/crates/larp-shader/src/emit/compute_options.rs
+@@ -0,0 +1,16 @@
++/// `LARP_LDS_ONE_HALF` (on since 1.4; `0` turns it off): in a console wave64 compute program run as two host
++/// waves that meet (a group barrier) before each LDS access (`lower::Lower::split_lds`), the
++/// meeting before an LDS write is left out where every LDS access since the last meeting kept in
++/// that block, this write too, runs only in lanes of one half of the console wave (its guard or
++/// its block holds only for such lanes: `lower::half_atoms_in`). The other host wave touched no
++/// LDS since the halves met, and the one host wave runs its lanes in step as the console runs the
++/// wave, so the console's order holds without the meeting. Exact. For a thread group's LDS
++/// cleared by its thread 0 alone (CS 4e9b58cc, 67353810: 400 `ds_write2_b32` behind `v0 == 0`,
++/// each with a barrier of 1,024 threads). Part of the translation: the shader cache keys on it.
++pub(super) fn lds_one_half() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        let name = "LARP_LDS_ONE_HALF";
++        larp_core::switch::value_on_by_default(name, std::env::var_os(name).as_deref())
++    })
++}
+diff --git a/crates/larp-shader/src/emit/lower.rs b/crates/larp-shader/src/emit/lower.rs
+index e31f518359b20798986e3daced6fc1b97ed172dd..ef31b68fbf3a14fae81d1b4f0b4bbf75e86897d1 100644
+--- a/crates/larp-shader/src/emit/lower.rs
++++ b/crates/larp-shader/src/emit/lower.rs
+@@ -36,6 +36,9 @@ mod perm;
+ /// `v_dot4_i32_i8` and `v_dot4c_i32_i8` lowering, a child module likewise.
+ #[path = "lower/dot.rs"]
+ mod dot;
++#[path = "lower/split_lds.rs"]
++mod split_lds;
++use split_lds::group_thread;
+ 
+ type Why = &'static str;
+ 
+@@ -1727,6 +1730,16 @@ struct Lower<'a> {
+     lds_left: LdsLeft,
+     /// With `split_lds`: the LDS meetings made and those left out, for the log.
+     lds_counts: [u32; 2],
++    /// With `split_lds` and [`super::lds_one_half`]: the compares of the console thread with a
++    /// constant that only lanes of the lower half of a console wave pass, and those of the
++    /// upper half ([`half_atoms_in`]).
++    lds_halves: Option<(Vec<Atom>, Vec<Atom>)>,
++    /// With `lds_halves`: since the last meeting kept, in IR block `.0`, every LDS access ran
++    /// only in lanes of the lower half (`Some(false)`), of the upper (`Some(true)`), or not
++    /// known to (`None`). Another block: not known.
++    lds_run: Option<(usize, Option<bool>)>,
++    /// [`holds_only_with`]'s answers.
++    lds_memo: HashMap<(Bool, Atom), bool>,
+     /// Shared-memory fences emitted before LDS accesses of an unsplit compute wave
+     /// ([`lds_wave_fence_on`]).
+     lds_fences: u32,
+@@ -5608,6 +5621,14 @@ fn half_lane(p: &Program, native: &crate::native::NativeProgram) -> Option<Value
+ /// half of the console wave pass (0..31), and those only lanes of the upper half pass, as the
+ /// atoms of their results.
+ fn half_atoms(p: &Program, lane: Value) -> (Vec<Atom>, Vec<Atom>) {
++    half_atoms_in(p, lane, 64)
++}
++
++/// [`half_atoms`] of a thread id `tid` (0..`group`) of a group that is one row of console
++/// waves ([`group_thread`]; `group` 64: one console wave, `tid` its lane): a test that only
++/// one thread passes (`tid == k`) is in the half of lane `k % 64`, `tid < k` for `k` up to 32
++/// in the lower one. With `group` 64 the same as [`half_atoms`] always was.
++fn half_atoms_in(p: &Program, lane: Value, group: u32) -> (Vec<Atom>, Vec<Atom>) {
+     let (mut lower, mut upper) = (Vec::new(), Vec::new());
+     for inst in p.blocks.iter().flat_map(|b| &b.insts) {
+         let Fields::Valu(v) = &inst.fields else { continue };
+@@ -5618,8 +5639,8 @@ fn half_atoms(p: &Program, lane: Value) -> (Vec<Atom>, Vec<Atom>) {
+             continue;
+         }
+         let k = |o: &Operand| match *o {
+-            Operand::Const(c) => crate::resource::inline(c).filter(|&k| k < 64),
+-            Operand::Literal(x) if x < 64 => Some(x),
++            Operand::Const(c) => crate::resource::inline(c).filter(|&k| k < group),
++            Operand::Literal(x) if x < group => Some(x),
+             _ => None,
+         };
+         let is_lane = |o: &Operand| matches!(*o, Operand::Vector { reg, .. } if inst.read(Reg::V(reg)) == Some(lane));
+@@ -5642,9 +5663,10 @@ fn half_atoms(p: &Program, lane: Value) -> (Vec<Atom>, Vec<Atom>) {
+         let low = match test {
+             "lt" if k <= 32 => true,
+             "le" if k <= 31 => true,
+-            "eq" => k <= 31,
+-            "gt" if k >= 31 => false,
+-            "ge" if k >= 32 => false,
++            "eq" => k % 64 <= 31,
++            // (above lane 31 of one console wave: only with the group that one wave)
++            "gt" if group == 64 && k >= 31 => false,
++            "ge" if group == 64 && k >= 32 => false,
+             _ => continue,
+         };
+         let atoms = inst.writes.iter().filter(|w| matches!(w.0, Reg::S(_))).map(|w| Atom::Lane(w.1));
+@@ -6630,6 +6652,7 @@ impl<'a> Lower<'a> {
+         let mut lds_meet: Option<(Vec<bool>, Vec<Meetings>)> = None;
+         // with `split_lds`, the meetings left out (`lds_left_out`)
+         let mut lds_left = LdsLeft::default();
++        let mut lds_halves: Option<(Vec<Atom>, Vec<Atom>)> = None;
+         // a console wave64 program in two host waves of 32 (`exchange`)
+         let mut exchange: Option<(u32, bool, Vec<bool>)> = None;
+         let mut exchange_extra: Option<u32> = None;
+@@ -6769,6 +6792,10 @@ impl<'a> Lower<'a> {
+                                     None => (&all[..], None),
+                                 };
+                                 lds_left = lds_left_out(p, x.st, blocks, meet, &fence_only);
++                                if super::lds_one_half() {
++                                    let tid = half_lane(p, x.native).map(|v| (v, 64)).or_else(|| group_thread(p, x.native));
++                                    lds_halves = tid.map(|(v, group)| half_atoms_in(p, v, group));
++                                }
+                             }
+                             if crosses {
+                                 // lanes 32..63 are the other host wave: masks, lane reads and lane
+@@ -6968,6 +6995,9 @@ impl<'a> Lower<'a> {
+             split_lds,
+             lds_meet,
+             lds_left,
++            lds_halves,
++            lds_run: None,
++            lds_memo: HashMap::new(),
+             lds_counts: [0; 2],
+             lds_fences: 0,
+             cs_group_size: match &x.native.io {
+@@ -7842,6 +7872,8 @@ impl<'a> Lower<'a> {
+                 }
+             }
+             let mut i = 0;
++            // (what ran since the last meeting is known only within a block)
++            self.lds_run = None;
+             self.float_mode = self.float_modes[b];
+             while i < p.blocks[b].insts.len() {
+                 if self
+@@ -12493,8 +12525,20 @@ impl<'a> Lower<'a> {
+         if lds_barrier {
+             // (not before a read where no write lies since they met, `lds_left_out`)
+             let left = self.lds_left.reads.contains(&(b, i));
+-            self.lds_counts[usize::from(left)] += 1;
+-            lds_barrier = !left;
++            // (not before a write where every access since the meeting kept, this one too,
++            // runs in one half of the console wave: `super::lds_one_half`. Only writes:
++            // `lds_left_out` takes every write to keep its meeting, which reads it leaves out
++            // stand on.)
++            let half = self.lds_half(b, i);
++            let write = !name.starts_with("ds_read");
++            let alone = !left && write && half.is_some() && self.lds_run == Some((b, half));
++            self.lds_counts[usize::from(left || alone)] += 1;
++            lds_barrier = !(left || alone);
++            if lds_barrier {
++                self.lds_run = Some((b, half));
++            } else if self.lds_run != Some((b, half)) {
++                self.lds_run = Some((b, None));
++            }
+         }
+         let lds_wave_fence = !self.split_lds
+             && self.x.native.stage == HwStage::Cs
+diff --git a/crates/larp-shader/src/emit/lower/split_lds.rs b/crates/larp-shader/src/emit/lower/split_lds.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..c2ee0f3f6e1f36a6c780909269a59d1bc33dc329
+--- /dev/null
++++ b/crates/larp-shader/src/emit/lower/split_lds.rs
+@@ -0,0 +1,34 @@
++use super::{Lower, Program, Reg, StageIo, Value, holds_only_with};
++
++/// The thread id on entry (`v0`) of a console wave64 compute program whose thread group is one
++/// row of several console waves (N x 1 x 1, N over 64). The thread relabelling (`thread_id`)
++/// keeps each host wave a 32-aligned run of console lanes, so thread `t` is lane `t % 64` of
++/// its console wave, in the lower half for `t % 64 < 32`. For [`super::half_atoms_in`] with `group` N.
++pub(super) fn group_thread(p: &Program, native: &crate::native::NativeProgram) -> Option<(Value, u32)> {
++    let StageIo::Cs(cs) = &native.io else { return None };
++    if !native.wave64 || cs.threads[0] <= 64 || cs.threads[1] != 1 || cs.threads[2] != 1 {
++        return None;
++    }
++    p.inputs.iter().find(|i| i.0 == Reg::V(0)).map(|i| (i.1, cs.threads[0]))
++}
++
++impl Lower<'_> {
++    /// The half of the console wave whose lanes alone run instruction `i` of IR block `b`
++    /// (`Some(true)`: the upper), by its guard or by what holds on entering the block; `None`
++    /// if not known ([`Self::lds_halves`]).
++    pub(super) fn lds_half(&mut self, b: usize, i: usize) -> Option<bool> {
++        let (lower, upper) = self.lds_halves.as_ref()?;
++        let st = self.x.st;
++        let guard = st.guards.get(b).and_then(|g| g.get(i)).copied().flatten();
++        let reach = st.reach.get(b).copied();
++        for c in [guard, reach].into_iter().flatten() {
++            if lower.iter().any(|&a| holds_only_with(st, c, a, &mut self.lds_memo)) {
++                return Some(false);
++            }
++            if upper.iter().any(|&a| holds_only_with(st, c, a, &mut self.lds_memo)) {
++                return Some(true);
++            }
++        }
++        None
++    }
++}
+diff --git a/crates/larp-shader/src/emit/mod.rs b/crates/larp-shader/src/emit/mod.rs
+index 292610f084353634c57dfaa991aa0e89429dcc90..dfe386bd432a5de63ea2ceeb764cc03ba9e57623 100644
+--- a/crates/larp-shader/src/emit/mod.rs
++++ b/crates/larp-shader/src/emit/mod.rs
+@@ -108,6 +108,9 @@ mod partial_wave_tests;
+ pub(crate) mod by_hash;
+ pub use by_hash::{CodeKey, ProgramFacts, code_key, rules_for};
+ 
++mod compute_options;
++use compute_options::lds_one_half;
++
+ /// First 8 bytes (big-endian) of `c`'s BLAKE3 digest.
+ pub fn container_hash(c: &Container<'_>) -> u64 {
+     by_hash::hash(c)
+diff --git a/crates/larp-shader/src/lib.rs b/crates/larp-shader/src/lib.rs
+index d09efa04dbaf4c9674d4ac3b9eccca1e60244612..b30919ddee458543d06f87b9445fe5604230197a 100644
+--- a/crates/larp-shader/src/lib.rs
++++ b/crates/larp-shader/src/lib.rs
+@@ -91,10 +91,12 @@ pub fn sources() -> &'static [&'static str] {
+         include_str!("emit/bitcode/opt.rs"),
+         include_str!("emit/bitcode/opt/guarded_facts.rs"),
+         include_str!("emit/by_hash.rs"),
++        include_str!("emit/compute_options.rs"),
+         include_str!("emit/container.rs"),
+         include_str!("emit/halves.rs"),
+         include_str!("emit/lower.rs"),
+         include_str!("emit/lower/dot.rs"),
++        include_str!("emit/lower/split_lds.rs"),
+         include_str!("emit/made.rs"),
+         include_str!("emit/mod.rs"),
+         include_str!("emit/sampler.rs"),
+@@ -141,6 +143,7 @@ pub fn aux_sources() -> &'static [&'static str] {
+     &[
+         include_str!("emit/bary_gs.rs"),
+         include_str!("emit/buffer_tests.rs"),
++        include_str!("emit/buffer_tests/compute.rs"),
+         include_str!("emit/host.rs"),
+         include_str!("emit/partial_wave_tests.rs"),
+         RECT_SOURCE,
+@@ -170,6 +173,7 @@ pub const SWITCHES: &[&str] = &[
+     "LARP_HEAP_FIRST_LANE",
+     "LARP_HOST_WAVE",
+     "LARP_JOIN_EDGES",
++    "LARP_LDS_ONE_HALF",
+     "LARP_LOOP_EXIT",
+     "LARP_LOOP_REPORT",
+     "LARP_MESH_EDGE_FLAGS",
+diff --git a/docs/environment-variables.md b/docs/environment-variables.md
+index ec2e0ccc9f782d5398dbd98954073889b0c76a07..36d2e0ee0b4f7854eae430b053b40b28fd2bce44 100644
+--- a/docs/environment-variables.md
++++ b/docs/environment-variables.md
+@@ -251,6 +251,7 @@ The F10 unit tests set `LARP_TEST_F10_CONTROLS_CHILD` to the parent test process
+ | `LARP_NATIVE_SHADERS` | shader hashes, separated by spaces | unset | The listed programs are not replaced from `shader-replace`: the translated game shaders run instead. Part of the warm manifest's identity. |
+ | `LARP_FSR_VERSION` | a version the AMD runtime offers, by name or its first part (`3`, `3.1`) | unset: the runtime's pick | AMD FSR upscaler: the provider version its context is made with (`ffxOverrideVersion`). A version not offered is ignored, with a warning (said once); an empty value is ignored. Ignored by DLSS and DittoSR. |
+ | `LARP_HEAP_FIRST_LANE` | on or off word (`1`, `on`, `true`, `yes` / `0`, `off`, `false`, `no`); empty or another value keeps the default, the latter with a warning | `0` | Shader translation: scalarizes non-constant, uniform pixel-shader descriptor heap indices via `WaveReadLaneFirst` before the view/sampler heap clamp. Fixes `0x887A0006` (`DXGI_ERROR_DEVICE_HUNG`) view-heap page faults on Windows AMD (`amdxc64.dll`, RDNA 2/3/4 — #151, #636) without touching compute shaders (no green water/lights). Part of the shader cache key. |
++| `LARP_LDS_ONE_HALF` | on or off word | `1` | In split-wave compute, omit a group barrier before a write only when the compiler proves all shared-memory accesses since the last barrier use the same half of a wave. Set to `0` to diagnose rendering differences. Part of the shader cache key. |
+ | `LARP_EVEN_PACING` | on or off word (`1`, `on`, `true`, `yes` / `0`, `off`, `false`, `no`); another non-empty value reads as on, with a warning | `0` | Frame pacing: a frame begins at least one frame interval after the last one began, and is never begun early to catch up after a late one (otherwise a 45 ms frame at a 33 ms cap is followed by one 14 ms later, which frame generation shows as judder). From Zelbrad/VIda-LARP; not yet measured here. |
+ | `LARP_RESIDENCY_ALIAS_POOL` | `0`, `off`, `false`, `no` to disable (takes effect on restart) | on | Where the alias pool is shared (see `LARP_ALIAS_SHARE`), also gives its heap (the title's render targets and depth buffers placed in one heap) the `HIGH` residency priority that committed render targets get. Without it that heap is at the default priority and is what Windows moves off the card under pressure, after which the game can drop to a few fps until restart (#3789). On an 8 GB card (#4650) a drive fell from 25.9 to 7.7 fps with the wait for the GPU at 98 ms without it, and only to 18-20 fps with the wait at 3-15 ms with it. Has no effect where the pool is not shared. Needs `LARP_RESIDENCY_PRIORITY` on. `0` restores the earlier behavior for A/B runs. |
+ | `LARP_SESSION_WATCH` | `0`, `off`, `false`, `no` to disable | on | Writes a `session watch` line to `play.log` once a minute: the world's frame rate and GPU wait beside the run's best minute, and the layer's memory by pool with the change since the last line; a warning when the GPU wait steps to several times the best minute's, with what changed since the last good minute; and a summary across each scene break (a load, menu or cut to black). |

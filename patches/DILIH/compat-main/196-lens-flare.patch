@@ -1,0 +1,172 @@
+diff --git a/crates/larp-shader/src/emit/by_hash.rs b/crates/larp-shader/src/emit/by_hash.rs
+index 421139f27194a73ccb1ee370949fe1ae1b7aa2a2..f3d7afb972ccbaf29b97e12f36739a34ce8844b6 100644
+--- a/crates/larp-shader/src/emit/by_hash.rs
++++ b/crates/larp-shader/src/emit/by_hash.rs
+@@ -63,6 +63,16 @@ const NO_VIGNETTE: &[Code] = include!("by_hash/no_vignette.rs");
+ /// [`NO_VIGNETTE`].
+ const NO_SCREEN_GRADIENT_DM: &[Code] = include!("by_hash/no_screen_gradient_dm.rs");
+ 
++/// `LARP_NO_LENS_FLARE=1`: entries of [`CODE`]'s kind that leave out the title's lens flares
++/// (the ghosts and halos, and the star streaks of bright points); see the file. Off, as
++/// [`NO_VIGNETTE`].
++const NO_LENS_FLARE: &[Code] = include!("by_hash/no_lens_flare.rs");
++
++fn no_lens_flare() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("LARP_NO_LENS_FLARE").is_some_and(|v| v == "1"))
++}
++
+ /// `LARP_SHADOW_ATLAS_LAYOUT=1`: entries of [`CODE`]'s kind that make the two translated writers of
+ /// the ray-traced local shadows' atlas store `round(63 sqrt(v)) << 2 | class` (see the file); the
+ /// replacements of the same atlas take their `.atlas` variants with it (`larp_gpu::shader_replace`).
+@@ -100,6 +110,7 @@ fn code_rules_for_key(len: usize, fnv: u64) -> impl Iterator<Item = &'static Cod
+     let opt_in = [
+         (asked.vignette || super::postfx::vignette_tint_only(), NO_VIGNETTE),
+         (asked.gradient, NO_SCREEN_GRADIENT_DM),
++        (no_lens_flare(), NO_LENS_FLARE),
+         (shadow_atlas_layout(), SHADOW_ATLAS),
+     ];
+     CODE.iter()
+@@ -113,10 +124,14 @@ fn code_rules_for_key(len: usize, fnv: u64) -> impl Iterator<Item = &'static Cod
+ pub(crate) fn replace_code(code: &mut [u8]) {
+     let rules: Vec<&Code> = code_rules(code).collect();
+     for rule in rules {
+-        let words = rule.words.iter().copied().chain(std::iter::repeat(S_NOP));
+-        for (at, word) in (rule.from..rule.to).step_by(4).zip(words) {
+-            code[at..at + 4].copy_from_slice(&word.to_le_bytes());
+-        }
++        apply(code, rule);
++    }
++}
++
++fn apply(code: &mut [u8], rule: &Code) {
++    let words = rule.words.iter().copied().chain(std::iter::repeat(S_NOP));
++    for (at, word) in (rule.from..rule.to).step_by(4).zip(words) {
++        code[at..at + 4].copy_from_slice(&word.to_le_bytes());
+     }
+ }
+ 
+@@ -132,7 +147,7 @@ pub fn code_key(bytes: &[u8]) -> u64 {
+ pub fn has_code_rule(code: Option<CodeKey>) -> bool {
+     let Some((len, fnv)) = code else { return false };
+     // A different switch value can change the instruction features of this program.
+-    CODE.iter().chain(NO_VIGNETTE).chain(NO_SCREEN_GRADIENT_DM).chain(SHADOW_ATLAS).any(|r| r.len == len as usize && r.fnv == fnv)
++    CODE.iter().chain(NO_VIGNETTE).chain(NO_SCREEN_GRADIENT_DM).chain(NO_LENS_FLARE).chain(SHADOW_ATLAS).any(|r| r.len == len as usize && r.fnv == fnv)
+ }
+ 
+ /// What is overridden for one program. The default overrides nothing.
+@@ -1088,6 +1103,40 @@ mod tests {
+         assert_eq!(decode(first.words[0]).text(false), "v_mul_legacy_f32 v6, 1.0, v16");
+     }
+ 
++    /// Each [`NO_LENS_FLARE`] entry turns one constant load (the ghosts' two counts, or a glare
++    /// element's direction mask) into a move of 0, then `s_nop`, in seventeen programs of their
++    /// own; on the title's own loads, as `replace_code` writes it.
++    #[test]
++    fn no_lens_flare_loads_zero() {
++        let texts = |words: &[u32], rule: Option<&Code>| -> Vec<String> {
++            let mut code: Vec<u8> = words.iter().chain(&[0xBF81_0000]).flat_map(|w| w.to_le_bytes()).collect();
++            if let Some(r) = rule {
++                let at = Code { len: code.len(), fnv: code_key(&code), from: 0, to: r.to - r.from, ..*r };
++                apply(&mut code, &at);
++            }
++            crate::gfx10::decode(&code).expect("decodes").iter().map(|i| i.text(false)).collect()
++        };
++        let programs: std::collections::BTreeSet<(usize, u64)> = NO_LENS_FLARE.iter().map(|c| (c.len, c.fnv)).collect();
++        assert_eq!((NO_LENS_FLARE.len(), programs.len()), (17, 17));
++        for r in NO_LENS_FLARE {
++            assert_eq!((r.to - r.from, r.words.len(), r.from % 4), (8, 1, 0));
++            assert!(r.to <= r.len);
++            assert!(!CODE.iter().chain(NO_VIGNETTE).chain(NO_SCREEN_GRADIENT_DM).any(|c| (c.len, c.fnv) == (r.len, r.fnv)));
++            let t = texts(r.words, None);
++            assert!(t[0].starts_with("s_mov_b") && t[0].ends_with(", 0"), "{}", t[0]);
++        }
++        // A glare pass's direction mask and the ghosts' counts, as the title loads them.
++        let glare = [0xF420_02CA, 0xFA00_051C];
++        assert_eq!(texts(&glare, None)[0], "s_buffer_load_dword s11, s[20:23], 0x00051c");
++        let pass = NO_LENS_FLARE.iter().find(|r| r.from == 0x30).expect("a glare pass");
++        let t = texts(&glare, Some(pass));
++        assert_eq!((t[0].as_str(), t.len()), ("s_mov_b32 s11, 0", 3));
++        assert!(t[1].starts_with("s_nop"));
++        let ghosts = [0xF424_0C12, 0xFA00_04A8];
++        assert_eq!(texts(&ghosts, None)[0], "s_buffer_load_dwordx2 s[48:49], s[36:39], 0x0004a8");
++        assert_eq!(texts(&ghosts, Some(&NO_LENS_FLARE[0]))[0], "s_mov_b64 s[48:49], 0");
++    }
++
+     #[test]
+     fn atlas_writers_are_disjoint_and_within_their_programs() {
+         let mut writers = std::collections::BTreeSet::new();
+@@ -1674,7 +1723,7 @@ mod tests {
+         let check = || {
+             assert!(!has_code_rule(None));
+             assert!(!has_code_rule(Some((0, 0))));
+-            for rule in CODE.iter().chain(NO_VIGNETTE).chain(NO_SCREEN_GRADIENT_DM).chain(SHADOW_ATLAS) {
++            for rule in CODE.iter().chain(NO_VIGNETTE).chain(NO_SCREEN_GRADIENT_DM).chain(NO_LENS_FLARE).chain(SHADOW_ATLAS) {
+                 let len = u32::try_from(rule.len).expect("CODE entry length fits u32");
+                 assert!(
+                     has_code_rule(Some((len, rule.fnv))),
+diff --git a/crates/larp-shader/src/emit/by_hash/no_lens_flare.rs b/crates/larp-shader/src/emit/by_hash/no_lens_flare.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..90a54cd1b30490831c778587beab57fa6bc780ec
+--- /dev/null
++++ b/crates/larp-shader/src/emit/by_hash/no_lens_flare.rs
+@@ -0,0 +1,59 @@
++// The entries of `by_hash::NO_LENS_FLARE` (`LARP_NO_LENS_FLARE=1`): data only, read by the code
++// there; not part of the translator's identity (`crate::sources`): each program's cache key takes
++// what applies to it (`crate::emit::rules_for`), and only with the switch on.
++//
++// The title's lens flares, drawn into targets of their own that later passes add to the picture:
++// - `PS_CalculateGhosts` (source 83c1062a): the ghosts and halos of bright light, two loops over
++//   elements whose counts are the two dwords at 0x4a8 of its constants (each element a colour, a
++//   position and a scale; ghosts sample the downsampled bright image along the line through the
++//   centre, weighted by a starburst texture). The entry loads the counts as 0
++//   (`s_mov_b64 s[48:49], 0` for the `s_buffer_load_dwordx2`): both loops are skipped and the
++//   program writes black, alpha 1, as the title's own path with no elements does.
++// - `PS_GlareBlurPass_0..7` and `PS_MaskedGlareBlurPass_0..7` (source 784d6491): the star streaks
++//   of bright points (the masked passes only where `VS_FlareMask*`/`PS_FlareMask` marked them),
++//   one pass per element, each streaking along the directions set in the element's direction
++//   mask (the dword 0x51c + 0x20 * element). The entry loads that mask as 0
++//   (`s_mov_b32 s, 0` for the `s_buffer_load_dword`): the title's path with no directions, black
++//   with alpha 0.
++// The draws stay (their targets are written, so later passes read zeros, not stale data). Left as
++// they are: bloom, the flare mask passes themselves, lens distortion and the final composite.
++{
++/// `s_mov_b64 s[48:49], 0`.
++const ZERO_COUNTS: &[u32] = &[0xBEB0_0480];
++&[
++    // PS_CalculateGhosts, 9b75e0fbdd13c3aa: s_buffer_load_dwordx2 s[48:49], s[36:39], 0x0004a8 at 0x5c: s_mov_b64 s[48:49], 0.
++    Code { len: 2240, fnv: 0xe6fb_edaa_003e_388e, from: 0x5c, to: 0x64, every_host: true, words: ZERO_COUNTS },
++    // PS_GlareBlurPass_0, 691ab0d539b9f51e: s_buffer_load_dword s11, s[20:23], 0x00051c at 0x30: s_mov_b32 s11, 0.
++    Code { len: 896, fnv: 0x7483_4d0a_6b84_e6c6, from: 0x30, to: 0x38, every_host: true, words: &[0xBE8B_0380] },
++    // PS_GlareBlurPass_1, 1fce7acf22f4114c: s_buffer_load_dword s11, s[20:23], 0x00053c at 0x30: s_mov_b32 s11, 0.
++    Code { len: 896, fnv: 0x711c_c87d_6316_14d2, from: 0x30, to: 0x38, every_host: true, words: &[0xBE8B_0380] },
++    // PS_GlareBlurPass_2, 09232bae5a0a5570: s_buffer_load_dword s11, s[20:23], 0x00055c at 0x30: s_mov_b32 s11, 0.
++    Code { len: 896, fnv: 0xef41_fd1f_c505_749e, from: 0x30, to: 0x38, every_host: true, words: &[0xBE8B_0380] },
++    // PS_GlareBlurPass_3, 33752667e35cad09: s_buffer_load_dword s11, s[20:23], 0x00057c at 0x30: s_mov_b32 s11, 0.
++    Code { len: 896, fnv: 0x8893_7403_ce58_2d8e, from: 0x30, to: 0x38, every_host: true, words: &[0xBE8B_0380] },
++    // PS_GlareBlurPass_4, 357225cb9dbd788c: s_buffer_load_dword s11, s[20:23], 0x00059c at 0x30: s_mov_b32 s11, 0.
++    Code { len: 896, fnv: 0x3f1b_44f2_aa43_b022, from: 0x30, to: 0x38, every_host: true, words: &[0xBE8B_0380] },
++    // PS_GlareBlurPass_5, 839fde69821ee364: s_buffer_load_dword s11, s[20:23], 0x0005bc at 0x30: s_mov_b32 s11, 0.
++    Code { len: 896, fnv: 0xaf70_22b0_6426_697b, from: 0x30, to: 0x38, every_host: true, words: &[0xBE8B_0380] },
++    // PS_GlareBlurPass_6, 736a6cca2e05cb59: s_buffer_load_dword s11, s[20:23], 0x0005dc at 0x30: s_mov_b32 s11, 0.
++    Code { len: 896, fnv: 0x7130_d6ce_edac_d3a1, from: 0x30, to: 0x38, every_host: true, words: &[0xBE8B_0380] },
++    // PS_GlareBlurPass_7, 5760126ef26add10: s_buffer_load_dword s11, s[20:23], 0x0005fc at 0x30: s_mov_b32 s11, 0.
++    Code { len: 896, fnv: 0x3634_da11_c778_e01e, from: 0x30, to: 0x38, every_host: true, words: &[0xBE8B_0380] },
++    // PS_MaskedGlareBlurPass_0, d141233c6ef29641: s_buffer_load_dword s20, s[16:19], 0x00051c at 0x60: s_mov_b32 s20, 0.
++    Code { len: 896, fnv: 0x8398_c91c_9349_17d5, from: 0x60, to: 0x68, every_host: true, words: &[0xBE94_0380] },
++    // PS_MaskedGlareBlurPass_1, 006794232f2fade3: s_buffer_load_dword s20, s[16:19], 0x00053c at 0x60: s_mov_b32 s20, 0.
++    Code { len: 896, fnv: 0x98e6_9fa1_8b13_3ea2, from: 0x60, to: 0x68, every_host: true, words: &[0xBE94_0380] },
++    // PS_MaskedGlareBlurPass_2, f31b34d5d5e2350b: s_buffer_load_dword s20, s[16:19], 0x00055c at 0x60: s_mov_b32 s20, 0.
++    Code { len: 896, fnv: 0x4abd_5ef0_343e_e518, from: 0x60, to: 0x68, every_host: true, words: &[0xBE94_0380] },
++    // PS_MaskedGlareBlurPass_3, 22526786097531d7: s_buffer_load_dword s20, s[16:19], 0x00057c at 0x60: s_mov_b32 s20, 0.
++    Code { len: 896, fnv: 0xb668_552a_8828_cb98, from: 0x60, to: 0x68, every_host: true, words: &[0xBE94_0380] },
++    // PS_MaskedGlareBlurPass_4, 8829e7675ec570c8: s_buffer_load_dword s20, s[16:19], 0x00059c at 0x60: s_mov_b32 s20, 0.
++    Code { len: 896, fnv: 0xd0ad_bbee_4cd4_9f2b, from: 0x60, to: 0x68, every_host: true, words: &[0xBE94_0380] },
++    // PS_MaskedGlareBlurPass_5, 0cfb15a83018861d: s_buffer_load_dword s20, s[16:19], 0x0005bc at 0x60: s_mov_b32 s20, 0.
++    Code { len: 896, fnv: 0x4ba4_0fbe_470b_d249, from: 0x60, to: 0x68, every_host: true, words: &[0xBE94_0380] },
++    // PS_MaskedGlareBlurPass_6, 36764dfea1cdca71: s_buffer_load_dword s20, s[16:19], 0x0005dc at 0x60: s_mov_b32 s20, 0.
++    Code { len: 896, fnv: 0xc5bc_dff0_fa9e_bfc7, from: 0x60, to: 0x68, every_host: true, words: &[0xBE94_0380] },
++    // PS_MaskedGlareBlurPass_7, c2d6b48c105719e2: s_buffer_load_dword s20, s[16:19], 0x0005fc at 0x60: s_mov_b32 s20, 0.
++    Code { len: 896, fnv: 0x2ee3_98cb_c222_2ccc, from: 0x60, to: 0x68, every_host: true, words: &[0xBE94_0380] },
++]
++}

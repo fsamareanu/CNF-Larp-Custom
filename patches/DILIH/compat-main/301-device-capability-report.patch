@@ -1,0 +1,514 @@
+diff --git a/crates/larp-gpu/src/byteviews.rs b/crates/larp-gpu/src/byteviews.rs
+index 46c4ad36509f9610fc50604424083b09b2ebdf6d..7a8957ec6760bf815d42ca3570a3fe89db468fe0 100644
+--- a/crates/larp-gpu/src/byteviews.rs
++++ b/crates/larp-gpu/src/byteviews.rs
+@@ -88,7 +88,7 @@ fn by_offset(device: &ID3D12Device) -> Option<&'static ByOffset> {
+             // SAFETY: writes `options` of the given size.
+             let asked =
+                 unsafe { device.CheckFeatureSupport(OPTIONS22, options.as_mut_ptr().cast(), size_of_val(&options) as u32) };
+-            let supported = asked.is_ok() && options[1] != 0;
++            let supported = asked.is_ok() && options[1] != 0 && !crate::hostcaps::pretend_pascal();
+             let mut raw: *mut c_void = std::ptr::null_mut();
+             // SAFETY: a live device; `raw` takes a reference of its own.
+             let device15 = unsafe { device.query(&DEVICE15, &mut raw) }
+diff --git a/crates/larp-gpu/src/cardmem.rs b/crates/larp-gpu/src/cardmem.rs
+index 45c57c72e697c42afb04ada80e35dc79da33b6e8..5b8438ddc50e42e4db1a3a231dfbba47147a927c 100644
+--- a/crates/larp-gpu/src/cardmem.rs
++++ b/crates/larp-gpu/src/cardmem.rs
+@@ -201,11 +201,13 @@ fn the_budget_is_the_lowest_bound_and_none_overwrites_another() {
+ 
+ /// The launch names a budget of the card's memory (`larp run
+ /// --card-budget`), in bytes: it takes the place of the system's where it
+-/// is lower. Call before the title runs. LARP_VRAM_BUDGET_MB can lower it
+-/// for testing ([`vram_budget_switch`]).
++/// is lower. Call before the title runs. `LARP_PRETEND_GPU=pascal` holds it
++/// to an 11 GB card's (`crate::hostcaps`), and `LARP_VRAM_BUDGET_MB` to its
++/// MB ([`vram_budget_switch`]).
+ pub fn ask(budget: Option<u64>) {
++    let pascal = crate::hostcaps::pretend_pascal().then_some(crate::hostcaps::PASCAL_BUDGET_MB << 20);
+     let test_aid = vram_budget_switch();
+-    let budget = budget.into_iter().chain(test_aid).min();
++    let budget = budget.into_iter().chain(pascal).chain(test_aid).min();
+     LAUNCH.store(budget.unwrap_or(0), Relaxed);
+     if let Some(b) = budget {
+         tracing::info!(
+diff --git a/crates/larp-gpu/src/dlss.rs b/crates/larp-gpu/src/dlss.rs
+index dbb2d0c73e64f96ac2e63975043ac674003f7e77..1e84670107df3b39e32c341c9adcb0a2e68eaaec 100644
+--- a/crates/larp-gpu/src/dlss.rs
++++ b/crates/larp-gpu/src/dlss.rs
+@@ -1201,6 +1201,9 @@ fn preset_name(preset: u32) -> String {
+ pub fn prepare() -> Result<String, String> {
+     let _zone = larp_tracy::zone!("upscaler: prepare");
+     let host = crate::host::host().ok_or("no host D3D12 device")?;
++    if crate::hostcaps::pretend_pascal() {
++        return Err("LARP_PRETEND_GPU=pascal: a GeForce GTX card has no DLSS".to_owned());
++    }
+     let (module, core) = load_core()?;
+     let init = export(module, c"NVSDK_NGX_D3D12_Init_ProjectID")?;
+     let get_capability = export(module, c"NVSDK_NGX_D3D12_GetCapabilityParameters")?;
+diff --git a/crates/larp-gpu/src/dlssfg.rs b/crates/larp-gpu/src/dlssfg.rs
+index b4e3cdc51e43ef17ece63bec8bc683d3365e0a20..19de8e9063d283d2233ff51d186469ef4504ddd1 100644
+--- a/crates/larp-gpu/src/dlssfg.rs
++++ b/crates/larp-gpu/src/dlssfg.rs
+@@ -488,6 +488,9 @@ pub fn prepare() -> Vec<String> {
+ /// The most frames NGX's feature generates to one of the title's, or why
+ /// it is not there.
+ fn available_dlss() -> Result<u32, String> {
++    if crate::hostcaps::pretend_pascal() {
++        return Err("LARP_PRETEND_GPU=pascal: a GeForce GTX card has no DLSS frame generation".to_owned());
++    }
+     let ngx = crate::dlss::ngx().ok_or("NGX is not ready (DLSS's line says why)")?;
+     if CAMERA_SOURCE.get().is_none() {
+         return Err(NO_CAMERA_HOOK.to_owned());
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 45712bab5a47b72ca928b410e851c2d687e8a047..239112e9ff9a57664fa53a95ecd9ecee7b4746a7 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -3986,6 +3986,7 @@ pub(crate) fn host() -> Option<&'static Host> {
+                 require_shader_caps(&host.device).and_then(|()| require_ray_queries(&host.device));
+             match verdict {
+                 Ok(()) => {
++                    crate::hostcaps::of(&host.device).warn_missing();
+                     note_native_16bit(&host.device);
+                     Some(host)
+                 }
+@@ -10270,7 +10271,7 @@ impl Host {
+     pub(crate) fn mesh_shaders(&self) -> bool {
+         static MESH: OnceLock<bool> = OnceLock::new();
+         *MESH.get_or_init(|| {
+-            let mesh = mesh_shaders_supported(&self.device).unwrap_or(false);
++            let mesh = crate::hostcaps::of(&self.device).mesh;
+             tracing::info!(supported = mesh, "host device: mesh shaders");
+             mesh
+         })
+diff --git a/crates/larp-gpu/src/hostcaps.rs b/crates/larp-gpu/src/hostcaps.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..7acdf6fed7132bbcb991a0b5ae1bac2cd75024a6
+--- /dev/null
++++ b/crates/larp-gpu/src/hostcaps.rs
+@@ -0,0 +1,353 @@
++//! What the host card lacks of the D3D12 features the layer uses, and what the layer does
++//! without each. Report missing features once after host admission. With LARP_PRETEND_GPU=pascal, treat this card as a
++//! GeForce GTX 1080 Ti, to run the paths such a card takes on a bigger one.
++//!
++//! A GTX 1080 Ti (Pascal, 11 GB) on NVIDIA's 555-582 drivers reports (d3d12infodb
++//! submissions of GTX 10 cards): shader model 6.8, waves of 32, binding tier 3, tiled
++//! resources tier 3, enhanced barriers, relaxed format casting, 64-bit atomics on typed and
++//! heap resources, the depth bounds test, unaligned block textures; and none of: mesh shaders,
++//! ray tracing tier 1.1 (1.0 only, the driver's emulation on the shader cores), barycentrics,
++//! a pixel program's stencil reference, GPU upload heaps, byte-offset buffer views
++//! (`D3D12_OPTIONS22`), resource heap tier 2, DLSS (no tensor cores).
++//!
++//! `LARP_PRETEND_GPU=pascal` hides those features of this card (and its DLSS and DLSS frame
++//! generation), and holds the card budget to [`PASCAL_BUDGET_MB`] (`crate::cardmem`). It
++//! cannot imitate the card's speed, or a driver that refuses something this card's accepts.
++
++use std::sync::OnceLock;
++
++use windows::Win32::Graphics::Direct3D12::*;
++
++/// The budget the system gives an 11 GB card (the share a 16 GB card shows, 93 %).
++pub(crate) const PASCAL_BUDGET_MB: u64 = 10_496;
++
++/// `LARP_PRETEND_GPU`'s value as a pretend card: only Pascal is known.
++fn pretend_of(value: Option<&str>) -> bool {
++    matches!(
++        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
++        Some("pascal" | "1080ti" | "gtx1080ti")
++    )
++}
++
++/// Whether `LARP_PRETEND_GPU=pascal` is on; said once.
++pub(crate) fn pretend_pascal() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        let given = std::env::var("LARP_PRETEND_GPU").ok();
++        let on = pretend_of(given.as_deref());
++        if on {
++            tracing::warn!(
++                "LARP_PRETEND_GPU=pascal: this card is taken for a GeForce GTX 1080 Ti: no mesh shaders, no ray tracing \
++                 tier 1.1, no barycentrics, no stencil reference output, no GPU upload heaps, no byte-offset views, \
++                 resource heap tier 1, no DLSS, a card budget of at most {PASCAL_BUDGET_MB} MB. Not its speed"
++            );
++        } else if given.as_deref().is_some_and(|v| !v.trim().is_empty()) {
++            tracing::warn!(value = given.as_deref().unwrap_or(""), "LARP_PRETEND_GPU: not a card the layer can imitate (pascal); ignored");
++        }
++        on
++    })
++}
++
++/// `SFI0` feature bits of a DXIL container the layer checks against the card.
++const SFI0_STENCIL_REF: u64 = 0x200;
++const SFI0_BARYCENTRICS: u64 = 0x2_0000;
++const SFI0_RAYTRACING_1_1: u64 = 0x10_0000;
++
++/// What the layer asks of the card, as the card reports it (less what
++/// `LARP_PRETEND_GPU` hides).
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub(crate) struct Caps {
++    /// The highest shader model (`D3D_SHADER_MODEL`, 0x66: 6.6).
++    pub(crate) shader_model: i32,
++    /// Mesh shaders at shader model 6.6 (translated mesh shaders need both).
++    pub(crate) mesh: bool,
++    /// `D3D12_RAYTRACING_TIER` (10: 1.0, 11: 1.1).
++    pub(crate) rt_tier: i32,
++    pub(crate) barycentrics: bool,
++    pub(crate) stencil_ref: bool,
++    pub(crate) upload_heaps: bool,
++    /// `D3D12_RESOURCE_HEAP_TIER` (1 or 2).
++    pub(crate) heap_tier: i32,
++    /// The narrowest and widest wave (`WaveLaneCountMin`, `WaveLaneCountMax`).
++    pub(crate) waves: (u32, u32),
++    /// 64-bit integers in shaders.
++    pub(crate) int64: bool,
++    /// Resource binding tier 3: heaps indexed from shaders.
++    pub(crate) binding_tier3: bool,
++    /// Wave operations.
++    pub(crate) wave_ops: bool,
++    /// Typed unordered-access loads of the additional formats.
++    pub(crate) typed_uav_loads: bool,
++}
++
++impl Caps {
++    /// Everything the layer uses (the card `pretend` hides from).
++    #[cfg(test)]
++    fn full() -> Caps {
++        Caps {
++            shader_model: D3D_SHADER_MODEL_6_8.0,
++            mesh: true,
++            rt_tier: D3D12_RAYTRACING_TIER_1_1.0,
++            barycentrics: true,
++            stencil_ref: true,
++            upload_heaps: true,
++            heap_tier: 2,
++            waves: (32, 32),
++            int64: true,
++            binding_tier3: true,
++            wave_ops: true,
++            typed_uav_loads: true,
++        }
++    }
++
++    /// The same with what a GTX 1080 Ti lacks taken away.
++    fn into_pascal(self) -> Caps {
++        Caps {
++            mesh: false,
++            rt_tier: self.rt_tier.min(D3D12_RAYTRACING_TIER_1_0.0),
++            barycentrics: false,
++            stencil_ref: false,
++            upload_heaps: false,
++            heap_tier: 1,
++            ..self
++        }
++    }
++
++    /// Why a program whose container declares the `SFI0` bits `features` cannot run on this
++    /// card; `None` when it can, as far as the layer checks.
++    pub(crate) fn lacks(&self, features: u64) -> Option<&'static str> {
++        if features & SFI0_RAYTRACING_1_1 != 0 && self.rt_tier < D3D12_RAYTRACING_TIER_1_1.0 {
++            return Some(
++                "its program traces rays (inline ray queries), which need ray tracing tier 1.1",
++            );
++        }
++        if features & SFI0_BARYCENTRICS != 0 && !self.barycentrics {
++            return Some(
++                "its program reads barycentrics (SV_Barycentrics), which the host GPU lacks",
++            );
++        }
++        if features & SFI0_STENCIL_REF != 0 && !self.stencil_ref {
++            return Some(
++                "its program writes the stencil reference (SV_StencilRef), which the host GPU lacks",
++            );
++        }
++        None
++    }
++
++    /// The features every translated program uses that the device lacks: a card without
++    /// one refuses every pipeline whose program uses it (the driver answers `E_INVALIDARG`).
++    pub(crate) fn missing(&self) -> Vec<&'static str> {
++        [
++            (self.shader_model >= D3D_SHADER_MODEL_6_6.0, "shader model 6.6"),
++            (self.binding_tier3, "resource binding tier 3 (heaps indexed from shaders)"),
++            (self.int64, "64-bit integer shader operations"),
++            (self.wave_ops, "wave operations"),
++            (self.typed_uav_loads, "typed unordered-access loads of additional formats"),
++        ]
++        .into_iter()
++        .filter(|(has, _)| !has)
++        .map(|(_, what)| what)
++        .collect()
++    }
++
++    fn query(device: &ID3D12Device) -> Caps {
++        fn ask<T: Default>(device: &ID3D12Device, feature: D3D12_FEATURE, mut data: T) -> T {
++            // SAFETY: a feature structure of the asked kind and its size, into a local.
++            let asked = unsafe {
++                device.CheckFeatureSupport(feature, (&raw mut data).cast(), size_of::<T>() as u32)
++            };
++            if asked.is_ok() { data } else { T::default() }
++        }
++        let shader_model = [
++            D3D_SHADER_MODEL_6_8,
++            D3D_SHADER_MODEL_6_7,
++            D3D_SHADER_MODEL_6_6,
++        ]
++        .into_iter()
++        .map(|m| {
++            ask(
++                device,
++                D3D12_FEATURE_SHADER_MODEL,
++                D3D12_FEATURE_DATA_SHADER_MODEL {
++                    HighestShaderModel: m,
++                },
++            )
++        })
++        .map(|m| m.HighestShaderModel.0)
++        .find(|&m| m != 0)
++        .unwrap_or(0);
++        let o = ask(
++            device,
++            D3D12_FEATURE_D3D12_OPTIONS,
++            D3D12_FEATURE_DATA_D3D12_OPTIONS::default(),
++        );
++        let o1 = ask(
++            device,
++            D3D12_FEATURE_D3D12_OPTIONS1,
++            D3D12_FEATURE_DATA_D3D12_OPTIONS1::default(),
++        );
++        let o3 = ask(
++            device,
++            D3D12_FEATURE_D3D12_OPTIONS3,
++            D3D12_FEATURE_DATA_D3D12_OPTIONS3::default(),
++        );
++        let o5 = ask(
++            device,
++            D3D12_FEATURE_D3D12_OPTIONS5,
++            D3D12_FEATURE_DATA_D3D12_OPTIONS5::default(),
++        );
++        let o7 = ask(
++            device,
++            D3D12_FEATURE_D3D12_OPTIONS7,
++            D3D12_FEATURE_DATA_D3D12_OPTIONS7::default(),
++        );
++        let o16 = ask(
++            device,
++            D3D12_FEATURE_D3D12_OPTIONS16,
++            D3D12_FEATURE_DATA_D3D12_OPTIONS16::default(),
++        );
++        Caps {
++            shader_model,
++            mesh: o7.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED
++                && shader_model >= D3D_SHADER_MODEL_6_6.0,
++            rt_tier: o5.RaytracingTier.0,
++            barycentrics: o3.BarycentricsSupported.as_bool(),
++            stencil_ref: o.PSSpecifiedStencilRefSupported.as_bool(),
++            upload_heaps: o16.GPUUploadHeapSupported.as_bool(),
++            heap_tier: o.ResourceHeapTier.0,
++            waves: (o1.WaveLaneCountMin, o1.WaveLaneCountMax),
++            int64: o1.Int64ShaderOps.as_bool(),
++            binding_tier3: o.ResourceBindingTier.0 >= D3D12_RESOURCE_BINDING_TIER_3.0,
++            wave_ops: o1.WaveOps.as_bool(),
++            typed_uav_loads: o.TypedUAVLoadAdditionalFormats.as_bool(),
++        }
++    }
++
++    /// A warning for each feature the admitted card lacks.
++    pub(crate) fn warn_missing(&self) {
++        let missing = self.missing();
++        if !missing.is_empty() {
++            tracing::error!(
++                ?missing,
++                "host card: lacks what the translated programs use; every pipeline whose program uses it is refused \
++                 (update the graphics driver: a newer one may add it)"
++            );
++        }
++        let lacks: [(bool, &str); 4] = [
++            (
++                self.mesh,
++                "mesh shaders: every mesh draw is dropped, most of the world is not drawn (no fallback yet)",
++            ),
++            (
++                self.rt_tier >= D3D12_RAYTRACING_TIER_1_1.0,
++                "ray tracing tier 1.1: host ray tracing is off, the programs that trace rays are not run unless LARP_SOFTWARE_RT=1",
++            ),
++            (
++                self.barycentrics,
++                "barycentrics: pixel programs that read them are not run",
++            ),
++            (
++                self.upload_heaps,
++                "GPU upload heaps: scratch memory is in the PC's memory, read over the bus (they need Windows 11 24H2 or newer \
++                 with Resizable BAR on and a current driver; on older Windows builds they are missing even with Resizable \
++                 BAR on, nothing to fix in larp)",
++            ),
++        ];
++        for (_, what) in lacks.iter().filter(|(has, _)| !has) {
++            tracing::warn!("this card lacks {what}");
++        }
++        // No NVIDIA card has it, and no title program seen writes it (no refusal in our 25 larp
++        // runs nor in 4 players' logs): informational; a pipeline refused for it is warned at the
++        // refusal (`pipeline::host`).
++        if !self.stencil_ref {
++            tracing::info!("this card lacks a pixel program's stencil reference: programs that write it are not run");
++        }
++    }
++}
++
++/// The card's features, asked once of the first device given (the host's).
++pub(crate) fn of(device: &ID3D12Device) -> &'static Caps {
++    static CAPS: OnceLock<Caps> = OnceLock::new();
++    CAPS.get_or_init(|| {
++        let caps = Caps::query(device);
++        let caps = if pretend_pascal() { caps.into_pascal() } else { caps };
++        // Software walks are opt-in (`larp_shader::emit::sites::host_ray_queries`): untested on
++        // cards without DXR 1.1, where the programs with host queries are refused as in 1.2.4.2.
++        if larp_shader::emit::sites::host_ray_queries() {
++            if caps.rt_tier < D3D12_RAYTRACING_TIER_1_1.0 {
++                tracing::info!(
++                    "ray-traced effects are left out on this card (no DXR 1.1); LARP_SOFTWARE_RT=1 runs them in software (slow, untested)"
++                );
++            }
++        } else {
++            tracing::info!(
++                tier = format_args!("{}.{}", caps.rt_tier / 10, caps.rt_tier % 10),
++                "ray tracing in software (LARP_SOFTWARE_RT=1): the game's own structure walks are kept in its shaders; slow"
++            );
++        }
++        caps
++    })
++}
++
++/// The `SFI0` feature bits of DXIL container `dxil` (0 where it has none).
++pub(crate) fn features(dxil: &[u8]) -> u64 {
++    larp_shader::Container::parse(dxil)
++        .ok()
++        .and_then(|c| {
++            c.part(larp_shader::FourCC::SFI0)
++                .and_then(|p| p.data.get(..8)?.try_into().ok())
++        })
++        .map_or(0, u64::from_le_bytes)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn a_card_with_everything_misses_nothing() {
++        let all = Caps::full();
++        assert!(all.missing().is_empty());
++        assert!(all.clone().into_pascal().missing().is_empty(), "a GTX 1080 Ti has them all");
++        let old = Caps { shader_model: D3D_SHADER_MODEL_6_5.0, int64: false, ..all };
++        assert_eq!(old.missing(), ["shader model 6.6", "64-bit integer shader operations"]);
++    }
++
++    #[test]
++    fn pretend_values() {
++        assert!(pretend_of(Some("pascal")));
++        assert!(pretend_of(Some(" GTX1080Ti ")));
++        assert!(!pretend_of(Some("turing")));
++        assert!(!pretend_of(None));
++    }
++
++    #[test]
++    fn pascal_lacks_what_it_should() {
++        let p = Caps::full().into_pascal();
++        assert!(!p.mesh && !p.barycentrics && !p.stencil_ref && !p.upload_heaps);
++        assert_eq!(p.rt_tier, D3D12_RAYTRACING_TIER_1_0.0);
++        assert_eq!(p.heap_tier, 1);
++        // A card without ray tracing keeps none.
++        let none = Caps {
++            rt_tier: 0,
++            ..Caps::full()
++        }
++        .into_pascal();
++        assert_eq!(none.rt_tier, 0);
++    }
++
++    #[test]
++    fn programs_refused_by_their_features() {
++        let full = Caps::full();
++        let pascal = Caps::full().into_pascal();
++        for bits in [SFI0_RAYTRACING_1_1, SFI0_BARYCENTRICS, SFI0_STENCIL_REF] {
++            assert_eq!(full.lacks(bits), None);
++            assert!(pascal.lacks(bits | 0x1).is_some(), "{bits:#x}");
++        }
++        // Wave ops, int64, 64-bit atomics, heap indexing: a GTX 1080 Ti has them.
++        assert_eq!(
++            pascal.lacks(0x4000 | 0x8000 | 0x40_0000 | 0x1000_0000 | 0x200_0000 | 0x400_0000),
++            None
++        );
++    }
++}
+diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
+index 4164d6f01138e90ec4cd0f34f81821fdc17ea4e4..7529e4bec6e52ab098acf7c3bfa85b2d5963ee11 100644
+--- a/crates/larp-gpu/src/lib.rs
++++ b/crates/larp-gpu/src/lib.rs
+@@ -150,6 +150,7 @@ pub mod tonemap;
+ pub mod hwinfo;
+ pub(crate) mod hudless;
+ mod host;
++mod hostcaps;
+ pub mod nvapi;
+ mod indirect;
+ 
+diff --git a/crates/larp-gpu/src/nvapi/mapping.rs b/crates/larp-gpu/src/nvapi/mapping.rs
+index c9e6f6d4a1b7d2da940481427e882460e254bfb0..e01267837c7aa4fd100029b37494f4810d4f1b64 100644
+--- a/crates/larp-gpu/src/nvapi/mapping.rs
++++ b/crates/larp-gpu/src/nvapi/mapping.rs
+@@ -24,7 +24,7 @@ pub(crate) fn gpu_upload_heaps(device: &ID3D12Device) -> bool {
+             size_of_val(&options) as u32,
+         )
+     };
+-    asked.is_ok() && options.GPUUploadHeapSupported.as_bool()
++    asked.is_ok() && options.GPUUploadHeapSupported.as_bool() && !crate::hostcaps::pretend_pascal()
+ }
+ 
+ pub(crate) fn choose(host: &crate::host::Host) -> Option<Kind> {
+diff --git a/crates/larp-gpu/src/pipeline/host.rs b/crates/larp-gpu/src/pipeline/host.rs
+index 7536a31850922e0971c2c07f8dbc45f50c6fdfc0..acfee93309f14577a1c9e41738f718d390124275 100644
+--- a/crates/larp-gpu/src/pipeline/host.rs
++++ b/crates/larp-gpu/src/pipeline/host.rs
+@@ -1140,6 +1140,15 @@ impl HostPipeline {
+             let fallback = fallbacks.as_ref().is_some_and(|v| v[k]);
+             let translated = selected(k).ok_or(BuildOutcome::Refused)?;
+             let t = &translated.host;
++            // On a fully capable device skip the container walk. On retries
++            // check the selected stage, which can be the original translation.
++            let caps = crate::hostcaps::of(device);
++            if (caps.rt_tier < D3D12_RAYTRACING_TIER_1_1.0 || !caps.barycentrics || !caps.stencil_ref)
++                && let Some(why) = caps.lacks(crate::hostcaps::features(&t.dxil))
++            {
++                let _ = refuse(why, shaders);
++                return Err(BuildOutcome::Refused);
++            }
+             let mut stage = Stage {
+                 shader: shader.clone(),
+                 user_data: user_data[k],
+diff --git a/crates/larp-gpu/src/poolheap.rs b/crates/larp-gpu/src/poolheap.rs
+index 6cbedf02fd59fb39a4453b5241b4c8f814a6ccf4..91278822c78d6975189f90ce010e3139e013531c 100644
+--- a/crates/larp-gpu/src/poolheap.rs
++++ b/crates/larp-gpu/src/poolheap.rs
+@@ -616,7 +616,8 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement:
+         )
+     }
+     .is_ok()
+-        && options.ResourceHeapTier.0 >= D3D12_RESOURCE_HEAP_TIER_2.0;
++        && options.ResourceHeapTier.0 >= D3D12_RESOURCE_HEAP_TIER_2.0
++        && !crate::hostcaps::pretend_pascal();
+     let mut ones: Vec<One> = Vec::new();
+     let mut by_page: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
+     for (&address, m) in members.range(range.0..range.1) {
+diff --git a/crates/larp-gpu/src/rt.rs b/crates/larp-gpu/src/rt.rs
+index 409cedff7f228cfb84edaed04f70a6e973f659fc..1b0d51b7c37f83965031c41117ec33cd26139ba0 100644
+--- a/crates/larp-gpu/src/rt.rs
++++ b/crates/larp-gpu/src/rt.rs
+@@ -341,7 +341,7 @@ pub(crate) fn active() -> bool {
+ fn make_ready() -> Option<Ready> {
+     let _zone = larp_tracy::zone!("ray tracing: set-up");
+     let host = host()?;
+-    let tier = crate::host::raytracing_tier(&host.device).unwrap_or(0);
++    let tier = crate::hostcaps::of(&host.device).rt_tier;
+     TIER.store(tier as u64, Ordering::Relaxed);
+     tracing::info!(tier = %crate::host::tier_text(tier), "host ray tracing: the device's ray-tracing tier");
+     if tier < D3D12_RAYTRACING_TIER_1_1.0 {

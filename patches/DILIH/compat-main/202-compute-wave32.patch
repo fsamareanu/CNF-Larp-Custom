@@ -1,0 +1,125 @@
+diff --git a/apps/larp/build.rs b/apps/larp/build.rs
+index 88aee851a03356ea273a78b9524216dfb2f178c6..43f864caa91c3e123fcc6b5118f6cb51198b0204 100644
+--- a/apps/larp/build.rs
++++ b/apps/larp/build.rs
+@@ -174,6 +174,7 @@ fn dxc() -> PathBuf {
+ fn compile(
+     dxc: &Path,
+     from: &Path,
++    source: &Path,
+     to: &Path,
+     profile: &str,
+     heap_size: Option<u32>,
+@@ -203,8 +204,11 @@ fn compile(
+     if let Some(define) = define {
+         command.arg(format!("-D{define}"));
+     }
++    if source != from {
++        command.arg("-I").arg(from.parent().unwrap_or(Path::new(".")));
++    }
+     let run = command
+-        .arg(from)
++        .arg(source)
+         .arg("-Fo")
+         .arg(&part)
+         .output()
+@@ -286,6 +290,7 @@ fn replacements() -> Vec<String> {
+     include = include.max(modified(&Path::new(env!("CARGO_MANIFEST_DIR")).join("build.rs")));
+     let mut failed: Vec<String> = Vec::new();
+     let mut built = Vec::new();
++    let mut pinned = std::collections::HashMap::new();
+     let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str, Option<&'static str>)> = Vec::new();
+     for path in &files {
+         let (Some(name), Some(kind)) =
+@@ -365,6 +370,7 @@ fn replacements() -> Vec<String> {
+         .chain(uses_rt_counts.then(|| (counted.clone(), uses_layout.then_some(1_000_000), "-O3", Some(RT_COUNTS_DEFINE))))
+         .chain((uses_rt_counts && uses_layout).then(|| (counted.join("heap-2097152"), Some(2_097_152), "-O3", Some(RT_COUNTS_DEFINE))))
+         .collect();
++        let before = jobs.len();
+         for (dir, heap_size, opt_flag, define) in variants {
+             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+             let to = dir.join(format!("{name}.dxil"));
+@@ -373,6 +379,17 @@ fn replacements() -> Vec<String> {
+             }
+             jobs.push((path.as_path(), to, profile, heap_size, opt_flag, define));
+         }
++        // One producer per source. Heap, diagnostics and vendor jobs can then
++        // read the same immutable copy, even when dxc runs concurrently.
++        if jobs.len() != before
++            && profile.starts_with("cs_")
++            && let Some(text) = shader_sources::pin_wave32(&source, path)
++        {
++            let dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
++            let copy = dir.join(format!("{name}.hlsl"));
++            std::fs::write(&copy, text).unwrap_or_else(|e| panic!("{}: {e}", copy.display()));
++            pinned.insert(path.as_path(), copy);
++        }
+     }
+     if !jobs.is_empty() {
+         // Every job runs in the pool (see `parallel_jobs`), largest first, so
+@@ -389,7 +406,8 @@ fn replacements() -> Vec<String> {
+                         let Some(&(from, ref to, profile, heap_size, opt_flag, define)) = jobs.get(index) else {
+                             break;
+                         };
+-                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag, define) {
++                        let source = pinned.get(from).map_or(from, PathBuf::as_path);
++                        if let Err(e) = compile(&compiler, from, source, to, profile, heap_size, opt_flag, define) {
+                             compile_failed.lock().unwrap().push((index, e));
+                         }
+                     }
+diff --git a/apps/larp/build_support/shader_sources.rs b/apps/larp/build_support/shader_sources.rs
+index 233e9b5f8d1235eeed603ae95d62dee9daba8089..71c5b7cd7726605bd8be2f6b90973347f75d877c 100644
+--- a/apps/larp/build_support/shader_sources.rs
++++ b/apps/larp/build_support/shader_sources.rs
+@@ -64,3 +64,29 @@ pub(crate) fn mentions(
+     }
+     false
+ }
++
++/// A compute source with `[WaveSize(32)]` put before its `[numthreads(...)]`, where it declares
++/// no wave size of its own; `None` where it does, or where it has no one `[numthreads]` line to
++/// put it before. The replacements were made and tested on NVIDIA, whose waves are all 32
++/// lanes; an AMD card would otherwise be free to run them in waves of 64. The pin goes on the
++/// same line, after a `#line` naming the source, so dxc's messages keep its lines.
++pub(crate) fn pin_wave32(source: &str, from: &Path) -> Option<String> {
++    let attribute = |l: &str, name: &str| l.trim_start().starts_with(name);
++    if source.lines().any(|l| attribute(l, "[WaveSize")) {
++        return None;
++    }
++    let mut at = source.lines().enumerate().filter(|(_, l)| attribute(l, "[numthreads")).map(|(i, _)| i);
++    let (Some(line), None) = (at.next(), at.next()) else {
++        return None;
++    };
++    let name = from.display().to_string().replace('\\', "/");
++    let mut pinned = format!("#line 1 \"{name}\"\n");
++    for (i, l) in source.lines().enumerate() {
++        if i == line {
++            pinned.push_str("[WaveSize(32)] ");
++        }
++        pinned.push_str(l);
++        pinned.push('\n');
++    }
++    Some(pinned)
++}
+diff --git a/apps/larp/tests/shader_sources.rs b/apps/larp/tests/shader_sources.rs
+index ee5fa56ead3bb24c33ddedf891a1ce56c06ebdec..bb748f83aef7d286661b5bb9747dd107d7c26379 100644
+--- a/apps/larp/tests/shader_sources.rs
++++ b/apps/larp/tests/shader_sources.rs
+@@ -335,3 +335,17 @@ fn shadow_replacements_keep_wave32_on_both_host_profiles() {
+         }
+     }
+ }
++
++#[test]
++fn wave32_only_for_one_unconstrained_compute_entry() {
++    use shader_sources::pin_wave32;
++    let path = std::path::Path::new("local/program.hlsl");
++    let entry = "[numthreads(8, 8, 1)]";
++    let source = format!("// a comment\n{entry}\nvoid main() {{}}\n");
++    let pinned = pin_wave32(&source, path).unwrap();
++    assert_eq!(pinned, format!("#line 1 \"local/program.hlsl\"\n// a comment\n[WaveSize(32)] {entry}\nvoid main() {{}}\n"));
++    assert!(pin_wave32(&pinned, path).is_none());
++    assert!(pin_wave32(&format!("[WaveSize(64)]\n{entry}"), path).is_none());
++    assert!(pin_wave32(&format!("{entry}\n{entry}"), path).is_none());
++    assert!(pin_wave32("void main() {}", path).is_none());
++}

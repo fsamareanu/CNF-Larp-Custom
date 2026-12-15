@@ -1,0 +1,111 @@
+diff --git a/crates/larp-hle/src/modules/gameinput/mouse.rs b/crates/larp-hle/src/modules/gameinput/mouse.rs
+index 163b28d26a362cc45553667bb4ab27f9468bcf05..834fd0c78676f3bbd13777fd4741f98b816b3746 100644
+--- a/crates/larp-hle/src/modules/gameinput/mouse.rs
++++ b/crates/larp-hle/src/modules/gameinput/mouse.rs
+@@ -3105,7 +3105,7 @@ fn keep_clipped(hwnd: windows_sys::Win32::Foundation::HWND, force: bool) {
+ pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) -> bool {
+     let target = hwnd as usize;
+     if capture {
+-        if target == 0 {
++        if target == 0 || cursor_free() {
+             return false;
+         }
+         let _state_guard = CAPTURE_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+@@ -3227,7 +3227,7 @@ fn map_route(wheel_only: bool, message: u32) -> MapRoute {
+ #[cfg(windows)]
+ pub(super) fn retake_after_release() {
+     let hwnd = raw_input_hwnd();
+-    if hwnd == 0 || !mnk_enabled() {
++    if hwnd == 0 || !mnk_enabled() || cursor_free() {
+         return;
+     }
+     if crate::settings::is_open() {
+@@ -3280,6 +3280,30 @@ fn should_hide_pad_cursor(message: u32, lparam: isize, foreground: bool) -> bool
+     message == wm::WM_SETCURSOR && foreground && (lparam as u16) == wm::HTCLIENT as u16
+ }
+ 
++/// F2 releases the pointer over the presentation window (larp-frontier
++/// via DILIH). Keep ShowCursor accounting on the existing window owner.
++static FREE_CURSOR: AtomicBool = AtomicBool::new(false);
++
++pub(super) fn cursor_free() -> bool {
++    FREE_CURSOR.load(Ordering::Acquire)
++}
++
++fn free_key(message: u32, wparam: usize, lparam: isize) -> Option<bool> {
++    const VK_F2: usize = 0x71;
++    const REPEAT: isize = 1 << 30;
++    (message == windows_sys::Win32::UI::WindowsAndMessaging::WM_KEYDOWN && wparam == VK_F2)
++        .then_some(lparam & REPEAT == 0)
++}
++
++#[test]
++fn only_the_first_f2_keydown_toggles_the_cursor() {
++    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
++    assert_eq!(free_key(wm::WM_KEYDOWN, 0x71, 0), Some(true));
++    assert_eq!(free_key(wm::WM_KEYDOWN, 0x71, 1 << 30), Some(false));
++    assert_eq!(free_key(wm::WM_KEYUP, 0x71, 0), None);
++    assert_eq!(free_key(wm::WM_KEYDOWN, 0x79, 0), None);
++}
++
+ #[cfg(windows)]
+ pub fn handle_window_message(
+     hwnd: windows_sys::Win32::Foundation::HWND,
+@@ -3297,6 +3321,36 @@ pub fn handle_window_message(
+     } else {
+         false
+     };
++    if (message == wm::WM_KEYDOWN || cursor_free())
++        && !hwnd.is_null() && hwnd == larp_gpu::presentation_hwnd()
++    {
++        if let Some(toggle) = free_key(message, wparam, lparam) {
++            if toggle {
++                let free = !FREE_CURSOR.fetch_xor(true, Ordering::AcqRel);
++                if free {
++                    FOCUS_RELEASED.store(owns_capture(target), Ordering::Relaxed);
++                    set_capture(hwnd, false);
++                    crate::mouselook::set_captured(hwnd, false);
++                    crate::mouselook::confine(hwnd, false);
++                    crate::mapmouse::on_focus_lost();
++                    pad_cursor::restore_for_settings(hwnd);
++                } else if FOCUS_RELEASED.load(Ordering::Relaxed) {
++                    os_post_cursor_sync(target);
++                }
++                tracing::info!(free, "mouse pointer: F2");
++            }
++            return true;
++        }
++        if cursor_free() {
++            if message == wm::WM_SETCURSOR && should_hide_pad_cursor(message, lparam, os_is_foreground(target)) {
++                pad_cursor::restore_for_settings(hwnd);
++                return true;
++            }
++            if matches!(message, wm::WM_INPUT | wm::WM_NULL | wm::WM_MOUSEFIRST..=wm::WM_MOUSELAST) {
++                return false;
++            }
++        }
++    }
+     if pad_cursor::handle(hwnd, message, wparam, lparam) {
+         return true;
+     }
+diff --git a/crates/larp-hle/src/modules/gameinput/mouse/pad_cursor.rs b/crates/larp-hle/src/modules/gameinput/mouse/pad_cursor.rs
+index ea2a2a88fcfcb48c7177bcfe2643523e1bee9359..ba043271d094eaf105facfa858f5f7eaa4987a02 100644
+--- a/crates/larp-hle/src/modules/gameinput/mouse/pad_cursor.rs
++++ b/crates/larp-hle/src/modules/gameinput/mouse/pad_cursor.rs
+@@ -68,7 +68,7 @@ fn over_client(hwnd: HWND, p: POINT) -> bool {
+ }
+ 
+ fn auto_target() -> Option<HWND> {
+-    if !on() {
++    if !on() || super::cursor_free() {
+         return None;
+     }
+     let raw = super::raw_input_hwnd();
+@@ -132,6 +132,7 @@ fn apply_gesture(hwnd: HWND, x: i32, y: i32) {
+     // Discard a stale request if focus, input mode or the pointer changed in transit.
+     if is_foreground(hwnd)
+         && on()
++        && !super::cursor_free()
+         && !crate::settings::is_open()
+         && let Some(p) = position()
+         && (p.x, p.y) == (x, y)

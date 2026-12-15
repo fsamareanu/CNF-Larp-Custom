@@ -1,0 +1,406 @@
+diff --git a/crates/larp-pipeline/src/lib.rs b/crates/larp-pipeline/src/lib.rs
+index cd4b0f58ad93340044b2db611b880fbc671554dd..357f733bcf72086de2fdaab3966c34464870d422 100644
+--- a/crates/larp-pipeline/src/lib.rs
++++ b/crates/larp-pipeline/src/lib.rs
+@@ -10,6 +10,7 @@
+ //! a game update or a converter fix only redoes what changed.
+ 
+ mod cache;
++pub mod prune;
+ 
+ pub use cache::{Cache, CacheKey};
+ 
+diff --git a/crates/larp-pipeline/src/prune.rs b/crates/larp-pipeline/src/prune.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..f87bd9c0851f4c1d965155ff1bc02e58d0a139eb
+--- /dev/null
++++ b/crates/larp-pipeline/src/prune.rs
+@@ -0,0 +1,237 @@
++//! DILIH 1.4.1 cache policy adapted to the shared LarpCity layout.
++//! Only previously leased pipeline sets are eligible. Shader shards, active
++//! sets, unknown files and unmarked directories are never cleanup targets.
++//! Measure idleness per set, so no filesystem work is added to blob reads.
++
++use std::fs::{self, File};
++use std::io::{self, Read};
++use std::path::{Path, PathBuf};
++use std::time::{Duration, SystemTime};
++
++const LEASE: &str = ".larp-blob-use-v1";
++const ORPHAN_DAYS: u32 = 60;
++const TOUCH_DAYS: u32 = 7;
++/// The size cap's default, GB.
++pub const DEFAULT_MAX_GB: u64 = 24;
++
++const DAY: Duration = Duration::from_secs(24 * 3600);
++
++/// `LARP_CACHE_PRUNE`.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum Mode {
++    /// `0` (or `off`): the start of a run deletes nothing.
++    Off,
++    /// `dry`: says what it would delete, deletes nothing.
++    Dry,
++    /// Unset or anything else: on.
++    On,
++}
++
++impl Mode {
++    pub fn from_env() -> Mode {
++        Mode::parse(std::env::var("LARP_CACHE_PRUNE").ok().as_deref())
++    }
++
++    fn parse(value: Option<&str>) -> Mode {
++        match value.map(str::trim) {
++            Some("0" | "off") => Mode::Off,
++            Some("dry") => Mode::Dry,
++            _ => Mode::On,
++        }
++    }
++}
++
++/// `LARP_CACHE_MAX_GB` in bytes ([`DEFAULT_MAX_GB`] unset or unreadable; `0`:
++/// no cap).
++pub fn max_bytes_from_env() -> Option<u64> {
++    max_bytes(std::env::var("LARP_CACHE_MAX_GB").ok().as_deref())
++}
++
++fn max_bytes(value: Option<&str>) -> Option<u64> {
++    let gb = value
++        .and_then(|v| v.trim().parse::<f64>().ok())
++        .filter(|g| g.is_finite() && *g >= 0.0)
++        .unwrap_or(DEFAULT_MAX_GB as f64);
++    (gb > 0.0).then_some((gb * (1u64 << 30) as f64) as u64)
++}
++
++/// Reject junctions as well as symbolic links, including at the cache root.
++fn plain(path: &Path) -> io::Result<fs::Metadata> {
++    let m = fs::symlink_metadata(path)?;
++    #[cfg(windows)]
++    {
++        use std::os::windows::fs::MetadataExt;
++        if m.file_attributes() & 0x400 != 0 {
++            return Err(io::ErrorKind::InvalidInput.into());
++        }
++    }
++    if m.is_symlink() {
++        return Err(io::ErrorKind::InvalidInput.into());
++    }
++    Ok(m)
++}
++
++fn hex(s: &str, width: usize) -> bool {
++    s.len() == width && s.bytes().all(|b| b.is_ascii_hexdigit())
++}
++
++/// Match the precise names made by pipeline/blobs.rs, including Wine and PIX.
++fn known(name: &str) -> bool {
++    let Some(key) = name.strip_prefix("blobs-") else { return name == "blobs" };
++    if key == "pix" || hex(key, 16) {
++        return true;
++    }
++    let Some(windows) = key.strip_prefix("windows-v1-") else { return false };
++    let mut parts = windows.split('-');
++    parts.next().is_some_and(|s| hex(s, 64))
++        && parts.next().is_some_and(|s| hex(s, 16))
++        && matches!(parts.next(), Some("plain" | "pix"))
++        && parts.next().is_none_or(|s| s.strip_prefix("sdk").is_some_and(|n| n.parse::<u32>().is_ok()))
++        && parts.next().is_none()
++}
++
++/// Hold this handle for the entire lifetime of the store, including precompile.
++/// Never replace or truncate a marker. Readers share it. A cleaner must take
++/// it exclusively, and leaves it in place so a second opener sees the same file.
++pub fn lease(dir: &Path) -> io::Result<File> {
++    if !dir.file_name().and_then(|v| v.to_str()).is_some_and(known) {
++        return Err(io::ErrorKind::InvalidInput.into());
++    }
++    fs::create_dir_all(dir)?;
++    plain(dir)?;
++    let path = dir.join(LEASE);
++    let file = match File::create_new(&path) {
++        Ok(f) => f,
++        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => open_marker(&path)?,
++        Err(e) => return Err(e),
++    };
++    file.lock_shared()?;
++    file.set_modified(SystemTime::now())?;
++    Ok(file)
++}
++
++fn open_marker(path: &Path) -> io::Result<File> {
++    let m = plain(path)?;
++    if !m.is_file() || m.len() != 0 {
++        return Err(io::ErrorKind::InvalidInput.into());
++    }
++    File::options().read(true).write(true).open(path)
++}
++
++#[derive(Default, Debug)]
++pub struct Report {
++    pub dry: bool,
++    pub entries: u64,
++    pub freed: u64,
++    pub failed: u64,
++}
++
++impl Report {
++    pub fn line(&self) -> String {
++        let what = if self.entries == 0 { "nothing old".to_owned() } else { format!("{} inactive blobs", self.entries) };
++        let verb = if self.dry { "would free" } else { "freed" };
++        format!("cache: {what}, {verb} {} bytes, {} failed", self.freed, self.failed)
++    }
++}
++
++/// Only count regular files under real directories toward the soft limit.
++fn size(path: &Path) -> u64 {
++    let Ok(m) = plain(path) else { return 0 };
++    if m.is_file() {
++        return m.len();
++    }
++    let Ok(children) = fs::read_dir(path) else { return 0 };
++    children.flatten().fold(0u64, |n, e| n.saturating_add(size(&e.path())))
++}
++
++/// A 32-digit blob key, split 2/30, and a matching length-prefixed header.
++/// A name alone never authorizes removal of an arbitrary file.
++fn blob(path: &Path, last: SystemTime) -> Option<u64> {
++    if !hex(path.file_name()?.to_str()?, 30) {
++        return None;
++    }
++    let m = plain(path).ok()?;
++    if !m.is_file() || m.len() <= 32 || m.modified().ok()? > last {
++        return None;
++    }
++    let mut header = [0; 16];
++    File::open(path).ok()?.read_exact(&mut header).ok()?;
++    let len = u64::from_le_bytes(header[8..].try_into().ok()?);
++    (&header[..8] == b"VICBLOB1" && len == m.len() - 32).then_some(m.len())
++}
++
++fn directories(path: &Path) -> impl Iterator<Item = PathBuf> {
++    fs::read_dir(path).into_iter().flatten().flatten().map(|e| e.path())
++        .filter(|p| plain(p).is_ok_and(|m| m.is_dir()))
++}
++
++/// Protect the newest set (including ties) even outside a run. A missing,
++/// locked, malformed or changed marker fails closed. Never remove a tree.
++pub fn prune(root: &Path, dry: bool, cap: Option<u64>, now: SystemTime) -> Report {
++    let mut report = Report { dry, ..Report::default() };
++    let pipelines = root.join("pipelines");
++    if plain(root).is_err() || plain(&pipelines).is_err() {
++        return report;
++    }
++    let mut sets = Vec::new();
++    for dir in directories(&pipelines) {
++        if dir.file_name().and_then(|s| s.to_str()).is_some_and(known)
++            && let Ok(marker) = open_marker(&dir.join(LEASE))
++            && let Ok(last) = marker.metadata().and_then(|m| m.modified())
++        {
++            sets.push((last, dir));
++        }
++    }
++    sets.sort();
++    let Some(&(newest, _)) = sets.last() else { return report };
++    let mut excess = None;
++    for (last, dir) in sets {
++        let idle = now.duration_since(last).unwrap_or_default();
++        if last >= newest || idle < DAY * TOUCH_DAYS {
++            continue;
++        }
++        if idle < DAY * ORPHAN_DAYS {
++            let Some(limit) = cap else { continue };
++            if *excess.get_or_insert_with(|| {
++                let removed = if dry { report.freed } else { 0 };
++                size(root).saturating_sub(removed).saturating_sub(limit)
++            }) == 0 {
++                break;
++            }
++        }
++        let Ok(marker) = open_marker(&dir.join(LEASE)) else { continue };
++        if marker.try_lock().is_err() || marker.metadata().and_then(|m| m.modified()).ok() != Some(last) {
++            continue;
++        }
++        let Some(cutoff) = now.checked_sub(DAY * if excess.is_some() { TOUCH_DAYS } else { ORPHAN_DAYS }) else {
++            continue;
++        };
++        for shard in directories(&dir) {
++            if !shard.file_name().and_then(|s| s.to_str()).is_some_and(|s| hex(s, 2)) {
++                continue;
++            }
++            let Ok(files) = fs::read_dir(&shard) else { continue };
++            for entry in files.flatten() {
++                let path = entry.path();
++                let Some(len) = blob(&path, cutoff) else { continue };
++                if dry || fs::remove_file(path).is_ok() {
++                    report.entries += 1;
++                    report.freed += len;
++                    if let Some(left) = &mut excess {
++                        *left = left.saturating_sub(len);
++                        if *left == 0 {
++                            return report;
++                        }
++                    }
++                } else {
++                    report.failed += 1;
++                }
++            }
++        }
++    }
++    report
++}
++
++#[cfg(test)]
++#[path = "prune/tests.rs"]
++mod tests;
+diff --git a/crates/larp-pipeline/src/prune/tests.rs b/crates/larp-pipeline/src/prune/tests.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..c11f2595b661d49b68fb6e21d17f9d2a4e9ffe42
+--- /dev/null
++++ b/crates/larp-pipeline/src/prune/tests.rs
+@@ -0,0 +1,145 @@
++use super::*;
++
++struct Root(PathBuf);
++
++impl Root {
++    fn new() -> Self {
++        static ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
++        let id = ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++        let root = std::env::temp_dir().join(format!("larp-blob-policy-{}-{id}", std::process::id()));
++        fs::create_dir(&root).unwrap();
++        Self(root)
++    }
++
++    fn entry(&self, relative: &str, days: u32) -> PathBuf {
++        let dir = self.0.join(relative);
++        let path = dir.join("ab").join("c".repeat(30));
++        fs::create_dir_all(path.parent().unwrap()).unwrap();
++        let mut bytes = [0u8; 35];
++        bytes[..8].copy_from_slice(b"VICBLOB1");
++        bytes[8] = 3;
++        fs::write(&path, bytes).unwrap();
++        let when = SystemTime::now() - DAY * days;
++        for file in [&path, &dir.join(LEASE)] {
++            File::options().write(true).create(true).truncate(false).open(file).unwrap().set_modified(when).unwrap();
++        }
++        path
++    }
++}
++
++impl Drop for Root {
++    fn drop(&mut self) {
++        fs::remove_dir_all(&self.0).unwrap();
++    }
++}
++
++#[test]
++fn only_confirmed_inactive_blobs_are_removed() {
++    let r = Root::new();
++    let old = r.entry("pipelines/blobs-pix", 90);
++    let newest = r.entry("pipelines/blobs", 70);
++    let shared = r.entry("shaders", 100);
++    let other = r.entry("pipelines/blobs-other", 100);
++    let no_marker = r.entry("pipelines/blobs-0123456789abcdef", 100);
++    fs::remove_file(no_marker.parent().unwrap().parent().unwrap().join(LEASE)).unwrap();
++    let notes = old.with_file_name("notes.txt");
++    fs::write(&notes, "keep").unwrap();
++    let now = SystemTime::now();
++    assert_eq!(prune(&r.0, true, None, now).freed, 35);
++    assert!(old.exists());
++    assert_eq!(prune(&r.0, false, None, now).entries, 1);
++    assert!(!old.exists());
++    for path in [newest, shared, other, no_marker, notes] {
++        assert!(path.exists(), "lost {}", path.display());
++    }
++}
++
++#[test]
++fn other_readers_and_recent_entries_stay_even_above_the_cap() {
++    let r = Root::new();
++    let busy = r.entry("pipelines/blobs", 80);
++    let dir = busy.parent().unwrap().parent().unwrap();
++    let reader = lease(dir).unwrap();
++    let second = lease(dir).unwrap();
++    reader.set_modified(SystemTime::now() - DAY * 80).unwrap();
++    let warm = r.entry("pipelines/blobs-pix", 3);
++    let cold = r.entry("pipelines/blobs-0123456789abcdef", 8);
++    let native = format!("pipelines/blobs-windows-v1-{}-0123456789abcdef-plain-sdk621", "a".repeat(64));
++    let current = r.entry(&native, 0);
++    let now = SystemTime::now();
++    assert_eq!(prune(&r.0, false, None, now).entries, 0);
++    assert_eq!(prune(&r.0, false, Some(1), now).entries, 1);
++    assert!(!cold.exists() && busy.exists() && warm.exists() && current.exists());
++    drop(reader);
++    assert_eq!(prune(&r.0, false, None, now).entries, 0);
++    drop(second);
++    assert_eq!(prune(&r.0, false, None, now).entries, 1);
++}
++
++#[test]
++fn malformed_header_or_marker_never_qualifies() {
++    let r = Root::new();
++    let bad = r.entry("pipelines/blobs", 80);
++    fs::write(&bad, [0; 40]).unwrap();
++    File::options().write(true).open(&bad).unwrap().set_modified(SystemTime::now() - DAY * 80).unwrap();
++    let other = r.entry("pipelines/blobs-pix", 80);
++    fs::write(other.parent().unwrap().parent().unwrap().join(LEASE), "unrecognized").unwrap();
++    r.entry("pipelines/blobs-0123456789abcdef", 1);
++    assert_eq!(prune(&r.0, false, Some(1), SystemTime::now()).entries, 0);
++    assert!(bad.exists() && other.exists());
++}
++
++#[test]
++fn recently_written_blobs_and_tied_sets_are_kept() {
++    let r = Root::new();
++    let a = r.entry("pipelines/blobs", 80);
++    let b = r.entry("pipelines/blobs-pix", 80);
++    let last = SystemTime::now() - DAY * 80;
++    for path in [&a, &b] {
++        open_marker(&path.parent().unwrap().parent().unwrap().join(LEASE)).unwrap().set_modified(last).unwrap();
++    }
++    assert_eq!(prune(&r.0, false, Some(1), SystemTime::now()).entries, 0);
++    File::options().write(true).open(&b).unwrap().set_modified(SystemTime::now()).unwrap();
++    r.entry("pipelines/blobs-0123456789abcdef", 0);
++    assert_eq!(prune(&r.0, false, Some(1), SystemTime::now()).entries, 1);
++    assert!(b.exists() && !a.exists());
++}
++
++#[test]
++fn only_known_adapter_folders_are_eligible() {
++    let id = "a".repeat(64);
++    let prefix = format!("blobs-windows-v1-{id}-0123456789abcdef-");
++    for suffix in ["plain", "pix", "plain-sdk621"] {
++        assert!(known(&format!("{prefix}{suffix}")));
++    }
++    for suffix in ["", "plain-save", "pix-sdk", "plain-sdk621-copy"] {
++        assert!(!known(&format!("{prefix}{suffix}")));
++    }
++    assert!(!known("blobs-archive"));
++    assert!(!known("shaders"));
++}
++
++#[cfg(unix)]
++#[test]
++fn linked_shard_is_never_followed() {
++    let r = Root::new();
++    let outside = r.entry("other", 90);
++    r.entry("pipelines/blobs", 0);
++    let old = r.entry("pipelines/blobs-pix", 80);
++    std::os::unix::fs::symlink(outside.parent().unwrap(), r.0.join("pipelines/blobs-pix/ef")).unwrap();
++    assert_eq!(prune(&r.0, false, None, SystemTime::now()).entries, 1);
++    assert!(outside.exists() && !old.exists());
++}
++
++#[test]
++fn the_switches() {
++    assert_eq!(Mode::parse(None), Mode::On);
++    assert_eq!(Mode::parse(Some("1")), Mode::On);
++    assert_eq!(Mode::parse(Some("0")), Mode::Off);
++    assert_eq!(Mode::parse(Some(" dry ")), Mode::Dry);
++    assert_eq!(max_bytes(None), Some(DEFAULT_MAX_GB << 30));
++    assert_eq!(max_bytes(Some("junk")), Some(DEFAULT_MAX_GB << 30));
++    assert_eq!(max_bytes(Some("0")), None);
++    assert_eq!(max_bytes(Some("1.5")), Some(3 << 29));
++    assert!(Report::default().line().contains("nothing old"));
++}

@@ -1,0 +1,172 @@
+diff --git a/crates/larp-hle/src/modules/audio.rs b/crates/larp-hle/src/modules/audio.rs
+index c0bd8ed99d2a8c678849fbe7908d4b0653a4a620..4e47972aa1313b4ec7fa048013aabba6f42d0183 100644
+--- a/crates/larp-hle/src/modules/audio.rs
++++ b/crates/larp-hle/src/modules/audio.rs
+@@ -1217,7 +1217,12 @@ impl Xma {
+         }));
+         let mut active = 0;
+         let mut first = true;
+-        while !busy.is_empty() {
++        // A turn writes at most one block and decodes up to two frames ahead.
++        // Bound even malformed looping voices and concurrent mixer drains.
++        for _ in 0..64 {
++            if busy.is_empty() {
++                break;
++            }
+             busy.retain(|&index| {
+                 let Some(context) = self.context(index) else {
+                     return false;
+@@ -1240,7 +1245,7 @@ impl Xma {
+                 };
+                 active += u32::from(first);
+                 let more = step(context, voice, &slot.ring);
+-                let next_state = if voice.ended && voice.pcm.is_empty() {
++                let next_state = if voice.ended && voice.pcm.is_empty() && !tuning().pad_end {
+                     SLOT_DRAINED
+                 } else {
+                     SLOT_ACTIVE
+@@ -1267,11 +1272,28 @@ fn step_output_address(base: u32, write: u32) -> Option<u32> {
+ /// Decode and publish at most one output block. The mixer can advance its
+ /// read position throughout decoding; shared words are read from a snapshot.
+ fn step(context: Context, voice: &mut Voice, ring: &Mutex<Taken>) -> bool {
++    step_with(context, voice, ring, tuning().lead_ms, tuning().pad_end)
++}
++
++fn step_with(context: Context, voice: &mut Voice, ring: &Mutex<Taken>, lead_ms: u32, pad_end: bool) -> bool {
+     let mut decoding = DecoderContext::new(context, ring);
+     let size = decoding.field(0, 22, 5);
+-    if size == 0 || decoding.field(1, 31, 1) == 0 {
++    if size == 0 {
+         return false;
+     }
++    let mut busy = false;
++    if lead_ms > 0 {
++        let want = decoding.rate() as usize * lead_ms as usize / 1000 * decoding.channels();
++        for _ in 0..2 {
++            if voice.pcm.len() >= want || !decode(&mut decoding, voice) {
++                break;
++            }
++            busy = true;
++        }
++    }
++    if decoding.field(1, 31, 1) == 0 {
++        return busy;
++    }
+     // Preserve complete-block publication and the bounded empty-step guard
+     // for skipped frames, input boundaries and malformed looping streams.
+     for _ in 0..8 {
+@@ -1279,8 +1301,11 @@ fn step(context: Context, voice: &mut Voice, ring: &Mutex<Taken>) -> bool {
+             break;
+         }
+     }
++    if pad_end && voice.ended && voice.pcm.is_empty() {
++        voice.pcm.extend(std::iter::repeat_n(0, SAMPLES_PER_BLOCK));
++    }
+     if voice.pcm.is_empty() || (voice.pcm.len() < SAMPLES_PER_BLOCK && !voice.ended) {
+-        return false;
++        return busy;
+     }
+     // Keep our out-of-range ring-offset fix. Only the decoder moves this
+     // write position; samples are ready before the ring lock is taken.
+@@ -1298,11 +1323,17 @@ fn step(context: Context, voice: &mut Voice, ring: &Mutex<Taken>) -> bool {
+     let n1 = take - n0;
+     let dst = pcm_bytes.as_chunks_mut::<2>().0;
+     let mut peak = voice.trace.peak;
++    let gain = output_gain();
++    let scaled = |sample: i16| gain.map_or(sample, |g| {
++        (apply_gain(f32::from(sample) / 32768.0, g) * 32767.0).round() as i16
++    });
+     for (dst_pair, &sample) in dst[..n0].iter_mut().zip(&s0[..n0]) {
++        let sample = scaled(sample);
+         peak = peak.max(sample.saturating_abs());
+         *dst_pair = sample.to_le_bytes();
+     }
+     for (dst_pair, &sample) in dst[n0..n0 + n1].iter_mut().zip(&s1[..n1]) {
++        let sample = scaled(sample);
+         peak = peak.max(sample.saturating_abs());
+         *dst_pair = sample.to_le_bytes();
+     }
+@@ -2006,6 +2037,69 @@ pub(crate) fn module() -> HleModule {
+ mod tests {
+     use super::*;
+ 
++    /// One turn of the decoder on a voice (`step`, under the voice's lock) writes one block
++    /// at most, so a voice's lock is held for a block and the decoder goes round the voices
++    /// a block at a time; the turn says whether there may be more.
++    #[test]
++    fn a_turn_writes_one_block_at_most() {
++        let _serial = lock(&CONTEXT_TESTS);
++        let (mut output, mut output_apu) = (std::ptr::null_mut(), 0);
++        assert_eq!(ApuAlloc(&mut output, &mut output_apu, 4 * BLOCK_BYTES as u32, 0x100, 2), S_OK);
++        let mut words = [0u32; 16];
++        let context = Context(words.as_mut_ptr());
++        context.set(0, 4 << 22);
++        context.set(1, 1 << 31 | 3 << 27);
++        context.set(7, output_apu);
++        let mut voice = voice(8 * SAMPLES_PER_BLOCK);
++        let ring = Mutex::new(Taken::default());
++        for turn in 1..=4 {
++            assert!(step_with(context, &mut voice, &ring, 0, false), "turn {turn}");
++            assert_eq!(voice.trace.produced, turn * SAMPLES_PER_BLOCK, "one block a turn");
++        }
++        assert_eq!((context.field(0, 27, 5), context.field(1, 31, 1)), (0, 0), "full");
++        assert!(!step_with(context, &mut voice, &ring, 0, false), "nothing to do while full");
++        ApuFree(output);
++    }
++
++    /// A voice whose input is used up, its tail out, and that the title keeps enabled: off,
++    /// its ring stays empty and the title never gets the samples it waits for; with
++    /// `LARP_XMA_PAD_END` it goes on in silence, a block a turn, until the ring is full, and a
++    /// refill still brings the stream back.
++    #[test]
++    fn an_ended_voice_goes_on_in_silence_only_with_pad_end() {
++        let _serial = lock(&CONTEXT_TESTS);
++        let (mut output, mut output_apu) = (std::ptr::null_mut(), 0);
++        assert_eq!(ApuAlloc(&mut output, &mut output_apu, 4 * BLOCK_BYTES as u32, 0x100, 2), S_OK);
++        // SAFETY: just allocated.
++        unsafe { output.cast::<u8>().write_bytes(0x55, 4 * BLOCK_BYTES) };
++        for pad_end in [false, true] {
++            let mut words = [0u32; 16];
++            let context = Context(words.as_mut_ptr());
++            context.set(0, 4 << 22);
++            context.set(1, 1 << 31 | 3 << 27);
++            context.set(7, output_apu);
++            let mut voice = voice(0);
++            voice.ended = true;
++            let ring = Mutex::new(Taken::default());
++            let mut turns = 0;
++            while step_with(context, &mut voice, &ring, 0, pad_end) {
++                turns += 1;
++                assert!(turns <= 4, "past a full ring");
++            }
++            if pad_end {
++                assert_eq!(turns, 4, "silence up to the full ring");
++                assert_eq!(context.field(1, 31, 1), 0, "full");
++                // SAFETY: the ring.
++                let ring = unsafe { std::slice::from_raw_parts(output.cast::<u8>(), 4 * BLOCK_BYTES) };
++                assert!(ring.iter().all(|&b| b == 0), "silence");
++            } else {
++                assert_eq!((turns, context.field(0, 27, 5), context.field(1, 31, 1)), (0, 0, 1), "nothing written");
++            }
++            assert_eq!(voice.trace.produced, if pad_end { 4 * SAMPLES_PER_BLOCK } else { 0 });
++        }
++        ApuFree(output);
++    }
++
+     #[test]
+     fn switch_values_parse_and_clamp() {
+         let _serial = lock(&CONTEXT_TESTS);
+@@ -3024,7 +3118,12 @@ mod tests {
+         assert!(produced(&xma()).unwrap() > 26 * SAMPLES_PER_BLOCK);
+         let words = observed_context(1);
+         assert_eq!(words.field(4, 31, 1), 1, "switched to the refilled input");
+-        assert_eq!(words.field(2, 26, 6), 0, "input exhaustion flags cleared");
++        if words.field(0, 20, 2) != 0 {
++            assert_eq!(words.field(2, 26, 6), 0, "input exhaustion flags cleared");
++        } else {
++            // Decoding ahead can already have consumed all six new frames.
++            assert_eq!(words.field(2, 26, 5), INPUT_INVALID);
++        }
+ 
+         submit(DISABLE_XMA, &[1]);
+         assert_eq!(produced(&xma()), None);

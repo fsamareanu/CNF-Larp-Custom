@@ -1,0 +1,152 @@
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index b25c217..defdf34 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -3414,7 +3414,7 @@ impl State {
+         let changed_pipeline = self.host_pipeline != p.pso.as_raw() as usize;
+         if changed_pipeline {
+             // SAFETY: an open list and a live pipeline.
+-            bind_timer.pipeline(|| unsafe { l.SetPipelineState(&p.pso) });
++            bind_timer.observe_pipeline(&p.bind_uses, p.pso.as_raw() as u64, || unsafe { l.SetPipelineState(&p.pso) });
+             self.host_pipeline = p.pso.as_raw() as usize;
+             // (Once per list each: `crate::bindfast`.)
+             // (`LARP_LOCK_TRIMS=1` skips them as `LARP_BIND_FAST=1` does.)
+diff --git a/crates/larp-gpu/src/handoff.rs b/crates/larp-gpu/src/handoff.rs
+index a95c5aa..d25409e 100644
+--- a/crates/larp-gpu/src/handoff.rs
++++ b/crates/larp-gpu/src/handoff.rs
+@@ -7,7 +7,7 @@ use std::sync::{
+     mpsc::{Receiver, SyncSender, sync_channel},
+ };
+ use std::time::{Duration, Instant};
+-const GROUPS: [&str; 17] = [
++const GROUPS: [&str; 18] = [
+     "cpu",
+     "scheduler",
+     "locks",
+@@ -25,6 +25,7 @@ const GROUPS: [&str; 17] = [
+     "bindphases",
+     "dispatchsample",
+     "quiet",
++    "psouse",
+ ];
+ const ALL: usize = (1 << GROUPS.len()) - 1;
+ fn parse(s: &str) -> Result<usize, &str> {
+@@ -75,6 +76,7 @@ fn selected(kind: &str, bits: usize) -> bool {
+         "site" | "eventset" | "semaphore" | "mutex" => 11,
+         "miplock" | "submitlock" | "heaplock" | "mipsowner" => 2,
+         "queued" | "drain" | "finished" | "batch" | "phase" | "execute" => return bits & ((1 << 3) | (1 << 13)) != 0,
++        "psouse" => 17,
+         "bindprobe" | "dispatchprobe" => 15,
+         "ticketlist" => 13,
+         "signal" | "reach" | "relay" | "gpu" => 4,
+@@ -150,12 +152,32 @@ impl Breakdown {
+         self.since = now;
+     }
+ }
++// Per host wrapper, not per address. Count before the delayed window too.
++// Low 48 bits: starts. High 16: calls not yet returned. Neither counter
++// can wrap in a capture (even 1 billion starts/s for 600 s fits).
++#[derive(Default)]
++pub(crate) struct PipelineUses(std::sync::atomic::AtomicU64);
++
++const BUSY: u64 = 1 << 48;
++
++impl PipelineUses {
++    #[inline]
++    fn track(&self, set: impl FnOnce()) -> u64 {
++        // No data is published through this count. The modification order
++        // of this one atomic gives the ordinal and overlap in one snapshot.
++        let prior = self.0.fetch_add(BUSY + 1, Relaxed);
++        set();
++        self.0.fetch_sub(BUSY, Relaxed);
++        prior
++    }
++}
++
+ pub(crate) struct Bind(Option<Instant>, bool, u64, Option<Breakdown>);
+ pub(crate) fn slow_bind(compute: bool, pipeline: u64) -> Bind {
+     let sampled = compute && requested("bindprobe") && BIND_STEP.with(due);
+-    let start = ((sampled || requested("bind")) && active()).then(Instant::now);
++    let start = ((sampled || requested("bind") || requested("psouse")) && active()).then(Instant::now);
+     let bits = if start.is_some() { mask() } else { 0 };
+-    let detail = sampled || bits & ((1 << 12) | (1 << 14)) != 0;
++    let detail = sampled || bits & ((1 << 12) | (1 << 14) | (1 << 17)) != 0;
+     let parts = start.filter(|_| sampled || bits & (1 << 14) != 0).map(|since| Breakdown {
+         sampled,
+         since,
+@@ -174,7 +196,18 @@ impl Bind {
+         }
+     }
+     #[inline]
+-    pub(crate) fn pipeline(&mut self, set: impl FnOnce()) {
++    pub(crate) fn observe_pipeline(&mut self, uses: &PipelineUses, id: u64, set: impl FnOnce()) {
++        if !requested("psouse") {
++            return self.pipeline(set);
++        }
++        let prior = uses.track(|| self.pipeline(set));
++        if self.2 >= 102 {
++            mark_at(Instant::now(), "psouse", self.2 - 2, prior, id);
++        }
++    }
++
++    #[inline]
++    fn pipeline(&mut self, set: impl FnOnce()) {
+         if self.2 == 0 {
+             return set();
+         }
+@@ -534,6 +567,18 @@ mod tests {
+         }
+         assert_eq!(calls, 2);
+     }
++    #[test]
++    fn pipeline_use_tracks_before_window_and_separates_wrappers() {
++        assert!(selected("psouse", parse("all").unwrap()));
++        assert!(selected("psouse", parse("psouse").unwrap()));
++        assert!(!selected("psouse", parse("bindphases,pipelinebind").unwrap()));
++        let a = PipelineUses::default();
++        let b = PipelineUses::default();
++        assert_eq!(a.track(|| assert_eq!(a.track(|| {}), BUSY + 1)), 0);
++        assert_eq!(a.track(|| {}), 2);
++        assert_eq!(b.track(|| {}), 0);
++    }
++
+     #[test]
+     fn bind_phases_report_the_longest_contiguous_section() {
+         let bits = parse("bindphases").unwrap();
+diff --git a/crates/larp-gpu/src/pipeline/host.rs b/crates/larp-gpu/src/pipeline/host.rs
+index 82e593e..a80d864 100644
+--- a/crates/larp-gpu/src/pipeline/host.rs
++++ b/crates/larp-gpu/src/pipeline/host.rs
+@@ -569,6 +569,7 @@ impl Stage {
+ }
+ 
+ pub(crate) struct HostPipeline {
++    pub(crate) bind_uses: crate::handoff::PipelineUses,
+     /// The depth bias the list sets for this pipeline (`LARP_DYNAMIC_DEPTH_BIAS`).
+     pub(crate) depth_bias: Option<[f32; 3]>,
+     /// The host pipeline it shares with other biased ones ([`shadow_pipeline`]).
+@@ -1118,6 +1119,7 @@ impl HostPipeline {
+             tracing::trace!(?shaders, "host pipeline: made");
+             crate::host::name(&pso, || format!("{shaders:?}"));
+             return Some(HostPipeline {
++                bind_uses: Default::default(),
+                 depth_bias: None,
+                 _shared_shadow: None,
+                 compute: true,
+@@ -1199,6 +1201,7 @@ impl HostPipeline {
+             tracing::trace!(?shaders, "host mesh pipeline: made");
+             crate::host::name(&pso, || format!("{shaders:?}"));
+             return Some(HostPipeline {
++                bind_uses: Default::default(),
+                 depth_bias,
+                 _shared_shadow: shared,
+                 compute: false,
+@@ -1346,6 +1349,7 @@ impl HostPipeline {
+             "host pipeline: graphics state"
+         );
+         Some(HostPipeline {
++            bind_uses: Default::default(),
+             depth_bias,
+             _shared_shadow: shared,
+             compute: false,

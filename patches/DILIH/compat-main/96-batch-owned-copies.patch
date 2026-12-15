@@ -1,0 +1,301 @@
+diff --git a/crates/larp-gpu/src/barriers.rs b/crates/larp-gpu/src/barriers.rs
+index 0b7c3d71300a9fc20ecf6c3e582c5a2a6a310456..e25136893d5f531df0bb34de1fa946c991489542 100644
+--- a/crates/larp-gpu/src/barriers.rs
++++ b/crates/larp-gpu/src/barriers.rs
+@@ -94,12 +94,14 @@ use windows::core::Interface;
+ use crate::host::HostList;
+ 
+ mod clampwait;
++mod copybatch;
+ mod deep;
+ mod drainmap;
+ mod loom;
+ mod rtpar;
+ 
+ pub(crate) use clampwait::narrow_indirect;
++pub(crate) use copybatch::report as copy_batch_report;
+ pub(crate) use loom::ListState as LoomState;
+ pub(crate) use loom::{
+     dispatch as loom_dispatch, layer as loom_layer, on as loom_on, opened as loom_opened,
+@@ -1272,6 +1274,36 @@ pub(crate) fn scoped_copy_barriers() -> bool {
+     switch_on("LARP_SCOPED_COPY_BARRIER", &ON)
+ }
+ 
++/// Preserve only a wait that the next buffer copy can consume. Shadow refreshes
++/// and the size-slot lookup defer CPU work without recording GPU commands.
++pub(crate) fn copy_candidate(list: &HostList) {
++    if !copybatch::on() || !loom::copy_held(list) {
++        loom::work(list);
++    }
++}
++
++/// Only after allocation succeeded, immediately before CopyBufferRegion.
++pub(crate) fn before_owned_copy(list: &HostList) {
++    if copybatch::on() && loom::copy_before(list) {
++        list.noted_barrier();
++        copybatch::joined();
++        drainmap::joined(list, copybatch::BETWEEN);
++        record(&list.list7, &[copybatch::BETWEEN], &[]);
++    } else {
++        wait(list, Wait::BufferCopyBefore);
++    }
++}
++
++/// Other callers of BufferCopyAfter may issue a command immediately.
++pub(crate) fn after_owned_copy(list: &HostList) {
++    if copybatch::on() && loom::hold_copy_after(list, Wait::BufferCopyAfter.global()) {
++        list.noted_barrier();
++        copybatch::held();
++    } else {
++        wait(list, Wait::BufferCopyAfter);
++    }
++}
++
+ /// Records the wait `wait` of the layer's own into `list`: its global
+ /// barrier ([`Wait::global`]).
+ pub(crate) fn wait(list: &HostList, wait: Wait) {
+diff --git a/crates/larp-gpu/src/barriers/copybatch.rs b/crates/larp-gpu/src/barriers/copybatch.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..86e20843b54cbba2b40959514f26c96aadd0686a
+--- /dev/null
++++ b/crates/larp-gpu/src/barriers/copybatch.rs
+@@ -0,0 +1,78 @@
++//! LARP_COPY_BATCH_BARRIERS=1 joins consecutive GPU buffer copies in copy_owned.
++//! Texture, pass capture and structure copies keep their immediate waits.
++//! Requires Loom buffering. Diagnostic markers can issue GPU commands, so
++//! diagnostic builds retain individual waits.
++//!
++//! The Atlas package's Loom C56 (its upload pool, C54, is 1.4's own
++//! `LARP_UPLOAD_POOL`).
++
++use std::sync::OnceLock;
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++
++use super::{ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, Global, SYNC_COPY};
++
++/// The barrier the two waits become.
++pub(super) const BETWEEN: Global =
++    Global { sync: [SYNC_COPY, SYNC_COPY], access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST; 2] };
++
++/// Held waits, and those that became one with the next copy's.
++static HELD: AtomicU64 = AtomicU64::new(0);
++static JOINED: AtomicU64 = AtomicU64::new(0);
++
++/// Whether `LARP_COPY_BATCH_BARRIERS` is on (`1` or `on`); logged once.
++pub(super) fn on() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = !cfg!(feature = "diagnostics") && larp_core::switch::on("LARP_COPY_BATCH_BARRIERS");
++        if on {
++            tracing::info!(
++                "LARP_COPY_BATCH_BARRIERS (off by default): the wait after a copy of ours held, back-to-back copies share one copy-to-copy barrier (Atlas C56)"
++            );
++        }
++        on
++    })
++}
++
++pub(super) fn held() {
++    HELD.fetch_add(1, Relaxed);
++}
++
++pub(super) fn joined() {
++    JOINED.fetch_add(1, Relaxed);
++}
++
++/// The counts per frame over the last 30 s at most (`frames`: since the last call).
++pub(crate) fn report(frames: f64) {
++    if !on() {
++        return;
++    }
++    static SPAN: std::sync::Mutex<Option<(std::time::Instant, f64)>> = std::sync::Mutex::new(None);
++    let mut span = SPAN.lock().unwrap_or_else(|e| e.into_inner());
++    let (since, total) = span.get_or_insert_with(|| (std::time::Instant::now(), 0.0));
++    *total += frames;
++    if since.elapsed().as_secs() < 30 {
++        return;
++    }
++    let f = total.max(1.0);
++    let (held, joined) = (HELD.swap(0, Relaxed) as f64 / f, JOINED.swap(0, Relaxed) as f64 / f);
++    tracing::info!(
++        "LARP_COPY_BATCH_BARRIERS per frame over the last 30 s: waits after copies held {held:.1}, joined with the next copy's {joined:.1}"
++    );
++    *span = None;
++}
++
++#[cfg(test)]
++mod tests {
++    use super::super::Wait;
++    use super::BETWEEN;
++
++    #[test]
++    fn the_joined_barrier_is_within_both_waits() {
++        // Before: what the wait after a copy waits for; after: what the wait before one makes wait.
++        let after = Wait::BufferCopyAfter.global_for(false, false);
++        let before = Wait::BufferCopyBefore.global_for(false, false);
++        assert_eq!(BETWEEN.sync[0], after.sync[0]);
++        assert_eq!(BETWEEN.sync[1], before.sync[1]);
++        assert!(BETWEEN.global_takes());
++    }
++}
+diff --git a/crates/larp-gpu/src/barriers/drainmap.rs b/crates/larp-gpu/src/barriers/drainmap.rs
+index 38ccdb71f17d685593c9e5c40701574e4806eb65..2957622f66b22d068a716785a75e1090124f5a62 100644
+--- a/crates/larp-gpu/src/barriers/drainmap.rs
++++ b/crates/larp-gpu/src/barriers/drainmap.rs
+@@ -236,6 +236,15 @@ pub(super) fn own_wait(list: &HostList, wait: Wait, g: Global) {
+     told(list, g.sync[0]);
+ }
+ 
++/// (`LARP_COPY_BATCH_BARRIERS`) The held wait after a copy and the wait before the next, recorded as one
++/// copy-to-copy barrier `g`.
++pub(super) fn joined(list: &HostList, g: Global) {
++    if crate::drains::on() {
++        crate::drains::add(crate::drains::COPY_BETWEEN, 1);
++        told(list, g.sync[0]);
++    }
++}
++
+ /// The title's wait for earlier work ([`super::sync_wait`]).
+ pub(super) fn full_wait(list: &HostList) {
+     if !crate::drains::on() {
+diff --git a/crates/larp-gpu/src/barriers/loom.rs b/crates/larp-gpu/src/barriers/loom.rs
+index 10e1bd9b87dc89a2cec1ffa11b36196d0d96cc55..038e0a1c9c3b008f3e325a2fb4d4b9e999b3d1ea 100644
+--- a/crates/larp-gpu/src/barriers/loom.rs
++++ b/crates/larp-gpu/src/barriers/loom.rs
+@@ -91,6 +91,13 @@ pub(super) fn hold_copy_after(list: &HostList, g: Global) -> bool {
+     true
+ }
+ 
++/// A candidate copy may take over a lone post-copy wait. No other buffered
++/// work can move past the start of the copy.
++pub(super) fn copy_held(list: &HostList) -> bool {
++    list.loom.has_pending.load(Relaxed)
++        && list.loom.pending.lock().unwrap_or_else(|e| e.into_inner()).only_copy_after()
++}
++
+ /// `LARP_COPY_BATCH_BARRIERS`: a wait before a copy of the layer's. True when
+ /// the buffer held only the wait after the copy before (nothing recorded or
+ /// buffered since): it is dropped, and the caller records a copy-to-copy
+@@ -101,7 +108,7 @@ pub(super) fn copy_before(list: &HostList) -> bool {
+     }
+     let s = &list.loom;
+     let mut p = s.pending.lock().unwrap_or_else(|e| e.into_inner());
+-    if !(p.copy_after && p.calls == 1 && p.textures.is_empty() && p.owed.is_none()) {
++    if !p.only_copy_after() {
+         return false;
+     }
+     p.clear_pending();
+@@ -171,6 +178,10 @@ struct PendingBarriers {
+ unsafe impl Send for PendingBarriers {}
+ 
+ impl PendingBarriers {
++    fn only_copy_after(&self) -> bool {
++        self.copy_after && self.calls == 1 && self.textures.is_empty() && self.owed.is_none()
++    }
++
+     fn clear_pending(&mut self) {
+         self.globals.clear();
+         self.textures.clear();
+@@ -402,7 +413,7 @@ pub(super) fn title(list: &HostList, kept: &mut [Global], textures: &mut [Textur
+         return false;
+     }
+     let mut p = s.pending.lock().unwrap_or_else(|e| e.into_inner());
+-    if p.conflicts_texture(textures) {
++    if p.copy_after || p.conflicts_texture(textures) {
+         p.record(list);
+     }
+     p.push(kept, textures);
+@@ -585,6 +596,22 @@ mod tests {
+         assert!(immediate(&read));
+     }
+ 
++    #[test]
++    fn only_a_lone_copy_wait_can_be_joined() {
++        let mut p = PendingBarriers::default();
++        p.push(&[super::super::Wait::BufferCopyAfter.global_for(false, false)], &[]);
++        assert!(!p.only_copy_after());
++        p.copy_after = true;
++        assert!(p.only_copy_after());
++        p.owed = Some(ACCESS_COMMON);
++        assert!(!p.only_copy_after());
++        p.owed = None;
++        p.push(&[super::super::FULL], &[]);
++        assert!(!p.only_copy_after());
++        p.clear_pending();
++        assert!(!p.only_copy_after());
++    }
++
+     #[test]
+     fn a_narrow_access_does_not_settle_a_deferred_common_wait() {
+         let wait = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING], access: [ACCESS_COMMON; 2] };
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index bfb8dd675cea934d29e8878cc9f943c6b84c1796..82430d982a09832191b2dd459fa93ad0c6168646 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -18121,6 +18121,7 @@ impl Meter {
+         crate::drivercache::second();
+         crate::drains::second();
+         crate::barriers::loom_second(frames);
++        crate::barriers::copy_batch_report(frames);
+         uploadpool::second();
+         crate::mips::keptagain::second();
+         crate::sessionwatch::second(elapsed.as_secs_f64(), fps, gpu, draws);
+diff --git a/crates/larp-gpu/src/list.rs b/crates/larp-gpu/src/list.rs
+index 616422926fb77665fe768bd6b077bbaf4ca65b8c..c9c186c648f95226a096502f2daf858d13864395 100644
+--- a/crates/larp-gpu/src/list.rs
++++ b/crates/larp-gpu/src/list.rs
+@@ -1654,7 +1654,6 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
+     } else {
+         list.note_op(|| format!("title copy {src:#x} -> {dst:#x} ({len:#x} bytes) on the card, from a buffer object's copy"));
+     }
+-    crate::barriers::wait(list, crate::barriers::Wait::BufferCopyBefore);
+     // SAFETY: an open list; the ranges lie in the live buffers (checked
+     // above), which the list keeps.
+     unsafe {
+@@ -1665,6 +1664,7 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
+                 crate::regions::refused(crate::regions::Refused::Copy, dst as usize, n);
+                 return true;
+             };
++            crate::barriers::before_owned_copy(list);
+             list.list.CopyBufferRegion(&through, 0, &from.buffer, at, len);
+             list.list.ResourceBarrier(&[crate::host::transition(
+                 &through,
+@@ -1675,10 +1675,11 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
+             list.list.CopyBufferRegion(&to.buffer, into, &through, 0, len);
+             list.keep(&through);
+         } else {
++            crate::barriers::before_owned_copy(list);
+             list.list.CopyBufferRegion(&to.buffer, into, &from.buffer, at, len);
+         }
+     }
+-    crate::barriers::wait(list, crate::barriers::Wait::BufferCopyAfter);
++    crate::barriers::after_owned_copy(list);
+     true
+ }
+ 
+@@ -1694,11 +1695,11 @@ extern "system" fn copy_buffer_region(
+ ) {
+     let _zone = larp_tracy::zone_fine!("list: copy buffer region");
+     maybe_cut(this, 1);
+-    loom_work(this);
+     if let Some(list) = host_list(this)
+         && let Some(to) = buffer_range(dst, dst_offset, len)
+         && let Some(from) = buffer_range(src, src_offset, len)
+     {
++        crate::barriers::copy_candidate(list);
+         list.leave_mesh();
+         crate::drains::hooks::copy_bytes(list, "op:copy_buf", to as u64, from as u64, len);
+         if !crate::rt::size_copied(list, to as usize, from as usize, len)
+@@ -2438,11 +2439,11 @@ extern "system" fn clear_dsv(
+ /// are title memory, copied at submission like buffer copies (if mapped).
+ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
+     let _zone = larp_tracy::zone_fine!("list: copy memory");
+-    loom_work(this);
+     if let Some(list) = host_list(this)
+         && dst != 0
+         && src != 0
+     {
++        crate::barriers::copy_candidate(list);
+         list.leave_mesh();
+         crate::drains::hooks::copy_bytes(list, "op:copy_mem", dst, src, len);
+         if !copy_owned(list, dst, src, len) {

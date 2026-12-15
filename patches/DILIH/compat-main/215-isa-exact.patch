@@ -1,0 +1,76 @@
+diff --git a/crates/larp-shader/src/emit/lower.rs b/crates/larp-shader/src/emit/lower.rs
+index 8105f18628f2931081750bf23d70df08c65d6584..883d92a792fed1198ed1e14e681af45f65b9c833 100644
+--- a/crates/larp-shader/src/emit/lower.rs
++++ b/crates/larp-shader/src/emit/lower.rs
+@@ -6110,6 +6110,12 @@ pub fn ps_keep_waterfall_enabled() -> bool {
+     override_val.unwrap_or_else(|| PS_KEEP_WATERFALL_DEFAULT.load(std::sync::atomic::Ordering::Relaxed))
+ }
+ 
++/// Keep #2095's sign-bit moves and exact rounding unless explicitly disabled.
++fn isa_exact() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("LARP_ISA_EXACT").is_none_or(|v| v != "0"))
++}
++
+ fn parse_ps_keep_waterfall_override(override_val: Option<&str>) -> Option<bool> {
+     match override_val.map(str::trim) {
+         Some(v) if v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") => Some(true),
+@@ -16358,6 +16364,14 @@ impl<'a> Lower<'a> {
+                     .op(c, "unaryBits.i32", Attr::ReadNone, self.s.t.i32, op, &[a]);
+                 int(self, r)
+             }
++            "v_mov_b32" if !isa_exact() => {
++                if v.abs != 0 || v.neg != 0 || v.clamp || v.omod != 0 {
++                    let a = f(self, 0)?;
++                    return float(self, a);
++                }
++                let a = s(self, 0)?;
++                int(self, a)
++            }
+             "v_mov_b32" => {
+                 let a = self.modified_src_bits(inst, 0)?;
+                 if v.clamp || v.omod != 0 {
+@@ -16642,7 +16656,7 @@ impl<'a> Lower<'a> {
+             }
+             "v_cvt_i32_f32" | "v_cvt_u32_f32" | "v_cvt_flr_i32_f32" | "v_cvt_rpi_i32_f32" => {
+                 let mut a = f(self, 0)?;
+-                if name == "v_cvt_rpi_i32_f32" {
++                if name == "v_cvt_rpi_i32_f32" && isa_exact() {
+                     // Floor the exact `x + 0.5`: an f32 addition first rounds
+                     // values just below 0.5 (e.g. 0.49999997) up to 1.0 and
+                     // shifts odd integers in [2^23, 2^24) by +1.
+@@ -16653,6 +16667,10 @@ impl<'a> Lower<'a> {
+                     let one = self.s.m.f32(1.0f32.to_bits());
+                     let next = self.s.m.bin(c, Bin::Add, down, one);
+                     a = self.s.m.select(c, up, next, down);
++                } else if name == "v_cvt_rpi_i32_f32" {
++                    let h = self.s.m.f32(0.5f32.to_bits());
++                    let sum = self.s.m.bin(c, Bin::Add, a, h);
++                    a = self.unary(27, sum);
+                 } else if name == "v_cvt_flr_i32_f32" {
+                     a = self.unary(27, a);
+                 }
+@@ -16889,6 +16907,11 @@ impl<'a> Lower<'a> {
+                     }
+                     None => return Err(UNTRACKED),
+                 };
++                if (v.abs != 0 || v.neg != 0) && !isa_exact() {
++                    let (a, bb) = (f(self, 0)?, f(self, 1)?);
++                    let r = self.s.m.select(c, cond, bb, a);
++                    return float(self, r);
++                }
+                 // Sign-bit moves on the bits a select passes through
+                 // (a host `fabs`/`fneg` may flush a denormal or quiet an sNaN).
+                 let (a, bb) = (self.modified_src_bits(inst, 0)?, self.modified_src_bits(inst, 1)?);
+diff --git a/crates/larp-shader/src/lib.rs b/crates/larp-shader/src/lib.rs
+index c038b029ff9c53e776aac9b7f6e73cf928c75b56..6127b98b516676cb437758317a39d11dde0bd90a 100644
+--- a/crates/larp-shader/src/lib.rs
++++ b/crates/larp-shader/src/lib.rs
+@@ -188,6 +188,7 @@ pub const SWITCHES: &[&str] = &[
+     "LARP_HEAP_FIRST_LANE",
+     "LARP_HOST_WAVE",
+     "LARP_INTERP_HIGH_HALF",
++    "LARP_ISA_EXACT",
+     "LARP_JOIN_EDGES",
+     "LARP_LDS_ONE_HALF",
+     "LARP_LOOP_EXIT",

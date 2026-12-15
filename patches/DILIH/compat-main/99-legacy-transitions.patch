@@ -1,0 +1,210 @@
+diff --git a/crates/larp-gpu/src/barriers.rs b/crates/larp-gpu/src/barriers.rs
+index 60ee6e8d8f840d5df52c1394f27012850fc6b042..75ca8b4c8e5a6cd9d8539161adc07ff98dfbd4d7 100644
+--- a/crates/larp-gpu/src/barriers.rs
++++ b/crates/larp-gpu/src/barriers.rs
+@@ -2170,7 +2170,12 @@ fn clear_ranges(mips: u32, slices: u32, sub: [u32; 6]) -> (std::ops::Range<u32>,
+ /// title entry is ([`title_groups`]). A title texture is driven by
+ /// enhanced barriers alone.
+ pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u32, before: u32, after: u32) {
+-    let record = TextureRecord {
++    let record = transition_record(resource, subresource, before, after);
++    record_transitions(list, std::slice::from_ref(&record));
++}
++
++fn transition_record(resource: usize, subresource: u32, before: u32, after: u32) -> TextureRecord {
++    TextureRecord {
+         sync: [SYNC_ALL, SYNC_ALL],
+         access: [ACCESS_COMMON, ACCESS_COMMON],
+         layout: [state_layout(before), state_layout(after)],
+@@ -2178,13 +2183,120 @@ pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u3
+         sub: [subresource, 0, 0, 0, 0, 0],
+         flags: 0,
+         _pad: 0,
+-    };
+-    let group = Group { kind: GROUP_TEXTURE, count: 1, records: std::ptr::from_ref(&record).cast() };
++    }
++}
++
++fn record_transitions(list: &HostList, records: &[TextureRecord]) {
++    let group = Group { kind: GROUP_TEXTURE, count: records.len() as u32, records: records.as_ptr().cast() };
+     title_groups(list, 1, std::ptr::from_ref(&group).cast());
+-    // Legacy transitions can be followed immediately by a host command.
++    // Keep separate runs ordered, including before a following legacy host barrier.
+     loom::flush(list);
+ }
+ 
++/// A legacy transition of the title's ([`title_transition`]'s arguments).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(crate) struct Transition {
++    pub(crate) resource: usize,
++    /// Different title handles can name the same host texture.
++    pub(crate) host: usize,
++    /// A depth twin may need a copy before or after its transition.
++    pub(crate) twin: bool,
++    pub(crate) subresource: u32,
++    pub(crate) before: u32,
++    pub(crate) after: u32,
++}
++
++/// `LARP_BATCH_TRANSITIONS=1` (off by default): the
++/// legacy transitions of one title call go to the host in as few `Barrier`
++/// calls as [`transition_runs`] allows, not one call each.
++pub(crate) fn batch_transitions() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| larp_core::switch::on("LARP_BATCH_TRANSITIONS"))
++}
++
++/// The legacy transitions `transitions` of one title call, in order, each as
++/// [`title_transition`] records it; with [`batch_transitions`] in as few
++/// `Barrier` calls as [`transition_runs`] allows.
++pub(crate) fn title_transitions(list: &HostList, transitions: &[Transition]) {
++    if transitions.is_empty() {
++        return;
++    }
++    list.noted_barrier();
++    thread_local! {
++        static RECORDS: std::cell::RefCell<Vec<TextureRecord>> = const { std::cell::RefCell::new(Vec::new()) };
++    }
++    RECORDS.with_borrow_mut(|records| {
++        for run in transition_runs(transitions) {
++            records.clear();
++            records.extend(run.iter().map(|t| transition_record(t.resource, t.subresource, t.before, t.after)));
++            record_transitions(list, records);
++        }
++    });
++}
++
++/// `transitions` cut, in order, into runs that each name a texture at most
++/// once and hold at most [`MOST_RECORDS`]: the entries of one `Barrier`
++/// call are not ordered among themselves, so a texture named again (A to B,
++/// then B to C) starts a new call, behind the one before.
++fn transition_runs(transitions: &[Transition]) -> impl Iterator<Item = &[Transition]> {
++    let mut rest = transitions;
++    std::iter::from_fn(move || {
++        if rest.is_empty() {
++            return None;
++        }
++        let mut end = 1;
++        while !rest[0].twin
++            && end < rest.len()
++            && !rest[end].twin
++            && end < MOST_RECORDS as usize
++            && !rest[..end].iter().any(|t| t.resource == rest[end].resource || t.host == rest[end].host)
++        {
++            end += 1;
++        }
++        let (run, tail) = rest.split_at(end);
++        rest = tail;
++        Some(run)
++    })
++}
++
++#[cfg(test)]
++mod transition_run_tests {
++    use super::*;
++
++    fn t(resource: usize) -> Transition {
++        Transition { resource, host: resource, twin: false, subresource: u32::MAX, before: 0, after: 0x80 }
++    }
++
++    #[test]
++    fn distinct_textures_go_in_one_call() {
++        let all = [t(1), t(2), t(3)];
++        let runs: Vec<&[Transition]> = transition_runs(&all).collect();
++        assert_eq!(runs, vec![&all[..]]);
++    }
++
++    #[test]
++    fn a_texture_named_again_starts_a_new_call() {
++        let all = [t(1), t(2), t(1), t(3), t(2), t(2)];
++        let runs: Vec<&[Transition]> = transition_runs(&all).collect();
++        assert_eq!(runs, vec![&all[..2], &all[2..5], &all[5..]]);
++        assert!(transition_runs(&[]).next().is_none());
++    }
++
++    #[test]
++    fn aliases_and_twin_copies_keep_their_order() {
++        let all = [t(1), Transition { host: 1, ..t(2) }, t(3), Transition { twin: true, ..t(4) }, t(5)];
++        let runs: Vec<&[Transition]> = transition_runs(&all).collect();
++        assert_eq!(runs, vec![&all[..1], &all[1..3], &all[3..4], &all[4..]]);
++    }
++
++    #[test]
++    fn a_call_respects_the_record_limit() {
++        let all: Vec<Transition> = (0..MOST_RECORDS as usize + 5).map(t).collect();
++        let runs: Vec<usize> = transition_runs(&all).map(<[Transition]>::len).collect();
++        assert_eq!(runs, vec![MOST_RECORDS as usize, 5]);
++    }
++}
++
+ /// The title's wait for earlier work (pipeline sync 0x420) on `list`: a
+ /// global barrier ALL / COMMON to ALL / COMMON.
+ pub(crate) fn sync_wait(list: &HostList) {
+diff --git a/crates/larp-gpu/src/list.rs b/crates/larp-gpu/src/list.rs
+index c9c186c648f95226a096502f2daf858d13864395..9e7af861727b0fccc9bcc7aa7e089d6fea4abc52 100644
+--- a/crates/larp-gpu/src/list.rs
++++ b/crates/larp-gpu/src/list.rs
+@@ -1452,9 +1452,12 @@ fn resolve_legacy_barrier<T, H>(
+ 
+ /// The barrier on host resources, or `None` if it names a resource the host
+ /// GPU does not have (buffers so far), or is a transition of a texture:
+-/// recorded here as the texture barrier it stands for
+-/// (`crate::barriers::title_transition`).
+-fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
++/// recorded directly or collected for the same call's transition runs.
++fn host_barrier(
++    list: &crate::host::HostList,
++    b: &Barrier,
++    transitions: Option<&mut Vec<crate::barriers::Transition>>,
++) -> Option<Barrier> {
+     use windows::core::Interface;
+     if b.kind == 0 {
+         // A split barrier's first half: its second half transitions.
+@@ -1462,9 +1465,20 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
+         if b.flags & BEGIN_ONLY != 0 {
+             return None;
+         }
+-        if crate::resource::host_side(b.first).is_some() {
++        if let Some((copy, twin)) = crate::resource::host_side(b.first) {
+             let (subresource, before) = (b.second as u32, (b.second >> 32) as u32);
+-            crate::barriers::title_transition(list, b.first as usize, subresource, before, b.last as u32);
++            if let Some(transitions) = transitions {
++                transitions.push(crate::barriers::Transition {
++                    resource: b.first as usize,
++                    host: copy.texture.as_raw() as usize,
++                    twin: twin.is_some(),
++                    subresource,
++                    before,
++                    after: b.last as u32,
++                });
++            } else {
++                crate::barriers::title_transition(list, b.first as usize, subresource, before, b.last as u32);
++            }
+         }
+         return None;
+     }
+@@ -1528,10 +1542,20 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) ->
+         list.leave_mesh();
+         // SAFETY: the title passes `count` barriers.
+         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
+-        let mut host: Vec<Barrier> = barriers
+-            .iter()
+-            .filter_map(|b| host_barrier(list, b))
+-            .collect();
++        let mut host: Vec<Barrier> = if barriers.len() > 1 && crate::barriers::batch_transitions() {
++            thread_local! {
++                static TRANSITIONS: std::cell::RefCell<Vec<crate::barriers::Transition>> =
++                    const { std::cell::RefCell::new(Vec::new()) };
++            }
++            TRANSITIONS.with_borrow_mut(|transitions| {
++                transitions.clear();
++                let host = barriers.iter().filter_map(|b| host_barrier(list, b, Some(transitions))).collect();
++                crate::barriers::title_transitions(list, transitions);
++                host
++            })
++        } else {
++            barriers.iter().filter_map(|b| host_barrier(list, b, None)).collect()
++        };
+         // Buffers have host copies, not resources the barrier can name:
+         // a barrier on one waits for every shader write before it.
+         if barriers.iter().any(|b| {

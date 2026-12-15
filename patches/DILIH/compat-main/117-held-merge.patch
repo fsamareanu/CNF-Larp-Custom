@@ -1,0 +1,326 @@
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 88aab09f624fa93d7a14617e3a84c0fe939f0f17..47fbb8977f65babd706737fefc012d0641e5f3ba 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -12936,6 +12936,7 @@ impl Host {
+     /// Sends closed lists in execution scopes, without a signal between cuts.
+     fn execute_scoped(&self, queue: usize, lists: &[Option<ID3D12CommandList>], scopes: &scopes::Scopes, base: usize) {
+         scopes.execute(lists, base, |call| {
++            crate::queue::submit_line::called(call.len());
+             // SAFETY: closed lists and our queue.
+             self.with_queue(queue, |q| unsafe { q.ExecuteCommandLists(call) });
+         });
+@@ -18264,6 +18265,7 @@ impl Meter {
+             let line_frames = std::mem::take(&mut self.line_frames) as f64;
+             self.intervals_line();
+             opensend::line(line_frames);
++            crate::queue::submit_line::log(line_frames);
+             #[cfg(feature = "diagnostics")]
+             crate::descriptor::makings_line();
+             #[cfg(feature = "diagnostics")]
+diff --git a/crates/larp-gpu/src/list.rs b/crates/larp-gpu/src/list.rs
+index b5a838c00faa3ae16d2925947836c0874065e26e..0133f533267022aa9ea8f492b36dcc5bb6ba7d53 100644
+--- a/crates/larp-gpu/src/list.rs
++++ b/crates/larp-gpu/src/list.rs
+@@ -3266,6 +3266,12 @@ impl ValueWait {
+         met
+     }
+ 
++    /// Merging needs positive evidence. The normal wait path also permits
++    /// unmapped memory and unknown comparisons to avoid hanging the title.
++    pub(crate) fn confirmed(&self) -> bool {
++        matches!(self.comparison, 2..=7) && self.now().is_some_and(|v| self.holds_for(v))
++    }
++
+     fn holds(&self) -> bool {
+         let (address, bytes) = self.place();
+         if address == 0 {
+diff --git a/crates/larp-gpu/src/queue.rs b/crates/larp-gpu/src/queue.rs
+index c21728a58be2855b249d57f020268c10c3120de8..8f826741a05251ef152467c0d57f842354df2dd0 100644
+--- a/crates/larp-gpu/src/queue.rs
++++ b/crates/larp-gpu/src/queue.rs
+@@ -106,7 +106,7 @@ enum Held {
+     /// host queue (`crate::queues`) the fence value from which the card has
+     /// run what came before the bottom-of-pipe write that met a wait before
+     /// it ([`value_met`]; 0: none).
+-    Run(Vec<crate::list::Detached>, Vec<usize>, [u64; 2]),
++    Run(Vec<crate::list::Detached>, Vec<usize>, [u64; 2], RunHow),
+     /// A signal of the queue's, due after what it holds before it.
+     Signal(crate::fence::FenceRef, u64),
+     /// A PIX marker/event operation ordered behind held waits/submissions.
+@@ -365,7 +365,7 @@ fn submit_cut(this: This, lists: &[This]) {
+             let mut held = lock(&queue(this).held);
+             for (waits, taken, order) in parts {
+                 held.extend(waits.into_iter().map(Held::Value));
+-                held.push(Held::Run(taken, order, [0; 2]));
++                held.push(Held::Run(taken, order, [0; 2], RunHow::new(false)));
+             }
+         }
+         let mut waiting = lock(&WAITING);
+@@ -395,6 +395,128 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
+     true
+ }
+ 
++/// A held part records when it entered the queue and whether it needs the other host queue.
++struct RunHow {
++    aside: bool,
++    since: std::time::Instant,
++}
++
++impl RunHow {
++    fn new(aside: bool) -> RunHow {
++        RunHow { aside, since: std::time::Instant::now() }
++    }
++}
++
++/// `LARP_SUBMIT_MERGE`: `1` merges held parts whose waits memory meets
++/// already ([`merge_met`]); set at all (`0` too), the five-second line of
++/// host submissions ([`submit_line`]) is logged.
++fn merge_mode() -> Option<bool> {
++    static MODE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
++    *MODE.get_or_init(|| {
++        let mode = std::env::var("LARP_SUBMIT_MERGE").ok().map(|v| v.trim() == "1");
++        if let Some(on) = mode {
++            tracing::info!(on, "queues: held parts whose waits memory meets go with the part before them (LARP_SUBMIT_MERGE)");
++        }
++        mode
++    })
++}
++
++fn merging() -> bool {
++    merge_mode() == Some(true)
++}
++
++/// The part about to run (`lists` in `order`, behind `after`) takes the held
++/// parts behind it whose waits title memory holds now: the waits are
++/// passed, and those parts' lists run behind its own in one host
++/// submission. Memory holding the value means its writer has run (the CPU,
++/// or a flight landed), so nothing on the card orders the two parts; they
++/// were one title list's commands, or two lists the title submitted in
++/// that order, before the waits cut them. An aside part is never taken.
++/// Returns how many parts were taken.
++fn merge_met(
++    held: &mut Vec<Held>,
++    lists: &mut Vec<crate::list::Detached>,
++    order: &mut Vec<usize>,
++    after: &mut [u64; 2],
++) -> usize {
++    let mut taken = 0;
++    loop {
++        let waits = held.iter().take_while(|h| matches!(h, Held::Value(_))).count();
++        let ready = waits > 0
++            && held[..waits].iter().all(|h| matches!(h, Held::Value(w) if w.confirmed()))
++            && matches!(held.get(waits), Some(Held::Run(_, _, _, how)) if !how.aside);
++        if !ready {
++            return taken;
++        }
++        held.drain(..waits);
++        let Held::Run(more, more_order, more_after, _) = held.remove(0) else { unreachable!() };
++        let base = lists.len();
++        order.extend(more_order.into_iter().map(|i| base + i));
++        lists.extend(more);
++        for (a, b) in after.iter_mut().zip(more_after) {
++            *a = (*a).max(b);
++        }
++        taken += 1;
++        submit_line::merged();
++    }
++}
++
++/// The five-second line of `LARP_SUBMIT_MERGE` (set at all): the host lists
++/// and `ExecuteCommandLists` calls of submissions, how long held parts stood
++/// before they were sent, and the parts merged.
++pub(crate) mod submit_line {
++    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++
++    static LISTS: AtomicU64 = AtomicU64::new(0);
++    static CALLS: AtomicU64 = AtomicU64::new(0);
++    static HELD: AtomicU64 = AtomicU64::new(0);
++    static HELD_US: AtomicU64 = AtomicU64::new(0);
++    static HELD_MOST_US: AtomicU64 = AtomicU64::new(0);
++    static MERGED: AtomicU64 = AtomicU64::new(0);
++
++    /// A host queue's `ExecuteCommandLists` of `lists` lists.
++    pub(crate) fn called(lists: usize) {
++        if super::merge_mode().is_none() { return; }
++        LISTS.fetch_add(lists as u64, Relaxed);
++        CALLS.fetch_add(1, Relaxed);
++    }
++
++    pub(super) fn held(stood: std::time::Duration) {
++        let us = stood.as_micros() as u64;
++        HELD.fetch_add(1, Relaxed);
++        HELD_US.fetch_add(us, Relaxed);
++        HELD_MOST_US.fetch_max(us, Relaxed);
++    }
++
++    pub(super) fn merged() {
++        MERGED.fetch_add(1, Relaxed);
++    }
++
++    /// With the frame line, per frame over `frames`.
++    pub(crate) fn log(frames: f64) {
++        let [lists, calls, held, held_us, most, merged] =
++            [&LISTS, &CALLS, &HELD, &HELD_US, &HELD_MOST_US, &MERGED].map(|c| c.swap(0, Relaxed));
++        if super::merge_mode().is_none() {
++            return;
++        }
++        let frames = frames.max(1.0);
++        tracing::info!(
++            "LARP_SUBMIT_MERGE={} per frame: host lists sent {:.1} in {:.1} ExecuteCommandLists calls ({:.1} lists a \
++             call); held parts sent {:.1}, standing {:.3} ms a frame, {:.3} ms on average, {:.3} ms at most; parts \
++             merged into the part before them {:.2}",
++            u8::from(super::merging()),
++            lists as f64 / frames,
++            calls as f64 / frames,
++            lists as f64 / calls.max(1) as f64,
++            held as f64 / frames,
++            held_us as f64 / 1e3 / frames,
++            held_us as f64 / 1e3 / held.max(1) as f64,
++            most as f64 / 1e3,
++            merged as f64 / frames,
++        );
++    }
++}
++
+ /// Drains ready work on every queue, allowing only the presenting queue to
+ /// pass unmet waits when a presenting queue address is supplied.
+ fn drain_held(presenting: Option<usize>) {
+@@ -439,7 +561,7 @@ fn drain_held_with(presenting: Option<usize>, mut on_pix: impl FnMut(&Queue, Pix
+                         // The part behind the wait goes behind the write
+                         // that meets it, on whichever host queue.
+                         if let Some(after) = met
+-                            && let Some(Held::Run(_, _, behind)) = held.iter_mut().find(|h| matches!(h, Held::Run(..)))
++                            && let Some(Held::Run(_, _, behind, _)) = held.iter_mut().find(|h| matches!(h, Held::Run(..)))
+                         {
+                             for (b, a) in behind.iter_mut().zip(after) {
+                                 *b = (*b).max(a);
+@@ -459,7 +581,7 @@ fn drain_held_with(presenting: Option<usize>, mut on_pix: impl FnMut(&Queue, Pix
+                             }
+                         }
+                     }
+-                    Held::Run(lists, order, after) => {
++                    Held::Run(mut lists, mut order, mut after, how) => {
+                         // Diagnostics: the fed heap's check names the
+                         // lists a released part (`crate::heapfeed::Released`).
+                         #[cfg(feature = "diagnostics")]
+@@ -485,6 +607,12 @@ fn drain_held_with(presenting: Option<usize>, mut on_pix: impl FnMut(&Queue, Pix
+                                 crate::copystat::add(crate::copystat::C::PartsTogether, 1);
+                             }
+                         }
++                        if merging() && !force && !how.aside {
++                            merge_met(&mut held, &mut lists, &mut order, &mut after);
++                        }
++                        if merge_mode().is_some() {
++                            submit_line::held(how.since.elapsed());
++                        }
+                         if crate::host::late()
+                             && let Some(host) = crate::host::host()
+                         {
+@@ -653,7 +781,7 @@ pub(crate) fn held_report() -> Vec<String> {
+                 )
+             }
+             Some(Held::Value(wait)) => format!("{wait:?} (in memory now: {:?})", wait.now()),
+-            Some(Held::Run(_, order, _)) => format!("a submission of {} lists", order.len()),
++            Some(Held::Run(_, order, _, _)) => format!("a submission of {} lists", order.len()),
+             Some(Held::Signal(fence, value)) => format!("a signal of the fence {:#x} to {value}", fence.addr()),
+             Some(Held::Pix(op)) => match op {
+                 PixOp::SetMarker(name) => format!("a PIX marker ({name})"),
+@@ -831,7 +959,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
+         crate::submitahead::drain(crate::submitahead::Drain::Other);
+         let kept = hold(this, || {
+             let (taken, order) = crate::list::detach(lists);
+-            Held::Run(taken, order, [0; 2])
++            Held::Run(taken, order, [0; 2], RunHow::new(false))
+         });
+         // Diagnostics: the order submissions are made in, next to the
+         // commands of the frame's `ops` file (which are in recording order).
+@@ -2129,3 +2257,69 @@ mod tests {
+         assert!(asked.elapsed() < Duration::from_secs(2));
+     }
+ }
++
++#[cfg(test)]
++mod merge_tests {
++    use super::{Held, RunHow, merge_met};
++    use crate::list::ValueWait;
++
++    fn run(after: [u64; 2], aside: bool) -> Held {
++        Held::Run(Vec::new(), Vec::new(), after, RunHow::new(aside))
++    }
++
++    /// Merges into an empty part; how many parts were taken, the `after` it ends with and
++    /// what is left held, by kind.
++    fn merged(held: &mut Vec<Held>) -> (usize, [u64; 2], Vec<&'static str>) {
++        let (mut lists, mut order, mut after) = (Vec::new(), Vec::new(), [0; 2]);
++        let n = merge_met(held, &mut lists, &mut order, &mut after);
++        let left = held
++            .iter()
++            .map(|h| match h {
++                Held::Wait(..) => "wait",
++                Held::Pix(_) => "pix",
++                Held::Value(_) => "value",
++                Held::Run(..) => "run",
++                Held::Signal(..) => "signal",
++            })
++            .collect();
++        (n, after, left)
++    }
++
++    #[test]
++    fn parts_behind_waits_memory_meets_are_taken() {
++        let word = 7u64;
++        let at = std::ptr::from_ref(&word) as u64;
++        let mut held = vec![
++            Held::Value(ValueWait::for_test(at, 3, 7, None)),
++            run([3, 0], false),
++            Held::Value(ValueWait::for_test(at, 3, 7, None)),
++            Held::Value(ValueWait::for_test(at, 3, 7, None)),
++            run([1, 5], false),
++            Held::Value(ValueWait::for_test(at, 3, 8, None)),
++            run([0, 0], false),
++        ];
++        assert_eq!(merged(&mut held), (2, [3, 5], vec!["value", "run"]));
++    }
++
++    #[test]
++    fn an_aside_part_or_a_signal_stops_the_merge() {
++        let word = 1u64;
++        let at = std::ptr::from_ref(&word) as u64;
++        let mut held = vec![Held::Value(ValueWait::for_test(at, 3, 1, None)), run([0, 0], true)];
++        assert_eq!(merged(&mut held), (0, [0; 2], vec!["value", "run"]));
++        let mut held = vec![Held::Value(ValueWait::for_test(at, 3, 1, None)), Held::Pix(super::PixOp::EndEvent), run([0; 2], false)];
++        assert_eq!(merged(&mut held), (0, [0; 2], vec!["value", "pix", "run"]));
++        let mut held = vec![Held::Value(ValueWait::for_test(0, 3, 0, None)), run([0; 2], false)];
++        assert_eq!(merged(&mut held).0, 0);
++        let mut fence: crate::object::This = std::ptr::null();
++        assert_eq!(crate::fence::create(std::ptr::null(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut fence), 0);
++        // (the held signal's own reference, and the one `create` handed out, given back below)
++        let signal = Held::Signal(crate::fence::FenceRef::retain(fence), 1);
++        assert_eq!(crate::object::release(fence), 1);
++        let mut held = vec![signal, Held::Value(ValueWait::for_test(at, 3, 1, None)), run([0, 0], false)];
++        assert_eq!(merged(&mut held).0, 0);
++        // A part straight behind with no wait between is another submission of the title's.
++        let mut held = vec![run([0, 0], false)];
++        assert_eq!(merged(&mut held).0, 0);
++    }
++}
+diff --git a/crates/larp-gpu/src/queue/ahead.rs b/crates/larp-gpu/src/queue/ahead.rs
+index 3ae03fcc3ec0eb71edbcb085bd1cb4d3b0c83eab..0523466b5e4f68d4224c517d91690e02b7a16acf 100644
+--- a/crates/larp-gpu/src/queue/ahead.rs
++++ b/crates/larp-gpu/src/queue/ahead.rs
+@@ -82,12 +82,12 @@ impl Ahead {
+         {
+             let mut held = lock(&queue(this).held);
+             for (taken, order) in behind {
+-                held.push(Held::Run(taken, order, [0; 2]));
++                held.push(Held::Run(taken, order, [0; 2], super::RunHow::new(false)));
+                 pushed = true;
+             }
+             for (waits, taken, order) in self.tail {
+                 held.extend(waits.into_iter().map(Held::Value));
+-                held.push(Held::Run(taken, order, [0; 2]));
++                held.push(Held::Run(taken, order, [0; 2], super::RunHow::new(false)));
+                 pushed = true;
+             }
+         }

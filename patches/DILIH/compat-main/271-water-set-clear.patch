@@ -1,0 +1,161 @@
+diff --git a/apps/larp/src/copyback.rs b/apps/larp/src/copyback.rs
+index 06e12ac09f847ae373cb597a9e7c808a5738de19..997dd27eaf93fe5a15739b80fef4948c017d5895 100644
+--- a/apps/larp/src/copyback.rs
++++ b/apps/larp/src/copyback.rs
+@@ -15,9 +15,8 @@
+ //!   maps (its fallbacks when a view has no address);
+ //! - `tex_water_uav_target_create_cpu_view_q`: a water set A or B target's
+ //!   CPU pointer;
+-//! - `tex_water_targets_a_clear_cpu_q`: set A's ten targets zeroed through
+-//!   their pointers; replaced by nothing, a buffer is zeros until its first
+-//!   copy;
++//! - `tex_water_targets_a_clear_cpu_q`: clear set A's textures, since
++//!   zeroing the readback buffers alone does not update the card;
+ //! - `tex_water_query_item_create`: a water query item, whose target has
+ //!   its buffer from its making (the step below reads it two calls after
+ //!   the first dispatch into it);
+@@ -253,23 +252,86 @@ extern "system" fn target_create(object: u64, format: u64, width: u64, height: u
+     let object = object as usize;
+     // SAFETY: the title's object and its texture, as the title reads them.
+     unsafe {
+-        if get::<u64>(object + 0x10) != 0 {
++        let clear = water_clear();
++        let needs_buffer = get::<u64>(object + 0x10) == 0 && t.thread_id() != u64::MAX;
++        if !clear && !needs_buffer {
+             return 0;
+         }
+-        if t.thread_id() == u64::MAX {
++        let made = get::<usize>(object);
++        let texture = if made != 0 { get::<usize>(made + 8) } else { 0 };
++        let resource = if texture != 0 { get::<usize>(texture + 0x20) } else { 0 };
++        if clear {
++            // Count even a missing target so an older set B entry cannot take its place.
++            MADE_TARGETS.with(|made| remember_target(&mut made.borrow_mut(), resource));
++        }
++        if resource == 0 || !needs_buffer {
+             return 0;
+         }
+-        let texture = get::<usize>(get::<usize>(object) + 8);
+-        put::<u64>(object + 0x10, buffer_of(get::<usize>(texture + 0x20), Case::WaterTarget));
++        put::<u64>(object + 0x10, buffer_of(resource, Case::WaterTarget));
+     }
+     0
+ }
+ 
+-/// In place of `tex_water_targets_a_clear_cpu_q()` 0x145EBEA10: nothing.
+-/// The title zeroes set A's ten targets through their CPU pointers once,
+-/// when it has made them; those pointers are readback buffers, zeros
+-/// until their first copy. Its one caller tail-jumps to it.
++/// Set A's target count, which `tex_water_targets_a_clear_cpu_q` zeroes.
++const SET_A_TARGETS: usize = 10;
++
++thread_local! {
++    // The set A creator calls target_create ten times and tail-calls
++    // targets_a_clear. Another thread's targets must never enter this set.
++    static MADE_TARGETS: std::cell::RefCell<[usize; SET_A_TARGETS]> =
++        const { std::cell::RefCell::new([0; SET_A_TARGETS]) };
++}
++
++fn remember_target(made: &mut [usize; SET_A_TARGETS], resource: usize) {
++    made.rotate_left(1);
++    made[SET_A_TARGETS - 1] = resource;
++}
++
++#[test]
++fn only_the_last_ten_water_targets_are_cleared() {
++    let mut made = [0; SET_A_TARGETS];
++    for resource in [99, 98, 1, 2, 3, 0, 5, 6, 7, 8, 9, 10] {
++        remember_target(&mut made, resource);
++    }
++    assert_eq!(made, [1, 2, 3, 0, 5, 6, 7, 8, 9, 10]);
++}
++
++/// `LARP_WATER_CLEAR` (on by default since 1.2.4, `0` turns it off): set A
++/// is zeroed on the card ([`targets_a_clear`]). DelusionFix v1.6.0 (by
++/// DelusionalWizard, the clear by larp-dan; GPL-3.0), on by default there.
++/// Porch A/B (PERF-WC-*): picture clean, speed unchanged (35.4 against 34.6
++/// fps over three and four runs).
++fn water_clear() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("LARP_WATER_CLEAR").is_none_or(|v| v != "0"))
++}
++
++/// In place of `tex_water_targets_a_clear_cpu_q()` 0x145EBEA10. The title
++/// zeroes set A's ten targets (the shallow-water simulation around the
++/// player) through their CPU pointers once, when it has made them; on the
++/// console that zeroes the textures the card simulates in. Here those
++/// pointers are readback buffers, zeros until their first copy, so nothing
++/// reaches the card: its textures keep whatever their memory held (a
++/// placed texture shares a heap other textures used) and the simulation
++/// starts from that. With [`water_clear`] the card's textures are zeroed
++/// instead (`larp_hle::texevents::zeroed`): the last ten targets made, as
++/// its one caller, `tex_water_targets_a_create_q`, tail-jumps to it once
++/// they are. Off: nothing, as before.
+ extern "system" fn targets_a_clear() -> u64 {
++    if !water_clear() {
++        return 0;
++    }
++    let set_a = MADE_TARGETS.with(|made| made.take());
++    let mut bytes = 0u64;
++    for resource in set_a {
++        // SAFETY: the creating thread still owns these ten freshly created
++        // textures. It clears them before the first simulation submission.
++        match unsafe { larp_hle::texevents::zeroed(resource) } {
++            Ok(n) => bytes += n,
++            Err(why) => tracing::warn!(resource, why, "copies back: a water set A target not zeroed"),
++        }
++    }
++    tracing::info!(targets = set_a.len(), bytes, "copies back: water set A zeroed on the card (LARP_WATER_CLEAR)");
+     0
+ }
+ 
+diff --git a/crates/larp-gpu/src/texevents.rs b/crates/larp-gpu/src/texevents.rs
+index 091f981318ab2ea1cf44d849dc0ffc313bd34e3e..37c9201d422b29e958b11f84b0cb021a0bfba766 100644
+--- a/crates/larp-gpu/src/texevents.rs
++++ b/crates/larp-gpu/src/texevents.rs
+@@ -3572,6 +3572,45 @@ fn lock_written(resource: crate::object::This, mode: u8, flagged: bool, wrote: b
+     feed(address, vec![t], Fill::Unmap, &LOCK_COUNTS, 0);
+ }
+ 
++/// Texture `resource` (a resource object of ours) is zeroed where the
++/// console's CPU and card share its memory: the title's clear of water set
++/// A through the targets' CPU pointers, which here point at readback
++/// buffers (`crate::copyback::buffers`) and so never reach the card. Its
++/// memory is zeroed and goes up whole into its host copy ahead of the next
++/// submission's lists, as at a lock that writes it ([`lock_written`]); a
++/// host copy made later is filled from it. The bytes zeroed, or why none
++/// were. (DelusionFix v1.6.0, GPL-3.0; `LARP_WATER_CLEAR`, on by default.)
++///
++/// # Safety
++/// The caller must own the live target through this clear, with exclusive
++/// access to its backing memory until the upload has been recorded.
++pub unsafe fn zeroed(resource: usize) -> Result<u64, &'static str> {
++    // A lock mode that writes (not `READ_LOCK`).
++    const WRITE_LOCK: u8 = 2;
++    let this = resource as crate::object::This;
++    if !crate::resource::is_resource(this) {
++        return Err("the texture's resource object is not one of the layer's");
++    }
++    if crate::resource::lock_excluded(this).is_some() {
++        return Err("a depth or multisampled texture");
++    }
++    let Some((memory, desc)) = crate::resource::texture_memory(this) else {
++        return Err("the resource object is no texture, or one at a handle");
++    };
++    let size = crate::resource::texture_layout(&desc).map_or(0, |t| t.size);
++    if memory.is_null() || size == 0 || size > isize::MAX as u64 {
++        return Err("no console memory or layout");
++    }
++    // SAFETY: the texture's console memory, its layout's size (no larger
++    // than the console's: the layout leaves out the metadata planes); the
++    // title wrote these bytes through the CPU pointer on the console.
++    unsafe { std::ptr::write_bytes(memory.cast_mut(), 0, size as usize) };
++    let flagged = !crate::resource::title_fills(this);
++    let wrote = crate::texture::host_wrote(resource);
++    lock_written(this, WRITE_LOCK, flagged, wrote);
++    Ok(size)
++}
++
+ /// The host copy `host` of texture `resource`, whose contents come from the
+ /// title's events, was just made (`crate::resource` `hosted`, under its
+ /// lock): it is filled whole from the texture's memory, which holds what

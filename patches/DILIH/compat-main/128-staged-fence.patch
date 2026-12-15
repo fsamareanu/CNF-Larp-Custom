@@ -1,0 +1,93 @@
+diff --git a/crates/larp-gpu/src/descriptor/stage.rs b/crates/larp-gpu/src/descriptor/stage.rs
+index a5b6d179e64be6a353b330208e4c3fae8f6698da..7a5d72ae7e2192ad7f36cf068bd03e0bc0d42219 100644
+--- a/crates/larp-gpu/src/descriptor/stage.rs
++++ b/crates/larp-gpu/src/descriptor/stage.rs
+@@ -271,6 +271,14 @@ unsafe impl Sync for Staged {}
+ 
+ impl Drop for Staged {
+     fn drop(&mut self) {
++        if fenced_on() {
++            crate::host::retire(Fenced(SetInner {
++                slots: vec![self.slot],
++                resources: self.resource.take().into_iter().collect(),
++                framed: Vec::new(),
++            }));
++            return;
++        }
+         if let Some(heap) = heap() {
+             heap.free.lock().unwrap_or_else(|e| e.into_inner()).push(self.slot);
+         }
+@@ -467,18 +475,11 @@ impl Drop for Ended {
+         let SetInner { slots, resources, framed } = std::mem::take(inner);
+         SETS[2].fetch_add(1, Relaxed);
+         SETS[3].fetch_add(slots.len() as u64, Relaxed);
+-        if let Some(heap) = heap()
+-            && !slots.is_empty()
+-        {
+-            for f in &framed {
+-                // Per-frame views describe placed memory inline. Their title object is never needed.
+-                super::host::null_for(&f.view, cpu(heap, f.slot));
+-                super::host::write_shift(heap.shifts.as_deref(), f.index, 0);
+-                heap.framed[f.slot as usize].store(std::ptr::null_mut(), Relaxed);
+-            }
+-            heap.free.lock().unwrap_or_else(|e| e.into_inner()).extend(slots);
++        if fenced_on() {
++            crate::host::retire(Fenced(SetInner { slots, resources, framed }));
++            return;
+         }
+-        drop(framed);
++        free_slots(slots, framed);
+         // A running submission may still read them.
+         if crate::perf_flags::submit_trims() {
+             crate::host::retire_all(0, resources);
+@@ -490,6 +491,50 @@ impl Drop for Ended {
+     }
+ }
+ 
++/// `LARP_STAGED_FENCE=1` (off by default; after NoneNameDev/SomeRandomGame,
++/// GPL-3.0-or-later): the slots of an ended staged view or set go back, and
++/// its resources go, only once the submissions running at that moment have
++/// finished, on top of the order of lists (the module notes), which already
++/// waits for the lists that may name them to have run. For a test where
++/// textures go missing.
++fn fenced_on() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = larp_core::switch::on("LARP_STAGED_FENCE");
++        if on {
++            tracing::info!("LARP_STAGED_FENCE=1: staged view slots go back once the running submissions have finished");
++        }
++        on
++    })
++}
++
++/// Keep the descriptors intact as well as withholding their slots. Clearing a
++/// framed descriptor is itself a write visible to an in-flight submission.
++struct Fenced(SetInner);
++
++impl Drop for Fenced {
++    fn drop(&mut self) {
++        let SetInner { slots, framed, resources } = std::mem::take(&mut self.0);
++        free_slots(slots, framed);
++        drop(resources);
++    }
++}
++
++fn free_slots(slots: Vec<u32>, framed: Vec<Arc<Framed>>) {
++    if let Some(heap) = heap()
++        && !slots.is_empty()
++    {
++        for f in &framed {
++            // Per-frame views describe placed memory inline. Their title object is never needed.
++            super::host::null_for(&f.view, cpu(heap, f.slot));
++            super::host::write_shift(heap.shifts.as_deref(), f.index, 0);
++            heap.framed[f.slot as usize].store(std::ptr::null_mut(), Relaxed);
++        }
++        heap.free.lock().unwrap_or_else(|e| e.into_inner()).extend(slots);
++    }
++    drop(framed);
++}
++
+ /// `ended`, which answers no more to any look begun from now on (the
+ /// caller made it so before this call: the module notes, "The order of
+ /// lists"), waits from now on: stamped with the last serial given, it is

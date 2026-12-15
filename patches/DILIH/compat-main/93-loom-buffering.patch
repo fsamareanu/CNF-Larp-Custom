@@ -1,0 +1,137 @@
+diff --git a/crates/larp-gpu/src/barriers.rs b/crates/larp-gpu/src/barriers.rs
+index 3a19db8dd528b20b9d3fded5d800b389776ab2a9..7a8aaa6adcf0cf3e3347a7fdfb750a128d5b7c4e 100644
+--- a/crates/larp-gpu/src/barriers.rs
++++ b/crates/larp-gpu/src/barriers.rs
+@@ -1200,6 +1200,12 @@ impl Wait {
+ /// Records the wait `wait` of the layer's own into `list`: its global
+ /// barrier ([`Wait::global`]).
+ pub(crate) fn wait(list: &HostList, wait: Wait) {
++    if clampwait::before_dispatch(wait) {
++        // (`LARP_SYNC_AFTER_COPY`: the clamp is a dispatch; buffered barriers flush as before one)
++        loom::dispatch(list);
++    } else {
++        loom::work(list);
++    }
+     list.noted_barrier();
+     drainmap::own_wait(list, wait, wait.global()); // `LARP_DRAIN_COUNT` (off: one load)
+     #[cfg(feature = "diagnostics")]
+@@ -1389,6 +1395,10 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
+         for (texture, &(at, written, terminal)) in read.textures.iter().zip(&read.says) {
+             list.stated(&read.copies[at], texture, written, terminal);
+         }
++        let immediate = loom::immediate(read);
++        if immediate {
++            loom::work(list);
++        }
+         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
+             list.twin_out(&read.copies[*at], twin, *sub);
+         }
+@@ -1403,10 +1413,10 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
+             }
+             #[cfg(feature = "diagnostics")]
+             crate::passes::by(stats::SITE_TITLE);
+-            if read.zeroed.is_empty() && read.copied.is_empty() {
+-                record(&list.list7, &read.kept, &read.textures);
+-            } else {
++            if !read.zeroed.is_empty() || !read.copied.is_empty() {
+                 zero_textures(list, read);
++            } else if immediate || !loom::title(list, &mut read.kept, &mut read.textures) {
++                record(&list.list7, &read.kept, &read.textures);
+             }
+             #[cfg(feature = "diagnostics")]
+             recorded(list, stats::SITE_TITLE);
+@@ -2074,11 +2084,14 @@ pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u3
+     };
+     let group = Group { kind: GROUP_TEXTURE, count: 1, records: std::ptr::from_ref(&record).cast() };
+     title_groups(list, 1, std::ptr::from_ref(&group).cast());
++    // Legacy transitions can be followed immediately by a host command.
++    loom::flush(list);
+ }
+ 
+ /// The title's wait for earlier work (pipeline sync 0x420) on `list`: a
+ /// global barrier ALL / COMMON to ALL / COMMON.
+ pub(crate) fn sync_wait(list: &HostList) {
++    loom::work(list);
+     list.noted_barrier();
+     drainmap::full_wait(list); // `LARP_DRAIN_COUNT` (off: one load)
+     #[cfg(feature = "diagnostics")]
+diff --git a/crates/larp-gpu/src/barriers/deep.rs b/crates/larp-gpu/src/barriers/deep.rs
+index b32a7766641d55f8123f8bdff9d5c8daf66e220a..c33c00cf2397dda8a0cf5d12881e6c32d34882e1 100644
+--- a/crates/larp-gpu/src/barriers/deep.rs
++++ b/crates/larp-gpu/src/barriers/deep.rs
+@@ -32,7 +32,7 @@ const SYNC_VERTEX_SHADING: u32 = 0x8;
+ const SYNC_PIXEL_SHADING: u32 = 0x10;
+ const SYNC_RENDER_TARGET: u32 = 0x40;
+ const SYNC_NON_PIXEL_SHADING: u32 = 0x2000;
+-const SYNC_SPLIT: u32 = 0x8000_0000;
++pub(super) const SYNC_SPLIT: u32 = 0x8000_0000;
+ const ACCESS_RENDER_TARGET: u32 = 0x8;
+ const ACCESS_DEPTH_STENCIL_READ: u32 = 0x40;
+ const ACCESS_RESOLVE_SOURCE: u32 = 0x2000;
+diff --git a/crates/larp-gpu/src/barriers/loom.rs b/crates/larp-gpu/src/barriers/loom.rs
+index 96ef2a81964d85a1bcf13bf96df576eb77f72ea1..10e1bd9b87dc89a2cec1ffa11b36196d0d96cc55 100644
+--- a/crates/larp-gpu/src/barriers/loom.rs
++++ b/crates/larp-gpu/src/barriers/loom.rs
+@@ -353,23 +353,24 @@ fn flush_dispatch_slow(list: &HostList) {
+     p.record(list);
+ }
+ 
+-/// A title barrier call's entries `kept` and `textures` (read, widened, about
+-/// to be recorded into `list`); `twins` whether depth twins are copied
+-/// around it. Narrows them inside a compute chain and keeps the chain; with
+-/// buffering on, buffers them and returns true (recorded later). False: the
+-/// caller records them now (narrowed or not).
+-pub(crate) fn title(list: &HostList, kept: &mut [Global], textures: &mut [Texture], twins: bool) -> bool {
++/// Do not buffer across a copy, an indexed clear plan or either half of a split transition.
++pub(super) fn immediate(read: &super::Read) -> bool {
++    let split = |[before, after]: [u32; 2]| (before | after) & super::deep::SYNC_SPLIT != 0;
++    !read.twins.is_empty()
++        || !read.zeroed.is_empty()
++        || !read.copied.is_empty()
++        || read.textures.iter().any(|t| split(t.sync))
++        || read.kept.iter().any(|g| split(g.sync))
++}
++
++/// Narrow ordinary title barriers within a compute chain. True if buffered for a later command.
++pub(super) fn title(list: &HostList, kept: &mut [Global], textures: &mut [Texture]) -> bool {
+     if !on() {
+         return false;
+     }
+     // (a title barrier comes after builds whose barrier is held)
+     super::rtpar::settle(list);
+     count(C_TITLE_CALLS, 1);
+-    if twins {
+-        // Copies are recorded around this call: ordered as they come.
+-        work(list);
+-        return false;
+-    }
+     let s = &list.loom;
+     let chain_tex = compute_chain_tex();
+     if compute_chain() || chain_tex {
+@@ -564,6 +565,26 @@ mod tests {
+         Texture { sync, access, layout, resource: resource as *mut _, sub: [0; 6], flags: 0 }
+     }
+ 
++    #[test]
++    fn copies_indexed_clears_and_split_transitions_cannot_be_buffered() {
++        let mut read = super::super::Read::default();
++        let mut t = tex([SYNC_ALL; 2], [ACCESS_COMMON; 2], [LAYOUT_COMMON; 2], 1);
++        read.textures.push(t);
++        assert!(!immediate(&read));
++        read.zeroed.push(0);
++        assert!(immediate(&read));
++        read.zeroed.clear();
++        read.copied.push(0);
++        assert!(immediate(&read));
++        read.copied.clear();
++        t.sync[0] = super::super::deep::SYNC_SPLIT;
++        read.textures[0] = t;
++        assert!(immediate(&read));
++        read.textures.clear();
++        read.kept.push(Global { sync: [SYNC_ALL, super::super::deep::SYNC_SPLIT], access: [ACCESS_COMMON; 2] });
++        assert!(immediate(&read));
++    }
++
+     #[test]
+     fn a_narrow_access_does_not_settle_a_deferred_common_wait() {
+         let wait = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING], access: [ACCESS_COMMON; 2] };

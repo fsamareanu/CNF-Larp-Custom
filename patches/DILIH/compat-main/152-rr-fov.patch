@@ -1,0 +1,68 @@
+diff --git a/crates/larp-gpu/src/dlss.rs b/crates/larp-gpu/src/dlss.rs
+index c7c163d54f86d85744b4efe214e1d10808dfc997..6225ab4c1d6d10aafbd242c8f94b423189633e20 100644
+--- a/crates/larp-gpu/src/dlss.rs
++++ b/crates/larp-gpu/src/dlss.rs
+@@ -2150,7 +2150,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
+     }
+     let dispatch = ctx.dispatches.fetch_add(1, Relaxed).wrapping_add(1);
+     let planes: [f32; 2] = [read(desc, 0x19C), read(desc, 0x1A0)];
+-    let fov: f32 = read(desc, 0x1A4);
++    let fov = crate::dlssfg::dispatch_fov(planes, read(desc, 0x1A4));
+     let depth_inverted = ctx.flags & FFX_DEPTH_INVERTED != 0;
+     let mut code = FFX_ERROR;
+     let mut ran = false;
+diff --git a/crates/larp-gpu/src/dlssfg.rs b/crates/larp-gpu/src/dlssfg.rs
+index e7ba3a1579ece5547a0cfbc4f785c087e88751ae..b4e3cdc51e43ef17ece63bec8bc683d3365e0a20 100644
+--- a/crates/larp-gpu/src/dlssfg.rs
++++ b/crates/larp-gpu/src/dlssfg.rs
+@@ -418,6 +418,32 @@ static CAMERA_SOURCE: OnceLock<fn() -> Option<Camera>> = OnceLock::new();
+ pub fn set_camera_source(source: fn() -> Option<Camera>) {
+     let _ = CAMERA_SOURCE.set(source);
+ }
++/// The viewport hook can widen the title camera after it chose the
++/// upscaler's field of view.
++static FOV_CHANGED: AtomicBool = AtomicBool::new(false);
++
++/// What the field-of-view hook did at the camera's last perspective: changed the
++/// field of view or not.
++pub fn set_fov_changed(changed: bool) {
++    FOV_CHANGED.store(changed, Relaxed);
++}
++
++/// The vertical field of view (radians) of the upscaler dispatch whose
++/// planes are `planes` and whose field of view the title gave as `given`:
++/// `given`, or, while the layer changes the camera's, the viewport record's
++/// where the record is the dispatch's camera (the same planes).
++pub(crate) fn dispatch_fov(planes: [f32; 2], given: f32) -> f32 {
++    if !FOV_CHANGED.load(Relaxed) {
++        return given;
++    }
++    let Some(camera) = CAMERA_SOURCE.get().and_then(|read| read()) else { return given };
++    let close = |a: f32, b: f32| (a - b).abs() <= 1e-3 * a.abs().max(b.abs());
++    let (near, far) = (camera.near.min(camera.far), camera.near.max(camera.far));
++    let (least, most) = (planes[0].min(planes[1]), planes[0].max(planes[1]));
++    let fov = camera.fov_degrees.to_radians();
++    if close(near, least) && close(far, most) && fov > 0.01 && fov < 3.1 { fov } else { given }
++}
++
+ 
+ /// Asks each generator whether it is there, and keeps the answers for
+ /// [`offered`]: NGX, once [`crate::dlss::prepare`] made it ready, and AMD's
+diff --git a/crates/larp-hle/src/fov.rs b/crates/larp-hle/src/fov.rs
+index 2ca0f8e5c23a0cefeb752560e59699211e83d838..6d11a71b557f93d54cb74c776bc190a70c33b254 100644
+--- a/crates/larp-hle/src/fov.rs
++++ b/crates/larp-hle/src/fov.rs
+@@ -151,9 +151,10 @@ unsafe extern "C" fn making_viewport(regs: *mut Regs) {
+     let at = (frame + FRAME_FOV) as *mut f32;
+     // SAFETY: the call's second argument, the title's local copy of the camera frame.
+     let fov = unsafe { at.read_unaligned() };
+-    if let Ok(made) = std::panic::catch_unwind(|| adjusted(fov))
+-        && made != fov
+-    {
++    let made = std::panic::catch_unwind(|| adjusted(fov)).unwrap_or(fov);
++    let changed = made.is_finite() && made != fov;
++    larp_gpu::dlssfg::set_fov_changed(changed);
++    if changed {
+         // SAFETY: as above.
+         unsafe { at.write_unaligned(made) };
+     }

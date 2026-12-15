@@ -1,0 +1,72 @@
+diff --git a/crates/larp-gpu/src/frame.rs b/crates/larp-gpu/src/frame.rs
+index 7fcf3891400c7579b0819c249660d75feffe87dc..ebb7eb3c6dd11f615d072e95ab54f1d5f539ab96 100644
+--- a/crates/larp-gpu/src/frame.rs
++++ b/crates/larp-gpu/src/frame.rs
+@@ -71,10 +71,33 @@ fn paced(asked: Duration, cap: u32) -> Duration {
+     }
+ }
+ 
+-/// [`paced`] with what is kept; the caller holds the clock's lock.
++/// With LARP_RATE_FLOOR=1 keep longer title intervals, including a
++/// 30 FPS cutscene at a 60 FPS cap. From finn, funk-larp c705f19 via DILIH.
++fn rate_floor() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("LARP_RATE_FLOOR").is_some_and(|v| v == "1"))
++}
++
++/// The least interval of a frame-rate cap of `fps`, microseconds (0: none).
++fn rate_floor_us(fps: u32) -> u64 {
++    match fps {
++        0 => 0,
++        60 => 16_667,
++        30 => 33_333,
++        n => 1_000_000 / u64::from(n),
++    }
++}
++
++/// `asked`, at least `floor_us` microseconds.
++fn floored(asked: Duration, floor_us: u64) -> Duration {
++    asked.max(Duration::from_micros(floor_us))
++}
++
++/// Both inputs use the upstream clock lock, including live cap changes.
+ fn current_interval() -> Duration {
+     let asked = Duration::from_nanos(ASKED_NS.load(Ordering::Relaxed));
+-    paced(asked, CAP.load(Ordering::Relaxed))
++    let cap = CAP.load(Ordering::Relaxed);
++    if rate_floor() { floored(asked, rate_floor_us(cap)) } else { paced(asked, cap) }
+ }
+ 
+ /// The title's settings are about to be applied with this cap.
+@@ -333,3 +356,31 @@ pub fn draws_per_frame() -> u32 {
+ }
+ 
+ pub(crate) static DRAWS_PER_FRAME: AtomicU32 = AtomicU32::new(0);
++
++#[cfg(test)]
++#[test]
++fn the_rate_floor_slows_a_sixtieth_to_the_cap_but_never_speeds_up() {
++    let us = Duration::from_micros;
++    assert_eq!(floored(SIXTIETH, rate_floor_us(40)), us(25_000)); // a sixtieth asked at a cap of 40
++    assert_eq!(floored(SIXTIETH, rate_floor_us(30)), us(33_333));
++    assert_eq!(floored(SIXTIETH, rate_floor_us(60)), SIXTIETH);
++    assert_eq!(floored(us(33_333), rate_floor_us(60)), us(33_333)); // a 30 a second cutscene at a cap of 60
++    assert_eq!(floored(SIXTIETH, rate_floor_us(0)), SIXTIETH);
++}
++
++#[cfg(test)]
++#[test]
++#[ignore = "fresh process with LARP_RATE_FLOOR=1 for the global clock"]
++fn rate_floor_applies_across_live_cap_changes() {
++    assert!(rate_floor());
++    set_cap(40);
++    next_tick(ORIGIN);
++    assert_eq!(clock_interval(), Duration::from_millis(25));
++    set_interval(std::ptr::null_mut(), std::ptr::null_mut(), 33_333, 0, 0);
++    set_cap(60);
++    assert_eq!(clock_interval(), Duration::from_micros(33_333));
++    set_cap(20);
++    assert_eq!(clock_interval(), Duration::from_millis(50));
++    set_cap(0);
++    assert_eq!(clock_interval(), Duration::from_micros(33_333));
++}

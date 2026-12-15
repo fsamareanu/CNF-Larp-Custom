@@ -1,0 +1,300 @@
+diff --git a/apps/larp/src/run.rs b/apps/larp/src/run.rs
+index 8db0a9f450075a266628f95c3561a602aafc03d5..b2800da4e9fc10d0ef6953968810732bdca21d35 100644
+--- a/apps/larp/src/run.rs
++++ b/apps/larp/src/run.rs
+@@ -292,6 +292,7 @@ pub fn run(
+     crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
+     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
+     crate::hooks::streamed_final(&hash, image.base());
++    larp_hle::modules::heapkeep::arm(&hash);
+     // Join telemetry is opt-in. Player runs refuse the known unstable wake modes.
+     // SAFETY: the mapped title image; no title thread runs yet.
+     unsafe { larp_hle::joinwake::install(&hash, image.base()) };
+diff --git a/crates/larp-hle/src/modules/heapkeep.rs b/crates/larp-hle/src/modules/heapkeep.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..3a2a51ee83660ee1e1368a57c9dda023f99254c8
+--- /dev/null
++++ b/crates/larp-hle/src/modules/heapkeep.rs
+@@ -0,0 +1,258 @@
++//! `LARP_HEAPL_KEEP=1` (off unless set): the title's small-block CPU heap
++//! ("heap L") kept mapped. Ported from GIMZZY's larp fork v3.0.0
++//! (GPL-3.0-or-later; there a port of the old layer's bounded keep), its
++//! `1` mode only (the `report` and `verify` books are left out).
++//!
++//! What the title does [ATLAS memory-and-frame 11, 49, 95-96; the decompiles
++//! of 0x142216940 and 0x140b18dc0]: heap L is one reservation of 64 KiB pages
++//! over a pool of physical pages allocated once. An allocation that touches a
++//! page with no mapping maps it (`Mem_HeapLMapPage` 0x142216940: under the
++//! heap lock a physical page is taken from the title's free list and mapped
++//! with `XMemMapPhysicalPages`). Once a frame the main thread's
++//! `Frame_KickRenderAndWait` calls `Mem_HeapLReleaseEmptyPages` 0x140b18ce0
++//! (the call at 0x1423cf786): every page of the listed regions back to empty
++//! is unmapped and its physical page goes back to the free list. Measured on
++//! the old layer: about 1,765 unmaps and 1,781 maps a second, 1.0-1.7 ms of
++//! job-worker CPU a frame; here each map is a view swap under xmem's lock.
++//!
++//! With the switch the call at 0x1423cf786 goes through [`site`], which runs
++//! the release only when the listed regions reach `LARP_HEAPL_KEEP_REGIONS`
++//! (256, at most 480: the title's list holds 512 and its adder has no bound
++//! check) or the empty pages reach `LARP_HEAPL_KEEP_MB` (64 MB = 1,024
++//! pages); otherwise empty pages stay mapped and the allocator takes them
++//! again with no map. Past the budget the title's own release runs whole.
++//! The title's own fallback stays: a map that finds the free list empty runs
++//! the release itself.
++//!
++//! Contents: the free list hands out whichever physical page is on top, so a
++//! page mapped again already shows another page's old bytes (the title
++//! cannot depend on them); a page kept mapped shows what its last user left.
++//! No host memory is held beyond today's: heap L's physical pages are
++//! committed sections never given back; what is bounded is the free list.
++//!
++//! A line every 30 s. Must be zero: site calls finding the free list empty,
++//! listed regions at 480 or more.
++//!
++//! Measured on larp-dilih 1.2.2 (PERF-GC-memory, 6 Dec): every site call
++//! found the free list empty and no empty page, and the release never ran
++//! from the site: the title's map fallback released the pages instead. The
++//! keep does nothing useful here as it stands; keep the switch off.
++
++use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
++
++const PAGE: usize = 64 << 10;
++
++// The title's places, as offsets in its image, and the bytes relied on.
++const KICK_SITE: usize = 0x23c_f777;
++const KICK_HASH: &str = "bea266240be00e2cfcc345edd3c1ca1a2f9cfa6b122e6090708eb07decd5a5fb";
++/// `call Mem_HeapLReleaseEmptyPages` in `Frame_KickRenderAndWait`.
++const KICK_CALL: usize = 0x23c_f786;
++const KICK_CALL_BYTES: [u8; 5] = [0xe8, 0x55, 0x95, 0x74, 0xfe];
++/// `Mem_HeapLReleaseEmptyPages`.
++const RELEASE: usize = 0x0b1_8ce0;
++/// The release as read (its lock, its list, its region layout, the 0x100 test).
++const RELEASE_HASH: &str = "cbbd268854c6ad39ee108b52f1fc755b7be21deb681986c72fd61dbd74f0ed96";
++const LOCK: usize = 0x71b_63b8;
++const LOCK_ENTER: usize = 0x000_4b40;
++const LOCK_LEAVE: usize = 0x4d9_dab0;
++const LISTED: usize = 0x71b_6420;
++const LISTED_N: usize = 0x71b_7420;
++/// Physical pages left on the title's free list (0x142216940 takes one).
++const FREE_PAGES: usize = 0x71b_63d8;
++/// The arguments of heap L's reservation (0x1422163ad).
++const HEAP_KIND: u32 = 0x2040_2000;
++const HEAP_FLAGS: u64 = 0x21;
++const HEAP_PROTECT: u32 = 4;
++/// The title's region list holds 512; at this many listed, a must-be-zero.
++const LISTED_DANGER: usize = 480;
++
++/// The title image's base once the site is in place, else 0.
++static BASE: AtomicUsize = AtomicUsize::new(0);
++static INSTALLED: AtomicBool = AtomicBool::new(false);
++
++/// Only allow the reservation callback to inspect the verified image.
++pub fn arm(hash: &str) {
++    if hash.eq_ignore_ascii_case("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93") {
++        let on = std::env::var("LARP_HEAPL_KEEP").is_ok_and(|v| v.trim() == "1");
++        ARMED.store(on, std::sync::atomic::Ordering::Release);
++    }
++}
++
++static ARMED: AtomicBool = AtomicBool::new(false);
++
++fn number(name: &str, default: usize) -> usize {
++    std::env::var(name).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default)
++}
++
++fn budget_pages() -> usize {
++    static AT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
++    *AT.get_or_init(|| number("LARP_HEAPL_KEEP_MB", 64).clamp(1, 1 << 16) * (1 << 20) / PAGE)
++}
++
++fn regions_limit() -> usize {
++    static AT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
++    *AT.get_or_init(|| number("LARP_HEAPL_KEEP_REGIONS", 256).clamp(1, LISTED_DANGER))
++}
++
++/// Site calls, releases run, empty pages kept now and at most, and the
++/// must-be-zero counts: no free page, listed regions high.
++static SITE_CALLS: AtomicU64 = AtomicU64::new(0);
++static RUNS: AtomicU64 = AtomicU64::new(0);
++static KEPT_NOW: AtomicU64 = AtomicU64::new(0);
++static KEPT_MAX: AtomicU64 = AtomicU64::new(0);
++static NO_FREE: AtomicU64 = AtomicU64::new(0);
++static LISTED_HIGH: AtomicU64 = AtomicU64::new(0);
++
++/// `XMemVirtualAlloc` reserved `[at, at + size)` with these arguments (every
++/// successful call). Heap L's reservation, before the frame loop exists, is
++/// where the site goes in.
++pub(crate) fn reserved(kind: u32, flags: u64, protect: u32) {
++    if kind != HEAP_KIND || flags != HEAP_FLAGS || protect != HEAP_PROTECT
++        || !ARMED.load(std::sync::atomic::Ordering::Acquire)
++    {
++        return;
++    }
++    if let Some(base) = crate::runtime::main_image() {
++        // SAFETY: the title's main thread is making its heaps: the frame
++        // loop that runs the patched call, and the release, run later.
++        unsafe { install(base) };
++    }
++}
++
++/// Puts [`site`] in place of the call at 0x1423cf786.
++///
++/// # Safety
++/// `base` is the mapped title image, and no thread runs those bytes.
++unsafe fn install(base: usize) {
++    if INSTALLED.swap(true, Relaxed) {
++        return;
++    }
++    let read = |at: usize, n: usize| {
++        // SAFETY: inside the mapped image.
++        unsafe { std::slice::from_raw_parts((base + at) as *const u8, n) }
++    };
++    if crate::runtime::image_size(base) < LISTED_N + size_of::<u32>()
++        || blake3::hash(read(KICK_SITE, 20)).to_hex().as_str() != KICK_HASH
++        || blake3::hash(read(RELEASE, 189)).to_hex().as_str() != RELEASE_HASH
++    {
++        tracing::warn!("heap L keep (LARP_HEAPL_KEEP=1): the bytes at 0x1423cf777 or of the release 0x140b18ce0 differ (another build?); off");
++        return;
++    }
++    BASE.store(base, Relaxed);
++    // SAFETY: the caller's promise; the five bytes are compared first.
++    if let Err(e) = unsafe { larp_loader::call_site(base + KICK_CALL, &KICK_CALL_BYTES, site as *const () as usize) } {
++        BASE.store(0, Relaxed);
++        tracing::warn!(error = %e, "heap L keep: the call at 0x1423cf786 not replaced; off");
++        return;
++    }
++    tracing::info!(
++        regions = regions_limit(),
++        budget_pages = budget_pages(),
++        budget_mb = (budget_pages() * PAGE) >> 20,
++        "heap L keep (LARP_HEAPL_KEEP=1): the per-frame release runs only at this many listed regions or empty pages; \
++         else empty pages stay mapped; a line every 30 s"
++    );
++}
++
++/// Report outside the heap lock, without keeping a dedicated thread alive.
++fn report() {
++    static LAST: AtomicU64 = AtomicU64::new(0);
++    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
++    let now = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
++    if now.saturating_sub(LAST.load(Relaxed)) < 30_000 {
++        return;
++    }
++    LAST.store(now, Relaxed);
++    tracing::info!(
++        site_calls = SITE_CALLS.load(Relaxed),
++        releases_run = RUNS.load(Relaxed),
++        kept_pages = KEPT_NOW.load(Relaxed),
++        kept_most = KEPT_MAX.load(Relaxed),
++        no_free_page = NO_FREE.load(Relaxed),
++        listed_over_480 = LISTED_HIGH.load(Relaxed),
++        "heap L keep (LARP_HEAPL_KEEP=1): the last two must be zero"
++    );
++}
++
++/// The title's heap globals.
++fn at(offset: usize) -> usize {
++    BASE.load(Relaxed) + offset
++}
++
++/// Under the title's heap lock (its own enter and leave, as the release
++/// uses them): regions listed and their empty pages (counter word 0x100).
++fn count() -> (usize, u64) {
++    type Lock = unsafe extern "system" fn(usize);
++    // SAFETY: the title's lock functions and data, as the release uses
++    // them (its bytes compared at install).
++    unsafe {
++        let enter: Lock = std::mem::transmute::<usize, Lock>(at(LOCK_ENTER));
++        let leave: Lock = std::mem::transmute::<usize, Lock>(at(LOCK_LEAVE));
++        enter(at(LOCK));
++        if (at(FREE_PAGES) as *const usize).read_volatile() == 0 {
++            NO_FREE.fetch_add(1, Relaxed);
++        }
++        let listed = (at(LISTED_N) as *const u32).read_volatile() as usize;
++        let mut empty = 0u64;
++        for i in 0..listed.min(512) {
++            let region = (at(LISTED) as *const usize).add(i).read_volatile() as *const u8;
++            if region.is_null() {
++                continue;
++            }
++            let bytes = u64::from(region.add(8).cast::<u32>().read_unaligned()) * u64::from(region.add(0xc).cast::<u32>().read_unaligned());
++            let pages = (bytes as usize).div_ceil(PAGE);
++            let words = region.add(0x18).cast::<*const u16>().read_unaligned();
++            if words.is_null() {
++                continue;
++            }
++            empty += (0..pages).filter(|&p| words.add(1 + p).read_volatile() == 0x100).count() as u64;
++        }
++        leave(at(LOCK));
++        (listed, empty)
++    }
++}
++
++/// Whether the release runs now: at `listed` regions or `empty` pages.
++fn release_due(listed: usize, empty: u64, regions: usize, budget: usize) -> bool {
++    listed >= regions || empty as usize >= budget
++}
++
++/// In place of `call Mem_HeapLReleaseEmptyPages` at 0x1423cf786 (the main
++/// thread, once a frame; no arguments, no result).
++unsafe extern "system" fn site() {
++    type Release = unsafe extern "system" fn();
++
++    SITE_CALLS.fetch_add(1, Relaxed);
++    report();
++    let (listed, empty) = count();
++    KEPT_NOW.store(empty, Relaxed);
++    KEPT_MAX.fetch_max(empty, Relaxed);
++    if listed >= LISTED_DANGER {
++        LISTED_HIGH.fetch_add(1, Relaxed);
++    }
++    if release_due(listed, empty, regions_limit(), budget_pages()) {
++        // SAFETY: the function the call named, as it would have been
++        // called (bytes compared at install).
++        unsafe { std::mem::transmute::<usize, Release>(at(RELEASE))() };
++        RUNS.fetch_add(1, Relaxed);
++        KEPT_NOW.store(0, Relaxed);
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    #[test]
++    fn expected_call_reaches_the_checked_release() {
++        use super::*;
++        let offset = i32::from_le_bytes(KICK_CALL_BYTES[1..].try_into().unwrap());
++        assert_eq!((KICK_CALL + 5).checked_add_signed(offset as isize), Some(RELEASE));
++        assert_eq!(LISTED_N - LISTED, 512 * size_of::<usize>());
++    }
++
++    #[test]
++    fn the_release_runs_at_either_bound() {
++        assert!(!super::release_due(10, 100, 256, 1024));
++        assert!(super::release_due(256, 0, 256, 1024));
++        assert!(super::release_due(0, 1024, 256, 1024));
++    }
++}
+diff --git a/crates/larp-hle/src/modules/mod.rs b/crates/larp-hle/src/modules/mod.rs
+index 5b43b58de7aee837ed2e13a9806f4bf1b2a61c9f..4cde3dd8242371f4a54365c6634d2c4a9b7754e1 100644
+--- a/crates/larp-hle/src/modules/mod.rs
++++ b/crates/larp-hle/src/modules/mod.rs
+@@ -17,6 +17,7 @@ pub mod dsp;
+ pub mod dstorage;
+ pub mod files;
+ pub mod gameinput;
++pub mod heapkeep;
+ pub mod kernel;
+ pub mod lifecycle;
+ pub mod media;
+diff --git a/crates/larp-hle/src/modules/xmem.rs b/crates/larp-hle/src/modules/xmem.rs
+index 577185306bb536b80d77f7364eb68a0d9df310f4..2d9f86f84ea31150eff7dbddac3d7e8bd852e855 100644
+--- a/crates/larp-hle/src/modules/xmem.rs
++++ b/crates/larp-hle/src/modules/xmem.rs
+@@ -584,6 +584,7 @@ pub extern "system" fn XMemVirtualAlloc(
+     }
+     if !at.is_null() {
+         larp_gpu::regions::reserved(at as usize, size, asked_kind, flags, asked_protect, !base.is_null());
++        super::heapkeep::reserved(asked_kind, flags, asked_protect);
+         if tracking() && records(kind) {
+             record_reservation(at as usize, size);
+         }

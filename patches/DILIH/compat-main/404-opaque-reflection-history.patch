@@ -1,0 +1,429 @@
+diff --git a/crates/larp-shader/src/emit/bitcode/opt.rs b/crates/larp-shader/src/emit/bitcode/opt.rs
+index 457752a58848b1aec31f01c848fefc2690a2f1d8..1e16114da6d9e6dbea943fcf8dad5de7e154b499 100644
+--- a/crates/larp-shader/src/emit/bitcode/opt.rs
++++ b/crates/larp-shader/src/emit/bitcode/opt.rs
+@@ -5952,12 +5952,283 @@ impl Module {
+     }
+ }
+ 
++// Ported from rickestrickster/larp v1.3.0-rr-release (GPL-3.0-or-later, crates/larp-shader/src/emit/bitcode/opt.rs),
++// as cuddlyblanket/larp-frontier (GPL-3.0) carries it (`LARP_RR_RT_BLEND`):
++// the opaque ray-traced reflection denoiser's history cap and spatial-blur bypass, for Ray Reconstruction.
++impl Module {
++    /// For `LARP_DLSS_RR`: adjusts the title's opaque RT reflection temporal
++    /// history blend `FMad(history - current, history_weight, current)` (where
++    /// `history_weight` derives from `FMax(0.25, ...)`):
++    /// - `cap <= 0.0`: replaces the `FMad`s with `current` directly (raw 1-frame
++    ///   input; `drop_dead` strips the unused history gathers).
++    /// - `0.0 < cap < 1.0`: clamps `history_weight` via `FMin(weight, cap)`
++    ///   (e.g. `0.75` = ~4 frames of parallax-reprojected accumulation so
++    ///   half-res 0.25-spp rays reach ~1.0 spp without 31-frame lag/smearing).
++    pub(crate) fn cap_rt_temporal_resolve(&mut self, cap: f32) -> usize {
++        let (Some(&bin_f32), Some(&ter_f32)) = (
++            self.func_ids.get("dx.op.binary.f32"),
++            self.func_ids.get("dx.op.tertiary.f32"),
++        ) else {
++            return 0;
++        };
++        let is_i32 = |consts: &[(Ty, Const)], v: V, want: i64| {
++            matches!(v, V::Const(c) if matches!(consts.get(c as usize), Some((_, Const::Int(k))) if *k == want))
++        };
++        let is_f32_bits = |consts: &[(Ty, Const)], v: V, want: u32| {
++            matches!(v, V::Const(c) if matches!(consts.get(c as usize), Some((_, Const::Float(b))) if *b == want))
++        };
++        let mut weights = std::collections::HashSet::new();
++        for (i, inst) in self.insts.iter().enumerate() {
++            if let Op::Call(f, args) = &inst.op
++                && *f == bin_f32
++                && args.len() == 3
++                && is_i32(&self.consts, args[0], 35)
++                && (is_f32_bits(&self.consts, args[1], 0x3E80_0000)
++                    || is_f32_bits(&self.consts, args[2], 0x3E80_0000))
++            {
++                weights.insert(V::Inst(i as u32));
++            }
++        }
++        if weights.is_empty() {
++            return 0;
++        }
++        loop {
++            let before = weights.len();
++            for (i, inst) in self.insts.iter().enumerate() {
++                let propagate = match &inst.op {
++                    Op::Select(_, a, b) => weights.contains(a) || weights.contains(b),
++                    Op::Cast(Cast::Bitcast, x) => weights.contains(x),
++                    Op::Phi(arms) => arms.iter().any(|(v, _)| weights.contains(v)),
++                    _ => false,
++                };
++                if propagate {
++                    weights.insert(V::Inst(i as u32));
++                }
++            }
++            if weights.len() == before {
++                break;
++            }
++        }
++        if cap <= 0.0 {
++            let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
++            let mut replaced = 0usize;
++            for (i, inst) in self.insts.iter().enumerate() {
++                if let Op::Call(f, args) = &inst.op
++                    && *f == ter_f32
++                    && args.len() == 4
++                    && is_i32(&self.consts, args[0], 46)
++                    && (weights.contains(&args[1]) || weights.contains(&args[2]))
++                {
++                    repl[i] = Some(args[3]);
++                    replaced += 1;
++                }
++            }
++            if replaced == 0 {
++                return 0;
++            }
++            for blk in &mut self.blocks {
++                if let Some(Term::CondBr(c, t, f)) = blk.term {
++                    blk.term = Some(Term::CondBr(resolve(&repl, c), t, f));
++                }
++            }
++            let (blocks, insts) = (&self.blocks, &mut self.insts);
++            for blk in blocks {
++                for &i in blk.phis.iter().chain(&blk.body) {
++                    map_operands(&mut insts[i as usize].op, |v| resolve(&repl, v));
++                }
++            }
++            return replaced;
++        }
++
++        // Clamp mode (`0.0 < cap < 1.0`): insert `FMin(weight, cap)` right before
++        // each matched `FMad` in its block (reusing one clamp per `(block, weight)`).
++        let op_fmin = self.i32(36);
++        let c_cap = self.f32(cap.to_bits());
++        let f32t = self.float();
++        let mut clamped_count = 0usize;
++        for b in 0..self.blocks.len() {
++            let mut new_body = Vec::with_capacity(self.blocks[b].body.len() + 2);
++            let mut clamped_in_block: std::collections::HashMap<V, V> = std::collections::HashMap::new();
++            let old_body = std::mem::take(&mut self.blocks[b].body);
++            for inst_id in old_body {
++                let matched_slot = match &self.insts[inst_id as usize].op {
++                    Op::Call(f, args)
++                        if *f == ter_f32
++                            && args.len() == 4
++                            && is_i32(&self.consts, args[0], 46) =>
++                    {
++                        if weights.contains(&args[1]) {
++                            Some((1usize, args[1]))
++                        } else if weights.contains(&args[2]) {
++                            Some((2usize, args[2]))
++                        } else {
++                            None
++                        }
++                    }
++                    _ => None,
++                };
++                if let Some((slot, w)) = matched_slot {
++                    let capped = *clamped_in_block.entry(w).or_insert_with(|| {
++                        let new_id = self.insts.len() as u32;
++                        self.insts.push(super::Inst {
++                            ty: f32t,
++                            op: Op::Call(bin_f32, vec![op_fmin, w, c_cap]),
++                        });
++                        new_body.push(new_id);
++                        V::Inst(new_id)
++                    });
++                    if let Op::Call(_, args) = &mut self.insts[inst_id as usize].op {
++                        args[slot] = capped;
++                    }
++                    clamped_count += 1;
++                }
++                new_body.push(inst_id);
++            }
++            self.blocks[b].body = new_body;
++        }
++        clamped_count
++    }
++
++    /// For `LARP_DLSS_RR` (`raw` / `blend` opaque RT denoiser modes): forces
++    /// `SpatialFilter_Std` (`63381c3250b287fa`) and `SpatialFilter`
++    /// (`ff6fdf23ce0b9048`) onto their built-in `num_spatial_samples == 0`
++    /// mirror fast-path by replacing the `i32` sample count feeding the
++    /// `0x915F_77F5` (`-1856014347`) PCG spatial neighbor blur loop with `0`.
++    ///
++    /// Pre-blurring 1-ray-per-`2x2`-quad GGX Monte Carlo noise across a wide
++    /// frame-animated PCG kernel turns uncorrelated pixel noise into multi-pixel
++    /// flickering blotches ("boiling") that DLSS-RR Preset F preserves as real
++    /// animated lighting. With `num_spatial_samples == 0`, every pixel in each
++    /// `2x2` quad reads its quad's unblurred center ray (`weight = 1.0`) while
++    /// keeping sky fallback, YCoCg->RGB decode, and hit-distance/normal writes.
++    pub(crate) fn bypass_rt_spatial_filter(&mut self) -> usize {
++        const PCG_MUL: u64 = 0x915F_77F5;
++        let has_pcg_mul = |m: &Self, mut blk: usize| -> bool {
++            if m.blocks[blk].body.is_empty()
++                && let Some(Term::Br(next)) = m.blocks[blk].term
++            {
++                blk = next;
++            }
++            m.blocks[blk].body.iter().any(|&id| {
++                matches!(
++                    m.insts[id as usize].op,
++                    Op::Bin(Bin::Mul, a, b)
++                        if m.int_k(a) == Some((32, PCG_MUL)) || m.int_k(b) == Some((32, PCG_MUL))
++                )
++            })
++        };
++        let mut targets = Vec::new();
++        for b in 0..self.blocks.len() {
++            let Some(Term::CondBr(V::Inst(cmp_id), t_blk, f_blk)) = self.blocks[b].term else {
++                continue;
++            };
++            if t_blk == f_blk {
++                continue;
++            }
++            let Op::Cmp(p, a, b_op) = self.insts[cmp_id as usize].op else {
++                continue;
++            };
++            let pcg_blk = match p {
++                pred::NE => t_blk,
++                pred::EQ => f_blk,
++                _ => continue,
++            };
++            let sample_inst = if self.int_k(a) == Some((32, 0)) {
++                b_op
++            } else if self.int_k(b_op) == Some((32, 0)) {
++                a
++            } else {
++                continue;
++            };
++            let V::Inst(sample_id) = sample_inst else {
++                continue;
++            };
++            if self.int_bits(self.insts[sample_id as usize].ty) == Some(32)
++                && has_pcg_mul(self, pcg_blk)
++                && !targets.contains(&sample_id)
++            {
++                targets.push(sample_id);
++            }
++        }
++        if targets.is_empty() {
++            return 0;
++        }
++        let zero = self.i32(0);
++        let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
++        for &id in &targets {
++            repl[id as usize] = Some(zero);
++        }
++        for blk in &mut self.blocks {
++            if let Some(Term::CondBr(c, t, f)) = blk.term {
++                blk.term = Some(Term::CondBr(resolve(&repl, c), t, f));
++            }
++        }
++        let (blocks, insts) = (&self.blocks, &mut self.insts);
++        for blk in blocks {
++            for &i in blk.phis.iter().chain(&blk.body) {
++                map_operands(&mut insts[i as usize].op, |v| resolve(&repl, v));
++            }
++        }
++        targets.len()
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use std::collections::HashMap;
+ 
+     use super::*;
+ 
++    #[test]
++    fn opaque_history_clamps_once_per_weight_or_uses_the_current_sample() {
++        for cap in [0.0f32, 0.75] {
++            let mut m = Module::default();
++            let b = m.new_block();
++            m.func_ids.insert("dx.op.binary.f32".into(), 0);
++            m.func_ids.insert("dx.op.tertiary.f32".into(), 1);
++            let ty = m.float();
++            let max = m.i32(35);
++            let mad = m.i32(46);
++            let quarter = m.f32(0.25f32.to_bits());
++            let current = m.f32(0.5f32.to_bits());
++            let w = m.push(b, ty, Op::Call(0, vec![max, quarter, current]));
++            let x = m.push(b, ty, Op::Call(1, vec![mad, w, quarter, current]));
++            let y = m.push(b, ty, Op::Call(1, vec![mad, quarter, w, current]));
++            m.push(b, ty, Op::Call(0, vec![max, x, y]));
++
++            assert_eq!(m.cap_rt_temporal_resolve(cap), 2);
++            if cap == 0.0 {
++                assert!(matches!(&m.insts[3].op, Op::Call(0, a) if a == &[max, current, current]));
++            } else {
++                assert_eq!(m.blocks[b].body, [0, 4, 1, 2, 3]);
++                assert!(matches!(&m.insts[1].op, Op::Call(1, a) if a[1] == V::Inst(4)));
++                assert!(matches!(&m.insts[2].op, Op::Call(1, a) if a[2] == V::Inst(4)));
++                let min = m.i32(36);
++                let limit = m.f32(cap.to_bits());
++                assert!(matches!(&m.insts[4].op, Op::Call(0, a) if a == &[min, w, limit]));
++            }
++        }
++    }
++
++    #[test]
++    fn spatial_bypass_requires_the_neighbour_sampling_multiplier() {
++        for (mul, expected) in [(17, 0), (0x915f_77f5, 1)] {
++            let mut m = Module::default();
++            let entry = m.new_block();
++            let sample = m.new_block();
++            let exit = m.new_block();
++            let zero = m.i32(0);
++            let factor = m.i32(mul);
++            let count = m.bin(entry, Bin::Add, factor, zero);
++            let cmp = m.cmp(entry, pred::NE, count, zero);
++            m.blocks[entry].term = Some(Term::CondBr(cmp, sample, exit));
++            m.bin(sample, Bin::Mul, count, factor);
++            assert_eq!(m.bypass_rt_spatial_filter(), expected);
++            let want = if expected == 1 { zero } else { count };
++            assert!(matches!(m.insts[1].op, Op::Cmp(pred::NE, v, _) if v == want));
++        }
++    }
++
+     #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+     enum RefKey {
+         Bin(u8, V, V),
+diff --git a/crates/larp-shader/src/emit/by_hash.rs b/crates/larp-shader/src/emit/by_hash.rs
+index fb18b7a0c3f678484eb240630e9b4fba1c26f521..f66578252b0608d4e3d842f1fb7fabb1db5f6890 100644
+--- a/crates/larp-shader/src/emit/by_hash.rs
++++ b/crates/larp-shader/src/emit/by_hash.rs
+@@ -651,6 +651,42 @@ fn hair_shadows_of(value: Option<&str>) -> HairShadows {
+     }
+ }
+ 
++/// The opaque ray-traced reflection denoiser (rickestrickster/larp v1.3.0-rr-release, GPL-3.0, as
++/// cuddlyblanket/larp-frontier carries it): at Ultra the temporal resolve
++/// `CS_TemporalResolve2_Opaque_FrameStatistics` and the neighbour blurs before it, `CS_SpatialFilter_Std`
++/// and `CS_SpatialFilter`. Glass (`TemporalResolve1_Alpha`, `CS_Transmission`) is left alone: it is not in
++/// the G-buffer Ray Reconstruction's guides come from.
++const RT_OPAQUE_TEMPORAL_RESOLVE: u64 = 0x7188_3e40_620a_567a;
++const RT_OPAQUE_SPATIAL_FILTER_STD: u64 = 0x6338_1c32_50b2_87fa;
++const RT_OPAQUE_SPATIAL_FILTER: u64 = 0xff6f_df23_ce0b_9048;
++
++/// `LARP_RR_RT_BLEND` (off unless set, frontier's default): the history weight's cap of the opaque
++/// reflections' temporal resolve, for Ray Reconstruction to get a less smeared signal. `0` is one frame
++/// (raw, and the spatial blur before it bypassed), `0.5` about two frames, `0.75` about four; `1` or unset
++/// keeps the game's. Part of the translation, so of the shader cache's key ([`static_rules_for`]).
++fn rr_rt_blend() -> Option<f32> {
++    static CAP: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
++    *CAP.get_or_init(|| rr_rt_blend_of(std::env::var("LARP_RR_RT_BLEND").ok().as_deref()))
++}
++
++/// [`rr_rt_blend`] from the variable's text.
++fn rr_rt_blend_of(text: Option<&str>) -> Option<f32> {
++    text.and_then(|v| v.trim().parse::<f32>().ok()).filter(|c| c.is_finite() && *c < 0.999).map(|c| c.clamp(0.0, 0.99))
++}
++
++/// Share the same program selection between emission and the per-program cache key.
++pub(super) fn reflection_blend(h: u64) -> (Option<f32>, bool) {
++    reflection_blend_of(h, rr_rt_blend)
++}
++
++fn reflection_blend_of(h: u64, read: impl FnOnce() -> Option<f32>) -> (Option<f32>, bool) {
++    match h {
++        RT_OPAQUE_TEMPORAL_RESOLVE => (read(), false),
++        RT_OPAQUE_SPATIAL_FILTER_STD | RT_OPAQUE_SPATIAL_FILTER => (None, read().is_some_and(|c| c <= 0.0)),
++        _ => (None, false),
++    }
++}
++
+ /// `LARP_TILED_SHADOWS` (read once): lane pairs for the tiled set unless `0` or `off`.
+ fn tiled_pairs() -> bool {
+     #[cfg(test)]
+@@ -1160,6 +1196,17 @@ fn feed_static(h: u64, r: Rules, f: &mut Feed, log: &mut dyn FnMut(u64)) -> (boo
+         f.u32(passes);
+         any = true;
+     }
++    let (cap, bypass) = reflection_blend(h);
++    // the opaque reflections' history cap and blur bypass (`LARP_RR_RT_BLEND`): a translation of its own
++    if let Some(cap) = cap {
++        tag(f, 0x5252_5f42_4c45_4e44);
++        f.u32(cap.to_bits());
++        any = true;
++    }
++    if bypass {
++        tag(f, 0x5252_5f53_5041_5449);
++        any = true;
++    }
+     // (tag 7)
+     let has_site = super::sites::feed(h, f);
+     if has_site {
+@@ -2046,6 +2093,7 @@ mod tests {
+             .chain(ROUNDED_POINT_SAMPLES.iter().copied())
+             .chain(STRIPPED_GONE.iter().copied())
+             .chain(OPT_PASSES.iter().map(|e| e.0))
++            .chain([RT_OPAQUE_TEMPORAL_RESOLVE, RT_OPAQUE_SPATIAL_FILTER_STD, RT_OPAQUE_SPATIAL_FILTER])
+             .chain([0x9991e29feaa26e3e, 0x67353810417f6c19, 0x4e9b58cc637d9272])
+             .chain(super::super::sites::table_hashes())
+             .collect();
+@@ -2069,6 +2117,7 @@ mod tests {
+                     && idle_lds_reads_of(h1) == idle_lds_reads_of(h2)
+                     && stripped_gone_of(h1) == stripped_gone_of(h2)
+                     && opt_passes_of(h1) == opt_passes_of(h2)
++                    && reflection_blend(h1) == reflection_blend(h2)
+                     && site_digest(h1) == site_digest(h2);
+                 assert_eq!(d1 == d2, eq_vals, "digest equality mismatch for {h1:#018x} vs {h2:#018x}");
+             }
+@@ -2143,6 +2192,38 @@ mod tests {
+     }
+ }
+ 
++#[cfg(test)]
++mod reflection_tests {
++    use super::*;
++
++    /// `LARP_RR_RT_BLEND` reads as frontier's: off unset, at `1` and on text it cannot read; a cap
++    /// below 1 clamped to 0..0.99; the cap for the opaque temporal resolve alone.
++    #[test]
++    fn rr_rt_blend_reads_as_frontiers() {
++        assert_eq!(rr_rt_blend_of(None), None);
++        assert_eq!(rr_rt_blend_of(Some("1")), None);
++        assert_eq!(rr_rt_blend_of(Some("x")), None);
++        assert_eq!(rr_rt_blend_of(Some("inf")), None);
++        assert_eq!(rr_rt_blend_of(Some(" 0.75 ")), Some(0.75));
++        assert_eq!(rr_rt_blend_of(Some("0")), Some(0.0));
++        assert_eq!(rr_rt_blend_of(Some("-1")), Some(0.0));
++        assert_eq!(rr_rt_blend_of(Some("0.995")), Some(0.99));
++        assert_eq!(rr_rt_blend_of(Some("NaN")), None);
++        assert_eq!(rr_rt_blend_of(Some("0.999")), None);
++    }
++
++    #[test]
++    fn only_raw_reflections_bypass_both_spatial_filters() {
++        assert_eq!(reflection_blend_of(0, || panic!()), (None, false));
++        for cap in [None, Some(0.0), Some(0.75)] {
++            assert_eq!(reflection_blend_of(RT_OPAQUE_TEMPORAL_RESOLVE, || cap), (cap, false));
++            for h in [RT_OPAQUE_SPATIAL_FILTER_STD, RT_OPAQUE_SPATIAL_FILTER] {
++                assert_eq!(reflection_blend_of(h, || cap), (None, cap == Some(0.0)));
++            }
++        }
++    }
++}
++
+ #[cfg(test)]
+ mod tiled_shadow_tests {
+     use super::*;
+diff --git a/crates/larp-shader/src/emit/shader.rs b/crates/larp-shader/src/emit/shader.rs
+index 946ecb89466486698bcf1e40e896692fe0313235..4bde1992ba93981428a68245a9c9a262e5b6c938 100644
+--- a/crates/larp-shader/src/emit/shader.rs
++++ b/crates/larp-shader/src/emit/shader.rs
+@@ -1007,6 +1007,16 @@ impl Shader {
+         // feature whose last use it removed must not be declared (the
+         // validator compares the flags with what the code uses).
+         let passes = super::by_hash::program_passes(super::shader_opt()) & super::bitcode::opt::MODULE;
++        // Remove unused history reads after adjusting opaque reflections.
++        let (cap, bypass) = super::by_hash::reflection_blend(super::by_hash::current_hash());
++        let mut adjusted = 0usize;
++        if bypass {
++            adjusted += self.m.bypass_rt_spatial_filter();
++        }
++        if let Some(cap) = cap {
++            adjusted += self.m.cap_rt_temporal_resolve(cap);
++        }
++        let passes = if adjusted > 0 { passes | super::bitcode::opt::FOLD | super::bitcode::opt::DEAD } else { passes };
+         if passes != 0 {
+             // SCAN needs compute wave size even when D2 is off.
+             let ctx = if super::shader_d2() || passes & super::bitcode::opt::SCAN != 0 {

@@ -1,0 +1,107 @@
+diff --git a/apps/larp/src/hooks.rs b/apps/larp/src/hooks.rs
+index 448cb00f45ac5b5804129415a29ba18c5c116ec2..6c75015c21b1dc737986f5fb15351c736361199f 100644
+--- a/apps/larp/src/hooks.rs
++++ b/apps/larp/src/hooks.rs
+@@ -420,6 +420,31 @@ pub unsafe fn ultrawide_output(hash: &str, base: usize, series_s: bool, output:
+     Ok(())
+ }
+ 
++const BACKBUFFER_POOL: u32 = 0x0C00_0000;
++
++/// One RGBA8 back buffer of `w` x `h` as this layer lays it out (`larp_gpu`
++/// `resource.rs` `footprint`: 64 KiB tiles of 128x128).
++fn surface(w: u32, h: u32) -> u64 {
++    u64::from(w.div_ceil(128)) * u64::from(h.div_ceil(128)) * 0x10000
++}
++
++/// The pool for an output (`None`: not known): three buffers of the output's
++/// size and three of the 4K UI plane (triple buffering), rounded up to 2 MiB, at
++/// least [`BACKBUFFER_POOL`]. 4K and smaller: 192 MiB; 5120x2880 270 MiB;
++/// 7680x4320 (8K, the largest `resolution` takes) 480 MiB. The limit is the
++/// instruction's 32 bits (4 GiB).
++fn backbuffer_pool_for(output: Option<(u32, u32)>) -> u32 {
++    let need = output.map_or(0, |(w, h)| 3 * (surface(3840, 2160) + surface(w, h)));
++    u32::try_from(need.next_multiple_of(0x20_0000).max(u64::from(BACKBUFFER_POOL))).unwrap_or(0xFFE0_0000)
++}
++
++#[test]
++fn expanded_pool_fits_three_display_and_ui_surfaces() {
++    assert_eq!(backbuffer_pool_for(None), 192 << 20);
++    assert_eq!(backbuffer_pool_for(Some((3840, 2160))), 192 << 20);
++    assert_eq!(backbuffer_pool_for(Some((7680, 4320))), 480 << 20);
++}
++
+ /// Patches the Series X (`+0x247AD4A`) and Series S (`+0x247AD45`) UI memory
+ /// pool sizes in the retail build when a custom output resolution is requested,
+ /// preventing the `+0x247AF2D` (`exit -2147483645`) assert at `System Init`.
+@@ -429,11 +454,28 @@ pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w,
+     if blake3_hex != RETAIL_BUILD {
+         return;
+     }
+-    // Stock Series X @ 3840x2160 (legacy flag 0) and Stock Series S @ 1920x1080 need no patch.
+-    if (!series_s && (w, h) == (3840, 2160)) || (series_s && (w, h) == (1920, 1080)) {
+-        return;
+-    }
+-    let pool = ui_pool_bytes_for(w, h);
++    // DILIH reserves room for three buffers. The stock check rejects
++    // spare capacity, so retain the original layout if its bytes differ.
++    let expanded = if std::env::var("LARP_DILIH_DISPLAY_POOL").as_deref() == Ok("1") {
++        // SAFETY: verified retail image, expected branch and break, before title startup.
++        match unsafe { larp_loader::patch(base + 0x0247_AF2B, &[0x76, 0x01, 0xCC], &[0x90, 0x90, 0x90]) } {
++            Ok(()) => true,
++            Err(e) => {
++                tracing::warn!("hook: retaining stock display pool checks: {e}");
++                false
++            }
++        }
++    } else {
++        false
++    };
++    let pool = if expanded {
++        backbuffer_pool_for(Some((w, h)))
++    } else {
++        if (!series_s && (w, h) == (3840, 2160)) || (series_s && (w, h) == (1920, 1080)) {
++            return;
++        }
++        ui_pool_bytes_for(w, h)
++    };
+     let bytes = pool.to_le_bytes();
+     let (rva, expected, replacement) = if series_s {
+         (
+@@ -463,6 +505,14 @@ pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w,
+             );
+         }
+         Err(e) => {
++            if expanded {
++                // SAFETY: reverse only our own validated change before any title thread runs.
++                if let Err(error) = unsafe {
++                    larp_loader::patch(base + 0x0247_AF2B, &[0x90, 0x90, 0x90], &[0x76, 0x01, 0xCC])
++                } {
++                    tracing::error!("hook: failed to restore display pool check: {error}");
++                }
++            }
+             tracing::warn!("hook: UI pool at title+{rva:#x} not patched: {e}");
+         }
+     }
+diff --git a/apps/larp/src/run.rs b/apps/larp/src/run.rs
+index 4676239b5dee8ce338828d135e0888600776dfb6..2ec6dead3330f074b7b1b6aba9c6e169e759f0af 100644
+--- a/apps/larp/src/run.rs
++++ b/apps/larp/src/run.rs
+@@ -294,8 +294,15 @@ pub fn run(
+         } else {
+             crate::hooks::ui_pool_for_resolution(&hash, image.base(), series_s, res);
+         }
+-    } else if matches!(console, Console::SeriesS) {
+-        larp_hle::modules::d3d12x::set_default_present_cap(1920, 1080);
++    } else {
++        let series_s = matches!(console, Console::SeriesS);
++        if series_s {
++            larp_hle::modules::d3d12x::set_default_present_cap(1920, 1080);
++        }
++        if std::env::var("LARP_DILIH_DISPLAY_POOL").as_deref() == Ok("1") {
++            let stock = if series_s { (1920, 1080) } else { (3840, 2160) };
++            crate::hooks::ui_pool_for_resolution(&hash, image.base(), series_s, stock);
++        }
+     }
+     drop(original);
+     larp_loader::report_crashes();

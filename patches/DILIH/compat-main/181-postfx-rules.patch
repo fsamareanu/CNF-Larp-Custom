@@ -1,0 +1,346 @@
+diff --git a/crates/larp-shader/src/emit/by_hash.rs b/crates/larp-shader/src/emit/by_hash.rs
+index 609e03a2e4065a04ea8f148e6ea6c2fb4f9144cf..43c65f3bdad664479e0b068b8d363ea92b52a884 100644
+--- a/crates/larp-shader/src/emit/by_hash.rs
++++ b/crates/larp-shader/src/emit/by_hash.rs
+@@ -52,6 +52,17 @@ pub(crate) struct Code {
+ /// The table.
+ pub(crate) const CODE: &[Code] = include!("by_hash/code.rs");
+ 
++/// `LARP_NO_VIGNETTE=1`: entries of [`CODE`]'s kind that leave out the title's vignette (the
++/// darkening toward the screen's edges); see the file, and `super::postfx` for the rest of
++/// what the switch takes out. Off, they apply to no program, so no
++/// translation and no cache key changes ([`rules_for`] digests what [`code_rules`] gives).
++const NO_VIGNETTE: &[Code] = include!("by_hash/no_vignette.rs");
++
++/// `LARP_NO_SCREEN_GRADIENT=1`: entries of [`CODE`]'s kind that leave out the screen gradient
++/// of the six composites `super::postfx` does not find it in; see the file. Off, as
++/// [`NO_VIGNETTE`].
++const NO_SCREEN_GRADIENT_DM: &[Code] = include!("by_hash/no_screen_gradient_dm.rs");
++
+ /// The replacement of CS_DefragHeap_ComputeRelocations' scan (0xcc..0x5dc), for the two builds
+ /// of the program in [`CODE`]: see the comment of the first.
+ const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
+@@ -67,7 +78,13 @@ fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
+ /// [`code_rules`] of a program whose code has `len` bytes and [`code_key`] `fnv`.
+ fn code_rules_for_key(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
+     let wave32 = super::host_uses_wave32();
++    let asked = super::postfx::asked();
++    let opt_in = [
++        (asked.vignette || super::postfx::vignette_tint_only(), NO_VIGNETTE),
++        (asked.gradient, NO_SCREEN_GRADIENT_DM),
++    ];
+     CODE.iter()
++        .chain(opt_in.into_iter().filter(|&(on, _)| on).flat_map(|(_, entries)| entries))
+         .filter(move |r| r.every_host || wave32)
+         .filter(move |r| r.len == len && r.fnv == fnv)
+ }
+@@ -95,7 +112,8 @@ pub fn code_key(bytes: &[u8]) -> u64 {
+ /// Whether `code` matches any entry in [`CODE`] (on either wave width).
+ pub fn has_code_rule(code: Option<CodeKey>) -> bool {
+     let Some((len, fnv)) = code else { return false };
+-    CODE.iter().any(|r| r.len == len as usize && r.fnv == fnv)
++    // A different switch value can change the instruction features of this program.
++    CODE.iter().chain(NO_VIGNETTE).chain(NO_SCREEN_GRADIENT_DM).any(|r| r.len == len as usize && r.fnv == fnv)
+ }
+ 
+ /// What is overridden for one program. The default overrides nothing.
+@@ -707,9 +725,30 @@ pub(crate) fn static_rules_for(c: &Container, h: u64) -> [u8; 32] {
+ /// its [`CodeKey`] and [`ProgramFacts`].
+ pub(crate) fn rules_for_with_code(c: &Container, h: u64, code: Option<CodeKey>, facts: ProgramFacts) -> [u8; 32] {
+     let retry = super::lower::host_runs_wave64() && !super::host_uses_wave32();
++    if super::postfx::may_patch(c.raw)
++        && let Ok(p) = super::translated_program(c)
++    {
++        let digest = cached_rules_digest(h, code, ProgramFacts::of(Some(&p)), rules(c), retry);
++        return with_postfx(digest, &p.postfx);
++    }
+     cached_rules_digest(h, code, facts, rules(c), retry)
+ }
+ 
++/// Tag 8 keys the exact ordered edits, leaving unaffected program digests intact.
++fn with_postfx(digest: [u8; 32], words: &[(usize, u32)]) -> [u8; 32] {
++    if words.is_empty() {
++        return digest;
++    }
++    let mut f = Feed(blake3::Hasher::new());
++    f.bytes(&digest);
++    f.u64(8);
++    f.list(words, |f, &(at, word)| {
++        f.usize(at);
++        f.u32(word);
++    });
++    *f.0.finalize().as_bytes()
++}
++
+ #[cfg(test)]
+ fn rules_digest(
+     h: u64,
+@@ -975,6 +1014,73 @@ mod page_boundary_fixture;
+ mod tests {
+     use super::*;
+ 
++    /// Each [`NO_VIGNETTE`] entry turns one `s_cmp_eq_u32 s11, 0` into `s_cmp_eq_u32 0, 0`, a
++    /// compare that always sets SCC, in a program no [`CODE`] entry touches.
++    #[test]
++    fn no_vignette_only_makes_the_strength_test_pass() {
++        // (An `s_endpgm` after it, as a program ends.)
++        let decode = |w: u32| {
++            let code: Vec<u8> = [w, 0xBF81_0000].iter().flat_map(|w| w.to_le_bytes()).collect();
++            crate::gfx10::decode(&code).expect("decodes").remove(0)
++        };
++        let title = decode(0xBF06_800B); // s_cmp_eq_u32 s11, 0
++        assert_eq!(title.name(), Some("s_cmp_eq_u32"));
++        for (i, r) in NO_VIGNETTE.iter().enumerate() {
++            assert_eq!((r.to - r.from, r.words.len()), (4, 1));
++            assert_eq!(r.from % 4, 0);
++            assert!(r.to <= r.len);
++            let ours = decode(r.words[0]);
++            assert_eq!((ours.encoding, ours.opcode), (title.encoding, title.opcode));
++            assert_eq!(r.words[0] & 0xFFFF, 0x8080, "both operands the inline constant 0");
++            assert!(!CODE.iter().any(|c| (c.len, c.fnv) == (r.len, r.fnv)));
++            assert!(!NO_VIGNETTE[..i].iter().any(|c| (c.len, c.fnv) == (r.len, r.fnv)));
++        }
++        assert_eq!(NO_VIGNETTE.len(), 12);
++    }
++
++    /// [`NO_SCREEN_GRADIENT_DM`]: six multiplies made multiplies by 1.0 in each of the six
++    /// displacement-map builds of the vignette's programs, apart from the vignette's own
++    /// stretches; on the title's first: `v_mul_legacy_f32 v6, v6, v16` becomes
++    /// `v_mul_legacy_f32 v6, 1.0, v16`.
++    #[test]
++    fn no_screen_gradient_dm_multiplies_by_one() {
++        let decode = |w: u32| {
++            let code: Vec<u8> = [w, 0xBF81_0000].iter().flat_map(|w| w.to_le_bytes()).collect();
++            crate::gfx10::decode(&code).expect("decodes").remove(0)
++        };
++        let programs: std::collections::BTreeSet<(usize, u64)> =
++            NO_SCREEN_GRADIENT_DM.iter().map(|c| (c.len, c.fnv)).collect();
++        assert_eq!(programs.len(), 6);
++        for &p in &programs {
++            assert!(NO_VIGNETTE.iter().any(|v| (v.len, v.fnv) == p));
++            assert_eq!(NO_SCREEN_GRADIENT_DM.iter().filter(|c| (c.len, c.fnv) == p).count(), 6);
++        }
++        for r in NO_SCREEN_GRADIENT_DM {
++            assert_eq!((r.to - r.from, r.words.len(), r.from % 4), (4, 1, 0));
++            assert!(r.to <= r.len);
++            assert!(!CODE.iter().any(|c| (c.len, c.fnv) == (r.len, r.fnv)));
++            let same = |v: &&Code| (v.len, v.fnv) == (r.len, r.fnv);
++            assert!(NO_VIGNETTE.iter().filter(same).all(|v| v.to <= r.from || r.to <= v.from));
++            assert_eq!(decode(r.words[0]).name(), Some("v_mul_legacy_f32"));
++            assert_eq!(r.words[0] & 0x1FF, 0xF2, "src0 the inline constant 1.0");
++        }
++        assert_eq!(decode(0x0E0C_2106).text(false), "v_mul_legacy_f32 v6, v6, v16");
++        let first = &NO_SCREEN_GRADIENT_DM[0];
++        assert_eq!(decode(first.words[0]).text(false), "v_mul_legacy_f32 v6, 1.0, v16");
++    }
++
++    #[test]
++    fn postfx_keys_only_changed_words_and_their_positions() {
++        let base = [5; 32];
++        assert_eq!(with_postfx(base, &[]), base);
++        let one = with_postfx(base, &[(4, 1)]);
++        assert_ne!(one, base);
++        assert_ne!(one, with_postfx(base, &[(8, 1)]));
++        assert_ne!(one, with_postfx(base, &[(4, 2)]));
++        assert_ne!(one, with_postfx([6; 32], &[(4, 1)]));
++        assert_ne!(with_postfx(base, &[(4, 1), (8, 2)]), with_postfx(base, &[(8, 2), (4, 1)]));
++    }
++
+     /// Each program [`ROUNDED_POINT_SAMPLES`] names gets the move in its lowering details, and
+     /// a program it does not name does not.
+     #[test]
+@@ -1532,7 +1638,7 @@ mod tests {
+         let check = || {
+             assert!(!has_code_rule(None));
+             assert!(!has_code_rule(Some((0, 0))));
+-            for rule in CODE {
++            for rule in CODE.iter().chain(NO_VIGNETTE).chain(NO_SCREEN_GRADIENT_DM) {
+                 let len = u32::try_from(rule.len).expect("CODE entry length fits u32");
+                 assert!(
+                     has_code_rule(Some((len, rule.fnv))),
+diff --git a/crates/larp-shader/src/emit/by_hash/no_screen_gradient_dm.rs b/crates/larp-shader/src/emit/by_hash/no_screen_gradient_dm.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..a29cee50a8e920b26033dc351f76695a3c3d19e5
+--- /dev/null
++++ b/crates/larp-shader/src/emit/by_hash/no_screen_gradient_dm.rs
+@@ -0,0 +1,94 @@
++// The entries of `by_hash::NO_SCREEN_GRADIENT_DM` (`LARP_NO_SCREEN_GRADIENT=1`): data only, read
++// by the code there; not part of the translator's identity (`crate::sources`): each program's
++// cache key takes what applies to it (`crate::emit::rules_for`), and only with the switch on.
++//
++// The screen gradient of the six builds of the final composite (source 97148495) with a
++// displacement map (`DM` in their names), which `emit::postfx`'s finder (ported from Darner)
++// does not match: they sample the scene and lerp the gradient at the displaced place, not at
++// `v4`/`v5`, and load the gradient's constants from 0x2d0 before those from 0x290. The same
++// term as in the other six (see `emit/postfx.rs`): the scene colour multiplied by a gradient
++// down the screen and one across it, six one-word `v_mul_legacy_f32`, each found by following
++// the scene sample (descriptor-table slot 0x4c0) and the gradient's texel loads to the first
++// branch after the dword 0x50 is loaded: one operand from the scene, the other from the
++// gradient. Each entry makes one a multiply by 1.0 of its scene operand, as the finder does
++// in the other builds, so the colour goes on unchanged.
++&[
++    // PS_CompositeDM, bfd618d6a92d6fbd.
++    // v_mul_legacy_f32 v6, v6, v16 at 0x274: v_mul_legacy_f32 v6, 1.0, v16.
++    Code { len: 5888, fnv: 0x92cc_9787_45d9_ff21, from: 0x274, to: 0x278, every_host: true, words: &[0x0E0C_20F2] },
++    // v_mul_legacy_f32 v6, v6, v12 at 0x284: v_mul_legacy_f32 v6, 1.0, v6.
++    Code { len: 5888, fnv: 0x92cc_9787_45d9_ff21, from: 0x284, to: 0x288, every_host: true, words: &[0x0E0C_0CF2] },
++    // v_mul_legacy_f32 v12, v12, v17 at 0x2fc: v_mul_legacy_f32 v12, 1.0, v17.
++    Code { len: 5888, fnv: 0x92cc_9787_45d9_ff21, from: 0x2fc, to: 0x300, every_host: true, words: &[0x0E18_22F2] },
++    // v_mul_legacy_f32 v12, v12, v16 at 0x360: v_mul_legacy_f32 v12, 1.0, v12.
++    Code { len: 5888, fnv: 0x92cc_9787_45d9_ff21, from: 0x360, to: 0x364, every_host: true, words: &[0x0E18_18F2] },
++    // v_mul_legacy_f32 v19, v16, v18 at 0x3a8: v_mul_legacy_f32 v19, 1.0, v18.
++    Code { len: 5888, fnv: 0x92cc_9787_45d9_ff21, from: 0x3a8, to: 0x3ac, every_host: true, words: &[0x0E26_24F2] },
++    // v_mul_legacy_f32 v15, v19, v13 at 0x3d4: v_mul_legacy_f32 v15, 1.0, v19.
++    Code { len: 5888, fnv: 0x92cc_9787_45d9_ff21, from: 0x3d4, to: 0x3d8, every_host: true, words: &[0x0E1E_26F2] },
++    // PS_CompositeNMBDM, 04162eaed327d750.
++    // v_mul_legacy_f32 v12, v15, v19 at 0x42c: v_mul_legacy_f32 v12, 1.0, v19.
++    Code { len: 5952, fnv: 0x5d31_187e_e21e_0397, from: 0x42c, to: 0x430, every_host: true, words: &[0x0E18_26F2] },
++    // v_mul_legacy_f32 v15, v16, v8 at 0x434: v_mul_legacy_f32 v15, 1.0, v8.
++    Code { len: 5952, fnv: 0x5d31_187e_e21e_0397, from: 0x434, to: 0x438, every_host: true, words: &[0x0E1E_10F2] },
++    // v_mul_legacy_f32 v13, v18, v20 at 0x43c: v_mul_legacy_f32 v13, 1.0, v20.
++    Code { len: 5952, fnv: 0x5d31_187e_e21e_0397, from: 0x43c, to: 0x440, every_host: true, words: &[0x0E1A_28F2] },
++    // v_mul_legacy_f32 v12, v12, v23 at 0x44c: v_mul_legacy_f32 v12, 1.0, v12.
++    Code { len: 5952, fnv: 0x5d31_187e_e21e_0397, from: 0x44c, to: 0x450, every_host: true, words: &[0x0E18_18F2] },
++    // v_mul_legacy_f32 v8, v15, v24 at 0x450: v_mul_legacy_f32 v8, 1.0, v15.
++    Code { len: 5952, fnv: 0x5d31_187e_e21e_0397, from: 0x450, to: 0x454, every_host: true, words: &[0x0E10_1EF2] },
++    // v_mul_legacy_f32 v13, v13, v14 at 0x458: v_mul_legacy_f32 v13, 1.0, v13.
++    Code { len: 5952, fnv: 0x5d31_187e_e21e_0397, from: 0x458, to: 0x45c, every_host: true, words: &[0x0E1A_1AF2] },
++    // PS_CompositeNoiseDM, 0d516ef9c316e80e.
++    // v_mul_legacy_f32 v19, v19, v12 at 0x2f0: v_mul_legacy_f32 v19, 1.0, v12.
++    Code { len: 7360, fnv: 0x33ee_0c14_5610_ff30, from: 0x2f0, to: 0x2f4, every_host: true, words: &[0x0E26_18F2] },
++    // v_mul_legacy_f32 v12, v20, v13 at 0x304: v_mul_legacy_f32 v12, 1.0, v13.
++    Code { len: 7360, fnv: 0x33ee_0c14_5610_ff30, from: 0x304, to: 0x308, every_host: true, words: &[0x0E18_1AF2] },
++    // v_mul_legacy_f32 v6, v19, v22 at 0x43c: v_mul_legacy_f32 v6, 1.0, v19.
++    Code { len: 7360, fnv: 0x33ee_0c14_5610_ff30, from: 0x43c, to: 0x440, every_host: true, words: &[0x0E0C_26F2] },
++    // v_mul_legacy_f32 v13, v12, v23 at 0x440: v_mul_legacy_f32 v13, 1.0, v12.
++    Code { len: 7360, fnv: 0x33ee_0c14_5610_ff30, from: 0x440, to: 0x444, every_host: true, words: &[0x0E1A_18F2] },
++    // v_mul_legacy_f32 v12, v21, v14 at 0x444: v_mul_legacy_f32 v12, 1.0, v14.
++    Code { len: 7360, fnv: 0x33ee_0c14_5610_ff30, from: 0x444, to: 0x448, every_host: true, words: &[0x0E18_1CF2] },
++    // v_mul_legacy_f32 v12, v12, v15 at 0x448: v_mul_legacy_f32 v12, 1.0, v12.
++    Code { len: 7360, fnv: 0x33ee_0c14_5610_ff30, from: 0x448, to: 0x44c, every_host: true, words: &[0x0E18_18F2] },
++    // PS_CompositeNMBNoiseDM, edc1d860ca8cdb6f.
++    // v_mul_legacy_f32 v15, v19, v15 at 0x33c: v_mul_legacy_f32 v15, 1.0, v15.
++    Code { len: 7424, fnv: 0xdb43_9906_ab2e_fc9e, from: 0x33c, to: 0x340, every_host: true, words: &[0x0E1E_1EF2] },
++    // v_mul_legacy_f32 v13, v20, v16 at 0x474: v_mul_legacy_f32 v13, 1.0, v16.
++    Code { len: 7424, fnv: 0xdb43_9906_ab2e_fc9e, from: 0x474, to: 0x478, every_host: true, words: &[0x0E1A_20F2] },
++    // v_mul_legacy_f32 v14, v21, v17 at 0x488: v_mul_legacy_f32 v14, 1.0, v17.
++    Code { len: 7424, fnv: 0xdb43_9906_ab2e_fc9e, from: 0x488, to: 0x48c, every_host: true, words: &[0x0E1C_22F2] },
++    // v_mul_legacy_f32 v6, v15, v22 at 0x48c: v_mul_legacy_f32 v6, 1.0, v15.
++    Code { len: 7424, fnv: 0xdb43_9906_ab2e_fc9e, from: 0x48c, to: 0x490, every_host: true, words: &[0x0E0C_1EF2] },
++    // v_mul_legacy_f32 v13, v13, v23 at 0x490: v_mul_legacy_f32 v13, 1.0, v13.
++    Code { len: 7424, fnv: 0xdb43_9906_ab2e_fc9e, from: 0x490, to: 0x494, every_host: true, words: &[0x0E1A_1AF2] },
++    // v_mul_legacy_f32 v12, v14, v12 at 0x494: v_mul_legacy_f32 v12, 1.0, v14.
++    Code { len: 7424, fnv: 0xdb43_9906_ab2e_fc9e, from: 0x494, to: 0x498, every_host: true, words: &[0x0E18_1CF2] },
++    // PS_CompositeDMMaskedLUTs, 7e423c68e6346a24.
++    // v_mul_legacy_f32 v19, v19, v12 at 0x2f0: v_mul_legacy_f32 v19, 1.0, v12.
++    Code { len: 8832, fnv: 0x39bc_c800_033a_8770, from: 0x2f0, to: 0x2f4, every_host: true, words: &[0x0E26_18F2] },
++    // v_mul_legacy_f32 v12, v20, v13 at 0x304: v_mul_legacy_f32 v12, 1.0, v13.
++    Code { len: 8832, fnv: 0x39bc_c800_033a_8770, from: 0x304, to: 0x308, every_host: true, words: &[0x0E18_1AF2] },
++    // v_mul_legacy_f32 v6, v19, v22 at 0x43c: v_mul_legacy_f32 v6, 1.0, v19.
++    Code { len: 8832, fnv: 0x39bc_c800_033a_8770, from: 0x43c, to: 0x440, every_host: true, words: &[0x0E0C_26F2] },
++    // v_mul_legacy_f32 v13, v12, v23 at 0x440: v_mul_legacy_f32 v13, 1.0, v12.
++    Code { len: 8832, fnv: 0x39bc_c800_033a_8770, from: 0x440, to: 0x444, every_host: true, words: &[0x0E1A_18F2] },
++    // v_mul_legacy_f32 v12, v21, v14 at 0x444: v_mul_legacy_f32 v12, 1.0, v14.
++    Code { len: 8832, fnv: 0x39bc_c800_033a_8770, from: 0x444, to: 0x448, every_host: true, words: &[0x0E18_1CF2] },
++    // v_mul_legacy_f32 v12, v12, v15 at 0x448: v_mul_legacy_f32 v12, 1.0, v12.
++    Code { len: 8832, fnv: 0x39bc_c800_033a_8770, from: 0x448, to: 0x44c, every_host: true, words: &[0x0E18_18F2] },
++    // PS_CompositeNMBDMMaskedLUTs, 7a5b7c591df68abf.
++    // v_mul_legacy_f32 v15, v19, v15 at 0x33c: v_mul_legacy_f32 v15, 1.0, v15.
++    Code { len: 8896, fnv: 0x6946_e105_aa2f_10b3, from: 0x33c, to: 0x340, every_host: true, words: &[0x0E1E_1EF2] },
++    // v_mul_legacy_f32 v13, v20, v16 at 0x474: v_mul_legacy_f32 v13, 1.0, v16.
++    Code { len: 8896, fnv: 0x6946_e105_aa2f_10b3, from: 0x474, to: 0x478, every_host: true, words: &[0x0E1A_20F2] },
++    // v_mul_legacy_f32 v14, v21, v17 at 0x488: v_mul_legacy_f32 v14, 1.0, v17.
++    Code { len: 8896, fnv: 0x6946_e105_aa2f_10b3, from: 0x488, to: 0x48c, every_host: true, words: &[0x0E1C_22F2] },
++    // v_mul_legacy_f32 v6, v15, v22 at 0x48c: v_mul_legacy_f32 v6, 1.0, v15.
++    Code { len: 8896, fnv: 0x6946_e105_aa2f_10b3, from: 0x48c, to: 0x490, every_host: true, words: &[0x0E0C_1EF2] },
++    // v_mul_legacy_f32 v13, v13, v23 at 0x490: v_mul_legacy_f32 v13, 1.0, v13.
++    Code { len: 8896, fnv: 0x6946_e105_aa2f_10b3, from: 0x490, to: 0x494, every_host: true, words: &[0x0E1A_1AF2] },
++    // v_mul_legacy_f32 v12, v14, v12 at 0x494: v_mul_legacy_f32 v12, 1.0, v14.
++    Code { len: 8896, fnv: 0x6946_e105_aa2f_10b3, from: 0x494, to: 0x498, every_host: true, words: &[0x0E18_1CF2] },
++]
+diff --git a/crates/larp-shader/src/emit/by_hash/no_vignette.rs b/crates/larp-shader/src/emit/by_hash/no_vignette.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..c4e56bf787a1a9c88d8470d176571de8045f9b02
+--- /dev/null
++++ b/crates/larp-shader/src/emit/by_hash/no_vignette.rs
+@@ -0,0 +1,48 @@
++// The entries of `by_hash::NO_VIGNETTE` (`LARP_NO_VIGNETTE=1`): data only, read by the code
++// there; not part of the translator's identity (`crate::sources`): each program's cache key
++// takes what applies to it (`crate::emit::rules_for`), and only with the switch on.
++//
++// The title's vignette, in the twelve builds of its final composite pixel program (source
++// 97148495: PS_Composite and its NMB, Noise, DM and MaskedLUTs variants). Each builds a mask
++// from the screen position (attribute 0): `uv` less a centre (constants 0x250), turned and
++// scaled (0x270), its squared length less a radius, a falloff `1 - exp(-10 x)`; times a
++// strength (0x26c, the fourth of the four dwords loaded from 0x260 into s[8:11]). Then, where
++// `s_cmp_eq_u32 s11, 0` does not skip it, the colour is drawn toward itself times the tint
++// s8..s10 by the mask: `c += (tint * c - c) * mask`, the darkening toward the edges.
++//
++// The entry makes that compare `s_cmp_eq_u32 0, 0`: SCC is 1 and the branch after it always
++// skips the tint, the path the title itself takes with a strength of 0. Nothing else reads
++// the mask. Left as they are: the same mask's earlier blend toward another image (its own
++// compare of the 0x26c dword), grain, LUTs and the rest of the program. The same switch also
++// takes out the separate radial term (constants 0x210..0x24c, the block Darner's
++// `DARNER_NO_VIGNETTE` skips): `emit::postfx`'s vignette guard.
++{
++/// `s_cmp_eq_u32 0, 0`.
++const ALWAYS: &[u32] = &[0xBF06_8080];
++&[
++    // PS_Composite, 7c649c422f6208e4: s_cmp_eq_u32 s11, 0 at 0x8f0.
++    Code { len: 5888, fnv: 0x87a3_6d85_8d6f_0e95, from: 0x8f0, to: 0x8f4, every_host: true, words: ALWAYS },
++    // PS_CompositeDM, bfd618d6a92d6fbd: s_cmp_eq_u32 s11, 0 at 0x900.
++    Code { len: 5888, fnv: 0x92cc_9787_45d9_ff21, from: 0x900, to: 0x904, every_host: true, words: ALWAYS },
++    // PS_CompositeNMB, 6318f669e4f17d65: s_cmp_eq_u32 s11, 0 at 0x938.
++    Code { len: 5952, fnv: 0xd615_4469_48ff_59d1, from: 0x938, to: 0x93c, every_host: true, words: ALWAYS },
++    // PS_CompositeNMBDM, 04162eaed327d750: s_cmp_eq_u32 s11, 0 at 0x950.
++    Code { len: 5952, fnv: 0x5d31_187e_e21e_0397, from: 0x950, to: 0x954, every_host: true, words: ALWAYS },
++    // PS_CompositeNoise, 21da915f3071c7a5: s_cmp_eq_u32 s11, 0 at 0x93c.
++    Code { len: 7296, fnv: 0x647f_88fb_e0eb_82e7, from: 0x93c, to: 0x940, every_host: true, words: ALWAYS },
++    // PS_CompositeNoiseDM, 0d516ef9c316e80e: s_cmp_eq_u32 s11, 0 at 0x970.
++    Code { len: 7360, fnv: 0x33ee_0c14_5610_ff30, from: 0x970, to: 0x974, every_host: true, words: ALWAYS },
++    // PS_CompositeNMBNoise, 5970ee6dbc47ec61: s_cmp_eq_u32 s11, 0 at 0x984.
++    Code { len: 7360, fnv: 0x832f_8a4f_aac4_f4bf, from: 0x984, to: 0x988, every_host: true, words: ALWAYS },
++    // PS_CompositeNMBNoiseDM, edc1d860ca8cdb6f: s_cmp_eq_u32 s11, 0 at 0x9c0.
++    Code { len: 7424, fnv: 0xdb43_9906_ab2e_fc9e, from: 0x9c0, to: 0x9c4, every_host: true, words: ALWAYS },
++    // PS_CompositeMaskedLUTs, be9c4e3519c1360a: s_cmp_eq_u32 s11, 0 at 0x93c.
++    Code { len: 8768, fnv: 0x4948_6e8e_ead0_229b, from: 0x93c, to: 0x940, every_host: true, words: ALWAYS },
++    // PS_CompositeDMMaskedLUTs, 7e423c68e6346a24: s_cmp_eq_u32 s11, 0 at 0x970.
++    Code { len: 8832, fnv: 0x39bc_c800_033a_8770, from: 0x970, to: 0x974, every_host: true, words: ALWAYS },
++    // PS_CompositeNMBMaskedLUTs, 31d25b75128c30a0: s_cmp_eq_u32 s11, 0 at 0x984.
++    Code { len: 8832, fnv: 0x4d6c_466f_1806_0f0a, from: 0x984, to: 0x988, every_host: true, words: ALWAYS },
++    // PS_CompositeNMBDMMaskedLUTs, 7a5b7c591df68abf: s_cmp_eq_u32 s11, 0 at 0x9c0.
++    Code { len: 8896, fnv: 0x6946_e105_aa2f_10b3, from: 0x9c0, to: 0x9c4, every_host: true, words: ALWAYS },
++]
++}
+diff --git a/crates/larp-shader/src/emit/postfx.rs b/crates/larp-shader/src/emit/postfx.rs
+index 0a3150ced4d214685b4339fc6355a2233b2b0afa..59d38c6daf6923902293f83e4ab8ae1be1850e01 100644
+--- a/crates/larp-shader/src/emit/postfx.rs
++++ b/crates/larp-shader/src/emit/postfx.rs
+@@ -382,6 +382,12 @@ pub(super) fn words_for(container: &[u8], native: &NativeProgram) -> Vec<(usize,
+     patches(native, strips_for(container, asked()))
+ }
+ 
++/// The persisted feature bits cannot describe optional edits by instruction offset.
++/// Only a matching container needs its program decoded again on a warm lookup.
++pub(super) fn may_patch(container: &[u8]) -> bool {
++    strips_for(container, asked()).any()
++}
++
+ /// Which of `asked` may change something in the program of `container`, by its name: the
+ /// composite's, for the gradient also the local-exposure grid's compute program that carries a
+ /// copy of it, for depth of field the programs that work out a circle of confusion. (Cheap
+diff --git a/crates/larp-shader/src/lib.rs b/crates/larp-shader/src/lib.rs
+index 15aa9226e4e97ac8a21c464e9c360ed8481144c3..cecc2264b7c65293c293b637de292bd746624369 100644
+--- a/crates/larp-shader/src/lib.rs
++++ b/crates/larp-shader/src/lib.rs
+@@ -181,10 +181,6 @@ pub const SWITCHES: &[&str] = &[
+     "LARP_LOOP_EXIT",
+     "LARP_LOOP_REPORT",
+     "LARP_MESH_EDGE_FLAGS",
+-    "LARP_NO_DOF",
+-    "LARP_NO_SCREEN_GRADIENT",
+-    "LARP_NO_SCREEN_OVERLAY",
+-    "LARP_NO_VIGNETTE",
+     "LARP_PS_KEEP_WATERFALL",
+     "LARP_SHADER_LOOP_LIMIT",
+     "LARP_SHADER_OPT",

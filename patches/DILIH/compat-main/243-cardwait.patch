@@ -1,0 +1,231 @@
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 6506838f68e62edff2acac90996c630e7abb4d64..8989d75ce71d902fa15ba6ba821d6d2ee7bc6ed8 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -36,6 +36,7 @@ pub(crate) mod sendprep;
+ pub(crate) mod uploadpool;
+ mod preludes;
+ mod retirebuckets;
++mod cardwait;
+ mod trims;
+ use trims::reaper_budget;
+ pub(crate) use trims::{retire_all, retire_one};
+@@ -14345,20 +14346,24 @@ impl Host {
+                         #[cfg(not(feature = "diagnostics"))]
+                         {
+                             let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
+-                            match WaitSlice::from_win32(WaitForSingleObject(self.event, 5000)) {
+-                                WaitSlice::Signaled => {}
+-                                WaitSlice::TimedOut => {
+-                                    tracing::warn!(submission = this_submission, "host submission: not finished after 5 s");
+-                                    wait_long(self.event, "a host submission");
+-                                    tracing::warn!(ms = started.elapsed().as_millis(), submission = this_submission, "host submission: finished after all");
+-                                }
+-                                WaitSlice::Failed(code) => {
+-                                    if host_if_initialized().is_some_and(|h| h.device.GetDeviceRemovedReason().is_err()) {
+-                                        fail(format_args!("host GPU device removed while a host submission waited for the card"));
++                            if cardwait::mode() != 0 {
++                                wait_card(self.event, "a synchronous submission");
++                            } else {
++                                match WaitSlice::from_win32(WaitForSingleObject(self.event, 5000)) {
++                                    WaitSlice::Signaled => {}
++                                    WaitSlice::TimedOut => {
++                                        tracing::warn!(submission = this_submission, "host submission: not finished after 5 s");
++                                        wait_long(self.event, "a host submission");
++                                        tracing::warn!(ms = started.elapsed().as_millis(), submission = this_submission, "host submission: finished after all");
++                                    }
++                                    WaitSlice::Failed(code) => {
++                                        if host_if_initialized().is_some_and(|h| h.device.GetDeviceRemovedReason().is_err()) {
++                                            fail(format_args!("host GPU device removed while a host submission waited for the card"));
++                                        }
++                                        fail(format_args!(
++                                            "WaitForSingleObject failed (status {code:#x}) while a host submission waited for the card"
++                                        ));
+                                     }
+-                                    fail(format_args!(
+-                                        "WaitForSingleObject failed (status {code:#x}) while a host submission waited for the card"
+-                                    ));
+                                 }
+                             }
+                         }
+@@ -17226,15 +17231,20 @@ fn wait_long(event: HANDLE, what: &str) {
+ /// promptly and never hang indefinitely on `INFINITE`. A wait longer than 10 s
+ /// is logged once when reached, then repeated every 60 s while the device is
+ /// still present (and again when it eventually completes); only a removed
+-/// device or wait failure ends the run.
++/// device, wait failure or explicitly enabled deadline ends the run.
+ fn wait_card(event: HANDLE, what: &'static str) {
+     let _noted = crate::stall::doing(crate::stall::Doing::CardWait, 0);
+     let started = std::time::Instant::now();
++    let mode = cardwait::mode();
+     let mut warned = false;
+     loop {
+         let outcome = wait_card_bounded(
+             60,
+             |slice| {
++                // A second poll follows a timeout with the device still present.
++                if mode == 2 && (slice != 0 || warned) {
++                    cardwait::check(mode, what, started);
++                }
+                 // SAFETY: an event of ours.
+                 let res = WaitSlice::from_win32(unsafe { WaitForSingleObject(event, 1_000) });
+                 if res == WaitSlice::TimedOut && slice == 9 && !warned {
+@@ -17252,6 +17262,9 @@ fn wait_card(event: HANDLE, what: &'static str) {
+         );
+         match outcome {
+             CardWaitOutcome::Signaled => {
++                if mode != 0 {
++                    cardwait::count(what, started.elapsed());
++                }
+                 if warned {
+                     tracing::warn!(what, ms = started.elapsed().as_millis() as u64, "card wait: ended after all");
+                 }
+diff --git a/crates/larp-gpu/src/host/cardwait.rs b/crates/larp-gpu/src/host/cardwait.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..a82b80c840e2b2e7b7095fb40f9a6d6468e11cb4
+--- /dev/null
++++ b/crates/larp-gpu/src/host/cardwait.rs
+@@ -0,0 +1,130 @@
++//! Optional card wait summaries and a deadline for the existing host poller.
++//! Report mode keeps waiting. Only mode 1 may end the process at the bound.
++
++use std::sync::OnceLock;
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++use std::time::{Duration, Instant};
++
++/// The switch's value: 0 off, 1 `report`, 2 `1`.
++pub(super) fn mode() -> u8 {
++    static MODE: OnceLock<u8> = OnceLock::new();
++    *MODE.get_or_init(|| {
++        let v = std::env::var("LARP_CARD_WAIT").unwrap_or_default();
++        let m = match v.trim() {
++            "" | "0" => 0,
++            "report" => 1,
++            "1" => 2,
++            other => {
++                tracing::warn!(value = other, "LARP_CARD_WAIT: report or 1; anything else is off");
++                0
++            }
++        };
++        if m != 0 {
++            tracing::info!(
++                mode = v.trim(),
++                bound_s = bound().map_or(0, |b| b.as_secs()),
++                "card waits: timed{}",
++                if m == 2 { ", in 1 s slices with a removed-device check and a bound" } else { " (report only)" }
++            );
++            crate::stall::on_exit(at_exit);
++        }
++        m
++    })
++}
++
++/// `LARP_CARD_WAIT_BOUND_S`: the longest a wait may take under `1`.
++fn bound() -> Option<Duration> {
++    static BOUND: OnceLock<u64> = OnceLock::new();
++    let s = *BOUND.get_or_init(|| std::env::var("LARP_CARD_WAIT_BOUND_S").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(30));
++    (s > 0).then(|| Duration::from_secs(s))
++}
++
++/// Waits over 100 ms, over 1 s, over 5 s; the longest (us) since the last
++/// line; the last line's time (ms since [`epoch`]).
++static OVER: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
++static LONGEST_US: AtomicU64 = AtomicU64::new(0);
++static LINE_MS: AtomicU64 = AtomicU64::new(0);
++/// Waits timed, and the longest (us), over the whole run.
++static WAITS: AtomicU64 = AtomicU64::new(0);
++static LONGEST_RUN_US: AtomicU64 = AtomicU64::new(0);
++
++/// The end-of-run line (`crate::stall::exit_summaries`): the run's waits and
++/// the longest, and the counts since the last minute's line.
++fn at_exit() {
++    tracing::info!(
++        "card waits (LARP_CARD_WAIT): summary at exit: {} waits timed, the longest {:.1} ms; since the last minute's line {} over 100 ms, {} over 1 s, {} over 5 s",
++        WAITS.load(Relaxed),
++        LONGEST_RUN_US.load(Relaxed) as f64 / 1e3,
++        OVER[0].load(Relaxed),
++        OVER[1].load(Relaxed),
++        OVER[2].load(Relaxed),
++    );
++}
++
++fn epoch() -> Instant {
++    static AT: OnceLock<Instant> = OnceLock::new();
++    *AT.get_or_init(Instant::now)
++}
++
++fn expired(mode: u8, elapsed: Duration, limit: Option<Duration>) -> bool {
++    mode == 2 && limit.is_some_and(|limit| elapsed >= limit)
++}
++
++/// Called only after a timeout and a successful removed-device check.
++pub(super) fn check(mode: u8, what: &str, started: Instant) {
++    if mode == 2 && expired(mode, started.elapsed(), bound()) {
++        crate::stall::stacks(&format!("card wait: {what} at its bound ({} s, LARP_CARD_WAIT_BOUND_S)", started.elapsed().as_secs()));
++        super::fail(format_args!(
++            "card wait: {what} not ended after {} s (LARP_CARD_WAIT_BOUND_S); host submissions started {}, finished {}",
++            started.elapsed().as_secs(),
++            super::STARTED.load(Relaxed),
++            super::FINISHED.load(Relaxed),
++        ));
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn only_enforcement_with_a_nonzero_bound_can_end_a_wait() {
++        let limit = Duration::from_secs(30);
++        assert!(!expired(0, limit, Some(limit)));
++        assert!(!expired(1, limit, Some(limit)));
++        assert!(!expired(2, limit, None));
++        assert!(!expired(2, limit - Duration::from_millis(1), Some(limit)));
++        assert!(expired(2, limit, Some(limit)));
++    }
++}
++
++/// Counts a wait of `took`, and says the minute's line when it is due.
++pub(super) fn count(what: &str, took: Duration) {
++    let us = took.as_micros().min(u128::from(u64::MAX)) as u64;
++    WAITS.fetch_add(1, Relaxed);
++    LONGEST_RUN_US.fetch_max(us, Relaxed);
++    if us > 100_000 {
++        OVER[0].fetch_add(1, Relaxed);
++        if us > 1_000_000 {
++            OVER[1].fetch_add(1, Relaxed);
++            tracing::warn!(what, ms = us / 1000, "card wait: over 1 s");
++        }
++        if us > 5_000_000 {
++            OVER[2].fetch_add(1, Relaxed);
++        }
++    }
++    LONGEST_US.fetch_max(us, Relaxed);
++    let now = epoch().elapsed().as_millis() as u64;
++    let last = LINE_MS.load(Relaxed);
++    if now.saturating_sub(last) >= 60_000 && LINE_MS.compare_exchange(last, now, Relaxed, Relaxed).is_ok() {
++        let over = OVER.each_ref().map(|c| c.swap(0, Relaxed));
++        let longest = LONGEST_US.swap(0, Relaxed);
++        tracing::info!(
++            "card waits (LARP_CARD_WAIT) over the last minute: {} over 100 ms, {} over 1 s, {} over 5 s; the longest {:.1} ms",
++            over[0],
++            over[1],
++            over[2],
++            longest as f64 / 1e3
++        );
++    }
++}
+diff --git a/crates/larp-gpu/src/stall.rs b/crates/larp-gpu/src/stall.rs
+index 87078f5394d27a939e3b7bcd5624c7299aaa5c5d..38651a05177ef164c9e5a1bb509861365943ed62 100644
+--- a/crates/larp-gpu/src/stall.rs
++++ b/crates/larp-gpu/src/stall.rs
+@@ -383,7 +383,7 @@ pub(crate) fn stacks_with(dump: fn()) {
+ /// title that has stopped for good says nothing else, and no debugger
+ /// attaches from outside under Proton. `LARP_STACKS` (diagnostics
+ /// builds) prints them at set times instead.
+-fn stacks(why: &str) {
++pub(crate) fn stacks(why: &str) {
+     static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+     let Some(dump) = STACKS.get() else { return };
+     if DONE.swap(true, Relaxed) {

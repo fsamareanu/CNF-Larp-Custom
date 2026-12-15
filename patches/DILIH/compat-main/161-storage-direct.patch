@@ -1,0 +1,135 @@
+diff --git a/crates/larp-hle/src/modules/dstorage.rs b/crates/larp-hle/src/modules/dstorage.rs
+index 52e7194a454014dab83794ed4129d4a9520353e0..7b0a556fec8b092275f31ffc889f7c28c948c976 100644
+--- a/crates/larp-hle/src/modules/dstorage.rs
++++ b/crates/larp-hle/src/modules/dstorage.rs
+@@ -1646,7 +1646,23 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
+     // there, through the same destination path as a decode.
+     let file = file_id(request);
+     let wanted = store::wanted(request, file);
+-    let stored = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.get()));
++    // The kernel may read directly only into a held transient buffer,
++    // never through a title guard. A rejected record falls through to
++    // the normal decoder, which fills the entire BC output on success.
++    let stored = if store::direct() && !store::check()
++        && matches!(into, Some(Destination::Buffer(_)))
++        && let Some(w) = &wanted
++    {
++        let read = stats::timed(Phase::Store, || {
++            into_destination(request, into, size, |out| w.get_into(out).ok_or(INVALID_DATA))
++        });
++        if read.is_ok() {
++            return Ok(Served::Stored);
++        }
++        None
++    } else {
++        wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.get()))
++    };
+     if let (Some(wanted), Some(stored)) = (&wanted, stored) {
+         let bytes = stored.bytes();
+         if store::check() {
+diff --git a/crates/larp-hle/src/modules/dstorage/store.rs b/crates/larp-hle/src/modules/dstorage/store.rs
+index 9511047a29befa6e93907d847ad02aaf9df0d323..81b93d6c2c9448b0c9d85c60c44158e0a1d96ca0 100644
+--- a/crates/larp-hle/src/modules/dstorage/store.rs
++++ b/crates/larp-hle/src/modules/dstorage/store.rs
+@@ -47,6 +47,15 @@ pub(crate) fn check() -> bool {
+         && *CHECK.get_or_init(|| std::env::var_os("LARP_DSTORAGE_CACHE_CHECK").is_some_and(|v| v.to_str().is_some_and(|s| s.trim() == "1")))
+ }
+ 
++/// `LARP_DSTORAGE_HIT_DIRECT` (on unless `0`; from DropItLikeItsHot's
++/// `DILIH_DSTORAGE_HIT_DIRECT`, 0d6870a78): a hit whose destination is a
++/// transient buffer of ours is read straight into it, its CRC checked on
++/// the bytes there, instead of into a buffer and copied.
++pub(crate) fn direct() -> bool {
++    static DIRECT: OnceLock<bool> = OnceLock::new();
++    *DIRECT.get_or_init(|| std::env::var_os("LARP_DSTORAGE_HIT_DIRECT").is_none_or(|v| v != "0"))
++}
++
+ const MAGIC: &[u8; 16] = b"larp dstorage\0\0\0";
+ /// The layout of the two files.
+ const FORMAT: u32 = 1;
+@@ -757,11 +766,24 @@ impl Wanted<'_> {
+     }
+ 
+     fn get_from(&self, store: &Store) -> Option<Stored> {
++        self.lookup(store, |loc| self.read(store, loc))
++    }
++
++    pub(super) fn get_into(&self, out: &mut [u8]) -> Option<usize> {
++        if STATE.load(Acquire) != READY {
++            UNREADY.fetch_add(1, Relaxed);
++            return None;
++        }
++        let store = STORE.get()?;
++        self.lookup(store, |loc| self.read_into(store, loc, out))
++    }
++
++    fn lookup<T>(&self, store: &Store, read: impl FnOnce(Loc) -> Result<T, Unread>) -> Option<T> {
+         let Some(loc) = store.index.read().unwrap_or_else(|e| e.into_inner()).get(&self.key).copied() else {
+             MISSES.fetch_add(1, Relaxed);
+             return None;
+         };
+-        match self.read(store, loc) {
++        match read(loc) {
+             Ok(stored) => {
+                 HITS.fetch_add(1, Relaxed);
+                 HIT_BYTES.fetch_add(u64::from(loc.len), Relaxed);
+@@ -782,6 +804,32 @@ impl Wanted<'_> {
+         }
+     }
+ 
++    /// Validate record identity before touching any transient bytes.
++    fn read_into(&self, store: &Store, loc: Loc, out: &mut [u8]) -> Result<usize, Unread> {
++        if loc.len as usize != out.len() || loc.path_len as usize != self.file.path.len() {
++            return Err(Unread::Bad);
++        }
++        let len = RECORD_HEAD.checked_add(self.file.path.len()).ok_or(Unread::Bad)?;
++        let body = loc.offset.checked_add(len as u64).ok_or(Unread::Bad)?;
++        body.checked_add(u64::from(loc.len)).ok_or(Unread::Bad)?;
++        let mut head = vec![0; len];
++        READER.with(|cell| {
++            let mut reader = cell.borrow_mut();
++            let file = reader.file_for(&store.data).ok_or(Unread::NoReader)?;
++            if read_all_at(file, &mut head, loc.offset).is_err()
++                || head[..4] != RECORD_MAGIC.to_le_bytes()
++                || head[4..8] != loc.path_len.to_le_bytes()
++                || head[8..RECORD_HEAD] != self.key.0
++                || head[RECORD_HEAD..] != *self.file.path.as_bytes()
++                || read_all_at(file, out, body).is_err()
++                || zlib_rs::crc32::crc32(0, out) != loc.crc
++            {
++                return Err(Unread::Bad);
++            }
++            Ok(out.len())
++        })
++    }
++
+     /// Reads and checks the record at `loc`, through this thread's own
+     /// handle on the data file and reusable scratch buffer.
+     fn read(&self, store: &Store, loc: Loc) -> Result<Stored, Unread> {
+@@ -1148,6 +1196,26 @@ mod tests {
+         assert_eq!(stored.bytes(), payload.as_slice());
+     }
+ 
++    #[test]
++    fn direct_read_requires_exact_size_and_evicts_a_bad_crc() {
++        let dir = TempDir::new("direct");
++        let store = Store::new(&dir.0, 16 << 20);
++        let mut files = load(&store, &dir.0).unwrap();
++        let file = fake_file("direct.rpf");
++        let entry = make_entry(&file, 0x10, vec![42; 4096]);
++        append_entry(&store, &mut files, &entry, &mut Vec::new()).unwrap();
++        let wanted = Wanted { key: entry.key, file: &file };
++        let loc = store.index.read().unwrap()[&entry.key];
++        let mut out = vec![7; 4096];
++        assert!(wanted.read_into(&store, loc, &mut out[..16]).is_err());
++        assert!(out.iter().all(|&b| b == 7));
++        assert_eq!(wanted.lookup(&store, |l| wanted.read_into(&store, l, &mut out)), Some(4096));
++        assert!(out.iter().all(|&b| b == 42));
++        write_all_at(&files.data, &[0xff], loc.offset + loc.record_len() - 1).unwrap();
++        assert_eq!(wanted.lookup(&store, |l| wanted.read_into(&store, l, &mut out)), None);
++        assert!(!store.index.read().unwrap().contains_key(&entry.key));
++    }
++
+     #[test]
+     fn corrupt_record_evicted_without_affecting_other_keys() {
+         let dir = TempDir::new("corrupt");

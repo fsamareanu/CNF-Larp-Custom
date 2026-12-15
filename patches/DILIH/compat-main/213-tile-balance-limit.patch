@@ -1,0 +1,96 @@
+diff --git a/crates/larp-shader/src/emit/by_hash.rs b/crates/larp-shader/src/emit/by_hash.rs
+index 642800d658b78a452456b5619e93ef389540da68..e26ce00629f09ceb1adb7c583da7f48aa2cebeb2 100644
+--- a/crates/larp-shader/src/emit/by_hash.rs
++++ b/crates/larp-shader/src/emit/by_hash.rs
+@@ -304,6 +304,26 @@ pub(super) fn current_hash() -> u64 {
+     HASH.get()
+ }
+ 
++/// Darner de329bf via DILIH. A lower cap can leave visible shadow tiles,
++/// so the normal compute limit stays in effect unless explicitly overridden.
++const TILE_BALANCE: u64 = 0x7b2c_3c1d_b229_8f44;
++
++pub(super) fn own_loop_limit(hash: u64) -> Option<u32> {
++    if hash != TILE_BALANCE {
++        return None;
++    }
++    static LIMIT: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
++    *LIMIT.get_or_init(|| cap_rounds(std::env::var("LARP_TILE_BALANCE_CAP").ok().as_deref()))
++}
++
++fn cap_rounds(value: Option<&str>) -> Option<u32> {
++    match value?.trim().parse::<u32>().ok()? {
++        0 => None,
++        1 => Some(1024),
++        n => Some(n),
++    }
++}
++
+ #[cfg(test)]
+ thread_local! {
+     /// For tests on this thread: treat the program being emitted as having [`Rule::NoLdsFence`].
+@@ -835,7 +855,7 @@ pub(super) fn tag13_gate(program: &crate::native::NativeProgram, host_wave32: bo
+ }
+ 
+ /// The rules by hash and optional subsystem sources that apply to `container`,
+-/// as one digest (tags 1–7 and 18–19 for rules/tables, and tags 11–17 for scoped
++/// as one digest (tags 1–7 and 18–20 for rules/tables, and tags 11–17 for scoped
+ /// subsystems: `rayquery.rs` + `sites/plan.rs` for `sites`, `alike.rs` for
+ /// `ALIKE`, `own_bits.rs` for wave64 CS > 32 threads on wave32 hosts,
+ /// `bitcode/pairs.rs` for `Rule::LanePairs` on wave64 CS targeting wave32 and
+@@ -1038,7 +1058,7 @@ fn rules_digest(
+     )
+ }
+ 
+-/// Tags 2–7 and 18–19 into `f`, each tag also to `log`: whether any applies, and whether the
++/// Tags 2–7 and 18–20 into `f`, each tag also to `log`: whether any applies, and whether the
+ /// [`super::sites`] entry does.
+ fn feed_static(h: u64, r: Rules, f: &mut Feed, log: &mut dyn FnMut(u64)) -> (bool, bool) {
+     let mut any = false;
+@@ -1120,6 +1140,11 @@ fn feed_static(h: u64, r: Rules, f: &mut Feed, log: &mut dyn FnMut(u64)) -> (boo
+         }
+         any = true;
+     }
++    if let Some(limit) = own_loop_limit(h) {
++        tag(f, 20);
++        f.u32(limit);
++        any = true;
++    }
+     if let Some(passes) = opt_passes_of(h) {
+         tag(f, 18);
+         f.u32(passes);
+@@ -2124,6 +2149,21 @@ mod tiled_shadow_tests {
+     }
+ 
+ 
++    #[test]
++    fn the_tile_balance_cap_reads_rounds() {
++        assert_eq!(cap_rounds(None), None);
++        assert_eq!(cap_rounds(Some("0")), None);
++        assert_eq!(cap_rounds(Some("1")), Some(1024));
++        assert_eq!(cap_rounds(Some("65536")), Some(65536));
++        assert_eq!(cap_rounds(Some("x")), None);
++        assert_eq!(own_loop_limit(TILE_BALANCE ^ 1), None);
++        for h in [TILE_BALANCE, TILE_BALANCE ^ 1] {
++            let mut tags = Vec::new();
++            let _ = rules_digest(h, None, Rules::default(), true, Some(&mut tags));
++            assert_eq!(tags.contains(&20), own_loop_limit(h).is_some());
++        }
++    }
++
+     #[test]
+     fn only_explicit_relaxation_changes_stripped_shadow_keys() {
+         for value in [None, Some(""), Some("whole"), Some("1"), Some("unknown")] {
+diff --git a/crates/larp-shader/src/emit/lower.rs b/crates/larp-shader/src/emit/lower.rs
+index 9bdcb27ab8f022f037b37e7f06a54a4035d79160..ac203daa4500d74aea6b7e8bbf4bd8c9a656aa97 100644
+--- a/crates/larp-shader/src/emit/lower.rs
++++ b/crates/larp-shader/src/emit/lower.rs
+@@ -21199,7 +21199,7 @@ impl<'a> Lower<'a> {
+         let limit = match super::loop_limit() {
+             LOOP_LIMIT if self.s.pixel => 1 << 7,
+             LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
+-            LOOP_LIMIT => 1 << 12,
++            LOOP_LIMIT => super::by_hash::own_loop_limit(super::by_hash::current_hash()).unwrap_or(1 << 12),
+             named => named,
+         };
+         self.s.m.i32(limit)

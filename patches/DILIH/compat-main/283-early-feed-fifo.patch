@@ -1,0 +1,98 @@
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 226f0d79bb5b2228057a52afdd500af77e302472..19a11b13093fefba0757791eb346520050009314 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -3721,7 +3721,7 @@ impl Host {
+         // The copy queue waiting for graphics here can form a cycle. Leave
+         // writes staged until normal submission if any older reader is live.
+         let prior = started();
+-        if prior > finished() {
++        if prior > finished() || crate::submitahead::pending_reader() {
+             EARLY_FEED_SKIPS.with(|c| c.live.fetch_add(1, Ordering::Relaxed));
+             return;
+         }
+@@ -3862,6 +3862,29 @@ fn early_feed_versions_survive_a_delayed_graphics_read_body() {
+     }
+     assert_eq!(take_early_skips(), [1, 0]);
+     let mut reads = Vec::new();
++    {
++        use crate::submitahead::{self, Drain};
++        use std::sync::mpsc::channel;
++        use std::time::Duration;
++
++        let (ready, popped) = channel();
++        let (resume, release) = channel();
++        submitahead::push_call(move || {
++            let _ = ready.send(());
++            let _ = release.recv_timeout(Duration::from_secs(10));
++        });
++        popped.recv_timeout(Duration::from_secs(5)).unwrap();
++        assert_eq!(started(), finished());
++        h.try_feed_early(|_| panic!("overwrote a popped submission"));
++        assert_eq!(take_early_skips(), [0, 1]);
++        resume.send(()).unwrap();
++        submitahead::drain(Drain::Other);
++        let end = std::time::Instant::now() + Duration::from_secs(2);
++        while submitahead::pending_reader() {
++            assert!(std::time::Instant::now() < end);
++            std::thread::yield_now();
++        }
++    }
+     for version in 1..=2 {
+         let prev = h.copy_sent.load(Ordering::Acquire);
+         send(version as u8 * 0x11);
+diff --git a/crates/larp-gpu/src/submitahead.rs b/crates/larp-gpu/src/submitahead.rs
+index 6fbc673ce85619415af72146a2d0bb833e28f786..95d0bbacade6a619bc150eddb378c726330a7d6b 100644
+--- a/crates/larp-gpu/src/submitahead.rs
++++ b/crates/larp-gpu/src/submitahead.rs
+@@ -152,6 +152,16 @@ pub(crate) fn busy() -> bool {
+     PUSHED.load(SeqCst) != DONE.load(SeqCst) && !WORKER.get()
+ }
+ 
++/// Early uploads must also respect a popped call still preparing its reads.
++/// Unlike `busy`, this applies on the worker itself. Never block the host
++/// submission lock on the FIFO lock: a missed early send is retried normally.
++pub(crate) fn pending_reader() -> bool {
++    match LINE.try_lock() {
++        Ok(line) => line.pushed != line.done,
++        Err(_) => true,
++    }
++}
++
+ /// Where the title's thread waits for the calls made so far ([`drain`]).
+ #[derive(Clone, Copy)]
+ pub(crate) enum Drain {
+@@ -382,6 +392,33 @@ mod tests {
+     use super::{Drain, Work, push, wait_all};
+     use std::sync::{Arc, Mutex};
+ 
++    #[test]
++    fn early_feed_sees_an_already_popped_reader() {
++        crate::host::alone_in_process::alone(module_path!(), "early_feed_sees_an_already_popped_reader", &[], || {
++            use std::sync::mpsc::channel;
++            use std::time::Duration;
++
++            assert!(super::started());
++            let (ready, popped) = channel();
++            let (resume, release) = channel();
++            push(Work::Call(Box::new(move || {
++                let _ = ready.send(super::pending_reader());
++                let _ = release.recv_timeout(Duration::from_secs(10));
++            })));
++            assert!(popped.recv_timeout(Duration::from_secs(5)).unwrap());
++            assert!(super::lock().queue.is_empty());
++            assert!(super::pending_reader());
++            resume.send(()).unwrap();
++            wait_all(Drain::Other);
++            // The worker briefly retakes LINE before sleeping again.
++            let end = std::time::Instant::now() + Duration::from_secs(2);
++            while super::pending_reader() {
++                assert!(std::time::Instant::now() < end);
++                std::thread::yield_now();
++            }
++        });
++    }
++
+     /// Calls run in the order given, past a full line, and a drain returns once all have.
+     #[test]
+     fn calls_run_in_order_and_a_drain_waits_for_them() {

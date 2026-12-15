@@ -1,0 +1,164 @@
+diff --git a/crates/larp-gpu/src/dlss.rs b/crates/larp-gpu/src/dlss.rs
+index 9ad570b17fdd09a2c349701a013d66a6991402af..959b708e484e543230d8ee9db5b525ebeec5cee8 100644
+--- a/crates/larp-gpu/src/dlss.rs
++++ b/crates/larp-gpu/src/dlss.rs
+@@ -1285,6 +1285,7 @@ struct Feature {
+     output: [u32; 2],
+     /// Automatic exposure was enabled when the feature was made.
+     auto_exposure: bool,
++    ctx_flags: u32,
+ }
+ 
+ /// Only the dispatch following a successful evaluation can reproject from
+@@ -1330,12 +1331,71 @@ impl Drop for Feature {
+     }
+ }
+ 
++/// Keep at most one replaced feature on cards with 10 GiB of dedicated
++/// memory or more. Unknown memory sizes disable retention.
++fn keep_feature() -> bool {
++    static KEEP: OnceLock<bool> = OnceLock::new();
++    *KEEP.get_or_init(|| {
++        let on = std::env::var("LARP_DLSS_KEEP").map_or(true, |v| v.trim() != "0");
++        keep_for_card(on, crate::host::host().map_or(0, |host| host.adapter_memory()))
++    })
++}
++
++fn keep_for_card(on: bool, dedicated_bytes: u64) -> bool {
++    on && dedicated_bytes >= 10_u64 << 30
++}
++
++/// An active feature can accommodate smaller dynamic resolutions.
++fn fits_feature(f: &Feature, flags: u32, render: [u32; 2], output: [u32; 2], auto_exposure: bool) -> bool {
++    f.ctx_flags == flags
++        && f.output == output
++        && render[0] <= f.render[0]
++        && render[1] <= f.render[1]
++        && (f.auto_exposure || !auto_exposure)
++}
++
++/// A saved feature must have the exact render size requested at creation.
++/// A smaller size could represent a switch of upscaling mode.
++fn taken_fits(f: &Feature, flags: u32, wanted: [u32; 2], output: [u32; 2], auto_exposure: bool) -> bool {
++    f.render == wanted && fits_feature(f, flags, wanted, output, auto_exposure)
++}
++
++#[test]
++fn dlss_retention_requires_enough_dedicated_memory() {
++    assert!(keep_for_card(true, 10_u64 << 30));
++    assert!(!keep_for_card(true, (10_u64 << 30) - 1));
++    assert!(!keep_for_card(true, 0));
++    assert!(!keep_for_card(false, 16_u64 << 30));
++}
++
++#[test]
++fn dlss_saved_features_require_the_original_mode() {
++    // Fake handles must never reach NGX, even if another test initialized it.
++    let f = std::mem::ManuallyDrop::new(Feature {
++        handle: 0,
++        params: 0,
++        history: History::default(),
++        render: [1712, 960],
++        output: [2560, 1440],
++        auto_exposure: false,
++        ctx_flags: 0x10,
++    });
++    assert!(taken_fits(&f, 0x10, [1712, 960], [2560, 1440], false));
++    assert!(fits_feature(&f, 0x10, [1280, 720], [2560, 1440], false));
++    assert!(!taken_fits(&f, 0x10, [1280, 720], [2560, 1440], false));
++    assert!(!fits_feature(&f, 0x10, [1920, 1080], [2560, 1440], false));
++    assert!(!taken_fits(&f, 0x10, [1712, 960], [3840, 2160], false));
++    assert!(!taken_fits(&f, 0x10, [1712, 960], [2560, 1440], true));
++    assert!(!taken_fits(&f, 0x11, [1712, 960], [2560, 1440], false));
++}
++
+ /// A context the title made.
+ struct Context {
+     flags: u32,
+     max_render: [u32; 2],
+     max_upscale: [u32; 2],
+     feature: Mutex<Option<Arc<Feature>>>,
++    kept: Mutex<Option<Arc<Feature>>>,
+     /// Includes dispatches for which the title's list or inputs were unavailable.
+     dispatches: AtomicU64,
+     /// What the last feature that could not be made was asked for (render
+@@ -1470,6 +1530,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
+         max_render: [read(desc, 0x14), read(desc, 0x18)],
+         max_upscale: [read(desc, 0x1C), read(desc, 0x20)],
+         feature: Mutex::new(None),
++        kept: Mutex::new(None),
+         dispatches: AtomicU64::new(0),
+         refused: Mutex::new(None),
+         fsr,
+@@ -1719,6 +1780,7 @@ fn make_feature(
+         render,
+         output,
+         auto_exposure,
++        ctx_flags: ctx.flags,
+     })
+ }
+ 
+@@ -1939,23 +2001,34 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
+         // NGX's creation records into the list (`make_feature`), failed or
+         // not: the list's state is NGX's from then on.
+         let mut made_here = false;
++        let mut reused = false;
+         let (feature, old) = {
+             let mut slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
+             let auto_exposure = upscaler_auto_exposure() && (ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none());
+-            let fits = slot.as_ref().is_some_and(|f| {
+-                f.output == upscale
+-                    && render[0] <= f.render[0]
+-                    && render[1] <= f.render[1]
+-                    && (f.auto_exposure || !auto_exposure)
+-            });
++            let fits = slot.as_ref().is_some_and(|f| fits_feature(f, ctx.flags, render, upscale, auto_exposure));
++            let matches = |f: &Arc<Feature>| taken_fits(f, ctx.flags, wanted_render, upscale, auto_exposure);
++            let kept = if fits {
++                None
++            } else {
++                let mut saved = ctx.kept.lock().unwrap_or_else(|e| e.into_inner());
++                if saved.as_ref().is_some_and(matches) { saved.take() } else { None }
++            };
+             let asked = (wanted_render, upscale, auto_exposure);
+             let mut refused = ctx.refused.lock().unwrap_or_else(|e| e.into_inner());
+             if fits {
+                 (slot.clone(), None)
++            } else if let Some(feature) = kept {
++                reused = true;
++                tracing::info!("DLSS: reused the context's previous feature (LARP_DLSS_KEEP)");
++                let old = slot.replace(feature.clone());
++                (Some(feature), old)
+             } else if *refused == Some(asked) {
+                 (None, slot.take())
+             } else {
+                 made_here = true;
++                // Release incompatible saved features before allocating another.
++                let unused = ctx.kept.lock().unwrap_or_else(|e| e.into_inner()).take();
++                drop(unused);
+                 crate::cardzones::own(list, CARD_UPSCALING);
+                 let made = {
+                     let _held = lock();
+@@ -1967,8 +2040,12 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
+                 (feature, old)
+             }
+         };
+-        // The context's share of a feature replaced goes outside the lock.
+-        drop(old);
++        // Dropping the final share takes the NGX lock. Drop it after the
++        // context locks are released. In-flight lists keep their own shares.
++        if let Some(old) = old && keep_feature() {
++            let evicted = ctx.kept.lock().unwrap_or_else(|e| e.into_inner()).replace(old);
++            drop(evicted);
++        }
+         let Some(feature) = feature else {
+             if made_here {
+                 // A failed creation may have set heaps, a root signature or
+@@ -1981,6 +2058,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
+         crate::cardzones::own(list, "layer: upscaler (DLSS)");
+         let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
+         crate::cardzones::own(list, CARD_UPSCALING);
++        let reset = reset || reused;
+         let (result, reset) = {
+             let _held = lock();
+             if feature.history.skipped(dispatch) && !reset {
