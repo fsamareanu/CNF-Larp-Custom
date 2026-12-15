@@ -1907,3 +1907,24 @@ For the [1.4.1 source](https://github.com/RicerBoy/DropItLikeItsHot/tree/dfd823f
 ### Include explicitly configured launcher logs in local diagnostics
 
 [Patch 413](../patches/DILIH/compat-main/413-launcher-log-selection.patch) adapts [DILIH's include explicitly configured launcher logs in local diagnostics](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/apps/larp/src/ziplogs.rs). Include up to eight recent logs per distinct extra directory and the launcher and binding settings with existing text redaction. Keep explicit play-log selection isolated and skip symlink files. Verify selection and redaction on synthetic inputs. No shader or pipeline cache change.
+
+### Additional configuration differences in the 1.4.1 replay
+
+The following DILIH names are suffixes after `LARP_`. Leave them out of the preview configuration. These findings describe source behavior. They do not establish benchmark parity.
+
+| DILIH names | Integrated behavior |
+| --- | --- |
+| `CARD_COMPARE_RUNS`, `SUBMIT_LEAN` | The host plans comparison runs in `plan_pieces` and indexes declared ranges in `push_declared_range`. |
+| `CELL_CACHE`, `PICKS_SAME` | Subrender tracks state in thread-local storage. Draw selection returns early for an unchanged pick. |
+| `MERGE_RETRY`, `OWNED_SLABS` | Shadow tracking stores failed merge runs for relay retry and places eligible allocations in owned slabs. |
+| `EARLY_COPY_SIGNAL`, `UNMAP_AFTER_COPIES`, `LAZY_TOUCH` | Upload completion is signalled before sparse work. Keep the host ordering for unmapping after copies and resolving pending touches. |
+| `HEAP_PASS_STAMP_AFTER`, `MIP_RETIRE_ONCE` | Finish heap passes after the draw work. Deduplicate retiring buffers by key within each batch. |
+| `INDIRECT_CLAMP_FAST`, `SWEEP_BEHIND` | The indirect path checks whether the group fits. The sweep checks elapsed time unless settling was requested. |
+| `HEAP_INDEX_GUARD`, `UNSPILL_FALLBACK`, `REPLACE_FALLBACK` | Retain heap index bounds checks, the retry with individual spills and the healthy-device retry without shader replacement. |
+| `FILES_FAST_DRIVES`, `NET_CLEAR_RESULT`, `THICK_SLABS` | LarpCity already tracks mounted drives, clears the network result and handles thick slabs. See [drive lookup](https://github.com/larpcity/larp/commit/8d824aba), [network result](https://github.com/larpcity/larp/commit/c7f224ea) and [texture layout](https://github.com/larpcity/larp/commit/98afe781). |
+| `BCPACK_OLD_BC7` | Keep the integrated BC7 layout in patch 156. |
+| `DLSSG_UNLOCK` | The host uses its own `LARP_MFG_UNLOCKER` selection. The two setting names are not aliases. |
+| `TITLE_NETWORK`, `OWNED`, `OWNED_DURABLES` | The preview retains loopback-only networking and the host store behavior. It does not implement the donor's network and ownership overrides. |
+| `VIEWS_TABLE_TRIM_TEST_OFF`, `VIEWS_TABLE_TRIM_UNSET_IN_TESTS`, `KEEP_USED`, `LIVE_` | Test names, comments or partial names. None are user settings in this preview. |
+
+The [donor mip scheduler](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/host/mipwaves.rs) has a separate source file. The [host implementation](https://github.com/larpcity/larp/blob/cc19ff33895831cb36d55e4f6ad0d1db10a66774/crates/larp-gpu/src/host.rs) uses a lookup map at 96 textures, rejects self-copies and splits barrier waves when a texture changes role. The donor's optional fast-path accounting line is absent. F2 cursor release lives in the input module so the window handler must not toggle the same key a second time.
