@@ -1899,3 +1899,7 @@ For the [1.4.1 source](https://github.com/RicerBoy/DropItLikeItsHot/tree/dfd823f
 ### Check fog classifier early exits for skipped barriers
 
 [Patch 411](../patches/DILIH/compat-main/411-fog-barrier-audit.patch) adapts [DILIH's check fog classifier early exits for skipped barriers](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-shader/tests/fog_tile_bounds.rs). Check the four LarpCity fog edits for barrier instructions. With `LARP_CREATED_SHADERS` set to a private local container list, also decode the original skipped section. Fail when a requested file lacks the expected classifier. This test changes no shader or pipeline cache.
+
+### Show the launcher version and developer state in the F10 header
+
+[Patch 412](../patches/DILIH/compat-main/412-settings-version.patch) adapts [DILIH's show the launcher version and developer state in the f10 header](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-hle/src/settings/menu.rs). Restore `LARP_VERSION` in the DILIH settings panel with a crate-version fallback and a visible developer-mode indicator. Keep the session clock after the version and fit the text before the close prompt. This is a display label only. Use the build receipt to identify an executable. No cache change.
