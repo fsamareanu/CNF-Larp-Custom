@@ -1,0 +1,139 @@
+diff --git a/crates/larp-core/src/upscale.rs b/crates/larp-core/src/upscale.rs
+index f48e150142050ae1fde4726fed35bde3e2fe3d77..e7c96756eea5067db38bc814eea8312d2fa71b19 100644
+--- a/crates/larp-core/src/upscale.rs
++++ b/crates/larp-core/src/upscale.rs
+@@ -11,12 +11,33 @@ pub const GRID: i32 = 16;
+ /// title's lighting lists tiles in a byte each side: 256 at most.
+ pub const MAX_TILES: i32 = 256;
+ 
+-/// `scale`, or the largest one that keeps both sides of the render size
+-/// within [`MAX_TILES`]: one scale for the two, so the picture keeps its
+-/// shape.
++/// The indirect final gather runs eight groups per 16x16 tile, across four
++/// dispatches. The GPU module checks this against its actual part sizes.
++pub const MOST_RENDER_TILES: u64 = 4 * 65_535 / 8;
++
++/// The widest render size: 4K's. Past it the title's lighting stops short of the right
++/// edge (issue 228: 5120x2160 at DLAA, 4400 wide, dark from about 4064 on), though the
++/// tiles fit [`MOST_RENDER_TILES`].
++pub const MOST_RENDER_WIDTH: i32 = 3840;
++
++/// The largest render scale for a `width` x `height` output whose render size is at
++/// most [`MOST_RENDER_WIDTH`] wide and, each side rounded up to the grid, has at most
++/// [`MOST_RENDER_TILES`]: 1.0 up to 4K's width and pixels (5120x2160 and 5120x2880
++/// 0.75, 7680x4320 0.5).
++pub fn most_render_scale(width: i32, height: i32) -> f64 {
++    let tiles = |s: f64| (f64::from(width) * s / f64::from(GRID)).ceil() * (f64::from(height) * s / f64::from(GRID)).ceil();
++    let mut scale = (f64::from(MOST_RENDER_WIDTH) / f64::from(width.max(1))).min(1.0);
++    // Retain the host limit on the other axis for portrait outputs.
++    scale = scale.min(f64::from(MAX_TILES * GRID) / f64::from(height.max(1)));
++    while tiles(scale) > MOST_RENDER_TILES as f64 {
++        scale = (scale - 0.005).max(0.0);
++    }
++    scale
++}
++
++/// One scale for both sides, limited by the lighting and final gather.
+ pub fn lit_scale(width: i32, height: i32, scale: f64) -> f64 {
+-    let longest = f64::from(width.max(height).max(1));
+-    scale.min(f64::from(MAX_TILES * GRID) / longest)
++    scale.min(most_render_scale(width, height))
+ }
+ 
+ /// Each side `scale` of the output's, to the nearest line of the title's
+@@ -44,9 +65,9 @@ mod tests {
+     #[test]
+     fn a_render_size_stays_within_the_tiles_the_lighting_lists() {
+         // #6093: native at 5120x1440 was dark right of x = 4096.
+-        assert_eq!(render_size(5120, 1440, 1.0), (4096, 1152));
+-        assert_eq!(render_size(5120, 2880, 1.0), (4096, 2304));
+-        assert_eq!(render_size(7680, 2160, 2.0 / 3.0), (4096, 1152));
++        assert_eq!(render_size(5120, 1440, 1.0), (3840, 1088));
++        assert_eq!(render_size(5120, 2880, 1.0), (3840, 2160));
++        assert_eq!(render_size(7680, 2160, 2.0 / 3.0), (3840, 1088));
+         for (width, height) in [
+             (5120, 1440),
+             (5120, 2160),
+@@ -72,7 +93,7 @@ mod tests {
+     #[test]
+     fn a_render_size_the_lighting_reaches_is_the_one_asked_for() {
+         // The sizes #6093's log has for the modes under native.
+-        assert_eq!(render_size(5120, 1440, f64::from(0.77f32)), (3936, 1104));
++        assert_eq!(render_size(5120, 1440, f64::from(0.77f32)), (3840, 1088));
+         assert_eq!(
+             render_size(5120, 1440, f64::from(2.0f32 / 3.0)),
+             (3408, 960)
+@@ -87,6 +108,32 @@ mod tests {
+         assert_eq!(render_size(3840, 2160, 1.0), (3840, 2160));
+     }
+ 
++    /// Issue 228: DLAA (and FSR's native anti-aliasing, the same render size) at an
++    /// output wider than 4K renders 4K's width, so the title's lighting reaches the
++    /// right edge; the modes already under it keep their size.
++    #[test]
++    fn ultrawide_render_width_stays_within_4k() {
++        assert_eq!(super::most_render_scale(5120, 2160), 0.75);
++        assert_eq!(render_size(5120, 2160, 1.0), (3840, 1616));
++        assert_eq!(render_size(5120, 2160, 0.77), (3840, 1616));
++        assert_eq!(render_size(5120, 2160, 2.0 / 3.0), (3408, 1440));
++        assert_eq!(render_size(5120, 1440, 1.0), (3840, 1088));
++        assert_eq!(render_size(5120, 1440, 2.0 / 3.0), (3408, 960));
++        assert_eq!(render_size(3440, 1440, 1.0), (3440, 1440));
++        assert_eq!(render_size(3840, 1600, 1.0), (3840, 1600));
++        assert_eq!(render_size(7680, 2160, 1.0), (3840, 1088));
++    }
++
++    #[test]
++    fn the_final_gather_fits_all_four_dispatches() {
++        for (width, height) in [(4096, 2304), (5120, 2880), (3840, 3840), (2160, 5120), (7680, 4320)] {
++            let (w, h) = render_size(width, height, 1.0);
++            assert!(u64::from((w / GRID) as u32) * u64::from((h / GRID) as u32) <= super::MOST_RENDER_TILES);
++            assert!(w <= super::MOST_RENDER_WIDTH && h <= MAX_TILES * GRID);
++        }
++        assert_eq!(render_size(3840, 2160, 0.5), (1920, 1088));
++    }
++
+     #[test]
+     fn a_render_size_never_reads_past_the_output() {
+         // The nearest grid line above a 1080-line output is 1088, which is
+diff --git a/crates/larp-gpu/src/dlss.rs b/crates/larp-gpu/src/dlss.rs
+index 020380784d7596d278ab88d2e17f98597aa9e19d..2f5dfdad77ac0153e3c5332dcfa6a5d3f9456c80 100644
+--- a/crates/larp-gpu/src/dlss.rs
++++ b/crates/larp-gpu/src/dlss.rs
+@@ -457,7 +457,7 @@ pub fn render_size(width: i32, height: i32) -> (i32, i32) {
+                 scale,
+                 output = format_args!("{width}x{height}"),
+                 render = format_args!("{}x{}", size.0, size.1),
+-                "upscaler: the render size is held to 4096 pixels a side, the most the title's tiled lighting reaches \
++                "upscaler: the render size is held within the lighting width and final gather tile budget \
+                  (said once)"
+             );
+         }
+diff --git a/crates/larp-gpu/src/indirect.rs b/crates/larp-gpu/src/indirect.rs
+index 2f8c8fc9dd563ade4b45fd82d79eec6f8b4e23b7..5a2ed400f7aa1a1996912760504d47b8d1055644 100644
+--- a/crates/larp-gpu/src/indirect.rs
++++ b/crates/larp-gpu/src/indirect.rs
+@@ -450,6 +450,7 @@ fn validate_layout(
+ pub(crate) const SPLIT: u32 = 4;
+ pub(crate) const PART: u32 = 65_535;
+ pub(crate) const PART_BYTES: u64 = 12;
++const _: () = assert!(larp_core::upscale::MOST_RENDER_TILES * 8 <= SPLIT as u64 * PART as u64);
+ 
+ /// Records, in `list`, the non-destructive clamp of the record at `src` of
+ /// one dispatch that a program with a group base runs
+diff --git a/crates/larp-hle/src/settings/look.rs b/crates/larp-hle/src/settings/look.rs
+index 499c4a687316b032146e7cf91cffe585cb6a7569..c19dd5eb7923dbf910a7d95b087705ea6fd6a5b7 100644
+--- a/crates/larp-hle/src/settings/look.rs
++++ b/crates/larp-hle/src/settings/look.rs
+@@ -2091,9 +2091,8 @@ pub(super) mod tests {
+         assert_eq!(upscaler_size((1920, 1080), 1.0), (1920, 1072));
+         assert_eq!(upscaler_size((1920, 1080), 0.5), (960, 544));
+         assert_eq!(upscaler_size((1920, 1080), 2.0 / 3.0), (1280, 720));
+-        // Past the lighting's 4096 pixels a side the scale is held, as the
+-        // render size holds it.
+-        assert_eq!(upscaler_size((5120, 1440), 1.0), (4096, 1152));
++        // The DILIH lighting limit also applies to the size shown here.
++        assert_eq!(upscaler_size((5120, 1440), 1.0), (3840, 1088));
+         assert_eq!(upscaler_size((3840, 2160), 1.0), (3840, 2160));
+     }
+ 
