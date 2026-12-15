@@ -1883,3 +1883,7 @@ For the [1.4.1 source](https://github.com/RicerBoy/DropItLikeItsHot/tree/dfd823f
 ### Validate a local shader book in a separate test process
 
 [Patch 407](../patches/DILIH/compat-main/407-shader-book-validation.patch) adapts [DILIH's validate a local shader book in a separate test process](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-shader/src/emit/levers.rs). With `LARP_BOOK` pointing at a private local capture and `dxil.dll` available, run `cargo test --locked -p larp-shader --test shader_book -- --ignored --nocapture` on Windows. Optional `LARP_BOOK_DIGESTS` must name a new output file for each run. Compare validated counts and per-offset digests across switch settings. Empty input, zero translations and invalid translations fail the test. No shader data is included and this test does not change production cache keys.
+
+### Limit diagnostic shader saves to selected hashes
+
+[Patch 408](../patches/DILIH/compat-main/408-shader-save-only.patch) adapts [DILIH's limit diagnostic shader saves to selected hashes](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/pipeline.rs). When local shader saving is already enabled, `LARP_SHADER_SAVE_ONLY` selects complete comma-separated hashes, ignoring case and surrounding whitespace. Empty selects none. Leave both switches unset for normal use. Keep all outputs private. The filter runs only when a dump directory is configured. No shader or pipeline cache change.
