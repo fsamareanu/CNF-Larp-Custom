@@ -211,15 +211,15 @@ fn run(asked: Asked) {
         }
         None => std::thread::sleep(asked.from.saturating_sub(age())),
     }
-    let from = age().as_secs_f64();
-    tracing::warn!(
-        "LARP_CPU_SAMPLE: sampling begins, {from:.0} s after the start, {} times a second for {:?}",
-        asked.hz,
-        asked.length
-    );
     let length = if crate::handoff::requested("sample") && std::env::var_os("LARP_CPU_SAMPLE_SECONDS").is_none() {
         crate::handoff::window()
     } else { asked.length };
+    let from = age().as_secs_f64();
+    tracing::info!(
+        "LARP_CPU_SAMPLE: sampling begins, {from:.0} s after the start, {} times a second for {:?}",
+        asked.hz,
+        length
+    );
     let (mut tally, modules) = collect(asked.hz, length, &crate::current_frame);
     tally.from = from;
     let file = out();
@@ -232,7 +232,7 @@ fn run(asked: Asked) {
             .map_or(Ok(()), std::fs::create_dir_all)
             .and_then(|()| std::fs::write(&file, tally.text(&modules.all)))
     };
-    tracing::warn!(
+    tracing::info!(
         "LARP_CPU_SAMPLE: CPU ms a frame by thread group and module ({} frames in {:.1} s; {} samples in {} looks; the \
          sampler itself {:.0} ms a second): {}",
         tally.frames,
@@ -247,7 +247,7 @@ fn run(asked: Asked) {
         tally.summary(&modules.all).join(" | ")
     );
     match written {
-        Ok(()) => tracing::warn!("LARP_CPU_SAMPLE: written to {}", file.display()),
+        Ok(()) => tracing::info!("LARP_CPU_SAMPLE: written to {}", file.display()),
         Err(e) => tracing::warn!(
             "LARP_CPU_SAMPLE: {} could not be written: {e}",
             file.display()

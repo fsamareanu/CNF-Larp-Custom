@@ -143,7 +143,7 @@ if ($private) {
         # The same recorder probes follow the exact performance or native tree.
         # Only the standalone variant lacks the sampler's Windows bindings.
         $probes = @('08-mutex-scheduling')
-        if ($Series -eq 'Recorder') { $probes += '09-runnable-standalone' }
+        if ($Series -eq 'Recorder') { $probes += '09-runnable-standalone' } else { $probes += '10-sampler-log' }
         foreach ($probe in $probes) {
             $file = Join-Path $patches "recorder/first/compat-main/$probe.patch"
             Assert-Equal (Get-FileHash -LiteralPath $file).Hash $order.contention.$probe $probe
