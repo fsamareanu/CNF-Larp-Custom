@@ -1887,3 +1887,7 @@ For the [1.4.1 source](https://github.com/RicerBoy/DropItLikeItsHot/tree/dfd823f
 ### Limit diagnostic shader saves to selected hashes
 
 [Patch 408](../patches/DILIH/compat-main/408-shader-save-only.patch) adapts [DILIH's limit diagnostic shader saves to selected hashes](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/pipeline.rs). When local shader saving is already enabled, `LARP_SHADER_SAVE_ONLY` selects complete comma-separated hashes, ignoring case and surrounding whitespace. Empty selects none. Leave both switches unset for normal use. Keep all outputs private. The filter runs only when a dump directory is configured. No shader or pipeline cache change.
+
+### Prevent nested reports from re-entering the unwinder
+
+[Patch 409](../patches/DILIH/compat-main/409-nested-crash-guard.patch) adapts [DILIH's prevent nested reports from re-entering the unwinder](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-loader/src/crash.rs). `LARP_CRASH_GUARD=1` opts into DILIH’s per-thread guard. First-chance reports copy up to 1,024 stack words through the Windows API and mark possible return addresses with `?`. They are hints. Unhandled reports retain the host unwind and dump path. A fault inside reporting emits at most one short diagnostic for the current report. No shader or pipeline cache change.
