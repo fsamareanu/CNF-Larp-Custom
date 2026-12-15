@@ -1,0 +1,58 @@
+diff --git a/crates/larp-gpu/src/bvh.rs b/crates/larp-gpu/src/bvh.rs
+index f84991212b87380f2799c0ee860820ce9fe03516..f591608a0bffb53732ca7bac0727fb3ae58d2a70 100644
+--- a/crates/larp-gpu/src/bvh.rs
++++ b/crates/larp-gpu/src/bvh.rs
+@@ -33,13 +33,17 @@ pub(crate) fn hooked() -> bool {
+ /// Reads a `T` of title memory at `at` (any title address); None if it is
+ /// not readable.
+ fn read<T: Copy + Default>(at: u64) -> Option<T> {
++    read_via(at, crate::host::read_into)
++}
++
++fn read_via<T: Copy + Default>(at: u64, copy: impl FnOnce(*const u8, &mut [u8]) -> bool) -> Option<T> {
+     if at == 0 {
+         return None;
+     }
+     let mut v = T::default();
+     // SAFETY: `v` is plain data of that many bytes.
+     let bytes = unsafe { std::slice::from_raw_parts_mut((&raw mut v).cast::<u8>(), size_of::<T>()) };
+-    crate::host::read_into(at as *const u8, bytes).then_some(v)
++    copy(at as *const u8, bytes).then_some(v)
+ }
+ 
+ /// The bytes of an index buffer in the console's packed format (DXGI
+@@ -56,12 +60,14 @@ pub(crate) fn packed_indices(ib: u64) -> u64 {
+     // A piece's address is not memory: its system copy is read
+     // (`crate::pieces`).
+     let ib = crate::pieces::readable(ib, 12, crate::pieces::Reader::PackedIndices);
+-    let (Some(d0), Some(d1)) = (read::<u32>(ib), read::<u32>(ib + 4)) else {
++    use crate::handoff::packed::Part;
++    let header = |src, dst: &mut [u8]| crate::host::read_packed(src, dst, Part::Header);
++    let (Some(d0), Some(d1)) = (read_via::<u32>(ib, header), read_via::<u32>(ib + 4, header)) else {
+         return 0;
+     };
+     let blocks = u64::from(d0 & 0x1FFFF);
+     let mut records = vec![0u8; (blocks * 16) as usize];
+-    if records.is_empty() || crate::host::read_into((ib + 12) as *const u8, &mut records) {
++    if records.is_empty() || crate::host::read_packed((ib + 12) as *const u8, &mut records, Part::Blocks) {
+         packed_indices_len(d0, d1, &records)
+     } else {
+         // The records could not be read: the furthest placement falls back
+@@ -160,7 +166,7 @@ pub extern "system" fn prebuild(this: usize, inputs: *const u8, stream: *const u
+ /// list, count, descs)`: the host structures alone.
+ pub extern "system" fn build(_this: usize, list: usize, count: u32, descs: *const u8) {
+     let _zone = larp_tracy::zone!("ray tracing: the title builds structures");
+-    crate::rt::built(list, count, descs);
++    crate::handoff::packed::batch(|| crate::rt::built(list, count, descs));
+ }
+ 
+ /// In place of `XboxBvhBuilder::RehydrateRaytracingAccelerationStructureBatched2X(
+@@ -169,7 +175,7 @@ pub extern "system" fn build(_this: usize, list: usize, count: u32, descs: *cons
+ /// build does not read the source, and answers S_OK.
+ pub extern "system" fn rehydrate(_this: usize, list: usize, count: u32, descs: *const u8, cpu: *const u64) -> i32 {
+     let _zone = larp_tracy::zone!("ray tracing: the title rehydrates structures");
+-    crate::rt::rehydrated(list, count, descs, cpu);
++    crate::handoff::packed::batch(|| crate::rt::rehydrated(list, count, descs, cpu));
+     0
+ }
+ 
