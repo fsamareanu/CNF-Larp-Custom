@@ -2,9 +2,16 @@
 
 Select `-Series RecorderDilihThanontos` with Build.ps1 in a new output directory.
 The replay order is Recorder → DILIH → Thanontos → production adaptations.
-The standard build remains unchanged. This pilot omits the replacement pack from
-the staged bin directory and sets `LARP_SHADER_REPLACE=0` in its generated user.env.
-Keep the pilot and its caches separate from an installed build.
+The standard build remains unchanged. The pilot [retains six compute shaders](c88cbb96f04d4e969d9b3dc22773caa2ca195ac5/compat-main/retain-surface-shaders.patch)
+for projected decal classification and resolve (four) and water tile generation and
+transmission (two). The build script and package validator share the list in
+`apps/larp/retained-shaders.txt`. The installed `bin/shader-replace` contains six
+base programs, six large-heap variants and two interface files. Everything else
+uses translation. Visual confirmation is still required for road and water artifacts.
+
+When updating the earlier translation-only pilot, remove its `LARP_SHADER_REPLACE=0`
+override and replace the entire shader folder with the one from the same build.
+Do not overlay it on a larger pack. Changing the inventory can trigger cache preparation.
 
 The [replay manifest](../../configuration/thanontos.json) pins the input tree,
 patch checksums, intermediate trees and resulting production trees. The translator

@@ -98,13 +98,10 @@ if ($private) {
         & "$PSScriptRoot/scripts/Apply-RecorderTiming.ps1" -Source $src
         git -C $src diff --quiet
         if (!$SourceOnly) {
-            & "$PSScriptRoot/scripts/Compile.ps1" -Source $src -Output $Output -StageShaders:($Series -ne 'RecorderDilihThanontos') -Test:$Test
+            & "$PSScriptRoot/scripts/Compile.ps1" -Source $src -Output $Output -StageShaders -Thanontos:($Series -eq 'RecorderDilihThanontos') -Test:$Test
             if ($Series -in 'RecorderDilihPreview','RecorderDilihPerformance','RecorderDilihThanontos') {
                 # Only seed a fresh package. Never replace a player's existing overrides.
                 [IO.File]::Copy("$PSScriptRoot/configuration/user.env", (Join-Path $Output 'user.env'), $false)
-                if ($Series -eq 'RecorderDilihThanontos') {
-                    Add-Content -LiteralPath "$Output/user.env" -Value "LARP_SHADER_REPLACE=0" -Encoding utf8
-                }
                 if ($DilihTablesZip) {
                     & "$PSScriptRoot/scripts/Stage-DilihTables.ps1" -Archive $DilihTablesZip -Output $Output
                 }

@@ -1,4 +1,4 @@
-param([string]$Source,[string]$Output,[switch]$Test,[switch]$StageShaders)
+param([string]$Source,[string]$Output,[switch]$Test,[switch]$StageShaders,[switch]$Thanontos)
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $Output = [IO.Path]::GetFullPath($Output, $PWD.Path)
@@ -25,7 +25,7 @@ try {
         & "$PSScriptRoot/Build-Recorder.ps1" -Output $Output -Test:$Test
         if ($StageShaders) {
             if ($Test) { & "$PSScriptRoot/Test-ReplacementStage.ps1" -Output $Output }
-            & "$PSScriptRoot/Stage-Replacements.ps1" -Source $Source -Output $Output
+            & "$PSScriptRoot/Stage-Replacements.ps1" -Source $Source -Output $Output -Thanontos:$Thanontos
         }
         Copy-Item -LiteralPath "$Output/target/release/larp.exe" -Destination "$Output/bin/larp.exe"
     }

@@ -1,7 +1,7 @@
 # Stage only the private preview's freshly compiled replacements. Cargo's
 # executable goes to CARGO_TARGET_DIR, but build.rs uses the source target.
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$Source, [Parameter(Mandatory)][string]$Output)
+param([Parameter(Mandatory)][string]$Source, [Parameter(Mandatory)][string]$Output, [switch]$Thanontos)
 $ErrorActionPreference = 'Stop'
 $built = Join-Path $Source 'target/shader-replace'
 $dest = Join-Path $Output 'bin/shader-replace'
@@ -18,7 +18,19 @@ foreach ($name in $names) {
         throw "Invalid or duplicate replacement name $name"
     }
 }
+if ($Thanontos) {
+    # Use the same allowlist as build.rs. Require the exact embedded inventory.
+    $keep = @(Get-Content -LiteralPath "$Source/apps/larp/retained-shaders.txt")
+    if (!$keep.Count -or ($keep | Sort-Object -Unique).Count -ne $keep.Count -or
+        $keep.Count -ne $names.Count) { throw 'Unexpected retained shader inventory' }
+    foreach ($program in $keep) {
+        if ($program -cnotmatch '^[0-9a-f]{16}\.compute$' -or "$program.dxil" -cnotin $names) {
+            throw "Missing retained shader: $program"
+        }
+    }
+}
 foreach ($item in Get-ChildItem -LiteralPath "$Source/shaders/replace" -File) {
+    if ($Thanontos -and $item.BaseName -cnotin $keep) { continue }
     if ($item.Extension -in '.views','.interface') {
         [void]$expected.Add($item.Name)
     } elseif ($item.Extension -eq '.hlsl') {

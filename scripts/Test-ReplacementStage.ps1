@@ -52,3 +52,32 @@ foreach ($extra in 'ffffffffffffffff.compute.dxil','private.log',"unknown/$name.
     Assert-StageFailure "Unexpected replacement file: $extra"
     if (Test-Path -LiteralPath "$root/bin/shader-replace") { throw 'Unexpected files reached the package' }
 }
+
+# The translator package must match the embedded inventory exactly. A source
+# outside the selected set must never enter the staged directory.
+$root = Join-Path $Output "retained-$([guid]::NewGuid().ToString('N'))"
+$src = Join-Path $root 'source'
+$built = Join-Path $src 'target/shader-replace'
+$inventory = "$root/target/release/build/larp-test/out/shader-replacements.txt"
+$other = 'fedcba9876543210.compute'
+Put-FixtureFile "$src/apps/larp/retained-shaders.txt" $name
+Put-FixtureFile "$src/shaders/replace/$name.hlsl" '#include "view_heap_layout.hlsli"'
+Put-FixtureFile "$src/shaders/replace/$name.interface" 'layout'
+Put-FixtureFile "$src/shaders/replace/$other.hlsl" 'other'
+Put-FixtureFile "$built/$name.dxil" 'base'
+Put-FixtureFile "$built/$name.interface" 'layout'
+Put-FixtureFile "$built/heap-2097152/$name.dxil" 'large'
+foreach ($bad in @("$name.dxil`n$other.dxil","$other.dxil")) {
+    Put-FixtureFile $inventory $bad
+    try { & "$PSScriptRoot/Stage-Replacements.ps1" -Source $src -Output $root -Thanontos }
+    catch {
+        if ($_.Exception.Message -notmatch '^(Unexpected retained shader inventory|Missing retained shader:)') { throw }
+        continue
+    }
+    throw 'Unexpected embedded inventory accepted'
+}
+Put-FixtureFile $inventory "$name.dxil"
+& "$PSScriptRoot/Stage-Replacements.ps1" -Source $src -Output $root -Thanontos
+if (@(Get-ChildItem "$root/bin/shader-replace" -File -Recurse).Count -ne 3) {
+    throw 'Unexpected retained file count'
+}
