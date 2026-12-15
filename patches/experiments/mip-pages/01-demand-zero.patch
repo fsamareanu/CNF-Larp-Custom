@@ -1,0 +1,142 @@
+diff --git a/crates/larp-gpu/src/mips.rs b/crates/larp-gpu/src/mips.rs
+index 6d59436..dfc94e9 100644
+--- a/crates/larp-gpu/src/mips.rs
++++ b/crates/larp-gpu/src/mips.rs
+@@ -438,13 +438,17 @@ pub(crate) mod read_reserve;
+ struct Memory {
+     at: *mut u8,
+     len: usize,
+-    // Zero for ordinary allocations. Logical bounds always use len.
+-    slot_len: usize,
++    backing: ReadBacking,
+ }
+ 
+-// SAFETY: plain heap memory, written by the storage workers through their
+-// requests' destinations (each request its own bytes) and read by the
+-// detiling once every byte has landed.
++enum ReadBacking {
++    Heap,
++    Slot(usize),
++    Pages,
++}
++
++// SAFETY: the storage workers write disjoint request destinations. Detiling
++// reads only after completion. Holds keep the allocation alive until then.
+ unsafe impl Send for Memory {}
+ unsafe impl Sync for Memory {}
+ 
+@@ -452,17 +456,39 @@ impl Memory {
+     /// `len` zeroed bytes.
+     fn zeroed(len: usize) -> Arc<Memory> {
+         let start = crate::handoff::recording("mip").then(std::time::Instant::now);
+-        let ready = read_reserve::take(len);
+-        let slot_len = ready.as_ref().map_or(0, |b| b.len());
+-        let bytes = ready.unwrap_or_else(|| vec![0u8; len].into_boxed_slice());
+-        let at = Box::into_raw(bytes).cast::<u8>();
++        let memory = Self::allocate(len);
+         if let Some(start) = start {
+             crate::handoff::mark("mip", len as u64, 0, start.elapsed().as_micros() as u64);
+-            if slot_len != 0 {
++            if let ReadBacking::Slot(slot_len) = memory.backing {
+                 crate::handoff::mark("ready", len as u64, 0, slot_len as u64);
+             }
+         }
+-        Arc::new(Memory { at, len, slot_len })
++        Arc::new(memory)
++    }
++
++    fn allocate(len: usize) -> Self {
++        use windows_sys::Win32::System::Memory::{
++            MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
++        };
++
++        if let Some(bytes) = read_reserve::take(len) {
++            let backing = ReadBacking::Slot(bytes.len());
++            return Self { at: Box::into_raw(bytes).cast(), len, backing };
++        }
++        // A burst can exhaust the pool in one frame. Fresh committed pages
++        // read as zero, without touching every page on the requesting thread.
++        if len >= 512 << 10 && len <= isize::MAX as usize {
++            // SAFETY: the OS chooses a fresh private range. A non-null base
++            // belongs to this Memory until its final reference is dropped.
++            let at = unsafe {
++                VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
++            };
++            if !at.is_null() {
++                return Self { at: at.cast(), len, backing: ReadBacking::Pages };
++            }
++        }
++        let bytes = vec![0u8; len].into_boxed_slice();
++        Self { at: Box::into_raw(bytes).cast(), len, backing: ReadBacking::Heap }
+     }
+ 
+     /// The bytes, to read.
+@@ -478,18 +504,44 @@ impl Memory {
+ 
+ impl Drop for Memory {
+     fn drop(&mut self) {
+-        // SAFETY: only the last Arc can reclaim the original full allocation.
+-        // Storage requests and detiling keep their own references until done.
+-        let full = if self.slot_len == 0 { self.len } else { self.slot_len };
++        use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
++
++        let full = match self.backing {
++            ReadBacking::Pages => {
++                // SAFETY: only the last owner frees the original allocation
++                // base. MEM_RELEASE takes zero to release the entire range.
++                unsafe { VirtualFree(self.at.cast(), 0, MEM_RELEASE) };
++                return;
++            }
++            ReadBacking::Slot(size) => size,
++            ReadBacking::Heap => self.len,
++        };
++        // SAFETY: restore the original Box length only once all storage
++        // requests and detiling references have released their Arcs.
+         let bytes = unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.at, full)) };
+-        if self.slot_len != 0 {
++        if let ReadBacking::Slot(_) = self.backing {
+             read_reserve::retire(bytes);
+-        } else {
+-            drop(bytes);
+         }
+     }
+ }
+ 
++#[test]
++fn large_read_miss_uses_zero_pages_until_the_last_hold() {
++    let len = (1408 << 10) + 1;
++    let memory = Memory::zeroed(len);
++    assert!(matches!(memory.backing, ReadBacking::Pages));
++    let hold = memory.clone();
++    drop(memory);
++    // SAFETY: the test is the only owner and no request is pending.
++    unsafe {
++        assert_eq!(hold.bytes().len(), len);
++        assert!(hold.bytes().iter().all(|&v| v == 0));
++        hold.at.add(len - 1).write(7);
++        assert_eq!(hold.bytes()[len - 1], 7);
++    }
++    assert!(matches!(Memory::zeroed(4096).backing, ReadBacking::Heap));
++}
++
+ #[test]
+ fn a_padded_read_stays_live_and_exposes_only_the_request() {
+     let bytes = vec![0u8; 704 << 10].into_boxed_slice();
+@@ -497,7 +549,7 @@ fn a_padded_read_stays_live_and_exposes_only_the_request() {
+     let slot_len = bytes.len();
+     let at = Box::into_raw(bytes).cast::<u8>();
+     // Use a local owner to avoid returning a fabricated slot to a global pool.
+-    let memory = Arc::new(Memory { at, len, slot_len });
++    let memory = Arc::new(Memory { at, len, backing: ReadBacking::Slot(slot_len) });
+     let mut hold = memory.clone();
+     drop(memory);
+     // SAFETY: this test has exclusive access and there are no pending writes.
+@@ -508,7 +560,7 @@ fn a_padded_read_stays_live_and_exposes_only_the_request() {
+     }
+     let owned = Arc::get_mut(&mut hold).unwrap();
+     owned.len = slot_len;
+-    owned.slot_len = 0;
++    owned.backing = ReadBacking::Heap;
+ }
+ 
+ /// What a storage request whose destination lies in a transient buffer

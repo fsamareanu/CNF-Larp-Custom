@@ -143,3 +143,24 @@ The short screen does not establish a five-minute gain.
 The tested tree was `a3bc3c20fda17ab2cfc7965bab24cf55e3ba8315`.
 The current replay also includes the sampler logging correction in
 `10-sampler-log.patch`. Recording was disabled for both pairs.
+
+## Demand-zero pages for large mip read misses
+
+Use `-Series RecorderDilihThanontos -PerformanceTrial mip-pages` for the
+[isolated patch](../patches/experiments/mip-pages/01-demand-zero.patch).
+[Upstream #6276](https://github.com/larpcity/larp/pull/6276) moves allocation
+out of the lock. The requester still pays for touching every page when the
+allocator needs to clear reused memory. One captured burst requested 306 MiB
+in 1,218 reads. The existing 96 MiB reserve supplied 174 of those reads.
+
+Keep the reserve first. On a miss of at least 512 KiB, try a fresh private
+Windows allocation. Commit charges still apply. First touch can move work
+to storage workers, so check adjacent frames as well as the original spike.
+The last reference releases the entire mapping. Smaller misses and allocation
+failures use the existing zeroed heap path. No launch or cache changes.
+
+With the recorder off, the slowest frame from 12.6 to 13.3 seconds took
+31.36 ms in one trial versus 51.35 and 56.22 ms in two earlier controls.
+The 121-second hitch remained at 55.22 ms. Repeatability is unconfirmed.
+The tested tree was `729721e58b5a8c898ef50b2b4cf1baea73884508` before
+the sampler logging correction. The patch is experimental.
