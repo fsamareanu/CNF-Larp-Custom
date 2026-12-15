@@ -4,7 +4,9 @@
 try {
     & {
         $ErrorActionPreference = 'Stop'
-        if ($env:LARP_WARM -ne 'all') { return }
+        # Match the performance executable when user.env leaves the policy unset.
+        $warm = ([string]$env:LARP_WARM).Trim()
+        if ($warm -and $warm -cne 'all') { return }
         if ($env:LARP_CACHE_LISTS_ON_UPDATE -eq 'trim') {
             throw 'Full preparation requires the normal untrimmed pipeline catalog.'
         }

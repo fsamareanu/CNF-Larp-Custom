@@ -37,7 +37,11 @@ foreach ($code in 0,7) {
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$Output/test.ps1" $code
     if ($LASTEXITCODE -ne [int]($code -ne 0)) { throw "Unexpected launcher result for $code" }
 }
-Set-Content "$Output/user.env" 'LARP_CHUNKS=0'
-& powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$Output/test.ps1" 7
-if ($LASTEXITCODE -ne 0) { throw 'Disabled full warmup should skip the hook' }
-'Precompile success, failure and opt-out passed'
+# A simulated failing precompile distinguishes a required call from a skipped one.
+foreach ($value in '', '   ', ' all ', 'used', '0', 'off') {
+    Set-Content "$Output/user.env" $(if ($value) { "LARP_WARM=$value" } else { '# LARP_WARM=all' })
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$Output/test.ps1" 7
+    $expected = [int]($value.Trim() -cin '', 'all')
+    if ($LASTEXITCODE -ne $expected) { throw "Unexpected precompile result for '$value'" }
+}
+'Precompile success, failure, implicit default and opt-outs passed'
