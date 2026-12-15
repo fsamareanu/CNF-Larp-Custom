@@ -1980,3 +1980,7 @@ The [donor mip scheduler](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd8
 ### Respect MenuMouse when selecting map controls
 
 [Patch 426](../patches/DILIH/compat-main/426-map-mouse-binding.patch) adapts [DILIH's respect menumouse when selecting map controls](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/launcher/Launcher.cs#L1392-L1403). The host reads `MenuMouse=off` from the selected bindings once, unless `LARP_MAP_MOUSE` explicitly selects a mode. For native input, set `LARP_NATIVE_INPUT=1` in `user.env` and point `LARP_MNK_BINDINGS` and `LARP_NATIVE_BINDINGS` to the same bindings file. Leave `LARP_MENU_POINTER` unset as in the donor launcher. Missing bindings retain the host default. No shader or pipeline cache change.
+
+### Restrict automatic pipeline cleanup to gameplay
+
+[Patch 427](../patches/DILIH/compat-main/427-prune-only-on-execute.patch) adapts [DILIH's restrict automatic pipeline cleanup to gameplay](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/apps/larp/src/run.rs#L52-L55). Follow the execution guard when starting the background sweep. An import check without `--execute` must never schedule cleanup, even if it opens the default blob store. Manual cleanup and store leases are unchanged. No shader or pipeline cache change.
