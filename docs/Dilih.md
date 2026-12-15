@@ -2028,3 +2028,30 @@ The [donor mip scheduler](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd8
 ### Keep runtime-only scheduling choices out of the warm manifest key
 
 [Patch 438](../patches/DILIH/compat-main/438-runtime-policy-identity.patch) adapts [DILIH 1.4.1](https://github.com/RicerBoy/DropItLikeItsHot/blob/dfd823f2cdd918b28ff1a00c91120e42d36b48b6/crates/larp-gpu/src/pipeline/manifest.rs). The three scheduling, streaming and display allocation switches do not describe a shader or pipeline. Exempt their exact names only. Keep imported settings, driver policy and unknown suffixes conservative. The isolated manifest predicate test passed. For LarpCity defaults leave all five options above unset. Set overrides only in the private launcher configuration, except direct save import which requires a process environment without a launcher data path.
+
+## Main compatibility and regression checks
+
+These small adaptations follow [DILIH 1.4.1](https://github.com/RicerBoy/DropItLikeItsHot/tree/dfd823f2cdd918b28ff1a00c91120e42d36b48b6) on [LarpCity main](https://github.com/larpcity/larp/tree/cc19ff33895831cb36d55e4f6ad0d1db10a66774). The [ordered manifest](../configuration/dilih-main.json) records each file, SHA-256 and output tree. Translation edits can invalidate shader caches. The manifest change can invalidate pipeline sets. Recheck cache identities before reusing any warm seed.
+
+| Patch | Purpose and checks |
+| --- | --- |
+| 439 | Return released heap ranges before selecting spare heaps. Restore free-range coalescing and retain only the requested empty heaps. Exercise adjacent returns and spare retention. |
+| 440 | Use the submitted storage request for diagnostic options. Read options from the request that owns the transfer instead of a missing binding. |
+| 441 | Compare tile operands as slices. Accept the integrated operand container while preserving exact instruction and register matching. |
+| 442 | Remove the unused presenter watch constructor. Use the existing default initializer owned by the presenter. |
+| 443 | Gate position-fetch reporting with its caller. Keep diagnostic reporting in diagnostics builds while retaining the same runtime activation checks. |
+| 444 | Release the audio test snapshot guard before publication. Prevent a same-thread lock cycle in the ring test without changing production audio timing. |
+| 445 | Test controller trigger transitions with explicit focus. Exercise both unfocused release and focused transitions without requiring a foreground desktop. |
+| 446 | Map restart reasons across supported locales. Cover delayed settings, translate the trim reason and shorten three Russian labels to fit the existing checks. |
+| 447 | List language values before free-form alternatives. Keep the generated choice list parsable while retaining locale tags and system aliases. |
+| 448 | Align the motion-vector generator with its output limit. Match the three generated frames supported by the donor output contract. Keep frame generation disabled in comparisons. |
+| 449 | Cover integrated sources in the pipeline manifest. Hash descriptor, draw, pipeline, capability, position-fetch and RT dependencies. Document runtime-only imports and keep the transitive check active. |
+| 450 | Ignore detached calls when remapping function IDs. Use only calls still in a block when compacting functions or identifying heap indices. Removed calls may retain obsolete IDs. |
+| 451 | Recognize wave32 interval scans before CFG cleanup. Run the existing guarded matcher while both loop exits remain visible. Keep divergent and non-wave32 cases protected. |
+| 452 | Narrow unused load lanes before combining adjacent reads. Expose adjacent reads within the same optimization run. Verify the original load plan and the combined pass across stores and clamps. |
+| 453 | Check both provably bounded and unbounded shader clamps. Retain the upstream range proof and verify that unknown inputs still keep their clamp. |
+| 454 | Exercise live signed heap-index diamonds in the interpreter. Keep the original 300 seeds and add 100 cases for the guarded branch pattern. Preserve output and rewrite thresholds. |
+| 455 | Check reference and integrated DXIL separately. Run unchanged upstream goldens in a child process with three donor switches off. Parse the integrated container and compare repeated translations. |
+| 456 | Clean up test-only imports and function pointer conversions. Keep the hook pointer conversion explicit and drop unnecessary mutability in the stream fixture. |
+
+Run the [validation workflow](Validation.md) on a clean replay. Confirm shader and pipeline identity, rendering and pacing separately. Unit tests cannot establish gameplay parity.
