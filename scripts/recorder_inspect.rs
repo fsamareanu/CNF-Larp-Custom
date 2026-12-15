@@ -251,34 +251,91 @@ fn parse(s: &str) -> Result<Event> {
     Ok(e)
 }
 
+#[derive(Default)]
+struct PhaseEvidence {
+    exclusive: BTreeMap<&'static str, u64>,
+    cycles: Option<u64>,
+    quiet: usize,
+}
+
+impl PhaseEvidence {
+    fn between(start: Event, end: Event, events: &[Event], spans: &[Span]) -> Self {
+        let cycles = (start.cycles != 0).then(|| end.cycles.checked_sub(start.cycles)).flatten();
+        let quiet = events.iter().filter(|e| {
+            e.kind == "quiet" && e.a == end.tid && start.at < e.at && e.at <= end.at
+        }).count();
+        Self { exclusive: partition(start.at, end.at, spans), cycles, quiet }
+    }
+
+    fn explanation(&self) -> String {
+        let mut parts = Vec::new();
+        for (&k, &us) in &self.exclusive {
+            if k != "unknown" && us > 0 {
+                parts.push(format!("{} {:.3} ms", match k {
+                    "call" => "Queue or frame calls",
+                    "DXGI" => "DXGI marker through return",
+                    "drain" => "FIFO drain",
+                    "wait" => "Single-object wait",
+                    "sleep" => "Imported Sleep",
+                    "relay" => "Fence relay",
+                    "submitlock" => "Submission lock",
+                    "compile" => "Pipeline creation",
+                    "blob" => "Cached pipeline creation",
+                    "mip" => "Mip allocation",
+                    "reflex" => "Reflex",
+                    "pacing" => "Pacing",
+                    "cap" => "Frame cap",
+                    "bind" => "Binding",
+                    _ => "Other timed activity",
+                }, ms(us)));
+            }
+        }
+        if let Some(&gap) = self.exclusive.get("unknown") {
+            parts.push(format!("{:.3} ms outside timed calls", ms(gap)));
+        }
+        if let Some(cycles) = self.cycles {
+            parts.push(format!("{cycles} thread cycles"));
+        }
+        if self.quiet > 0 {
+            parts.push(format!("{} quiet snapshot(s) of this thread", self.quiet));
+        }
+        parts.join(" · ")
+    }
+}
+
 // Marker intervals describe elapsed wall time. They overlap the exclusive
 // title categories and cannot distinguish blocked time from running code.
 #[derive(Default)]
 struct Timeline {
     phases: Vec<(&'static str, u64)>,
+    evidence: BTreeMap<&'static str, PhaseEvidence>,
+    spacing: Option<PhaseEvidence>,
+    probes: Option<u64>,
     executes: usize,
     longest_gap: Option<(usize, u64)>,
 }
 
 impl Timeline {
-    fn from_events(prev: Event, ret: Event, events: &[Event]) -> Self {
+    fn from_events(prev: Event, ret: Event, events: &[Event], spans: &[Span]) -> Self {
         let mut line = Self::default();
         if prev.tid != ret.tid {
             return line;
         }
         let mut first = None;
-        let mut last = None;
+        let mut last: Option<Event> = None;
+        let mut longest_pair = None;
         let mut present = None;
         let mut host = None;
         let mut dxgi = None;
         for e in events.iter().filter(|e| e.tid == ret.tid) {
             match e.kind {
                 "execute" if present.is_none() => {
-                    first.get_or_insert(e.at);
-                    if let Some(at) = last.replace(e.at) {
-                        let gap = e.at - at;
+                    first.get_or_insert(*e);
+                    if let Some(previous) = last.replace(*e) {
+                        let gap = e.at - previous.at;
                         if line.longest_gap.is_none_or(|(_, old)| gap > old) {
                             line.longest_gap = Some((line.executes, gap));
+                            longest_pair = Some((previous, *e));
                         }
                     }
                     line.executes += 1;
@@ -289,7 +346,7 @@ impl Timeline {
                         "host" => &mut host,
                         _ => &mut dxgi,
                     };
-                    if marker.replace(e.at).is_some() {
+                    if marker.replace(*e).is_some() {
                         return Self::default();
                     }
                 }
@@ -297,15 +354,20 @@ impl Timeline {
             }
         }
         let Some(p) = present else { return Self::default() };
-        if host.is_some_and(|h| h < p) || dxgi.is_some_and(|d| d < host.unwrap_or(p)) {
+        if host.is_some_and(|h| h.at < p.at) || dxgi.is_some_and(|d| d.at < host.unwrap_or(p).at) {
             return Self::default();
         }
-        let mut add = |name, a, b| line.phases.push((name, b - a));
+        line.probes = (p.a & !15 == 0x100).then_some(p.a & 15);
+        line.spacing = longest_pair.map(|(a, b)| PhaseEvidence::between(a, b, events, spans));
+        let mut add = |name, a: Event, b: Event| {
+            line.phases.push((name, b.at - a.at));
+            line.evidence.insert(name, PhaseEvidence::between(a, b, events, spans));
+        };
         if let Some(start) = first {
-            add("Return to first Execute", prev.at, start);
+            add("Return to first Execute", prev, start);
             add("First Execute to Present", start, p);
         } else {
-            add("Return to Present", prev.at, p);
+            add("Return to Present", prev, p);
         }
         match (host, dxgi) {
             (Some(h), Some(d)) => {
@@ -314,13 +376,13 @@ impl Timeline {
             }
             (Some(h), None) => {
                 add("Present to host", p, h);
-                add("Host to return", h, ret.at);
+                add("Host to return", h, ret);
             }
             (None, Some(d)) => add("Present to DXGI", p, d),
-            (None, None) => add("Present to return", p, ret.at),
+            (None, None) => add("Present to return", p, ret),
         }
         if let Some(d) = dxgi {
-            add("DXGI marker to return", d, ret.at);
+            add("DXGI marker to return", d, ret);
         }
         line
     }
@@ -337,17 +399,34 @@ impl Timeline {
         if self.phases.is_empty() {
             return Ok(());
         }
-        writeln!(out, "<h3>Present thread timeline · elapsed ms</h3><p>These intervals include work and waits. They overlap the exclusive totals below. A dash means no matching interval.</p><table><tr><th>Markers</th><th>Frame</th><th>Peer</th><th>Change</th></tr>")?;
+        writeln!(out, "<h3>Present thread timeline · elapsed ms</h3><p>These intervals include work and waits. They overlap the exclusive totals below. A dash means no matching interval.</p><table><tr><th>Markers</th><th>Frame</th><th>Peer</th><th>Change</th><th>Present thread evidence</th></tr>")?;
         for &(key, n) in &self.phases {
             write!(out, "<tr><td>{key}</td><td>{:.3}</td>", ms(n))?;
             if let Some(v) = peer.and_then(|p| p.timeline.duration(key)) {
-                writeln!(out, "<td>{:.3}</td><td>{:+.3}</td></tr>", ms(v), ms(n) - ms(v))?;
+                writeln!(out, "<td>{:.3}</td><td>{:+.3}</td>", ms(v), ms(n) - ms(v))?;
             } else {
-                writeln!(out, "<td>—</td><td>—</td></tr>")?;
+                writeln!(out, "<td>—</td><td>—</td>")?;
             }
+            writeln!(out, "<td>{}</td></tr>", self.evidence[key].explanation())?;
         }
         writeln!(out, "</table>")?;
+        if let Some(mask) = self.probes {
+            let mut enabled = Vec::new();
+            for (bit, name) in [(1, "wait"), (2, "site and release"), (4, "Sleep"), (8, "FIFO")] {
+                if mask & bit != 0 {
+                    enabled.push(name);
+                }
+            }
+            let selected = if enabled.is_empty() { "none".to_owned() } else { enabled.join(", ") };
+            writeln!(out, "<p>Timing probes enabled · {selected}. Wait and Sleep record calls of at least 100 µs. An enabled probe without a row indicates no qualifying call observed. Unlisted probes are disabled or unavailable.</p>")?;
+        } else {
+            writeln!(out, "<p>This capture has no timing probe declaration. Missing wait, release, Sleep or FIFO rows cannot rule out those operations.</p>")?;
+        }
+        writeln!(out, "<p>Cycles indicate thread work, without conversion to time. A quiet snapshot samples a thread without observed cycle progress. Neither identifies a blocking dependency.</p>")?;
         if let Some((i, gap)) = self.longest_gap {
+            if let Some(info) = &self.spacing {
+                writeln!(out, "<p>Longest Execute spacing evidence · {}</p>", info.explanation())?;
+            }
             writeln!(out, "<p>{} Execute markers. Longest spacing {:.3} ms between markers {i} and {}. This includes any intervening work.</p>", self.executes, ms(gap), i + 1)?;
         }
         Ok(())
@@ -514,7 +593,6 @@ fn follow_waits(f: &Frame, events: &[Event]) -> Chain {
 
 fn measure(prev: Event, ret: Event, events: &[Event]) -> Frame {
     let mut f = Frame {
-        timeline: Timeline::from_events(prev, ret, events),
         id: ret.frame,
         lo: prev.at,
         hi: ret.at,
@@ -590,6 +668,7 @@ fn measure(prev: Event, ret: Event, events: &[Event]) -> Frame {
             *peak = (d, e.tid)
         }
     }
+    f.timeline = Timeline::from_events(prev, ret, events, &spans);
     f.title = partition(prev.at, ret.at, &spans);
     if prev.tid == ret.tid && events.iter().any(|e| e.kind == "site") {
         f.chain = follow_waits(&f, events);
@@ -928,7 +1007,7 @@ fn lead(f: &Frame) -> String {
         "drain" => "Check FIFO job runtime and queue delay. Compare stages with the nearby frame.",
         "DXGI" => "Check presentation backpressure and GPU queue progress.",
         "unknown" => {
-            return format!("{:.3} ms across unclassified portions of the Present thread. This can include separate gaps and descheduling.", ms(d));
+            return format!("{:.3} ms outside timed calls on the Present thread. The timeline separates the gaps.", ms(d));
         }
         "pacing" | "cap" | "reflex" => {
             "Check the pacing policy and synchronization before Present."
@@ -962,7 +1041,13 @@ fn diagnosis(f: &Frame, peer: Option<&Frame>) -> String {
         if let Some((phase, delta)) = increase {
             text.push_str(&format!(" Largest elapsed increase · {phase} (+{:.3} ms).", ms(delta)));
         }
-        text.push_str(&format!(" Unclassified time increased by {:.3} ms. The markers cannot identify the cause.", ms(extra)));
+        if let Some((phase, _)) = increase {
+            if let Some(info) = f.timeline.evidence.get(phase) {
+                text.push_str(&format!(" {}.", info.explanation()));
+            }
+        } else {
+            text.push_str(&format!(" {:.3} ms more outside timed calls. No matching marker interval grew.", ms(extra)));
+        }
         return text;
     }
     let mut text = format!(
@@ -1086,7 +1171,7 @@ fn detail(out: &mut impl Write, f: &Frame, peer: Option<&Frame>, coverage: &Cove
         writeln!(
             out,
             "<tr><td>{}</td><td>{:.2}</td><td>{refval}</td></tr>",
-            if k == "unknown" { "Unclassified total".into() } else { f.activity(k, f.tid) },
+            if k == "unknown" { "Outside timed calls".into() } else { f.activity(k, f.tid) },
             ms(n)
         )?;
     }
@@ -1597,10 +1682,40 @@ mod tests {
         ]);
         assert!(diagnosis(&f, Some(&peer)).contains("Return to first Execute (+24.000 ms)"));
         assert!(peer.timeline.duration("Present to host").is_none());
-        assert!(Timeline::from_events(prev, ret, &events[..3]).phases.is_empty());
-        assert!(Timeline::from_events(prev, Event { tid: 2, ..ret }, &events).phases.is_empty());
+        assert!(Timeline::from_events(prev, ret, &events[..3], &[]).phases.is_empty());
+        assert!(Timeline::from_events(prev, Event { tid: 2, ..ret }, &events, &[]).phases.is_empty());
         events[4].kind = "present";
-        assert!(Timeline::from_events(prev, ret, &events).phases.is_empty());
+        assert!(Timeline::from_events(prev, ret, &events, &[]).phases.is_empty());
+    }
+
+    #[test]
+    fn evidence_clips_wait_across_markers_and_keeps_missing_probes_distinct() {
+        let prev = Event { tid: 5, cycles: 100, ..Default::default() };
+        let ret = Event { at: 6000, cycles: 500, ..prev };
+        let mut events = [
+            Event { at: 1000, tid: 7, kind: "quiet", a: 5, ..prev },
+            Event { at: 2000, kind: "execute", cycles: 150, ..prev },
+            Event { at: 2200, kind: "wait", a: 900, b: 2, c: 258, ..prev },
+            Event { at: 2600, kind: "execute", cycles: 220, ..prev },
+            Event { at: 3000, kind: "present", a: 0x101, cycles: 300, ..prev },
+        ];
+        let f = measure(prev, ret, &events);
+        let before = &f.timeline.evidence["Return to first Execute"];
+        assert_eq!(before.exclusive["wait"], 700);
+        assert_eq!(before.cycles, Some(50));
+        assert_eq!(before.quiet, 1);
+        assert_eq!(f.timeline.probes, Some(1));
+        let gap = f.timeline.spacing.as_ref().unwrap();
+        assert_eq!(gap.exclusive["wait"], 200);
+        assert_eq!(gap.cycles, Some(70));
+        assert_eq!(gap.quiet, 0);
+        for (name, us) in &f.timeline.phases {
+            assert_eq!(f.timeline.evidence[name].exclusive.values().sum::<u64>(), *us);
+        }
+        events[4].a = 0x100;
+        assert_eq!(measure(prev, ret, &events).timeline.probes, Some(0));
+        events[4].a = 0;
+        assert_eq!(measure(prev, ret, &events).timeline.probes, None);
     }
 
     #[test]

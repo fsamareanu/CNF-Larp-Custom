@@ -29,6 +29,17 @@ fn string(s: &str) -> String {
     out.push('"');
     out
 }
+fn evidence(out: &mut impl Write, info: &super::PhaseEvidence) -> io::Result<()> {
+    write!(out, r#"{{"thread_cycles":{},"quiet_snapshots":{},"title_us":{{"#,
+        number(info.cycles), info.quiet)?;
+    for (i, (name, us)) in info.exclusive.iter().enumerate() {
+        if i > 0 {
+            write!(out, ",")?;
+        }
+        write!(out, "{}:{us}", string(name))?;
+    }
+    write!(out, "}}}}")
+}
 fn frame(out: &mut impl Write, f: &Frame, c: &Coverage, peer: Option<&Frame>) -> io::Result<()> {
     let (name, us) = ranked(f)[0];
     write!(
@@ -55,11 +66,19 @@ fn frame(out: &mut impl Write, f: &Frame, c: &Coverage, peer: Option<&Frame>) ->
         }
         let other = peer.and_then(|p| p.timeline.duration(key));
         let delta = other.map_or_else(|| "null".into(), |v| (i128::from(us) - i128::from(v)).to_string());
-        write!(out, r#"{}:{{"frame":{us},"peer":{},"delta":{delta}}}"#, string(key), number(other))?;
+        write!(out, r#"{}:{{"frame":{us},"peer":{},"delta":{delta},"evidence":"#, string(key), number(other))?;
+        evidence(out, &f.timeline.evidence[key])?;
+        write!(out, "}}")?;
     }
     write!(out, r#"}},"present_thread_execute_count":{},"longest_execute_spacing_us":{}"#,
         number((!f.timeline.phases.is_empty() && c.counts.contains_key("execute"))
             .then_some(f.timeline.executes as u64)), number(f.timeline.longest_gap.map(|x| x.1)))?;
+    write!(out, r#","timing_probe_mask":{},"longest_execute_spacing_evidence":"#, number(f.timeline.probes))?;
+    if let Some(info) = &f.timeline.spacing {
+        evidence(out, info)?;
+    } else {
+        write!(out, "null")?;
+    }
     write!(
         out,
         r#","wait_us":{},"drain_us":{},"dxgi_us":{},"lists":{},"draws":{},"dispatches":{},"wake_candidates":{},"wake_thread":{},"worker_overlaps":["#,
@@ -171,7 +190,7 @@ pub(super) fn write(
     out.flush()?;
     let mut prompt = File::create_new(dir.join("analysis-prompt.md"))?;
     prompt.write_all(PROMPT.as_bytes())?;
-    writeln!(prompt, "\nCompare elapsed_phases_us against peer_id using signed delta values. Marker intervals overlap title_us and locate elapsed time only. largest_span is a legacy exclusive category total. Its unknown value can combine several uncovered gaps. Execute spacing includes intervening work and does not measure API latency.")
+    writeln!(prompt, "\nCompare elapsed_phases_us against peer_id using signed delta values. Marker intervals overlap title_us and locate elapsed time only. largest_span is a legacy exclusive category total. Its unknown value can combine several uncovered gaps. Execute spacing includes intervening work and does not measure API latency. Inside each interval evidence.title_us partitions that interval. Cycles are work indicators only. Quiet snapshots indicate sampled lack of cycle progression. timing_probe_mask bits 1/2/4/8 indicate wait, releases and sites, Sleep, FIFO. Null means undeclared. No events with an enabled probe means nothing qualifying was observed. Single-object wait and Sleep have a 100 µs minimum.")
 }
 #[cfg(test)]
 mod tests {

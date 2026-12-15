@@ -359,6 +359,10 @@ Keep the complete analysis directory together. Open `index.html` in Edge and sel
 
 `report.json` stores the same intervals in `elapsed_phases_us` with `peer_id` and signed frame-minus-peer deltas in microseconds. Missing comparisons are null. Keep these separate from `title_us`. The legacy `largest_span` field ranks exclusive category totals, and `unknown` sums all unclassified time, potentially across multiple gaps.
 
+**Wait coverage on the rebased source.** The final recorder timing patch observes imported single-object waits and Sleep calls lasting at least 100 µs. In the same private `user.env`, leave `LARP_RECORDER_FEATURES=all` with capture enabled or select `LARP_RECORDER_FEATURES=scheduler,wakes,submission,presentation,cpu,quiet`. The default remains off without a capture path. `scheduler` enables waits and Sleep, `wakes` adds wait sites and successful event, semaphore and mutex releases, and `submission` includes FIFO timing where the worker exists. Selecting `wakes` alone also enables waits. No spin or profiling option is required. Logging can affect timing, especially for frequent signals.
+
+Open a frame in Edge and check **Timing probes enabled** and the dropped count. Each timeline row shows the exclusive calls clipped to its boundaries, the remaining elapsed time and available thread cycle differences. The longest Execute spacing overlaps the first Execute to Present interval. Quiet samples identify lack of observed cycle progress. Cycles cannot be converted to wait durations. Missing instrumentation, short calls, native waits outside the imported functions and scheduler delays can leave gaps. A signal candidate does not establish a wake dependency.
+
 The timeline uses milliseconds from the preceding Present return. Select the longest bind to jump to the corresponding event. Reset and close boundaries suggest which list was being recorded. The same address can be reused. A matching signal is a candidate wake, and a batch duration covers all its tickets. Missing observations are unknown. The inspector reads the saved CSV again offline and requires no additional runtime flags.
 
 ### Check submission timing coverage
