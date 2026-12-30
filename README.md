@@ -117,6 +117,8 @@ See [upstream credits](https://github.com/RicerBoy/DropItLikeItsHot/blob/v1.4/CR
 and the license notices preserved by the build.
 ## Optional flight recorder
 
+[Recorder branch](https://github.com/fsamareanu/CNF-Larp-Custom/tree/recorder) · [Rebuild and verify diagnostics](docs/Recorder.md#recover-the-diagnostic-build)
+
 On the main preview, `submitlock` reports acquisition time on both submission paths. See the [recorder guide](docs/Recorder.md) for timing boundaries.
 
 Choose a fresh output directory per series. The private series leave the installation alone. Use PowerShell 7.4 or later.

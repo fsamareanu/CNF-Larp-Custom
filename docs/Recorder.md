@@ -463,11 +463,11 @@ Raw `lockfast`, `lockwait` and `lockwake` rows store the lock ID in the low 32 b
 
 ### RecorderMain first-bind diagnostics
 
-Use `LARP_RECORDER_FEATURES=pipelinebind,bindphases,psouse,wakes,cpu` in the isolated fixture’s `user.env`, or keep `all`. With compat-bindtimed, section 11 includes first-bind admission, scheduling and instrumentation before SetPipelineState. Section 3 covers pipeline state. Only the longest contiguous section is reported. Use the dedicated call time for the driver invocation. The wrapper-local use counter starts inside the first-bind guard, so waiting contenders are excluded from its overlap count. A zero prior count indicates the first observed call on that wrapper. The host pointer is not the pipeline creation hash. Logging applies from the next launch and needs no shader rebuild.
+Use `LARP_RECORDER_FEATURES=pipelinebind,bindphases,psouse,wakes,cpu` in the isolated fixture’s `user.env`, or keep `all`. With compat-bindtimed, section 11 includes first-bind admission, scheduling and instrumentation before SetPipelineState. Section 3 covers pipeline state. Only the longest contiguous section is reported. Use the dedicated call time for the driver invocation. The wrapper-local use counter starts inside the first-bind guard, so waiting contenders are excluded from its overlap count. A zero prior count indicates the first observed call on that wrapper. The host pointer is not the pipeline creation hash. Changing selectors alone needs no rebuild. Applying the source overlay changed the pipeline warm manifest identity in testing. Warm each new build once and require a matching manifest load in the next log before scoring. Keep the original manifest and never rename it to force a match.
 
 #### Recover the diagnostic build
 
-Use the repository branch `1.3.1-2-dev`. The normal RecorderMain recipe
+Use the dedicated [recorder branch](https://github.com/fsamareanu/CNF-Larp-Custom/tree/recorder). It shares history with `1.3.1-2-dev`. Preserve recorder changes, tests, inspector and documentation together on `recorder` and integrate them into `1.3.1-2-dev`. Verify both remote refs and the replay after updates. The normal RecorderMain recipe
 above is the control. Its recorder crate includes bind helpers but the
 draw hooks require the separate [diagnostic patch](../patches/experiments/recorder-main/compat-bindtimed/integration.patch).
 The offline Rust inspector and its tests live under `scripts/recorder_*`.

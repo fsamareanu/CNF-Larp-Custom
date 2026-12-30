@@ -224,4 +224,4 @@ also applies compat-material and compat-collect for tree
 around the newer FirstBind guard. Use the [recorder guide](../../../docs/Recorder.md#recordermain-first-bind-diagnostics).
 Timing all bind phases adds clock reads and per-wrapper counter updates.
 Use equivalent instrumentation on both sides for any performance claim.
-The patch changes no rendering policy, shader output or cache identity.
+Rendering policy is unchanged. This source overlay changed the warm manifest identity. Exclude the first run and verify a matching warm manifest before scoring.
