@@ -1,0 +1,216 @@
+diff --git a/crates/larp-gpu/src/list.rs b/crates/larp-gpu/src/list.rs
+index d0de4200353f2f01bad7657eedf52036c1ea3845..57144b3683bd9ad4759afe0fe3f1eacdbf185be0 100644
+--- a/crates/larp-gpu/src/list.rs
++++ b/crates/larp-gpu/src/list.rs
+@@ -170,7 +170,7 @@ static KEPT_DROPPED: std::sync::Mutex<Vec<Idle>> = std::sync::Mutex::new(Vec::ne
+ impl List {
+     /// A closed recording moves to its submission as a unit. The title
+     /// cannot reset this list until submission has taken both owners.
+-    fn take_recording(&mut self, host: &crate::host::HostList) -> (Vec<Vec<u8>>, crate::draw::State) {
++    fn take_recording(&mut self, host: &crate::host::HostList) -> (Vec<Vec<u8>>, Box<crate::draw::State>) {
+         host.assert_closed();
+         *self.has_uploads.get_mut() = false;
+         let uploads = std::mem::take(self.uploads.get_mut().unwrap_or_else(|e| e.into_inner()));
+@@ -342,7 +342,9 @@ mod recording {
+ 
+     #[derive(Default)]
+     pub(super) struct State {
+-        value: UnsafeCell<crate::draw::State>,
++        // Keep the allocation across submission and recycling. Moving a
++        // recording to Detached then transfers only the owning pointer.
++        value: UnsafeCell<Box<crate::draw::State>>,
+         // Check the external exclusion contract in debug builds. In release
+         // a plain flag still rejects recursive entry from a recording hook.
+         #[cfg(debug_assertions)]
+@@ -364,7 +366,7 @@ mod recording {
+ 
+     impl State {
+         pub(super) fn new(value: crate::draw::State) -> Self {
+-            Self { value: UnsafeCell::new(value), busy: Default::default() }
++            Self { value: UnsafeCell::new(Box::new(value)), busy: Default::default() }
+         }
+ 
+         #[inline]
+@@ -382,7 +384,7 @@ mod recording {
+             f(unsafe { &mut *self.value.get() })
+         }
+ 
+-        pub(super) fn get_mut(&mut self) -> &mut crate::draw::State {
++        pub(super) fn get_mut(&mut self) -> &mut Box<crate::draw::State> {
+             self.value.get_mut()
+         }
+ 
+@@ -798,7 +800,7 @@ pub(crate) struct Detached {
+     _uploads: Vec<Vec<u8>>,
+     /// The recording's draw state; none with an earlier part of a list cut
+     /// at waits (the state goes with the list's last part).
+-    _state: Option<crate::draw::State>,
++    _state: Option<Box<crate::draw::State>>,
+ }
+ 
+ impl Detached {
+@@ -1151,12 +1153,12 @@ const SPARE_STATES_PAYLOAD_BYTES_MOST: usize = 1 << 30;
+ /// Pool of cleared draw states retained for reuse within the byte and count budgets.
+ #[derive(Default)]
+ struct SpareStates {
+-    states: Vec<(crate::draw::State, usize)>,
++    states: Vec<(Box<crate::draw::State>, usize)>,
+     payload_bytes: usize,
+ }
+ 
+ impl SpareStates {
+-    fn keep(&mut self, state: crate::draw::State, bytes: usize) -> Result<(), crate::draw::State> {
++    fn keep(&mut self, state: Box<crate::draw::State>, bytes: usize) -> Result<(), Box<crate::draw::State>> {
+         if self.states.len() >= IDLE_MOST.0
+             || bytes > SPARE_STATE_PAYLOAD_BYTES_MOST
+             || self.payload_bytes.saturating_add(bytes) > SPARE_STATES_PAYLOAD_BYTES_MOST
+@@ -1168,7 +1170,7 @@ impl SpareStates {
+         Ok(())
+     }
+ 
+-    fn pop(&mut self) -> Option<crate::draw::State> {
++    fn pop(&mut self) -> Option<Box<crate::draw::State>> {
+         let (state, bytes) = self.states.pop()?;
+         self.payload_bytes = self.payload_bytes.saturating_sub(bytes);
+         Some(state)
+@@ -1181,7 +1183,7 @@ static SPARE_STATES: std::sync::Mutex<SpareStates> = std::sync::Mutex::new(Spare
+ });
+ 
+ /// A cleared draw state ([`SPARE_STATES`]), or a new one.
+-fn spare_state() -> crate::draw::State {
++fn spare_state() -> Box<crate::draw::State> {
+     pop_spare_or_default(&SPARE_STATES, SpareStates::pop)
+ }
+ 
+@@ -1214,7 +1216,7 @@ fn spare_state_default_runs_without_the_pool_lock() {
+ /// A short look at the pool first bounds the work: states beyond the free
+ /// slot count are dropped without being sized, and the sizes go into a
+ /// `usize` vector, so no state is moved until it is kept or dropped.
+-fn keep_spare_states(states: Vec<crate::draw::State>) {
++fn keep_spare_states(states: Vec<Box<crate::draw::State>>) {
+     let _rejected = keep_spare_states_in(&SPARE_STATES, states, crate::draw::State::estimated_payload_bytes);
+     #[cfg(feature = "diagnostics")]
+     if _rejected != 0 {
+@@ -1227,7 +1229,7 @@ fn keep_spare_states(states: Vec<crate::draw::State>) {
+ 
+ fn keep_spare_states_in(
+     pool: &std::sync::Mutex<SpareStates>,
+-    mut states: Vec<crate::draw::State>,
++    mut states: Vec<Box<crate::draw::State>>,
+     estimate: impl FnMut(&crate::draw::State) -> usize,
+ ) -> usize {
+     if states.is_empty() {
+@@ -1244,7 +1246,7 @@ fn keep_spare_states_in(
+     if states.is_empty() {
+         return over;
+     }
+-    let sizes: Vec<usize> = states.iter().map(estimate).collect();
++    let sizes: Vec<usize> = states.iter().map(Box::as_ref).map(estimate).collect();
+     let mut rejected = Vec::new();
+     let mut to_keep = states.into_iter().zip(sizes);
+     {
+@@ -1259,7 +1261,7 @@ fn keep_spare_states_in(
+ }
+ 
+ /// The single-state path avoids allocating a temporary batch vector.
+-fn keep_spare_state(state: crate::draw::State) {
++fn keep_spare_state(state: Box<crate::draw::State>) {
+     let bytes = state.estimated_payload_bytes();
+     let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
+     if let Err(state) = spare.keep(state, bytes) {
+@@ -6252,7 +6254,10 @@ mod pix_table_tests {
+         assert!(*list.has_uploads.get_mut());
+         assert_eq!(close(this), S_OK);
+         let host = list.host.take().unwrap();
+-        let (uploads, _state) = list.take_recording(&host);
++        let original = std::ptr::from_ref(list.state.get_mut().as_ref());
++        let (uploads, state) = list.take_recording(&host);
++        assert_eq!(original, std::ptr::from_ref(state.as_ref()));
++        assert_ne!(original, std::ptr::from_ref(list.state.get_mut().as_ref()));
+         assert_eq!(uploads.len(), 1);
+         assert!(uploads[0].as_ptr_range().contains(&address.cast_const()));
+         assert!(!*list.has_uploads.get_mut());
+@@ -9141,12 +9146,25 @@ mod read_back_tests {
+ mod spare_states_tests {
+     use super::*;
+ 
++    #[test]
++    fn spare_state_pool_preserves_the_draw_allocation() {
++        let mut pool = SpareStates::default();
++        let state = Box::<crate::draw::State>::default();
++        let original = std::ptr::from_ref(state.as_ref());
++        assert!(pool.keep(state, 7).is_ok());
++        let reused = pool.pop().unwrap();
++        assert_eq!(std::ptr::from_ref(reused.as_ref()), original);
++        assert_eq!(pool.payload_bytes, 0);
++        assert!(pool.pop().is_none());
++        eprintln!("detached={} draw={}", size_of::<super::Detached>(), size_of::<crate::draw::State>());
++    }
++
+     #[test]
+     fn spare_state_pool_enforces_per_state_and_global_payload_budgets() {
+         let mut pool = SpareStates::default();
+         assert!(
+             pool.keep(
+-                crate::draw::State::default(),
++                Box::default(),
+                 SPARE_STATE_PAYLOAD_BYTES_MOST + 1
+             )
+             .is_err()
+@@ -9155,12 +9173,12 @@ mod spare_states_tests {
+ 
+         for _ in 0..4 {
+             assert!(
+-                pool.keep(crate::draw::State::default(), SPARE_STATE_PAYLOAD_BYTES_MOST)
++                pool.keep(Box::default(), SPARE_STATE_PAYLOAD_BYTES_MOST)
+                     .is_ok()
+             );
+         }
+         assert_eq!(pool.payload_bytes, SPARE_STATES_PAYLOAD_BYTES_MOST);
+-        assert!(pool.keep(crate::draw::State::default(), 1).is_err());
++        assert!(pool.keep(Box::default(), 1).is_err());
+         assert_eq!(pool.payload_bytes, SPARE_STATES_PAYLOAD_BYTES_MOST);
+ 
+         assert!(pool.pop().is_some());
+@@ -9184,13 +9202,13 @@ mod spare_states_tests {
+             let mut remaining = bytes;
+             for _ in 0..IDLE_MOST.0 - slots {
+                 let charge = remaining.min(SPARE_STATE_PAYLOAD_BYTES_MOST);
+-                assert!(initial.keep(crate::draw::State::default(), charge).is_ok());
++                assert!(initial.keep(Box::default(), charge).is_ok());
+                 remaining -= charge;
+             }
+             assert_eq!(remaining, 0, "test initializes the aggregate budget through keep");
+             let pool = Mutex::new(initial);
+             let estimates = Cell::new(0);
+-            let states = (0..64).map(|_| crate::draw::State::default()).collect();
++            let states = (0..64).map(|_| Box::default()).collect();
+             let dropped = keep_spare_states_in(&pool, states, |_| {
+                 assert!(pool.try_lock().is_ok(), "estimate must run outside the pool lock");
+                 estimates.set(estimates.get() + 1);
+@@ -9208,10 +9226,10 @@ mod spare_states_tests {
+     fn spare_state_pool_enforces_count_limit() {
+         let mut pool = SpareStates::default();
+         for _ in 0..IDLE_MOST.0 {
+-            assert!(pool.keep(crate::draw::State::default(), 0).is_ok());
++            assert!(pool.keep(Box::default(), 0).is_ok());
+         }
+         assert_eq!(pool.states.len(), IDLE_MOST.0);
+-        assert!(pool.keep(crate::draw::State::default(), 0).is_err());
++        assert!(pool.keep(Box::default(), 0).is_err());
+     }
+ }
+ 
+diff --git a/crates/larp-gpu/src/list/thin/merge.rs b/crates/larp-gpu/src/list/thin/merge.rs
+index ec4fe151e78c314863fc3603f64b98a08d37cd61..be0cc9d7f32cfdfdf67a6122800dd9ecc6052786 100644
+--- a/crates/larp-gpu/src/list/thin/merge.rs
++++ b/crates/larp-gpu/src/list/thin/merge.rs
+@@ -353,7 +353,7 @@ fn drop_empty(f: &mut Front) {
+ 
+ // A reset would return dynamic descriptor slots and upload storage while
+ // earlier draws still name them. Recycle the outgoing state at retirement.
+-struct GuestState(Option<crate::draw::State>);
++struct GuestState(Option<Box<crate::draw::State>>);
+ 
+ impl Drop for GuestState {
+     fn drop(&mut self) {
