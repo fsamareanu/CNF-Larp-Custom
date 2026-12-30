@@ -186,3 +186,30 @@ Neither LARP_BACKGROUND_EFFICIENT=1 nor LARP_CORES=free merits promotion.
 Each was applied alone and removed. A sampled atomic retry loop remained
 visible during late spikes with both policies. Address clustering cannot
 identify the owners or establish that these workers delayed presentation.
+
+### Background arena collection on top of material sharding
+
+Keep compat-collect in the isolated experiment. Apply after compat-material.
+Same warm seed and instrumentation, 4K DLSS Performance, FG off, 60 FPS cap.
+Score seconds 3 through 140. Run order was candidate then control, then reversed.
+
+| Metric | Control 1 | Collect 1 | Control 2 | Collect 2 |
+| --- | ---: | ---: | ---: | ---: |
+| Over 35 / 40 / 50 ms | 19 / 9 / 1 | 14 / 8 / 2 | 16 / 6 / 3 | 13 / 6 / 2 |
+| Over 35 ms after 90 s | 10 | 10 | 15 | 8 |
+| Average FPS | 56.90 | 57.55 | 57.24 | 57.15 |
+| Slowest 1% / 0.1% FPS | 30.95 / 22.00 | 31.99 / 21.88 | 31.97 / 20.71 | 31.77 / 22.01 |
+| P95 / P99 ms | 21.94 / 27.17 | 21.48 / 25.88 | 21.55 / 25.90 | 21.68 / 26.66 |
+| Worst ms | 50.21 | 61.34 | 69.71 | 56.17 |
+| Entry ms, separate | 533.34 | 566.22 | 539.83 | 564.00 |
+| Title decommit samples | 57 | 0 | 61 | 1 |
+
+Over 35 ms fell 35 to 27 across both pairs. Over 50 ms stayed at four.
+Entry worsened on both runs. Collection worker decommit samples were 181
+and 154. Sampling cannot measure time saved. Reject the separate reset
+experiment (28 / 16 / 10 and higher committed memory).
+
+Control 2 frame 7773 shows the last sender sampled in the display driver
+with a SetPipelineState caller 266 microseconds before signaling. A different
+thread loaded a pipeline concurrently. Neither fact measures bind duration.
+Next isolate first versus repeated binds and match pipeline identity.
