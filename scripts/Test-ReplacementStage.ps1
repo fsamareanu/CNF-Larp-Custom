@@ -81,3 +81,28 @@ Put-FixtureFile $inventory "$name.dxil"
 if (@(Get-ChildItem "$root/bin/shader-replace" -File -Recurse).Count -ne 3) {
     throw 'Unexpected retained file count'
 }
+
+
+# RecorderMain embeds sidecars and also produces fast variants and private build state.
+$root = Join-Path $Output "metadata-$([guid]::NewGuid().ToString('N'))"
+$src = Join-Path $root 'source'
+$built = Join-Path $src 'target/shader-replace'
+$inventory = Join-Path $root 'target/release/build/larp-test/out/shader-replacements.txt'
+Put-FixtureFile "$src/shaders/replace/$name.hlsl" 'source'
+Put-FixtureFile "$built/$name.dxil" 'base'
+Put-FixtureFile "$built/fast/$name.dxil" 'variant'
+Put-FixtureFile "$built/.build-state/compile.lock" ''
+foreach ($ext in 'views','interface') {
+    Put-FixtureFile "$src/shaders/replace/$name.$ext" $ext
+    Put-FixtureFile "$built/$name.$ext" $ext
+}
+$entries = @("$name.dxil","$name.views","$name.interface")
+Put-FixtureFile $inventory (($entries + "$name.views") -join [char]10)
+Assert-StageFailure 'Invalid or duplicate sidecar'
+Put-FixtureFile $inventory ($entries[0..1] -join [char]10)
+Assert-StageFailure 'Unlisted sidecar'
+Put-FixtureFile $inventory ($entries -join [char]10)
+& "$PSScriptRoot/Stage-Replacements.ps1" -Source $src -Output $root
+if (!(Test-Path "$root/bin/shader-replace/fast/$name.dxil") -or (Test-Path "$root/bin/shader-replace/.build-state")) {
+    throw 'Incorrect RecorderMain variant or build state'
+}
