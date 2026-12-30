@@ -229,7 +229,7 @@ Names are case insensitive. Spaces and duplicates are allowed. Use all or none a
 
 | Group | Observations |
 | --- | --- |
-| cpu | Sampled thread ID, module offset and up to four caller offsets. Default 250 Hz. |
+| cpu | Sampled thread ID, module offset and up to four caller offsets. Default 250 Hz. The inspector separates samples without usable offsets from repeated locations. |
 | scheduler | Observed waits of at least 100 µs, fence event requests, sets, sleeps and sampled thread work |
 | wakes | Single-object waits of at least 100 µs, caller offsets, timeout, alertability, result, fence requests and sets, and successful title imports of SetEvent, ReleaseSemaphore and ReleaseMutex. Included in all. Works without scheduler. |
 | locks | Submission acquisition, mip ownership spans of at least 10 µs and descriptor pass wait and hold times |

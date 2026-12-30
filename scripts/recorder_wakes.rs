@@ -77,6 +77,7 @@ fn largest_batch(events: &[Event], sender: Event, start: u64) -> Option<Batch> {
 #[derive(Default)]
 struct Samples {
     total: usize,
+    unlocated: usize,
     peak: Option<(u64, usize)>,
 }
 
@@ -84,7 +85,13 @@ fn sender_samples(events: &[Event], sender: Event) -> Samples {
     let mut counts = BTreeMap::new();
     let mut samples = Samples::default();
     for e in events.iter().take_while(|e| e.at <= sender.at) {
-        if e.kind == "sample" && e.a == sender.tid && e.b != 0 {
+        if e.kind == "sample" && e.a == sender.tid {
+            // cpusample uses a zero offset for module-only observations and
+            // u16::MAX for an unknown module. Neither identifies a code location.
+            if e.b as u32 == 0 || e.b >> 32 >= u64::from(u16::MAX) {
+                samples.unlocated += 1;
+                continue;
+            }
             samples.total += 1;
             *counts.entry(e.b).or_insert(0usize) += 1;
         }
@@ -153,7 +160,10 @@ impl Audit {
                 }
             }
             if let Some((pc, count)) = l.samples.peak {
-                text.push_str(&format!(" {count} of {} sender CPU samples landed at module {} + 0x{:X}.", l.samples.total, pc >> 32, pc as u32));
+                text.push_str(&format!(" {count} of {} located sender CPU samples mapped to module {} + 0x{:X}.", l.samples.total, pc >> 32, pc as u32));
+            }
+            if l.samples.unlocated > 0 {
+                text.push_str(&format!(" Sender CPU samples without a usable offset: {}.", l.samples.unlocated));
             }
         }
         if self.truncated {
@@ -180,7 +190,8 @@ impl Audit {
             } else {
                 write!(out, "null")?;
             }
-            write!(out, r#","sender_samples":{},"repeated_location":"#, l.samples.total)?;
+            write!(out, r#","sender_samples":{},"unlocated_sender_samples":{},"repeated_location":"#,
+                l.samples.total, l.samples.unlocated)?;
             if let Some((pc, count)) = l.samples.peak {
                 write!(out, r#"{{"module":{},"rva":{},"count":{count}}}"#, pc >> 32, pc as u32)?;
             } else {
@@ -660,6 +671,18 @@ mod tests {
         assert_eq!(samples.total, 2);
         assert_eq!(samples.peak, Some((42, 2)));
         assert_eq!(sender_samples(&[sample, other, sample, other], sender).peak, None);
+    }
+
+    #[test]
+    fn missing_offsets_do_not_make_a_hotspot() {
+        let sender = Event { at: 25, tid: 6, ..Default::default() };
+        let module = Event { at: 10, kind: "sample", a: 6, b: 80 << 32, ..Default::default() };
+        let unknown = Event { b: (u64::from(u16::MAX) << 32) | 11, ..module };
+        let valid = Event { b: 17, ..module };
+        let samples = sender_samples(&[module, module, unknown, unknown, valid], sender);
+        assert_eq!(samples.total, 1);
+        assert_eq!(samples.unlocated, 4);
+        assert_eq!(samples.peak, None);
     }
 
     #[test]
