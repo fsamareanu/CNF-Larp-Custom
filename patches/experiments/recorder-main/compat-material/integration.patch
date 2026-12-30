@@ -1,0 +1,129 @@
+diff --git a/apps/larp/src/heap_events.rs b/apps/larp/src/heap_events.rs
+index f8ef122d0e34dea3d9e52373f3fedbde7c3f2d6e..ff735a64afbbd8501a61e7fa880b50bccedb8602 100644
+--- a/apps/larp/src/heap_events.rs
++++ b/apps/larp/src/heap_events.rs
+@@ -140,6 +140,22 @@ impl Pool {
+ mod tests {
+     use super::{AtomicUsize, Ordering, Pool};
+ 
++    #[test]
++    fn setter_shards_keep_duplicate_entries_and_match_exact_addresses() {
++        let (shard, id) = super::setters(64);
++        assert_ne!(id, super::setters(128).1);
++        assert_eq!(id, super::setters(4096).1);
++        let first = super::Setting::new(64);
++        let second = super::Setting::new(64);
++        super::setters_done(4096);
++        drop(first);
++        assert_eq!(shard.setting.load(Ordering::SeqCst), 1);
++        assert_eq!(*shard.materials.lock().unwrap(), [64]);
++        drop(second);
++        super::setters_done(64);
++        assert_eq!(shard.setting.load(Ordering::SeqCst), 0);
++    }
++
+     #[test]
+     fn record_writes_follow_the_live_extent_and_skip_the_empty_record() {
+         let r = larp_game::hooks::hooks(larp_game::KNOWN_BUILDS[0].blake3).unwrap().heap_events.unwrap().record_pool;
+@@ -1141,16 +1157,23 @@ unsafe fn table_written(t: &HeapEvents, of: &Instances) {
+ /// (`gbuf_material_copy_param_q`, which takes texture slot references
+ /// before it runs the texture-index setter, itself counted) passes a
+ /// material placed, cloned or made in the same call.
++#[repr(align(64))]
+ struct Setters {
+     materials: Mutex<Vec<usize>>,
+     done: Condvar,
++    setting: AtomicUsize,
+ }
+ 
+-static SETTERS: Setters = Setters { materials: Mutex::new(Vec::new()), done: Condvar::new() };
++// The wait only depends on setters of this address. Collisions share
++// the lock and wakeups, but never the exact-address predicate.
++static SETTERS: [Setters; 64] = [const {
++    Setters { materials: Mutex::new(Vec::new()), done: Condvar::new(), setting: AtomicUsize::new(0) }
++}; 64];
+ 
+-/// How many entries [`SETTERS`] holds: read by every bind with no lock, so
+-/// that binds take the lock only while some setter is in flight.
+-static SETTING: AtomicUsize = AtomicUsize::new(0);
++fn setters(material: usize) -> (&'static Setters, u32) {
++    let index = ((material >> 6) ^ (material >> 12) ^ (material >> 18)) & (SETTERS.len() - 1);
++    (&SETTERS[index], 1 + index as u32)
++}
+ 
+ /// A setter of the material's instances in flight on this thread, from
+ /// before its function to after its announcement.
+@@ -1161,9 +1184,10 @@ impl Setting {
+     /// locked instruction, so it is visible before any store or load of
+     /// the function (the handle's store, the stamp's test).
+     fn new(material: usize) -> Self {
+-        let (probe, mut materials) = larp_gpu::handoff::lockspan::lock(1, &SETTERS.materials);
++        let (shard, id) = setters(material);
++        let (probe, mut materials) = larp_gpu::handoff::lockspan::lock(id, &shard.materials);
+         materials.push(material);
+-        SETTING.fetch_add(1, Ordering::SeqCst);
++        shard.setting.fetch_add(1, Ordering::SeqCst);
+         probe.unlock(materials);
+         Setting(material)
+     }
+@@ -1172,21 +1196,26 @@ impl Setting {
+ impl Drop for Setting {
+     /// Left after the setter's announcement is queued.
+     fn drop(&mut self) {
+-        let (probe, mut materials) = larp_gpu::handoff::lockspan::lock(1, &SETTERS.materials);
++        let (shard, id) = setters(self.0);
++        let (probe, mut materials) = larp_gpu::handoff::lockspan::lock(id, &shard.materials);
+         if let Some(i) = materials.iter().position(|&m| m == self.0) {
+             materials.swap_remove(i);
+         }
+-        SETTING.fetch_sub(1, Ordering::SeqCst);
++        shard.setting.fetch_sub(1, Ordering::SeqCst);
+         probe.unlock(materials);
+-        SETTERS.done.notify_all();
++        shard.done.notify_all();
+     }
+ }
+ 
+-/// At the end of a bind of `material`, with a setter in flight somewhere:
++/// At the end of a bind of `material`, with a setter in this shard:
+ /// waits until no setter of `material` is (its announcement is queued).
+ fn setters_done(material: usize) {
++    let (shard, id) = setters(material);
++    if shard.setting.load(Ordering::Relaxed) == 0 {
++        return;
++    }
+     seen(BIND_WHILE_SETTING, 1);
+-    let (probe, mut materials) = larp_gpu::handoff::lockspan::lock(1, &SETTERS.materials);
++    let (probe, mut materials) = larp_gpu::handoff::lockspan::lock(id, &shard.materials);
+     if !materials.contains(&material) {
+         probe.unlock(materials);
+         return;
+@@ -1194,7 +1223,7 @@ fn setters_done(material: usize) {
+     let mut probe = probe;
+     seen(BIND_WAITED, 1);
+     while materials.contains(&material) {
+-        materials = probe.wait(&SETTERS.done, materials);
++        materials = probe.wait(&shard.done, materials);
+     }
+     probe.unlock(materials);
+ }
+@@ -1341,7 +1370,7 @@ extern "system" fn material_textures_rebuilt(material: usize) -> u64 {
+ /// it) is final; then the function, which reads the handles again, binds
+ /// and stamps them all; then, while a setter of the material is in flight,
+ /// the wait for its announcement ([`setters_done`]). The function's stamps
+-/// and the load of [`SETTING`] are kept in order by a full fence: a setter
++/// and the load of the shard's count are kept in order by a full fence: a setter
+ /// that the load does not see had not entered when the stamps were stored,
+ /// so its stamp test finds them and it writes a new instance this bind did
+ /// not name; one that published a handle this bind read had entered before
+@@ -1384,9 +1413,7 @@ extern "system" fn material_binding(material: usize, ctx: usize, descriptor: usi
+     }
+     let result = original(material, ctx, descriptor);
+     fence(Ordering::SeqCst);
+-    if SETTING.load(Ordering::Relaxed) != 0 {
+-        setters_done(material);
+-    }
++    setters_done(material);
+     result
+ }
+ 
