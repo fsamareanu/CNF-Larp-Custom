@@ -108,3 +108,32 @@ requests above 704 KiB received pre-cleared buffers. Total recorded time
 across all sizes in the four runs was 199.89, 201.52, 213.32 and 208.20 ms.
 These are sums across threads. The repeat had 541 memory samples across
 the scored route. Low available RAM alone cannot establish paging.
+
+### Material shards plus idle pool (shardpool)
+
+Replay compat-material then compat-recycleonly directly on RecorderMain.
+Six heap tests and six pool tests passed, including the opt-in burst test.
+Same scoring window as above. Compared with the fresh control, contended
+acquisitions fell from 59,742 to 751 and their aggregate acquisition cost
+from 80.674 to 0.347 ms. Acquisition time overlaps across workers.
+
+| Metric | Fresh control | Combined |
+| --- | ---: | ---: |
+| Over 35 / 40 / 50 ms | 18 / 5 / 3 | 16 / 7 / 3 |
+| Excess over 35 ms | 136.74 | 319.20 |
+| Over 35 ms from 90–140 s | 13 | 10 |
+| Average FPS | 56.79 | 56.99 |
+| Slowest 1% / 0.1% FPS | 30.69 / 20.10 | 28.95 / 13.78 |
+| P95 / P99 ms | 22.03 / 27.49 | 21.64 / 26.55 |
+| Worst gameplay ms | 79.56 | 253.02 |
+| In 54–60 FPS band | 44.58% | 46.34% |
+| World entry ms | 534 | 525 |
+
+Do not promote. The 9.059 s frame is gameplay. A 229.598 ms title
+wait overlapped the graphics worker waiting 229.242 ms on a second
+semaphore. Its sender had waited 234.293 ms for an event. The worker
+that signaled that event was itself released by another worker after
+232.183 ms. Twenty samples of that last worker in seconds 8.8–9.0
+landed on one vector store. The recorder cannot distinguish instruction
+retries from repeated visits. Do not infer paging or patch causality.
+Retain the earlier material-only result for a separate reversed comparison.
