@@ -1,0 +1,249 @@
+diff --git a/crates/larp-gpu/src/mips.rs b/crates/larp-gpu/src/mips.rs
+index a0b5c6382026a820cc90a1cb3ed3bcdce76b4c0f..99695fe2677ab0fd2699ccc8bff09c1625bf5549 100644
+--- a/crates/larp-gpu/src/mips.rs
++++ b/crates/larp-gpu/src/mips.rs
+@@ -557,59 +557,134 @@ struct Buffer {
+ // search bounded even for small reads. Never wait for the pool (Drop can
+ // run under MIPS), and never acquire MIPS while holding the pool.
+ #[derive(Default)]
+-struct ReadPool(Mutex<Vec<Box<[u8]>>>);
++struct ReadPool(Mutex<ReadBlocks>, std::sync::Condvar);
+ 
+-static READ_POOL: ReadPool = ReadPool(Mutex::new(Vec::new()));
++struct ReadBlock {
++    bytes: Box<[u8]>,
++    clean: bool,
++}
++
++#[derive(Default)]
++struct ReadBlocks {
++    idle: Vec<ReadBlock>,
++    // One clearing worker. Its box still counts against both limits.
++    clearing: usize,
++    cancelled: bool,
++}
++
++static READ_POOL: ReadPool = ReadPool(
++    Mutex::new(ReadBlocks { idle: Vec::new(), clearing: 0, cancelled: false }),
++    std::sync::Condvar::new(),
++);
++
++impl ReadBlocks {
++    fn pending(&self) -> Option<usize> {
++        self.idle.iter().rposition(|b| !b.clean && b.bytes.len() >= ReadPool::CLEAR_MIN)
++    }
++
++    fn begin(&mut self, index: usize) -> Box<[u8]> {
++        debug_assert_eq!(self.clearing, 0);
++        let block = self.idle.swap_remove(index);
++        self.clearing = block.bytes.len();
++        self.cancelled = false;
++        block.bytes
++    }
++
++    fn fits(&self, len: usize) -> bool {
++        self.idle.len() + usize::from(self.clearing != 0) < ReadPool::SLOTS
++            && len <= ReadPool::LIMIT - self.clearing - self.idle.iter().map(|b| b.bytes.len()).sum::<usize>()
++    }
++}
+ 
+ impl ReadPool {
+     const LIMIT: usize = 32 << 20;
+     const SLOTS: usize = 16;
++    const CLEAR_MIN: usize = 128 << 10;
+ 
+     // Allow at most one extra 64 KiB page per outstanding large read.
+     const PAGE: usize = 64 << 10;
+ 
++    #[cfg(test)]
+     fn zeroed(&self, len: usize, nearby: bool) -> Box<[u8]> {
++        self.take(len, nearby).0
++    }
++
++    fn take(&self, len: usize, nearby: bool) -> (Box<[u8]>, bool) {
+         let reused = self.0.try_lock().ok().and_then(|mut pool| {
+             let mut best = None;
+             let mut slack = Self::PAGE;
+-            for (i, block) in pool.iter().enumerate().rev() {
+-                if block.len() == len {
++            for (i, block) in pool.idle.iter().enumerate().rev() {
++                if block.bytes.len() == len {
+                     best = Some(i);
+                     break;
+                 }
+                 if nearby && len >= Self::PAGE
+-                    && let Some(extra) = block.len().checked_sub(len)
++                    && let Some(extra) = block.bytes.len().checked_sub(len)
+                     && extra <= slack
+                 {
+                     best = Some(i);
+                     slack = extra;
+                 }
+             }
+-            Some(pool.swap_remove(best?))
++            Some(pool.idle.swap_remove(best?))
+         });
+-        if let Some(mut bytes) = reused {
+-            // A short write must leave zeros. The tail is private until a
+-            // later read takes the block and clears its own requested range.
+-            bytes[..len].fill(0);
+-            bytes
++        if let Some(mut block) = reused {
++            // The worker may not have got to this block yet. A short write
++            // must still leave zeros throughout the requested prefix.
++            if !block.clean {
++                block.bytes[..len].fill(0);
++            }
++            (block.bytes, block.clean)
+         } else {
+-            vec![0; len].into_boxed_slice()
++            (vec![0; len].into_boxed_slice(), false)
+         }
+     }
+ 
+     fn recycle(&self, bytes: Box<[u8]>, pressure: crate::commit_pressure::CommitPressure) {
+         let Ok(mut pool) = self.0.try_lock() else { return };
+         if pressure != crate::commit_pressure::CommitPressure::Normal {
+-            let idle = std::mem::take(&mut *pool);
++            pool.cancelled = true;
++            let idle = std::mem::take(&mut pool.idle);
+             drop(pool);
+             drop(idle);
+-        } else if pool.len() < Self::SLOTS && bytes.len() <= Self::LIMIT - pool.iter().map(|b| b.len()).sum::<usize>() {
+-            pool.push(bytes);
++        } else if pool.fits(bytes.len()) {
++            let wake = bytes.len() >= Self::CLEAR_MIN && pool.clearing == 0;
++            pool.idle.push(ReadBlock { bytes, clean: false });
++            drop(pool);
++            if wake {
++                self.1.notify_one();
++            }
+         } else {
+             drop(pool);
+             drop(bytes);
+         }
+     }
++
++    fn clear(&self, mut bytes: Box<[u8]>, pressure: impl FnOnce() -> crate::commit_pressure::CommitPressure) {
++        // The last storage hold has gone and the box is no longer visible
++        // to readers. Clear the tail too, for a later larger read.
++        bytes.fill(0);
++        let normal = pressure() == crate::commit_pressure::CommitPressure::Normal;
++        let mut pool = self.0.lock().unwrap_or_else(|e| e.into_inner());
++        pool.clearing = 0;
++        if !pool.cancelled && normal {
++            pool.idle.push(ReadBlock { bytes, clean: true });
++        }
++    }
++
++    fn run(&self) {
++        loop {
++            let mut pool = self.0.lock().unwrap_or_else(|e| e.into_inner());
++            let bytes = loop {
++                if let Some(i) = pool.pending() {
++                    break pool.begin(i);
++                }
++                pool = self.1.wait(pool).unwrap_or_else(|e| e.into_inner());
++            };
++            drop(pool);
++            self.clear(bytes, crate::commit_pressure::current);
++        }
++    }
+ }
+ 
+ // Copy ops keep their subresource indices until Host::mips_send records them.
+@@ -733,15 +808,31 @@ impl Memory {
+     /// `len` zeroed bytes.
+     fn zeroed(len: usize) -> Arc<Memory> {
+         static NEARBY: OnceLock<bool> = OnceLock::new();
+-        let nearby = *NEARBY.get_or_init(|| larp_core::switch::asked("LARP_MIP_READ_REUSE") != Some(false));
++        let nearby = *NEARBY.get_or_init(|| {
++            let reuse = larp_core::switch::asked("LARP_MIP_READ_REUSE") != Some(false);
++            if reuse {
++                // A failed spawn leaves the original synchronous clearing path.
++                if let Err(error) = std::thread::Builder::new()
++                    .name("larp-mip-clear".into())
++                    .spawn(|| READ_POOL.run())
++                {
++                    tracing::warn!(%error, "mip read buffers will be cleared by the reader");
++                }
++            }
++            reuse
++        });
+         Self::from_pool(&READ_POOL, len, nearby)
+     }
+ 
+     fn from_pool(pool: &ReadPool, len: usize, nearby: bool) -> Arc<Memory> {
+         let start = crate::handoff::recording("mip").then(std::time::Instant::now);
+-        let allocation = Box::into_raw(pool.zeroed(len, nearby));
++        let (bytes, clean) = pool.take(len, nearby);
++        let allocation = Box::into_raw(bytes);
+         if let Some(start) = start {
+             crate::handoff::mark("mip", len as u64, 0, start.elapsed().as_micros() as u64);
++            if clean {
++                crate::handoff::mark("ready", len as u64, 0, allocation.len() as u64);
++            }
+         }
+         Arc::new(Memory { allocation, len })
+     }
+@@ -6442,6 +6533,44 @@ mod upload_image_tests {
+         assert!(matches!(into(len + 4096, 1), Some(Destination::Title)));
+     }
+ 
++    #[test]
++    fn read_pool_clearing_counts_against_both_limits_and_pressure_cancels_publication() {
++        use crate::commit_pressure::CommitPressure::{Normal, Tight};
++        let pool = ReadPool::default();
++        let size = ReadPool::CLEAR_MIN;
++        pool.recycle(vec![0xbc; size].into_boxed_slice(), Normal);
++        let bytes = {
++            let mut state = pool.0.lock().unwrap();
++            let i = state.pending().unwrap();
++            let bytes = state.begin(i);
++            assert!(!state.fits(ReadPool::LIMIT - size + 1));
++            bytes
++        };
++        for _ in 0..ReadPool::SLOTS {
++            pool.recycle(vec![1; 16].into_boxed_slice(), Normal);
++        }
++        assert_eq!(pool.0.lock().unwrap().idle.len(), ReadPool::SLOTS - 1);
++        pool.recycle(vec![1; 1].into_boxed_slice(), Tight);
++        pool.clear(bytes, || Normal);
++        let state = pool.0.lock().unwrap();
++        assert!(state.idle.is_empty());
++        assert_eq!(state.clearing, 0);
++    }
++
++    #[test]
++    fn read_pool_clears_the_entire_box_before_reuse() {
++        use crate::commit_pressure::CommitPressure::Normal;
++        let pool = ReadPool::default();
++        let size = ReadPool::CLEAR_MIN;
++        pool.recycle(vec![0xbc; size].into_boxed_slice(), Normal);
++        let bytes = pool.0.lock().unwrap().begin(0);
++        let address = bytes.as_ptr();
++        pool.clear(bytes, || Normal);
++        let block = pool.zeroed(size - 1, true);
++        assert_eq!(block.as_ptr(), address);
++        assert!(block.iter().all(|&b| b == 0));
++    }
++
+     #[test]
+     fn read_pool_keeps_an_exact_fit_and_limits_spare_bytes() {
+         use crate::commit_pressure::CommitPressure::Normal;
+@@ -6472,12 +6601,12 @@ mod upload_image_tests {
+         for _ in 0..=ReadPool::SLOTS {
+             pool.recycle(vec![1; 16].into_boxed_slice(), Normal);
+         }
+-        assert_eq!(pool.0.lock().unwrap().len(), ReadPool::SLOTS);
++        assert_eq!(pool.0.lock().unwrap().idle.len(), ReadPool::SLOTS);
+         pool.recycle(clean, Tight);
+-        assert!(pool.0.lock().unwrap().is_empty());
++        assert!(pool.0.lock().unwrap().idle.is_empty());
+         pool.recycle(vec![0; ReadPool::LIMIT].into_boxed_slice(), Normal);
+         pool.recycle(other, Normal);
+-        assert_eq!(pool.0.lock().unwrap().len(), 1);
++        assert_eq!(pool.0.lock().unwrap().idle.len(), 1);
+     }
+ 
+     #[test]
