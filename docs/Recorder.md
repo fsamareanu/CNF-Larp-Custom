@@ -538,3 +538,31 @@ state is null. `last_sender_state` records a quiet observation within
 the sender’s wait interval, with age relative to the signal. The thread
 may have changed state between observations. Neither the reason code nor
 a return address identifies a specific handle or measures a wait duration.
+
+### Shared graphics heap announcements on RecorderMain
+
+Apply [compat-feedlock](../patches/experiments/recorder-main/compat-feedlock/integration.patch)
+on RecorderMain for tree `182ab38c8ea4576404d782a5304654501ad33a9c`.
+After the material, collection and stationary worker steps above, append
+this entry before the replay loop instead:
+
+```powershell
+$steps['feedlock'] = '3ddb3ce8ec82b25ec9240f143a5e5cbdc35f19b3'
+```
+
+With capture active, include `mutexes` in `LARP_RECORDER_FEATURES` in the
+fixture's `user.env` or keep `all`. No separate switch. The existing lock
+events retain the nanosecond wait, hold and release fraction. IDs 1–64
+denote material setter locks (only 1 without sharding). ID 65 measures
+the shared upload announcement lock. HTML and JSON label them separately.
+Other IDs have no inferred identity.
+
+The instrumented region is the queued writer in `queue_or_miss`, including
+retries and exits after acquiring the lock. It excludes direct writes that
+bypass the queue, draining, and unrelated uses of the mutex. An absent
+owner can therefore mean an uninstrumented holder. The timestamp precedes
+unlock and the event is published afterwards. Never sum waits on parallel
+threads to estimate a frame delay. Follow the signals to the relevant
+thread and compare only sections inside its critical interval. Lock
+sampling changes acquisition timing, so match the instrumentation on both
+arms. Existing captures cannot supply missing events.

@@ -88,15 +88,26 @@ pub(super) fn join(rows: &mut [Frame], locks: &mut BTreeMap<u32, Vec<Event>>) {
     }
 }
 
+// Reserved mutex identifiers in the capture schema. Other IDs remain
+// anonymous, and ownership always comes from observed overlapping holds.
+pub(super) fn label(id: u32) -> &'static str {
+    match id {
+        1..=64 => "material setter",
+        65 => "heap upload announcement",
+        _ => "unnamed mutex",
+    }
+}
+
 pub(super) fn json(out: &mut impl Write, f: &Frame) -> io::Result<()> {
     write!(out, r#","mutexes":["#)?;
     for (i, ((id, tid), r)) in f.sync.locks.iter().enumerate() {
         if i > 0 {
             write!(out, ",")?;
         }
+        let name = label(*id);
         write!(
             out,
-            r#"{{"id":{id},"tid":{tid},"sections":{},"contended":{},"wait_ns":{},"hold_ns":{},"peak_hold_ns":{},"condition_ns":{},"peak_wait_ns":{},"peak_end_ns":{},"owner":"#,
+            r#"{{"id":{id},"tid":{tid},"name":"{name}","sections":{},"contended":{},"wait_ns":{},"hold_ns":{},"peak_hold_ns":{},"condition_ns":{},"peak_wait_ns":{},"peak_end_ns":{},"owner":"#,
             r.count,
             r.blocked,
             r.wait,
@@ -158,9 +169,10 @@ pub(super) fn show(out: &mut impl Write, f: &Frame) -> io::Result<()> {
             let at = r.peak.map_or("—".into(), |e| {
                 format!("{:.3}", end(e).saturating_sub(e.c) as f64 / 1000.)
             });
+            let name = label(*id);
             writeln!(
                 out,
-                "<tr><td>{id} / {tid}</td><td>{} / {}</td><td>{:.3} / {:.3}</td><td>{at}</td><td>{:.3} / {:.3}</td><td>{:.3}</td><td>{owner}</td></tr>",
+                "<tr><td>{name} {id} / {tid}</td><td>{} / {}</td><td>{:.3} / {:.3}</td><td>{at}</td><td>{:.3} / {:.3}</td><td>{:.3}</td><td>{owner}</td></tr>",
                 r.blocked,
                 r.count,
                 r.wait as f64 / 1000.,
@@ -202,6 +214,33 @@ pub(super) fn show(out: &mut impl Write, f: &Frame) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn upload_wait_stays_separate_from_the_material_lock_in_both_formats() {
+        let mut frame = Frame::default();
+        for id in [1, 64, 65, 66] {
+            frame.sync.note(Event {
+                kind: "lockwait",
+                at: 100,
+                tid: 9,
+                a: (700 << 32) | id,
+                b: 3000,
+                c: 500,
+                ..Default::default()
+            });
+        }
+        assert_eq!(frame.sync.locks.len(), 4);
+        let mut buf = Vec::new();
+        json(&mut buf, &frame).unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        assert!(text.contains(r#""id":65,"tid":9,"name":"heap upload announcement""#));
+        assert_eq!(text.matches("material setter").count(), 2);
+        let mut html = Vec::new();
+        show(&mut html, &frame).unwrap();
+        let page = String::from_utf8(html).unwrap();
+        assert!(page.contains("heap upload announcement 65 / 9"));
+        assert!(page.contains("unnamed mutex 66 / 9"));
+    }
+
     #[test]
     fn owner_must_overlap_the_same_lock_and_not_be_the_waiter() {
         let wait = Event {

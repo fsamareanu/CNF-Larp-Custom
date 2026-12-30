@@ -93,7 +93,11 @@ fn describe(f: &Frame, e: Event) -> String {
                 "lockwake" => "condition sleep and reacquisition",
                 _ => "uncontended acquisition",
             };
-            format!("Mutex {} · {phase} {b} ns · held {c} ns", a as u32)
+            format!(
+                "Mutex {} ({}) · {phase} {b} ns · held {c} ns",
+                a as u32,
+                super::recorder_sync::label(a as u32)
+            )
         }
         "runready" => format!("Ready sample for thread {a} · observed span {b} µs · state {c}"),
         "runerror" => format!("Thread {a} · scheduler query failed (0x{b:08x})"),

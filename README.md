@@ -533,3 +533,5 @@ Raw `lockfast`, `lockwait` and `lockwake` rows store the lock ID in the low 32 b
 (or condition) and hold nanoseconds. The row thread held the lock. `runready` uses
 `a` for the observed thread, `b` for elapsed observed microseconds and `c` for state.
 `runerror` gives the thread and query status. Reports assign sections to their end frame.
+
+[Heap upload wait evidence](docs/Recorder.md#shared-graphics-heap-announcements-on-recordermain) · With the optional RecorderMain patch, select `mutexes` or `all` in `LARP_RECORDER_FEATURES` in the fixture’s `user.env`. Inspect lock 65 separately from material setters in HTML and JSON.
