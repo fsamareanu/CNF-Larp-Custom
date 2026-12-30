@@ -40,3 +40,13 @@ in sequence reduced counts over 35 ms from 36 to 22, over 40 from
 Keep for isolated follow-up. World entry was slower in all comparisons.
 The two confirmation patch runs still had a 68 ms spike near 121 s.
 This is neither a vanilla comparison nor five-minute certification.
+
+### Combined residency screen
+
+Replaying compat-pairlead after this patch produced tree
+858bb2c5d5b3e6c3da409f5431cd52907309a23b. The two pipeline loads
+disappeared and the peak near 121 s fell to 55.58 ms. Across 7,760
+intervals the combined run still had 18/9/3 frames over 35/40/50 ms,
+56.65 FPS, 30.49/20.22 FPS lows, 22.30/27.84 ms P95/P99,
+67.27 ms worst and 499.84 ms entry. All 28 targeted tests passed.
+Do not promote the combination. Restored the buffer-only executable.
