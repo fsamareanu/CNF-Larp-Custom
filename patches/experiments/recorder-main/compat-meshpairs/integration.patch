@@ -1,0 +1,150 @@
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+index 51801b8dcb6d6b59b020116d40baffc884dd6404..6e99ac457d9195689943e656d3971b5070eed1be 100644
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -79,6 +79,8 @@ pub(crate) struct Pending {
+     passed: AtomicBool,
+     /// Owns a world-load retention place. Set and cleared under QUEUE.
+     world: AtomicBool,
++    /// Set only by the catalog reader before publication.
++    mesh_pair: bool,
+     /// Draws and dispatches dropped while it was being made: how many, the
+     /// first and the last frame ([`note_dropped`]).
+     #[cfg(feature = "diagnostics")]
+@@ -176,6 +178,7 @@ impl Pending {
+             warmed: AtomicBool::new(false),
+             passed: AtomicBool::new(false),
+             world: AtomicBool::new(false),
++            mesh_pair: false,
+             #[cfg(feature = "diagnostics")]
+             dropped: Mutex::new(None),
+             dropped_frame: AtomicU64::new(NO_DROPPED_FRAME),
+@@ -219,6 +222,7 @@ impl Pending {
+             warmed: AtomicBool::new(false),
+             passed: AtomicBool::new(false),
+             world: AtomicBool::new(false),
++            mesh_pair: false,
+             #[cfg(feature = "diagnostics")]
+             dropped: Mutex::new(None),
+             dropped_frame: AtomicU64::new(NO_DROPPED_FRAME),
+@@ -372,7 +376,7 @@ impl Pending {
+         // pipelines that draws asked for in earlier runs (`drawn-pipelines.txt`)
+         // are also kept resident unless opted out or Windows commit headroom is low.
+         let compute = self.computes();
+-        let keep_drawn = !compute && keep_drawn_pipeline(&self.key);
++        let keep_drawn = !compute && (keep_drawn_pipeline(&self.key) || self.mesh_pair);
+         // Loading draw history for the first time can publish a commit pause.
+         let commit_low = DRAWN_COMMIT_LOW.load(Ordering::Relaxed);
+         // A quad mask variant is kept once made, under the same commit
+@@ -1070,6 +1074,39 @@ fn keep_drawn_pipeline(key: &str) -> bool {
+     keep_drawn_pipelines_enabled() && !DRAWN_COMMIT_LOW.load(Ordering::Relaxed) && drawn_before(key)
+ }
+ 
++// A mesh material may have adjacent variants using the same pixel program.
++// Hint the later variant only near a previously drawn catalog record. Each
++// recipe still creates its own pipeline under the regular residency limits.
++#[derive(Default)]
++struct MeshPairs {
++    previous: Option<[u8; 32]>,
++    remaining: usize,
++    selected: usize,
++}
++
++impl MeshPairs {
++    const WINDOW: usize = 24;
++    const LIMIT: usize = 1536;
++
++    fn select(&mut self, pixel: Option<[u8; 32]>, drawn: bool) -> bool {
++        let adjacent = pixel.is_some() && self.previous == pixel;
++        self.previous = pixel;
++        if drawn {
++            self.remaining = Self::WINDOW;
++            return false;
++        }
++        if self.remaining == 0 {
++            return false;
++        }
++        self.remaining -= 1;
++        if !adjacent || self.selected >= Self::LIMIT {
++            return false;
++        }
++        self.selected += 1;
++        true
++    }
++}
++
+ /// The card's use, in tenths of its budget, past which no more drawn
+ /// pipelines, quad mask variants or world-load pipelines are kept
+ /// resident ([`card_allows_preload`]). They are still made, and used when a
+@@ -3437,6 +3474,7 @@ fn listed() {
+         // Drawn keys among the listed ones, only when that retention is on
+         // (otherwise its list is never read).
+         let count_drawn = keep_drawn_pipelines_enabled();
++        let mut pairs = MeshPairs::default();
+         let [mut queued, mut variants, mut listed_drawn] = [0u64; 3];
+         // What is read here is also what the first save of the list needs
+         // of the files (`super::created::seed`), so that the blobs' writer
+@@ -3444,12 +3482,20 @@ fn listed() {
+         const BATCH: usize = 256;
+         let mut batch = Vec::with_capacity(BATCH);
+         let mut ready = Vec::with_capacity(BATCH * 2);
+-        let read = super::blobs::dir().map(|dir| super::created::read_listed(dir, |pending| {
++        let read = super::blobs::dir().map(|dir| super::created::read_listed(dir, |mut pending| {
++            let drawn = count_drawn && drawn_before(pending.key());
++            if count_drawn {
++                let pixel = match pending.shaders.as_slice() {
++                    [mesh, pixel] if mesh.stage == "mesh" && pixel.stage == "pixel" => Some(pixel.blake3),
++                    _ => None,
++                };
++                pending.mesh_pair = pairs.select(pixel, drawn);
++            }
+             // The catalog only reads the key back. Resolve shared ownership
+             // in batches before queuing any base or building its variant.
+             let p = Arc::new(pending);
+             queued += 1;
+-            listed_drawn += u64::from(count_drawn && drawn_before(p.key()));
++            listed_drawn += u64::from(drawn);
+             // `LARP_QUAD_PREWARM=1`: also every pipeline that can take the
+             // quad sample mask (the title's dithered fade-in), not only those
+             // an earlier run's draw asked a variant of. An unseen variant is
+@@ -3511,6 +3557,7 @@ fn listed() {
+             tracing::info!(
+                 drawn,
+                 listed = listed_drawn,
++                mesh_pair_candidates = pairs.selected,
+                 not_listed = drawn.saturating_sub(listed_drawn),
+                 paused_by_commit_guard = DRAWN_COMMIT_LOW.load(Ordering::Relaxed),
+                 "pipelines: of the graphics pipelines draws asked for in earlier runs, those the queued list names"
+@@ -7592,6 +7639,32 @@ mod unbuilt_structures_test;
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn mesh_pair_residency_requires_local_history_and_adjacent_pixel_variants() {
++        let mut pairs = MeshPairs::default();
++        let a = Some([1; 32]);
++        let b = Some([2; 32]);
++        assert!(!pairs.select(a, false));
++        assert!(!pairs.select(a, false));
++        assert!(!pairs.select(a, true));
++        assert!(!pairs.select(b, false));
++        assert!(pairs.select(b, false));
++        assert!(!pairs.select(None, false));
++        assert!(!pairs.select(b, false));
++        assert!(!pairs.select(None, true));
++        for _ in 0..MeshPairs::WINDOW - 2 {
++            assert!(!pairs.select(None, false));
++        }
++        assert!(!pairs.select(a, false));
++        assert!(pairs.select(a, false));
++        assert!(!pairs.select(a, false));
++        assert!(!pairs.select(b, true));
++        pairs.selected = MeshPairs::LIMIT - 1;
++        assert!(pairs.select(b, false));
++        assert!(!pairs.select(b, false));
++        assert_eq!(pairs.selected, MeshPairs::LIMIT);
++    }
++
+     #[test]
+     fn a_long_card_wait_feeds_the_watchdog_until_its_guard_drops() {
+         // No other test holds one: the tests know no heartbeat.
