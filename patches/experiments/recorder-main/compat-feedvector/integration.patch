@@ -1,0 +1,108 @@
+diff --git a/crates/larp-gpu/src/heapfeed.rs b/crates/larp-gpu/src/heapfeed.rs
+index 1d1465ce4378933efe3afc63222092d43dbb4049..8be714bdcb4967e5df215f603dd1fadc3b446643 100644
+--- a/crates/larp-gpu/src/heapfeed.rs
++++ b/crates/larp-gpu/src/heapfeed.rs
+@@ -840,6 +840,21 @@ fn take(src: usize, dst: *mut u8, len: usize) {
+     if crate::safecopy::copy_known(src as *const u8, dst, len) {
+         return;
+     }
++    after_copy_fault(src, dst, len);
++}
++
++// A queued write goes straight to write-combined memory. Keep the
++// staging snapshot and other reads on the ordinary cached-memory path.
++fn take_upload(src: usize, dst: *mut u8, len: usize) {
++    // SAFETY: the staging piece holds len writable bytes, separate from
++    // the title heap and private to the writer under the feed lock.
++    if !unsafe { crate::safecopy::copy_upload(src as *const u8, dst, len) } {
++        after_copy_fault(src, dst, len);
++    }
++}
++
++#[cold]
++fn after_copy_fault(src: usize, dst: *mut u8, len: usize) {
+     count(FAULTED, 1);
+     // SAFETY: `dst` is mapped memory of `len` bytes that only this thread
+     // writes now: upload memory, under the feed's lock, or the range's place
+@@ -963,7 +978,7 @@ impl Feed {
+                         let dst_off = (cursor - block.start) as usize;
+                         // SAFETY: `data` is mapped upload memory of `block_len` bytes,
+                         // written sequentially left-to-right.
+-                        take(heap_start + cursor as usize, unsafe { data.add(dst_off) }, gap_len);
++                        take_upload(heap_start + cursor as usize, unsafe { data.add(dst_off) }, gap_len);
+                     }
+                     let dst_off = (w.at - block.start) as usize;
+                     let len = w.len as usize;
+@@ -1094,7 +1109,7 @@ impl Feed {
+             self.push_queued(buffer, offset, arena, (from - start) as u64, len);
+             return Ok(());
+         }
+-        take(from, data, byte_len);
++        take_upload(from, data, byte_len);
+         self.push_queued(buffer, offset, arena, (from - start) as u64, len);
+         Ok(())
+     }
+diff --git a/crates/larp-gpu/src/safecopy.rs b/crates/larp-gpu/src/safecopy.rs
+index 08d10be2c73d3683e8a8d91e888b330a55a2b92a..9e7a2607e4d57ceb5a3d995a6e5f502d107ce6e8 100644
+--- a/crates/larp-gpu/src/safecopy.rs
++++ b/crates/larp-gpu/src/safecopy.rs
+@@ -427,6 +427,27 @@ pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
+     }
+ }
+ 
++/// Use the protected SSE2 loop even for large writes to mapped upload
++/// memory. It accepts unaligned pointers and handles the tail exactly.
++/// A fault can leave a prefix written, as with [`copy_known`].
++///
++/// # Safety
++/// The caller owns a writable destination of `len` bytes disjoint from
++/// the known title source. No other thread may access the destination.
++pub(crate) unsafe fn copy_upload(src: *const u8, dst: *mut u8, len: usize) -> bool {
++    #[cfg(target_arch = "x86_64")]
++    {
++        install();
++        // SAFETY: the caller provides the ranges, the handler is installed
++        // and SSE2 is part of the x86-64 baseline.
++        unsafe { larp_read_in_place_small(dst, src, len) == 0 }
++    }
++    #[cfg(not(target_arch = "x86_64"))]
++    {
++        copy_known(src, dst, len)
++    }
++}
++
+ /// Copies `len` bytes of title memory at `src` to `dst` in place; false if
+ /// it did not (the source is not known readable, the runtime is changing
+ /// the range's mapping, or reads in place are off): the caller then reads
+@@ -543,6 +564,21 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn upload_copy_preserves_unaligned_edges_and_large_tails() {
++        let src: Vec<u8> = (0..262_208).map(|i| (i * 71 + 3) as u8).collect();
++        for len in [0, 1, 63, 64, 65, 1025, 4095, 4096, 4097, 65539, 262144] {
++            for offset in 1..=16 {
++                let mut dst = vec![0x5a; len + 32];
++                let input = &src[17 - offset..][..len];
++                // SAFETY: separate allocations, both slices cover the full length.
++                assert!(unsafe { super::copy_upload(input.as_ptr(), dst[offset..].as_mut_ptr(), len) });
++                assert_eq!(&dst[offset..offset + len], input);
++                assert!(dst[..offset].iter().chain(&dst[offset + len..]).all(|&b| b == 0x5a));
++            }
++        }
++    }
++
+     #[test]
+     fn small_and_large_copy_recover_cleanly_from_faults() {
+         use windows_sys::Win32::System::Memory::{
+@@ -576,6 +612,9 @@ mod tests {
+         // SAFETY: `base + 4096 - 64` crosses into PAGE_NOACCESS.
+         let src_large = unsafe { (base as *const u8).add(4096 - 64) };
+         assert!(!copy_known(src_large, dst.as_mut_ptr(), SMALL_COPY_MAX + 64));
++        // SAFETY: disjoint writable destination, with the same protected
++        // source range as above to exercise the upload fault return.
++        assert!(!unsafe { super::copy_upload(src_large, dst.as_mut_ptr(), SMALL_COPY_MAX + 64) });
+         // SAFETY: matches the VirtualAlloc above.
+         unsafe {
+             VirtualFree(base, 0, MEM_RELEASE);
