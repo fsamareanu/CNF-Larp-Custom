@@ -1,0 +1,80 @@
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index 8a5f2308609d8feac95c2fe1531d7c439672ca0d..8c24174d1be4018a794ed6384099099658447ad5 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -1872,6 +1872,11 @@ impl Built {
+         stands && self.counts == now && (self.owed == 0 || !self.reads_owed(bits, picks))
+     }
+ 
++    #[allow(clippy::too_many_arguments)]
++    fn transient_idle(&self, stores: bool, part: u64, list: u64, live: u64, heap: usize, now: Counts, reads: &Reads<'_>) -> bool {
++        self.idle_for(self.stands_at(stores, part, list, live, heap, 0), now, reads.bits, reads.picks)
++    }
++
+     /// Empties the built list and drops oversized per-vector capacities so
+     /// idle command lists do not retain megabytes of descriptor-table scratch.
+     fn reuse(&mut self) {
+@@ -10503,12 +10508,33 @@ impl State {
+                 &selected[..]
+             };
+             let reads = Reads { named: &table_plan.named, bits: &table_plan.named_bits, picks };
+-            let lent = self.lent.take().unwrap_or_default();
+-            let mut built = std::mem::replace(self.built_mut(compute, at), lent);
+-            let stood = self.stand(list, host, heap, heap_key, staged_here, (table, first, described), now, reads, &mut built);
+-            let strip_shifts = stood.is_some() && t.replaced && built.has_shift();
+-            self.lent = Some(std::mem::replace(self.built_mut(compute, at), built));
+-            stood?;
++            // A change to another root can rule out whole-bind reuse. Leave an
++            // idle transient list in its slot instead of lending its storage to
++            // stand. Persistent lists still check their write count there.
++            let idle = if let At::Slot(slot) = at {
++                let built = &self.table_slots[usize::from(compute)][usize::from(slot)].built;
++                built.made && crate::perf_flags::opt_draw_bind()
++                    && built.transient_idle(shader_stores(), self.part, list.id(), self.live.serial(), heap_key, now, &reads)
++            } else {
++                false
++            };
++            let strip_shifts = if idle {
++                let built = self.built_mut(compute, at);
++                built.found.clear();
++                crate::tablefill::add(crate::tablefill::N::Found, 1);
++                if built.owed == 0 {
++                    crate::tablefill::add(crate::tablefill::N::Skipped, 1);
++                }
++                t.replaced && built.has_shift()
++            } else {
++                let lent = self.lent.take().unwrap_or_default();
++                let mut built = std::mem::replace(self.built_mut(compute, at), lent);
++                let stood = self.stand(list, host, heap, heap_key, staged_here, (table, first, described), now, reads, &mut built);
++                let strip = stood.is_some() && t.replaced && built.has_shift();
++                self.lent = Some(std::mem::replace(self.built_mut(compute, at), built));
++                stood?;
++                strip
++            };
+             let reach = (table_plan.named.len() as u32).max(picks.last().map_or(0, |&k| k + 1));
+             // The entries at which the shader is shown the unsigned twin of
+             // a 16-bit float or signed view (`crate::halves`).
+@@ -17900,6 +17926,23 @@ mod fast_bind_idle_tests {
+         built
+     }
+ 
++    #[test]
++    fn transient_reuse_needs_the_same_list_and_no_selected_debt() {
++        let now = Counts { moved: 3, buffers: 1, textures: 5, placed: 1, objects: 1 };
++        let mut built = standing(now);
++        let reads = super::Reads { named: &[], bits: &[1 << 2], picks: &[] };
++        assert!(!built.transient_idle(false, 4, 9, 2, 0x7000, now, &reads));
++        built.writes = 0;
++        assert!(built.transient_idle(false, 4, 9, 2, 0x7000, now, &reads));
++        assert!(!built.transient_idle(true, 4, 9, 2, 0x7000, now, &reads));
++        assert!(!built.transient_idle(false, 4, 8, 2, 0x7000, now, &reads));
++        assert!(!built.transient_idle(false, 4, 9, 2, 0x7000, Counts { moved: 4, ..now }, &reads));
++        let picked = super::Reads { picks: &[65], ..reads };
++        assert!(!built.transient_idle(false, 4, 9, 2, 0x7000, now, &picked));
++        built.made = false;
++        assert!(!built.transient_idle(false, 4, 9, 2, 0x7000, now, &reads));
++    }
++
+     #[test]
+     fn a_list_is_idle_only_as_stand_would_find_it() {
+         let now = Counts { moved: 3, buffers: 1, textures: 5, placed: 1, objects: 1 };
