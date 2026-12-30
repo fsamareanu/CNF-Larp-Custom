@@ -1,0 +1,101 @@
+diff --git a/apps/larp/src/run.rs b/apps/larp/src/run.rs
+index 8afa5f7ce32d63705b1fa90723f741cc3c305da4..c14d4b72b62934301d717673c7b6800a04e53a8a 100644
+--- a/apps/larp/src/run.rs
++++ b/apps/larp/src/run.rs
+@@ -516,6 +516,7 @@ pub fn run(
+     // Start only after setup succeeds, immediately before title code can run.
+     // The guard joins its worker before the mapped image is released.
+     let _title_watchdog = quiet_title_watchdog(image.base(), &original_hash);
++    let _collection = arena_collection::start();
+     // SAFETY: imports are bound; from here on we run title code.
+     let main =
+         unsafe { image.clone().spawn_main(dlls, larp_hle::modules::placement::title_thread)? };
+@@ -530,6 +531,88 @@ pub fn run(
+     Ok(())
+ }
+ 
++// A generic allocation can collect expired arenas across the process.
++// Give a helper a chance to claim that work first. Normal collection remains
++// available to every thread, including when the helper could not start.
++mod arena_collection {
++    use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
++    use std::thread::{self, JoinHandle};
++    use std::time::Duration;
++
++    const INTERVAL: Duration = Duration::from_millis(10);
++
++    pub(super) struct Worker {
++        stop: Sender<()>,
++        thread: Option<JoinHandle<()>>,
++    }
++
++    fn collect_until_stop(stop: Receiver<()>, interval: Duration, mut collect: impl FnMut()) {
++        while let Err(RecvTimeoutError::Timeout) = stop.recv_timeout(interval) {
++            collect();
++        }
++    }
++
++    pub(super) fn start() -> Option<Worker> {
++        let (stop, rx) = mpsc::channel();
++        let thread = thread::Builder::new()
++            .name("larp-arena-collect".into())
++            .spawn(move || collect_until_stop(rx, INTERVAL, || mimalloc::collect(false)));
++        match thread {
++            Ok(thread) => Some(Worker { stop, thread: Some(thread) }),
++            Err(error) => {
++                tracing::warn!(%error, "memory: collection worker could not start, using ordinary allocation-time collection (said once)");
++                None
++            }
++        }
++    }
++
++    impl Drop for Worker {
++        fn drop(&mut self) {
++            let _ = self.stop.send(());
++            if let Some(thread) = self.thread.take()
++                && thread.join().is_err()
++            {
++                tracing::warn!("memory: collection worker panicked (said once)");
++            }
++        }
++    }
++
++    #[cfg(test)]
++    mod tests {
++        use super::*;
++
++        #[test]
++        fn disconnected_or_stopped_worker_does_no_more_work() {
++            for send in [true, false] {
++                let (stop, rx) = mpsc::channel();
++                if send {
++                    stop.send(()).unwrap();
++                }
++                drop(stop);
++                collect_until_stop(rx, Duration::ZERO, || panic!("collected after stop"));
++            }
++        }
++
++        #[test]
++        fn stopping_during_collection_joins_the_active_pass() {
++            let (stop, rx) = mpsc::channel();
++            let (notify, started) = mpsc::channel();
++            let thread = thread::spawn(move || {
++                collect_until_stop(rx, Duration::from_millis(1), || {
++                    mimalloc::collect(false);
++                    let _ = notify.send(());
++                });
++            });
++            let worker = Worker { stop, thread: Some(thread) };
++            started.recv_timeout(Duration::from_secs(5)).unwrap();
++            drop(worker);
++            while started.try_recv().is_ok() {}
++            assert_eq!(started.try_recv(), Err(mpsc::TryRecvError::Disconnected));
++        }
++    }
++}
++
++
+ fn read_hud_original(exe: &Path, original_hash: &blake3::Hash) -> Result<Vec<u8>> {
+     let original = std::fs::read(exe)
+         .with_context(|| format!("re-reading {} for virtual HUD", exe.display()))?;
