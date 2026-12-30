@@ -4,7 +4,7 @@ param(
     [string]$Output = (Join-Path $PSScriptRoot 'build'),
     [string]$LarpZip,
     [string]$DilihZip,
-    [ValidateSet('Dilih','Recorder','RecorderSampler','RecorderDilihPreview','RecorderDilihPerformance','RecorderDilihThanontos','RecorderDilih','Baseline')]
+    [ValidateSet('Dilih','RecorderMain','Recorder','RecorderSampler','RecorderDilihPreview','RecorderDilihPerformance','RecorderDilihThanontos','RecorderDilih','Baseline')]
     [string]$Series = 'Dilih',
     [string]$SourceMirror,
     [string]$ResumeFrom,
@@ -51,10 +51,14 @@ function Get-Archive($Info, $Local, $Name) {
 git init -q $src
 git -C $src config core.autocrlf true
 $private = $Series -ne 'Dilih'
-$early = $Series -in 'Recorder','RecorderSampler','RecorderDilihPreview','RecorderDilihPerformance','RecorderDilihThanontos'
+$early = $Series -in 'RecorderMain','Recorder','RecorderSampler','RecorderDilihPreview','RecorderDilihPerformance','RecorderDilihThanontos'
 if ($private) { $order = Get-Content "$PSScriptRoot/configuration/recorder.json" -Raw | ConvertFrom-Json }
 # The main preview is separate from the complete historical donor series.
-if ($early) {
+if ($Series -eq 'RecorderMain') {
+    $order = Get-Content "$PSScriptRoot/configuration/recorder-main.json" -Raw | ConvertFrom-Json
+    $lock.base.url = $order.url
+    $lock.base.commit = $order.vanilla
+} elseif ($early) {
     $order = $order.main
     $lock.base.commit = $order.vanilla
 }
@@ -85,6 +89,16 @@ if ($private) {
         git -C $src apply --index --whitespace=error $file
         Assert-Equal (git -C $src write-tree) $Expected $Name
         Write-Host "$Name verified $Expected"
+    }
+    if ($Series -eq 'RecorderMain') {
+        $file = Join-Path $patches "$($order.patch).patch"
+        Assert-Equal (Get-FileHash -LiteralPath $file).Hash $order.sha256 'Recorder integration'
+        Add-RecorderPatch $order.patch $order.tree
+        git -C $src diff --quiet
+        if (!$SourceOnly) {
+            & "$PSScriptRoot/scripts/Compile.ps1" -Source $src -Output $Output -StageShaders -Test:$Test
+        }
+        return
     }
     $firstPatch = if ($early) { 'recorder/first/compat-main/01-recorder' } else { 'recorder/first/01-recorder' }
     Add-RecorderPatch $firstPatch $order.recorder

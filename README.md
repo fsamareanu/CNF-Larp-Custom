@@ -124,6 +124,7 @@ Choose a fresh output directory per series. The private series leave the install
 | Build.ps1 -Series | Source order | Details |
 |---|---|---|
 | Recorder | [main cc19ff3](https://github.com/larpcity/larp/tree/cc19ff33895831cb36d55e4f6ad0d1db10a66774) → recorder | [Recorder, inspector and tests](docs/Recorder.md). No DILIH fetch. |
+| RecorderMain | LarpCity 01d42d5 + recorder and CPU sampler only | [Replay and timing boundaries](docs/Recorder.md#recorder-on-larpcity-01d42d5) |
 | RecorderSampler | Recorder → optional CPU sampler and adapter | [Sampler attribution](docs/Recorder.md#recorder-first-replay) |
 | RecorderDilih | Historical v1.3.1 recorder with sampler → DILIH 1.4 → host probes without the reserve | [DILIH replay](docs/Dilih.md) |
 | Baseline | RecorderDilih → selected performance patches through partial #1780 | [Performance replay](docs/Performance.md) |

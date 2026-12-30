@@ -2,6 +2,35 @@
 
 Use a private [recorder build](../README.md#optional-flight-recorder) with matching replacement shaders. Keep your regular installation separate. All paths below start at the private package root, the folder that contains `options.ini` and the `bin` directory.
 
+## Recorder on LarpCity 01d42d5
+
+Use PowerShell 7.4 or later from the project root. Choose a fresh output directory.
+
+```powershell
+./Build.ps1 -Series RecorderMain -Output ./build/recorder-main -SourceOnly
+```
+
+Omit `-SourceOnly` to compile and package the recorder and Rust inspector. The
+[lock](../configuration/recorder-main.json) verifies the
+[LarpCity revision](https://git.larpcity.xyz/larpcity/larp/commit/01d42d501e2310af5358f2f4069841a8da525b05),
+[patch](../patches/recorder/first/compat-01d42d5/integration.patch) and resulting tree.
+This ports the RecorderSampler series from tree `f8ff43eecdf56c3025b812beae81cb38d7f5c971`
+with the sampler attribution below. It excludes donor gameplay and fork tuning patches.
+Capture remains opt-in. Use the same [capture settings](#capture-a-slow-frame)
+and [output paths](#output-paths) as before. No launcher change is needed.
+
+- The submission lock span covers the shared acquisition in both submission paths.
+- Packed reads count one eight-byte header and the actual records read, including
+  scratch-buffer fallback. Kernel timings cover only calls that reach the kernel.
+- Mip timing includes pool lookup and zeroing. It does not distinguish a pool hit
+  from a fresh allocation. Sleep timing includes upstream load-wait handling.
+- Both presentation paths mark the presentation helper and its return, before
+  subsequent queue signalling. The interval includes wrapper work.
+- For unmodified upstream comparisons use `LARP_LOG_FRAME_TIMES=1` on both sides.
+  The port also supports the existing `LARP_LOG_FRAME_INTERVALS=1` log format.
+  Use one format per run. Recorder controls are runtime-only. Warm the new
+  executable before comparing it against another build.
+
 ## Recorder-first replay
 
 The [main adaptation](../patches/recorder/first/compat-main/01-recorder.patch) targets [cc19ff3](https://github.com/larpcity/larp/tree/cc19ff33895831cb36d55e4f6ad0d1db10a66774). The [original](../patches/recorder/first/01-recorder.patch) remains available for v1.3.1. It has no dependency on DILIH. This 17-file diff adds 1,056 lines and removes four, including the Rust library and its tests. It uses the existing frame counter, starts on DLSS creation and records presentation, queue execution, GPU timestamps, selected locks, waits, fences, Reflex, pipeline creation, allocator recycling and mip allocation. Collection is opt-in. Existing Windows FFI reads thread cycles and memory state. Recording does not change shader translation. No performance gain is claimed.
