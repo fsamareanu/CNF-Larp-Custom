@@ -248,7 +248,7 @@ Names are case insensitive. Spaces and duplicates are allowed. Use all or none a
 | `pipelinebind` | Slow binds with SetPipelineState duration in µs, included in all |
 | `listlinks` | Submission timing plus FIFO ticket, command-list identity and slot, included in all |
 | recording | List reset and close, recording thread draw and dispatch totals, binds of at least 100 µs |
-| memory | Mip allocations including zeroing, reuse, retirement and available RAM and commit samples |
+| memory | Mip allocations, reuse and retirement plus [available RAM, commit headroom and physical load](docs/Recorder.md#memory-samples) linked from slow frames in HTML and JSON |
 | descriptors | Heap changes, selection, resolution, publication and pass substeps |
 | shaders | Stable cache-key hashes, creation attempts with or without blobs and total pipeline time |
 | storage | Lane and sequence, queue delay, request sizes, reads, unpacking and landing. A delay of u64::MAX indicates missing enqueue timing. |

@@ -209,6 +209,14 @@ The largest increase in exclusive time identifies where the delay appeared. It c
 
 A likely worker delay requires the added observed time to cover at least half the increase in title waits after allowing for unmatched peer waits. Missing events, incomplete coverage, reused handles and scheduling delays limit that inference. No match means unknown. A signal does not prove which job caused the delay. The analysis uses the saved CSV and adds no runtime instrumentation.
 
+### Memory samples
+
+Use `LARP_RECORDER_FEATURES=all` or include `memory` in the comma-separated list in the private package's `user.env`. Keep the capture switch enabled as described above. The writer already polls Windows about every 250 ms. Existing CSVs containing `pressure` events can be inspected again without another run.
+
+Expand **Memory** in the report for the measured minima and individual readings. Each frame detail links to the latest reading in the selected window at or before frame end. The inspector rejects readings older than 500 ms. No matching reading leaves a null link in JSON. A measured zero remains zero. The memory table uses MiB and shows the sample age on each linked frame.
+
+The raw `pressure` fields are available physical RAM in bytes, remaining commit allowance for the process in bytes and system physical load in percent. The JSON array `memory_samples` stores those as `available_ram_bytes`, `commit_headroom_bytes` and `load_percent`. Join a frame's `memory_sample_us` to `at_us` using capture-relative microseconds. A sample may apply to multiple frames. Count unique samples when measuring time below a documented threshold. Samples alone cannot prove a paging stall or a specific worker decision. Compare with allocation, reserve-hit and wake events in the same window.
+
 ### Follow worker handoffs
 
 Open **Worker handoff** in `index.html` or the standalone `handoff.html` for the worst frame (or the one selected with `--frame`). It appears for intervals over 35 ms with recorded waits of at least 1 ms on the same Present thread. The Rust inspector uses the existing `wakes` data without new runtime settings. Read indented waits as overlapping time. A short release-to-return gap in microseconds points to work before the release. A match alone cannot prove a race.

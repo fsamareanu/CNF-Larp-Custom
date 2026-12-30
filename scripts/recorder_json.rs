@@ -42,9 +42,10 @@ fn evidence(out: &mut impl Write, info: &super::PhaseEvidence) -> io::Result<()>
 }
 fn frame(out: &mut impl Write, f: &Frame, c: &Coverage, peer: Option<&Frame>) -> io::Result<()> {
     let (name, us) = ranked(f)[0];
+    let memory = number(f.memory.map(|e| e.at));
     write!(
         out,
-        r#"{{"id":{},"start_us":{},"end_us":{},"interval_us":{},"thread":{},"before_present_us":{},"largest_span":{{"kind":{},"us":{us}}},"title_us":{{"#,
+        r#"{{"id":{},"start_us":{},"end_us":{},"interval_us":{},"memory_sample_us":{memory},"thread":{},"before_present_us":{},"largest_span":{{"kind":{},"us":{us}}},"title_us":{{"#,
         f.id,
         f.lo,
         f.hi,
@@ -177,7 +178,7 @@ pub(super) fn write(
     }
     writeln!(
         out,
-        r#"}},"unclassified_overflow":{}}},"summary":{{"intervals":{n},"avg_fps":{:.6},"median_us":{},"p95_us":{},"p99_us":{},"p999_us":{},"worst_us":{},"worst_frame":{},"over_35_ms":{},"over_40_ms":{},"over_50_ms":{},"over_100_ms":{},"excess_over_35_us":{}}},"frames":["#,
+        r#"}},"unclassified_overflow":{}}},"summary":{{"intervals":{n},"avg_fps":{:.6},"median_us":{},"p95_us":{},"p99_us":{},"p999_us":{},"worst_us":{},"worst_frame":{},"over_35_ms":{},"over_40_ms":{},"over_50_ms":{},"over_100_ms":{},"excess_over_35_us":{}}},"#,
         c.overflow,
         n as f64 * 1e6 / (hi - lo) as f64,
         pct(500),
@@ -192,6 +193,8 @@ pub(super) fn write(
         above(100000),
         times.iter().map(|t| t.saturating_sub(35000)).sum::<u64>()
     )?;
+    super::recorder_memory::json(&mut out, rows)?;
+    writeln!(out, r#""frames":["#)?;
     for (i, f) in rows.iter().enumerate() {
         if i > 0 {
             writeln!(out, ",")?

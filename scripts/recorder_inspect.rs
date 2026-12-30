@@ -2,6 +2,7 @@
 //! Input may be a capture CSV, its directory or the matching merged play.log.
 mod recorder_binds;
 mod recorder_json;
+mod recorder_memory;
 mod recorder_exports;
 mod recorder_output;
 mod recorder_evidence;
@@ -480,6 +481,8 @@ impl Timeline {
 
 #[derive(Default)]
 struct Frame {
+    pressure: Vec<Event>,
+    memory: Option<Event>,
     timeline: Timeline,
     targets: recorder_evidence::Targets,
     mirrors: Vec<Event>,
@@ -698,6 +701,7 @@ fn measure(prev: Event, ret: Event, events: &[Event]) -> Frame {
                 x.0 += 1;
                 x.1 += e.c;
             }
+            "pressure" => f.pressure.push(e),
             "ready" => f.ready += 1,
             "sample" => *f.samples.entry((e.a, e.b, e.c)).or_default() += 1,
             _ => {}
@@ -1023,8 +1027,11 @@ fn run() -> Result<()> {
     let (mut all, footer, ledger) = collect(BufReader::with_capacity(1 << 20, File::open(&csv)?))?;
     recorder_exports::resolve(&csv, &mut all);
     let start = skip.checked_mul(1000).ok_or("skip too large")?;
-    let rows = &all[all.partition_point(|f| f.lo < start)..];
-    let rows = &rows[..rows.partition_point(|f| f.hi <= end.saturating_mul(1000))];
+    let first = all.partition_point(|f| f.lo < start);
+    let tail = &mut all[first..];
+    let count = tail.partition_point(|f| f.hi <= end.saturating_mul(1000));
+    recorder_memory::correlate(&mut tail[..count]);
+    let rows = &tail[..count];
     if rows.is_empty() {
         return Err("empty analysis window, check --skip-ms and --end-ms".into());
     }
@@ -1172,6 +1179,7 @@ fn detail(out: &mut impl Write, f: &Frame, peer: Option<&Frame>, coverage: &Cove
         f.object("thread", f.tid),
         workload(f, coverage)
     )?;
+    recorder_memory::detail(out, f)?;
     if let Some(p) = peer {
         writeln!(
             out,
@@ -1493,6 +1501,7 @@ fn render(
         last as f64 / 1e6,
         foot.a
     )?;
+    recorder_memory::overview(&mut out, rows)?;
     recorder_json::write(dir, rows, foot, &ledger.coverage, focus, &times)?;
     writeln!(out, "<p><a href='report.json'>Machine-readable report</a> · <a href='analysis-prompt.md'>Agent analysis prompt</a></p>")?;
     if ledger.coverage.counts.len() < METRICS.len() {
@@ -1968,6 +1977,20 @@ mod tests {
         assert_eq!(f.wake.unwrap().tid, 3);
         assert_eq!(f.title.values().sum::<u64>(), 42000);
     }
+    #[test]
+    fn pressure_uses_capture_order_and_never_crosses_the_selected_window() {
+        let data = format!(
+            "{HEADER}\n1,1,1,0,returned,0,0,0\n100,2,1,0,returned,0,0,0\n\
+             80,1,2,0,pressure,42,84,95\n200,3,1,0,returned,0,0,0\n0,0,0,0,complete,4,0,2047"
+        );
+        let (mut rows, _, _) = collect(data.as_bytes()).unwrap();
+        recorder_memory::correlate(&mut rows);
+        assert_eq!(rows[0].pressure.len(), 1);
+        assert_eq!(rows[1].memory.unwrap().at, 80);
+        recorder_memory::correlate(&mut rows[1..]);
+        assert!(rows[1].memory.is_none());
+    }
+
     #[test]
     fn check_footer_and_order() {
         let data = format!("{HEADER}\n100,2,1,1,returned,0,0,0\n1,1,1,0,returned,0,0,0\n");
