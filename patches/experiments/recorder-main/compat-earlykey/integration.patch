@@ -1,0 +1,72 @@
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index 8a5f2308609d8feac95c2fe1531d7c439672ca0d..c7247f4d60d42d8ef978fd3586ef5cc2146a2ede 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -626,4 +626,11 @@ struct FastBindSlot {
+ 
+ impl FastBindSlot {
++    // A dirty compute slot cannot hit. Inspect only immutable stage facts
++    // before reading the live counters that would protect a new snapshot.
++    #[inline]
++    fn precheck(&self, compute: bool, eligible: impl FnOnce() -> bool) -> Option<bool> {
++        (compute && (self.dirty || self.key.is_none())).then(eligible)
++    }
++
+     #[inline]
+     fn invalidate(&mut self) {
+@@ -7748,5 +7755,17 @@ impl State {
+         // for is read: a count that moves during this bind is found moved at
+         // the end, and the bind is not kept.
+-        let fast_bind_before = fast_bind_on.then(|| self.fast_bind_key(list, pso_raw, root_raw));
++        let slot = &self.fast_bind[bind_idx];
++        let checked = if fast_bind_on {
++            slot.precheck(compute, || p.stages.iter().all(fast_bind_stage_eligible))
++        } else {
++            None
++        };
++        let fast_bind_before = if checked == Some(false) {
++            fast_bind_count(Some(if slot.left_out { FastBindMiss::LeftOut } else { FastBindMiss::Set }));
++            self.invalidate_fast_bind(compute);
++            None
++        } else {
++            fast_bind_on.then(|| self.fast_bind_key(list, pso_raw, root_raw))
++        };
+         if let Some(candidate) = &fast_bind_before {
+             let miss = self.fast_bind_miss(list, p, compute, candidate);
+@@ -7759,5 +7778,5 @@ impl State {
+             self.invalidate_fast_bind(compute);
+         }
+-        let mut fast_bind_eligible = fast_bind_on;
++        let mut fast_bind_eligible = fast_bind_before.is_some();
+         let mut fast_bind_persistent: smallvec::SmallVec<[(u32, u64); 8]> = smallvec::SmallVec::new();
+         let l = &list.list;
+@@ -7855,5 +7874,5 @@ impl State {
+             let t = stage.translated();
+             let plan = &stage.plan;
+-            if fast_bind_eligible && !fast_bind_stage_eligible(stage) {
++            if fast_bind_eligible && checked.is_none() && !fast_bind_stage_eligible(stage) {
+                 fast_bind_eligible = false;
+             }
+@@ -8241,4 +8260,6 @@ impl State {
+                 self.fast_bind[bind_idx].left_out = !fast_bind_eligible;
+             }
++        } else if checked == Some(false) {
++            self.fast_bind[bind_idx].left_out = true;
+         }
+         true
+@@ -17754,4 +17775,15 @@ mod fast_bind_gap_tests {
+     const ROOT: usize = 0x2000;
+ 
++    #[test]
++    fn fast_bind_precheck_only_inspects_compute_when_no_hit_is_possible() {
++        let mut slot = super::FastBindSlot::default();
++        assert_eq!(slot.precheck(false, || unreachable!()), None);
++        assert_eq!(slot.precheck(true, || false), Some(false));
++        slot.invalidate();
++        assert_eq!(slot.precheck(true, || true), Some(true));
++        assert_eq!(slot.precheck(true, || false), Some(false));
++        assert!(slot.dirty && slot.key.is_none());
++    }
++
+     /// As a completed eligible bind leaves the slot.
+     fn seed(state: &mut State, list: &HostList, compute: bool) {
