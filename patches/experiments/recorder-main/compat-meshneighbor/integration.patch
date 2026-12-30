@@ -1,0 +1,136 @@
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+index 51801b8dcb6d6b59b020116d40baffc884dd6404..0d564cc9558b0e169f3f3c2d19ccd0d654106af1 100644
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -79,6 +79,8 @@ pub(crate) struct Pending {
+     passed: AtomicBool,
+     /// Owns a world-load retention place. Set and cleared under QUEUE.
+     world: AtomicBool,
++    /// Catalog hint set before this recipe is shared with any worker.
++    mesh_neighbor: bool,
+     /// Draws and dispatches dropped while it was being made: how many, the
+     /// first and the last frame ([`note_dropped`]).
+     #[cfg(feature = "diagnostics")]
+@@ -176,6 +178,7 @@ impl Pending {
+             warmed: AtomicBool::new(false),
+             passed: AtomicBool::new(false),
+             world: AtomicBool::new(false),
++            mesh_neighbor: false,
+             #[cfg(feature = "diagnostics")]
+             dropped: Mutex::new(None),
+             dropped_frame: AtomicU64::new(NO_DROPPED_FRAME),
+@@ -219,6 +222,7 @@ impl Pending {
+             warmed: AtomicBool::new(false),
+             passed: AtomicBool::new(false),
+             world: AtomicBool::new(false),
++            mesh_neighbor: false,
+             #[cfg(feature = "diagnostics")]
+             dropped: Mutex::new(None),
+             dropped_frame: AtomicU64::new(NO_DROPPED_FRAME),
+@@ -372,7 +376,8 @@ impl Pending {
+         // pipelines that draws asked for in earlier runs (`drawn-pipelines.txt`)
+         // are also kept resident unless opted out or Windows commit headroom is low.
+         let compute = self.computes();
+-        let keep_drawn = !compute && keep_drawn_pipeline(&self.key);
++        let keep_drawn = !compute && (keep_drawn_pipeline(&self.key)
++            || (self.mesh_neighbor && keep_drawn_pipelines_enabled() && !DRAWN_COMMIT_LOW.load(Ordering::Relaxed)));
+         // Loading draw history for the first time can publish a commit pause.
+         let commit_low = DRAWN_COMMIT_LOW.load(Ordering::Relaxed);
+         // A quad mask variant is kept once made, under the same commit
+@@ -1066,6 +1071,22 @@ fn kept_under_commit_guard(wanted: bool, commit_low: bool) -> bool {
+     wanted && !commit_low
+ }
+ 
++/// Adjacent mesh materials can reach their first draw together. Only hint the
++/// preceding mesh/pixel recipe, never another shader in its place. The normal
++/// commit and card ceilings still decide retention when the worker makes it.
++const MESH_NEIGHBOR_LIMIT: usize = 576;
++
++fn hint_mesh_neighbor(previous: &mut Arc<Pending>, selected: &mut usize) {
++    if *selected >= MESH_NEIGHBOR_LIMIT {
++        return;
++    }
++    let Some(p) = Arc::get_mut(previous) else { return };
++    if matches!(p.shaders.as_slice(), [mesh, pixel] if mesh.stage == "mesh" && pixel.stage == "pixel") {
++        p.mesh_neighbor = true;
++        *selected += 1;
++    }
++}
++
+ fn keep_drawn_pipeline(key: &str) -> bool {
+     keep_drawn_pipelines_enabled() && !DRAWN_COMMIT_LOW.load(Ordering::Relaxed) && drawn_before(key)
+ }
+@@ -3442,14 +3463,25 @@ fn listed() {
+         // of the files (`super::created::seed`), so that the blobs' writer
+         // does not read and key them again; only when both read whole.
+         const BATCH: usize = 256;
+-        let mut batch = Vec::with_capacity(BATCH);
++        let mut batch: Vec<(Arc<Pending>, bool)> = Vec::with_capacity(BATCH);
++        let mut previous_drawn = false;
++        let mut mesh_neighbors = 0;
+         let mut ready = Vec::with_capacity(BATCH * 2);
+         let read = super::blobs::dir().map(|dir| super::created::read_listed(dir, |pending| {
+             // The catalog only reads the key back. Resolve shared ownership
+             // in batches before queuing any base or building its variant.
+             let p = Arc::new(pending);
+             queued += 1;
+-            listed_drawn += u64::from(count_drawn && drawn_before(p.key()));
++            let drawn = count_drawn && drawn_before(p.key());
++            listed_drawn += u64::from(drawn);
++            if drawn && !previous_drawn && let Some((previous, _)) = batch.last_mut() {
++                hint_mesh_neighbor(previous, &mut mesh_neighbors);
++            }
++            previous_drawn = drawn;
++            // Defer publication by one record so a hint can cross a batch boundary.
++            if batch.len() == BATCH {
++                queue_listed(&mut batch, &mut ready);
++            }
+             // `LARP_QUAD_PREWARM=1`: also every pipeline that can take the
+             // quad sample mask (the title's dithered fade-in), not only those
+             // an earlier run's draw asked a variant of. An unseen variant is
+@@ -3468,9 +3500,6 @@ fn listed() {
+             });
+             variants += u64::from(variant);
+             batch.push((p.clone(), variant));
+-            if batch.len() == BATCH {
+-                queue_listed(&mut batch, &mut ready);
+-            }
+             p
+         }));
+         queue_listed(&mut batch, &mut ready);
+@@ -3511,6 +3540,7 @@ fn listed() {
+             tracing::info!(
+                 drawn,
+                 listed = listed_drawn,
++                mesh_neighbors,
+                 not_listed = drawn.saturating_sub(listed_drawn),
+                 paused_by_commit_guard = DRAWN_COMMIT_LOW.load(Ordering::Relaxed),
+                 "pipelines: of the graphics pipelines draws asked for in earlier runs, those the queued list names"
+@@ -11516,6 +11546,27 @@ mod tests {
+         assert!(!demanded.release_if_unasked(keep));
+     }
+ 
++    #[test]
++    fn mesh_neighbor_is_bounded_and_only_hints_unpublished_graphics() {
++        let mesh = pending("mesh", "m");
++        let pixel = pending("pixel", "p");
++        let mut pair = Arc::new(Pending::new(vec![mesh.shaders[0].clone(), pixel.shaders[0].clone()], None));
++        let published = pair.clone();
++        let mut n = 0;
++        hint_mesh_neighbor(&mut pair, &mut n);
++        assert!(!published.mesh_neighbor);
++        drop(published);
++        hint_mesh_neighbor(&mut pending("compute", "c"), &mut n);
++        assert_eq!(n, 0);
++        n = MESH_NEIGHBOR_LIMIT;
++        hint_mesh_neighbor(&mut pair, &mut n);
++        assert!(!pair.mesh_neighbor);
++        n -= 1;
++        hint_mesh_neighbor(&mut pair, &mut n);
++        assert!(pair.mesh_neighbor);
++        assert_eq!(n, MESH_NEIGHBOR_LIMIT);
++    }
++
+     #[test]
+     fn drawn_pipeline_residency_defaults_on_with_opt_out_and_commit_guard() {
+         assert!(parse_keep_drawn_pipelines(None));
