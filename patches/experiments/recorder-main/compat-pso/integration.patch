@@ -1,0 +1,136 @@
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+index 51801b8dcb6d6b59b020116d40baffc884dd6404..1b66ea79b64c50ac3ea2429c065b8d807caa6fa4 100644
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -79,6 +79,8 @@ pub(crate) struct Pending {
+     passed: AtomicBool,
+     /// Owns a world-load retention place. Set and cleared under QUEUE.
+     world: AtomicBool,
++    /// Set only by the catalog reader before publication.
++    sibling: bool,
+     /// Draws and dispatches dropped while it was being made: how many, the
+     /// first and the last frame ([`note_dropped`]).
+     #[cfg(feature = "diagnostics")]
+@@ -176,6 +178,7 @@ impl Pending {
+             warmed: AtomicBool::new(false),
+             passed: AtomicBool::new(false),
+             world: AtomicBool::new(false),
++            sibling: false,
+             #[cfg(feature = "diagnostics")]
+             dropped: Mutex::new(None),
+             dropped_frame: AtomicU64::new(NO_DROPPED_FRAME),
+@@ -219,6 +222,7 @@ impl Pending {
+             warmed: AtomicBool::new(false),
+             passed: AtomicBool::new(false),
+             world: AtomicBool::new(false),
++            sibling: false,
+             #[cfg(feature = "diagnostics")]
+             dropped: Mutex::new(None),
+             dropped_frame: AtomicU64::new(NO_DROPPED_FRAME),
+@@ -372,7 +376,7 @@ impl Pending {
+         // pipelines that draws asked for in earlier runs (`drawn-pipelines.txt`)
+         // are also kept resident unless opted out or Windows commit headroom is low.
+         let compute = self.computes();
+-        let keep_drawn = !compute && keep_drawn_pipeline(&self.key);
++        let keep_drawn = !compute && (keep_drawn_pipeline(&self.key) || self.sibling);
+         // Loading draw history for the first time can publish a commit pause.
+         let commit_low = DRAWN_COMMIT_LOW.load(Ordering::Relaxed);
+         // A quad mask variant is kept once made, under the same commit
+@@ -1070,6 +1074,36 @@ fn keep_drawn_pipeline(key: &str) -> bool {
+     keep_drawn_pipelines_enabled() && !DRAWN_COMMIT_LOW.load(Ordering::Relaxed) && drawn_before(key)
+ }
+ 
++// Once a drawn graphics pipeline appears in the catalog, try a small
++// number of later states with the same pixel program. Only residency
++// is shared as a policy. Each state still builds and binds its own PSO.
++#[derive(Default)]
++struct Siblings {
++    remaining: std::collections::HashMap<[u8; 32], usize>,
++    selected: usize,
++}
++
++impl Siblings {
++    fn select(&mut self, pixel: [u8; 32], drawn: bool) -> bool {
++        if self.selected >= 256 {
++            return false;
++        }
++        if drawn {
++            self.remaining.entry(pixel).or_insert(4);
++            return false;
++        }
++        let Some(left) = self.remaining.get_mut(&pixel) else {
++            return false;
++        };
++        if *left == 0 {
++            return false;
++        }
++        *left -= 1;
++        self.selected += 1;
++        true
++    }
++}
++
+ /// The card's use, in tenths of its budget, past which no more drawn
+ /// pipelines, quad mask variants or world-load pipelines are kept
+ /// resident ([`card_allows_preload`]). They are still made, and used when a
+@@ -3437,6 +3471,7 @@ fn listed() {
+         // Drawn keys among the listed ones, only when that retention is on
+         // (otherwise its list is never read).
+         let count_drawn = keep_drawn_pipelines_enabled();
++        let mut siblings = Siblings::default();
+         let [mut queued, mut variants, mut listed_drawn] = [0u64; 3];
+         // What is read here is also what the first save of the list needs
+         // of the files (`super::created::seed`), so that the blobs' writer
+@@ -3444,12 +3479,18 @@ fn listed() {
+         const BATCH: usize = 256;
+         let mut batch = Vec::with_capacity(BATCH);
+         let mut ready = Vec::with_capacity(BATCH * 2);
+-        let read = super::blobs::dir().map(|dir| super::created::read_listed(dir, |pending| {
++        let read = super::blobs::dir().map(|dir| super::created::read_listed(dir, |mut pending| {
++            let drawn = count_drawn && drawn_before(pending.key());
++            if count_drawn && pending.graphics.is_some() {
++                if let Some(pixel) = pending.shaders.iter().find(|s| s.stage == "pixel") {
++                    pending.sibling = siblings.select(pixel.blake3, drawn);
++                }
++            }
+             // The catalog only reads the key back. Resolve shared ownership
+             // in batches before queuing any base or building its variant.
+             let p = Arc::new(pending);
+             queued += 1;
+-            listed_drawn += u64::from(count_drawn && drawn_before(p.key()));
++            listed_drawn += u64::from(drawn);
+             // `LARP_QUAD_PREWARM=1`: also every pipeline that can take the
+             // quad sample mask (the title's dithered fade-in), not only those
+             // an earlier run's draw asked a variant of. An unseen variant is
+@@ -3511,6 +3552,7 @@ fn listed() {
+             tracing::info!(
+                 drawn,
+                 listed = listed_drawn,
++                sibling_candidates = siblings.selected,
+                 not_listed = drawn.saturating_sub(listed_drawn),
+                 paused_by_commit_guard = DRAWN_COMMIT_LOW.load(Ordering::Relaxed),
+                 "pipelines: of the graphics pipelines draws asked for in earlier runs, those the queued list names"
+@@ -7592,6 +7634,23 @@ mod unbuilt_structures_test;
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn sibling_residency_requires_draw_history_and_bounds_both_budgets() {
++        let mut siblings = Siblings::default();
++        assert!(!siblings.select([0; 32], false));
++        for i in 0..64 {
++            assert!(!siblings.select([i; 32], true));
++            for _ in 0..4 {
++                assert!(siblings.select([i; 32], false));
++            }
++            assert!(!siblings.select([i; 32], true));
++            assert!(!siblings.select([i; 32], false));
++        }
++        assert!(!siblings.select([64; 32], true));
++        assert!(!siblings.select([64; 32], false));
++        assert_eq!(siblings.selected, 256);
++    }
++
+     #[test]
+     fn a_long_card_wait_feeds_the_watchdog_until_its_guard_drops() {
+         // No other test holds one: the tests know no heartbeat.
