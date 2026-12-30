@@ -78,6 +78,8 @@ fn largest_batch(events: &[Event], sender: Event, start: u64) -> Option<Batch> {
 struct Samples {
     total: usize,
     unlocated: usize,
+    // A driver may hide its PC while the unwind still gives a LARP caller.
+    last: Option<(u64, u64, u64)>,
     peak: Option<(u64, usize)>,
 }
 
@@ -86,6 +88,7 @@ fn sender_samples(events: &[Event], sender: Event) -> Samples {
     let mut samples = Samples::default();
     for e in events.iter().take_while(|e| e.at <= sender.at) {
         if e.kind == "sample" && e.a == sender.tid {
+            samples.last = Some((sender.at - e.at, e.b, e.c));
             // cpusample uses a zero offset for module-only observations and
             // u16::MAX for an unknown module. Neither identifies a code location.
             if e.b as u32 == 0 || e.b >> 32 >= u64::from(u16::MAX) {
@@ -162,6 +165,21 @@ impl Audit {
             if let Some((pc, count)) = l.samples.peak {
                 text.push_str(&format!(" {count} of {} located sender CPU samples mapped to module {} + 0x{:X}.", l.samples.total, pc >> 32, pc as u32));
             }
+            if let Some((age, pc, caller)) = l.samples.last {
+                text.push_str(&format!(" Last sender sample {age} µs before signal"));
+                if pc >> 32 < u64::from(u16::MAX) {
+                    text.push_str(&format!(" in module {}", pc >> 32));
+                    if pc as u32 != 0 {
+                        text.push_str(&format!(" + 0x{:X}", pc as u32));
+                    }
+                } else {
+                    text.push_str(" in an unknown module");
+                }
+                if caller != 0 {
+                    text.push_str(&format!(" with LARP caller +0x{caller:X}"));
+                }
+                text.push('.');
+            }
             if l.samples.unlocated > 0 {
                 text.push_str(&format!(" Sender CPU samples without a usable offset: {}.", l.samples.unlocated));
             }
@@ -187,6 +205,18 @@ impl Audit {
             if let Some(s) = l.signal {
                 write!(out, r#"{{"tid":{},"at_us":{},"kind":"{}","contended":{},"mutex_wait_ns":{}}}"#,
                     s.tid,s.at,s.kind,l.contentions,l.mutex_ns)?;
+            } else {
+                write!(out, "null")?;
+            }
+            write!(out, r#","last_sender_sample":"#)?;
+            if let Some((age, pc, caller)) = l.samples.last {
+                let number = |v: u64| if v == 0 { "null".to_owned() } else { v.to_string() };
+                let module = pc >> 32;
+                let known = module < u64::from(u16::MAX);
+                write!(out, r#"{{"before_signal_us":{age},"module":{},"rva":{},"caller_rva":{}}}"#,
+                    if known { module.to_string() } else { "null".to_owned() },
+                    if known { number(pc & 0xffff_ffff) } else { "null".to_owned() },
+                    number(caller))?;
             } else {
                 write!(out, "null")?;
             }
@@ -683,6 +713,22 @@ mod tests {
         assert_eq!(samples.total, 1);
         assert_eq!(samples.unlocated, 4);
         assert_eq!(samples.peak, None);
+    }
+
+    #[test]
+    fn last_sender_keeps_the_caller_without_inventing_a_driver_offset() {
+        let signal = Event { tid: 3, at: 29999, kind: "eventset", a: 7, ..Default::default() };
+        let sample = Event { tid: 5, at: 29733, kind: "sample", a: 3, b: 80 << 32, c: 123, ..Default::default() };
+        let mut audit = Audit::default();
+        audit.trace(1, 0, 60000, 0, &[
+            sample, Event { at: 29734, a: 2, ..sample }, signal,
+            Event { at: 30000, c: 456, ..sample },
+            Event { tid: 1, at: 30001, kind: "wait", a: 29000, b: 7, ..Default::default() },
+        ]);
+        let mut json = Vec::new();
+        audit.json(&mut json).unwrap();
+        assert!(String::from_utf8(json).unwrap().contains(
+            r#""last_sender_sample":{"before_signal_us":266,"module":80,"rva":null,"caller_rva":123}"#));
     }
 
     #[test]
