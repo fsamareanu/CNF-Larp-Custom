@@ -1,0 +1,112 @@
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 1333ea4e39c6c8e6b26287a4a5466dcaa2b1e22d..5d5d1c44f938b82e5cb381341252c62385be384a 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -15702,6 +15702,15 @@ impl<T> HeldSet<T> {
+     }
+ }
+ 
++/// Keep immutable identities next to the map key for Touch::of. The Arc
++/// pins both the shadow and its buffer. Access ranges remain list-local
++/// and are read at submission, after all commands have been recorded.
++struct HeldCopy {
++    _owner: std::sync::Arc<crate::shadow::Shadow>,
++    buffer: usize,
++    fed: bool,
++}
++
+ /// What a list does on the CPU when it is submitted: copies between host
+ /// memory regions (title buffers, upload buffers and buffer copies), and
+ /// the upload buffers its GPU commands read, kept until the list is reset.
+@@ -15731,10 +15740,10 @@ struct Deferred {
+     bound_pipelines: FastSet<usize>,
+     /// Host copies whose card buffer is the layer's that the list's commands
+     /// read or write, each once, by pointer ([`HostList::hold_copy`]).
+-    copies_held: FastMap<usize, std::sync::Arc<crate::shadow::Shadow>>,
++    copies_held: FastMap<usize, HeldCopy>,
+     /// GPU-owned copies acquired while appending this execution's heap reads.
+     /// A late submission moves the list, including these holds, into Flight.
+-    refresh_holds: FastMap<usize, std::sync::Arc<crate::shadow::Shadow>>,
++    refresh_holds: FastMap<usize, HeldCopy>,
+     /// More copies as `copies_held`'s, held as one object each
+     /// ([`HostList::hold_set`]): those of a pass over a heap's buffer views
+     /// (`crate::draw`).
+@@ -18244,9 +18253,9 @@ impl Touch {
+                     ranges.push((address, address + len));
+                 }
+                 t.unknown_buffers |= !enumerated;
+-                for (&key, shadow) in deferred.copies_held.iter().chain(&deferred.refresh_holds) {
++                for (&key, held) in deferred.copies_held.iter().chain(&deferred.refresh_holds) {
+                     t.held.insert(key);
+-                    if shadow.fed() {
++                    if held.fed {
+                         t.fed_heap = true;
+                         if let Some(bounds) = list.fed_access.bounds() {
+                             widen_fed(&mut t.fed_bounds, bounds);
+@@ -18254,7 +18263,7 @@ impl Touch {
+                             t.unknown_fed = true;
+                         }
+                     }
+-                    t.buffers.insert(shadow.buffer.as_raw() as usize);
++                    t.buffers.insert(held.buffer);
+                 }
+                 for set in &deferred.held_sets {
+                     if !t.held_sets.iter().any(|names| Arc::ptr_eq(names, &set.names)) {
+@@ -30042,7 +30051,8 @@ impl HostList {
+         let copy = std::sync::Arc::as_ptr(shadow) as usize;
+         // Only owned_use supplies a matching interval. A bare hold (in
+         // particular a shader store) keeps the entire heap live.
+-        if shadow.fed() {
++        let fed = shadow.fed();
++        if fed {
+             self.fed_access.unmatched.fetch_add(1, Ordering::Relaxed);
+         }
+         let lately = &self.held_lately[held_place(copy)];
+@@ -30059,7 +30069,11 @@ impl HostList {
+             let holds = if replay { &mut deferred.refresh_holds } else { &mut deferred.copies_held };
+             let first = match holds.entry(copy) {
+                 std::collections::hash_map::Entry::Vacant(v) => {
+-                    v.insert(shadow.clone());
++                    v.insert(HeldCopy {
++                        _owner: shadow.clone(),
++                        buffer: shadow.buffer.as_raw() as usize,
++                        fed,
++                    });
+                     true
+                 }
+                 std::collections::hash_map::Entry::Occupied(_) => false,
+@@ -35356,6 +35370,34 @@ mod present_back_transitions_tests {
+         assert!(meet(&by_set, &by_set).held);
+     }
+ 
++    #[test]
++    fn held_copy_keeps_each_identity_until_its_own_release() {
++        let (list, _log) = pix_test_support::mock_host_list();
++        let recorded = crate::shadow::Shadow::test_owned(0x10_0000, 4096, false);
++        let refreshed = crate::shadow::Shadow::test_owned(0x20_0000, 4096, true);
++        let buffers = [recorded.buffer.as_raw() as usize, refreshed.buffer.as_raw() as usize];
++        let first = std::sync::Arc::downgrade(&recorded);
++        let second = std::sync::Arc::downgrade(&refreshed);
++        assert!(list.hold_copy(&recorded));
++        list.deferred().rebound_from = Some((0, FeedSteps::default()));
++        assert!(!list.hold_copy(&recorded));
++        assert!(list.hold_copy(&refreshed));
++        drop((recorded, refreshed));
++        let of = || Touch::of(&[&list], None, &PreludeNotes::default(), 0);
++        let both = of();
++        assert!(both.unknown_fed && both.fed_heap);
++        assert!(buffers.iter().all(|b| both.buffers.contains(b)));
++        assert!(first.upgrade().is_some() && second.upgrade().is_some());
++        list.deferred().refresh_holds.clear();
++        assert!(second.upgrade().is_none());
++        let again = of();
++        assert!(again.buffers.contains(&buffers[0]));
++        assert!(!again.buffers.contains(&buffers[1]));
++        assert!(!again.fed_heap);
++        list.deferred().clear();
++        assert!(first.upgrade().is_none());
++    }
++
+     /// A list that holds a set, alone or twice, is told from an untouched one
+     /// and has work at its submission, and the submission names the set's
+     /// copies and buffers, as with the same copy held alone. A set of no
