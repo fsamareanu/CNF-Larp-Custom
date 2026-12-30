@@ -59,3 +59,31 @@ Performance preset M, SDR, 60 FPS limit, FG and DirectX debug off.
 Worker times overlap. The number of compilation requests varied, including
 in the material-only run. Confirm with reversed order before promotion.
 Exclude the PSO manifest-building pass and the incomplete launcher attempt.
+
+## Follow-up screening
+
+Replay both patches on RecorderMain for the combined tree
+`faaaa2f7f82dbcfa87729ca5b4b3e84b68f55c13`. The next clean control used the
+original executable. For FIFO use only the control or material build and
+temporarily add `LARP_SUBMIT_AHEAD=1` to the isolated fixture's user.env.
+This also disables early prefix submission. Restore the file after the run.
+The following measurements exclude world entry and use the same 3–140 s window.
+
+| Metric | Both patches | Clean control | FIFO | FIFO + material |
+| --- | ---: | ---: | ---: | ---: |
+| Frames over 35 / 40 / 50 ms | 19 / 7 / 2 | 11 / 6 / 2 | 20 / 5 / 1 | 22 / 10 / 5 |
+| Excess over 35 ms | 99.40 | 97.53 | 106.41 | 177.96 |
+| P95 / P99 ms | 22.54 / 28.22 | 21.52 / 26.24 | 21.95 / 27.13 | 22.21 / 28.36 |
+| Slowest 1% / 0.1% FPS | 30.56 / 21.96 | 32.21 / 21.41 | 30.81 / 21.72 | 29.39 / 19.36 |
+| Worst ms | 61.79 | 67.05 | 69.94 | 62.43 |
+| Intervals in 54–60 FPS band | 43.48% | 47.13% | 44.99% | 46.71% |
+| Slow frame near 15.9 s, ms | 61.79 | 67.05 | 46.98 | 53.73 |
+| Over 35 ms from 90–140 s | 16 | 9 | 16 | 17 |
+
+Keep these experiments out of the default stack. The two controls alone
+varied from 18 to 11 frames over 35 ms. The later control beats both
+combinations on that count and 1% lows. This is a screen, not a reversed
+replication of either individual patch. Investigate the signaling workers
+during the late cluster. Across the seven warm runs, 92 of 97 late slow
+frames had wait as the largest title span. The maximum DXGI time in those
+frames was 0.679 ms. A wait alone does not identify the work behind it.
