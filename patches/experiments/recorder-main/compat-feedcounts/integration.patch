@@ -1,0 +1,76 @@
+diff --git a/crates/larp-gpu/src/heapfeed.rs b/crates/larp-gpu/src/heapfeed.rs
+index 1d1465ce4378933efe3afc63222092d43dbb4049..e004483a47b8c5e50658a20ac2d660429a88d0d3 100644
+--- a/crates/larp-gpu/src/heapfeed.rs
++++ b/crates/larp-gpu/src/heapfeed.rs
+@@ -1720,2 +1720,24 @@ fn release_len(memory: usize, page: usize, mark: usize, retired: bool, enabled:
+ 
++// Only successful pieces of one attempt. Publish after releasing the feed:
++// the frame counters do not order the writes or tell a submission to drain.
++#[derive(Default)]
++struct QueuedPieces {
++    pieces: u64,
++    bytes: usize,
++}
++
++impl QueuedPieces {
++    fn add(&mut self, bytes: usize) {
++        self.pieces += 1;
++        self.bytes += bytes;
++    }
++
++    fn publish(self, event: Event, mut add: impl FnMut(usize, u64)) {
++        if self.pieces != 0 {
++            add(2 * event as usize, self.pieces);
++            add(2 * event as usize + 1, self.bytes as u64);
++        }
++    }
++}
++
+ fn queue_written(address: usize, len: usize, event: Event) -> bool {
+@@ -1770,5 +1792,5 @@ fn queue_or_miss(address: usize, len: usize, event: Event) -> Option<bool> {
+         let mut wanted: Option<(Want, usize)> = None;
++        let mut queued = QueuedPieces::default();
+         if from < to {
+             let mut gaps = Outside::new(from, to);
+-            let mut kept = 0;
+             while let Some((a, b)) = gaps.next(&feed.cards_own) {
+@@ -1776,5 +1798,3 @@ fn queue_or_miss(address: usize, len: usize, event: Event) -> Option<bool> {
+                     Ok(()) => {
+-                        kept += b - a;
+-                        count(2 * event as usize, 1);
+-                        count(2 * event as usize + 1, (b - a) as u64);
++                        queued.add(b - a);
+                         // With the check: the differing runs this covers are stated.
+@@ -1793,3 +1813,3 @@ fn queue_or_miss(address: usize, len: usize, event: Event) -> Option<bool> {
+             let passed = wanted.as_ref().map_or(to, |w| w.1) - from;
+-            if kept < passed {
++            if queued.bytes < passed {
+                 if !refused {
+@@ -1798,3 +1818,3 @@ fn queue_or_miss(address: usize, len: usize, event: Event) -> Option<bool> {
+                 }
+-                count(REFUSED + 1, (passed - kept) as u64);
++                count(REFUSED + 1, (passed - queued.bytes) as u64);
+             }
+@@ -1803,2 +1823,3 @@ fn queue_or_miss(address: usize, len: usize, event: Event) -> Option<bool> {
+         held.stop();
++        queued.publish(event, count);
+         // Made for a range that came out otherwise: dropped unlocked.
+@@ -3829,2 +3850,18 @@ mod tests {
+ 
++    #[test]
++    fn queued_pieces_publish_only_successful_ranges_across_retries() {
++        let mut totals = [0; 2 * EVENTS];
++        let material = 2 * Event::Material as usize;
++        QueuedPieces::default().publish(Event::Layer, |_, _| panic!("empty retry"));
++        for pieces in [&[5, 13][..], &[3]] {
++            let mut queued = QueuedPieces::default();
++            for &n in pieces {
++                queued.add(n);
++            }
++            queued.publish(Event::Material, |i, n| totals[i] += n);
++        }
++        assert_eq!(&totals[material..material + 2], &[3, 21]);
++        assert_eq!(totals.iter().sum::<u64>(), 24);
++    }
++
+     #[test]
