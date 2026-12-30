@@ -137,3 +137,31 @@ that signaled that event was itself released by another worker after
 landed on one vector store. The recorder cannot distinguish instruction
 retries from repeated visits. Do not infer paging or patch causality.
 Retain the earlier material-only result for a separate reversed comparison.
+
+### Material-only reversed pair
+
+Retain compat-material as the working RecorderMain candidate for subsequent
+isolated tests. Keep the standalone control for comparisons. No mip change.
+The second pair ran material first, control second. The two pairs together
+reduced frames over 35 ms from 35 to 27 (22.9%). Neither meets the FPS
+low targets. These are short runs on RecorderMain, not a release validation.
+
+| Metric | Control second | Material first |
+| --- | ---: | ---: |
+| Over 35 / 40 / 50 ms | 17 / 6 / 2 | 11 / 4 / 1 |
+| Excess over 35 ms | 103.38 | 70.83 |
+| Over 35 ms from 90–140 s | 14 | 8 |
+| Worst gameplay ms | 66.87 | 55.92 |
+| Mean FPS | 57.46 | 57.32 |
+| Slowest 1% / 0.1% FPS | 31.12 / 21.53 | 32.08 / 23.02 |
+| P95 / P99 ms | 21.51 / 27.12 | 21.40 / 26.44 |
+| In 54–60 FPS band | 47.58% | 46.26% |
+| Contended acquisitions | 65,263 | 832 |
+| Aggregate contended acquisition ms | 99.664 | 0.313 |
+| World entry ms, separate | 575 | 545 |
+
+The offline inspector found 22/22 sender samples at one location in the
+full clipped overlap of the earlier combined stall. The narrower 8.8–9.0 s
+window counted 20. No sample there coincided with the 70 late slow frames
+in reference, poolcontrol, reversecontrol, material, recyclerepeat and
+shardpool. Keep that single incident separate from recurring late stalls.
