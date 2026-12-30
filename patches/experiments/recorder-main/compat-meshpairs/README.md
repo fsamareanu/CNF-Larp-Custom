@@ -29,3 +29,20 @@ matched run. The second pair ran in reverse order.
 Over 35 ms fell 29 to 25, over 50 ms stayed at seven. In-play pipeline
 jobs fell 30 to 20. Both mesh runs still showed a spike near 121 s
 without a recorded pipeline job there. Small sample, isolated candidate.
+
+## Combined colour-ramp screen
+
+Applying [rampshot](../compat-rampshot/integration.patch) after the timed
+tree gives 327e56356abc0133752e9b784bc5f9a6a818d4e0. 30 targeted tests
+passed. Same seed, 7,749 intervals, 13/3/1 over 35/40/50 ms. Mean 56.57
+FPS, P95/P99 22.550/27.177 ms. Worst 78.349 ms at 121.023 s. Keep
+experimental. The count over 35 ms falls between the two mesh runs.
+
+Title waits totalled 68.850 ms, with 0.328 ms in DXGI. Four waits on
+the same semaphore accounted for 66.108 ms. The sender itself waited
+16.964 and 17.792 ms on two different workers. During the latter wait,
+two concurrent pipeline jobs completed in 16.004 and 23.540 ms. Both
+loaded blobs. The last finished 0.447 ms before that nested wait ended.
+This timing does not identify a dependency. Check the association
+between requested pipeline keys and worker waits before increasing
+residency again. Do not sum nested waits or overlapping job durations.
