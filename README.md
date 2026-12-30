@@ -245,7 +245,7 @@ Names are case insensitive. Spaces and duplicates are allowed. Use all or none a
 | `quiet` | With `cpu`, sample recently active workers once after 12 ms without observed cycle progress. |
 | `dispatchsample` | Samples compute binding and dispatch issue time separately, including calls below 100 µs. |
 | `bindphases` | Includes pipeline call timing and the longest contiguous section of each slow bind. Included in all. |
-| `pipelinebind` | Slow binds with SetPipelineState duration in µs, included in all |
+| `pipelinebind` | Slow binds with SetPipelineState duration in µs. For RecorderMain add bindphases and psouse to distinguish first-bind admission from the driver call |
 | `listlinks` | Submission timing plus FIFO ticket, command-list identity and slot, included in all |
 | recording | List reset and close, recording thread draw and dispatch totals, binds of at least 100 µs |
 | memory | Mip allocations, reuse and retirement plus [available RAM, commit headroom and physical load](docs/Recorder.md#memory-samples) linked from slow frames in HTML and JSON |

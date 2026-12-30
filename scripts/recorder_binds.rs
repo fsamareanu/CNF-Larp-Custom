@@ -16,7 +16,7 @@ pub(super) struct Binds {
     slowest_call: Option<Event>,
 }
 
-const NAMES: [&str; 11] = [
+const NAMES: [&str; 12] = [
     "Initial state and tracking",
     "Descriptor heaps",
     "Root signature",
@@ -28,6 +28,7 @@ const NAMES: [&str; 11] = [
     "Root constants",
     "Root views and acceleration structures",
     "Unordered access views",
+    "First-bind guard and entry overhead",
 ];
 impl Binds {
     // Thread and completion time form a pair even if lanes arrived out of order.
@@ -255,6 +256,16 @@ mod tests {
         assert!(html.contains("Root constants · 24.000 ms"));
         assert!(html.contains("frame-5.html#pipeline-1234"));
         assert!(html.contains("25.286 ms"));
+    }
+    #[test]
+    fn admission_is_distinct_from_driver_time() {
+        let mut binds = Binds::default();
+        let mut e = Event { at: 10000, tid: 7, a: 9000, ..Default::default() };
+        binds.peak(Event { a: 11, b: 8000, ..e });
+        assert_eq!(NAMES[binds.section(e).unwrap().a as usize], "First-bind guard and entry overhead");
+        e.at += 1;
+        binds.peak(Event { a: 3, b: 8000, ..e });
+        assert_eq!(NAMES[binds.section(e).unwrap().a as usize], "Pipeline state");
     }
     #[test]
     fn phase_requires_exact_match_and_valid_duration() {

@@ -458,3 +458,7 @@ Raw `lockfast`, `lockwait` and `lockwake` rows store the lock ID in the low 32 b
 (or condition) and hold nanoseconds. The row thread held the lock. `runready` uses
 `a` for the observed thread, `b` for elapsed observed microseconds and `c` for state.
 `runerror` gives the thread and query status. Reports assign sections to their end frame.
+
+### RecorderMain first-bind diagnostics
+
+Use `LARP_RECORDER_FEATURES=pipelinebind,bindphases,psouse,wakes,cpu` in the isolated fixture’s `user.env`, or keep `all`. With compat-bindtimed, section 11 includes first-bind admission, scheduling and instrumentation before SetPipelineState. Section 3 covers pipeline state. Only the longest contiguous section is reported. Use the dedicated call time for the driver invocation. The wrapper-local use counter starts inside the first-bind guard, so waiting contenders are excluded from its overlap count. A zero prior count indicates the first observed call on that wrapper. The host pointer is not the pipeline creation hash. Logging applies from the next launch and needs no shader rebuild.

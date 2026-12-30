@@ -213,3 +213,15 @@ Control 2 frame 7773 shows the last sender sampled in the display driver
 with a SetPipelineState caller 266 microseconds before signaling. A different
 thread loaded a pipeline concurrently. Neither fact measures bind duration.
 Next isolate first versus repeated binds and match pipeline identity.
+
+### Diagnostic overlay for first-bind stalls
+
+Apply compat-bindtimed to RecorderMain for tree
+`40e36356d5be3f848535eb14f0bb16f4df191d6d`. The measured configuration
+also applies compat-material and compat-collect for tree
+`2ec920641b9d49dc5bf11cae32863fb146c698db`. This restores the
+[standalone recorder draw hooks](../../recorder/compat-standalone/integration.patch)
+around the newer FirstBind guard. Use the [recorder guide](../../../docs/Recorder.md#recordermain-first-bind-diagnostics).
+Timing all bind phases adds clock reads and per-wrapper counter updates.
+Use equivalent instrumentation on both sides for any performance claim.
+The patch changes no rendering policy, shader output or cache identity.
