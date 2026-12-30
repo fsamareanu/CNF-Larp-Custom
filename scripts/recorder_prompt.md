@@ -14,3 +14,5 @@ Use wait_chain to identify the wait handle, unique signal, overlap and signaling
 Read longest_wait_indices as zero-based indices in wait_chain. Report each selected sender and clipped overlap separately. Treat last_sender_sample.before_signal_us as sample age only. A caller can survive a missing module offset. Exclude unlocated_sender_samples from site counts. repeated_location is a unique repeated sample peak, not a measured duration or proof of a fault. longest_title_call.overlap_us is inclusive. Do not add it to the frame total.
 
 For RecorderMain bindpeak section 11, report guard and entry overhead separately from driver time. Do not infer lock duration from the peak or equate a pipeline object address with a creation hash.
+
+For a delayed signal check last_sender_state and quiet_samples on the sender. State 5 is waiting. Interpret wait_reason only in that state. Use the sample age and caller_rva, never infer a handle, wait duration or continuous state from a single observation.

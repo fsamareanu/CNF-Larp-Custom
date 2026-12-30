@@ -78,6 +78,7 @@ fn largest_batch(events: &[Event], sender: Event, start: u64) -> Option<Batch> {
 struct Samples {
     total: usize,
     unlocated: usize,
+    quiet: Option<(u64, Event)>,
     // A driver may hide its PC while the unwind still gives a LARP caller.
     last: Option<(u64, u64, u64)>,
     peak: Option<(u64, usize)>,
@@ -87,6 +88,9 @@ fn sender_samples(events: &[Event], sender: Event) -> Samples {
     let mut counts = BTreeMap::new();
     let mut samples = Samples::default();
     for e in events.iter().take_while(|e| e.at <= sender.at) {
+        if e.kind == "quietstate" && e.a == sender.tid {
+            samples.quiet = Some((sender.at - e.at, *e));
+        }
         if e.kind == "sample" && e.a == sender.tid {
             samples.last = Some((sender.at - e.at, e.b, e.c));
             // cpusample uses a zero offset for module-only observations and
@@ -162,6 +166,9 @@ impl Audit {
                     text.push_str(&format!(" {}. The sender was not identified.", l.status));
                 }
             }
+            if let Some((age, state)) = l.samples.quiet {
+                text.push_str(&format!(" Sender was {} {age} µs before signal.", super::state_text(state)));
+            }
             if let Some((pc, count)) = l.samples.peak {
                 text.push_str(&format!(" {count} of {} located sender CPU samples mapped to module {} + 0x{:X}.", l.samples.total, pc >> 32, pc as u32));
             }
@@ -205,6 +212,13 @@ impl Audit {
             if let Some(s) = l.signal {
                 write!(out, r#"{{"tid":{},"at_us":{},"kind":"{}","contended":{},"mutex_wait_ns":{}}}"#,
                     s.tid,s.at,s.kind,l.contentions,l.mutex_ns)?;
+            } else {
+                write!(out, "null")?;
+            }
+            write!(out, r#","last_sender_state":"#)?;
+            if let Some((age, state)) = l.samples.quiet {
+                let reason = if state.b == 5 { state.c.to_string() } else { "null".into() };
+                write!(out, r#"{{"before_signal_us":{age},"thread_state":{},"wait_reason":{reason}}}"#, state.b)?;
             } else {
                 write!(out, "null")?;
             }
