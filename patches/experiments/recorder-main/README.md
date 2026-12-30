@@ -225,3 +225,29 @@ around the newer FirstBind guard. Use the [recorder guide](../../../docs/Recorde
 Timing all bind phases adds clock reads and per-wrapper counter updates.
 Use equivalent instrumentation on both sides for any performance claim.
 Rendering policy is unchanged. This source overlay changed the warm manifest identity. Exclude the first run and verify a matching warm manifest before scoring.
+
+### Readback experiment, 2026-12-30
+
+The earlier background-off screen was rejected. After warmup it counted
+17/7/3 frames over 35/40/50 ms against 10/7/2 with defaults. Both averaged
+57.08 FPS. Background defaults were restored for the next series.
+
+[Colour-ramp snapshot](compat-rampshot/README.md) against the same
+quiettitle, bindtimed, material and collect control. Matched warm seed,
+4K DLSS Performance, FG off, 60 FPS limit, 3–140 s after initialization.
+World entry measured separately. Rows in execution order, durations in ms.
+
+| Run | Entry | >35/40/50 | FPS | 1%/0.1% lows | P95/P99 | Worst | Worst 125–126 s |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Control A | 561.11 | 16/8/4 | 56.54 | 30.60/20.09 | 22.33/27.08 | 58.36 | 50.94 |
+| Snapshot A | 602.23 | 14/6/1 | 57.23 | 31.47/22.57 | 21.93/27.26 | 50.11 | 35.40 |
+| Snapshot B | 507.76 | 14/5/2 | 56.56 | 31.02/21.89 | 22.24/27.35 | 60.50 | 31.58 |
+| Control B | 503.93 | 13/10/5 | 56.64 | 30.61/19.56 | 22.42/27.07 | 63.57 | 52.54 |
+
+Both controls sampled the signaling worker in ramp_address, level_image,
+Host::read_now and lock_contended at about 125.4 s (frames 7995 and 8013).
+Both patched runs logged placement snapshot use. The route peak in that
+second decreased both times. Total time above the 35 ms allowance fell
+from 284.91 to 182.52 ms. Counts fell only 29 to 28 and reversed direction
+in pair B. Keep for combination testing, outside the accepted baseline.
+A separate 60.50 ms frame persisted before the ramp in snapshot B.
