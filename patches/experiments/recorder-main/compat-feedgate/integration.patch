@@ -1,0 +1,156 @@
+diff --git a/crates/larp-gpu/src/heapfeed.rs b/crates/larp-gpu/src/heapfeed.rs
+index 1d1465ce4378933efe3afc63222092d43dbb4049..ba7000205936b19fd14ac3ec30a87d6620d69ad6 100644
+--- a/crates/larp-gpu/src/heapfeed.rs
++++ b/crates/larp-gpu/src/heapfeed.rs
+@@ -562,2 +562,3 @@ fn retain_unflushed_writes(writes: &mut Vec<SmallWrite>, first_unflushed: usize)
+ struct Feed {
++    filling: Vec<InFlight>,
+     limits: BridgeLimits,
+@@ -590,2 +591,42 @@ struct Feed {
+ 
++// Only a whole, direct write-back may finish unlocked. Its cut is already
++// queued and pinned by staging. No resource or pointer leaves this thread.
++struct InFlight {
++    from: usize,
++    to: usize,
++    ready: Arc<OnceLock<bool>>,
++}
++
++struct Completion(Arc<OnceLock<bool>>);
++
++impl Drop for Completion {
++    fn drop(&mut self) {
++        // Never strand a consumer or submit partial data on unwind.
++        let _ = self.0.set(false);
++    }
++}
++
++impl Feed {
++    // Wait only for writers whose final title bytes this announcement
++    // could revisit. Consumers and ownership changes join every writer.
++    // The writer publishes through OnceLock without reacquiring FEED.
++    fn join_writes(&mut self, from: usize, to: usize) {
++        self.filling.retain(|w| {
++            let done = if from < w.to && w.from < to {
++                Some(w.ready.wait())
++            } else {
++                w.ready.get()
++            };
++            assert_ne!(done, Some(&false), "incomplete heap write-back");
++            done.is_none()
++        });
++    }
++
++    fn reserve_write(&mut self, from: usize, to: usize) -> Completion {
++        let ready = Arc::new(OnceLock::new());
++        self.filling.push(InFlight { from, to, ready: ready.clone() });
++        Completion(ready)
++    }
++}
++
+ static FEED: Mutex<Feed> = Mutex::new(EMPTY_FEED);
+@@ -593,2 +634,3 @@ static FEED: Mutex<Feed> = Mutex::new(EMPTY_FEED);
+ const EMPTY_FEED: Feed = Feed {
++    filling: Vec::new(),
+     limits: BridgeLimits::DEFAULT,
+@@ -632,3 +674,5 @@ pub(crate) fn check_on() -> bool {
+ fn feed() -> std::sync::MutexGuard<'static, Feed> {
+-    FEED.lock().unwrap_or_else(|e| e.into_inner())
++    let mut guard = FEED.lock().unwrap_or_else(|e| e.into_inner());
++    guard.join_writes(0, usize::MAX);
++    guard
+ }
+@@ -637,3 +681,4 @@ pub(crate) fn trim_uploads(finished: u64, now: u64) {
+     let released = match FEED.try_lock() {
+-        Ok(mut feed) => feed.staging.trim(finished, now),
++        Ok(mut feed) if feed.filling.is_empty() => feed.staging.trim(finished, now),
++        Ok(_) => return,
+         Err(_) => return,
+@@ -1032,3 +1077,3 @@ impl Feed {
+     /// Title bytes `[from, to)` of the heap into upload memory, and their
+-    /// copy queued, in this one section of the feed's lock. `made`: upload
++    /// copy queued under the lock. A deferred direct cut is fenced by InFlight. `made`: upload
+     /// memory made for this range's [`Want`] with the lock let go, taken
+@@ -1037,3 +1082,10 @@ impl Feed {
+     /// made, and nothing was taken or queued.
+-    fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
++    fn queue(
++        &mut self,
++        start: usize,
++        from: usize,
++        to: usize,
++        made: &mut Option<Made>,
++        direct: impl FnOnce(usize, *mut u8, usize),
++    ) -> Result<(), Want> {
+         let byte_len = to - from;
+@@ -1096,3 +1148,3 @@ impl Feed {
+         }
+-        take(from, data, byte_len);
++        direct(from, data, byte_len);
+         self.push_queued(buffer, offset, arena, (from - start) as u64, len);
+@@ -1213,3 +1265,3 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
+         feed.limits = limits;
+-        if let Err(want) = feed.queue(start, start, end, &mut made) {
++        if let Err(want) = feed.queue(start, start, end, &mut made, take) {
+             #[cfg(feature = "diagnostics")]
+@@ -1760,2 +1812,3 @@ fn queue_or_miss(address: usize, len: usize, event: Event) -> Option<bool> {
+         let held = HeldTimer::start();
++        feed.join_writes(at, end);
+         let Some(heap) = &feed.heap else {
+@@ -1770,2 +1823,3 @@ fn queue_or_miss(address: usize, len: usize, event: Event) -> Option<bool> {
+         let mut wanted: Option<(Want, usize)> = None;
++        let mut fill = None;
+         if from < to {
+@@ -1774,4 +1828,14 @@ fn queue_or_miss(address: usize, len: usize, event: Event) -> Option<bool> {
+             while let Some((a, b)) = gaps.next(&feed.cards_own) {
+-                match feed.queue(start, a, b, &mut made) {
++                let mut deferred = None;
++                match feed.queue(start, a, b, &mut made, |src, dst, size| {
++                    if event == Event::WriteBack && a == address && b == end && size >= 64 * 1024 {
++                        deferred = Some(dst);
++                    } else {
++                        take(src, dst, size);
++                    }
++                }) {
+                     Ok(()) => {
++                        if let Some(dst) = deferred {
++                            fill = Some((dst, feed.reserve_write(address, end)));
++                        }
+                         kept += b - a;
+@@ -1803,2 +1867,8 @@ fn queue_or_miss(address: usize, len: usize, event: Event) -> Option<bool> {
+         held.stop();
++        if let Some((dst, done)) = fill {
++            // The exclusive cut stays busy until drain, which joins us.
++            // Complete before any early send or host allocation callback.
++            take(address, dst, len);
++            let _ = done.0.set(true);
++        }
+         // Made for a range that came out otherwise: dropped unlocked.
+@@ -3829,2 +3899,27 @@ mod tests {
+ 
++    #[test]
++    fn write_back_join_leaves_adjacent_ranges_free_and_waits_for_overlap() {
++        let mut batch = EMPTY_FEED;
++        let first = batch.reserve_write(100, 200);
++        let second = batch.reserve_write(300, 400);
++        batch.join_writes(200, 300);
++        assert_eq!(batch.filling.len(), 2);
++        std::thread::scope(|scope| {
++            scope.spawn(move || first.0.set(true).unwrap());
++            batch.join_writes(199, 201);
++        });
++        assert_eq!(batch.filling.len(), 1);
++        second.0.set(true).unwrap();
++        batch.join_writes(0, usize::MAX);
++        assert!(batch.filling.is_empty());
++    }
++
++    #[test]
++    #[should_panic(expected = "incomplete heap write-back")]
++    fn abandoned_write_back_cannot_be_submitted() {
++        let mut batch = EMPTY_FEED;
++        drop(batch.reserve_write(1, 2));
++        batch.join_writes(0, usize::MAX);
++    }
++
+     #[test]
