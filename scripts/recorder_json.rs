@@ -96,7 +96,11 @@ fn frame(out: &mut impl Write, f: &Frame, c: &Coverage, peer: Option<&Frame>) ->
             write!(out, ",")?;
         }
         let export = f.symbols.get(&e.b).map_or_else(|| "null".into(), |s| string(s));
-        write!(out, r#"{{"observed_thread":{},"offset_us":{},"module_index":{},"rva":{},"export":{export}}}"#,
+        let state = super::quiet_state(f, *e);
+        let status = number(state.map(|s| s.b));
+        let reason = number(state.filter(|s| s.b == 5).map(|s| s.c));
+        let caller = number((e.c != 0).then_some(e.c));
+        write!(out, r#"{{"observed_thread":{},"offset_us":{},"module_index":{},"rva":{},"export":{export},"thread_state":{status},"wait_reason":{reason},"caller_rva":{caller}}}"#,
             e.a, e.at.saturating_sub(f.lo), e.b >> 32, e.b as u32)?;
     }
     write!(

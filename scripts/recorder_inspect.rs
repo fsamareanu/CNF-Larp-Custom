@@ -90,6 +90,7 @@ const METRICS: &[&str] = &[
     "queued",
     "quiet",
     "quietstack",
+    "quietstate",
     "reach",
     "read",
     "ready",
@@ -227,6 +228,23 @@ fn mirror_peak_preserves_slot_and_section() {
     assert!(mirror_text(Event { b: u64::MAX, ..e }).contains("Unrecognized"));
 }
 
+fn quiet_state(f: &Frame, e: Event) -> Option<Event> {
+    let mut hits = f.quiet_states.iter().filter(|s| (s.at, s.tid, s.a) == (e.at, e.tid, e.a));
+    let one = *hits.next()?;
+    hits.next().is_none().then_some(one)
+}
+
+fn state_text(s: Event) -> String {
+    match s.b {
+        1 => "ready".into(),
+        2 => "running".into(),
+        3 => "standby".into(),
+        5 => format!("waiting (Windows wait reason {})", s.c),
+        7 => "deferred ready".into(),
+        other => format!("Windows thread state {other}"),
+    }
+}
+
 fn quiet_text(f: &Frame, e: Event) -> String {
     let location = if e.b >> 32 == u16::MAX as u64 {
         "unknown module".to_owned()
@@ -235,7 +253,8 @@ fn quiet_text(f: &Frame, e: Event) -> String {
     };
     let caller = if e.c == 0 { "no recorded caller".to_owned() } else { format!("LARP offset 0x{:x}", e.c) };
     let name = f.symbols.get(&e.b).map_or(String::new(), |s| format!(" · {s}"));
-    format!("Quiet snapshot · {location}{name} · {caller}")
+    let state = quiet_state(f, e).map_or_else(|| "state unavailable".into(), state_text);
+    format!("Quiet snapshot · {state} · {location}{name} · {caller}")
 }
 
 fn parse(s: &str) -> Result<Event> {
@@ -491,6 +510,7 @@ struct Frame {
     rt: Vec<Event>,
     recycle: Vec<Event>,
     quiet: Vec<Event>,
+    quiet_states: Vec<Event>,
     symbols: BTreeMap<u64, String>,
     binds: recorder_binds::Binds,
     drain: Option<Event>,
@@ -688,6 +708,7 @@ fn measure(prev: Event, ret: Event, events: &[Event]) -> Frame {
             "bind" => f.binds.add(e),
             "mirrorpeak" => f.mirrors.push(e),
             "quiet" => f.quiet.push(e),
+            "quietstate" => f.quiet_states.push(e),
             "psouse" => f.binds.uses.push(e),
             "recycle" => f.recycle.push(e),
             "lockfast" | "lockwait" | "lockwake" | "runready" | "runerror" => f.sync.note(e),

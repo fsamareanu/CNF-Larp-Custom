@@ -1,0 +1,127 @@
+diff --git a/crates/larp-recorder/src/cpusample.rs b/crates/larp-recorder/src/cpusample.rs
+index faeaa3c6c12bdfade68fabf8518db7c922712665..e8606c535f010e3df321e7fa5b02393fa5a6ce52 100644
+--- a/crates/larp-recorder/src/cpusample.rs
++++ b/crates/larp-recorder/src/cpusample.rs
+@@ -422,6 +422,19 @@ struct Quiet {
+ }
+ 
+ impl Quiet {
++    fn admit(&mut self, now: Instant, advanced: bool, title: bool, budget: &mut usize) -> bool {
++        if title && !advanced && *budget == 0 {
++            return false;
++        }
++        if !self.due(now, advanced) {
++            return false;
++        }
++        if title {
++            *budget -= 1;
++        }
++        true
++    }
++
+     fn due(&mut self, now: Instant, advanced: bool) -> bool {
+         if advanced {
+             self.since = Some(now);
+@@ -433,6 +446,23 @@ impl Quiet {
+     }
+ }
+ 
++#[test]
++fn quiet_budget_defers_title_only_and_resets_on_progress() {
++    let mut q = Quiet::default();
++    let start = Instant::now();
++    let at = |n| start + Duration::from_millis(n);
++    let mut budget = 0;
++    assert!(!q.admit(at(0), true, true, &mut budget));
++    assert!(!q.admit(at(13), false, true, &mut budget));
++    assert!(!q.admit(at(14), true, true, &mut budget));
++    budget = 1;
++    assert!(!q.admit(at(15), false, true, &mut budget));
++    assert!(q.admit(at(26), false, true, &mut budget));
++    assert_eq!(budget, 0);
++    assert!(!q.admit(at(27), true, false, &mut budget));
++    assert!(q.admit(at(39), false, false, &mut budget));
++}
++
+ #[test]
+ fn quiet_requires_new_work_before_each_snapshot() {
+     let mut q = Quiet::default();
+@@ -725,6 +755,8 @@ fn collect(hz: f64, length: Duration, frames: &dyn Fn() -> u64) -> (Tally, Modul
+         }
+         tally.rounds += 1;
+         let quiet_at = crate::handoff::recording("quiet").then(Instant::now);
++        // Rotate the starting thread each round and bound extra title snapshots.
++        let mut title_budget = 4;
+         // Beginning with another thread each time: the last ones are seen a little later.
+         let n = known.len().max(1);
+         let turn = random as usize % n;
+@@ -732,21 +764,28 @@ fn collect(hz: f64, length: Duration, frames: &dyn Fn() -> u64) -> (Tally, Modul
+             let index = (i + turn) % n;
+             let k = &mut known[index];
+             let before = cycles(k.handle);
+-            // Limit extra snapshots to unnamed threads started in our own image.
+-            // Reuse the existing bounded context capture, then unwind after resume.
++            // Title-created workers also enter LARP to record command lists.
++            // State is queried before suspension, never while holding the target.
+             if let Some(now) = quiet_at
+                 && k.name.is_empty()
+-                && k.start_module.is_some_and(|m| modules.all[m].kind == Kind::Ours)
+-                && k.quiet.due(now, before != k.last)
++                && let Some(index) = k.start_module
++                && matches!(modules.all[index].kind, Kind::Ours | Kind::Title)
++                && k.quiet.admit(now, before != k.last, modules.all[index].kind == Kind::Title, &mut title_budget)
+             {
++                let state = crate::runnable::query(k.handle);
++                let at = Instant::now();
+                 let ok = take(k.handle, k.block, &modules.title, &mut shot);
+                 k.last = cycles(k.handle);
+                 if ok {
+                     let stack = stack_of(&shot, &mut modules);
+                     let pair = |hi: u32, lo: u32| (u64::from(hi) << 32) | u64::from(lo);
+-                    crate::handoff::mark("quiet", u64::from(k.id),
++                    if let Ok(info) = state {
++                        crate::handoff::mark_at(at, "quietstate", u64::from(k.id),
++                            u64::from(info.ThreadState), u64::from(info.WaitReason));
++                    }
++                    crate::handoff::mark_at(at, "quiet", u64::from(k.id),
+                         pair(u32::from(stack.module), stack.rva), u64::from(stack.callers[0]));
+-                    crate::handoff::mark("quietstack", u64::from(k.id),
++                    crate::handoff::mark_at(at, "quietstack", u64::from(k.id),
+                         pair(stack.callers[1], stack.callers[2]), u64::from(stack.callers[3]));
+                 }
+                 // Never charge a stationary sample to the CPU-work histogram.
+diff --git a/crates/larp-recorder/src/handoff.rs b/crates/larp-recorder/src/handoff.rs
+index 53e78ad46379e57ea2a7f144cd44328217387800..ce1f92bf8ea685e7024cacdbfa7a0ddd4c21b411 100644
+--- a/crates/larp-recorder/src/handoff.rs
++++ b/crates/larp-recorder/src/handoff.rs
+@@ -76,7 +76,7 @@ fn mask() -> usize {
+ fn selected(kind: &str, bits: usize) -> bool {
+     let group = match kind {
+         "sample" | "stack" => 0,
+-        "quiet" | "quietstack" => return bits & 1 != 0 && bits & (1 << 16) != 0,
++        "quiet" | "quietstack" | "quietstate" => return bits & 1 != 0 && bits & (1 << 16) != 0,
+         "ask" | "set" | "wait" => return bits & ((1 << 1) | (1 << 11)) != 0,
+         "sleep" | "thread" => 1,
+         "site" | "eventset" | "semaphore" | "mutex" => 11,
+@@ -711,7 +711,7 @@ mod tests {
+             assert!(selected(kind, wakes) && selected(kind, ALL));
+             assert!(!selected(kind, scheduler) && !selected(kind, 0));
+         }
+-        for k in ["quiet", "quietstack"] {
++        for k in ["quiet", "quietstack", "quietstate"] {
+             assert!(selected(k, ALL) && selected(k, parse("cpu,quiet").unwrap()));
+             assert!(!selected(k, parse("cpu").unwrap()) && !selected(k, parse("quiet").unwrap()));
+         }
+diff --git a/crates/larp-recorder/src/runnable.rs b/crates/larp-recorder/src/runnable.rs
+index 5e66bf8d62374b3ec34f6f80ce622802e2c1d168..f793a57d2cccf79988c7f2ffe60293d52bfff844 100644
+--- a/crates/larp-recorder/src/runnable.rs
++++ b/crates/larp-recorder/src/runnable.rs
+@@ -71,7 +71,7 @@ fn refresh(threads: &mut Vec<Thread>) {
+     }
+ }
+ 
+-fn query(handle: HANDLE) -> Result<SYSTEM_THREAD_INFORMATION, u32> {
++pub(super) fn query(handle: HANDLE) -> Result<SYSTEM_THREAD_INFORMATION, u32> {
+     let mut data = SYSTEM_THREAD_INFORMATION::default();
+     let mut bytes = 0;
+     // SAFETY: ThreadSystemThreadInformation (40) writes one sized native

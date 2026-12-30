@@ -117,6 +117,8 @@ See [upstream credits](https://github.com/RicerBoy/DropItLikeItsHot/blob/v1.4/CR
 and the license notices preserved by the build.
 ## Optional flight recorder
 
+[Stationary title workers](docs/Recorder.md#stationary-title-workers-on-recordermain) · Enable `cpu,quiet,wakes,scheduler,runnable` or `all` with the RecorderMain quiettitle patch to inspect the last observed sender state.
+
 [Recorder branch](https://github.com/fsamareanu/CNF-Larp-Custom/tree/recorder) · [Rebuild and verify diagnostics](docs/Recorder.md#recover-the-diagnostic-build)
 
 On the main preview, `submitlock` reports acquisition time on both submission paths. See the [recorder guide](docs/Recorder.md) for timing boundaries.

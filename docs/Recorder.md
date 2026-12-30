@@ -509,3 +509,32 @@ follow the longest wait chain to the sender and compare its last sampled
 caller with measured call intervals on that same thread. Use matched symbols
 for the executable. A CPU sample cannot establish the length of a driver call.
 Keep captures, symbols and generated reports private.
+
+### Stationary title workers on RecorderMain
+
+Apply [compat-quiettitle](../patches/experiments/recorder-main/compat-quiettitle/integration.patch)
+to RecorderMain for tree `7d493c171613e0f2650bd86b88059913470393c5`.
+To include it in the timed build above, append the following entry before the replay loop.
+
+```powershell
+if ($withPerformancePair) {
+    $steps['quiettitle'] = 'ee1944453113225a74bfac37d14f81379322969e'
+}
+```
+
+Use `LARP_RECORDER_FEATURES=cpu,quiet,wakes,scheduler,runnable` or `all`
+in the isolated package’s user.env with CPU sampling and capture enabled.
+The sampler includes unnamed threads started in the title and the host.
+After 12 ms without observed cycle progress it takes at most one snapshot
+until new work, with at most four additional title snapshots per round.
+Snapshots briefly suspend a thread and can perturb scheduling. Compare
+identically instrumented runs. No change to the shader translator or PSO policy.
+
+In the worker table the state query precedes the snapshot. The raw
+`quietstate` row contains observed thread, Windows thread state and wait
+reason. Only state 5 makes the reason meaningful. JSON `quiet_samples`
+joins by sampler, timestamp and observed thread. Missing or ambiguous
+state is null. `last_sender_state` records a quiet observation within
+the sender’s wait interval, with age relative to the signal. The thread
+may have changed state between observations. Neither the reason code nor
+a return address identifies a specific handle or measures a wait duration.

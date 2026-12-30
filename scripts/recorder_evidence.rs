@@ -50,7 +50,7 @@ impl Frame {
 fn matches(e: Event, (kind, id): Key) -> bool {
     match kind {
         "thread" => {
-            if matches!(e.kind, "sample" | "quiet" | "quietstack" | "runready" | "runerror") {
+            if matches!(e.kind, "sample" | "quiet" | "quietstack" | "quietstate" | "runready" | "runerror") {
                 e.a == id
             } else {
                 e.tid == id
@@ -99,6 +99,7 @@ fn describe(f: &Frame, e: Event) -> String {
         "runerror" => format!("Thread {a} · scheduler query failed (0x{b:08x})"),
         "mirrorpeak" => super::mirror_text(e),
         "quiet" => super::quiet_text(f, e),
+        "quietstate" => super::state_text(e),
         "quietstack" => {
             let offsets = [b >> 32, b & 0xffff_ffff, c].into_iter()
                 .filter(|v| *v != 0).map(|v| format!("0x{v:x}")).collect::<Vec<_>>();
@@ -365,7 +366,7 @@ fn page(
             )?;
             for &i in ids {
                 let e = events[i];
-                let tid = if matches!(e.kind, "sample" | "quiet" | "quietstack" | "runready" | "runerror") { e.a } else { e.tid };
+                let tid = if matches!(e.kind, "sample" | "quiet" | "quietstack" | "quietstate" | "runready" | "runerror") { e.a } else { e.tid };
                 let who = if kind == "thread" {
                     tid.to_string()
                 } else {
@@ -456,6 +457,19 @@ pub(super) fn write(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn quiet_state_requires_an_unambiguous_thread_and_clock_match() {
+        let mut f = Frame::default();
+        let sample = Event { kind: "quiet", at: 101, tid: 4, a: 9, ..Default::default() };
+        let state = Event { kind: "quietstate", b: 5, c: 12, ..sample };
+        f.quiet_states.extend([Event { at: 100, ..state }, Event { a: 8, ..state }]);
+        assert!(super::super::quiet_state(&f, sample).is_none());
+        f.quiet_states.push(state);
+        assert!(super::super::quiet_text(&f, sample).contains("wait reason 12"));
+        f.quiet_states.push(state);
+        assert!(super::super::quiet_state(&f, sample).is_none());
+    }
+
     #[test]
     fn quiet_samples_belong_to_the_observed_thread() {
         for kind in ["quiet", "quietstack"] {
