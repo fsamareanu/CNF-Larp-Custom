@@ -495,6 +495,7 @@ struct Frame {
     binds: recorder_binds::Binds,
     drain: Option<Event>,
     audit: recorder_wakes::Audit,
+    longest_call: Option<Event>,
     id: u64,
     lo: u64,
     hi: u64,
@@ -663,6 +664,12 @@ fn measure(prev: Event, ret: Event, events: &[Event]) -> Frame {
                 "wait" | "sleep" | "call" | "cap" | "drain" | "reflex" | "relay" | "submitlock"
                 | "bind" | "compile" | "blob" => {
                     spans.push((e.at.saturating_sub(e.a), e.at, e.kind));
+                    if e.kind == "call" {
+                        let us = e.a.min(e.at.saturating_sub(prev.at));
+                        if us > 0 && f.longest_call.is_none_or(|c| c.a < us) {
+                            f.longest_call = Some(Event { a: us, ..e });
+                        }
+                    }
                     if e.kind == "wait" && f.wait.is_none_or(|w| e.a > w.a) {
                         f.wait = Some(e);
                     }
@@ -1061,7 +1068,32 @@ fn ranked(f: &Frame) -> Vec<(&'static str, u64)> {
     v.sort_by_key(|x| std::cmp::Reverse(x.1));
     v
 }
+// Wire order of framewaits::Call. Keep future codes numeric until known.
+fn call_name(code: u64) -> String {
+    match code {
+        0 => "ExecuteCommandLists",
+        1 => "queue Signal",
+        2 => "queue Wait",
+        3 => "Present",
+        4 => "frame event poll",
+        5 => "blocking frame event wait",
+        _ => return format!("call code {code}"),
+    }.into()
+}
+
 fn lead(f: &Frame) -> String {
+    let mut text = primary_span(f);
+    if let Some(c) = f.longest_call {
+        text.push_str(&format!(" Longest title call was {} ({:.3} ms inclusive inside this frame).", call_name(c.b), ms(c.a)));
+    }
+    if ranked(f)[0].0 != "wait" && f.audit.has_links() {
+        text.push(' ');
+        text.push_str(&f.audit.summary());
+    }
+    text
+}
+
+fn primary_span(f: &Frame) -> String {
     let (k, d) = ranked(f)[0];
     if k == "wait" {
         let mut text = format!("Thread {} spent {:.2} ms waiting.", f.tid, ms(d));

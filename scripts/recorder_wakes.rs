@@ -72,7 +72,33 @@ fn largest_batch(events: &[Event], sender: Event, start: u64) -> Option<Batch> {
     best
 }
 
+// Only samples of the signaling thread inside the clipped wait, before release.
+// A repeated location is evidence of where the thread was sampled, not elapsed time.
+#[derive(Default)]
+struct Samples {
+    total: usize,
+    peak: Option<(u64, usize)>,
+}
+
+fn sender_samples(events: &[Event], sender: Event) -> Samples {
+    let mut counts = BTreeMap::new();
+    let mut samples = Samples::default();
+    for e in events.iter().take_while(|e| e.at <= sender.at) {
+        if e.kind == "sample" && e.a == sender.tid && e.b != 0 {
+            samples.total += 1;
+            *counts.entry(e.b).or_insert(0usize) += 1;
+        }
+    }
+    if let Some((&pc, &n)) = counts.iter().max_by_key(|(_, n)| **n)
+        && n >= 2 && counts.values().filter(|&&v| v == n).count() == 1
+    {
+        samples.peak = Some((pc, n));
+    }
+    samples
+}
+
 struct Link {
+    samples: Samples,
     batch: Option<Batch>,
     depth: usize,
     tid: u64,
@@ -87,6 +113,25 @@ struct Link {
     status: &'static str,
 }
 impl Audit {
+    // walk emits a depth-first list. Restrict each choice to direct children
+    // of the selected wait so a later sibling cannot lend it a sender.
+    fn longest_path(&self) -> Vec<usize> {
+        let mut path = Vec::new();
+        let mut range = 0..self.links.len();
+        for depth in 0..4 {
+            let Some(i) = range.clone()
+                .filter(|&i| self.links[i].depth == depth)
+                .max_by_key(|&i| self.links[i].duration)
+            else { break };
+            path.push(i);
+            let end = (i + 1..range.end)
+                .find(|&j| self.links[j].depth <= depth)
+                .unwrap_or(range.end);
+            range = i + 1..end;
+        }
+        path
+    }
+
     pub(super) fn summary(&self) -> String {
         let mut text = String::new();
         if let Some(l) = self.links.iter().filter(|l| l.depth == 0).max_by_key(|l| l.duration) {
@@ -97,6 +142,23 @@ impl Audit {
                 text.push_str(&format!(" {}. The sender was not identified.", l.status));
             }
         }
+        for i in self.longest_path() {
+            let l = &self.links[i];
+            if l.depth > 0 {
+                text.push_str(&format!(" Thread {} also waited on handle {} for {:.3} ms within that interval.", l.tid, l.handle, ms(l.duration)));
+                if let Some(s) = l.signal {
+                    text.push_str(&format!(" Thread {} issued the only matching recorded signal.", s.tid));
+                } else {
+                    text.push_str(&format!(" {}. The sender was not identified.", l.status));
+                }
+            }
+            if let Some((pc, count)) = l.samples.peak {
+                text.push_str(&format!(" {count} of {} sender CPU samples landed at module {} + 0x{:X}.", l.samples.total, pc >> 32, pc as u32));
+            }
+        }
+        if self.truncated {
+            text.push_str(" Wait records truncated.");
+        }
         if let Some(l) = self.links.iter().filter(|l| l.mutex_ns > 0).max_by_key(|l| l.mutex_ns) {
             if let Some(s) = l.signal {
                 text.push_str(&format!(" During thread {}’s {:.3} ms wait on handle {}, thread {} spent {:.3} ms in {} contended mutex acquisitions before signaling. These times overlap.", l.tid, ms(l.duration), l.handle, s.tid, l.mutex_ns as f64 / 1e6, l.contentions));
@@ -106,6 +168,7 @@ impl Audit {
     }
 
     pub(super) fn json(&self, out: &mut impl Write) -> io::Result<()> {
+        write!(out, r#","longest_wait_indices":{:?}"#, self.longest_path())?;
         write!(out, r#","wait_chain_truncated":{},"wait_chain":["#, self.truncated)?;
         for (i,l) in self.links.iter().enumerate() {
             if i > 0 { write!(out, ",")?; }
@@ -114,6 +177,12 @@ impl Audit {
             if let Some(s) = l.signal {
                 write!(out, r#"{{"tid":{},"at_us":{},"kind":"{}","contended":{},"mutex_wait_ns":{}}}"#,
                     s.tid,s.at,s.kind,l.contentions,l.mutex_ns)?;
+            } else {
+                write!(out, "null")?;
+            }
+            write!(out, r#","sender_samples":{},"repeated_location":"#, l.samples.total)?;
+            if let Some((pc, count)) = l.samples.peak {
+                write!(out, r#"{{"module":{},"rva":{},"count":{count}}}"#, pc >> 32, pc as u32)?;
             } else {
                 write!(out, "null")?;
             }
@@ -300,6 +369,7 @@ impl Audit {
                 }
             }
             self.links.push(Link {
+                samples: signal.map(|s| sender_samples(slice, s)).unwrap_or_default(),
                 batch: signal.and_then(|s| largest_batch(&events[..to], s, start)),
                 work,
                 mutex_ns,
@@ -578,6 +648,47 @@ mod tests {
                 overlap: 30
             })
         );
+    }
+
+    #[test]
+    fn samples_are_sender_local_and_ties_are_not_claimed() {
+        let sender = Event { at: 50, tid: 3, ..Default::default() };
+        let sample = Event { at: 20, kind: "sample", a: 3, b: 42, ..Default::default() };
+        let other = Event { b: 43, ..sample };
+        let samples = sender_samples(&[sample, sample, Event { a: 5, ..sample },
+            Event { at: 51, ..sample }], sender);
+        assert_eq!(samples.total, 2);
+        assert_eq!(samples.peak, Some((42, 2)));
+        assert_eq!(sender_samples(&[sample, other, sample, other], sender).peak, None);
+    }
+
+    #[test]
+    fn longest_path_stays_in_its_own_branch() {
+        let wait = Event { tid: 1, at: 30000, kind: "wait", a: 29000, b: 7, ..Default::default() };
+        let signal = Event { tid: 3, at: 29999, kind: "eventset", a: 7, ..Default::default() };
+        let mut a = Audit::default();
+        a.trace(1, 0, 60000, 0, &[
+            Event { tid: 3, at: 25000, a: 4000, b: 8, ..wait },
+            signal, wait,
+            Event { tid: 4, at: 48000, a: 9000, b: 9, ..wait },
+            Event { tid: 4, at: 49999, ..signal },
+            Event { at: 50000, a: 12000, ..wait },
+        ]);
+        assert_eq!(a.longest_path(), vec![0, 1]);
+        assert!(a.summary().contains("handle 8"));
+        assert!(!a.summary().contains("handle 9"));
+    }
+
+    #[test]
+    fn call_overlap_clips_to_frame_and_keeps_unknown_codes() {
+        let ret = Event { tid: 1, at: 50000, kind: "returned", ..Default::default() };
+        let call = Event { kind: "call", at: 31000, a: 30000, b: 4, ..ret };
+        let f = super::super::measure(Event { at: 10000, ..ret }, ret, &[
+            call, Event { tid: 2, at: 49000, a: 43000, ..call },
+        ]);
+        assert_eq!(f.longest_call.unwrap().a, 21000);
+        assert!(super::super::lead(&f).contains("frame event poll"));
+        assert_eq!(super::super::call_name(300), "call code 300");
     }
 
     #[test]

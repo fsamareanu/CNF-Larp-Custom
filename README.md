@@ -252,7 +252,7 @@ Names are case insensitive. Spaces and duplicates are allowed. Use all or none a
 | descriptors | Heap changes, selection, resolution, publication and pass substeps |
 | shaders | Stable cache-key hashes, creation attempts with or without blobs and total pipeline time |
 | storage | Lane and sequence, queue delay, request sizes, reads, unpacking and landing. A delay of u64::MAX indicates missing enqueue timing. |
-| presentation | Host entry, DXGI, Reflex, cap waits and timed calls |
+| presentation | Host entry, DXGI, Reflex, cap waits and the [longest named title call](docs/Recorder.md#read-the-longest-handle-wait). Include `wakes,cpu` for nested senders and repeated sample locations. |
 
 Use LARP_HANDOFF_DELAY_MS for an optional delay up to 3,600,000 ms after the first DLSS initialization. LARP_HANDOFF_SECONDS accepts 1–600 seconds and defaults to 15. The CSV clock starts at the requested window. For a full route use 146 seconds with no delay. The experimental LARP_MIP_READ_RESERVE remains off by default.
 

@@ -82,6 +82,13 @@ fn frame(out: &mut impl Write, f: &Frame, c: &Coverage, peer: Option<&Frame>) ->
     }
     super::recorder_packed::json(out, f)?;
     super::recorder_sync::json(out, f)?;
+    write!(out, r#","longest_title_call":"#)?;
+    if let Some(call) = f.longest_call {
+        write!(out, r#"{{"code":{},"name":{},"overlap_us":{},"end_us":{}}}"#,
+            call.b, string(&super::call_name(call.b)), call.a, call.at)?;
+    } else {
+        write!(out, "null")?;
+    }
     f.audit.json(out)?;
     write!(out, r#","quiet_samples":["#)?;
     for (i, e) in f.quiet.iter().enumerate() {

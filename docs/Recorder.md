@@ -235,6 +235,14 @@ The raw `present.a` value is 0x100 plus a mask of enabled timing probes. `timing
 
 ## Read the longest handle wait
 
+For an existing private run with `LARP_RECORDER_FEATURES=all` (the default), rerun the Rust inspector on its CSV. For a narrower capture, use `LARP_RECORDER_FEATURES=wakes,cpu,presentation` in the test launcher’s `user.env` beside `options.ini`, with capture and CPU sampling active. No new switch is required.
+
+In the slow frame headline, follow the longest retained title wait and the longest overlapping wait at each successive sender, up to four levels. In JSON, `longest_wait_indices` selects those rows in `wait_chain` using zero-based indices. Durations are clipped to each parent. Never add them. A match means a single recorded signal, not proof of kernel wake causality. An unmatched wait ends the path. Check truncation and dropped events.
+
+Each row counts nonzero sampled locations for the matched sender during the overlap through its signal. `sender_samples` of zero means no usable observations. `repeated_location` gives module number, decimal RVA and count for a unique most frequent location seen at least twice. HTML prints the RVA in hexadecimal. Resolve module numbers only with the same run’s CPU clock file. A repeat does not establish a fault, a spin loop or a duration.
+
+Compare the specific `longest_title_call` name and `overlap_us` in JSON with the headline in `index.html`. This is one inclusive call clipped to the frame. It may contain other timings and can differ from the aggregate call span. An absent call is null. Unknown call codes remain numeric.
+
 If the worst interval has one matching imported signal and a wait site, the report groups intervals up to and over 35 ms. The numerator counts frames whose longest wait has the same caller, signal type, signal caller and signaling thread. The denominator includes every frame in that group. The median covers only those matching waits, in milliseconds. Compare within one capture because thread IDs can change across launches.
 
 Signal-heavy runs can produce millions of rows. Allow space for the CSV and check drops before comparing. Use `scheduler` without `wakes` when only aggregate wait timing is needed.
