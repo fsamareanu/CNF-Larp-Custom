@@ -251,3 +251,33 @@ second decreased both times. Total time above the 35 ms allowance fell
 from 284.91 to 182.52 ms. Counts fell only 29 to 28 and reversed direction
 in pair B. Keep for combination testing, outside the accepted baseline.
 A separate 60.50 ms frame persisted before the ramp in snapshot B.
+
+### Cache and translation diagnostics
+
+All runs used 4K DLSS Performance with FG and DirectX debug off, a 60 FPS
+cap and the same scripted route. Score 3–140 s, entry separate. Each row
+is a diagnostic observation. Do not combine unlike seeds or recorder groups.
+
+| Mode | Entry ms | FPS | 1% / 0.1% | P95 / P99 ms | >35/40/50 ms | Worst ms |
+|---|---:|---:|---:|---:|---:|---:|
+| slotidleA, original history | 522.28 | 56.32 | 28.98 / 17.48 | 22.71 / 28.29 | 20/10/5 | 72.94 |
+| Same executable, learned history | 549.18 | 56.71 | 30.75 / 21.68 | 22.22 / 27.28 | 13/6/3 | 56.69 |
+| quiettitleB, timed control | 503.93 | 56.64 | 30.61 / 19.56 | 22.42 / 27.07 | 13/10/5 | 63.57 |
+| Same control, forced workers | 521.28 | 57.64 | 23.17 / 5.71 | 20.42 / 24.35 | 13/9/5 | 1007.93 |
+| Same control, reduced recorder | 553.84 | 57.14 | 31.27 / 19.60 | 21.72 / 26.24 | 16/6/3 | 82.78 |
+
+Using only the previous run's 18 additional drawn keys increased startup
+resident graphics from 2612 to 2623. Two creation jobs overlapping the
+119.68 and 120.20 s spikes did not recur. In-play pipeline jobs fell
+from 18 to 11. The 121 s peak persisted (56.41 to 54.35 ms).
+
+Reject forced LARP_DEFER_LISTS=1. A 979 ms semaphore wait coincided with
+12 blocked samples in mips::view_of. A releasing worker showed 134 samples
+on a single registry node load under mips::free over 911 ms. Physical load
+was 98%. The samples do not distinguish a page fault from other delays.
+The System log showed no warnings or errors during the three-minute window.
+
+Reduced recording omitted recording, pipelinebind, bindphases, dispatchsample
+and psouse. The peak near 121 s remained. A worker creating a pipeline
+for 11.22 ms signaled a 26.77 ms wait. Different work across runs prevents
+isolating instrumentation overhead. Restore the complete recorder for tests.
