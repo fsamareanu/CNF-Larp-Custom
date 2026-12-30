@@ -1,0 +1,111 @@
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+index 6e99ac457d9195689943e656d3971b5070eed1be..4be5201e71bd86af9d2d58044e35118cf9b40353 100644
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -1088,6 +1088,27 @@ impl MeshPairs {
+     const WINDOW: usize = 24;
+     const LIMIT: usize = 1536;
+ 
++    // Only the second member of a pair anchored by a historical draw
++    // may predict the preceding mesh material. Never cross a published
++    // batch or mutate a recipe already held by another reader.
++    const LEAD_LIMIT: usize = 96;
++
++    fn mark_lead(&self, leads: &mut usize, batch: &mut [(Arc<Pending>, bool)]) {
++        if self.remaining != Self::WINDOW - 1 || *leads >= Self::LEAD_LIMIT {
++            return;
++        }
++        let [.., (lead, _), _] = batch else { return };
++        let Some(p) = Arc::get_mut(lead) else { return };
++        if let [mesh, pixel] = p.shaders.as_slice() {
++            if !p.mesh_pair && mesh.stage == "mesh" && pixel.stage == "pixel"
++                && self.previous != Some(pixel.blake3)
++            {
++                p.mesh_pair = true;
++                *leads += 1;
++            }
++        }
++    }
++
+     fn select(&mut self, pixel: Option<[u8; 32]>, drawn: bool) -> bool {
+         let adjacent = pixel.is_some() && self.previous == pixel;
+         self.previous = pixel;
+@@ -3474,6 +3495,7 @@ fn listed() {
+         // Drawn keys among the listed ones, only when that retention is on
+         // (otherwise its list is never read).
+         let count_drawn = keep_drawn_pipelines_enabled();
++        let mut leads = 0;
+         let mut pairs = MeshPairs::default();
+         let [mut queued, mut variants, mut listed_drawn] = [0u64; 3];
+         // What is read here is also what the first save of the list needs
+@@ -3490,6 +3512,9 @@ fn listed() {
+                     _ => None,
+                 };
+                 pending.mesh_pair = pairs.select(pixel, drawn);
++                if pending.mesh_pair {
++                    pairs.mark_lead(&mut leads, &mut batch);
++                }
+             }
+             // The catalog only reads the key back. Resolve shared ownership
+             // in batches before queuing any base or building its variant.
+@@ -3557,6 +3582,7 @@ fn listed() {
+             tracing::info!(
+                 drawn,
+                 listed = listed_drawn,
++                mesh_pair_leads = leads,
+                 mesh_pair_candidates = pairs.selected,
+                 not_listed = drawn.saturating_sub(listed_drawn),
+                 paused_by_commit_guard = DRAWN_COMMIT_LOW.load(Ordering::Relaxed),
+@@ -7639,6 +7665,52 @@ mod unbuilt_structures_test;
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn mesh_pair_lead_needs_a_private_transition_inside_the_window_and_budget() {
++        let entry = |id| {
++            let mut mesh = shader("mesh", "m");
++            let mut pixel = shader("pixel", "p");
++            Arc::get_mut(&mut mesh).unwrap().blake3 = [id; 32];
++            Arc::get_mut(&mut pixel).unwrap().blake3 = [id; 32];
++            (Arc::new(Pending::new(vec![mesh, pixel], None)), false)
++        };
++        let mut batch = [entry(1), entry(2), entry(3)];
++        let mut pairs = MeshPairs::default();
++        let mut leads = MeshPairs::LEAD_LIMIT - 1;
++        assert!(!pairs.select(Some([1; 32]), true));
++        assert!(!pairs.select(Some([3; 32]), false));
++        assert!(pairs.select(Some([3; 32]), false));
++        pairs.mark_lead(&mut leads, &mut batch);
++        assert!(!batch[1].0.mesh_pair);
++        assert!(!pairs.select(Some([3; 32]), true));
++        assert!(pairs.select(Some([3; 32]), false));
++        let reader = batch[1].0.clone();
++        pairs.mark_lead(&mut leads, &mut batch);
++        assert!(!reader.mesh_pair);
++        drop(reader);
++        pairs.mark_lead(&mut leads, &mut batch);
++        assert!(batch[1].0.mesh_pair);
++        assert_eq!(leads, MeshPairs::LEAD_LIMIT);
++        batch[1] = entry(2);
++        pairs.mark_lead(&mut leads, &mut batch);
++        assert!(!batch[1].0.mesh_pair);
++    }
++
++    #[test]
++    fn mesh_pair_lead_rejects_short_batches_and_non_mesh_entries() {
++        let mut pairs = MeshPairs::default();
++        assert!(!pairs.select(Some([3; 32]), true));
++        assert!(pairs.select(Some([3; 32]), false));
++        let mut leads = 0;
++        let mut batch = Vec::new();
++        for _ in 0..4 {
++            pairs.mark_lead(&mut leads, &mut batch);
++            batch.push((Arc::new(Pending::new(Vec::new(), None)), false));
++        }
++        assert_eq!(leads, 0);
++        assert!(batch.iter().all(|(p, _)| !p.mesh_pair));
++    }
++
+     #[test]
+     fn mesh_pair_residency_requires_local_history_and_adjacent_pixel_variants() {
+         let mut pairs = MeshPairs::default();
