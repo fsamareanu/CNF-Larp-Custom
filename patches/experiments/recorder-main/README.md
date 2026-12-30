@@ -87,3 +87,24 @@ replication of either individual patch. Investigate the signaling workers
 during the late cluster. Across the seven warm runs, 92 of 97 late slow
 frames had wait as the largest title span. The maximum DXGI time in those
 frames was 0.679 ms. A wait alone does not identify the work behind it.
+
+### Idle mip buffer clearing screen
+
+RecorderMain, same warm seed, 4K DLSS Performance, FG off, 3–140 seconds.
+The earlier control was from the prior series. These are screening runs.
+
+| Metric | Earlier control | recycleonly | Fresh control | Repeat recycleonly |
+| --- | ---: | ---: | ---: | ---: |
+| Frames over 35 / 40 / 50 ms | 11 / 6 / 2 | 10 / 4 / 2 | 18 / 5 / 3 | 16 / 5 / 3 |
+| Excess over 35 ms | 97.53 | 78.06 | 136.74 | 123.30 |
+| Worst gameplay ms | 67.05 | 57.02 | 79.56 | 73.31 |
+| FPS | 57.46 | 57.03 | 56.79 | 56.99 |
+| Slowest 1% / 0.1% FPS | 32.21 / 21.41 | 31.96 / 22.38 | 30.69 / 20.10 | 31.04 / 20.38 |
+| P95 / P99 ms | 21.52 / 26.24 | 21.71 / 26.36 | 22.03 / 27.49 | 21.67 / 26.92 |
+| Entry ms, separate | 520 | 573 | 534 | 577 |
+
+Keep b55b7bd experimental. In seconds 90–140 only 37/1133 and 23/1127
+requests above 704 KiB received pre-cleared buffers. Total recorded time
+across all sizes in the four runs was 199.89, 201.52, 213.32 and 208.20 ms.
+These are sums across threads. The repeat had 541 memory samples across
+the scored route. Low available RAM alone cannot establish paging.
