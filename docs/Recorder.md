@@ -4,6 +4,8 @@ Use a private [recorder build](../README.md#optional-flight-recorder) with match
 
 ## Recorder on LarpCity 01d42d5
 
+For the measured bind variant see [Recover the diagnostic build](#recover-the-diagnostic-build).
+
 Use PowerShell 7.4 or later from the project root. Choose a fresh output directory.
 
 ```powershell
@@ -462,3 +464,48 @@ Raw `lockfast`, `lockwait` and `lockwake` rows store the lock ID in the low 32 b
 ### RecorderMain first-bind diagnostics
 
 Use `LARP_RECORDER_FEATURES=pipelinebind,bindphases,psouse,wakes,cpu` in the isolated fixture’s `user.env`, or keep `all`. With compat-bindtimed, section 11 includes first-bind admission, scheduling and instrumentation before SetPipelineState. Section 3 covers pipeline state. Only the longest contiguous section is reported. Use the dedicated call time for the driver invocation. The wrapper-local use counter starts inside the first-bind guard, so waiting contenders are excluded from its overlap count. A zero prior count indicates the first observed call on that wrapper. The host pointer is not the pipeline creation hash. Logging applies from the next launch and needs no shader rebuild.
+
+#### Recover the diagnostic build
+
+Use the repository branch `1.3.1-2-dev`. The normal RecorderMain recipe
+above is the control. Its recorder crate includes bind helpers but the
+draw hooks require the separate [diagnostic patch](../patches/experiments/recorder-main/compat-bindtimed/integration.patch).
+The offline Rust inspector and its tests live under `scripts/recorder_*`.
+They can also analyze older captures. Missing hooks cannot be reconstructed.
+
+In a fresh PowerShell 7.4+ session with the normal build prerequisites,
+run from the repository root. Set `$withPerformancePair` to false to
+reproduce only the diagnostic overlay. Never use the live folder as output.
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $true
+$withPerformancePair = $true
+$out = Join-Path $PWD ("build/bind-" + [guid]::NewGuid().ToString('N'))
+./Build.ps1 -Series RecorderMain -Output $out -SourceOnly
+$src = Join-Path $out 'source'
+$steps = [ordered]@{ bindtimed = '40e36356d5be3f848535eb14f0bb16f4df191d6d' }
+if ($withPerformancePair) {
+    $steps['material'] = '578925c46cc4a67e4c8bc585accc91839c3cfbd0'
+    $steps['collect'] = '2ec920641b9d49dc5bf11cae32863fb146c698db'
+}
+foreach ($step in $steps.Keys) {
+    $patch = Join-Path $PWD "patches/experiments/recorder-main/compat-$step/integration.patch"
+    git -C $src apply --index $patch
+    if ((git -C $src write-tree) -ne $steps[$step]) { throw "Unexpected tree after $step" }
+}
+git -C $src diff --exit-code
+rustc --edition 2024 --test scripts/recorder_inspect.rs -o "$out/inspect-test.exe"
+& "$out/inspect-test.exe" --quiet
+./scripts/Compile.ps1 -Source $src -Output $out -StageShaders
+```
+
+Verify the raw capture has `bind` events. Look for `psouse` when
+SetPipelineState takes at least 100 µs and inspect the matching thread,
+frame and object. Counts before entry use the low 48 bits of column b.
+The upper 16 bits count concurrent calls. Column a is elapsed microseconds
+and c is the host object address. A short call can have no row. In reports
+follow the longest wait chain to the sender and compare its last sampled
+caller with measured call intervals on that same thread. Use matched symbols
+for the executable. A CPU sample cannot establish the length of a driver call.
+Keep captures, symbols and generated reports private.
