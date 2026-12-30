@@ -31,7 +31,7 @@ if ($ResumeFrom -and (!$SourceOnly -or $Test -or $Series -notin 'RecorderDilihPr
 $Output = [IO.Path]::GetFullPath($Output, $PWD.Path)
 if (Test-Path -LiteralPath $Output) { throw "Use a fresh output directory: $Output" }
 $drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($Output))
-if ($drive.Name -like 'D:*' -and $drive.AvailableFreeSpace -lt 730GB) { throw 'Reserve 700 GiB plus build space on D:' }
+if ($drive.Name -like 'E:*' -and $drive.AvailableFreeSpace -lt 730GB) { throw 'Reserve 700 GiB plus build space on E:' }
 $lock = Get-Content "$PSScriptRoot/configuration/stack.json" -Raw | ConvertFrom-Json
 $src = Join-Path $Output 'source'
 $patches = Join-Path $PSScriptRoot 'patches'

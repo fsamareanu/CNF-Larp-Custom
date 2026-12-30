@@ -31,7 +31,7 @@ if (($Stage -in 'Release','Hardware' -and $Package) -or ($Stage -in 'Check','Rel
 }
 foreach ($path in $Output,$IsolationRoot) {
     $volume = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($path))
-    if ($volume.Name -like 'D:*' -and $volume.AvailableFreeSpace -lt 730GB) { throw 'Reserve 700 GiB plus build space.' }
+    if ($volume.Name -like 'E:*' -and $volume.AvailableFreeSpace -lt 730GB) { throw 'Reserve 700 GiB plus build space.' }
 }
 if ($IsolationRoot.StartsWith($source, [StringComparison]::OrdinalIgnoreCase)) { throw 'Use an isolated directory outside the source.' }
 $names = @('TEMP','TMP','CARGO_TARGET_DIR','RUSTFLAGS','CARGO_ENCODED_RUSTFLAGS','CARGO_BUILD_TARGET',

@@ -32,7 +32,7 @@ $files = @($items | Where-Object { !$_.PSIsContainer })
 if (!$files) { throw 'Empty seed' }
 $bytes = ($files | Measure-Object Length -Sum).Sum
 $volume = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($dest))
-if ($volume.Name -like 'D:*' -and $volume.AvailableFreeSpace -lt (700GB + $bytes + 1GB)) { throw 'Reserve 700 GiB' }
+if ($volume.Name -like 'E:*' -and $volume.AvailableFreeSpace -lt (700GB + $bytes + 1GB)) { throw 'Reserve 700 GiB' }
 [void](New-Item -ItemType Directory -Path $dest)
 foreach ($file in $files) {
     $path = Join-Path "$dest/cache" ([IO.Path]::GetRelativePath($src, $file.FullName))
