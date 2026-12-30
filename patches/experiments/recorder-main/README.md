@@ -165,3 +165,24 @@ full clipped overlap of the earlier combined stall. The narrower 8.8–9.0 s
 window counted 20. No sample there coincided with the 70 late slow frames
 in reference, poolcontrol, reversecontrol, material, recyclerepeat and
 shardpool. Keep that single incident separate from recurring late stalls.
+
+### Placement diagnostics on the material build
+
+One warm screen per alternative using the same material-only executable
+and seed. The baseline is the material-first run above.
+
+| Metric | Default | Background efficient | Free cores |
+| --- | ---: | ---: | ---: |
+| Over 35 / 40 / 50 ms | 11 / 4 / 1 | 15 / 8 / 2 | 21 / 5 / 2 |
+| Over 35 ms from 90–140 s | 8 | 10 | 15 |
+| Excess over 35 ms | 70.83 | 122.66 | 106.37 |
+| Mean FPS | 57.32 | 56.96 | 56.71 |
+| Slowest 1% / 0.1% FPS | 32.08 / 23.02 | 31.08 / 20.84 | 30.22 / 21.74 |
+| P95 / P99 ms | 21.40 / 26.44 | 21.85 / 27.08 | 22.30 / 27.90 |
+| Worst gameplay ms | 55.92 | 54.68 | 61.38 |
+| World entry ms, separate | 545 | 552 | 547 |
+
+Neither LARP_BACKGROUND_EFFICIENT=1 nor LARP_CORES=free merits promotion.
+Each was applied alone and removed. A sampled atomic retry loop remained
+visible during late spikes with both policies. Address clustering cannot
+identify the owners or establish that these workers delayed presentation.
