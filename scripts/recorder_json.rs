@@ -9,14 +9,14 @@ use std::{
 
 const PROMPT: &str = include_str!("recorder_prompt.md");
 
-fn number(n: Option<u64>) -> String {
+pub(super) fn number(n: Option<u64>) -> String {
     n.map_or_else(|| "null".into(), |v| v.to_string())
 }
 fn measured(c: &Coverage, key: &str, n: u64) -> String {
     number(c.counts.contains_key(key).then_some(n))
 }
 // Escape analysis text even though it currently comes from the tool itself.
-fn string(s: &str) -> String {
+pub(super) fn string(s: &str) -> String {
     let mut out = String::from("\"");
     for ch in s.chars() {
         match ch {
@@ -125,7 +125,9 @@ fn frame(out: &mut impl Write, f: &Frame, c: &Coverage, peer: Option<&Frame>) ->
             string(kind)
         )?;
     }
-    write!(out, r#"],"stage_ns":{{"#)?;
+    write!(out, r#"],"compute_samples":"#)?;
+    super::recorder_binds::samples_json(out, f)?;
+    write!(out, r#","stage_ns":{{"#)?;
     for (i, (key, n)) in f.stages.iter().enumerate() {
         if i > 0 {
             write!(out, ",")?

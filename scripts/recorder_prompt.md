@@ -13,6 +13,8 @@ Packed index reads are grouped by worker and operation in packed_reads. Compare 
 Use wait_chain to identify the wait handle, unique signal, overlap and signaling worker. Use mutexes to separate contested acquisition, hold and condition times. Never add overlapping waits. A matching signal is not proof of kernel wake causality. A runnable observation with zero span gives no duration. State what was not measured. Check scheduler_errors and wait_chain_truncated.
 Read longest_wait_indices as zero-based indices in wait_chain. Report each selected sender and clipped overlap separately. Treat last_sender_sample.before_signal_us as sample age only. A caller can survive a missing module offset. Exclude unlocated_sender_samples from site counts. repeated_location is a unique repeated sample peak, not a measured duration or proof of a fault. longest_title_call.overlap_us is inclusive. Do not add it to the frame total.
 
+Read compute_samples per worker. Compare bind_samples and dispatch_samples independently. Empty rows and null medians provide no duration. The median_bind_ns and median_issue_ns values measure sampled CPU time. Do not multiply by 61, infer GPU duration or join samples by ordinal.
+
 For RecorderMain bindpeak section 11, report guard and entry overhead separately from driver time. Do not infer lock duration from the peak or equate a pipeline object address with a creation hash.
 
 For a delayed signal check last_sender_state and quiet_samples on the sender. State 5 is waiting. Interpret wait_reason only in that state. Use the sample age and caller_rva, never infer a handle, wait duration or continuous state from a single observation.
