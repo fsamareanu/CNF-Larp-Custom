@@ -1,0 +1,97 @@
+diff --git a/apps/larp/src/mips.rs b/apps/larp/src/mips.rs
+index 5d4612fe585f2b32fe22dd4d8b85422e28670af4..be0a68f2de2fbdecd0d9456beecf76c81504dc7c 100644
+--- a/apps/larp/src/mips.rs
++++ b/apps/larp/src/mips.rs
+@@ -229,6 +229,7 @@ impl At {
+     /// bytes into it) of the texinfo's file into `destination`.
+     fn read(&self, texinfo: usize, entry: u32, extra: u32, destination: *mut u8, size: u32) {
+         let c = &self.m.calls;
++        let start = larp_gpu::handoff::recording("mipissue").then(std::time::Instant::now);
+         // SAFETY: the title's texinfo; `tex_mip_file_offset_q(texinfo, entry)`,
+         // `tex_mip_file_object_q(file index)` (byte +4), then the read of
+         // (file, offset, destination, destination offset, size).
+@@ -236,7 +237,17 @@ impl At {
+             let offset = self.call2(c.file_offset, texinfo as u64, u64::from(entry)).wrapping_add(u64::from(extra));
+             let file = self.call1(c.file_object, u64::from(get::<u8>(texinfo + 4)));
+             let f: extern "system" fn(u64, u64, u64, u64, u64) -> u64 = std::mem::transmute(self.f(c.read));
++            let issue = start.map(|_| std::time::Instant::now());
+             f(file, offset, destination as u64, 0, u64::from(size));
++            if let (Some(start), Some(issue)) = (start, issue) {
++                // Time the synchronous call only. Storage completion can occur later.
++                larp_gpu::handoff::mark(
++                    "mipissue",
++                    issue.duration_since(start).as_nanos() as u64,
++                    issue.elapsed().as_nanos() as u64,
++                    u64::from(size),
++                );
++            }
+         }
+     }
+     /// [`At::read`] of level entry `entry` (from `extra` bytes into it) into
+diff --git a/crates/larp-gpu/src/mips.rs b/crates/larp-gpu/src/mips.rs
+index d821c96955ad68079c9187fbf69688027642ce06..71d2eeedce5d73cc510f4fc4dac43a10eb97fc10 100644
+--- a/crates/larp-gpu/src/mips.rs
++++ b/crates/larp-gpu/src/mips.rs
+@@ -1603,7 +1603,7 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
+     // Made (and zeroed) before the lock: every way through below keeps it,
+     // and zeroing megabytes under `MIPS` held up the other threads.
+     let memory = Memory::zeroed(len as usize);
+-    with_mips(move |m| {
++    let register = move |m: &mut Mips| {
+         let mut check = None;
+         let change = match mip_record(m, handle) {
+             Err(kind) => {
+@@ -1661,7 +1661,24 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
+         );
+         BUFFERS.fetch_add(1, Relaxed);
+         at
+-    })
++    };
++    if !crate::handoff::recording("mipreg") {
++        return with_mips(register);
++    }
++    // Mirror with_mips, but never write a recorder event under MIPS.
++    // Time the registration body separately from unlocking and deferred work.
++    ahead_thread();
++    let start = std::time::Instant::now();
++    let guard = MIPS.lock().unwrap_or_else(|e| e.into_inner());
++    let acquired = std::time::Instant::now();
++    let (at, done) = with_locked_mips(guard, |m| (register(m), std::time::Instant::now()));
++    crate::handoff::mark(
++        "mipreg",
++        acquired.duration_since(start).as_nanos() as u64,
++        done.duration_since(acquired).as_nanos() as u64,
++        done.elapsed().as_nanos() as u64,
++    );
++    at
+ }
+ 
+ /// Every read of the handle's open change has been asked for
+diff --git a/crates/larp-recorder/src/handoff.rs b/crates/larp-recorder/src/handoff.rs
+index c1b4bce2e5ece62a791f4460316e7188db8dbda1..c7f1e2e53cec85bfac6632a1e83e3fe73146ea4c 100644
+--- a/crates/larp-recorder/src/handoff.rs
++++ b/crates/larp-recorder/src/handoff.rs
+@@ -101,7 +101,7 @@ fn selected(kind: &str, bits: usize) -> bool {
+         "mip" | "ready" | "retire" | "pressure" => 6,
+         "pick" | "resolve" | "mirrorpeak" | "heap" | "publish" => 7,
+         "pso" | "blob" | "compile" | "psomake" | "psowait" | "psodeclare" | "psofirst" => 8,
+-        "request" | "read" | "unpack" | "storage" | "landing" => 9,
++        "request" | "read" | "unpack" | "storage" | "landing" | "mipreg" | "mipissue" => 9,
+         "host" | "dxgi" | "reflex" | "call" | "cap" | "view" => 10,
+         // Clock anchors are shared by all reports.
+         "returned" | "present" => return bits != 0,
+@@ -774,6 +774,14 @@ mod tests {
+         }
+         assert!(!selected("dispatchprobe", parse("indirect").unwrap()));
+     }
++    #[test]
++    fn mip_request_steps_belong_to_storage() {
++        for kind in ["mipreg", "mipissue"] {
++            assert!(selected(kind, parse("storage").unwrap()));
++            assert!(!selected(kind, parse("memory").unwrap()));
++        }
++    }
++
+     #[test]
+     fn selectors() {
+         assert_eq!(parse(""), Ok(ALL));

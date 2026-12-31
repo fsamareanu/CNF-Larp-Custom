@@ -829,3 +829,43 @@ does not measure mutex hold time or prove that one worker blocked another.
 Do not sum overlapping spans. Missing groups, short or cross-frame calls,
 ambiguous identities and dropped events can all leave no match. This is
 offline analysis and works on older captures with the required groups.
+
+
+### Mip read timing on RecorderMain
+
+In the private fixture's user.env beside options.ini, set one selector.
+Merge these names into any existing list. The default all includes them.
+
+```ini
+LARP_HANDOFF_CAPTURE=./capture/raw/handoff.csv
+LARP_RECORDER_FEATURES=presentation,memory,storage
+```
+
+Rebuild the host with the mip request recorder patch and rebuild the
+Rust inspector. Open a slow frame's **Mip read requests** table for
+per-thread stage totals and peaks. The same rows are in mip_read_steps
+in report.json (nanoseconds). Memory measures buffer acquisition and
+clearing separately. Storage measures registration and request issue.
+A synchronous request can return before storage finishes.
+Apply [compat-mip-requests](../patches/recorder/first/compat-01d42d5/compat-mip-requests/integration.patch)
+after compat-indirect on 9bbbd9cc9fda7686e3aeeadc7619a4fe73ff970f
+to produce 44b3a1a99dcc8beaba679303794dc96b188af8de. On the benchmark
+with shared tables, 0dce4ff72edc3df04f3196b36946edde78bee130 produces
+98cd3d69bdd4e4071d9cecfedddbb80dfd309ac9. No shader or pipeline changes.
+
+- mipreg A/B/C are elapsed nanoseconds acquiring MIPS, preparing the
+  locked state and registering the buffer, then releasing the lock and
+  applying deferred work. The last part includes the deferred list transfer.
+  No event is emitted inside MIPS. Worker startup and allocation precede A.
+- mipissue A/B are elapsed nanoseconds resolving file offset and file
+  object together, then calling the title read function. C is requested
+  bytes. The event does not time asynchronous completion.
+- The older mip event remains in memory. C is whole microseconds,
+  rounded down separately for each allocation. Do not subtract it from
+  a long interval and interpret the remainder as a lock wait.
+
+Wall times include scheduling delays. Attribute each row to its completion
+frame. A boundary can separate related markers. Counts are independent,
+so never pair by position or add concurrent threads to get elapsed time.
+Missing events yield no rows. Storage adds clock reads and up to two
+markers per ordinary mip read. Keep this group identical across controls.

@@ -4,6 +4,7 @@ mod recorder_transitions;
 mod recorder_binds;
 mod recorder_json;
 mod recorder_memory;
+mod recorder_mips;
 mod recorder_exports;
 mod recorder_output;
 mod recorder_evidence;
@@ -82,7 +83,9 @@ const METRICS: &[&str] = &[
     "lockwait",
     "lockwake",
     "mip",
+    "mipissue",
     "miplock",
+    "mipreg",
     "mipsowner",
     "mirrorpeak",
     "mutex",
@@ -529,6 +532,7 @@ struct Frame {
     quiet_states: Vec<Event>,
     symbols: BTreeMap<u64, String>,
     binds: recorder_binds::Binds,
+    mip_steps: recorder_mips::Steps,
     drain: Option<Event>,
     audit: recorder_wakes::Audit,
     longest_call: Option<Event>,
@@ -722,6 +726,7 @@ fn measure(prev: Event, ret: Event, events: &[Event]) -> Frame {
             "execute" => f.lists += e.a,
             "finished" => f.jobs.push(e),
             "bind" => f.binds.add(e),
+            "mipreg" | "mipissue" => f.mip_steps.add(e),
             "mirrorpeak" => f.mirrors.push(e),
             "quiet" => f.quiet.push(e),
             "quietstate" => f.quiet_states.push(e),
@@ -1653,6 +1658,7 @@ fn render(
             }
         }
         recorder_binds::show(out, f)?;
+        recorder_mips::show(out, f)?;
         recorder_packed::show(out, f)?;
         recorder_sync::show(out, f)?;
         recorder_pending::show(out, f)?;
