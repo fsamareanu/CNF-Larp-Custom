@@ -21,7 +21,7 @@ use std::io::Write;
 
 // IDs mirror the pinned Place enum plus the surrounding and texture scopes.
 pub(super) fn label(id: u64) -> &'static str {
-    const STAGES: [&str; 49] = [
+    const STAGES: [&str; 73] = [
         "Submission lock",
         "Plan card order",
         "Settle blocked work",
@@ -71,6 +71,30 @@ pub(super) fn label(id: u64) -> &'static str {
         "Retire lingering slots",
         "Pool first uses",
         "Open buffer updates",
+        "Take upload pieces",
+        "Collect owned sends",
+        "Take queued heap writes",
+        "Plan upload routing",
+        "Prepare upload references",
+        "Dispatch upload batch",
+        "Publish upload references",
+        "Retire upload references",
+        "Order readback writes",
+        "Record readback copies",
+        "Order copy runs",
+        "Acquire copy command list",
+        "Record copy commands",
+        "Close copy command list",
+        "Execute copy command list",
+        "Keep copy resources",
+        "Signal copy fence",
+        "Retire signaled copies",
+        "Flush direct heap writes",
+        "Prepare sparse mappings",
+        "Update tile mappings",
+        "Inline graphics uploads",
+        "Send unbatched object writes",
+        "Send unbatched heap writes",
     ];
     usize::try_from(id)
         .ok()
@@ -164,7 +188,8 @@ fn texture_stages_do_not_relabel_historical_aggregate_as_copy_time() {
     assert_eq!(label(39), "Record mip copies");
     assert_eq!(label(43), "Remake descriptors");
     assert_eq!(label(48), "Open buffer updates");
-    assert_eq!(label(49), "Unrecognized stage");
+    assert_eq!(label(49), "Take upload pieces");
+    assert_eq!(label(73), "Unrecognized stage");
 }
 
 #[test]
@@ -203,4 +228,32 @@ fn relay_conditions_survive_without_submission_slices() {
     let text = String::from_utf8(out).unwrap();
     assert!(text.contains(r#""thread":8,"reason_id":8,"condition":"Outstanding command list limit","end_us":45000,"duration_us":25000"#));
     assert!(text.contains(r#""reason_id":42,"condition":"Unrecognized relay condition""#));
+}
+
+#[test]
+fn upload_slices_preserve_the_stage_thread_and_duration() {
+    let mut distinct = std::collections::HashSet::new();
+    for id in 49..=72 {
+        assert_ne!(label(id), "Unrecognized stage");
+        assert!(distinct.insert(label(id)));
+    }
+    assert_eq!(label(12), "Send small uploads");
+    assert_eq!(label(63), "Execute copy command list");
+    assert_eq!(label(65), "Signal copy fence");
+    assert_eq!(label(69), "Update tile mappings");
+    let data = format!(
+        "{}\n1,1,7,0,returned,0,0,0\n252800,2,7,0,execpart,252521,65,3\n253000,2,7,0,returned,0,0,0\n0,0,0,0,complete,3,0,8\n",
+        super::HEADER
+    );
+    let (rows, _, _) = super::collect(data.as_bytes()).unwrap();
+    let mut html = Vec::new();
+    show(&mut html, &rows[0]).unwrap();
+    assert!(String::from_utf8(html).unwrap().contains(
+        "Signal copy fence (65)</td><td>3</td><td>252.800 ms</td><td>252.521 ms"
+    ));
+    let mut out = Vec::new();
+    json(&mut out, &rows[0]).unwrap();
+    assert!(String::from_utf8(out).unwrap().contains(
+        r#""thread":7,"stage":"Signal copy fence","id":65,"depth":3,"end_us":252800,"duration_us":252521"#
+    ));
 }

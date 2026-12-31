@@ -543,3 +543,10 @@ Raw `lockfast`, `lockwait` and `lockwake` rows store the lock ID in the low 32 b
 `runerror` gives the thread and query status. Reports assign sections to their end frame.
 
 [Heap upload wait evidence](docs/Recorder.md#shared-graphics-heap-announcements-on-recordermain) · With the optional RecorderMain patch, select `mutexes` or `all` in `LARP_RECORDER_FEATURES` in the fixture’s `user.env`. Inspect lock 65 separately from material setters in HTML and JSON.
+
+[Upload submission timing](docs/Recorder.md#upload-submission-timing) · With the RecorderMain upload overlay,
+use `LARP_RECORDER_FEATURES=submission,presentation` in the isolated fixture's
+`user.env` beside `options.ini`, or keep the recorder default `all`.
+Check CPU submission slices against `execpart` in the raw capture.
+Durations are exclusive wall time in microseconds (HTML shows ms).
+A slow queue call alone cannot identify GPU execution time.
