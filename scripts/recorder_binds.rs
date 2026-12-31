@@ -5,6 +5,7 @@ use std::io::{self, Write};
 #[derive(Default)]
 pub(super) struct Binds {
     pub(super) probes: Vec<Event>,
+    pub(super) indirect: Vec<Event>,
     pub(super) uses: Vec<Event>,
     count: usize,
     peaks: std::collections::BTreeMap<(u64, u64), Option<Event>>,
@@ -84,6 +85,17 @@ fn dominant(e: Event) -> Option<(&'static str, u64)> {
 
 pub(super) fn probe_text(f: &Frame, e: Event) -> String {
     let pipeline = f.object("pipeline", e.c);
+    if matches!(e.kind, "indirect" | "indirectsplit") {
+        let path = if e.kind == "indirectsplit" {
+            "Split sequence"
+        } else {
+            "ExecuteIndirect"
+        };
+        return format!(
+            "{path} · {} ns · command limit {} · pipeline {pipeline}",
+            e.a, e.b
+        );
+    }
     if e.kind == "dispatchprobe" {
         return format!(
             "Dispatch recording · {} ns · X groups {} · pipeline {pipeline}",
@@ -182,6 +194,57 @@ pub(super) fn samples_json(out: &mut impl Write, f: &Frame) -> io::Result<()> {
     write!(out, "]")
 }
 
+// Keep CPU workers and split sequences separate. Parallel worker times overlap.
+fn indirect_rows(f: &Frame) -> impl Iterator<Item = (u64, bool, usize, u128, Event)> {
+    let mut rows = std::collections::BTreeMap::new();
+    for &e in &f.binds.indirect {
+        let (count, total, peak) = rows
+            .entry((e.tid, e.kind == "indirectsplit"))
+            .or_insert((0, 0, e));
+        *count += 1;
+        *total += u128::from(e.a);
+        if e.a > peak.a {
+            *peak = e;
+        }
+    }
+    rows.into_iter()
+        .map(|((tid, split), (count, total, peak))| (tid, split, count, total, peak))
+}
+
+pub(super) fn indirect_json(out: &mut impl Write, f: &Frame) -> io::Result<()> {
+    write!(out, r#","indirect_recording":["#)?;
+    for (i, (tid, split, count, total, peak)) in indirect_rows(f).enumerate() {
+        if i > 0 {
+            write!(out, ",")?;
+        }
+        write!(
+            out,
+            r#"{{"thread":{tid},"split":{split},"count":{count},"total_ns":{total},"peak_ns":{},"peak_pipeline":{},"peak_command_limit":{}}}"#,
+            peak.a, peak.c, peak.b
+        )?;
+    }
+    write!(out, "]")
+}
+
+fn show_indirect(out: &mut impl Write, f: &Frame) -> io::Result<()> {
+    if f.binds.indirect.is_empty() {
+        return Ok(());
+    }
+    writeln!(
+        out,
+        "<h3>Indirect command recording</h3><p>CPU wall time for calls ending in this frame. Split sequences include all parts and group-base updates. Worker times may overlap. The command limit is an upper bound.</p><table><tr><th>Worker</th><th>Calls or sequences</th><th>Total (ns)</th><th>Longest</th></tr>"
+    )?;
+    for (tid, _, count, total, peak) in indirect_rows(f) {
+        writeln!(
+            out,
+            "<tr><td>{}</td><td>{count}</td><td>{total}</td><td>{}</td></tr>",
+            f.object("thread", tid),
+            probe_text(f, peak)
+        )?;
+    }
+    writeln!(out, "</table>")
+}
+
 fn show_samples(out: &mut impl Write, f: &Frame) -> io::Result<()> {
     let rows = samples(f);
     if rows.is_empty() {
@@ -239,6 +302,7 @@ pub(super) fn show(out: &mut impl Write, f: &Frame) -> io::Result<()> {
         }
         writeln!(out, "</table>")?;
     }
+    show_indirect(out, f)?;
     show_samples(out, f)?;
     let b = &f.binds;
     let Some(long) = b.longest else { return Ok(()) };
@@ -412,6 +476,29 @@ mod tests {
             String::from_utf8(json).unwrap(),
             r#"[{"thread":3,"bind_samples":0,"median_bind_ns":null,"dispatch_samples":1,"median_issue_ns":0,"leading_section":null,"wins":0,"pipeline":null,"pipeline_samples":0}]"#
         );
+    }
+
+    #[test]
+    fn indirect_keeps_workers_and_split_sequences_separate() {
+        let data = format!(
+            "{}\n100,4,1,0,returned,0,0,0\n3000,5,3,0,indirect,900,4,1234\n4000,5,3,0,indirect,200,7,1235\n4500,5,3,0,indirectsplit,3000,1,1236\n5000,5,2,0,indirect,0,1,1237\n60000,5,1,0,returned,0,0,0\n0,0,0,0,complete,6,0,16777216\n",
+            super::super::HEADER
+        );
+        let (rows, _, _) = super::super::collect(data.as_bytes()).unwrap();
+        let f = &rows[0];
+        assert!(samples(f).is_empty());
+        assert_eq!(indirect_rows(f).count(), 3);
+        let mut page = Vec::new();
+        show(&mut page, f).unwrap();
+        let html = String::from_utf8(page).unwrap();
+        assert!(html.contains("frame-5.html#pipeline-1234"));
+        assert!(html.contains("Split sequence · 3000 ns"));
+        assert!(html.contains("<td>1100</td>"));
+        let mut json = Vec::new();
+        indirect_json(&mut json, f).unwrap();
+        let text = String::from_utf8(json).unwrap();
+        assert!(text.contains(r#""thread":3,"split":false,"count":2,"total_ns":1100,"peak_ns":900,"peak_pipeline":1234,"peak_command_limit":4"#));
+        assert!(text.contains(r#""thread":2,"split":false,"count":1,"total_ns":0"#));
     }
 
     #[test]

@@ -1,0 +1,75 @@
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index f28856fbfd22320612d98f6d0f2e42c073ecb929..acff3b1794f15e38f3cf2e143c4db3dd8f751edf 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -12438,6 +12438,8 @@ impl State {
+         if kind == MESH && crate::mesh_rest::waits(&list.known_meshes, p) {
+             crate::mesh_rest::barrier(&list.list);
+         }
++        // Time recording only. A split includes the group-base writes and all parts.
++        let issue = crate::handoff::recording("indirect").then(std::time::Instant::now);
+         // SAFETY: an open list with everything set; the scratch buffer and
+         // host copies are kept alive by the list, and the signature is cached.
+         unsafe {
+@@ -12456,6 +12458,16 @@ impl State {
+                 )
+             }
+         };
++        if let Some(start) = issue {
++            let end = std::time::Instant::now();
++            crate::handoff::mark_at(
++                end,
++                if parts.is_some() { "indirectsplit" } else { "indirect" },
++                end.duration_since(start).as_nanos() as u64,
++                u64::from(max),
++                p.pso.as_raw() as u64,
++            );
++        }
+         crate::barriers::mark_dirty(list, indirect_dirty_stages(kind));
+         if kind == MESH && (crate::mesh_rest::fenced() || crate::mesh_rest::rest_direct()) {
+             list.leave_mesh();
+diff --git a/crates/larp-recorder/src/handoff.rs b/crates/larp-recorder/src/handoff.rs
+index dd65bd184bd9877546865c5a41fdc16050ea822e..c1b4bce2e5ece62a791f4460316e7188db8dbda1 100644
+--- a/crates/larp-recorder/src/handoff.rs
++++ b/crates/larp-recorder/src/handoff.rs
+@@ -7,7 +7,7 @@ use std::sync::{
+     mpsc::{Receiver, SyncSender, sync_channel},
+ };
+ use std::time::{Duration, Instant};
+-const GROUPS: [&str; 24] = [
++const GROUPS: [&str; 25] = [
+     "cpu",
+     "scheduler",
+     "locks",
+@@ -32,6 +32,7 @@ const GROUPS: [&str; 24] = [
+     "packedreads",
+     "mutexes",
+     "runnable",
++    "indirect",
+ ];
+ const ALL: usize = (1 << GROUPS.len()) - 1;
+ fn parse(s: &str) -> Result<usize, &str> {
+@@ -91,6 +92,7 @@ fn selected(kind: &str, bits: usize) -> bool {
+         "psouse" => 17,
+         "rtbatch" | "rtcalls" | "rtpeak" => 18,
+         "bindprobe" | "dispatchprobe" => 15,
++        "indirect" | "indirectsplit" => 24,
+         "ticketlist" => 13,
+         "signal" | "reach" | "relay" | "gpu" => 4,
+         "reset" | "closed" | "commands" => 5,
+@@ -764,6 +766,15 @@ mod tests {
+         }
+     }
+     #[test]
++    fn indirect_is_independent_of_direct_dispatch_sampling() {
++        for kind in ["indirect", "indirectsplit"] {
++            assert!(selected(kind, parse("indirect").unwrap()));
++            assert!(selected(kind, ALL));
++            assert!(!selected(kind, parse("dispatchsample,submission").unwrap()));
++        }
++        assert!(!selected("dispatchprobe", parse("indirect").unwrap()));
++    }
++    #[test]
+     fn selectors() {
+         assert_eq!(parse(""), Ok(ALL));
+         assert_eq!(parse("ALL"), Ok(ALL));

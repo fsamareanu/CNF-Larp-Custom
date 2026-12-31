@@ -28,7 +28,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const HEADER: &str = "us,frame,tid,cycles,kind,a,b,c";
 const SLOW: u64 = 35_000;
 const PHASES: &str = "Lock Plan Blocked Sweep Begin AskOnce Steps Preludes Flush Snapshots PiecesSend TextureSend SmallSend CardBefore Execute After Sync Queue Join Most Land Release Present Signal Wait FrameWait TexMips TexDrain TexDue TexLinger SmallTake SmallTiles SmallCopies SmallPaint SmallScatter SmallRest TakeOwned TakeHeap MipsTrim MipsRemake";
-const GROUPS: &str = "cpu scheduler locks submission gpu recording memory descriptors shaders storage presentation wakes pipelinebind listlinks bindphases dispatchsample quiet psouse rtbuild recycle rtprep packedreads mutexes runnable";
+const GROUPS: &str = "cpu scheduler locks submission gpu recording memory descriptors shaders storage presentation wakes pipelinebind listlinks bindphases dispatchsample quiet psouse rtbuild recycle rtprep packedreads mutexes runnable indirect";
 fn ms(us: u64) -> f64 {
     us as f64 / 1000.0
 }
@@ -75,6 +75,8 @@ const METRICS: &[&str] = &[
     "idxblocks",
     "idxhead",
     "idxkernel",
+    "indirect",
+    "indirectsplit",
     "landing",
     "lockfast",
     "lockwait",
@@ -733,6 +735,7 @@ fn measure(prev: Event, ret: Event, events: &[Event]) -> Frame {
             "idxhead" | "idxblocks" | "idxkernel" | "idxblockkernel" => f.packed.push(e),
             "rtbatch" | "rtcalls" | "rtpeak" | "rtprep" | "rtinputs" | "rtsize" | "rtrefresh" | "rtfinish" => f.rt.push(e),
             "bindpeak" => f.binds.peak(e),
+            "indirect" | "indirectsplit" => f.binds.indirect.push(e),
             "bindprobe" | "dispatchprobe" => f.binds.probes.push(e),
             "drain" if e.tid == f.tid && f.drain.is_none_or(|d| e.a > d.a) => f.drain = Some(e),
             "phase" => {
