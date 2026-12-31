@@ -587,3 +587,25 @@ row gives the worker, count, total CPU wall time in nanoseconds and the
 longest call's time, pipeline and maximum command count. Calls are assigned
 to the frame where they end. Concurrent workers overlap. Empty rows mean
 no recorded calls. Check the selector, capture window and lost events first.
+
+### Concurrent first binds
+
+In the private package’s `user.env` beside `options.ini`, use a capture
+path and a single feature selector. Without a capture path recording is
+off. The default selection and `all` already include these groups.
+
+```ini
+LARP_HANDOFF_CAPTURE=./capture/raw/handoff.csv
+LARP_RECORDER_FEATURES=presentation,bindphases,psouse,wakes
+```
+
+Verify the groups in play.log and run `bin/recorder/recorder-inspect.exe logs/play.log`.
+**Concurrent first binds** in HTML and `first_bind_matches` in each JSON
+frame pair an admission peak with a different worker’s unique recorded
+first call for the same pipeline within the bind. Times in JSON are µs
+from the capture clock or durations in µs. The linked pipeline and threads
+show the underlying events. Admission includes entry overhead. The match
+does not measure mutex hold time or prove that one worker blocked another.
+Do not sum overlapping spans. Missing groups, short or cross-frame calls,
+ambiguous identities and dropped events can all leave no match. This is
+offline analysis and works on older captures with the required groups.

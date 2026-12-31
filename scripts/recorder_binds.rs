@@ -7,6 +7,7 @@ pub(super) struct Binds {
     pub(super) probes: Vec<Event>,
     pub(super) indirect: Vec<Event>,
     pub(super) uses: Vec<Event>,
+    slow: Vec<Event>,
     count: usize,
     peaks: std::collections::BTreeMap<(u64, u64), Option<Event>>,
     unknown: usize,
@@ -61,6 +62,7 @@ pub(super) fn label(f: &Frame, e: Event) -> String {
 }
 impl Binds {
     pub(super) fn add(&mut self, e: Event) {
+        self.slow.push(e);
         self.count += 1;
         if self.longest.is_none_or(|v| e.a > v.a) {
             self.longest = Some(e);
@@ -276,6 +278,54 @@ fn show_samples(out: &mut impl Write, f: &Frame) -> io::Result<()> {
     writeln!(out, "</table>")
 }
 
+// The admission phase has a duration, but no separate start timestamp.
+// Only correlate a unique first call ending inside the enclosing bind.
+fn admissions(b: &Binds) -> impl Iterator<Item = (Event, Event, Event)> + '_ {
+    let mut first = std::collections::BTreeMap::<u64, Option<Event>>::new();
+    for &e in &b.uses {
+        if e.b == 0 && e.c != 0 && e.a > 0 && e.a <= e.at {
+            first.entry(e.c).and_modify(|v| *v = None).or_insert(Some(e));
+        }
+    }
+    b.slow.iter().filter_map(move |&bind| {
+        let peak = b.section(bind)?;
+        if peak.a != 11 || peak.b == 0 || bind.c < 2 || bind.c - 2 > bind.a {
+            return None;
+        }
+        let other = (*first.get(&peak.c)?)?;
+        let start = bind.at.checked_sub(bind.a)?;
+        (other.tid != bind.tid && other.at > start && other.at <= bind.at - (bind.c - 2))
+            .then_some((bind, peak, other))
+    })
+}
+
+pub(super) fn admissions_json(out: &mut impl Write, f: &Frame) -> io::Result<()> {
+    write!(out, r#","first_bind_matches":["#)?;
+    for (i, (bind, peak, other)) in admissions(&f.binds).enumerate() {
+        if i > 0 {
+            write!(out, ",")?;
+        }
+        write!(out, r#"{{"thread":{},"pipeline":{},"bind_end_us":{},"admission_us":{},"first_thread":{},"first_call_us":{},"first_end_us":{}}}"#,
+            bind.tid, peak.c, bind.at, peak.b, other.tid, other.a, other.at)?;
+    }
+    write!(out, "]")
+}
+
+fn show_admissions(out: &mut impl Write, f: &Frame) -> io::Result<()> {
+    let mut rows = admissions(&f.binds).peekable();
+    if rows.peek().is_none() {
+        return Ok(());
+    }
+    writeln!(out, "<h3>Concurrent first binds</h3><p>Another worker finished a first pipeline call during this bind. Admission includes guard and entry overhead. Exact mutex hold time was not measured. Durations overlap.</p><table><tr><th>Bind end from frame start (ms)</th><th>Worker</th><th>Pipeline</th><th>Admission (µs)</th><th>First worker</th><th>First call (µs)</th><th>First call ended before bind end (µs)</th></tr>")?;
+    for (bind, peak, other) in rows {
+        writeln!(out, "<tr><td>{:.3}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            ms(bind.at.saturating_sub(f.lo)), f.object("thread", bind.tid),
+            f.object("pipeline", peak.c), peak.b, f.object("thread", other.tid),
+            other.a, bind.at - other.at)?;
+    }
+    writeln!(out, "</table>")
+}
+
 pub(super) fn use_text(f: &Frame, e: Event) -> String {
     let earlier = e.b & ((1 << 48) - 1);
     let active = e.b >> 48;
@@ -302,6 +352,7 @@ pub(super) fn show(out: &mut impl Write, f: &Frame) -> io::Result<()> {
         }
         writeln!(out, "</table>")?;
     }
+    show_admissions(out, f)?;
     show_indirect(out, f)?;
     show_samples(out, f)?;
     let b = &f.binds;
@@ -372,6 +423,34 @@ mod tests {
         assert!(html.contains("frame-5.html#pipeline-1234"));
         assert!(html.contains("25.286 ms"));
     }
+    #[test]
+    fn first_call_requires_a_unique_cross_thread_match_inside_the_bind() {
+        let data = format!(
+            "{}\n100,4,1,0,returned,0,0,0\n3000,5,3,0,bind,500,1,12\n3000,5,3,0,bindpeak,11,403,1234\n2980,5,8,0,psouse,410,0,1234\n60000,5,1,0,returned,0,0,0\n0,0,0,0,complete,5,0,147456\n",
+            super::super::HEADER
+        );
+        let (mut rows, _, _) = super::super::collect(data.as_bytes()).unwrap();
+        let f = &mut rows[0];
+        let mut html = Vec::new();
+        show_admissions(&mut html, f).unwrap();
+        assert!(String::from_utf8(html).unwrap().contains("frame-5.html#thread-8"));
+        let mut json = Vec::new();
+        admissions_json(&mut json, f).unwrap();
+        assert!(String::from_utf8(json).unwrap().contains(r#""admission_us":403,"first_thread":8"#));
+        let b = &mut f.binds;
+        let valid = b.uses[0];
+        for bad in [
+            Event { tid: 3, ..valid }, Event { c: 1235, ..valid },
+            Event { at: 2500, ..valid }, Event { at: 2999, ..valid },
+            Event { b: 1, ..valid }, Event { b: 1 << 48, ..valid },
+        ] {
+            b.uses[0] = bad;
+            assert_eq!(admissions(b).count(), 0);
+        }
+        b.uses = vec![valid, valid];
+        assert_eq!(admissions(b).count(), 0);
+    }
+
     #[test]
     fn admission_is_distinct_from_driver_time() {
         let mut binds = Binds::default();
