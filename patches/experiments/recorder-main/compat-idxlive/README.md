@@ -31,3 +31,38 @@ can contend. No new unsafe block, setting, shader or cache-key change.
 40 passed, 3 ignored by the suite. Compare presentation,packedreads against
 the same unpatched binary configuration, keeping the warm seed fixed.
 Count nested kernel time only once.
+
+## Warm reversal
+
+Locked release, 4K DLSS Performance M, SDR, 60 cap, FG and debug off.
+Score 3–140 s after DLSS. The first candidate launch made a new manifest
+and is excluded. Use that manifest with the original seed for the candidate,
+and the original manifest for the control. All scored runs loaded 4,083
+resident graphics pipelines and 6,765 from blobs. The two manifest identities
+listed 83,652 and 83,659 entries respectively. Captures completed with
+presentation and packedreads selected. No failed reads. Existing queue
+warnings occurred at startup. Screenshots showed no obvious corruption.
+
+| Metric | Control A | Lease B | Lease C | Control B |
+|---|---:|---:|---:|---:|
+| Over 35 / 40 / 50 ms | 11/4/2 | 8/4/1 | 12/7/1 | 8/2/1 |
+| Excess above 35 ms | 68.180 | 59.023 | 92.087 | 45.930 |
+| FPS | 57.99 | 58.10 | 58.37 | 57.95 |
+| 1% / 0.1% lows | 33.37/23.21 | 34.82/23.60 | 33.05/21.68 | 35.12/24.55 |
+| P95 / P99 ms | 20.63/25.73 | 20.68/24.77 | 20.12/24.62 | 20.66/24.85 |
+| In 54–60 FPS band (%) | 45.82 | 47.36 | 48.95 | 45.67 |
+| Worst ms | 56.53 | 62.28 | 72.93 | 51.24 |
+| Entry window maximum ms | 496.6 | 513.1 | 546.7 | 515.8 |
+| Summed packed reads ms | 1216.638 | 364.061 | 359.979 | 1224.968 |
+| Kernel calls | 2039088 | 313 | 297 | 2033308 |
+| 116–123 s excess above 35 ms | 27.238 | 27.144 | 26.638 | 27.714 |
+| 121 s peak ms | 50.953 | 45.714 | 45.815 | 51.244 |
+| Reads reported within peak ms | 0.988 | 0.349 | 0.347 | 1.091 |
+
+The reduction in worker time replicated. The peak improvement exceeds
+the difference in reported read work. Batches crossing frame boundaries,
+parallel execution and scheduling prevent attributing the entire change
+to this path. The whole late cluster barely moved. The second candidate
+had 57.589 ms in ExecuteCommandLists at 8.23 s. Keep the experiment
+available separately. Restore the control for further tests because
+20 vs 19 frames over 35 ms fails the route criterion.
