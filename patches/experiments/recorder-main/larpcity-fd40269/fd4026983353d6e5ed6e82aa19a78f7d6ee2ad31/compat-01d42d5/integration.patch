@@ -1,0 +1,406 @@
+diff --git a/apps/larp/src/safe_mode.rs b/apps/larp/src/safe_mode.rs
+index a6ff95287ae3fb009d8694757aa4b52bd83f8834..e02da475c7eaa2224a91bca622218fdc52ef0716 100644
+--- a/apps/larp/src/safe_mode.rs
++++ b/apps/larp/src/safe_mode.rs
+@@ -1068,6 +1068,11 @@ pub fn plan(safe: bool, strict: bool, cache_dir: &Path, given: Given) -> Plan {
+             value: "0".to_owned(),
+             why: "threads that translate lists keep their own priority",
+         },
++        Override {
++            var: "LARP_SINGLE_WORD_TABLE",
++            value: "0".to_owned(),
++            why: "look up the table for each shader word separately",
++        },
+         Override {
+             var: "LARP_OVERLAY_CARD_IDLE_TRIM",
+             value: "0".to_owned(),
+@@ -1898,6 +1903,7 @@ mod tests {
+         assert!(plan.safe && plan.strict);
+         assert_eq!(value(&plan, "LARP_NIS_IDLE_COPY_TRIM"), Some("0"));
+         assert_eq!(value(&plan, "LARP_BIND_SPARE_TRIM"), Some("0"));
++        assert_eq!(value(&plan, "LARP_SINGLE_WORD_TABLE"), Some("0"));
+         assert_eq!(value(&plan, "LARP_NO_MODS"), Some("1"));
+         assert_eq!(value(&plan, "LARP_UPSCALER"), Some("off"));
+     }
+@@ -2096,6 +2102,7 @@ mod tests {
+         for important in [
+             "SAFE MODE",
+             "LARP_LEND_PRIORITY=0",
++            "LARP_SINGLE_WORD_TABLE=0",
+             "LARP_BIND_SPARE_TRIM=0",
+             "LARP_RELAY_EACH=0",
+             "LARP_NO_MODS=1",
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index acff3b1794f15e38f3cf2e143c4db3dd8f751edf..e26c8e10ffe0d0b86b3a25a864cce17f6ba1ea7a 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -7258,23 +7258,58 @@ impl State {
+         })
+     }
+ 
++    fn placed_words(&self, compute: bool, p: &Placed) -> &[u32] {
++        match p.source {
++            Source::Table(at) => &self.built_ref(compute, at).words,
++            Source::Own(start) => self.scratch.words.get(start..start + p.len).unwrap_or(&[]),
++        }
++    }
++
++    // A slot can move between lists or acquire private words on the very
++    // next draw. Keep the slice only for this phase of this bind.
++    #[inline]
++    fn fill_table_words<'a>(
++        &self,
++        compute: bool,
++        plan: &crate::pipeline::host::UserDataPlan,
++        values: &mut [u32],
++        single: bool,
++        mut resolve: impl FnMut(&Placed) -> &'a [u32],
++    ) {
++        if single && let Some(slot) = plan.word_slot() {
++            let words = self.scratch.starts.iter().find(|p| p.slot == slot).map(resolve).unwrap_or(&[]);
++            plan.fill_words(values, |u| {
++                words.get(u.dword as usize).copied().unwrap_or_else(|| self.null_table_word())
++            });
++            return;
++        }
++        let mut lists: [(u8, &[u32]); 8] = [(0, &[]); 8];
++        let mut len = 0;
++        for p in self.scratch.starts.iter().take(lists.len()) {
++            lists[len] = (p.slot, resolve(p));
++            len += 1;
++        }
++        plan.fill_words(values, |u| {
++            list_word(&lists[..len], u.slot, u.dword).unwrap_or_else(|| self.table_word(compute, u.slot, u.dword))
++        });
++    }
++
++    fn null_table_word(&self) -> u32 {
++        match self.heaps[0] {
++            0 => 0,
++            h => crate::descriptor::heap(h as This).host().map_or(0, |host| host.title_null()),
++        }
++    }
++
+     /// Word `entry` of the list this bind built for the table at root
+     /// parameter `slot` (`USER_TABLE_WORD`): what the program would read from
+     /// `t<SLOT_TABLES>` there. The title's null view's slot
+     /// where the bind built no list for the table or the list is shorter.
+     fn table_word(&self, compute: bool, slot: u8, entry: u32) -> u32 {
+-        let null = || match self.heaps[0] {
+-            0 => 0,
+-            h => crate::descriptor::heap(h as This).host().map_or(0, |host| host.title_null()),
+-        };
+         let Some(p) = self.scratch.starts.iter().find(|p| p.slot == slot) else {
+-            return null();
++            return self.null_table_word();
+         };
+-        let words: &[u32] = match p.source {
+-            Source::Table(at) => &self.built_ref(compute, at).words,
+-            Source::Own(start) => self.scratch.words.get(start..start + p.len).unwrap_or(&[]),
+-        };
+-        words.get(entry as usize).copied().unwrap_or_else(null)
++        self.placed_words(compute, p).get(entry as usize).copied().unwrap_or_else(|| self.null_table_word())
+     }
+ 
+     /// A user-data dword the host computes for a translated shader
+@@ -7994,21 +8029,10 @@ impl State {
+                 // The list words (`USER_TABLE_WORD`) the user data hold, from the lists of
+                 // this bind's tables, each found once: a dozen in a mesh stage's.
+                 if plan.user_data.has_words() {
+-                    let mut word_lists: [(u8, &[u32]); 8] = [(0, &[]); 8];
+-                    let mut word_lists_len = 0;
+-                    for p in self.scratch.starts.iter().take(word_lists.len()) {
+-                        let words: &[u32] = match p.source {
+-                            Source::Table(at) => &self.built_ref(compute, at).words,
+-                            Source::Own(start) => self.scratch.words.get(start..start + p.len).unwrap_or(&[]),
+-                        };
+-                        word_lists[word_lists_len] = (p.slot, words);
+-                        word_lists_len += 1;
+-                    }
+-                    let word_lists = &word_lists[..word_lists_len];
+-                    plan.user_data.fill_words(&mut values, |u| match list_word(word_lists, u.slot, u.dword) {
+-                        Some(word) => word,
+-                        None => self.table_word(compute, u.slot, u.dword),
++                    static SINGLE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
++                        larp_core::switch::asked("LARP_SINGLE_WORD_TABLE").unwrap_or(true)
+                     });
++                    self.fill_table_words(compute, &plan.user_data, &mut values, *SINGLE, |p| self.placed_words(compute, p));
+                 }
+                 plan.user_data.fill_values(&mut values, &made, |u| {
+                     if u.root == RootType::Other(larp_shader::emit::USER_VIEW_BIAS) {
+@@ -17514,6 +17538,129 @@ mod draw_bind_tests {
+     }
+ }
+ 
++#[cfg(test)]
++mod single_word_table_tests {
++    use super::*;
++    use crate::pipeline::host::UserDataPlan;
++    use larp_shader::emit::{USER_TABLE_WORD, UserData};
++
++    fn plan(slots: &[u8]) -> UserDataPlan {
++        let reads: Vec<_> = slots.iter().enumerate().map(|(i, &slot)| UserData {
++            root: RootType::Other(USER_TABLE_WORD),
++            slot,
++            index: (i % 12) as u32,
++            dword: i as u32,
++        }).collect();
++        UserDataPlan::of(&reads)
++    }
++
++    fn fixture() -> Box<State> {
++        let mut state = Box::<State>::default();
++        for slot in 0..9u8 {
++            let key = u32::from(slot);
++            state.persistent.insert(key, Box::new(Built {
++                words: (0..13).map(|i| 100 * key + i).collect(),
++                ..Built::default()
++            }));
++            state.scratch.starts.push(Placed {
++                slot, source: Source::Table(At::Persistent(key)), len: 13, chunk: 2, offset: 0,
++            });
++        }
++        state
++    }
++
++    #[test]
++    fn single_word_table_preserves_root_commands_and_resolves_one_list() {
++        let mut state = fixture();
++        let single = plan(&[7; 13]);
++        let mixed = plan(&[7, 2, 8, 255]);
++        let mut sent = [Sent::default(), Sent::default()];
++        use crate::host::pix_test_support::{RootWrite, mock_host_list, root_writes};
++        let (list, _log) = mock_host_list();
++        let mut commands = [Vec::new(), Vec::new()];
++        for step in 0..9 {
++            let compute = step >= 5;
++            let mut active = &single;
++            match step {
++                2 => state.persistent.get_mut(&7).unwrap().words[5] = 999,
++                3 => {
++                    state.scratch.words = vec![9999, 22, 33];
++                    state.scratch.starts[7].source = Source::Own(1);
++                    state.scratch.starts[7].len = 2;
++                }
++                4 => state.scratch.starts.swap(7, 8),
++                5 => active = &mixed,
++                6 => state.scratch.starts.clear(),
++                7 => sent.iter_mut().for_each(|s| s.begin(compute)),
++                8 => {
++                    state.table_slots[1].resize_with(8, SlotTable::default);
++                    state.table_slots[1][7].built.words = vec![42; 13];
++                    state.scratch.starts.push(Placed {
++                        slot: 7, source: Source::Table(At::Slot(7)), len: 13, chunk: 3, offset: 0,
++                    });
++                }
++                _ => {}
++            }
++            for (i, s) in sent.iter_mut().enumerate() {
++                let mut resolutions = 0;
++                let mut values = [0; 12];
++                state.fill_table_words(compute, active, &mut values, i == 1, |p| {
++                    resolutions += 1;
++                    state.placed_words(compute, p)
++                });
++                if step == 0 {
++                    // The thirteenth read overwrites destination zero.
++                    assert_eq!(values[0], 712);
++                    assert_eq!(resolutions, if i == 0 { 8 } else { 1 });
++                }
++                if step == 5 {
++                    assert_eq!(values[..4], [22, 201, 802, 0]);
++                }
++                commands[i].push(root_writes(|| {
++                    // SAFETY: the open mock accepts the twelve-word parameter
++                    // and copies the submitted words before returning.
++                    unsafe { s.constants(&list, compute, 3, &values) };
++                }));
++            }
++        }
++        assert_eq!(commands[0], commands[1]);
++        assert_eq!(commands[1].iter().map(Vec::len).collect::<Vec<_>>(), [1, 0, 1, 1, 0, 1, 1, 1, 1]);
++        assert_eq!(commands[1][2], [RootWrite { compute: false, param: 3, offset: 5, words: vec![999] }]);
++        assert_eq!(commands[1][3][0].words[..3], [0, 33, 0]);
++        assert_eq!(commands[1][8], [RootWrite { compute: true, param: 3, offset: 0, words: vec![42; 12] }]);
++    }
++
++    /// cargo test -p larp-gpu --release --lib single_word_table_cost -- --ignored --nocapture
++    #[test]
++    #[ignore = "compare table word resolution on the same stage"]
++    fn single_word_table_cost() {
++        use std::hint::black_box;
++        let mut state = fixture();
++        let one = plan(&[7; 12]);
++        let many = plan(&[7, 2, 5, 7, 2, 5, 7, 2, 5, 7, 2, 5]);
++        for count in [8, 1] {
++            state.scratch.starts.retain(|p| p.slot == 7 || (count == 8 && p.slot < 7));
++            for active in [&one, &many] {
++                for round in 0..7 {
++                    for enabled in [round % 2 == 0, round % 2 != 0] {
++                        let mut out = [0; 12];
++                        let start = std::time::Instant::now();
++                        for _ in 0..100_000 {
++                            let s = black_box(&*state);
++                            s.fill_table_words(false, black_box(active), &mut out, enabled, |p| s.placed_words(false, p));
++                            black_box(&out);
++                        }
++                        if round != 0 {
++                            println!("lists={count} slot={:?} enabled={enabled} ns/bind={:.2}",
++                                active.word_slot(), start.elapsed().as_secs_f64() * 1e4);
++                        }
++                    }
++                }
++            }
++        }
++    }
++}
++
+ #[cfg(test)]
+ mod dense_user_data_tests {
+     //! The host sets each user-data dword where the translation reads it
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 6a4882a10ca53ffd92e2c3c4fd858ab739d3658b..dde80a454d4f3263ba0d019f17f7073ec457c9bb 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -44967,9 +44967,9 @@ pub(crate) mod pix_test_support {
+         t[offset_of!(ID3D12GraphicsCommandList_Vtbl, SetGraphicsRootSignature) / size_of::<*const ()>()] =
+             mock_set_object as *const ();
+         t[offset_of!(ID3D12GraphicsCommandList_Vtbl, SetComputeRoot32BitConstants) / size_of::<*const ()>()] =
+-            mock_set_root_constants as *const ();
++            mock_set_root_constants::<true> as *const ();
+         t[offset_of!(ID3D12GraphicsCommandList_Vtbl, SetGraphicsRoot32BitConstants) / size_of::<*const ()>()] =
+-            mock_set_root_constants as *const ();
++            mock_set_root_constants::<false> as *const ();
+         t[offset_of!(ID3D12GraphicsCommandList_Vtbl, SetComputeRootConstantBufferView) / size_of::<*const ()>()] =
+             mock_set_root_gpu_va as *const ();
+         t[offset_of!(ID3D12GraphicsCommandList_Vtbl, SetGraphicsRootConstantBufferView) / size_of::<*const ()>()] =
+@@ -45031,13 +45031,51 @@ pub(crate) mod pix_test_support {
+         _count: u32,
+         _heaps: *const *mut c_void,
+     ) {}
+-    unsafe extern "system" fn mock_set_root_constants(
++
++    /// One call to the mock list's graphics or compute constant setter.
++    #[derive(Debug, PartialEq)]
++    pub(crate) struct RootWrite {
++        /// Whether the compute vtable entry was called.
++        pub(crate) compute: bool,
++        /// Root parameter number.
++        pub(crate) param: u32,
++        /// First destination dword.
++        pub(crate) offset: u32,
++        /// The exact submitted span.
++        pub(crate) words: Vec<u32>,
++    }
++
++    thread_local! {
++        static ROOT_WRITES: std::cell::Cell<Option<Vec<RootWrite>>> = const { std::cell::Cell::new(None) };
++    }
++
++    /// Collect calls on this recording thread only, including an empty batch.
++    pub(crate) fn root_writes(send: impl FnOnce()) -> Vec<RootWrite> {
++        ROOT_WRITES.set(Some(Vec::new()));
++        send();
++        ROOT_WRITES.take().expect("the capture was installed above")
++    }
++
++    /// # Safety
++    /// The mock setter receives the live source of the indicated number of
++    /// dwords for the duration of this synchronous command.
++    unsafe extern "system" fn mock_set_root_constants<const COMPUTE: bool>(
+         _this: *mut c_void,
+-        _root_param: u32,
+-        _num_values: u32,
+-        _src_data: *const c_void,
+-        _dest_offset: u32,
+-    ) {}
++        param: u32,
++        count: u32,
++        data: *const c_void,
++        offset: u32,
++    ) {
++        let _ = ROOT_WRITES.try_with(|log| {
++            if let Some(mut writes) = log.take() {
++                // SAFETY: Sent::constants supplies the selected sub-slice
++                // of a live u32 block until this mock call returns.
++                let words = unsafe { std::slice::from_raw_parts(data.cast::<u32>(), count as usize) }.to_vec();
++                writes.push(RootWrite { compute: COMPUTE, param, offset, words });
++                log.set(Some(writes));
++            }
++        });
++    }
+     unsafe extern "system" fn mock_set_root_gpu_va(_this: *mut c_void, _root_param: u32, _gpu_va: u64) {}
+     unsafe extern "system" fn mock_set_root_table(
+         _this: *mut c_void,
+diff --git a/crates/larp-gpu/src/pipeline/host/user_data.rs b/crates/larp-gpu/src/pipeline/host/user_data.rs
+index 5f884998880809299b58a411d76cf54eaf3afead..99f94510b6435a4f58e9ee0a3e306e2a82ca7f7f 100644
+--- a/crates/larp-gpu/src/pipeline/host/user_data.rs
++++ b/crates/larp-gpu/src/pipeline/host/user_data.rs
+@@ -8,18 +8,21 @@ use larp_shader::emit::{USER_TABLE_WORD, UserData};
+ pub(crate) struct UserDataPlan {
+     reads: Box<[UserData]>,
+     words: usize,
++    word_slot: Option<u8>,
+ }
+ 
+ impl UserDataPlan {
+     /// Classify the immutable translation once, preserving order in each
+     /// phase. Every bind still reads the values from its current roots.
+-    pub(super) fn of(data: &[UserData]) -> Self {
++    pub(crate) fn of(data: &[UserData]) -> Self {
+         let is_word = |u: &UserData| u.root == RootType::Other(USER_TABLE_WORD);
+         let mut reads = Vec::with_capacity(data.len());
+         reads.extend(data.iter().filter(|u| is_word(u)).copied());
+         let words = reads.len();
+         reads.extend(data.iter().filter(|u| !is_word(u)).copied());
+         Self {
++            word_slot: reads[..words].first().map(|u| u.slot)
++                .filter(|&slot| reads[..words].iter().all(|u| u.slot == slot)),
+             reads: reads.into_boxed_slice(),
+             words,
+         }
+@@ -30,6 +33,12 @@ impl UserDataPlan {
+         self.words != 0
+     }
+ 
++    /// The single root slot shared by all inline words, if there is one.
++    /// Only the slot is fixed. Each bind must supply its own list.
++    pub(crate) fn word_slot(&self) -> Option<u8> {
++        self.word_slot
++    }
++
+     /// Fill the list-word phase from this bind's current table lists (or
+     /// their ordinary lookup). Even repeated destinations are written in
+     /// the order the translation specified.
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
+index c557a8fb497a2ed36de907268f7558c27b8cf41f..5d9c9189e6ed1de63c60120a460cc8963b4329a1 100644
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
+@@ -231,6 +231,7 @@ const RUNTIME_ONLY: &[&str] = &[
+     "LARP_CONSTANTS_ANY_ROW",
+     "LARP_DIRTY_UPLOAD",
+     "LARP_FAST_BIND_DIRTY",
++    "LARP_SINGLE_WORD_TABLE",
+     // Only which submissions of the two host queues wait for each other.
+     "LARP_NARROW_RT_ORDER",
+     // Only barriers between draws or dispatches.
+@@ -2728,6 +2729,7 @@ mod tests {
+         assert!(RUNTIME_ONLY.contains(&"LARP_COALESCE_COPY_SUBMIT"));
+         assert!(!affects_blobs(OsStr::new("LARP_COALESCE_COPY_SUBMIT")));
+         assert!(RUNTIME_ONLY.contains(&"LARP_FAST_BIND_DIRTY"));
++        assert!(RUNTIME_ONLY.contains(&"LARP_SINGLE_WORD_TABLE"));
+         assert!(!affects_blobs(OsStr::new("LARP_FAST_BIND_DIRTY")));
+         assert!(RUNTIME_ONLY.contains(&"LARP_NARROW_RT_ORDER"));
+         assert!(!affects_blobs(OsStr::new("LARP_NARROW_RT_ORDER")));
+diff --git a/docs/environment-variables.md b/docs/environment-variables.md
+index d5337dca41f4245f73ac1d18f4f2589c33d8e703..0301b31a154bf398f214e17faa085d01b4af45ea 100644
+--- a/docs/environment-variables.md
++++ b/docs/environment-variables.md
+@@ -291,6 +291,7 @@ The F10 unit tests set `LARP_TEST_F10_CONTROLS_CHILD` to the parent test process
+ | `LARP_PATCH_INSERTQ` | any switch word | on | On a CPU without SSE4a (Intel), each `insertq` the title runs becomes, where it first faults, a call to native code doing its work, instead of an exception emulated at every execution. `0` emulates every execution (for comparison). |
+ | `LARP_DIRTY_UPLOAD` | switch | off | Compare full write closes of repeatedly uploaded buffers from 64 KiB using a 128 MiB shared baseline budget plus reusable per-thread scratch (up to the largest mirrored buffer, at most 128 MiB per participating thread). Buffers with >=75% dirty bytes on two consecutive valid closes are demoted into a 128-close cooldown. Open locks, GPU writes, failed reads and dense changes use normal uploads. The bytes of a closed lock that names its buffer go up at its close, also while another lock on the buffer is open; those of one that names none wait until no lock on the buffer is open. Diagnostics report partial and skipped copies, bytes saved and fallbacks. Enable or remove after cross-platform copy and rendering checks. |
+ | `LARP_FAST_BIND_DIRTY` | switch | on | Runtime-only (`Cache: NONE`). `draw::State::bind` answers a draw's or dispatch's bind without work when a full bind would do none: nothing was set on the title's list since the last full bind of the stage kind, the host list still has that bind's pipeline, root signature and heaps, no count it rests on moved (the list's refreshes, texture writes and repeated reads, staged slots, buffer-object locks, persistent table writes, the frame), and every view table's list stands idle as a full bind would find it (asked of the list itself, a persistent table under its read guard). Always a full bind: stages with root UAVs, ray tracing, title memory by address, heap buffers, replacement programs, half-view twins, tables indexed by a root constant, unaligned root constant buffers, and entries whose memory is made readable at every use (unordered access to a texture, a declared buffer write, placed views, casts, depth textures). A bind in which a root view at an address of the title's got no host address (no scratch space for an upload block, memory with no host copy) is not kept either, so the next one tries again. Diagnostics builds count the binds answered and the others by reason in the descriptor-tables line. Set `0` to disable for comparison or diagnostics. |
++| `LARP_SINGLE_WORD_TABLE` | switch | on | When a stage takes all its inline table words from one slot, find that list once per bind. Set `0` to search the prepared lists for every word. Safe Mode sets `0`. |
+ | `LARP_NARROW_RT_ORDER` | any switch word | on | Runtime-only. A submission with host ray-tracing work (structure builds and copies, the instance and positions passes, dispatches that trace) waits for one in flight on the other host queue only where the two name a common ray-tracing buffer, one of them writing it: a structure's block or slab, the positions' pool, the counters. A dispatch that traces is ordered against every write of a bottom level besides. A list that could not name all it touches (a build into the title's scratch, a trace of the empty top level or of structures picked from the view heap) is ordered against every ray-tracing write and, if it writes, every read, as before. `0` orders every ray-tracing write against every ray-tracing read or write of the other queue (for comparison, and the way back if a build or trace is seen ahead of the work it depends on). To be removed, with the comparison path, once a release has shipped with it on. |
+ | `LARP_ALLOW_NO_RT` | any switch word | off | On a GPU with no DirectX ray tracing (DXR tier 0.0), larp stops when it makes its GPU device, with `host device: unsupported GPU` (exit code 78). On starts the title anyway with host ray tracing off; expect stalls or a crash in 3D scenes. Tier 1.0 GPUs run without it, with a warning (host ray tracing needs 1.1). It does not get past the earlier stop for a GPU with no mesh shaders (or no `SV_Barycentrics` with `LARP_EMULATE_BARYCENTRICS=0`), which has the same exit code and no override. |
+ | `LARP_EMULATE_BARYCENTRICS` | any switch word | on where the GPU has no `SV_Barycentrics` | On a GPU without `SV_Barycentrics` (GTX 10 series; RDNA 1 under Windows; Intel Arc A-series), pixel shaders read the barycentrics from inputs that a geometry stage after the title's vertex shader writes, instead of refusing those pipelines. Behind a mesh shader, which no geometry stage can follow, the mesh shader hands each triangle on and the pixel shader solves them from it. On turns the fallback on for any GPU (to compare it with the native path on a card that has barycentrics); off turns it off; another value leaves the GPU to decide, with a warning. Part of the shader cache key. A debug override: the GPU's capability decides once the fallback has been compared with the native path. |
