@@ -179,7 +179,7 @@ pub(super) fn term(s: &'static str) -> String {
         "mip" | "mip allocation" => "memory",
         "read" | "unpack" | "landing" => "storage",
         "closed" | "commands" | "reset" => "recording",
-        "finished" | "queued" | "batch" | "execute" => "submission",
+        "finished" | "queued" | "batch" | "execpart" | "execute" => "submission",
         "compile" | "blob" | "pso" | "psowait" | "psomake" => "shaders",
         "pick" | "resolve" | "heap" | "publish" | "publication" | "descriptor resolution" => {
             "descriptors"

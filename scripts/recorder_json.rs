@@ -128,6 +128,7 @@ fn frame(out: &mut impl Write, f: &Frame, c: &Coverage, peer: Option<&Frame>) ->
     write!(out, r#"],"compute_samples":"#)?;
     super::recorder_binds::samples_json(out, f)?;
     super::recorder_pending::json(out, f)?;
+    super::recorder_submission::json(out, f)?;
     write!(out, r#","stage_ns":{{"#)?;
     for (i, (key, n)) in f.stages.iter().enumerate() {
         if i > 0 {

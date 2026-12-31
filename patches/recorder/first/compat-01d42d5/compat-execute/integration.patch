@@ -1,0 +1,266 @@
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 5d5d1c4..8a8558b 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -20990,6 +20990,7 @@ fn late_threads() {
+ /// as waiting for the card. The caller may hold the submission lock: the
+ /// thread that lands flights never takes it.
+ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
++    let _relay = crate::handoff::submission::enter(30);
+     let mut line = line();
+     if done(&line) {
+         return;
+@@ -26247,9 +26248,11 @@ impl Host {
+         crate::copystat::submission_begins();
+         #[cfg(feature = "diagnostics")]
+         let waiting = std::time::Instant::now();
++        let lock = crate::handoff::submission::enter(31);
+         let acquiring = crate::handoff::span("submitlock", 0, 0);
+         let submitted = lock_submitted(&self.submitted);
+         drop(acquiring);
++        drop(lock);
+         #[cfg(feature = "diagnostics")]
+         let prep = prep.acquired(waiting, std::time::Instant::now());
+         LockedSubmission { submitted, prep }
+diff --git a/crates/larp-gpu/src/list/thin.rs b/crates/larp-gpu/src/list/thin.rs
+index f617088..950fcfc 100644
+--- a/crates/larp-gpu/src/list/thin.rs
++++ b/crates/larp-gpu/src/list/thin.rs
+@@ -1554,6 +1554,7 @@ pub(crate) fn has_pending_work(lists: &[This]) -> bool {
+ /// The lists of ours for the title lists of a submission, in order, each
+ /// translated to its end (lists not written down as they are).
+ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
++    let _translate = crate::handoff::submission::enter(27);
+     let _counts = merge::enabled().then(|| merge::publish(lists));
+     // A repeat names the same recording. finish is idempotent and marking
+     // submitted here keeps the recording alive through the second pass.
+@@ -1583,7 +1584,9 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
+         written_down = true;
+         if !recording.done() {
+             let began = std::time::Instant::now();
++            let translation = crate::handoff::submission::enter(28);
+             recording.wait(true);
++            drop(translation);
+             stood = Some(stood.unwrap_or_default() + began.elapsed());
+         }
+         let written = held(&recording.live).serial();
+diff --git a/crates/larp-gpu/src/queue.rs b/crates/larp-gpu/src/queue.rs
+index 9d39f8b..0743604 100644
+--- a/crates/larp-gpu/src/queue.rs
++++ b/crates/larp-gpu/src/queue.rs
+@@ -1061,6 +1061,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
+     }
+     let _timed = crate::framewaits::call(crate::framewaits::Call::Execute);
+     crate::handoff::mark("execute", u64::from(count), 0, 0);
++    let _entry = crate::handoff::submission::enter(26);
+     if let Some(host) = crate::host::host() {
+         let coalesce = crate::heapfeed::coalesce_copy_submit();
+         // SAFETY: the title passes `count` lists.
+diff --git a/crates/larp-gpu/src/submitahead.rs b/crates/larp-gpu/src/submitahead.rs
+index 6f1778b..87350f2 100644
+--- a/crates/larp-gpu/src/submitahead.rs
++++ b/crates/larp-gpu/src/submitahead.rs
+@@ -596,7 +596,9 @@ fn wait_all(why: Drain) {
+ fn wait_all_with(why: Drain, target_captured: impl FnOnce()) {
+     let began = Instant::now();
+     let _waiting = crate::stall::doing(crate::stall::Doing::LineWait, why as u64);
++    let line = crate::handoff::submission::enter(29);
+     settle(&TitleLine, target_captured);
++    drop(line);
+     add(DRAINS + 2 * why as usize, 1);
+     add(
+         DRAINS + 2 * why as usize + 1,
+diff --git a/crates/larp-gpu/src/submitzones.rs b/crates/larp-gpu/src/submitzones.rs
+index d9aac3a..b3b95b9 100644
+--- a/crates/larp-gpu/src/submitzones.rs
++++ b/crates/larp-gpu/src/submitzones.rs
+@@ -176,7 +176,11 @@ fn to_if(connected: bool, open: impl FnOnce() -> Zone) {
+ }
+ 
+ /// In `place` until the guard goes.
+-pub(crate) fn enter(place: Place) -> Opened {
++pub(crate) fn enter(place: Place) -> (Opened, crate::handoff::submission::Scope) {
++    (enter_tracy(place), crate::handoff::submission::enter(place as u64))
++}
++
++fn enter_tracy(place: Place) -> Opened {
+     if !larp_tracy::ON {
+         return Opened { zone: None, outer: None, owns: false, prev_owned: false };
+     }
+@@ -184,7 +188,11 @@ pub(crate) fn enter(place: Place) -> Opened {
+ }
+ 
+ /// `Host::submit` until the guard goes: its first stage is the lock.
+-pub(crate) fn submission() -> Opened {
++pub(crate) fn submission() -> (Opened, crate::handoff::submission::Scope) {
++    (submission_tracy(), crate::handoff::submission::enter(Place::Lock as u64))
++}
++
++fn submission_tracy() -> Opened {
+     if !larp_tracy::ON {
+         return Opened { zone: None, outer: None, owns: false, prev_owned: false };
+     }
+@@ -210,6 +218,7 @@ impl Drop for Opened {
+ 
+ /// The next stage of a submission (or the next part of a place).
+ pub(crate) fn to(place: Place) {
++    crate::handoff::submission::to(place as u64);
+     if !larp_tracy::ON {
+         return;
+     }
+@@ -247,7 +256,7 @@ mod tests {
+     #[test]
+     fn connect_mid_submission_leaves_stage_empty_without_borrowing() {
+         if !larp_tracy::ON {
+-            let opened = submission();
++            let (opened, _scope) = submission();
+             assert!(!opened.owns && !opened.prev_owned && opened.zone.is_none());
+             return;
+         }
+diff --git a/crates/larp-recorder/src/handoff.rs b/crates/larp-recorder/src/handoff.rs
+index 536543d..ac6b8df 100644
+--- a/crates/larp-recorder/src/handoff.rs
++++ b/crates/larp-recorder/src/handoff.rs
+@@ -81,6 +81,7 @@ fn selected(kind: &str, bits: usize) -> bool {
+         "sleep" | "thread" => 1,
+         "site" | "eventset" | "semaphore" | "mutex" => 11,
+         "miplock" | "submitlock" | "heaplock" | "mipsowner" => 2,
++        "execpart" => 3,
+         "queued" | "drain" | "finished" | "batch" | "phase" | "execute" => return bits & ((1 << 3) | (1 << 13)) != 0,
+         "lockfast" | "lockwait" | "lockwake" => 22,
+         "runready" | "runerror" => 23,
+@@ -722,6 +723,8 @@ mod tests {
+         }
+         assert!(parse("cpu,unknown").is_err());
+         let bits = parse(" GPU, submission,gpu ").unwrap();
++        assert!(selected("execpart", bits) && selected("execpart", ALL));
++        assert!(!selected("execpart", parse("listlinks,presentation").unwrap()));
+         assert!(selected("phase", bits) && selected("signal", bits) && selected("returned", bits));
+         assert!(!selected("sample", bits) && !selected("wait", bits));
+         for (i, k) in [
+diff --git a/crates/larp-recorder/src/lib.rs b/crates/larp-recorder/src/lib.rs
+index 4fcda4f..f70457a 100644
+--- a/crates/larp-recorder/src/lib.rs
++++ b/crates/larp-recorder/src/lib.rs
+@@ -6,6 +6,7 @@ pub mod cpusample;
+ mod handoff;
+ pub mod packed;
+ pub mod lockspan;
++pub mod submission;
+ mod runnable;
+ pub use handoff::*;
+ 
+diff --git a/crates/larp-recorder/src/submission.rs b/crates/larp-recorder/src/submission.rs
+new file mode 100644
+index 0000000..75deb00
+--- /dev/null
++++ b/crates/larp-recorder/src/submission.rs
+@@ -0,0 +1,108 @@
++//! Exclusive CPU slices on one submission thread. Nested scopes pause the
++//! parent, including when the nested slice is below the reporting threshold.
++use std::{cell::Cell, marker::PhantomData, rc::Rc, time::Instant};
++
++#[derive(Clone, Copy)]
++struct Slice {
++    id: u64,
++    start: Instant,
++    depth: u64,
++}
++
++thread_local! {
++    static CURRENT: Cell<Option<Slice>> = const { Cell::new(None) };
++}
++
++/// A scope belongs to the thread whose previous slice it restores.
++#[must_use]
++pub struct Scope {
++    outer: Option<Option<Slice>>,
++    local: PhantomData<Rc<()>>,
++}
++
++fn elapsed(slice: Slice, now: Instant) -> Option<u64> {
++    let us = now.duration_since(slice.start).as_micros() as u64;
++    (us >= 100).then_some(us)
++}
++
++fn replace(next: Option<Slice>, now: Instant) -> Option<Slice> {
++    let prior = CURRENT.replace(next);
++    if let Some(slice) = prior
++        && let Some(us) = elapsed(slice, now)
++    {
++        crate::mark_at(now, "execpart", us, slice.id, slice.depth);
++    }
++    prior
++}
++
++/// IDs 0..25 mirror the pinned backend's Place enum. IDs 26 and up
++/// distinguish translation, queue and retirement work outside Tracy.
++pub fn enter(id: u64) -> Scope {
++    let outer = crate::recording("execpart").then(|| {
++        let depth = CURRENT.get().map_or(0, |s| s.depth + 1);
++        let now = Instant::now();
++        replace(
++            Some(Slice {
++                id,
++                start: now,
++                depth,
++            }),
++            now,
++        )
++    });
++    Scope {
++        outer,
++        local: PhantomData,
++    }
++}
++
++/// Switch a stage without ending the enclosing scope.
++pub fn to(id: u64) {
++    if let Some(slice) = CURRENT.get() {
++        let now = Instant::now();
++        replace(
++            Some(Slice {
++                id,
++                start: now,
++                ..slice
++            }),
++            now,
++        );
++    }
++}
++
++fn resume(outer: Option<Slice>, now: Instant) -> Option<Slice> {
++    outer.map(|slice| Slice {
++        start: now,
++        ..slice
++    })
++}
++
++impl Drop for Scope {
++    fn drop(&mut self) {
++        if let Some(outer) = self.outer {
++            let now = Instant::now();
++            replace(resume(outer, now), now);
++        }
++    }
++}
++
++#[test]
++fn resuming_excludes_child_and_keeps_stage_and_depth() {
++    use std::time::Duration;
++    let start = Instant::now();
++    let parent = Slice {
++        id: 17,
++        start,
++        depth: 2,
++    };
++    let now = start + Duration::from_millis(14);
++    let restored = resume(Some(parent), now).unwrap();
++    assert_eq!((restored.id, restored.depth), (17, 2));
++    assert_eq!(elapsed(restored, now + Duration::from_micros(99)), None);
++    assert_eq!(
++        elapsed(restored, now + Duration::from_micros(100)),
++        Some(100)
++    );
++    assert!(resume(None, now).is_none());
++}

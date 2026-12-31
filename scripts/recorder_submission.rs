@@ -1,0 +1,109 @@
+use super::{Frame, ms};
+use std::io::Write;
+
+// IDs mirror the pinned Place enum plus the recorder's six surrounding scopes.
+pub(super) fn label(id: u64) -> &'static str {
+    const STAGES: [&str; 32] = [
+        "Submission lock",
+        "Plan card order",
+        "Settle blocked work",
+        "Sweep",
+        "Begin preparation",
+        "Write watch",
+        "Deferred steps",
+        "List preludes",
+        "Batch flush",
+        "Snapshots",
+        "Send pieces",
+        "Send textures",
+        "Send small uploads",
+        "Before card send",
+        "Execute and signal",
+        "After send",
+        "Synchronous completion",
+        "Queue",
+        "Join",
+        "Most",
+        "Land",
+        "Release",
+        "Present",
+        "Signal",
+        "Wait",
+        "Frame wait",
+        "Queue entry",
+        "Prepare translated lists",
+        "Wait for list recording",
+        "Submission FIFO drain",
+        "Relay wait",
+        "Host submission lock",
+    ];
+    usize::try_from(id)
+        .ok()
+        .and_then(|i| STAGES.get(i))
+        .copied()
+        .unwrap_or("Unrecognized stage")
+}
+
+pub(super) fn show(out: &mut impl Write, f: &Frame) -> std::io::Result<()> {
+    if f.parts.is_empty() {
+        return Ok(());
+    }
+    writeln!(
+        out,
+        "<h3>CPU submission slices</h3><p>Exclusive slices of at least 100 µs, grouped by thread and shown where they ended. Threads may overlap.</p><table><tr><th>Thread</th><th>Stage</th><th>Depth</th><th>End from trace start</th><th>Wall time</th></tr>"
+    )?;
+    let mut parts: Vec<_> = f.parts.iter().collect();
+    parts.sort_by_key(|e| (e.tid, e.at));
+    for e in parts {
+        writeln!(
+            out,
+            "<tr><td>{}</td><td>{} ({})</td><td>{}</td><td>{:.3} ms</td><td>{:.3} ms</td></tr>",
+            e.tid,
+            label(e.b),
+            e.b,
+            e.c,
+            ms(e.at),
+            ms(e.a)
+        )?;
+    }
+    writeln!(out, "</table>")
+}
+
+pub(super) fn json(out: &mut impl Write, f: &Frame) -> std::io::Result<()> {
+    write!(out, r#","submission_slices":["#)?;
+    for (i, e) in f.parts.iter().enumerate() {
+        if i != 0 {
+            write!(out, ",")?;
+        }
+        write!(
+            out,
+            r#"{{"thread":{},"stage":"{}","id":{},"depth":{},"end_us":{},"duration_us":{}}}"#,
+            e.tid,
+            label(e.b),
+            e.b,
+            e.c,
+            e.at,
+            e.a
+        )?;
+    }
+    write!(out, "]")
+}
+
+#[test]
+fn slices_keep_thread_depth_and_duration() {
+    let data = format!(
+        "{}\n1,1,7,0,returned,0,0,0\n45000,2,8,0,execpart,25000,28,2\n46000,2,7,0,returned,0,0,0\n0,0,0,0,complete,3,0,8\n",
+        super::HEADER
+    );
+    let (rows, _, _) = super::collect(data.as_bytes()).unwrap();
+    let mut out = Vec::new();
+    show(&mut out, &rows[0]).unwrap();
+    assert!(
+        String::from_utf8(out)
+            .unwrap()
+            .contains("Wait for list recording (28)</td><td>2</td><td>45.000 ms</td><td>25.000 ms")
+    );
+    let mut out = Vec::new();
+    json(&mut out, &rows[0]).unwrap();
+    assert!(String::from_utf8(out).unwrap().contains(r#""thread":8,"stage":"Wait for list recording","id":28,"depth":2,"end_us":45000,"duration_us":25000"#));
+}
