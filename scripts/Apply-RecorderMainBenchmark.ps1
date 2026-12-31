@@ -1,6 +1,7 @@
 param(
     [Parameter(Mandatory)][string]$Source,
     [switch]$NeighborControl,
+    [switch]$SparseControl,
     [switch]$IndexOnly
 )
 # Use a disposable checkout. Verification uses a separate index and never writes source files.
@@ -50,5 +51,10 @@ if (!$NeighborControl) {
     $series = $series.manifest
     Add-VerifiedPatch $series.path $series.sha256
     Confirm-SourceTree $series.tree
+    if (!$SparseControl) {
+        $series = $baseline.'recorder-main-mesh'
+        Add-VerifiedPatch $series.path $series.sha256
+        Confirm-SourceTree $series.tree
+    }
 }
 Write-Output "RecorderMain benchmark tree $($series.tree)"

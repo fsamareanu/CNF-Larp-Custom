@@ -329,3 +329,31 @@ No shader translation changes. The neighbor control omits both patches.
 The optional view and lead overlays together now produce
 c55e8f87c02ff6f211b604c27212dc18904c8220. Verify with
 `cargo test --locked -p larp-gpu --test pipeline_sources`.
+
+### Mesh residency comparison
+
+The benchmark now adds [mesh prediction](../patches/prod/349b7cf531709508c2b0b1167a00372a65965a17/compat-mesh-state/integration.patch)
+after registration. Use -SparseControl to omit this last step. The default
+tree is 6a169665e13f49cd01ca84d6bb7a1df0ec81b673 or
+79d56fdf6c4f1dcc2d766338de3b2934bd54985a with view and lead diagnostics.
+The predictor uses exact state and local draw history at startup only.
+Up to 1,024 extra hints remain subject to existing memory guards.
+It added 635 resident graphics pipelines here. No draw or quality changes.
+
+Both warm diagnostic binaries predate manifest registration and shared
+the same seed. Results after the two confirmed transition windows, 3–300 s.
+
+| Metric | Sparse A | Mesh A | Mesh B | Sparse B |
+|---|---:|---:|---:|---:|
+| Over 35 / 40 / 50 ms | 5/3/1 | 3/1/0 | 9/6/3 | 16/11/5 |
+| Over 35 ms including transitions | 7 | 5 | 11 | 17 |
+| FPS | 56.52 | 56.04 | 56.17 | 56.45 |
+| 1% / 0.1% lows | 37.83/28.59 | 37.34/28.99 | 35.25/18.02 | 34.23/18.19 |
+| P95 / P99 ms | 21.61/23.57 | 21.97/23.91 | 21.73/23.48 | 21.54/23.69 |
+| Maximum ms | 51.675 | 48.039 | 259.477 | 234.782 |
+
+Over 35 ms fell 21 to 12 combined. The waits around 204, 235 and 247 s
+were absent on both mesh passes. Both B runs had a SmallSend slice over
+200 ms. No consistent improvement in FPS, worst frame or lows. Each log
+had the same indirect execution warning. Rewarm the registered trees
+separately before release validation.
