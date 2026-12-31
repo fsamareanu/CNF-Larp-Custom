@@ -168,10 +168,10 @@ the sampler logging correction. The patch is experimental.
 ## RecorderMain benchmark baseline — bounded mesh neighbors
 
 Use a clean disposable checkout at [01d42d5](https://git.larpcity.xyz/larpcity/larp/commit/01d42d501e2310af5358f2f4069841a8da525b05).
-Run `pwsh -File scripts/Apply-RecorderMainBenchmark.ps1 -Source <checkout>`.
+Run `pwsh -File scripts/Apply-RecorderMainBenchmark.ps1 -Source <checkout> -NeighborControl` for this historical control.
 This stages the recorder, the measured control stack and the [neighbor change](../patches/prod/a27b890d25da071bfd8a0d927312eb793e2d4a67/compat-nearby/integration.patch).
 It verifies the SHA-256 hashes and intermediate trees in recorder-main.json
-and production.json. The new tree is 18b0cddb0a271682a8ff2da0e8ce7df901e2ca5b.
+and production.json. The control tree is 18b0cddb0a271682a8ff2da0e8ce7df901e2ca5b.
 This is an isolated performance baseline only. Do not substitute it for the
 recorder-only series or apply it to a live package.
 
@@ -257,3 +257,47 @@ No gameplay errors. Batch A and Control B logged a dropped indirect
 execution at the cut. The warning reports once per signature. Inspect
 future captures for recurrence. Low sample counts and different startup
 retention limit generalization. No cross-device validation.
+
+## RecorderMain baseline with sparse pipeline residency
+
+Run `pwsh -File scripts/Apply-RecorderMainBenchmark.ps1 -Source <checkout>`
+on a clean disposable 01d42d5 checkout. After the neighbor control the
+[local patch](../patches/prod/c532fd1e8edb3d088c13874a8bd2cbda3d304e77/compat-sparse/integration.patch)
+produces tree c35da5565754c2066ccde81bd9dab006fb433ebc. The recorder-only
+recipe is unchanged. Related [upstream work](https://git.larpcity.xyz/larpcity/larp/pulls/5242)
+prioritizes background work on AMD. This experiment selects startup
+residency candidates from real prior draws, up to 1536 additional hints.
+Empty history yields none. Predictions never enter the draw history.
+Card and commit limits still apply. Shader translation and blob keys stay
+unchanged. Prime each executable's warm manifest independently.
+
+Use configuration/recorder-main-benchmark.env with isolated fixture paths,
+the same original 1588-key seed, 4K DLSS Performance M, 60 FPS cap, FG off.
+Record through second 301. Score 3–300 seconds and report the cut separately.
+Do not use the diagnostic learned-history or preview seeds for validation.
+
+| Metric | Control A | Native A | Native B | Control B |
+| --- | ---: | ---: | ---: | ---: |
+| Manifest loaded | Yes | No | Yes | Yes |
+| Gameplay over 35 / 40 / 50 ms | 21/9/2 | 11/3/1 | 11/8/2 | 18/8/4 |
+| With cut | 23/11/3 | 12/4/2 | 13/10/3 | 20/10/5 |
+| FPS | 56.57 | 56.46 | 56.24 | 56.17 |
+| 1% / 0.1% lows | 34.82/21.17 | 37.23/27.01 | 36.38/24.90 | 34.98/21.80 |
+| P95 / P99 ms | 21.41/23.70 | 21.57/23.55 | 21.72/24.09 | 21.80/24.13 |
+| Worst gameplay ms | 155.599 | 50.034 | 62.461 | 114.887 |
+| Slowest five seconds FPS | 46.72 | 46.16 | 46.21 | 45.82 |
+| Frames in 54–60 FPS band | 43.06% | 42.81% | 42.49% | 42.52% |
+| Entry ms | 492.9 | 517.5 | 525.9 | 517.9 |
+| Resident graphics pipelines | 3764 | 5145 | 5145 | 3808 |
+| PSO waits, including cut | 48 | 33 | 23 | 49 |
+| Summed PSO wait ms, including cut | 645.64 | 318.53 | 259.03 | 575.57 |
+| Worst at 275–280 s, ms | 155.599 | 23.872 | 24.644 | 114.887 |
+
+Native A generated its manifest with zero shader misses. Use the warm B
+pair for the matched estimate (18 to 11, 38.9% fewer over 35 ms). The four
+runs together gave 39 to 22 (43.6% fewer). Wait sums can overlap. Eight of
+nine waits from the original hitch disappeared in both native runs. Higher
+residency costs memory and startup work. No improvement in sustained FPS
+or latency across all scenes is established. Both controls warned of a
+dropped indirect execution once per signature. The lows and band still miss
+the targets. Whole-route observations on one NVIDIA system only.
