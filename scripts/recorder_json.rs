@@ -208,6 +208,7 @@ pub(super) fn write(
         above(100000),
         times.iter().map(|t| t.saturating_sub(35000)).sum::<u64>()
     )?;
+    c.timeline.json(&mut out, rows)?;
     super::recorder_memory::json(&mut out, rows)?;
     writeln!(out, r#""frames":["#)?;
     for (i, f) in rows.iter().enumerate() {
