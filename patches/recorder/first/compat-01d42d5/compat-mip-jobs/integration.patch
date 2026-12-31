@@ -1,0 +1,66 @@
+diff --git a/apps/larp/src/mips.rs b/apps/larp/src/mips.rs
+index be0a68f2de2fbdecd0d9456beecf76c81504dc7c..2338aa54b7954584643f6534f2b336add8a66db9 100644
+--- a/apps/larp/src/mips.rs
++++ b/apps/larp/src/mips.rs
+@@ -825,6 +825,8 @@ fn growth_from(held_from: Option<u32>, entries: u32, cur: u32) -> u32 {
+ /// drops, then its loads, then the count and the job moved to the reading
+ /// list, stamped with the reader's issued sequence.
+ extern "system" fn residency_update(job: u64) -> u64 {
++    // One completion per job, including jobs satisfied without issuing reads.
++    let start = larp_gpu::handoff::recording("mipjob").then(std::time::Instant::now);
+     let t = at();
+     let job = job as usize;
+     let mut counter: i32 = 0;
+@@ -860,6 +862,7 @@ extern "system" fn residency_update(job: u64) -> u64 {
+             // 0x140122DBB
+             t.pool_release(u64::from(out.unsigned_abs()) << 16);
+         }
++        let loads = start.map(|_| std::time::Instant::now());
+         let mut i = get::<u32>(job + 0x68);
+         let write_at = get::<u32>(job + 0x6C);
+         if write_at != i {
+@@ -928,6 +931,7 @@ extern "system" fn residency_update(job: u64) -> u64 {
+                 }
+             }
+         }
++        let publish = start.map(|_| std::time::Instant::now());
+         // 0x14012308B
+         let pages_in = get::<i32>(job + 0x78);
+         t.pool_gives(job_gives(pages_in, counter));
+@@ -942,6 +946,14 @@ extern "system" fn residency_update(job: u64) -> u64 {
+         put::<usize>(tail, job);
+         let seq = t.call0(t.m.calls.issued_seq);
+         put::<u64>(job + 0x58, seq);
++        if let (Some(start), Some(loads), Some(publish)) = (start, loads, publish) {
++            larp_gpu::handoff::mark(
++                "mipjob",
++                loads.duration_since(start).as_nanos() as u64,
++                publish.duration_since(loads).as_nanos() as u64,
++                publish.elapsed().as_nanos() as u64,
++            );
++        }
+         seq
+     }
+ }
+diff --git a/crates/larp-recorder/src/handoff.rs b/crates/larp-recorder/src/handoff.rs
+index c7f1e2e53cec85bfac6632a1e83e3fe73146ea4c..7419aebde6fa515c7de232ab9aef0e33589d77d4 100644
+--- a/crates/larp-recorder/src/handoff.rs
++++ b/crates/larp-recorder/src/handoff.rs
+@@ -101,7 +101,7 @@ fn selected(kind: &str, bits: usize) -> bool {
+         "mip" | "ready" | "retire" | "pressure" => 6,
+         "pick" | "resolve" | "mirrorpeak" | "heap" | "publish" => 7,
+         "pso" | "blob" | "compile" | "psomake" | "psowait" | "psodeclare" | "psofirst" => 8,
+-        "request" | "read" | "unpack" | "storage" | "landing" | "mipreg" | "mipissue" => 9,
++        "request" | "read" | "unpack" | "storage" | "landing" | "mipreg" | "mipissue" | "mipjob" => 9,
+         "host" | "dxgi" | "reflex" | "call" | "cap" | "view" => 10,
+         // Clock anchors are shared by all reports.
+         "returned" | "present" => return bits != 0,
+@@ -776,7 +776,7 @@ mod tests {
+     }
+     #[test]
+     fn mip_request_steps_belong_to_storage() {
+-        for kind in ["mipreg", "mipissue"] {
++        for kind in ["mipreg", "mipissue", "mipjob"] {
+             assert!(selected(kind, parse("storage").unwrap()));
+             assert!(!selected(kind, parse("memory").unwrap()));
+         }
