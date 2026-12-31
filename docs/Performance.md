@@ -885,3 +885,51 @@ preparation across workers, inputs took 3.094 ms and sizing 0.472 ms.
 The [#1810 sizing experiment](../patches/experiments/recorder-main/larpcity-1810/519cfafb57e36dc1216d0c094c1106ad045b78e4/README.md)
 improved the small synthetic case but has insufficient scope to explain
 the 21.232 ms excess over 35 ms. Leave it outside the baseline.
+
+
+### Native compute priming stays experimental
+
+[Local pilot](../patches/experiments/recorder-main/compat-native-compute-prime/integration.patch)
+on 0dce4ff72edc3df04f3196b36946edde78bee130 produces
+6649c5df956867de22ec51c98267e1b01fe3ddf0. Prior guarded priming
+recorded a DIRECT list for compute. This experiment records an
+unsubmitted COMPUTE list for each retained, unrequested compute PSO
+during warmup on native Windows NVIDIA compute. No new switch or
+gameplay instrumentation. Each private allocator outlives Close.
+The [first-bind guard](https://git.larpcity.xyz/larpcity/larp/commit/4e27a270)
+stays intact. Review endpoints were unavailable. Warm manifests
+independently. No changes to shader translation or pipeline descriptions.
+
+Eleven tests passed including eligibility, guard, routing, pipeline_sources
+and native compute submission on hardware with zero debug warnings/errors.
+Locked release built. Full regression skipped for this rejected pilot.
+The first run primed 2,681 pipelines without errors and generated a
+manifest. Compare the next pilot pass with the fresh control below.
+Both used the shared table profile and seed, zero shader misses, and
+83,652 completed pipelines. Exclude only [120.85,121.05) at 3–140 s.
+
+| Metric | Warm control | Native prime |
+|---|---:|---:|
+| Manifest entries | 83,657 | 83,669 |
+| Entry ms | 500.6 | 500.6 |
+| Over 35 / 40 / 50 ms including cut | 6/3/2 | 11/5/2 |
+| Gameplay over 35 / 40 / 50 ms | 4/1/1 | 10/4/1 |
+| FPS | 57.81 | 57.76 |
+| 1% / 0.1% lows | 35.13/27.06 | 33.94/23.85 |
+| P95 / P99 ms | 20.86/24.88 | 20.97/25.10 |
+| Worst gameplay ms | 50.114 | 51.241 |
+| 54–60 FPS share | 46.39% | 46.16% |
+
+The longest frame at 15.7–16.1 s had 227 and 226 lists respectively.
+Between submission calls five and six both had 15 recorded admission
+peaks. The largest sum on one worker was 2.306 vs 2.469 ms. These
+are compute bindings, not evidence of the physical type of each list.
+The pilot logged another indirect drop warning. Both had pre-entry
+queue warnings and no errors. No persistent corruption was apparent
+in sampled images. No reverse pair given the failed screen. Restored
+the shared table source and executable in the isolated fixture.
+
+Across both earlier long runs, 117–140 s excluding the confirmed cut
+accounted for 196.2 of 353.3 ms and 144.7 of 341.7 ms of total interval
+time beyond 25 ms (shared table and grouped lazy respectively). This
+excess is the sum of max(interval minus 25 ms, 0) over gameplay frames.

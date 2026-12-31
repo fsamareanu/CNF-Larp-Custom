@@ -1,0 +1,91 @@
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+index b2d9977735c28fe2bdd951e458969daed18843f1..5cf86baf670e876011e30aa62b3bbee0e71d09a7 100644
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -487,6 +487,26 @@ impl Pending {
+         if made.is_none() || !self.release_finished(always_keep, keep_drawn || keep_quad) {
+             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
+             kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
++            if let Some(pipeline) = made.as_ref() {
++                if should_prime_native(
++                    pipeline.compute,
++                    warming_up(),
++                    self.asked.load(Ordering::Relaxed),
++                    crate::queues::compute_type() == crate::queues::COMPUTE_TYPE,
++                ) && crate::host::is_nvidia_on_windows()
++                {
++                    match prime_native(pipeline) {
++                        Ok(()) => {
++                            PRIMED_NATIVE.fetch_add(1, Ordering::Relaxed);
++                        }
++                        Err(error) => {
++                            if PRIME_FAILURES.fetch_add(1, Ordering::Relaxed) == 0 {
++                                tracing::warn!(?error, "native compute preparation failed, retaining normal bind");
++                            }
++                        }
++                    }
++                }
++            }
+             self.publish(made);
+         } else {
+             RELEASED.fetch_add(1, Ordering::Relaxed);
+@@ -1463,6 +1483,34 @@ impl SystemCommit {
+     }
+ }
+ 
++static PRIMED_NATIVE: AtomicU64 = AtomicU64::new(0);
++static PRIME_FAILURES: AtomicU64 = AtomicU64::new(0);
++
++fn should_prime_native(compute: bool, holding: bool, asked: u64, native: bool) -> bool {
++    compute && holding && asked == u64::MAX && native
++}
++
++// A DIRECT scratch list need not follow the same driver path as a native
++// COMPUTE list. Do this before publication and leave FirstBind untouched.
++fn prime_native(pipeline: &HostPipeline) -> windows::core::Result<()> {
++    use windows::Win32::Graphics::Direct3D12::{ID3D12CommandAllocator, ID3D12GraphicsCommandList};
++
++    let Some(host) = crate::host::host() else {
++        return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
++    };
++    let kind = crate::queues::COMPUTE_TYPE;
++    // SAFETY: the retained compute PSO and root belong to this device.
++    // The private allocator and pipeline outlive Close. No commands are
++    // submitted and the allocator is never reset or shared.
++    unsafe {
++        let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(kind)?;
++        let list: ID3D12GraphicsCommandList = host.device.CreateCommandList(0, kind, &allocator, None)?;
++        list.SetComputeRootSignature(&pipeline.root);
++        list.SetPipelineState(&pipeline.pso);
++        list.Close()
++    }
++}
++
+ /// Graphics pipelines kept for draws, including those retained at warmup, compute
+ /// pipelines kept resident (all by default; previously dispatched with
+ /// `LARP_KEEP_COMPUTE=dispatched`), and pipelines released as soon as made
+@@ -4212,6 +4260,8 @@ fn progress() {
+                     let measured = MAKE_TIMES.read().shader_weight();
+                     tracing::info!(
+                         made,
++                        primed_native = PRIMED_NATIVE.load(Ordering::Relaxed),
++                        prime_failures = PRIME_FAILURES.load(Ordering::Relaxed),
+                         resident_graphics = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
+                         not_kept_card_ceiling = CARD_PRELOAD_REFUSED.load(Ordering::Relaxed),
+                         loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
+@@ -10342,6 +10392,15 @@ mod tests {
+         drop(making);
+     }
+ 
++    #[test]
++    fn native_prime_requires_unrequested_compute_in_native_warmup() {
++        assert!(should_prime_native(true, true, u64::MAX, true));
++        assert!(!should_prime_native(false, true, u64::MAX, true));
++        assert!(!should_prime_native(true, false, u64::MAX, true));
++        assert!(!should_prime_native(true, true, 0, true));
++        assert!(!should_prime_native(true, true, u64::MAX, false));
++    }
++
+     #[test]
+     fn the_menu_and_the_loading_screen_lend_the_reserve_until_they_end() {
+         super::super::isolated_pipeline_test(&[("LARP_PIPELINE_HOLD_RESERVE", "")], || {
