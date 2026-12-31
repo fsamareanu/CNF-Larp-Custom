@@ -969,3 +969,39 @@ the signaling worker. The pilot had two 64 KiB calls totaling 8.14 ms
 in the same burst. Wall time includes scheduling delays. The isolated
 size improvement did not carry over to the primary count. No reverse
 pair. Restored the shared table source and both private executable copies.
+
+
+### Mixed small mip reads stay experimental
+
+[Local pilot](../patches/experiments/recorder-main/compat-page-mip-stacks/integration.patch)
+on 0dce4ff72edc3df04f3196b36946edde78bee130 replays to
+aaf1ee04a89168575704bffdcb746598176db3a2. It replaces the previous
+experiment for this comparison. Reuse retired 4 KiB multiples through
+64 KiB with a 16 MiB aggregate ceiling inside the original 32 MiB.
+The 64 KiB case can still borrow a larger general buffer. Eight targeted
+tests passed. Same warm seed and recorder settings as the previous
+116–140 second comparison. No lost events, errors or visible corruption
+in sampled screenshots. Startup warnings remain.
+
+| Metric | Shared table | 12 KiB | Mixed |
+| --- | ---: | ---: | ---: |
+| Entry ms | 524.6 | 578.6 | 577.7 |
+| Full >35/40/50 ms | 5/3/2 | 8/4/1 | 6/3/1 |
+| Gameplay >35/40/50 ms | 3/1/1 | 6/2/0 | 4/1/0 |
+| Gameplay FPS | 50.55 | 49.85 | 48.85 |
+| Gameplay 1% / 0.1% low | 28.96 / 21.19 | 27.73 / 23.99 | 28.50 / 24.20 |
+| Gameplay P95 / P99 ms | 25.46 / 30.46 | 26.14 / 33.29 | 26.66 / 32.47 |
+| Gameplay worst ms | 57.275 | 42.035 | 44.878 |
+| Gameplay 54–60 FPS share | 27.95% | 24.30% | 21.88% |
+| Small reads, whole window | 22653 | 22765 | 23249 |
+| Small read durations summed, ms | 33.458 | 34.777 | 12.341 |
+| Small read durations at 122.35–122.60 s, ms | 14.544 | 10.478 | 1.046 |
+
+Gameplay excludes [120.85,121.05). The 44.878 ms frame at 122.456 s
+included an 18.692 ms title wait. The matching signal came 12 us before
+return. That worker finished 1,680 mip calls during the frame, spanning
+15.754 ms from first to last marker. Timed acquisition and clearing
+totaled 2.874 ms (individual durations truncated to microseconds).
+The other work between markers requires separate attribution. No
+reverse pair given the increased gameplay count and worse percentiles.
+Restored baseline source and both private executables.

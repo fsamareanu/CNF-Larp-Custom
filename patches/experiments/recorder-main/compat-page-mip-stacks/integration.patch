@@ -1,0 +1,142 @@
+diff --git a/crates/larp-gpu/src/mips.rs b/crates/larp-gpu/src/mips.rs
+index d821c96955ad68079c9187fbf69688027642ce06..eeb57554851eda77997d314f2736c6b1444edb05 100644
+--- a/crates/larp-gpu/src/mips.rs
++++ b/crates/larp-gpu/src/mips.rs
+@@ -557,20 +557,48 @@ struct Buffer {
+ // search bounded even for small reads. Never wait for the pool (Drop can
+ // run under MIPS), and never acquire MIPS while holding the pool.
+ #[derive(Default)]
+-struct ReadPool(Mutex<Vec<Box<[u8]>>>);
++struct ReadPool(Mutex<IdleReads>);
+ 
+-static READ_POOL: ReadPool = ReadPool(Mutex::new(Vec::new()));
++#[derive(Default)]
++struct IdleReads {
++    general: Vec<Box<[u8]>>,
++    pages: [Vec<Box<[u8]>>; 16],
++    page_bytes: usize,
++}
++
++static READ_POOL: ReadPool = ReadPool(Mutex::new(IdleReads {
++    general: Vec::new(),
++    pages: [const { Vec::new() }; 16],
++    page_bytes: 0,
++}));
+ 
+ impl ReadPool {
+     const LIMIT: usize = 32 << 20;
+     const SLOTS: usize = 16;
+ 
++    // Streaming bursts mix thousands of small reads. Give page multiples
++    // through 64 KiB an exact stack each, sharing half the idle byte limit.
++    fn bucket(len: usize) -> Option<usize> {
++        (len != 0 && len <= Self::PAGE && len % 4096 == 0).then(|| len / 4096 - 1)
++    }
++
+     // Allow at most one extra 64 KiB page per outstanding large read.
+     const PAGE: usize = 64 << 10;
+ 
+     fn zeroed(&self, len: usize, nearby: bool) -> Box<[u8]> {
+         let reused = self.0.try_lock().ok().and_then(|mut pool| {
+             let mut best = None;
++            if let Some(index) = Self::bucket(len) {
++                if let Some(block) = pool.pages[index].pop() {
++                    pool.page_bytes -= len;
++                    return Some(block);
++                }
++                // A 64 KiB read may still borrow a larger general slot.
++                if !nearby || len < Self::PAGE {
++                    return None;
++                }
++            }
++            let pool = &mut pool.general;
+             let mut slack = Self::PAGE;
+             for (i, block) in pool.iter().enumerate().rev() {
+                 if block.len() == len {
+@@ -603,11 +631,21 @@ impl ReadPool {
+             let idle = std::mem::take(&mut *pool);
+             drop(pool);
+             drop(idle);
+-        } else if pool.len() < Self::SLOTS && bytes.len() <= Self::LIMIT - pool.iter().map(|b| b.len()).sum::<usize>() {
+-            pool.push(bytes);
+-        } else {
+-            drop(pool);
+-            drop(bytes);
++            return;
++        }
++        let retained = pool.page_bytes
++            + pool.general.iter().map(|b| b.len()).sum::<usize>();
++        if bytes.len() <= Self::LIMIT - retained {
++            if let Some(index) = Self::bucket(bytes.len()) {
++                if pool.page_bytes + bytes.len() <= Self::LIMIT / 2
++                    && pool.pages[index].try_reserve(1).is_ok()
++                {
++                    pool.page_bytes += bytes.len();
++                    pool.pages[index].push(bytes);
++                }
++            } else if pool.general.len() < Self::SLOTS {
++                pool.general.push(bytes);
++            }
+         }
+     }
+ }
+@@ -6569,12 +6607,56 @@ mod upload_image_tests {
+         for _ in 0..=ReadPool::SLOTS {
+             pool.recycle(vec![1; 16].into_boxed_slice(), Normal);
+         }
+-        assert_eq!(pool.0.lock().unwrap().len(), ReadPool::SLOTS);
++        assert_eq!(pool.0.lock().unwrap().general.len(), ReadPool::SLOTS);
+         pool.recycle(clean, Tight);
+-        assert!(pool.0.lock().unwrap().is_empty());
++        assert!(pool.0.lock().unwrap().general.is_empty());
+         pool.recycle(vec![0; ReadPool::LIMIT].into_boxed_slice(), Normal);
+         pool.recycle(other, Normal);
+-        assert_eq!(pool.0.lock().unwrap().len(), 1);
++        assert_eq!(pool.0.lock().unwrap().general.len(), 1);
++    }
++
++    #[test]
++    fn read_pool_page_stacks_are_exact_bounded_and_nonblocking() {
++        use crate::commit_pressure::CommitPressure::{Normal, Tight};
++        let pool = ReadPool::default();
++        assert_eq!(ReadPool::bucket(0), None);
++        assert_eq!(ReadPool::bucket(4095), None);
++        assert_eq!(ReadPool::bucket(ReadPool::PAGE + 4096), None);
++        for n in 1..=16 {
++            let len = n * 4096;
++            let dirty = vec![0xbc; len].into_boxed_slice();
++            let address = dirty.as_ptr();
++            pool.recycle(dirty, Normal);
++            let guard = pool.0.lock().unwrap();
++            let busy = pool.zeroed(len, true);
++            assert_ne!(busy.as_ptr(), address);
++            pool.recycle(busy, Normal);
++            drop(guard);
++            let other = pool.zeroed(len - 1, true);
++            assert_ne!(other.as_ptr(), address);
++            let clean = pool.zeroed(len, false);
++            assert_eq!(clean.as_ptr(), address);
++            assert!(clean.iter().all(|&byte| byte == 0));
++            assert_eq!(pool.0.lock().unwrap().page_bytes, 0);
++        }
++        let half = ReadPool::LIMIT / 2;
++        for _ in 0..=half / ReadPool::PAGE {
++            pool.recycle(vec![1; ReadPool::PAGE].into_boxed_slice(), Normal);
++        }
++        pool.recycle(vec![0; half + 1].into_boxed_slice(), Normal);
++        let guard = pool.0.lock().unwrap();
++        assert_eq!(guard.page_bytes, half);
++        assert!(guard.general.is_empty());
++        drop(guard);
++        pool.recycle(vec![0; half].into_boxed_slice(), Normal);
++        pool.recycle(vec![0; 4096].into_boxed_slice(), Tight);
++        let guard = pool.0.lock().unwrap();
++        assert!(guard.general.is_empty() && guard.pages.iter().all(Vec::is_empty));
++        assert_eq!(guard.page_bytes, 0);
++        drop(guard);
++        pool.recycle(vec![0; ReadPool::LIMIT].into_boxed_slice(), Normal);
++        pool.recycle(vec![0; 4096].into_boxed_slice(), Normal);
++        assert_eq!(pool.0.lock().unwrap().page_bytes, 0);
+     }
+ 
+     #[test]
