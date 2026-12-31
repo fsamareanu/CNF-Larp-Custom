@@ -164,3 +164,17 @@ With the recorder off, the slowest frame from 12.6 to 13.3 seconds took
 The 121-second hitch remained at 55.22 ms. Repeatability is unconfirmed.
 The tested tree was `729721e58b5a8c898ef50b2b4cf1baea73884508` before
 the sampler logging correction. The patch is experimental.
+
+## Multiple confirmed transitions
+
+Build with "rustc --edition 2024 scripts/route_score.rs". Supply a contiguous frames.csv export.
+
+Use `route_score 120.85 121.05 --cut 277.45 277.85 frames.csv` only on the
+matching five-minute route. The second window covers the recorded cinematic
+director handoff to gameplay, observed at 277.46–277.54 s across four passes.
+The first window covers a verified visual cut. Recheck timing before reuse.
+The scorer reports every supplied half-open interval separately and retains
+the full result. It resets rolling windows on exclusions. Additional ordered
+windows may be supplied with repeated `--cut START END` arguments. Reset
+requests by themselves do not establish visible cuts. Keep the complete
+transition timeline in the inspector even for markers outside excluded windows.
