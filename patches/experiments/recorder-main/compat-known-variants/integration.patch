@@ -1,0 +1,84 @@
+diff --git a/crates/larp-gpu/src/pipeline/created/sparse.rs b/crates/larp-gpu/src/pipeline/created/sparse.rs
+index d8963ea4d665a467a6ee8a6be8a5c68a4848b94a..c73a512181d2e0cc0f0287243a52634c7ba350a5 100644
+--- a/crates/larp-gpu/src/pipeline/created/sparse.rs
++++ b/crates/larp-gpu/src/pipeline/created/sparse.rs
+@@ -139,6 +139,33 @@ fn extend_mesh(
+             remaining -= 1;
+         }
+     }
++
++    // Spend only leftover slots. A draw can use a known pixel program in
++    // a different pass. Require independent draw history for the program
++    // and for the exact state nearby. Never use a hint as history.
++    for (i, recipe) in recipes.iter().enumerate() {
++        if remaining == 0 {
++            break;
++        }
++        if recipe.drawn || !recipe.mesh || hints[i] {
++            continue;
++        }
++        let (Some(pixel), Some(state)) = (recipe.pixel, recipe.state) else {
++            continue;
++        };
++        if frequency[&pixel] > 8 || !seen.contains(&pixel) {
++            continue;
++        }
++        let around = |n: usize| &recipes[i.saturating_sub(n)..recipes.len().min(i + n + 1)];
++        if !around(1).iter().any(|r| r.drawn)
++            && around(HALF)
++                .iter()
++                .any(|r| r.drawn && r.state == Some(state) && r.pixel != Some(pixel))
++        {
++            hints[i] = true;
++            remaining -= 1;
++        }
++    }
+ }
+ 
+ #[cfg(test)]
+@@ -241,4 +268,45 @@ mod tests {
+         extend_mesh(&rows, &freq, &mut hints, 1024);
+         assert!(!hints.contains(&true));
+     }
++
++    #[test]
++    fn known_mesh_variants_use_only_unspent_slots_and_real_history() {
++        let mut rows: Vec<_> = (0..400)
++            .map(|i| {
++                let mut r = row(false, false, Some(i));
++                r.mesh = true;
++                r.state = Some(1);
++                r
++            })
++            .collect();
++        rows[0].drawn = true;
++        rows[0].state = Some(2);
++        rows[320].drawn = true;
++        rows[320].state = Some(3);
++        for i in [191, 192, 193, 194, 195, 319] {
++            rows[i].pixel = Some(0);
++            rows[i].state = Some(3);
++        }
++        rows[194].state = Some(4);
++        rows[195].mesh = false;
++        rows[196].state = Some(3);
++        let mut freq: HashMap<_, _> = rows.iter().map(|r| (r.pixel.unwrap(), 1)).collect();
++        freq.insert(0, 7);
++        let mut hints = vec![false; rows.len()];
++        extend_mesh(&rows, &freq, &mut hints, 4);
++        assert!(hints[192] && hints[193]);
++        assert_eq!(hints.iter().filter(|&&v| v).count(), 2);
++        hints.fill(false);
++        freq.insert(0, 9);
++        extend_mesh(&rows, &freq, &mut hints, 4);
++        assert!(!hints.contains(&true));
++        freq.insert(0, 7);
++        // A later high-priority prediction must win the only slot.
++        rows[320].state = Some(1);
++        rows[300].state = Some(1);
++        rows[192].state = Some(1);
++        extend_mesh(&rows, &freq, &mut hints, 1);
++        assert!(hints[296] && !hints[192]);
++        assert_eq!(hints.iter().filter(|&&v| v).count(), 1);
++    }
+ }
