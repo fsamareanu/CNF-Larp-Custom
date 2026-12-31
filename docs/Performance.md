@@ -552,3 +552,38 @@ call and execute markers. Only 18,270 thread cycles accrued during
 or scheduler event delayed it. Keep the frame. Check the handoff chain
 rather than attributing this difference to RT barrier work. No logged
 errors. The latter two runs had the previously observed indirect warning.
+
+### What released the title thread in the 227-list frame
+
+The grouped benchmark with the 83,654-entry warm manifest was sampled
+from DLSS +13 to +19 s. Add cpu, scheduler, quiet, wakes, locks, recording,
+listlinks, mutexes, runnable and pipelinebind to bindphases, psouse and the
+profile groups. This is a diagnostic capture, not a scoring run. The CPU
+sampler reported 1,115 rounds and 1,062.5 ms of its own time. All
+299 measured intervals were retained, three above 35 ms, two above 40
+and one above 50. No lost recorder events. The indirect warning appeared
+later, outside this capture. No errors or obvious screenshot corruption.
+
+At +15.977 s the 83.204 ms frame included 68.697 ms of title waits.
+The longest successful wait on semaphore 5204 ran 45.465 ms. Its only
+matching recorded signal was from thread 11308, 8 microseconds before
+return. That thread waited 45.851 ms on event 6944 (44.923 ms overlap).
+Worker 3668 set that event 9 microseconds before the inner wait returned.
+The intermediary signaled the semaphore 534 microseconds after waking.
+Handles and thread identifiers describe this capture only.
+
+Worker 3668 completed 38 slow binds totaling 14.480 ms during the
+overlap. Nested inside those were 23 slow pipeline calls totaling
+9.116 ms, 20 with no prior calls. Of ten CPU samples during the overlap,
+five had a caller at draw.rs:12449 (ExecuteIndirect), four in the
+pipeline bind timer and one at draw.rs:8093. The module was the NVIDIA
+driver for eight samples and ntdll for two. Caller addresses were
+resolved against the matching executable and private PDB. Sample counts
+are not durations. The dispatchprobe timer covers direct dispatch only.
+Measure indirect issue latency before changing barriers or pipeline policy.
+
+A prior diagnostic with different probes had the same two-stage handoff
+but two different final workers. The earlier worker recorded 18 RT batches.
+The later worker recorded 26 first-pipeline markers. The 83 ms frame's
+last signaling worker had no recorded RT batches. Do not infer that RT
+build count alone explains the delay or sum nested and parallel work.
