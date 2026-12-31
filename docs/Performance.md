@@ -1041,3 +1041,31 @@ The pilot's smaller maximum came with a faster 15.92 s frame. In the
 targeted 122–124 s interval the maximum went from 35.829 to 49.293 ms.
 No improvement in the primary count and both lows fell. No reverse pair.
 Restored the instrumented baseline and verified both private binaries.
+
+
+### Single mip shape lookup stays experimental
+
+[Local pilot](../patches/experiments/recorder-main/compat-first-shape/integration.patch)
+on c5d291f8c3d271cd9a138fefc3e56ba25d4b5230 replays to
+3bf49c52c532c80efa9187c94c00d9c1b1283417. Resolve the first requested
+view once and reserve the initial change before locking the handle table.
+No new controls or cache changes. Targeted tests passed (62, four ignored).
+
+Same warm seed, 83,657 entries, benchmark settings with bindphases and psouse.
+Gameplay excludes [120.85,121.05) at 3–140 seconds. Entry is separate.
+
+| Metric | Control A | Pilot A | Pilot B | Control B |
+|---|---:|---:|---:|---:|
+| Entry ms | 513.3 | 531.2 | 504.3 | 563.8 |
+| Full >35/40/50 ms | 9/3/1 | 7/5/2 | 12/7/2 | 9/2/1 |
+| Gameplay >35/40/50 ms | 8/2/1 | 5/4/1 | 10/5/1 | 7/1/0 |
+| Gameplay FPS | 57.89 | 58.04 | 57.68 | 57.87 |
+| Gameplay 1% / 0.1% lows | 35.12/24.98 | 35.10/24.56 | 33.10/23.65 | 35.96/26.67 |
+| Gameplay P95 / P99 ms | 20.82/24.24 | 20.61/24.33 | 21.00/26.16 | 20.84/24.35 |
+| Worst gameplay ms | 54.648 | 58.415 | 51.589 | 46.072 |
+| 54–60 FPS share | 46.60% | 46.12% | 46.69% | 46.38% |
+
+The pooled >35 ms count tied at 15. Time beyond 35 ms rose from
+63.004 to 113.212 ms. The indirect execution drop warning occurred
+on both pilots and the reversed control. No errors. Restore the
+instrumented control. Keep the shared table optimization enabled.
