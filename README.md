@@ -240,7 +240,7 @@ Names are case insensitive. Spaces and duplicates are allowed. Use all or none a
 | submission | Queue tickets, drains, batch size, list count, residence and exclusive worker stage totals in ns. The offline report shows measured and uncovered time per batch in ms. |
 | gpu | Title fence values, relay waits and raw GPU tick ranges on landed lists via card timing |
 | `recycle` | List reuse, recycling, allocator resets and pool acquisition times. |
-| `rtprep` | Input translation, sizing, placement, refresh and callback timing. |
+| `rtprep` | In the isolated user.env beside options.ini use `LARP_RECORDER_FEATURES=presentation,rtprep,rtbuild` with a capture path or keep `all`. Check play.log and handoff.csv for preparation and per-part refresh in CPU ns. [RecorderMain timing boundaries](docs/Recorder.md#recorder-on-larpcity-01d42d5). |
 | `packedreads` | Packed index header and block reads, including kernel fallback counts, failures, totals and peaks. |
 | `mutexes` | Contested acquisition time, hold duration and overlapping owners for instrumented locks. |
 | `runnable` | Ready thread observations and scheduling delay bounds. |

@@ -96,7 +96,10 @@ if ($private) {
         Add-RecorderPatch $order.patch $order.integrationTree
         $dispatch = Join-Path $patches "$($order.dispatchPatch).patch"
         Assert-Equal (Get-FileHash -LiteralPath $dispatch).Hash $order.dispatchSha256 'Dispatch probe'
-        Add-RecorderPatch $order.dispatchPatch $order.tree
+        Add-RecorderPatch $order.dispatchPatch $order.dispatchTree
+        $rtPatch = Join-Path $patches "$($order.rtPatch).patch"
+        Assert-Equal (Get-FileHash -LiteralPath $rtPatch).Hash $order.rtSha256 'RT recorder'
+        Add-RecorderPatch $order.rtPatch $order.tree
         git -C $src diff --quiet
         if (!$SourceOnly) {
             & "$PSScriptRoot/scripts/Compile.ps1" -Source $src -Output $Output -StageShaders -Test:$Test

@@ -1,0 +1,316 @@
+diff --git a/crates/larp-gpu/src/rt.rs b/crates/larp-gpu/src/rt.rs
+index 0349834..646a947 100644
+--- a/crates/larp-gpu/src/rt.rs
++++ b/crates/larp-gpu/src/rt.rs
+@@ -115,6 +115,8 @@ use crate::host::{HostList, RtResource, host, transition, uav_barrier_for};
+ use crate::sparse::{Class, Span, Sparse};
+ 
+ mod compact;
++mod timing;
++use timing::{BuildTiming, PrepClock};
+ 
+ /// The pool's size, `LARP_RT_POSITIONS_MB` (MiB, 1 to 4095: a pool offset is a dword),
+ /// default [`POOL_MB`]. The triangles alive are not known before a run counts them; the report
+@@ -3569,6 +3571,7 @@ fn read_build_batch_with(
+ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
+     let Some(ready) = ready() else { return };
+     C[C_CALL_BUILDS].fetch_add(1, Ordering::Relaxed);
++    let mut prep = PrepClock::start();
+     let count = count.min(4096) as usize;
+     // Every description's scratch address (+0x28): each build's range ends where the next of
+     // the call begins.
+@@ -3580,14 +3583,15 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
+     );
+     let mut jobs: Vec<Job> = Vec::new();
+     for (k, (i, dest, hdr, posts)) in entries.into_iter().enumerate() {
+-        if let Some(mut job) = job_with_header(dest, hdr) {
++        if let Some(mut job) = PrepClock::input(&mut prep, || job_with_header(dest, hdr)) {
+             job.posts = posts;
+-            size_job(ready, &mut job);
++            PrepClock::size(&mut prep, || size_job(ready, &mut job));
+             // An update writes where its source stands and needs the source's bytes (D3D12: "the
+             // memory requirement for the output acceleration structure is the same as in the
+             // input"), not a full build's: the title updates a compacted structure in the range
+             // it allocated at the compacted size. An update with no structure to update is made
+             // a full build ([`record_jobs`]) and needs a full build's.
++            let start = prep.as_ref().map(|_| std::time::Instant::now());
+             let plan = job.reservation(&jobs, || sources.of(k));
+             let need = plan.bytes;
+             let what = match (plan.updating(), job.flags & 0x20 != 0) {
+@@ -3596,13 +3600,22 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
+                 _ => "a build",
+             };
+             let Some((block, span)) = placed(dest, need, what) else {
++                if let (Some(clock), Some(at)) = (&mut prep, start) {
++                    clock.placed(at);
++                }
+                 refuse_build(&mut jobs, dest, |dest| sources.clear(dest, clear_destination));
+                 continue;
+             };
+             let Some((scratch, scratch_resource)) = title_scratch(scratches[i], &scratches) else {
++                if let (Some(clock), Some(at)) = (&mut prep, start) {
++                    clock.placed(at);
++                }
+                 refuse_build(&mut jobs, dest, |dest| sources.clear(dest, clear_destination));
+                 continue;
+             };
++            if let (Some(clock), Some(at)) = (&mut prep, start) {
++                clock.placed(at);
++            }
+             job.block = Some(block);
+             job.span = span;
+             job.placed_bytes = need;
+@@ -3614,6 +3627,9 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
+             refuse_build(&mut jobs, dest, |dest| sources.clear(dest, clear_destination));
+         }
+     }
++    if let Some(clock) = prep {
++        clock.finish(list, jobs.len());
++    }
+     record(list, jobs, false);
+ }
+ 
+@@ -3776,6 +3792,7 @@ fn read_rehydrate_batch_with(
+ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const u64) {
+     let Some(ready) = ready() else { return };
+     C[C_CALL_REHYDRATES].fetch_add(1, Ordering::Relaxed);
++    let mut prep = PrepClock::start();
+     #[cfg(not(feature = "diagnostics"))]
+     let _ = cpu;
+     let count = count.min(4096) as usize;
+@@ -3789,13 +3806,13 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const
+     for (i, d, dest, hdr) in dests {
+         #[cfg(not(feature = "diagnostics"))]
+         let _ = (i, d);
+-        if let Some(mut job) = job_with_header(dest, hdr) {
++        if let Some(mut job) = PrepClock::input(&mut prep, || job_with_header(dest, hdr)) {
+             job.flags &= !0x20;
+             if compact::on() && compact::takes(job.top, job.count, job.flags) {
+                 job.flags |= ALLOW_COMPACTION;
+                 job.compacts = true;
+             }
+-            size_job(ready, &mut job);
++            PrepClock::size(&mut prep, || size_job(ready, &mut job));
+             #[cfg(feature = "diagnostics")]
+             leaf_flags(&job, d, cpu as u64, i);
+             job.copies_end = copies_asked();
+@@ -3804,6 +3821,9 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const
+             refuse_build(&mut jobs, dest, clear_destination);
+         }
+     }
++    if let Some(clock) = prep {
++        clock.finish(list, jobs.len());
++    }
+     record(list, jobs, true);
+ }
+ 
+@@ -5599,9 +5619,18 @@ fn record(list: usize, mut jobs: Vec<Job>, rehydrate: bool) {
+         let (part, later) = std::mem::take(&mut rest).split_at_mut(n);
+         let copies_to = part_copies(part, later.is_empty(), copies_from, copies.len());
+         let done = crate::list::with_recording(list as crate::object::This, units, |l| {
++            let refresh = crate::handoff::recording("rtrefresh").then(std::time::Instant::now);
+             for (copy, at, len) in &copies[copies_from..copies_to] {
+                 copy.refresh(l, *at, *len, Ask::sized(Who::RtRange, *len));
+             }
++            if let Some(at) = refresh {
++                let end = std::time::Instant::now();
++                crate::handoff::mark_at(
++                    end, "rtrefresh", end.duration_since(at).as_nanos() as u64,
++                    (copies_to - copies_from) as u64, list as u64,
++                );
++            }
++            let mut timing = crate::handoff::recording("rtbatch").then(BuildTiming::new);
+             let mut passes = false;
+             for run in build_runs(part) {
+                 passes |= record_jobs(
+@@ -5611,8 +5640,12 @@ fn record(list: usize, mut jobs: Vec<Job>, rehydrate: bool) {
+                     rehydrate,
+                     &mut rebuild_budget,
+                     &mut batch_scratch,
++                    timing.as_mut(),
+                 );
+             }
++            if let Some(clock) = timing {
++                clock.finish(list as u64);
++            }
+             passes
+         });
+         if done.is_none() {
+@@ -6044,6 +6077,7 @@ fn record_jobs(
+     rehydrate: bool,
+     rebuild_budget: &mut u64,
+     batch_scratch: &mut u64,
++    mut timing: Option<&mut BuildTiming>,
+ ) -> bool {
+     let _zone = larp_tracy::zone!("ray tracing: host structure builds recorded");
+     let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else {
+@@ -6769,7 +6803,11 @@ fn record_jobs(
+                             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+                     },
+                 );
++            let start = timing.as_ref().map(|_| std::time::Instant::now());
+             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
++            if let (Some(clock), Some(at)) = (timing.as_deref_mut(), start) {
++                clock.add(at, at.elapsed().as_nanos() as u64, &desc.Inputs);
++            }
+         }
+         crate::barriers::mark_dirty(l, crate::barriers::DIRTY_ALL);
+         let post_targets = collect_build_uav_targets(
+diff --git a/crates/larp-gpu/src/rt/timing.rs b/crates/larp-gpu/src/rt/timing.rs
+new file mode 100644
+index 0000000..dd66701
+--- /dev/null
++++ b/crates/larp-gpu/src/rt/timing.rs
+@@ -0,0 +1,152 @@
++//! Recorder clocks for title acceleration structures. Times are CPU wall time.
++use super::*;
++// Per-hook totals. Count unsuccessful input translations too. Each timer
++// lives on the recording worker and is absent outside the requested window.
++pub(super) struct PrepClock {
++    start: std::time::Instant,
++    inputs: u64,
++    sizing: u64,
++    placement: u64,
++    attempts: u64,
++}
++
++impl PrepClock {
++    fn measure<T>(
++        clock: &mut Option<Self>,
++        field: fn(&mut Self) -> &mut u64,
++        work: impl FnOnce() -> T,
++    ) -> T {
++        let Some(clock) = clock else { return work() };
++        let start = std::time::Instant::now();
++        let result = work();
++        *field(clock) += start.elapsed().as_nanos() as u64;
++        result
++    }
++
++    pub(super) fn input<T>(clock: &mut Option<Self>, work: impl FnOnce() -> T) -> T {
++        if let Some(p) = clock {
++            p.attempts += 1;
++        }
++        Self::measure(clock, |p| &mut p.inputs, work)
++    }
++
++    pub(super) fn size(clock: &mut Option<Self>, work: impl FnOnce()) {
++        Self::measure(clock, |p| &mut p.sizing, work);
++    }
++
++    pub(super) fn placed(&mut self, start: std::time::Instant) {
++        self.placement += start.elapsed().as_nanos() as u64;
++    }
++    pub(super) fn start() -> Option<Self> {
++        crate::handoff::recording("rtprep").then(|| Self {
++            start: std::time::Instant::now(),
++            inputs: 0,
++            sizing: 0,
++            placement: 0,
++            attempts: 0,
++        })
++    }
++
++    pub(super) fn finish(self, list: usize, jobs: usize) {
++        let end = std::time::Instant::now();
++        let total = end.duration_since(self.start).as_nanos() as u64;
++        crate::handoff::mark_at(end, "rtprep", total, jobs as u64, list as u64);
++        crate::handoff::mark_at(end, "rtinputs", self.inputs, self.attempts, list as u64);
++        crate::handoff::mark_at(end, "rtsize", self.sizing, self.placement, list as u64);
++    }
++}
++
++/// CPU recording time only. Keep the hot loop allocation-free and emit
++/// one group per list part after all runs return.
++pub(super) struct BuildTiming {
++    start: std::time::Instant,
++    first_ns: Option<u64>,
++    calls: u64,
++    sum_ns: u64,
++    peak_ns: u64,
++    shape: u64,
++}
++
++impl BuildTiming {
++    pub(super) fn new() -> Self {
++        Self {
++            start: std::time::Instant::now(),
++            first_ns: None,
++            calls: 0,
++            sum_ns: 0,
++            peak_ns: 0,
++            shape: 0,
++        }
++    }
++
++    pub(super) fn add(
++        &mut self,
++        at: std::time::Instant,
++        ns: u64,
++        inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
++    ) {
++        if self.calls == 0 {
++            self.first_ns = Some(at.duration_since(self.start).as_nanos() as u64);
++        }
++        if self.calls == 0 || ns > self.peak_ns {
++            self.peak_ns = ns;
++            let top = inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
++            self.shape = (u64::from(top) << 63)
++                | ((inputs.Flags.0 as u64 & 0x7fff_ffff) << 32)
++                | u64::from(inputs.NumDescs);
++        }
++        self.calls += 1;
++        self.sum_ns += ns;
++    }
++
++    pub(super) fn finish(self, list: u64) {
++        let end = std::time::Instant::now();
++        let total = end.duration_since(self.start).as_nanos() as u64;
++        if total >= 100_000 {
++            crate::handoff::mark_at(
++                end,
++                "rtbatch",
++                total,
++                self.first_ns.unwrap_or(u64::MAX),
++                list,
++            );
++            crate::handoff::mark_at(end, "rtcalls", self.sum_ns, self.calls, list);
++            if self.calls != 0 {
++                crate::handoff::mark_at(end, "rtpeak", self.peak_ns, self.shape, list);
++            }
++        }
++    }
++}
++
++#[test]
++fn rtbuild_peak_tracks_shape_and_preserves_first_offset() {
++    let mut clock = BuildTiming::new();
++    let at = clock.start + std::time::Duration::from_nanos(90);
++    let mut inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS::default();
++    inputs.NumDescs = 9;
++    inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
++    clock.add(at, 20, &inputs);
++    inputs.NumDescs = 4;
++    inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
++    inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE;
++    clock.add(at + std::time::Duration::from_nanos(30), 50, &inputs);
++    assert_eq!(clock.first_ns, Some(90));
++    assert_eq!(
++        (clock.calls, clock.sum_ns, clock.peak_ns, clock.shape),
++        (2, 70, 50, (1 << 32) | 4)
++    );
++}
++#[test]
++fn rtprep_counts_refused_inputs_and_preserves_results() {
++    let mut clock = Some(PrepClock {
++        start: std::time::Instant::now(),
++        inputs: 0,
++        sizing: 0,
++        placement: 0,
++        attempts: 0,
++    });
++    assert_eq!(PrepClock::input(&mut clock, || None::<u32>), None);
++    assert_eq!(PrepClock::input(&mut clock, || Some(3)), Some(3));
++    assert_eq!(clock.map(|c| c.attempts), Some(2));
++    assert_eq!(PrepClock::input(&mut None, || 7), 7);
++}
