@@ -408,3 +408,42 @@ semaphore signals from the same thread. Its two inner event waits lasted
 12.943 and 10.946 ms and ended after signals from distinct title workers.
 Concurrent pipeline creation took 15.285 ms without a matching pipeline wait.
 Preserve matching executable symbols before the next worker capture.
+
+### Combined pipeline priming screen
+
+Keep [guarded priming](../patches/experiments/recorder-main/compat-guarded-prime/integration.patch)
+outside the baseline. On the registered mesh stack with view, lead, upload
+and capture-trigger probes, the patch changes c73b7208b288402cacc7caec0ea3ccdd976b159a
+to 79a3c106180b28e84835bbb194115a15851cd439. For a clean production replay
+without those probes, use 6a169665e13f49cd01ca84d6bb7a1df0ec81b673 to
+152717bd42c94727ad29d497d1f16b010db331a2. Warm each manifest independently.
+Keep the mesh profile and append bindphases and psouse to its recorder selector.
+Score 3–140 s, with the confirmed [120.85,121.05) cut separately reported.
+
+| Metric | Mesh A | Guarded A | Guarded B | Mesh B |
+|---|---:|---:|---:|---:|
+| Entry maximum ms | 498.1 | 543.3 | 536.7 | 493.6 |
+| Over 35 / 40 / 50 ms including cut | 11/3/1 | 8/5/1 | 10/6/4 | 8/5/2 |
+| Over 35 / 40 / 50 ms outside cut | 9/1/0 | 6/3/0 | 8/4/2 | 6/4/1 |
+| FPS | 57.53 | 57.88 | 57.79 | 57.91 |
+| 1% / 0.1% lows | 33.78/25.57 | 34.22/24.77 | 32.33/21.57 | 34.30/23.98 |
+| P95 / P99 ms | 21.29/25.30 | 20.79/24.87 | 20.89/25.64 | 20.66/24.34 |
+| Worst ms | 49.988 | 48.233 | 78.302 | 52.092 |
+| 54–60 FPS share | 45.04% | 46.69% | 45.30% | 46.96% |
+| 227-list frame near 15.9 s, ms | 49.988 | 47.853 | 56.005 | 52.092 |
+| Slow driver binds in that frame | 74 | 46 | 46 | 70 |
+| Of those, first calls | 67 | 45 | 45 | 63 |
+
+Excluding the cut, 15 to 14 over 35 ms fails both the repeated direction and
+10% gates. Over 40 ms rose from 5 to 7. The extra root and PSO recording
+reduced first-use counts without reducing the hitch consistently. A separate
+discarded prototype consumed the NVIDIA first-bind guard before gameplay.
+It recorded 24 slow second calls overlapping a first. Both controls and
+both guarded passes recorded zero. Retain upstream #801 on actual gameplay binds.
+
+At 102.761 seconds in Guarded B one worker made 139 slow graphics binds
+to 139 distinct previously used pipelines, taking 34.265 ms total within a
+78.302 ms interval. The other three passes did not reproduce this burst at
+the same point. No pipeline wait was recorded in that interval. No observed
+driver-cache trim or matching shader compile establishes a cause. CPU scope
+timings include time off CPU. Never sum concurrent worker times as frame time.
