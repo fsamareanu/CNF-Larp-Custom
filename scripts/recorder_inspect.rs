@@ -89,6 +89,8 @@ const METRICS: &[&str] = &[
     "present",
     "pressure",
     "pso",
+    "psodeclare",
+    "psofirst",
     "psomake",
     "psouse",
     "psowait",
@@ -892,6 +894,7 @@ impl Stream {
     }
 }
 fn collect(input: impl BufRead) -> Result<(Vec<Frame>, Event, recorder_queue::Ledger)> {
+    let mut lifecycle = Vec::new();
     let mut lines = input.lines();
     if lines.next().transpose()?.as_deref() != Some(HEADER) {
         return Err("unexpected CSV header".into());
@@ -921,6 +924,9 @@ fn collect(input: impl BufRead) -> Result<(Vec<Frame>, Event, recorder_queue::Le
         if matches!(e.kind, "lockfast" | "lockwait" | "lockwake") {
             holds.entry(e.a as u32).or_default().push(e);
         }
+        if matches!(e.kind, "psodeclare" | "psofirst") {
+            lifecycle.push(e);
+        }
         ledger.coverage.note(e.kind, raw);
         ledger.coverage.timeline.note(e);
         ledger.note(e);
@@ -944,7 +950,7 @@ fn collect(input: impl BufRead) -> Result<(Vec<Frame>, Event, recorder_queue::Le
     if stream.rows.is_empty() {
         return Err("no complete Present intervals".into());
     }
-    recorder_pending::join(&mut stream.rows);
+    recorder_pending::join(&mut stream.rows, &lifecycle);
     recorder_sync::join(&mut stream.rows, &mut holds);
     Ok((stream.rows, footer, ledger))
 }

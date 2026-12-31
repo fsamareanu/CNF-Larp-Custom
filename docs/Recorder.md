@@ -674,3 +674,21 @@ from the first DLSS feature creation in the log. They are contextual, with
 approximate clock alignment. Ambiguous DLSS origins disable that overlay.
 A raw CSV input retains reset markers alone. An unmarked visual cut can
 still occur. The inspector never discards a frame on this evidence.
+
+## Pipeline lead times
+
+Apply [compat-lead](../patches/recorder/first/compat-01d42d5/compat-lead/integration.patch)
+after compat-view. The resulting recorder-only tree is
+21d175189f37c6a7c605a930d66c436b0f79f123. The sparse benchmark tree with
+both overlays is 37407c7f331dc4935701a29d72a4257ff9650d6a.
+Select shaders and presentation in private user.env with
+`LARP_RECORDER_FEATURES=shaders,presentation` or select all.
+
+The psodeclare and psofirst events mark title creation and the first
+bind per wrapper. A holds warmed (bit 0) and make-result present (bit 1)
+at observation time. C identifies a local pending address. The inspector
+reports microseconds from a unique preceding marker at that address to
+wait start. JSON pipeline_first_use includes declaration_lead_us and
+first_bind_lead_us. A missing or ambiguous match is null. The history
+begins when recording starts. Objects may predate it, and addresses
+can be reused. These observations do not prove a scheduling decision.
