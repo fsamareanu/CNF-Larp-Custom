@@ -1,0 +1,69 @@
+diff --git a/apps/larp/src/run.rs b/apps/larp/src/run.rs
+index c14d4b72b62934301d717673c7b6800a04e53a8a..92edc6798b937a930c9ec9407c81b630dd58e241 100644
+--- a/apps/larp/src/run.rs
++++ b/apps/larp/src/run.rs
+@@ -541,6 +541,20 @@ mod arena_collection {
+ 
+     const INTERVAL: Duration = Duration::from_millis(10);
+ 
++    // Ordinary collection cannot win the race until an arena expires. Leave
++    // a scheduling margin before the default 200 ms allocation-time check.
++    // A slow or unavailable helper still leaves that check in place.
++    fn sweep_interval(delay: std::ffi::c_long, multiplier: std::ffi::c_long) -> Option<Duration> {
++        (delay == crate::PURGE_DELAY_MS && multiplier == 1)
++            .then(|| Duration::from_millis(crate::PURGE_DELAY_MS as u64 * 7 / 8))
++    }
++
++    fn sweep() {
++        // SAFETY: the allocator owns the free-range bitmaps and serializes
++        // arena sweeps. No heap pointers cross threads or escape this call.
++        unsafe { mimalloc::sys::mi_arenas_purge() };
++    }
++
+     pub(super) struct Worker {
+         stop: Sender<()>,
+         thread: Option<JoinHandle<()>>,
+@@ -556,7 +570,19 @@ mod arena_collection {
+         let (stop, rx) = mpsc::channel();
+         let thread = thread::Builder::new()
+             .name("larp-arena-collect".into())
+-            .spawn(move || collect_until_stop(rx, INTERVAL, || mimalloc::collect(false)));
++            .spawn(move || {
++                // SAFETY: both option identifiers belong to the linked allocator.
++                let (delay, multiplier) = unsafe {
++                    (
++                        mimalloc::sys::mi_option_get(crate::MI_OPTION_PURGE_DELAY),
++                        mimalloc::sys::mi_option_get(crate::MI_OPTION_ARENA_PURGE_MULT),
++                    )
++                };
++                match sweep_interval(delay, multiplier) {
++                    Some(interval) if !larp_core::wine::on_wine() => collect_until_stop(rx, interval, sweep),
++                    _ => collect_until_stop(rx, INTERVAL, || mimalloc::collect(false)),
++                }
++            });
+         match thread {
+             Ok(thread) => Some(Worker { stop, thread: Some(thread) }),
+             Err(error) => {
+@@ -581,6 +607,22 @@ mod arena_collection {
+     mod tests {
+         use super::*;
+ 
++        #[test]
++        fn early_sweep_only_for_the_native_default_deadline() {
++            assert_eq!(sweep_interval(200, 1), Some(Duration::from_millis(175)));
++            for (delay, multiplier) in [(-1, 1), (0, 1), (201, 1), (200, 0), (200, 4)] {
++                assert_eq!(sweep_interval(delay, multiplier), None);
++            }
++        }
++
++        #[test]
++        fn sweep_preserves_live_allocations() {
++            let bytes = vec![0x5au8; 1 << 20];
++            drop(vec![0x33u8; 2 << 20]);
++            thread::spawn(sweep).join().unwrap();
++            assert!(bytes.iter().all(|&byte| byte == 0x5a));
++        }
++
+         #[test]
+         fn disconnected_or_stopped_worker_does_no_more_work() {
+             for send in [true, false] {

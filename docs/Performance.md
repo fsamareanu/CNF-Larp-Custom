@@ -1148,3 +1148,57 @@ Five samples during that phase spanned 11.018 ms in mi_os_decommit_ex
 under arena purge. Sampling does not time the entire decommit. The same
 address occurred in 35 samples over the diagnostic. Investigate allocator
 maintenance on the critical path separately from mip read submission.
+
+
+### Earlier arena sweeps on the existing helper
+
+[Local pilot](../patches/experiments/recorder-main/compat-early-arena/integration.patch)
+on c5d291f8c3d271cd9a138fefc3e56ba25d4b5230 replays to
+caa0395e6a7232aaec40a5c61b4b831a7afe5467. The underlying
+[allocator tuning](https://git.larpcity.xyz/larpcity/larp/commit/e16055e6142f09899434392ccc676d0da0e12cdd)
+lets any thread purge expired arenas. The existing 10 ms helper can
+lose that race. With native Windows and default delay and multiplier,
+have the helper sweep pending arenas every 175 ms before normal expiry.
+The public mimalloc 3.7.3 API visits pending ranges even if they have
+not expired, so it can increase recommits. Ordinary collection remains
+available. No new switches or cache changes. Twelve targeted tests passed.
+
+Both run orders used the same 83,657-entry seed, benchmark profile and
+instrumentation. Reuse the immediately preceding pager control B as A.
+Gameplay excludes [120.85,121.05) at 3–140 s. An incorrect build path
+aborted a preparation before launch. Repeated with a fresh run directory.
+
+| Metric | Control A | Pilot A | Pilot B | Control B |
+|---|---:|---:|---:|---:|
+| Entry ms | 529.9 | 551.0 | 513.4 | 522.6 |
+| Full >35/40/50 ms | 8/4/3 | 9/6/0 | 9/2/2 | 6/4/3 |
+| Gameplay >35/40/50 ms | 7/3/2 | 7/4/0 | 7/1/1 | 4/2/2 |
+| Gameplay FPS | 57.83 | 57.99 | 57.85 | 57.80 |
+| Gameplay 1% / 0.1% lows | 33.78/24.25 | 34.16/24.50 | 35.15/26.45 | 34.21/22.23 |
+| Gameplay P95 / P99 ms | 20.86/25.18 | 20.65/25.21 | 21.02/25.17 | 20.65/24.80 |
+| Worst gameplay ms | 54.149 | 48.728 | 50.133 | 100.830 |
+| Gameplay 54–60 FPS share | 45.90% | 48.34% | 45.03% | 45.93% |
+| Table peaks at least 1 ms | 132 | 127 | 111 | 132 |
+| Last reported allocator commit MB | 1716 | 1694 | 1697 | 1704 |
+
+The pooled >35 ms count rose from 11 to 14. Both pilots improved both lows
+and reduced >50 ms frames. The reversed control had an outlier at 4.792 s.
+An 80.689 ms gap between title calls had no wait attribution in the light
+capture. DXGI took 0.358 ms and the nearby Reflex sleep took 3 us. Do not
+attribute that outlier to decommit. Both pilots and control B logged a dropped
+indirect execution warning. No errors or obvious corruption in sampled images.
+
+Separate 116–140 s diagnostics with CPU sampling for ten seconds and full
+storage timing. Excluding the same cut, >35/40/50 ms changed from 6/1/0 to
+5/2/0. The longest table peak during sampling fell from 13.932 to 1.508 ms.
+Resolve each binary with its own symbols. The control had 30 decommit caller
+samples on the helper and five on a graphics worker. All 40 pilot samples
+were on one thread with timing consistent with the helper. No sampled
+graphics decommit is not proof that none occurred.
+
+In the 36.025 ms pilot frame near 118.146 s, a 14.715 ms title wait ended
+8 us after a matching semaphore signal. The sender completed 16 mip jobs
+and 919 reads were issued during that wait. Their load phases totaled
+10.868 ms, including 1.314 ms in synchronous issue. The first job began
+before the wait. Preserve the pilot for combination work. Restore the
+control for further investigation of the remaining job processing.
