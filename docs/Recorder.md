@@ -213,7 +213,7 @@ LARP_HANDOFF_SECONDS=146
 LARP_RECORDER_FEATURES=wakes,submission,memory,presentation
 ```
 
-3. Launch the private Series X package as usual. The clock starts at the first DLSS initialization. Allow at least another second after collection ends for export. Close normally and check `logs/play.log` for `handoff recorder selection` and `Recorder capture folder:`.
+3. Launch the private Series X package as usual. By default the clock starts at the first DLSS initialization. See [capture triggers](#recordermain-capture-triggers) for other modes. Allow at least another second after collection ends for export. Close normally and check `logs/play.log` for `handoff recorder selection` and `Recorder capture folder:`.
 4. Each launch creates a unique `capture/raw/run-<epoch-ms>-<pid>-<counter>/` directory. Keep the CSV, any CPU profile and matching log private. Check the final CSV row for `complete`, the event count, dropped count and selected group mask. Reject incomplete captures and captures with drops.
 5. From the package root, run the Rust tool. It uses the logged directory by default. The second example selects a specific archived frame. Replace the example directory and number.
 
@@ -670,8 +670,8 @@ matching play.log as input with the original capture folder available.
 Use --skip-ms 0 to include startup. The HTML timeline and JSON transitions
 list every reset request in a measured interval and match by time between
 Present returns. Director changes, menu, loading and seat events are timed
-from the first DLSS feature creation in the log. They are contextual, with
-approximate clock alignment. Ambiguous DLSS origins disable that overlay.
+from the recorder clock or legacy DLSS creation. They are contextual, with
+approximate clock alignment. Ambiguous clock origins disable that overlay.
 A raw CSV input retains reset markers alone. An unmarked visual cut can
 still occur. The inspector never discards a frame on this evidence.
 
@@ -718,3 +718,59 @@ GPU execution time or prove why the thread stopped running.
 Rebuild the Rust inspector and run its tests. Check the stage name,
 thread and duration against raw execpart rows for the same frame.
 A capture with no qualifying slice cannot rule out subthreshold work.
+
+## RecorderMain capture triggers
+
+Apply [compat-trigger](../patches/recorder/first/compat-01d42d5/compat-trigger/integration.patch)
+after compat-upload on RecorderMain. The recorder-only tree changes from
+`89e79e2e1367ac8061ce0c1ea09706fcc9708da6` to `9eaedf5f1a232ae9f6da755190625c98b0f148b9`.
+Rebuild both the host and the inspector. There is no shader or pipeline cache change.
+
+Enable one capture per launch in the package's `user.env` beside `options.ini`.
+Use a single value for each key. This example records a hitch and 15 seconds of follow-up.
+
+```ini
+LARP_HANDOFF_CAPTURE=./capture/raw/handoff.csv
+LARP_RECORDER_TRIGGER=hitch
+LARP_RECORDER_HITCH_MS=35
+LARP_HANDOFF_DELAY_MS=0
+LARP_HANDOFF_SECONDS=15
+```
+
+| Trigger | Event |
+| --- | --- |
+| dlss (default) | First DLSS initialization. Requires DLSS. |
+| gameplay | First qualifying loading screen ending, using the host's loading signal (at least one second with main-thread sleeps). Works without DLSS. A cutscene can follow. This does not detect player control. |
+| present | First successful Present return. May include menus or loading. |
+| manual | Find `Recorder manual trigger: create` in play.log and create an empty file named `start` without an extension at that exact path. The export thread checks about every 20 ms. |
+| hitch | First gap between consecutive successful Present returns at least the threshold. Failure resets the pair. Includes loading and transitions. Measures frame spacing, not time inside Present. |
+
+The threshold is an integer in milliseconds (1–5000, default 35).
+Each process reserves a fresh `capture/raw/run-<timestamp>-<PID>-<sequence>/`
+for the example path. A previous manual marker cannot start a new run.
+The trigger alone does not enable recording. Keep presentation enabled if selecting
+specific groups, for example `LARP_RECORDER_FEATURES=presentation,submission`.
+Omit the selector for all default groups.
+
+Delay is 0–3,600,000 ms (default 0) after the chosen event or after the
+first success for hitch mode. Duration is 1–600 seconds (default 15).
+Hitch mode watches up to 600 seconds after the delay, retains up to five
+seconds before the hit (1,048,576 events maximum), then records for the
+requested duration. Collection costs apply while armed. No hit means no
+handoff CSV. Independent CPU sampling may still write output. Leave time
+for export before closing the process.
+
+Keep `trigger.txt` alongside `handoff.csv`. It stores the mode, hitch end and
+interval in microseconds (both zero otherwise), and a history capacity flag.
+The HTML trigger section and JSON `trigger` object identify the matching
+frame when its complete interval is in the selection. A null frame means
+there is no match. A true `prebuffer_truncated` warns that history reached
+capacity. Hitch time is relative to arming. Pass the matching play.log to
+the inspector for clock alignment. `Recorder clock` includes the signed
+offset in microseconds at log emission. Legacy captures and dlss skip the
+first 3000 ms by default. The other modes start at zero. Override with
+`--skip-ms` and `--end-ms`. Use identical origins for matched benchmarks.
+
+Run `cargo test --locked -p larp-recorder --lib` in the replayed workspace.
+The process test exercises all five modes. Run the inspector tests and check
+the trigger in both HTML and JSON against the captured Present returns.

@@ -3,8 +3,40 @@
 use super::{Event, Frame};
 use std::io::{self, BufRead, Write};
 
+#[derive(Debug)]
+struct Trigger {
+    mode: String,
+    end_us: u64,
+    interval_us: u64,
+    truncated: bool,
+}
+
+impl Trigger {
+    fn parse(text: &str) -> Option<Self> {
+        let mut parts = text.split_whitespace();
+        let mode = parts.next()?;
+        if !matches!(mode, "manual" | "gameplay" | "present" | "dlss" | "hitch") {
+            return None;
+        }
+        let end_us = parts.next()?.parse().ok()?;
+        let interval_us = parts.next()?.parse().ok()?;
+        let truncated = parts.next()?.parse().ok()?;
+        if parts.next().is_some() || interval_us > end_us || (mode == "hitch") != (interval_us != 0)
+        {
+            return None;
+        }
+        Some(Self {
+            mode: mode.to_string(),
+            end_us,
+            interval_us,
+            truncated,
+        })
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Timeline {
+    trigger: Option<Trigger>,
     samples: Vec<Event>,
     controls: Vec<(u64, &'static str)>,
     anchored: bool,
@@ -50,21 +82,54 @@ impl Timeline {
         }
     }
 
+    pub(super) fn read_trigger(&mut self, csv: &std::path::Path) -> io::Result<()> {
+        match std::fs::read_to_string(csv.with_file_name("trigger.txt")) {
+            Ok(text) => {
+                self.trigger = Some(Trigger::parse(&text).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "invalid recorder trigger.txt")
+                })?);
+                Ok(())
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub(super) fn default_skip_ms(&self) -> u64 {
+        if self.trigger.as_ref().is_some_and(|t| t.mode != "dlss") {
+            0
+        } else {
+            3000
+        }
+    }
+
     pub(super) fn read_log(&mut self, log: impl BufRead) -> io::Result<()> {
-        let mut origin = None;
+        const DAY: u64 = 86_400_000_000;
+        let mut origins = Vec::new();
+        let mut legacy = Vec::new();
+        let mut controls = Vec::new();
         for line in log.lines() {
             let line = line?;
             let Some(now) = clock(&line) else { continue };
-            if line.contains("DLSS: feature made") {
-                if origin.is_some() {
-                    // Multiple origins make alignment ambiguous. Keep recorder events only.
-                    self.controls.clear();
+            if let Some((_, tail)) = line.split_once("Recorder clock: ") {
+                let Some((mode, elapsed)) = tail.split_once(" elapsed_us=") else {
+                    return Ok(());
+                };
+                if self.trigger.as_ref().is_some_and(|t| t.mode != mode) {
                     return Ok(());
                 }
-                origin = Some(now);
+                let Ok(us) = elapsed.trim().parse::<i64>() else {
+                    return Ok(());
+                };
+                origins
+                    .push((now as i64 - us.rem_euclid(DAY as i64)).rem_euclid(DAY as i64) as u64);
                 continue;
             }
-            let Some(start) = origin else { continue };
+            if line.contains("DLSS: feature made") {
+                legacy.push(now);
+                continue;
+            }
+
             let kind = if line.contains("cinematic camera changed cinematic=false") {
                 "Director to gameplay"
             } else if line.contains("cinematic camera changed cinematic=true") {
@@ -78,10 +143,19 @@ impl Timeline {
             } else {
                 continue;
             };
-            self.controls
-                .push(((now + 86_400_000_000 - start) % 86_400_000_000, kind));
+            controls.push((now, kind));
         }
-        self.anchored = origin.is_some();
+        let start = match (origins.as_slice(), legacy.as_slice()) {
+            ([start], _) => *start,
+            ([], [start]) if self.trigger.is_none() => *start,
+            _ => return Ok(()),
+        };
+        self.controls = controls
+            .into_iter()
+            .map(|(now, kind)| ((now + DAY - start) % DAY, kind))
+            .filter(|(at, _)| *at < DAY / 2)
+            .collect();
+        self.anchored = true;
         Ok(())
     }
 
@@ -118,6 +192,39 @@ impl Timeline {
     ) -> io::Result<()> {
         let marks = self.marks(rows);
         let n = self.count(rows);
+        if let Some(t) = &self.trigger {
+            writeln!(
+                out,
+                "<h2>Capture trigger</h2><p>Mode <strong>{}</strong></p>",
+                t.mode
+            )?;
+            if t.mode == "hitch" {
+                write!(
+                    out,
+                    "<p>Present interval {:.3} ms ending at {:.6} s from arming. ",
+                    super::ms(t.interval_us),
+                    t.end_us as f64 / 1e6
+                )?;
+                match rows
+                    .iter()
+                    .find(|f| f.hi == t.end_us && f.us() == t.interval_us)
+                {
+                    Some(f) if f.us() > super::SLOW || Some(f.id) == focus || f.id == worst => {
+                        write!(out, "<a href='#f{}'>Frame {}</a>", f.id, f.id)?
+                    }
+                    Some(f) => write!(out, "Frame {}", f.id)?,
+                    None => write!(out, "No matching complete interval in this selection.")?,
+                }
+                writeln!(out, "</p>")?;
+                if t.truncated {
+                    writeln!(
+                        out,
+                        "<p>History reached capacity while armed. Earlier events may be missing.</p>"
+                    )?;
+                }
+            }
+        }
+
         writeln!(out, "<h2>Transitions and camera history</h2>")?;
         if n == 0 {
             writeln!(
@@ -137,12 +244,12 @@ impl Timeline {
         if self.anchored {
             writeln!(
                 out,
-                "<p>Control events use log time relative to DLSS creation. Their frame alignment is approximate. Seat and menu changes are context only.</p>"
+                "<p>Control events use log time relative to the recorder clock or legacy DLSS origin. Their frame alignment is approximate. Seat and menu changes are context only.</p>"
             )?;
         } else {
             writeln!(
                 out,
-                "<p>Director and control events unavailable. Use the matching play.log with one DLSS creation as input.</p>"
+                "<p>Director and control events unavailable. Use the matching play.log with an unambiguous recorder clock as input.</p>"
             )?;
         }
         if marks.is_empty() {
@@ -172,6 +279,20 @@ impl Timeline {
     }
 
     pub(super) fn json(&self, out: &mut impl Write, rows: &[Frame]) -> io::Result<()> {
+        if let Some(t) = &self.trigger {
+            let matched = rows
+                .iter()
+                .find(|f| f.hi == t.end_us && f.us() == t.interval_us);
+            let frame = matched.map_or_else(|| "null".to_string(), |f| f.id.to_string());
+            writeln!(
+                out,
+                r#""trigger":{{"mode":"{}","end_us":{},"interval_us":{},"frame":{},"prebuffer_truncated":{}}},"#,
+                t.mode, t.end_us, t.interval_us, frame, t.truncated
+            )?;
+        } else {
+            writeln!(out, r#""trigger":null,"#)?;
+        }
+
         write!(
             out,
             r#""transitions":{{"dispatch_samples":{},"log_aligned":{},"markers":["#,
@@ -204,4 +325,43 @@ fn log_markers_cross_midnight_and_reject_ambiguous_origins() {
     let mut ambiguous = Timeline::default();
     ambiguous.read_log(log.repeat(2).as_bytes()).unwrap();
     assert!(ambiguous.controls.is_empty() && !ambiguous.anchored);
+}
+
+#[test]
+fn trigger_clock_precedes_legacy_and_includes_events_before_log_flush() {
+    let mut t = Timeline::default();
+    assert_eq!(t.default_skip_ms(), 3000);
+    t.trigger = Trigger::parse("gameplay 0 0 false");
+    assert_eq!(t.default_skip_ms(), 0);
+    t.read_log(b"2026-01-01T00:00:00.00Z DLSS: feature made\n2026-01-01T00:00:01.005Z cinematic camera changed cinematic=false\n2026-01-01T00:00:01.020Z Recorder clock: gameplay elapsed_us=20000\n".as_slice()).unwrap();
+    assert_eq!(t.controls, [(5000, "Director to gameplay")]);
+    assert!(Trigger::parse("<script> 0 0 false").is_none());
+    assert!(Trigger::parse("hitch 25 90 false").is_none());
+}
+
+#[test]
+fn manual_delay_and_hitch_metadata_are_respected() {
+    let mut t = Timeline::default();
+    t.trigger = Trigger::parse("manual 0 0 false");
+    t.read_log(b"2026-01-01T23:59:59.9Z Recorder clock: manual elapsed_us=-100000\n2026-01-02T00:00:00.01Z cinematic camera changed cinematic=false\n".as_slice()).unwrap();
+    assert_eq!(t.controls, [(10000, "Director to gameplay")]);
+    let data = format!(
+        "{}\n1,1,7,0,returned,0,0,0\n40001,2,7,0,returned,0,0,0\n0,0,0,0,complete,2,0,1024\n",
+        super::HEADER
+    );
+    let (rows, _, _) = super::collect(data.as_bytes()).unwrap();
+    t.trigger = Trigger::parse("hitch 40001 40000 true");
+    let mut html = Vec::new();
+    t.html(&mut html, &rows, None, 2).unwrap();
+    let text = String::from_utf8(html).unwrap();
+    assert!(
+        text.contains("#f2") && text.contains("40.000 ms") && text.contains("reached capacity")
+    );
+    let mut json = Vec::new();
+    t.json(&mut json, &rows).unwrap();
+    assert!(
+        String::from_utf8(json)
+            .unwrap()
+            .contains(r#""interval_us":40000,"frame":2,"prebuffer_truncated":true"#)
+    );
 }

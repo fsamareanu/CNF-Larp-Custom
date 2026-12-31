@@ -1027,7 +1027,7 @@ fn run() -> Result<()> {
     let mut file = None;
     let mut output = None;
     let mut focus = None;
-    let mut skip = 3000u64;
+    let mut skip: Option<u64> = None;
     let mut end = u64::MAX;
     while let Some(arg) = args.next() {
         match arg.to_str() {
@@ -1043,11 +1043,11 @@ fn run() -> Result<()> {
                 )
             }
             Some("--skip-ms") => {
-                skip = args
+                skip = Some(args
                     .next()
                     .ok_or("expected skip time")?
                     .to_string_lossy()
-                    .parse()?
+                    .parse()?)
             }
             Some("--end-ms") => {
                 end = args
@@ -1058,7 +1058,7 @@ fn run() -> Result<()> {
             }
             Some("--help" | "-h") => {
                 println!(
-                    "recorder-inspect [CSV|directory|play.log] [--skip-ms 3000] [--end-ms 140000] [--frame ID] [--output-dir DIR] — default capture/reports or LARP_RECORDER_REPORT_DIR, writes index.html, CSV, report.json and analysis-prompt.md"
+                    "recorder-inspect [CSV|directory|play.log] [--skip-ms MS (default 3000 for DLSS and legacy, 0 otherwise)] [--end-ms 140000] [--frame ID] [--output-dir DIR] — default capture/reports or LARP_RECORDER_REPORT_DIR, writes index.html, CSV, report.json and analysis-prompt.md"
                 );
                 return Ok(());
             }
@@ -1077,6 +1077,8 @@ fn run() -> Result<()> {
     };
     let csv = std::path::absolute(locate(&input)?)?;
     let (mut all, footer, mut ledger) = collect(BufReader::with_capacity(1 << 20, File::open(&csv)?))?;
+    ledger.coverage.timeline.read_trigger(&csv)?;
+    let skip = skip.unwrap_or_else(|| ledger.coverage.timeline.default_skip_ms());
     if input.is_file() && input.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("log")) {
         ledger.coverage.timeline.read_log(BufReader::new(File::open(&input)?))?;
     }
