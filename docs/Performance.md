@@ -1103,3 +1103,48 @@ The pilot sampled a white transition frame. No sustained artifact observed.
 
 The shorter entry did not carry into gameplay. These runs do not measure
 page faults directly. No reverse pair. Restored the control tree and binaries.
+
+
+### Private mip destinations outside the pager index stay experimental
+
+[Local patch](../patches/experiments/recorder-main/compat-private-mip-index/integration.patch)
+on c5d291f8c3d271cd9a138fefc3e56ba25d4b5230 produces
+174fc2ed487c7d4bf94bc739fc5687c654d2a93c. Keep the running sequence and
+storage hold for private buffers. Only skip their entries in the title
+allocator's overlap index, consistently through start and cancellation.
+[Original index](https://git.larpcity.xyz/larpcity/larp/commit/9a25ae90e31fe5119010c617bc2e513001e5146e).
+Review endpoints returned 404. Main at 64c1b7de still indexes them.
+The preceding diagnostic measured 2,493 requests in 300 ms on one worker,
+3.814 ms in synchronous issue out of 33.611 ms in load phases. Indexing
+is a subset of issue. No switches, shader or cache changes. 189 storage
+tests, one late hold and three pipeline tests passed. Eleven ignored.
+
+Matched warm seed, 83,657 entries, same recorder and profile in both orders.
+Gameplay is 3–140 s excluding [120.85,121.05). Entry measured separately.
+
+| Metric | Control A | Pilot A | Pilot B | Control B |
+|---|---:|---:|---:|---:|
+| Entry ms | 541.3 | 496.0 | 503.6 | 529.9 |
+| Full >35/40/50 ms | 9/3/1 | 7/3/1 | 14/6/1 | 8/4/3 |
+| Gameplay >35/40/50 ms | 7/1/1 | 5/1/0 | 12/5/1 | 7/3/2 |
+| Gameplay FPS | 57.75 | 57.98 | 57.79 | 57.83 |
+| Gameplay 1% / 0.1% lows | 34.23/24.95 | 35.38/26.91 | 33.34/24.16 | 33.78/24.25 |
+| Gameplay P95 / P99 ms | 20.93/25.02 | 20.65/24.38 | 20.84/24.95 | 20.86/25.18 |
+| Worst gameplay ms | 63.105 | 49.130 | 51.043 | 54.149 |
+| Gameplay 54–60 FPS share | 46.40% | 47.07% | 46.42% | 45.90% |
+| Gameplay time beyond 35 ms | 40.771 | 19.499 | 54.603 | 50.858 |
+
+The pooled count rose from 14 to 17 despite shorter entry and smaller maxima.
+The extra five spikes in the second pair occurred before 116 s. No lost events,
+errors or obvious visual corruption in sampled images. Pilot B logged a dropped
+indirect execution warning. Restored the control source and both executables.
+
+All four runs exceeded 35 ms near 118 s. A separate full diagnostic at
+the same point showed two distinct waits. In frame 8146 a worker completed
+multiple mip jobs during a 19.181 ms title wait. In frame 8149 the title
+waited 22.678 ms on semaphore 5160. The signaling worker waited 22.391 ms
+on event 6876. Its setter recorded a 13.932 ms descriptor-table phase.
+Five samples during that phase spanned 11.018 ms in mi_os_decommit_ex
+under arena purge. Sampling does not time the entire decommit. The same
+address occurred in 35 samples over the diagnostic. Investigate allocator
+maintenance on the critical path separately from mip read submission.
