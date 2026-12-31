@@ -247,7 +247,7 @@ Names are case insensitive. Spaces and duplicates are allowed. Use all or none a
 | `rtbuild` | CPU time before and inside ray-tracing builds, slowest call and title list. |
 | `psouse` | Prior and overlapping calls on a host pipeline wrapper for SetPipelineState calls ≥100 µs. |
 | `quiet` | With `cpu`, sample recently active workers once after 12 ms without observed cycle progress. |
-| `dispatchsample` | Samples compute binding and dispatch issue time separately, including calls below 100 µs. |
+| `dispatchsample` | In the private user.env, select `LARP_RECORDER_FEATURES=presentation,dispatchsample` or keep `all`. Compare per-worker compute binding and direct dispatch medians in index.html and report.json (compute_samples). |
 | `bindphases` | Includes pipeline call timing and the longest contiguous section of each slow bind. Included in all. |
 | `pipelinebind` | Slow binds with SetPipelineState duration in µs. For RecorderMain add bindphases and psouse to distinguish first-bind admission from the driver call |
 | `listlinks` | Submission timing plus FIFO ticket, command-list identity and slot, included in all |

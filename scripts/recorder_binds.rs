@@ -99,33 +99,36 @@ pub(super) fn probe_text(f: &Frame, e: Event) -> String {
     )
 }
 
-fn median(values: &mut [u64]) -> String {
+fn median(values: &mut [u64]) -> Option<u64> {
     if values.is_empty() {
-        return "—".to_string();
+        return None;
     }
     values.sort_unstable();
     let n = values.len();
     let a = values[(n - 1) / 2];
     let b = values[n / 2];
-    (a + (b - a) / 2).to_string()
+    Some(a + (b - a) / 2)
 }
 
-fn show_samples(out: &mut impl Write, f: &Frame) -> io::Result<()> {
+struct SampleRow {
+    tid: u64,
+    binds: usize,
+    issues: usize,
+    bind_ns: Option<u64>,
+    issue_ns: Option<u64>,
+    peak: Option<(&'static str, usize)>,
+    pipeline: Option<(u64, usize)>,
+}
+
+fn samples(f: &Frame) -> Vec<SampleRow> {
     use std::collections::BTreeMap;
     let mut threads = BTreeMap::<u64, Vec<Event>>::new();
     for &e in &f.binds.probes {
         threads.entry(e.tid).or_default().push(e);
     }
-    if threads.is_empty() {
-        return Ok(());
-    }
-    writeln!(
-        out,
-        "<h3>Compute dispatch samples · frame {}</h3><p>One in 61 calls per thread, sampled separately. Times are CPU wall time in nanoseconds, including timer overhead. The leading section won the most sampled binds. Counts cover this frame and may span multiple lists. These are samples, not frame totals.</p><table><tr><th>Worker</th><th>Binds</th><th>Median bind (ns)</th><th>Leading section · wins</th><th>Most sampled bind pipeline · count</th><th>Dispatches</th><th>Median issue (ns)</th></tr>",
-        f.id
-    )?;
     let mut rows: Vec<_> = threads.into_iter().collect();
     rows.sort_by_key(|(_, v)| std::cmp::Reverse(v.len()));
+    let mut result = Vec::with_capacity(rows.len());
     for (tid, events) in rows {
         let mut phases = BTreeMap::new();
         let mut psos = BTreeMap::new();
@@ -141,22 +144,70 @@ fn show_samples(out: &mut impl Write, f: &Frame) -> io::Result<()> {
                 *phases.entry(phase).or_insert(0usize) += 1;
             }
         }
-        let peak = phases
-            .into_iter()
-            .max_by_key(|p| p.1)
+        result.push(SampleRow {
+            tid,
+            binds: binds.len(),
+            issues: issues.len(),
+            bind_ns: median(&mut binds),
+            issue_ns: median(&mut issues),
+            peak: phases.into_iter().max_by_key(|p| p.1),
+            pipeline: psos.into_iter().max_by_key(|p| p.1),
+        });
+    }
+    result
+}
+
+pub(super) fn samples_json(out: &mut impl Write, f: &Frame) -> io::Result<()> {
+    write!(out, "[")?;
+    for (i, row) in samples(f).into_iter().enumerate() {
+        if i != 0 {
+            write!(out, ",")?;
+        }
+        let (phase, wins) = row.peak.map_or(("null".into(), 0), |(name, wins)| {
+            (super::recorder_json::string(name), wins)
+        });
+        let (pso, count) = row
+            .pipeline
+            .map_or(("null".into(), 0), |(id, n)| (id.to_string(), n));
+        write!(
+            out,
+            r#"{{"thread":{},"bind_samples":{},"median_bind_ns":{},"dispatch_samples":{},"median_issue_ns":{},"leading_section":{phase},"wins":{wins},"pipeline":{pso},"pipeline_samples":{count}}}"#,
+            row.tid,
+            row.binds,
+            super::recorder_json::number(row.bind_ns),
+            row.issues,
+            super::recorder_json::number(row.issue_ns)
+        )?;
+    }
+    write!(out, "]")
+}
+
+fn show_samples(out: &mut impl Write, f: &Frame) -> io::Result<()> {
+    let rows = samples(f);
+    if rows.is_empty() {
+        return Ok(());
+    }
+    writeln!(
+        out,
+        "<h3>Compute dispatch samples · frame {}</h3><p>One in 61 calls per thread, sampled separately. Times are CPU wall time in nanoseconds, including timer overhead. The leading section won the most sampled binds. Counts cover this frame and may span multiple lists. These are samples, not frame totals.</p><table><tr><th>Worker</th><th>Binds</th><th>Median bind (ns)</th><th>Leading section · wins</th><th>Most sampled bind pipeline · count</th><th>Dispatches</th><th>Median issue (ns)</th></tr>",
+        f.id
+    )?;
+    for row in rows {
+        let peak = row
+            .peak
             .map_or_else(|| "—".into(), |(n, k)| format!("{n} · {k}"));
-        let pso = psos.into_iter().max_by_key(|p| p.1).map_or_else(
+        let pso = row.pipeline.map_or_else(
             || "—".into(),
             |(p, k)| format!("{} · {k}", f.object("pipeline", p)),
         );
         writeln!(
             out,
             "<tr><td>{}</td><td>{}</td><td>{}</td><td>{peak}</td><td>{pso}</td><td>{}</td><td>{}</td></tr>",
-            f.object("thread", tid),
-            binds.len(),
-            median(&mut binds),
-            issues.len(),
-            median(&mut issues)
+            f.object("thread", row.tid),
+            row.binds,
+            row.bind_ns.map_or_else(|| "—".into(), |n| n.to_string()),
+            row.issues,
+            row.issue_ns.map_or_else(|| "—".into(), |n| n.to_string())
         )?;
     }
     writeln!(out, "</table>")
@@ -349,6 +400,21 @@ mod tests {
         assert!(html.contains(&rows[0].object("pipeline", 321)));
     }
     #[test]
+    fn issue_only_preserves_missing_bind_and_measured_zero() {
+        let data = format!(
+            "{}\n100,4,1,0,returned,0,0,0\n4000,5,3,0,dispatchprobe,0,7,1234\n60000,5,1,0,returned,0,0,0\n0,0,0,0,complete,3,0,32768\n",
+            super::super::HEADER
+        );
+        let (rows, _, _) = super::super::collect(data.as_bytes()).unwrap();
+        let mut json = Vec::new();
+        samples_json(&mut json, &rows[0]).unwrap();
+        assert_eq!(
+            String::from_utf8(json).unwrap(),
+            r#"[{"thread":3,"bind_samples":0,"median_bind_ns":null,"dispatch_samples":1,"median_issue_ns":0,"leading_section":null,"wins":0,"pipeline":null,"pipeline_samples":0}]"#
+        );
+    }
+
+    #[test]
     fn compute_samples_are_not_slow_binds_and_link_to_evidence() {
         let packed = (6u64 << 56) | 720;
         let data = format!(
@@ -364,6 +430,12 @@ mod tests {
         assert!(html.contains("Descriptor tables and samplers · 1"));
         assert!(html.contains("frame-5.html#pipeline-1234"));
         assert!(html.contains(">200</td>"));
+        let mut json = Vec::new();
+        samples_json(&mut json, f).unwrap();
+        assert_eq!(
+            String::from_utf8(json).unwrap(),
+            r#"[{"thread":3,"bind_samples":1,"median_bind_ns":900,"dispatch_samples":1,"median_issue_ns":200,"leading_section":"Descriptor tables and samplers","wins":1,"pipeline":1234,"pipeline_samples":1}]"#
+        );
         assert!(
             dominant(Event {
                 a: 700,
@@ -372,6 +444,6 @@ mod tests {
             })
             .is_none()
         );
-        assert_eq!(median(&mut [9, 3]), "6");
+        assert_eq!(median(&mut [9, 3]), Some(6));
     }
 }

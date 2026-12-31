@@ -15,7 +15,11 @@ Use PowerShell 7.4 or later from the project root. Choose a fresh output directo
 Omit `-SourceOnly` to compile and package the recorder and Rust inspector. The
 [lock](../configuration/recorder-main.json) verifies the
 [LarpCity revision](https://git.larpcity.xyz/larpcity/larp/commit/01d42d501e2310af5358f2f4069841a8da525b05),
-[patch](../patches/recorder/first/compat-01d42d5/integration.patch) and resulting tree.
+[original integration](../patches/recorder/first/compat-01d42d5/integration.patch),
+[dispatch probe](../patches/recorder/first/compat-01d42d5/compat-dispatch/integration.patch)
+and both resulting trees. To reproduce pre-probe experiments from their original
+hashes, stop at the integrationTree in the lock. Older captures can contain
+bind samples without any dispatch issue measurements.
 This ports the RecorderSampler series from tree `f8ff43eecdf56c3025b812beae81cb38d7f5c971`
 with the sampler attribution below. It excludes donor gameplay and fork tuning patches.
 Capture remains opt-in. Use the same [capture settings](#capture-a-slow-frame)
@@ -298,9 +302,13 @@ This selector adds clock reads at section boundaries while capturing. Each bind 
 
 ### Compute bursts
 
-In the private fixture’s `user.env` beside `options.ini`, keep the existing capture path and use one selector line, for example `LARP_RECORDER_FEATURES=wakes,recording,presentation,dispatchsample`. The default `all` includes this group. Omit `dispatchsample` from an explicit list to turn it off. Verify the selector in `play.log` and open **Compute dispatch samples** in the Rust report’s `handoff.html`.
+In the private fixture’s `user.env` beside `options.ini`, keep the existing capture path and use one selector line, for example `LARP_RECORDER_FEATURES=wakes,recording,presentation,dispatchsample`. The default `all` includes this group. Omit `dispatchsample` from an explicit list to turn it off. Verify the selector in `play.log` and open **Compute dispatch samples** under the slow frame in `index.html`. Follow
+the worker and pipeline links for individual records. The same summaries appear
+in `report.json` under `frames[].compute_samples`. Check the capture counts for
+`bindprobe` and `dispatchprobe` separately. An empty array means no samples for
+the frame. A missing median is null, even when the other operation was sampled.
 
-Each recording thread samples one in 61 compute binds and independently one in 61 dispatch issue blocks. The counters can be at different positions. A bind can fail before dispatch. The issue block includes group-base lookup, splitting and DirectX calls. The median times measure CPU wall time in nanoseconds, including clock overhead. The leading section is the most frequent longest contiguous section among sampled binds. These frame-wide observations may span multiple lists. Periodic workloads can bias the sample. Do not multiply by 61 to infer total time or interpret the timings as GPU execution.
+Each recording thread samples one in 61 compute binds and independently one in 61 dispatch issue blocks. The counters can be at different positions. A bind can fail before dispatch. The issue block covers direct compute dispatch after clamping, including group-base selection, split calls or the overlap path. It excludes indirect calls and the subsequent output barriers. The median times measure CPU wall time in nanoseconds, including clock overhead. The leading section is the most frequent longest contiguous section among sampled binds. These frame-wide observations may span multiple lists. Periodic workloads can bias the sample. Do not multiply by 61 to infer total time or interpret the timings as GPU execution.
 
 ### Slow descriptor mirrors
 
@@ -484,10 +492,10 @@ $withPerformancePair = $true
 $out = Join-Path $PWD ("build/bind-" + [guid]::NewGuid().ToString('N'))
 ./Build.ps1 -Series RecorderMain -Output $out -SourceOnly
 $src = Join-Path $out 'source'
-$steps = [ordered]@{ bindtimed = '40e36356d5be3f848535eb14f0bb16f4df191d6d' }
+$steps = [ordered]@{ bindtimed = 'b41067eabaf0be54c46020fa68c6941bf1aa91bf' }
 if ($withPerformancePair) {
-    $steps['material'] = '578925c46cc4a67e4c8bc585accc91839c3cfbd0'
-    $steps['collect'] = '2ec920641b9d49dc5bf11cae32863fb146c698db'
+    $steps['material'] = '15ecea84942f907183b4604d6a32b14670055a6e'
+    $steps['collect'] = '8cd2c642eb9538c65bc05425ddb7d2e05a81fe66'
 }
 foreach ($step in $steps.Keys) {
     $patch = Join-Path $PWD "patches/experiments/recorder-main/compat-$step/integration.patch"
@@ -513,12 +521,12 @@ Keep captures, symbols and generated reports private.
 ### Stationary title workers on RecorderMain
 
 Apply [compat-quiettitle](../patches/experiments/recorder-main/compat-quiettitle/integration.patch)
-to RecorderMain for tree `7d493c171613e0f2650bd86b88059913470393c5`.
+to RecorderMain for tree `2ae4b44a51538f617fdf35ba16033f4d783c9ad5`.
 To include it in the timed build above, append the following entry before the replay loop.
 
 ```powershell
 if ($withPerformancePair) {
-    $steps['quiettitle'] = 'ee1944453113225a74bfac37d14f81379322969e'
+    $steps['quiettitle'] = '47e0861c96415edcd1e122c15579b7842b793299'
 }
 ```
 
@@ -542,12 +550,12 @@ a return address identifies a specific handle or measures a wait duration.
 ### Shared graphics heap announcements on RecorderMain
 
 Apply [compat-feedlock](../patches/experiments/recorder-main/compat-feedlock/integration.patch)
-on RecorderMain for tree `182ab38c8ea4576404d782a5304654501ad33a9c`.
+on RecorderMain for tree `cb27ab39ee120aef214ee126466e8a0664356f6a`.
 After the material, collection and stationary worker steps above, append
 this entry before the replay loop instead:
 
 ```powershell
-$steps['feedlock'] = '3ddb3ce8ec82b25ec9240f143a5e5cbdc35f19b3'
+$steps['feedlock'] = 'b5e5bb1c4a893c6b5a23ac173c6c1ca8ba68bd65'
 ```
 
 With capture active, include `mutexes` in `LARP_RECORDER_FEATURES` in the
