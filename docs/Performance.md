@@ -225,3 +225,35 @@ poolside at 120.994–121.014 s. No black image was observed in those samples.
 Scored runs used normal screenshots only. Excluding the cut, counts over
 35 ms changed 9 to 8 and 9 to 4. The slowest five seconds in both candidate
 runs ended near 126.05 s at 45.33 and 45.64 FPS. Keep this slowdown in scope.
+
+## RecorderMain benchmark instrumentation and RT submission
+
+Use the current recorder-main-benchmark.env overrides in place of the
+previous recorder groups. Retain GPU timestamps for separate diagnostics
+only. They force LARP_CARD_TIMES and extra timestamp readbacks. In the
+two orders, turning them off changed the slowest contiguous five seconds
+from 45.64 to 47.36 and 41.99 to 46.37 FPS. This is measurement overhead.
+Do not count it as a production rendering gain. Keep groups identical
+on both sides. Preserve full diagnostics for attribution.
+
+Use the upstream [RT batch option](https://git.larpcity.xyz/larpcity/larp/commit/c15b2c3f)
+in this isolated benchmark only. Do not change user or release defaults.
+The 140 s screen used the same executable, 83652-entry manifests, GPU
+timestamps off, identical route and 120.85–121.05 s cut policy.
+
+| Gameplay metric | Control A | Batch A | Batch B | Control B |
+| --- | ---: | ---: | ---: | ---: |
+| Over 35 / 40 / 50 ms | 11/6/1 | 10/3/1 | 7/0/0 | 11/9/3 |
+| Unfiltered counts | 12/7/2 | 12/5/2 | 9/2/1 | 12/10/4 |
+| FPS | 58.13 | 58.24 | 58.12 | 58.08 |
+| 1% / 0.1% lows | 33.82/22.25 | 34.96/24.52 | 34.77/26.51 | 33.18/20.31 |
+| P95 / P99 ms | 20.46/24.50 | 20.41/24.13 | 20.48/24.64 | 20.52/24.38 |
+| Worst ms | 64.660 | 58.817 | 39.859 | 75.493 |
+| Slowest five seconds FPS | 46.37 | 47.45 | 46.24 | 45.84 |
+| Initial hitch ms | 469.2 | 509.9 | 499.7 | 502.3 |
+| Graphics pipelines retained | 3937 | 3937 | 3764 | 3828 |
+
+No gameplay errors. Batch A and Control B logged a dropped indirect
+execution at the cut. The warning reports once per signature. Inspect
+future captures for recurrence. Low sample counts and different startup
+retention limit generalization. No cross-device validation.
