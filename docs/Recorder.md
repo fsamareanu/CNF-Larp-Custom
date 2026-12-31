@@ -774,3 +774,36 @@ first 3000 ms by default. The other modes start at zero. Override with
 Run `cargo test --locked -p larp-recorder --lib` in the replayed workspace.
 The process test exercises all five modes. Run the inspector tests and check
 the trigger in both HTML and JSON against the captured Present returns.
+
+## Indirect command recording
+
+In the private package's `user.env` beside `options.ini`, select one feature
+list. The recorder stays off without a capture path. With one, omitting the
+selector or using `all` includes `indirect` by default.
+
+```ini
+LARP_HANDOFF_CAPTURE=./capture/raw/handoff.csv
+LARP_RECORDER_FEATURES=presentation,submission,wakes,indirect
+```
+
+Confirm `indirect` in the selection logged in play.log. Run
+`bin/recorder/recorder-inspect.exe logs/play.log` and open **Indirect command
+recording** in a frame or read `indirect_recording` in report.json. Each
+row gives the worker, count, total CPU wall time in nanoseconds and the
+longest call's time, pipeline and maximum command count. Calls are assigned
+to the frame where they end. Concurrent workers overlap. Empty rows mean
+no recorded calls. Check the selector, capture window and lost events first.
+
+Apply [compat-indirect](../patches/recorder/first/compat-01d42d5/compat-indirect/integration.patch)
+after compat-trigger. The recorder-only tree becomes
+`72b638927c76935f47fa5f0c59a80cff22155327` and the benchmark tree becomes
+`9bbbd9cc9fda7686e3aeeadc7619a4fe73ff970f`. Rebuild the host and inspector.
+
+The new group uses bit 24. The raw events `indirect` and `indirectsplit`
+give elapsed nanoseconds in A, the command limit in B and the host pipeline
+identity in C. The limit does not measure executed commands. Ordinary calls
+include argument setup at the API boundary. Split sequences include the
+whole sequence, group-base updates and binding invalidation. Each eligible
+call emits one event while active. This adds clock and logging cost, so use
+matched selectors. It measures CPU recording including descheduling, not
+GPU execution. The sparse `dispatchsample` group remains separate.

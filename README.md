@@ -568,3 +568,22 @@ use `LARP_RECORDER_FEATURES=submission,presentation` in the isolated fixture's
 Check CPU submission slices against `execpart` in the raw capture.
 Durations are exclusive wall time in microseconds (HTML shows ms).
 A slow queue call alone cannot identify GPU execution time.
+
+## Indirect command recording
+
+In the private package's `user.env` beside `options.ini`, select one feature
+list. The recorder stays off without a capture path. With one, omitting the
+selector or using `all` includes `indirect` by default.
+
+```ini
+LARP_HANDOFF_CAPTURE=./capture/raw/handoff.csv
+LARP_RECORDER_FEATURES=presentation,submission,wakes,indirect
+```
+
+Confirm `indirect` in the selection logged in play.log. Run
+`bin/recorder/recorder-inspect.exe logs/play.log` and open **Indirect command
+recording** in a frame or read `indirect_recording` in report.json. Each
+row gives the worker, count, total CPU wall time in nanoseconds and the
+longest call's time, pipeline and maximum command count. Calls are assigned
+to the frame where they end. Concurrent workers overlap. Empty rows mean
+no recorded calls. Check the selector, capture window and lost events first.
