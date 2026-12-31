@@ -262,7 +262,25 @@ Names are case insensitive. Spaces and duplicates are allowed. Use all or none a
 | storage | Lane and sequence, queue delay, request sizes, reads, unpacking and landing. A delay of u64::MAX indicates missing enqueue timing. |
 | presentation | Host entry, DXGI, Reflex, cap waits and the [longest named title call](docs/Recorder.md#read-the-longest-handle-wait). Include `wakes,cpu` for nested senders, repeated locations and the last sampled caller before each signal. |
 
-Use LARP_HANDOFF_DELAY_MS for an optional delay up to 3,600,000 ms after the first DLSS initialization. LARP_HANDOFF_SECONDS accepts 1–600 seconds and defaults to 15. The CSV clock starts at the requested window. For a full route use 146 seconds with no delay. The experimental LARP_MIP_READ_RESERVE remains off by default.
+### RecorderMain capture triggers
+
+In the private package's `user.env` beside `options.ini`, use one entry per key.
+For a capture independent of the upscaler, use the loading-screen event.
+
+```ini
+LARP_HANDOFF_CAPTURE=./capture/raw/handoff.csv
+LARP_RECORDER_TRIGGER=gameplay
+LARP_HANDOFF_SECONDS=15
+```
+
+Choose `present` for the first successful Present return, `manual` to create
+the empty `start` file at the path printed in play.log, or `hitch` for the
+first interval at least `LARP_RECORDER_HITCH_MS=35` ms (integer 1–5000).
+Omitting the trigger preserves `dlss` for existing comparisons.
+Keep `trigger.txt` beside the CSV in its unique run directory for HTML and
+JSON inspection. See [trigger timing and limits](docs/Recorder.md#recordermain-capture-triggers).
+
+Use LARP_HANDOFF_DELAY_MS for an optional delay up to 3,600,000 ms from the selected event (first successful Present for hitch). LARP_HANDOFF_SECONDS accepts 1–600 seconds and defaults to 15. The CSV clock starts at the requested window. For a full route use 146 seconds with no delay. The experimental LARP_MIP_READ_RESERVE remains off by default.
 
 ### Trace a bind and its submission in one pass
 
