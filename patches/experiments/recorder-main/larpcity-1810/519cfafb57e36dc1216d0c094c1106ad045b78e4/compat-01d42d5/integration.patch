@@ -1,0 +1,254 @@
+diff --git a/apps/larp/src/safe_mode.rs b/apps/larp/src/safe_mode.rs
+index e02da475c7eaa2224a91bca622218fdc52ef0716..ea0f7bb08efb58db6a00d4372eefd7595c51cebf 100644
+--- a/apps/larp/src/safe_mode.rs
++++ b/apps/larp/src/safe_mode.rs
+@@ -1309,6 +1309,11 @@ pub fn plan(safe: bool, strict: bool, cache_dir: &Path, given: Given) -> Plan {
+             value: "0".to_owned(),
+             why: "keep prebuilt ray tracing structures as they are built, with no copies on the card",
+         },
++        Override {
++            var: "LARP_RT_SIZE_IN_PLACE",
++            value: "0".to_owned(),
++            why: "size ray tracing builds with a separate copy of the geometry descriptions",
++        },
+         Override {
+             var: "LARP_RT_UPDATE_DROP_COMPACTION",
+             value: "0".to_owned(),
+@@ -1960,6 +1965,17 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn safe_recovery_copies_rt_sizing_inputs() {
++        let key = "LARP_RT_SIZE_IN_PLACE";
++        assert_eq!(value(&plan(false, false, &cache(), Given::default()), key), None);
++        for (safe, strict) in [(true, false), (true, true), (false, true)] {
++            let p = plan(safe, strict, &cache(), Given::default());
++            assert_eq!(value(&p, key), Some("0"));
++            assert_eq!(value(&p.from_previous_crash(true), key), Some("0"));
++        }
++    }
++
+     #[test]
+     fn safe_mode_compacts_no_prebuilt_structures() {
+         assert_eq!(value(&plan(false, false, &cache(), Given::default()), "LARP_RT_COMPACT_PREBUILT"), None);
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
+index 5d9c9189e6ed1de63c60120a460cc8963b4329a1..1cdf1deea22383e29ce391838291630e570a23f4 100644
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
+@@ -864,6 +864,8 @@ const RUNTIME_ONLY: &[&str] = &[
+     // The title's cache write-back loop left out while its graphics heap is
+     // fed (`apps/larp` `heap_events`): CPU code only.
+     "LARP_SKIP_WRITEBACK",
++    // Temporary CPU storage for the prebuild query only.
++    "LARP_RT_SIZE_IN_PLACE",
+     // Whether ray tracing keeps the device's structure sizes by their inputs (`rt`
+     // `host_sizes`): the same sizes either way, asked of the device once or at every ask; no
+     // pipeline's description or translation follows from it, so an A/B keeps the manifest.
+@@ -2673,6 +2675,7 @@ mod tests {
+         assert!(affects_blobs(OsStr::new("LARP_OVERLAY_CARD_IDLE_TRIM_EXTRA")));
+         assert!(!affects_blobs(OsStr::new("LARP_FRAME_WAITABLE_TIMER")));
+         assert!(!affects_blobs(OsStr::new("LARP_RT_LIVE_IDLE_TRIM")));
++        assert!(!affects_blobs(OsStr::new("LARP_RT_SIZE_IN_PLACE")));
+         assert!(!affects_blobs(OsStr::new("LARP_RT_UPDATE_DROP_COMPACTION")));
+         assert!(affects_blobs(OsStr::new("LARP_RT_LIVE_IDLE_TRIM_EXTRA")));
+         assert!(RUNTIME_ONLY.contains(&"LARP_DIAG_CHECKS"));
+diff --git a/crates/larp-gpu/src/rt.rs b/crates/larp-gpu/src/rt.rs
+index 646a947ed544c5c5777dfbe8caf26d79c17e219d..543c399135367c2bcf81e190b7682425fecf06ff 100644
+--- a/crates/larp-gpu/src/rt.rs
++++ b/crates/larp-gpu/src/rt.rs
+@@ -4131,23 +4131,61 @@ fn job_with_header(dest: u64, hdr: Result<Header, Refusal>) -> Option<Job> {
+ /// [`Job::info`]: the prebuild of the inputs the build will take, with the addresses the
+ /// build sets later (transforms, decoded indices and positions, the instances) present.
+ fn size_job(ready: &Ready, job: &mut Job) {
+-    let stand_in = ready.empty_gpu;
+-    let mut geometries = job.geometries.clone();
+-    for g in job.transforms.iter().map(|t| t.0) {
+-        geometries[g].Anonymous.Triangles.Transform3x4 = stand_in;
+-    }
+-    for g in job.decodes.iter().map(|d| d.0) {
+-        geometries[g].Anonymous.Triangles.IndexBuffer = stand_in;
+-    }
+-    for g in job.positions.iter().map(|p| p.0) {
+-        geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = stand_in;
+-    }
++    job.info = size_inputs(job, ready.empty_gpu, size_in_place(), |inputs, geometries| {
++        host_sizes(&ready.device, inputs, geometries)
++    });
++}
++
++fn size_in_place() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| larp_core::switch::asked("LARP_RT_SIZE_IN_PLACE").unwrap_or(true))
++}
++
++// geometry_from_described leaves exactly these pending addresses zero.
++// Only the synchronous size query sees the stand-ins. Restore the zeros
++// before the job goes to recording, even when the query returns an error.
++fn size_inputs<R>(
++    job: &mut Job,
++    stand_in: u64,
++    in_place: bool,
++    ask: impl FnOnce(&D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS, &[D3D12_RAYTRACING_GEOMETRY_DESC]) -> R,
++) -> R {
++    let mut copy;
++    let geometries = if in_place {
++        &mut job.geometries
++    } else {
++        copy = job.geometries.clone();
++        &mut copy
++    };
++    let fill = |descs: &mut [D3D12_RAYTRACING_GEOMETRY_DESC], address| {
++        for &(g, ..) in &job.transforms {
++            descs[g].Anonymous.Triangles.Transform3x4 = address;
++        }
++        for &(g, ..) in &job.decodes {
++            descs[g].Anonymous.Triangles.IndexBuffer = address;
++        }
++        for &(g, ..) in &job.positions {
++            descs[g].Anonymous.Triangles.VertexBuffer.StartAddress = address;
++        }
++    };
++    fill(geometries, stand_in);
+     let instances = if job.top && job.count > 0 { stand_in } else { 0 };
+-    job.geom_sig = geom_signature(job.top, job.count, &geometries);
+-    let inputs = host_inputs(job.top, job.flags & !0x20, job.count, &geometries, instances);
+-    job.info = host_sizes(&ready.device, &inputs, &geometries);
++    job.geom_sig = geom_signature(job.top, job.count, geometries);
++    let inputs = host_inputs(job.top, job.flags & !0x20, job.count, geometries, instances);
++    let result = ask(&inputs, geometries);
++    if in_place {
++        fill(geometries, 0);
++    }
++    result
+ }
+ 
++#[cfg(feature = "diagnostics")]
++#[repr(align(64))]
++struct SizedJobs(AtomicU64);
++
++#[cfg(feature = "diagnostics")]
++static SIZED_JOBS: SizedJobs = SizedJobs(AtomicU64::new(0));
++
+ thread_local! {
+     /// Host copies the jobs being made read, with the title range: brought up to date on the
+     /// list the jobs are recorded on.
+@@ -4785,6 +4823,76 @@ mod host_sizes_tests {
+         }
+     }
+ 
++    #[test]
++    fn sizing_uses_the_jobs_storage_and_restores_pending_addresses() {
++        let pending = Triangles { transform: 0, index_buffer: 0, vertex_buffer: 0, ..BASE };
++        let direct = Triangles { transform: 0, ..BASE };
++        let expected = [desc(BASE), desc(direct)];
++        let mut job = super::Job {
++            flags: 0x21,
++            count: 2,
++            geometries: vec![desc(pending), desc(direct)],
++            transforms: vec![(0, 0x7000, [0; 12])],
++            decodes: vec![(0, (0x9000, 0), 100, false, 600)],
++            positions: vec![(0, (0xa000, 0), pending.vertices, 8)],
++            ..Default::default()
++        };
++        let original = job.geometries.as_ptr();
++        for on in [true, false] {
++            let result = super::size_inputs(&mut job, 0x5000, on, |inputs, geometries| {
++                assert_eq!(geometries.as_ptr() == original, on);
++                // SAFETY: host_inputs points at this bottom level's two triangle descriptions.
++                let (ptr, t) = unsafe { (inputs.Anonymous.pGeometryDescs, geometries[0].Anonymous.Triangles) };
++                assert_eq!(ptr, geometries.as_ptr());
++                assert_eq!((t.Transform3x4, t.IndexBuffer, t.VertexBuffer.StartAddress), (0x5000, 0x5000, 0x5000));
++                let mut key = Vec::new();
++                assert!(sizes_key(&mut key, inputs, geometries));
++                assert_eq!(Some(key), bottom(1, &[BASE, direct]));
++                Err::<(), _>("query refused")
++            });
++            assert_eq!(result, Err("query refused"));
++            assert_eq!(job.geom_sig, super::geom_signature(false, 2, &expected));
++            assert_eq!(job.geometries.as_ptr(), original);
++            // SAFETY: both descriptions came from desc with the triangle variant.
++            let [a, b] = [0, 1].map(|i| unsafe { job.geometries[i].Anonymous.Triangles });
++            assert_eq!((a.Transform3x4, a.IndexBuffer, a.VertexBuffer.StartAddress), (0, 0, 0));
++            assert_eq!((b.Transform3x4, b.IndexBuffer, b.VertexBuffer.StartAddress), (0, 0x2000, 0x3000));
++        }
++    }
++
++    #[test]
++    fn sizing_keeps_empty_and_nonempty_top_inputs_distinct() {
++        for count in [0, 3] {
++            let mut job = super::Job { top: true, count, ..Default::default() };
++            let key = super::size_inputs(&mut job, 0x5000, true, |inputs, geometries| {
++                let mut key = Vec::new();
++                assert!(sizes_key(&mut key, inputs, geometries));
++                key
++            });
++            assert_eq!(Some(key), top(0, count, if count == 0 { 0 } else { 0x5000 }));
++        }
++    }
++
++    /// cargo test -p larp-gpu --release --lib bench_rt_size_inputs -- --ignored --nocapture
++    #[test]
++    #[ignore]
++    fn bench_rt_size_inputs() {
++        use std::{hint::black_box, time::Instant};
++        for count in [1, 16, 128] {
++            let mut job = super::live_parts_tests::packed_job(&vec![4; count]);
++            for on in [false, true] {
++                let start = Instant::now();
++                for _ in 0..10000 {
++                    super::size_inputs(black_box(&mut job), 0x5000, on, |inputs, geometries| {
++                        black_box((inputs, geometries));
++                    });
++                    black_box(job.geom_sig);
++                }
++                println!("{count} geometries, in place {on}, {:?}", start.elapsed());
++            }
++        }
++    }
++
+     /// The key of a bottom level of `geometries` built with `flags`, as [`host_inputs`] makes its
+     /// inputs.
+     fn bottom(flags: u32, geometries: &[Triangles]) -> Option<Vec<u32>> {
+@@ -5609,6 +5717,15 @@ fn record(list: usize, mut jobs: Vec<Job>, rehydrate: bool) {
+         return;
+     }
+     let Some(ready) = made() else { return };
++    #[cfg(feature = "diagnostics")]
++    {
++        // Count only jobs reaching recording, once per batch. A nonempty
++        // geometry vector would cost one allocation to clone.
++        let sized = jobs.iter().filter(|j| !j.geometries.is_empty()).count();
++        if sized != 0 {
++            SIZED_JOBS.0.fetch_add(sized as u64, Ordering::Relaxed);
++        }
++    }
+     let most = crate::list::builds_most();
+     let mut rebuild_budget = 0u64;
+     let mut batch_scratch = 0u64;
+@@ -9582,6 +9699,13 @@ pub(crate) fn report(frames: f64) {
+             per(C_PREBUILD_CONSOLE),
+             per(C_PREBUILD_STREAM),
+         );
++        let jobs = SIZED_JOBS.0.swap(0, Ordering::Relaxed);
++        if jobs != 0 {
++            let (avoided, copied) = if size_in_place() { (jobs, 0) } else { (0, jobs) };
++            tracing::debug!(
++                "  host ray tracing sizing for jobs sent to recording: {avoided} geometry vector clones avoided, {copied} cloned",
++            );
++        }
+         let sized: Vec<u64> = SIZED.iter().map(|v| v.swap(0, Ordering::Relaxed)).collect();
+         tracing::debug!(
+             "  host ray tracing, the host's sizes of a structure's inputs (the title's prebuilds and each build's \
+diff --git a/docs/environment-variables.md b/docs/environment-variables.md
+index 0301b31a154bf398f214e17faa085d01b4af45ea..2f62b2c7dda16da9ad1519f22d6ce7cc6e622321 100644
+--- a/docs/environment-variables.md
++++ b/docs/environment-variables.md
+@@ -435,6 +435,7 @@ The F10 unit tests set `LARP_TEST_F10_CONTROLS_CHILD` to the parent test process
+ | `LARP_RT_LIVE_IDLE_TRIM` | `1`/`on`/`true`/`yes` to enable | `0` (opt-in) | Lets go of the memory of ended bottom-level structures that only the layer's last table of them still holds. That table is made again at the next top-level build; where none comes any more (ray tracing torn down, a level unloaded) it would hold them for as long as the game runs. Acts once no table was asked for in five seconds, only while the card's use is over its target, on parts (4 MiB of title addresses each) in which a structure changed, up to 16 parts a second, and never on one that a top level, a heap slot or a list still holds. Those parts are made again at the next build in any case, so nothing is made twice. Restart to apply; Safe Mode forces 0. Becomes the default once a log shows `let go of what an unused table of bottom levels still held` and ray-traced shadows and reflections return as before; removed if no session shows it. |
+ | `LARP_RT_COUNTS` | `0`, `1` (and the other words `LARP_D3D12_DEBUG` takes) | `0` | Builds with the `diagnostics` feature enabled (`--release --features diagnostics` honors it; builds without `diagnostics` ignore it for shader selection): uses replacement shaders built with ray-tracing counters (`<replacement-root>/rt-counts/<filename>`, requiring a matching counted variant for the active heap; falls back to plain DXIL if missing) in place of the plain ones, so the diagnostics report's "read by replacements" line shows their lane counts. Those builds add global atomic increments on `u252` to the full-screen ray-tracing passes and multiply their GPU time, so leave it off for timing and pipeline profiling; with it off the report says the replacements are not counted. Part of the pipeline warm manifest identity, so changing it makes the pipelines again. Opt-in diagnostic kept for ray-tracing counter debugging; remove it together with the `rt-counts/` builds if the report's position counters are dropped. |
+ | `LARP_RT_DECODE_IDLE_TRIM` | `1`, `on`, `true`, `yes` to enable | `0` (off) | Under positive sampled local memory debt on a small card, let go of decoded-input cache pages solely owned by the cache for at least 5 seconds, up to the sampled debt (one indivisible page may exceed it). No recording or submitted list can still hold them. Unknown values stay off; Safe Mode, strict and crash recovery force 0. No quality change; runtime-only. Keep off until matched low-card pressure, allocation churn, timing and visual checks on Windows NVIDIA, AMD and Wine justify enabling or removing. |
++| `LARP_RT_SIZE_IN_PLACE` | `0`, `1` (or another switch word) | `1` (on) | Uses the job's own geometry descriptions for the ray tracing size query. Restores pending addresses before recording. Off or Safe Mode makes a temporary copy. Independent of `LARP_RT_SIZES_CACHE`. |
+ | `LARP_RT_SIZES_CACHE` | `1`, `on`, `true`, `yes` to enable | `0` (off) | Opt-in: keeps the device's ray-tracing structure sizes (`GetRaytracingAccelerationStructurePrebuildInfo`: result, scratch and update scratch) by the inputs they were asked for, so the title's prebuilds and each build's own ask of the same inputs are answered without the device after the first. The key is every number D3D12 sizes a structure from (addresses only as present or absent); inputs of other geometry than triangles, or of more geometries than the 1 MiB key bound, are asked of the device every time. Unset, empty, `0`/`off`/`false`/`no` and any other value (with a warning) keep it off: the device is asked at every prebuild, build and update, with no key made and nothing kept, as before the switch. Read once at start. Diagnostics builds with it on still ask every time and count kept sizes that differ from the device's (must be 0). Runtime-only (excluded from the warm manifest). Off by default pending a matched main-against-on Nsight capture (calls per second and CPU time, including a low-reuse case); promote it or remove it once measured. |
+ | `LARP_RT_UPDATE_DROP_COMPACTION` | `1`, `on`, `true`, `yes` to enable | `0` (off) | NVIDIA only. The game compacts the ray-tracing structures of people and animals and then updates them every frame with the compaction flag still set. On, larp leaves that flag out of these updates. If your NVIDIA driver stops in ray-tracing updates, you can try it. Off by default, as the DirectX Raytracing specification has an update use the flags its structure was built with. Safe Mode keeps it off. `play.log` says when it is on. Read once at start. Runtime-only; does not change any cache. |
+ | `LARP_LAZY_BARRIERS` | `0`, `1` (and the other switch words) | `0` (off) | Opt-in lazy title-barrier batching (`Cache: NONE`): keeps `SyncAfter == SYNC_NONE` native when no in-list `twin_in` copy follows, pairs `SYNC_SPLIT` begin/end halves per resource to emit a narrow `[saved_before, end_after]` barrier when matched (falling back to `SYNC_ALL + ACCESS_COMMON` when unmatched), defers and coalesces back-to-back `title_groups` barrier calls onto `HostList` (with in-place texture composition and stage-scoped flushing) until the next GPU work or state-reset boundary, tracks a conservative per-consumer dirty producer-stage matrix (eliding redundant pure global/buffer barriers while preserving texture layout and `UNDEFINED`/discard transitions), and replaces legacy `card_constants` barriers with coalesced Enhanced Barriers. Takes effect after restart; promote to default or remove after Windows NVIDIA, Windows AMD, and Linux/Proton correctness and GPU timing comparisons. |

@@ -855,3 +855,33 @@ individual worker accumulated 11.297 and 10.814 ms respectively across
 all recorded slow pipeline calls. Overlap precludes summing worker
 times as frame cost. DXGI took 0.420 and 0.350 ms. The long gaps
 outside title calls remain unattributed with this feature selection.
+
+
+## Title handoff on the shared table baseline
+
+Capture seconds 13–19 from DLSS with the scoring groups plus scheduler,
+wakes, locks, recording, listlinks, mutexes, runnable, pipelinebind, gpu,
+memory, storage and descriptors. CPU sampling off. Warm manifest 83,657.
+312 intervals, zero lost events. Entry 589.3 ms separately. In the
+diagnostic window 52.18 FPS, 24.87/17.78 lows, 23.68/27.08 ms P95/P99,
+31.41% in band, 2/2/1 over 35/40/50 ms. No errors. The indirect drop
+warning appeared later. A single white screenshot cannot verify that
+instant visually. This is a diagnostic window, not a scoring pass.
+
+At 15.879 s, frame 2174 took 56.232 ms. Match by time, including the
+5.957 ms first wait logged against the preceding frame. The title spent
+43.292 ms waiting, 0.399 ms in DXGI. Its longest wait ended 9 us after
+the intermediary released the semaphore. The intermediary's own wait
+ended 11 us after a compute worker set its event. During the intermediary
+wait, 13 admission peaks on that worker totaled 4.905 ms. All 13
+involved the same other worker making a first call on the corresponding
+pipeline, ending 13–30 us before the waiting bind completed. Do not add
+these overlapping costs or bypass the first-bind safety guard.
+
+An earlier signaling worker recorded RT builds. Frame 2174 included
+325 preparation jobs across 22 groups. The maximum was 16, below the
+threshold for the sorted scratch search in #1793. Of 5.646 ms total
+preparation across workers, inputs took 3.094 ms and sizing 0.472 ms.
+The [#1810 sizing experiment](../patches/experiments/recorder-main/larpcity-1810/519cfafb57e36dc1216d0c094c1106ad045b78e4/README.md)
+improved the small synthetic case but has insufficient scope to explain
+the 21.232 ms excess over 35 ms. Leave it outside the baseline.
