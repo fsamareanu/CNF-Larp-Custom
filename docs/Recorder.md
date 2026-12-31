@@ -2,6 +2,18 @@
 
 Use a private [recorder build](../README.md#optional-flight-recorder) with matching replacement shaders. Keep your regular installation separate. All paths below start at the private package root, the folder that contains `options.ini` and the `bin` directory.
 
+## Relay conditions
+
+With capture enabled, use `LARP_RECORDER_FEATURES=presentation,submission,gpu`
+in private `user.env` beside `options.ini` or leave `all` selected. Verify
+the groups in play.log. The GPU group records `relay` rows with elapsed
+microseconds in A and the host wait condition in B. Submission adds context.
+Read **Submission relay waits** or JSON `relay_waits` for each interval.
+For instance, condition 8 means the outstanding list limit was reached.
+The threshold depends on the build. This identifies the caller’s dependency.
+It cannot distinguish a delayed fence notification from slow host retirement.
+Avoid adding nested waits to the surrounding call. Unknown codes stay numeric.
+
 ## Submission slices
 
 Set the capture path and `LARP_RECORDER_FEATURES=presentation,submission` in private

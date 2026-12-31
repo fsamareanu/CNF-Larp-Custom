@@ -1,4 +1,22 @@
 use super::{Frame, ms};
+
+// RecorderMain writes the host's WHY_* discriminator into relay field B.
+// Keep the numeric code for new conditions. The queue limit is build-specific.
+pub(super) fn reason(id: u64) -> &'static str {
+    match id {
+        2 => "Synchronous submission or present",
+        3 => "Replaced alias pool views",
+        4 => "Memory value",
+        5 => "Memory changed under shader writes",
+        6 => "Title memory read",
+        7 => "Deferred step",
+        8 => "Outstanding command list limit",
+        9 => "Pending buffer rebinds",
+        10 => "Blocking fence wait",
+        11 => "Room for comparison results",
+        _ => "Unrecognized relay condition",
+    }
+}
 use std::io::Write;
 
 // IDs mirror the pinned Place enum plus the surrounding and texture scopes.
@@ -62,6 +80,24 @@ pub(super) fn label(id: u64) -> &'static str {
 }
 
 pub(super) fn show(out: &mut impl Write, f: &Frame) -> std::io::Result<()> {
+    if !f.relays.is_empty() {
+        writeln!(
+            out,
+            "<h3>Submission relay waits</h3><p>The condition identifies what the caller needed before continuing. It does not identify why retirement took that long. These waits can overlap submission slices.</p><table><tr><th>Thread</th><th>Condition</th><th>End from trace start</th><th>Wall time</th></tr>"
+        )?;
+        for e in &f.relays {
+            writeln!(
+                out,
+                "<tr><td>{}</td><td>{} ({})</td><td>{:.3} ms</td><td>{:.3} ms</td></tr>",
+                e.tid,
+                reason(e.b),
+                e.b,
+                ms(e.at),
+                ms(e.a)
+            )?;
+        }
+        writeln!(out, "</table>")?;
+    }
     if f.parts.is_empty() {
         return Ok(());
     }
@@ -87,7 +123,22 @@ pub(super) fn show(out: &mut impl Write, f: &Frame) -> std::io::Result<()> {
 }
 
 pub(super) fn json(out: &mut impl Write, f: &Frame) -> std::io::Result<()> {
-    write!(out, r#","submission_slices":["#)?;
+    write!(out, r#","relay_waits":["#)?;
+    for (i, e) in f.relays.iter().enumerate() {
+        if i != 0 {
+            write!(out, ",")?;
+        }
+        write!(
+            out,
+            r#"{{"thread":{},"reason_id":{},"condition":"{}","end_us":{},"duration_us":{}}}"#,
+            e.tid,
+            e.b,
+            reason(e.b),
+            e.at,
+            e.a
+        )?;
+    }
+    write!(out, r#"],"submission_slices":["#)?;
     for (i, e) in f.parts.iter().enumerate() {
         if i != 0 {
             write!(out, ",")?;
@@ -133,4 +184,23 @@ fn slices_keep_thread_depth_and_duration() {
     let mut out = Vec::new();
     json(&mut out, &rows[0]).unwrap();
     assert!(String::from_utf8(out).unwrap().contains(r#""thread":8,"stage":"Wait for list recording","id":28,"depth":2,"end_us":45000,"duration_us":25000"#));
+}
+
+#[test]
+fn relay_conditions_survive_without_submission_slices() {
+    let data = format!(
+        "{}\n1,1,7,0,returned,0,0,0\n45000,2,8,0,relay,25000,8,0\n45001,2,7,0,relay,100,42,0\n46000,2,7,0,returned,0,0,0\n0,0,0,0,complete,4,0,8\n",
+        super::HEADER
+    );
+    let (rows, _, _) = super::collect(data.as_bytes()).unwrap();
+    let mut out = Vec::new();
+    show(&mut out, &rows[0]).unwrap();
+    let html = String::from_utf8(out).unwrap();
+    assert!(html.contains("Outstanding command list limit (8)"));
+    assert!(html.contains("Unrecognized relay condition (42)"));
+    let mut out = Vec::new();
+    json(&mut out, &rows[0]).unwrap();
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains(r#""thread":8,"reason_id":8,"condition":"Outstanding command list limit","end_us":45000,"duration_us":25000"#));
+    assert!(text.contains(r#""reason_id":42,"condition":"Unrecognized relay condition""#));
 }
