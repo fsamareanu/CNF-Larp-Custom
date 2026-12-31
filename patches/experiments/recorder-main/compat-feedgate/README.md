@@ -21,3 +21,21 @@ Recorder enabled throughout. Same warm seed, 4K DLSS Performance, FG and DirectX
 | Contention ns per acquisition, final 25 s | 1476 | 1037 | 1072 | 1508 |
 
 Over 35 ms fell 32 to 22, including 19 to 13 in the final 25 seconds. World entry averaged 32.5 ms longer. The isolated frame around 121 s remained slow with a 54.62–72.70 ms interval. The test measures contention and pacing, not general race freedom. No five-minute qualification yet.
+
+## Presentation-only reversal
+
+Same executables, seed, route, and scoring window. Select only presentation in LARP_RECORDER_FEATURES. All four captures completed with zero dropped events. Exclude the earlier interrupted run.
+
+| Metric | Candidate B | Control B | Control C | Candidate C |
+|---|---:|---:|---:|---:|
+| Frames over 35 / 40 / 50 ms | 15 / 6 / 2 | 12 / 6 / 3 | 14 / 8 / 1 | 6 / 2 / 0 |
+| Average FPS | 57.39 | 58.13 | 58.00 | 58.55 |
+| 1% / 0.1% lows | 32.28 / 22.54 | 33.36 / 21.75 | 33.21 / 22.26 | 35.93 / 25.80 |
+| P95 / P99 ms | 21.34 / 25.64 | 20.38 / 24.66 | 20.55 / 24.91 | 19.81 / 23.99 |
+| Worst gameplay ms | 57.13 | 55.69 | 54.05 | 49.88 |
+| Peak at 121 s ±200 ms | 57.13 | 55.69 | 44.73 | 49.88 |
+| First post-initialization log window max ms | 438.4 | 465.6 | 536.6 | 549.9 |
+| Intervals in 54–60 FPS band (%) | 43.78 | 47.09 | 45.76 | 48.62 |
+| Resident graphics at warmup completion | 3908 | 3908 | 3908 | 4083 |
+
+Keep experimental only. Counts above 35 ms fell 26 to 21 overall, but B regressed and C had different residency. All loaded the same 83,652-entry manifest and created zero pipelines without blobs during warmup. The 121 s peak persisted and was longer in both candidate runs. Full recorder results alone cannot establish a runtime improvement.
