@@ -609,3 +609,21 @@ does not measure mutex hold time or prove that one worker blocked another.
 Do not sum overlapping spans. Missing groups, short or cross-frame calls,
 ambiguous identities and dropped events can all leave no match. This is
 offline analysis and works on older captures with the required groups.
+
+
+### Mip read timing on RecorderMain
+
+In the private fixture's user.env beside options.ini, set one selector.
+Merge these names into any existing list. The default all includes them.
+
+```ini
+LARP_HANDOFF_CAPTURE=./capture/raw/handoff.csv
+LARP_RECORDER_FEATURES=presentation,memory,storage
+```
+
+Rebuild the host with the mip request recorder patch and rebuild the
+Rust inspector. Open a slow frame's **Mip read requests** table for
+per-thread stage totals and peaks. The same rows are in mip_read_steps
+in report.json (nanoseconds). Memory measures buffer acquisition and
+clearing separately. Storage measures registration and request issue.
+A synchronous request can return before storage finishes.

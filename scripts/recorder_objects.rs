@@ -177,7 +177,7 @@ pub(super) fn term(s: &'static str) -> String {
         "DXGI" | "present" | "dxgi" | "pacing" | "reflex" | "cap" => "presentation",
         "sleep" => "scheduler",
         "mip" | "mip allocation" => "memory",
-        "read" | "unpack" | "landing" => "storage",
+        "read" | "unpack" | "landing" | "mipreg" | "mipissue" => "storage",
         "closed" | "commands" | "reset" => "recording",
         "finished" | "queued" | "batch" | "execpart" | "execute" => "submission",
         "compile" | "blob" | "pso" | "psowait" | "psomake" => "shaders",

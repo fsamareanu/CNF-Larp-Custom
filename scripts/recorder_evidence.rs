@@ -202,6 +202,8 @@ fn describe(f: &Frame, e: Event) -> String {
             ms(f.hi - e.at)
         ),
         "mip" => format!("{a} bytes · {:.3} ms", ms(c)),
+        "mipreg" => format!("Mip lock {a} ns · registration {b} ns · cleanup {c} ns"),
+        "mipissue" => format!("File lookup {a} ns · synchronous read call {b} ns · {c} bytes"),
         "heaplock" | "mipsowner" | "publish" | "storage" | "unpack" | "read" | "landing"
         | "compile" | "blob" | "submitlock" | "sleep" | "call" | "cap" | "reflex" => {
             format!("{} · {:.3} ms", e.kind, ms(a))
