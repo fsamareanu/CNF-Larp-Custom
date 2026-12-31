@@ -47,5 +47,8 @@ if (!$NeighborControl) {
     $series = $baseline.'recorder-main-sparse'
     Add-VerifiedPatch $series.path $series.sha256
     Confirm-SourceTree $series.tree
+    $series = $series.manifest
+    Add-VerifiedPatch $series.path $series.sha256
+    Confirm-SourceTree $series.tree
 }
 Write-Output "RecorderMain benchmark tree $($series.tree)"

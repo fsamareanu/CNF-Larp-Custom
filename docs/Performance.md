@@ -317,3 +317,15 @@ transition timeline in the inspector even for markers outside excluded windows.
 With both exclusions the two controls had 20 and 17 frames over 35 ms. The
 native passes each had 11 (40.5% fewer combined). The matched warm pair had
 17 and 11. This is a secondary analysis of the same four runs.
+
+### Sparse pipeline cache identity
+
+After c35da5565754c2066ccde81bd9dab006fb433ebc, replay the
+[manifest registration](../patches/prod/c532fd1e8edb3d088c13874a8bd2cbda3d304e77/compat-manifest/integration.patch)
+to get b102b512eca218d9b58207eed774d081a0c9c812. The previous run tables
+describe the original build. Changes to created/sparse.rs now participate
+in the pipeline fingerprint. Warm each distinct manifest before scoring.
+No shader translation changes. The neighbor control omits both patches.
+The optional view and lead overlays together now produce
+c55e8f87c02ff6f211b604c27212dc18904c8220. Verify with
+`cargo test --locked -p larp-gpu --test pipeline_sources`.
