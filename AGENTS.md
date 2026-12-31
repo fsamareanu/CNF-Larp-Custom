@@ -34,6 +34,10 @@
 
 ## Baseline promotion
 
+- Promote a matched change when a performance metric improves by at least 2% and any apparent regression is inconclusive. Report the tradeoff and sample size. Preserve correctness, visual, stability and matched-run checks. Do not label a single screen a confirmed gain.
+- For RecorderMain benchmarks merge configuration/recorder-main-benchmark.env into the isolated user.env once, including controls. Keep historical controls, upstream default comparisons and live profiles separate. Direct translation improved P99 from 26.45 to 25.09 ms and the 1% low from 32.12 to 33.16 FPS in one Adaptive comparison. Frames over 35 ms went from 10 to 11.
+
+
 - Keep DILIH overlays in `patches/DILIH/` and its optional recorder sampler pair in `patches/DILIH/recorder/`. Preserve the recorder-first replay order.
 - On acceptance move each experiment and its matching `compat-*` adaptation together into `patches/prod/<source>-<PR>/<full-commit-id>/` or `patches/prod/<full-commit-id>/` without a PR. Preserve original bytes, register hashes in `configuration/production.json`, update the replay script and guide, and verify intermediate and final source trees. See [Performance](docs/Performance.md).
 - Archive superseded series under patches/legacy/<series>/ and keep historical replay separate from active patches.
