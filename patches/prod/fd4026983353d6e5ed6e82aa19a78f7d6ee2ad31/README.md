@@ -1,4 +1,4 @@
-# Shared table resolution experiment
+# Shared table resolution baseline
 
 Source [fd402698](https://git.larpcity.xyz/larpcity/larp/commit/fd4026983353d6e5ed6e82aa19a78f7d6ee2ad31)
 by gamingwithhomie, integrated through 3f17d6bd. Use the commit because
@@ -19,7 +19,7 @@ upstream mock test. The change does not remove SetPipelineState or
 alter its first-bind guard. The switch is runtime-only. Warm the new
 build's manifest independently. Use LARP_SINGLE_WORD_TABLE=0 in private
 user.env for the control, 1 for the candidate (implicit on). Safe Mode
-sets 0. Keep this out of the selected baseline pending gameplay results.
+sets 0. The RecorderMain benchmark includes it by default. See [matched results](../../../docs/Performance.md#shared-table-lookup-on-recordermain).
 
 Validation on the isolated tree used cargo test --locked -p larp-gpu
 --lib with filters runtime_knobs, pipeline::host::user_data and

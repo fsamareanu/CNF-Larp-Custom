@@ -2,6 +2,7 @@ param(
     [Parameter(Mandatory)][string]$Source,
     [switch]$NeighborControl,
     [switch]$SparseControl,
+    [switch]$MeshControl,
     [switch]$IndexOnly
 )
 # Use a disposable checkout. Verification uses a separate index and never writes source files.
@@ -56,5 +57,18 @@ if (!$NeighborControl) {
         Add-VerifiedPatch $series.path $series.sha256
         Confirm-SourceTree $series.tree
     }
+}
+if (!$NeighborControl -and !$SparseControl -and !$MeshControl) {
+    $series = $baseline.'recorder-main-words'
+    # The archived upstream patch is provenance only. Replay the complete bridge once.
+    if ((Get-FileHash -LiteralPath (Join-Path $root $series.original)).Hash -ne $series.originalSha256) {
+        throw 'Unexpected single-table source archive'
+    }
+    foreach ($step in $series.control) {
+        Add-VerifiedPatch $step.path $step.sha256
+        Confirm-SourceTree $step.tree
+    }
+    Add-VerifiedPatch $series.path $series.sha256
+    Confirm-SourceTree $series.tree
 }
 Write-Output "RecorderMain benchmark tree $($series.tree)"

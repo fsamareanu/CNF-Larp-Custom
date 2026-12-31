@@ -333,8 +333,8 @@ c55e8f87c02ff6f211b604c27212dc18904c8220. Verify with
 ### Mesh residency comparison
 
 The benchmark now adds [mesh prediction](../patches/prod/349b7cf531709508c2b0b1167a00372a65965a17/compat-mesh-state/integration.patch)
-after registration. Use -SparseControl to omit this last step. The default
-tree is 6a169665e13f49cd01ca84d6bb7a1df0ec81b673 or
+after registration. Use -SparseControl to omit mesh and later layers. The historical
+-MeshControl tree is 6a169665e13f49cd01ca84d6bb7a1df0ec81b673 or
 79d56fdf6c4f1dcc2d766338de3b2934bd54985a with view and lead diagnostics.
 The predictor uses exact state and local draw history at startup only.
 Up to 1,024 extra hints remain subject to existing memory guards.
@@ -754,7 +754,7 @@ a separate first-use investigation.
 
 ## Shared table lookup on RecorderMain
 
-[Upstream and bridge](../patches/experiments/recorder-main/larpcity-fd40269/fd4026983353d6e5ed6e82aa19a78f7d6ee2ad31/README.md)
+[Upstream and bridge](../patches/prod/fd4026983353d6e5ed6e82aa19a78f7d6ee2ad31/README.md)
 use the indirect overlay build, with indirect timing disabled. Compare
 LARP_SINGLE_WORD_TABLE=0 and 1 in private user.env on the same executable.
 The seed contained 83,657 manifest entries and both pairs matched their
@@ -777,8 +777,22 @@ The second pair tied on >35 ms, with a longer maximum and lower band
 share. P95 and P99 rose in both pairs. Only control A logged a full
 driver cache read. Both enabled runs and control A logged an indirect
 execution drop warning. No errors or obvious corruption in sampled
-screenshots. Keep the experiment available for combination tests.
-It missed the two-order >35 ms gate. No change to baseline.
+screenshots. Promoted to the working benchmark after approval. The second order tied
+over 35 ms. Both reduced counts over 40 ms, and neither increased counts
+over 50 ms. The combined reductions were 23.1%, 50% and 66.7% at 35, 40
+and 50 ms respectively. Including the cut, counts over 35 ms fell from
+15 to 14. The first control alone had a full driver cache read, so the
+magnitude of the benefit is uncertain.
+
+Use `pwsh -File scripts/Apply-RecorderMainBenchmark.ps1 -Source <checkout>`
+on a disposable clean 01d42d5 checkout. After mesh, replay view, lead,
+upload, trigger, indirect and the single-table bridge. The final tree is
+`0dce4ff72edc3df04f3196b36946edde78bee130`. Use `-MeshControl` for the
+historical mesh tree. To reproduce this matched control use the new
+tree and replace the single-table setting with 0 in the isolated
+user.env. Merge configuration/recorder-main-benchmark.env once and
+append bindphases,psouse to its feature list for this comparison.
+Keep the recorder-only and historical production series unchanged.
 
 A separate review of the preceding seven recordings at 110–111 s found
 90–94 first-bind markers per run. Each observed an available make

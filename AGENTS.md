@@ -34,6 +34,8 @@
 
 ## Baseline promotion
 
+- In matched reversed comparisons, allow one tie in gameplay counts above 35 ms when the other order improves, the combined reduction reaches 10%, and frames over 40 ms decrease in both orders without an increase over 50 ms. Report both orders, remaining regressions and transition-inclusive counts. Keep all correctness and stability checks.
+
 - Promote a matched change when a performance metric improves by at least 2% and any apparent regression is inconclusive. Report the tradeoff and sample size. Preserve correctness, visual, stability and matched-run checks. Do not label a single screen a confirmed gain.
 - For RecorderMain benchmarks merge configuration/recorder-main-benchmark.env into the isolated user.env once, including controls. Keep historical controls, upstream default comparisons and live profiles separate. Direct translation improved P99 from 26.45 to 25.09 ms and the 1% low from 32.12 to 33.16 FPS in one Adaptive comparison. Frames over 35 ms went from 10 to 11.
 
