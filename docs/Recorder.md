@@ -14,6 +14,15 @@ interval. A parent pauses for nested scopes, even short ones. Separate threads
 can overlap. Missing rows do not imply zero cost. Execute includes signaling,
 and elapsed time includes descheduling. These rows cannot establish GPU duration.
 
+The same selector includes texture stages. In older traces stage 11 covers
+texture work, pool first uses and open buffer updates together. New traces
+separate mip maintenance, relocation, dequeue, texture lookup and creation,
+list preparation, wave planning, barrier recording, copy recording, final
+transitions, publication, slot lookup and descriptor remakes (32–43).
+The event drain, due slot flips, linger processing, pool first uses and
+open buffer updates are 44–48. The threshold applies to each contiguous
+slice, including each wave. Many fast calls can go unreported.
+
 ## Pipeline first use
 
 In RecorderMain, use the private package’s `user.env` beside `options.ini` with
@@ -60,9 +69,11 @@ Omit `-SourceOnly` to compile and package the recorder and Rust inspector. The
 [lock](../configuration/recorder-main.json) verifies the
 [LarpCity revision](https://git.larpcity.xyz/larpcity/larp/commit/01d42d501e2310af5358f2f4069841a8da525b05),
 [original integration](../patches/recorder/first/compat-01d42d5/integration.patch),
-[dispatch probe](../patches/recorder/first/compat-01d42d5/compat-dispatch/integration.patch)
-[RT timing](../patches/recorder/first/compat-01d42d5/compat-rt/integration.patch)
-and [pending pipeline timing](../patches/recorder/first/compat-01d42d5/compat-psowait/integration.patch) and [submission timing](../patches/recorder/first/compat-01d42d5/compat-execute/integration.patch) with each resulting tree. Stop at `dispatchTree` for the dispatch-only revision.
+[dispatch probe](../patches/recorder/first/compat-01d42d5/compat-dispatch/integration.patch),
+[RT timing](../patches/recorder/first/compat-01d42d5/compat-rt/integration.patch),
+[pending pipeline timing](../patches/recorder/first/compat-01d42d5/compat-psowait/integration.patch),
+[submission timing](../patches/recorder/first/compat-01d42d5/compat-execute/integration.patch) and
+[texture stages](../patches/recorder/first/compat-01d42d5/compat-textures/integration.patch) with each resulting tree. Stop at `dispatchTree` for the dispatch-only revision.
 Older RecorderMain builds accepted the RT selectors without emitting RT timings. To reproduce pre-probe experiments from their original
 hashes, stop at the integrationTree in the lock. Older captures can contain
 bind samples without any dispatch issue measurements.

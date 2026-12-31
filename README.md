@@ -377,7 +377,7 @@ The timeline uses milliseconds from the preceding Present return. Select the lon
 
 ### Check submission timing coverage
 
-For RecorderMain, set the capture path and `LARP_RECORDER_FEATURES=presentation,submission` in private `user.env` beside `options.ini` or keep `all`. Check play.log for the selection and inspect [CPU submission slices](docs/Recorder.md#submission-slices) in each slow frame.
+For RecorderMain, set the capture path and `LARP_RECORDER_FEATURES=presentation,submission` in private `user.env` beside `options.ini` or keep `all`. Check play.log for the selection and inspect [CPU submission slices](docs/Recorder.md#submission-slices) in each slow frame. The same selection separates mip copies, barriers, descriptor publication, pool work and buffer writes on current RecorderMain.
 
 With `submission` selected in the existing `LARP_RECORDER_FEATURES` line in the private fixture’s `user.env` beside `options.ini` (also enabled by `all`), open a frame’s submission queue and expand the earlier batches. Verify zero drops. Compare the full worker run with the sum of its exclusive stage times. The report converts nanoseconds to milliseconds and shows the difference as time outside recorded stages. This can include descriptor preparation, waiting, scheduling or missing events. A large difference alone cannot distinguish them. Only overlap is clipped to the drain. Missing stage rows leave coverage unknown.
 
