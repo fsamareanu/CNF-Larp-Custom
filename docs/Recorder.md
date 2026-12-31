@@ -85,7 +85,12 @@ Omit `-SourceOnly` to compile and package the recorder and Rust inspector. The
 [RT timing](../patches/recorder/first/compat-01d42d5/compat-rt/integration.patch),
 [pending pipeline timing](../patches/recorder/first/compat-01d42d5/compat-psowait/integration.patch),
 [submission timing](../patches/recorder/first/compat-01d42d5/compat-execute/integration.patch) and
-[texture stages](../patches/recorder/first/compat-01d42d5/compat-textures/integration.patch) with each resulting tree. Stop at `dispatchTree` for the dispatch-only revision.
+[texture stages](../patches/recorder/first/compat-01d42d5/compat-textures/integration.patch) with each resulting tree. The [RT manifest correction](../patches/recorder/first/compat-01d42d5/compat-rtmanifest/integration.patch)
+registers `rt/timing.rs` in the pipeline source fingerprint. Expect a new warm
+manifest for this revision. Verify loading before comparing gameplay. Run
+`cargo test --release --locked -p larp-gpu --test pipeline_sources` after
+adding any recorder module below a covered source directory.
+Stop at `dispatchTree` for the dispatch-only revision.
 Older RecorderMain builds accepted the RT selectors without emitting RT timings. To reproduce pre-probe experiments from their original
 hashes, stop at the integrationTree in the lock. Older captures can contain
 bind samples without any dispatch issue measurements.
