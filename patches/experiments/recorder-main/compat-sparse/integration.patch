@@ -1,0 +1,231 @@
+diff --git a/crates/larp-gpu/src/pipeline/created.rs b/crates/larp-gpu/src/pipeline/created.rs
+index a2d0d79dae0284161aec750cc0a87939036410f1..3eaf876aafe68165c7bbd5abaea25de869a27674 100644
+--- a/crates/larp-gpu/src/pipeline/created.rs
++++ b/crates/larp-gpu/src/pipeline/created.rs
+@@ -55,6 +55,8 @@ use super::catalog::Catalog;
+ use super::host::GraphicsState;
+ use super::make::Described;
+ 
++mod sparse;
++
+ const FILE: &str = "created-pipelines.bin";
+ const TAG: &[u8; 8] = b"VICPSOS1";
+ /// The containers of the listed creations' shaders, each behind its length.
+@@ -1452,7 +1454,8 @@ fn catalog_fingerprint(catalog: &Catalog) -> FileFingerprint {
+ /// first save. An error other than a missing file is returned.
+ pub(crate) fn read_listed(
+     dir: &Path,
+-    mut hand: impl FnMut(super::make::Pending) -> Arc<super::make::Pending>,
++    history: Option<&HashSet<String>>,
++    mut hand: impl FnMut(super::make::Pending, bool) -> Arc<super::make::Pending>,
+ ) -> io::Result<ListedRead> {
+     let shaders_catalog = Catalog::open(&dir.join(SHADERS_FILE), shader_whole)?;
+     let (mut stored, shaders_whole) = ListedShaders::new(shaders_catalog.bytes());
+@@ -1461,7 +1464,12 @@ pub(crate) fn read_listed(
+     let list_fingerprint = catalog_fingerprint(&list_catalog);
+     let mut states = GraphicsStates::default();
+     let (mut keys, mut without_shader) = (HexIndex::default(), 0);
++    let mut hints = history
++        .map(|drawn| sparse::predict(list_catalog.bytes(), &mut states, drawn))
++        .unwrap_or_default()
++        .into_iter();
+     let whole = visit_listed(list_catalog.bytes(), |listed| {
++        let predicted = hints.next().unwrap_or(false);
+         let shaders: Option<Vec<Arc<Shader>>> =
+             listed.shaders().iter().map(|&(stage, hash)| stored.resolve(stage, hash)).collect();
+         let (graphics, described) = listed.graphics_cached(&mut states);
+@@ -1472,7 +1480,7 @@ pub(crate) fn read_listed(
+         };
+         // A container first resolved under another stage keeps that stage.
+         let same = shaders.iter().zip(listed.shaders()).all(|(s, &(stage, _))| s.stage == stage);
+-        let p = hand(super::make::Pending::new_described(shaders, graphics, described));
++        let p = hand(super::make::Pending::new_described(shaders, graphics, described), predicted);
+         if same {
+             keys.insert(p.key());
+         } else {
+@@ -2536,7 +2544,7 @@ mod seed_tests {
+     /// What `make::listed` reads and hands to [`seed`], into `disk`, through
+     /// the same [`read_listed`].
+     fn seed_like_listed(dir: &Path, disk: &Mutex<Option<Disk>>) -> io::Result<bool> {
+-        Ok(seed_into(disk, dir, read_listed(dir, Arc::new)?))
++        Ok(seed_into(disk, dir, read_listed(dir, None, |p, _| Arc::new(p))?))
+     }
+ 
+     fn write_catalog(dir: &Path, key_files: bool) {
+diff --git a/crates/larp-gpu/src/pipeline/created/sparse.rs b/crates/larp-gpu/src/pipeline/created/sparse.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..f7dece9da56c7d17f7998483bc8a23852ad25129
+--- /dev/null
++++ b/crates/larp-gpu/src/pipeline/created/sparse.rs
+@@ -0,0 +1,137 @@
++//! Startup-only residency hints. The existing queue still decides whether
++//! the card and commit budgets permit keeping a hinted pipeline.
++
++use std::collections::{HashMap, HashSet};
++
++use super::{GraphicsStates, visit_listed};
++
++const RADIUS: usize = 64;
++const LIMIT: usize = 1536;
++
++struct Recipe {
++    drawn: bool,
++    vertex: bool,
++    pixel: Option<u64>,
++}
++
++/// Read the same mapped catalog twice. One bit per complete record keeps the
++/// second walk aligned even when a shader container cannot be resolved.
++pub(super) fn predict<'a>(
++    bytes: &'a [u8],
++    states: &mut GraphicsStates<'a>,
++    history: &HashSet<String>,
++) -> Vec<bool> {
++    if history.is_empty() {
++        return Vec::new();
++    }
++    let mut recipes = Vec::new();
++    visit_listed(bytes, |listed| {
++        let shaders = listed.shaders();
++        recipes.push(Recipe {
++            drawn: history.contains(&listed.key_cached(states)),
++            vertex: matches!(shaders.first(), Some(("vertex", _))),
++            pixel: shaders
++                .iter()
++                .find_map(|&(stage, hash)| (stage == "pixel").then_some(hash)),
++        });
++    });
++    select(&recipes, LIMIT)
++}
++
++fn select(recipes: &[Recipe], limit: usize) -> Vec<bool> {
++    let mut frequency = HashMap::new();
++    let mut prefix = Vec::with_capacity(recipes.len() + 1);
++    let mut draws = 0usize;
++    prefix.push(draws);
++    for recipe in recipes {
++        if let Some(hash) = recipe.pixel {
++            *frequency.entry(hash).or_insert(0usize) += 1;
++        }
++        draws += usize::from(recipe.drawn);
++        prefix.push(draws);
++    }
++
++    let mut hints = vec![false; recipes.len()];
++    let mut left = limit;
++    for (i, recipe) in recipes.iter().enumerate() {
++        if left == 0 {
++            break;
++        }
++        if recipe.drawn {
++            continue;
++        }
++        let Some(pixel) = recipe.pixel else { continue };
++        let count = |before: usize, after: usize| {
++            prefix[recipes.len().min(i + after + 1)] - prefix[i.saturating_sub(before)]
++        };
++        // Rare vertex materials cluster on either side of a draw. At an
++        // isolated draw, also cover the short run of variants that follows.
++        // Only recorded draws contribute to the prefix, never predictions.
++        let uses = frequency[&pixel];
++        let rare = recipe.vertex && uses <= 2 && count(RADIUS, RADIUS) > 0;
++        let isolated = uses <= 32 && count(RADIUS, 0) > 0 && count(2 * RADIUS, 2 * RADIUS) == 1;
++        if rare || isolated {
++            hints[i] = true;
++            left -= 1;
++        }
++    }
++    hints
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn row(drawn: bool, vertex: bool, pixel: Option<u64>) -> Recipe {
++        Recipe {
++            drawn,
++            vertex,
++            pixel,
++        }
++    }
++
++    #[test]
++    fn sparse_requires_history_and_never_follows_predictions() {
++        let mut rows: Vec<_> = (0..=RADIUS + 1)
++            .map(|i| row(false, true, Some(i as u64)))
++            .collect();
++        assert!(!select(&rows, LIMIT).contains(&true));
++        rows[0].drawn = true;
++        let hints = select(&rows, LIMIT);
++        assert!(!hints[0]);
++        assert!(hints[RADIUS]);
++        assert!(!hints[RADIUS + 1]);
++        assert_eq!(select(&rows, 2).iter().filter(|&&hit| hit).count(), 2);
++        assert!(!select(&rows, 0).contains(&true));
++    }
++
++    #[test]
++    fn sparse_respects_direction_frequency_and_real_anchors() {
++        let mut rows = [
++            row(false, true, Some(1)),
++            row(false, false, Some(2)),
++            row(true, true, Some(3)),
++            row(false, false, Some(4)),
++            row(false, false, None),
++            row(false, true, Some(1)),
++        ];
++        assert_eq!(
++            select(&rows, LIMIT),
++            [true, false, false, true, false, true]
++        );
++        rows[5].drawn = true;
++        rows[3].pixel = Some(1);
++        assert!(!select(&rows, LIMIT).contains(&true));
++    }
++
++    #[test]
++    fn sparse_skips_common_pixels_and_never_marks_a_drawn_record() {
++        let mut rows: Vec<_> = (0..33).map(|_| row(false, true, Some(7))).collect();
++        rows[0].drawn = true;
++        assert!(!select(&rows, LIMIT).contains(&true));
++        rows.pop();
++        let hints = select(&rows, LIMIT);
++        assert!(!hints[0]);
++        assert!(hints[31]);
++    }
++}
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+index 121cdfa5b2995c36d2b7251fa35334ebfd7b8406..f7718e46fbc9eeffc20db7b10fdedb466dbcde16 100644
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -3533,7 +3533,9 @@ fn listed() {
+         let mut neighbors = DrawNeighbors::default();
+         let mut batch: Vec<(Arc<Pending>, bool)> = Vec::with_capacity(BATCH);
+         let mut ready = Vec::with_capacity(BATCH * 2);
+-        let read = super::blobs::dir().map(|dir| super::created::read_listed(dir, |mut pending| {
++        let history = count_drawn.then(drawn_set);
++        let mut sparse_hints = 0usize;
++        let read = super::blobs::dir().map(|dir| super::created::read_listed(dir, history, |mut pending, predicted| {
+             let drawn = count_drawn && drawn_before(pending.key());
+             if count_drawn {
+                 let pixel = match pending.shaders.as_slice() {
+@@ -3542,6 +3544,10 @@ fn listed() {
+                 };
+                 pending.mesh_pair = pairs.select(pixel, drawn);
+                 neighbors.visit(batch.last_mut().map(|(p, _)| p), &mut pending, drawn);
++                if predicted && !drawn && !pending.mesh_pair {
++                    pending.mesh_pair = true;
++                    sparse_hints += 1;
++                }
+             }
+             // The catalog only reads the key back. Resolve shared ownership
+             // in batches before queuing any base or building its variant.
+@@ -3609,6 +3615,7 @@ fn listed() {
+             tracing::info!(
+                 drawn,
+                 listed = listed_drawn,
++                sparse_hints,
+                 mesh_pair_candidates = pairs.selected,
+                 draw_neighbors = neighbors.selected,
+                 not_listed = drawn.saturating_sub(listed_drawn),
