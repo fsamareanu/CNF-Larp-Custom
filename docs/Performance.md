@@ -933,3 +933,39 @@ Across both earlier long runs, 117–140 s excluding the confirmed cut
 accounted for 196.2 of 353.3 ms and 144.7 of 341.7 ms of total interval
 time beyond 25 ms (shared table and grouped lazy respectively). This
 excess is the sum of max(interval minus 25 ms, 0) over gameplay frames.
+
+
+### Small mip read stack stays experimental
+
+[Local pilot](../patches/experiments/recorder-main/compat-small-mip-stack/integration.patch)
+on 0dce4ff72edc3df04f3196b36946edde78bee130 replays to
+3dd27c2233d2823b0765f00498921c7a170ae636. The benchmark tree
+a26e63891afe71a4a18fffec034bebecf59019a2 differs only in a test
+temporary lifetime. Eight targeted checks passed and the four pool
+checks passed again after the test edit. Retain up to 512 retired
+12 KiB reads within the same 32 MiB limit, without changing ownership,
+the pressure flush or the nonblocking lookup. No settings changed.
+
+Detailed recording from 116 to 140 seconds, same warm seed (83,657
+manifest entries), no dropped events. Exclude the verified cut at
+[120.85,121.05) for gameplay only. Both runs had startup warnings,
+no errors and no obvious corruption in sampled screenshots.
+
+| Metric | Shared table | Small stack |
+| --- | ---: | ---: |
+| Entry, ms | 524.6 | 578.6 |
+| Full >35/40/50 ms | 5/3/2 | 8/4/1 |
+| Gameplay >35/40/50 ms | 3/1/1 | 6/2/0 |
+| Gameplay FPS | 50.55 | 49.85 |
+| Gameplay 1% / 0.1% low | 28.96 / 21.19 | 27.73 / 23.99 |
+| Gameplay P95 / P99 ms | 25.46 / 30.46 | 26.14 / 33.29 |
+| Gameplay worst ms | 57.275 | 42.035 |
+| Gameplay 54–60 FPS share | 27.95% | 24.30% |
+| 12 KiB calls | 8,128 | 8,351 |
+| Sum of 12 KiB call durations, ms | 14.265 | 1.449 |
+
+At 122.5 s the control had four 12 KiB calls totaling 12.10 ms on
+the signaling worker. The pilot had two 64 KiB calls totaling 8.14 ms
+in the same burst. Wall time includes scheduling delays. The isolated
+size improvement did not carry over to the primary count. No reverse
+pair. Restored the shared table source and both private executable copies.
