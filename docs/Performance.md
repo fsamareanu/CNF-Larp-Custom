@@ -1202,3 +1202,44 @@ and 919 reads were issued during that wait. Their load phases totaled
 10.868 ms, including 1.314 ms in synchronous issue. The first job began
 before the wait. Preserve the pilot for combination work. Restore the
 control for further investigation of the remaining job processing.
+
+
+### Descriptor lock striping in RecorderMain
+
+The existing [mode 2](https://git.larpcity.xyz/larpcity/larp/commit/b6c013df)
+increases the hash stripe limit from 1,024 to 16,384 per large heap
+(64 KiB to 1 MiB for locks). Slots retain the same exclusion guarantees.
+The [#4878 proposal](https://github.com/larpcity/larp/pull/4878) also
+changes descriptor copying. Only the lock setting was tested here.
+Review endpoints were unavailable. No source, shader, pipeline or live
+settings changed. Keep the mode in the private benchmark profile. Omit
+LARP_DESCRIPTOR_STRIPES to reproduce the previous fast defaults (mode 1).
+For earlier benchmark recipes in this document also omit this new line.
+
+The earlier diagnostic sampled a texture worker contending in slot return.
+This does not distinguish collisions from true same-slot exclusion.
+Two matched orders used the same job timing binary, 83,657-entry
+warm manifest, input and recorder settings including bindphases,psouse.
+Only user.env differed. First control reused the preceding default run.
+Score 3–140 seconds, excluding [120.85,121.05) for gameplay only.
+
+| Metric | Control A | Mode 2 A | Mode 2 B | Control B |
+|---|---:|---:|---:|---:|
+| Entry ms | 522.6 | 510.0 | 538.2 | 522.5 |
+| Full >35/40/50 ms | 6/4/3 | 4/2/2 | 11/5/2 | 12/7/2 |
+| Gameplay >35/40/50 ms | 4/2/2 | 3/1/1 | 9/3/2 | 11/6/2 |
+| Gameplay FPS | 57.80 | 57.91 | 57.64 | 57.61 |
+| Gameplay 1% / 0.1% lows | 34.21/22.23 | 36.26/26.99 | 33.67/23.23 | 32.48/21.51 |
+| Gameplay P95 / P99 ms | 20.65/24.80 | 20.68/24.10 | 21.18/25.16 | 21.03/25.46 |
+| Worst gameplay ms | 100.830 | 50.542 | 55.722 | 63.683 |
+| Gameplay 54–60 FPS share | 45.93% | 45.74% | 44.66% | 46.46% |
+| Gameplay time beyond 35 ms | 88.601 | 20.217 | 65.558 | 93.830 |
+
+Over 35 ms fell from 15 to 12. Over 40 ms fell from eight to four.
+P95 and frame band worsened slightly in both pairs. The first control
+had a 100.83 ms outlier. The pilot's 80.19 ms transition is included
+in full counts. A 55.476 ms gameplay frame near 118 s remained in B.
+All runs logged the intermittent indirect execution drop. No errors,
+lost events or obvious corruption in the sampled images. Two stripe
+and three scoring tests passed. The merged configuration reproduced
+both pilot hashes. Treat this small sample as a working baseline.
