@@ -105,7 +105,10 @@ if ($private) {
         Add-RecorderPatch $order.pendingPatch $order.pendingTree
         $execute = Join-Path $patches "$($order.executePatch).patch"
         Assert-Equal (Get-FileHash -LiteralPath $execute).Hash $order.executeSha256 'Submission timing'
-        Add-RecorderPatch $order.executePatch $order.tree
+        Add-RecorderPatch $order.executePatch $order.executeTree
+        $textures = Join-Path $patches "$($order.texturePatch).patch"
+        Assert-Equal (Get-FileHash -LiteralPath $textures).Hash $order.textureSha256 'Texture submission timing'
+        Add-RecorderPatch $order.texturePatch $order.tree
         git -C $src diff --quiet
         if (!$SourceOnly) {
             & "$PSScriptRoot/scripts/Compile.ps1" -Source $src -Output $Output -StageShaders -Test:$Test

@@ -1,9 +1,9 @@
 use super::{Frame, ms};
 use std::io::Write;
 
-// IDs mirror the pinned Place enum plus the recorder's six surrounding scopes.
+// IDs mirror the pinned Place enum plus the surrounding and texture scopes.
 pub(super) fn label(id: u64) -> &'static str {
-    const STAGES: [&str; 32] = [
+    const STAGES: [&str; 49] = [
         "Submission lock",
         "Plan card order",
         "Settle blocked work",
@@ -15,7 +15,7 @@ pub(super) fn label(id: u64) -> &'static str {
         "Batch flush",
         "Snapshots",
         "Send pieces",
-        "Send textures",
+        "Texture submission group",
         "Send small uploads",
         "Before card send",
         "Execute and signal",
@@ -36,6 +36,23 @@ pub(super) fn label(id: u64) -> &'static str {
         "Submission FIFO drain",
         "Relay wait",
         "Host submission lock",
+        "Mip maintenance",
+        "Mip relocation",
+        "Take mip work",
+        "Resolve mip textures and plan copies",
+        "Prepare mip list",
+        "Plan mip waves",
+        "Record mip barriers",
+        "Record mip copies",
+        "Restore mip states",
+        "Publish mip handles",
+        "Find affected slots",
+        "Remake descriptors",
+        "Drain texture events",
+        "Flip due slots",
+        "Retire lingering slots",
+        "Pool first uses",
+        "Open buffer updates",
     ];
     usize::try_from(id)
         .ok()
@@ -87,6 +104,16 @@ pub(super) fn json(out: &mut impl Write, f: &Frame) -> std::io::Result<()> {
         )?;
     }
     write!(out, "]")
+}
+
+#[test]
+fn texture_stages_do_not_relabel_historical_aggregate_as_copy_time() {
+    assert_eq!(label(11), "Texture submission group");
+    assert_eq!(label(38), "Record mip barriers");
+    assert_eq!(label(39), "Record mip copies");
+    assert_eq!(label(43), "Remake descriptors");
+    assert_eq!(label(48), "Open buffer updates");
+    assert_eq!(label(49), "Unrecognized stage");
 }
 
 #[test]
