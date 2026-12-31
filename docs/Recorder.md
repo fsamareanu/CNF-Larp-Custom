@@ -692,3 +692,29 @@ wait start. JSON pipeline_first_use includes declaration_lead_us and
 first_bind_lead_us. A missing or ambiguous match is null. The history
 begins when recording starts. Objects may predate it, and addresses
 can be reused. These observations do not prove a scheduling decision.
+
+## Upload submission timing
+
+On RecorderMain apply [compat-upload](../patches/recorder/first/compat-01d42d5/compat-upload/integration.patch)
+after compat-lead. The recorder-only tree becomes
+89e79e2e1367ac8061ce0c1ea09706fcc9708da6 and the registered mesh benchmark
+with view and lead becomes 6566d34ca478dc49ecb74b67d4a5ec024135a180.
+In the private fixture's user.env beside options.ini, include
+`LARP_RECORDER_FEATURES=submission,presentation` or keep all (the default
+when recording). No additional selector is needed.
+
+Inspect CPU submission slices in HTML or submission slices in JSON.
+The existing execpart rows keep their end time, thread, duration in
+microseconds, stage ID and depth. The 100 µs minimum applies to each
+exclusive slice. Nested scopes pause the parent. Short children can be
+absent. Do not add overlapping threads. IDs 49–58 cover gathering, routing,
+publication, retirement and readbacks. IDs 59–64 cover ordering, list
+acquisition, recording, close, execute and resource retention. IDs 65–69
+separate the queue signal, retirement, direct flush, sparse preparation
+and tile updates. IDs 70–72 cover inline and unbatched sends. Older captures
+retain stage 12 without these details. A long CPU call does not measure
+GPU execution time or prove why the thread stopped running.
+
+Rebuild the Rust inspector and run its tests. Check the stage name,
+thread and duration against raw execpart rows for the same frame.
+A capture with no qualifying slice cannot rule out subthreshold work.
