@@ -203,13 +203,14 @@ fn describe(f: &Frame, e: Event) -> String {
         ),
         "mip" => format!("{a} bytes · {:.3} ms", ms(c)),
         "heaplock" | "mipsowner" | "publish" | "storage" | "unpack" | "read" | "landing"
-        | "compile" | "blob" | "submitlock" | "relay" | "sleep" | "call" | "cap" | "reflex" => {
+        | "compile" | "blob" | "submitlock" | "sleep" | "call" | "cap" | "reflex" => {
             format!("{} · {:.3} ms", e.kind, ms(a))
         }
         "pick" => format!("Descriptor resolution · {:.3} ms", ms(b)),
         "returned" => "Present returned".into(),
         "present" => "Entered presentation".into(),
         "execpart" => format!("{} · {:.3} ms at depth {c}", super::recorder_submission::label(b), ms(a)),
+        "relay" => format!("Relay wait · {} ({b}) · {:.3} ms", super::recorder_submission::reason(b), ms(a)),
         "execute" => format!("Executed {a} lists"),
         _ => format!("{} · raw fields {a}, {b}, {c}", e.kind),
     }
