@@ -1,0 +1,346 @@
+From fe60c0c63df35f9c028f1be16fa2fe7fa37aa777 Mon Sep 17 00:00:00 2001
+From: gamingwithhomie <gamingwithhomie@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 09:50:37 +0530
+Subject: [PATCH] perf(gpu): borrow buffer copies while binding roots and table
+ constants
+
+The draw memo or fed heap owns the copy until the bind has recorded its use. Avoid a temporary Arc on those reads. Keep independent owners for input buffers and indirect arguments that can survive another lookup.
+---
+ crates/larp-gpu/src/draw.rs      | 181 ++++++++++++++++++++++---------
+ crates/larp-gpu/src/tablefill.rs |   6 +-
+ 2 files changed, 133 insertions(+), 54 deletions(-)
+
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index 040e9bae6f725a8a11da0b88e3a89df2f76641da..fe2d316264544ff90a8d44bd88acb20a1d5d7c34 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -1303,6 +1303,21 @@ impl Memo {
+     /// found and kept.
+     #[track_caller]
+     fn find(&mut self, address: u64, len: u64, asker: Asker) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
++        self.lookup(address, len, asker).cloned()
++    }
++
++    // Only callers keeping the answer across another lookup need a clone.
++    // The memo or the fed heap owns this reference through the refresh.
++    #[track_caller]
++    fn borrow(&mut self, address: u64, len: u64, asker: Asker) -> Option<&std::sync::Arc<crate::shadow::Shadow>> {
++        let copy = self.lookup(address, len, asker)?;
++        #[cfg(feature = "diagnostics")]
++        crate::tablefill::add(crate::tablefill::N::BorrowedCopies, 1);
++        Some(copy)
++    }
++
++    #[track_caller]
++    fn lookup(&mut self, address: u64, len: u64, asker: Asker) -> Option<&std::sync::Arc<crate::shadow::Shadow>> {
+         #[cfg(feature = "diagnostics")]
+         use crate::descriptor::host::drawstat;
+         #[cfg(not(feature = "diagnostics"))]
+@@ -1327,7 +1342,7 @@ impl Memo {
+                     fresh.as_ref().map(|f| (f, address, len)),
+                 );
+             }
+-            return Some(fed.clone());
++            return Some(fed);
+         }
+         // Before the find: a change it does not see moves the count after.
+         let seq = crate::descriptor::stage::finds();
+@@ -1349,61 +1364,61 @@ impl Memo {
+         let hot = matches!(asker, Asker::RootSrv | Asker::Indirect);
+         let victim = i % self.displaced.len();
+         let slot = &mut self.slots[i / (MEMO_SLOTS / 2)][i % (MEMO_SLOTS / 2)];
+-        let matches_key = |(a, l, _): &&MemoEntry| {
+-            *a == address && *l == len
+-        };
+-        let exact = slot.as_ref().filter(matches_key).or_else(|| {
+-            if hot { self.displaced[victim].as_ref().filter(matches_key) } else { None }
+-        });
+-        let hit = exact.map(|entry| &entry.2).or_else(|| {
++        let matches_key = |(a, l, _): &MemoEntry| *a == address && *l == len;
++        let range = || {
+             if !hot { return None }
+             let end = address.checked_add(len.max(1))?;
+             let at = self.ranges.iter().position(|slot| slot.as_ref().is_some_and(|(span, _)|
+                 span.starts.contains(&address) && end <= span.end))?;
+             if crate::pieces::meets_reservation(address, end) { return None }
++            Some(at)
++        };
++        let shadow = if slot.as_ref().is_some_and(matches_key) {
++            &slot.as_ref()?.2
++        } else if hot && self.displaced[victim].as_ref().is_some_and(matches_key) {
++            &self.displaced[victim].as_ref()?.2
++        } else if let Some(at) = range() {
+             self.ranges[..=at].rotate_right(1);
+-            self.ranges[0].as_ref().map(|(_, copy)| copy)
+-        });
+-        if let Some(shadow) = hit {
++            &self.ranges[0].as_ref()?.1
++        } else {
+             #[cfg(feature = "diagnostics")]
+-            {
+-                drawstat::add(drawstat::RESOLVED_MEMO, 1);
+-                let fresh = crate::shadow::find(address, len);
+-                resolved_check::compare(
+-                    asker.words(),
+-                    "the draw state's memo",
+-                    address,
+-                    len,
+-                    self.seq,
+-                    None,
+-                    Some((shadow, address, len)),
+-                    fresh.as_ref().map(|f| (f, address, len)),
+-                );
+-            }
+-            shadow.used_again();
+-            return Some(shadow.clone());
+-        }
+-        #[cfg(feature = "diagnostics")]
+-        drawstat::add(
+-            match asker {
+-                Asker::RootSrv => drawstat::FIND_ROOT_SRV,
+-                asker => drawstat::FINDS + asker as usize,
+-            },
+-            1,
+-        );
+-        let (found, span) = crate::shadow::find_with_span(address, len);
+-        if let Some(shadow) = &found {
++            drawstat::add(
++                match asker {
++                    Asker::RootSrv => drawstat::FIND_ROOT_SRV,
++                    asker => drawstat::FINDS + asker as usize,
++                },
++                1,
++            );
++            let (found, span) = crate::shadow::find_with_span(address, len);
++            let shadow = found?;
+             if hot && let Some(span) = span && shadow.owned() && span.starts.contains(&address) {
+                 self.ranges.rotate_right(1);
+                 self.ranges[0] = Some((span, shadow.clone()));
+             }
+-            if let Some(old) = slot.replace((address, len, shadow.clone())) {
++            if let Some(old) = slot.replace((address, len, shadow)) {
+                 self.displaced[victim] = Some(old);
+             } else {
+                 self.filled += 1;
+             }
++            return slot.as_ref().map(|entry| &entry.2);
++        };
++        #[cfg(feature = "diagnostics")]
++        {
++            drawstat::add(drawstat::RESOLVED_MEMO, 1);
++            let fresh = crate::shadow::find(address, len);
++            resolved_check::compare(
++                asker.words(),
++                "the draw state's memo",
++                address,
++                len,
++                self.seq,
++                None,
++                Some((shadow, address, len)),
++                fresh.as_ref().map(|f| (f, address, len)),
++            );
+         }
+-        found
++        shadow.used_again();
++        Some(shadow)
+     }
+ }
+ 
+@@ -2500,7 +2515,7 @@ fn table_constants(
+     // copies). The ask for its refresh moves no bytes: the submission reads
+     // it as the list's read of that memory.
+     if crate::heapfeed::holds(address, u64::from(size))
+-        && let Some(shadow) = memo.find(address, u64::from(size), Asker::Constants)
++        && let Some(shadow) = memo.borrow(address, u64::from(size), Asker::Constants)
+         && shadow.fed()
+     {
+         if let Some(units) = host.heap_view(address, size) {
+@@ -2589,19 +2604,19 @@ fn table_constants(
+     };
+     if crate::host::late()
+         && crate::host::flights_write(address as usize, address as usize + size as usize)
+-        && let Some(shadow) = memo.find(address, u64::from(size), Asker::Constants)
++        && let Some(shadow) = memo.borrow(address, u64::from(size), Asker::Constants)
+         && !shadow.writes_stay()
+-        && crate::host::flights_write_only(&shadow, address as usize, address as usize + size as usize)
+-        && let Some(at) = on_card(&shadow, 0)
++        && crate::host::flights_write_only(shadow, address as usize, address as usize + size as usize)
++        && let Some(at) = on_card(shadow, 0)
+     {
+         return Some(at);
+     }
+     let len = u64::from(size);
+     let card = if (crate::regions::owned(address as usize, size as usize) || crate::pieces::holds(address, len))
+-        && let Some(shadow) = memo.find(address, len, Asker::Constants)
++        && let Some(shadow) = memo.borrow(address, len, Asker::Constants)
+         && shadow.owned()
+     {
+-        on_card(&shadow, 3)
++        on_card(shadow, 3)
+     } else {
+         None
+     };
+@@ -4100,6 +4115,33 @@ mod stale_taken_slot_tests {
+         crate::descriptor::create_placed_srv(std::ptr::null(), &resource, &desc, handle);
+     }
+ 
++    #[test]
++    fn memo_borrows_until_the_next_lookup_and_keeps_owned_answers() {
++        use super::{Asker, Memo};
++        if !isolated("memo_borrows_until_the_next_lookup_and_keeps_owned_answers") {
++            return;
++        }
++        static DATA: [u8; 4096] = [0; 4096];
++        let key = DATA.as_ptr() as usize;
++        let base = key as u64;
++        crate::shadow::register(key, base, DATA.len() as u64);
++        crate::shadow::install_test_mirror(base, key);
++        let mut memo = Memo::default();
++        let copy = memo.find(base, 1, Asker::Index).expect("registered mirror");
++        let held = Arc::strong_count(&copy);
++        for asker in [Asker::RootSrv, Asker::RootCbv, Asker::ViewBias, Asker::Constants] {
++            let borrowed = memo.borrow(base, 1, asker).expect("same slot");
++            assert!(Arc::ptr_eq(&copy, borrowed));
++            assert_eq!(Arc::strong_count(borrowed), held);
++        }
++        let kept = memo.find(base, 1, Asker::Indirect).expect("owned answer");
++        assert_eq!(Arc::strong_count(&copy), held + 1);
++        memo.clear();
++        assert_eq!(Arc::strong_count(&copy), held);
++        assert!(Arc::ptr_eq(&copy, &kept));
++        crate::shadow::unregister(key, base);
++    }
++
+     #[test]
+     #[ignore = "requires a D3D12 device and a private buffer registry"]
+     fn displaced_root_and_indirect_answers_expire_on_replacement() {
+@@ -5196,7 +5238,7 @@ fn root_view_tracked(
+     if crate::shadow::in_null_page(address) {
+         return crate::shadow::zeros();
+     }
+-    let shadow = memo.find(address, 1, Asker::RootCbv)?;
++    let shadow = memo.borrow(address, 1, Asker::RootCbv)?;
+     let left = shadow.left(address);
+     #[cfg(feature = "diagnostics")]
+     crate::copystat::ROOT_WINDOW_REACH.note(shadow.window(), size, left);
+@@ -5215,7 +5257,7 @@ fn root_view_tracked(
+     // stands.
+     let card = if shadow.owned() {
+         shadow.refresh(list, address, len, ask);
+-        let card = list.card_constants(&shadow, address, len);
++        let card = list.card_constants(shadow, address, len);
+         if card.is_some() {
+             #[cfg(feature = "diagnostics")]
+             crate::host::CARD_CONSTANTS[6].fetch_add(1, Ordering::Relaxed);
+@@ -5237,11 +5279,11 @@ fn root_view_tracked(
+ /// of `blocks` the list handed out (on 16 bytes in title memory and in the
+ /// list's upload memory alike).
+ /// shortcut: found again here, not taken from the list's slot.
+-fn view_bias(
++fn view_bias<S: std::ops::Deref<Target = crate::shadow::Shadow>>(
+     roots: &[Root],
+     blocks: &[UploadBlock],
+     slot: u8,
+-    find: impl FnOnce(u64) -> Option<std::sync::Arc<crate::shadow::Shadow>>,
++    find: impl FnOnce(u64) -> Option<S>,
+ ) -> u32 {
+     let Some(&Root::View(address, _)) = roots.get(usize::from(slot)) else {
+         return 0;
+@@ -7998,7 +8040,10 @@ impl State {
+                 plan.user_data.fill_values(&mut values, &made, |u| {
+                     if u.root == RootType::Other(larp_shader::emit::USER_VIEW_BIAS) {
+                         let roots = if compute { &self.compute } else { &self.graphics };
+-                        view_bias(roots, &self.upload_blocks, u.slot, |a| self.memo.find(a, 1, Asker::ViewBias))
++                        let memo = &mut self.memo;
++                        view_bias(roots, &self.upload_blocks, u.slot, move |a| {
++                            memo.borrow(a, 1, Asker::ViewBias).map(std::sync::Arc::as_ref)
++                        })
+                     } else if let RootType::Other(kind) = u.root {
+                         match promoted.as_ref().and_then(|p| p.word(kind, u.slot)) {
+                             Some(word) => word,
+@@ -8478,7 +8523,7 @@ impl State {
+             };
+             (gpu, offset)
+         } else {
+-            let Some(s) = self.memo.find(address, 1, Asker::RootSrv) else {
++            let Some(s) = self.memo.borrow(address, 1, Asker::RootSrv) else {
+                 #[cfg(feature = "diagnostics")]
+                 null(buffer_null::NO_COPY);
+                 return None;
+@@ -8486,7 +8531,7 @@ impl State {
+             let left = s.left(address);
+             #[cfg(feature = "diagnostics")]
+             crate::copystat::ROOT_WINDOW_REACH.note(s.window(), size, left);
+-            refresh_root_srv(list, &s, address, size, left);
++            refresh_root_srv(list, s, address, size, left);
+             // SAFETY: a live buffer.
+             let base = unsafe { s.buffer.GetGPUVirtualAddress() };
+             (s.gpu(address), s.gpu(address) - base)
+@@ -13338,6 +13383,36 @@ fn staged_texture_expires_on_use_change_alone() {
+     bind(2);
+ }
+ 
++/// cargo test --release -p larp-gpu --lib memo_borrow_cost -- --ignored --nocapture
++#[test]
++#[ignore]
++fn memo_borrow_cost() {
++    use std::hint::black_box;
++    const BASE: u64 = 0x10000;
++    const N: usize = 100_000;
++    let mut memo = Memo {
++        seq: crate::descriptor::stage::finds(),
++        frame: crate::frame::current(),
++        filled: 1,
++        ..Default::default()
++    };
++    let i = Memo::index(BASE, 1);
++    memo.slots[i / (MEMO_SLOTS / 2)][i % (MEMO_SLOTS / 2)] = Some((BASE, 1, crate::shadow::readback_source(BASE)));
++    for round in 0..8 {
++        for borrow in [round % 2 == 0, round % 2 != 0] {
++            let start = std::time::Instant::now();
++            for _ in 0..N {
++                if borrow {
++                    black_box(memo.borrow(black_box(BASE), 1, Asker::RootSrv).expect("primed slot").gpu(BASE));
++                } else {
++                    black_box(memo.find(black_box(BASE), 1, Asker::RootSrv).expect("primed slot").gpu(BASE));
++                }
++            }
++            println!("borrow={borrow} {N} root lookups in {:?}", start.elapsed());
++        }
++    }
++}
++
+ /// Run separately with LARP_DEDUP_READABLE=0 and 1:
+ /// cargo test -j 2 --locked -p larp-gpu --lib readable_lookup_bench -- --ignored --nocapture
+ #[test]
+diff --git a/crates/larp-gpu/src/tablefill.rs b/crates/larp-gpu/src/tablefill.rs
+index fb47f9c84e8876ad10e00ceacc310907c26795c2..2f534889bd0166e205bed05690ed63e3cd42183c 100644
+--- a/crates/larp-gpu/src/tablefill.rs
++++ b/crates/larp-gpu/src/tablefill.rs
+@@ -476,6 +476,9 @@ pub(crate) enum N {
+     RootViewsSame,
+     RootConstants,
+     RootConstantsSame,
++    /// Short-lived buffer lookups answered without cloning the shared pointer.
++    #[cfg(feature = "diagnostics")]
++    BorrowedCopies,
+     /// Diagnostics builds, with the bind shortcut on (`LARP_FAST_BIND_DIRTY`,
+     /// `crate::draw`'s `FastBindMiss`): binds it answered, and the binds it
+     /// did not, by reason.
+@@ -610,7 +613,7 @@ fn carry_check_text(_v: &[f64; COUNTS]) -> String {
+          an ended set of views of per-frame memory; bind shortcut (LARP_FAST_BIND_DIRTY): {:.0} binds answered, not \
+          answered {:.0} with something set since or no bind kept, {:.0} with a stage it leaves out, {:.0} with the \
+          list's pipeline, root signature or heaps set again, {:.0} with a count moved, {:.0} with a table's list not \
+-         idle",
++         idle, {:.0} buffer lookups borrowed without a temporary reference count change",
+         _v[N::CarryCompared as usize],
+         _v[N::CarryDifferent as usize],
+         _v[N::CarrySetEnded as usize],
+@@ -620,6 +623,7 @@ fn carry_check_text(_v: &[f64; COUNTS]) -> String {
+         _v[N::FastBindHost as usize],
+         _v[N::FastBindCounts as usize],
+         _v[N::FastBindLists as usize],
++        _v[N::BorrowedCopies as usize],
+     );
+     #[cfg(not(feature = "diagnostics"))]
+     String::new()
