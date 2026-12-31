@@ -1,0 +1,150 @@
+diff --git a/crates/larp-gpu/src/pipeline/created/sparse.rs b/crates/larp-gpu/src/pipeline/created/sparse.rs
+index f7dece9da56c7d17f7998483bc8a23852ad25129..d8963ea4d665a467a6ee8a6be8a5c68a4848b94a 100644
+--- a/crates/larp-gpu/src/pipeline/created/sparse.rs
++++ b/crates/larp-gpu/src/pipeline/created/sparse.rs
+@@ -11,6 +11,8 @@ const LIMIT: usize = 1536;
+ struct Recipe {
+     drawn: bool,
+     vertex: bool,
++    mesh: bool,
++    state: Option<usize>,
+     pixel: Option<u64>,
+ }
+ 
+@@ -25,9 +27,17 @@ pub(super) fn predict<'a>(
+         return Vec::new();
+     }
+     let mut recipes = Vec::new();
++    let mut state_ids = HashMap::new();
+     visit_listed(bytes, |listed| {
+         let shaders = listed.shaders();
++        // Intern exact state bytes. No catalog slices escape the startup walk.
++        let next = state_ids.len();
++        let state = listed
++            .state
++            .map(|raw| *state_ids.entry(raw).or_insert(next));
+         recipes.push(Recipe {
++            mesh: matches!(shaders.first(), Some(("mesh", _))),
++            state,
+             drawn: history.contains(&listed.key_cached(states)),
+             vertex: matches!(shaders.first(), Some(("vertex", _))),
+             pixel: shaders
+@@ -75,9 +85,62 @@ fn select(recipes: &[Recipe], limit: usize) -> Vec<bool> {
+             left -= 1;
+         }
+     }
++    extend_mesh(recipes, &frequency, &mut hints, 1024);
+     hints
+ }
+ 
++// A set of different mesh materials can share the same graphics state.
++// Require a real nearby draw with that state and a local majority. This
++// prevents a rare state at a pass boundary from seeding the next pass.
++fn extend_mesh(
++    recipes: &[Recipe],
++    frequency: &HashMap<u64, usize>,
++    hints: &mut [bool],
++    budget: usize,
++) {
++    const NEAR: usize = 24;
++    const HALF: usize = 2 * RADIUS;
++    let seen: HashSet<_> = recipes
++        .iter()
++        .filter(|r| r.drawn)
++        .filter_map(|r| r.pixel)
++        .collect();
++    let mut remaining = budget;
++    for (i, recipe) in recipes.iter().enumerate() {
++        if remaining == 0 {
++            break;
++        }
++        if recipe.drawn || !recipe.mesh || hints[i] {
++            continue;
++        }
++        let (Some(pixel), Some(state)) = (recipe.pixel, recipe.state) else {
++            continue;
++        };
++        let uses = frequency[&pixel];
++        if uses > 2 && (uses > 8 || !seen.contains(&pixel)) {
++            continue;
++        }
++        let around = |n: usize| &recipes[i.saturating_sub(n)..recipes.len().min(i + n + 1)];
++        // Immediate neighbors already have a separate bounded policy.
++        if around(1).iter().any(|r| r.drawn)
++            || !around(NEAR)
++                .iter()
++                .any(|r| r.drawn && r.state == Some(state))
++        {
++            continue;
++        }
++        if around(HALF)
++            .iter()
++            .filter(|r| r.state == Some(state))
++            .count()
++            > HALF
++        {
++            hints[i] = true;
++            remaining -= 1;
++        }
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -86,6 +149,8 @@ mod tests {
+         Recipe {
+             drawn,
+             vertex,
++            mesh: false,
++            state: None,
+             pixel,
+         }
+     }
+@@ -134,4 +199,46 @@ mod tests {
+         assert!(!hints[0]);
+         assert!(hints[31]);
+     }
++    #[test]
++    fn mesh_state_requires_real_draw_local_majority_and_bounded_distance() {
++        let mut rows: Vec<_> = (0..300)
++            .map(|i| {
++                let mut r = row(i == 150, false, Some(i));
++                r.mesh = true;
++                r.state = Some(1);
++                r
++            })
++            .collect();
++        // Only test additional predictions, independently of sparse anchors.
++        let mut hints = vec![false; rows.len()];
++        let mut freq: HashMap<_, _> = rows.iter().map(|r| (r.pixel.unwrap(), 1)).collect();
++        rows[148].state = None;
++        rows[147].state = Some(2);
++        rows[146].mesh = false;
++        freq.insert(145, 3);
++        freq.insert(150, 8);
++        rows[144].pixel = Some(150);
++        extend_mesh(&rows, &freq, &mut hints, 1024);
++        assert!(!hints[125] && hints[126] && hints[174] && !hints[175]);
++        assert!(hints[144]);
++        assert!(!hints[145..=151].contains(&true));
++        hints.fill(false);
++        extend_mesh(&rows, &freq, &mut hints, 2);
++        assert_eq!(hints.iter().filter(|&&h| h).count(), 2);
++        for r in rows.iter_mut().take(120) {
++            r.state = Some(3);
++        }
++        for r in rows.iter_mut().skip(180) {
++            r.state = Some(3);
++        }
++        hints.fill(false);
++        extend_mesh(&rows, &freq, &mut hints, 1024);
++        assert!(!hints.contains(&true));
++        for r in &mut rows {
++            r.drawn = false;
++            r.state = Some(1);
++        }
++        extend_mesh(&rows, &freq, &mut hints, 1024);
++        assert!(!hints.contains(&true));
++    }
+ }
