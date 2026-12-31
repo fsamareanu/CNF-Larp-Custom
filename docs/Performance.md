@@ -587,3 +587,37 @@ but two different final workers. The earlier worker recorded 18 RT batches.
 The later worker recorded 26 first-pipeline markers. The 83 ms frame's
 last signaling worker had no recorded RT batches. Do not infer that RT
 build count alone explains the delay or sum nested and parallel work.
+
+### Admission versus first-call cost
+
+A six-second diagnostic capture beginning 13 seconds after DLSS added
+indirect, bindphases, psouse, pipelinebind, CPU and wake tracing. The
+first run generated a manifest. The second loaded 83,654 entries.
+Neither is a scored performance run. Both had zero dropped recorder events.
+
+| Metric | Initial | Warm |
+|---|---:|---:|
+| 227-list interval ms | 56.244 | 43.382 |
+| Title wait on semaphore ms | 14.090 | 9.625 |
+| Worker signaling the intermediary | 35660 | 28244 |
+| Indirect recording ms | 0.4505 | 0.3056 |
+| Completed slow binds ms | 7.763 | 4.977 |
+| Nested slow pipeline calls ms | 3.009 | 1.589 |
+| Matched admission peaks on this worker | 12 | 10 |
+| Admission peak sum ms | 4.522 | 3.213 |
+| Matching first worker | 4960 | 43828 |
+
+Use worker events ending between the start of the title wait and the
+worker signal, 2892322–2905893 and 2892786–2901889 µs respectively.
+These are completion-based sums, not time clipped to interval edges.
+The initial 14.480 ms figure used a wider window and is superseded here.
+Indirect events include ordinary and split calls. Capturing every issue
+generated over one million events in six seconds. Omit indirect for scoring.
+
+Reprocessing the preceding four same-setting runs in table order gave
+27, 15, 6 and 1 cross-worker first-call matches in the 227-list frame.
+The 82.497 ms frame had only one admission peak of 229 µs. The guard
+cannot explain a 43.648 ms gap on that evidence. Keep the NVIDIA safety
+guard. In the two detailed captures the workers exchanged first-call roles
+on other pipelines. Do not count the same driver call and its overlapping
+admission against the critical path twice.
