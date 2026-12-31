@@ -1005,3 +1005,39 @@ totaled 2.874 ms (individual durations truncated to microseconds).
 The other work between markers requires separate attribution. No
 reverse pair given the increased gameplay count and worse percentiles.
 Restored baseline source and both private executables.
+
+
+### Independent descriptor ownership lock stays experimental
+
+[Local pilot](../patches/experiments/recorder-main/compat-slot-owner-keys/integration.patch)
+on c5d291f8c3d271cd9a138fefc3e56ba25d4b5230 replays to
+7255a90f509eb7b4683f8a18770600ddcf700087. This tests a narrow change
+to [the upstream upkeep path](https://git.larpcity.xyz/larpcity/larp/commit/81733f2f).
+A title worker and the upkeep thread sampled in descriptor creation
+overlapped after a residency job finished. One sample showed a contended
+mutex. This did not prove how much time was lost or who held the lock.
+Split the slot's own key from the global registry while retaining host
+stripe exclusion and the registry checks on the drain, hold and free paths.
+39 targeted tests passed, including registry independence and slot freeing.
+
+Pilot first, then control. Same 83,657-entry manifest, seed and profile.
+CPU sampling off. Gameplay excludes [120.85,121.05) within 3–140 s.
+No dropped events, errors or obvious corruption in sampled screenshots.
+Both had the startup null-slot warning.
+
+| Metric | Control | Split |
+| --- | ---: | ---: |
+| Entry ms | 513.3 | 505.4 |
+| Full >35/40/50 ms | 9/3/1 | 10/5/0 |
+| Gameplay >35/40/50 ms | 8/2/1 | 8/3/0 |
+| Gameplay FPS | 57.89 | 57.97 |
+| Gameplay 1% / 0.1% low | 35.12 / 24.98 | 34.24 / 23.99 |
+| Gameplay P95 / P99 ms | 20.82 / 24.24 | 20.68 / 25.15 |
+| Gameplay worst ms | 54.648 | 49.293 |
+| Gameplay 54–60 FPS share | 46.60% | 47.04% |
+| 116–126 s gameplay >25 / >35 ms | 32 / 6 | 42 / 6 |
+
+The pilot's smaller maximum came with a faster 15.92 s frame. In the
+targeted 122–124 s interval the maximum went from 35.829 to 49.293 ms.
+No improvement in the primary count and both lows fell. No reverse pair.
+Restored the instrumented baseline and verified both private binaries.

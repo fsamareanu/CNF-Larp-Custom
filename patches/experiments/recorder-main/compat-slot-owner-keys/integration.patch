@@ -1,0 +1,108 @@
+diff --git a/crates/larp-gpu/src/texevents.rs b/crates/larp-gpu/src/texevents.rs
+index 3a1af26bfeee6cb794e674de94adb73bf7d6e358..60a8642518ad5e4a2054d9a83be1baef5a1ed5c4 100644
+--- a/crates/larp-gpu/src/texevents.rs
++++ b/crates/larp-gpu/src/texevents.rs
+@@ -1516,11 +1516,6 @@ struct Registry {
+     /// handle the view it was made from, and by address the handles and
+     /// textures.
+     by_handle: BTreeMap<u64, Shown>,
+-    /// Title slots whose record a texture event wrote (device 0x230 through
+-    /// [`placed`]: the title's own view slot of the texture), with that
+-    /// record's key (`descriptor::record_key`). A record copied into a slot
+-    /// is not the slot's own ([`hold`]).
+-    written: BTreeMap<u64, u64>,
+     by_address: BTreeMap<u64, Vec<(u64, Arc<Hosted>)>>,
+     /// Title slots whose host slot still shows a texture whose memory the
+     /// title released ([`release`]): the view it was made from and the
+@@ -2934,7 +2929,45 @@ pub(crate) fn placed(view: &View) {
+ /// that reads the record finds it noted, and one that reads the record
+ /// before finds the note before.
+ pub(crate) fn slot_writing(handle: u64, key: u64) {
+-    with_registry(|r| r.written.insert(handle, key));
++    written_slots().insert(handle, key);
++}
++
++// The host stripe still excludes a making while the slot's own key and
++// record are written. Changing just that key need not wait for unrelated
++// texture lookups. Readers and frees take REGISTRY first. Never enter
++// REGISTRY, HELD or FREED with this map locked.
++fn written_slots() -> TextureLock<'static, BTreeMap<u64, u64>> {
++    static WRITTEN: Mutex<BTreeMap<u64, u64>> = Mutex::new(BTreeMap::new());
++    TextureLock::new(WRITTEN.lock().unwrap_or_else(|e| e.into_inner()))
++}
++
++fn own_record(handle: u64, key: u64) -> bool {
++    written_slots().get(&handle) == Some(&key)
++}
++
++#[test]
++fn own_record_updates_do_not_need_the_texture_registry() {
++    use std::sync::mpsc;
++    use std::time::Duration;
++
++    // A private synthetic slot, never dereferenced or passed to the device.
++    let handle = u64::MAX - 127;
++    let (sent, received) = mpsc::channel();
++    std::thread::scope(|scope| {
++        let completed = with_registry(|_| {
++            scope.spawn(move || {
++                slot_writing(handle, 7);
++                slot_writing(handle, 9);
++                sent.send(()).unwrap();
++            });
++            received.recv_timeout(Duration::from_secs(10))
++        });
++        completed.unwrap();
++    });
++    assert!(!own_record(handle, 7));
++    assert!(own_record(handle, 9));
++    slot_freed(handle);
++    assert!(!own_record(handle, 9));
+ }
+ 
+ /// The record of an event was written at `handle` ([`slot_writing`]): its
+@@ -3546,7 +3579,7 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, by: By) -> Hold {
+             }
+             return Some((texture, Err(released)));
+         };
+-        let own = r.written.get(&handle) == Some(&key);
++        let own = own_record(handle, key);
+         // The record names the mip handle the slot shows: the same texture
+         // by its name, the slot's own record or not.
+         let same_mip_handle = |s: &Shown| s.address == address && crate::mips::is_handle(address);
+@@ -3741,7 +3774,7 @@ fn ready_ahead(r: &Registry, handle: u64, key: u64, address: u64, found: &Found)
+         && !hosted.unmade()
+         && hosted.copied_before_any_reader()
+         && !(view_age() && view_young_at(hosted.view_note(words), crate::host::finished()))
+-        && (r.written.get(&handle) == Some(&key) || held_from_it())
++        && (own_record(handle, key) || held_from_it())
+         && !given_back()
+ }
+ 
+@@ -4079,7 +4112,7 @@ pub(crate) fn slot_freed(handle: u64) {
+     let began = crate::host::started();
+     let frame = crate::frame::current();
+     let showed = with_registry(|r| {
+-        r.written.remove(&handle);
++        written_slots().remove(&handle);
+         let lingering = r.lingering.get(&handle).map(|(_, hosted)| hosted.clone());
+         let shows = r.by_handle.get(&handle).and_then(|s| {
+             let slots = r.by_address.get(&s.address)?;
+@@ -5780,7 +5813,7 @@ pub(crate) struct Drained {
+     pub(crate) mirrors: Vec<u64>,
+ }
+ 
+-/// Takes from `mirrors` the slots whose own record (`written`, [`Registry`]'s)
++/// Takes from `mirrors` the slots whose own record ([`written_slots`])
+ /// views a texture placed at one of the sorted `addresses`.
+ fn take_written(written: &BTreeMap<u64, u64>, mirrors: &mut Vec<u64>, addresses: &[u64]) -> Vec<u64> {
+     mirrors
+@@ -5834,7 +5867,7 @@ pub(crate) fn take(number: u64) -> Option<Drained> {
+         // Their slots wait with them. Made now, a slot would read null with
+         // nothing to make it again, or show the texture, should it be made in
+         // this very moment, to lists sent ahead of its copy.
+-        let wait = with_registry(|r| take_written(&r.written, &mut mirrors, &later));
++        let wait = with_registry(|_| take_written(&written_slots(), &mut mirrors, &later));
+         with_queue(|q| q.mirrors.extend(wait));
+     }
+     add(DRAINS, 1);
