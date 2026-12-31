@@ -751,3 +751,37 @@ had 78 first-use markers and 82 slow pipeline calls totaling 192.115 ms
 across workers in 96.824 ms. The total includes overlaps. The spike
 was absent in Spin B. Keep the standard timer and treat this burst as
 a separate first-use investigation.
+
+## Shared table lookup on RecorderMain
+
+[Upstream and bridge](../patches/experiments/recorder-main/larpcity-fd40269/fd4026983353d6e5ed6e82aa19a78f7d6ee2ad31/README.md)
+use the indirect overlay build, with indirect timing disabled. Compare
+LARP_SINGLE_WORD_TABLE=0 and 1 in private user.env on the same executable.
+The seed contained 83,657 manifest entries and both pairs matched their
+respective inventories. This measures the enabled path against its fallback.
+Exclude [120.85,121.05) at 3–140 s. Entry is separate.
+
+| Metric | Control A | Enabled A | Enabled B | Control B |
+|---|---:|---:|---:|---:|
+| Entry ms | 566.2 | 572.4 | 541.2 | 508.4 |
+| Over 35 / 40 / 50 ms including cut | 8/4/3 | 6/2/1 | 8/4/2 | 7/4/2 |
+| Gameplay over 35 / 40 / 50 ms | 7/3/2 | 4/1/0 | 6/2/1 | 6/3/1 |
+| FPS | 58.01 | 57.89 | 57.93 | 58.03 |
+| 1% / 0.1% lows | 34.30/22.62 | 36.10/27.22 | 35.15/25.12 | 34.90/25.14 |
+| P95 / P99 ms | 20.59/23.86 | 20.78/24.29 | 20.70/24.50 | 20.51/24.10 |
+| Worst gameplay ms | 70.561 | 46.844 | 60.869 | 50.139 |
+| 54–60 FPS share | 46.25% | 43.77% | 46.33% | 47.25% |
+
+Gameplay counts over 35 ms fell 13 to 10 and over 40 ms fell 6 to 3.
+The second pair tied on >35 ms, with a longer maximum and lower band
+share. P95 and P99 rose in both pairs. Only control A logged a full
+driver cache read. Both enabled runs and control A logged an indirect
+execution drop warning. No errors or obvious corruption in sampled
+screenshots. Keep the experiment available for combination tests.
+It missed the two-order >35 ms gate. No change to baseline.
+
+A separate review of the preceding seven recordings at 110–111 s found
+90–94 first-bind markers per run. Each observed an available make
+result, none recorded a pipeline wait there, and only one interval
+exceeded 35 ms. This rules out a recorded wait on creation for that
+burst. It does not establish that each result was resident at startup.
