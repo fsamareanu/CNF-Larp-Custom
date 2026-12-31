@@ -1,0 +1,220 @@
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index 8a5f2308609d8feac95c2fe1531d7c439672ca0d..d6699ee1c3be5944b2dfb52c0a4ccc390528263c 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -1495,4 +1495,11 @@ struct Scratch {
+     /// [`State::set_targets`]: the host's render target views.
+     rtvs: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
++    // Only lists that bind view tables need the box. Lend one pointer to
++    // stage_lists instead of moving six vector headers out and back.
++    lists: Option<Box<StageListsScratch>>,
++}
++
++#[derive(Default)]
++struct StageListsScratch {
+     /// [`State::table_lists`]: the words of the stage's own lists, where
+     /// the stage reads each table's list, and the entries one table
+@@ -1508,19 +1515,16 @@ struct Scratch {
+ }
+ 
+-/// Reused scratch vectors borrowed from [`State::scratch`] across
+-/// [`State::stage_lists`].
+-struct StageListsScratch<'a> {
+-    words: &'a mut Vec<u32>,
+-    starts: &'a mut Vec<Placed>,
+-    selected: &'a mut Vec<u32>,
+-    viewed: &'a mut Vec<(u32, ResourceType)>,
+-    twins: &'a mut Vec<(u32, View, View)>,
+-    kinds: &'a mut Vec<Option<ResourceType>>,
+-}
+-
+ impl Scratch {
++    fn starts(&self) -> &[Placed] {
++        self.lists.as_ref().map_or(&[], |lists| lists.starts.as_slice())
++    }
++
++    fn words(&self) -> &[u32] {
++        self.lists.as_ref().map_or(&[], |lists| lists.words.as_slice())
++    }
++
+     fn clear(&mut self) {
+         use crate::host::Reuse;
+-        let Scratch { values, made, addresses, constants, rtvs, words, starts, selected, viewed, twins, kinds } = self;
++        let Scratch { values, made, addresses, constants, rtvs, lists } = self;
+         values.reuse();
+         made.reuse();
+@@ -1528,4 +1532,7 @@ impl Scratch {
+         constants.reuse();
+         rtvs.reuse();
++        let Some(StageListsScratch { words, starts, selected, viewed, twins, kinds }) = lists.as_deref_mut() else {
++            return;
++        };
+         words.reuse();
+         starts.reuse();
+@@ -2014,5 +2021,5 @@ struct Placed {
+ enum Source {
+     Table(At),
+-    /// From this word of `Scratch::words` on.
++    /// From this word of `StageListsScratch::words` on.
+     Own(usize),
+ }
+@@ -6327,10 +6334,13 @@ impl State {
+             .saturating_add(retained_vec_payload_bytes(&scratch.constants))
+             .saturating_add(retained_vec_payload_bytes(&scratch.rtvs))
+-            .saturating_add(retained_vec_payload_bytes(&scratch.words))
+-            .saturating_add(retained_vec_payload_bytes(&scratch.starts))
+-            .saturating_add(retained_vec_payload_bytes(&scratch.selected))
+-            .saturating_add(retained_vec_payload_bytes(&scratch.viewed))
+-            .saturating_add(retained_vec_payload_bytes(&scratch.twins))
+-            .saturating_add(retained_vec_payload_bytes(&scratch.kinds))
++            .saturating_add(scratch.lists.as_ref().map_or(0, |lists| {
++                std::mem::size_of::<StageListsScratch>()
++                    .saturating_add(retained_vec_payload_bytes(&lists.words))
++                    .saturating_add(retained_vec_payload_bytes(&lists.starts))
++                    .saturating_add(retained_vec_payload_bytes(&lists.selected))
++                    .saturating_add(retained_vec_payload_bytes(&lists.viewed))
++                    .saturating_add(retained_vec_payload_bytes(&lists.twins))
++                    .saturating_add(retained_vec_payload_bytes(&lists.kinds))
++            }))
+             .saturating_add(retained_vec_payload_bytes(input_copies));
+ 
+@@ -7268,10 +7278,10 @@ impl State {
+             h => crate::descriptor::heap(h as This).host().map_or(0, |host| host.title_null()),
+         };
+-        let Some(p) = self.scratch.starts.iter().find(|p| p.slot == slot) else {
++        let Some(p) = self.scratch.starts().iter().find(|p| p.slot == slot) else {
+             return null();
+         };
+         let words: &[u32] = match p.source {
+             Source::Table(at) => &self.built_ref(compute, at).words,
+-            Source::Own(start) => self.scratch.words.get(start..start + p.len).unwrap_or(&[]),
++            Source::Own(start) => self.scratch.words().get(start..start + p.len).unwrap_or(&[]),
+         };
+         words.get(entry as usize).copied().unwrap_or_else(null)
+@@ -7940,10 +7950,10 @@ impl State {
+                 // work at every bind: left out. (`made` is empty for a stage
+                 // that reads no view table here: its one null word.)
+-                if !made.is_empty() && self.scratch.starts.iter().any(|placed| matches!(placed.source, Source::Own(_))) {
++                if !made.is_empty() && self.scratch.starts().iter().any(|placed| matches!(placed.source, Source::Own(_))) {
+                     fast_bind_eligible = false;
+                 }
+                 // A persistent table's count as its list stands under it:
+                 // read by `stand` before the records, under the read guard.
+-                for placed in &self.scratch.starts {
++                for placed in self.scratch.starts() {
+                     if let Source::Table(At::Persistent(i)) = placed.source
+                         && !fast_bind_persistent.iter().any(|&(idx, _)| idx == i)
+@@ -7997,8 +8007,8 @@ impl State {
+                     let mut word_lists: [(u8, &[u32]); 8] = [(0, &[]); 8];
+                     let mut word_lists_len = 0;
+-                    for p in self.scratch.starts.iter().take(word_lists.len()) {
++                    for p in self.scratch.starts().iter().take(word_lists.len()) {
+                         let words: &[u32] = match p.source {
+                             Source::Table(at) => &self.built_ref(compute, at).words,
+-                            Source::Own(start) => self.scratch.words.get(start..start + p.len).unwrap_or(&[]),
++                            Source::Own(start) => self.scratch.words().get(start..start + p.len).unwrap_or(&[]),
+                         };
+                         word_lists[word_lists_len] = (p.slot, words);
+@@ -10342,27 +10352,9 @@ impl State {
+         #[cfg(feature = "diagnostics")]
+         let _whole = (drawstat::span(drawstat::TABLES, drawstat::TABLES_T), drawstat::span(drawstat::LIST_BINDS, drawstat::LIST_T));
+-        let mut words = std::mem::take(&mut self.scratch.words);
+-        let mut starts = std::mem::take(&mut self.scratch.starts);
+-        let mut selected = std::mem::take(&mut self.scratch.selected);
+-        let mut viewed = std::mem::take(&mut self.scratch.viewed);
+-        let mut twins = std::mem::take(&mut self.scratch.twins);
+-        let mut kinds = std::mem::take(&mut self.scratch.kinds);
+-        words.clear();
+-        starts.clear();
+-        let mut lists = StageListsScratch {
+-            words: &mut words,
+-            starts: &mut starts,
+-            selected: &mut selected,
+-            viewed: &mut viewed,
+-            twins: &mut twins,
+-            kinds: &mut kinds,
+-        };
++        let mut lists = self.scratch.lists.take().unwrap_or_default();
++        lists.words.clear();
++        lists.starts.clear();
+         let handle = self.stage_lists(list, t, plan, compute, counters, made, &mut lists);
+-        self.scratch.words = words;
+-        self.scratch.starts = starts;
+-        self.scratch.selected = selected;
+-        self.scratch.viewed = viewed;
+-        self.scratch.twins = twins;
+-        self.scratch.kinds = kinds;
++        self.scratch.lists = Some(lists);
+         #[cfg(feature = "diagnostics")]
+         if handle.is_none() {
+@@ -10397,5 +10389,5 @@ impl State {
+         counters: Option<crate::ray_counters::Counters>,
+         made: &mut Vec<(u8, u32)>,
+-        lists: &mut StageListsScratch<'_>,
++        lists: &mut StageListsScratch,
+     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
+         let StageListsScratch { words, starts, selected, viewed, twins, kinds } = lists;
+@@ -15730,19 +15722,24 @@ mod tests {
+ 
+         let mut state = Box::<State>::default();
+-        state.scratch.viewed.push((3, ResourceType::Srv));
+-        state.scratch.twins.push((1, View::Constant(0x1000, 64), View::Constant(0x1000, 64)));
+-        state.scratch.kinds.push(Some(ResourceType::Uav));
+-        let viewed_cap = state.scratch.viewed.capacity();
+-        let twins_cap = state.scratch.twins.capacity();
+-        let kinds_cap = state.scratch.kinds.capacity();
++        assert!(state.scratch.lists.is_none());
++        let lists = state.scratch.lists.get_or_insert_default();
++        let original = std::ptr::from_ref(&**lists);
++        lists.viewed.push((3, ResourceType::Srv));
++        lists.twins.push((1, View::Constant(0x1000, 64), View::Constant(0x1000, 64)));
++        lists.kinds.push(Some(ResourceType::Uav));
++        let viewed_cap = lists.viewed.capacity();
++        let twins_cap = lists.twins.capacity();
++        let kinds_cap = lists.kinds.capacity();
+         assert!(viewed_cap > 0 && twins_cap > 0 && kinds_cap > 0);
+ 
+         state.clear();
+-        assert!(state.scratch.viewed.is_empty());
+-        assert!(state.scratch.twins.is_empty());
+-        assert!(state.scratch.kinds.is_empty());
+-        assert_eq!(state.scratch.viewed.capacity(), viewed_cap);
+-        assert_eq!(state.scratch.twins.capacity(), twins_cap);
+-        assert_eq!(state.scratch.kinds.capacity(), kinds_cap);
++        let lists = state.scratch.lists.as_deref().unwrap();
++        assert_eq!(std::ptr::from_ref(lists), original);
++        assert!(lists.viewed.is_empty());
++        assert!(lists.twins.is_empty());
++        assert!(lists.kinds.is_empty());
++        assert_eq!(lists.viewed.capacity(), viewed_cap);
++        assert_eq!(lists.twins.capacity(), twins_cap);
++        assert_eq!(lists.kinds.capacity(), kinds_cap);
+     }
+ 
+@@ -15751,7 +15748,8 @@ mod tests {
+         let mut state = State::default();
+         state.scratch.values.reserve_exact(128);
+-        state.scratch.viewed.reserve_exact(4);
+-        state.scratch.twins.reserve_exact(4);
+-        state.scratch.kinds.reserve_exact(4);
++        let lists = state.scratch.lists.get_or_insert_default();
++        lists.viewed.reserve_exact(4);
++        lists.twins.reserve_exact(4);
++        lists.kinds.reserve_exact(4);
+         state.hud_scissors.reserve_exact(16);
+         state.seen.named.words.reserve_exact(64);
+@@ -15767,9 +15765,11 @@ mod tests {
+         });
+ 
++        let lists = state.scratch.lists.as_deref().unwrap();
+         let expected = std::mem::size_of::<State>()
++            + std::mem::size_of::<super::StageListsScratch>()
+             + retained_vec_payload_bytes(&state.scratch.values)
+-            + retained_vec_payload_bytes(&state.scratch.viewed)
+-            + retained_vec_payload_bytes(&state.scratch.twins)
+-            + retained_vec_payload_bytes(&state.scratch.kinds)
++            + retained_vec_payload_bytes(&lists.viewed)
++            + retained_vec_payload_bytes(&lists.twins)
++            + retained_vec_payload_bytes(&lists.kinds)
+             + retained_vec_payload_bytes(&state.hud_scissors)
+             + retained_vec_payload_bytes(&state.seen.named.words)
