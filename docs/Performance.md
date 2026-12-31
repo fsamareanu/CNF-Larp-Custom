@@ -711,3 +711,43 @@ prior calls for 4.697 and 4.987 ms, then another with 354 prior calls
 for 3.739 and 3.622 ms. These spans overlap and cannot be added as
 elapsed time. Inspect cross-worker stalls on previously used pipelines
 before changing first-use logic.
+
+## Repeated bind overlap and final frame waits
+
+In Lazy A, Lazy B, the first 140 seconds of the grouped lazy long run
+and size control B, match psouse end times to presentation intervals
+at 3–140 s including the cut. Of 302 calls with a prior use lasting
+at least 1 ms, one ended in an interval over 35 ms. For each of the
+302 calls, require at least 500 µs overlap with a recorded psouse on
+a different thread. Thirteen had a same-address partner, 132 had a
+different-address partner. These categories can overlap. None of the
+13 ended in a >35 ms interval. Narrowing first-bind safety or adding
+a repeated-use lock is unsupported by these observations.
+
+### 350 µs spin margin stays off
+
+Use the same profile and warm seed as size control B (control A here).
+Only the two middle runs specify LARP_FRAME_SPIN_US=350. Both logged
+350 µs and both configuration inventory pairs matched. All four loaded
+83,654 entries. Score 3–140 seconds outside [120.85,121.05).
+
+| Metric | Control A | Spin A | Spin B | Control B |
+|---|---:|---:|---:|---:|
+| Entry ms | 503.8 | 514.6 | 460.5 | 491.3 |
+| Over 35 / 40 / 50 ms including cut | 8/6/2 | 11/7/6 | 10/3/0 | 7/4/1 |
+| Gameplay over 35 / 40 / 50 ms | 6/4/1 | 9/5/4 | 8/2/0 | 5/2/0 |
+| FPS | 57.82 | 57.81 | 57.98 | 57.78 |
+| 1% / 0.1% lows | 34.90/24.72 | 32.18/18.65 | 34.70/25.76 | 35.49/26.88 |
+| P95 / P99 ms | 20.78/24.49 | 20.97/25.32 | 20.50/24.39 | 20.84/24.21 |
+| Worst gameplay ms | 53.384 | 96.824 | 48.509 | 43.438 |
+| 54–60 FPS share | 45.88% | 45.15% | 47.88% | 45.60% |
+
+Both orders had three extra gameplay frames over 35 ms with spin.
+Spin A and control B logged whole driver cache reads of 6.676 and
+6.069 seconds respectively before the first pipeline. Spin A also
+logged an indirect execution drop warning. No errors or obvious
+corruption in the sampled images. Spin A frame 10034 at 110.708 s
+had 78 first-use markers and 82 slow pipeline calls totaling 192.115 ms
+across workers in 96.824 ms. The total includes overlaps. The spike
+was absent in Spin B. Keep the standard timer and treat this burst as
+a separate first-use investigation.
