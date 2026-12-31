@@ -1,0 +1,182 @@
+From 1e8512e5c2f787aba604a6c29403b2432c689ee9 Mon Sep 17 00:00:00 2001
+From: gamingwithhomie <gamingwithhomie@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 09:53:27 +0530
+Subject: [PATCH] perf(gpu): take root view offsets from the buffer copy
+
+Each copy records the resource base when made. Use the title byte offset directly for root SRVs, UAVs and shader bias instead of asking the resource for the same base during binding.
+---
+ crates/larp-gpu/src/descriptor/host.rs |  7 ++-
+ crates/larp-gpu/src/draw.rs            | 75 ++++++++++++++++++++++----
+ crates/larp-gpu/src/host.rs            | 12 +++++
+ 3 files changed, 81 insertions(+), 13 deletions(-)
+
+diff --git a/crates/larp-gpu/src/descriptor/host.rs b/crates/larp-gpu/src/descriptor/host.rs
+index a7ff4abe0f54501b9960bd9743684eeb298361f1..d13eb2ed84b0de3747a9eaccc32874360095ec37 100644
+--- a/crates/larp-gpu/src/descriptor/host.rs
++++ b/crates/larp-gpu/src/descriptor/host.rs
+@@ -1695,7 +1695,9 @@ pub(crate) mod drawstat {
+     /// the last (`LARP_SKIP_REPEATED_TARGETS`; both 0 with it off).
+     pub(crate) const BINDS_RECORDED: usize = WRITE_LOCK_HOLD_T + 1;
+     pub(crate) const BINDS_REPEATED: usize = BINDS_RECORDED + 1;
+-    const N: usize = BINDS_REPEATED + 1;
++    /// Root offsets taken from the copy without another resource address query.
++    pub(crate) const ROOT_OFFSETS: usize = BINDS_REPEATED + 1;
++    const N: usize = ROOT_OFFSETS + 1;
+ 
+     /// The bucket for a call to `readable`: empty views return before any
+     /// other classification; otherwise keep the classification found.
+@@ -1948,7 +1950,7 @@ pub(crate) mod drawstat {
+              buffers {:.0}, root constant views {:.0}, root shader resource views {:.0}, root view biases {:.0}, tables' \
+              constant views {:.0}, indirect \
+              arguments and counts {:.0}, tables' buffer views resolved again {:.0} and buffer views staged {:.0}, one to \
+-             three finds each); check: {:.0} compared, {:.1} different with no change told \
++             three finds each); {:.0} root offsets without a buffer address query; check: {:.0} compared, {:.1} different with no change told \
+              since the answer's stamp that meets it, {:.1} different after such a change",
+             v[RESOLVED_STAGED],
+             v[RESOLVED_MEMO],
+@@ -1963,6 +1965,7 @@ pub(crate) mod drawstat {
+             finds[5],
+             finds[6],
+             finds[7],
++            v[ROOT_OFFSETS],
+             v[CHECK_COMPARED],
+             v[CHECK_DIFFERENT],
+             v[CHECK_DIFFERENT_TOLD],
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index fe2d316264544ff90a8d44bd88acb20a1d5d7c34..3dde5daf6d72a838c936fa41666bf11150af085e 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -3686,6 +3686,39 @@ mod stale_taken_slot_tests {
+         Some(host)
+     }
+ 
++    /// cargo test --release -p larp-gpu --lib root_offset_cost -- --ignored --nocapture
++    #[test]
++    #[ignore]
++    fn root_offset_cost() {
++        use std::hint::black_box;
++        const BASE: u64 = 0x5000_0000;
++        const N: u64 = 100_000;
++        let Some(buffer) = hardware().and_then(|device| device.uav_buffer(crate::hostmem::Pool::Bind, 65536)) else {
++            eprintln!("SKIPPED: no hardware buffer for root offsets");
++            return;
++        };
++        let copy = crate::shadow::Shadow::pieces(buffer, BASE, 65536);
++        for round in 0..8 {
++            for direct in [round % 2 == 0, round % 2 != 0] {
++                let start = std::time::Instant::now();
++                let mut total = 0;
++                for i in 0..N {
++                    let address = black_box(BASE + (i & 65535));
++                    let copy = black_box(&copy);
++                    total += if direct {
++                        super::root_offset(copy, address)
++                    } else {
++                        // SAFETY: the copy owns this buffer throughout the comparison.
++                        copy.gpu(address) - unsafe { copy.buffer.GetGPUVirtualAddress() }
++                    };
++                }
++                let elapsed = start.elapsed();
++                assert_eq!(total, (0..N).map(|i| i & 65535).sum::<u64>());
++                println!("direct={direct} {N} root offsets in {elapsed:?}");
++            }
++        }
++    }
++
+     #[test]
+     fn draw_bind_tests_placed_uav_first_store_rebuilds_table_words() {
+         use super::{Built, Counts, Described, Reads, ResourceType, STORES, State};
+@@ -5273,6 +5306,15 @@ fn root_view_tracked(
+     })
+ }
+ 
++// Shadow::gpu adds this offset to the resource base recorded at creation.
++// Root views need the offset even when the shader adds the low bits itself.
++#[inline]
++fn root_offset(copy: &crate::shadow::Shadow, address: u64) -> u64 {
++    #[cfg(feature = "diagnostics")]
++    crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::ROOT_OFFSETS, 1);
++    copy.offset(address)
++}
++
+ /// The user-data dword `USER_VIEW_BIAS` of the root view at `slot` of
+ /// `roots`: the bytes it begins past 16 in the host copy `find` gives for
+ /// its address (`State::root_uav`, `State::root_srv`), or in a block
+@@ -5291,11 +5333,26 @@ fn view_bias<S: std::ops::Deref<Target = crate::shadow::Shadow>>(
+     if blocks.iter().any(|b| b.start <= address && address - b.start < b.len) {
+         return (address & 15) as u32;
+     }
+-    find(address).map_or(0, |s| {
+-        // SAFETY: a live buffer.
+-        let base = unsafe { s.buffer.GetGPUVirtualAddress() };
+-        ((s.gpu(address) - base) & 15) as u32
+-    })
++    find(address).map_or(0, |s| (root_offset(&s, address) & 15) as u32)
++}
++
++#[test]
++fn root_offsets_use_the_copy_without_querying_the_buffer_again() {
++    use crate::host::pix_test_support::{mock_gpu_va_calls, mock_uav_buffer_resource};
++    use std::sync::Arc;
++    const BASE: u64 = 0x1_0000_0000;
++    let before = mock_gpu_va_calls();
++    let copy = Arc::new(crate::shadow::Shadow::pieces(mock_uav_buffer_resource(), BASE, 256));
++    let made = mock_gpu_va_calls();
++    assert_eq!(made - before, 1, "creation reads the mock buffer address");
++    for offset in [0, 1, 15, 16, 60, 255] {
++        let address = BASE + offset;
++        let roots = [Root::View(address, 1)];
++        assert_eq!(view_bias(&roots, &[], 0, |_| Some(copy.clone())), (offset % 16) as u32);
++        assert_eq!(root_offset(&copy, address), offset);
++        assert_eq!(copy.gpu(address), 0x1000_0000 + offset);
++    }
++    assert_eq!(mock_gpu_va_calls(), made, "binding queried the address again");
+ }
+ 
+ /// Brings a root shader resource view at `address` in `shadow` up to date
+@@ -8444,9 +8501,7 @@ impl State {
+                 crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::SLOTS_ROOT_UAVS, 1);
+                 self.dynamic.push((key.0, index, 1));
+                 if let Some((a, s)) = &shadow {
+-                    // SAFETY: a live buffer.
+-                    let base = unsafe { s.buffer.GetGPUVirtualAddress() };
+-                    let offset = s.gpu(*a) - base;
++                    let offset = root_offset(s, *a);
+                     // Raw views start on 16 bytes: from the 16 bytes
+                     // below, and the shader adds the rest to its offsets
+                     // (`larp_shader::emit::USER_VIEW_BIAS`).
+@@ -8532,9 +8587,7 @@ impl State {
+             #[cfg(feature = "diagnostics")]
+             crate::copystat::ROOT_WINDOW_REACH.note(s.window(), size, left);
+             refresh_root_srv(list, s, address, size, left);
+-            // SAFETY: a live buffer.
+-            let base = unsafe { s.buffer.GetGPUVirtualAddress() };
+-            (s.gpu(address), s.gpu(address) - base)
++            (s.gpu(address), root_offset(s, address))
+         };
+         match (biased, offset & 15) {
+             (true, bias) => Some(gpu - bias),
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 67fa403c2674f01e97abd34f9a1ff3851dd67093..46fbb2511d05dd31259589f3475548ae3137cf64 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -45148,7 +45148,19 @@ pub(crate) mod pix_test_support {
+         }
+     }
+ 
++    thread_local! {
++        static GPU_VA_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
++    }
++
++    /// Address queries made on mock UAV buffers by this test thread.
++    pub(crate) fn mock_gpu_va_calls() -> u64 {
++        GPU_VA_CALLS.get()
++    }
++
++    /// # Safety
++    /// The caller uses the mock resource's GetGPUVirtualAddress slot.
+     unsafe extern "system" fn mock_uav_res_get_gpu_va(_this: *mut c_void) -> u64 {
++        let _ = GPU_VA_CALLS.try_with(|calls| calls.set(calls.get().saturating_add(1)));
+         0x1000_0000
+     }
+ 
