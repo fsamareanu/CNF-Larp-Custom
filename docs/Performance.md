@@ -480,3 +480,39 @@ peaks of 2.349 and 8.517 ms. Descriptor tables and samplers reached
 4.835 ms on another worker. At 122.526 s an 8.782 ms setup overlapped a
 10.363 ms submission call. Investigate scheduling versus actual setup
 work before changing that path. The peaks cannot be added together.
+
+## Grouped heap retention in the working benchmark profile
+
+Retain LARP_H3_HELD_SET=1 in the private benchmark profile under the
+2% improvement rule. This is an existing upstream runtime switch in
+[draw.rs](https://git.larpcity.xyz/larpcity/larp/src/commit/01d42d501e2310af5358f2f4069841a8da525b05/crates/larp-gpu/src/draw.rs).
+The list keeps an unchanged collection of owned buffer copies together
+instead of holding each one separately. The control uses 0 explicitly
+to enable the same heap-pass reports. For older results omit this key
+unless specified. No executable or live configuration change.
+
+Same mesh executable with trigger probes, bindphases and psouse, isolated
+seed, 83,654 warm manifest entries in each run. Score 3–140 seconds at
+4K DLSS Performance, 60 FPS cap, FG off. Gameplay excludes the confirmed
+[120.85,121.05) cut. Columns are in execution order.
+
+| Metric | Off A | On A | On B | Off B |
+|---|---:|---:|---:|---:|
+| Entry maximum ms | 510.6 | 570.0 | 526.1 | 542.5 |
+| Over 35 / 40 / 50 ms including cut | 11/5/4 | 7/2/2 | 6/2/1 | 7/3/1 |
+| Gameplay over 35 / 40 / 50 ms | 9/4/3 | 5/1/1 | 5/1/0 | 5/1/0 |
+| FPS | 57.96 | 58.06 | 58.10 | 57.56 |
+| 1% / 0.1% lows | 34.16/22.81 | 34.79/26.26 | 35.92/26.94 | 33.97/26.71 |
+| P95 / P99 ms | 20.65/24.93 | 20.71/24.85 | 20.43/23.81 | 21.19/25.81 |
+| Worst gameplay ms | 55.114 | 57.348 | 48.180 | 45.473 |
+| 54–60 FPS share | 46.86% | 46.61% | 46.94% | 44.21% |
+| Mean heap pass ms | 0.993 | 0.584 | 0.593 | 1.021 |
+| Windows reporting 1.00 passes/frame | 25 | 25 | 28 | 26 |
+
+Heap time is the unweighted mean of the indicated log windows. It fell
+41% and 42%. Gameplay over 35 ms fell from 14 to 10 combined, but the
+reverse pair tied. The two pairs do not confirm a repeatable reduction
+in hitch count. Both worst gameplay frames increased by 2–3 ms near
+15.9 seconds. Investigate that separate 227-list burst. No errors or
+obvious corruption in the sampled images. On A logged the previously
+observed indirect execution warning. Keep checking it on subsequent runs.
