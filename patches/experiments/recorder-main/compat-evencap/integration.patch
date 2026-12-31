@@ -1,0 +1,92 @@
+diff --git a/crates/larp-gpu/src/frame.rs b/crates/larp-gpu/src/frame.rs
+index a5b951d391ce763435904caa8b3c2204af1d7ee6..66a65ea78c5e0dbbac189bdc2ce0e59553174f99 100644
+--- a/crates/larp-gpu/src/frame.rs
++++ b/crates/larp-gpu/src/frame.rs
+@@ -200,5 +200,6 @@ impl Rate {
+ /// Whether the title's blocking waits end at least one interval apart
+ /// rather than on the clock's ticks. `LARP_EVEN_PACING` says so for the
+-/// run; unset, they do while frames are generated and the title's own come
++/// run. Auto follows the rate with or without generation. Unset, they end
++/// that far apart while frames are generated and the title's own come
+ /// `near` the interval ([`Rate`]): a generated picture is timed by the
+ /// title's steps before it, so one short step to catch up puts two pictures
+@@ -211,8 +212,9 @@ fn even_pacing(near: bool) -> bool {
+         return even_for(None, generated, near);
+     }
+-    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+-    let asked = *ASKED.get_or_init(|| {
+-        let asked = larp_core::switch::asked("LARP_EVEN_PACING");
+-        if let Some(on) = asked {
++    static POLICY: std::sync::OnceLock<EvenPolicy> = std::sync::OnceLock::new();
++    let policy = POLICY.get_or_init(|| {
++        let value = std::env::var_os("LARP_EVEN_PACING");
++        let policy = EvenPolicy::parse(value.as_deref());
++        if let EvenPolicy::Forced(on) = policy {
+             tracing::info!(
+                 "frame pacing: LARP_EVEN_PACING={}: after a late frame the next one comes {}",
+@@ -220,8 +222,34 @@ fn even_pacing(near: bool) -> bool {
+                 if on { "a whole interval later" } else { "at the clock's next tick" }
+             );
++        } else if matches!(policy, EvenPolicy::Auto) {
++            tracing::info!("frame pacing: LARP_EVEN_PACING=auto: whole intervals only near the cap, with or without frame generation");
+         }
+-        asked
++        policy
+     });
+-    even_for(asked, crate::antilag::fg_enabled(), near)
++    policy.applies(crate::antilag::fg_enabled(), near)
++}
++
++#[derive(Clone, Copy)]
++enum EvenPolicy {
++    Default,
++    Auto,
++    Forced(bool),
++}
++
++impl EvenPolicy {
++    fn parse(value: Option<&std::ffi::OsStr>) -> Self {
++        if value.and_then(|v| v.to_str()).and_then(|v| larp_core::switch::match_word(v, &["auto"])).is_some() {
++            return Self::Auto;
++        }
++        larp_core::switch::asked_in("LARP_EVEN_PACING", value).map_or(Self::Default, Self::Forced)
++    }
++
++    fn applies(self, generated: bool, near: bool) -> bool {
++        match self {
++            Self::Default => even_for(None, generated, near),
++            Self::Auto => near,
++            Self::Forced(on) => on,
++        }
++    }
+ }
+ 
+@@ -696,4 +724,17 @@ mod tests {
+     }
+ 
++    #[test]
++    fn automatic_pacing_releases_slow_frames_without_changing_switch_defaults() {
++        let policy = |value: &str| EvenPolicy::parse(Some(std::ffi::OsStr::new(value)));
++        for generated in [false, true] {
++            for near in [false, true] {
++                assert_eq!(policy(" auto ").applies(generated, near), near);
++                assert_eq!(EvenPolicy::parse(None).applies(generated, near), generated && near);
++                assert!(policy("1").applies(generated, near));
++                assert!(!policy("off").applies(generated, near));
++            }
++        }
++    }
++
+     #[test]
+     fn a_rate_has_two_bounds_and_starts_anew() {
+diff --git a/docs/environment-variables.md b/docs/environment-variables.md
+index c77957c4c49405e9d9d8a7f9331d44ccd82c0725..4133983c760ac9264c4f85e3688b138693670044 100644
+--- a/docs/environment-variables.md
++++ b/docs/environment-variables.md
+@@ -589,5 +589,5 @@ The F10 unit tests set `LARP_TEST_F10_CONTROLS_CHILD` to the parent test process
+ | `LARP_ROUND_POINT_SAMPLES` | on or off word (`1`, `on`, `true`, `yes` / `0`, `off`, `false`, `no`); empty or another value keeps the default, the latter with a warning | on for NVIDIA GPUs, off otherwise | Shader translation, compute programs: a point sample at a named level through a sampler written in the program, with the console's truncation bit clear, reads the texel the console's rounding to 1/256 of a texel gives. NVIDIA's cards cut the coordinate off instead, and a texel named by its corner is then often the one before it. One program, which builds the sun shadow's pyramid, does so on every card, whatever the value. Part of the shader cache key when set. To be removed once the default has shipped without a report. |
+ | `LARP_FOLD_COUNT_TEST` | on or off word; anything else keeps the default | on for RX 7000 cards and the RDNA 3 graphics inside AMD's processors under Windows, off elsewhere | Shader translation, one program (`dd24ff46af3ae6ee`, the skinning of people and animals for ray tracing): the test for an empty record table it makes a second time is answered in the translation, where the first one proves it. AMD's compiler for this generation took the wrong side of that second test, so no vertex was stored and ray-traced shapes of people and animals came out as garbage. `0` leaves the test to the driver. Part of the shader cache key. |
+-| `LARP_EVEN_PACING` | on or off word (`1`, `on`, `true`, `yes` / `0`, `off`, `false`, `no`); any other value is named in the log and not used | on while frames are generated and the game comes near its frame-rate cap, else off | Frame pacing after a late frame. On: the next frame is presented a whole frame interval after it, or at once if it is late too, never sooner. Off: at the clock's next tick, which keeps the average rate up but makes a short step (a 45 ms frame at a 33 ms cap is followed by one 22 ms later), and frame generation shows that as judder. Frames that are all on time, or all late, are presented the same either way. A lateness under 2 ms counts as on time. Unset, it lets go while the frames take on average more than a tenth longer than the cap allows, and holds them again under a twentieth: a game that cannot reach its cap needs its short frames to catch up. `1` holds them at every rate. Runtime-only. The idea is from Zelbrad/VIda-LARP, the limit from the qfv contributors. |
++| `LARP_EVEN_PACING` | `auto` or an on or off word (`1`, `on`, `true`, `yes` / `0`, `off`, `false`, `no`); any other value is named in the log and not used | on while frames are generated and the game comes near its frame-rate cap, else off | Frame pacing after a late frame. On: the next frame is presented a whole frame interval after it, or at once if it is late too, never sooner. Off: at the clock's next tick, which keeps the average rate up but makes a short step (a 45 ms frame at a 33 ms cap is followed by one 22 ms later), and frame generation shows that as judder. Frames that are all on time, or all late, are presented the same either way. A lateness under 2 ms counts as on time. Unset, it lets go while the frames take on average more than a tenth longer than the cap allows, and holds them again under a twentieth: a game that cannot reach its cap needs its short frames to catch up. `auto` applies this same near-cap rule even without frame generation. `1` holds them at every rate. The experimental `auto` mode is for pacing comparisons and should be removed if sustained lows regress. Runtime-only. The idea is from Zelbrad/VIda-LARP, the limit from the qfv contributors. |
+ | `LARP_FRAME_SPIN_US` | Integer microseconds (`0..=10000`, clamped) | `0` (off) | With a nonzero frame-rate cap, a positive value lets blocking frame waits spin near the deadline (for example, `1500` for up to 1.5 ms). This uses CPU time and may reduce timer overshoot. Uncapped waits, polls and timeouts use plain sleep. Unset, zero or invalid values disable spinning even with `LARP_EVEN_PACING=1`. Runtime-only (`Cache: NONE`). |
+ | `LARP_FRAME_WAITABLE_TIMER` | `1` to enable | `0` (off) | Experimental reusable high-resolution Windows timer for positive blocking waits that reach a frame tick. Polls, timeouts and Sleep(0) stay unchanged, as do event clocks, frame caps, Reflex accounting and the explicit spin margin. Unsupported or failed timer falls back to the remaining original sleep. Runtime-only; compare capped frame jitter/CPU before considering default-on. |
