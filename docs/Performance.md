@@ -621,3 +621,43 @@ cannot explain a 43.648 ms gap on that evidence. Keep the NVIDIA safety
 guard. In the two detailed captures the workers exchanged first-call roles
 on other pipelines. Do not count the same driver call and its overlapping
 admission against the critical path twice.
+
+## Retain lazy title barriers in the private benchmark
+
+Use LARP_LAZY_BARRIERS=1 with grouped heap holds. This existing
+[upstream option](https://git.larpcity.xyz/larpcity/larp/pulls/1181)
+batches eligible title barriers until the next work or reset boundary.
+The configuration is runtime-only. It does not change rendering quality,
+the frame cap or shader identity. Omit it to reproduce the prior controls.
+The scoped RT barrier default was enabled in all four runs.
+
+Control A reuses the previous grouped implicit 2 run. The candidate and
+reverse control used the identical lightweight trigger build and seed,
+with bindphases and psouse added to the profile recorder groups. Both
+control configuration inventories matched byte for byte. So did both
+candidate inventories. Only user.env changed between arms. The startup
+log reported the lazy switch only in the candidate runs, and all four
+loaded the 83,654-entry manifest. The full indirect timer was off.
+
+| Metric | Control A | Lazy A | Lazy B | Control B |
+|---|---:|---:|---:|---:|
+| Entry maximum ms | 487.5 | 508.5 | 522.5 | 502.0 |
+| Over 35 / 40 / 50 ms including cut | 10/9/3 | 7/3/1 | 7/3/2 | 11/7/0 |
+| Gameplay over 35 / 40 / 50 ms | 8/7/2 | 5/2/0 | 5/2/1 | 9/5/0 |
+| FPS | 57.79 | 57.90 | 57.77 | 57.60 |
+| 1% / 0.1% lows | 32.89/21.13 | 35.64/27.10 | 35.01/25.40 | 33.09/23.55 |
+| P95 / P99 ms | 20.74/25.29 | 20.81/24.64 | 20.98/25.04 | 21.16/25.76 |
+| Worst gameplay ms | 82.497 | 43.359 | 55.077 | 48.679 |
+| 54–60 FPS share | 46.45% | 47.56% | 45.70% | 44.80% |
+| 227-list frame ms | 82.497 | 43.359 | 55.077 | 42.655 |
+
+At 3–140 seconds excluding [120.85,121.05), over 35 ms fell 17 to 10
+(41.2%) and over 40 ms fell 12 to 4 (66.7%). Including the cut, over
+35 ms fell 21 to 14 (33.3%). Both orders improved gameplay counts and
+lows. The 227-list frame regressed in the reversed pair. Entry was
+about 21 ms slower in each pair. Two older grouped controls also had
+five gameplay frames over 35 ms each, so the size of the gain remains
+uncertain. Both immediate controls logged the familiar indirect warning.
+Neither candidate showed gameplay warnings. No errors or obvious image
+corruption in the sampled screenshots. Keep the safety guard and assess
+longer routes independently.
