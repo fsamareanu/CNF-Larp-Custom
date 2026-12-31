@@ -99,7 +99,10 @@ if ($private) {
         Add-RecorderPatch $order.dispatchPatch $order.dispatchTree
         $rtPatch = Join-Path $patches "$($order.rtPatch).patch"
         Assert-Equal (Get-FileHash -LiteralPath $rtPatch).Hash $order.rtSha256 'RT recorder'
-        Add-RecorderPatch $order.rtPatch $order.tree
+        Add-RecorderPatch $order.rtPatch $order.rtTree
+        $pending = Join-Path $patches "$($order.pendingPatch).patch"
+        Assert-Equal (Get-FileHash -LiteralPath $pending).Hash $order.pendingSha256 'Pipeline waits'
+        Add-RecorderPatch $order.pendingPatch $order.tree
         git -C $src diff --quiet
         if (!$SourceOnly) {
             & "$PSScriptRoot/scripts/Compile.ps1" -Source $src -Output $Output -StageShaders -Test:$Test

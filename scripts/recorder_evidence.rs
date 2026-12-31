@@ -114,6 +114,8 @@ fn describe(f: &Frame, e: Event) -> String {
             }
         }
         "recycle" => super::recorder_recycle::detail(e),
+        "psomake" => format!("Make pending pipeline {b:016x} · {:.3} ms", ms(a)),
+        "psowait" => format!("First use of pending pipeline {b:016x} · {:.3} ms", ms(a)),
         "psouse" => super::recorder_binds::use_text(f, e),
         "rtbatch" | "rtcalls" | "rtpeak" | "rtprep" | "rtinputs" | "rtsize" | "rtrefresh" | "rtfinish" => format!(
             "{} · title list {}", super::recorder_rt::detail(e), link("list", c)

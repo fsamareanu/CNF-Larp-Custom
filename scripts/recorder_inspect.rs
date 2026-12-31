@@ -11,6 +11,7 @@ mod recorder_queue;
 mod recorder_recycle;
 mod recorder_packed;
 mod recorder_sync;
+mod recorder_pending;
 mod recorder_rt;
 mod recorder_wakes;
 use std::{
@@ -85,7 +86,9 @@ const METRICS: &[&str] = &[
     "present",
     "pressure",
     "pso",
+    "psomake",
     "psouse",
+    "psowait",
     "publish",
     "queued",
     "quiet",
@@ -507,6 +510,8 @@ struct Frame {
     mirrors: Vec<Event>,
     packed: Vec<Event>,
     sync: recorder_sync::Evidence,
+    makers: Vec<Event>,
+    pending: Vec<recorder_pending::Wait>,
     rt: Vec<Event>,
     recycle: Vec<Event>,
     quiet: Vec<Event>,
@@ -682,7 +687,7 @@ fn measure(prev: Event, ret: Event, events: &[Event]) -> Frame {
                     spans.push((e.at.saturating_sub(e.a), e.at, "pacing"));
                 }
                 "wait" | "sleep" | "call" | "cap" | "drain" | "reflex" | "relay" | "submitlock"
-                | "bind" | "compile" | "blob" => {
+                | "bind" | "compile" | "blob" | "psowait" => {
                     spans.push((e.at.saturating_sub(e.a), e.at, e.kind));
                     if e.kind == "call" {
                         let us = e.a.min(e.at.saturating_sub(prev.at));
@@ -709,6 +714,8 @@ fn measure(prev: Event, ret: Event, events: &[Event]) -> Frame {
             "mirrorpeak" => f.mirrors.push(e),
             "quiet" => f.quiet.push(e),
             "quietstate" => f.quiet_states.push(e),
+            "psomake" => f.makers.push(e),
+            "psowait" => f.pending.push(recorder_pending::Wait::new(e)),
             "psouse" => f.binds.uses.push(e),
             "recycle" => f.recycle.push(e),
             "lockfast" | "lockwait" | "lockwake" | "runready" | "runerror" => f.sync.note(e),
@@ -927,6 +934,7 @@ fn collect(input: impl BufRead) -> Result<(Vec<Frame>, Event, recorder_queue::Le
     if stream.rows.is_empty() {
         return Err("no complete Present intervals".into());
     }
+    recorder_pending::join(&mut stream.rows);
     recorder_sync::join(&mut stream.rows, &mut holds);
     Ok((stream.rows, footer, ledger))
 }
@@ -1622,6 +1630,7 @@ fn render(
         recorder_binds::show(out, f)?;
         recorder_packed::show(out, f)?;
         recorder_sync::show(out, f)?;
+        recorder_pending::show(out, f)?;
         recorder_rt::show(out, f)?;
         recorder_recycle::show(out, f)?;
         ledger.show(out, f)?;

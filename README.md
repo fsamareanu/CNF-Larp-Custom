@@ -254,7 +254,7 @@ Names are case insensitive. Spaces and duplicates are allowed. Use all or none a
 | recording | List reset and close, recording thread draw and dispatch totals, binds of at least 100 µs |
 | memory | Mip allocations, reuse and retirement plus [available RAM, commit headroom and physical load](docs/Recorder.md#memory-samples) linked from slow frames in HTML and JSON |
 | descriptors | Heap changes, selection, resolution, publication and pass substeps |
-| shaders | Stable cache-key hashes, creation attempts with or without blobs and total pipeline time |
+| shaders | Cache-key hashes, driver creation and RecorderMain first-use waits. With a capture path in private user.env beside options.ini, select `LARP_RECORDER_FEATURES=presentation,shaders,wakes` or keep `all`. Verify play.log and [pipeline wait rows](docs/Recorder.md#pipeline-first-use). |
 | storage | Lane and sequence, queue delay, request sizes, reads, unpacking and landing. A delay of u64::MAX indicates missing enqueue timing. |
 | presentation | Host entry, DXGI, Reflex, cap waits and the [longest named title call](docs/Recorder.md#read-the-longest-handle-wait). Include `wakes,cpu` for nested senders, repeated locations and the last sampled caller before each signal. |
 

@@ -180,7 +180,7 @@ pub(super) fn term(s: &'static str) -> String {
         "read" | "unpack" | "landing" => "storage",
         "closed" | "commands" | "reset" => "recording",
         "finished" | "queued" | "batch" | "execute" => "submission",
-        "compile" | "blob" | "pso" => "shaders",
+        "compile" | "blob" | "pso" | "psowait" | "psomake" => "shaders",
         "pick" | "resolve" | "heap" | "publish" | "publication" | "descriptor resolution" => {
             "descriptors"
         }
