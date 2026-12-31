@@ -648,3 +648,29 @@ threads to estimate a frame delay. Follow the signals to the relevant
 thread and compare only sections inside its critical interval. Lock
 sampling changes acquisition timing, so match the instrumentation on both
 arms. Existing captures cannot supply missing events.
+
+## Transition timeline
+
+For private RecorderMain builds apply [compat-view](../patches/recorder/first/compat-01d42d5/compat-view/integration.patch)
+after the 01d42d5 recorder series (968b24bc54caf8d52287fc0f93c875dd0ec80a4a)
+or after the sparse benchmark stack (c35da5565754c2066ccde81bd9dab006fb433ebc).
+Expected trees respectively are f7bdedfe01d2c88a1ad1821ca63676107bb6b4a7 and
+479d503e82cdb774f1c9e83a5dce3e23f87016bf. Cache keys are unchanged.
+Keep the base benchmark available without this additional instrumentation.
+
+In the private package user.env beside options.ini select
+`LARP_RECORDER_FEATURES=presentation`, include presentation in a list, or
+use all. The view row records the title reset bit, dispatch number and local
+context identity before any upscaler recovery. A dispatch can be skipped later.
+No image data is collected. Ordinary dispatches establish coverage. An old
+capture without view rows cannot establish the absence of cuts.
+
+Compile scripts/recorder_inspect.rs with rustc --edition 2024 -O. Pass the
+matching play.log as input with the original capture folder available.
+Use --skip-ms 0 to include startup. The HTML timeline and JSON transitions
+list every reset request in a measured interval and match by time between
+Present returns. Director changes, menu, loading and seat events are timed
+from the first DLSS feature creation in the log. They are contextual, with
+approximate clock alignment. Ambiguous DLSS origins disable that overlay.
+A raw CSV input retains reset markers alone. An unmarked visual cut can
+still occur. The inspector never discards a frame on this evidence.

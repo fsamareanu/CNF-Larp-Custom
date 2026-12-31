@@ -1,5 +1,6 @@
 //! Offline diagnostics. Compile with rustc --edition 2024 -O scripts/recorder_inspect.rs.
 //! Input may be a capture CSV, its directory or the matching merged play.log.
+mod recorder_transitions;
 mod recorder_binds;
 mod recorder_json;
 mod recorder_memory;
@@ -129,6 +130,7 @@ const METRICS: &[&str] = &[
     "thread",
     "ticketlist",
     "unpack",
+    "view",
     "wait",
 ];
 fn known(k: &str) -> &'static str {
@@ -140,6 +142,7 @@ fn known(k: &str) -> &'static str {
 
 #[derive(Default)]
 struct Coverage {
+    timeline: recorder_transitions::Timeline,
     counts: BTreeMap<&'static str, u64>,
     extensions: BTreeMap<String, u64>,
     overflow: u64,
@@ -919,6 +922,7 @@ fn collect(input: impl BufRead) -> Result<(Vec<Frame>, Event, recorder_queue::Le
             holds.entry(e.a as u32).or_default().push(e);
         }
         ledger.coverage.note(e.kind, raw);
+        ledger.coverage.timeline.note(e);
         ledger.note(e);
         items.push(e);
         if count % 32768 == 0 {
@@ -1066,7 +1070,10 @@ fn run() -> Result<()> {
             .join("logs/play.log"),
     };
     let csv = std::path::absolute(locate(&input)?)?;
-    let (mut all, footer, ledger) = collect(BufReader::with_capacity(1 << 20, File::open(&csv)?))?;
+    let (mut all, footer, mut ledger) = collect(BufReader::with_capacity(1 << 20, File::open(&csv)?))?;
+    if input.is_file() && input.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("log")) {
+        ledger.coverage.timeline.read_log(BufReader::new(File::open(&input)?))?;
+    }
     recorder_exports::resolve(&csv, &mut all);
     let start = skip.checked_mul(1000).ok_or("skip too large")?;
     let first = all.partition_point(|f| f.lo < start);
@@ -1577,6 +1584,7 @@ fn render(
             "<p>Only observed channels are shown. Omitted metrics are unavailable, not zero. See capture coverage for the full list.</p>"
         )?;
     }
+    ledger.coverage.timeline.html(&mut out, rows, focus, worst.id)?;
     ledger.coverage.write(&mut out)?;
     writeln!(
         out,
