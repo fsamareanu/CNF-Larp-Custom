@@ -301,3 +301,19 @@ residency costs memory and startup work. No improvement in sustained FPS
 or latency across all scenes is established. Both controls warned of a
 dropped indirect execution once per signature. The lows and band still miss
 the targets. Whole-route observations on one NVIDIA system only.
+
+### Multiple confirmed transitions
+
+Use `route_score 120.85 121.05 --cut 277.45 277.85 frames.csv` only on the
+matching five-minute route. The second window covers the recorded cinematic
+director handoff to gameplay, observed at 277.46–277.54 s across four passes.
+The first window covers a verified visual cut. Recheck timing before reuse.
+The scorer reports every supplied half-open interval separately and retains
+the full result. It resets rolling windows on exclusions. Additional ordered
+windows may be supplied with repeated `--cut START END` arguments. Reset
+requests by themselves do not establish visible cuts. Keep the complete
+transition timeline in the inspector even for markers outside excluded windows.
+
+With both exclusions the two controls had 20 and 17 frames over 35 ms. The
+native passes each had 11 (40.5% fewer combined). The matched warm pair had
+17 and 11. This is a secondary analysis of the same four runs.
