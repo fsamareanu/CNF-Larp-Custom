@@ -869,3 +869,27 @@ frame. A boundary can separate related markers. Counts are independent,
 so never pair by position or add concurrent threads to get elapsed time.
 Missing events yield no rows. Storage adds clock reads and up to two
 markers per ordinary mip read. Keep this group identical across controls.
+
+
+### Streaming job timing
+
+In the same private user.env, include storage in LARP_RECORDER_FEATURES
+with capture enabled as above. Rebuild the instrumented host and inspector.
+The Mip read requests table and mip_read_steps JSON now include job setup
+and drops, loads, and publication. Loads include the nested reads. Count
+each job once, in the frame where it finishes.
+Apply [compat-mip-jobs](../patches/recorder/first/compat-01d42d5/compat-mip-jobs/integration.patch)
+after compat-mip-requests. The recorder-only tree goes from
+44b3a1a99dcc8beaba679303794dc96b188af8de to
+c968e776b663ef0ee37a5a32140ff19e3e2394e6. With shared tables,
+98cd3d69bdd4e4071d9cecfedddbb80dfd309ac9 becomes
+c5d291f8c3d271cd9a138fefc3e56ba25d4b5230. No shader or pipeline changes.
+
+One mipjob event per completed residency update when storage is active.
+A, B and C are nanoseconds for the initial pass including pool release,
+the load pass including cached entries and nested reads, and final pool
+accounting, queue transfer and sequence stamp. To locate a gap relative
+to a job, subtract the three durations from the completion timestamp
+after converting units. Allow for timestamp rounding and marker cost.
+A job can start outside the capture or cross a frame boundary. Missing
+markers cannot establish that the worker was idle.

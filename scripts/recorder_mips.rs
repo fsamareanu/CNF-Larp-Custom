@@ -22,6 +22,11 @@ impl Steps {
             row.peak = row.peak.max(ns);
         };
         match e.kind {
+            "mipjob" => {
+                push("Job drops and setup", e.a);
+                push("Job loads including reads", e.b);
+                push("Job publication", e.c);
+            }
             "mipreg" => {
                 push("Mip lock acquisition", e.a);
                 push("Buffer registration", e.b);
@@ -40,7 +45,7 @@ pub(super) fn show(out: &mut impl Write, f: &Frame) -> io::Result<()> {
     if f.mip_steps.0.is_empty() {
         return Ok(());
     }
-    write!(out, "<h3>Mip read requests</h3><p>Wall time by completion marker. Threads may overlap. Read calls exclude later storage completion.</p><table><tr><th>Thread</th><th>Stage</th><th>Calls</th><th>Total ms</th><th>Peak ms</th></tr>")?;
+    write!(out, "<h3>Mip read requests</h3><p>Wall time by completion marker. Threads may overlap. Read calls exclude later storage completion. Job loads include nested requests. A completed job may span several frames.</p><table><tr><th>Thread</th><th>Stage</th><th>Calls</th><th>Total ms</th><th>Peak ms</th></tr>")?;
     for (&(tid, stage), row) in &f.mip_steps.0 {
         write!(out, "<tr><td>{}</td><td>{stage}</td><td>{}</td><td>{:.4}</td><td>{:.4}</td></tr>",
             f.object("thread", tid), row.count, row.sum as f64 / 1e6, row.peak as f64 / 1e6)?;
@@ -79,4 +84,8 @@ fn mip_steps_keep_threads_separate_and_do_not_invent_missing_stages() {
     assert!(text.contains(r#""calls":2,"total_ns":246800,"peak_ns":123400"#));
     assert!(text.contains(r#""stage":"Buffer registration","calls":1,"total_ns":2"#));
     assert_eq!(frame.mip_steps.0.len(), 7);
+    frame.mip_steps.add(Event { tid: 4, kind: "mipjob", a: 10, b: 23, c: 45, ..Event::default() });
+    assert_eq!(frame.mip_steps.0[&(4, "Job loads including reads")].sum, 23);
+    assert_eq!(frame.mip_steps.0[&(4, "Job publication")].peak, 45);
+    assert_eq!(frame.mip_steps.0.len(), 10);
 }

@@ -627,3 +627,12 @@ per-thread stage totals and peaks. The same rows are in mip_read_steps
 in report.json (nanoseconds). Memory measures buffer acquisition and
 clearing separately. Storage measures registration and request issue.
 A synchronous request can return before storage finishes.
+
+
+### Streaming job timing
+
+In the same private user.env, include storage in LARP_RECORDER_FEATURES
+with capture enabled as above. Rebuild the instrumented host and inspector.
+The Mip read requests table and mip_read_steps JSON now include job setup
+and drops, loads, and publication. Loads include the nested reads. Count
+each job once, in the frame where it finishes.
