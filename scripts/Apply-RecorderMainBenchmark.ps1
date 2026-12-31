@@ -1,0 +1,45 @@
+param(
+    [Parameter(Mandatory)][string]$Source,
+    [switch]$IndexOnly
+)
+# Use a disposable checkout. Verification uses a separate index and never writes source files.
+$ErrorActionPreference = 'Stop'
+$root = Split-Path $PSScriptRoot
+$recipe = Get-Content "$root/configuration/recorder-main.json" -Raw | ConvertFrom-Json
+$baseline = Get-Content "$root/configuration/production.json" -Raw | ConvertFrom-Json
+$series = $baseline.'recorder-main-neighbors'
+$mode = if ($IndexOnly) { '--cached' } else { '--index' }
+if ($IndexOnly -and !$env:GIT_INDEX_FILE) { throw 'Provide a private GIT_INDEX_FILE for verification.' }
+
+function Confirm-SourceTree([string]$Expected) {
+    $tree = git -C $Source write-tree
+    if ($LASTEXITCODE -or $tree -cne $Expected) { throw "Expected $Expected, found $tree" }
+}
+
+function Add-VerifiedPatch([string]$Path, [string]$Hash) {
+    $file = Join-Path $root $Path
+    if ((Get-FileHash -LiteralPath $file).Hash -ne $Hash) { throw "Unexpected hash for $Path" }
+    git -C $Source apply $mode --whitespace=error $file
+    if ($LASTEXITCODE) { throw "Could not apply $Path" }
+}
+
+$base = git -C $Source rev-parse "$($recipe.vanilla)^{tree}"
+if ($LASTEXITCODE) { throw 'Missing upstream revision' }
+Confirm-SourceTree $base
+foreach ($name in 'patch','dispatchPatch','rtPatch','pendingPatch','executePatch','texturePatch','rtManifestPatch') {
+    $prefix = $name -replace 'Patch$', ''
+    $treeKey = switch ($name) {
+        'patch' { 'integrationTree' }
+        'rtManifestPatch' { 'tree' }
+        default { "${prefix}Tree" }
+    }
+    Add-VerifiedPatch "patches/$($recipe.$name).patch" $recipe."${prefix}Sha256"
+    Confirm-SourceTree $recipe.$treeKey
+}
+foreach ($step in $series.control) {
+    Add-VerifiedPatch $step.path $step.sha256
+    Confirm-SourceTree $step.tree
+}
+Add-VerifiedPatch $series.path $series.sha256
+Confirm-SourceTree $series.tree
+Write-Output "RecorderMain benchmark tree $($series.tree)"

@@ -164,3 +164,48 @@ With the recorder off, the slowest frame from 12.6 to 13.3 seconds took
 The 121-second hitch remained at 55.22 ms. Repeatability is unconfirmed.
 The tested tree was `729721e58b5a8c898ef50b2b4cf1baea73884508` before
 the sampler logging correction. The patch is experimental.
+
+## RecorderMain benchmark baseline — bounded mesh neighbors
+
+Use a clean disposable checkout at [01d42d5](https://git.larpcity.xyz/larpcity/larp/commit/01d42d501e2310af5358f2f4069841a8da525b05).
+Run `pwsh -File scripts/Apply-RecorderMainBenchmark.ps1 -Source <checkout>`.
+This stages the recorder, the measured control stack and the [neighbor change](../patches/prod/a27b890d25da071bfd8a0d927312eb793e2d4a67/compat-nearby/integration.patch).
+It verifies the SHA-256 hashes and intermediate trees in recorder-main.json
+and production.json. The new tree is 18b0cddb0a271682a8ff2da0e8ce7df901e2ca5b.
+This is an isolated performance baseline only. Do not substitute it for the
+recorder-only series or apply it to a live package.
+
+Merge configuration/recorder-main-benchmark.env into the fixture user.env once.
+Keep the fixture-specific input path and a unique capture directory. Both arms used
+LARP_LISTS_IN_AIR=auto, 4K DLSS Performance preset M, 60 cap, Reflex on, SDR,
+FG, sharpening, RT clarity, DirectX debug and DRED off. Record frame times with
+presentation,submission,shaders,gpu,dispatchsample,rtprep,rtbuild for 141 seconds.
+Reset from identical warm seed copies. Prime each build's manifest separately
+because the pipeline source fingerprint changes. Score 3–140 seconds after DLSS.
+
+| Metric | Direct A | Neighbor A | Neighbor B | Direct B |
+| --- | ---: | ---: | ---: | ---: |
+| World entry ms | 528.2 | 543.6 | 560.4 | 556.6 |
+| Over 35 / 40 / 50 ms | 11/5/3 | 9/4/3 | 6/4/2 | 11/6/3 |
+| Mean FPS | 57.49 | 57.38 | 57.58 | 57.50 |
+| 1% / 0.1% low FPS | 33.16/22.21 | 32.92/21.96 | 33.84/23.81 | 32.78/21.27 |
+| P95 / P99 ms | 21.02/25.09 | 21.28/25.58 | 21.19/25.07 | 21.11/25.61 |
+| Worst ms | 55.521 | 61.121 | 52.365 | 57.163 |
+| Excess over 35 ms | 82.155 | 84.744 | 56.765 | 102.011 |
+| Recorded pipeline waits above 1.5 ms | 5 | 3 | 3 | 4 |
+| Resident graphics | 3966 | 3759 | 3937 | 4083 |
+
+The previous policy predicted up to 1536 same-pixel variants. Reserve 1024
+of those slots for immediate mesh neighbors of historical draws, without
+following predictions recursively. The earlier candidate must still be
+privately owned. Keep the commit and card checks. No shader changes.
+Related work [#5242](https://git.larpcity.xyz/larpcity/larp/pulls/5242)
+uses a different prediction policy. The public comments endpoint returned 404.
+
+Both orders had fewer long frames. Worst frame and excess time were mixed.
+The 121 s hitch persists even without a pipeline wait. Startup residency varied
+despite equal 83652-entry manifests. The one-off 90.568 ms outlier was in a
+different build. No claim of a general queue fix. A copy-fence poll alone
+reduced pending waits but produced 12/4/2 long frames against 10/5/2.
+Direct translation remains the benchmark default under the 2% promotion rule.
+No live settings changed.
