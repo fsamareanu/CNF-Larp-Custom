@@ -281,3 +281,44 @@ Reduced recording omitted recording, pipelinebind, bindphases, dispatchsample
 and psouse. The peak near 121 s remained. A worker creating a pipeline
 for 11.22 ms signaled a 26.77 ms wait. Different work across runs prevents
 isolating instrumentation overhead. Restore the complete recorder for tests.
+
+
+### Upload and timer screens on the same executable
+
+[Upstream options](https://git.larpcity.xyz/larpcity/larp/src/commit/01d42d501e2310af5358f2f4069841a8da525b05/docs/environment-variables.md).
+Use the instrumented control tree 76ab3db4fe9170698269e60fe07fd8fecfe9c99d,
+presentation and dispatchsample groups, 4K DLSS Performance, 60 cap and FG off.
+Restore the same warm seed and add only the indicated setting to the isolated
+user.env for each pass. All four loaded 83,659 entries, 4,083 resident
+graphics pipelines and 6,765 blobs. Same executable SHA-256
+809d955a53e4cb2a07b495742b27ef15f9c1ef49b3582ae99fece6a471c8bcaf.
+Measure base intervals from 3 to 140 s. Entry is the first log window
+maximum after initialization. Late jitter is P95 of absolute differences
+between consecutive intervals within 90–140 s. Times in ms.
+
+| Metric | Control | LARP_FEED_DIRECT=auto | LARP_SKIP_WRITEBACK=1 | LARP_FRAME_WAITABLE_TIMER=1 |
+|---|---:|---:|---:|---:|
+| Entry | 474.6 | 508.2 | 472.3 | 504.8 |
+| Over 35/40/50 | 7/3/2 | 9/6/2 | 9/5/1 | 7/2/1 |
+| Excess above 35 | 53.907 | 95.184 | 54.598 | 41.909 |
+| Peak at 16 / 121 s | 51.440/53.737 | 45.336/68.646 | 43.797/53.215 | 48.089/54.661 |
+| FPS | 58.29 | 58.27 | 58.09 | 57.86 |
+| 1% / 0.1% FPS | 35.18/24.19 | 33.82/21.38 | 34.33/24.03 | 34.49/24.89 |
+| P95 / P99 | 20.19/24.68 | 20.25/24.55 | 20.52/24.23 | 20.91/25.04 |
+| Late jitter | 4.179 | 4.490 | 4.310 | 4.553 |
+| In 54–60 band (%) | 47.63 | 47.32 | 45.75 | 45.76 |
+
+In an earlier detailed capture (feedlockC), the presenting thread waited
+21.068 and 22.956 ms near 16 and 121 s. Closely preceding signals on
+the respective semaphore handles came from the same intermediary.
+That thread waited 19.670 and 18.999 ms on a semaphore released by
+title-main. Its own waits for a worker event overlapped these times.
+Include the previous frame ID when matching the interval by timestamp.
+These are candidate wake chains. The timing does not uniquely identify
+which waiter consumed a release. Do not sum nested waits.
+
+The direct feed log confirmed CPU-mapped card memory, bypassing queued
+announcements. The late peak persisted. The write-back guard confirmed
+left_out=true. The waitable timer logged initialization. None reduced
+the overall number over 35 ms in the initial screen. No default change
+or reversed confirmation. Keep separate from full recorder captures.
