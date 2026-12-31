@@ -4,6 +4,21 @@ Use a private [recorder build](../README.md#optional-flight-recorder) with match
 
 ## Recorder on LarpCity 01d42d5
 
+For this revision, put `LARP_RECORDER_FEATURES=presentation,rtprep,rtbuild,wakes`
+in the private package’s `user.env` beside `options.ini` with a capture path.
+The default `all` includes both RT groups. Check the groups in `play.log` and
+verify actual rows in that run’s `handoff.csv`. A missing row is not a zero.
+Times are CPU nanoseconds, including time descheduled. No GPU timestamps are inferred.
+
+- Preparation includes batch decoding. Input timing covers individual translations
+  after decoding. Placement includes reservation and scratch lookup, even on refusal.
+  The job count is the vector length, including refusal markers.
+- Refresh covers each list part’s copies. A batch covers all runs in that part
+  after refresh, including the nested build calls. Only batches of at least
+  100 µs emit build rows. Keep separate parts with the same title list distinct
+  by timestamp and thread. Compaction runs separately. This revision has no
+  post-record callback, so the older `rtfinish` event does not apply.
+
 For the measured bind variant see [Recover the diagnostic build](#recover-the-diagnostic-build).
 
 Use PowerShell 7.4 or later from the project root. Choose a fresh output directory.
@@ -17,7 +32,9 @@ Omit `-SourceOnly` to compile and package the recorder and Rust inspector. The
 [LarpCity revision](https://git.larpcity.xyz/larpcity/larp/commit/01d42d501e2310af5358f2f4069841a8da525b05),
 [original integration](../patches/recorder/first/compat-01d42d5/integration.patch),
 [dispatch probe](../patches/recorder/first/compat-01d42d5/compat-dispatch/integration.patch)
-and both resulting trees. To reproduce pre-probe experiments from their original
+and [RT timing](../patches/recorder/first/compat-01d42d5/compat-rt/integration.patch)
+with each resulting tree. Stop at `dispatchTree` for the dispatch-only revision.
+Older RecorderMain builds accepted the RT selectors without emitting RT timings. To reproduce pre-probe experiments from their original
 hashes, stop at the integrationTree in the lock. Older captures can contain
 bind samples without any dispatch issue measurements.
 This ports the RecorderSampler series from tree `f8ff43eecdf56c3025b812beae81cb38d7f5c971`
