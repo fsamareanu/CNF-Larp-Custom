@@ -1,0 +1,82 @@
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+index 6e99ac457d9195689943e656d3971b5070eed1be..14208d75a653f7af0bf69f1adc10cc4e55c7787b 100644
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -487,4 +487,23 @@ impl Pending {
+             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
+             kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
++            if let Some(pipeline) = made.as_ref() {
++                if prime_resident(
++                    pipeline.compute,
++                    warming_up(),
++                    self.asked.load(Ordering::Relaxed),
++                ) && crate::host::is_nvidia_on_windows()
++                {
++                    match prime_bind(pipeline) {
++                        Ok(()) => {
++                            PRIMED_BINDS.fetch_add(1, Ordering::Relaxed);
++                        }
++                        Err(error) => {
++                            if PRIME_FAILURES.fetch_add(1, Ordering::Relaxed) == 0 {
++                                tracing::warn!(?error, "pipeline: startup bind failed; keeping normal dispatch path");
++                            }
++                        }
++                    }
++                }
++            }
+             self.publish(made);
+         } else {
+@@ -1430,4 +1449,33 @@ impl SystemCommit {
+ }
+ 
++static PRIMED_BINDS: AtomicU64 = AtomicU64::new(0);
++static PRIME_FAILURES: AtomicU64 = AtomicU64::new(0);
++
++fn prime_resident(compute: bool, holding: bool, asked: u64) -> bool {
++    compute && holding && asked == u64::MAX
++}
++
++// The driver may defer work to the first SetPipelineState. Record only
++// that command before publication. Keep the first real dispatch guard intact.
++fn prime_bind(pipeline: &HostPipeline) -> windows::core::Result<()> {
++    use windows::Win32::Graphics::Direct3D12::{
++        D3D12_COMMAND_LIST_TYPE_DIRECT, ID3D12CommandAllocator, ID3D12GraphicsCommandList,
++    };
++
++    let Some(host) = crate::host::host() else {
++        return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
++    };
++    let kind = D3D12_COMMAND_LIST_TYPE_DIRECT;
++    // SAFETY: the unpublished PSO belongs to this device. The private
++    // direct list has a fresh allocator. Both and the PSO outlive Close.
++    // No submission or reset, so there is no GPU lifetime to track.
++    unsafe {
++        let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(kind)?;
++        let list: ID3D12GraphicsCommandList = host.device.CreateCommandList(0, kind, &allocator, None)?;
++        list.SetPipelineState(&pipeline.pso);
++        list.Close()
++    }
++}
++
+ /// Graphics pipelines kept for draws, including those retained at warmup, compute
+ /// pipelines kept resident (all by default; previously dispatched with
+@@ -4142,4 +4190,6 @@ fn progress() {
+                     tracing::info!(
+                         made,
++                        primed_compute_binds = PRIMED_BINDS.load(Ordering::Relaxed),
++                        failed_binds = PRIME_FAILURES.load(Ordering::Relaxed),
+                         resident_graphics = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
+                         not_kept_card_ceiling = CARD_PRELOAD_REFUSED.load(Ordering::Relaxed),
+@@ -10241,4 +10291,12 @@ mod tests {
+     }
+ 
++    #[test]
++    fn prime_resident_only_for_unrequested_retained_compute_during_hold() {
++        assert!(prime_resident(true, true, u64::MAX));
++        assert!(!prime_resident(false, true, u64::MAX));
++        assert!(!prime_resident(true, false, u64::MAX));
++        assert!(!prime_resident(true, true, 0));
++    }
++
+     #[test]
+     fn the_menu_and_the_loading_screen_lend_the_reserve_until_they_end() {
