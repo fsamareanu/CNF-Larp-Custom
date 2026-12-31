@@ -209,3 +209,19 @@ different build. No claim of a general queue fix. A copy-fence poll alone
 reduced pending waits but produced 12/4/2 long frames against 10/5/2.
 Direct translation remains the benchmark default under the 2% promotion rule.
 No live settings changed.
+
+## Separate a verified camera cut
+
+Run the Rust scorer on the complete, already time-trimmed recorder frames.csv.
+Build with rustc --edition 2024 scripts/route_score.rs -o <scratch>/route_score.exe.
+Pass 120.85 121.05 followed by one or more CSV paths for this fixed route only.
+The full row preserves the benchmark. The filtered row omits intervals ending
+in [120.85,121.05) seconds from DLSS initialization. Never join the portions
+before and after the cut for a rolling window. Confirm the cut again after
+route or timing changes. Do not discard a slow frame based on duration.
+
+An unscored game-window capture showed the car at 120.964–120.979 s and
+poolside at 120.994–121.014 s. No black image was observed in those samples.
+Scored runs used normal screenshots only. Excluding the cut, counts over
+35 ms changed 9 to 8 and 9 to 4. The slowest five seconds in both candidate
+runs ended near 126.05 s at 45.33 and 45.64 FPS. Keep this slowdown in scope.

@@ -28,7 +28,7 @@
 
 ## Gameplay pacing priorities
 
-- Benchmark base frames with frame generation off. Preserve image quality and the agreed pacing profile. Exclude only the first three seconds after the first DLSS initialization and report that initial hitch separately. Count all later transitions and reloads.
+- Benchmark base frames with frame generation off. Preserve image quality and the agreed pacing profile. Exclude only the first three seconds after the first DLSS initialization and report that initial hitch separately. Keep all later transitions and reloads in the full-route score. For the fixed route report the confirmed car-to-pool cut separately from gameplay using docs/Performance.md. Prioritize sustained frame-rate losses and visible stalls.
 - Prioritize eliminating gameplay frames over 100 ms, then over 66.67 ms. Improve 0.1% and 1% lows next, then reduce total excess time beyond 35 ms (aim for 15%) and counts over 50, 40 and 35 ms. Track worst frames, clusters and the worst rolling second. Compare matched runs in both orders.
 - Target P99 at most 25 ms, P95 at most 20 ms and P95 absolute consecutive-frame change at most 3 ms. Retain the five-minute targets of typical 54–60 FPS, at least 90% of base intervals in band, 1% low ≥40 FPS and 0.1% low ≥30 FPS. Distinguish presentation intervals from display timing and input latency.
 
