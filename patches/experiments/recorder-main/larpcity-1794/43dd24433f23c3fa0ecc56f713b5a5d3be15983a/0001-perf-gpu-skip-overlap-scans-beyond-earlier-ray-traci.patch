@@ -1,0 +1,285 @@
+From 43dd24433f23c3fa0ecc56f713b5a5d3be15983a Mon Sep 17 00:00:00 2001
+From: gamingwithhomie <91866336+gamingwithhomie@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 11:35:32 +0000
+Subject: [PATCH] perf(gpu): skip overlap scans beyond earlier ray tracing
+ ranges (#1794)
+
+Keep the greatest scratch and destination ends since the last legacy build barrier. A start at or past that end cannot overlap. Keep the full search below it and leave deferred barriers alone.
+
+Co-authored-by: gamingwithhomie <gamingwithhomie@users.noreply.github.com>
+---
+ apps/larp/src/safe_mode.rs               |   5 ++
+ crates/larp-gpu/src/pipeline/manifest.rs |   2 +
+ crates/larp-gpu/src/rt.rs                | 102 +++++++++++++++++++++--
+ docs/environment-variables.md            |   1 +
+ 4 files changed, 105 insertions(+), 5 deletions(-)
+
+diff --git a/apps/larp/src/safe_mode.rs b/apps/larp/src/safe_mode.rs
+index 338ec4b9d14d19a26e63005ce57ec23710dd4f7c..0be5dde8f15d4a5753c86b8b05d56dda131a686e 100644
+--- a/apps/larp/src/safe_mode.rs
++++ b/apps/larp/src/safe_mode.rs
+@@ -1324,6 +1324,11 @@ pub fn plan(safe: bool, strict: bool, cache_dir: &Path, given: Given) -> Plan {
+             value: "0".to_owned(),
+             why: "restore whole prebuilt ray tracing slabs instead of experimental tile backing",
+         },
++        Override {
++            var: "LARP_RT_RANGE_ENDS",
++            value: "0".to_owned(),
++            why: "check all earlier ray tracing ranges for overlap",
++        },
+         Override {
+             var: "LARP_RT_POSITIONS_STEP_KB",
+             value: "1024".to_owned(),
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
+index 5075eeb3b7f87678a98209d29279bd6fe323c2d1..d9c38c80188a501856161c8f3c20d69011c20ec6 100644
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
+@@ -393,6 +393,8 @@ const RUNTIME_ONLY: &[&str] = &[
+     // Where prebuilt ray-tracing structures lie and how large they are (`rt::compact`).
+     "LARP_RT_COMPACT_PREBUILT",
+     "LARP_RT_SPARSE_PREBUILT",
++    // CPU search for overlapping build ranges only.
++    "LARP_RT_RANGE_ENDS",
+     // Which heaps ray tracing's buffers are placed in (`heaps`).
+     "LARP_RT_SMALL_HEAPS",
+     "LARP_ANTILAG2",
+diff --git a/crates/larp-gpu/src/rt.rs b/crates/larp-gpu/src/rt.rs
+index cf8d8630b4e53d3c334ecdee557037945e261d59..ea1af69ddb93dc2e4fddda82a251f8001ca568f6 100644
+--- a/crates/larp-gpu/src/rt.rs
++++ b/crates/larp-gpu/src/rt.rs
+@@ -6886,13 +6886,19 @@ fn record_jobs(
+         // batch. When the title supplies overlapping scratch ranges (or two builds in one batch
+         // target overlapping destinations), insert a barrier so back-to-back AS builds do not
+         // race on shared scratch or BVH memory. Disjoint builds emit zero extra barriers.
++        static BOUNDS: OnceLock<bool> = OnceLock::new();
++        let bounded = rt_mode == RtBarrierMode::Legacy
++            && *BOUNDS.get_or_init(|| larp_core::switch::asked("LARP_RT_RANGE_ENDS").unwrap_or(true));
++        let mut ends = bounded.then(LegacyEnds::default);
+         let mut active_scratch: Vec<(u64, u64)> = Vec::new();
+         let mut active_dest: Vec<(u64, u64)> = Vec::new();
+         let mut sub_batch_start = 0usize;
+         for (idx, ((desc, _, slot), &(_, need, dest_size))) in descs.iter().zip(&scratch_at).enumerate() {
+             let scratch_range = build_batch_range(rt_mode, desc.ScratchAccelerationStructureData, need);
+             let dest_range = build_batch_range(rt_mode, desc.DestAccelerationStructureData, dest_size);
+-            if batch_needs_barrier(rt_mode, &mut active_scratch, &mut active_dest, scratch_range, dest_range) {
++            if batch_needs_barrier(
++                rt_mode, ends.as_mut(), &mut active_scratch, &mut active_dest, scratch_range, dest_range,
++            ) {
+                 let overlap_targets = collect_build_uav_targets(
+                     scoped_rt,
+                     dest_resources.get(sub_batch_start..idx).unwrap_or(&[]),
+@@ -7667,10 +7673,23 @@ pub(crate) fn ranges_overlap((a0, a1): (u64, u64), (b0, b1): (u64, u64)) -> bool
+     a0 < b1 && b0 < a1
+ }
+ 
++// Legacy checks each kind separately. An out-of-order build can still
++// overlap any earlier range, so keep both the maximum end and the ranges.
++#[derive(Default)]
++struct LegacyEnds {
++    scratch: u64,
++    dest: u64,
++}
++
++fn overlap_candidates(ranges: &[(u64, u64)], start: u64, end: Option<u64>) -> &[(u64, u64)] {
++    if end.is_some_and(|last| start >= last) { &[] } else { ranges }
++}
++
+ /// Order the next build on overlap (and in [`RtBarrierMode::Deferred`], across scratch/dest
+ /// cross-overlap or when the active ranges fill the scan budget). The new build starts the next group.
+ fn batch_needs_barrier(
+     mode: RtBarrierMode,
++    ends: Option<&mut LegacyEnds>,
+     active_scratch: &mut Vec<(u64, u64)>,
+     active_dest: &mut Vec<(u64, u64)>,
+     scratch: (u64, u64),
+@@ -7678,8 +7697,9 @@ fn batch_needs_barrier(
+ ) -> bool {
+     let needs_barrier = match mode {
+         RtBarrierMode::Legacy => {
+-            active_scratch.iter().any(|&r| ranges_overlap(scratch, r))
+-                || active_dest.iter().any(|&r| ranges_overlap(dest, r))
++            let earlier = overlap_candidates(active_scratch, scratch.0, ends.as_ref().map(|e| e.scratch));
++            let targets = overlap_candidates(active_dest, dest.0, ends.as_ref().map(|e| e.dest));
++            earlier.iter().any(|&r| ranges_overlap(scratch, r)) || targets.iter().any(|&r| ranges_overlap(dest, r))
+         }
+         RtBarrierMode::Deferred => {
+             active_scratch.len() + active_dest.len() >= crate::barriers::MAX_RT_RANGES
+@@ -7693,6 +7713,10 @@ fn batch_needs_barrier(
+         active_scratch.clear();
+         active_dest.clear();
+     }
++    if let Some(e) = ends {
++        e.scratch = if needs_barrier { scratch.1 } else { e.scratch.max(scratch.1) };
++        e.dest = if needs_barrier { dest.1 } else { e.dest.max(dest.1) };
++    }
+     active_scratch.push(scratch);
+     active_dest.push(dest);
+     needs_barrier
+@@ -10936,6 +10960,65 @@ mod live_parts_tests {
+         assert!(!super::instance_barrier(arrays.iter().copied(), arrays[0]));
+     }
+ 
++    #[test]
++    fn forward_builds_skip_scans_but_a_return_checks_every_earlier_range() {
++        use super::{LegacyEnds, RtBarrierMode, batch_needs_barrier, overlap_candidates};
++        for bounded in [true, false] {
++            let mut ends = bounded.then(LegacyEnds::default);
++            let (mut scratch, mut dest) = (Vec::new(), Vec::new());
++            for (s, d, wait) in [
++                ((40, 50), (100, 110), false),
++                ((50, 60), (110, 120), false),
++                ((10, 20), (90, 100), false),
++                ((41, 42), (120, 130), true),
++                ((10, 20), (90, 100), false),
++                ((20, 30), (125, 135), true),
++            ] {
++                assert_eq!(batch_needs_barrier(
++                    RtBarrierMode::Legacy, ends.as_mut(), &mut scratch, &mut dest, s, d,
++                ), wait);
++                if s == (50, 60) {
++                    let high = ends.as_ref().map(|e| e.scratch);
++                    assert_eq!(overlap_candidates(&scratch, 60, high).is_empty(), bounded);
++                    assert_eq!(overlap_candidates(&scratch, 59, high).len(), 2);
++                }
++                if wait {
++                    assert_eq!(scratch, [s]);
++                    assert_eq!(dest, [d]);
++                    if let Some(e) = &ends {
++                        assert_eq!((e.scratch, e.dest), (s.1, d.1));
++                    }
++                }
++            }
++        }
++    }
++
++    /// Run with cargo test -p larp-gpu bench_forward_builds --release -- --ignored --nocapture
++    #[test]
++    #[ignore]
++    fn bench_forward_builds() {
++        use super::{LegacyEnds, RtBarrierMode, batch_needs_barrier};
++        for n in [16u64, 128, 1024, 4096] {
++            let (mut scratch, mut dest) = (Vec::with_capacity(n as usize), Vec::with_capacity(n as usize));
++            for bounded in [false, true] {
++                let start = std::time::Instant::now();
++                for _ in 0..32768 / n {
++                    let mut ends = bounded.then(LegacyEnds::default);
++                    scratch.clear();
++                    dest.clear();
++                    for i in 0..n {
++                        let at = std::hint::black_box(i * 256);
++                        assert!(!batch_needs_barrier(
++                            RtBarrierMode::Legacy, ends.as_mut(), &mut scratch, &mut dest,
++                            (at, at + 256), (at + (1 << 30), at + (1 << 30) + 256),
++                        ));
++                    }
++                }
++                eprintln!("{n} builds, bounds {bounded}, 32768 builds in {:?}", start.elapsed());
++            }
++        }
++    }
++
+     #[test]
+     fn disjoint_builds_reset_both_range_sets_at_the_scan_limit() {
+         use super::{RtBarrierMode, batch_needs_barrier};
+@@ -10946,6 +11029,7 @@ mod live_parts_tests {
+             let at = 2 * i;
+             let wait = batch_needs_barrier(
+                 RtBarrierMode::Deferred,
++                None,
+                 &mut scratch,
+                 &mut dest,
+                 (at, at + 1),
+@@ -10967,6 +11051,7 @@ mod live_parts_tests {
+         // Disjoint scratch and destination ranges emit zero barriers.
+         assert!(!batch_needs_barrier(
+             RtBarrierMode::Deferred,
++            None,
+             &mut scratch,
+             &mut dest,
+             (0x1000, 0x2000),
+@@ -10974,6 +11059,7 @@ mod live_parts_tests {
+         ));
+         assert!(!batch_needs_barrier(
+             RtBarrierMode::Deferred,
++            None,
+             &mut scratch,
+             &mut dest,
+             (0x2000, 0x3000),
+@@ -10985,6 +11071,7 @@ mod live_parts_tests {
+         // Overlapping title-supplied scratch range triggers a barrier and resets active sets.
+         assert!(batch_needs_barrier(
+             RtBarrierMode::Deferred,
++            None,
+             &mut scratch,
+             &mut dest,
+             (0x1800, 0x2800),
+@@ -10996,6 +11083,7 @@ mod live_parts_tests {
+         // Previous ranges before the barrier no longer collide.
+         assert!(!batch_needs_barrier(
+             RtBarrierMode::Deferred,
++            None,
+             &mut scratch,
+             &mut dest,
+             (0x1000, 0x1800),
+@@ -11005,6 +11093,7 @@ mod live_parts_tests {
+         // Overlapping destination range (e.g. build + update on same AS) triggers a barrier.
+         assert!(batch_needs_barrier(
+             RtBarrierMode::Deferred,
++            None,
+             &mut scratch,
+             &mut dest,
+             (0x4000, 0x5000),
+@@ -11030,7 +11119,7 @@ mod live_parts_tests {
+             } else {
+                 (0x1_0000 + (i - 1) * 0x100, 0x1_0000 + i * 0x100)
+             };
+-            assert!(!batch_needs_barrier(RtBarrierMode::Legacy, &mut scratch, &mut dest, s, d));
++            assert!(!batch_needs_barrier(RtBarrierMode::Legacy, None, &mut scratch, &mut dest, s, d));
+         }
+         assert_eq!(scratch.len(), limit_builds + 1);
+         assert_eq!(dest.len(), limit_builds + 1);
+@@ -11038,6 +11127,7 @@ mod live_parts_tests {
+         // Scratch overlap and destination overlap still trigger barriers and reset active sets.
+         assert!(batch_needs_barrier(
+             RtBarrierMode::Legacy,
++            None,
+             &mut scratch,
+             &mut dest,
+             (0x1_0080, 0x1_0180),
+@@ -11048,6 +11138,7 @@ mod live_parts_tests {
+ 
+         assert!(batch_needs_barrier(
+             RtBarrierMode::Legacy,
++            None,
+             &mut scratch,
+             &mut dest,
+             (0x4_0000, 0x4_0100),
+@@ -11061,6 +11152,7 @@ mod live_parts_tests {
+         let mut d_dest = vec![(0x2_0000, 0x2_0100)];
+         assert!(batch_needs_barrier(
+             RtBarrierMode::Deferred,
++            None,
+             &mut d_scratch,
+             &mut d_dest,
+             (0x3_0000, 0x3_0100),
+@@ -12563,7 +12655,7 @@ mod rt_barrier_mode_tests {
+         for mode in [RtBarrierMode::Legacy, RtBarrierMode::Deferred] {
+             let mut scratch = Vec::new();
+             let mut dest = Vec::new();
+-            let mut needs = |s, d| batch_needs_barrier(mode, &mut scratch, &mut dest, s, d);
++            let mut needs = |s, d| batch_needs_barrier(mode, None, &mut scratch, &mut dest, s, d);
+             assert!(!needs((0, 256), (1024, 2048)));
+             assert!(!needs((256, 512), (2048, 3072)));
+             // An in-place update reads the first build's destination.
+diff --git a/docs/environment-variables.md b/docs/environment-variables.md
+index fa1e0b0e019563460bc101ee9749d5d866740448..c20b75ea368b3551eab110d778fa7f1d9b087ac4 100644
+--- a/docs/environment-variables.md
++++ b/docs/environment-variables.md
+@@ -660,6 +660,7 @@ The F10 unit tests set `LARP_TEST_F10_CONTROLS_CHILD` to the parent test process
+ | `LARP_RT_COMPACT_PREBUILT` | `0`, `1` | `1` (on) on a Radeon RX 6000 or 7000, off elsewhere | Compacts the ray-tracing structures the game loads prebuilt, which stay at their full size otherwise, a few a frame after their build has run. Saves GPU memory, for some copies on the GPU while the world loads. While both the full one and the copy stand they take more: at most 32 MB of full ones at a time, and one larger than that is left as it is. Never under Wine, and off in Safe Mode. `play.log` says at most once a minute how many were compacted, their size before and after, and the most that stood beside its copy. Runtime-only. Off on other cards because an older form of the idea lost the device on RTX 50 and RX 9000 cards. To become the default for every card, and the switch to go, once it has been played on those two. |
+ | `LARP_RT_SPARSE_PREBUILT` | `0`/`off`/`false`/`no`, `1`/`on`/`true`/`yes` | `0` (opt-in) | Unknown and non-text values keep the switch off. Applied Safe Mode, strict and crash-recovery Safe Mode force it to 0 for that run. Back shared 4 MiB ray-tracing prebuilt slabs with 64 KiB tile spans where the device supports them. Large dedicated ranges, devices without reserved buffers and ranges no tile memory can be had for still use whole buffers. Restart to apply. Remains off until tests on Windows NVIDIA, Windows AMD and Wine verify neighboring AS builds, compaction and retirement across tile mapping changes; then enable or remove the switch. |
+ | `LARP_RT_POSITIONS_MB` | `1..=4095` (MiB) | `512` | Size of the ray-tracing positions pool in MiB (capped below 4096 because pool offsets are 32-bit). Out-of-range or unparseable values fall back to `512`. |
++| `LARP_RT_RANGE_ENDS` | `0`, `1` (or another switch word) | `1` | Skip the CPU overlap scan when a ray-tracing scratch or destination range starts at or beyond all earlier ends of its kind. Only for the ordinary barrier path. Set to `0` to scan every time. Safe Mode sets `0`. Restart to apply. Remove the switch after matching barrier and rendering checks on Windows NVIDIA, AMD and Wine. |
+ | `LARP_RT_POSITIONS_STEP_KB` | `64`, `128`, `256`, `512`, `1024` | `1024` | Experimental sparse positions-pool backing granularity in KiB. Smaller steps can leave fewer mapped bytes in holes, at the cost of more chunk allocations and mappings. No change to logical capacity, positions, shadows, offsets, or whole-pool fallback. Unknown or invalid values keep the default; applied Safe Mode forces 1024. Restart to apply. Diagnostics compare live logical chunk footprints, not physical VRAM. Keep the default until matched small-card tests verify mapped bytes, mapping rates, p99 frame time and visual parity, then enable a justified finer step or remove the switch. |
+ | `LARP_SKIP_PIPELINES` | `<hash1>,<hash2>` (16-hex-char shader hashes) | unset | Comma-separated 16-hex-char shader hashes whose pipelines are skipped. Dependent culling-chain pipelines stay protected while `LARP_CULL_FIRST` is on; invalid entries are warned and ignored. |
+ | `LARP_HOST_WAVE` | a power of two within the device's wave lane range (`32`, `64`) | the device's largest | Alias for `LARP_HOST_MAX_WAVE`, checked after `LARP_HOST_MAX_WAVE` and before `LARP_MAX_WAVE` (on AMD). Ignored by offline `larp translate`. |
