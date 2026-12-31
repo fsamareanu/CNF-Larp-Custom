@@ -1,0 +1,104 @@
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+index 6e99ac4..17cf334 100644
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -253,6 +253,7 @@ impl Pending {
+     /// ([`start`]): an ask before the choice is seen by it, and one after
+     /// finds the pipeline not queued.
+     fn make(&self, worker_cpu: Option<usize>) {
++        let _record = record_pending(self, "psomake");
+         self.catch_make(|| self.make_inner(worker_cpu));
+     }
+ 
+@@ -1466,6 +1467,18 @@ pub(crate) fn peek(p: &Pending) -> Option<&HostPipeline> {
+     p.made.get()?.as_deref()
+ }
+ 
++// Join a first-use wait with its maker, including an inline make. The
++// pending key may cover several driver variants. Keep it separate from
++// the blob name, and distinguish two live requests for the same key.
++fn record_pending(p: &Pending, kind: &'static str) -> Option<crate::handoff::Span> {
++    crate::handoff::recording(kind).then(|| {
++        let key = p.key().bytes().fold(0xcbf29ce484222325u64, |h, b| {
++            (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
++        });
++        crate::handoff::span(kind, key, std::ptr::from_ref(p) as u64)
++    })
++}
++
+ // Select the unbudgeted first-use wait only for a base culling pipeline.
+ fn run_first_use_wait(
+     pending: &Pending,
+@@ -1619,6 +1632,7 @@ fn wait_in_frame(p: &Pending, frame: u64, budget: Duration) {
+     let _zone = larp_tracy::zone!("pipeline: wait before a draw is left out");
+     waits().begin();
+     waiting_for(p);
++    let _record = record_pending(p, "psowait");
+     until_made(p, started, left);
+     let us = started.elapsed().as_micros() as u64;
+     BLOCKED_US.fetch_add(us, Ordering::Relaxed);
+@@ -2342,6 +2356,7 @@ pub(crate) fn blocked_us() -> u64 {
+ fn wait_for(p: &Arc<Pending>, frame: u64) {
+     let _zone = larp_tracy::zone!("pipeline: wait until made");
+     waiting_for(p);
++    let _record = record_pending(p, "psowait");
+     feeder();
+     waits().begin();
+     if IN_WAIT.fetch_add(1, Ordering::Relaxed) == 0 {
+@@ -2454,6 +2469,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
+         make_here(p, permit);
+     }
+     let waited = started.elapsed();
++    drop(_record);
+     BLOCKED_US.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
+     waits().end(waited.as_micros() as u64);
+     if long_in_play(waited, holding_input()) {
+@@ -2857,6 +2873,7 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
+         return;
+     }
+     waiting_for(p);
++    let _record = record_pending(p, "psowait");
+     let started = Instant::now();
+     waits().begin();
+     if !make_here_or_bump(p) {
+@@ -4551,6 +4568,7 @@ fn wait(p: &Arc<Pending>, frame: u64) {
+     run_with_frame_budget(&SPENT, WAIT_BUDGET, frame, |left| {
+         let started = Instant::now();
+         waiting_for(p);
++        let _record = record_pending(p, "psowait");
+         // (A graphics pipeline takes a driver well under the budget mostly;
+         // one made here can take longer, and the frame's budget is spent then.)
+         if !make_here_or_bump(p) {
+@@ -4566,6 +4584,7 @@ fn wait_budgeted(p: &Pending, frame: u64, budget: Duration) {
+     static SPENT: Mutex<FrameSpent> = Mutex::new((None, Duration::ZERO));
+     run_with_frame_budget(&SPENT, budget, frame, |left| {
+         waiting_for(p);
++        let _record = record_pending(p, "psowait");
+         until_made(p, Instant::now(), left);
+     });
+ }
+diff --git a/crates/larp-recorder/src/handoff.rs b/crates/larp-recorder/src/handoff.rs
+index ce1f92b..536543d 100644
+--- a/crates/larp-recorder/src/handoff.rs
++++ b/crates/larp-recorder/src/handoff.rs
+@@ -97,7 +97,7 @@ fn selected(kind: &str, bits: usize) -> bool {
+         "bindpeak" => return bits & (1 << 14) != 0,
+         "mip" | "ready" | "retire" | "pressure" => 6,
+         "pick" | "resolve" | "mirrorpeak" | "heap" | "publish" => 7,
+-        "pso" | "blob" | "compile" => 8,
++        "pso" | "blob" | "compile" | "psomake" | "psowait" => 8,
+         "request" | "read" | "unpack" | "storage" | "landing" => 9,
+         "host" | "dxgi" | "reflex" | "call" | "cap" => 10,
+         // Clock anchors are shared by all reports.
+@@ -644,6 +644,11 @@ mod tests {
+     }
+     #[test]
+     fn pipeline_use_tracks_before_window_and_separates_wrappers() {
++        for kind in ["psomake", "psowait"] {
++            assert!(selected(kind, parse("shaders").unwrap()));
++            assert!(selected(kind, parse("all").unwrap()));
++            assert!(!selected(kind, parse("psouse,presentation").unwrap()));
++        }
+         assert!(selected("psouse", parse("all").unwrap()));
+         for kind in ["rtbatch", "rtcalls", "rtpeak"] {
+             assert!(selected(kind, parse("all").unwrap()));

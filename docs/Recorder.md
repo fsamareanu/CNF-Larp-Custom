@@ -2,6 +2,23 @@
 
 Use a private [recorder build](../README.md#optional-flight-recorder) with matching replacement shaders. Keep your regular installation separate. All paths below start at the private package root, the folder that contains `options.ini` and the `bin` directory.
 
+## Pipeline first use
+
+In RecorderMain, use the private package’s `user.env` beside `options.ini` with
+the capture path and `LARP_RECORDER_FEATURES=presentation,shaders,wakes`.
+With recording enabled, the default `all` includes `shaders`. Verify selection
+in play.log and look for `psowait` and `psomake` in handoff.csv. Older builds
+cannot identify which worker requested a pending pipeline from blob timing alone.
+
+A is elapsed CPU wall time in microseconds. B is the FNV-1a hash of the pending
+key, distinct from the driver blob name. C identifies the pending object in this
+process. Never compare C across runs. The HTML **Pipeline first use** table and
+JSON `pipeline_first_use` contain waits ending in each interval. A maker must
+overlap the wait and match both identifiers uniquely, even across frame boundaries.
+A null maker means no unique match. A budgeted wait can return before completion.
+Wait paths include scheduling and possible inline work. Maker, driver and wait
+spans can nest, so never add them together. The probes do not time GPU execution.
+
 ## Recorder on LarpCity 01d42d5
 
 For this revision, put `LARP_RECORDER_FEATURES=presentation,rtprep,rtbuild,wakes`
@@ -32,8 +49,8 @@ Omit `-SourceOnly` to compile and package the recorder and Rust inspector. The
 [LarpCity revision](https://git.larpcity.xyz/larpcity/larp/commit/01d42d501e2310af5358f2f4069841a8da525b05),
 [original integration](../patches/recorder/first/compat-01d42d5/integration.patch),
 [dispatch probe](../patches/recorder/first/compat-01d42d5/compat-dispatch/integration.patch)
-and [RT timing](../patches/recorder/first/compat-01d42d5/compat-rt/integration.patch)
-with each resulting tree. Stop at `dispatchTree` for the dispatch-only revision.
+[RT timing](../patches/recorder/first/compat-01d42d5/compat-rt/integration.patch)
+and [pending pipeline timing](../patches/recorder/first/compat-01d42d5/compat-psowait/integration.patch) with each resulting tree. Stop at `dispatchTree` for the dispatch-only revision.
 Older RecorderMain builds accepted the RT selectors without emitting RT timings. To reproduce pre-probe experiments from their original
 hashes, stop at the integrationTree in the lock. Older captures can contain
 bind samples without any dispatch issue measurements.
