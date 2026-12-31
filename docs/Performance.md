@@ -799,3 +799,59 @@ A separate review of the preceding seven recordings at 110–111 s found
 result, none recorded a pipeline wait there, and only one interval
 exceeded 35 ms. This rules out a recorded wait on creation for that
 burst. It does not establish that each result was resident at startup.
+
+
+## Five-minute shared table baseline
+
+Use 3–300 seconds, excluding only [120.85,121.05) and [277.45,277.85)
+for gameplay. The earlier grouped lazy run is historical context.
+
+| Metric | Grouped lazy | Shared table |
+|---|---:|---:|
+| Entry ms | 494.2 | 513.4 |
+| Over 35 / 40 / 50 ms including cuts | 7/4/2 | 8/6/1 |
+| Gameplay over 35 / 40 / 50 ms | 5/3/1 | 6/4/0 |
+| FPS | 55.87 | 56.15 |
+| 1% / 0.1% lows | 37.28/28.19 | 37.24/28.04 |
+| P95 / P99 ms | 21.95/23.97 | 21.77/23.93 |
+| Worst gameplay ms | 51.10 | 48.58 |
+| 54–60 FPS share | 42.81% | 43.15% |
+
+The shared table run had 5,038 intervals faster and 4,423 slower than
+the band among 16,643 gameplay intervals. The 225–240 s stretch averaged
+48.93 FPS with 98.3% GPU busy. The lows and frame band still miss target.
+
+## Packed grass screening on the shared table baseline
+
+[Separate pilot](../patches/experiments/recorder-main/larpcity-b2724db/b2724dbbd5896ead4746d365426d1d34ce350193/README.md).
+One executable, LARP_PACKED_GRASS=1 then 0. Prime each manifest
+independently. Keep the same profile, input, draw history and 3–140 s
+window as shared table. Exclude [120.85,121.05) only for gameplay.
+
+| Metric | Warm off | Warm on |
+|---|---:|---:|
+| Manifest entries | 83,671 | 83,652 |
+| Entry ms | 506.4 | 507.4 |
+| Over 35 / 40 / 50 ms including cut | 9/5/1 | 9/4/1 |
+| Gameplay over 35 / 40 / 50 ms | 7/3/0 | 8/3/0 |
+| FPS | 57.83 | 57.56 |
+| 1% / 0.1% lows | 34.28/25.38 | 34.10/24.39 |
+| P95 / P99 ms | 20.93/24.84 | 21.24/24.98 |
+| Worst gameplay ms | 46.528 | 47.678 |
+| 54–60 FPS share | 46.77% | 44.67% |
+
+Both warm runs made 83,652 pipelines with zero shader misses and no
+logged errors. Queue wait warnings occurred in both runs and an indirect
+drop warning in the control. No obvious corruption in sampled screenshots.
+Both pairs were created on the enabled run. The runtime addresses do
+not establish that either was drawn. Separate manifests and ordinary
+variance limit attribution. No promotion or reversal trial because the
+first screen showed no improvement. Restored the shared table source.
+
+Near 15.95 s both frames recorded 227 lists. The off frame had 68
+slow SetPipelineState calls with zero prior uses totaling 22.219 ms
+across workers, the enabled frame 65 totaling 26.375 ms. The busiest
+individual worker accumulated 11.297 and 10.814 ms respectively across
+all recorded slow pipeline calls. Overlap precludes summing worker
+times as frame cost. DXGI took 0.420 and 0.350 ms. The long gaps
+outside title calls remain unattributed with this feature selection.
