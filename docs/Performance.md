@@ -447,3 +447,36 @@ to 139 distinct previously used pipelines, taking 34.265 ms total within a
 the same point. No pipeline wait was recorded in that interval. No observed
 driver-cache trim or matching shader compile establishes a cause. CPU scope
 timings include time off CPU. Never sum concurrent worker times as frame time.
+
+## Background shader work and repeated pipeline binds
+
+Keep the mesh default. This diagnostic pair uses the preceding Mesh B control
+and the same trigger-enabled executable and recorder selectors. Only the
+private candidate sets LARP_D3D12_BACKGROUND=0. The device accepted the
+request. This changes the manifest identity. Discard the first candidate
+pass (new manifest) and score its warm rerun with 83,657 entries loaded.
+Both logs contain the same indirect execution warning. No errors were logged.
+
+| Metric, 3–140 s | Mesh B | Background work disabled |
+|---|---:|---:|
+| Entry maximum ms | 493.6 | 498.9 |
+| Over 35 / 40 / 50 ms including cut | 8/5/2 | 13/6/0 |
+| Over 35 / 40 / 50 ms outside cut | 6/4/1 | 11/4/0 |
+| FPS outside cut | 57.91 | 57.80 |
+| 1% / 0.1% lows outside cut | 34.30/23.98 | 34.01/24.74 |
+| P95 / P99 ms outside cut | 20.66/24.34 | 21.00/25.46 |
+| Worst ms outside cut | 52.092 | 47.123 |
+| 54–60 FPS share outside cut | 46.96% | 47.89% |
+
+Across the whole raw capture, filter psouse to prior counts 101–65535
+with no concurrent first call. Group by frame, worker and prior count.
+The largest group fell from 44 to 2. Total recorded slow calls in this
+subset fell from 401.223 to 149.563 ms summed across workers. Neither
+measure establishes time saved on the critical path. The 35 ms count
+worsened, so this candidate failed screening. No reverse pair warranted.
+
+At 97.161 and 97.204 s the same worker and pipeline had shader stage setup
+peaks of 2.349 and 8.517 ms. Descriptor tables and samplers reached
+4.835 ms on another worker. At 122.526 s an 8.782 ms setup overlapped a
+10.363 ms submission call. Investigate scheduling versus actual setup
+work before changing that path. The peaks cannot be added together.
