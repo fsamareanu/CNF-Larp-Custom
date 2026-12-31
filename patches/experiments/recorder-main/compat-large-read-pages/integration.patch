@@ -1,0 +1,144 @@
+diff --git a/crates/larp-gpu/src/mips.rs b/crates/larp-gpu/src/mips.rs
+index 71d2eeedce5d73cc510f4fc4dac43a10eb97fc10..666c63c4fb81bcfded7c7aca2452a745911779f1 100644
+--- a/crates/larp-gpu/src/mips.rs
++++ b/crates/larp-gpu/src/mips.rs
+@@ -568,7 +568,12 @@ impl ReadPool {
+     // Allow at most one extra 64 KiB page per outstanding large read.
+     const PAGE: usize = 64 << 10;
+ 
++    #[cfg(test)]
+     fn zeroed(&self, len: usize, nearby: bool) -> Box<[u8]> {
++        self.take_zeroed(len, nearby).unwrap_or_else(|| vec![0; len].into_boxed_slice())
++    }
++
++    fn take_zeroed(&self, len: usize, nearby: bool) -> Option<Box<[u8]>> {
+         let reused = self.0.try_lock().ok().and_then(|mut pool| {
+             let mut best = None;
+             let mut slack = Self::PAGE;
+@@ -587,14 +592,11 @@ impl ReadPool {
+             }
+             Some(pool.swap_remove(best?))
+         });
+-        if let Some(mut bytes) = reused {
+-            // A short write must leave zeros. The tail is private until a
+-            // later read takes the block and clears its own requested range.
+-            bytes[..len].fill(0);
+-            bytes
+-        } else {
+-            vec![0; len].into_boxed_slice()
+-        }
++        let mut bytes = reused?;
++        // A short write must leave zeros. The tail is private until a
++        // later read takes the block and clears its own requested range.
++        bytes[..len].fill(0);
++        Some(bytes)
+     }
+ 
+     fn recycle(&self, bytes: Box<[u8]>, pressure: crate::commit_pressure::CommitPressure) {
+@@ -721,9 +723,15 @@ struct Memory {
+     // `len` bytes belong to the request, even when this block is larger.
+     allocation: *mut [u8],
+     len: usize,
++    backing: ReadBacking,
+ }
+ 
+-// SAFETY: plain heap memory, written by the storage workers through their
++enum ReadBacking {
++    Heap,
++    Pages,
++}
++
++// SAFETY: owned memory, written by the storage workers through their
+ // requests' destinations (each request its own bytes) and read by the
+ // detiling once every byte has landed.
+ unsafe impl Send for Memory {}
+@@ -739,11 +747,30 @@ impl Memory {
+ 
+     fn from_pool(pool: &ReadPool, len: usize, nearby: bool) -> Arc<Memory> {
+         let start = crate::handoff::recording("mip").then(std::time::Instant::now);
+-        let allocation = Box::into_raw(pool.zeroed(len, nearby));
++        let memory = Self::allocate(pool, len, nearby);
+         if let Some(start) = start {
+             crate::handoff::mark("mip", len as u64, 0, start.elapsed().as_micros() as u64);
+         }
+-        Arc::new(Memory { allocation, len })
++        Arc::new(memory)
++    }
++
++    fn allocate(pool: &ReadPool, len: usize, nearby: bool) -> Self {
++        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
++
++        let reused = pool.take_zeroed(len, nearby);
++        // Only large misses justify a system call. Fresh pages read as zero
++        // without clearing the whole buffer on the thread issuing the read.
++        if reused.is_none() && len >= 512 << 10 && len <= isize::MAX as usize && !crate::host::on_wine() {
++            // SAFETY: reserve and commit a fresh private range with no alias.
++            // The last Arc releases the original base with VirtualFree.
++            let base = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
++            if !base.is_null() {
++                let allocation = std::ptr::slice_from_raw_parts_mut(base.cast(), len);
++                return Self { allocation, len, backing: ReadBacking::Pages };
++            }
++        }
++        let bytes = reused.unwrap_or_else(|| vec![0; len].into_boxed_slice());
++        Self { allocation: Box::into_raw(bytes), len, backing: ReadBacking::Heap }
+     }
+ 
+     fn start(&self) -> *mut u8 {
+@@ -764,10 +791,22 @@ impl Memory {
+ 
+ impl Drop for Memory {
+     fn drop(&mut self) {
+-        // SAFETY: the unchanged pointer from Box::into_raw, reclaimed only
+-        // here after the registration and every storage hold are gone.
+-        let bytes = unsafe { Box::from_raw(self.allocation) };
+-        READ_POOL.recycle(bytes, crate::commit_pressure::current());
++        match self.backing {
++            ReadBacking::Heap => {
++                // SAFETY: the unchanged pointer from Box::into_raw, reclaimed only
++                // here after the registration and every storage hold are gone.
++                let bytes = unsafe { Box::from_raw(self.allocation) };
++                READ_POOL.recycle(bytes, crate::commit_pressure::current());
++            }
++            ReadBacking::Pages => {
++                use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
++
++                // SAFETY: this is the last owner of the original VirtualAlloc
++                // base. MEM_RELEASE requires zero size for the whole range.
++                let freed = unsafe { VirtualFree(self.start().cast(), 0, MEM_RELEASE) };
++                debug_assert_ne!(freed, 0);
++            }
++        }
+     }
+ }
+ 
+@@ -6524,6 +6563,29 @@ mod upload_image_tests {
+         }
+     }
+ 
++    #[test]
++    fn read_pool_large_misses_preserve_zero_gaps_and_the_last_hold() {
++        let pool = ReadPool::default();
++        let len = (512 << 10) + 1;
++        let memory = Memory::from_pool(&pool, len, true);
++        assert_eq!(matches!(memory.backing, ReadBacking::Pages), !crate::host::on_wine());
++        let hold = memory.clone();
++        drop(memory);
++        // SAFETY: this test owns the only remaining reference, with no requests.
++        unsafe {
++            hold.start().add(len - 1).write(7);
++            assert_eq!(hold.bytes().len(), len);
++            assert!(hold.bytes()[..len - 1].iter().all(|&b| b == 0));
++            assert_eq!(hold.bytes()[len - 1], 7);
++        }
++        assert!(matches!(Memory::allocate(&pool, len - 2, true).backing, ReadBacking::Heap));
++        pool.recycle(vec![9; len].into_boxed_slice(), crate::commit_pressure::CommitPressure::Normal);
++        let hit = Memory::allocate(&pool, len, true);
++        assert!(matches!(hit.backing, ReadBacking::Heap));
++        // SAFETY: the block was just taken and no writes are outstanding.
++        assert!(unsafe { hit.bytes() }.iter().all(|&b| b == 0));
++    }
++
+     #[test]
+     fn read_pool_lends_the_smallest_fit_without_exposing_its_tail() {
+         use crate::commit_pressure::CommitPressure::Normal;

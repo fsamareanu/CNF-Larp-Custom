@@ -1069,3 +1069,37 @@ The pooled >35 ms count tied at 15. Time beyond 35 ms rose from
 63.004 to 113.212 ms. The indirect execution drop warning occurred
 on both pilots and the reversed control. No errors. Restore the
 instrumented control. Keep the shared table optimization enabled.
+
+
+### Demand-zero pages on RecorderMain stay experimental
+
+[Local pilot](../patches/experiments/recorder-main/compat-large-read-pages/integration.patch)
+adapts [the earlier experiment](../patches/experiments/mip-pages/01-demand-zero.patch)
+to the shared table and residency timing tree c5d291f8c3d271cd9a138fefc3e56ba25d4b5230.
+Apply only the adapted patch. Result 778c5f66af565ee184ce3e54c93bebf8bf6825e9.
+The preceding diagnostic saw 174 of 2,493 calls at least 512 KiB during
+a 300 ms burst on the residency worker. Their summed acquisition time
+was 5.134 of 8.758 ms. Fresh committed pages on native Windows avoid
+an eager clear on large misses, but first touch can move to other workers.
+Keep pool hits, fall back on allocation failure and free on the last hold.
+No new switches or cache changes. 65 targeted tests passed, five ignored.
+
+Same control as the preceding reversed pair. Same 83,657-entry seed,
+instrumentation and fixture configuration. Score 3–140 s excluding
+[120.85,121.05) for gameplay. No errors. Both logged an indirect drop.
+The pilot sampled a white transition frame. No sustained artifact observed.
+
+| Metric | Control | Pages |
+| --- | ---: | ---: |
+| Entry ms | 563.8 | 501.9 |
+| Full >35/40/50 ms | 9/2/1 | 10/4/2 |
+| Gameplay >35/40/50 ms | 7/1/0 | 9/3/1 |
+| Gameplay FPS | 57.87 | 57.79 |
+| Gameplay 1% / 0.1% low | 35.96 / 26.67 | 34.01 / 24.56 |
+| Gameplay P95 / P99 ms | 20.84 / 24.35 | 20.91 / 25.03 |
+| Gameplay worst ms | 46.072 | 52.292 |
+| Gameplay 54–60 FPS share | 46.38% | 44.43% |
+| 121.05–126 s >25 / >35 ms | 18 / 1 | 25 / 3 |
+
+The shorter entry did not carry into gameplay. These runs do not measure
+page faults directly. No reverse pair. Restored the control tree and binaries.
