@@ -516,3 +516,39 @@ in hitch count. Both worst gameplay frames increased by 2–3 ms near
 15.9 seconds. Investigate that separate 227-list burst. No errors or
 obvious corruption in the sampled images. On A logged the previously
 observed indirect execution warning. Keep checking it on subsequent runs.
+
+## Same-setting repeatability at the 227-list burst
+
+Do not score the explicit scoped barrier runs as a switch comparison.
+The GPU module reads an opt-in, but the host's fast_defaults.rs sets
+LARP_SCOPED_RT_BARRIERS=1 when omitted. Both implicit runs show that
+assignment in the fast_defaults log. Both explicit runs report 1 in
+the supplied environment. Check both log sources before launching a
+candidate. No new profile entry or barrier performance claim.
+
+The first column reuses On B above. All four have grouped retention and
+the same warm manifest (83,654 entries), route and scoring window.
+
+| Metric | Implicit 1 | Explicit 1 | Explicit 2 | Implicit 2 |
+|---|---:|---:|---:|---:|
+| Entry maximum ms | 526.1 | 528.6 | 521.3 | 487.5 |
+| Over 35 / 40 / 50 ms including cut | 6/2/1 | 7/4/1 | 9/3/1 | 10/9/3 |
+| Gameplay over 35 / 40 / 50 ms | 5/1/0 | 5/2/0 | 8/2/0 | 8/7/2 |
+| FPS | 58.10 | 58.06 | 58.04 | 57.79 |
+| 1% / 0.1% lows | 35.92/26.94 | 35.56/25.76 | 34.95/25.74 | 32.89/21.13 |
+| P95 / P99 ms | 20.43/23.81 | 20.52/24.06 | 20.68/24.29 | 20.74/25.29 |
+| Worst gameplay ms | 48.180 | 45.343 | 45.419 | 82.497 |
+| 54–60 FPS share | 46.94% | 46.53% | 46.09% | 46.45% |
+| 227-list frame ms | 48.180 | 39.995 | 45.419 | 82.497 |
+| RT build calls | 309 | 309 | 305 | 324 |
+| Slow first pipeline binds | 81 | 78 | 58 | 63 |
+| Longest title call-end to execute-start gap ms | 17.811 | 8.470 | 8.955 | 43.648 |
+| Title cycle delta during gap | 16172 | 17970 | 20066 | 18270 |
+
+The 42.502 ms difference between fastest and slowest burst includes
+35.178 ms difference in the longest gap between the title thread's
+call and execute markers. Only 18,270 thread cycles accrued during
+43.648 ms. This identifies a mostly inactive thread, not which object
+or scheduler event delayed it. Keep the frame. Check the handoff chain
+rather than attributing this difference to RT barrier work. No logged
+errors. The latter two runs had the previously observed indirect warning.
