@@ -661,3 +661,53 @@ uncertain. Both immediate controls logged the familiar indirect warning.
 Neither candidate showed gameplay warnings. No errors or obvious image
 corruption in the sampled screenshots. Keep the safety guard and assess
 longer routes independently.
+
+## Five-minute grouped lazy run and RT sizing trial
+
+The 300-second grouped lazy run used the same probes as the short pairs.
+At 3–300 seconds there were 16,590 intervals and 7/4/2 over 35/40/50 ms.
+Excluding [120.85,121.05) and [277.45,277.85) left 16,560 intervals,
+5/3/1 spikes, 55.87 FPS, 37.28/28.19 lows, P95/P99 21.95/23.97 ms and
+42.81% in band. Entry was 494.2 ms. The last >35 ms frame ended at
+125.468 s. Four of seven spikes had title history resets, but 53 resets
+occurred. A reset alone is insufficient evidence for exclusion.
+
+In frame 2071 the 51.100 ms interval had 227 lists, 326 RT jobs and
+5.725 ms of recorded RT preparation, including 0.502 ms sizing. The
+next interval had 227 lists, 51 jobs and 0.656 ms preparation. DXGI
+took 0.397 ms in the slow frame.
+
+### RT size reuse stays experimental
+
+Only add LARP_RT_SIZES_CACHE=1 to the private grouped lazy configuration
+above. Reuse Lazy B as the first control, then run two cache passes and
+a fresh control. Startup confirmed the switch and 83,654 manifest
+entries. Both control inventories matched and both candidate inventories
+matched. Each used the same executable and instrumentation. Sum rtsize
+field A in [3,140) seconds before cut removal. It measures worker time,
+including concurrent work. Score frames outside [120.85,121.05).
+
+| Metric | Control A | Cache A | Cache B | Control B |
+|---|---:|---:|---:|---:|
+| Entry ms | 522.5 | 518.8 | 518.3 | 503.8 |
+| Sizing ms | 410.99 | 157.64 | 154.15 | 401.64 |
+| Over 35 / 40 / 50 ms including cut | 7/3/2 | 8/3/3 | 12/6/1 | 8/6/2 |
+| Gameplay over 35 / 40 / 50 ms | 5/2/1 | 6/2/2 | 10/4/1 | 6/4/1 |
+| FPS | 57.77 | 57.94 | 57.76 | 57.82 |
+| 1% / 0.1% lows | 35.01/25.40 | 34.39/24.63 | 33.44/23.49 | 34.90/24.72 |
+| P95 / P99 ms | 20.98/25.04 | 20.75/25.18 | 21.11/25.57 | 20.78/24.49 |
+| Worst gameplay ms | 55.077 | 57.221 | 65.617 | 53.384 |
+| 54–60 FPS share | 45.70% | 46.73% | 45.17% | 45.88% |
+
+Sizing work fell 61.6%, but both orders had more >35 ms frames and
+lower lows. Keep sizing off. Both cache passes logged an indirect
+execution drop warning. No errors or obvious corruption in sampled images.
+The data do not establish that the cache caused the warning or spikes.
+
+Cache B frame 1950 took 65.617 ms. Its slow SetPipelineState calls
+totaled 60.335 ms across workers versus 19.917 ms at the corresponding
+control B frame. Two workers overlapped on a pipeline with 4,268
+prior calls for 4.697 and 4.987 ms, then another with 354 prior calls
+for 3.739 and 3.622 ms. These spans overlap and cannot be added as
+elapsed time. Inspect cross-worker stalls on previously used pipelines
+before changing first-use logic.
