@@ -357,3 +357,54 @@ were absent on both mesh passes. Both B runs had a SmallSend slice over
 200 ms. No consistent improvement in FPS, worst frame or lows. Each log
 had the same indirect execution warning. Rewarm the registered trees
 separately before release validation.
+
+### Spare residency hints, reversed comparison
+
+Keep the [independent-draw predictor](../patches/experiments/recorder-main/compat-known-variants/integration.patch)
+experimental. Compare against the registered mesh baseline with identical
+view, lead and upload probes, the same route and an independently warmed
+manifest per build. A ran control first and B ran candidate first.
+The candidate kept 6,008 graphics pipelines resident versus 5,778 on
+the reversed control. More resident pipelines did not reliably reduce stalls.
+
+| Metric | Mesh A | Extra A | Extra B | Mesh B |
+|---|---:|---:|---:|---:|
+| Entry maximum (ms) | 491.4 | 496.6 | 495.4 | 536.4 |
+| Over 35 / 40 / 50 ms including cuts | 10/6/3 | 8/6/2 | 8/3/2 | 3/2/1 |
+| Over 35 / 40 / 50 ms outside cuts | 8/4/2 | 6/4/1 | 6/2/1 | 2/1/0 |
+| Average FPS | 56.57 | 56.36 | 56.44 | 56.30 |
+| 1% / 0.1% lows | 37.32/26.18 | 37.32/27.30 | 38.24/28.68 | 37.51/29.49 |
+| P95 / P99 ms | 21.41/23.44 | 21.58/23.87 | 21.53/23.42 | 21.87/23.73 |
+| Maximum ms | 60.495 | 52.961 | 54.985 | 42.404 |
+| In 54–60 FPS band | 42.44% | 42.10% | 42.62% | 42.34% |
+| Slowest five seconds, FPS | 46.58 | 45.53 | 46.10 | 45.63 |
+
+Use 3–300 seconds and both confirmed exclusions above except for entry
+and the explicitly inclusive row. Combined counts outside cuts were 10
+versus 12 over 35 ms and 3 versus 2 over 50 ms. Keep the individual
+runs because rare events reversed direction. Each had 53 title history
+resets. The reset around 15.9 seconds fell inside a long frame in all
+four runs. A reset alone does not justify removing that frame.
+
+### Diagnostic follow-up on the mesh control
+
+These measurements have different instrumentation and do not enter A/B scoring.
+Across the four matched runs the measured Reflex sleep per frame grew from
+10.36–10.72 ms at 195–200 seconds to 13.45–14.03 ms at 202–207 seconds.
+In a separate GPU timing pass, graphics queue time grew from 18.43 to
+21.39 ms per frame in the reporting windows ending near 200 and 210 seconds.
+Grass, trees, opaque geometry and lighting accounted for 2.05 ms of the
+increase. DLSS stayed near 1.49 ms. Retain quality and Reflex settings.
+
+A 688.287 ms frame at 4.993 seconds in the GPU timing pass contained
+651.493 ms in Queue overlapping 657.714 ms in Land. These are CPU scopes.
+Their timing does not identify a shared lock. No Land scope exceeded 10 ms
+on the four matched runs. Avoid using the diagnostic outlier for baseline scoring.
+
+With GPU profiling off, a separate 24-second CPU capture recorded three frames
+over 35 ms after second three. The 38.534 ms frame at 15.920 seconds included
+27.409 ms in title waits. The two longest waits ended 9 microseconds after
+semaphore signals from the same thread. Its two inner event waits lasted
+12.943 and 10.946 ms and ended after signals from distinct title workers.
+Concurrent pipeline creation took 15.285 ms without a matching pipeline wait.
+Preserve matching executable symbols before the next worker capture.
