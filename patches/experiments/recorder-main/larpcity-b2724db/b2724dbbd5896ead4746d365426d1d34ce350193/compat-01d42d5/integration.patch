@@ -1,0 +1,1444 @@
+diff --git a/apps/larp/src/safe_mode.rs b/apps/larp/src/safe_mode.rs
+index e02da475c7eaa2224a91bca622218fdc52ef0716..af77cca2970e80d4acc0ecade2f294f84c2f7965 100644
+--- a/apps/larp/src/safe_mode.rs
++++ b/apps/larp/src/safe_mode.rs
+@@ -997,6 +997,11 @@ pub fn plan(safe: bool, strict: bool, cache_dir: &Path, given: Given) -> Plan {
+     }
+ 
+     let mut overrides = vec![
++        Override {
++            var: "LARP_PACKED_GRASS",
++            value: "0".to_owned(),
++            why: "keep the ordinary grass mesh and pixel interpolants",
++        },
+         Override {
+             var: "LARP_LISTS_IN_AIR",
+             value: "256".to_owned(),
+@@ -1904,6 +1909,7 @@ mod tests {
+         assert_eq!(value(&plan, "LARP_NIS_IDLE_COPY_TRIM"), Some("0"));
+         assert_eq!(value(&plan, "LARP_BIND_SPARE_TRIM"), Some("0"));
+         assert_eq!(value(&plan, "LARP_SINGLE_WORD_TABLE"), Some("0"));
++        assert_eq!(value(&plan, "LARP_PACKED_GRASS"), Some("0"));
+         assert_eq!(value(&plan, "LARP_NO_MODS"), Some("1"));
+         assert_eq!(value(&plan, "LARP_UPSCALER"), Some("off"));
+     }
+diff --git a/crates/larp-gpu/src/pipeline/host.rs b/crates/larp-gpu/src/pipeline/host.rs
+index 8f928688aa15a7332142f4f43431e5775f49202c..d394e97323baf6015953d6a29ec8e9475d79a856 100644
+--- a/crates/larp-gpu/src/pipeline/host.rs
++++ b/crates/larp-gpu/src/pipeline/host.rs
+@@ -1186,6 +1186,40 @@ fn triangles_handed_on_by(
+     Some(codes)
+ }
+ 
++/// A matched ABI, never a unilateral shader substitution. Actual translated
++/// bindings, signatures and native barycentrics must all agree.
++pub(crate) fn packed_grass_enabled() -> bool {
++    static ASKED: OnceLock<bool> = OnceLock::new();
++    *ASKED.get_or_init(|| std::env::var("LARP_PACKED_GRASS").ok().as_deref() == Some("1"))
++}
++
++fn packed_grass(device: &ID3D12Device, stages: &[Stage]) -> Option<Vec<Arc<[u8]>>> {
++    use larp_shader::emit;
++    if !packed_grass_enabled() {
++        return None;
++    }
++    let [mesh, pixel] = stages else { return None };
++    if !emit::packed_grass_pair(&mesh.shader.hash, &pixel.shader.hash)
++        || crate::host::on_wine() || !emit::host_nvidia()
++        || emit::barycentrics_emulated()
++        || crate::host::barycentrics_supported(device) != Some(true)
++    {
++        return None;
++    }
++    let mut codes = Vec::new();
++    for stage in stages {
++        let own = stage.translated();
++        if own.replaced { return None; }
++        let s = &stage.shader;
++        let host = super::catch_translation(s.stage, &s.hash, stage.quad, || {
++            crate::shader_cache::host_shader_packed_grass(&s.container, Some(&s.blake3), stage.quad, stage.fallback)
++        }).ok()?;
++        if !bound_alike(&host, &own.host) { return None; }
++        codes.push(Arc::<[u8]>::from(host.dxil));
++    }
++    emit::packed_grass_link(&codes[0], &codes[1]).then_some(codes)
++}
++
+ /// The code of a mesh pipeline's pixel stage that rejects its killed pixels by depth and
+ /// discards none (`larp_shader::emit::with_kills_by_depth`), with the depth test the pipeline
+ /// then has ([`depth_test_for_kills`]): for a program `LARP_KILLS_BY_DEPTH` takes on this
+@@ -2048,12 +2082,16 @@ impl HostPipeline {
+                     "host mesh pipeline: made without conservative rasterization (LARP_MESH_CONSERVATIVE=1 keeps it)"
+                 );
+             }
+-            let make = |use_by_depth| {
++            // Keep the existing depth-kill choice ahead of this experiment.
++            let packed = if by_depth.is_none() { packed_grass(device, &bound) } else { None };
++            let make = |use_optional| {
++                let mesh_code = packed.as_ref().filter(|_| use_optional).and_then(|p| p.first()).or_else(|| codes.first());
++                let pixel_code = packed.as_ref().filter(|_| use_optional).and_then(|p| p.get(1)).or_else(|| codes.get(1));
+                 let (pixel, depth_test, state) = mesh_depth_variant(
+-                    codes.get(1),
++                    pixel_code,
+                     g.depth.DepthFunc,
+                     state.clone(),
+-                    by_depth.as_ref().filter(|_| use_by_depth),
++                    by_depth.as_ref().filter(|_| use_optional),
+                 );
+                 // "triangles": the stream names its topology (`mesh_pipeline`).
+                 // Each attempt names the shader bytes and depth test it actually uses.
+@@ -2061,19 +2099,19 @@ impl HostPipeline {
+                     "mesh triangles",
+                     &root_blob,
+                     &places,
+-                    &[dxil(0), code_slice(pixel)],
++                    &[code_slice(mesh_code), code_slice(pixel)],
+                     &state,
+                 );
+                 // Before the host compiles it: a crash in the driver's compiler
+                 // leaves this line without the "made" line after it.
+                 tracing::trace!(?shaders, "host pipeline: creating");
+                 mesh_pipeline(
+-                    device, &root, code(0), shader_bytecode(pixel), g, raster, depth_test,
++                    device, &root, shader_bytecode(mesh_code), shader_bytecode(pixel), g, raster, depth_test,
+                     sample_mask, depth_bounds, &name, || format!("{shaders:?}"),
+                 )
+             };
+             let made = with_optional_pipeline_fallback(
+-                by_depth.is_some(),
++                by_depth.is_some() || packed.is_some(),
+                 make,
+                 super::blobs::passed_over,
+                 |error| kills_by_depth_can_retry(error, || {
+@@ -2081,12 +2119,21 @@ impl HostPipeline {
+                     unsafe { device.GetDeviceRemovedReason() }.is_ok()
+                 }),
+                 || {
+-                    tracing::warn!(?shaders, "host mesh pipeline: refused kills by depth on a healthy device, retrying with the original shader and depth test");
++                    if packed.is_some() {
++                        tracing::warn!(?shaders, "host mesh pipeline: refused packed grass on a healthy device, retrying with the original pair");
++                    } else {
++                        tracing::warn!(?shaders, "host mesh pipeline: refused kills by depth on a healthy device, retrying with the original shader and depth test");
++                    }
+                     log_messages();
+                 },
+             );
+             let pso = match made {
+-                Fallback::Made(pso, _) => pso,
++                Fallback::Made(pso, optional) => {
++                    if optional && packed.is_some() {
++                        tracing::info!(?shaders, "LARP_PACKED_GRASS: paired mesh/pixel pipeline made");
++                    }
++                    pso
++                },
+                 Fallback::PassedOver => return Err(BuildOutcome::PassedOver),
+                 Fallback::Refused(e) => {
+                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline: refused");
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
+index 5d9c9189e6ed1de63c60120a460cc8963b4329a1..aa546f775366eee13f8372fff2db52b40f78bf43 100644
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
+@@ -905,6 +905,7 @@ const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
+ /// 16-bit code is in use. Fast replacements are keyed by effective mode.
+ const TRANSLATION_SETTINGS_ENV: &[&str] = &[
+     "LARP_FAST_REPLACE",
++    "LARP_PACKED_GRASS",
+     "LARP_HOST_FLOAT",
+     "LARP_HOST_NVIDIA",
+     "LARP_HOST_NATIVE16",
+@@ -1562,6 +1563,7 @@ struct Parts {
+     /// The shader replacements mode/open status (`crate::shader_replace::mode_identity`).
+     replacements: [u8; 32],
+     fast_replace: bool,
++    packed_grass: bool,
+     /// The NVIDIA driver's version and whether the GPU is a Blackwell
+     /// (they choose a replacement's variant).
+     driver: Option<u32>,
+@@ -1624,6 +1626,9 @@ impl Parts {
+         if self.fast_replace {
+             part(b"LARP_FAST_REPLACE=1");
+         }
++        if self.packed_grass {
++            part(b"LARP_PACKED_GRASS=1");
++        }
+         *hash.finalize().as_bytes()
+     }
+ }
+@@ -1640,6 +1645,7 @@ fn identity_now(dir: &Path) -> [u8; IDENTITY] {
+         sites_counted: larp_shader::emit::sites::counted(),
+         replacements: crate::shader_replace::mode_identity(),
+         fast_replace: crate::shader_replace::fast_enabled(),
++        packed_grass: super::host::packed_grass_enabled(),
+         driver: host.and_then(|h| h.nvidia_driver_version()),
+         blackwell: host.is_some_and(|h| h.is_nvidia_blackwell()),
+         mesh_shaders: host.is_some_and(|h| h.mesh_shaders()),
+@@ -1883,6 +1889,7 @@ mod tests {
+             sites_counted: false,
+             replacements: [3; 32],
+             fast_replace: false,
++            packed_grass: false,
+             driver: Some(61664),
+             blackwell: false,
+             mesh_shaders: false,
+@@ -1895,6 +1902,16 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn packed_grass_manifest_is_distinct_only_when_enabled() {
++        let mut p = parts();
++        let base = p.identity();
++        p.packed_grass = true;
++        assert_ne!(p.identity(), base);
++        p.packed_grass = false;
++        assert_eq!(p.identity(), base);
++    }
++
+     #[test]
+     fn a_module_is_identified_by_its_bytes() {
+         // A replaced module with the same size and time must change this.
+@@ -3637,6 +3654,7 @@ mod tests {
+         current.build_config = env!("LARP_BUILD_CONFIG");
+         current.translation = translation_settings();
+         current.fast_replace = crate::shader_replace::fast_enabled();
++        current.packed_grass = super::super::host::packed_grass_enabled();
+         current.env = blob_env(std::env::vars_os());
+         let keys = [current.identity(), crate::shader_cache::tests::live_key()];
+         std::fs::write(path, keys.concat()).unwrap();
+@@ -3672,7 +3690,7 @@ mod tests {
+             for name in larp_shader::SWITCHES {
+                 cmd.env_remove(name);
+             }
+-            cmd.env_remove("LARP_FAST_REPLACE").envs(switches.iter().copied());
++            cmd.env_remove("LARP_FAST_REPLACE").env_remove("LARP_PACKED_GRASS").envs(switches.iter().copied());
+             let output = cmd.output().unwrap();
+             assert!(output.status.success(), "{switches:?}: {}", String::from_utf8_lossy(&output.stdout));
+             let bytes = std::fs::read(&path).unwrap();
+diff --git a/crates/larp-gpu/src/shader_cache.rs b/crates/larp-gpu/src/shader_cache.rs
+index 9c0c44c25ec51a74349bc45c646aa8d4b824b952..d008b218ff9d0753d595cceb014490eb61167549 100644
+--- a/crates/larp-gpu/src/shader_cache.rs
++++ b/crates/larp-gpu/src/shader_cache.rs
+@@ -650,6 +650,8 @@ enum Form {
+     /// For a pipeline whose depth test rejects the program's killed pixels
+     /// ([`host_shader_kills_by_depth`]).
+     KillsByDepth,
++    /// Packed interpolants, only admitted as a matched mesh/pixel pair.
++    PackedGrass,
+ }
+ 
+ /// The cache's name for a translation: the program's, its quad mask
+@@ -669,6 +671,10 @@ fn entry_id(form: Form, quad_masked: bool, plain: bool) -> &'static str {
+         (Form::KillsByDepth, true, false) => "shader-kills-by-depth-quad-mask.dxil",
+         (Form::KillsByDepth, false, true) => "shader-kills-by-depth-plain.dxil",
+         (Form::KillsByDepth, true, true) => "shader-kills-by-depth-quad-mask-plain.dxil",
++        (Form::PackedGrass, false, false) => "shader-packed-grass.dxil",
++        (Form::PackedGrass, true, false) => "shader-packed-grass-quad-mask.dxil",
++        (Form::PackedGrass, false, true) => "shader-packed-grass-plain.dxil",
++        (Form::PackedGrass, true, true) => "shader-packed-grass-quad-mask-plain.dxil",
+         // Made of replaced programs only, which bind plainly and have no quad mask variant.
+         (Form::ConsoleLayout, _, _) => "shader-console-layout.dxil",
+     }
+@@ -688,6 +694,17 @@ pub(crate) fn host_shader_triangles(
+         .map(|(shader, _)| shader)
+ }
+ 
++/// A separate cached translation for either half of the packed grass ABI.
++pub(crate) fn host_shader_packed_grass(
++    container: &[u8],
++    full_hash: Option<&[u8; 32]>,
++    quad_masked: bool,
++    plain: bool,
++) -> Result<HostShader, String> {
++    emit::with_packed_grass(|| translation(container, full_hash, quad_masked, plain, Form::PackedGrass))
++        .map(|(shader, _)| shader)
++}
++
+ /// The translation of a pixel program that rejects its killed pixels by the depth it exports
+ /// (`larp_shader::emit::with_kills_by_depth`), for a pipeline whose depth test makes that the
+ /// same picture, from the cache when there is one: entries of their own, beside the program's
+diff --git a/crates/larp-shader/src/emit/bitcode.rs b/crates/larp-shader/src/emit/bitcode.rs
+index c0541980b3dacbdfc0a5180106273a00329d2752..ca49d2a0f26698df0d2d3b617ee55bb23bf88c84 100644
+--- a/crates/larp-shader/src/emit/bitcode.rs
++++ b/crates/larp-shader/src/emit/bitcode.rs
+@@ -9,6 +9,7 @@ use std::collections::HashMap;
+ use std::hash::{BuildHasherDefault, Hasher};
+ 
+ mod mesh_once;
++mod packed_grass;
+ pub mod opt;
+ mod kill_flags;
+ mod pairs;
+diff --git a/crates/larp-shader/src/emit/bitcode/packed_grass.rs b/crates/larp-shader/src/emit/bitcode/packed_grass.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..ca81150bcaf5eee9b5482209763d375d2e49cb3b
+--- /dev/null
++++ b/crates/larp-shader/src/emit/bitcode/packed_grass.rs
+@@ -0,0 +1,695 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++// Adapted from Me/Darner 083688187608433365736c58fd603f5b1119bbeb,
++// TrustNo1/Darner PR #1386; module APIs and admission tightened for LARP.
++//! Packs two adjacent `f32` linear-interpolated vertex attributes whose values
++//! are all unpacked `f16` halves (`legacyF16ToF32(w)` and `legacyF16ToF32(w >> 16)`)
++//! into one `i32` constant-interpolated attribute holding the four packed words.
++//!
++//! On the pixel side, the eight floats are recovered per corner with
++//! `attributeAtVertex.i32` + `legacyF16ToF32` and mixed with `SV_Barycentrics`
++//! (`fmul` + two `FMad`s), placed right before the earliest original read so
++//! early `discard` paths skip the work.
++//!
++//! Pure structural rule with no shader hashes or game data: returns `false`
++//! without modifying the module whenever any precondition does not hold.
++
++use std::collections::HashSet;
++
++use super::{Attr, Bin, Inst, Module, Op, Ty, V, for_each_operand, map_operands};
++
++const DXOP_LOAD_INPUT: i64 = 4;
++const DXOP_TERTIARY_FMAD: i64 = 46;
++const DXOP_EVAL_SNAPPED: i64 = 87;
++const DXOP_EVAL_SAMPLE_INDEX: i64 = 88;
++const DXOP_EVAL_CENTROID: i64 = 89;
++const DXOP_LEGACY_F16_TO_F32: i64 = 131;
++const DXOP_ATTRIBUTE_AT_VERTEX: i64 = 137;
++const DXOP_STORE_VERTEX_OUTPUT: i64 = 171;
++
++impl Module {
++    fn pack_code(&self, id: u32) -> Option<i64> {
++        let Op::Call(fi, args) = &self.insts.get(id as usize)?.op else {
++            return None;
++        };
++        self.funcs
++            .get(*fi as usize)?
++            .name
++            .starts_with("dx.op.")
++            .then_some(())?;
++        self.int_value(*args.first()?)
++    }
++
++    /// Emits an instruction into `self.insts` and appends its id to `buf`
++    /// without mutating any block body yet.
++    fn push_detached(&mut self, buf: &mut Vec<u32>, ty: Ty, op: Op) -> V {
++        let id = self.insts.len() as u32;
++        self.insts.push(Inst { ty, op });
++        buf.push(id);
++        V::Inst(id)
++    }
++
++    fn call_detached(&mut self, buf: &mut Vec<u32>, f: V, args: Vec<V>) -> V {
++        let V::Func(fi) = f else {
++            panic!("call of a non-function")
++        };
++        let super::TypeDef::Func(ret, _) = self.types[self.funcs[fi as usize].ty.0 as usize] else {
++            unreachable!()
++        };
++        self.push_detached(buf, ret, Op::Call(fi, args))
++    }
++
++    fn pack_dx_func(&mut self, name: &str, ret: Ty, params: Vec<Ty>, attr: Attr) -> V {
++        let fty = self.func_ty(ret, params);
++        self.ptr(fty);
++        self.function(name, fty, Some(attr), false)
++    }
++
++    /// If `v` is `dx.op.legacyF16ToF32(131, src)`, returns `src`.
++    fn unpack_f16(&self, v: V) -> Option<(u32, V)> {
++        let V::Inst(id) = v else { return None };
++        if self.pack_code(id) != Some(DXOP_LEGACY_F16_TO_F32) {
++            return None;
++        }
++        let Op::Call(_, args) = &self.insts[id as usize].op else {
++            return None;
++        };
++        Some((id, *args.get(1)?))
++    }
++
++    /// If `v` is `lshr i32 src, 16`, returns `src`.
++    fn unpack_lshr16(&self, v: V) -> Option<(u32, V)> {
++        let V::Inst(id) = v else { return None };
++        let Op::Bin(Bin::LShr, src, by) = self.insts[id as usize].op else {
++            return None;
++        };
++        (self.int_value(by) == Some(16)).then_some((id, src))
++    }
++
++    /// Collects all `V::Inst` ids referenced by any instruction or terminator
++    /// in any block (excluding `skip`).
++    fn referenced_insts(&self, skip: &HashSet<u32>) -> HashSet<u32> {
++        let mut used = HashSet::new();
++        for blk in &self.blocks {
++            for &id in blk.phis.iter().chain(&blk.body) {
++                if skip.contains(&id) {
++                    continue;
++                }
++                for_each_operand(&self.insts[id as usize].op, |v| {
++                    if let V::Inst(d) = v {
++                        used.insert(d);
++                    }
++                });
++            }
++            if let Some(super::Term::CondBr(V::Inst(c), _, _)) = blk.term {
++                used.insert(c);
++            }
++        }
++        used
++    }
++
++    /// Mesh side: packs two adjacent 4-column `f32` vertex outputs `(id_a, id_b)`
++    /// into four `i32` words stored in `id_a` when all eight stores live in one
++    /// block, share one `vertexIndex`, and come directly from
++    /// `legacyF16ToF32(w)` / `legacyF16ToF32(w >> 16)`.
++    ///
++    /// Shifts `storeVertexOutput*` signature ids `> id_b` down by 1.
++    pub(crate) fn pack_half_pair_outputs(
++        &mut self,
++        id_a: u32,
++        id_b: u32,
++        i32t: Ty,
++        voidt: Ty,
++    ) -> bool {
++        if id_a.checked_add(1) != Some(id_b) {
++            return false;
++        }
++        // Each slot: (inst_id, block, pos, word_src, f16_inst, opt_lshr_inst, vidx)
++        let mut slots: [Option<(u32, usize, usize, V, u32, Option<u32>, V)>; 8] = [None; 8];
++        let mut store_block: Option<usize> = None;
++        let mut store_vidx: Option<V> = None;
++        let mut shift_sites: Vec<u32> = Vec::new();
++
++        for (b, blk) in self.blocks.iter().enumerate() {
++            for (pos, &id) in blk.body.iter().enumerate() {
++                if self.pack_code(id) != Some(DXOP_STORE_VERTEX_OUTPUT) {
++                    continue;
++                }
++                let Op::Call(fi, ref args) = self.insts[id as usize].op else {
++                    return false;
++                };
++                let Some(sig) = args.get(1).and_then(|&v| self.int_value(v)) else {
++                    return false;
++                };
++                if sig == i64::from(id_a) || sig == i64::from(id_b) {
++                    if !self.funcs[fi as usize].name.ends_with(".f32") {
++                        return false;
++                    }
++                    let Some(0) = args.get(2).and_then(|&v| self.int_value(v)) else {
++                        return false;
++                    };
++                    let Some(col @ 0..=3) = args.get(3).and_then(|&v| self.int_value(v)) else {
++                        return false;
++                    };
++                    let (Some(&val), Some(&vidx)) = (args.get(4), args.get(5)) else {
++                        return false;
++                    };
++                    let Some((f16_id, src)) = self.unpack_f16(val) else {
++                        return false;
++                    };
++                    let slot = (usize::from(sig == i64::from(id_b)) * 4) + col as usize;
++                    if slots[slot].is_some() {
++                        return false;
++                    }
++                    let (word, lshr_id) = if col % 2 == 1 {
++                        let Some((sh_id, w)) = self.unpack_lshr16(src) else {
++                            return false;
++                        };
++                        (w, Some(sh_id))
++                    } else {
++                        (src, None)
++                    };
++                    if let Some(prev_b) = store_block
++                        && prev_b != b
++                    {
++                        return false;
++                    }
++                    if let Some(prev_v) = store_vidx
++                        && prev_v != vidx
++                    {
++                        return false;
++                    }
++                    store_block = Some(b);
++                    store_vidx = Some(vidx);
++                    slots[slot] = Some((id, b, pos, word, f16_id, lshr_id, vidx));
++                } else if sig > i64::from(id_b) {
++                    shift_sites.push(id);
++                }
++            }
++        }
++
++        let Some(target_b) = store_block else {
++            return false;
++        };
++        let Some(vidx) = store_vidx else { return false };
++        let mut pairs = [(V::Const(0), 0u32); 4];
++        let mut drop_stores = HashSet::new();
++        let mut maybe_dead = HashSet::new();
++        for w in 0..4 {
++            let (Some(lo), Some(hi)) = (slots[w * 2], slots[w * 2 + 1]) else {
++                return false;
++            };
++            if lo.3 != hi.3 {
++                return false;
++            }
++            pairs[w] = (lo.3, lo.0);
++            drop_stores.insert(hi.0);
++            maybe_dead.insert(lo.4);
++            maybe_dead.insert(hi.4);
++            if let Some(sh) = hi.5 {
++                maybe_dead.insert(sh);
++            }
++        }
++
++        // Preconditions satisfied: rewrite in place.
++        let i8t = self.int(8);
++        let store_i32 = self.pack_dx_func(
++            "dx.op.storeVertexOutput.i32",
++            voidt,
++            vec![i32t, i32t, i32t, i8t, i32t, i32t],
++            Attr::NoUnwind,
++        );
++        let V::Func(store_fi) = store_i32 else {
++            unreachable!()
++        };
++        let op171 = self.i32(DXOP_STORE_VERTEX_OUTPUT as u32);
++        let id_a_v = self.i32(id_a);
++        let zero = self.i32(0);
++        for (w, &(word, store_id)) in pairs.iter().enumerate() {
++            let col = self.i8(w as u8);
++            self.insts[store_id as usize].op =
++                Op::Call(store_fi, vec![op171, id_a_v, zero, col, word, vidx]);
++        }
++        self.blocks[target_b]
++            .body
++            .retain(|id| !drop_stores.contains(id));
++
++        // Shift later signature ids down by 1.
++        for id in shift_sites {
++            let sig = match &self.insts[id as usize].op {
++                Op::Call(_, args) => self.int_value(args[1]),
++                _ => None,
++            };
++            if let Some(sig) = sig {
++                let shifted = self.i32((sig - 1) as u32);
++                if let Op::Call(_, ref mut args) = self.insts[id as usize].op {
++                    args[1] = shifted;
++                }
++            }
++        }
++
++        // Remove now-dead legacyF16ToF32 / lshr instructions.
++        let used = self.referenced_insts(&HashSet::new());
++        let dead_f16: HashSet<u32> = maybe_dead
++            .iter()
++            .copied()
++            .filter(|id| !used.contains(id))
++            .collect();
++        if !dead_f16.is_empty() {
++            for blk in &mut self.blocks {
++                blk.body.retain(|id| !dead_f16.contains(id));
++            }
++            let used_after = self.referenced_insts(&HashSet::new());
++            let dead_sh: HashSet<u32> = maybe_dead
++                .into_iter()
++                .filter(|id| !dead_f16.contains(id) && !used_after.contains(id))
++                .collect();
++            if !dead_sh.is_empty() {
++                for blk in &mut self.blocks {
++                    blk.body.retain(|id| !dead_sh.contains(id));
++                }
++            }
++        }
++        // Drop external declarations (e.g. `dx.op.legacyF16ToF32`) whose last call was removed.
++        self.drop_unused_functions();
++        true
++    }
++
++    /// Computes whether block `a` dominates block `b` from the CFG terminators.
++    fn pack_dominates(&self, a: usize, b: usize) -> bool {
++        if a == b {
++            return true;
++        }
++        let n = self.blocks.len();
++        // DFS from block 0 skipping `a`: if `b` is still reachable, `a` does not dominate `b`.
++        let mut seen = vec![false; n];
++        let mut stack = Vec::new();
++        if a != 0 && n > 0 {
++            seen[0] = true;
++            stack.push(0);
++        }
++        while let Some(cur) = stack.pop() {
++            if cur == b {
++                return false;
++            }
++            let Some(term) = &self.blocks[cur].term else {
++                continue;
++            };
++            let push_next = |next: usize, seen: &mut [bool], stack: &mut Vec<usize>| {
++                if next != a && next < seen.len() && !seen[next] {
++                    seen[next] = true;
++                    stack.push(next);
++                }
++            };
++            match *term {
++                super::Term::Br(next) => push_next(next, &mut seen, &mut stack),
++                super::Term::CondBr(_, t, f) => {
++                    push_next(t, &mut seen, &mut stack);
++                    push_next(f, &mut seen, &mut stack);
++                }
++                super::Term::Ret => {}
++            }
++        }
++        true
++    }
++
++    /// Pixel side: replaces `loadInput.f32` of two adjacent 4-column `f32`
++    /// attributes `(id_a, id_b)` with per-corner `attributeAtVertex.i32`,
++    /// `legacyF16ToF32`, and barycentric interpolation using `bary_id`
++    /// (`SV_Barycentrics`).
++    ///
++    /// Inserts the unpack sequence right before the earliest load so early
++    /// `discard` blocks avoid paying for it. Shifts input signature ids `> id_b`
++    /// down by 1.
++    pub(crate) fn unpack_half_pair_inputs(
++        &mut self,
++        id_a: u32,
++        id_b: u32,
++        bary_id: u32,
++        i32t: Ty,
++        i8t: Ty,
++        f32t: Ty,
++    ) -> bool {
++        if id_a.checked_add(1) != Some(id_b) {
++            return false;
++        }
++        let mut loads: [Vec<u32>; 8] = Default::default();
++        let mut load_blocks: Vec<usize> = Vec::new();
++        let mut first_in_block: std::collections::HashMap<usize, usize> =
++            std::collections::HashMap::new();
++        let mut shift_sites: Vec<u32> = Vec::new();
++        let mut any_load = false;
++
++        for (b, blk) in self.blocks.iter().enumerate() {
++            for (pos, &id) in blk.body.iter().enumerate() {
++                let Some(code) = self.pack_code(id) else {
++                    continue;
++                };
++                if !matches!(
++                    code,
++                    DXOP_LOAD_INPUT
++                        | DXOP_ATTRIBUTE_AT_VERTEX
++                        | DXOP_EVAL_SNAPPED
++                        | DXOP_EVAL_SAMPLE_INDEX
++                        | DXOP_EVAL_CENTROID
++                ) {
++                    continue;
++                }
++                let Op::Call(fi, ref args) = self.insts[id as usize].op else {
++                    return false;
++                };
++                let Some(sig) = args.get(1).and_then(|&v| self.int_value(v)) else {
++                    return false;
++                };
++                if sig == i64::from(id_a) || sig == i64::from(id_b) {
++                    // Only plain loadInput.f32 on row 0, col 0..=3 is supported.
++                    if code != DXOP_LOAD_INPUT || !self.funcs[fi as usize].name.ends_with(".f32") {
++                        return false;
++                    }
++                    let Some(0) = args.get(2).and_then(|&v| self.int_value(v)) else {
++                        return false;
++                    };
++                    let Some(col @ 0..=3) = args.get(3).and_then(|&v| self.int_value(v)) else {
++                        return false;
++                    };
++                    if !load_blocks.contains(&b) {
++                        load_blocks.push(b);
++                    }
++                    first_in_block.entry(b).or_insert(pos);
++                    let slot = (usize::from(sig == i64::from(id_b)) * 4) + col as usize;
++                    loads[slot].push(id);
++                    any_load = true;
++                } else if sig > i64::from(id_b) {
++                    shift_sites.push(id);
++                }
++            }
++        }
++
++        if !any_load {
++            return false;
++        }
++        // Pick a load block that dominates all other load blocks (never hoist ahead of earlier discards).
++        // If none dominates the rest, the program stays as it is.
++        let target_b = load_blocks.iter().copied().find(|&cand| {
++            load_blocks
++                .iter()
++                .all(|&other| self.pack_dominates(cand, other))
++        });
++        let (target_b, first_pos) = match target_b {
++            Some(b) => (b, first_in_block[&b]),
++            None => return false,
++        };
++
++        // Shift existing input signature ids > id_b down by 1 BEFORE emitting new loads.
++        for id in shift_sites {
++            let sig = match &self.insts[id as usize].op {
++                Op::Call(_, args) => self.int_value(args[1]),
++                _ => None,
++            };
++            if let Some(sig) = sig {
++                let shifted = self.i32((sig - 1) as u32);
++                if let Op::Call(_, ref mut args) = self.insts[id as usize].op {
++                    args[1] = shifted;
++                }
++            }
++        }
++        let new_bary_id = bary_id - u32::from(bary_id > id_b);
++
++        // Build detached unpack instructions using the post-shift ids.
++        let load_f32 = self.pack_dx_func(
++            "dx.op.loadInput.f32",
++            f32t,
++            vec![i32t, i32t, i32t, i8t, i32t],
++            Attr::ReadNone,
++        );
++        let attr_i32 = self.pack_dx_func(
++            "dx.op.attributeAtVertex.i32",
++            i32t,
++            vec![i32t, i32t, i32t, i8t, i8t],
++            Attr::ReadNone,
++        );
++        let f16_fn = self.pack_dx_func(
++            "dx.op.legacyF16ToF32",
++            f32t,
++            vec![i32t, i32t],
++            Attr::ReadNone,
++        );
++        let fmad_fn = self.pack_dx_func(
++            "dx.op.tertiary.f32",
++            f32t,
++            vec![i32t, f32t, f32t, f32t],
++            Attr::ReadNone,
++        );
++
++        let op4 = self.i32(DXOP_LOAD_INPUT as u32);
++        let op46 = self.i32(DXOP_TERTIARY_FMAD as u32);
++        let op131 = self.i32(DXOP_LEGACY_F16_TO_F32 as u32);
++        let op137 = self.i32(DXOP_ATTRIBUTE_AT_VERTEX as u32);
++        let bary_v = self.i32(new_bary_id);
++        let id_a_v = self.i32(id_a);
++        let zero = self.i32(0);
++        let sixteen = self.i32(16);
++        let undef = self.undef(i32t);
++
++        let mut inserted = Vec::new();
++        let mut bcoords = [V::Const(0); 3];
++        for k in 0..3u8 {
++            let col = self.i8(k);
++            bcoords[k as usize] =
++                self.call_detached(&mut inserted, load_f32, vec![op4, bary_v, zero, col, undef]);
++        }
++
++        let mut replacements: [Option<V>; 8] = [None; 8];
++        for w in 0..4usize {
++            let need_lo = !loads[w * 2].is_empty();
++            let need_hi = !loads[w * 2 + 1].is_empty();
++            if !need_lo && !need_hi {
++                continue;
++            }
++            let w_col = self.i8(w as u8);
++            let mut lo = [V::Const(0); 3];
++            let mut hi = [V::Const(0); 3];
++            for k in 0..3u8 {
++                let vk = self.i8(k);
++                let packed = self.call_detached(
++                    &mut inserted,
++                    attr_i32,
++                    vec![op137, id_a_v, zero, w_col, vk],
++                );
++                if need_lo {
++                    lo[k as usize] = self.call_detached(&mut inserted, f16_fn, vec![op131, packed]);
++                }
++                if need_hi {
++                    let upper = self.push_detached(
++                        &mut inserted,
++                        i32t,
++                        Op::Bin(Bin::LShr, packed, sixteen),
++                    );
++                    hi[k as usize] = self.call_detached(&mut inserted, f16_fn, vec![op131, upper]);
++                }
++            }
++            for (h, (needed, vals)) in [(need_lo, lo), (need_hi, hi)].into_iter().enumerate() {
++                if !needed {
++                    continue;
++                }
++                let m0 =
++                    self.push_detached(&mut inserted, f32t, Op::Bin(Bin::Mul, vals[0], bcoords[0]));
++                let m1 =
++                    self.call_detached(&mut inserted, fmad_fn, vec![op46, vals[1], bcoords[1], m0]);
++                let m2 =
++                    self.call_detached(&mut inserted, fmad_fn, vec![op46, vals[2], bcoords[2], m1]);
++                replacements[w * 2 + h] = Some(m2);
++            }
++        }
++
++        let mut drop_map: HashSet<u32> = HashSet::new();
++        let mut subst: std::collections::HashMap<u32, V> = std::collections::HashMap::new();
++        for (slot, ids) in loads.iter().enumerate() {
++            let Some(rep) = replacements[slot] else {
++                continue;
++            };
++            for &id in ids {
++                drop_map.insert(id);
++                subst.insert(id, rep);
++            }
++        }
++
++        // Insert right before the earliest replaced load, then rewrite uses and drop old loads.
++        self.blocks[target_b]
++            .body
++            .splice(first_pos..first_pos, inserted);
++        for blk in &mut self.blocks {
++            blk.body.retain(|id| !drop_map.contains(id));
++            if let Some(super::Term::CondBr(ref mut c, _, _)) = blk.term
++                && let V::Inst(orig) = *c
++                && let Some(&rep) = subst.get(&orig)
++            {
++                *c = rep;
++            }
++        }
++        for inst in &mut self.insts {
++            map_operands(&mut inst.op, |v| {
++                if let V::Inst(orig) = *v
++                    && let Some(&rep) = subst.get(&orig)
++                {
++                    *v = rep;
++                }
++            });
++        }
++        true
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn mesh_module(unpack_all: bool) -> (Module, Ty, Ty) {
++        let mut m = Module::default();
++        let voidt = m.void();
++        let i32t = m.int(32);
++        let i8t = m.int(8);
++        let f32t = m.float();
++        let b = m.new_block();
++        let f16_fn = m.pack_dx_func(
++            "dx.op.legacyF16ToF32",
++            f32t,
++            vec![i32t, i32t],
++            Attr::ReadNone,
++        );
++        let st_f32 = m.pack_dx_func(
++            "dx.op.storeVertexOutput.f32",
++            voidt,
++            vec![i32t, i32t, i32t, i8t, f32t, i32t],
++            Attr::NoUnwind,
++        );
++        let op131 = m.i32(131);
++        let op171 = m.i32(171);
++        let zero = m.i32(0);
++        let vidx = m.i32(7);
++        let sixteen = m.i32(16);
++        let words = [
++            m.i32(0x1111_2222),
++            m.i32(0x3333_4444),
++            m.i32(0x5555_6666),
++            m.i32(0x7777_8888),
++        ];
++        for w in 0..4 {
++            let sig = m.i32(3 + (w / 2) as u32);
++            let lo_col = m.i8(((w % 2) * 2) as u8);
++            let hi_col = m.i8(((w % 2) * 2 + 1) as u8);
++            let lo_val = if unpack_all || w != 3 {
++                m.call(b, f16_fn, vec![op131, words[w]])
++            } else {
++                m.f32(0x3f80_0000)
++            };
++            m.call(b, st_f32, vec![op171, sig, zero, lo_col, lo_val, vidx]);
++            let upper = m.bin(b, Bin::LShr, words[w], sixteen);
++            let hi_val = m.call(b, f16_fn, vec![op131, upper]);
++            m.call(b, st_f32, vec![op171, sig, zero, hi_col, hi_val, vidx]);
++        }
++        // Later element id=5 must shift down to id=4.
++        let sig5 = m.i32(5);
++        let c0 = m.i8(0);
++        let fone = m.f32(0x3f80_0000);
++        m.call(b, st_f32, vec![op171, sig5, zero, c0, fone, vidx]);
++        m.terminate(b, crate::emit::bitcode::Term::Ret);
++        (m, i32t, voidt)
++    }
++
++    #[test]
++    fn packs_four_half_pairs_and_shifts_later_ids() {
++        let (mut m, i32t, voidt) = mesh_module(true);
++        assert!(m.pack_half_pair_outputs(3, 4, i32t, voidt));
++        let mut stores = Vec::new();
++        for &id in &m.blocks[0].body {
++            if m.pack_code(id) == Some(DXOP_STORE_VERTEX_OUTPUT)
++                && let Op::Call(fi, ref args) = m.insts[id as usize].op
++            {
++                stores.push((
++                    m.funcs[fi as usize].name.clone(),
++                    m.int_value(args[1]).unwrap(),
++                    m.int_value(args[3]).unwrap(),
++                ));
++            }
++        }
++        assert_eq!(stores.len(), 5);
++        assert_eq!(stores[0], ("dx.op.storeVertexOutput.i32".into(), 3, 0));
++        assert_eq!(stores[1], ("dx.op.storeVertexOutput.i32".into(), 3, 1));
++        assert_eq!(stores[2], ("dx.op.storeVertexOutput.i32".into(), 3, 2));
++        assert_eq!(stores[3], ("dx.op.storeVertexOutput.i32".into(), 3, 3));
++        assert_eq!(stores[4], ("dx.op.storeVertexOutput.f32".into(), 4, 0));
++    }
++
++    #[test]
++    fn refuses_mesh_when_any_output_is_not_an_unpacked_half() {
++        let (mut m, i32t, voidt) = mesh_module(false);
++        let before = format!("{:?}", m.blocks);
++        assert!(!m.pack_half_pair_outputs(3, 4, i32t, voidt));
++        assert_eq!(format!("{:?}", m.blocks), before);
++    }
++
++    #[test]
++    fn unpacks_pixel_inputs_and_shifts_barycentrics_id() {
++        let mut m = Module::default();
++        let i32t = m.int(32);
++        let i8t = m.int(8);
++        let f32t = m.float();
++        let b = m.new_block();
++        let ld = m.pack_dx_func(
++            "dx.op.loadInput.f32",
++            f32t,
++            vec![i32t, i32t, i32t, i8t, i32t],
++            Attr::ReadNone,
++        );
++        let op4 = m.i32(4);
++        let zero = m.i32(0);
++        let undef = m.undef(i32t);
++        let s3 = m.i32(3);
++        let s4 = m.i32(4);
++        let s5 = m.i32(5);
++        let c0 = m.i8(0);
++        let c1 = m.i8(1);
++        let v_lo = m.call(b, ld, vec![op4, s3, zero, c0, undef]);
++        let v_hi = m.call(b, ld, vec![op4, s4, zero, c1, undef]);
++        let v_keep = m.call(b, ld, vec![op4, s5, zero, c0, undef]);
++        // Unrelated rawBufferLoad (opcode 139) with non-constant second arg must not block unpacking.
++        let rbl = m.pack_dx_func(
++            "dx.op.rawBufferLoad.i32",
++            i32t,
++            vec![i32t, i32t, i32t],
++            Attr::ReadOnly,
++        );
++        let op139 = m.i32(139);
++        let dyn_off = m.bin(b, Bin::Add, zero, s3);
++        let _raw = m.call(b, rbl, vec![op139, dyn_off, undef]);
++        let sum = m.bin(b, Bin::Add, v_lo, v_hi);
++        let _all = m.bin(b, Bin::Add, sum, v_keep);
++        m.terminate(b, crate::emit::bitcode::Term::Ret);
++
++        assert!(m.unpack_half_pair_inputs(3, 4, 10, i32t, i8t, f32t));
++        let mut attr_calls = 0usize;
++        let mut bary_loads = Vec::new();
++        let mut shifted_5 = false;
++        for &id in &m.blocks[0].body {
++            if let Op::Call(_, ref args) = m.insts[id as usize].op {
++                match m.pack_code(id) {
++                    Some(DXOP_ATTRIBUTE_AT_VERTEX) => {
++                        assert_eq!(m.int_value(args[1]), Some(3));
++                        attr_calls += 1;
++                    }
++                    Some(DXOP_LOAD_INPUT) if m.int_value(args[1]) == Some(9) => {
++                        bary_loads.push(m.int_value(args[3]).unwrap());
++                    }
++                    Some(DXOP_LOAD_INPUT) if m.int_value(args[1]) == Some(4) => {
++                        shifted_5 = true;
++                    }
++                    _ => {}
++                }
++            }
++        }
++        // Only words 0 (id=3 col 0) and 2 (id=4 col 1) were read: 2 words * 3 vertices = 6 loads.
++        assert_eq!(attr_calls, 6);
++        assert_eq!(bary_loads, vec![0, 1, 2]);
++        assert!(shifted_5);
++    }
++}
+diff --git a/crates/larp-shader/src/emit/mod.rs b/crates/larp-shader/src/emit/mod.rs
+index 2e0ec14b9effa5faf58770fc86ab93e56ea24f18..19eaa1089cc9b323408c6d8d975efb6463d5bb30 100644
+--- a/crates/larp-shader/src/emit/mod.rs
++++ b/crates/larp-shader/src/emit/mod.rs
+@@ -107,6 +107,8 @@
+ 
+ mod alike;
+ mod bitcode;
++mod packed_grass;
++pub use packed_grass::{packed_grass_pair, packed_grass_link, with_packed_grass};
+ /// The check of a ray before it is traced, run on the host GPU with a structure (Windows).
+ #[cfg(all(test, windows))]
+ mod sound_ray_tests;
+diff --git a/crates/larp-shader/src/emit/packed_grass.rs b/crates/larp-shader/src/emit/packed_grass.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..45b7ac8e4bfa3838643d2701706a8d3f4d255e18
+--- /dev/null
++++ b/crates/larp-shader/src/emit/packed_grass.rs
+@@ -0,0 +1,312 @@
++//! Scoped paired grass ABI experiment (Darner PR #1386, GPLv3).
++use super::container::SigElement;
++use crate::dxbc::{Container, FourCC};
++use std::cell::Cell;
++
++thread_local! { static ACTIVE: Cell<bool> = const { Cell::new(false) }; }
++
++pub(super) fn here() -> bool {
++    ACTIVE.get()
++}
++
++pub fn with_packed_grass<T>(f: impl FnOnce() -> T) -> T {
++    struct Reset(bool);
++    impl Drop for Reset {
++        fn drop(&mut self) {
++            ACTIVE.set(self.0);
++        }
++    }
++    let _reset = Reset(ACTIVE.replace(true));
++    f()
++}
++
++pub fn packed_grass_pair(mesh: &str, pixel: &str) -> bool {
++    matches!(
++        (mesh, pixel),
++        ("df4b2c7798c14c90", "d9fcb8a4425fc59b") | ("a6a6702e5c2a8ba9", "43fc2af1f70920f1")
++    )
++}
++
++pub(super) fn close_row(elements: &mut [SigElement], row: u32) {
++    for e in elements {
++        if let Some(r) = e.row.as_mut()
++            && *r > row
++        {
++            *r -= 1;
++        }
++    }
++}
++
++fn signature(dxil: &[u8], part: FourCC) -> Option<Vec<SigElement>> {
++    let c = Container::parse(dxil).ok()?;
++    super::signature(c.part(part)?.data).ok()
++}
++
++fn packed(elements: &[SigElement]) -> bool {
++    let named = |e: &SigElement, i| e.name.eq_ignore_ascii_case("TEXCOORD") && e.index == i;
++    elements.iter().filter(|e| named(e, 1)).count() == 1
++        && elements
++            .iter()
++            .any(|e| named(e, 1) && e.comp == 5 && e.cols == 4 && e.col == 0)
++        && !elements.iter().any(|e| named(e, 2))
++}
++
++/// Both variants must have changed, and ordinary inputs must still be provided
++/// with compatible components by mesh or primitive output.
++pub fn packed_grass_link(mesh: &[u8], pixel: &[u8]) -> bool {
++    let Some(mut out) = signature(mesh, FourCC::OSG1) else {
++        return false;
++    };
++    let Some(input) = signature(pixel, FourCC::ISG1) else {
++        return false;
++    };
++    if !packed(&out) || !packed(&input) || !input.iter().any(|e| e.kind == 28) {
++        return false;
++    }
++    // A missing primitive signature is valid but a malformed one is not.
++    let Ok(container) = Container::parse(mesh) else {
++        return false;
++    };
++    if let Some(part) = container.part(FourCC::PSG1) {
++        let Ok(prims) = super::signature(part.data) else {
++            return false;
++        };
++        out.extend(prims);
++    }
++    input.iter().filter(|e| e.kind == 0).all(|e| {
++        out.iter().any(|o| {
++            o.name.eq_ignore_ascii_case(&e.name)
++                && o.index == e.index
++                && o.comp == e.comp
++                && o.col <= e.col
++                && o.col + o.cols >= e.col + e.cols
++        })
++    })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn packed_signature_rejects_unilateral_and_wrong_shape() {
++        let mut e = SigElement {
++            name: "TEXCOORD".into(),
++            index: 1,
++            kind: 0,
++            comp: 5,
++            interp: 1,
++            row: Some(3),
++            col: 0,
++            cols: 4,
++            usage: 15,
++            half: false,
++        };
++        assert!(packed(&[e.clone()]));
++        e.comp = 9;
++        assert!(!packed(&[e.clone()]));
++        e.comp = 5;
++        let mut b = e.clone();
++        b.index = 2;
++        b.row = Some(4);
++        assert!(!packed(&[e.clone(), b.clone()]));
++        b.index = 3;
++        b.row = Some(5);
++        let mut elements = [e, b];
++        close_row(&mut elements, 4);
++        assert_eq!(elements[0].row, Some(3));
++        assert_eq!(elements[1].row, Some(4));
++    }
++
++    #[test]
++    fn transformed_shader_pair_container_links_only_as_a_pair() {
++        use super::super::{
++            bitcode::{Attr, Bin, Term},
++            shader::{Mesh, Shader},
++        };
++
++        let element = |name: &str, index, kind, row, interp| SigElement {
++            name: name.into(),
++            index,
++            kind,
++            comp: 9,
++            interp,
++            row: Some(row),
++            col: 0,
++            cols: 4,
++            usage: 15,
++            half: false,
++        };
++        let mesh = || {
++            let mut s = Shader::new(false);
++            s.threads = Some([3, 1, 1]);
++            s.mesh = Some(Mesh {
++                max_vertices: 3,
++                max_primitives: 3,
++                topology: 2,
++            });
++            s.outputs = vec![
++                element("SV_Position", 0, 3, 0, 4),
++                element("TEXCOORD", 1, 0, 1, 2),
++                element("TEXCOORD", 2, 0, 2, 2),
++            ];
++            let (b, i32t, f32t, void) = (s.entry, s.t.i32, s.t.f32, s.t.void);
++            let lane = s.op(
++                b,
++                "flattenedThreadIdInGroup.i32",
++                Attr::ReadNone,
++                i32t,
++                96,
++                &[],
++            );
++            let zero = s.m.i32(0);
++            let one = s.m.i32(1);
++            let two = s.m.i32(2);
++            let three = s.m.i32(3);
++            s.op(
++                b,
++                "setMeshOutputCounts",
++                Attr::NoUnwind,
++                void,
++                168,
++                &[three, three],
++            );
++            s.op(
++                b,
++                "emitIndices",
++                Attr::NoUnwind,
++                void,
++                169,
++                &[lane, zero, one, two],
++            );
++            let group = s.op(b, "groupId.i32", Attr::ReadNone, i32t, 94, &[zero]);
++            let shift = s.m.i32(16);
++            for c in 0..4u8 {
++                let col = s.m.i8(c);
++                let pos = s.m.f32(1f32.to_bits());
++                s.op(
++                    b,
++                    "storeVertexOutput.f32",
++                    Attr::NoUnwind,
++                    void,
++                    171,
++                    &[zero, zero, col, pos, lane],
++                );
++            }
++            for w in 0..4u32 {
++                let sig = s.m.i32(1 + w / 2);
++                // Vary the word dynamically so cleanup cannot fold away the unpack.
++                let salt = s.m.i32(0x3c00_3800 + (w << 16));
++                let word = s.m.bin(b, Bin::Xor, group, salt);
++                let upper = s.m.bin(b, Bin::LShr, word, shift);
++                let lo = s.op(b, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[word]);
++                let hi = s.op(b, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[upper]);
++                let c0 = s.m.i8((2 * (w % 2)) as u8);
++                let c1 = s.m.i8((2 * (w % 2) + 1) as u8);
++                s.op(
++                    b,
++                    "storeVertexOutput.f32",
++                    Attr::NoUnwind,
++                    void,
++                    171,
++                    &[sig, zero, c0, lo, lane],
++                );
++                s.op(
++                    b,
++                    "storeVertexOutput.f32",
++                    Attr::NoUnwind,
++                    void,
++                    171,
++                    &[sig, zero, c1, hi, lane],
++                );
++            }
++            s.m.terminate(b, Term::Ret);
++            s.finish()
++        };
++        let pixel = || {
++            let mut s = Shader::new(true);
++            s.inputs = vec![
++                element("TEXCOORD", 1, 0, 0, 2),
++                element("TEXCOORD", 2, 0, 1, 2),
++            ];
++            s.outputs = vec![element("SV_Target", 0, 16, 0, 0)];
++            let (b, f32t, void) = (s.entry, s.t.f32, s.t.void);
++            let zero = s.m.i32(0);
++            let one = s.m.i32(1);
++            let unused = s.m.undef(s.t.i32);
++            for c in 0..4u8 {
++                let col = s.m.i8(c);
++                let a = s.op(
++                    b,
++                    "loadInput.f32",
++                    Attr::ReadNone,
++                    f32t,
++                    4,
++                    &[zero, zero, col, unused],
++                );
++                let bval = s.op(
++                    b,
++                    "loadInput.f32",
++                    Attr::ReadNone,
++                    f32t,
++                    4,
++                    &[one, zero, col, unused],
++                );
++                let v = s.m.bin(b, Bin::Add, a, bval);
++                s.op(
++                    b,
++                    "storeOutput.f32",
++                    Attr::NoUnwind,
++                    void,
++                    5,
++                    &[zero, zero, col, v],
++                );
++            }
++            s.m.terminate(b, Term::Ret);
++            s.finish()
++        };
++        let ordinary_mesh = mesh();
++        let ordinary_pixel = pixel();
++        let (packed_mesh, packed_pixel) = with_packed_grass(|| (mesh(), pixel()));
++        // PSO validation consumes PSV0 as well as ISG1/OSG1. Both stages
++        // must agree on constant packed words and only the pixel stage gets
++        // a system-generated linear barycentric input (not a raster row).
++        let modes = |blob: &[u8], inputs| {
++            let c = Container::parse(blob).expect("fixture container");
++            let p = c.part(FourCC::PSV0).expect("fixture PSV0");
++            super::super::psv_interps(p.data, inputs).expect("fixture PSV0 elements")
++        };
++        let alloc = |row| (true, row, 0, 0);
++        let bary = (false, 0, 0, 28);
++        let mesh_before = modes(&ordinary_mesh, false);
++        let mesh_after = modes(&packed_mesh, false);
++        let pixel_before = modes(&ordinary_pixel, true);
++        let pixel_after = modes(&packed_pixel, true);
++        assert_eq!(mesh_before.get(&alloc(1)), Some(&2));
++        assert_eq!(mesh_before.get(&alloc(2)), Some(&2));
++        assert_eq!(mesh_after.get(&alloc(1)), Some(&1));
++        assert!(!mesh_after.contains_key(&alloc(2)));
++        assert_eq!(pixel_before.get(&alloc(0)), Some(&2));
++        assert_eq!(pixel_before.get(&alloc(1)), Some(&2));
++        assert!(!pixel_before.contains_key(&bary));
++        assert_eq!(pixel_after.get(&alloc(0)), Some(&1));
++        assert!(!pixel_after.contains_key(&alloc(1)));
++        assert_eq!(pixel_after.get(&bary), Some(&2));
++        assert!(packed_grass_link(&packed_mesh, &packed_pixel));
++        assert!(!packed_grass_link(&ordinary_mesh, &packed_pixel));
++        assert!(!packed_grass_link(&packed_mesh, &ordinary_pixel));
++        assert!(!packed_grass_link(&ordinary_mesh, &ordinary_pixel));
++    }
++
++    #[test]
++    fn exact_pairs_and_scope() {
++        assert!(packed_grass_pair("df4b2c7798c14c90", "d9fcb8a4425fc59b"));
++        assert!(!packed_grass_pair("df4b2c7798c14c90", "43fc2af1f70920f1"));
++        assert!(!here());
++        with_packed_grass(|| {
++            assert!(here());
++            with_packed_grass(|| assert!(here()));
++            assert!(here());
++        });
++        assert!(!here());
++    }
++}
+diff --git a/crates/larp-shader/src/emit/shader.rs b/crates/larp-shader/src/emit/shader.rs
+index 8fc13539d26aa549a8400f334cad9f7e5ec5f017..03b01dc41dc99e7a8cb9068d1815eca9391c8f92 100644
+--- a/crates/larp-shader/src/emit/shader.rs
++++ b/crates/larp-shader/src/emit/shader.rs
+@@ -1082,6 +1082,102 @@ impl Shader {
+         self.finish_with_bindings(exits, None)
+     }
+ 
++    // The pair is invoked only by the independently scoped pipeline variant.
++
++    /// Packs two adjacent 4-column `f32` linear attributes whose mesh stores are
++    /// unpacked `f16` halves into one `i32` constant attribute, recovering them
++    /// in the pixel shader with `attributeAtVertex` + `SV_Barycentrics`
++    /// (`bitcode::packed_grass`).
++    fn pack_grass_half_pair(&mut self) -> bool {
++        let els = if self.pixel { &self.inputs } else { &self.outputs };
++        let pair = (0..els.len().saturating_sub(1)).find(|&i| {
++            let (a, b) = (&els[i], &els[i + 1]);
++            a.name.eq_ignore_ascii_case("TEXCOORD")
++                && b.name.eq_ignore_ascii_case("TEXCOORD")
++                && a.index == 1 && b.index == 2
++                && a.kind == 0
++                && b.kind == 0
++                && a.comp == 9
++                && b.comp == 9
++                && a.interp == 2
++                && b.interp == 2
++                && a.cols == 4
++                && b.cols == 4
++                && a.col == 0
++                && b.col == 0
++                && matches!((a.row, b.row), (Some(r), Some(r2)) if r2 == r + 1)
++        });
++        let Some(a) = pair else { return false };
++        let b = a + 1;
++        let removed_row = els[b].row.unwrap();
++        if els.iter().enumerate().any(|(i, e)| i != b && e.row == Some(removed_row)) {
++            return false;
++        }
++        if self.pixel {
++            let existing = self.inputs.iter().position(|e| e.kind == 28 && e.interp == 2);
++            if let Some(id) = existing {
++                let e = &self.inputs[id];
++                if e.comp != 9 || e.col != 0 || e.cols != 3 || e.row.is_some()
++                    || self.inputs.iter().filter(|e| e.kind == 28).count() != 1
++                {
++                    return false;
++                }
++            }
++            if existing.is_none() && self.inputs.iter().any(|e| e.kind == 28) {
++                return false;
++            }
++            let added = existing.is_none();
++            let bary_id = match existing {
++                Some(id) => id,
++                None => {
++                    let id = self.inputs.len();
++                    self.inputs.push(SigElement {
++                        name: "SV_Barycentrics".into(),
++                        index: 0,
++                        kind: 28,
++                        comp: 9,
++                        interp: 2,
++                        row: None,
++                        col: 0,
++                        cols: 3,
++                        usage: 7,
++                        half: false,
++                    });
++                    id
++                }
++            };
++            let i8t = self.m.int(8);
++            if !self.m.unpack_half_pair_inputs(a as u32, b as u32, bary_id as u32, self.t.i32, i8t, self.t.f32) {
++                if added {
++                    self.inputs.pop();
++                }
++                return false;
++            }
++            self.inputs[bary_id].usage |= 7;
++            self.flags |= flags::BARYCENTRICS;
++            self.inputs[a].comp = 5;
++            self.inputs[a].interp = 1;
++            self.inputs[a].usage = 15;
++            self.inputs[a].half = false;
++            self.inputs.remove(b);
++            super::packed_grass::close_row(&mut self.inputs, removed_row);
++            true
++        } else if self.mesh.is_some() {
++            if !self.m.pack_half_pair_outputs(a as u32, b as u32, self.t.i32, self.t.void) {
++                return false;
++            }
++            self.outputs[a].comp = 5;
++            self.outputs[a].interp = 1;
++            self.outputs[a].usage = 15;
++            self.outputs[a].half = false;
++            self.outputs.remove(b);
++            super::packed_grass::close_row(&mut self.outputs, removed_row);
++            true
++        } else {
++            false
++        }
++    }
++
+     /// Return the root signature inputs from the same surviving bindings
+     /// that populate DXIL resource metadata and PSV0.
+     pub(super) fn finish_with_bindings(mut self, exits: Option<(bool, bool)>, srvs: Option<&mut Vec<u8>>) -> (Vec<u8>, usize) {
+@@ -1178,6 +1274,9 @@ impl Shader {
+         if self.try_fold_mesh_wave32() {
+             self.m.drop_unused_functions();
+         }
++        if super::packed_grass::here() {
++            self.pack_grass_half_pair();
++        }
+         if let Some(srvs) = srvs {
+             if !super::lower::host_runs_wave64()
+                 && self.root_srvs.iter().any(|r| r.0 == SLOT_STRIDES)
+diff --git a/crates/larp-shader/src/lib.rs b/crates/larp-shader/src/lib.rs
+index b7d1fe84930c82811445e163ec18cfabe365166a..f4940ffb3a7b540384b9376fe4bd9be5adbb1664 100644
+--- a/crates/larp-shader/src/lib.rs
++++ b/crates/larp-shader/src/lib.rs
+@@ -91,6 +91,8 @@ pub fn sources() -> &'static [&'static str] {
+         include_str!("emit/bitcode/d2.rs"),
+         include_str!("emit/bitcode/mesh_once.rs"),
+         include_str!("emit/bitcode/opt.rs"),
++        include_str!("emit/bitcode/packed_grass.rs"),
++        include_str!("emit/packed_grass.rs"),
+         include_str!("emit/bitcode/opt/count_test.rs"),
+         include_str!("emit/bitcode/opt/even_meetings.rs"),
+         include_str!("emit/bitcode/opt/guarded_facts.rs"),
+diff --git a/docs/environment-variables.md b/docs/environment-variables.md
+index 0301b31a154bf398f214e17faa085d01b4af45ea..38fecedab965eb7ad433f0073a7bcee01a578fc4 100644
+--- a/docs/environment-variables.md
++++ b/docs/environment-variables.md
+@@ -545,6 +545,7 @@ The F10 unit tests set `LARP_TEST_F10_CONTROLS_CHILD` to the parent test process
+ | `LARP_VRAM_RESERVE` | on or off word (`1`, `on`, `true`, `yes` / `0`, `off`, `false`, `no`); empty or another value keeps the default, the latter with a warning (takes effect on restart) | `0` (off). Opt-in until an A/B on an 8 GB card (or `--card-budget 7178`) shows frame times after a spike improve without other programs regressing; default-on can be reconsidered then | With `1`, on a discrete card under 10 GiB of its own memory (4, 6 and 8 GB cards; a 10 GB card that reports a little under 10 GiB) or with `--card-budget` under 10 GiB, asks Windows to keep the card memory the game uses as the process's own (`IDXGIAdapter3::SetVideoMemoryReservation`): the layer's budget (Windows' budget, or `--card-budget` where lower), at most what Windows says can be reserved (`AvailableForReservation`). Ignored on 12 GB cards and larger, on cards whose type is not known, and always on an integrated GPU, whose memory is the PC's. Reserved memory is the last Windows moves to the PC's memory when other programs want the card; on 8 GB cards one spike past the budget could otherwise leave frames slower for the rest of the session. Windows treats the reservation as the game's least working set, so other programs using the card (the desktop, a browser, a recording) are demoted first while the game runs. The reservation takes no memory: the layer's target, the automatic `--stream-budget` and the heaps' limits are unchanged. Checked at most once a second and set again when the amount moves by 32 MB or what Windows holds differs from it by more than 32 MB either way; when Windows says nothing can be reserved, a reservation the layer set is given back; after five refusals in a row it is not asked again. `play.log` says the first reservation once (`MB of the card's own reserved for this process`) and the first refusal (`the system refused to reserve`); the card memory line after the frame line ends with the MB reserved. Off, nothing is said at info. Runtime-only: does not affect shaders, pipeline blobs, or the warm manifest. |
+ | `LARP_VRAM_EARLY_TRIM` | switch words (restart) | on (unset) | On discrete cards with a known effective budget of at least 6 GiB, reserve another 128 MiB below the ordinary target plus 32 bytes per output pixel per extra generated frame, capped together at half the streaming reserve. Above that line, shed one cache-only texture heap or up to 64 MiB of idle copies per host sweep. Stop 128 MiB below the line. Optional allocations and idle spares use the same reading. Required allocations can still exceed the budget. The switch does not lower texture detail. Set `0` for the old thresholds. Safe Mode forces off. Runtime-only (Cache: NONE). Compare frame pacing, reuploads and shared memory at matched quality before removing the switch. |
+ | `LARP_CARD_BUDGET_HOLD` | on or off word (`1`, `on`, `true`, `yes` / `0`, `off`, `false`, `no`) | off (opt-in) | For a card from 10 GB up on which the game runs well for a while and then drops to a few frames a second and stays there. `1`, on graphics cards with memory of their own: a rise of the memory budget Windows gives the game is not followed at once, as it can be memory pushed out of other programs that ask for it again. A fall counts at once. With 10 GiB or more kept to, a rise by a quarter or more counts after 20 seconds, a smaller one after 30 minutes; with less than 10 GiB every rise counts at once, even while another window is in front. Other changes in the background are not kept. Off: Windows' budget at once, always. Runtime-only. On by default, or gone, once runs with and without it on such a card are compared. |
++| `LARP_PACKED_GRASS` | literal `1` | `0` | Experimental, Windows NVIDIA with native barycentrics only. Two exact grass mesh/pixel shader pairs pack two adjacent f32 interpolant rows into one i32 row; both variants must translate and link with unchanged root bindings. A refused PSO on a healthy device retries both ordinary shaders together. Safe Mode forces off. Darner #1386 reported gains on RTX 5070; LARP native picture parity and game speed are not established. Separate variant cache names and warm manifest identity. |
+ | `LARP_LOOP_EXIT` | on or off word (`1`, `on`, `true`, `yes` / `0`, `off`, `false`, `no`); empty or another value keeps the default, the latter with a warning | `0` | Shader translation: a loop that reaches its iteration limit leaves through its own exit instead of returning from inside the loop. The AMD compiler kept the whole program's values live through such loops (for example 256 VGPRs with spills down to 144). A lane stopped by the limit then goes on after the loop (a pixel is no longer discarded there). Stopped in a loop of that kind (whose limit this switch moves to the loop's own exit) inside another one, it also leaves the outer loop at its next latch, so the inner loop does not run to its limit again on each pass of the outer one. Loops that follow run as usual. A loop whose own branch goes straight back is not covered: stuck in one, a lane still runs it to its limit on each pass of the loop around it. The register saving was measured on an RX 7900 XT under Windows only, never under vkd3d-proton; the stopped lane leaving the loops around is checked by a GPU test. A program that runs as lane pairs (two console lanes a thread) keeps the old form of its loops, as the stopped-lane flag is each lane's own. A mesh program that sets its output counts behind a branch is translated this way whatever the switch says: a lane that returned at the limit would never set the counts, which D3D12 asks of every thread. Part of the shader cache key. |
+ | `LARP_KILLS_BY_DEPTH` | `1`, `<hash1>,<hash2>`, or an off word | off | Shader translation and mesh pipelines, for RX 7000 cards under Windows that lose the device (`0x887A0006`, "device hung") at the ropes of a dock or while diving. The pixel programs of those mesh draws (`a5650efaef2741c6`, `47ec43235084505f`) no longer discard the pixels they kill: every pixel is shaded to the end, and a killed one exports depth 0, which the reversed depth test rejects, where every other exports the depth it was given. Only in mesh pipelines whose state draws the same picture that way: depth test on and `GREATER`, or `GREATER_EQUAL` with depth written (made `GREATER` then, as depth 0 would pass where nothing was drawn before; a surface drawn twice at exactly one depth keeps its first drawing), one sample a pixel, and a stencil that keeps its value where a test fails. Every other pipeline of these programs keeps the discards, as does a program that exports depth, coverage or a stencil reference of its own, is depth-tested before it runs, or writes memory after a kill; the log names each pipeline changed and each left as it was with the reason (`kills by depth`). If the host refuses the alternate pipeline on a healthy device, its original shader and depth test are tried once; a device loss or an on-disk warm-up skip does not retry. Costs the shading of the killed pixels and the depth test ahead of the program. Unset, empty, or an off word (or `none`): no program is taken, and every shader and pipeline is made as without the switch. `1` has the two programs so, on any card. A list of 16-digit hashes adds those programs to the two; an entry that is no hash is logged and ignored, and a value without any hash leaves it off. Part of the cache key of the programs it takes, and of no other: after a change those are translated again and their pipelines made again. To become the default on RX 7000 cards under Windows once the two places have been compared on such a card, or be removed when a driver no longer hangs there. |
+ | `LARP_JOIN_EDGES` | on or off word (`1`, `on`, `true`, `yes` / `0`, `off`, `false`, `no`); empty or another value keeps the default, the latter with a warning | `0` | Shader translation: empty edge blocks are left out, so a loop whose exits all lead to one place has one exit block as DXC writes it. Fewer registers on AMD (for example 144 to 72 VGPRs). Exact: no instruction moves. Measured on an RX 7900 XT under Windows only, never under vkd3d-proton. Part of the shader cache key. |
