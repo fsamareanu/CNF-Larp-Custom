@@ -117,6 +117,8 @@ See [upstream credits](https://github.com/RicerBoy/DropItLikeItsHot/blob/v1.4/CR
 and the license notices preserved by the build.
 ## Optional flight recorder
 
+[Pipeline lead times](docs/Recorder.md#pipeline-lead-times) · Include shaders in LARP_RECORDER_FEATURES in private user.env or select all with the lead patch. Open Pipeline first use in the frame report.
+
 [Transitions](docs/Recorder.md#transition-timeline) · Use "presentation" or "all" in LARP_RECORDER_FEATURES in private user.env with the view patch. Pass the matched play.log to the inspector for director and control changes.
 
 [Stationary title workers](docs/Recorder.md#stationary-title-workers-on-recordermain) · Enable `cpu,quiet,wakes,scheduler,runnable` or `all` with the RecorderMain quiettitle patch to inspect the last observed sender state.

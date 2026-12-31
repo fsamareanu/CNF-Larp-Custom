@@ -1,0 +1,63 @@
+diff --git a/crates/larp-gpu/src/pipeline.rs b/crates/larp-gpu/src/pipeline.rs
+index a579dab2fe31f5b131c6d1c1682d42058768c740..6fb05911ad6e9f53fd0bee4ad31e211d48a9c967 100644
+--- a/crates/larp-gpu/src/pipeline.rs
++++ b/crates/larp-gpu/src/pipeline.rs
+@@ -1051,6 +1051,7 @@ pub(crate) fn bound(this: This) {
+     if p.bound.swap(true, std::sync::atomic::Ordering::Relaxed) {
+         return;
+     }
++    make::record_lifecycle(&p.host, "psofirst");
+     let frame = crate::frame::current();
+     for shader in &p.shaders {
+         tracing::trace!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, "pipeline: first bind");
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+index f7718e46fbc9eeffc20db7b10fdedb466dbcde16..b2d9977735c28fe2bdd951e458969daed18843f1 100644
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -1503,6 +1503,16 @@ pub(crate) fn peek(p: &Pending) -> Option<&HostPipeline> {
+ // Join a first-use wait with its maker, including an inline make. The
+ // pending key may cover several driver variants. Keep it separate from
+ // the blob name, and distinguish two live requests for the same key.
++/// The same live Pending identity as psomake and psowait. These bits
++/// describe observations at the marker, not a queue decision.
++pub(super) fn record_lifecycle(p: &Pending, kind: &'static str) {
++    if crate::handoff::recording(kind) {
++        let state = u64::from(p.warmed.load(Ordering::Relaxed))
++            | (u64::from(p.made.get().is_some()) << 1);
++        crate::handoff::mark(kind, state, 0, std::ptr::from_ref(p) as u64);
++    }
++}
++
+ fn record_pending(p: &Pending, kind: &'static str) -> Option<crate::handoff::Span> {
+     crate::handoff::recording(kind).then(|| {
+         let key = p.key().bytes().fold(0xcbf29ce484222325u64, |h, b| {
+@@ -3183,6 +3193,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
+     LISTED.call_once(listed);
+     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
+     let p = shared(p);
++    record_lifecycle(&p, "psodeclare");
+     // The world's load (after the menu's hold, before the render phases):
+     // kept once made (`LARP_KEEP_WORLD_LOAD`, on unless `0`). Otherwise these
+     // are made and let go with nothing asking, and the world's first frames
+diff --git a/crates/larp-recorder/src/handoff.rs b/crates/larp-recorder/src/handoff.rs
+index 780298f55072043900d7c020b4b84c7bf1a58e3f..bec4f3d61b8c21c3c5347a078976520a79b74971 100644
+--- a/crates/larp-recorder/src/handoff.rs
++++ b/crates/larp-recorder/src/handoff.rs
+@@ -98,7 +98,7 @@ fn selected(kind: &str, bits: usize) -> bool {
+         "bindpeak" => return bits & (1 << 14) != 0,
+         "mip" | "ready" | "retire" | "pressure" => 6,
+         "pick" | "resolve" | "mirrorpeak" | "heap" | "publish" => 7,
+-        "pso" | "blob" | "compile" | "psomake" | "psowait" => 8,
++        "pso" | "blob" | "compile" | "psomake" | "psowait" | "psodeclare" | "psofirst" => 8,
+         "request" | "read" | "unpack" | "storage" | "landing" => 9,
+         "host" | "dxgi" | "reflex" | "call" | "cap" | "view" => 10,
+         // Clock anchors are shared by all reports.
+@@ -651,7 +651,7 @@ mod tests {
+     }
+     #[test]
+     fn pipeline_use_tracks_before_window_and_separates_wrappers() {
+-        for kind in ["psomake", "psowait"] {
++        for kind in ["psomake", "psowait", "psodeclare", "psofirst"] {
+             assert!(selected(kind, parse("shaders").unwrap()));
+             assert!(selected(kind, parse("all").unwrap()));
+             assert!(!selected(kind, parse("psouse,presentation").unwrap()));
