@@ -2,6 +2,18 @@
 
 Use a private [recorder build](../README.md#optional-flight-recorder) with matching replacement shaders. Keep your regular installation separate. All paths below start at the private package root, the folder that contains `options.ini` and the `bin` directory.
 
+## Submission slices
+
+Set the capture path and `LARP_RECORDER_FEATURES=presentation,submission` in private
+`user.env` beside `options.ini` or leave the selector at `all`. Confirm the path
+in play.log and check handoff.csv for `execpart` rows and zero drops.
+RecorderMain writes exclusive CPU wall-time slices of at least 100 µs. A gives
+microseconds, B the stage ID and C the nesting depth. The HTML submission
+table and JSON `submission_slices` assign each whole slice to its ending
+interval. A parent pauses for nested scopes, even short ones. Separate threads
+can overlap. Missing rows do not imply zero cost. Execute includes signaling,
+and elapsed time includes descheduling. These rows cannot establish GPU duration.
+
 ## Pipeline first use
 
 In RecorderMain, use the private package’s `user.env` beside `options.ini` with
@@ -50,7 +62,7 @@ Omit `-SourceOnly` to compile and package the recorder and Rust inspector. The
 [original integration](../patches/recorder/first/compat-01d42d5/integration.patch),
 [dispatch probe](../patches/recorder/first/compat-01d42d5/compat-dispatch/integration.patch)
 [RT timing](../patches/recorder/first/compat-01d42d5/compat-rt/integration.patch)
-and [pending pipeline timing](../patches/recorder/first/compat-01d42d5/compat-psowait/integration.patch) with each resulting tree. Stop at `dispatchTree` for the dispatch-only revision.
+and [pending pipeline timing](../patches/recorder/first/compat-01d42d5/compat-psowait/integration.patch) and [submission timing](../patches/recorder/first/compat-01d42d5/compat-execute/integration.patch) with each resulting tree. Stop at `dispatchTree` for the dispatch-only revision.
 Older RecorderMain builds accepted the RT selectors without emitting RT timings. To reproduce pre-probe experiments from their original
 hashes, stop at the integrationTree in the lock. Older captures can contain
 bind samples without any dispatch issue measurements.

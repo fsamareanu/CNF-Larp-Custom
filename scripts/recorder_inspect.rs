@@ -12,6 +12,7 @@ mod recorder_recycle;
 mod recorder_packed;
 mod recorder_sync;
 mod recorder_pending;
+mod recorder_submission;
 mod recorder_rt;
 mod recorder_wakes;
 use std::{
@@ -62,6 +63,7 @@ const METRICS: &[&str] = &[
     "drain",
     "dxgi",
     "eventset",
+    "execpart",
     "execute",
     "finished",
     "gpu",
@@ -511,6 +513,7 @@ struct Frame {
     packed: Vec<Event>,
     sync: recorder_sync::Evidence,
     makers: Vec<Event>,
+    parts: Vec<Event>,
     pending: Vec<recorder_pending::Wait>,
     rt: Vec<Event>,
     recycle: Vec<Event>,
@@ -714,6 +717,7 @@ fn measure(prev: Event, ret: Event, events: &[Event]) -> Frame {
             "mirrorpeak" => f.mirrors.push(e),
             "quiet" => f.quiet.push(e),
             "quietstate" => f.quiet_states.push(e),
+            "execpart" => f.parts.push(e),
             "psomake" => f.makers.push(e),
             "psowait" => f.pending.push(recorder_pending::Wait::new(e)),
             "psouse" => f.binds.uses.push(e),
@@ -1631,6 +1635,7 @@ fn render(
         recorder_packed::show(out, f)?;
         recorder_sync::show(out, f)?;
         recorder_pending::show(out, f)?;
+        recorder_submission::show(out, f)?;
         recorder_rt::show(out, f)?;
         recorder_recycle::show(out, f)?;
         ledger.show(out, f)?;

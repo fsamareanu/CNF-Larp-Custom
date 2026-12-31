@@ -209,6 +209,7 @@ fn describe(f: &Frame, e: Event) -> String {
         "pick" => format!("Descriptor resolution · {:.3} ms", ms(b)),
         "returned" => "Present returned".into(),
         "present" => "Entered presentation".into(),
+        "execpart" => format!("{} · {:.3} ms at depth {c}", super::recorder_submission::label(b), ms(a)),
         "execute" => format!("Executed {a} lists"),
         _ => format!("{} · raw fields {a}, {b}, {c}", e.kind),
     }
