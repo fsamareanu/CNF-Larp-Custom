@@ -4,6 +4,7 @@ param(
     [switch]$SparseControl,
     [switch]$MeshControl,
     [switch]$LargeReads,
+    [switch]$RetryControl,
     [switch]$IndexOnly
 )
 # Use a disposable checkout. Verification uses a separate index and never writes source files.
@@ -79,5 +80,16 @@ if ($LargeReads) {
     $series = $baseline.'recorder-main-large-reads'
     Add-VerifiedPatch $series.path $series.sha256
     Confirm-SourceTree $series.tree
+}
+# The large-read experiment and historical controls have distinct pinned trees.
+if (!$NeighborControl -and !$SparseControl -and !$MeshControl -and !$LargeReads) {
+    $retry = $baseline.'recorder-main-retry'
+    $steps = @($retry.control)
+    if (!$RetryControl) { $steps += $retry.fix }
+    foreach ($step in $steps) {
+        Add-VerifiedPatch $step.path $step.sha256
+        Confirm-SourceTree $step.tree
+        $series = $step
+    }
 }
 Write-Output "RecorderMain benchmark tree $($series.tree)"

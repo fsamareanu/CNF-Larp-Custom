@@ -1651,3 +1651,55 @@ Warm 140 s screen, presentation markers, 83,655 manifest entries. Count 3–140 
 Earlier delayed capture at 122.564 s showed a 16.904 ms title wait. The sender processed 1,194 mip reads including 924 of 4–12 KiB and signaled 9 microseconds before return. Small read pooling alone still hit 53.081 ms at 122.163 s.
 
 Combination B frame 8364 ended at 126.957568 s. ExecuteCommandLists occupied 873.098 ms and DXGI Present 0.324 ms. The thread cycle counter advanced 2,611,317,431 between adjacent markers 879.650 ms apart. Inspect active work or spinning inside submission. The five-second bucket logged just 28.7 ms in pipeline waits, longest 10.3 ms. Neither the nested site nor a causal link to E-core scheduling is established. Retain both captures. Control binary and fixture settings restored.
+
+### RecorderMain baseline with split heap upload retry repair
+
+[Upstream #1944](https://git.larpcity.xyz/larpcity/larp/commit/e211925bd6d420c9a23597552d9918cbeef161da)
+clips writes that intersect an already queued prefix. With 129 overlapping
+writes, a 256 KiB first allocation and an exact 4 KiB fallback, the old
+implementation failed to finish after eight attempts. The patched test
+checks both the two exact spans and the final bytes. The compatibility
+patch only adapts the assembly test to the older Vec output. This is a
+correctness fix even when no retries occur in a particular run. No evidence
+identifies a split retry as the cause of the prior 895 ms incident.
+
+Use scripts/Apply-RecorderMainBenchmark.ps1 on a clean 01d42d501 checkout.
+Default replay includes the two existing recorder mip overlays and #1944,
+tree 2eb6cffc3848e7825ccd66d9be6b7148a424d353. Use -RetryControl alone
+to stop before #1944 at c5d291f8c3d271cd9a138fefc3e56ba25d4b5230.
+Historical large-read and other control paths are unchanged. See
+configuration/production.json for the ordered patch hashes. No new setting
+or cache change. Keep LARP_HEAPFEED_DETACHED implicit (off).
+
+4K DLSS Performance, FG off, 60 FPS cap, 83,655 warm entries. Exclude
+world entry before +3 s and the two documented cuts. Inclusive counts
+keep the cuts. Detached uses LARP_HEAPFEED_DETACHED=1.
+
+| 140 s in order | Entry ms | Inclusive >35/40/50 | Gameplay >35/40/50 | FPS | 1%/0.1%/0.01% | P95/P99 ms | Worst ms | Band % |
+|---|---:|---|---|---:|---|---|---:|---:|
+| Prior control detached |509.8|6/3/1|5/2/0|58.19|35.67/27.85/22.60|20.48/24.74|44.256|49.82|
+| Borrowed indirect detached |511.0|11/3/1|10/2/0|58.21|35.55/26.29/22.69|20.52/24.63|44.067|47.89|
+| #1944 A |478.7|7/3/0|5/1/0|58.11|35.22/26.44/20.06|20.38/25.11|49.862|48.52|
+| #1944 detached A |525.2|7/3/0|5/1/0|58.26|35.68/27.50/24.75|20.45/24.25|40.407|47.45|
+| #1944 detached B |506.3|10/2/1|8/1/0|58.07|34.96/25.45/21.86|20.80/25.35|45.747|47.69|
+| #1944 B |493.4|6/1/1|4/0/0|58.32|36.00/28.76/27.12|20.05/25.21|36.874|47.99|
+
+| 300 s same profile | Earlier control | #1944 |
+|---|---:|---:|
+| Entry ms |517.1|485.4|
+| Inclusive >35/40/50 |6/2/1|6/2/1|
+| Gameplay >35/40/50 |5/1/0|4/0/0|
+| FPS |56.30|56.39|
+| 1%/0.1%/0.01% |37.02/29.52/24.09|37.98/30.39/26.44|
+| P95/P99 ms |21.85/24.39|21.81/23.92|
+| Worst gameplay ms |45.216|37.884|
+| Band % |42.95|44.47|
+
+The two slowest gameplay frames were 37.884 and 37.771 ms. Including
+transitions, #1944 measured 20.91 FPS at 0.01%. Profile hashes matched.
+One full run per arm cannot establish the effect size. The reversed
+short test isolated detached staging only. It increased the total over
+35 ms from 9 to 13. No visible persistent corruption in sampled images.
+The same indirect drop warning appeared in both full runs. No logged errors.
+Locked release and 66 heapfeed tests passed. Four manual or hardware tests
+were ignored. Full workspace and supplemental suites were deferred.
