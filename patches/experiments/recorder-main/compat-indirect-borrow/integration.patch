@@ -1,0 +1,144 @@
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index e26c8e10ffe0d0b86b3a25a864cce17f6ba1ea7a..2de6f3683b6d4e83ae06bccc6353c8c6807e3fb8 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -12295,7 +12295,7 @@ impl State {
+             None => None,
+         };
+         let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
+-            .then(|| host_signature(kind, stride))
++            .then(|| recording_signature(kind, stride))
+             .flatten()
+         else {
+             why("no host signature");
+@@ -12333,6 +12333,7 @@ impl State {
+         };
+         #[cfg(feature = "diagnostics")]
+         let mut exempt = facts.filter(|_| parts.is_none()).map(|facts| facts.bound);
++        let clamped;
+         #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
+         let (bounded, at, unclamped) = {
+             args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
+@@ -12353,8 +12354,7 @@ impl State {
+             // records into a place of a scratch buffer. So is any record
+             // while a dispatch waits for its program or went without
+             // (`crate::unwritten`): no writer stands behind it then.
+-            let own = parts.is_none().then(|| (args.buffer.clone(), offset));
+-            let clamped = match &parts {
++            clamped = match &parts {
+                 Some((_, plan, _)) => {
+                     crate::barriers::flush_lazy(list);
+                     list.leave_mesh();
+@@ -12373,7 +12373,8 @@ impl State {
+             if !unclamped {
+                 exempt = None;
+             }
+-            let bounded = clamped.or(own.filter(|_| numbers != crate::unwritten::Numbers::Missing));
++            // Both owners outlive ExecuteIndirect. Only diagnostics retain a separate copy.
++            let bounded = indirect_source(clamped.as_ref(), (&args.buffer, offset), parts.is_some(), numbers);
+             let Some((bounded, at)) = bounded else {
+                 why("not bounded (no clamp, or arguments not 4-byte aligned)");
+                 if kind == DISPATCH {
+@@ -12388,7 +12389,7 @@ impl State {
+             #[cfg(feature = "diagnostics")]
+             let checked = exempt.is_some() && {
+                 let tag = facts.map_or(u32::MAX, |facts| facts.check_tag);
+-                crate::indirect::record_check(list, (&bounded, at), tag)
++                crate::indirect::record_check(list, (bounded, at), tag)
+             };
+             #[cfg(not(feature = "diagnostics"))]
+             let checked = false;
+@@ -12468,14 +12469,14 @@ impl State {
+         // host copies are kept alive by the list, and the signature is cached.
+         unsafe {
+             if let Some((base, plan, signature)) = &parts {
+-                crate::indirect::execute_split(list, signature, (&bounded, at), *base, *plan);
++                crate::indirect::execute_split(list, signature, (bounded, at), *base, *plan);
+                 self.sent.forget(true, base.0);
+                 self.invalidate_fast_bind(true);
+             } else {
+                 list.list.ExecuteIndirect(
+-                    &signature,
++                    signature.as_ref(),
+                     max,
+-                    &bounded,
++                    bounded,
+                     at,
+                     counter.as_ref().map(|(s, _)| &s.buffer),
+                     counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
+@@ -12720,6 +12721,75 @@ fn list_word(lists: &[(u8, &[u32])], slot: u8, entry: u32) -> Option<u32> {
+     lists.iter().find(|&&(s, _)| s == slot).and_then(|(_, words)| words.get(entry as usize).copied())
+ }
+ 
++/// A split needs the scratch record even when the original writer ran.
++fn indirect_source<'a, T>(
++    scratch: Option<&'a (T, u64)>,
++    original: (&'a T, u64),
++    split: bool,
++    numbers: crate::unwritten::Numbers,
++) -> Option<(&'a T, u64)> {
++    match scratch {
++        Some((resource, offset)) => Some((resource, *offset)),
++        None if split || numbers == crate::unwritten::Numbers::Missing => None,
++        None => Some(original),
++    }
++}
++
++/// Borrow the common 12-byte signatures for the lifetime of the existing
++/// process-wide signature cache. Never hold an initializer across a driver call.
++fn recording_signature(kind: u32, stride: u32) -> Option<std::borrow::Cow<'static, ID3D12CommandSignature>> {
++    use std::borrow::Cow;
++    use std::sync::OnceLock;
++
++    #[cfg(test)]
++    if TEST_MOCK_HOST_SIGNATURE.get() {
++        return host_signature(kind, stride).map(Cow::Owned);
++    }
++    static DISPATCH: OnceLock<ID3D12CommandSignature> = OnceLock::new();
++    static MESH: OnceLock<ID3D12CommandSignature> = OnceLock::new();
++    let slot = match (kind, stride) {
++        (2, 12) => &DISPATCH,
++        (10, 12) => &MESH,
++        _ => return host_signature(kind, stride).map(Cow::Owned),
++    };
++    if let Some(signature) = slot.get() {
++        return Some(Cow::Borrowed(signature));
++    }
++    // A failed creation stays retryable. Concurrent first callers all get
++    // the same signature from host_signature_made.
++    let signature = host_signature(kind, stride)?;
++    Some(Cow::Borrowed(slot.get_or_init(|| signature)))
++}
++
++#[cfg(test)]
++mod indirect_borrow_tests {
++    use super::*;
++    use crate::unwritten::Numbers::{Missing, Waited, Written};
++
++    #[test]
++    fn only_valid_unsplit_records_can_fall_back_to_the_original() {
++        let original = (&7, 12);
++        let scratch = (9, 24);
++        for numbers in [Written, Waited, Missing] {
++            for split in [false, true] {
++                let selected = indirect_source(Some(&scratch), original, split, numbers);
++                assert!(std::ptr::eq(selected.unwrap().0, &scratch.0));
++                assert_eq!(selected.unwrap().1, 24);
++                let fallback = indirect_source(None, original, split, numbers);
++                assert_eq!(fallback, (!split && numbers != Missing).then_some(original));
++            }
++        }
++    }
++
++    #[test]
++    fn mock_signatures_never_publish_to_the_device_cache() {
++        let _guard = with_mock_indirect_signature();
++        for (kind, stride) in [(2, 12), (10, 12), (2, 24), (0, 16)] {
++            assert!(matches!(recording_signature(kind, stride), Some(std::borrow::Cow::Owned(_))));
++        }
++    }
++}
++
+ /// The signature shared by all parts of a clamped dispatch.
+ pub(crate) fn split_signature() -> Option<ID3D12CommandSignature> {
+     host_signature(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH.0 as u32, crate::indirect::PART_BYTES as u32)
