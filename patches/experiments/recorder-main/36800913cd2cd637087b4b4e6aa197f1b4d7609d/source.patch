@@ -1,0 +1,324 @@
+diff --git a/apps/larp/src/safe_mode.rs b/apps/larp/src/safe_mode.rs
+index 1a2ddd3020ff7d51f780bf5f1244d85eec831a61..26f855c7771272a6d1fe1c3052f2d1bf35a8583f 100644
+--- a/apps/larp/src/safe_mode.rs
++++ b/apps/larp/src/safe_mode.rs
+@@ -1002,6 +1002,11 @@ pub fn plan(safe: bool, strict: bool, cache_dir: &Path, given: Given) -> Plan {
+             value: "0".to_owned(),
+             why: "no background driver pipeline creation while recovering a crash",
+         },
++        Override {
++            var: "LARP_REUSE_STAGE_NOTES",
++            value: "0".to_owned(),
++            why: "record queue access again for each shader stage",
++        },
+         Override {
+             var: "LARP_BIND_SPARE_TRIM",
+             value: "0".to_owned(),
+@@ -1659,6 +1664,7 @@ mod tests {
+     #[test]
+     fn safe_turns_off_the_optional_pieces() {
+         let plan = safe_plan();
++        assert_eq!(value(&plan, "LARP_REUSE_STAGE_NOTES"), Some("0"));
+         assert_eq!(value(&plan, "LARP_RR_IDLE_GUIDES_TRIM"), Some("0"));
+         assert_eq!(value(&plan, "LARP_BIND_SPARE_TRIM"), Some("0"));
+         assert_eq!(value(&plan, "LARP_SPARE_JOBS"), Some("0"));
+@@ -2047,6 +2053,7 @@ mod tests {
+         for important in [
+             "SAFE MODE",
+             "LARP_LEND_PRIORITY=0",
++            "LARP_REUSE_STAGE_NOTES=0",
+             "LARP_BIND_SPARE_TRIM=0",
+             "LARP_RELAY_EACH=0",
+             "LARP_NO_MODS=1",
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index 040e9bae6f725a8a11da0b88e3a89df2f76641da..11d171a309cc999484c201b766a26187b5d7e551 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -809,6 +809,7 @@ pub(crate) struct State {
+     views: Views,
+     /// What the host list has: pipeline, root signature, heaps.
+     host_pipeline: usize,
++    stage_notes: crate::host::StageNotes,
+     /// Last observed `HostList::rests()` count (`crate::mesh_rest`).
+     host_rests: u64,
+     /// Graphics, compute.
+@@ -6264,6 +6265,7 @@ impl State {
+             #[cfg(feature = "diagnostics")]
+             views,
+             host_pipeline: _,
++            stage_notes: _,
+             host_rests: _,
+             host_roots: _,
+             sent,
+@@ -6426,6 +6428,7 @@ impl State {
+             #[cfg(feature = "diagnostics")]
+             views,
+             host_pipeline,
++            stage_notes,
+             host_rests,
+             host_roots,
+             sent: _,
+@@ -6499,6 +6502,7 @@ impl State {
+         #[cfg(feature = "diagnostics")]
+         views.reuse();
+         *host_pipeline = 0;
++        *stage_notes = Default::default();
+         *host_rests = 0;
+         *host_roots = [0; 2];
+         *host_heaps = [0; 2];
+@@ -7839,13 +7843,15 @@ impl State {
+                 list.used_pipeline(&p.name);
+             }
+         }
++        static REUSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++        let reuse = *REUSE.get_or_init(|| larp_core::switch::asked("LARP_REUSE_STAGE_NOTES").unwrap_or(true));
+         for stage in &p.stages {
+             let t = stage.translated();
+             let plan = &stage.plan;
+             if fast_bind_eligible && !fast_bind_stage_eligible(stage) {
+                 fast_bind_eligible = false;
+             }
+-            list.note_stage_bindings(stage, t);
++            list.note_stage_bindings(stage, t, reuse.then_some(&mut self.stage_notes));
+             let strides = if plan.uses_heap_buffers {
+                 let single = plan.heap_buffer.and_then(|usage| {
+                     let picked = self.hold_single_buffer(list, compute, usage, plan.needs_strides);
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 62b3ddc7c88a540bb4a7cccb4cb11a26fe923ac6..f7a43325e76edede143f4aad7459351210be7691 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -9367,11 +9367,22 @@ pub(crate) enum RtResource {
+     BottomLevels,
+ }
+ 
++/// Queue hazards already reported by this draw state. A list id also
++/// proves that at least one stage reported a possible heap texture read.
++#[derive(Default)]
++pub(crate) struct StageNotes {
++    list: u64,
++    heap_buffers: bool,
++    texture_tables: bool,
++}
++
+ /// Metadata accumulated during recording and read back at submission.
+ /// When both are needed, take deferred before recording; never call back
+ /// into a list method holding the recording guard.
+ #[derive(Default)]
+ struct Recording {
++    #[cfg(test)]
++    stage_updates: usize,
+     dynamic_heap_texture_reads: bool,
+     dynamic_heap_texture_writes: bool,
+     heap_buffers: bool,
+@@ -9423,6 +9434,10 @@ struct Recording {
+ 
+ impl Recording {
+     fn clear(&mut self) {
++        #[cfg(test)]
++        {
++            self.stage_updates = 0;
++        }
+         self.binding_only = false;
+         self.rt_reads.clear();
+         self.rt_writes.clear();
+@@ -27550,17 +27565,45 @@ impl HostList {
+         times
+     }
+ 
+-    /// Accumulate the stage's queue hazards under one recording guard.
+-    pub(crate) fn note_stage_bindings(&self, stage: &crate::pipeline::host::Stage, t: &crate::pipeline::Translated) {
++    /// Accumulate the stage's queue hazards. They only grow until
++    /// `clear` assigns the next recording a fresh id, even across guests.
++    pub(crate) fn note_stage_bindings(
++        &self,
++        stage: &crate::pipeline::host::Stage,
++        t: &crate::pipeline::Translated,
++        notes: Option<&mut StageNotes>,
++    ) {
+         let plan = &stage.plan;
+         let indirect = plan.memory || plan.structures || stage.heap_structures || t.replaced;
+         let heap = indirect || plan.uses_heap_buffers;
++        let tables = indirect || plan.lists || !plan.tables.is_empty();
++        let id = self.id();
++        if let Some(had) = notes.as_deref()
++            && had.list == id
++            && (!heap || had.heap_buffers)
++            && (!tables || had.texture_tables)
++            // Every bind that may write reports, not only the first.
++            && !(t.stores || t.stores_images || t.stores_by_address)
++        {
++            return;
++        }
+         let mut r = self.recording();
++        #[cfg(test)]
++        {
++            r.stage_updates += 1;
++        }
+         r.heap_buffers |= heap;
+-        r.texture_tables |= indirect || plan.lists || !plan.tables.is_empty();
++        r.texture_tables |= tables;
+         // The shader cache does not encode opaque heap texture accesses.
+         r.dynamic_heap_texture_reads = true;
+         r.dynamic_heap_texture_writes |= t.stores_images;
++        if let Some(notes) = notes {
++            *notes = StageNotes {
++                list: id,
++                heap_buffers: r.heap_buffers,
++                texture_tables: r.texture_tables,
++            };
++        }
+     }
+ 
+     /// A complete native stream containing only bindings and no work.
+@@ -42767,7 +42810,7 @@ mod inline_small_copies_tests {
+ pub(crate) fn stage_buffers_known(stage: &crate::pipeline::host::Stage) -> bool {
+     // Another list already swept the heap, so this one has no individual buffer records.
+     let (list, _log) = pix_test_support::mock_host_list();
+-    list.note_stage_bindings(stage, stage.translated());
++    list.note_stage_bindings(stage, stage.translated(), None);
+     Touch::of(&[&list], None, &PreludeNotes::default(), 0).buffers_known()
+ }
+ 
+@@ -43468,6 +43511,101 @@ mod lazy_touch_and_submit_tests {
+         );
+     }
+ 
++    fn changed_constants(expected: usize) {
++        use pix_test_support::MockListPixOp::Dispatch;
++        let pipeline = crate::pipeline::test_ready_pipeline(true, "000000000000ad10", 1);
++        let (list, log) = pix_test_support::mock_host_list();
++        let mut state = crate::draw::State::default();
++        state.set_pipeline(std::ptr::from_ref(&*pipeline).cast());
++        for x in 1..=4 {
++            state.set_constants(true, 0, &[x], 0);
++            state.dispatch(&list, x, 1, 1, false);
++        }
++        log.assert_no_failures();
++        let ops = log.ops.lock().unwrap_or_else(|e| e.into_inner());
++        let groups: Vec<_> = ops.iter().filter_map(|op| if let Dispatch(g) = op { Some(*g) } else { None }).collect();
++        drop(ops);
++        assert_eq!(groups, [[1, 1, 1], [2, 1, 1], [3, 1, 1], [4, 1, 1]]);
++        assert_eq!(list.recording().stage_updates, expected);
++    }
++
++    #[test]
++    fn stage_notes_survive_changed_constants() {
++        alone_in_process::alone(
++            module_path!(), "stage_notes_survive_changed_constants",
++            &[("LARP_REUSE_STAGE_NOTES", "1"), ("LARP_DISPATCH_OVERLAP", "0")], || changed_constants(1),
++        );
++    }
++
++    #[test]
++    fn stage_notes_off_updates_every_full_bind() {
++        alone_in_process::alone(
++            module_path!(), "stage_notes_off_updates_every_full_bind",
++            &[("LARP_REUSE_STAGE_NOTES", "0"), ("LARP_DISPATCH_OVERLAP", "0")], || changed_constants(4),
++        );
++    }
++
++    #[test]
++    fn stage_notes_grow_and_start_again_on_another_recording() {
++        let mut stage = crate::pipeline::test_stage_with_root_uavs("000000000000ad11", Vec::new(), false);
++        let pipeline = crate::pipeline::test_ready_pipeline_with_stores_images(true, "000000000000ad12", 1, true);
++        let writer = &crate::pipeline::peek_host_pipeline(std::ptr::from_ref(&*pipeline).cast())
++            .expect("ready mock pipeline").stages[0];
++        let (list, _log) = pix_test_support::mock_host_list();
++        let mut notes = StageNotes::default();
++        let touch = |list: &HostList| Touch::of(&[list], None, &PreludeNotes::default(), 0);
++        let note = |notes: &mut StageNotes, stage: &crate::pipeline::host::Stage| {
++            list.note_stage_bindings(stage, stage.translated(), Some(notes));
++        };
++        note(&mut notes, &stage);
++        let reads = touch(&list);
++        assert!(reads.dynamic_heap_texture_reads);
++        assert!(!reads.dynamic_heap_texture_writes && !reads.heap_buffers && !reads.texture_tables);
++        std::sync::Arc::get_mut(&mut stage.plan).expect("private plan").lists = true;
++        note(&mut notes, &stage);
++        let tables = touch(&list);
++        assert!(tables.texture_tables && !tables.heap_buffers);
++        std::sync::Arc::get_mut(&mut stage.plan).expect("private plan").uses_heap_buffers = true;
++        note(&mut notes, &stage);
++        let buffers = touch(&list);
++        assert!(buffers.heap_buffers && !buffers.dynamic_heap_texture_writes);
++        note(&mut notes, writer);
++        note(&mut notes, &stage);
++        let all = touch(&list);
++        assert!(all.dynamic_heap_texture_writes && all.heap_buffers && all.texture_tables);
++        assert!(meet_with_order(&reads, &all, true).order);
++        assert_eq!(list.recording().stage_updates, 4);
++        note(&mut notes, writer);
++        assert_eq!(list.recording().stage_updates, 5, "a stage that writes reports at every bind");
++        list.clear(&mut RecycledBindBuffers::default());
++        assert!(!touch(&list).dynamic_heap_texture_reads);
++        note(&mut notes, writer);
++        let fresh = touch(&list);
++        assert_eq!(list.recording().stage_updates, 1);
++        assert!(fresh.dynamic_heap_texture_reads && fresh.dynamic_heap_texture_writes);
++        assert!(!fresh.heap_buffers && !fresh.texture_tables);
++        let (other, _other_log) = pix_test_support::mock_host_list();
++        other.note_stage_bindings(writer, writer.translated(), Some(&mut notes));
++        assert!(touch(&other).dynamic_heap_texture_writes);
++    }
++
++    /// cargo test -p larp-gpu --release --lib stage_notes_cost -- --ignored --nocapture
++    #[test]
++    #[ignore]
++    fn stage_notes_cost() {
++        let stage = crate::pipeline::test_stage_with_root_uavs("000000000000ad13", Vec::new(), false);
++        let t = stage.translated();
++        let (list, _log) = pix_test_support::mock_host_list();
++        for reuse in [false, true, true, false, false, true] {
++            let mut notes = StageNotes::default();
++            let start = std::time::Instant::now();
++            for _ in 0..1_000_000 {
++                list.note_stage_bindings(std::hint::black_box(&stage), t, reuse.then_some(&mut notes));
++            }
++            eprintln!("reuse {reuse}, 1M repeated stage notes in {:?}", start.elapsed());
++        }
++    }
++
+     #[test]
+     fn fast_bind_dirty_defaults_on_and_respects_zero_off_switch() {
+         use std::ffi::OsStr;
+@@ -43752,7 +43890,7 @@ mod lazy_touch_and_submit_tests {
+             let stage = &crate::pipeline::peek_host_pipeline(std::ptr::from_ref(&*pipeline).cast())
+                 .expect("ready mock pipeline").stages[0];
+             let (list, _log) = pix_test_support::mock_host_list();
+-            list.note_stage_bindings(stage, stage.translated());
++            list.note_stage_bindings(stage, stage.translated(), None);
+             let touch = Touch::of(&[&list], None, &PreludeNotes::default(), 0);
+             assert!(touch.dynamic_heap_texture_reads);
+             assert_eq!(touch.dynamic_heap_texture_writes, stores_images);
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
+index c5cdeb46a37535b6cf2135b8c6d2fd6625d38246..9a22b273b03d161402e78e8eb3057d2b756f9a1a 100644
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
+@@ -231,6 +231,7 @@ const RUNTIME_ONLY: &[&str] = &[
+     "LARP_CONSTANTS_ANY_ROW",
+     "LARP_DIRTY_UPLOAD",
+     "LARP_FAST_BIND_DIRTY",
++    "LARP_REUSE_STAGE_NOTES",
+     // Only which submissions of the two host queues wait for each other.
+     "LARP_NARROW_RT_ORDER",
+     // Only barriers between draws or dispatches.
+@@ -2681,6 +2682,7 @@ mod tests {
+         assert!(!affects_blobs(OsStr::new("LARP_NARROW_FED_BARRIERS")));
+         assert!(RUNTIME_ONLY.contains(&"LARP_COALESCE_COPY_SUBMIT"));
+         assert!(!affects_blobs(OsStr::new("LARP_COALESCE_COPY_SUBMIT")));
++        assert!(RUNTIME_ONLY.contains(&"LARP_REUSE_STAGE_NOTES"));
+         assert!(RUNTIME_ONLY.contains(&"LARP_FAST_BIND_DIRTY"));
+         assert!(!affects_blobs(OsStr::new("LARP_FAST_BIND_DIRTY")));
+         assert!(RUNTIME_ONLY.contains(&"LARP_NARROW_RT_ORDER"));
+diff --git a/docs/environment-variables.md b/docs/environment-variables.md
+index 8a354f8107dda1b0b9bdff409d5248e23b7799ed..81fa341a36bd0658862312cf8a3697c0ab5c5f8f 100644
+--- a/docs/environment-variables.md
++++ b/docs/environment-variables.md
+@@ -290,6 +290,7 @@ The F10 unit tests set `LARP_TEST_F10_CONTROLS_CHILD` to the parent test process
+ | `LARP_NO_MODS` | `0`, `1` | `0` | Disables LARP-managed directory mods and compatibility proxies when `1`: forces `LARP_MFG_UNLOCKER=0`, removes `LARP_MFG_UNLOCKER_DLL`, ignores the saved `mfg_unlocker` menu choice, and loads Windows System32 `winmm.dll` instead of an adjacent proxy. Runtime-only; third-party injectors already loaded before LARP starts cannot be unloaded. |
+ | `LARP_PATCH_INSERTQ` | any switch word | on | On a CPU without SSE4a (Intel), each `insertq` the title runs becomes, where it first faults, a call to native code doing its work, instead of an exception emulated at every execution. `0` emulates every execution (for comparison). |
+ | `LARP_DIRTY_UPLOAD` | switch | off | Compare full write closes of repeatedly uploaded buffers from 64 KiB using a 128 MiB shared baseline budget plus reusable per-thread scratch (up to the largest mirrored buffer, at most 128 MiB per participating thread). Buffers with >=75% dirty bytes on two consecutive valid closes are demoted into a 128-close cooldown. Open locks, GPU writes, failed reads and dense changes use normal uploads. The bytes of a closed lock that names its buffer go up at its close, also while another lock on the buffer is open; those of one that names none wait until no lock on the buffer is open. Diagnostics report partial and skipped copies, bytes saved and fallbacks. Enable or remove after cross-platform copy and rendering checks. |
++| `LARP_REUSE_STAGE_NOTES` | switch | on | A draw or dispatch skips the recording lock when the same host command list already knows about the shader stage's heap buffers, texture tables and possible texture reads and writes. A new kind of access still takes the lock. Set `0` to record these on every full bind. Safe Mode sets `0`. |
+ | `LARP_FAST_BIND_DIRTY` | switch | on | Runtime-only (`Cache: NONE`). `draw::State::bind` answers a draw's or dispatch's bind without work when a full bind would do none: nothing was set on the title's list since the last full bind of the stage kind, the host list still has that bind's pipeline, root signature and heaps, no count it rests on moved (the list's refreshes, texture writes and repeated reads, staged slots, buffer-object locks, persistent table writes, the frame), and every view table's list stands idle as a full bind would find it (asked of the list itself, a persistent table under its read guard). Always a full bind: stages with root UAVs, ray tracing, title memory by address, heap buffers, replacement programs, half-view twins, tables indexed by a root constant, unaligned root constant buffers, and entries whose memory is made readable at every use (unordered access to a texture, a declared buffer write, placed views, casts, depth textures). A bind in which a root view at an address of the title's got no host address (no scratch space for an upload block, memory with no host copy) is not kept either, so the next one tries again. Diagnostics builds count the binds answered and the others by reason in the descriptor-tables line. Set `0` to disable for comparison or diagnostics. |
+ | `LARP_NARROW_RT_ORDER` | any switch word | on | Runtime-only. A submission with host ray-tracing work (structure builds and copies, the instance and positions passes, dispatches that trace) waits for one in flight on the other host queue only where the two name a common ray-tracing buffer, one of them writing it: a structure's block or slab, the positions' pool, the counters. A dispatch that traces is ordered against every write of a bottom level besides. A list that could not name all it touches (a build into the title's scratch, a trace of the empty top level or of structures picked from the view heap) is ordered against every ray-tracing write and, if it writes, every read, as before. `0` orders every ray-tracing write against every ray-tracing read or write of the other queue (for comparison, and the way back if a build or trace is seen ahead of the work it depends on). To be removed, with the comparison path, once a release has shipped with it on. |
+ | `LARP_ALLOW_NO_RT` | any switch word | off | On a GPU with no DirectX ray tracing (DXR tier 0.0), larp stops when it makes its GPU device, with `host device: unsupported GPU` (exit code 78). On starts the title anyway with host ray tracing off; expect stalls or a crash in 3D scenes. Tier 1.0 GPUs run without it, with a warning (host ray tracing needs 1.1). It does not get past the earlier stop for a GPU with no mesh shaders (or no `SV_Barycentrics` with `LARP_EMULATE_BARYCENTRICS=0`), which has the same exit code and no override. |
