@@ -1,0 +1,85 @@
+diff --git a/apps/larp/src/subrender/schedule.rs b/apps/larp/src/subrender/schedule.rs
+index 3463e3c2d4000c1be39824eab40173231f920b01..9d155c89819f5ca2018ff602b67831875861e68e 100644
+--- a/apps/larp/src/subrender/schedule.rs
++++ b/apps/larp/src/subrender/schedule.rs
+@@ -19,6 +19,11 @@ const SWITCH: &str = "LARP_REA_SCHED";
+ const LIGHT: usize = 0x015B_4AA0;
+ const WATER: usize = 0x0125_8AD0;
+ 
++/// Keep the original water phase intact. Only lighting may add ring entries.
++fn split_allowed(id: u32) -> bool {
++    id == 1
++}
++
+ fn enabled(value: Option<&OsStr>) -> bool {
+     larp_core::switch::word_in(SWITCH, value, &["1", "0", "off", "false", "no"]) == Some("1")
+ }
+@@ -56,7 +61,7 @@ static WORKERS: AtomicUsize = AtomicUsize::new(super::BUILT);
+ pub(super) fn activate(base: usize, workers: usize) {
+     WORKERS.store(workers, Ordering::Relaxed);
+     IMAGE.store(base, Ordering::Relaxed);
+-    tracing::info!("recording threads: dynamic scheduling and lighting/water splits enabled");
++    tracing::info!("recording threads: dynamic scheduling and lighting splits enabled, water stays whole");
+ }
+ 
+ fn image() -> usize {
+diff --git a/apps/larp/src/subrender/schedule/patches.rs b/apps/larp/src/subrender/schedule/patches.rs
+index dc73ebc3d06c38f487b02abef73bb75c69257027..9c2622592992d8644d6cbb3247879c5f1078abb9 100644
+--- a/apps/larp/src/subrender/schedule/patches.rs
++++ b/apps/larp/src/subrender/schedule/patches.rs
+@@ -658,7 +658,11 @@ pub(in crate::subrender) extern "system" fn run(list: usize, b: usize, c: usize,
+                     base,
+                     &mut extra,
+                     |p| (p as *const Phase).read(),
+-                    |id| flags != 0 && (flags as *const u32).add(id as usize).read() != 0x8000_0000,
++                    |id| {
++                        super::split_allowed(id)
++                            && flags != 0
++                            && (flags as *const u32).add(id as usize).read() != 0x8000_0000
++                    },
+                 )
+             })
+         }
+diff --git a/apps/larp/src/subrender/schedule/tests.rs b/apps/larp/src/subrender/schedule/tests.rs
+index 11ca497c81b7764035a7c251267748ff4a745de0..06e5d3514093e2929b268d38a83870d4000f98e8 100644
+--- a/apps/larp/src/subrender/schedule/tests.rs
++++ b/apps/larp/src/subrender/schedule/tests.rs
+@@ -1,5 +1,25 @@
+ use super::*;
+ 
++#[test]
++fn lighting_only_keeps_a_single_water_phase_across_wrap() {
++    let mut entries = [0; CAP];
++    entries[126..].copy_from_slice(&[50, 1]);
++    entries[..2].copy_from_slice(&[11, 51]);
++    let mut ring = Ring {
++        entries: &mut entries,
++        read: 125,
++        count: 4,
++        write: 1,
++    };
++    let mut extra = Default::default();
++    let frame = ring.split(BASE, &mut extra, phase, split_allowed);
++    assert_eq!((frame.lighting, frame.water), (1, 0));
++    assert_eq!((ring.count, ring.write), (7, 4));
++    let [a2, b, c, _] = extra.each_ref().map(|e| std::ptr::from_ref(e) as usize);
++    assert_eq!(&ring.entries[..5], &[a2, b, c, 11, 51]);
++    assert_eq!(frame.part(11), Part::Whole);
++}
++
+ #[test]
+ fn render_order_capacity_is_reused_after_frame_reset() {
+     RENDER_ORDER.with(|scratch| *scratch.borrow_mut() = Vec::new());
+diff --git a/docs/environment-variables.md b/docs/environment-variables.md
+index 0301b31a154bf398f214e17faa085d01b4af45ea..9a60e1b81c72c59f3822fe711cda161ef3c09fb8 100644
+--- a/docs/environment-variables.md
++++ b/docs/environment-variables.md
+@@ -318,7 +318,7 @@ The F10 unit tests set `LARP_TEST_F10_CONTROLS_CHILD` to the parent test process
+ | `LARP_SUBRENDER_WORKERS` | `5` to `8` or `auto` | highest supported count | `5` keeps the original arrays and allows native async compute. `auto` counts physical cores in the preferred class and L3 domain(s) within process affinity. On symmetric multi-CCD CPUs, `LARP_CORES=ccd` counts the selected CCD or, if affinity excludes it, the available cores on equally sized CCDs. Up to six cores use five threads, seven use seven, eight or more use eight, capped by the build. Unknown topology keeps the build maximum. An explicit supported count overrides topology. Invalid counts warn and keep five. |
+ | `LARP_ASYNC_COMPUTE` | `0` or `1` | native at five, off above five | On supported builds, `0` disables the title's async compute switch even at five threads. `1` leaves it unchanged at five. Added threads always require async off due to context slot limits. Diagnostic override to isolate native vs disabled async compute at five threads. |
+ | `LARP_MERGE_TITLE_LISTS` | `0`, `1` | off | Runtime-only (`Cache: NONE`). With `LARP_DEFER_LISTS=1`, late submission, and no list length cutting (any nonzero effective `LARP_LIST_CUT`, including platform defaults such as non-Xe-HPG Intel, disables merging), buffer up to 4096 words per DIRECT list and replay up to eight adjacent guests per worker job. Supports draws, dispatches, bindings, clears, enhanced barriers, buffer/texture copies, uploads, indirect execution and non-wait bottom-of-pipe writes, while skipping empty/state-only lists without splitting merge runs. Texture scope edges (`SyncBefore=NONE`, `LayoutBefore=UNDEFINED`, `SyncAfter=NONE`), incoming depth reads, hudless captures, charged indirect budgets and wait-targeted value/timestamp writes bound groups. Repeats, queries, external commands, value waits, ray reconstruction and twinned scratch stay separate. Remove if captures show no repeatable frame-time gain; consider default only after clean Windows NVIDIA, AMD and Proton comparisons. |
+-| `LARP_REA_SCHED` | `1` to enable | off | Experimental with 5 to 8 recording threads on the supported retail build. Schedules heavy ready tasks first using recent recording times and splits parallel lighting into four parts and water into two. Keep off pending hardware A/B runs checking rendering, hangs and frame rates. Remove the experiment if there is no repeatable gain. |
++| `LARP_REA_SCHED` | `1` to enable | off | Experimental with 5 to 8 recording threads on the supported retail build. Schedules heavy ready tasks first using recent recording times and splits parallel lighting into four parts. Water stays whole. Keep off pending hardware A/B runs checking rendering, hangs and frame rates. Remove the experiment if there is no repeatable gain. |
+ | `LARP_MESH_FOLD` | `1`, `on` | off | Experimental opt-in: a wider form of the mesh fold. Intel and NVIDIA already fold 64-128-lane mesh shaders with constant output counts into 32-lane passes by default. This switch also folds those whose counts the shader computes or shares through group-shared memory, on any wave32 host; wave64 hosts ignore it. Set before launch. Other nonempty values are ignored with a warning. The switch is part of the shader cache key. Keep it off until an in-game NVIDIA A/B confirms correct rendering, no hangs and a repeatable frame-time gain; then make it the default or remove it. |
+ | `LARP_PIPELINE_HOLD_PRIORITY` | `below`, `normal` | `below` | Priority of the compilation workers while the game is held at its menu. `normal` competes with everything else running on the PC for the whole first compilation, for a gain of about 3% in the one measured pair of runs; after the hold the workers are always below normal. |
+ | `LARP_PIPELINE_HOLD_RESERVE` | on or off word (`1`, `on`, `true`, `yes` / `0`, `off`, `false`, `no`); empty or another value keeps the default, the latter with a warning | `0` | Of the pipelines compiled at once, two are kept free for those a draw waits for. While the game waits for all of them (at its menu, once nothing was asked for in 30 s, and on the loading screen) those two compile queued pipelines as well: 12 instead of 10 at once on a PC with 12 threads and 32 GB, 4 instead of 2 with 16 GB. Never more than `LARP_PRELOAD_THREADS` allows, and not while memory or the disk is short. `1` keeps the two free throughout, as before v1.4.1, to compare the time of a first start; to be removed once v1.4.1 is out without a report against it. Runtime-only; keeps the warm manifest. |
