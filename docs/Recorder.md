@@ -952,3 +952,47 @@ The isolated probe saw 8,045 A1 jobs with zero reserved pages. Frame 8727
 had 50 jobs ahead and 11.351 ms observed queue time. Selection cannot safely
 bypass the reservation requirement. The presenting thread also spent 27.658 ms
 between return and the next call. These markers cannot name its wake source.
+
+
+### Native texture creation timing
+
+The optional [texture call patch](../patches/recorder/first/compat-01d42d5/compat-texture-calls/integration.patch)
+applies directly to RecorderMain c5d291f8c3d271cd9a138fefc3e56ba25d4b5230,
+producing 6a8dc3b763ce3b99aa46573947a489847058e99c. No split scheduler
+patches required. A resource source change changes the warm identity.
+Prepare the matching manifest before benchmarking. Keep the original seed.
+
+In the private fixture's user.env beside options.ini, enable capture and
+select memory. An unset feature list or all includes it. For example
+
+    LARP_HANDOFF_CAPTURE=./capture/raw/handoff.csv
+    LARP_RECORDER_FEATURES=presentation,memory,wakes,bindphases
+
+Rebuild the inspector. Check the recorder selection and capture location
+in play.log, then look under Texture creation on a measured frame in
+index.html and texture_calls in report.json. An empty array means no
+reported calls ending in that interval. Verify the feature and completeness
+before interpreting absence. Older captures cannot recover the durations.
+
+Each attempt in the host texture creation path emits one event. texcommit
+times CreateCommittedResource3, texalias and texpiece time CreatePlacedResource2
+in the alias pool or texture heap. This does not cover all D3D12 allocations.
+A is nanoseconds of CPU wall time, B is width above height (32 bits each).
+C stores requested host flags in the high word, DXGI format in low bits
+1–31 and successful driver return with a resource in bit zero. The alias
+path may adjust flags for placement. Success does not guarantee subsequent
+acceptance. Retries remain separate. End times use capture microseconds
+in JSON. HTML shows milliseconds. Calls overlap parent binds and waits.
+Do not add durations across workers to infer delay. No new unsafe blocks,
+synchronization or changes to ownership. Disabled cost is a selection check
+per creation attempt.
+
+On the 140-second warm validation run the matching manifest loaded 83,658
+entries. Of 452 committed calls ending in the gameplay scoring window,
+51 on the signaling thread totaled 13.178 ms during frame 7651's 34.233 ms
+nested wait. All 79 calls on this frame matched between JSON and HTML.
+Frame 2059 took 75.215 ms with no overlapping recorded texture calls.
+The worker signaling the 31.457 ms nested wait had repeated compute binds.
+This distinguishes the bursts without attributing unmeasured work to the
+driver. No event loss or errors, one indirect execution warning. No visible
+corruption in sampled screenshots. Diagnostic only, not a baseline score.

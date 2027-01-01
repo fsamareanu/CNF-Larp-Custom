@@ -651,3 +651,12 @@ patch order, limits and examples.
 Use the submission recorder group with split scheduling in private user.env.
 See [queue timing](docs/Recorder.md#split-queue-timing) for the optional patch,
 Job queue table and job_queue JSON fields.
+
+
+### Native texture diagnostics
+
+In private user.env beside options.ini, enable capture and include memory
+in LARP_RECORDER_FEATURES (all by default). For example, use
+LARP_RECORDER_FEATURES=presentation,memory,wakes,bindphases. Verify the
+selection in play.log and compare Texture creation in HTML (ms) with
+texture_calls in JSON (duration_ns, end_us). See [scope and replay](docs/Recorder.md#native-texture-creation-timing).
