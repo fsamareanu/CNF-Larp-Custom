@@ -2026,3 +2026,30 @@ the two previously confirmed cuts separately. Including cuts the 0.01%
 low fell from 19.23 to 18.26 FPS. No capture loss, errors or obvious
 corruption in the sampled images. Pilot logged a dropped indirect
 execution. One warm pair cannot establish repeatability.
+
+### Reversed warm confirmation
+
+Mesh history ran first, then the scheduler-only control. Same warm
+manifests, matching draw seed, presentation markers and exclusions as
+above. Both completed without lost events or logged errors. Both logged
+one dropped indirect warning. No obvious corruption in sampled images.
+
+| Five-minute warm route | Scheduler B | Mesh history B |
+|---|---:|---:|
+| Entry ms |511.0|564.5|
+| Manifest entries / resident graphics |83659 / 5780|83655 / 5994|
+| All >35/40/50 ms |6/4/2|6/4/1|
+| Gameplay >35/40/50 ms |5/3/1|4/2/0|
+| Gameplay FPS |56.15|56.22|
+| 1% / 0.1% / 0.01% lows |38.61/27.35/16.98|40.00/31.42/23.84|
+| P95 / P99 ms |21.91/23.33|21.93/23.22|
+| Worst gameplay ms |69.388|42.078|
+| In band % |45.46|45.33|
+
+Retain the predictor. Counts above 35 ms fell in both orders, from
+13 to 9 combined. Above 40 ms they fell from 5 to 2. The control's
+69.388 ms interval at 4.807 s counts as gameplay. Even comparing just
+the burst near 125.3 s, the peak fell from 48.379 to 42.078 ms.
+Including cuts, the 0.01% low rose from 14.42 to 19.59 in B.
+Both pilot runs cleared the gameplay FPS and low thresholds, but
+entry was slower in both and the frame-band target remains unmet.
