@@ -1462,3 +1462,36 @@ spent 23.190 ms in overlapping binds, with 15.449 ms in descriptor-table
 peaks and 5.287 ms in pipeline peaks from calls ending during the wait.
 Frame 8596 had a 15.162 ms nested wait with a different signaling worker.
 Do not remove scheduler reservation guards or attribute every stall to mips.
+
+
+### Mixed small mip reads with descriptor stripes
+
+Replay the unchanged [page stack patch](../patches/experiments/recorder-main/compat-page-mip-stacks/integration.patch)
+on c5d291f8c3d271cd9a138fefc3e56ba25d4b5230 to obtain
+e3311ed546722ec6d99aa01d8d7eaef209a6cbb1. No new switches or cache changes.
+The earlier binary lacked current timing code. Rebuilt locked release,
+four pool checks, storage pin test and native D3D12 diagnostics footprint
+parity passed. Manual CPU benchmark and full regression suite deferred.
+Matched profile with bindphases and psouse, identical user.env hash,
+83,657 manifest entries and no event loss. One indirect drop warning
+in each B run. No errors or obvious sampled image corruption.
+
+| 3–140 s, chronological | Control A | Mixed A | Mixed B | Control B |
+|---|---:|---:|---:|---:|
+| Entry ms | 517.9 | 517.5 | 528.0 | 505.4 |
+| Inclusive >35/40/50 ms | 9/4/1 | 11/4/1 | 10/5/0 | 6/3/2 |
+| Excluding [120.85,121.05) | 7/2/1 | 9/2/0 | 8/3/0 | 5/2/1 |
+| Gameplay FPS | 57.71 | 57.86 | 57.91 | 57.73 |
+| Gameplay 1% / 0.1% low | 34.97/25.10 | 35.02/25.35 | 34.81/25.17 | 34.73/26.21 |
+| P95/P99 ms | 21.03/24.67 | 20.73/24.47 | 21.02/24.72 | 20.84/24.92 |
+| Worst ms | 57.880 | 48.820 | 48.255 | 50.091 |
+| Band share | 45.27% | 45.67% | 45.61% | 44.94% |
+| Excess above 35 ms | 40.871 | 35.876 | 37.857 | 29.791 |
+| 227-list frame ms | 57.880 | 48.820 | 48.255 | 45.727 |
+| Worst ending at 122.25–122.65 s, ms | 36.195 | 37.379 | 35.560 | 35.227 |
+
+Both mixed runs stayed under 50 ms outside the cut. However, gameplay
+frames over 35 ms rose in both orders (12 to 17 pooled), those over
+40 ms rose from four to five and excess rose from 70.662 to 73.733 ms.
+Neither paired 122-second peak improved. Keep experimental. Restored
+and verified the control source, settings and both private executables.
