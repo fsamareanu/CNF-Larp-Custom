@@ -1790,3 +1790,47 @@ Full workspace and supplemental suites deferred for this private benchmark.
 Separate screens with a 2 s allocator purge delay and upstream #1887
 each had six gameplay intervals over 35 ms versus four for control A.
 Their 0.01% lows were 21.93 and 20.14. Neither is enabled.
+
+### Graphics-only startup binds after mip shape reuse
+
+[Adaptation](../patches/prod/594bcb97f9373eb38404d11cf30affcb318b5ff0/compat-recorder-main/integration.patch) of the earlier guarded pilot. Before publication
+on native Windows NVIDIA, record the root and pipeline on a private unsubmitted
+DIRECT list only for retained graphics pipelines during warmup with no
+requests. Preserve the gameplay first-bind guard and the original fallback.
+No new runtime setting. The changed pipeline source needs a fresh manifest.
+Default tree 7cf0ad7c62d107468fafd01bb786a4aed75dc220. Use -PrimeControl
+to replay 3e3109de9168ef57327429cf82819fa6187255a8.
+
+In the 122–128 s baseline trace, one worker spent 19.131 ms in eight slow
+first graphics SetPipelineState calls. The title waited 18.941 ms during
+overlapping work. The total of all workers is not frame time. Pilot
+instrumentation recorded 46 slow first pipeline calls versus 66. This
+was the pilot manifest creation run, so use only for diagnosis.
+
+Same scoring as above with presentation only. Use the latest prior 140 s
+shape run as A. Diagnostic runs intervened. Seeds match except for the
+per-build manifests (83,659 versus 83,652 entries, both made 83,652).
+A short runner rejected 308 s before launch. Used the long runner instead.
+
+| Metric | Control A | Prime A | Prime B | Control B | Control 300 | Prime 300 |
+|---|---:|---:|---:|---:|---:|---:|
+| Entry ms |490.1|469.4|470.9|467.6|526.5|517.9|
+| Gameplay >35/40/50 ms |5/1/0|1/1/1|6/3/0|9/4/0|3/1/0|3/1/0|
+| Gameplay FPS |58.30|58.32|58.09|58.15|56.05|56.04|
+| 1% / 0.1% / 0.01% lows |36.10/26.65/21.78|37.20/28.88/19.93|34.64/25.39/21.12|33.79/24.17/20.20|38.12/29.69/23.34|36.39/29.61/24.83|
+| P95 / P99 ms |20.29/23.90|20.22/23.76|20.46/25.38|20.61/25.63|22.03/23.71|21.97/24.41|
+| Worst gameplay ms |45.908|50.187|47.350|49.513|46.138|40.543|
+| In band % |45.70|48.36|48.71|48.05|43.52|44.28|
+
+Retain for fewer hitches in both short pairs (14 to 7) and smaller full
+route extremes. Pooled short lows moved from 34.824/25.300/20.960 to
+35.718/26.815/20.505. The 0.01% effect reversed on the long run and
+the 1% low fell. The result needs repetition. Including cuts, Prime 300
+had 5/2/1, 56.03 FPS and lows of 36.04/28.24/21.06. Excluding cuts,
+125.407 s took 39.997 ms, including 0.220 ms in DXGI. The two other
+gameplay hitches were at 122.493 and 122.553 s. Startup primed 5,772
+graphics pipelines with zero bind failures. No logged errors or obvious
+corruption in sampled images. Indirect drop warnings recurred in short
+runs and queue waits during pilot manifest creation. Three focused guard
+and eligibility tests and three pipeline source tests passed. Full
+workspace and supplemental tests deferred for the private benchmark.

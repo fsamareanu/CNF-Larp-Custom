@@ -7,6 +7,7 @@ param(
     [switch]$RetryControl,
     [switch]$UploadControl,
     [switch]$ShapeControl,
+    [switch]$PrimeControl,
     [switch]$IndexOnly
 )
 # Use a disposable checkout. Verification uses a separate index and never writes source files.
@@ -95,6 +96,9 @@ if (!$NeighborControl -and !$SparseControl -and !$MeshControl -and !$LargeReads)
         }
         $steps += $lookup.steps
         if (!$ShapeControl) { $steps += $baseline.'recorder-main-shape' }
+    }
+    if (!$RetryControl -and !$UploadControl -and !$ShapeControl -and !$PrimeControl) {
+        $steps += $baseline.'recorder-main-graphics-prime'
     }
     foreach ($step in $steps) {
         Add-VerifiedPatch $step.path $step.sha256
