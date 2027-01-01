@@ -1607,3 +1607,20 @@ candidate. Sampled screenshots showed no obvious persistent corruption.
 The three-switch subset with background work disabled fell to 18.29 FPS
 at 0.01%. Keep the full profile together. Background thread placement,
 recording priority and the descriptor wake option remain outside it.
+
+### RecorderMain buffer lookup reuse and the late worker handoff
+
+Use the existing LARP_BUFFER_MEMO=1 in the isolated benchmark only. Remove it for control. This keeps buffer lookups valid across changes to textures alone, with distinct invalidation for buffers in [descriptor/stage.rs](https://git.larpcity.xyz/larpcity/larp/src/commit/01d42d501e2310af5358f2f4069841a8da525b05/crates/larp-gpu/src/descriptor/stage.rs). No changes to shaders, cache identity, rendering options or live defaults. Same executable and settings as the preceding background-work baseline. Score 3–140 seconds excluding [120.85,121.05), except All. Order on/off/off/on. Recopy the 1,588-draw seed for each arm. All loaded 83,655 manifest entries.
+
+| Run | Entry ms | All >35/40/50 | Gameplay >35/40/50 | FPS | 1%/0.1%/0.01% | P95/99 ms | Worst ms | Band % |
+|---|---|---|---|---|---|---|---|---|
+| On A |535.0|6/3/0|4/2/0|58.12|35.74/27.17/22.58|20.67/25.00|44.289|47.65|
+| Off A |501.3|8/5/1|6/3/1|58.10|34.91/25.27/19.60|20.61/24.86|51.008|48.16|
+| Off B |519.4|5/2/0|3/0/0|58.33|36.96/29.52/28.23|20.22/23.55|35.420|49.49|
+| On B |447.7|7/3/1|5/2/0|58.16|35.08/26.57/20.48|20.55/25.33|48.824|48.80|
+
+Across 15,927 off and 15,904 on intervals use 1000 divided by the mean of the slowest ceil(N * fraction). Pooled 0.01% rose from 20.89 to 21.48 (+2.8%), >50 fell 1 to 0 and >35 stayed 9. Pooled 1% fell 35.81 to 35.40, 0.1% fell 27.17 to 26.86 and >40 rose 3 to 4. Both directions reversed by pair. Retain under the 2% provisional benchmark rule. The gain is sensitive to Off A and needs full-route confirmation. Off B was the fastest run. One indirect drop warning on On A also occurs on other profiles. No logged errors or obvious persistent corruption in sampled images.
+
+Separate cache-learning screens with memo off, excluded from the matched comparison. Retaining eight new draw keys, three quad keys and three driver blobs yielded 5,800 resident graphics pipelines, 24.42 FPS at 0.01%, four gameplay frames above 35 ms. Carrying subsequent learned entries forward yielded 5,820 resident, 18.04 FPS and seven frames above 35 ms. The frame ending 125.439 s took 55.443 ms with 0.248 ms in Present. Five-second log buckets cannot attribute a specific pipeline wait.
+
+In a separate detailed capture beginning at 119 s, frame 8198 (37.352 ms) waited 8.896 ms on a semaphore. Its sender waited 8.911 ms for a recording worker. Frame 8314 (36.421 ms) had the same pattern at 10.049 and 10.087 ms. The two workers signaled 8 and 9 microseconds before the sender resumed. In the corresponding worker windows, 702 and 754 indirect events including splits. Times overlap. The recorded 6.690 ms PSO wait belonged to frame 8309 (29.349 ms). Target repeated recording work in the last worker, preserving ordering. No inference of a specific shader or cause for the separate 55.443 ms frame.
