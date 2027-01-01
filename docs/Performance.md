@@ -1298,3 +1298,28 @@ Fourteen first-use markers saw made pipelines. No pipeline creation wait
 on that worker explains this interval. Samples include shadow range lookup
 and binding. The measured binds cover only part of the interval. Avoid
 attributing the entire wait to one lock or summing nested spans.
+
+### Recheck the beginning of delayed captures
+
+For the 11–35 s diagnostic above, pass --skip-ms 0 --end-ms 24000 to
+the inspector. It starts at the delayed trigger, so its normal 3-second
+trim would drop 11–14 seconds of gameplay. The complete capture had
+1,322 intervals, 3/2/1 over 35/40/50 ms, including frames 1863 and
+1865 (35.550 and 44.712 ms). The previous count of one applies only
+to the trimmed report. Regular scores still exclude initial world entry.
+
+Frame 1865 spent 32.797 ms in title waits. From 1,881,714 to 1,901,733
+microseconds on the capture clock, the title waited on semaphore 5176.
+Worker 38060 signaled it 10 microseconds before return. Across 620 mip
+requests completed in this interval (142,409,728 bytes requested), 13.339
+ms was spent acquiring and clearing buffers, 0.141 ms acquiring the
+registration lock and 1.013 ms issuing reads. Three samples resolved
+to mimalloc via ReadPool::zeroed. These are completion-based sums,
+not separate additions to the frame. The first job crossed the interval
+boundary. The event frame tag was still 1864. Correlate by timestamp.
+The later 227-list frame is a separate case.
+
+[Exact table reuse experiment](../patches/experiments/recorder-main/2296c035e9de44d9738899df6ef2eed1caadaa39/README.md)
+did not improve the slow-frame count. Both scored arms also had a
+204-list frame above 50 ms near 13.1 s. Neither had a recorded PSO
+creation wait there. Their lighter logging cannot prove identical causes.

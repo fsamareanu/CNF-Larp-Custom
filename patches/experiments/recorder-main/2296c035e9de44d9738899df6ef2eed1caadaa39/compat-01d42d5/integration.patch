@@ -1,0 +1,486 @@
+diff --git a/apps/larp/src/safe_mode.rs b/apps/larp/src/safe_mode.rs
+index e02da475c7eaa2224a91bca622218fdc52ef0716..6953047ba65c02e9f042d451cf4d57a53a62d987 100644
+--- a/apps/larp/src/safe_mode.rs
++++ b/apps/larp/src/safe_mode.rs
+@@ -1068,6 +1068,11 @@ pub fn plan(safe: bool, strict: bool, cache_dir: &Path, given: Given) -> Plan {
+             value: "0".to_owned(),
+             why: "threads that translate lists keep their own priority",
+         },
++        Override {
++            var: "LARP_REPEAT_TABLE_FILL",
++            value: "0".to_owned(),
++            why: "rebuild transient descriptor lists normally while recovering a crash",
++        },
+         Override {
+             var: "LARP_SINGLE_WORD_TABLE",
+             value: "0".to_owned(),
+@@ -1903,6 +1908,7 @@ mod tests {
+         assert!(plan.safe && plan.strict);
+         assert_eq!(value(&plan, "LARP_NIS_IDLE_COPY_TRIM"), Some("0"));
+         assert_eq!(value(&plan, "LARP_BIND_SPARE_TRIM"), Some("0"));
++        assert_eq!(value(&plan, "LARP_REPEAT_TABLE_FILL"), Some("0"));
+         assert_eq!(value(&plan, "LARP_SINGLE_WORD_TABLE"), Some("0"));
+         assert_eq!(value(&plan, "LARP_NO_MODS"), Some("1"));
+         assert_eq!(value(&plan, "LARP_UPSCALER"), Some("off"));
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index e26c8e10ffe0d0b86b3a25a864cce17f6ba1ea7a..d0e7756506ed73a470d648c9bccf8c72fb653b4e 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -1769,6 +1769,10 @@ struct Built {
+     /// list was built from, and by entry the 32 bytes of the record its
+     /// word was found from (none past the heap's end).
+     prior: bool,
++    /// The preceding build carried every entry without re-resolving a record.
++    /// A later retake clears this proof; count and record equality are still
++    /// required before the next fill may reuse the list intact.
++    repeat_ready: bool,
+     layout: u64,
+     records: Vec<Option<[u64; 4]>>,
+     /// The bytes' slots of the list before, while a build reads them (kept for their room).
+@@ -1877,6 +1881,7 @@ impl Built {
+     fn reuse(&mut self) {
+         self.made = false;
+         self.prior = false;
++        self.repeat_ready = false;
+         self.shader_stores = false;
+         self.owed = 0;
+         self.has_lasts = 0;
+@@ -2353,15 +2358,11 @@ const CONST_AT_CACHE_MISS_LIMIT: u16 = 2_048;
+ /// from a root constant) is not written.
+ const LIST_MOST: u32 = 1 << 14;
+ 
+-/// How many of the entries of `table`, a handle that lies in `heap`
+-/// ([`crate::descriptor::Heap::index`]), lie in the heap: the first so
+-/// many. Entry k, at `table` + 32·k, is at or past the heap's start as
+-/// `table` is, so it lies in the heap exactly when it is below the heap's
+-/// end ([`crate::descriptor::Heap::end`]): when k < ceil((end − table) / 32).
+-/// Found once for a table, so that no entry's test divides; past these, an
+-/// entry has no record (`State::list_entry` names the null slot).
++/// Complete 32-byte records left from a table in this view heap.
++/// Heap::index tests the first byte only. A partial last record must
++/// read as missing on both the comparison and the ordinary walk.
+ fn entries_in(heap: &crate::descriptor::Heap, table: u64) -> u32 {
+-    u32::try_from(heap.end().saturating_sub(table).div_ceil(32)).unwrap_or(u32::MAX)
++    u32::try_from(heap.end().saturating_sub(table) / 32).unwrap_or(u32::MAX)
+ }
+ 
+ /// A table's constant view of `size` bytes at `address` inside a piece
+@@ -10797,10 +10798,6 @@ impl State {
+                 && built.heap == heap_key
+                 && built.counts.moved == now.moved;
+             built.made = false;
+-            if from_before {
+-                std::mem::swap(&mut built.bytes, &mut built.before_bytes);
+-            }
+-            built.bytes.clear();
+             let (count, layout_iter) = tablefill::iter(described)?;
+             let same_layout = if from_before && count == built.count {
+                 let most = layout_iter.remaining_upper_bound();
+@@ -10825,6 +10822,38 @@ impl State {
+                 );
+                 built.entries.iter_mut().for_each(|e| *e &= SHAPE);
+             }
++            // A run of fully carried fills needs only the same shape and
++            // exact records rechecked. The baseline still walks/mutates each
++            // entry, rebuilds owing and bytes, and then finds no work owed.
++            // Deep carry diagnostics intentionally take that baseline path.
++            let repeat = from_before && built.repeat_ready && count <= in_heap
++                && table != 0 && heap.handle(first) == Some(table);
++            if repeat {
++                #[cfg(feature = "diagnostics")]
++                let deep = crate::copystat::deep_checks();
++                #[cfg(not(feature = "diagnostics"))]
++                let deep = false;
++                if !deep && built.try_repeat(now, stores, |k| {
++                    // SAFETY: as for the normal carry below, a filled title
++                    // record in the bound view heap, live for this bind.
++                    title(k).map(|_| unsafe { (handle(k) as *const [u64; 4]).read_unaligned() })
++                }) {
++                    tablefill::add(N::BuiltTransient, 1);
++                    tablefill::add(N::Entries, built.entries.len() as u64);
++                    tablefill::add(N::Bytes, built.bytes.len() as u64);
++                    tablefill::add(N::Carries, 1);
++                    tablefill::add(N::Carried, built.entries.len() as u64);
++                    tablefill::add(N::CarriesInPlace, 1);
++                    tablefill::add(N::RepeatFills, 1);
++                    return Some(());
++                }
++                tablefill::add(N::RepeatFallbacks, 1);
++            }
++            built.repeat_ready = false;
++            if from_before {
++                std::mem::swap(&mut built.bytes, &mut built.before_bytes);
++            }
++            built.bytes.clear();
+             if !from_before {
+                 built.words.clear();
+                 built.words.resize(count.max(1) as usize, host.title_null());
+@@ -10918,6 +10947,8 @@ impl State {
+                 built.records[i] = slot_read.map(|s| s.raw);
+                 Some(walked(e, &entry))
+             })?;
++            built.repeat_ready = from_before && carried != 0 && carried == built.entries.len() as u64
++                && !built.has_dups && crate::perf_flags::repeat_table_fill();
+             if changed {
+                 built.packed_shift = None;
+                 (built.chunk, built.offset) = self.put(list, heap_key, host, &built.words)?;
+@@ -10944,6 +10975,7 @@ impl State {
+             // (a staged view's slot moved) is written with the rest anew, as
+             // the draws recorded before read the list where it lies.
+             tablefill::add(N::Retaken, 1);
++            built.repeat_ready = false;
+             let mut changed = false;
+             // Byte slots are appended in entry order during the fill.
+             let mut bytes = built.bytes.iter().copied().peekable();
+@@ -12981,6 +13013,27 @@ fn walked(entry: u32, found: &Entry) -> u32 {
+ }
+ 
+ impl Built {
++    /// The caller has verified the same layout, list, live serial, heap,
++    /// store compatibility and complete record/word/slot vectors. Every
++    /// entry last carried, so under identical counts its own work is still
++    /// valid. Compare actual records (never a pointer or a hash); a missing
++    /// record cannot carry. No mutable scratch or metadata need be rebuilt.
++    #[inline]
++    fn try_repeat(&mut self, now: Counts, stores: bool, mut record: impl FnMut(u32) -> Option<[u64; 4]>) -> bool {
++        if !self.repeat_ready || self.counts != now || self.owed != 0 || self.has_dups
++            || self.entries.len() != self.records.len()
++            || !self.entries.iter().zip(&self.records).all(|(&e, old)| {
++                old.is_some() && record(e & crate::tablefill::INDEX).as_ref() == old.as_ref()
++            })
++        {
++            return false;
++        }
++        self.made = true;
++        self.shader_stores = stores;
++        self.found.clear();
++        true
++    }
++
+     /// Resolves each entry once. A failed build stays invalid and a retry
+     /// starts its pending-work accounting again from zero.
+     #[inline]
+@@ -17347,6 +17400,240 @@ fn indirect_compute_drop_records_the_list_and_its_roots() {
+     );
+ }
+ 
++#[cfg(test)]
++mod repeat_fill_tests {
++    use super::{Built, Counts, Lasts, Own, LASTS_SHIFT, OWN_SHIFT, OWED};
++    use crate::tablefill::INDEX;
++
++    #[test]
++    fn a_repeat_reads_only_whole_records_at_the_end_of_the_heap() {
++        let heap = crate::descriptor::test_view_heap();
++        let table = heap.handle(30).unwrap();
++        assert_eq!(super::entries_in(&heap, table), 2);
++        assert_eq!(heap.index(table + 1), Some(30));
++        assert_eq!(super::entries_in(&heap, table + 1), 1);
++        assert_eq!(super::entries_in(&heap, heap.end() - 1), 0);
++    }
++
++    fn record(k: u32) -> [u64; 4] {
++        let k = u64::from(k);
++        [k + 1, k * 31 + 2, k * 7 + 4, k ^ 0xD12]
++    }
++
++    fn fixture(n: u32) -> Built {
++        let mut built = Built {
++            count: n,
++            words: (0..n).map(|k| 10 + k).collect(),
++            at: (0..n).map(|k| (k + 1) as u16).collect(),
++            records: (0..n).map(|k| Some(record(k))).collect(),
++            entries: (0..n).map(|k| {
++                let own = if k % 3 == 0 { Own::Place } else { Own::None };
++                k | (k / 255) << crate::tablefill::CLASS_SHIFT | (own as u32) << OWN_SHIFT | (Lasts::List as u32) << LASTS_SHIFT
++            }).collect(),
++            bytes: (0..n).filter(|k| k % 3 == 0).map(|k| k as u16).collect(),
++            counts: Counts { moved: 1, buffers: 2, textures: 3, placed: 4, objects: 5 },
++            repeat_ready: true,
++            shader_stores: true,
++            chunk: 17,
++            offset: 2048,
++            ..Default::default()
++        };
++        built.owe();
++        built
++    }
++
++    #[test]
++    fn exact_repeat_keeps_the_consumer_list_and_clears_work_marks() {
++        let mut built = fixture(7);
++        let now = built.counts;
++        built.found = vec![1 << 2];
++        let entries = built.entries.clone();
++        let words = built.words.clone();
++        let at = built.at.clone();
++        let bytes = built.bytes.clone();
++        let records = built.records.clone();
++        let mut visited = Vec::new();
++        assert!(built.try_repeat(now, false, |k| { visited.push(k); Some(record(k)) }));
++        assert_eq!(visited, [0, 1, 2, 3, 4, 5, 6]);
++        assert!(built.made && built.repeat_ready && !built.shader_stores);
++        assert!(built.idle_for(true, now, &[0x7F], &[6]));
++        assert_eq!(built.entries, entries);
++        assert_eq!(built.words, words);
++        assert_eq!(built.at, at);
++        assert_eq!(built.bytes, bytes);
++        assert_eq!(built.records, records);
++        assert_eq!((built.chunk, built.offset), (17, 2048));
++        assert_eq!(built.owing, [0]);
++        assert!(built.found.is_empty());
++    }
++
++    #[test]
++    fn changed_records_or_counts_and_noncarried_lists_keep_baseline() {
++        let mut built = fixture(7);
++        let now = built.counts;
++        // Last record and last dword differ: same pointer/shape and unchanged
++        // earlier descriptor words cannot make the altered record a hit.
++        let mut visited = Vec::new();
++        assert!(!built.try_repeat(now, true, |k| {
++            visited.push(k);
++            let mut r = record(k);
++            if k == 6 { r[3] ^= 1; }
++            Some(r)
++        }));
++        assert_eq!(visited, [0, 1, 2, 3, 4, 5, 6]);
++        assert!(!built.made);
++        assert!(!built.try_repeat(now, true, |k| (k != 3).then(|| record(k))));
++        for changed in [
++            Counts { moved: 8, ..now },
++            Counts { buffers: 8, ..now },
++            Counts { textures: 8, ..now },
++            Counts { placed: 8, ..now },
++            Counts { objects: 8, ..now },
++        ] {
++            assert!(!built.try_repeat(changed, true, |_| panic!("moved counts must refuse before reading")));
++        }
++        built.repeat_ready = false;
++        assert!(!built.try_repeat(now, true, |_| panic!("unproven previous carry")));
++        built.repeat_ready = true;
++        built.has_dups = true;
++        assert!(!built.try_repeat(now, true, |_| panic!("duplicate slot")));
++        built.has_dups = false;
++        built.entries[3] |= OWED;
++        built.owe();
++        assert!(!built.try_repeat(now, true, |_| panic!("work still owed")));
++        built.entries[3] &= !OWED;
++        built.owe();
++        built.records[2] = None;
++        assert!(!built.try_repeat(now, true, |k| (k != 2).then(|| record(k))));
++        built.records[2] = Some(record(2));
++        built.records.pop();
++        assert!(!built.try_repeat(now, true, |_| panic!("incomplete record list")));
++        built.records.push(Some(record(6)));
++        assert!(built.try_repeat(now, true, |k| Some(record(k))));
++    }
++
++    /// The common baseline part of State::stand after an unchanged layout:
++    /// raw record checks, bytes swap, found reset and complete entry/accounting
++    /// walk. No actual title/device is needed; mismatch resolution is modeled
++    /// as a different record and word, not claimed as GPU work.
++    fn baseline(built: &mut Built, input: &[[u64; 4]]) {
++        built.made = false;
++        std::mem::swap(&mut built.bytes, &mut built.before_bytes);
++        built.bytes.clear();
++        built.found.clear();
++        built.found.resize(built.words.len().div_ceil(64), 0);
++        let mut next_bytes = 0;
++        let mut carried = 0;
++        built.rebuild_entries(|b, i, e| {
++            let k = e & INDEX;
++            let was_bytes = b.before_bytes.get(next_bytes) == Some(&(k as u16));
++            next_bytes += usize::from(was_bytes);
++            let rec = input[k as usize];
++            if b.records[i] == Some(rec) {
++                if was_bytes { b.bytes.push(k as u16); }
++                carried += 1;
++            } else {
++                if was_bytes { b.bytes.push(k as u16); }
++                b.found[k as usize / 64] |= 1 << (k % 64);
++                b.words[k as usize] = rec[0] as u32;
++                b.records[i] = Some(rec);
++            }
++            Some(e)
++        }).unwrap();
++        built.repeat_ready = carried == built.entries.len();
++        built.found.clear();
++        built.made = true;
++    }
++
++    #[test]
++    fn repeat_and_baseline_agree_on_words_and_work_then_changed_record_is_rebuilt() {
++        let mut fast = fixture(7);
++        let mut slow = fixture(7);
++        let mut input: Vec<_> = (0..7).map(record).collect();
++        let now = fast.counts;
++        assert!(fast.try_repeat(now, true, |k| Some(input[k as usize])));
++        baseline(&mut slow, &input);
++        assert!(fast.idle_for(true, now, &[0x7F], &[6]));
++        assert_eq!(fast.words, slow.words);
++        assert_eq!(fast.entries, slow.entries);
++        assert_eq!(fast.owing, slow.owing);
++        assert_eq!(fast.bytes, slow.bytes);
++        assert_eq!(fast.at, slow.at);
++        assert_eq!(fast.records, slow.records);
++        // Same address/shape; word in the final title record changes. The
++        // candidate refuses before the baseline resolves that new record.
++        input[6][0] = 777;
++        fast.made = false;
++        assert!(!fast.try_repeat(now, true, |k| Some(input[k as usize])));
++        baseline(&mut fast, &input);
++        baseline(&mut slow, &input);
++        assert_eq!(fast.words, [10, 11, 12, 13, 14, 15, 777]);
++        assert_eq!(fast.words, slow.words);
++        assert_eq!(fast.records, slow.records);
++        assert!(!fast.repeat_ready);
++        baseline(&mut fast, &input);
++        assert!(fast.repeat_ready);
++        assert!(fast.try_repeat(now, true, |k| Some(input[k as usize])));
++    }
++
++    /// cargo test -p larp-gpu --release --lib draw::repeat_fill_tests::repeat_fill_cpu_ab -- --exact --ignored --nocapture
++    #[test]
++    #[ignore = "CPU-only repeated transient metadata A/B; no native GPU or title"]
++    fn repeat_fill_cpu_ab() {
++        use std::{hint::black_box, time::Instant};
++        for n in [16, 64, 256, 512] {
++            for change_every in [0, 4, 1] {
++                let mut baseline_ns = Vec::new();
++                let mut candidate_ns = Vec::new();
++                let mut candidate_hits = 0;
++                for run in 0..9 {
++                    for candidate in [run % 2 == 0, run % 2 != 0] {
++                        let mut b = fixture(n);
++                        let mut input: Vec<_> = (0..n).map(record).collect();
++                        let now = b.counts;
++                        let calls = 32_768;
++                        let mut hits = 0;
++                        let start = Instant::now();
++                        for i in 0..calls {
++                            if change_every != 0 && i % change_every == 0 {
++                                input[n as usize - 1][0] ^= 1;
++                            }
++                            let input = black_box(&input);
++                            b.made = false;
++                            if candidate && b.try_repeat(now, true, |k| Some(input[k as usize])) {
++                                hits += 1;
++                            } else {
++                                baseline(&mut b, input);
++                            }
++                            black_box(&b);
++                        }
++                        let ns = start.elapsed().as_nanos() as f64 / f64::from(calls);
++                        // First run warms each branch; remaining four AB and
++                        // four BA runs have the same ordering for all patterns.
++                        if run != 0 {
++                            if candidate { candidate_ns.push(ns); candidate_hits += hits; } else { baseline_ns.push(ns); }
++                        }
++                        assert_eq!(b.records.last().unwrap().as_ref(), input.last());
++                        assert!(b.found.is_empty() && b.owed == 0 && b.owing.iter().all(|&w| w == 0));
++                        assert_eq!(b.words[n as usize - 1], if change_every == 0 { 10 + n - 1 } else { input[n as usize - 1][0] as u32 });
++                        if candidate {
++                            // Each mixed four-call cycle has a changed record,
++                            // one slower retraining fill and two exact hits.
++                            let expected = match change_every { 0 => calls, 4 => calls / 2, _ => 0 };
++                            assert_eq!(hits, expected);
++                        }
++                    }
++                }
++                baseline_ns.sort_by(f64::total_cmp);
++                candidate_ns.sort_by(f64::total_cmp);
++                let median = |times: &[f64]| (times[3] + times[4]) / 2.0;
++                println!("entries={n}, change_every={change_every}: baseline {:.1} ns ({:.1}..{:.1}), candidate {:.1} ns ({:.1}..{:.1}); hits {candidate_hits}, paired runs 8",
++                    median(&baseline_ns), baseline_ns[0], baseline_ns[7], median(&candidate_ns), candidate_ns[0], candidate_ns[7]);
++            }
++        }
++    }
++}
++
+ #[cfg(test)]
+ mod draw_bind_tests {
+     use super::{Built, LASTS_SHIFT, Lasts, OWED};
+diff --git a/crates/larp-gpu/src/perf_flags.rs b/crates/larp-gpu/src/perf_flags.rs
+index 47cdbbebf59c604183fef270f7e15cb92f862917..def8ecd415ffee571ee736c2353de29f483b3bde 100644
+--- a/crates/larp-gpu/src/perf_flags.rs
++++ b/crates/larp-gpu/src/perf_flags.rs
+@@ -5,6 +5,14 @@
+ 
+ use std::sync::OnceLock;
+ 
++/// Whether a fully carried transient table may keep its metadata intact on
++/// a subsequent exact repeat fill (opt-in until measured on representative titles).
++#[inline]
++pub(crate) fn repeat_table_fill() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| larp_core::switch::asked("LARP_REPEAT_TABLE_FILL").unwrap_or(false))
++}
++
+ #[cfg(test)]
+ thread_local! {
+     static OPT_RELEASE_HELD_OVERRIDE: std::cell::Cell<Option<bool>> =
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
+index 5d9c9189e6ed1de63c60120a460cc8963b4329a1..60317ab17371bc90131ffd79e7269b1517743cee 100644
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
+@@ -231,6 +231,7 @@ const RUNTIME_ONLY: &[&str] = &[
+     "LARP_CONSTANTS_ANY_ROW",
+     "LARP_DIRTY_UPLOAD",
+     "LARP_FAST_BIND_DIRTY",
++    "LARP_REPEAT_TABLE_FILL",
+     "LARP_SINGLE_WORD_TABLE",
+     // Only which submissions of the two host queues wait for each other.
+     "LARP_NARROW_RT_ORDER",
+@@ -2729,6 +2730,8 @@ mod tests {
+         assert!(RUNTIME_ONLY.contains(&"LARP_COALESCE_COPY_SUBMIT"));
+         assert!(!affects_blobs(OsStr::new("LARP_COALESCE_COPY_SUBMIT")));
+         assert!(RUNTIME_ONLY.contains(&"LARP_FAST_BIND_DIRTY"));
++        assert!(RUNTIME_ONLY.contains(&"LARP_REPEAT_TABLE_FILL"));
++        assert!(!affects_blobs(OsStr::new("LARP_REPEAT_TABLE_FILL")));
+         assert!(RUNTIME_ONLY.contains(&"LARP_SINGLE_WORD_TABLE"));
+         assert!(!affects_blobs(OsStr::new("LARP_FAST_BIND_DIRTY")));
+         assert!(RUNTIME_ONLY.contains(&"LARP_NARROW_RT_ORDER"));
+diff --git a/crates/larp-gpu/src/tablefill.rs b/crates/larp-gpu/src/tablefill.rs
+index fb47f9c84e8876ad10e00ceacc310907c26795c2..d568dae4fe938a0e3b751e8160abb26312951cc6 100644
+--- a/crates/larp-gpu/src/tablefill.rs
++++ b/crates/larp-gpu/src/tablefill.rs
+@@ -455,6 +455,8 @@ pub(crate) enum N {
+     Carries,
+     Carried,
+     CarriesInPlace,
++    RepeatFills,
++    RepeatFallbacks,
+     /// Diagnostics builds' check: carried entries
+     /// whose word was found again as a build finds it, and those found
+     /// another.
+@@ -570,7 +572,7 @@ fn text(v: &[f64; COUNTS]) -> String {
+          entries' work owed again (a write lock on an object opened); {:.1} lists copied forward into a bind's scratch \
+          chunk; {:.1} draws or dispatches dropped for a table nothing described; {:.1} fills whose layout has +10 or +12 \
+          set; {:.0} transient lists built from the list of the fill before at their root slot, {:.0} entries carried \
+-         from it, {:.0} of those lists in its place (no word changed); root arguments at a bind, sent and not sent as \
++         from it, {:.0} of those lists in its place (no word changed); exact repeat fills {:.0}, fallback {:.0}; root arguments at a bind, sent and not sent as \
+          the host list had them: tables {:.0} and {:.0}, views {:.0} and {:.0}, blocks of constants {:.0} and {:.0}{}",
+         at(N::Fills),
+         at(N::BuiltTransient),
+@@ -592,6 +594,8 @@ fn text(v: &[f64; COUNTS]) -> String {
+         at(N::Carries),
+         at(N::Carried),
+         at(N::CarriesInPlace),
++        at(N::RepeatFills),
++        at(N::RepeatFallbacks),
+         at(N::RootTables),
+         at(N::RootTablesSame),
+         at(N::RootViews),
+diff --git a/docs/environment-variables.md b/docs/environment-variables.md
+index 0301b31a154bf398f214e17faa085d01b4af45ea..f68259c9e83160485610196da40698634318d074 100644
+--- a/docs/environment-variables.md
++++ b/docs/environment-variables.md
+@@ -641,6 +641,7 @@ The F10 unit tests set `LARP_TEST_F10_CONTROLS_CHILD` to the parent test process
+ | `LARP_TEST_WARP_THREADS_CHILD` | set by the test itself | unset | **Tests only** (`crates/larp-gpu/src/warp_turns_test.rs`). Marks a child process for the WARP shader test or the hardware submission test. A normal build does not read it. |
+ | `LARP_SKIP_REPEATED_TARGETS` | `1`/`on`/`true`/`yes` to enable; `0`/`off`/`false`/`no`, unset, empty, or an unknown value keeps it off (the latter with a warning; takes effect on restart) | off | Experimental: leaves out a bind of render targets that names the same views of the same textures as the last bind on the list. Recorded as before: the first bind after a reset or after a pass of the layer's, one with a texture whose host copy is new, and, with ray reconstruction on, each bind that has the shape of its G-buffer pass. A build with diagnostics reports the binds recorded and left out per frame. Becomes the default, or is removed, after those counts and an in-game comparison. Runtime-only; no shader identity change. |
+ | `LARP_VIEW_AGE` | `0`/`off`, `1`/`on` | on under Wine, off on Windows | Temporary A/B switch (to be removed once validated): a streamed texture's host view is made ahead, and its slot waits until every submission started before the view was made has finished, so no list on the card reads a view younger than itself (NVIDIA on Linux: Xid 109 / Xid 31 hangs). An off word only counts such slot writes in the log (`view age` line); an on word turns the hold on outside Wine. |
++| `LARP_REPEAT_TABLE_FILL` | `1` enables; unset/`0` disables (restart) | `0` (off) | Reuse the metadata and scratch list of an exact repeat transient descriptor fill after a fully carried fill, with unchanged counts and exact record comparison. Safe Mode disables it; no shader or pipeline cache change. |
+ | `LARP_OPT_DRAW_BIND` | `1`/`on`/`true`/`yes` to enable; `0`/`off`/`false`/`no`, unset, empty, or an unknown value keeps it off (the latter with a warning; takes effect on restart) | `1` ([`LARP_FAST_DEFAULTS`](#performance-options-on-by-default)); without it `0` (off) | Opt-in hot draw/descriptor bind fast paths adapted from `Androtim--MiniVI` (`c021cd18`): batches per-list dynamic slot returns under one `SHADER_HEAPS` lock, caches `CheckFeatureSupport` typed-UAV support in a lock-free table without poisoning on early `None`, skips count-invalidation rescans when no resolved entry depends on the changed count, and skips `State::stand` owed-bit loops when stage reads are disjoint from owed slots. |
+ | `LARP_SOUND_PACERS` | `1` to `16` | `3` for any such thread and `3` more for one that works under 5 % of the time | How many of the game's threads that sleep 1 and 2 ms over and over may join the `"Pro Audio"` class (see `LARP_SOUND_THREADS`), in the order they ask. A number is for any thread that works under 30 % of the time; the default keeps places for the clocks of the game's sound, which hardly work, so that job workers do not take them. A thread that ends gives its place back. `play.log` names each thread with its name, start routine (as an offset in the game's image), priority and whether it got a place (`class`). Runtime-only. For finding out which threads need one; to be removed once that is known. |
+ | `LARP_SOUND_THREADS` | `0`/`off` to disable (`1` enables, takes effect on restart) | on | Registers the XMA decoder workers (unless `LARP_XMA_PRIORITY` is set), guest audio packet feeders (`ADVANCE_XMA_READ`), and the low-CPU `1..=2 ms` sleep pacers that get a place (`LARP_SOUND_PACERS`) in Windows' `"Pro Audio"` MMCSS class via dynamically loaded `avrt.dll`. Each thread releases its registration on exit. Cache impact: NONE. |
