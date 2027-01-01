@@ -1386,3 +1386,31 @@ no obvious corruption. Even against the earlier control, the pilot had
 more long frames and worse lows. Keep it experimental. The 198-list
 frame at 116.87 s took 64.267 and 53.315 ms in two pilot captures.
 The critical path there needs direct measurement before blaming refill.
+
+
+### Checking first compute use against startup preparation
+
+[Isolated probe](../patches/experiments/recorder-main/compat-prime-probe/integration.patch)
+on c5d291f8c3d271cd9a138fefc3e56ba25d4b5230 replays to
+2ca45492c79c7965538e0b4e6f4b5c04c9e62105. This replaces the native
+compute priming pilot for diagnosis only. Keep first-bind exclusion intact.
+Use the benchmark profile with bindphases,psouse in LARP_RECORDER_FEATURES.
+For first compute calls taking at least 100 us, join psoprime to psouse
+by timestamp, thread and pipeline. Columns A/B/C are the startup bind
+in ns (0 if absent, minimum 1 for success), actual DIRECT list flag and
+PSO address. Startup timing travels with the wrapper, not an address map.
+Prepare a fresh manifest. Shader translation and PSO descriptions unchanged.
+
+Locked release and 20 focused tests passed. Full suite deferred for this
+diagnostic. Warm manifest 83,652, prepared 2,681, failures zero. Over
+3–140 s there were 6/4/1 frames over 35/40/50 ms. Excluding only the
+120.85–121.05 s transition gave 4/2/0, 58.04 FPS, lows 35.88/27.09,
+P95/P99 20.61/24.18 ms and 46.08% in band. Entry 530.7 ms. No errors or
+event loss, one indirect drop warning. No obvious persistent corruption.
+
+All 370 slow first compute calls across the capture had already been
+prepared on COMPUTE and ran on DIRECT. Frame 2105 at 15.912 s took
+43.205 ms with 227 lists. Its 33 such calls totaled 13.259 ms across
+threads versus 16.722 ms in startup preparation. Overlapping durations
+are not additive frame cost. Missing startup coverage cannot explain
+these calls. List type causality remains unproven. Control restored.

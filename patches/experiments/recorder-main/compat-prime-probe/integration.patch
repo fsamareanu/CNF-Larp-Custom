@@ -1,0 +1,173 @@
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index e26c8e10ffe0d0b86b3a25a864cce17f6ba1ea7a..9285bf927cf85e0d32b5330f99f63d6852ab5d35 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -7868,7 +7868,7 @@ impl State {
+             bind_timer.phase(BindPhase::Admission);
+             p.first_bind.run(|| {
+                 // SAFETY: an open list and a live pipeline.
+-                bind_timer.observe_pipeline(&p.first_bind.uses, p.pso.as_raw() as u64, || unsafe {
++                bind_timer.observe_pipeline(&p.first_bind.uses, p.pso.as_raw() as u64, list.is_direct, || unsafe {
+                     l.SetPipelineState(&p.pso)
+                 });
+             });
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+index b2d9977735c28fe2bdd951e458969daed18843f1..cdd2bb9579c8731463807ea665d6e720143313a8 100644
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -487,6 +487,26 @@ impl Pending {
+         if made.is_none() || !self.release_finished(always_keep, keep_drawn || keep_quad) {
+             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
+             kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
++            if let Some(pipeline) = made.as_ref() {
++                if should_prime_native(
++                    pipeline.compute,
++                    warming_up(),
++                    self.asked.load(Ordering::Relaxed),
++                    crate::queues::compute_type() == crate::queues::COMPUTE_TYPE,
++                ) && crate::host::is_nvidia_on_windows()
++                {
++                    match prime_native(pipeline) {
++                        Ok(()) => {
++                            PRIMED_NATIVE.fetch_add(1, Ordering::Relaxed);
++                        }
++                        Err(error) => {
++                            if PRIME_FAILURES.fetch_add(1, Ordering::Relaxed) == 0 {
++                                tracing::warn!(?error, "native compute preparation failed, retaining normal bind");
++                            }
++                        }
++                    }
++                }
++            }
+             self.publish(made);
+         } else {
+             RELEASED.fetch_add(1, Ordering::Relaxed);
+@@ -1463,6 +1483,38 @@ impl SystemCommit {
+     }
+ }
+ 
++static PRIMED_NATIVE: AtomicU64 = AtomicU64::new(0);
++static PRIME_FAILURES: AtomicU64 = AtomicU64::new(0);
++
++fn should_prime_native(compute: bool, holding: bool, asked: u64, native: bool) -> bool {
++    compute && holding && asked == u64::MAX && native
++}
++
++// A DIRECT scratch list need not follow the same driver path as a native
++// COMPUTE list. Do this before publication and leave FirstBind untouched.
++fn prime_native(pipeline: &HostPipeline) -> windows::core::Result<()> {
++    use windows::Win32::Graphics::Direct3D12::{ID3D12CommandAllocator, ID3D12GraphicsCommandList};
++
++    let Some(host) = crate::host::host() else {
++        return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
++    };
++    let kind = crate::queues::COMPUTE_TYPE;
++    // SAFETY: the retained compute PSO and root belong to this device.
++    // The private allocator and pipeline outlive Close. No commands are
++    // submitted and the allocator is never reset or shared.
++    unsafe {
++        let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(kind)?;
++        let list: ID3D12GraphicsCommandList = host.device.CreateCommandList(0, kind, &allocator, None)?;
++        list.SetComputeRootSignature(&pipeline.root);
++        let started = std::time::Instant::now();
++        list.SetPipelineState(&pipeline.pso);
++        let elapsed = started.elapsed();
++        list.Close()?;
++        pipeline.first_bind.uses.primed(elapsed);
++        Ok(())
++    }
++}
++
+ /// Graphics pipelines kept for draws, including those retained at warmup, compute
+ /// pipelines kept resident (all by default; previously dispatched with
+ /// `LARP_KEEP_COMPUTE=dispatched`), and pipelines released as soon as made
+@@ -4212,6 +4264,8 @@ fn progress() {
+                     let measured = MAKE_TIMES.read().shader_weight();
+                     tracing::info!(
+                         made,
++                        primed_native = PRIMED_NATIVE.load(Ordering::Relaxed),
++                        prime_failures = PRIME_FAILURES.load(Ordering::Relaxed),
+                         resident_graphics = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
+                         not_kept_card_ceiling = CARD_PRELOAD_REFUSED.load(Ordering::Relaxed),
+                         loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
+@@ -10342,6 +10396,15 @@ mod tests {
+         drop(making);
+     }
+ 
++    #[test]
++    fn native_prime_requires_unrequested_compute_in_native_warmup() {
++        assert!(should_prime_native(true, true, u64::MAX, true));
++        assert!(!should_prime_native(false, true, u64::MAX, true));
++        assert!(!should_prime_native(true, false, u64::MAX, true));
++        assert!(!should_prime_native(true, true, 0, true));
++        assert!(!should_prime_native(true, true, u64::MAX, false));
++    }
++
+     #[test]
+     fn the_menu_and_the_loading_screen_lend_the_reserve_until_they_end() {
+         super::super::isolated_pipeline_test(&[("LARP_PIPELINE_HOLD_RESERVE", "")], || {
+diff --git a/crates/larp-recorder/src/handoff.rs b/crates/larp-recorder/src/handoff.rs
+index 7419aebde6fa515c7de232ab9aef0e33589d77d4..3b97e0e2de4ae0ea9680f0754e73816d532b0dfb 100644
+--- a/crates/larp-recorder/src/handoff.rs
++++ b/crates/larp-recorder/src/handoff.rs
+@@ -89,7 +89,7 @@ fn selected(kind: &str, bits: usize) -> bool {
+         "recycle" => 19,
+         "idxhead" | "idxkernel" | "idxblocks" | "idxblockkernel" => 21,
+         "rtprep" | "rtinputs" | "rtsize" | "rtrefresh" | "rtfinish" => 20,
+-        "psouse" => 17,
++        "psouse" | "psoprime" => 17,
+         "rtbatch" | "rtcalls" | "rtpeak" => 18,
+         "bindprobe" | "dispatchprobe" => 15,
+         "indirect" | "indirectsplit" => 24,
+@@ -172,11 +172,17 @@ impl Breakdown {
+ // Low 48 bits: starts. High 16: calls not yet returned. Neither counter
+ // can wrap in a capture (even 1 billion starts/s for 600 s fits).
+ #[derive(Default)]
+-pub struct PipelineUses(std::sync::atomic::AtomicU64);
++pub struct PipelineUses(std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64);
+ 
+ const BUSY: u64 = 1 << 48;
+ 
+ impl PipelineUses {
++    // Set before publication on this exact wrapper. Zero means no successful
++    // scratch bind. Retain the identity even if the driver reuses an address.
++    pub fn primed(&self, duration: Duration) {
++        self.1.store((duration.as_nanos() as u64).max(1), Relaxed);
++    }
++
+     #[inline]
+     fn track(&self, set: impl FnOnce()) -> u64 {
+         // No data is published through this count. The modification order
+@@ -212,13 +218,17 @@ impl Bind {
+         }
+     }
+     #[inline]
+-    pub fn observe_pipeline(&mut self, uses: &PipelineUses, id: u64, set: impl FnOnce()) {
++    pub fn observe_pipeline(&mut self, uses: &PipelineUses, id: u64, direct: bool, set: impl FnOnce()) {
+         if !requested("psouse") {
+             return self.pipeline(set);
+         }
+         let prior = uses.track(|| self.pipeline(set));
+         if self.2 >= 102 {
+-            mark_at(Instant::now(), "psouse", self.2 - 2, prior, id);
++            let now = Instant::now();
++            mark_at(now, "psouse", self.2 - 2, prior, id);
++            if self.1 && prior == 0 {
++                mark_at(now, "psoprime", uses.1.load(Relaxed), u64::from(direct), id);
++            }
+         }
+     }
+ 
+@@ -720,7 +730,12 @@ mod tests {
+         }
+         assert!(selected("psouse", parse("psouse").unwrap()));
+         assert!(!selected("psouse", parse("bindphases,pipelinebind").unwrap()));
++        assert!(selected("psoprime", parse("psouse").unwrap()));
++        assert!(!selected("psoprime", parse("bindphases").unwrap()));
+         let a = PipelineUses::default();
++        assert_eq!(a.1.load(Relaxed), 0);
++        a.primed(Duration::ZERO);
++        assert_eq!(a.1.load(Relaxed), 1);
+         let b = PipelineUses::default();
+         assert_eq!(a.track(|| assert_eq!(a.track(|| {}), BUSY + 1)), 0);
+         assert_eq!(a.track(|| {}), 2);
