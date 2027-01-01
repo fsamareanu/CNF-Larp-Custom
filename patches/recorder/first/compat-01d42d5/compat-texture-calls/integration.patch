@@ -1,0 +1,97 @@
+diff --git a/crates/larp-gpu/src/resource.rs b/crates/larp-gpu/src/resource.rs
+index ec5795ac3516a255ac3bffd87513dbee48282763..77744ebb7b7c06cf2e9b6a9da2a4f203f6e15273 100644
+--- a/crates/larp-gpu/src/resource.rs
++++ b/crates/larp-gpu/src/resource.rs
+@@ -3670,12 +3670,23 @@ fn host_texture(
+     let pool_clear = pool_clear_value(clear_value, &pool_d);
+     let pool_desc1 = D3D12_RESOURCE_DESC1 { Flags: pool_plain.Flags, ..desc1 };
+     let in_pool = if at != 0 { crate::poolheap::texture(at, &pool_plain, placement) } else { None };
++    // Only time the driver call. Each fallback or cast retry gets its own
++    // record, even when the resource is later rejected by the layer.
++    let report = |start: Option<std::time::Instant>, kind, ok: bool| {
++        if let Some(start) = start {
++            let end = std::time::Instant::now();
++            let extent = (desc1.Width << 32) | u64::from(desc1.Height);
++            let meta = (u64::from(d.flags) << 32) | (u64::from(d.format) << 1) | u64::from(ok);
++            crate::handoff::mark_at(end, kind, end.duration_since(start).as_nanos() as u64, extent, meta);
++        }
++    };
+     let make = |casts: &[u32]| {
+         let formats: Vec<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT> =
+             casts.iter().map(|&f| windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32)).collect();
+         let mut texture: Option<ID3D12Resource> = None;
+         if let Some((pool_heap, offset)) = &in_pool {
+             let _zone = larp_tracy::zone!("host texture: CreatePlacedResource2");
++            let start = crate::handoff::recording("texalias").then(std::time::Instant::now);
+             // SAFETY: as the committed creation below, in a live heap at
+             // an offset of its layout's.
+             let made = unsafe {
+@@ -3689,6 +3700,7 @@ fn host_texture(
+                     &mut texture,
+                 )
+             };
++            report(start, "texalias", made.is_ok() && texture.is_some());
+             match (made, texture.take()) {
+                 (Ok(()), Some(t)) if crate::poolheap::hold(&t, pool_heap) => {
+                     pooled.set(true);
+@@ -3725,6 +3737,7 @@ fn host_texture(
+         let mut placed_desc = desc1;
+         if let Some(piece) = crate::texheap::title_piece(host, &mut placed_desc, casts) {
+             let _zone = larp_tracy::zone!("host texture: CreatePlacedResource2 in a heap");
++            let start = crate::handoff::recording("texpiece").then(std::time::Instant::now);
+             // SAFETY: as the committed creation below, in a piece of a live
+             // heap of the size and alignment the device gave for this
+             // description and these formats.
+@@ -3739,6 +3752,7 @@ fn host_texture(
+                     &mut texture,
+                 )
+             };
++            report(start, "texpiece", made.is_ok() && texture.is_some());
+             match (made, texture.take()) {
+                 (Ok(()), Some(t)) => {
+                     if piece.attach(&t) {
+@@ -3767,6 +3781,7 @@ fn host_texture(
+             }
+         }
+         let _zone = larp_tracy::zone!("host texture: CreateCommittedResource3");
++        let start = crate::handoff::recording("texcommit").then(std::time::Instant::now);
+         // SAFETY: a description of the host's layout, a clear value of the
+         // same (format, then color or depth and stencil), the formats as
+         // many as given; the out pointer is ours.
+@@ -3782,6 +3797,7 @@ fn host_texture(
+                 &mut texture,
+             )
+         };
++        report(start, "texcommit", made.is_ok() && texture.is_some());
+         made.map(|()| texture)
+     };
+     let mut made = make(&casts);
+diff --git a/crates/larp-recorder/src/handoff.rs b/crates/larp-recorder/src/handoff.rs
+index 7419aebde6fa515c7de232ab9aef0e33589d77d4..ec41746888054bed5fb326b5580b999b23d23819 100644
+--- a/crates/larp-recorder/src/handoff.rs
++++ b/crates/larp-recorder/src/handoff.rs
+@@ -98,7 +98,7 @@ fn selected(kind: &str, bits: usize) -> bool {
+         "reset" | "closed" | "commands" => 5,
+         "bind" => return bits & ((1 << 5) | (1 << 12) | (1 << 14)) != 0,
+         "bindpeak" => return bits & (1 << 14) != 0,
+-        "mip" | "ready" | "retire" | "pressure" => 6,
++        "mip" | "ready" | "retire" | "pressure" | "texalias" | "texpiece" | "texcommit" => 6,
+         "pick" | "resolve" | "mirrorpeak" | "heap" | "publish" => 7,
+         "pso" | "blob" | "compile" | "psomake" | "psowait" | "psodeclare" | "psofirst" => 8,
+         "request" | "read" | "unpack" | "storage" | "landing" | "mipreg" | "mipissue" | "mipjob" => 9,
+@@ -727,6 +727,15 @@ mod tests {
+         assert_eq!(b.track(|| {}), 0);
+     }
+ 
++    #[test]
++    fn texture_calls_only_use_memory() {
++        for kind in ["texalias", "texpiece", "texcommit"] {
++            assert!(selected(kind, parse("memory").unwrap()));
++            assert!(selected(kind, parse("all").unwrap()));
++            assert!(!selected(kind, parse("descriptors,submission").unwrap()));
++        }
++    }
++
+     #[test]
+     fn bind_phases_report_the_longest_contiguous_section() {
+         let bits = parse("bindphases").unwrap();

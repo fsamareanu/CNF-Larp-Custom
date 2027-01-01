@@ -129,6 +129,7 @@ fn frame(out: &mut impl Write, f: &Frame, c: &Coverage, peer: Option<&Frame>) ->
     super::recorder_binds::samples_json(out, f)?;
     super::recorder_mips::json(out, f)?;
     super::recorder_jobs::json(out, f)?;
+    super::recorder_textures::json(out, f)?;
     super::recorder_binds::indirect_json(out, f)?;
     super::recorder_binds::admissions_json(out, f)?;
     super::recorder_pending::json(out, f)?;

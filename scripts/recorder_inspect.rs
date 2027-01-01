@@ -6,6 +6,7 @@ mod recorder_json;
 mod recorder_memory;
 mod recorder_mips;
 mod recorder_jobs;
+mod recorder_textures;
 mod recorder_exports;
 mod recorder_output;
 mod recorder_evidence;
@@ -146,6 +147,9 @@ const METRICS: &[&str] = &[
     "stack",
     "storage",
     "submitlock",
+    "texalias",
+    "texcommit",
+    "texpiece",
     "thread",
     "ticketlist",
     "unpack",
@@ -546,6 +550,7 @@ struct Frame {
     binds: recorder_binds::Binds,
     mip_steps: recorder_mips::Steps,
     job_intervals: Vec<Event>,
+    texture_calls: Vec<Event>,
     drain: Option<Event>,
     audit: recorder_wakes::Audit,
     longest_call: Option<Event>,
@@ -748,6 +753,7 @@ fn measure(prev: Event, ret: Event, events: &[Event]) -> Frame {
             "jobahead" | "joborder" | "jobpops" | "jobreserve" | "jobflags" | "jobqueue" | "jobpick" => {
                 f.job_intervals.push(e);
             }
+            "texalias" | "texcommit" | "texpiece" => f.texture_calls.push(e),
             "relay" => f.relays.push(e),
             "psomake" => f.makers.push(e),
             "psowait" => f.pending.push(recorder_pending::Wait::new(e)),
@@ -1677,6 +1683,7 @@ fn render(
         recorder_binds::show(out, f)?;
         recorder_mips::show(out, f)?;
         recorder_jobs::show(out, f)?;
+        recorder_textures::show(out, f)?;
         recorder_packed::show(out, f)?;
         recorder_sync::show(out, f)?;
         recorder_pending::show(out, f)?;

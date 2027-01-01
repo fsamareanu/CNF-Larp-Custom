@@ -202,6 +202,7 @@ fn describe(f: &Frame, e: Event) -> String {
             ms(f.hi - e.at)
         ),
         "mip" => format!("{a} bytes · {:.3} ms", ms(c)),
+        "texalias" | "texcommit" | "texpiece" => super::recorder_textures::describe(e),
         "jobgate" => format!("Batch {a}, part {b}: eligible to start {c} µs"),
         "jobentry" => format!("Batch {a}, part {b}: worker entry to start {c} µs"),
         "jobrun" => format!("Batch {a}, part {b}: execution {c} µs"),
