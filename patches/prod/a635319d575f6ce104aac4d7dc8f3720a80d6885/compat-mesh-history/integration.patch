@@ -1,0 +1,147 @@
+diff --git a/crates/larp-gpu/src/pipeline/created/sparse.rs b/crates/larp-gpu/src/pipeline/created/sparse.rs
+index d8963ea4d665a467a6ee8a6be8a5c68a4848b94a..8a78eb0e0e87ab280b1ca2798a9184936cc4c5f0 100644
+--- a/crates/larp-gpu/src/pipeline/created/sparse.rs
++++ b/crates/larp-gpu/src/pipeline/created/sparse.rs
+@@ -11,7 +11,7 @@ const LIMIT: usize = 1536;
+ struct Recipe {
+     drawn: bool,
+     vertex: bool,
+-    mesh: bool,
++    mesh: Option<u64>,
+     state: Option<usize>,
+     pixel: Option<u64>,
+ }
+@@ -36,7 +36,7 @@ pub(super) fn predict<'a>(
+             .state
+             .map(|raw| *state_ids.entry(raw).or_insert(next));
+         recipes.push(Recipe {
+-            mesh: matches!(shaders.first(), Some(("mesh", _))),
++            mesh: shaders.first().and_then(|&(stage, hash)| (stage == "mesh").then_some(hash)),
+             state,
+             drawn: history.contains(&listed.key_cached(states)),
+             vertex: matches!(shaders.first(), Some(("vertex", _))),
+@@ -86,6 +86,7 @@ fn select(recipes: &[Recipe], limit: usize) -> Vec<bool> {
+         }
+     }
+     extend_mesh(recipes, &frequency, &mut hints, 1024);
++    extend_familiar_mesh(recipes, &frequency, &mut hints, 320);
+     hints
+ }
+ 
+@@ -110,7 +111,7 @@ fn extend_mesh(
+         if remaining == 0 {
+             break;
+         }
+-        if recipe.drawn || !recipe.mesh || hints[i] {
++        if recipe.drawn || recipe.mesh.is_none() || hints[i] {
+             continue;
+         }
+         let (Some(pixel), Some(state)) = (recipe.pixel, recipe.state) else {
+@@ -141,15 +142,88 @@ fn extend_mesh(
+     }
+ }
+ 
++// A mesh seen on another material can appear with a new pixel shader.
++// Require independent evidence for the exact state nearby. Neither a
++// previous hint nor an unrelated draw with the same pixel is evidence.
++fn extend_familiar_mesh(
++    recipes: &[Recipe],
++    frequency: &HashMap<u64, usize>,
++    hints: &mut [bool],
++    budget: usize,
++) {
++    const NEAR: usize = 24;
++    let seen: HashSet<_> = recipes
++        .iter()
++        .filter(|r| r.drawn)
++        .filter_map(|r| r.mesh)
++        .collect();
++    let mut left = budget;
++    for (i, recipe) in recipes.iter().enumerate() {
++        if left == 0 {
++            break;
++        }
++        if recipe.drawn || hints[i] {
++            continue;
++        }
++        let (Some(mesh), Some(pixel), Some(state)) = (recipe.mesh, recipe.pixel, recipe.state) else {
++            continue;
++        };
++        if frequency[&pixel] > 8 || !seen.contains(&mesh) {
++            continue;
++        }
++        let around = |n: usize| &recipes[i.saturating_sub(n)..recipes.len().min(i + n + 1)];
++        if !around(1).iter().any(|r| r.drawn)
++            && around(NEAR)
++                .iter()
++                .any(|r| r.drawn && r.state == Some(state))
++        {
++            hints[i] = true;
++            left -= 1;
++        }
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn familiar_mesh_needs_a_real_state_anchor_and_has_a_separate_budget() {
++        let mut rows: Vec<_> = (0..100).map(|_| row(false, false, None)).collect();
++        rows[0].drawn = true;
++        rows[0].mesh = Some(11);
++        rows[0].state = Some(1);
++        rows[50].drawn = true;
++        rows[50].mesh = Some(12);
++        rows[50].state = Some(2);
++        for i in [25, 26, 44, 45, 46, 47, 48, 49, 74, 75] {
++            rows[i].mesh = Some(11);
++            rows[i].pixel = Some(5);
++            rows[i].state = Some(2);
++        }
++        rows[44].mesh = Some(77);
++        rows[45].state = Some(3);
++        rows[46].state = None;
++        rows[47].pixel = None;
++        let mut hints = vec![false; rows.len()];
++        let mut frequency = HashMap::from([(5, 8)]);
++        extend_familiar_mesh(&rows, &frequency, &mut hints, 2);
++        assert!(hints[26] && hints[48]);
++        assert_eq!(hints.iter().filter(|&&h| h).count(), 2);
++        extend_familiar_mesh(&rows, &frequency, &mut hints, 10);
++        assert!(hints[74]);
++        assert_eq!(hints.iter().filter(|&&h| h).count(), 3);
++        hints.fill(false);
++        frequency.insert(5, 9);
++        extend_familiar_mesh(&rows, &frequency, &mut hints, 10);
++        assert!(!hints.contains(&true));
++    }
++
+     fn row(drawn: bool, vertex: bool, pixel: Option<u64>) -> Recipe {
+         Recipe {
+             drawn,
+             vertex,
+-            mesh: false,
++            mesh: None,
+             state: None,
+             pixel,
+         }
+@@ -204,7 +278,7 @@ mod tests {
+         let mut rows: Vec<_> = (0..300)
+             .map(|i| {
+                 let mut r = row(i == 150, false, Some(i));
+-                r.mesh = true;
++                r.mesh = Some(1);
+                 r.state = Some(1);
+                 r
+             })
+@@ -214,7 +288,7 @@ mod tests {
+         let mut freq: HashMap<_, _> = rows.iter().map(|r| (r.pixel.unwrap(), 1)).collect();
+         rows[148].state = None;
+         rows[147].state = Some(2);
+-        rows[146].mesh = false;
++        rows[146].mesh = None;
+         freq.insert(145, 3);
+         freq.insert(150, 8);
+         rows[144].pixel = Some(150);
