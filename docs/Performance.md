@@ -1568,3 +1568,42 @@ blocking handoffs outside that phase stay inline. No extra unsafe code,
 new cache identity or default behavior. Adds a cached mode check at
 handoff. Locked release and 28 focused tests passed. Full suite deferred.
 Restored the source tree and both private binaries after rejection.
+
+
+### RecorderMain gameplay baseline with D3D12 background work disabled
+
+Set LARP_D3D12_BACKGROUND=0 in the isolated benchmark profile. Remove
+that line to reproduce the prior control. Keep the diagnostic group list
+for targeted captures. For scoring replace it with presentation only
+on both sides. This is an existing runtime option in
+[host.rs](https://git.larpcity.xyz/larpcity/larp/src/commit/01d42d501e2310af5358f2f4069841a8da525b05/crates/larp-gpu/src/host.rs).
+No change to live defaults, translation, quality or frame limit.
+
+Same executable E1594CE0B36D2EE51F693AA7395BC89D323FC80C0601ACBF491A3BA903EEF6C0,
+4K DLSS Performance M, 60 cap and FG off. Independent seed copies.
+Prime manifests separately for each setting. Both completed 83,652
+pipelines. The warm catalog held 83,657 entries for controls and 83,655
+for the candidate. Exclude the seed run. Score 3–300 s outside
+[120.85,121.05) and [277.45,277.85). All counts include both cuts.
+The first control predates the screening runs. The reverse pair was consecutive.
+
+| Run | Entry ms | All >35/40/50 | Gameplay >35/40/50 | FPS | 1%/0.1%/0.01% | P95/99 ms | Worst ms | Band % | 15.8–16.1 s peak ms |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Control A | 500.1 | 11/4/1 | 10/3/0 | 56.19 | 36.92/26.90/23.22 | 21.78/23.94 | 44.572 | 42.44 | 40.519 |
+| Off A | 497.4 | 6/3/0 | 4/1/0 | 56.44 | 38.45/29.78/23.04 | 21.77/23.69 | 47.983 | 44.47 | 28.297 |
+| Off B | 463.4 | 10/6/1 | 8/4/0 | 55.89 | 37.66/27.60/22.15 | 22.11/23.94 | 47.132 | 43.24 | 27.871 |
+| Control B | 529.6 | 9/5/2 | 7/3/1 | 56.13 | 37.19/26.51/16.42 | 21.72/23.70 | 79.293 | 42.89 | 79.293 |
+
+Across both routes use 1000 divided by the mean of the four slowest
+gameplay intervals. Control 79.293, 44.572, 42.540, 41.568 ms versus
+47.983, 47.132, 43.148, 38.820 ms gives 19.23 to 22.59 FPS (+17.4%).
+Gameplay >35 fell 17 to 12. Pair B had one more >35 and pair A was
+slightly slower at 0.01%. The aggregate is sensitive to control B.
+Both improved the recurring burst and both improved 1% and 0.1% lows.
+Keep for the benchmark under the significant-gain rule. The remaining
+peaks at 122.468 and 125.422 s are gameplay. No logged errors in either
+candidate. Sampled screenshots showed no obvious persistent corruption.
+
+The three-switch subset with background work disabled fell to 18.29 FPS
+at 0.01%. Keep the full profile together. Background thread placement,
+recording priority and the descriptor wake option remain outside it.
