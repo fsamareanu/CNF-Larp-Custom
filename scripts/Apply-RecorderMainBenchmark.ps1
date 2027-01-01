@@ -9,6 +9,7 @@ param(
     [switch]$ShapeControl,
     [switch]$PrimeControl,
     [switch]$MaterialControl,
+    [switch]$SchedulerControl,
     [switch]$IndexOnly
 )
 # Use a disposable checkout. Verification uses a separate index and never writes source files.
@@ -106,6 +107,9 @@ if (!$NeighborControl -and !$SparseControl -and !$MeshControl -and !$LargeReads)
                 throw 'Unexpected material constants source archive'
             }
             $steps += $material
+            if (!$SchedulerControl) {
+                $steps += $baseline.'recorder-main-scheduler'
+            }
         }
     }
     foreach ($step in $steps) {

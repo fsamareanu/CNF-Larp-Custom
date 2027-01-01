@@ -1951,3 +1951,40 @@ rose from 52.467 to 76.646 ms and the 0.01% low fell from 20.00 to
 Presentation markers cannot count avoided reads. No recorded errors or
 visible corruption in sampled screenshots. One dropped indirect warning
 in control A and both long runs. The 1% low and in-band goals remain open.
+
+## Split lighting and water on RecorderMain
+
+The benchmark replay applies upstream 70e4c9267 then fe2037a15 after
+material constants. Use -SchedulerControl to reproduce the prior tree.
+The first carries the mirror lighting constant buffer across workers.
+The second disables the hooks during safe starts. Both are application
+changes with no shader or pipeline identity change. The benchmark
+profile enables LARP_REA_SCHED=1. Omit that line for the matched control.
+Keep presentation-only instrumentation for scoring. No live overrides.
+
+Five-minute gameplay from 3 s, excluding the same two confirmed cuts.
+A and B used the previous binary in opposite orders. C used the two
+fixes above, scheduler first, same seed and 83,659 manifest entries.
+
+| Metric | Off A | On A | Off B | On B | Off C | On C |
+|---|---:|---:|---:|---:|---:|---:|
+| Entry ms |488.7|497.9|463.4|486.3|523.5|504.5|
+| All >35/40/50 ms |6/1/1|7/3/1|12/8/0|7/3/1|8/4/0|10/4/1|
+| Gameplay >25 ms |63|53|101|49|75|61|
+| Gameplay >35/40/50 ms |5/0/0|5/1/0|10/6/0|5/1/0|6/2/0|8/2/0|
+| FPS |56.49|56.66|56.31|56.25|56.23|56.12|
+| 1% / 0.1% / 0.01% lows |38.94/30.08/27.07|40.01/30.76/25.56|37.02/27.22/23.60|39.65/30.54/23.33|38.56/29.14/21.71|38.79/28.42/22.23|
+| Worst ms |37.544|41.882|42.703|46.183|49.116|45.194|
+| P95 / P99 ms |21.68/23.27|21.51/22.86|21.77/23.95|21.97/23.30|21.84/23.44|21.97/23.34|
+| In band % |45.22|45.82|43.84|45.56|43.55|45.51|
+
+Retain for fewer frames above 25 ms in each pair and higher 1% lows.
+The extreme tail remains mixed. Including cuts C fell from 21.05 to
+19.23 FPS at 0.01%. C had no logged errors or obvious corruption in
+sampled images. Off C warned about dropped indirect execution. Mirror
+rendering still needs dedicated visual confirmation.
+
+In six captures, 7 of 39 gameplay frames above 35 ms coincided with
+a title-requested history reset and 11 more occurred two frames later.
+Each recorded 53 reset markers. These mark workload changes, not proof
+of an upscaler stall. Retain these frames in the gameplay score.
