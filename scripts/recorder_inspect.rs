@@ -5,6 +5,7 @@ mod recorder_binds;
 mod recorder_json;
 mod recorder_memory;
 mod recorder_mips;
+mod recorder_jobs;
 mod recorder_exports;
 mod recorder_output;
 mod recorder_evidence;
@@ -78,6 +79,9 @@ const METRICS: &[&str] = &[
     "idxkernel",
     "indirect",
     "indirectsplit",
+    "jobentry",
+    "jobgate",
+    "jobrun",
     "landing",
     "lockfast",
     "lockwait",
@@ -534,6 +538,7 @@ struct Frame {
     symbols: BTreeMap<u64, String>,
     binds: recorder_binds::Binds,
     mip_steps: recorder_mips::Steps,
+    job_intervals: Vec<Event>,
     drain: Option<Event>,
     audit: recorder_wakes::Audit,
     longest_call: Option<Event>,
@@ -732,6 +737,7 @@ fn measure(prev: Event, ret: Event, events: &[Event]) -> Frame {
             "quiet" => f.quiet.push(e),
             "quietstate" => f.quiet_states.push(e),
             "execpart" => f.parts.push(e),
+            "jobentry" | "jobgate" | "jobrun" => f.job_intervals.push(e),
             "relay" => f.relays.push(e),
             "psomake" => f.makers.push(e),
             "psowait" => f.pending.push(recorder_pending::Wait::new(e)),
@@ -1660,6 +1666,7 @@ fn render(
         }
         recorder_binds::show(out, f)?;
         recorder_mips::show(out, f)?;
+        recorder_jobs::show(out, f)?;
         recorder_packed::show(out, f)?;
         recorder_sync::show(out, f)?;
         recorder_pending::show(out, f)?;
