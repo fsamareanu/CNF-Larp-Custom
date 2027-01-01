@@ -1834,3 +1834,45 @@ corruption in sampled images. Indirect drop warnings recurred in short
 runs and queue waits during pilot manifest creation. Three focused guard
 and eligibility tests and three pipeline source tests passed. Full
 workspace and supplemental tests deferred for the private benchmark.
+
+### Whole-buffer references on the graphics warmup baseline
+
+[Experiment](../patches/experiments/recorder-main/compat-whole-references/integration.patch)
+on 7cf0ad7c62d107468fafd01bb786a4aed75dc220 gives
+51f43669efffc1cd28814f7fd9c11ca518206164. Keep it out of default replay.
+For the grouped pass from [LarpCity #861](https://git.larpcity.xyz/larpcity/larp/commit/dec845b42497ad45a6bc388917202ee25e62c4c8),
+count whole-copy references instead of updating two range trees. Fed and
+mirrored copies keep their bounds. Rebuild exact ranges from the slots if
+an individual snapshot is requested. The initial version failed that check.
+After repair, 31 tests passed and three were ignored in each mode.
+Locked release built. Full regression and five-minute trial deferred.
+No new switches. Changed draw source required a fresh pipeline manifest.
+
+In the 122–128 s diagnostic, the longest recorded stage setup went from
+9.844 to 7.167 ms. CPU samples included the range trees, shadow release
+and rebuilding the held set. They do not assign the entire delay to one
+operation. No events lost. Both diagnostic runs generated a manifest.
+Use the separate presentation-only warm runs for comparison. Both builds
+made 83,652 pipelines. Their manifests contained 83,652 and 83,654 entries.
+Score 3–140 s excluding only [120.85,121.05) for gameplay.
+
+| Metric | Control A | Pilot A | Pilot B | Control B |
+|---|---:|---:|---:|---:|
+| Entry ms |520.7|507.0|507.0|489.9|
+| Inclusive >35/40/50 ms |5/2/2|9/6/0|10/5/2|9/3/0|
+| Gameplay >35/40/50 ms |3/1/1|7/4/0|8/3/1|7/2/0|
+| Gameplay FPS |58.12|58.20|57.91|58.24|
+| 1% / 0.1% / 0.01% lows |34.92/27.19/19.06|35.60/25.27/21.95|34.45/24.29/17.42|35.13/26.09/20.63|
+| P95 / P99 ms |20.43/25.42|20.61/24.18|20.95/24.53|20.25/24.79|
+| Worst gameplay ms |52.463|45.565|57.401|48.465|
+| 122.3–122.7 s peak ms |52.463|36.036|34.616|48.465|
+| In band % |48.28|49.32|47.61|49.59|
+
+Both pairs improved the target interval but worsened the 0.1% low and
+total gameplay counts over 35 and 40 ms. Pilot B frame 8352 ended at
+124.467 s. ExecuteCommandLists took 42.544 ms inside 57.401 ms with DXGI
+at 0.287 ms. No such gameplay call over 10 ms in the controls. Only
+15.25 million thread cycles elapsed over the surrounding 50.423 ms.
+The light capture cannot distinguish blocking from descheduling.
+No logged errors or obvious corruption in sampled screenshots. Queue wait
+and dropped indirect warnings in the diagnostic pilot. Baseline restored.
