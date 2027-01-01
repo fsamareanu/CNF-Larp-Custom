@@ -1,0 +1,871 @@
+diff --git a/apps/larp/src/safe_mode.rs b/apps/larp/src/safe_mode.rs
+index 56a65ea72b751acfd4ec7689bd5b485ee4233aa2..d614e151318d7ced5fb4004c4f05651f6b880338 100644
+--- a/apps/larp/src/safe_mode.rs
++++ b/apps/larp/src/safe_mode.rs
+@@ -1093,6 +1093,11 @@ pub fn plan(safe: bool, strict: bool, cache_dir: &Path, given: Given) -> Plan {
+             value: "0".to_owned(),
+             why: "MFG Unlocker off: its loader is not asked",
+         },
++        Override {
++            var: "LARP_RT_INSTANCE_PAGES",
++            value: "0".to_owned(),
++            why: "give each ray tracing instance pass its own buffer",
++        },
+         Override {
+             var: "LARP_RT_DECODE_IDLE_TRIM",
+             value: "0".to_owned(),
+@@ -1269,6 +1274,11 @@ pub fn plan(safe: bool, strict: bool, cache_dir: &Path, given: Given) -> Plan {
+             value: "0".to_owned(),
+             why: "experimental leased HUD-less capture off",
+         },
++        Override {
++            var: "LARP_RT_PREVIOUS_DEST",
++            value: "0".to_owned(),
++            why: "check earlier ray tracing jobs again before reusing indices",
++        },
+         Override {
+             var: "LARP_RT_SPARSE_PREBUILT",
+             value: "0".to_owned(),
+@@ -1289,6 +1299,11 @@ pub fn plan(safe: bool, strict: bool, cache_dir: &Path, given: Given) -> Plan {
+             value: "0".to_owned(),
+             why: "keep prebuilt ray tracing structures as they are built, with no copies on the card",
+         },
++        Override {
++            var: "LARP_RT_SIZE_IN_PLACE",
++            value: "0".to_owned(),
++            why: "size ray tracing builds with a separate copy of the geometry descriptions",
++        },
+         Override {
+             var: "LARP_RT_UPDATE_DROP_COMPACTION",
+             value: "0".to_owned(),
+@@ -1821,6 +1836,17 @@ mod tests {
+         assert_eq!(plan.left_alone[0].0, "LARP_AGILITY");
+     }
+ 
++    #[test]
++    fn safe_recovery_disables_rt_instance_pages() {
++        let key = "LARP_RT_INSTANCE_PAGES";
++        assert_eq!(value(&plan(false, false, &cache(), Given::default()), key), None);
++        for (safe, strict) in [(true, false), (true, true), (false, true)] {
++            let p = plan(safe, strict, &cache(), Given::default());
++            assert_eq!(value(&p, key), Some("0"));
++            assert_eq!(value(&p.from_previous_crash(true), key), Some("0"));
++        }
++    }
++
+     #[test]
+     fn safe_recovery_disables_experimental_decode_idle_trim() {
+         for (safe, strict) in [(true, false), (true, true), (false, true)] {
+@@ -1870,6 +1896,17 @@ mod tests {
+         assert_eq!(value(&plan(false, false, &cache(), Given::default()), "LARP_RT_LIVE_IDLE_TRIM"), None);
+     }
+ 
++    #[test]
++    fn safe_recovery_rescans_rt_update_destinations() {
++        let key = "LARP_RT_PREVIOUS_DEST";
++        assert_eq!(value(&plan(false, false, &cache(), Given::default()), key), None);
++        for (safe, strict) in [(true, false), (true, true), (false, true)] {
++            let p = plan(safe, strict, &cache(), Given::default());
++            assert_eq!(value(&p, key), Some("0"));
++            assert_eq!(value(&p.from_previous_crash(true), key), Some("0"));
++        }
++    }
++
+     #[test]
+     fn safe_recovery_disables_experimental_sparse_prebuilt() {
+         let normal = plan(false, false, &cache(), Given::default());
+@@ -1910,6 +1947,17 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn safe_recovery_copies_rt_sizing_inputs() {
++        let key = "LARP_RT_SIZE_IN_PLACE";
++        assert_eq!(value(&plan(false, false, &cache(), Given::default()), key), None);
++        for (safe, strict) in [(true, false), (true, true), (false, true)] {
++            let p = plan(safe, strict, &cache(), Given::default());
++            assert_eq!(value(&p, key), Some("0"));
++            assert_eq!(value(&p.from_previous_crash(true), key), Some("0"));
++        }
++    }
++
+     #[test]
+     fn safe_mode_compacts_no_prebuilt_structures() {
+         assert_eq!(value(&plan(false, false, &cache(), Given::default()), "LARP_RT_COMPACT_PREBUILT"), None);
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
+index cbeb64ec6fdd96d270f06cd03e0acf1453d25eef..9588b9ec1530338ac902011e4f1523becb418c68 100644
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
+@@ -846,16 +846,22 @@ const RUNTIME_ONLY: &[&str] = &[
+     // Whether a new list scratch chunk is made in the card's memory or the
+     // PC's (`host` `scratch_card_room`): buffer placement only.
+     "LARP_SCRATCH_CARD_ROOM",
++    // CPU lookup of earlier destinations in a ray tracing build call.
++    "LARP_RT_PREVIOUS_DEST",
+     "LARP_RT_LIVE_IDLE_TRIM",
+     // The title's cache write-back loop left out while its graphics heap is
+     // fed (`apps/larp` `heap_events`): CPU code only.
+     "LARP_SKIP_WRITEBACK",
++    // Temporary CPU storage for the prebuild query only.
++    "LARP_RT_SIZE_IN_PLACE",
+     // Whether ray tracing keeps the device's structure sizes by their inputs (`rt`
+     // `host_sizes`): the same sizes either way, asked of the device once or at every ask; no
+     // pipeline's description or translation follows from it, so an A/B keeps the manifest.
+     "LARP_RT_SIZES_CACHE",
+     // A flag of the ray-tracing structures' updates (`rt` `card_flags`); no PSO input.
+     "LARP_RT_UPDATE_DROP_COMPACTION",
++    // Instance output storage only. The shader and its bindings stay the same.
++    "LARP_RT_INSTANCE_PAGES",
+     // Lifetime policy for already decoded temporary inputs; no PSO input.
+     "LARP_RT_DECODE_IDLE_TRIM",
+     // Which submissions are sent in two parts and how many workers the
+@@ -2629,7 +2635,9 @@ mod tests {
+         assert!(!affects_blobs(OsStr::new("LARP_OVERLAY_CARD_IDLE_TRIM")));
+         assert!(affects_blobs(OsStr::new("LARP_OVERLAY_CARD_IDLE_TRIM_EXTRA")));
+         assert!(!affects_blobs(OsStr::new("LARP_FRAME_WAITABLE_TIMER")));
++        assert!(!affects_blobs(OsStr::new("LARP_RT_PREVIOUS_DEST")));
+         assert!(!affects_blobs(OsStr::new("LARP_RT_LIVE_IDLE_TRIM")));
++        assert!(!affects_blobs(OsStr::new("LARP_RT_SIZE_IN_PLACE")));
+         assert!(!affects_blobs(OsStr::new("LARP_RT_UPDATE_DROP_COMPACTION")));
+         assert!(affects_blobs(OsStr::new("LARP_RT_LIVE_IDLE_TRIM_EXTRA")));
+         assert!(RUNTIME_ONLY.contains(&"LARP_DIAG_CHECKS"));
+@@ -2701,6 +2709,7 @@ mod tests {
+         }
+         // Whole names only: a longer name that starts with one still counts.
+         assert!(affects_blobs(OsStr::new("LARP_INPUT_SCRIPT_2")));
++        assert!(!affects_blobs(OsStr::new("LARP_RT_INSTANCE_PAGES")));
+         assert!(!affects_blobs(OsStr::new("LARP_RT_DECODE_IDLE_TRIM")));
+         assert!(affects_blobs(OsStr::new("LARP_RT_DECODE_IDLE_TRIM_EXTRA")));
+         // Streamline's interface texture is larp's own: an A/B keeps the manifest.
+diff --git a/crates/larp-gpu/src/rt.rs b/crates/larp-gpu/src/rt.rs
+index 0349834902d24c3281df756c0860f8b91a57f64b..b6a80a413e604e6bec27a16739bfc24a99a69848 100644
+--- a/crates/larp-gpu/src/rt.rs
++++ b/crates/larp-gpu/src/rt.rs
+@@ -3328,6 +3328,9 @@ fn decode_rehydrate_bytes(bytes: &[u8]) -> Option<RawRehydrateDesc> {
+ #[derive(Default)]
+ struct Job {
+     dest: u64,
++    /// Distance to the nearest earlier job at dest, or beyond the entire
++    /// prefix if absent. Zero means reservation supplied no answer.
++    previous_dest: u16,
+     /// An ordered removal only. No inputs or resources are prepared for this entry.
+     refused: bool,
+     top: bool,
+@@ -3404,10 +3407,20 @@ impl Job {
+     }
+ 
+     /// An earlier build at this destination supersedes the map snapshot for this reservation.
+-    fn reservation(&self, earlier: &[Job], mapped: impl FnOnce() -> Option<BuildSource>) -> BuildPlan {
+-        let current = if self.flags & 0x20 == 0 {
+-            None
+-        } else if let Some(prior) = earlier.iter().rev().find(|j| j.dest == self.dest) {
++    fn reservation(&mut self, earlier: &[Job], mapped: impl FnOnce() -> Option<BuildSource>) -> BuildPlan {
++        self.previous_dest = 0;
++        if self.flags & 0x20 == 0 {
++            return self.plan(None, self.dest);
++        }
++        let previous = earlier.iter().rposition(|j| j.dest == self.dest);
++        if !self.decodes.is_empty() {
++            // built limits the whole call to 4096 jobs. Fall back to the
++            // ordinary scan if a future caller exceeds the field.
++            let distance = previous.map_or(earlier.len() + 1, |i| earlier.len() - i);
++            self.previous_dest = u16::try_from(distance).unwrap_or(0);
++        }
++        let current = if let Some(i) = previous {
++            let prior = &earlier[i];
+             (!prior.refused).then_some(BuildSource {
+                 layout: (prior.top, prior.flags & ALLOW_UPDATE != 0, prior.flags & !0x20, prior.geom_sig),
+                 bytes: prior.placed_bytes,
+@@ -4111,23 +4124,61 @@ fn job_with_header(dest: u64, hdr: Result<Header, Refusal>) -> Option<Job> {
+ /// [`Job::info`]: the prebuild of the inputs the build will take, with the addresses the
+ /// build sets later (transforms, decoded indices and positions, the instances) present.
+ fn size_job(ready: &Ready, job: &mut Job) {
+-    let stand_in = ready.empty_gpu;
+-    let mut geometries = job.geometries.clone();
+-    for g in job.transforms.iter().map(|t| t.0) {
+-        geometries[g].Anonymous.Triangles.Transform3x4 = stand_in;
+-    }
+-    for g in job.decodes.iter().map(|d| d.0) {
+-        geometries[g].Anonymous.Triangles.IndexBuffer = stand_in;
+-    }
+-    for g in job.positions.iter().map(|p| p.0) {
+-        geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = stand_in;
+-    }
++    job.info = size_inputs(job, ready.empty_gpu, size_in_place(), |inputs, geometries| {
++        host_sizes(&ready.device, inputs, geometries)
++    });
++}
++
++fn size_in_place() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| larp_core::switch::asked("LARP_RT_SIZE_IN_PLACE").unwrap_or(true))
++}
++
++// geometry_from_described leaves exactly these pending addresses zero.
++// Only the synchronous size query sees the stand-ins. Restore the zeros
++// before the job goes to recording, even when the query returns an error.
++fn size_inputs<R>(
++    job: &mut Job,
++    stand_in: u64,
++    in_place: bool,
++    ask: impl FnOnce(&D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS, &[D3D12_RAYTRACING_GEOMETRY_DESC]) -> R,
++) -> R {
++    let mut copy;
++    let geometries = if in_place {
++        &mut job.geometries
++    } else {
++        copy = job.geometries.clone();
++        &mut copy
++    };
++    let fill = |descs: &mut [D3D12_RAYTRACING_GEOMETRY_DESC], address| {
++        for &(g, ..) in &job.transforms {
++            descs[g].Anonymous.Triangles.Transform3x4 = address;
++        }
++        for &(g, ..) in &job.decodes {
++            descs[g].Anonymous.Triangles.IndexBuffer = address;
++        }
++        for &(g, ..) in &job.positions {
++            descs[g].Anonymous.Triangles.VertexBuffer.StartAddress = address;
++        }
++    };
++    fill(geometries, stand_in);
+     let instances = if job.top && job.count > 0 { stand_in } else { 0 };
+-    job.geom_sig = geom_signature(job.top, job.count, &geometries);
+-    let inputs = host_inputs(job.top, job.flags & !0x20, job.count, &geometries, instances);
+-    job.info = host_sizes(&ready.device, &inputs, &geometries);
++    job.geom_sig = geom_signature(job.top, job.count, geometries);
++    let inputs = host_inputs(job.top, job.flags & !0x20, job.count, geometries, instances);
++    let result = ask(&inputs, geometries);
++    if in_place {
++        fill(geometries, 0);
++    }
++    result
+ }
+ 
++#[cfg(feature = "diagnostics")]
++#[repr(align(64))]
++struct SizedJobs(AtomicU64);
++
++#[cfg(feature = "diagnostics")]
++static SIZED_JOBS: SizedJobs = SizedJobs(AtomicU64::new(0));
++
+ thread_local! {
+     /// Host copies the jobs being made read, with the title range: brought up to date on the
+     /// list the jobs are recorded on.
+@@ -4765,6 +4816,76 @@ mod host_sizes_tests {
+         }
+     }
+ 
++    #[test]
++    fn sizing_uses_the_jobs_storage_and_restores_pending_addresses() {
++        let pending = Triangles { transform: 0, index_buffer: 0, vertex_buffer: 0, ..BASE };
++        let direct = Triangles { transform: 0, ..BASE };
++        let expected = [desc(BASE), desc(direct)];
++        let mut job = super::Job {
++            flags: 0x21,
++            count: 2,
++            geometries: vec![desc(pending), desc(direct)],
++            transforms: vec![(0, 0x7000, [0; 12])],
++            decodes: vec![(0, (0x9000, 0), 100, false, 600)],
++            positions: vec![(0, (0xa000, 0), pending.vertices, 8)],
++            ..Default::default()
++        };
++        let original = job.geometries.as_ptr();
++        for on in [true, false] {
++            let result = super::size_inputs(&mut job, 0x5000, on, |inputs, geometries| {
++                assert_eq!(geometries.as_ptr() == original, on);
++                // SAFETY: host_inputs points at this bottom level's two triangle descriptions.
++                let (ptr, t) = unsafe { (inputs.Anonymous.pGeometryDescs, geometries[0].Anonymous.Triangles) };
++                assert_eq!(ptr, geometries.as_ptr());
++                assert_eq!((t.Transform3x4, t.IndexBuffer, t.VertexBuffer.StartAddress), (0x5000, 0x5000, 0x5000));
++                let mut key = Vec::new();
++                assert!(sizes_key(&mut key, inputs, geometries));
++                assert_eq!(Some(key), bottom(1, &[BASE, direct]));
++                Err::<(), _>("query refused")
++            });
++            assert_eq!(result, Err("query refused"));
++            assert_eq!(job.geom_sig, super::geom_signature(false, 2, &expected));
++            assert_eq!(job.geometries.as_ptr(), original);
++            // SAFETY: both descriptions came from desc with the triangle variant.
++            let [a, b] = [0, 1].map(|i| unsafe { job.geometries[i].Anonymous.Triangles });
++            assert_eq!((a.Transform3x4, a.IndexBuffer, a.VertexBuffer.StartAddress), (0, 0, 0));
++            assert_eq!((b.Transform3x4, b.IndexBuffer, b.VertexBuffer.StartAddress), (0, 0x2000, 0x3000));
++        }
++    }
++
++    #[test]
++    fn sizing_keeps_empty_and_nonempty_top_inputs_distinct() {
++        for count in [0, 3] {
++            let mut job = super::Job { top: true, count, ..Default::default() };
++            let key = super::size_inputs(&mut job, 0x5000, true, |inputs, geometries| {
++                let mut key = Vec::new();
++                assert!(sizes_key(&mut key, inputs, geometries));
++                key
++            });
++            assert_eq!(Some(key), top(0, count, if count == 0 { 0 } else { 0x5000 }));
++        }
++    }
++
++    /// cargo test -p larp-gpu --release --lib bench_rt_size_inputs -- --ignored --nocapture
++    #[test]
++    #[ignore]
++    fn bench_rt_size_inputs() {
++        use std::{hint::black_box, time::Instant};
++        for count in [1, 16, 128] {
++            let mut job = super::live_parts_tests::packed_job(&vec![4; count]);
++            for on in [false, true] {
++                let start = Instant::now();
++                for _ in 0..10000 {
++                    super::size_inputs(black_box(&mut job), 0x5000, on, |inputs, geometries| {
++                        black_box((inputs, geometries));
++                    });
++                    black_box(job.geom_sig);
++                }
++                println!("{count} geometries, in place {on}, {:?}", start.elapsed());
++            }
++        }
++    }
++
+     /// The key of a bottom level of `geometries` built with `flags`, as [`host_inputs`] makes its
+     /// inputs.
+     fn bottom(flags: u32, geometries: &[Triangles]) -> Option<Vec<u32>> {
+@@ -5589,6 +5710,15 @@ fn record(list: usize, mut jobs: Vec<Job>, rehydrate: bool) {
+         return;
+     }
+     let Some(ready) = made() else { return };
++    #[cfg(feature = "diagnostics")]
++    {
++        // Count only jobs reaching recording, once per batch. A nonempty
++        // geometry vector would cost one allocation to clone.
++        let sized = jobs.iter().filter(|j| !j.geometries.is_empty()).count();
++        if sized != 0 {
++            SIZED_JOBS.0.fetch_add(sized as u64, Ordering::Relaxed);
++        }
++    }
+     let most = crate::list::builds_most();
+     let mut rebuild_budget = 0u64;
+     let mut batch_scratch = 0u64;
+@@ -5933,6 +6063,64 @@ fn decode_page<R>(
+     Some(page)
+ }
+ 
++fn instance_pages_on() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| larp_core::switch::asked("LARP_RT_INSTANCE_PAGES").unwrap_or(true))
++}
++
++// A top run has no index or position decodes. Its dispatches can share the
++// same exclusive page and transition, each writing all 16 words per instance.
++fn instance_bytes(count: u32) -> u64 {
++    u64::from(count) * size_of::<D3D12_RAYTRACING_INSTANCE_DESC>() as u64
++}
++
++struct InstancePage<R> {
++    needed: Option<u64>,
++    page: Option<Arc<DecodePage<R>>>,
++    room: std::ops::Range<u64>,
++}
++
++impl<R> InstancePage<R> {
++    fn new(jobs: &[Job], on: bool) -> Self {
++        let needed = if on {
++            jobs.iter().filter(|j| j.instances.is_some()).try_fold(0u64, |at, j| {
++                at.checked_add(instance_bytes(j.count).checked_next_multiple_of(256)?)
++            }).filter(|bytes| (1..=DECODE_PAGE_LIMIT).contains(bytes))
++        } else {
++            None
++        };
++        Self { needed, page: None, room: 0..0 }
++    }
++
++    // Wait for a usable array before taking the run's page. A failed
++    // checkout leaves the original per-job allocation path available.
++    fn take(
++        &mut self,
++        count: u32,
++        pool: &Mutex<Vec<DecodeSlot<R>>>,
++        pressure: crate::commit_pressure::CommitPressure,
++        make: impl FnMut(u64) -> Option<R>,
++        address: impl FnOnce(&R) -> u64,
++    ) -> Option<u64> {
++        if let Some(bytes) = self.needed.take() {
++            if pressure != crate::commit_pressure::CommitPressure::Normal {
++                return None;
++            }
++            let page = decode_page(pool, bytes, pressure, make)?;
++            let base = address(&page.resource);
++            self.room = base..base.checked_add(bytes)?;
++            self.page = Some(page);
++        }
++        let at = self.room.start;
++        let end = at.checked_add(instance_bytes(count).checked_next_multiple_of(256)?)?;
++        if end > self.room.end || end == at {
++            return None;
++        }
++        self.room.start = end;
++        Some(at)
++    }
++}
++
+ fn finish_decodes(
+     l: &HostList,
+     decoded: Option<&ID3D12Resource>,
+@@ -5996,7 +6184,7 @@ impl<T> InstanceUploads<T> {
+     }
+ }
+ 
+-/// Successful instance dispatches in one report window, not hardware transfer counters.
++/// Instance dispatches and buffer allocation attempts in one report window.
+ /// Collect locally and publish once per non-empty run so the numerator, denominator and
+ /// bytes from any given recording run reach the same reporting interval.
+ #[cfg(feature = "diagnostics")]
+@@ -6006,6 +6194,9 @@ struct InstanceUploadStats {
+     eligible: u64,
+     reused: u64,
+     skipped_bytes: u64,
++    page_jobs: u64,
++    page_requests: u64,
++    separate: u64,
+ }
+ 
+ #[cfg(feature = "diagnostics")]
+@@ -6024,12 +6215,16 @@ impl InstanceUploadStats {
+         self.eligible += run.eligible;
+         self.reused += run.reused;
+         self.skipped_bytes += run.skipped_bytes;
++        self.page_jobs += run.page_jobs;
++        self.page_requests += run.page_requests;
++        self.separate += run.separate;
+     }
+ }
+ 
+ #[cfg(feature = "diagnostics")]
+ static INSTANCE_UPLOADS: Mutex<InstanceUploadStats> = Mutex::new(InstanceUploadStats {
+     jobs: 0, eligible: 0, reused: 0, skipped_bytes: 0,
++    page_jobs: 0, page_requests: 0, separate: 0,
+ });
+ 
+ #[cfg(test)]
+@@ -6053,6 +6248,8 @@ fn record_jobs(
+     place_transforms(l, jobs);
+     // Defer decoding when a compatible source kept its indices. The final locked plan
+     // checks this exact cache before installing any of its GPU addresses.
++    let use_previous = previous_dest_on();
++    let mut checks = SourceChecks::default();
+     {
+         let m = map_read();
+         for i in 0..jobs.len() {
+@@ -6062,13 +6259,19 @@ fn record_jobs(
+             }
+             let kept = m.as_ref()
+                 .and_then(|m| m.get(&job.dest))
+-                .filter(|s| standing(job, &jobs[..i], BuildSource::from(*s)))
++                .filter(|s| checks.standing(job, &jobs[..i], BuildSource::from(*s), use_previous))
+                 .and_then(|s| s.indices.as_ref())
+                 .filter(|k| k.takes(&job.decodes))
+                 .cloned();
+             jobs[i].cached = kept;
+         }
+     }
++    #[cfg(feature = "diagnostics")]
++    if checks.skipped != 0 || checks.scans != 0 {
++        let mut total = SOURCE_CHECKS.lock().unwrap_or_else(|e| e.into_inner());
++        total.skipped += checks.skipped;
++        total.scans += checks.scans;
++    }
+     // A full build of a bottom level that takes updates decodes its indices into a buffer of
+     // their own, kept with the structure for those updates; the rest of the call's decoded
+     // indices ([`decoded_indices`]) and positions (12 bytes a vertex) go in one buffer for the
+@@ -6163,14 +6366,16 @@ fn record_jobs(
+     // Top levels: the instances with host addresses, and each instance's copy in the top
+     // level's instance array. Entries stay in job-index order for the cursor below.
+     struct InstanceTable {
+-        buffer: ID3D12Resource,
++        gpu: u64,
+         holds: Arc<Holds>,
+         ranges: Arc<Ranges>,
+         array: u64,
+     }
+     let rt_mode = RtBarrierMode::for_list(l);
+     let mut tables: Vec<(usize, InstanceTable)> = Vec::new();
+-    flush_before_tlas_instances(l, jobs.iter().any(|j| j.top));
++    let has_top = jobs.iter().any(|j| j.top);
++    flush_before_tlas_instances(l, has_top);
++    let mut outputs = InstancePage::new(jobs, has_top && out.is_none() && instance_pages_on());
+     let mut uploads = InstanceUploads { last: None };
+     let several = jobs.len() > 1;
+     #[cfg(feature = "diagnostics")]
+@@ -6186,8 +6391,26 @@ fn record_jobs(
+             // No room for its instance array: the top level gets no host structure.
+             continue;
+         };
+-        let Some(out) = buffer(u64::from(job.count) * 64, BufferUse::Instances) else {
+-            continue;
++        let slice = outputs.take(
++            job.count,
++            &ready.decoded,
++            crate::commit_pressure::current(),
++            |size| {
++                #[cfg(feature = "diagnostics")]
++                { upload_stats.page_requests += 1; }
++                buffer(size, BufferUse::Instances)
++            },
++            // SAFETY: the page owns the buffer until finish_decodes hands it to the list.
++            |resource| unsafe { resource.GetGPUVirtualAddress() },
++        );
++        let (gpu, separate) = if let Some(at) = slice {
++            (at, None)
++        } else {
++            #[cfg(feature = "diagnostics")]
++            { upload_stats.separate += 1; }
++            let Some(buffer) = buffer(instance_bytes(job.count), BufferUse::Instances) else { continue };
++            // SAFETY: written keeps the buffer until finish_decodes gives it to the list.
++            (unsafe { buffer.GetGPUVirtualAddress() }, Some(buffer))
+         };
+         let live = live();
+         let (table, offsets, holds) = (&live.table, &live.offsets, live.holds.clone());
+@@ -6221,7 +6444,7 @@ fn record_jobs(
+             l.list.SetComputeRootShaderResourceView(1, source - u64::from(bias));
+             l.list.SetComputeRootShaderResourceView(2, table_gpu);
+             l.list.SetComputeRootShaderResourceView(3, offsets_gpu);
+-            l.list.SetComputeRootUnorderedAccessView(4, out.GetGPUVirtualAddress());
++            l.list.SetComputeRootUnorderedAccessView(4, gpu);
+             l.list.SetComputeRootUnorderedAccessView(
+                 5,
+                 ready.counts_gpu + u64::from(larp_shader::emit::sites::RT_COUNTS) * 4,
+@@ -6241,18 +6464,25 @@ fn record_jobs(
+         l.keep(&ready.counts);
+         POS[X_ARRAYS].fetch_add(1, Ordering::Relaxed);
+         passes = true;
+-        tables.push((k, InstanceTable { buffer: out.clone(), holds, ranges, array: array.at }));
++        tables.push((k, InstanceTable { gpu, holds, ranges, array: array.at }));
+         #[cfg(feature = "diagnostics")]
+         upload_stats.job(reusable, reusable && !remember, table.len() * 8 + offsets.len() * 4);
+         if remember {
+             uploads.remember(live, [table_gpu, offsets_gpu]);
+         }
+-        written.push(out);
++        if let Some(buffer) = separate {
++            written.push(buffer);
++        } else {
++            #[cfg(feature = "diagnostics")]
++            { upload_stats.page_jobs += 1; }
++        }
+     }
+     #[cfg(feature = "diagnostics")]
+-    if upload_stats.jobs != 0 {
++    if upload_stats.jobs != 0 || upload_stats.page_requests != 0 || upload_stats.separate != 0 {
+         INSTANCE_UPLOADS.lock().unwrap_or_else(|e| e.into_inner()).add_run(upload_stats);
+     }
++    // A failed table upload issued no dispatch and needs no transition.
++    let out = out.or_else(|| outputs.page.filter(|_| !tables.is_empty()));
+     finish_decodes(
+         l,
+         out.as_ref().map(|p| &p.resource),
+@@ -6309,8 +6539,7 @@ fn record_jobs(
+                 pending.clear(job.dest, clear_destination);
+                 continue;
+             }
+-            // SAFETY: the instance table owns a live buffer.
+-            let instance_descs = instances.map_or(0, |t| unsafe { t.buffer.GetGPUVirtualAddress() });
++            let instance_descs = instances.map_or(0, |t| t.gpu);
+             let info = job.info;
+             // (buffer, address, the structure's range of a slab) it is built into. One the
+             // title allocated: at its destination, in its block ([`placed`]), the console's
+@@ -7686,11 +7915,43 @@ fn build_room(span: Option<u64>, range: Option<u64>) -> u64 {
+     span.unwrap_or(u64::MAX).min(range.unwrap_or(u64::MAX))
+ }
+ 
+-/// Can the job take a cached update source before the batch records? A preceding build at
+-/// this destination supersedes the snapshot. The GPU address must equal the title destination:
+-/// a slab lease can map that same title address to different host storage.
+-fn standing(job: &Job, earlier: &[Job], source: BuildSource) -> bool {
+-    source.can_update(job.top, job.flags, job.geom_sig, job.dest) && !earlier.iter().any(|j| j.dest == job.dest)
++fn previous_dest_on() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| larp_core::switch::asked("LARP_RT_PREVIOUS_DEST").unwrap_or(true))
++}
++
++#[derive(Default)]
++struct SourceChecks {
++    #[cfg(any(test, feature = "diagnostics"))]
++    skipped: u64,
++    #[cfg(any(test, feature = "diagnostics"))]
++    scans: u64,
++}
++
++#[cfg(feature = "diagnostics")]
++static SOURCE_CHECKS: Mutex<SourceChecks> = Mutex::new(SourceChecks { skipped: 0, scans: 0 });
++
++impl SourceChecks {
++    // A slab may give the same title destination different host storage.
++    // Only the job order is stable here. Always check the current source.
++    fn standing(&mut self, job: &Job, earlier: &[Job], source: BuildSource, on: bool) -> bool {
++        if !source.can_update(job.top, job.flags, job.geom_sig, job.dest) {
++            return false;
++        }
++        if earlier.is_empty() {
++            return true;
++        }
++        // build_part and build_runs split contiguous slices. Refusals keep
++        // their destination. The last match is in this run iff it is close enough.
++        if on && job.previous_dest != 0 {
++            #[cfg(any(test, feature = "diagnostics"))]
++            { self.skipped += 1; }
++            return usize::from(job.previous_dest) > earlier.len();
++        }
++        #[cfg(any(test, feature = "diagnostics"))]
++        { self.scans += 1; }
++        !earlier.iter().any(|j| j.dest == job.dest)
++    }
+ }
+ 
+ /// Whether a build with `flags` writes its compacted size (D3D12 post-build information) into
+@@ -9367,9 +9628,22 @@ pub(crate) fn report(frames: f64) {
+             uploads.jobs, uploads.eligible, uploads.reused, uploads.skipped_bytes,
+         );
+     }
++    if uploads.page_jobs != 0 || uploads.page_requests != 0 || uploads.separate != 0 {
++        tracing::debug!(
++            "  host ray tracing instance outputs: {} dispatches on pages, {} page allocation calls, {} separate buffer calls",
++            uploads.page_jobs, uploads.page_requests, uploads.separate,
++        );
++    }
+     let (alive, bytes, tops) = map_read().as_ref().map_or((0, 0, 0), |m| {
+         (m.len(), m.values().map(|s| s.size).sum::<u64>(), m.values().filter(|s| s.top).count())
+     });
++    let checks = std::mem::take(&mut *SOURCE_CHECKS.lock().unwrap_or_else(|e| e.into_inner()));
++    if checks.skipped != 0 || checks.scans != 0 {
++        tracing::debug!(
++            "  host ray tracing cached indices: {} earlier job scans skipped, {} scans made",
++            checks.skipped, checks.scans,
++        );
++    }
+     let refused: Vec<String> = Refusal::ALL
+         .iter()
+         .enumerate()
+@@ -9544,6 +9818,13 @@ pub(crate) fn report(frames: f64) {
+             per(C_PREBUILD_CONSOLE),
+             per(C_PREBUILD_STREAM),
+         );
++        let jobs = SIZED_JOBS.0.swap(0, Ordering::Relaxed);
++        if jobs != 0 {
++            let (avoided, copied) = if size_in_place() { (jobs, 0) } else { (0, jobs) };
++            tracing::debug!(
++                "  host ray tracing sizing for jobs sent to recording: {avoided} geometry vector clones avoided, {copied} cloned",
++            );
++        }
+         let sized: Vec<u64> = SIZED.iter().map(|v| v.swap(0, Ordering::Relaxed)).collect();
+         tracing::debug!(
+             "  host ray tracing, the host's sizes of a structure's inputs (the title's prebuilds and each build's \
+@@ -11502,7 +11783,7 @@ mod live_parts_tests {
+         use std::{collections::BTreeMap, sync::RwLock};
+ 
+         let mut prior = compacted_job();
+-        let job = compacted_job();
++        let mut job = compacted_job();
+         let compacted = BuildSource { layout: (false, true, 1, 17), bytes: 4096, gpu: job.dest };
+         let entries = RwLock::new(BTreeMap::from([(job.dest, compacted)]));
+         prior.placed_bytes = prior.reservation(&[], || entries.read().unwrap().get(&job.dest).copied()).bytes;
+@@ -11575,15 +11856,64 @@ mod live_parts_tests {
+         assert!(plan.bytes > super::build_room(Some(4096), Some(8192)));
+     }
+ 
++    #[test]
++    fn previous_destination_survives_refusal_and_run_splits() {
++        use super::{BuildSource, Job, SourceChecks};
++        let mut job = packed_job(&[2]);
++        let current = BuildSource { layout: (false, true, 1, job.geom_sig), bytes: 4096, gpu: job.dest };
++        let other = || Job { dest: 0x20000, ..Default::default() };
++        let prefix = [compacted_job(), other(), Job::refusal(job.dest), other()];
++        let plan = job.reservation(&prefix, || panic!("the refusal shadows the map"));
++        assert!(!plan.updating());
++        let mut checks = SourceChecks::default();
++        for start in 0..=prefix.len() {
++            let earlier = &prefix[start..];
++            let expected = start > 2;
++            assert_eq!(checks.standing(&job, earlier, current, true), expected);
++            assert_eq!(checks.standing(&job, earlier, current, false), expected);
++        }
++        assert_eq!((checks.skipped, checks.scans), (4, 4));
++        let prefix = [other(), other()];
++        assert!(job.reservation(&prefix, || Some(current)).updating());
++        assert!(checks.standing(&job, &prefix, current, true));
++        assert!(!checks.standing(&job, &prefix, BuildSource { gpu: 0x90000, ..current }, true));
++        assert_eq!((checks.skipped, checks.scans), (5, 4));
++    }
++
++    /// cargo test -p larp-gpu --release --lib bench_rt_previous_dest -- --ignored --nocapture
++    #[test]
++    #[ignore]
++    fn bench_rt_previous_dest() {
++        use std::{hint::black_box, time::Instant};
++        let mut job = packed_job(&[2]);
++        let source = super::BuildSource { layout: (false, true, 1, job.geom_sig), bytes: 4096, gpu: job.dest };
++        let prefix: Vec<_> = (0..4095).map(|i| super::Job { dest: 0x20000 + i * 256, ..Default::default() }).collect();
++        for n in [8, 128, 4095] {
++            let earlier = &prefix[..n];
++            job.reservation(earlier, || Some(source));
++            for on in [false, true] {
++                let mut checks = super::SourceChecks::default();
++                let start = Instant::now();
++                for _ in 0..10000 {
++                    black_box(checks.standing(black_box(&job), black_box(earlier), source, on));
++                }
++                println!("{n} earlier jobs, reuse {on}, {:?}", start.elapsed());
++                assert_eq!(checks.skipped, if on { 10000 } else { 0 });
++            }
++        }
++    }
++
+     #[test]
+     fn recording_selects_cached_indices_only_from_the_locked_update() {
+         use std::sync::Arc;
+-        use super::{BuildSource, D3D12_RAYTRACING_GEOMETRY_DESC, Kept, standing};
++        use super::{BuildSource, D3D12_RAYTRACING_GEOMETRY_DESC, Kept, SourceChecks};
++        let mut checks = SourceChecks::default();
+         let job = compacted_job();
+         let current = BuildSource { layout: (false, true, 1, 17), bytes: 4096, gpu: job.dest };
+-        assert!(standing(&job, &[], current));
+-        assert!(!standing(&job, &[compacted_job()], current));
+-        assert!(!standing(&job, &[], BuildSource { gpu: job.dest + 4096, ..current }));
++        assert!(checks.standing(&job, &[], current, true));
++        assert!(!checks.standing(&job, &[compacted_job()], current, true));
++        assert!(!checks.standing(&job, &[], BuildSource { gpu: job.dest + 4096, ..current }, true));
++        assert_eq!(checks.scans, 1);
+         let update = job.plan(Some(current), job.dest);
+         let snapshot = Arc::new(Kept { resource: (), at: vec![(0, 0x3000, 1, false)] });
+         let replacement = Arc::new(Kept { resource: (), at: vec![(0, 0x4000, 1, false)] });
+diff --git a/crates/larp-gpu/src/rt/instance_upload_tests.rs b/crates/larp-gpu/src/rt/instance_upload_tests.rs
+index 79faa396da4c6ff61b98a04c9061c12c45f1aea5..f91e9689f7a549fdf70ef60c75115670c9fd2567 100644
+--- a/crates/larp-gpu/src/rt/instance_upload_tests.rs
++++ b/crates/larp-gpu/src/rt/instance_upload_tests.rs
+@@ -1,4 +1,84 @@
+-use super::{Arc, InstanceUploads, REUSE_INSTANCE_TABLE_WORDS};
++use crate::commit_pressure::CommitPressure::{Normal, Tight};
++use super::{Arc, InstancePage, InstanceUploads, Job, Mutex, REUSE_INSTANCE_TABLE_WORDS};
++
++fn top(count: u32) -> Job {
++    Job { top: true, count, instances: (count != 0).then_some((0x4000, 0)), ..Default::default() }
++}
++
++#[test]
++fn instance_pages_share_one_allocation_and_wait_for_list_release() {
++    use crate::host::pix_test_support::mock_host_list;
++    let pool = Mutex::new(Vec::new());
++    let jobs = [top(1), top(0), top(5), top(4)];
++    let mut run = InstancePage::new(&jobs, true);
++    let addr = |r: &u64| *r;
++    let make = |bytes| {
++        assert_eq!(bytes, 1024);
++        Some(0x1000)
++    };
++    assert_eq!(run.take(1, &pool, Normal, make, addr), Some(0x1000));
++    // Even a failed table upload may leave a hole. Never overlap an earlier slice.
++    assert_eq!(run.take(5, &pool, Normal, |_| panic!("second allocation"), addr), Some(0x1100));
++    assert_eq!(run.take(4, &pool, Normal, |_| None, addr), Some(0x1300));
++    assert_eq!(run.take(1, &pool, Normal, |_| None, addr), None);
++    let (list, _) = mock_host_list();
++    list.hold(Box::new(run.page.take().expect("recorded page")));
++    let mut busy = InstancePage::new(&jobs, true);
++    assert_eq!(busy.take(1, &pool, Normal, |_| None, addr), None);
++    drop(list);
++    let mut next = InstancePage::new(&jobs, true);
++    assert_eq!(next.take(1, &pool, Normal, |_| panic!("idle page missed"), addr), Some(0x1000));
++}
++
++#[test]
++fn instance_pages_fall_back_for_pressure_size_failure_and_off() {
++    let pool = Mutex::new(Vec::new());
++    let addr = |r: &u64| *r;
++    let jobs = [top(4), top(1)];
++    let mut failed = InstancePage::new(&jobs, true);
++    assert_eq!(failed.take(4, &pool, Normal, |_| None, addr), None);
++    assert_eq!(failed.take(1, &pool, Normal, |_| panic!("retry per job"), addr), None);
++    let mut overflow = InstancePage::new(&jobs, true);
++    assert_eq!(overflow.take(4, &pool, Normal, |_| Some(u64::MAX - 255), addr), None);
++    for (on, pressure) in [(false, Normal), (true, Tight)] {
++        let mut run = InstancePage::new(&jobs, on);
++        assert_eq!(run.take(4, &pool, pressure, |_| panic!("unexpected allocation"), addr), None);
++        assert!(run.page.is_none());
++    }
++    assert_eq!(InstancePage::<u64>::new(&[top(0)], true).needed, None);
++    assert_eq!(InstancePage::<u64>::new(&[top(131072)], true).needed, Some(8 << 20));
++    assert_eq!(InstancePage::<u64>::new(&[top(131072), top(1)], true).needed, None);
++}
++
++/// CPU bookkeeping only, with an allocator that returns a synthetic GPU address.
++/// cargo test -p larp-gpu --release --lib bench_instance_pages -- --ignored --nocapture
++#[test]
++#[ignore]
++fn bench_instance_pages() {
++    for n in [1, 8, 64] {
++        let jobs: Vec<_> = (0..n).map(|_| top(1024)).collect();
++        for on in [false, true] {
++            let pool = Mutex::new(Vec::new());
++            let mut calls = 0u64;
++            let mut make = |size| {
++                calls += 1;
++                black_box(size);
++                Some(0x1000u64)
++            };
++            let start = Instant::now();
++            for _ in 0..10000 {
++                let mut run = InstancePage::new(black_box(&jobs), on);
++                for j in &jobs {
++                    let at = run.take(j.count, &pool, Normal, &mut make, |r| *r);
++                    let _ = black_box(at.or_else(|| make(super::instance_bytes(j.count))));
++                }
++            }
++            let elapsed = start.elapsed();
++            assert_eq!(calls, if on { 1 } else { n * 10000 });
++            println!("{n} jobs, pages {on}, {calls} allocation calls, {elapsed:?}");
++        }
++    }
++}
+ 
+ // Model the recording call: failed scratch allocation exits the job before publication.
+ fn address(
+@@ -215,10 +295,13 @@ fn benchmark_instance_upload_pairs() {
+ fn report_window_keeps_singletons_misses_and_hit_bytes_distinct() {
+     use super::InstanceUploadStats;
+     let mut first = InstanceUploadStats::default();
++    first.page_jobs = 3;
++    first.page_requests = 1;
+     first.job(false, false, 1_280); // singleton or small table
+     first.job(true, false, 81_920); // first upload in a qualifying run
+     first.job(true, true, 81_920);
+     let mut second = InstanceUploadStats::default();
++    second.separate = 2;
+     second.job(true, false, 20_480); // new recording still starts with its own upload
+     second.job(true, true, 20_480);
+     let mut window = InstanceUploadStats::default();
+@@ -230,7 +313,10 @@ fn report_window_keeps_singletons_misses_and_hit_bytes_distinct() {
+             jobs: 5,
+             eligible: 4,
+             reused: 2,
+-            skipped_bytes: 102_400
++            skipped_bytes: 102_400,
++            page_jobs: 3,
++            page_requests: 1,
++            separate: 2,
+         }
+     );
+     assert_eq!(window, InstanceUploadStats::default());
+diff --git a/docs/environment-variables.md b/docs/environment-variables.md
+index d3e859c97c497f72620936ffac81ef40826df735..e396ccd448eea28779724b897f471e0bdf376c64 100644
+--- a/docs/environment-variables.md
++++ b/docs/environment-variables.md
+@@ -430,9 +430,12 @@ The F10 unit tests set `LARP_TEST_F10_CONTROLS_CHILD` to the parent test process
+ | `LARP_RT_EMPTY_HOLDS_ONE` | `0`, `1` (or another switch word) | on for AMD cards under Windows, off for others | Runtime-only. What rays are traced in where the game has built no ray-tracing structure yet: a structure of ours that holds nothing, or (on) one triangle of 4 m, thousands of kilometres off the map, which no ray of the world comes near. The picture is the same. The Flamingo port measured an RX 6600 that was lost (`0x887A0005`) in the first frame of the world with a structure that holds nothing, and not with one that holds a far triangle. Costs next to no video memory and nothing a frame. Takes effect after a restart. |
+ | `LARP_DROP_UNBUILT_RT` | `0`, `1` (or another switch word) | on AMD cards under Windows for the program `3592426e3e9142d8`, `0` for all else | Runtime-only. Leaves out a dispatch that traces a ray-tracing structure the game has not built yet; what it would write stays as it was until the structure is there. By itself only for the one program that never ends on the empty structure used instead on some Radeon cards while the world loads (device lost, 0x887A0006). `1` does it for every program on any card, `0` for none. The log says how many dispatches were left out. |
+ | `LARP_RT_WHOLE` | `0`, `1` (and the other words `LARP_D3D12_DEBUG` takes) | `0` | Makes ray tracing's structure memory, the positions' pool and streamed geometry's buffers whole buffers even where the device has tiled resources, for a frame capture whose replay maps the buffers itself. Under Wine on a non-AMD card `LARP_WINE_NO_SPARSE` already does this by default. |
++| `LARP_RT_PREVIOUS_DEST` | `0`, `1` (or another switch word) | `1` (on) | Remembers how far back the same ray tracing destination last appeared when reserving an update. Off or Safe Mode searches earlier jobs again before reusing packed indices. |
+ | `LARP_RT_LIVE_IDLE_TRIM` | `1`/`on`/`true`/`yes` to enable | `0` (opt-in) | Lets go of the memory of ended bottom-level structures that only the layer's last table of them still holds. That table is made again at the next top-level build; where none comes any more (ray tracing torn down, a level unloaded) it would hold them for as long as the game runs. Acts once no table was asked for in five seconds, only while the card's use is over its target, on parts (4 MiB of title addresses each) in which a structure changed, up to 16 parts a second, and never on one that a top level, a heap slot or a list still holds. Those parts are made again at the next build in any case, so nothing is made twice. Restart to apply; Safe Mode forces 0. Becomes the default once a log shows `let go of what an unused table of bottom levels still held` and ray-traced shadows and reflections return as before; removed if no session shows it. |
+ | `LARP_RT_COUNTS` | `0`, `1` (and the other words `LARP_D3D12_DEBUG` takes) | `0` | Builds with the `diagnostics` feature enabled (`--release --features diagnostics` honors it; builds without `diagnostics` ignore it for shader selection): uses replacement shaders built with ray-tracing counters (`<replacement-root>/rt-counts/<filename>`, requiring a matching counted variant for the active heap; falls back to plain DXIL if missing) in place of the plain ones, so the diagnostics report's "read by replacements" line shows their lane counts. Those builds add global atomic increments on `u252` to the full-screen ray-tracing passes and multiply their GPU time, so leave it off for timing and pipeline profiling; with it off the report says the replacements are not counted. Part of the pipeline warm manifest identity, so changing it makes the pipelines again. Opt-in diagnostic kept for ray-tracing counter debugging; remove it together with the `rt-counts/` builds if the report's position counters are dropped. |
++| `LARP_RT_INSTANCE_PAGES` | `0`, `1` (or another switch word) | `1` (on) | Writes ray tracing instance records into separate slices of one reusable decode page per top-level run. Uses separate buffers above 8 MiB, under commit pressure or if no page is available. Safe Mode turns this off. |
+ | `LARP_RT_DECODE_IDLE_TRIM` | `1`, `on`, `true`, `yes` to enable | `0` (off) | Under positive sampled local memory debt on a small card, let go of decoded-input cache pages solely owned by the cache for at least 5 seconds, up to the sampled debt (one indivisible page may exceed it). No recording or submitted list can still hold them. Unknown values stay off; Safe Mode, strict and crash recovery force 0. No quality change; runtime-only. Keep off until matched low-card pressure, allocation churn, timing and visual checks on Windows NVIDIA, AMD and Wine justify enabling or removing. |
++| `LARP_RT_SIZE_IN_PLACE` | `0`, `1` (or another switch word) | `1` (on) | Uses the job's own geometry descriptions for the ray tracing size query. Restores pending addresses before recording. Off or Safe Mode makes a temporary copy. Independent of `LARP_RT_SIZES_CACHE`. |
+ | `LARP_RT_SIZES_CACHE` | `1`, `on`, `true`, `yes` to enable | `0` (off) | Opt-in: keeps the device's ray-tracing structure sizes (`GetRaytracingAccelerationStructurePrebuildInfo`: result, scratch and update scratch) by the inputs they were asked for, so the title's prebuilds and each build's own ask of the same inputs are answered without the device after the first. The key is every number D3D12 sizes a structure from (addresses only as present or absent); inputs of other geometry than triangles, or of more geometries than the 1 MiB key bound, are asked of the device every time. Unset, empty, `0`/`off`/`false`/`no` and any other value (with a warning) keep it off: the device is asked at every prebuild, build and update, with no key made and nothing kept, as before the switch. Read once at start. Diagnostics builds with it on still ask every time and count kept sizes that differ from the device's (must be 0). Runtime-only (excluded from the warm manifest). Off by default pending a matched main-against-on Nsight capture (calls per second and CPU time, including a low-reuse case); promote it or remove it once measured. |
+ | `LARP_RT_UPDATE_DROP_COMPACTION` | `1`, `on`, `true`, `yes` to enable | `0` (off) | NVIDIA only. The game compacts the ray-tracing structures of people and animals and then updates them every frame with the compaction flag still set. On, larp leaves that flag out of these updates. If your NVIDIA driver stops in ray-tracing updates, you can try it. Off by default, as the DirectX Raytracing specification has an update use the flags its structure was built with. Safe Mode keeps it off. `play.log` says when it is on. Read once at start. Runtime-only; does not change any cache. |
+ | `LARP_LAZY_BARRIERS` | `0`, `1` (and the other switch words) | `0` (off) | Opt-in lazy title-barrier batching (`Cache: NONE`): keeps `SyncAfter == SYNC_NONE` native when no in-list `twin_in` copy follows, pairs `SYNC_SPLIT` begin/end halves per resource to emit a narrow `[saved_before, end_after]` barrier when matched (falling back to `SYNC_ALL + ACCESS_COMMON` when unmatched), defers and coalesces back-to-back `title_groups` barrier calls onto `HostList` (with in-place texture composition and stage-scoped flushing) until the next GPU work or state-reset boundary, tracks a conservative per-consumer dirty producer-stage matrix (eliding redundant pure global/buffer barriers while preserving texture layout and `UNDEFINED`/discard transitions), and replaces legacy `card_constants` barriers with coalesced Enhanced Barriers. Takes effect after restart; promote to default or remove after Windows NVIDIA, Windows AMD, and Linux/Proton correctness and GPU timing comparisons. |
