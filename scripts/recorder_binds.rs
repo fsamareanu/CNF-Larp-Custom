@@ -7,6 +7,7 @@ pub(super) struct Binds {
     pub(super) probes: Vec<Event>,
     pub(super) indirect: Vec<Event>,
     pub(super) uses: Vec<Event>,
+    pub(super) preparation: Vec<Event>,
     slow: Vec<Event>,
     count: usize,
     peaks: std::collections::BTreeMap<(u64, u64), Option<Event>>,
@@ -326,6 +327,40 @@ fn show_admissions(out: &mut impl Write, f: &Frame) -> io::Result<()> {
     writeln!(out, "</table>")
 }
 
+pub(super) fn first_calls_json(out: &mut impl Write, f: &Frame) -> io::Result<()> {
+    write!(out, "[")?;
+    for (index, call) in f.binds.uses.iter().filter(|e| e.b == 0).enumerate() {
+        if index != 0 {
+            write!(out, ",")?;
+        }
+        let mut key = "null".to_owned();
+        let mut startup = "null".to_owned();
+        for p in f.binds.preparation.iter().filter(|p| same_call(call, p)) {
+            match p.kind {
+                "psokey" => key = format!(r#""{:016x}{:016x}""#, p.a, p.b),
+                "psoprime" => startup = p.a.to_string(),
+                _ => {}
+            }
+        }
+        write!(out, r#"{{"at_us":{},"thread":{},"pipeline":{},"call_us":{},"cache_key":{key},"startup_bind_ns":{startup}}}"#,
+            call.at, call.tid, call.c, call.a)?;
+    }
+    write!(out, "]")
+}
+
+fn same_call(e: &Event, p: &Event) -> bool {
+    e.b == 0 && (p.at, p.tid, p.c) == (e.at, e.tid, e.c)
+}
+
+pub(super) fn preparation_text(e: Event) -> String {
+    match e.kind {
+        "psokey" => format!("Cache key {:016x}{:016x}", e.a, e.b),
+        "psoprime" if e.a == 0 => "No successful startup bind recorded".into(),
+        "psoprime" => format!("Startup bind {:.3} ms", e.a as f64 / 1_000_000.0),
+        _ => String::new(),
+    }
+}
+
 pub(super) fn use_text(f: &Frame, e: Event) -> String {
     let earlier = e.b & ((1 << 48) - 1);
     let active = e.b >> 48;
@@ -336,9 +371,14 @@ pub(super) fn use_text(f: &Frame, e: Event) -> String {
         _ => "Invalid call count".into(),
     };
     format!(
-        "{status} · {:.3} ms · pipeline {}",
+        "{status} · {:.3} ms · pipeline {}{}",
         ms(e.a),
-        f.object("pipeline", e.c)
+        f.object("pipeline", e.c),
+        // PSO addresses can be reused. Match only simultaneous markers from this worker.
+        f.binds.preparation.iter()
+            .filter(|p| same_call(&e, p))
+            .map(|p| format!(" · {}", preparation_text(*p)))
+            .collect::<String>()
     )
 }
 
@@ -578,6 +618,26 @@ mod tests {
         let text = String::from_utf8(json).unwrap();
         assert!(text.contains(r#""thread":3,"split":false,"count":2,"total_ns":1100,"peak_ns":900,"peak_pipeline":1234,"peak_command_limit":4"#));
         assert!(text.contains(r#""thread":2,"split":false,"count":1,"total_ns":0"#));
+    }
+
+    #[test]
+    fn first_call_preparation_requires_worker_time_and_identity() {
+        let data = format!(
+            "{}\n1,1,7,0,returned,0,0,0\n4000,2,8,0,psouse,1234,0,321\n4000,2,8,0,psoprime,234000,1,321\n4000,2,8,0,psokey,0,255,321\n4000,2,9,0,psoprime,0,1,321\n4100,2,8,0,psoprime,0,1,321\n4000,2,8,0,psoprime,0,1,322\n50000,2,7,0,returned,0,0,0\n0,0,0,0,complete,8,0,131072\n",
+            super::super::HEADER
+        );
+        let (rows, _, _) = super::super::collect(data.as_bytes()).unwrap();
+        let f = &rows[0];
+        let text = use_text(f, f.binds.uses[0]);
+        assert!(text.contains("Startup bind 0.234 ms"));
+        assert!(text.contains("Cache key 000000000000000000000000000000ff"));
+        assert!(!text.contains("No successful"));
+        let mut json = Vec::new();
+        first_calls_json(&mut json, f).unwrap();
+        assert_eq!(
+            String::from_utf8(json).unwrap(),
+            r#"[{"at_us":4000,"thread":8,"pipeline":321,"call_us":1234,"cache_key":"000000000000000000000000000000ff","startup_bind_ns":234000}]"#
+        );
     }
 
     #[test]

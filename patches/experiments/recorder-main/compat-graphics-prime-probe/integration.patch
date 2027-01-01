@@ -1,0 +1,124 @@
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index 1afe8da..90a68d6 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -8183,7 +8183,7 @@ impl State {
+             bind_timer.phase(BindPhase::Admission);
+             p.first_bind.run(|| {
+                 // SAFETY: an open list and a live pipeline.
+-                bind_timer.observe_pipeline(&p.first_bind.uses, p.pso.as_raw() as u64, || unsafe {
++                bind_timer.observe_pipeline(&p.first_bind.uses, p.pso.as_raw() as u64, list.is_direct, || unsafe {
+                     l.SetPipelineState(&p.pso)
+                 });
+             });
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+index 2e6b051..b48be9b 100644
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -495,8 +495,10 @@ impl Pending {
+                     self.asked.load(Ordering::Relaxed),
+                 ) && crate::host::is_nvidia_on_windows()
+                 {
++                    let start = std::time::Instant::now();
+                     match prime_bind(&pipeline.pso, &pipeline.root) {
+                         Ok(()) => {
++                            pipeline.first_bind.uses.primed(start.elapsed());
+                             PRIMED_BINDS.fetch_add(1, Ordering::Relaxed);
+                         }
+                         Err(error) => {
+@@ -535,6 +537,9 @@ impl Pending {
+ 
+     fn publish_in(&self, queue: &Mutex<Queue>, made: Option<HostPipeline>) {
+         let available = made.is_some();
++        if let Some(pipeline) = &made {
++            pipeline.first_bind.uses.identify(&self.key);
++        }
+         if self.made.set(made.map(Box::new)).is_err() {
+             return;
+         }
+diff --git a/crates/larp-recorder/src/handoff.rs b/crates/larp-recorder/src/handoff.rs
+index 7419aeb..996561e 100644
+--- a/crates/larp-recorder/src/handoff.rs
++++ b/crates/larp-recorder/src/handoff.rs
+@@ -89,7 +89,7 @@ fn selected(kind: &str, bits: usize) -> bool {
+         "recycle" => 19,
+         "idxhead" | "idxkernel" | "idxblocks" | "idxblockkernel" => 21,
+         "rtprep" | "rtinputs" | "rtsize" | "rtrefresh" | "rtfinish" => 20,
+-        "psouse" => 17,
++        "psouse" | "psoprime" | "psokey" => 17,
+         "rtbatch" | "rtcalls" | "rtpeak" => 18,
+         "bindprobe" | "dispatchprobe" => 15,
+         "indirect" | "indirectsplit" => 24,
+@@ -172,11 +172,30 @@ impl Breakdown {
+ // Low 48 bits: starts. High 16: calls not yet returned. Neither counter
+ // can wrap in a capture (even 1 billion starts/s for 600 s fits).
+ #[derive(Default)]
+-pub struct PipelineUses(std::sync::atomic::AtomicU64);
++pub struct PipelineUses(
++    std::sync::atomic::AtomicU64,
++    std::sync::atomic::AtomicU64,
++    std::sync::OnceLock<u128>,
++);
+ 
+ const BUSY: u64 = 1 << 48;
+ 
+ impl PipelineUses {
++    // Keep the exact cache key on the wrapper before publication.
++    pub fn identify(&self, key: &str) {
++        if key.len() == 32 {
++            if let Ok(value) = u128::from_str_radix(key, 16) {
++                let _ = self.2.set(value);
++            }
++        }
++    }
++
++    // Set before publication on this exact wrapper. Zero means no successful
++    // scratch bind. Retain the identity even if the driver reuses an address.
++    pub fn primed(&self, duration: Duration) {
++        self.1.store((duration.as_nanos() as u64).max(1), Relaxed);
++    }
++
+     #[inline]
+     fn track(&self, set: impl FnOnce()) -> u64 {
+         // No data is published through this count. The modification order
+@@ -212,13 +231,20 @@ impl Bind {
+         }
+     }
+     #[inline]
+-    pub fn observe_pipeline(&mut self, uses: &PipelineUses, id: u64, set: impl FnOnce()) {
++    pub fn observe_pipeline(&mut self, uses: &PipelineUses, id: u64, direct: bool, set: impl FnOnce()) {
+         if !requested("psouse") {
+             return self.pipeline(set);
+         }
+         let prior = uses.track(|| self.pipeline(set));
+         if self.2 >= 102 {
+-            mark_at(Instant::now(), "psouse", self.2 - 2, prior, id);
++            let now = Instant::now();
++            mark_at(now, "psouse", self.2 - 2, prior, id);
++            if prior == 0 {
++                if let Some(&key) = uses.2.get() {
++                    mark_at(now, "psokey", (key >> 64) as u64, key as u64, id);
++                }
++                mark_at(now, "psoprime", uses.1.load(Relaxed), u64::from(direct), id);
++            }
+         }
+     }
+ 
+@@ -720,7 +746,17 @@ mod tests {
+         }
+         assert!(selected("psouse", parse("psouse").unwrap()));
+         assert!(!selected("psouse", parse("bindphases,pipelinebind").unwrap()));
++        assert!(selected("psoprime", parse("psouse").unwrap()));
++        assert!(!selected("psoprime", parse("bindphases").unwrap()));
+         let a = PipelineUses::default();
++        assert_eq!(a.1.load(Relaxed), 0);
++        assert!(selected("psokey", parse("psouse").unwrap()));
++        a.identify("invalid");
++        assert!(a.2.get().is_none());
++        a.identify("1234567890abcdef0123456789abcdef");
++        assert_eq!(a.2.get(), Some(&0x1234567890abcdef0123456789abcdef));
++        a.primed(Duration::ZERO);
++        assert_eq!(a.1.load(Relaxed), 1);
+         let b = PipelineUses::default();
+         assert_eq!(a.track(|| assert_eq!(a.track(|| {}), BUSY + 1)), 0);
+         assert_eq!(a.track(|| {}), 2);

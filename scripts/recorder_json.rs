@@ -127,6 +127,8 @@ fn frame(out: &mut impl Write, f: &Frame, c: &Coverage, peer: Option<&Frame>) ->
     }
     write!(out, r#"],"compute_samples":"#)?;
     super::recorder_binds::samples_json(out, f)?;
+    write!(out, r#","slow_first_pipeline_calls":"#)?;
+    super::recorder_binds::first_calls_json(out, f)?;
     super::recorder_mips::json(out, f)?;
     super::recorder_jobs::json(out, f)?;
     super::recorder_textures::json(out, f)?;

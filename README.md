@@ -660,3 +660,5 @@ in LARP_RECORDER_FEATURES (all by default). For example, use
 LARP_RECORDER_FEATURES=presentation,memory,wakes,bindphases. Verify the
 selection in play.log and compare Texture creation in HTML (ms) with
 texture_calls in JSON (duration_ns, end_us). See [scope and replay](docs/Recorder.md#native-texture-creation-timing).
+
+The optional [graphics startup probe](docs/Recorder.md#graphics-startup-coverage-probe) adds cache keys and startup preparation times to slow first calls in HTML and JSON. Select psouse in LARP_RECORDER_FEATURES in the isolated user.env beside options.ini.
