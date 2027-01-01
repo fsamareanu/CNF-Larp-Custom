@@ -5,6 +5,7 @@ param(
     [switch]$MeshControl,
     [switch]$LargeReads,
     [switch]$RetryControl,
+    [switch]$UploadControl,
     [switch]$IndexOnly
 )
 # Use a disposable checkout. Verification uses a separate index and never writes source files.
@@ -86,6 +87,13 @@ if (!$NeighborControl -and !$SparseControl -and !$MeshControl -and !$LargeReads)
     $retry = $baseline.'recorder-main-retry'
     $steps = @($retry.control)
     if (!$RetryControl) { $steps += $retry.fix }
+    if (!$RetryControl -and !$UploadControl) {
+        $lookup = $baseline.'recorder-main-upload-lookup'
+        if ((Get-FileHash -LiteralPath (Join-Path $root $lookup.original)).Hash -ne $lookup.originalSha256) {
+            throw 'Unexpected upload lookup source archive'
+        }
+        $steps += $lookup.steps
+    }
     foreach ($step in $steps) {
         Add-VerifiedPatch $step.path $step.sha256
         Confirm-SourceTree $step.tree

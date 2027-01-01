@@ -1703,3 +1703,50 @@ short test isolated detached staging only. It increased the total over
 The same indirect drop warning appeared in both full runs. No logged errors.
 Locked release and 66 heapfeed tests passed. Four manual or hardware tests
 were ignored. Full workspace and supplemental suites were deferred.
+
+### RecorderMain list-local upload lookup
+
+Keep the [merged lookup series](https://git.larpcity.xyz/larpcity/larp/commit/1251fe6380b05404bccccc3797083deb4cb99fee)
+on the private benchmark branch after #1944. Upstream merge 1f63cc061
+identifies #1894. The live pull ref had unrelated CI work at 94ee00023
+and the web review was unavailable. Archive the original 989b83495 to
+1251fe638 diff for provenance alone. The two bridges in configuration/production.json
+replay from 2eb6cffc3848e7825ccd66d9be6b7148a424d353 to
+ec67a0576a598c18541fe4ae4a1a20cdc8931dbc (timed pilot), then
+f4fef2024e735be5d1993c12aebda655c4d65cb8 (Safe Mode and manual).
+Use -UploadControl on scripts/Apply-RecorderMainBenchmark.ps1 for the
+previous #1944 source. -RetryControl still stops before #1944.
+
+The default remembers the last searched address and first matching index
+or miss for this command list. A new allocation invalidates that answer.
+A cut keeps the index and places the copy again. The previous shadow and
+memo APIs remain. Set LARP_UPLOAD_BLOCK_LOOKUP=0 in user.env to force
+linear searches on restart. Safe Mode does this automatically. Both sides
+retain the new buffer reference handling, so this tests lookup alone.
+The switch is runtime-only. Editing draw.rs required a fresh warm manifest.
+Exclude the seed run. Scored arms loaded 83,659 entries with 5,780 resident
+graphics pipelines. Retain fixed 4K DLSS Performance and 60 FPS with FG off.
+
+| Run | Entry ms | Inclusive >35/40/50 | Gameplay >35/40/50 | FPS | 1%/0.1%/0.01% | P95/P99 ms | Worst ms | Band % |
+|---|---:|---|---|---:|---|---|---:|---:|
+| 140 off A |498.1|8/3/1|6/1/0|58.11|35.93/27.42/23.31|20.41/24.11|42.900|48.18|
+| 140 on A |518.0|7/1/1|5/0/0|58.23|35.59/27.77/25.47|20.28/24.68|39.262|49.18|
+| 140 on B |484.7|6/3/1|4/1/0|58.21|36.02/27.66/24.38|20.58/24.30|41.023|47.63|
+| 140 off B |499.5|9/3/1|8/2/0|58.11|35.66/26.21/24.02|20.71/24.27|41.624|48.61|
+| 300 on |463.9|6/1/1|5/0/0|56.18|37.59/29.38/25.28|21.80/23.78|39.798|43.89|
+| 300 off |521.1|7/3/1|5/1/0|56.46|38.46/29.65/24.35|21.68/23.36|43.078|43.14|
+| 300 final on |458.8|5/2/1|4/1/0|56.17|38.25/29.95/23.25|21.90/23.61|47.670|43.84|
+
+Score from 3 s, excluding only [120.85,121.05) and [277.45,277.85)
+for gameplay. Pooling both short orders, 15,897 off and 15,926 on,
+lows moved from 35.76/26.74/23.66 to 35.80/27.72/24.84. Frames over
+35 ms fell from 14 to 9 and over 40 ms from 3 to 1. Keep the paired gain
+under the 2% rule. The five-minute effect remains uncertain. The final
+0.01% low trails the prior #1944 run and was 20.08 including cuts.
+All four final gameplay outliers ended at 122.401–127.254 s, including
+47.670 ms at 125.430 s with 0.225 ms in DXGI. Of 16,650 gameplay frames,
+5,094 were faster than the band, 7,299 within, 4,257 slower.
+No logged errors or obvious persistent corruption in sampled images.
+The existing indirect drop warning recurred on off B, 300 off and final.
+Locked builds, 66 GPU checks and 83 Safe Mode tests passed. Two GPU
+tests marked ignored. Full workspace and supplemental suites deferred.
