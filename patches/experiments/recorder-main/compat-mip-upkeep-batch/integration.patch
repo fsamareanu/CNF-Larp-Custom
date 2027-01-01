@@ -1,0 +1,97 @@
+diff --git a/apps/larp/src/mips.rs b/apps/larp/src/mips.rs
+index 2338aa54b7954584643f6534f2b336add8a66db9..b57c52dd703453b2a503638d3bc841a85a1a345e 100644
+--- a/apps/larp/src/mips.rs
++++ b/apps/larp/src/mips.rs
+@@ -825,6 +825,10 @@ fn growth_from(held_from: Option<u32>, entries: u32, cur: u32) -> u32 {
+ /// drops, then its loads, then the count and the job moved to the reading
+ /// list, stamped with the reader's issued sequence.
+ extern "system" fn residency_update(job: u64) -> u64 {
++    larp_gpu::descriptor::with_mip_writes(|| update_mips(job))
++}
++
++fn update_mips(job: u64) -> u64 {
+     // One completion per job, including jobs satisfied without issuing reads.
+     let start = larp_gpu::handoff::recording("mipjob").then(std::time::Instant::now);
+     let t = at();
+diff --git a/crates/larp-gpu/src/descriptor.rs b/crates/larp-gpu/src/descriptor.rs
+index 9df3b8ca85c0d704f5344787b38e3f95eb85ada8..37d2e69b2f804868aad4568b28e303a5f186c19c 100644
+--- a/crates/larp-gpu/src/descriptor.rs
++++ b/crates/larp-gpu/src/descriptor.rs
+@@ -413,6 +413,39 @@ pub(crate) fn slot_upkeep_serving() -> bool {
+     upkeep::serving()
+ }
+ 
++/// Coalesce only speculative worker notifications during a residency job.
++/// Slot records and drain mirrors are still published on every write.
++pub fn with_mip_writes<R>(job: impl FnOnce() -> R) -> R {
++    struct Finish;
++    impl Drop for Finish {
++        fn drop(&mut self) {
++            if MIP_WRITES.replace(None).is_some_and(|count| count != 0) {
++                upkeep::notify_written();
++            }
++        }
++    }
++
++    if MIP_WRITES.get().is_some() {
++        return job();
++    }
++    MIP_WRITES.set(Some(0));
++    let _finish = Finish;
++    job()
++}
++
++thread_local! {
++    static MIP_WRITES: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
++}
++
++/// Post immediately outside a job. Bound the delay on large streaming bursts.
++fn written_post_due() -> bool {
++    let Some(count) = MIP_WRITES.get() else { return true };
++    let due = count == 15;
++    MIP_WRITES.set(Some(if due { 0 } else { count + 1 }));
++    due
++}
++
++
+ /// The slot-upkeep worker: one thread that makes title slots of streamed
+ /// textures ahead of the submitting thread's drain, and gives freed slots back
+ /// to the title's pool.
+@@ -586,7 +619,13 @@ mod upkeep {
+             }
+         });
+         let Some(worker) = worker else { return };
+-        if HANDED.lock().unwrap_or_else(|e| e.into_inner()).push(handle) {
++        if HANDED.lock().unwrap_or_else(|e| e.into_inner()).push(handle) && super::written_post_due() {
++            post(&WORD.0, WRITTEN, || worker.unpark());
++        }
++    }
++
++    pub(super) fn notify_written() {
++        if let Some(Some(worker)) = WORKER.get() {
+             post(&WORD.0, WRITTEN, || worker.unpark());
+         }
+     }
+@@ -2811,6 +2850,22 @@ static FUNCTIONS: Table<24> = {
+ /// The slot-upkeep worker's word, its queue and its line.
+ #[cfg(test)]
+ mod upkeep_tests {
++    #[test]
++    fn mip_writes_bound_posts_and_restore_immediate_wakes() {
++        use super::{MIP_WRITES, with_mip_writes, written_post_due};
++        assert!(written_post_due());
++        with_mip_writes(|| {
++            for _ in 0..15 {
++                assert!(!written_post_due());
++            }
++            with_mip_writes(|| assert!(written_post_due()));
++            assert_eq!(MIP_WRITES.get(), Some(0));
++            assert!(!written_post_due());
++            assert!(std::thread::spawn(written_post_due).join().unwrap());
++        });
++        assert!(written_post_due());
++    }
++
+     use super::upkeep::{ASLEEP, Handed, LANDED, LANDINGS, PLACES, WRITTEN, Word, next, post, text};
+     use std::cell::Cell;
+     use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
