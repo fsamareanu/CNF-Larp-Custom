@@ -1,0 +1,404 @@
+From 17d8980aa4a460b0b9b0787a3684439f303e3988 Mon Sep 17 00:00:00 2001
+From: vanya890 <19227465+vanya890@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 14:06:23 +0300
+Subject: [PATCH] perf(render): route deferred translation by active lighting
+ phase
+
+---
+ apps/larp/src/subrender.rs                  |  8 +++
+ apps/larp/src/subrender/schedule.rs         | 18 ++++++
+ apps/larp/src/subrender/schedule/patches.rs | 61 +++++++++++++++++++--
+ crates/larp-gpu/src/list.rs                 | 11 ++++
+ crates/larp-gpu/src/list/thin.rs            | 58 ++++++++++++++++++--
+ crates/larp-gpu/src/list/thin/lighting.rs   | 49 +++++++++++++++++
+ crates/larp-gpu/src/list/thin/startup.rs    |  7 ++-
+ docs/environment-variables.md               |  2 +-
+ 8 files changed, 201 insertions(+), 13 deletions(-)
+ create mode 100644 crates/larp-gpu/src/list/thin/lighting.rs
+
+diff --git a/apps/larp/src/subrender.rs b/apps/larp/src/subrender.rs
+index 97916fb66767b54c3e1703185c36a11677934853..f448ec128ee8103129750d5b43db2a8ef5e8a856 100644
+--- a/apps/larp/src/subrender.rs
++++ b/apps/larp/src/subrender.rs
+@@ -785,6 +785,14 @@ impl Plan {
+ /// instructions would keep an address this aims elsewhere) and before the
+ /// title runs. On error the image may be partially patched and must not run.
+ pub fn recording_threads(blake3_hex: &str, base: usize) -> Result<(), String> {
++    configure_recording_threads(blake3_hex, base)?;
++    if larp_gpu::list::thin_lighting_requested() {
++        schedule::observe_lighting(blake3_hex, base)?;
++    }
++    Ok(())
++}
++
++fn configure_recording_threads(blake3_hex: &str, base: usize) -> Result<(), String> {
+     let Some(s) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.subrender) else {
+         tracing::warn!("hook: none for this build (recording threads); the title keeps its {BUILT}");
+         return Ok(());
+diff --git a/apps/larp/src/subrender/schedule.rs b/apps/larp/src/subrender/schedule.rs
+index 55f67188370af86ebcc031ece2a0bfac3bc3e2aa..e89576c7db1d78e613d6ce3f1941373bdf4daec9 100644
+--- a/apps/larp/src/subrender/schedule.rs
++++ b/apps/larp/src/subrender/schedule.rs
+@@ -59,6 +59,24 @@ pub(super) fn activate(base: usize, workers: usize) {
+     tracing::info!("recording threads: dynamic scheduling and lighting/water splits enabled");
+ }
+ 
++/// Without the optional phase scheduler, observe only its existing, checked
++/// worker call. Never install two wrappers at the same site, and never
++/// infer phase identity from a task index on another build.
++pub(super) fn observe_lighting(hash: &str, base: usize) -> Result<(), String> {
++    if image() == base {
++        // The full scheduler already wraps the worker, including split parts.
++        return Ok(());
++    }
++    let runner = larp_game::hooks::hooks(hash).and_then(|h| h.subrender).map(|s| s.run_phases);
++    if !runner.is_some_and(|run| supported(hash, run)) {
++        tracing::warn!("deferred lists: no lighting phase identity for this build; ordinary chunks stay on the caller");
++        return Ok(());
++    }
++    patches::place_lighting(base)?;
++    IMAGE.store(base, Ordering::Relaxed);
++    Ok(())
++}
++
+ fn image() -> usize {
+     IMAGE.load(Ordering::Relaxed)
+ }
+diff --git a/apps/larp/src/subrender/schedule/patches.rs b/apps/larp/src/subrender/schedule/patches.rs
+index 0ab831144ffeb17613d769f996b4a59bdfb3a7e8..edf04a929a987208750216613a1a69471e3b3b2c 100644
+--- a/apps/larp/src/subrender/schedule/patches.rs
++++ b/apps/larp/src/subrender/schedule/patches.rs
+@@ -19,6 +19,7 @@ const LOCK_RT: usize = 0x052D_22E0;
+ const LOCK: usize = 0x04E9_B640;
+ const EVENT: usize = 0x5930;
+ const EXEC: usize = 0x043C_4370;
++const EXEC_SITE: usize = 0x043C_430F;
+ const HISTORY: usize = 0x0329_8510;
+ const MIRROR_SITE: usize = 0x025E_852E;
+ const MIRROR_UPLOAD: usize = 0x04E3_D460;
+@@ -94,7 +95,7 @@ fn calls(
+         (0x043C_407A, EVENT, defer_wake as *const ()),
+         (0x043C_3B41, LOCK, batch_lock as *const ()),
+         (0x043C_42AC, LOCK, pop_lock as *const ()),
+-        (0x043C_430F, EXEC, execute as *const ()),
++        (EXEC_SITE, EXEC, execute as *const ()),
+         (0x015B_4B3A, SET_VIEWPORT, larp_light_viewport as *const ()),
+         (
+             0x015B_4B3F,
+@@ -128,6 +129,18 @@ fn calls(
+     Ok(())
+ }
+ 
++/// The one observation site for an otherwise unchanged worker. Its exact
++/// original rel32 call is also checked by the full scheduler's fixture.
++pub(super) fn place_lighting(base: usize) -> Result<(), String> {
++    const EXPECT: [u8; 5] = [0xe8, 0x5c, 0, 0, 0];
++    const _: () = assert!(EXEC_SITE + 5 + 0x5c == EXEC);
++    // SAFETY: observe_lighting verifies the exact image and runner before any
++    // title thread starts. call_site checks all five bytes. The wrapper has
++    // the same arguments and return type as the worker's existing callback.
++    unsafe { larp_loader::call_site(base + EXEC_SITE, &EXPECT, observe_worker as *const () as usize) }
++        .map_err(|e| format!("lighting observation call at title+{EXEC_SITE:#x} not replaced: {e}"))
++}
++
+ /// Place the entire scheduler before the thread count becomes visible.
+ pub(in crate::subrender) fn place(
+     base: usize,
+@@ -764,6 +777,28 @@ extern "system" fn pop_lock(mutex: usize) -> usize {
+     result
+ }
+ 
++fn is_lighting(part: Part, entry: Option<usize>, base: usize) -> bool {
++    match part {
++        Part::Whole => entry.is_some_and(|entry| entry.wrapping_sub(base) == LIGHT),
++        Part::A1 | Part::A2 | Part::B | Part::C => true,
++        Part::WaterA | Part::WaterB => false,
++    }
++}
++
++// Read only while the worker still owns the task, never after its callback.
++extern "system" fn observe_worker(task: usize, ctx: usize, async_ctx: usize) -> u64 {
++    let base = image();
++    let entry = if task == 0 { None } else {
++        // SAFETY: the verified worker call holds this live task; its first
++        // word is a phase pointer (possibly null). The title returns the
++        // phase to its pool only after the call below.
++        unsafe { (*(task as *const *const Phase)).as_ref().map(|p| p.entry) }
++    };
++    // SAFETY: the verified original direct call has precisely this ABI.
++    let exec: extern "system" fn(usize, usize, usize) -> u64 = unsafe { std::mem::transmute(base + EXEC) };
++    larp_gpu::list::with_thin_lighting(is_lighting(Part::Whole, entry, base), || exec(task, ctx, async_ctx))
++}
++
+ extern "system" fn execute(task: usize, ctx: usize, async_ctx: usize) -> u64 {
+     let base = image();
+     // SAFETY: the worker holds this task until the call returns. Its first
+@@ -782,17 +817,19 @@ extern "system" fn execute(task: usize, ctx: usize, async_ctx: usize) -> u64 {
+         }
+     };
+     let part = active.part;
+-    let slot = (addr != 0).then(|| {
++    let phase = (addr != 0).then(|| {
+         // SAFETY: capture before exec, which can return the phase to the pool.
+-        let phase = unsafe { (addr as *const Phase).read() };
+-        estimate(part, phase, base).slot
++        unsafe { (addr as *const Phase).read() }
+     });
++    let slot = phase.map(|p| estimate(part, p, base).slot);
+     let exit = active.enter();
+     // SAFETY: original worker call at the verified site, with its three arguments.
+     let exec: extern "system" fn(usize, usize, usize) -> u64 =
+         unsafe { std::mem::transmute(base + EXEC) };
+     let start = std::time::Instant::now();
+-    let result = exec(task, ctx, async_ctx);
++    let result = larp_gpu::list::with_thin_lighting(
++        is_lighting(part, phase.map(|p| p.entry), base), || exec(task, ctx, async_ctx),
++    );
+     let elapsed = start.elapsed().as_micros();
+     drop(exit);
+     let (promoted, gen_id) = PROMOTED.replace((false, 0));
+@@ -808,6 +845,20 @@ extern "system" fn execute(task: usize, ctx: usize, async_ctx: usize) -> u64 {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn only_lighting_and_its_verified_splits_can_offload() {
++        let base = 0x1400_0000;
++        assert!(is_lighting(Part::Whole, Some(base + LIGHT), base));
++        assert!(!is_lighting(Part::Whole, Some(base + WATER), base));
++        assert!(!is_lighting(Part::Whole, None, base));
++        for part in [Part::A1, Part::A2, Part::B, Part::C] {
++            assert!(is_lighting(part, Some(base + LIGHT), base));
++        }
++        for part in [Part::WaterA, Part::WaterB] {
++            assert!(!is_lighting(part, Some(base + LIGHT), base));
++        }
++    }
++
+     #[test]
+     fn mirror_preflight_rejects_each_changed_byte() {
+         let [(start, caller), (upload, _), (notify, _)] = MIRROR_CODE;
+diff --git a/crates/larp-gpu/src/list.rs b/crates/larp-gpu/src/list.rs
+index d0de4200353f2f01bad7657eedf52036c1ea3845..b538891eb670642441c49622982bfd4ff1198e0b 100644
+--- a/crates/larp-gpu/src/list.rs
++++ b/crates/larp-gpu/src/list.rs
+@@ -6015,6 +6015,17 @@ pub fn thin_requested() -> bool {
+     thin::requested()
+ }
+ 
++/// Whether the caller selected phase-scoped adaptive list translation.
++pub fn thin_lighting_requested() -> bool {
++    thin::lighting_requested()
++}
++
++/// Record one title phase, identifying lighting only for the duration of this
++/// call on this thread. Neither list ownership nor queue order changes here.
++pub fn with_thin_lighting<R>(selected: bool, record: impl FnOnce() -> R) -> R {
++    thin::with_lighting(selected, record)
++}
++
+ /// Feed the optional adaptive translation trial from the existing present meter.
+ pub(crate) fn thin_frame(now: std::time::Instant) {
+     thin::frame(now);
+diff --git a/crates/larp-gpu/src/list/thin.rs b/crates/larp-gpu/src/list/thin.rs
+index f6170884246096f80ed091efe14d37692d38af70..eacf357103584d50565ac8ea44f6af47a001e13a 100644
+--- a/crates/larp-gpu/src/list/thin.rs
++++ b/crates/larp-gpu/src/list/thin.rs
+@@ -107,7 +107,7 @@ pub(super) fn native_compute(kind: u32) -> bool {
+ pub(crate) fn on() -> bool {
+     static ON: OnceLock<bool> = OnceLock::new();
+     startup::active(&ON, requested_mode, || crate::host::host().is_some(), |mode| {
+-        let _ = AUTO.set(mode == startup::Mode::Adaptive);
++        let _ = AUTO.set(matches!(mode, startup::Mode::Adaptive | startup::Mode::Lighting));
+         start();
+     })
+ }
+@@ -127,6 +127,7 @@ fn requested_mode() -> Option<startup::Mode> {
+ 
+ mod adapt;
+ mod lend;
++mod lighting;
+ mod startup;
+ mod waited;
+ 
+@@ -174,11 +175,22 @@ pub(crate) fn frame(now: std::time::Instant) {
+     }
+ }
+ 
++pub(crate) fn lighting_requested() -> bool {
++    requested_mode() == Some(startup::Mode::Lighting)
++}
++
++pub(crate) fn with_lighting<R>(selected: bool, record: impl FnOnce() -> R) -> R {
++    if lighting_requested() { lighting::scope(selected, record) } else { record() }
++}
++
+ fn caller_translates(kind: u32) -> bool {
+-    // Infrastructure-only native compute keeps main's caller path when no
+-    // worker mode was requested, except while already holding table locks.
+-    (kind == 2 && requested_mode().is_none() && !holding())
+-        || (!deferring() && !rewriting())
++    let mode = requested_mode();
++    if kind == 2 && mode.is_none() && !holding() {
++        return true;
++    }
++    // A rewrite must remain able to publish without running a reader of its
++    // own tables. The nonwaiting submit path bypasses this choice altogether.
++    !rewriting() && (!deferring() || (mode == Some(startup::Mode::Lighting) && !lighting::selected()))
+ }
+ 
+ fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+@@ -3791,6 +3803,42 @@ mod let_go_tests {
+         (inside_rx, go_tx, order)
+     }
+ 
++    /// Exercise the real front-to-recording handoff, not just its policy.
++    /// No worker is started in this isolated child; a queued close can only
++    /// be translated by claiming that exact record. No card is required.
++    #[test]
++    fn lighting_routes_only_ordinary_selected_chunks_and_never_steals_a_rewrite() {
++        const NAME: &str = "lighting_routes_only_ordinary_selected_chunks_and_never_steals_a_rewrite";
++        crate::host::alone_in_process::alone(module_path!(), NAME, &[("LARP_DEFER_LISTS", "lighting")], || {
++            assert!(lighting_requested());
++            for (in_light, worker_window, rewrite, blocking, queued) in [
++                (true, true, false, true, true),
++                (false, true, false, true, false),
++                (true, false, false, true, false),
++                (false, false, false, true, false),
++                (false, true, true, true, true),
++                (false, false, true, true, true),
++                (false, false, false, false, true),
++            ] {
++                DEFERRING.store(worker_window, Relaxed);
++                let mut front = Front::default();
++                let rec = Arc::new(Recording::new(0));
++                held(&rec.inner).back = hostless_back() as usize;
++                front.recording = Some(rec.clone());
++                let rewrite_guard = rewrite.then(Rewriting::begin);
++                with_lighting(in_light, || front.finish(blocking));
++                drop(rewrite_guard);
++                assert_eq!(rec.claim(), queued, "phase={in_light} worker={worker_window} rewrite={rewrite} blocking={blocking}");
++                if queued {
++                    assert!(!rec.done());
++                    rec.run_guarded();
++                }
++                assert!(rec.done());
++                assert_eq!(rec.translated.load(Acquire), rec.handed.load(Acquire));
++            }
++        });
++    }
++
+     /// The title may free what a list's calls name as soon as it has let go
+     /// of the list (reset or released it unsubmitted): a chunk a thread of
+     /// ours is translating then must have ended.
+diff --git a/crates/larp-gpu/src/list/thin/lighting.rs b/crates/larp-gpu/src/list/thin/lighting.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..5d5c93d6f3eab22605e6a7d85123a4e801b82daf
+--- /dev/null
++++ b/crates/larp-gpu/src/list/thin/lighting.rs
+@@ -0,0 +1,49 @@
++//! Only the title worker recording a verified lighting phase may offload the
++//! regular chunk handoff in lighting mode. Queue ownership still belongs to
++//! each recording, not its recording thread or phase; an owner already
++//! translating it keeps taking its chunks in order.
++use std::cell::Cell;
++
++thread_local! {
++    static LIGHTING: Cell<bool> = const { Cell::new(false) };
++}
++
++pub(super) fn selected() -> bool {
++    LIGHTING.get()
++}
++
++pub(super) fn scope<R>(selected: bool, record: impl FnOnce() -> R) -> R {
++    struct Restore(bool);
++    impl Drop for Restore {
++        fn drop(&mut self) {
++            LIGHTING.set(self.0);
++        }
++    }
++    let _restore = Restore(LIGHTING.replace(selected));
++    record()
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn only_this_thread_and_this_phase_are_selected() {
++        assert!(!selected());
++        scope(true, || {
++            assert!(selected());
++            scope(false, || assert!(!selected()));
++            assert!(selected());
++            std::thread::scope(|s| { s.spawn(|| assert!(!selected())); });
++        });
++        assert!(!selected());
++    }
++
++    #[test]
++    fn leaving_early_restores_the_parent_phase() {
++        scope(false, || {
++            assert!(std::panic::catch_unwind(|| scope(true, || panic!("test exit"))).is_err());
++            assert!(!selected());
++        });
++    }
++}
+diff --git a/crates/larp-gpu/src/list/thin/startup.rs b/crates/larp-gpu/src/list/thin/startup.rs
+index a02492767a84aea1669e5835a18e961674da17ce..e6d15118089256ddf4228e2ed59ca842b3fb72e8 100644
+--- a/crates/larp-gpu/src/list/thin/startup.rs
++++ b/crates/larp-gpu/src/list/thin/startup.rs
+@@ -7,16 +7,18 @@ use std::sync::OnceLock;
+ pub(super) enum Mode {
+     Workers,
+     Adaptive,
++    Lighting,
+ }
+ 
+ impl Mode {
+     pub(super) const WORDS: &[&str] =
+-        &["1", "on", "true", "yes", "0", "off", "false", "no", "auto"];
++        &["1", "on", "true", "yes", "0", "off", "false", "no", "auto", "lighting"];
+ 
+     pub(super) fn from_word(word: Option<&str>) -> Option<Self> {
+         match word {
+             Some("1" | "on" | "true" | "yes") => Some(Self::Workers),
+             Some("auto") => Some(Self::Adaptive),
++            Some("lighting") => Some(Self::Lighting),
+             _ => None,
+         }
+     }
+@@ -50,7 +52,7 @@ mod tests {
+ 
+     #[test]
+     fn early_probe_does_not_spoil_either_opt_in() {
+-        for mode in [Mode::Workers, Mode::Adaptive] {
++        for mode in [Mode::Workers, Mode::Adaptive, Mode::Lighting] {
+             let state = OnceLock::new();
+             assert!(!active(
+                 &state,
+@@ -119,5 +121,6 @@ mod tests {
+             assert_eq!(Mode::from_word(Some(word)), Some(Mode::Workers));
+         }
+         assert_eq!(Mode::from_word(Some("auto")), Some(Mode::Adaptive));
++        assert_eq!(Mode::from_word(Some("lighting")), Some(Mode::Lighting));
+     }
+ }
+diff --git a/docs/environment-variables.md b/docs/environment-variables.md
+index 4eb680b2c0e2575b4825d07a57135a71b0d1320a..12851785678254668344f570e13fbe4b4be9ab2a 100644
+--- a/docs/environment-variables.md
++++ b/docs/environment-variables.md
+@@ -273,7 +273,7 @@ The F10 unit tests set `LARP_TEST_F10_CONTROLS_CHILD` to the parent test process
+ | `LARP_SHED_UPLOADED_COPIES` | `1`, `on`, `true`, `yes` | off | Under video-memory pressure, also reclaim idle standalone uploaded buffer copies backed by title memory. The next use rebuilds the copy; packed copies stay resident. Existing loose-window and clean card-mirror shedding is unchanged when off. Runtime-only; restart for changes. |
+ | `LARP_REFUSAL_PARK` | `1`, `on`, `true`, `yes` | unset (off) | Once the streamed pool is full, a thread refused a streamed load more than 16 times in a row yields its core before asking again. `1` makes it park instead, for up to 1 ms or until memory is given back (the behaviour from #5963). A park lasts a whole OS timer tick (about 15.6 ms on Windows), so on the title's frame thread it can freeze play for seconds while the pool stays full. Runtime-only; does not change any cache. |
+ | `LARP_GAME_DIR` | `<folder>` | unset | The user's dump of the title (directory containing `game_scarlett_master.exe`). An empty value is as unset. |
+-| `LARP_DEFER_LISTS` | `0`, `1` (or another switch word), `auto` | `auto` ([`LARP_FAST_DEFAULTS`](#performance-options-on-by-default)); without it off (opt-in) | `1`: list calls only write down their arguments and threads of larp's own translate them (the title's render workers stop waiting inside translation; needs idle cores). `auto`: try worker and caller translation in comparable draw-load windows, then hold the more stable choice (for 60 s; up to 8 minutes, with shorter trials, while the same way clearly wins again); an inconclusive trial retries. Nonblocking submission still publishes the full batch first. This is experimental, not a measured FPS gain. `0` or unset: the title's threads translate their own list calls, as before. Keep opt-in until DRED-on AMD and Linux/Proton soaks are in; after a GPU hang or device removal, try `0` and say in the report which setting it came with. While threads of larp's translate, `play.log` says once a minute how long the title's submissions stood waiting for them: `deferred lists: in the last 60 s N of N submissions waited for their lists' translation, N ms a frame over N frames, the longest wait N ms`. A list no thread of larp's had begun is translated by the submitting thread itself, and that time is counted as waited. |
++| `LARP_DEFER_LISTS` | `0`, `1` (or another switch word), `auto`, `lighting` | `auto` ([`LARP_FAST_DEFAULTS`](#performance-options-on-by-default)); without it off (opt-in) | `1`: list calls only write down their arguments and threads of larp's own translate them (the title's render workers stop waiting inside translation; needs idle cores). `auto`: try worker and caller translation in comparable draw-load windows, then hold the more stable choice (for 60 s; up to 8 minutes, with shorter trials, while the same way clearly wins again); an inconclusive trial retries. `lighting` (opt-in) compares offloading only the verified lighting phase against caller translation; other phases normally translate their own chunks. Inspired by [Mandy’s phase-scoped recording](https://github.com/MandyFR/mandy/commit/16477f2617b4ad2a7b87191c44f3ce132dd454e6); this uses larp’s existing copied stream and workers, not its donor’s recorder. No phase reordering or splitting is enabled by this setting; if the scheduler is requested separately, lighting pieces are recognized too. Unknown title builds do not offload ordinary chunks in this mode. Table rewrites and nonwaiting submission use their existing paths. No game timing has been established. Nonblocking submission still publishes the full batch first. This is experimental, not a measured FPS gain. `0` or unset: the title's threads translate their own list calls, as before. Keep opt-in until DRED-on AMD and Linux/Proton soaks are in; after a GPU hang or device removal, try `0` and say in the report which setting it came with. While threads of larp's translate, `play.log` says once a minute how long the title's submissions stood waiting for them: `deferred lists: in the last 60 s N of N submissions waited for their lists' translation, N ms a frame over N frames, the longest wait N ms`. A list no thread of larp's had begun is translated by the submitting thread itself, and that time is counted as waited. |
+ | `LARP_THIN_THREADS` | `1` to `32` (0 or unset = automatic) | automatic | Optional explicit number of deferred-list translator threads. Values above 32 are clamped; invalid values keep automatic. Overrides the separate 16T cap. Runtime-only tuning, no command is skipped. |
+ | `LARP_THIN_LAYOUT` | switch word | on | The automatic number of deferred-list translator threads follows the processor's layout, not only its number of logical processors. A process held to some processors (its affinity) gets as many threads as a PC with only those: 6 instead of 8 where 8 of 32 are open to it, 10 instead of 8 where 12 of 24 are. Where `LARP_CORES` binds the game to the better cores of a hybrid or two-cache processor, there are at most 8 threads, also with 11 or 12 logical processors, and one thread for each of those cores asks Windows to run it there while the core is idle. That is a hint: no thread is bound, and Wine ignores it. Nothing changes where all cores are alike and open to the process, or where the layout cannot be read. `LARP_THIN_THREADS` wins over the count. `0`: the number of logical processors alone decides, and no core is preferred. Removed once comparisons on a hybrid and a two-cache processor show that one of the two is never the better. |
+ | `LARP_TABLE_LOCKS` | `one`, `block` | `one` | The first bind of a global shader block in a frame rewrites that block's shared table of views, one thread at a time. `one`: one lock for all blocks. `block`: a lock per block, so threads that bind different blocks do not wait for each other; a block that binds another one inside itself does so with no other thread writing any of the tables. With `LARP_DEFER_LISTS` on, the one lock stays. The `debug` log counts the waits and their time for both. To become the default if off/on/on/off runs in a scene limited by the processor show a gain and no view is missing for a frame; removed if the waits are under 0.1 ms a frame. |
+-- 
+2.56.1.windows.1
+
