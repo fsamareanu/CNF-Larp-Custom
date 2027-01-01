@@ -1,0 +1,126 @@
+diff --git a/crates/larp-gpu/src/heapfeed.rs b/crates/larp-gpu/src/heapfeed.rs
+index 0e393894460e9e38ccf82dcfce193058e0d6c385..f64ccd0ea7819ec91a31df506c274375064f9a7a 100644
+--- a/crates/larp-gpu/src/heapfeed.rs
++++ b/crates/larp-gpu/src/heapfeed.rs
+@@ -606,10 +606,43 @@ fn pending_conflicts(
+ }
+ 
+ /// Keeps only the un-flushed tail of `writes` starting at `first_unflushed`.
++#[cfg(test)]
+ fn retain_unflushed_writes(writes: &mut Vec<SmallWrite>, first_unflushed: usize) {
+     writes.drain(..first_unflushed);
+ }
+ 
++/// Keeps only the un-flushed bytes of `writes` starting at `block.start`.
++///
++/// Oversized overlap chains split into multiple disjoint windows that share
++/// the same `(first, count)` group. When a later window fails allocation after
++/// an earlier window was already queued, retaining from `block.first` alone
++/// would re-queue the already-emitted prefix on every retry. Drop writes that
++/// ended at or before `block.start`, and clip writes straddling `block.start`
++/// while preserving their relative `scratch_off` order.
++fn retain_unflushed_block(writes: &mut Vec<SmallWrite>, block: CoalescedBlock) {
++    writes.drain(..block.first);
++    let group_len = block.count.min(writes.len());
++    let mut keep = 0usize;
++    for i in 0..group_len {
++        let mut w = writes[i];
++        let w_end = w.at + u64::from(w.len);
++        if w_end <= block.start {
++            continue;
++        }
++        if w.at < block.start {
++            let trim = (block.start - w.at) as u32;
++            w.at = block.start;
++            w.scratch_off = w.scratch_off.saturating_add(trim);
++            w.len -= trim;
++        }
++        writes[keep] = w;
++        keep += 1;
++    }
++    if keep < group_len {
++        writes.drain(keep..group_len);
++    }
++}
++
+ /// What the feed holds, under one lock: an announcement takes its bytes and
+ /// queues its copy under it, so the copies are queued in the order the
+ /// bytes were taken, whatever threads announce.
+@@ -1005,9 +1038,10 @@ impl Feed {
+             let Piece { buffer, offset, data, arena } = match cut(self, &blocks[index..]) {
+                 Ok(p) => p,
+                 Err(want) => {
+-                    // Keep remaining un-flushed writes in `pending_small` so
+-                    // retrying after `want.make()` emits them in exact order.
+-                    retain_unflushed_writes(&mut writes, block.first);
++                    // Keep only un-flushed bytes starting at `block.start` so
++                    // retrying after `want.make()` advances past already-queued
++                    // prefix windows of a split overlap chain.
++                    retain_unflushed_block(&mut writes, *block);
+                     self.pending_small = writes;
+                     self.recompute_pending_bounds();
+                     blocks.clear();
+@@ -3834,6 +3868,63 @@ mod coalesce_tests {
+         assert_eq!(&gpu[120..144], &[0x11; 24]);
+     }
+ 
++    #[test]
++    fn split_overlap_retry_advances_past_queued_prefix_under_exact_fallback() {
++        let heap_start = 0x5500_0000usize;
++        let max_span = MAX_SPAN_BYTES;
++        let mut scratch = Vec::new();
++        let mut writes = Vec::new();
++        let mut expected = vec![0u8; 266_240];
++
++        // 129 overlapping 4 KiB writes with 2 KiB stride -> [0, 266240)
++        // splits into [0, 262144) and [262144, 266240) sharing (first, count).
++        for i in 0..129u64 {
++            let at = i * 2048;
++            let val = (i as u8).wrapping_add(1);
++            let off = scratch.len() as u32;
++            scratch.extend(std::iter::repeat_n(val, 4096));
++            writes.push(SmallWrite { at, scratch_off: off, len: 4096 });
++            expected[at as usize..at as usize + 4096].fill(val);
++        }
++
++        let mut blocks = Vec::new();
++        let mut gpu = vec![0u8; expected.len()];
++        let mut out = Vec::new();
++        let mut queued_spans = Vec::new();
++        // Start with exactly enough upload memory for the first window only.
++        let mut available = max_span;
++
++        for round in 0..8 {
++            coalesce_spans_into(&mut writes, heap_start, &[], 0, max_span, MAX_BRIDGED_GAP_BYTES, &mut blocks);
++            let mut failed = None;
++            for block in &blocks {
++                let len = block.end - block.start;
++                if available < len {
++                    failed = Some((*block, len));
++                    break;
++                }
++                available -= len;
++                let group = &mut writes[block.first..block.first + block.count];
++                let bytes = assemble_block(block.start, block.end, group, &scratch, &mut out, true, |_, _| unreachable!());
++                gpu[block.start as usize..block.end as usize].copy_from_slice(bytes);
++                queued_spans.push((block.start, len));
++            }
++            if let Some((block, needed)) = failed {
++                retain_unflushed_block(&mut writes, block);
++                // Exact-sized fallback buffer granted for the failed window only.
++                available = needed;
++            } else {
++                writes.clear();
++                assert!(round <= 2, "must converge immediately without re-queueing prefix");
++                break;
++            }
++        }
++
++        assert!(writes.is_empty(), "tail window was not flushed");
++        assert_eq!(queued_spans, vec![(0, 262_144), (262_144, 4096)]);
++        assert_eq!(gpu, expected);
++    }
++
+     #[test]
+     fn zero_max_gap_merges_only_overlapping_and_touching() {
+         let heap_start = 0x6000_0000usize;
