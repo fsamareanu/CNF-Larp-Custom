@@ -1,0 +1,620 @@
+diff --git a/apps/larp/src/safe_mode.rs b/apps/larp/src/safe_mode.rs
+index 72c6a5085bd4d5db1708f00f4f1a6aadc772ebdf..d429b52e68d6541e14c1cc5606fb8acc6f422ca7 100644
+--- a/apps/larp/src/safe_mode.rs
++++ b/apps/larp/src/safe_mode.rs
+@@ -1196,6 +1196,11 @@ pub fn plan(safe: bool, strict: bool, cache_dir: &Path, given: Given) -> Plan {
+             value: "0".to_owned(),
+             why: "stop at the first failed copy queue signal",
+         },
++        Override {
++            var: "LARP_UPLOAD_BLOCK_LOOKUP",
++            value: "0".to_owned(),
++            why: "search all list upload blocks for each root view",
++        },
+         Override {
+             var: "LARP_ROOT_UAV_SPARES",
+             value: "0".to_owned(),
+@@ -2345,6 +2350,7 @@ mod tests {
+         assert_eq!(value(&plan, "LARP_SPARE_JOBS"), Some("0"));
+         assert_eq!(value(&plan, "LARP_BOUND_TABLE_ROWS"), Some("0"));
+         assert_eq!(value(&plan, "LARP_GEOMETRY_MISSES"), Some("0"));
++        assert_eq!(value(&plan, "LARP_UPLOAD_BLOCK_LOOKUP"), Some("0"));
+         assert_eq!(value(&plan, "LARP_ROOT_UAV_SPARES"), Some("0"));
+         assert_eq!(value(&plan, "LARP_SHORT_NORM"), Some("0"));
+         assert_eq!(value(&plan, "LARP_DRAW_SEARCH_GUARD"), Some("0"));
+@@ -3084,6 +3090,7 @@ mod tests {
+             "LARP_JOB_WAKE_REPAIR=0",
+             "LARP_REUSE_FED_BOUNDS=0",
+             "LARP_MFG_UNLOCKER=0",
++            "LARP_UPLOAD_BLOCK_LOOKUP=0",
+             "LARP_ROOT_UAV_SPARES=0",
+             "LARP_QUEUE_TURN=0",
+             "LARP_LOW_PRIORITY_TURN=0",
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index ff155f799e5174135c32b4d6373b0c4771c6fe5e..141e0df7aa201f5d2fc330d3c0b9233e7f404262 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -878,7 +878,7 @@ pub(crate) struct State {
+     tables_gone: bool,
+     /// The blocks the list handed out to the title (`list.rs`,
+     /// `allocate_upload`) since its reset.
+-    upload_blocks: Vec<UploadBlock>,
++    upload_blocks: UploadBlocks,
+     /// The host lists the recording was continued on (cuts at waits).
+     part: u64,
+     /// Vectors a bind fills and empties again ([`Scratch`]).
+@@ -1568,6 +1568,312 @@ struct UploadBlock {
+     copy: Option<(ID3D12Resource, u64, u64)>,
+ }
+ 
++impl UploadBlock {
++    /// Where the block's bytes are in this host list's upload memory. The
++    /// first call for a host list places them there and has them filled in;
++    /// a refused one leaves both to the next call.
++    fn copied<'a>(
++        &mut self,
++        place: impl FnOnce(u64) -> Option<(windows::core::InterfaceRef<'a, ID3D12Resource>, u64, u64, *mut u8)>,
++        fill: impl FnOnce(*mut u8, u64, u64),
++    ) -> Option<(u64, u64)> {
++        if self.copy.is_none() {
++            let (buffer, offset, gpu, to) = place(self.len)?;
++            fill(to, self.start, self.len);
++            self.copy = Some((buffer.to_owned(), offset, gpu));
++        }
++        let (_, offset, gpu) = self.copy.as_ref()?;
++        Some((*offset, *gpu))
++    }
++}
++
++/// A cut preserves the blocks handed out by the list, but replaces their
++/// host copies. Remember only which block contains an exact address.
++#[derive(Default)]
++struct UploadBlocks {
++    entries: Vec<UploadBlock>,
++    first: u64,
++    last: u64,
++    recent: Option<(u64, Option<usize>)>,
++    enabled: bool,
++    #[cfg(test)]
++    scans: usize,
++}
++
++impl UploadBlocks {
++    fn push(&mut self, start: u64, len: u64) {
++        if len == 0 {
++            return;
++        }
++        static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
++            larp_core::switch::asked("LARP_UPLOAD_BLOCK_LOOKUP").unwrap_or(true)
++        });
++        if self.entries.is_empty() {
++            self.enabled = *ENABLED;
++            self.first = start;
++        }
++        self.first = self.first.min(start);
++        // Inclusive rejection bound only. A range crossing the end of
++        // address space still uses the original subtraction test below.
++        self.last = self.last.max(start.checked_add(len - 1).unwrap_or(u64::MAX));
++        self.recent = None;
++        self.entries.push(UploadBlock { start, len, copy: None });
++    }
++
++    fn reuse(&mut self) {
++        use crate::host::Reuse;
++        self.entries.reuse();
++        self.recent = None;
++        self.last = 0;
++    }
++
++    #[inline]
++    fn scan(&self, address: u64) -> Option<usize> {
++        self.entries.iter().position(|b| b.start <= address && address - b.start < b.len)
++    }
++
++    #[inline]
++    fn lookup(&mut self, address: u64) -> Option<usize> {
++        self.find::<{ cfg!(test) }>(address)
++    }
++
++    /// [`Self::lookup`]. `COUNT`: tests count the searches; the cost test
++    /// leaves that out of what it times.
++    #[inline]
++    fn find<const COUNT: bool>(&mut self, address: u64) -> Option<usize> {
++        if self.entries.is_empty() {
++            return None;
++        }
++        if self.enabled {
++            if address < self.first || address > self.last {
++                return None;
++            }
++            if let Some((previous, hit)) = self.recent && address == previous {
++                return hit;
++            }
++        }
++        #[cfg(test)]
++        if COUNT {
++            self.scans += 1;
++        }
++        let hit = self.scan(address);
++        if self.enabled {
++            self.recent = Some((address, hit));
++        }
++        hit
++    }
++
++    /// Resolve the copy on the current host list even on an address hit.
++    #[inline]
++    fn view(
++        &mut self,
++        address: u64,
++        eligible: &mut bool,
++        prepare: impl FnOnce(&mut UploadBlock) -> Option<(u64, u64)>,
++    ) -> Option<(u64, u64)> {
++        let index = self.lookup(address)?;
++        let block = self.entries.get_mut(index)?;
++        let (offset, gpu) = resolved_for_fast_bind(prepare(block), eligible)?;
++        let into = address - block.start;
++        #[cfg(feature = "diagnostics")]
++        {
++            UPLOAD_VIEWS[0].fetch_add(1, Ordering::Relaxed);
++            UPLOAD_VIEWS[1].fetch_add(block.len - into, Ordering::Relaxed);
++        }
++        resolved_for_fast_bind(offset.checked_add(into).zip(gpu.checked_add(into)), eligible)
++    }
++}
++
++#[cfg(test)]
++mod upload_block_lookup_tests {
++    use super::*;
++    use crate::host::pix_test_support::{mock_host_list, upload_views_sent};
++
++    #[test]
++    fn upload_block_lookup_tracks_holes_growth_and_reuse() {
++        let mut blocks = UploadBlocks::default();
++        for (start, len) in [(256, 32), (64, 64), (128, 0), (100, 100), (u64::MAX - 1, 8)] {
++            blocks.push(start, len);
++            blocks.enabled = true;
++            for address in [0, 63, 64, 99, 100, 127, 128, 199, 200, 255, 256, 287, 288, u64::MAX] {
++                let expected = blocks.scan(address);
++                assert_eq!(blocks.lookup(address), expected);
++                assert_eq!(blocks.lookup(address), expected);
++            }
++        }
++        assert_eq!(blocks.lookup(100), Some(1), "first overlapping block wins");
++        assert_eq!(blocks.lookup(220), None);
++        blocks.push(220, 1);
++        assert_eq!(blocks.lookup(220), Some(4));
++        blocks.reuse();
++        blocks.push(219, 3);
++        blocks.enabled = true;
++        assert_eq!(blocks.lookup(220), Some(0));
++        let scans = blocks.scans;
++        for address in [218, 222, u64::MAX, 0] {
++            assert_eq!(blocks.lookup(address), None);
++        }
++        assert_eq!(blocks.scans, scans, "outside the new bounds");
++    }
++
++    #[test]
++    fn upload_block_lookup_preserves_root_commands_and_retries() {
++        fn record(enabled: bool) -> (Vec<(usize, u64)>, usize) {
++            let (list, _log) = mock_host_list();
++            let mut blocks = UploadBlocks::default();
++            blocks.push(0x10000, 512);
++            blocks.push(0x8000, 512);
++            blocks.enabled = enabled;
++            let mut sent = Sent::default();
++            let mut commands = Vec::new();
++            let address = 0x8105;
++            let roots = [Root::View(address, 16)];
++            for step in 0..5 {
++                // A failed reservation, its retry, the same root, a cut
++                // with another host base, then the same root again.
++                if step == 3 {
++                    sent.begin(false);
++                }
++                let bias = view_bias(&roots, |a| blocks.lookup(a).is_some(), 0, |_| None::<&crate::shadow::Shadow>);
++                assert_eq!(bias, 5);
++                assert!(blocks.lookup(address).is_some());
++                let mut eligible = true;
++                let view = blocks.view(address, &mut eligible, |block| {
++                    assert_eq!(block.start, 0x8000);
++                    (step != 0).then_some((256, if step < 3 { 0x40000 } else { 0x70000 }))
++                });
++                assert_eq!(eligible, step != 0);
++                let value = view.map_or(0x2000, |(offset, gpu)| {
++                    assert_eq!(offset & 15, u64::from(bias));
++                    gpu - (offset & 15)
++                });
++                for (srv, param, gpu) in upload_views_sent(|| {
++                    // SAFETY: the mock list accepts numeric addresses without
++                    // dereferencing them and has an open graphics recording.
++                    unsafe { sent.set(&list, false, 2, Arg::Srv, value) };
++                }) {
++                    assert_eq!((srv, param), (true, 2));
++                    commands.push((step, gpu));
++                }
++            }
++            (commands, blocks.scans)
++        }
++        let (before, slow) = record(false);
++        let (after, fast) = record(true);
++        assert_eq!(before, [(0, 0x2000), (1, 0x40100), (3, 0x70100)]);
++        assert_eq!(after, before);
++        assert_eq!((slow, fast), (15, 1));
++    }
++
++    /// The state's own replay on a new host list, and the copy as a bind
++    /// makes it: one fill on each host list, none for a repeat.
++    #[test]
++    fn a_cut_places_and_fills_a_block_once_more_on_the_next_host_list() {
++        use crate::host::pix_test_support::mock_resource;
++        use windows::core::Interface as _;
++        const START: u64 = 0x8000;
++        const LEN: u64 = 512;
++        let buffer = mock_resource();
++        for enabled in [false, true] {
++            let mut state = State::default();
++            state.upload_block(0x10000, LEN);
++            state.upload_block(START, LEN);
++            state.upload_blocks.enabled = enabled;
++            let mut fills = Vec::new();
++            // Upload memory of the host list at hand: its base, `None` if it is refused.
++            let mut bind = |state: &mut State, base: Option<u64>| {
++                let mut eligible = true;
++                let at = state.upload_blocks.view(START + 0x105, &mut eligible, |block| {
++                    block.copied(
++                        |len| {
++                            assert_eq!(len, LEN);
++                            base.map(|gpu| (buffer.to_ref(), 256, gpu + 256, gpu as *mut u8))
++                        },
++                        |to, start, len| fills.push((to as u64, start, len)),
++                    )
++                });
++                assert_eq!(eligible, at.is_some());
++                (at, fills.len())
++            };
++            let [first, second] = [0x40000, 0x70000];
++            let placed = |base: u64| Some((256 + 0x105, base + 256 + 0x105));
++            assert_eq!(bind(&mut state, None), (None, 0), "a refusal fills nothing");
++            assert_eq!(bind(&mut state, Some(first)), (placed(first), 1), "the retry");
++            assert_eq!(bind(&mut state, Some(first)), (placed(first), 1), "an unchanged repeat");
++            let (next, _log) = mock_host_list();
++            state.replay(&next);
++            assert_eq!(bind(&mut state, Some(second)), (placed(second), 2), "the list after the cut has its own copy");
++            assert_eq!(bind(&mut state, Some(second)), (placed(second), 2), "an unchanged repeat");
++            assert_eq!(fills, [(first, START, LEN), (second, START, LEN)]);
++        }
++    }
++
++    #[test]
++    fn upload_block_lookup_keeps_cbv_alignment_and_copy_failures_live() {
++        for enabled in [false, true] {
++            let mut blocks = UploadBlocks::default();
++            blocks.push(0x10000, 512);
++            blocks.enabled = enabled;
++            let mut sent = Sent::default();
++            let mut commands = Vec::new();
++            let (list, _log) = mock_host_list();
++            for address in [0x10100, 0x10100, 0x10101, 0x10200, 0x10000] {
++                let mut eligible = true;
++                let gpu = blocks.view(address, &mut eligible, |_| Some((0, 0x40000)))
++                    .map(|(_, gpu)| gpu)
++                    .filter(|gpu| gpu % 256 == 0)
++                    .unwrap_or(0x80000);
++                assert!(eligible);
++                commands.extend(upload_views_sent(|| {
++                    // SAFETY: the mock list is open and only records the address.
++                    unsafe { sent.set(&list, true, 3, Arg::Cbv, gpu) };
++                }));
++            }
++            assert_eq!(commands, [(false, 3, 0x40100), (false, 3, 0x80000), (false, 3, 0x40000)]);
++            let mut eligible = true;
++            assert_eq!(blocks.view(0x10100, &mut eligible, |_| Some((0, u64::MAX))), None);
++            assert!(!eligible);
++        }
++    }
++
++    /// cargo test -p larp-gpu --release --lib upload_block_lookup_cost -- --ignored --nocapture
++    #[test]
++    #[ignore = "compare upload block searches per root"]
++    fn upload_block_lookup_cost() {
++        use std::hint::black_box;
++        // An address asked for three times in a row, as a root bind asks, or
++        // another one each time.
++        for (count, repeats) in [(1, 3), (16, 3), (128, 3), (1, 1), (16, 1), (128, 1)] {
++            let mut blocks = UploadBlocks::default();
++            for i in 1..=count {
++                blocks.push(i * 512, 256);
++            }
++            for round in 0..15 {
++                for enabled in [round % 2 == 0, round % 2 != 0] {
++                    blocks.enabled = enabled;
++                    blocks.recent = None;
++                    let start = std::time::Instant::now();
++                    for i in 0..100_000u64 {
++                        let address = match i % 4 {
++                            0 => 0,
++                            1 => count * 512 + 16,
++                            2 => count * 512 - 1,
++                            _ => (1 + i % count) * 512,
++                        };
++                        for _ in 0..repeats {
++                            black_box(blocks.find::<false>(black_box(address)));
++                        }
++                    }
++                    if round != 0 {
++                        println!("blocks={count} repeats={repeats} enabled={enabled} ns/lookup={:.2}",
++                            start.elapsed().as_secs_f64() * 1e4 / f64::from(repeats));
++                    }
++                }
++            }
++        }
++    }
++}
++
+ /// Root views bound inside a list's upload block, and their bytes, since
+ /// the last report.
+ #[cfg(feature = "diagnostics")]
+@@ -5438,19 +5744,18 @@ fn root_offset(copy: &crate::shadow::Shadow, address: u64) -> u64 {
+ /// The user-data dword `USER_VIEW_BIAS` of the root view at `slot` of
+ /// `roots`: the bytes it begins past 16 in the host copy `find` gives for
+ /// its address (`State::root_uav`, `State::root_srv`), or in a block
+-/// of `blocks` the list handed out (on 16 bytes in title memory and in the
++/// the list handed out (on 16 bytes in title memory and in the
+ /// list's upload memory alike).
+-/// shortcut: found again here, not taken from the list's slot.
+ fn view_bias<S: std::ops::Deref<Target = crate::shadow::Shadow>>(
+     roots: &[Root],
+-    blocks: &[UploadBlock],
++    in_block: impl FnOnce(u64) -> bool,
+     slot: u8,
+     find: impl FnOnce(u64) -> Option<S>,
+ ) -> u32 {
+     let Some(&Root::View(address, _)) = roots.get(usize::from(slot)) else {
+         return 0;
+     };
+-    if blocks.iter().any(|b| b.start <= address && address - b.start < b.len) {
++    if in_block(address) {
+         return (address & 15) as u32;
+     }
+     find(address).map_or(0, |s| (root_offset(&s, address) & 15) as u32)
+@@ -5468,7 +5773,7 @@ fn root_offsets_use_the_copy_without_querying_the_buffer_again() {
+     for offset in [0, 1, 15, 16, 60, 255] {
+         let address = BASE + offset;
+         let roots = [Root::View(address, 1)];
+-        assert_eq!(view_bias(&roots, &[], 0, |_| Some(copy.clone())), (offset % 16) as u32);
++        assert_eq!(view_bias(&roots, |_| false, 0, |_| Some(copy.clone())), (offset % 16) as u32);
+         assert_eq!(root_offset(&copy, address), offset);
+         assert_eq!(copy.gpu(address), 0x1000_0000 + offset);
+     }
+@@ -6542,7 +6847,7 @@ impl State {
+             .saturating_add(retained_vec_payload_bytes(&singles.1))
+             .saturating_add(retained_map_payload_bytes(list_views))
+             .saturating_add(retained_map_payload_bytes(const_at_cache))
+-            .saturating_add(retained_vec_payload_bytes(upload_blocks))
++            .saturating_add(retained_vec_payload_bytes(&upload_blocks.entries))
+             .saturating_add(retained_vec_payload_bytes(&scratch.values))
+             .saturating_add(retained_vec_payload_bytes(&scratch.made))
+             .saturating_add(retained_vec_payload_bytes(&scratch.addresses))
+@@ -6778,42 +7083,28 @@ impl State {
+     /// `allocate_upload`).
+     pub(crate) fn upload_block(&mut self, at: u64, len: u64) {
+         if len > 0 {
+-            self.upload_blocks.push(UploadBlock { start: at, len, copy: None });
++            self.upload_blocks.push(at, len);
+             self.invalidate_fast_bind_all();
+         }
+     }
+ 
+-    /// Whether `address` lies in a block the list handed out.
+-    fn in_upload_block(&self, address: u64) -> bool {
+-        self.upload_blocks.iter().any(|b| b.start <= address && address - b.start < b.len)
+-    }
+-
+-    /// For a root view at `address` inside a block the list handed out:
+-    /// the buffer of `list`'s upload memory that holds the block's bytes,
+-    /// the offset of `address` there, its host GPU address and the bytes
+-    /// of the block from there on. The bytes are filled when the list is
+-    /// submitted, once per block and host list.
++    /// Offset and GPU address of the view in this host list's upload
++    /// memory. The block keeps its buffer until a cut or reset.
+     fn upload_view(
+         &mut self,
+         list: &HostList,
+         address: u64,
+         fast_bind_eligible: &mut bool,
+-    ) -> Option<(ID3D12Resource, u64, u64, u64)> {
+-        let block = self.upload_blocks.iter_mut().find(|b| b.start <= address && address - b.start < b.len)?;
+-        if block.copy.is_none() {
+-            let (buffer, offset, gpu, to) =
+-                resolved_for_fast_bind(self.cursor.view(list, block.len), fast_bind_eligible)?;
+-            list.defer_fill(to, block.start as *const u8, block.len as usize, crate::host::StepFrom::FillUpload);
+-            block.copy = Some((buffer.to_owned(), offset, gpu));
+-        }
+-        let (buffer, offset, gpu) = block.copy.as_ref()?;
+-        let into = address - block.start;
+-        #[cfg(feature = "diagnostics")]
+-        {
+-            UPLOAD_VIEWS[0].fetch_add(1, Ordering::Relaxed);
+-            UPLOAD_VIEWS[1].fetch_add(block.len - into, Ordering::Relaxed);
+-        }
+-        Some((buffer.clone(), offset + into, gpu + into, block.len - into))
++    ) -> Option<(u64, u64)> {
++        let cursor = &mut self.cursor;
++        self.upload_blocks.view(address, fast_bind_eligible, |block| {
++            block.copied(
++                |len| cursor.view(list, len),
++                |to, start, len| {
++                    list.defer_fill(to, start as *const u8, len as usize, crate::host::StepFrom::FillUpload)
++                },
++            )
++        })
+     }
+ 
+     /// The title's topology; console-only ones become host lists (see
+@@ -7400,7 +7691,7 @@ impl State {
+             clear.stop(None);
+         }
+         self.part += 1;
+-        for block in &mut self.upload_blocks {
++        for block in &mut self.upload_blocks.entries {
+             block.copy = None;
+         }
+         self.set_again(list);
+@@ -7571,7 +7862,7 @@ impl State {
+         if kind == USER_VIEW_BIAS {
+             // ([`view_bias`]; a bind takes it with the list's memo,
+             // `State::bind`.)
+-            return view_bias(self.roots_ref(compute), &self.upload_blocks, slot, |a| {
++            return view_bias(self.roots_ref(compute), |a| self.upload_blocks.scan(a).is_some(), slot, |a| {
+                 crate::descriptor::host::find_in_list(a, 1)
+             });
+         }
+@@ -8271,7 +8562,7 @@ impl State {
+                     if u.root == RootType::Other(larp_shader::emit::USER_VIEW_BIAS) {
+                         let roots = if compute { &self.compute } else { &self.graphics };
+                         let memo = &mut self.memo;
+-                        view_bias(roots, &self.upload_blocks, u.slot, move |a| {
++                        view_bias(roots, |a| self.upload_blocks.lookup(a).is_some(), u.slot, move |a| {
+                             memo.borrow(a, 1, Asker::ViewBias).map(std::sync::Arc::as_ref)
+                         })
+                     } else if let RootType::Other(kind) = u.root {
+@@ -8389,7 +8680,7 @@ impl State {
+                     // out: the block's bytes (on 256 bytes of it only).
+                     let block = self
+                         .upload_view(list, address, &mut fast_bind_eligible)
+-                        .map(|(_, _, gpu, _)| gpu)
++                        .map(|(_, gpu)| gpu)
+                         .filter(|gpu| gpu % 256 == 0);
+                     let mut used_transient = false;
+                     let gpu = block.or_else(|| {
+@@ -8744,8 +9035,8 @@ impl State {
+         if crate::shadow::in_null_page(address) {
+             return None;
+         }
+-        let (gpu, offset) = if self.in_upload_block(address) {
+-            let Some((_, offset, gpu, _)) = self.upload_view(list, address, fast_bind_eligible) else {
++        let (gpu, offset) = if self.upload_blocks.lookup(address).is_some() {
++            let Some((offset, gpu)) = self.upload_view(list, address, fast_bind_eligible) else {
+                 #[cfg(feature = "diagnostics")]
+                 null(buffer_null::NO_COPY);
+                 return None;
+@@ -9656,8 +9947,8 @@ impl State {
+                 }
+                 let block = self
+                     .upload_blocks
+-                    .iter()
+-                    .find(|b| b.start <= address && address - b.start < b.len);
++                    .scan(address)
++                    .map(|i| &self.upload_blocks.entries[i]);
+                 let host: Host = match block {
+                     // A view inside a block the list handed out: the
+                     // block's bytes in the list's upload memory.
+@@ -16116,7 +16407,7 @@ mod tests {
+         state.upload_block(0x1000, 64);
+         state.clear_for_recycle();
+         assert!(state.recycled_clean);
+-        assert!(state.upload_blocks.is_empty());
++        assert!(state.upload_blocks.entries.is_empty());
+ 
+         // Inject a test-only probe into `upload_blocks` without calling `mark_used`
+         // to prove an untouched `reset()` genuinely skips the duplicate `clear()`.
+@@ -16124,7 +16415,7 @@ mod tests {
+         state.reset(0x5678 as crate::object::This);
+         assert!(!state.recycled_clean);
+         assert_eq!(state.pipeline, 0x5678);
+-        assert_eq!(state.upload_blocks.len(), 1);
++        assert_eq!(state.upload_blocks.entries.len(), 1);
+ 
+         // `mark_used()` must force a full `clear()` on the following `reset()`.
+         state.clear_for_recycle();
+@@ -16133,7 +16424,7 @@ mod tests {
+         assert!(!state.recycled_clean);
+         state.reset(std::ptr::null());
+         assert!(!state.recycled_clean);
+-        assert!(state.upload_blocks.is_empty());
++        assert!(state.upload_blocks.entries.is_empty());
+ 
+         // `tables_done()` must also clear `recycled_clean` so `tables_gone` is reset.
+         state.clear_for_recycle();
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 8ca016abbdf7fc828ec65a3bc40e6ce27f25d9c2..4a4d48fa62624ba7b65bc5ed9fc402c6bb9b33c2 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -46128,13 +46128,13 @@ pub(crate) mod pix_test_support {
+         t[offset_of!(ID3D12GraphicsCommandList_Vtbl, SetGraphicsRoot32BitConstants) / size_of::<*const ()>()] =
+             mock_set_root_constants as *const ();
+         t[offset_of!(ID3D12GraphicsCommandList_Vtbl, SetComputeRootConstantBufferView) / size_of::<*const ()>()] =
+-            mock_set_root_gpu_va as *const ();
++            mock_upload_view::<false> as *const ();
+         t[offset_of!(ID3D12GraphicsCommandList_Vtbl, SetGraphicsRootConstantBufferView) / size_of::<*const ()>()] =
+             mock_set_root_gpu_va as *const ();
+         t[offset_of!(ID3D12GraphicsCommandList_Vtbl, SetComputeRootShaderResourceView) / size_of::<*const ()>()] =
+             mock_set_root_gpu_va as *const ();
+         t[offset_of!(ID3D12GraphicsCommandList_Vtbl, SetGraphicsRootShaderResourceView) / size_of::<*const ()>()] =
+-            mock_set_root_gpu_va as *const ();
++            mock_upload_view::<true> as *const ();
+         t[offset_of!(ID3D12GraphicsCommandList_Vtbl, SetComputeRootUnorderedAccessView) / size_of::<*const ()>()] =
+             mock_set_root_gpu_va as *const ();
+         t[offset_of!(ID3D12GraphicsCommandList_Vtbl, SetGraphicsRootUnorderedAccessView) / size_of::<*const ()>()] =
+@@ -46215,6 +46215,27 @@ pub(crate) mod pix_test_support {
+         _count: u32,
+         _rects: *const windows::Win32::Foundation::RECT,
+     ) {}
++    thread_local! {
++        static UPLOAD_VIEWS_SENT: std::cell::Cell<Option<Vec<(bool, u32, u64)>>> = const { std::cell::Cell::new(None) };
++    }
++
++    /// Calls to the two mock setters used by the upload test on this
++    /// thread. True names graphics SRV, false names compute CBV.
++    pub(crate) fn upload_views_sent(send: impl FnOnce()) -> Vec<(bool, u32, u64)> {
++        UPLOAD_VIEWS_SENT.set(Some(Vec::new()));
++        send();
++        UPLOAD_VIEWS_SENT.take().expect("the capture was installed above")
++    }
++
++    extern "system" fn mock_upload_view<const SRV: bool>(_this: *mut c_void, param: u32, gpu: u64) {
++        let _ = UPLOAD_VIEWS_SENT.try_with(|log| {
++            if let Some(mut calls) = log.take() {
++                calls.push((SRV, param, gpu));
++                log.set(Some(calls));
++            }
++        });
++    }
++
+     unsafe extern "system" fn mock_om_set_blend_factor(this: *mut c_void, _blend_factor: *const f32) {
+         // SAFETY: `this` is a live `MockD3D12List` allocated by `mock_host_list`.
+         let obj = unsafe { &*this.cast::<MockD3D12List>() };
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
+index 8dd0b0086e63ac267207fd4f755cc92841c168da..72dd351b85b0625b9623c56f27e4e6346b396b87 100644
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
+@@ -825,6 +825,7 @@ const RUNTIME_ONLY: &[&str] = &[
+     "LARP_WRITTEN_VIEW_SLACK",
+     // Record-read synchronization only; no change to the bound descriptor.
+     "LARP_DESCRIPTOR_RECORD_WAKE",
++    "LARP_UPLOAD_BLOCK_LOOKUP",
+     "LARP_ROOT_UAV_SPARES",
+     "LARP_COPY_MEMO",
+     "LARP_OPT_SKIP_UNTOUCHED_LISTS",
+@@ -2874,6 +2875,7 @@ mod tests {
+         assert!(RUNTIME_ONLY.contains(&"LARP_RECORD_POOL"));
+         assert!(!affects_blobs(OsStr::new("larp_record_pool")));
+         assert!(!affects_blobs(OsStr::new("LARP_SHED_UPLOADED_COPIES")));
++        assert!(RUNTIME_ONLY.contains(&"LARP_UPLOAD_BLOCK_LOOKUP"));
+         assert!(RUNTIME_ONLY.contains(&"LARP_ROOT_UAV_SPARES"));
+         assert!(RUNTIME_ONLY.contains(&"LARP_DIRTY_UPLOAD"));
+         assert!(!affects_blobs(OsStr::new("LARP_DIRTY_UPLOAD")));
+diff --git a/docs/environment-variables.md b/docs/environment-variables.md
+index a6b5c00303bdef25619a07a9a457eaf4c9f4d0ef..039a04ace312a34bcc3cb3e998cc7c24e9d6a6a5 100644
+--- a/docs/environment-variables.md
++++ b/docs/environment-variables.md
+@@ -603,6 +603,7 @@ The F10 unit tests set `LARP_TEST_F10_CONTROLS_CHILD` to the parent test process
+ | `LARP_SCRATCH_CARD_ROOM` | on or off word (takes effect on restart) | `1` (on) | On a card whose memory the CPU maps (a GPU upload heap, large BAR), list scratch (per-draw constants, constant buffers filled at submission, ray-tracing instance tables) is in the card's memory. With this on, a new scratch chunk (256 KiB to 4 MiB) is made there only while the card has room for it under its memory target (the budget less a thirty-second of it, at least 160 MB); while the card is at its target the chunk is made in the PC's memory, as on a PC without a large BAR: draws read it over the bus, and a fill of it that meets writes of work still on the card waits for that work. Chunks that exist stay where they are. Once the card has room again (the chunk and 64 MiB under the target, counted as for a new chunk: with everything reserved or made since the card's figures were last read), one such chunk a second that no list holds is let go, and the next one made is in the card's memory. A card with no known budget is not held back. The line "buffers in the card's memory that the CPU maps" in a debug log counts the chunks made in the PC's memory this way and those let go. `0` makes every chunk in the card's memory whatever the card holds; Safe Mode sets that. With `LARP_SCRATCH_ON_CARD=1` as well, this rule holds for the twin on such a card: a chunk whose mapped buffer the driver did not make gets its twin in the card's memory only in room taken the same way, and without room it stays in the PC's memory and counts as one of these chunks. On a PC without a large BAR this switch changes nothing and `LARP_SCRATCH_ON_CARD` alone decides. Runtime-only (`Cache: NONE`). The switch goes once a release has shipped with it on. |
+ | `LARP_CONSTANTS_ANY_ROW` | `0` to disable | On | The constants of a descriptor table that lie in a buffer on the card (memory the GPU owns, or that programs write) are read where they are on any 16 bytes of that buffer, the console's own rule. `0` reads them there only on 256 bytes and copies all others on the card for each command list that reads them, as before. The buffers of placed pieces keep the 256 bytes either way, and so do bytes past a buffer's first 4 GiB, where not every card shows a view. Not part of the shader cache key. |
+ | `LARP_DEDUP_READABLE` | `0`, `1` (or another switch word) | `1` | Reuse completed direct buffer reads and staged SRV reads while their bindings and recording state remain valid. Set `0` to repeat the read preparation on every use. |
++| `LARP_UPLOAD_BLOCK_LOOKUP` | switch | on | Remember the last upload address and the bounds of the blocks handed out by this command list. Set `0` to scan from the first block on every lookup. Safe Mode sets `0`. |
+ | `LARP_ROOT_UAV_SPARES` | switch | on | When the shared heap cannot supply a slot, a new root UAV can use an unpublished slot reserved by this list on the same host heap. This can keep a draw or dispatch from being dropped. Set `0` for the previous separate allocation. Safe Mode sets `0`. |
+ | `LARP_DESCRIPTOR_STRIPES` | `0`, `1`, `2` (restart required) | `1` ([`LARP_FAST_DEFAULTS`](#performance-options-on-by-default)); without it `0` | Controls the locks that serialize writes to descriptor slots. Mode `0` and unrecognized values keep 64 locks selected by the low slot bits. Both experimental modes hash the slot and scale the lock count with heap size, starting at 64. Mode `1` caps it at 1,024 locks (64 KiB per heap). Mode `2` caps it at 16,384 (1 MiB). These modes may help when different slots contend for the same lock. Access to the same slot still serializes. See the [contention benchmark](../tools/descriptor_locks.rs). |
+ | `LARP_DESCRIPTOR_RECORD_WAKE` | `1`, `on`, `true`, `yes` to enable; `0`, `off`, `false`, `no`, empty to disable; unknown values remain off with a warning (restart required) | `0` | Separate experimental record-read counter layout: 4,096 hashed per-slot counters (512 KiB additional host memory) instead of the legacy 64-counter mapping, with wakeable bounded 1 ms waits after the existing spin budget. No batching, descriptor ownership or copy ordering change. A failed OS address wait falls back to the original sleep. This is separate from the host descriptor locks above. Runtime-only; validate with a matched CPU/gameplay run before enabling. |
