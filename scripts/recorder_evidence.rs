@@ -202,6 +202,9 @@ fn describe(f: &Frame, e: Event) -> String {
             ms(f.hi - e.at)
         ),
         "mip" => format!("{a} bytes · {:.3} ms", ms(c)),
+        "jobgate" => format!("Batch {a}, part {b}: eligible to start {c} µs"),
+        "jobentry" => format!("Batch {a}, part {b}: worker entry to start {c} µs"),
+        "jobrun" => format!("Batch {a}, part {b}: execution {c} µs"),
         "mipjob" => format!("Residency job: drops {a} ns · loads {b} ns · publication {c} ns"),
         "mipreg" => format!("Mip lock {a} ns · registration {b} ns · cleanup {c} ns"),
         "mipissue" => format!("File lookup {a} ns · synchronous read call {b} ns · {c} bytes"),
@@ -234,6 +237,7 @@ fn page(
         f.id,
         ms(f.us())
     )?;
+    super::recorder_jobs::show(&mut w, f)?;
     super::recorder_packed::show(&mut w, f)?;
     super::recorder_sync::show(&mut w, f)?;
     let mut seen = BTreeSet::new();

@@ -636,3 +636,11 @@ with capture enabled as above. Rebuild the instrumented host and inspector.
 The Mip read requests table and mip_read_steps JSON now include job setup
 and drops, loads, and publication. Loads include the nested reads. Count
 each job once, in the frame where it finishes.
+
+
+### Split worker timing
+
+For experimental split scheduling, use the submission recorder group in
+user.env and open **Worker jobs** in the Rust report or worker_jobs in JSON.
+See [split job gates](docs/Recorder.md#split-job-gates) for the optional
+patch order, limits and examples.

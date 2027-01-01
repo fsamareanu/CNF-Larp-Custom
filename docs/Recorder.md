@@ -893,3 +893,37 @@ to a job, subtract the three durations from the completion timestamp
 after converting units. Allow for timestamp rounding and marker cost.
 A job can start outside the capture or cross a frame boundary. Missing
 markers cannot establish that the worker was idle.
+
+
+### Split job gates
+
+The optional [job gate probe](../patches/recorder/first/compat-01d42d5/compat-job-gates/integration.patch)
+uses the existing submission group. In an isolated supported build set
+LARP_REA_SCHED=1 and include submission in LARP_RECORDER_FEATURES in
+user.env. Keep capture enabled. This enables split scheduling, so compare
+against the same scheduler without timing. Do not use this to attribute
+an unsplit frame. Rebuild the Rust inspector for old and new captures.
+
+Apply the [mirror handoff](../patches/experiments/recorder-main/larpcity-70e4c926/source.patch)
+to RecorderMain tree c5d291f8c3d271cd9a138fefc3e56ba25d4b5230 first.
+Then apply the probe to 497c353310dd044c669a39cbacf635291e6849e8 to obtain
+f659a941320b749cb5c753444a770060b6084e00. No cache identity change.
+No extra locks or unsafe reads. Timing reuses the split state lock.
+Three events per completed lighting part are emitted after releasing it.
+
+Open **Worker jobs** on a slow frame or read worker_jobs in report.json.
+Match batch, part and thread across frames. A is scheduler generation,
+B is part (0 A1, 1 A2, 2 B, 3 C), C is wall microseconds. Jobgate
+measures first eligibility to execution start. For A1 this starts at
+scheduler reset before queue insertion. Jobentry measures entry into
+the prerequisite check to execution start. Both end at the same start
+timestamp and overlap. Jobrun ends at callback return and includes any
+nested waits. Missing endpoints are unmeasured. Do not infer priority
+inversion or a Windows wakeup from a long gate alone.
+
+The initial 140-second probe recorded 8,223 complete four-part batches.
+Frame 2339 took 47.299 ms. Batch 2241 part 0 began 31.814 ms after reset
+and executed for 2.677 ms. Prior binding activity was observed on that
+thread. The next parts began 10, 69 and 14 microseconds after eligibility.
+The previous frame instead had a 7.025 ms eligible-to-start gap on A2.
+Do not generalize one explanation to all stalls.

@@ -1,0 +1,181 @@
+diff --git a/apps/larp/src/subrender/schedule.rs b/apps/larp/src/subrender/schedule.rs
+index 3463e3c2d4000c1be39824eab40173231f920b01..6a36ffe5ed4be003fc16b2e355b28090a741f216 100644
+--- a/apps/larp/src/subrender/schedule.rs
++++ b/apps/larp/src/subrender/schedule.rs
+@@ -295,6 +295,9 @@ struct Frame {
+     rt4_ready: bool,
+     a1_done: bool,
+     a2_done: bool,
++    // Updated only under the existing scheduler lock. These timestamps
++    // describe split prerequisites, not title queue insertion or OS wakeup.
++    gates: Option<[Option<std::time::Instant>; 4]>,
+ }
+ 
+ impl Frame {
+@@ -313,6 +316,25 @@ impl Frame {
+         });
+     }
+ 
++    fn note_ready(&mut self, now: std::time::Instant) {
++        for (i, part) in [Part::A1, Part::A2, Part::B, Part::C].into_iter().enumerate() {
++            if self.ready_to_hoist(part) && let Some(gates) = &mut self.gates {
++                gates[i].get_or_insert(now);
++            }
++        }
++    }
++
++    fn first_ready(&self, part: Part) -> Option<(u64, std::time::Instant)> {
++        let index = match part {
++            Part::A1 => 0,
++            Part::A2 => 1,
++            Part::B => 2,
++            Part::C => 3,
++            _ => return None,
++        };
++        Some((index as u64, self.gates?[index]?))
++    }
++
+     fn ready_to_hoist(&self, part: Part) -> bool {
+         match part {
+             Part::A2 => self.a1_done || (self.rt1_ready && self.dil.is_some()),
+@@ -717,7 +739,11 @@ fn state() -> MutexGuard<'static, State> {
+     STATE.lock().unwrap_or_else(|e| e.into_inner())
+ }
+ 
+-fn reset_frame(frame: Frame, report: bool) {
++fn reset_frame(mut frame: Frame, report: bool) {
++    if frame.lighting != 0 && larp_gpu::handoff::recording("jobgate") {
++        frame.gates = Some([None; 4]);
++        frame.note_ready(std::time::Instant::now());
++    }
+     {
+         state().reset_frame(frame);
+         READY.notify_all();
+@@ -757,6 +783,9 @@ impl Active {
+         let mut s = state();
+         if self.generation == s.generation {
+             update(&mut s.frame);
++            if s.frame.gates.is_some() {
++                s.frame.note_ready(std::time::Instant::now());
++            }
+             READY.notify_all();
+         }
+     }
+diff --git a/apps/larp/src/subrender/schedule/patches.rs b/apps/larp/src/subrender/schedule/patches.rs
+index dc73ebc3d06c38f487b02abef73bb75c69257027..27e1601f5771be3927e09d79a459d1083c05a534 100644
+--- a/apps/larp/src/subrender/schedule/patches.rs
++++ b/apps/larp/src/subrender/schedule/patches.rs
+@@ -544,6 +544,9 @@ extern "C" fn route(site: usize, object: usize, saved_rdi: &mut usize) -> usize
+         let mut s = state();
+         if active.generation == s.generation && s.frame.dil.is_none() {
+             s.frame.dil = Some(object as u8);
++            if s.frame.gates.is_some() {
++                s.frame.note_ready(std::time::Instant::now());
++            }
+             READY.notify_all();
+         }
+     }
+@@ -841,13 +844,16 @@ extern "system" fn execute(task: usize, ctx: usize, async_ctx: usize) -> u64 {
+         let phase = unsafe { (addr as *const Phase).read() };
+         estimate(part, phase, base).slot
+     });
++    let entered = matches!(part, Part::A1 | Part::A2 | Part::B | Part::C)
++        .then(std::time::Instant::now);
+     let exit = active.enter();
+     // SAFETY: original worker call at the verified site, with its three arguments.
+     let exec: extern "system" fn(usize, usize, usize) -> u64 =
+         unsafe { std::mem::transmute(base + EXEC) };
+     let start = std::time::Instant::now();
+     let result = exec(task, ctx, async_ctx);
+-    let elapsed = start.elapsed().as_micros();
++    let end = std::time::Instant::now();
++    let elapsed = end.duration_since(start).as_micros();
+     drop(exit);
+     let (promoted, gen_id) = PROMOTED.replace((false, 0));
+     let mut s = state();
+@@ -855,6 +861,22 @@ extern "system" fn execute(task: usize, ctx: usize, async_ctx: usize) -> u64 {
+         s.timings[slot] = ema(s.timings[slot], elapsed);
+     }
+     s.finish_promoted(promoted, gen_id);
++    let ready = if s.generation == active.generation {
++        s.frame.first_ready(part)
++    } else {
++        None
++    };
++    drop(s);
++    // Use the worker's clock and emit only outside the lock. The entry
++    // interval can overlap the gate interval, so never add the two.
++    if let (Some(entered), Some((id, gate))) = (entered, ready) {
++        let generation = active.generation;
++        let lag = start.saturating_duration_since(gate).as_micros() as u64;
++        let wait = start.duration_since(entered).as_micros() as u64;
++        larp_gpu::handoff::mark_at(start, "jobgate", generation, id, lag);
++        larp_gpu::handoff::mark_at(start, "jobentry", generation, id, wait);
++        larp_gpu::handoff::mark_at(end, "jobrun", generation, id, elapsed as u64);
++    }
+     result
+ }
+ 
+diff --git a/apps/larp/src/subrender/schedule/tests.rs b/apps/larp/src/subrender/schedule/tests.rs
+index 11ca497c81b7764035a7c251267748ff4a745de0..bdc11bbd70b096bd87336d7c1b20c8717524900a 100644
+--- a/apps/larp/src/subrender/schedule/tests.rs
++++ b/apps/larp/src/subrender/schedule/tests.rs
+@@ -1888,3 +1888,34 @@ fn light_workers_publish_before_exit_and_release_on_early_return() {
+     }
+     reset_frame(Frame::default(), false);
+ }
++
++#[test]
++fn split_timing_tracks_first_ready_only_in_this_generation() {
++    let t = std::time::Instant::now();
++    let later = t + std::time::Duration::from_millis(2);
++    let mut f = Frame::default();
++    f.note_ready(t);
++    assert_eq!(f.first_ready(Part::A1), None);
++    f.gates = Some([None; 4]);
++    f.note_ready(t);
++    assert_eq!(f.first_ready(Part::A1), Some((0, t)));
++    f.rt1_ready = true;
++    f.note_ready(t);
++    assert_eq!(f.first_ready(Part::A2), None);
++    f.dil = Some(1);
++    f.note_ready(t);
++    f.past_46 = true;
++    f.rt4_ready = true;
++    f.note_ready(later);
++    assert_eq!(f.first_ready(Part::A2), Some((1, t)));
++    assert_eq!(f.first_ready(Part::B), Some((2, later)));
++    assert_eq!(f.first_ready(Part::C), None);
++    f.a1_done = true;
++    f.note_ready(later);
++    assert_eq!(f.first_ready(Part::C), Some((3, later)));
++    assert_eq!(f.first_ready(Part::WaterA), None);
++    let mut state = State::default();
++    state.reset_frame(f);
++    state.reset_frame(Frame::default());
++    assert_eq!(state.frame.first_ready(Part::C), None);
++}
+diff --git a/crates/larp-recorder/src/handoff.rs b/crates/larp-recorder/src/handoff.rs
+index 7419aebde6fa515c7de232ab9aef0e33589d77d4..85aa41d3a573d5ae276c171621875fc0ca369679 100644
+--- a/crates/larp-recorder/src/handoff.rs
++++ b/crates/larp-recorder/src/handoff.rs
+@@ -82,7 +82,7 @@ fn selected(kind: &str, bits: usize) -> bool {
+         "sleep" | "thread" => 1,
+         "site" | "eventset" | "semaphore" | "mutex" => 11,
+         "miplock" | "submitlock" | "heaplock" | "mipsowner" => 2,
+-        "execpart" => 3,
++        "execpart" | "jobgate" | "jobentry" | "jobrun" => 3,
+         "queued" | "drain" | "finished" | "batch" | "phase" | "execute" => return bits & ((1 << 3) | (1 << 13)) != 0,
+         "lockfast" | "lockwait" | "lockwake" => 22,
+         "runready" | "runerror" => 23,
+@@ -784,6 +784,10 @@ mod tests {
+ 
+     #[test]
+     fn selectors() {
++        for kind in ["jobgate", "jobentry", "jobrun"] {
++            assert!(selected(kind, parse("submission").unwrap()));
++            assert!(!selected(kind, parse("presentation").unwrap()));
++        }
+         assert_eq!(parse(""), Ok(ALL));
+         assert_eq!(parse("ALL"), Ok(ALL));
+         assert_eq!(parse("none"), Ok(0));
