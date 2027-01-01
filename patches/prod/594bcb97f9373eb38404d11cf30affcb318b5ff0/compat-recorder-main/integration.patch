@@ -1,0 +1,99 @@
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+index b2d9977735c28fe2bdd951e458969daed18843f1..2e6b051e5a06897f45d119e12441bb25f8062c5d 100644
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -487,6 +487,26 @@ impl Pending {
+         if made.is_none() || !self.release_finished(always_keep, keep_drawn || keep_quad) {
+             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
+             kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
++            if let Some(pipeline) = made.as_ref() {
++                if prime_resident(
++                    keep_drawn || keep_quad || world || always_keep,
++                    pipeline.compute,
++                    warming_up(),
++                    self.asked.load(Ordering::Relaxed),
++                ) && crate::host::is_nvidia_on_windows()
++                {
++                    match prime_bind(&pipeline.pso, &pipeline.root) {
++                        Ok(()) => {
++                            PRIMED_BINDS.fetch_add(1, Ordering::Relaxed);
++                        }
++                        Err(error) => {
++                            if PRIME_FAILURES.fetch_add(1, Ordering::Relaxed) == 0 {
++                                tracing::warn!(?error, "pipeline: startup bind failed; keeping normal draw path");
++                            }
++                        }
++                    }
++                }
++            }
+             self.publish(made);
+         } else {
+             RELEASED.fetch_add(1, Ordering::Relaxed);
+@@ -1463,6 +1483,40 @@ impl SystemCommit {
+     }
+ }
+ 
++static PRIMED_BINDS: AtomicU64 = AtomicU64::new(0);
++static PRIME_FAILURES: AtomicU64 = AtomicU64::new(0);
++
++fn prime_resident(retained: bool, compute: bool, holding: bool, asked: u64) -> bool {
++    retained && !compute && holding && asked == u64::MAX
++}
++
++// The driver may defer work to the first SetPipelineState. Record only
++// the matching root and PSO before publication. The first real driver
++// bind can still be slow. Keep the gameplay guard out of this function.
++fn prime_bind(
++    pso: &windows::Win32::Graphics::Direct3D12::ID3D12PipelineState,
++    root: &windows::Win32::Graphics::Direct3D12::ID3D12RootSignature,
++) -> windows::core::Result<()> {
++    use windows::Win32::Graphics::Direct3D12::{
++        D3D12_COMMAND_LIST_TYPE_DIRECT, ID3D12CommandAllocator, ID3D12GraphicsCommandList,
++    };
++
++    let Some(host) = crate::host::host() else {
++        return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
++    };
++    let kind = D3D12_COMMAND_LIST_TYPE_DIRECT;
++    // SAFETY: the unpublished PSO belongs to this device. The private
++    // direct list has a fresh allocator. Both, the root and PSO outlive Close.
++    // No submission or reset, so there is no GPU lifetime to track.
++    unsafe {
++        let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(kind)?;
++        let list: ID3D12GraphicsCommandList = host.device.CreateCommandList(0, kind, &allocator, None)?;
++        list.SetGraphicsRootSignature(root);
++        list.SetPipelineState(pso);
++        list.Close()
++    }
++}
++
+ /// Graphics pipelines kept for draws, including those retained at warmup, compute
+ /// pipelines kept resident (all by default; previously dispatched with
+ /// `LARP_KEEP_COMPUTE=dispatched`), and pipelines released as soon as made
+@@ -4212,6 +4266,8 @@ fn progress() {
+                     let measured = MAKE_TIMES.read().shader_weight();
+                     tracing::info!(
+                         made,
++                        primed_graphics = PRIMED_BINDS.load(Ordering::Relaxed),
++                        failed_binds = PRIME_FAILURES.load(Ordering::Relaxed),
+                         resident_graphics = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
+                         not_kept_card_ceiling = CARD_PRELOAD_REFUSED.load(Ordering::Relaxed),
+                         loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
+@@ -10342,6 +10398,17 @@ mod tests {
+         drop(making);
+     }
+ 
++    #[test]
++    fn prime_resident_only_for_unrequested_retained_targets_during_hold() {
++        assert!(prime_resident(true, false, true, u64::MAX));
++        assert!(!prime_resident(false, false, true, u64::MAX));
++        assert!(!prime_resident(true, true, true, u64::MAX));
++        assert!(!prime_resident(false, true, false, u64::MAX));
++        assert!(!prime_resident(false, true, true, 0));
++        assert!(!prime_resident(true, false, false, u64::MAX));
++        assert!(!prime_resident(true, false, true, 0));
++    }
++
+     #[test]
+     fn the_menu_and_the_loading_screen_lend_the_reserve_until_they_end() {
+         super::super::isolated_pipeline_test(&[("LARP_PIPELINE_HOLD_RESERVE", "")], || {
