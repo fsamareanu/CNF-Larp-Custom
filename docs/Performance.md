@@ -1988,3 +1988,41 @@ In six captures, 7 of 39 gameplay frames above 35 ms coincided with
 a title-requested history reset and 11 more occurred two frames later.
 Each recorded 53 reset markers. These mark workload changes, not proof
 of an upscaler stall. Retain these frames in the gameplay score.
+
+## RecorderMain mesh history
+
+Replay with scripts/Apply-RecorderMainBenchmark.ps1. Use -MeshHistoryControl
+for the protected scheduler without this change. Both arms use the same
+benchmark environment with presentation markers only for scoring.
+This local startup-only predictor adds at most 320 hints for materials
+with a mesh drawn previously, a pixel shader used no more than eight
+times and an exact drawn state within 24 recipes. Immediate neighbors
+already have their own policy. Hints never seed new hints. The existing
+commit and card guards still decide residency. No new switch or shader
+translation change. The pipeline source fingerprint changes, so generate
+a separate warm manifest before comparing with the same draw history.
+
+A worker waited 17.388 ms on a graphics pipeline before signaling the
+worker that unblocked submission. Another capture with one additional
+draw key stalled 48.160 ms on a different pipeline. Never use the latter
+history for scoring. At 121–130 s the longest pipeline wait went from
+17.388 to 2.150 ms in the pilot diagnostic, which also built the new
+manifest. Treat that as diagnostic evidence only.
+
+| Five-minute warm route | Scheduler | Mesh history |
+|---|---:|---:|
+| Entry ms |504.5|525.1|
+| Manifest entries / resident graphics |83659 / 5777|83655 / 5994|
+| All >35/40/50 ms |10/4/1|7/2/2|
+| Gameplay >35/40/50 ms |8/2/0|5/0/0|
+| Gameplay FPS |56.12|56.70|
+| 1% / 0.1% / 0.01% lows |38.79/28.42/22.23|40.04/30.27/26.36|
+| P95 / P99 ms |21.97/23.34|21.54/22.97|
+| Worst gameplay ms |45.194|39.177|
+| In band % |45.51|45.96|
+
+Both arms made 83,652 pipelines. Start scoring at 3 seconds and report
+the two previously confirmed cuts separately. Including cuts the 0.01%
+low fell from 19.23 to 18.26 FPS. No capture loss, errors or obvious
+corruption in the sampled images. Pilot logged a dropped indirect
+execution. One warm pair cannot establish repeatability.
