@@ -1913,3 +1913,41 @@ cost. The full-route 0.01% gain was just 0.13 FPS. The worst gameplay frame
 in both long runs was near 125.4 seconds, with Present under 0.4 ms.
 No logged errors or obvious corruption in sampled screenshots. Dropped
 indirect warning on both short controls and the long enabled run.
+
+### Adaptive retention of unused streamed textures
+
+Enable LARP_KEPT_BY_NEED=1 in the isolated benchmark profile on the
+24 GB RTX 4090. Omit it for the control. Leave LARP_KEPT_MIPS_MB unset
+because it overrides the policy. This existing upstream option keeps
+unused textures within the streaming budget with headroom for incoming
+work. The commit and card pressure guards still apply. See
+[upstream mips.rs](https://git.larpcity.xyz/larpcity/larp/src/commit/01d42d5/crates/larp-gpu/src/mips.rs).
+No code, shader, manifest or live configuration change. Do not extrapolate
+these numbers to cards with smaller budgets.
+
+Use the material baseline release and presentation-only recording. The
+83,659-entry warm manifest, draw history and cache seed matched. Order was
+adaptive A, control A, control B, adaptive B, then adaptive 300. The prior
+material-enabled 300-second capture is the long control. Score from 3 s,
+excluding only [120.85,121.05) and [277.45,277.85) from gameplay.
+
+| Metric | Control A | Adaptive A | Control B | Adaptive B | Control 300 | Adaptive 300 |
+|---|---:|---:|---:|---:|---:|---:|
+| Entry ms |490.4|469.4|508.3|469.8|492.6|488.7|
+| All >35/40/50 ms |8/4/1|3/2/1|9/4/1|3/3/1|6/3/1|6/1/1|
+| Gameplay >35/40/50 ms |6/3/0|1/1/0|7/3/0|1/1/0|4/1/0|5/0/0|
+| Gameplay FPS |57.92|58.28|58.20|58.22|56.29|56.49|
+| 1% / 0.1% / 0.01% lows |34.26/25.50/21.25|37.44/29.72/23.69|35.55/25.29/20.99|37.38/29.57/23.63|38.54/29.96/22.96|38.94/30.08/27.07|
+| P95 / P99 ms |20.94/25.63|20.33/23.62|20.61/24.18|20.49/23.75|21.83/23.64|21.68/23.27|
+| Worst gameplay ms |47.050|42.210|47.633|42.317|47.558|37.544|
+| Peak within 350 ms of 125.4 s |47.050|32.988|47.633|42.317|47.558|36.327|
+| In band % |48.48|49.12|49.28|48.10|44.41|45.22|
+
+Short gameplay counts over 35 ms fell from 13 to 2. The long adaptive
+run added one frame above 35 ms but reduced total time beyond 35 ms
+from 22.300 to 5.746 ms. With transitions included the worst frame
+rose from 52.467 to 76.646 ms and the 0.01% low fell from 20.00 to
+17.51 FPS. Sampled peak dedicated memory rose from 10,475 to 15,301 MB.
+Presentation markers cannot count avoided reads. No recorded errors or
+visible corruption in sampled screenshots. One dropped indirect warning
+in control A and both long runs. The 1% low and in-band goals remain open.
