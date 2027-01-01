@@ -1,0 +1,379 @@
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index e26c8e10ffe0d0b86b3a25a864cce17f6ba1ea7a..eb46a26d6c7fc82bba1cfb3c00f8919c3eccee6a 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -612,6 +612,10 @@ struct FastBindKey {
+ struct FastBindSlot {
+     /// Set to `true` on every mutation that can affect this stage kind's bindings.
+     dirty: bool,
++    /// A retained material may outlive a constant-to-constant write, never a
++    /// table/view replacement. One mask per recording and bind point.
++    accepts_constants: bool,
++    constant_changes: u64,
+     /// Last completed eligible bind snapshot; `None` when invalidated or ineligible.
+     key: Option<FastBindKey>,
+     /// Persistent table `(index, writes)` pairs referenced by the cached bind,
+@@ -628,6 +632,8 @@ impl FastBindSlot {
+     #[inline]
+     fn invalidate(&mut self) {
+         self.dirty = true;
++        self.accepts_constants = false;
++        self.constant_changes = 0;
+         self.key = None;
+         self.persistent_writes.clear();
+         self.left_out = false;
+@@ -640,6 +646,8 @@ impl FastBindSlot {
+         persistent_writes: smallvec::SmallVec<[(u32, u64); 8]>,
+     ) {
+         self.dirty = false;
++        self.accepts_constants = crate::host::material_constants();
++        self.constant_changes = 0;
+         self.left_out = false;
+         self.key = Some(key);
+         self.persistent_writes = persistent_writes;
+@@ -6812,7 +6820,13 @@ impl State {
+     }
+ 
+     pub(crate) fn set_constants(&mut self, compute: bool, slot: u32, values: &[u32], offset: u32) {
+-        self.invalidate_fast_bind(compute);
++        let keep = self.fast_bind[usize::from(compute)].accepts_constants && slot < 64
++            && matches!(self.roots_ref(compute).get(slot as usize), Some(Root::Short { .. } | Root::Four(_) | Root::Constants(_)));
++        if keep {
++            self.fast_bind[usize::from(compute)].constant_changes |= 1u64 << slot;
++        } else {
++            self.invalidate_fast_bind(compute);
++        }
+         let roots = self.roots(compute);
+         let s = slot as usize;
+         if roots.len() <= s {
+@@ -7784,9 +7798,19 @@ impl State {
+         // the end, and the bind is not kept.
+         let fast_bind_before = fast_bind_on.then(|| self.fast_bind_key(list, pso_raw, root_raw));
+         if let Some(candidate) = &fast_bind_before {
+-            let miss = self.fast_bind_miss(list, p, compute, candidate);
++            let mut miss = self.fast_bind_miss(list, p, compute, candidate);
++            let changed = self.fast_bind[bind_idx].constant_changes;
++            if changed != 0 {
++                if miss.is_none() && !self.project_material_constants(list, p, compute, changed) {
++                    miss = Some(FastBindMiss::Set);
++                }
++                #[cfg(feature = "diagnostics")]
++                crate::tablefill::add(if miss.is_none() { crate::tablefill::N::MaterialProjected }
++                    else { crate::tablefill::N::MaterialFallback }, 1);
++            }
+             fast_bind_count(miss);
+             if miss.is_none() {
++                self.fast_bind[bind_idx].constant_changes = 0;
+                 return true;
+             }
+             // Invalidate before entering the slow path so any early `return false`
+@@ -8268,6 +8292,44 @@ impl State {
+         true
+     }
+ 
++    /// The material proof has passed, exactly as for an unchanged bind. The
++    /// only setters it outlived updated existing title constant blocks. Stages
++    /// that index table entries by a root constant, gather memory addresses,
++    /// declare writes or otherwise do per-bind work never get that proof.
++    /// The retained binding is per recording; no descriptor, memory range,
++    /// writeback, or lifetime is reused across command lists.
++    fn project_material_constants(&mut self, list: &HostList, p: &HostPipeline, compute: bool, changed: u64) -> bool {
++        // A pick watch can read a changed constant as a live table offset.
++        // Keep its observations on the same full-bind path as before.
++        #[cfg(feature = "diagnostics")]
++        if crate::pickwatch::wanted().is_some() {
++            return false;
++        }
++        for stage in &p.stages {
++            let plan = &stage.plan.user_data;
++            if !plan.constants_changed(changed) {
++                continue;
++            }
++            let Some((param, size)) = stage.user_data else { return false };
++            let Some(previous) = self.sent.had[usize::from(compute)].get(param as usize) else { return false };
++            // D3D12 root signatures have at most 64 dwords. Unknown or differently
++            // sized host constants must go through the full ordinary bind.
++            let mut block = [0; 64];
++            let Some(block) = block.get_mut(..size as usize) else { return false };
++            if previous.kind != Arg::Constants as u8 || previous.words.len() != block.len() {
++                return false;
++            }
++            block.copy_from_slice(&previous.words);
++            if !plan.project_constants(changed, block, |u| self.user_value(compute, u.slot, u.root, u.dword)) {
++                return false;
++            }
++            // SAFETY: the material proof checked the host root signature and
++            // same open recording; the retained block covers this parameter.
++            unsafe { self.sent.constants(list, compute, param, block) };
++        }
++        true
++    }
++
+     /// Whether the shortcut may answer this bind (none), or why not: the
+     /// state as the last full bind of the stage kind left it, the host list
+     /// with the arguments that bind sent, every count it rests on unmoved
+@@ -18187,7 +18249,7 @@ mod fast_bind_idle_tests {
+         crate::host::alone_in_process::alone(
+             module_path!(),
+             "a_bind_is_answered_until_the_title_sets_something_or_a_count_moves",
+-            &[("LARP_FAST_BIND_DIRTY", "1")],
++            &[("LARP_FAST_BIND_DIRTY", "1"), ("LARP_MATERIAL_CONSTANTS", "0")],
+             || {
+                 const UNORDERED_ACCESS: u32 = 0x8;
+                 let (pipeline, list, _log, mut state) = bound("00000000000fb1d2");
+@@ -18222,6 +18284,72 @@ mod fast_bind_idle_tests {
+         );
+     }
+ 
++    #[test]
++    fn material_change_reaches_the_host_block_only_with_the_same_recording_and_epoch() {
++        crate::host::alone_in_process::alone(
++            module_path!(),
++            "material_change_reaches_the_host_block_only_with_the_same_recording_and_epoch",
++            &[("LARP_FAST_BIND_DIRTY", "1"), ("LARP_MATERIAL_CONSTANTS", "1")],
++            || {
++                let (pipeline, list, log, mut state) = bound("00000000000fb1d4");
++                let p = crate::pipeline::host_pipeline(std::ptr::from_ref(&*pipeline) as This).expect("a ready pipeline");
++                assert!(state.bind(&list, p, true));
++                state.set_constants(true, 0, &[19], 0);
++                assert_eq!(state.fast_bind[1].constant_changes, 1);
++                assert_eq!(miss(&mut state, &list, p), None);
++                assert!(state.bind(&list, p, true));
++                assert_eq!(state.sent.had[1][0].words, [19]);
++                assert_eq!(state.fast_bind[1].constant_changes, 0);
++                state.set_constants(true, 0, &[42], 0);
++                let (other, _) = crate::host::pix_test_support::mock_host_list();
++                assert_eq!(miss(&mut state, &other, p), Some(FastBindMiss::Counts));
++                state.sent.forget(true, 0);
++                assert!(!state.project_material_constants(&list, p, true, 1));
++                assert!(state.bind(&list, p, true)); // rejects the forgotten host block, binds in full
++                assert_eq!(state.sent.had[1][0].words, [42]);
++                state.set_view(true, 0, 0x1330, 128);
++                state.set_constants(true, 0, &[1], 0); // replacing a view is never just a constant update
++                assert_eq!(miss(&mut state, &list, p), Some(FastBindMiss::Set));
++                log.assert_no_failures();
++            },
++        );
++    }
++
++    /// Set LARP_MATERIAL_CONSTANTS=1 and LARP_FAST_BIND_DIRTY=1. CPU/mock only:
++    /// cargo test --release -p larp-gpu --lib material_constants_recording_cost -- --ignored --nocapture --test-threads=1
++    #[test]
++    #[ignore = "compares paired synthetic recording paths, no GPU or title"]
++    fn material_constants_recording_cost() {
++        use std::{hint::black_box, time::Instant};
++        assert!(crate::host::material_constants() && crate::host::fast_bind_dirty());
++        let (pipeline, list, _, mut state) = bound("00000000000fb1d5");
++        let p = crate::pipeline::host_pipeline(std::ptr::from_ref(&*pipeline) as This).expect("ready pipeline");
++        assert!(state.bind(&list, p, true));
++        let mut run = |project: bool| {
++            let start = Instant::now();
++            for i in 0..8000u32 {
++                // Select legacy admission at the setter, not an extra invalidation.
++                state.fast_bind[1].accepts_constants = project;
++
++                state.set_constants(true, 0, &[black_box(i)], 0);
++                assert!(state.bind(&list, p, true));
++            }
++            assert_eq!(state.sent.had[1][0].words, [7999]);
++            start.elapsed()
++        };
++        run(false);
++        run(true);
++        for pair in 0..8 {
++            let (full, projected) = if pair % 2 == 0 {
++                (run(false), run(true))
++            } else {
++                let projected = run(true);
++                (run(false), projected)
++            };
++            println!("8000 constant-only mock binds: full {full:?}, projected {projected:?}");
++        }
++    }
++
+     #[test]
+     fn switched_off_no_bind_is_kept() {
+         crate::host::alone_in_process::alone(
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index dde80a454d4f3263ba0d019f17f7073ec457c9bb..2d6e143b48bb8fc60a62ffb45f6a2e1edd1eb8f1 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -18519,6 +18519,14 @@ pub(crate) fn fast_bind_dirty() -> bool {
+     *ON.get_or_init(|| fast_bind_dirty_from(std::env::var_os("LARP_FAST_BIND_DIRTY").as_deref()))
+ }
+ 
++/// Experimental per-recording material retention across title constant writes.
++/// It has no effect without the ordinary fast-bind proof. Unset/unknown: off.
++#[inline]
++pub(crate) fn material_constants() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| larp_core::switch::asked("LARP_MATERIAL_CONSTANTS").unwrap_or(false))
++}
++
+ #[inline]
+ pub(crate) fn fast_bind_dirty_from(value: Option<&std::ffi::OsStr>) -> bool {
+     larp_core::switch::asked_in("LARP_FAST_BIND_DIRTY", value).unwrap_or(true)
+diff --git a/crates/larp-gpu/src/pipeline/host/user_data.rs b/crates/larp-gpu/src/pipeline/host/user_data.rs
+index 99f94510b6435a4f58e9ee0a3e306e2a82ca7f7f..b0c0cd07b680bce6d4910cfdb592371673680c35 100644
+--- a/crates/larp-gpu/src/pipeline/host/user_data.rs
++++ b/crates/larp-gpu/src/pipeline/host/user_data.rs
+@@ -9,6 +9,10 @@ pub(crate) struct UserDataPlan {
+     reads: Box<[UserData]>,
+     words: usize,
+     word_slot: Option<u8>,
++    /// Last writers of host words sourced from title constants. Built only for
++    /// the opt-in material path, in the same two-phase order as a full bind.
++    constants: Box<[UserData]>,
++    constant_slots: u64,
+ }
+ 
+ impl UserDataPlan {
+@@ -20,12 +24,52 @@ impl UserDataPlan {
+         reads.extend(data.iter().filter(|u| is_word(u)).copied());
+         let words = reads.len();
+         reads.extend(data.iter().filter(|u| !is_word(u)).copied());
++        let (constant_slots, constants) = if crate::host::material_constants() {
++            Self::constant_projection(&reads)
++        } else {
++            (0, Box::default())
++        };
+         Self {
+             word_slot: reads[..words].first().map(|u| u.slot)
+                 .filter(|&slot| reads[..words].iter().all(|u| u.slot == slot)),
+             reads: reads.into_boxed_slice(),
+             words,
++            constants,
++            constant_slots,
++        }
++    }
++
++    fn constant_projection(reads: &[UserData]) -> (u64, Box<[UserData]>) {
++        // A later table/host value can overwrite a constant at the same
++        // destination. Never patch a word just because one writer is a constant.
++        let mut slots = 0u64;
++        let mut projection = Vec::new();
++        for (i, &u) in reads.iter().enumerate() {
++            if u.root == RootType::Constants && u.slot < 64
++                && !reads[i + 1..].iter().any(|next| next.index == u.index)
++            {
++                slots |= 1u64 << u.slot;
++                projection.push(u);
++            }
++        }
++        (slots, projection.into_boxed_slice())
++    }
++
++    /// Whether any word's final writer reads a changed title constant.
++    pub(crate) fn constants_changed(&self, dirty: u64) -> bool {
++        self.constant_slots & dirty != 0
++    }
++
++    /// Patch only words the full bind would take from these constant slots.
++    /// A bad translation cannot authorize a root write outside this block.
++    pub(crate) fn project_constants(&self, dirty: u64, out: &mut [u32], mut read: impl FnMut(UserData) -> u32) -> bool {
++        for &u in &self.constants {
++            if dirty & (1u64 << u.slot) != 0 {
++                let Some(dst) = out.get_mut(u.index as usize) else { return false };
++                *dst = read(u);
++            }
+         }
++        true
+     }
+ 
+     /// Whether this stage reads any of the lists' words through user data.
+@@ -85,6 +129,29 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn material_projection_respects_both_phases_and_last_writer() {
++        let data = [
++            at(0, 3, RootType::Constants, 0),
++            at(0, 1, RootType::Table, 2),  // overrides constant
++            at(1, 4, RootType::Constants, 1),
++            at(1, 8, RootType::Other(USER_TABLE_WORD), 7), // earlier phase
++            at(2, 4, RootType::Constants, 2),
++            at(2, 5, RootType::Constants, 4), // overrides slot 4
++            at(3, 5, RootType::Constants, 6),
++            at(3, 200, RootType::Constants, 3), // overwrites tracked slot
++        ];
++        let mut plan = UserDataPlan::of(&data);
++        (plan.constant_slots, plan.constants) = UserDataPlan::constant_projection(&plan.reads);
++        assert_eq!(plan.constant_slots, (1 << 4) | (1 << 5));
++        let mut out = [12, 21, 33, 40];
++        assert!(plan.project_constants(1 << 4, &mut out, |u| u.dword + 100));
++        assert_eq!(out, [12, 101, 33, 40]);
++        assert!(plan.project_constants(1 << 5, &mut out, |u| u.dword + 100));
++        assert_eq!(out, [12, 101, 104, 40]);
++        assert!(!plan.project_constants(1 << 5, &mut out[..2], |_| 0));
++    }
++
+     #[test]
+     fn phases_resolve_current_values_and_only_table_roots_take_offsets() {
+         let plan = UserDataPlan::of(&[
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
+index 5d9c9189e6ed1de63c60120a460cc8963b4329a1..a5fea998947cf4bd1d3fbe2f3f76851d7a59f59e 100644
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
+@@ -231,6 +231,7 @@ const RUNTIME_ONLY: &[&str] = &[
+     "LARP_CONSTANTS_ANY_ROW",
+     "LARP_DIRTY_UPLOAD",
+     "LARP_FAST_BIND_DIRTY",
++    "LARP_MATERIAL_CONSTANTS",
+     "LARP_SINGLE_WORD_TABLE",
+     // Only which submissions of the two host queues wait for each other.
+     "LARP_NARROW_RT_ORDER",
+@@ -2729,6 +2730,8 @@ mod tests {
+         assert!(RUNTIME_ONLY.contains(&"LARP_COALESCE_COPY_SUBMIT"));
+         assert!(!affects_blobs(OsStr::new("LARP_COALESCE_COPY_SUBMIT")));
+         assert!(RUNTIME_ONLY.contains(&"LARP_FAST_BIND_DIRTY"));
++        assert!(RUNTIME_ONLY.contains(&"LARP_MATERIAL_CONSTANTS"));
++        assert!(!affects_blobs(OsStr::new("LARP_MATERIAL_CONSTANTS")));
+         assert!(RUNTIME_ONLY.contains(&"LARP_SINGLE_WORD_TABLE"));
+         assert!(!affects_blobs(OsStr::new("LARP_FAST_BIND_DIRTY")));
+         assert!(RUNTIME_ONLY.contains(&"LARP_NARROW_RT_ORDER"));
+diff --git a/crates/larp-gpu/src/tablefill.rs b/crates/larp-gpu/src/tablefill.rs
+index fb47f9c84e8876ad10e00ceacc310907c26795c2..32077f2b793823098d10d4893fc681e072924b37 100644
+--- a/crates/larp-gpu/src/tablefill.rs
++++ b/crates/larp-gpu/src/tablefill.rs
+@@ -491,6 +491,10 @@ pub(crate) enum N {
+     FastBindCounts,
+     #[cfg(feature = "diagnostics")]
+     FastBindLists,
++    #[cfg(feature = "diagnostics")]
++    MaterialProjected,
++    #[cfg(feature = "diagnostics")]
++    MaterialFallback,
+     /// Draws and dispatches dropped for a table nothing described.
+     Dropped,
+     /// Fills whose layout has +10 or +12 set.
+@@ -610,7 +614,7 @@ fn carry_check_text(_v: &[f64; COUNTS]) -> String {
+          an ended set of views of per-frame memory; bind shortcut (LARP_FAST_BIND_DIRTY): {:.0} binds answered, not \
+          answered {:.0} with something set since or no bind kept, {:.0} with a stage it leaves out, {:.0} with the \
+          list's pipeline, root signature or heaps set again, {:.0} with a count moved, {:.0} with a table's list not \
+-         idle",
++         idle; material constant changes: {:.0} projected, {:.0} fell back",
+         _v[N::CarryCompared as usize],
+         _v[N::CarryDifferent as usize],
+         _v[N::CarrySetEnded as usize],
+@@ -620,6 +624,8 @@ fn carry_check_text(_v: &[f64; COUNTS]) -> String {
+         _v[N::FastBindHost as usize],
+         _v[N::FastBindCounts as usize],
+         _v[N::FastBindLists as usize],
++        _v[N::MaterialProjected as usize],
++        _v[N::MaterialFallback as usize],
+     );
+     #[cfg(not(feature = "diagnostics"))]
+     String::new()
+diff --git a/docs/environment-variables.md b/docs/environment-variables.md
+index 0301b31a154bf398f214e17faa085d01b4af45ea..2ac23ae542112ff0d3f96f10ccdc30cc290443e9 100644
+--- a/docs/environment-variables.md
++++ b/docs/environment-variables.md
+@@ -290,6 +290,7 @@ The F10 unit tests set `LARP_TEST_F10_CONTROLS_CHILD` to the parent test process
+ | `LARP_NO_MODS` | `0`, `1` | `0` | Disables LARP-managed directory mods and compatibility proxies when `1`: forces `LARP_MFG_UNLOCKER=0`, removes `LARP_MFG_UNLOCKER_DLL`, ignores the saved `mfg_unlocker` menu choice, and loads Windows System32 `winmm.dll` instead of an adjacent proxy. Runtime-only; third-party injectors already loaded before LARP starts cannot be unloaded. |
+ | `LARP_PATCH_INSERTQ` | any switch word | on | On a CPU without SSE4a (Intel), each `insertq` the title runs becomes, where it first faults, a call to native code doing its work, instead of an exception emulated at every execution. `0` emulates every execution (for comparison). |
+ | `LARP_DIRTY_UPLOAD` | switch | off | Compare full write closes of repeatedly uploaded buffers from 64 KiB using a 128 MiB shared baseline budget plus reusable per-thread scratch (up to the largest mirrored buffer, at most 128 MiB per participating thread). Buffers with >=75% dirty bytes on two consecutive valid closes are demoted into a 128-close cooldown. Open locks, GPU writes, failed reads and dense changes use normal uploads. The bytes of a closed lock that names its buffer go up at its close, also while another lock on the buffer is open; those of one that names none wait until no lock on the buffer is open. Diagnostics report partial and skipped copies, bytes saved and fallbacks. Enable or remove after cross-platform copy and rendering checks. |
++| `LARP_MATERIAL_CONSTANTS` | switch | off | Experimental, runtime-only (Cache: NONE). Retains an eligible recording-local material bind across writes to existing constant slots. Only final shader words sourced from those slots are replaced. Descriptor rewrites, list epochs, root signature changes and GPU writes still take the ordinary path. Requires `LARP_FAST_BIND_DIRTY`. The descriptor-table diagnostics report projected binds and fallbacks. Compare with the switch unset, on the same build and route, before enabling by default. |
+ | `LARP_FAST_BIND_DIRTY` | switch | on | Runtime-only (`Cache: NONE`). `draw::State::bind` answers a draw's or dispatch's bind without work when a full bind would do none: nothing was set on the title's list since the last full bind of the stage kind, the host list still has that bind's pipeline, root signature and heaps, no count it rests on moved (the list's refreshes, texture writes and repeated reads, staged slots, buffer-object locks, persistent table writes, the frame), and every view table's list stands idle as a full bind would find it (asked of the list itself, a persistent table under its read guard). Always a full bind: stages with root UAVs, ray tracing, title memory by address, heap buffers, replacement programs, half-view twins, tables indexed by a root constant, unaligned root constant buffers, and entries whose memory is made readable at every use (unordered access to a texture, a declared buffer write, placed views, casts, depth textures). A bind in which a root view at an address of the title's got no host address (no scratch space for an upload block, memory with no host copy) is not kept either, so the next one tries again. Diagnostics builds count the binds answered and the others by reason in the descriptor-tables line. Set `0` to disable for comparison or diagnostics. |
+ | `LARP_SINGLE_WORD_TABLE` | switch | on | When a stage takes all its inline table words from one slot, find that list once per bind. Set `0` to search the prepared lists for every word. Safe Mode sets `0`. |
+ | `LARP_NARROW_RT_ORDER` | any switch word | on | Runtime-only. A submission with host ray-tracing work (structure builds and copies, the instance and positions passes, dispatches that trace) waits for one in flight on the other host queue only where the two name a common ray-tracing buffer, one of them writing it: a structure's block or slab, the positions' pool, the counters. A dispatch that traces is ordered against every write of a bottom level besides. A list that could not name all it touches (a build into the title's scratch, a trace of the empty top level or of structures picked from the view heap) is ordered against every ray-tracing write and, if it writes, every read, as before. `0` orders every ray-tracing write against every ray-tracing read or write of the other queue (for comparison, and the way back if a build or trace is seen ahead of the work it depends on). To be removed, with the comparison path, once a release has shipped with it on. |
