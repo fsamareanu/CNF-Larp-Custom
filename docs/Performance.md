@@ -1596,7 +1596,7 @@ The first control predates the screening runs. The reverse pair was consecutive.
 
 Across both routes use 1000 divided by the mean of the four slowest
 gameplay intervals. Control 79.293, 44.572, 42.540, 41.568 ms versus
-47.983, 47.132, 43.148, 38.820 ms gives 19.23 to 22.59 FPS (+17.4%).
+47.983, 47.132, 43.148, 41.421 ms gives 19.23 to 22.26 FPS (+15.7%).
 Gameplay >35 fell 17 to 12. Pair B had one more >35 and pair A was
 slightly slower at 0.01%. The aggregate is sensitive to control B.
 Both improved the recurring burst and both improved 1% and 0.1% lows.
