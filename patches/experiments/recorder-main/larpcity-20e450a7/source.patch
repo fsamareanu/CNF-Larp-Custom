@@ -1,0 +1,395 @@
+diff --git a/apps/larp/src/safe_mode.rs b/apps/larp/src/safe_mode.rs
+index 2f9c03612e3f41ec9b9b63fc092448bb0ece8948..57fcfb397a8fcdc868fb9e031730e9209972f1b1 100644
+--- a/apps/larp/src/safe_mode.rs
++++ b/apps/larp/src/safe_mode.rs
+@@ -1149,6 +1149,11 @@ pub fn plan(safe: bool, strict: bool, cache_dir: &Path, given: Given) -> Plan {
+             value: "0".to_owned(),
+             why: "reuse only exact sizes for texture reads",
+         },
++        Override {
++            var: "LARP_DSTORAGE_MIP_IN_PLACE",
++            value: "0".to_owned(),
++            why: "read plain files into scratch space before copying texture levels",
++        },
+         Override {
+             var: "LARP_COLD_SKIP",
+             value: "0".to_owned(),
+@@ -1786,6 +1791,17 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn safe_mode_restores_plain_mip_bounce_reads() {
++        let key = "LARP_DSTORAGE_MIP_IN_PLACE";
++        assert_eq!(value(&plan(false, false, &cache(), Given::default()), key), None);
++        for (safe, strict) in [(true, false), (true, true), (false, true)] {
++            let mode = plan(safe, strict, &cache(), Given::default());
++            assert_eq!(value(&mode, key), Some("0"));
++            assert_eq!(value(&mode.from_previous_crash(false), key), Some("0"));
++        }
++    }
++
+     #[test]
+     fn safe_mode_keeps_mip_reads_at_exact_sizes() {
+         let key = "LARP_MIP_READ_REUSE";
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
+index d019576599b6980a945904b1fb141cd22685b888..2befd21b24b6cb3dcd545810383b8d7cf8f6d69d 100644
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
+@@ -552,6 +552,7 @@ const RUNTIME_ONLY: &[&str] = &[
+     "LARP_DSTORAGE_POLL_WAIT",
+     "LARP_DSTORAGE_RESOURCE_RETRY",
+     "LARP_DSTORAGE_DIRECT",
++    "LARP_DSTORAGE_MIP_IN_PLACE",
+     "LARP_DSTORAGE_JOIN_READS",
+     "LARP_DSTORAGE_READ_PRIORITY",
+     "LARP_REA_SCHED",
+@@ -1992,6 +1993,8 @@ mod tests {
+             ("LARP_DSTORAGE_RESOURCE_RETRY", "1"),
+             ("LARP_DSTORAGE_DIRECT", "0"),
+             ("LARP_DSTORAGE_DIRECT", "1"),
++            ("LARP_DSTORAGE_MIP_IN_PLACE", "0"),
++            ("LARP_DSTORAGE_MIP_IN_PLACE", "1"),
+             ("LARP_DSTORAGE_JOIN_READS", "0"),
+             ("LARP_DSTORAGE_READ_PRIORITY", "0"),
+             ("LARP_OPT_RECORD_PRIORITY", "1"),
+diff --git a/crates/larp-hle/src/modules/dstorage.rs b/crates/larp-hle/src/modules/dstorage.rs
+index 208a8296a1a0457bdb888a348fa1dbce05cef935..a5dfa696b16d666d779b44ffc2ed2cf9d6112171 100644
+--- a/crates/larp-hle/src/modules/dstorage.rs
++++ b/crates/larp-hle/src/modules/dstorage.rs
+@@ -1509,8 +1509,10 @@ impl Lane {
+ }
+ 
+ /// Staging bytes a request holds while it runs: what it buffers between
+-/// the file and the destination. Plain file reads have a bounce buffer too;
+-/// zlib before BCPack also holds the inflated source alongside the input.
++/// the file and the destination. Plain file reads can need a bounce buffer;
++/// keep directly read private mip buffers charged too, since joined reads
++/// can still need that storage. Zlib before BCPack also holds the inflated
++/// source alongside the input.
+ fn staging_bytes(request: &Request) -> u64 {
+     let file = request.options & MEMORY_SOURCE == 0;
+     let two_stages = request.options & ZLIB != 0 && request.options & BCPACK != 0;
+@@ -1923,6 +1925,17 @@ fn fail(request: &Request, file: Option<&store::FileId>, hr: HRESULT, why: &str)
+ /// Reads, inflates and/or unpacks, and writes one request; how it was
+ /// served.
+ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRESULT> {
++    execute_with_mip_policy(request, into, || {
++        static ON: OnceLock<bool> = OnceLock::new();
++        *ON.get_or_init(|| larp_core::switch::asked("LARP_DSTORAGE_MIP_IN_PLACE").unwrap_or(true))
++    })
++}
++
++fn execute_with_mip_policy(
++    request: &Request,
++    into: Option<&Destination>,
++    in_place: impl FnOnce() -> bool,
++) -> Result<Served, HRESULT> {
+     let _zone = larp_tracy::zone!("dstorage: request", "{} B", request.destination_size);
+     let options = request.options;
+     let fail = |hr: HRESULT, why: &str| fail(request, None, hr, why);
+@@ -1955,6 +1968,26 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
+         if !matches!(into, Some(Destination::Title | Destination::Buffer(_))) {
+             return Err(fail(E_INVALIDARG, "copying"));
+         }
++        // A mip buffer is our own plain heap memory, kept by the request's
++        // Hold. As with the other destination paths, each request writes
++        // its own disjoint bytes. A failed read never uploads that buffer.
++        // It needs no separate bounce buffer; the title-memory path below
++        // still needs one. Keep the staging charge for all file reads, which
++        // also bounds the joined-read path that shares a bounce buffer.
++        if options & MEMORY_SOURCE == 0
++            && size != 0
++            && matches!(into, Some(Destination::Buffer(_)))
++            && in_place()
++        {
++            check_file_range(request).map_err(|hr| fail(hr, "reading the plain source"))?;
++            return stats::timed(Phase::Write, || {
++                into_destination(request, into, size, |out| {
++                    read_into(request, out).map(|()| size)
++                })
++            })
++            .map(|()| Served::Plain)
++            .map_err(|hr| fail(hr, "reading the plain source"));
++        }
+         // A file read into a title address is the kernel's write, and the
+         // kernel does not fault into the GPU side's guard: a block guarded
+         // again between `kernel_write_begins` and the read (the guard over all
+@@ -2431,16 +2464,7 @@ fn read_file_bytes(request: &Request) -> Result<ScratchBuf, HRESULT> {
+     if size == 0 {
+         return ScratchBuf::take(ScratchSlot::Read, 0).map_err(|_| E_OUTOFMEMORY);
+     }
+-    // SAFETY: a file object we created; the title keeps it open.
+-    let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+-    let file_len = state.len().map_err(|error| from_win32(&error))?;
+-    if request
+-        .offset
+-        .checked_add(u64::from(request.source_size))
+-        .is_none_or(|end| end > file_len)
+-    {
+-        return Err(END_OF_FILE);
+-    }
++    check_file_range(request)?;
+     let mut bytes = ScratchBuf::take(ScratchSlot::Read, size).map_err(|_| E_OUTOFMEMORY)?;
+     // Test-only pause after allocation; the probe retains its lifetime guard
+     // in worker TLS until the enclosing execute call has finished.
+@@ -2450,6 +2474,17 @@ fn read_file_bytes(request: &Request) -> Result<ScratchBuf, HRESULT> {
+     Ok(bytes)
+ }
+ 
++/// Validates a nonempty file source before any read or bounce allocation.
++fn check_file_range(request: &Request) -> Result<(), HRESULT> {
++    // SAFETY: a file object we created; the title keeps it open.
++    let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
++    let file_len = state.len().map_err(|error| from_win32(&error))?;
++    if request.offset.checked_add(u64::from(request.source_size)).is_none_or(|end| end > file_len) {
++        return Err(END_OF_FILE);
++    }
++    Ok(())
++}
++
+ /// A compressed request's source: borrowed from memory, or read from the
+ /// file.
+ fn read_source(request: &Request) -> Result<SourceBytes, HRESULT> {
+@@ -5089,6 +5124,229 @@ mod queue_tests {
+         LIVE_PAYLOAD.set(Some(payload));
+     }
+ 
++    fn plain_read_with_probe(
++        request: &Request,
++        into: &Destination,
++        in_place: bool,
++    ) -> (Result<Served, HRESULT>, bool) {
++        LIVE_PAYLOAD.set(None);
++        PAYLOAD_PROBE.set(Some(PayloadProbe {
++            live: Arc::new(AtomicUsize::new(0)),
++            hold: None,
++        }));
++        let result = execute_with_mip_policy(request, Some(into), || in_place);
++        let bounced = PAYLOAD_PROBE.take().is_none();
++        LIVE_PAYLOAD.set(None);
++        (result, bounced)
++    }
++
++    #[test]
++    fn plain_private_mip_reads_skip_bounce_but_title_reads_keep_it() {
++        let _one = one_at_a_time();
++        let (file, path) = patterned_file(&[32, 64, 16], &[0x13, 0xa9, 0x53]);
++        let (handle, ptr) = mip_handle_with_buffer(96);
++        let into = larp_gpu::mips::destination(ptr as usize, 96);
++        assert!(matches!(into, Destination::Buffer(_)));
++        let request = Request {
++            options: 0,
++            destination: ptr.cast(),
++            _page_offset: 0,
++            destination_size: 96,
++            source: file.cast_const().cast(),
++            offset: 32,
++            source_size: 64,
++            intermediate_size: 0,
++            tag: 0,
++            name: std::ptr::null(),
++        };
++        let (private, private_bounced) = plain_read_with_probe(&request, &into, true);
++        // SAFETY: the hold is still live, and this one test is the only writer.
++        let bytes = unsafe { std::slice::from_raw_parts(ptr, 96) }.to_vec();
++        // The helper uses a synthetic description without a texture to upload.
++        larp_gpu::mips::landed(into, private.is_ok());
++        let pending = larp_gpu::mips::reads_pending(handle);
++        larp_gpu::mips::release(handle);
++
++        let mut title = [0xa5u8; 96];
++        let title_request = Request { destination: title.as_mut_ptr().cast(), ..request };
++        let (title_result, title_bounced) = plain_read_with_probe(&title_request, &Destination::Title, true);
++        release::<File>(file);
++        std::fs::remove_file(path).unwrap();
++
++        assert!(matches!(private, Ok(Served::Plain)));
++        assert!(!private_bounced, "the private mip buffer itself takes the read");
++        assert_eq!(&bytes[..64], &[0xa9; 64]);
++        assert_eq!(&bytes[64..], &[0; 32], "the destination tail remains untouched");
++        assert!(!pending, "the private read completed its landing");
++        assert!(matches!(title_result, Ok(Served::Plain)));
++        assert!(title_bounced, "a title address still needs a bounce buffer");
++        assert_eq!(&title[..64], &[0xa9; 64]);
++        assert_eq!(&title[64..], &[0xa5; 32]);
++    }
++
++    #[test]
++    fn plain_private_mip_read_checks_range_and_lands_failed_after_truncation() {
++        let _one = one_at_a_time();
++        let (file, path) = patterned_file(&[96], &[0x13]);
++        for (offset, short_read, in_place) in [(64, false, true), (16, true, true), (16, true, false)] {
++            let (handle, ptr) = mip_handle_with_buffer(64);
++            let into = larp_gpu::mips::destination(ptr as usize, 64);
++            assert!(matches!(into, Destination::Buffer(_)));
++            let request = Request {
++                options: 0,
++                destination: ptr.cast(),
++                _page_offset: 0,
++                destination_size: 64,
++                source: file.cast_const().cast(),
++                offset,
++                source_size: 64,
++                intermediate_size: 0,
++                tag: 0,
++                name: std::ptr::null(),
++            };
++            if short_read {
++                // SAFETY: this test is the sole owner of the file instance.
++                let state = &unsafe { &*file }.state;
++                assert_eq!(state.len().unwrap(), 96);
++                state.file.set_len(24).unwrap();
++            }
++            let (result, bounced) = plain_read_with_probe(&request, &into, in_place);
++            // SAFETY: the hold keeps this allocation alive through the copy.
++            let bytes = unsafe { std::slice::from_raw_parts(ptr, 64) }.to_vec();
++            larp_gpu::mips::landed(into, result.is_ok());
++            let pending = larp_gpu::mips::reads_pending(handle);
++            larp_gpu::mips::release(handle);
++            assert!(matches!(result, Err(END_OF_FILE)));
++            assert_eq!(bounced, short_read && !in_place);
++            assert!(!pending, "a failed read must release its mip change");
++            if !in_place {
++                assert_eq!(bytes, vec![0; 64], "a failed bounce read never reaches the destination");
++            } else if short_read {
++                assert_eq!(&bytes[..8], &[0x13; 8], "the read began before reaching EOF");
++                assert_eq!(&bytes[8..], &[0; 56], "unread suffix stays untouched");
++            } else {
++                assert_eq!(bytes, vec![0; 64], "preflight EOF writes nothing");
++            }
++        }
++        release::<File>(file);
++        std::fs::remove_file(path).unwrap();
++    }
++
++    #[test]
++    fn plain_private_mip_read_keeps_its_slice_after_a_cancel_and_handle_release() {
++        let _one = one_at_a_time();
++        for in_place in [true, false] {
++            let (file, path) = patterned_file(&[7, 32], &[0x17, 0xb6]);
++            let (handle, ptr) = mip_handle_with_buffer(40);
++            let request = Request {
++                options: 0,
++                destination: ptr.wrapping_add(3).cast(),
++                _page_offset: 0,
++                destination_size: 37,
++                source: file.cast_const().cast(),
++                offset: 7,
++                source_size: 32,
++                intermediate_size: 0,
++                tag: 0,
++                name: std::ptr::null(),
++            };
++            let into = larp_gpu::mips::destination(request.destination as usize, 37);
++            assert!(matches!(into, Destination::Buffer(_)));
++            let prefix = Request { destination: ptr.cast(), destination_size: 3, source_size: 3, ..request };
++            let cancelled = Command::Read(
++                QueuedRequest::new(prefix),
++                Some(larp_gpu::mips::destination(ptr as usize, 3)),
++            );
++            let queued = QueuedRequest::new(request);
++            release::<File>(file);
++            drop_unrun(cancelled);
++            assert!(larp_gpu::mips::reads_pending(handle));
++            larp_gpu::mips::release(handle);
++            let (result, bounced) = plain_read_with_probe(&queued, &into, in_place);
++            // SAFETY: the outstanding hold owns the allocation. No other writer remains.
++            let bytes = unsafe { std::slice::from_raw_parts(ptr, 40) }.to_vec();
++            larp_gpu::mips::landed(into, result.is_ok());
++            assert!(matches!(result, Ok(Served::Plain)));
++            assert_eq!(bounced, !in_place);
++            assert_eq!(&bytes[..3], &[0; 3]);
++            assert_eq!(&bytes[3..35], &[0xb6; 32]);
++            assert_eq!(&bytes[35..], &[0; 5]);
++            drop(queued);
++            std::fs::remove_file(path).unwrap();
++        }
++    }
++
++    /// Warm synthetic file and held private buffer; no title, GPU or physical-drive throughput claim.
++    /// cargo test -p larp-hle --lib --release plain_private_mip_read_copy_cost -- --ignored --nocapture
++    #[test]
++    #[ignore = "CPU and warm-file timing"]
++    fn plain_private_mip_read_copy_cost() {
++        use std::{hint::black_box, time::Instant};
++        let _one = one_at_a_time();
++        for size in [64 << 10, 256 << 10, 1 << 20, 6 << 20] {
++            let (file, path) = patterned_file(&[size], &[0xa9]);
++            let (handle, ptr) = mip_handle_with_buffer(size as u64);
++            let into = larp_gpu::mips::destination(ptr as usize, size);
++            assert!(matches!(into, Destination::Buffer(_)));
++            let request = Request {
++                options: 0,
++                destination: ptr.cast(),
++                _page_offset: 0,
++                destination_size: size as u32,
++                source: file.cast_const().cast(),
++                offset: 0,
++                source_size: size as u32,
++                intermediate_size: 0,
++                tag: 0,
++                name: std::ptr::null(),
++            };
++            let count = (32 << 20) / size;
++            let run = |direct: bool| {
++                let start = Instant::now();
++                for _ in 0..count {
++                    if direct {
++                        let result = execute_with_mip_policy(black_box(&request), Some(&into), || true);
++                        assert!(matches!(result, Ok(Served::Plain)));
++                    } else {
++                        // The previous private-buffer path, using the same
++                        // actual reader, scratch policy and landing target.
++                        let bytes = read_file_bytes(black_box(&request)).unwrap();
++                        stats::timed(Phase::Write, || {
++                            into_destination(&request, Some(&into), size, |out| {
++                                out.copy_from_slice(&bytes);
++                                Ok(size)
++                            })
++                        }).unwrap();
++                    }
++                }
++                let elapsed = start.elapsed().as_nanos() / count as u128;
++                // SAFETY: the unchanged hold keeps the allocation; no other writer.
++                let bytes = unsafe { std::slice::from_raw_parts(ptr, size) };
++                assert!(black_box(bytes).iter().all(|&b| b == 0xa9));
++                elapsed
++            };
++            run(false);
++            run(true);
++            let mut timings = [[0u128; 6]; 2];
++            for i in 0..6 {
++                for mode in [i % 2, 1 - i % 2] {
++                    timings[mode][i] = run(mode == 1);
++                }
++            }
++            for samples in &mut timings { samples.sort_unstable(); }
++            let median = |samples: &[u128; 6]| (samples[2] + samples[3]) / 2;
++            eprintln!("private plain {size} bytes, {count} reads/sample: bounce {}/{}/{} -> direct {}/{}/{} ns/read (min/median/max)",
++                timings[0][0], median(&timings[0]), timings[0][5],
++                timings[1][0], median(&timings[1]), timings[1][5]);
++            // Repeated reads in this timing fixture have not been submitted
++            // as real requests, so just release the synthetic pending change.
++            larp_gpu::mips::landed(into, false);
++            larp_gpu::mips::release(handle);
++            release::<File>(file);
++            std::fs::remove_file(path).unwrap();
++        }
++    }
++
+     fn run_with_probe(job: Job, probe: PayloadProbe) -> (Job, Result<(), HRESULT>) {
+         LIVE_PAYLOAD.set(None);
+         PAYLOAD_PROBE.set(Some(probe));
+diff --git a/docs/environment-variables.md b/docs/environment-variables.md
+index c77957c4c49405e9d9d8a7f9331d44ccd82c0725..f226b95be8814a225b5135c5b4ed2654cc458ceb 100644
+--- a/docs/environment-variables.md
++++ b/docs/environment-variables.md
+@@ -369,6 +369,7 @@ The F10 unit tests set `LARP_TEST_F10_CONTROLS_CHILD` to the parent test process
+ | `LARP_DSTORAGE_POLL_WAIT` | `1`, `on`, `true`, `yes` to enable; `0`, `off`, `false`, `no`, empty to disable; unknown values remain off with a warning | off | Experimental: a title thread at `LOWEST` or `BELOW_NORMAL` priority that polls an unfinished read status 32 times without a pause waits up to 1 ms in each further poll, or until the result is written, and leaves the processor to the workers. Threads of other priorities, and threads that sleep between polls, are not held; the log says once which was found. Meant to be used with `LARP_TITLE_PRIORITY_MIN=-1`. Becomes the default, or is removed, together with it. Runtime-only; no shader identity change. |
+ | `LARP_DSTORAGE_RESOURCE_RETRY` | `1`, `on`, `true`, `yes` to enable; `0`, `off`, `false`, `no`, empty to disable; unknown values remain off with a warning | off | Experimental: extend existing 1450 file-read retry to six transient Windows resource errors (8, 14, 1451, 1452, 1453, 1455). Same chunk splitting, retry delays, 500 ms cumulative recovery ceiling, exact unread offset and final HRESULT; other errors fail immediately. |
+ | `LARP_DSTORAGE_DIRECT` | `1`, `on`, `true`, `yes` to read past the cache; `0`, `off`, `false`, `no` to read through it; empty or unknown values keep the default | on for PCs with less than 24 GB of RAM (Windows reports under 22 GiB), off for others and under Wine | Reads the game's files and the decoded DirectStorage cache past Windows' file cache, so that streaming does not push the game's own memory out of a full RAM. Only files on a drive that Windows reports as one without seeks (an SSD) are read so; hard disks, network drives and drives of unknown kind are read through the cache as before, and so is a file that Windows refuses to read this way (`play.log` names it). Runtime-only; no shader identity change. To lose its RAM limit, or go, once PCs with more RAM are compared. |
++| `LARP_DSTORAGE_MIP_IN_PLACE` | on or off word | on | Read nonempty, uncompressed file ranges directly into held texture mip buffers on individual requests. Set to `0` to read into scratch space first, as in Safe Mode. Plain file reads into title memory and successful joined reads still use scratch space. Independent of `LARP_DSTORAGE_DIRECT`, which controls the Windows file cache. Runtime only. Remove after a release without reports needing the fallback. |
+ | `LARP_DSTORAGE_JOIN_READS` | `1`, `on`, `true`, `yes`; `0`, `off`, `false`, `no` to disable; empty or unknown values keep the default | on | When more reads of the game's files wait than there are DirectStorage workers, a worker also takes the reads that lie directly behind its own in the same queue and file (up to 16 reads and 256 KiB together, with gaps of up to 4 KiB) and reads the drive once for all of them. It never waits for more reads to come. If that read fails, each of them is read alone. Reads of BCPack textures are not joined. Diagnostics builds count the joined reads in the `dstorage joined reads` line. Runtime-only; no shader identity change. To be removed once a release has shipped with it and no report needed it. |
+ | `LARP_DSTORAGE_READ_PRIORITY` | `1`, `on`, `true`, `yes`; `0`, `off`, `false`, `no` to disable; empty or unknown values keep the default | on; off under Wine | A DirectStorage worker stands at `THREAD_PRIORITY_ABOVE_NORMAL` while it waits for the drive (reads of up to 1 MiB), so that it gets a processor again when the drive has answered and all processors are busy with threads above normal. It unpacks at normal priority as before. Runtime-only; no shader identity change. To be removed once a release has shipped with it and no report needed it. |
+ | `LARP_DSTORAGE_NORMAL_WORKERS` | `<n>`; `0`: none; `64`: all of them | a third of the logical processors, at least `2` | How many storage workers unpack at normal priority at once. The others unpack at the lowest priority, so that while much is loaded the title's own threads get a processor. No effect under Wine. |
