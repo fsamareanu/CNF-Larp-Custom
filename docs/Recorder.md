@@ -927,3 +927,28 @@ and executed for 2.677 ms. Prior binding activity was observed on that
 thread. The next parts began 10, 69 and 14 microseconds after eligibility.
 The previous frame instead had a 7.025 ms eligible-to-start gap on A2.
 Do not generalize one explanation to all stalls.
+
+
+### Split queue timing
+
+Apply the [queue probe](../patches/recorder/first/compat-01d42d5/compat-job-queue/integration.patch)
+after the split job gates on f659a941320b749cb5c753444a770060b6084e00
+to obtain 84df2bc6560a8bf8470154798582ee9b4b420d00. No cache changes.
+Use the same isolated user.env settings (LARP_REA_SCHED=1 and submission
+in LARP_RECORDER_FEATURES with capture enabled). Rebuild the Rust inspector.
+Open Job queue on a frame or job_queue in JSON. Match generation and part
+to Worker jobs. The seven A1 observations use execution start as timestamp.
+They reuse protected queue views and emit after releasing the lock.
+
+jobqueue measures first observation to selection in microseconds, a lower
+bound since insertion can be earlier. jobpick measures selection to execution
+in microseconds. Both overlap jobgate. jobahead and joborder count preceding
+jobs before and after first reorder. jobpops counts intervening nonzero pops.
+jobreserve counts remaining reserved pages. jobflags bits 1, 2, 4 and 8
+mean producer batch view, ready, go flag in prefix through this job and
+inside lookahead respectively. Missing observations are unmeasured.
+
+The isolated probe saw 8,045 A1 jobs with zero reserved pages. Frame 8727
+had 50 jobs ahead and 11.351 ms observed queue time. Selection cannot safely
+bypass the reservation requirement. The presenting thread also spent 27.658 ms
+between return and the next call. These markers cannot name its wake source.

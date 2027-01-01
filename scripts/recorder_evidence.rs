@@ -205,6 +205,10 @@ fn describe(f: &Frame, e: Event) -> String {
         "jobgate" => format!("Batch {a}, part {b}: eligible to start {c} µs"),
         "jobentry" => format!("Batch {a}, part {b}: worker entry to start {c} µs"),
         "jobrun" => format!("Batch {a}, part {b}: execution {c} µs"),
+        kind if super::recorder_jobs::queue_label(kind).is_some() => {
+            let label = super::recorder_jobs::queue_label(kind).unwrap();
+            format!("Batch {a}, part {b}: {label} {}", super::recorder_jobs::value(kind, c))
+        }
         "mipjob" => format!("Residency job: drops {a} ns · loads {b} ns · publication {c} ns"),
         "mipreg" => format!("Mip lock {a} ns · registration {b} ns · cleanup {c} ns"),
         "mipissue" => format!("File lookup {a} ns · synchronous read call {b} ns · {c} bytes"),

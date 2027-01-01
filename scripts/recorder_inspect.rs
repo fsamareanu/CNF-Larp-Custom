@@ -79,8 +79,15 @@ const METRICS: &[&str] = &[
     "idxkernel",
     "indirect",
     "indirectsplit",
+    "jobahead",
     "jobentry",
+    "jobflags",
     "jobgate",
+    "joborder",
+    "jobpick",
+    "jobpops",
+    "jobqueue",
+    "jobreserve",
     "jobrun",
     "landing",
     "lockfast",
@@ -738,6 +745,9 @@ fn measure(prev: Event, ret: Event, events: &[Event]) -> Frame {
             "quietstate" => f.quiet_states.push(e),
             "execpart" => f.parts.push(e),
             "jobentry" | "jobgate" | "jobrun" => f.job_intervals.push(e),
+            "jobahead" | "joborder" | "jobpops" | "jobreserve" | "jobflags" | "jobqueue" | "jobpick" => {
+                f.job_intervals.push(e);
+            }
             "relay" => f.relays.push(e),
             "psomake" => f.makers.push(e),
             "psowait" => f.pending.push(recorder_pending::Wait::new(e)),

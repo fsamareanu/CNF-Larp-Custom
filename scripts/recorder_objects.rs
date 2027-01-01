@@ -180,6 +180,7 @@ pub(super) fn term(s: &'static str) -> String {
         "read" | "unpack" | "landing" | "mipreg" | "mipissue" | "mipjob" => "storage",
         "closed" | "commands" | "reset" => "recording",
         "jobgate" | "jobentry" | "jobrun" => "submission",
+        "jobahead" | "joborder" | "jobpops" | "jobreserve" | "jobflags" | "jobqueue" | "jobpick" => "submission",
         "finished" | "queued" | "batch" | "execpart" | "execute" => "submission",
         "compile" | "blob" | "pso" | "psowait" | "psomake" => "shaders",
         "pick" | "resolve" | "heap" | "publish" | "publication" | "descriptor resolution" => {

@@ -644,3 +644,10 @@ For experimental split scheduling, use the submission recorder group in
 user.env and open **Worker jobs** in the Rust report or worker_jobs in JSON.
 See [split job gates](docs/Recorder.md#split-job-gates) for the optional
 patch order, limits and examples.
+
+
+### Split queue timing
+
+Use the submission recorder group with split scheduling in private user.env.
+See [queue timing](docs/Recorder.md#split-queue-timing) for the optional patch,
+Job queue table and job_queue JSON fields.
