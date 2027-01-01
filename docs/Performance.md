@@ -1635,3 +1635,19 @@ Remove the provisional LARP_BUFFER_MEMO line. The five-minute comparison did not
 | Control |517.1|6/2/1|5/1/0|56.30|37.02/29.52/24.09|21.85/24.39|45.216|42.95|
 
 Memo hit 53.901 ms at +5.583 s and 55.444 ms at +125.434 s. One pair measures a reversal, not proof of causality. Preserve the earlier short results for comparison.
+
+### RecorderMain texture scheduling and indirect recording
+
+Warm 140 s screen, presentation markers, 83,655 manifest entries. Count 3–140 s, omitting only [120.85,121.05) for gameplay. One frame determines each gameplay 0.01% low. Earlier [control and indirect pilot](../patches/experiments/recorder-main/compat-indirect-borrow/README.md). The small reads trial reuses e3311ed5. E-core trials add LARP_BACKGROUND_EFFICIENT=1. This requires at least four eligible efficiency cores. No change to the baseline.
+
+| Profile | Entry ms | Inclusive >35/40/50 | Gameplay >35/40/50 | FPS | 1%/0.1%/0.01% | P95/P99 ms | Worst ms | Band % |
+|---|---:|---|---|---:|---|---|---:|---:|
+| Feed auto |506.5|8/3/1|6/2/0|58.26|35.13/26.06/20.29|20.14/24.49|49.282|49.37|
+| Small reads |556.8|9/4/1|7/3/1|58.20|35.17/24.62/18.84|20.31/24.35|53.081|47.35|
+| E-cores |463.4|11/5/1|9/3/0|58.11|33.75/25.22/22.20|20.48/25.92|45.050|47.16|
+| Indirect plus E-cores A |523.0|3/2/0|2/1/0|58.24|36.21/28.68/24.28|20.32/23.99|41.180|48.69|
+| Indirect plus E-cores B |488.7|11/6/4|9/4/3|57.71|24.60/6.63/1.12|20.62/26.13|895.177|48.60|
+
+Earlier delayed capture at 122.564 s showed a 16.904 ms title wait. The sender processed 1,194 mip reads including 924 of 4–12 KiB and signaled 9 microseconds before return. Small read pooling alone still hit 53.081 ms at 122.163 s.
+
+Combination B frame 8364 ended at 126.957568 s. ExecuteCommandLists occupied 873.098 ms and DXGI Present 0.324 ms. The thread cycle counter advanced 2,611,346,431 between adjacent markers 879.650 ms apart. Inspect active work or spinning inside submission. The five-second bucket logged just 28.7 ms in pipeline waits, longest 10.3 ms. Neither the nested site nor a causal link to E-core scheduling is established. Retain both captures. Control binary and fixture settings restored.
