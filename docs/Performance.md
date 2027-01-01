@@ -1876,3 +1876,40 @@ at 0.287 ms. No such gameplay call over 10 ms in the controls. Only
 The light capture cannot distinguish blocking from descheduling.
 No logged errors or obvious corruption in sampled screenshots. Queue wait
 and dropped indirect warnings in the diagnostic pilot. Baseline restored.
+
+
+### Material constant reuse on the graphics warmup baseline
+
+Archive the first-parent binary Git diff of [LarpCity 66c4c9d28](https://git.larpcity.xyz/larpcity/larp/commit/66c4c9d2800867f7687d9bb0cebcfd87d2d13167).
+It includes the pick-watch correction in 4110304e5. The standalone adaptation keeps
+the single-word lookup and registers the runtime switch in the manifest tests.
+Only the isolated benchmark profile opts into LARP_MATERIAL_CONSTANTS=1.
+Omit it for same-build controls. Use -MaterialControl and omit it to reproduce
+the previous source. Fast dirty binding is required. Existing constant slots can
+update only affected host words on an eligible retained bind. Full binding still
+handles invalidations. No new shaders. The new build created a fresh manifest,
+then all six measured runs loaded the same 83,659 entries and made 83,652 pipelines.
+
+4K DLSS Performance, 60 FPS cap, FG off. Score 3–140 or 3–300 seconds.
+Gameplay excludes [120.85,121.05) and [277.45,277.85) only. The first four runs
+used reversed order, followed by one long pair. Lows use mean duration of
+the slowest rounded-up frame count. Each short 0.01% low is a single frame.
+
+| Metric | Off A | On A | On B | Off B | On 300 | Off 300 |
+|---|---:|---:|---:|---:|---:|---:|
+| Entry ms |542.7|462.3|492.4|508.2|492.6|551.7|
+| Inclusive >35/40/50 ms |8/3/1|5/2/1|6/2/1|5/4/2|6/3/1|7/3/1|
+| Gameplay >35/40/50 ms |6/1/0|4/1/0|5/1/0|4/3/1|4/1/0|5/1/0|
+| Gameplay FPS |58.28|58.17|58.17|58.26|56.29|56.44|
+| 1% / 0.1% / 0.01% lows |35.83/27.08/21.27|35.39/26.80/20.02|36.08/27.61/24.98|35.74/26.55/19.49|38.54/29.96/22.96|38.00/29.46/22.83|
+| P95 / P99 ms |20.32/23.77|20.34/24.24|20.59/24.45|20.32/23.89|21.83/23.64|21.82/23.89|
+| Worst gameplay ms |47.006|49.951|40.033|51.319|47.558|48.173|
+| In band % |49.07|48.33|48.23|48.68|44.41|44.77|
+
+Across equal route durations, gameplay frames over 35 ms fell from 15 to 13,
+over 40 from 5 to 3. The reversed short pair had one more frame above 35 ms
+with reuse. Retain for the combined tail improvement with a small average FPS
+cost. The full-route 0.01% gain was just 0.13 FPS. The worst gameplay frame
+in both long runs was near 125.4 seconds, with Present under 0.4 ms.
+No logged errors or obvious corruption in sampled screenshots. Dropped
+indirect warning on both short controls and the long enabled run.

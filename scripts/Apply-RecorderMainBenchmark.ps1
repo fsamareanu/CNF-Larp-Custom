@@ -8,6 +8,7 @@ param(
     [switch]$UploadControl,
     [switch]$ShapeControl,
     [switch]$PrimeControl,
+    [switch]$MaterialControl,
     [switch]$IndexOnly
 )
 # Use a disposable checkout. Verification uses a separate index and never writes source files.
@@ -99,6 +100,13 @@ if (!$NeighborControl -and !$SparseControl -and !$MeshControl -and !$LargeReads)
     }
     if (!$RetryControl -and !$UploadControl -and !$ShapeControl -and !$PrimeControl) {
         $steps += $baseline.'recorder-main-graphics-prime'
+        if (!$MaterialControl) {
+            $material = $baseline.'recorder-main-material'
+            if ((Get-FileHash -LiteralPath (Join-Path $root $material.original)).Hash -ne $material.originalSha256) {
+                throw 'Unexpected material constants source archive'
+            }
+            $steps += $material
+        }
     }
     foreach ($step in $steps) {
         Add-VerifiedPatch $step.path $step.sha256
