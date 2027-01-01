@@ -1414,3 +1414,51 @@ prepared on COMPUTE and ran on DIRECT. Frame 2105 at 15.912 s took
 threads versus 16.722 ms in startup preparation. Overlapping durations
 are not additive frame cost. Missing startup coverage cannot explain
 these calls. List type causality remains unproven. Control restored.
+
+
+### Split queue wake chain, 110–131 seconds
+
+Use the queue probe in [Recorder](Recorder.md#split-queue-timing), the
+isolated benchmark profile and all groups. Set LARP_HANDOFF_DELAY_MS=110000
+and LARP_HANDOFF_SECONDS=21. Inspect with --skip-ms 0 --end-ms 21000.
+Use the delayed capture clock for the known cut at [10.85,11.05).
+The 148-second warm run loaded 83,657 entries. Entry was 543.4 ms.
+No errors or lost events among 14,547,343 recorded events. One indirect
+drop warning during gameplay. Sampled screenshots showed no obvious
+corruption. Full diagnostics perturb timings. Do not score as a baseline.
+
+| 21 s diagnostic | Inclusive | Excluding cut |
+|---|---:|---:|
+| Frames | 1114 | 1108 |
+| Above 35/40/50 ms | 9/4/2 | 7/2/0 |
+| Average FPS | 53.09 | 53.32 |
+| 1% / 0.1% low | 24.28/17.37 | 26.98/21.42 |
+| P95/P99 ms | 25.08/33.07 | 24.80/32.66 |
+| Worst ms | 58.613 | 47.731 |
+| 54–60 FPS share | 33.39% | 33.57% |
+
+All seven long gameplay frames had a matching signal from the same thread
+for their longest title wait. Four distinct instances had substantial
+residency work. Job load times below sum completions in the wait, including
+nested read calls and instrumentation. They are not additional elapsed time.
+Join by thread and time, since frame tags can still name the prior frame.
+
+| Frame | Wait ms | Jobs | Load ms | Reads | Synchronous issue ms |
+|---|---:|---:|---:|---:|---:|
+| 8258 | 19.083 | 13 | 16.943 | 1426 | 2.437 |
+| 8469 | 21.218 | 14 | 17.851 | 1811 | 2.018 |
+| 8552 | 9.098 | 5 | 7.006 | 501 | 0.633 |
+| 8598 | 12.225 | 3 | 8.066 | 415 | 0.648 |
+| 8687 | 17.495 | 3 | 3.304 | 458 | 0.405 |
+
+On frame 8469, 70,172,672 bytes were requested. Per-call whole-microsecond
+buffer timings sum to 3.438 ms and truncate fractional time on every call.
+Registration lock acquisition totaled 0.643 ms. The 21.218 ms wait ended
+before A1 was first observed in the queue. Its 11.591 ms queue interval
+cannot explain that earlier wait. Storage completion was not timed by issue.
+
+Frame 7829 instead had a 25.481 ms nested event wait. Its signaling worker
+spent 23.190 ms in overlapping binds, with 15.449 ms in descriptor-table
+peaks and 5.287 ms in pipeline peaks from calls ending during the wait.
+Frame 8596 had a 15.162 ms nested wait with a different signaling worker.
+Do not remove scheduler reservation guards or attribute every stall to mips.
