@@ -1243,3 +1243,40 @@ All runs logged the intermittent indirect execution drop. No errors,
 lost events or obvious corruption in the sampled images. Two stripe
 and three scoring tests passed. The merged configuration reproduced
 both pilot hashes. Treat this small sample as a working baseline.
+
+### Five-minute descriptor and repeat-visit checks
+
+Same instrumented build and profile as the short pairs. Mode 2 ran first,
+then mode 1 with the same seed. For a separate mode 2 diagnostic only,
+restore the original seed and replace just the 1,588-key draw history with
+the control's 1,652-key output. Other configuration and executable hashes
+matched. All loaded the 83,657-entry manifest. Score 3–300 seconds and
+exclude [120.85,121.05) and [277.45,277.85) only from gameplay.
+
+| Metric | Mode 2 | Mode 1 | Mode 2 revisit |
+|---|---:|---:|---:|
+| Entry ms | 580.2 | 531.2 | 531.0 |
+| All >35/40/50 ms | 8/5/3 | 5/3/1 | 10/3/2 |
+| Gameplay >35/40/50 ms | 6/3/2 | 4/2/0 | 8/2/1 |
+| Gameplay FPS | 56.30 | 56.24 | 56.32 |
+| Gameplay 1% / 0.1% lows | 37.53/27.16 | 37.74/29.06 | 37.06/27.31 |
+| Gameplay P95 / P99 ms | 21.53/23.59 | 21.65/23.51 | 21.51/23.62 |
+| Gameplay 54–60 FPS | 42.45% | 42.78% | 43.31% |
+| Worst gameplay ms | 69.318 | 49.110 | 65.834 |
+| Peak in 288.0–288.4 s, ms | 69.318 | 20.678 | 19.818 |
+| Recorded psowait events | 19 | 18 | 5 |
+| Graphics resident at startup | 5777 | 5777 | 5784 |
+
+The short-pair reduction did not repeat in this long pair. Retain mode 2
+as the working comparison only. In frame 17247 the worker made a graphics
+pipeline inside a 56.163 ms first-use call. Creation from the cached blob
+took 41.302 ms inside that span, versus 1.107 ms for the same blob in
+the control. The pending key matched a new draw-history entry by FNV-1a.
+No such wait recurred with the advanced history. These times overlap.
+
+The first 227-list frame near 15.9 seconds took 54.973, 49.110 and
+65.834 ms. Only the revisit had a psowait there (16.611 ms), followed
+by a separate 26.878 ms gap between execute markers. Trace the workers
+during this recurring burst before changing descriptor locking. No errors
+or obvious image corruption in the sampled frames. The revisit logged
+an indirect execution drop. Keep the original seed for matched tests.
