@@ -1750,3 +1750,43 @@ No logged errors or obvious persistent corruption in sampled images.
 The existing indirect drop warning recurred on off B, 300 off and final.
 Locked builds, 66 GPU checks and 83 Safe Mode tests passed. Two GPU
 tests marked ignored. Full workspace and supplemental suites deferred.
+
+### Single mip lookup after upload lookup reuse
+
+Revisit the [earlier experiment](../patches/experiments/recorder-main/compat-first-shape/integration.patch)
+on the upload lookup baseline. The [new patch](../patches/prod/2119bcc8b4f37c0d38536d11d53da2a1b0ca0df3/compat-recorder-main/integration.patch)
+gets the full chain length from the requested view's original layout and
+allocates the first change slot before locking the mip table. Ownership,
+store lookup, publication, cache identity and image settings stay unchanged.
+The default replay ends at 3e3109de9168ef57327429cf82819fa6187255a8.
+Use -ShapeControl for f4fef2024e735be5d1993c12aebda655c4d65cb8.
+
+Warm 4K DLSS Performance, FG off, 60 cap, 83,659 manifest entries,
+presentation markers only. Score 3 to 140 or 300 seconds. Exclude only
+[120.85,121.05) and [277.45,277.85) for gameplay. Reused the same-seed
+default allocator run for control A. Other trials intervened before A.
+
+| Metric | Control A | Shape A | Shape B | Control B | Prior 300 | Shape 300 |
+|---|---:|---:|---:|---:|---:|---:|
+| Entry ms |472.9|510.4|490.1|495.9|458.8|526.5|
+| Gameplay >35/40/50 ms |4/2/0|3/1/0|5/1/0|7/1/1|4/1/0|3/1/0|
+| Gameplay FPS |58.21|58.24|58.30|58.19|56.17|56.05|
+| 1% / 0.1% / 0.01% lows |36.07/27.50/23.01|35.91/28.05/22.75|36.10/26.65/21.78|35.22/25.80/18.86|38.25/29.95/23.25|38.12/29.69/23.34|
+| P95 / P99 ms |20.45/24.18|20.50/24.58|20.29/23.90|20.55/24.40|21.90/23.61|22.03/23.71|
+| Worst gameplay ms |43.455|43.948|45.908|53.030|47.670|46.138|
+| 54–60 FPS share % |48.93|48.33|45.70|47.75|43.84|43.52|
+
+Pooling 15,924 control and 15,942 patched gameplay intervals, lows rose
+from 35.634/26.539/20.729 to 35.987/27.329/22.258. Both pairs reduced
+frames over 35 ms (11 to 8 total). The slowest two frames determine the
+pooled 0.01% low. The full route showed little change in that low and
+slower startup. Including cuts, Shape 300 had 4/2/1 and 20.10 at 0.01%.
+At 125.415 s the 46.138 ms frame spent 0.246 ms in DXGI. Attribution
+requires worker timing. The existing indirect drop warning recurred in
+both B runs and Shape 300. No logged errors or obvious corruption in
+sampled screenshots. Locked release and 180 mip checks passed, 16 ignored.
+Full workspace and supplemental suites deferred for this private benchmark.
+
+Separate screens with a 2 s allocator purge delay and upstream #1887
+each had six gameplay intervals over 35 ms versus four for control A.
+Their 0.01% lows were 21.93 and 20.14. Neither is enabled.

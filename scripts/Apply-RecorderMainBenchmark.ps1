@@ -6,6 +6,7 @@ param(
     [switch]$LargeReads,
     [switch]$RetryControl,
     [switch]$UploadControl,
+    [switch]$ShapeControl,
     [switch]$IndexOnly
 )
 # Use a disposable checkout. Verification uses a separate index and never writes source files.
@@ -93,6 +94,7 @@ if (!$NeighborControl -and !$SparseControl -and !$MeshControl -and !$LargeReads)
             throw 'Unexpected upload lookup source archive'
         }
         $steps += $lookup.steps
+        if (!$ShapeControl) { $steps += $baseline.'recorder-main-shape' }
     }
     foreach ($step in $steps) {
         Add-VerifiedPatch $step.path $step.sha256
