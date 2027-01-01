@@ -117,6 +117,7 @@ fn describe(f: &Frame, e: Event) -> String {
         "psomake" => format!("Make pending pipeline {b:016x} · {:.3} ms", ms(a)),
         "psowait" => format!("First use of pending pipeline {b:016x} · {:.3} ms", ms(a)),
         "psouse" => super::recorder_binds::use_text(f, e),
+        "psoprime" | "psokey" => super::recorder_binds::preparation_text(e),
         "rtbatch" | "rtcalls" | "rtpeak" | "rtprep" | "rtinputs" | "rtsize" | "rtrefresh" | "rtfinish" => format!(
             "{} · title list {}", super::recorder_rt::detail(e), link("list", c)
         ),
@@ -251,7 +252,7 @@ fn page(
     let mut index = std::collections::BTreeMap::<Key, Vec<usize>>::new();
     for (i, &e) in events.iter().enumerate() {
         index.entry((e.kind, e.tid)).or_default().push(i);
-        if matches!(e.kind, "psouse" | "bindpeak" | "bindprobe" | "dispatchprobe" | "indirect" | "indirectsplit") {
+        if matches!(e.kind, "psouse" | "psoprime" | "psokey" | "bindpeak" | "bindprobe" | "dispatchprobe" | "indirect" | "indirectsplit") {
             index.entry(("pipeline", e.c)).or_default().push(i);
         }
         if e.kind == "phase" {

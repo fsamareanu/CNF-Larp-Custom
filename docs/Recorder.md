@@ -996,3 +996,29 @@ The worker signaling the 31.457 ms nested wait had repeated compute binds.
 This distinguishes the bursts without attributing unmeasured work to the
 driver. No event loss or errors, one indirect execution warning. No visible
 corruption in sampled screenshots. Diagnostic only, not a baseline score.
+
+### Graphics startup coverage probe
+
+The optional [probe](../patches/experiments/recorder-main/compat-graphics-prime-probe/integration.patch)
+applies after the material baseline 9e70b998f3ed8e90f436a84ff741e765336aae1f.
+It produces tree 89f14f028f98d25655c52e25bff2a27c779b08bb and requires a new
+pipeline manifest. This diagnostic extends the earlier compute probe.
+For an isolated capture put these lines in user.env beside options.ini.
+Use only one features line. Selecting all also includes psouse.
+
+~~~ini
+LARP_HANDOFF_CAPTURE=./capture/raw/handoff.csv
+LARP_RECORDER_FEATURES=presentation,psouse,bindphases,wakes,submission,recording,shaders
+~~~
+
+Verify psouse in the selection log. For first calls of at least 100 microseconds
+the probe emits psoprime (A is elapsed startup preparation ns including list
+creation and close, zero means no successful prime, B indicates DIRECT) and
+psokey when the published pipeline has a 32-digit hex cache key (A high and
+B low 64 bits). C is the same pipeline as psouse. Match timestamp, thread
+and native pipeline together. Wrapper history starts before the capture.
+The HTML slow-call table and JSON slow_first_pipeline_calls show the key
+and startup duration. An absent marker yields JSON null, distinct from zero.
+Use --frame ID to include a frame below the automatic threshold.
+Startup preparation records a private unsubmitted list. It does not prove
+that the driver finished all work needed at gameplay time.
