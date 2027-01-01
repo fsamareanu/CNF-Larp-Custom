@@ -2,6 +2,10 @@
 //! Input must already be trimmed to the intended gameplay route.
 use std::{env, fs};
 
+fn tail_count(n: usize) -> usize {
+    n.div_ceil(10_000)
+}
+
 fn score(rows: &[(f64, f64)], cuts: &[(f64, f64)]) -> Result<(), String> {
     let mut values = Vec::new();
     let mut window = std::collections::VecDeque::new();
@@ -38,7 +42,7 @@ fn score(rows: &[(f64, f64)], cuts: &[(f64, f64)]) -> Result<(), String> {
         .filter(|&&ms| (1000.0 / 60.0..=1000.0 / 54.0).contains(&ms))
         .count();
     println!(
-        "{} n={n} omitted={} >35/40/50={}/{}/{} fps={:.2} lows={:.2}/{:.2} p95/99={:.2}/{:.2} max={:.3} band={:.2}% slow5={:.2} ending={:.3} excess={:.3}",
+        "{} n={n} omitted={} >35/40/50={}/{}/{} fps={:.2} lows={:.2}/{:.2} p95/99={:.2}/{:.2} max={:.3} band={:.2}% slow5={:.2} ending={:.3} excess={:.3} low0.01={:.2} tail_frames={}",
         if cuts.is_empty() { "full" } else { "filtered" },
         rows.len() - n,
         count(35.0),
@@ -53,7 +57,9 @@ fn score(rows: &[(f64, f64)], cuts: &[(f64, f64)]) -> Result<(), String> {
         band as f64 * 100.0 / n as f64,
         slow.0,
         slow.1,
-        values.iter().map(|x| (x - 35.0).max(0.0)).sum::<f64>()
+        values.iter().map(|x| (x - 35.0).max(0.0)).sum::<f64>(),
+        low(tail_count(n)),
+        tail_count(n)
     );
     Ok(())
 }
@@ -171,4 +177,12 @@ fn cut_arguments_require_disjoint_windows_and_a_file() {
     ] {
         assert!(parse(bad).is_err());
     }
+}
+
+#[test]
+fn one_in_ten_thousand_rounds_up_after_filtering() {
+    assert_eq!(tail_count(7952), 1);
+    assert_eq!(tail_count(10_000), 1);
+    assert_eq!(tail_count(10_001), 2);
+    assert_eq!(tail_count(16_733), 2);
 }

@@ -1507,3 +1507,11 @@ phase counters at info level in a release build. With the switch enabled,
 pass generated its own manifest and is excluded from scoring. Do not
 credit the short-pair tail gains to binding reuse. Baseline source, both
 private executables and user.env restored and verified.
+
+### Extreme gameplay lows
+
+The route scorer appends low0.01 and tail_frames. Divide 1,000 by the
+mean duration in milliseconds of the slowest ceil(N / 10,000) intervals
+after filtering. A typical short run has one such frame, a five-minute
+run two. Keep both the inclusive and gameplay score. Compare matching
+durations and capture groups. Never substitute the 0.1% low for this value.
