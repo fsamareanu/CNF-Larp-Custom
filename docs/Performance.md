@@ -1326,8 +1326,8 @@ creation wait there. Their lighter logging cannot prove identical causes.
 
 ## RecorderMain large mip reads
 
-Use Apply-RecorderMainBenchmark.ps1 with -WordsControl for the former
-0dce4ff7 tree. Default replay adds the large-read adaptation of the
+Default Apply-RecorderMainBenchmark.ps1 replay retains 0dce4ff7.
+The optional -LargeReads experiment adds the large-read adaptation of the
 [original worker](../patches/experiments/recorder-main/compat-reserve/integration.patch)
 and yields f01e3aacb34d6698e267b09e9e60b4dd195b2ff6. With the same read
 and job timing overlays the two measured trees were c5d291f8 and
@@ -1358,7 +1358,31 @@ Gameplay omits the verified cut at [120.85,121.05). All four loaded
 | 54–60 FPS share | 45.99% | 45.30% | 46.01% | 45.55% |
 | Excess over 35 ms | 41.799 | 53.064 | 29.576 | 27.395 |
 
-Keep for the private benchmark. Gameplay >35 fell 17 to 12 across
+In the short comparison, gameplay >35 fell 17 to 12 across
 both orders. Excess time rose from 71.375 to 80.459 ms, including
 one 64.267 ms frame at 116.869 s. The frame near 15.94 s was slower
 in both pilots. These trials do not prove the 13-second stall is solved.
+
+### Five-minute check supersedes the short screen
+
+Same settings and timing groups. Pilot first, then fresh control.
+Omit only [120.85,121.05) and [277.45,277.85) for gameplay.
+
+| Metric | Earlier control | Fresh control | Large reads |
+|---|---:|---:|---:|
+| Entry ms | 580.2 | 532.8 | 506.0 |
+| All >35/40/50 ms | 8/5/3 | 6/2/1 | 14/9/4 |
+| Gameplay >35/40/50 ms | 6/3/2 | 4/1/0 | 13/8/3 |
+| FPS | 56.30 | 55.94 | 56.08 |
+| 1% / 0.1% lows | 37.53/27.16 | 37.65/29.88 | 35.93/24.68 |
+| P95/P99 ms | 21.53/23.59 | 21.88/23.92 | 21.79/24.08 |
+| Worst ms | 69.318 | 49.096 | 53.315 |
+| 54–60 FPS share | 42.45% | 43.10% | 42.14% |
+| Excess over 35 ms | 66.551 | 18.201 | 96.113 |
+
+The fresh control logged one dropped indirect command around 112 s.
+Neither new capture lost events or logged errors. Screenshots showed
+no obvious corruption. Even against the earlier control, the pilot had
+more long frames and worse lows. Keep it experimental. The 198-list
+frame at 116.87 s took 64.267 and 53.315 ms in two pilot captures.
+The critical path there needs direct measurement before blaming refill.

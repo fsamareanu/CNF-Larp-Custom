@@ -3,7 +3,7 @@ param(
     [switch]$NeighborControl,
     [switch]$SparseControl,
     [switch]$MeshControl,
-    [switch]$WordsControl,
+    [switch]$LargeReads,
     [switch]$IndexOnly
 )
 # Use a disposable checkout. Verification uses a separate index and never writes source files.
@@ -12,6 +12,9 @@ $root = Split-Path $PSScriptRoot
 $recipe = Get-Content "$root/configuration/recorder-main.json" -Raw | ConvertFrom-Json
 $baseline = Get-Content "$root/configuration/production.json" -Raw | ConvertFrom-Json
 $series = $baseline.'recorder-main-neighbors'
+if ($LargeReads -and ($NeighborControl -or $SparseControl -or $MeshControl)) {
+    throw "The large-read experiment requires the complete benchmark stack."
+}
 $mode = if ($IndexOnly) { '--cached' } else { '--index' }
 if ($IndexOnly -and !$env:GIT_INDEX_FILE) { throw 'Provide a private GIT_INDEX_FILE for verification.' }
 
@@ -72,7 +75,7 @@ if (!$NeighborControl -and !$SparseControl -and !$MeshControl) {
     Add-VerifiedPatch $series.path $series.sha256
     Confirm-SourceTree $series.tree
 }
-if (!$NeighborControl -and !$SparseControl -and !$MeshControl -and !$WordsControl) {
+if ($LargeReads) {
     $series = $baseline.'recorder-main-large-reads'
     Add-VerifiedPatch $series.path $series.sha256
     Confirm-SourceTree $series.tree
