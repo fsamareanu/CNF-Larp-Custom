@@ -1,0 +1,106 @@
+diff --git a/crates/larp-gpu/src/mips.rs b/crates/larp-gpu/src/mips.rs
+index 71d2eeedce5d73cc510f4fc4dac43a10eb97fc10..8f8fceaf2b2d5788f816551c47782f07ee75650e 100644
+--- a/crates/larp-gpu/src/mips.rs
++++ b/crates/larp-gpu/src/mips.rs
+@@ -1293,19 +1293,14 @@ pub(crate) fn refused(shows: &[(u64, &Arc<Hosted>)]) {
+ /// Opens a change of `r` to the levels from `first` on, bringing `new`:
+ /// with the store's texture of its name if it has one (no read), else a
+ /// texture of its own.
+-fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
+-    open_change_with(store, r, first, new, Hosted::for_handle);
+-}
+-
+-/// [`open_change`], a texture of its own described by `describe`.
+-fn open_change_with(
++fn open_change(
+     store: &mut Store,
+     r: &mut Record,
+     first: u32,
+     new: (u32, u32),
++    shape: Option<Arc<Shape>>,
+     describe: impl FnOnce(&Shape) -> Option<Arc<Hosted>>,
+ ) {
+-    let shape = crate::texevents::handle_shape(&r.key, first);
+     let name = r.range.content.filter(|_| !r.range.cpu_read).map(|c| Name { path: c.path, index: c.index, first });
+     let found = match (&shape, name) {
+         (Some(_), Some(name)) => store.find(name, &r.key, r.range.texinfo),
+@@ -1353,9 +1348,29 @@ fn open_change_with(
+     });
+ }
+ 
+-/// The levels of `r`'s description.
+-fn levels_of(r: &Record) -> u32 {
+-    crate::texevents::handle_shape(&r.key, 0).map_or(0, |s| s.layout().desc.mips)
++/// Even a view starting at a coarser level keeps the full layout. Look it
++/// up once, before taking MIPS, and use it for both the count and the change.
++fn initial_shape(key: &[u32; 14], first: u32) -> (Option<Arc<Shape>>, u32) {
++    let shape = crate::texevents::handle_shape(key, first);
++    let end = shape.as_ref().map_or(first, |s| s.layout().desc.mips.max(first));
++    (shape, end)
++}
++
++#[cfg(test)]
++mod initial_shape_tests {
++    use super::*;
++
++    #[test]
++    fn first_change_counts_the_full_chain_even_for_a_partial_view() {
++        let key = [3, 0, 0, 0, 64, 0, 64, 1 | (4 << 16), 28, 1, 0, 0, 0, 0];
++        let full = crate::texevents::handle_shape(&key, 0).unwrap();
++        assert_eq!(full.layout().desc.mips, 4);
++        for first in [0, 1, 3, 4, 5] {
++            let (shape, end) = initial_shape(&key, first);
++            assert!(shape.is_some());
++            assert_eq!(end, full.layout().desc.mips.max(first));
++        }
++    }
+ }
+ 
+ /// A handle for `range`, with a host texture of its levels being filled: the
+@@ -1375,7 +1390,7 @@ pub fn hand_out(range: &Range) -> u64 {
+         shown_whole: false,
+         shown_hashes: None,
+         target: range.first,
+-        changes: VecDeque::new(),
++        changes: VecDeque::with_capacity(1),
+         next_change: 0,
+         short: false,
+         again_failed: 0,
+@@ -1383,9 +1398,9 @@ pub fn hand_out(range: &Range) -> u64 {
+         cpu_image: None,
+         loaded: None,
+     };
+-    let mips = levels_of(&record);
++    let (shape, end) = initial_shape(&record.key, range.first);
+     with_mips(|m| {
+-        open_change(&mut m.store, &mut record, range.first, (range.first, mips.max(range.first)));
++        open_change(&mut m.store, &mut record, range.first, (range.first, end), shape, Hosted::for_handle);
+         insert(m, record)
+     })
+ }
+@@ -1484,7 +1499,8 @@ fn set_levels_in(
+     let before = r.target;
+     add(if first < before { GROWN } else { SHRUNK }, 1);
+     let end = if repair { brought_to(r, first) } else { before.max(first) };
+-    open_change_with(store, r, first, (first, end), describe);
++    let shape = crate::texevents::handle_shape(&r.key, first);
++    open_change(store, r, first, (first, end), shape, describe);
+     let c = r.changes.back_mut()?;
+     // (A change answered from the store reads nothing.)
+     c.again = end > before.max(first) && !c.found;
+diff --git a/crates/larp-gpu/src/mips/gap_tests.rs b/crates/larp-gpu/src/mips/gap_tests.rs
+index 59070b4ff64c7279d175dd28008a65a5b349e2ba..888adaefdde58f0380df42a12bc3ec90d847ae91 100644
+--- a/crates/larp-gpu/src/mips/gap_tests.rs
++++ b/crates/larp-gpu/src/mips/gap_tests.rs
+@@ -90,9 +90,9 @@ impl Texture {
+             refuse: false,
+             handle: HANDLE,
+         };
+-        let levels = levels_of(&t.r);
++        let (shape, levels) = initial_shape(&t.r.key, first);
+         assert!(levels > first, "the layout library knows the description and its levels");
+-        open_change_with(&mut t.store, &mut t.r, first, (first, levels), |shape: &Shape| {
++        open_change(&mut t.store, &mut t.r, first, (first, levels), shape, |shape: &Shape| {
+             Hosted::described_for_test(shape, refuse)
+         });
+         t.asked(1);
