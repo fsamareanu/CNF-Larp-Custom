@@ -1,0 +1,51 @@
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index fc4ffbe7fc2db38d2f1a066a4f9ca7a40b34adda..80607a5855fb57e9d884b931d0c69bd37bb3002b 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -2393,15 +2393,11 @@ const CONST_AT_CACHE_MISS_LIMIT: u16 = 2_048;
+ /// from a root constant) is not written.
+ const LIST_MOST: u32 = 1 << 14;
+ 
+-/// How many of the entries of `table`, a handle that lies in `heap`
+-/// ([`crate::descriptor::Heap::index`]), lie in the heap: the first so
+-/// many. Entry k, at `table` + 32·k, is at or past the heap's start as
+-/// `table` is, so it lies in the heap exactly when it is below the heap's
+-/// end ([`crate::descriptor::Heap::end`]): when k < ceil((end − table) / 32).
+-/// Found once for a table, so that no entry's test divides; past these, an
+-/// entry has no record (`State::list_entry` names the null slot).
++/// Complete 32-byte records left from a table in this view heap.
++/// Heap::index tests the first byte only. A partial last record must
++/// read as missing on both the comparison and the ordinary walk.
+ fn entries_in(heap: &crate::descriptor::Heap, table: u64) -> u32 {
+-    u32::try_from(heap.end().saturating_sub(table).div_ceil(32)).unwrap_or(u32::MAX)
++    u32::try_from(heap.end().saturating_sub(table) / 32).unwrap_or(u32::MAX)
+ }
+ 
+ /// A table's constant view of `size` bytes at `address` inside a piece
+@@ -10918,7 +10914,8 @@ impl State {
+             // exact records rechecked. The baseline still walks/mutates each
+             // entry, rebuilds owing and bytes, and then finds no work owed.
+             // Deep carry diagnostics intentionally take that baseline path.
+-            let repeat = from_before && built.repeat_ready;
++            let repeat = from_before && built.repeat_ready && count <= in_heap
++                && table != 0 && heap.handle(first) == Some(table);
+             if repeat {
+                 #[cfg(feature = "diagnostics")]
+                 let deep = crate::copystat::deep_checks();
+@@ -17484,6 +17481,16 @@ mod repeat_fill_tests {
+     use super::{Built, Counts, Lasts, Own, LASTS_SHIFT, OWN_SHIFT, OWED};
+     use crate::tablefill::INDEX;
+ 
++    #[test]
++    fn a_repeat_reads_only_whole_records_at_the_end_of_the_heap() {
++        let heap = crate::descriptor::test_view_heap();
++        let table = heap.handle(30).unwrap();
++        assert_eq!(super::entries_in(&heap, table), 2);
++        assert_eq!(heap.index(table + 1), Some(30));
++        assert_eq!(super::entries_in(&heap, table + 1), 1);
++        assert_eq!(super::entries_in(&heap, heap.end() - 1), 0);
++    }
++
+     fn record(k: u32) -> [u64; 4] {
+         let k = u64::from(k);
+         [k + 1, k * 31 + 2, k * 7 + 4, k ^ 0xD12]
