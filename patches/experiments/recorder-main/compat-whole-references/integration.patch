@@ -1,0 +1,207 @@
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index a92281871928f8cbfb9a8a5fb977ddad85ed4361..e04421df00c40811bddabb966b32528e8534149b 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -3614,6 +3614,8 @@ struct Picks<T = crate::shadow::Shadow> {
+     /// spans out from every slot at every pass was most of the pass (some
+     /// 80,000 slots for 6,400 copies, each hashed into a map made anew).
+     spans: Spans<T>,
++    // Only the fixed grouped pass can omit endpoints for whole copies.
++    grouped_only: bool,
+     /// The slots whose view reads a copy.
+     views: u32,
+     /// What is kept of `spans` between the changes of them.
+@@ -3636,6 +3638,7 @@ impl<T> Default for Picks<T> {
+             pass_written: Vec::new(),
+             pass_slots: Vec::new(),
+             spans: Default::default(),
++            grouped_only: false,
+             views: 0,
+             kept: Default::default(),
+         }
+@@ -3645,6 +3648,9 @@ impl<T> Default for Picks<T> {
+ /// Until a second distinct view arrives the cached bounds are the only
+ /// endpoints. Keep their multiplicity without allocating two trees.
+ enum SpanCounts {
++    // Only the last departure matters. No endpoint of a whole copy is
++    // published when the pass holds it in the set.
++    Whole(u32),
+     Same(u32),
+     Distinct {
+         starts: std::collections::BTreeMap<u64, u32>,
+@@ -3676,6 +3682,10 @@ impl<T> Span<T> {
+     }
+ 
+     fn add(&mut self, from: u64, to: u64) {
++        if let SpanCounts::Whole(n) = &mut self.counts {
++            *n += 1;
++            return;
++        }
+         let same = (from, to) == self.covers();
+         if let SpanCounts::Same(n) = &mut self.counts {
+             if same {
+@@ -3699,6 +3709,10 @@ impl<T> Span<T> {
+     /// outermost goes. Keep promoted trees until the span leaves the map.
+     fn remove(&mut self, from: u64, to: u64) -> bool {
+         let (starts, ends) = match &mut self.counts {
++            SpanCounts::Whole(n) => {
++                *n -= 1;
++                return *n == 0;
++            }
+             SpanCounts::Same(n) => {
+                 debug_assert_eq!((self.min_from, self.max_to), (from, to));
+                 *n -= 1;
+@@ -3786,7 +3800,11 @@ impl<T> Kept<T> {
+ }
+ 
+ /// One more view reads `[from, to)` of `shadow`: what that changed.
+-fn join_span<T: PickedCopy>(spans: &mut Spans<T>, (shadow, from, to): &(std::sync::Arc<T>, u64, u64)) -> Change {
++fn join_span<T: PickedCopy>(
++    spans: &mut Spans<T>,
++    (shadow, from, to): &(std::sync::Arc<T>, u64, u64),
++    grouped_only: bool,
++) -> Change {
+     use std::collections::hash_map::Entry;
+     match spans.entry(std::sync::Arc::as_ptr(shadow) as usize) {
+         Entry::Occupied(span) => {
+@@ -3800,7 +3818,9 @@ fn join_span<T: PickedCopy>(spans: &mut Spans<T>, (shadow, from, to): &(std::syn
+             none.insert(Span {
+                 shadow: shadow.clone(),
+                 held,
+-                counts: SpanCounts::Same(1),
++                // The mode is fixed at startup. Fed and mirrored copies
++                // still need exact bounds, as does the ordinary pass.
++                counts: if held && grouped_only { SpanCounts::Whole(1) } else { SpanCounts::Same(1) },
+                 min_from: *from,
+                 max_to: *to,
+             });
+@@ -5092,7 +5112,7 @@ impl<T: PickedCopy> Picks<T> {
+             self.by_entry.insert((entry, slot));
+         }
+         if let Some(copy) = &picked.copy {
+-            self.kept.changed(join_span(&mut self.spans, copy));
++            self.kept.changed(join_span(&mut self.spans, copy, self.grouped_only));
+             self.views += 1;
+         }
+         self.by_watch.of(picked.window).insert(picked.watch, slot);
+@@ -5144,7 +5164,7 @@ impl<T: PickedCopy> Picks<T> {
+                     *views -= 1;
+                 }
+                 if let Some(copy) = after {
+-                    kept.changed(join_span(spans, copy));
++                    kept.changed(join_span(spans, copy, self.grouped_only));
+                     *views += 1;
+                 }
+             }
+@@ -5156,6 +5176,16 @@ impl<T: PickedCopy> Picks<T> {
+     /// copy in `spans`, rebuilding only when a span was added, removed, or
+     /// changed its outer endpoints.
+     fn published_spans(&mut self) -> std::sync::Arc<[(std::sync::Arc<T>, u64, u64)]> {
++        // A caller switching to individual ranges needs the exact bounds.
++        // The original per-slot views outlive this index. Rebuild it once,
++        // then keep ranges for the rest of this heap's lifetime.
++        if self.grouped_only {
++            self.grouped_only = false;
++            self.spans.clear();
++            for copy in self.slots.values().filter_map(|pick| pick.copy.as_ref()) {
++                join_span(&mut self.spans, copy, false);
++            }
++        }
+         let snapshot = self.kept.published.get_or_insert_with(|| {
+             // A range gives Arc's collector a trusted length, so it can fill
+             // the slice directly under HEAP_PICKS. Collecting map values
+@@ -9012,7 +9042,7 @@ impl State {
+         let picks = kept
+             .get_or_insert_with(Default::default)
+             .entry(std::ptr::from_ref(host) as usize)
+-            .or_default();
++            .or_insert_with(|| Picks { grouped_only: held_as_set, ..Picks::default() });
+         // The counts before anything is resolved: what this pass finds
+         // shows every change and release up to them, and a later one names
+         // its slots at the next pass.
+@@ -16633,7 +16663,7 @@ mod picks_tests {
+     fn published_spans_rebuild_cost() {
+         let mut picks = Picks::<u32>::default();
+         for i in 0..6400 {
+-            super::join_span(&mut picks.spans, &(Arc::new(i), 4, 12));
++            super::join_span(&mut picks.spans, &(Arc::new(i), 4, 12), false);
+         }
+         let mut times = Vec::new();
+         for _ in 0..16 {
+@@ -17166,6 +17196,7 @@ mod picks_tests {
+             .values()
+             .map(|span| {
+                 let (from, to) = match &span.counts {
++                    super::SpanCounts::Whole(_) => unreachable!("the test copies are mirrored"),
+                     super::SpanCounts::Same(n) => (vec![(span.min_from, *n)], vec![(span.max_to, *n)]),
+                     super::SpanCounts::Distinct { starts, ends: last } => (ends(starts), ends(last)),
+                 };
+@@ -17207,6 +17238,28 @@ mod picks_tests {
+         (by_entry, watches, spans, views)
+     }
+ 
++    #[test]
++    fn grouped_views_count_membership_and_recover_exact_bounds_on_request() {
++        let mut picks = Picks::<Probe> { grouped_only: true, ..Picks::default() };
++        let h = probe(1, true);
++        picks.update(0, at(&h, 8, 24));
++        picks.update(1, at(&h, 128, 256));
++        picks.update(2, at(&h, 128, 256));
++        let key = Arc::as_ptr(&h) as usize;
++        assert!(matches!(picks.spans[&key].counts, super::SpanCounts::Whole(3)));
++        let (set, _) = picks.held_set();
++        picks.update(0, at(&h, 0, 4));
++        picks.update(1, None);
++        assert!(matches!(picks.spans[&key].counts, super::SpanCounts::Whole(2)));
++        assert!(Arc::ptr_eq(&set, &picks.held_set().0));
++        assert_eq!(ids(&picks.published_spans()), [(1, 0, 256)]);
++        picks.update(2, None);
++        assert_eq!(ids(&picks.published_spans()), [(1, 0, 4)]);
++        picks.update(0, None);
++        assert!(picks.held_set().0.is_empty());
++        assert_eq!(set.len(), 1);
++    }
++
+     #[test]
+     fn span_counts_keep_duplicates_when_one_endpoint_changes() {
+         use super::{Change, SpanCounts, Spans, join_span, leave_span};
+@@ -17214,18 +17267,18 @@ mod picks_tests {
+         let mut spans = Spans::default();
+         let view = (Arc::new(1u32), 8, 24);
+         let key = Arc::as_ptr(&view.0) as usize;
+-        assert!(join_span(&mut spans, &view) != Change::Nothing);
+-        assert!(join_span(&mut spans, &view) == Change::Nothing);
++        assert!(join_span(&mut spans, &view, false) != Change::Nothing);
++        assert!(join_span(&mut spans, &view, false) == Change::Nothing);
+         assert!(matches!(spans[&key].counts, SpanCounts::Same(2)));
+         let inner = (view.0.clone(), 12, 24);
+-        assert!(join_span(&mut spans, &inner) == Change::Nothing);
++        assert!(join_span(&mut spans, &inner, false) == Change::Nothing);
+         assert!(leave_span(&mut spans, &view) == Change::Nothing);
+         assert_eq!(spans[&key].covers(), (8, 24));
+         assert!(leave_span(&mut spans, &view) != Change::Nothing);
+         assert_eq!(spans[&key].covers(), (12, 24));
+         assert!(leave_span(&mut spans, &inner) != Change::Nothing);
+         assert!(spans.is_empty());
+-        assert!(join_span(&mut spans, &inner) != Change::Nothing);
++        assert!(join_span(&mut spans, &inner, false) != Change::Nothing);
+         assert!(leave_span(&mut spans, &inner) != Change::Nothing);
+         assert!(spans.is_empty());
+     }
+@@ -17243,7 +17296,7 @@ mod picks_tests {
+                 for i in 0..views {
+                     let from = if repeat { 0 } else { i };
+                     for owner in &owners {
+-                        super::join_span(&mut spans, &(owner.clone(), from, from + 64));
++                        super::join_span(&mut spans, &(owner.clone(), from, from + 64), false);
+                     }
+                 }
+                 drop(std::hint::black_box(spans));
+@@ -17387,6 +17440,7 @@ mod picks_tests {
+                 .values()
+                 .filter_map(|span| {
+                     let (from, to) = match &span.counts {
++                        super::SpanCounts::Whole(_) => unreachable!("the benchmark copies are mirrored"),
+                         super::SpanCounts::Same(_) => span.covers(),
+                         super::SpanCounts::Distinct { starts, ends } => (*starts.keys().next()?, *ends.keys().next_back()?),
+                     };
