@@ -1624,3 +1624,14 @@ Across 15,927 off and 15,904 on intervals use 1000 divided by the mean of the sl
 Separate cache-learning screens with memo off, excluded from the matched comparison. Retaining eight new draw keys, three quad keys and three driver blobs yielded 5,800 resident graphics pipelines, 24.42 FPS at 0.01%, four gameplay frames above 35 ms. Carrying subsequent learned entries forward yielded 5,820 resident, 18.04 FPS and seven frames above 35 ms. The frame ending 125.439 s took 55.443 ms with 0.248 ms in Present. Five-second log buckets cannot attribute a specific pipeline wait.
 
 In a separate detailed capture beginning at 119 s, frame 8198 (37.352 ms) waited 8.896 ms on a semaphore. Its sender waited 8.911 ms for a recording worker. Frame 8314 (36.421 ms) had the same pattern at 10.049 and 10.087 ms. The two workers signaled 8 and 9 microseconds before the sender resumed. In the corresponding worker windows, 702 and 754 indirect events including splits. Times overlap. The recorded 6.690 ms PSO wait belonged to frame 8309 (29.349 ms). Target repeated recording work in the last worker, preserving ordering. No inference of a specific shader or cause for the separate 55.443 ms frame.
+
+### Full-route validation of buffer lookup reuse
+
+Remove the provisional LARP_BUFFER_MEMO line. The five-minute comparison did not reproduce the short-screen benefit. Same 83,655 warm manifest entries, 5,780 resident graphics pipelines, presentation only. Score +3 to +300 s with both documented cuts separate. Each arm logged one dropped indirect execution warning and no errors.
+
+| Run | Entry ms | All >35/40/50 | Gameplay >35/40/50 | FPS | 1%/0.1%/0.01% | P95/99 ms | Worst ms | Band % |
+|---|---|---|---|---|---|---|---|---|
+| Memo |487.4|7/5/3|6/4/2|56.07|36.94/26.64/18.29|21.96/24.08|55.444|43.76|
+| Control |517.1|6/2/1|5/1/0|56.30|37.02/29.52/24.09|21.85/24.39|45.216|42.95|
+
+Memo hit 53.901 ms at +5.583 s and 55.444 ms at +125.434 s. One pair measures a reversal, not proof of causality. Preserve the earlier short results for comparison.
