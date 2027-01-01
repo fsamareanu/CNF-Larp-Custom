@@ -1,0 +1,137 @@
+diff --git a/crates/larp-gpu/src/list.rs b/crates/larp-gpu/src/list.rs
+index d0de4200353f2f01bad7657eedf52036c1ea3845..2c1d0da2dcc20023431cba3533bbbcdcc8ff3c2f 100644
+--- a/crates/larp-gpu/src/list.rs
++++ b/crates/larp-gpu/src/list.rs
+@@ -6015,6 +6015,10 @@ pub fn thin_requested() -> bool {
+     thin::requested()
+ }
+ 
++pub(crate) fn thin_skinning_requested() -> bool {
++    thin::skinning_requested()
++}
++
+ /// Feed the optional adaptive translation trial from the existing present meter.
+ pub(crate) fn thin_frame(now: std::time::Instant) {
+     thin::frame(now);
+diff --git a/crates/larp-gpu/src/list/thin.rs b/crates/larp-gpu/src/list/thin.rs
+index 950fcfc6d1e6376fb4306f7216307048c7d2cd66..4763ca65a6790cae2f3a36166a7e505c54ec4f02 100644
+--- a/crates/larp-gpu/src/list/thin.rs
++++ b/crates/larp-gpu/src/list/thin.rs
+@@ -174,11 +174,17 @@ pub(crate) fn frame(now: std::time::Instant) {
+     }
+ }
+ 
++pub(super) fn skinning_requested() -> bool {
++    requested_mode() == Some(startup::Mode::Skinning)
++}
++
+ fn caller_translates(kind: u32) -> bool {
+     // Infrastructure-only native compute keeps main's caller path when no
+     // worker mode was requested, except while already holding table locks.
+     (kind == 2 && requested_mode().is_none() && !holding())
+-        || (!deferring() && !rewriting())
++        // Only ordinary blocking handoffs can run inline. Never run a
++        // consumer on the thread rewriting its own tables.
++        || ((!deferring() || (skinning_requested() && !crate::overlap::in_skinning())) && !rewriting())
+ }
+ 
+ fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+@@ -3794,6 +3800,43 @@ mod let_go_tests {
+         (inside_rx, go_tx, order)
+     }
+ 
++    /// No worker is started in this isolated child; a queued close can only
++    /// be translated by claiming that exact record. No card is required.
++    #[test]
++    fn skinning_routes_only_ordinary_selected_chunks_and_never_steals_a_rewrite() {
++        const NAME: &str = "skinning_routes_only_ordinary_selected_chunks_and_never_steals_a_rewrite";
++        crate::host::alone_in_process::alone(module_path!(), NAME, &[("LARP_DEFER_LISTS", "skinning")], || {
++            assert!(skinning_requested());
++            for (selected, worker_window, rewrite, blocking, queued) in [
++                (true, true, false, true, true),
++                (false, true, false, true, false),
++                (true, false, false, true, false),
++                (false, false, false, true, false),
++                (false, true, true, true, true),
++                (false, false, true, true, true),
++                (false, false, false, false, true),
++            ] {
++                DEFERRING.store(worker_window, Relaxed);
++                let mut front = Front::default();
++                let rec = Arc::new(Recording::new(0));
++                held(&rec.inner).back = hostless_back() as usize;
++                front.recording = Some(rec.clone());
++                let rewrite_guard = rewrite.then(Rewriting::begin);
++                let previous = crate::overlap::phase(selected.then_some(58));
++                front.finish(blocking);
++                crate::overlap::phase(previous);
++                drop(rewrite_guard);
++                assert_eq!(rec.claim(), queued, "phase={selected} worker={worker_window} rewrite={rewrite} blocking={blocking}");
++                if queued {
++                    assert!(!rec.done());
++                    rec.run_guarded();
++                }
++                assert!(rec.done());
++                assert_eq!(rec.translated.load(Acquire), rec.handed.load(Acquire));
++            }
++        });
++    }
++
+     /// The title may free what a list's calls name as soon as it has let go
+     /// of the list (reset or released it unsubmitted): a chunk a thread of
+     /// ours is translating then must have ended.
+diff --git a/crates/larp-gpu/src/list/thin/startup.rs b/crates/larp-gpu/src/list/thin/startup.rs
+index a02492767a84aea1669e5835a18e961674da17ce..432dce739ae6f541bc843a3a84f19c13c2c3f9f3 100644
+--- a/crates/larp-gpu/src/list/thin/startup.rs
++++ b/crates/larp-gpu/src/list/thin/startup.rs
+@@ -7,16 +7,18 @@ use std::sync::OnceLock;
+ pub(super) enum Mode {
+     Workers,
+     Adaptive,
++    Skinning,
+ }
+ 
+ impl Mode {
+     pub(super) const WORDS: &[&str] =
+-        &["1", "on", "true", "yes", "0", "off", "false", "no", "auto"];
++        &["1", "on", "true", "yes", "0", "off", "false", "no", "auto", "skinning"];
+ 
+     pub(super) fn from_word(word: Option<&str>) -> Option<Self> {
+         match word {
+             Some("1" | "on" | "true" | "yes") => Some(Self::Workers),
+             Some("auto") => Some(Self::Adaptive),
++            Some("skinning") => Some(Self::Skinning),
+             _ => None,
+         }
+     }
+diff --git a/crates/larp-gpu/src/overlap.rs b/crates/larp-gpu/src/overlap.rs
+index c4a1deb0b7ad8e1260e38b86b53908e934a1b8f1..915efb69a926965f1104c2ee7098ab2b02a157fe 100644
+--- a/crates/larp-gpu/src/overlap.rs
++++ b/crates/larp-gpu/src/overlap.rs
+@@ -107,7 +107,12 @@ fn mode() -> Mode {
+ /// Whether the title's render phases must be told ([`phase`]). Asked before
+ /// there is a host device, so by the switch alone.
+ pub fn wants_phases() -> bool {
+-    needs_phases(asked())
++    needs_phases(asked()) || crate::list::thin_skinning_requested()
++}
++
++/// The phase hook restores the previous value after nested callbacks.
++pub(crate) fn in_skinning() -> bool {
++    PHASE.get() == Some(SKINNING)
+ }
+ 
+ /// Whether some Intel card takes `asked` as [`Mode::Skinning`].
+diff --git a/docs/environment-variables.md b/docs/environment-variables.md
+index 0301b31a154bf398f214e17faa085d01b4af45ea..37f54f6e35dfe85b8a94ec4f993ffdf51afd052f 100644
+--- a/docs/environment-variables.md
++++ b/docs/environment-variables.md
+@@ -272,7 +272,7 @@ The F10 unit tests set `LARP_TEST_F10_CONTROLS_CHILD` to the parent test process
+ | `LARP_SHED_UPLOADED_COPIES` | `1`, `on`, `true`, `yes` | off | Under video-memory pressure, also reclaim idle standalone uploaded buffer copies backed by title memory. The next use rebuilds the copy; packed copies stay resident. Existing loose-window and clean card-mirror shedding is unchanged when off. Runtime-only; restart for changes. |
+ | `LARP_REFUSAL_PARK` | `1`, `on`, `true`, `yes` | unset (off) | Once the streamed pool is full, a thread refused a streamed load more than 16 times in a row yields its core before asking again. `1` makes it park instead, for up to 1 ms or until memory is given back (the behaviour from #5963). A park lasts a whole OS timer tick (about 15.6 ms on Windows), so on the title's frame thread it can freeze play for seconds while the pool stays full. Runtime-only; does not change any cache. |
+ | `LARP_GAME_DIR` | `<folder>` | unset | The user's dump of the title (directory containing `game_scarlett_master.exe`). An empty value is as unset. |
+-| `LARP_DEFER_LISTS` | `0`, `1` (or another switch word), `auto` | `auto` ([`LARP_FAST_DEFAULTS`](#performance-options-on-by-default)); without it off (opt-in) | `1`: list calls only write down their arguments and threads of larp's own translate them (the title's render workers stop waiting inside translation; needs idle cores). `auto`: try worker and caller translation in comparable draw-load windows, then hold the more stable choice (for 60 s; up to 8 minutes, with shorter trials, while the same way clearly wins again); an inconclusive trial retries. Nonblocking submission still publishes the full batch first. This is experimental, not a measured FPS gain. `0` or unset: the title's threads translate their own list calls, as before. Keep opt-in until DRED-on AMD and Linux/Proton soaks are in; after a GPU hang or device removal, try `0` and say in the report which setting it came with. While threads of larp's translate, `play.log` says once a minute how long the title's submissions stood waiting for them: `deferred lists: in the last 60 s N of N submissions waited for their lists' translation, N ms a frame over N frames, the longest wait N ms`. A list no thread of larp's had begun is translated by the submitting thread itself, and that time is counted as waited. |
++| `LARP_DEFER_LISTS` | `0`, `1` (or another switch word), `auto`, `skinning` | `auto` ([`LARP_FAST_DEFAULTS`](#performance-options-on-by-default)); without it off (opt-in) | `skinning`: experimental worker translation for ordinary blocking handoffs in phase 58 only. Other phases and missing phase hooks use caller translation for these handoffs. Keep merging off. Remove if worst frames do not improve. `1`: list calls only write down their arguments and threads of larp's own translate them (the title's render workers stop waiting inside translation; needs idle cores). `auto`: try worker and caller translation in comparable draw-load windows, then hold the more stable choice (for 60 s; up to 8 minutes, with shorter trials, while the same way clearly wins again); an inconclusive trial retries. Nonblocking submission still publishes the full batch first. This is experimental, not a measured FPS gain. `0` or unset: the title's threads translate their own list calls, as before. Keep opt-in until DRED-on AMD and Linux/Proton soaks are in; after a GPU hang or device removal, try `0` and say in the report which setting it came with. While threads of larp's translate, `play.log` says once a minute how long the title's submissions stood waiting for them: `deferred lists: in the last 60 s N of N submissions waited for their lists' translation, N ms a frame over N frames, the longest wait N ms`. A list no thread of larp's had begun is translated by the submitting thread itself, and that time is counted as waited. |
+ | `LARP_THIN_THREADS` | `1` to `32` (0 or unset = automatic) | automatic | Optional explicit number of deferred-list translator threads. Values above 32 are clamped; invalid values keep automatic. Overrides the separate 16T cap. Runtime-only tuning, no command is skipped. |
+ | `LARP_THIN_LAYOUT` | switch word | on | The automatic number of deferred-list translator threads follows the processor's layout, not only its number of logical processors. A process held to some processors (its affinity) gets as many threads as a PC with only those: 6 instead of 8 where 8 of 32 are open to it, 10 instead of 8 where 12 of 24 are. Where `LARP_CORES` binds the game to the better cores of a hybrid or two-cache processor, there are at most 8 threads, also with 11 or 12 logical processors, and one thread for each of those cores asks Windows to run it there while the core is idle. That is a hint: no thread is bound, and Wine ignores it. Nothing changes where all cores are alike and open to the process, or where the layout cannot be read. `LARP_THIN_THREADS` wins over the count. `0`: the number of logical processors alone decides, and no core is preferred. Removed once comparisons on a hybrid and a two-cache processor show that one of the two is never the better. |
+ | `LARP_TABLE_LOCKS` | `one`, `block` | `one` | The first bind of a global shader block in a frame rewrites that block's shared table of views, one thread at a time. `one`: one lock for all blocks. `block`: a lock per block, so threads that bind different blocks do not wait for each other; a block that binds another one inside itself does so with no other thread writing any of the tables. With `LARP_DEFER_LISTS` on, the one lock stays. The `debug` log counts the waits and their time for both. To become the default if off/on/on/off runs in a scene limited by the processor show a gain and no view is missing for a frame; removed if the waits are under 0.1 ms a frame. |

@@ -1515,3 +1515,56 @@ mean duration in milliseconds of the slowest ceil(N / 10,000) intervals
 after filtering. A typical short run has one such frame, a five-minute
 run two. Keep both the inclusive and gameplay score. Compare matching
 durations and capture groups. Never substitute the 0.1% low for this value.
+
+### RecorderMain extreme frame comparisons
+
+All tests used the 83,657-entry seed, 4K DLSS Performance, FG off and a
+60 FPS cap. Score individual intervals from +3 s, excluding the confirmed
+[120.85,121.05) cut and [277.45,277.85) on long tests for gameplay.
+The 0.01% low represents one frame on short runs and two on long runs.
+
+With bindphases and psouse appended to the benchmark groups, repeat the
+[early arena patch](../patches/experiments/recorder-main/compat-early-arena/integration.patch)
+with two descriptor stripes. The 140-second pairs each reduced gameplay
+>35 ms counts from 10 to 7 but 0.01% fell 15.41 to 14.16 and 20.45 to
+17.95. Five minutes gave 56.46 FPS, 38.13/29.91/22.16 lows, 4/1/1
+above 35/40/50 ms and 52.957 ms worst. The earlier five-minute direct
+control had 23.03 at 0.01%. Keep the sweep experimental.
+
+The following runs replace the recorder groups with presentation only.
+Defaults refer to configuration/recorder-main-benchmark.env plus that
+capture selection. Use the job timing tree unless noted. Same fixture
+and independent restores. Rows are individual screens, not estimates of
+repeatable benefit. Entry is separate. No logged errors or reported event
+loss. Intermittent indirect drop warnings remain. No obvious persistent
+corruption in sampled images. A white sample during the skinning run
+cannot establish parity. No change to the active baseline.
+
+| Mode | Entry ms | All >35/40/50 | Gameplay >35/40/50 | FPS | 1%/0.1%/0.01% | P95/99 ms | Worst ms | Band % |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Direct A | 481.6 | 6/4/1 | 4/2/0 | 58.14 | 35.46/27.02/21.90 | 20.48/24.51 | 45.666 | 46.74 |
+| Early arena | 524.4 | 11/4/3 | 9/2/2 | 57.90 | 34.53/23.97/17.11 | 20.75/24.55 | 58.446 | 46.23 |
+| SUBMIT_AHEAD=1 | 518.2 | 6/2/0 | 5/1/0 | 57.95 | 35.67/26.37/20.19 | 20.59/24.12 | 49.537 | 45.31 |
+| DEFER_LISTS=auto | 495.3 | 14/7/1 | 12/5/0 | 58.01 | 33.84/23.99/20.71 | 20.44/24.66 | 48.275 | 47.54 |
+| DEFER_LISTS=1 and MERGE_TITLE_LISTS=1 | 453.8 | 14/7/4 | 13/6/3 | 58.45 | 25.40/6.81/1.17 | 19.31/22.93 | 853.704 | 49.37 |
+| DEFER_LISTS=skinning | 515.3 | 13/8/2 | 11/6/1 | 57.84 | 32.18/19.99/10.19 | 20.71/25.26 | 98.177 | 47.04 |
+| OPT_RECORD_PRIORITY=1 A | 537.2 | 6/2/1 | 4/1/0 | 58.53 | 37.05/27.86/22.30 | 19.90/23.14 | 44.850 | 47.73 |
+| OPT_RECORD_PRIORITY=1 B | 479.7 | 12/4/3 | 11/3/2 | 58.27 | 33.70/20.15/11.18 | 20.25/24.20 | 89.408 | 46.91 |
+| Direct B | 486.3 | 9/4/1 | 7/2/0 | 58.13 | 35.95/27.06/23.85 | 20.35/23.93 | 41.924 | 47.97 |
+| Direct 300 s | 500.1 | 11/4/1 | 10/3/0 | 56.19 | 36.92/26.90/23.22 | 21.78/23.94 | 44.572 | 42.44 |
+
+Prefix switch names with LARP_ in private user.env. Merged translation
+shortened the 15.9 s burst but frame 3012 included 848.028 ms in
+ExecuteCommandLists. Priority B stalled at 12.388 s. Both are excluded
+from promotion, not from scoring. Five-minute direct gameplay peaks of
+44.572, 41.568 and 40.519 ms occurred at 116.856, 105.086 and 15.951 s.
+
+[Skinning pilot](../patches/experiments/recorder-main/compat-skinning-handoff/integration.patch)
+applies to c5d291f8c3d271cd9a138fefc3e56ba25d4b5230 for
+fac7cff0d358c7ad6bccde649e8330d596bca175. Uses the handoff policy and
+test from [17d8980a](https://git.larpcity.xyz/larpcity/larp/commit/17d8980aa4a460b0b9b0787a3684439f303e3988)
+with the existing phase 58 observer instead of new detours. Ordinary
+blocking handoffs outside that phase stay inline. No extra unsafe code,
+new cache identity or default behavior. Adds a cached mode check at
+handoff. Locked release and 28 focused tests passed. Full suite deferred.
+Restored the source tree and both private binaries after rejection.
