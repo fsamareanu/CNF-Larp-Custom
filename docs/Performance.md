@@ -1323,3 +1323,42 @@ The later 227-list frame is a separate case.
 did not improve the slow-frame count. Both scored arms also had a
 204-list frame above 50 ms near 13.1 s. Neither had a recorded PSO
 creation wait there. Their lighter logging cannot prove identical causes.
+
+## RecorderMain large mip reads
+
+Use Apply-RecorderMainBenchmark.ps1 with -WordsControl for the former
+0dce4ff7 tree. Default replay adds the large-read adaptation of the
+[original worker](../patches/experiments/recorder-main/compat-reserve/integration.patch)
+and yields f01e3aacb34d6698e267b09e9e60b4dd195b2ff6. With the same read
+and job timing overlays the two measured trees were c5d291f8 and
+91a3c19e0770753a0a121b5064c488a312dd64b2. No shader or pipeline
+identity change. No new switch. LARP_MIP_READ_REUSE=0 also disables
+this reserve and changes nearby reuse, so use the control for comparisons.
+
+In the 620-read diagnostic above, 56 reads of 684 KiB cost 5.050 ms.
+The worker prepares up to 64 x 704, 32 x 1344 and 3 x 2560 KiB
+(93.5 MiB payload in total, including loans). It releases idle slots
+after five seconds or under pressure. The ordinary pool handles misses
+and reads outside 512–2560 KiB. Only the last owner returns a loan.
+
+Warm 4K Performance, FG off, cap 60, identical recording groups.
+Run order pilot A, control A, control B, pilot B. Score seconds 3–140.
+Gameplay omits the verified cut at [120.85,121.05). All four loaded
+83,657 manifest entries with no logged errors or obvious image corruption.
+
+| Metric | Control A | Pilot A | Control B | Pilot B |
+|---|---:|---:|---:|---:|
+| Entry ms | 509.4 | 507.6 | 506.0 | 494.3 |
+| All >35/40/50 ms | 13/4/1 | 9/4/1 | 8/5/1 | 7/4/1 |
+| Gameplay >35/40/50 ms | 11/2/0 | 7/2/1 | 6/3/0 | 5/2/0 |
+| FPS | 57.83 | 57.71 | 57.89 | 58.02 |
+| 1% / 0.1% lows | 34.00/25.12 | 34.47/24.10 | 35.17/25.92 | 35.41/26.21 |
+| P95/P99 ms | 20.88/24.60 | 21.02/24.83 | 20.66/24.88 | 20.69/24.24 |
+| Worst ms | 46.288 | 64.267 | 48.241 | 49.962 |
+| 54–60 FPS share | 45.99% | 45.30% | 46.01% | 45.55% |
+| Excess over 35 ms | 41.799 | 53.064 | 29.576 | 27.395 |
+
+Keep for the private benchmark. Gameplay >35 fell 17 to 12 across
+both orders. Excess time rose from 71.375 to 80.459 ms, including
+one 64.267 ms frame at 116.869 s. The frame near 15.94 s was slower
+in both pilots. These trials do not prove the 13-second stall is solved.

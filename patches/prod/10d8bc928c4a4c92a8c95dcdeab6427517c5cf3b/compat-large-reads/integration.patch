@@ -1,0 +1,254 @@
+diff --git a/crates/larp-gpu/src/frame.rs b/crates/larp-gpu/src/frame.rs
+index a5b951d391ce763435904caa8b3c2204af1d7ee6..89c88c6a1caf108ef452ecf862b440a92d1ed019 100644
+--- a/crates/larp-gpu/src/frame.rs
++++ b/crates/larp-gpu/src/frame.rs
+@@ -521,6 +521,7 @@ pub(crate) extern "system" fn wait(
+         crate::rr::tick(frame);
+         crate::stall::start();
+         crate::handoff::prepare(current, "larp");
++        crate::mips::read_reserve::start();
+         // The frame begins here for Reflex's count of frames. Its submission
+         // is marked at its first work (`crate::reflex::submit_started`).
+         crate::reflex::submit_begin();
+diff --git a/crates/larp-gpu/src/mips.rs b/crates/larp-gpu/src/mips.rs
+index 71d2eeedce5d73cc510f4fc4dac43a10eb97fc10..47e56157f98e3d363b57ef5e082688504c5e9187 100644
+--- a/crates/larp-gpu/src/mips.rs
++++ b/crates/larp-gpu/src/mips.rs
+@@ -713,10 +713,14 @@ impl Drop for CopySubresources {
+     }
+ }
+ 
++pub(crate) mod read_reserve;
++
+ /// A transient buffer's bytes, reusable only after the last reference: the
+ /// map's, and one per storage request that names memory in them, from the
+ /// request's enqueue to its end ([`Hold`]).
+ struct Memory {
++    // Only loaned boxes return to the reserve after the last storage hold.
++    reserved: bool,
+     // Keep the original slice metadata for Box::from_raw. Only the first
+     // `len` bytes belong to the request, even when this block is larger.
+     allocation: *mut [u8],
+@@ -739,11 +743,16 @@ impl Memory {
+ 
+     fn from_pool(pool: &ReadPool, len: usize, nearby: bool) -> Arc<Memory> {
+         let start = crate::handoff::recording("mip").then(std::time::Instant::now);
+-        let allocation = Box::into_raw(pool.zeroed(len, nearby));
++        let ready = if nearby && len >= 512 << 10 && std::ptr::eq(pool, &READ_POOL) { read_reserve::take(len) } else { None };
++        let reserved = ready.is_some();
++        let allocation = Box::into_raw(ready.unwrap_or_else(|| pool.zeroed(len, nearby)));
+         if let Some(start) = start {
+             crate::handoff::mark("mip", len as u64, 0, start.elapsed().as_micros() as u64);
+         }
+-        Arc::new(Memory { allocation, len })
++        if reserved && start.is_some() {
++            crate::handoff::mark("ready", len as u64, 0, allocation.len() as u64);
++        }
++        Arc::new(Memory { allocation, len, reserved })
+     }
+ 
+     fn start(&self) -> *mut u8 {
+@@ -767,7 +776,11 @@ impl Drop for Memory {
+         // SAFETY: the unchanged pointer from Box::into_raw, reclaimed only
+         // here after the registration and every storage hold are gone.
+         let bytes = unsafe { Box::from_raw(self.allocation) };
+-        READ_POOL.recycle(bytes, crate::commit_pressure::current());
++        if self.reserved {
++            read_reserve::retire(bytes);
++        } else {
++            READ_POOL.recycle(bytes, crate::commit_pressure::current());
++        }
+     }
+ }
+ 
+diff --git a/crates/larp-gpu/src/mips/read_reserve.rs b/crates/larp-gpu/src/mips/read_reserve.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..f2faa833b90993d068357aae51f0da5ad0a0508e
+--- /dev/null
++++ b/crates/larp-gpu/src/mips/read_reserve.rs
+@@ -0,0 +1,185 @@
++//! Bounded CPU read destinations. Slots include boxes on loan and in transit.
++//! Only the worker creates and clears slots. Never wait for capacity on a read.
++use std::sync::{
++    Mutex, OnceLock,
++    atomic::{AtomicBool, Ordering::Relaxed},
++    mpsc,
++};
++use std::time::{Duration, Instant};
++
++type Bytes = Box<[u8]>;
++// Keep large, concurrent reads out of the small-block pool. Separate
++// classes limit padding and preserve the smaller slots during bursts.
++const BINS: [(usize, usize); 3] = [(704 << 10, 64), (1344 << 10, 32), (2560 << 10, 3)];
++const SLOTS: usize = BINS[0].1 + BINS[1].1 + BINS[2].1;
++const _: () =
++    assert!(BINS[0].0 * BINS[0].1 + BINS[1].0 * BINS[1].1 + BINS[2].0 * BINS[2].1 <= 96 << 20);
++static POOL: OnceLock<Option<Pool>> = OnceLock::new();
++
++struct Pool {
++    ready: [Mutex<Vec<Bytes>>; 3],
++    dirty: mpsc::SyncSender<Bytes>,
++    demand: AtomicBool,
++}
++
++fn class(len: usize) -> Option<usize> {
++    if len < 512 << 10 {
++        return None;
++    }
++    BINS.iter().position(|&(size, _)| len <= size)
++}
++
++impl Pool {
++    fn new() -> (Self, mpsc::Receiver<Bytes>) {
++        let (dirty, rx) = mpsc::sync_channel(SLOTS);
++        (
++            Self {
++                ready: BINS.map(|(_, n)| Mutex::new(Vec::with_capacity(n))),
++                dirty,
++                demand: AtomicBool::new(false),
++            },
++            rx,
++        )
++    }
++
++    fn take(&self, len: usize) -> Option<Bytes> {
++        let i = class(len)?;
++        self.demand.store(true, Relaxed);
++        self.ready[i].try_lock().ok()?.pop()
++    }
++
++    fn publish(&self, i: usize, mut bytes: Bytes) {
++        // Clear page contents including padding before making the box visible.
++        bytes.fill(0);
++        self.ready[i]
++            .lock()
++            .unwrap_or_else(|e| e.into_inner())
++            .push(bytes);
++    }
++
++    fn trim(&self, made: &mut [usize; 3]) {
++        for (i, bin) in self.ready.iter().enumerate() {
++            let mut q = bin.lock().unwrap_or_else(|e| e.into_inner());
++            while let Some(bytes) = q.pop() {
++                made[i] -= 1;
++                drop(q);
++                drop(bytes);
++                q = bin.lock().unwrap_or_else(|e| e.into_inner());
++            }
++        }
++    }
++
++    fn run(&self, rx: mpsc::Receiver<Bytes>) {
++        let mut made = [0; 3];
++        let mut last = None;
++        let mut allowed = false;
++        let mut check = Instant::now();
++        loop {
++            if Instant::now() >= check {
++                let now = Instant::now();
++                if self.demand.swap(false, Relaxed) {
++                    last = Some(now)
++                }
++                allowed = crate::commit_pressure::current() == crate::commit_pressure::CommitPressure::Normal
++                    && last.is_some_and(|t| t.elapsed() < Duration::from_secs(5))
++                    && crate::host::available_physical_ram().is_some_and(|n| n >= 2 << 30);
++                if !allowed {
++                    self.trim(&mut made)
++                }
++                check = now + Duration::from_millis(200);
++                if allowed {
++                    for (i, &(size, n)) in BINS.iter().enumerate() {
++                        while made[i] < n {
++                            let mut v = Vec::new();
++                            if v.try_reserve_exact(size).is_err() {
++                                break;
++                            }
++                            v.resize(size, 0);
++                            self.ready[i]
++                                .lock()
++                                .unwrap_or_else(|e| e.into_inner())
++                                .push(v.into_boxed_slice());
++                            made[i] += 1;
++                        }
++                    }
++                }
++            }
++            match rx.recv_timeout(check.saturating_duration_since(Instant::now())) {
++                Ok(bytes) => {
++                    // Only boxes from take() enter this channel.
++                    let i = class(bytes.len()).expect("known slot");
++                    if allowed {
++                        self.publish(i, bytes)
++                    } else {
++                        made[i] -= 1;
++                    }
++                }
++                Err(mpsc::RecvTimeoutError::Timeout) => continue,
++                Err(mpsc::RecvTimeoutError::Disconnected) => return,
++            }
++        }
++    }
++}
++
++pub(crate) fn start() {
++    POOL.get_or_init(|| {
++        if larp_core::switch::asked("LARP_MIP_READ_REUSE") == Some(false) {
++            return None;
++        }
++        let (pool, rx) = Pool::new();
++        std::thread::Builder::new()
++            .name("mip-read-reserve".into())
++            .spawn(move || {
++                if let Some(p) = POOL.wait() {
++                    p.run(rx)
++                }
++            })
++            .ok()?;
++        Some(pool)
++    });
++}
++pub(super) fn take(len: usize) -> Option<Bytes> {
++    POOL.get()?.as_ref()?.take(len)
++}
++pub(super) fn retire(bytes: Bytes) {
++    if let Some(Some(p)) = POOL.get() {
++        // At most SLOTS boxes exist. A full channel cannot coexist with a loan.
++        let _ = p.dirty.try_send(bytes);
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn boundaries_and_contention() {
++        assert_eq!(class(0), None);
++        assert_eq!(class((512 << 10) - 1), None);
++        assert_eq!(class(512 << 10), Some(0));
++        assert_eq!(class(700416), Some(0));
++        assert_eq!(class((704 << 10) + 1), Some(1));
++        assert_eq!(class(1344 << 10), Some(1));
++        assert_eq!(class((1344 << 10) + 1), Some(2));
++        assert_eq!(class(2560 << 10), Some(2));
++        assert_eq!(class((2560 << 10) + 1), None);
++        let (pool, _rx) = Pool::new();
++        let _held = pool.ready[0].lock().unwrap();
++        assert!(pool.take(700416).is_none());
++    }
++    #[test]
++    fn dirty_storage_is_unavailable_until_cleared_and_trim_excludes_loans() {
++        let (pool, rx) = Pool::new();
++        let mut made = [1, 0, 0];
++        let dirty = vec![0xa5; BINS[0].0].into_boxed_slice();
++        pool.dirty.try_send(dirty).unwrap();
++        assert!(pool.take(700416).is_none());
++        pool.publish(0, rx.recv().unwrap());
++        let loan = pool.take(700416).unwrap();
++        assert!(loan.iter().all(|v| *v == 0));
++        pool.trim(&mut made);
++        assert_eq!(made, [1, 0, 0]);
++        pool.publish(0, loan);
++        pool.trim(&mut made);
++        assert_eq!(made, [0; 3]);
++    }
++}

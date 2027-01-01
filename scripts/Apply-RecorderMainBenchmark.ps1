@@ -3,6 +3,7 @@ param(
     [switch]$NeighborControl,
     [switch]$SparseControl,
     [switch]$MeshControl,
+    [switch]$WordsControl,
     [switch]$IndexOnly
 )
 # Use a disposable checkout. Verification uses a separate index and never writes source files.
@@ -68,6 +69,11 @@ if (!$NeighborControl -and !$SparseControl -and !$MeshControl) {
         Add-VerifiedPatch $step.path $step.sha256
         Confirm-SourceTree $step.tree
     }
+    Add-VerifiedPatch $series.path $series.sha256
+    Confirm-SourceTree $series.tree
+}
+if (!$NeighborControl -and !$SparseControl -and !$MeshControl -and !$WordsControl) {
+    $series = $baseline.'recorder-main-large-reads'
     Add-VerifiedPatch $series.path $series.sha256
     Confirm-SourceTree $series.tree
 }
