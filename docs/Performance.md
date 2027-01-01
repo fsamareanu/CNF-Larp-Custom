@@ -1280,3 +1280,21 @@ by a separate 26.878 ms gap between execute markers. Trace the workers
 during this recurring burst before changing descriptor locking. No errors
 or obvious image corruption in the sampled frames. The revisit logged
 an indirect execution drop. Keep the original seed for matched tests.
+
+### Targeted 227-list trace
+
+Use mode 2 with the original seed. Delay capture 11 s, record for 24 s
+and sample the first 10 s at a requested 500 us interval. This is a
+diagnostic window, excluded from performance comparisons. One frame
+exceeded 35 ms (56.239 ms at capture +4.866 s). No lost events.
+Pre-DLSS queue warnings preceded the route. No logged errors or obvious
+image corruption in the sampled frames.
+
+The title spent 42.254 ms in waits and 0.501 ms in DXGI. Its longest
+wait was 15.764 ms. The intermediate sender spent 15.074 ms of that
+interval waiting for a graphics worker. That worker completed 18 timed
+binds in the overlap, totaling 7.980 ms with 4.474 ms in pipeline work.
+Fourteen first-use markers saw made pipelines. No pipeline creation wait
+on that worker explains this interval. Samples include shadow range lookup
+and binding. The measured binds cover only part of the interval. Avoid
+attributing the entire wait to one lock or summing nested spans.
