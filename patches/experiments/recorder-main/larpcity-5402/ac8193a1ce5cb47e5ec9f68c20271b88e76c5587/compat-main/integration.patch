@@ -1,0 +1,461 @@
+diff --git a/crates/larp-gpu/src/descriptor/stage.rs b/crates/larp-gpu/src/descriptor/stage.rs
+index 4eca86f62784f1286423235de8cfe2235cfe4edb..dbaea0ee65ab409bb77b7002ca46f1eb96baa9c0 100644
+--- a/crates/larp-gpu/src/descriptor/stage.rs
++++ b/crates/larp-gpu/src/descriptor/stage.rs
+@@ -2222,6 +2222,21 @@ pub(crate) fn find(r: &Record, live: &Live) -> Option<Taken> {
+     }
+ }
+ 
++/// [`find`] for a list that names the view it finds without taking it (a
++/// shared persistent table's word, `crate::draw`): the use is noted as a
++/// take's is ([`take_kept`]), so [`sweep`] does not let a view go as idle
++/// while lists keep naming it, and a let-go does not move every table
++/// ([`moved_now`]). Views of [`PLACED_TABLE`] are noted by the find itself.
++pub(crate) fn find_named(r: &Record, live: &Live) -> Option<Taken> {
++    let found = find(r, live)?;
++    if r.generation >> KIND_SHIFT == 0
++        && let Some(e) = entry_made(r.i)
++    {
++        touch(&e.used, now());
++    }
++    Some(found)
++}
++
+ /// The view of per-frame memory in carried slot `c` of a record, whose
+ /// set had it at [`carried`]'s look. That look was a live list's: the slot
+ /// and the view there stay until the list ends ([`Live`]), so the view
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index e26c8e10ffe0d0b86b3a25a864cce17f6ba1ea7a..5bdcce422fb8d4ac9313a48380d43a1daacd84c9 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -1903,6 +1903,137 @@ impl Built {
+     }
+ }
+ 
++/// Immutable snapshot of a persistent descriptor table (`Described::Persistent`)
++/// shared across command lists and recording threads (`LARP_SHARED_TABLES`).
++///
++/// Only tables whose entries are all `Own::None` (global staged slots or
++/// `title_null`) and that have no `bytes` (`bytes_word`) entries are cached.
++/// Non-null entries are marked `OWED` (`Lasts::Counts`) so each receiving
++/// `HostList` still runs `read_entry` (`stage::find` + `readable`) on the
++/// entries its own stage reads.
++struct SharedTable {
++    writes: u64,
++    moved: u64,
++    in_heap: u32,
++    count: u32,
++    entries: Vec<u32>,
++    owing: Vec<u64>,
++    owed: u32,
++    at: Vec<u16>,
++    words: Vec<u32>,
++}
++
++impl SharedTable {
++    fn from_built(
++        built: &Built,
++        writes: u64,
++        moved: u64,
++        in_heap: u32,
++        title_null: u32,
++    ) -> Option<Self> {
++        if !built.made
++            || built.has_dups
++            || built.shader_stores
++            || !built.bytes.is_empty()
++            || built.entries.iter().any(|&e| Own::of(e) != Own::None)
++        {
++            return None;
++        }
++        let mut entries = built.entries.clone();
++        let mut owing = vec![0u64; built.words.len().div_ceil(64)];
++        let mut owed = 0u32;
++        // A null word in the heap is a slot whose constant or view was not
++        // there at this build (`State::list_entry`): another list's build
++        // may find it, and nothing that `matches` reads moves when it
++        // comes. Such a table is not shared; only the null of a slot past
++        // the heap (`in_heap`), which stays null while `in_heap` does, is.
++        if built.entries.iter().any(|&e| {
++            let k = e & crate::tablefill::INDEX;
++            k < in_heap && built.words.get(k as usize).copied() == Some(title_null)
++        }) {
++            return None;
++        }
++        for e in &mut entries {
++            let k = (*e & crate::tablefill::INDEX) as usize;
++            if built.words.get(k).copied() == Some(title_null) {
++                *e = (*e & !(OWED | 3 << LASTS_SHIFT)) | (Lasts::List as u32) << LASTS_SHIFT;
++            } else {
++                *e = (*e & !(3 << LASTS_SHIFT)) | OWED | (Lasts::Counts as u32) << LASTS_SHIFT;
++                if let Some(w) = owing.get_mut(k / 64) {
++                    *w |= 1 << (k % 64);
++                    owed += 1;
++                }
++            }
++        }
++        Some(Self {
++            writes,
++            moved,
++            in_heap,
++            count: built.count,
++            entries,
++            owing,
++            owed,
++            at: built.at.clone(),
++            words: built.words.clone(),
++        })
++    }
++
++    fn matches(&self, writes: u64, moved: u64, in_heap: u32) -> bool {
++        self.writes == writes && self.moved == moved && self.in_heap == in_heap
++    }
++
++    #[allow(clippy::too_many_arguments)]
++    fn apply_to(
++        &self,
++        built: &mut Built,
++        writes: u64,
++        part: u64,
++        list_id: u64,
++        live: u64,
++        heap: usize,
++        now: Counts,
++    ) {
++        built.entries.clear();
++        built.entries.extend_from_slice(&self.entries);
++        built.owing.clear();
++        built.owing.extend_from_slice(&self.owing);
++        built.owed = self.owed;
++        // Only unique, read-only entries qualify. Every non-null slot starts owed.
++        built.has_dups = false;
++        built.has_lasts = 0;
++        built.shader_stores = false;
++        built.packed_shift = None;
++        built.at.clear();
++        built.at.extend_from_slice(&self.at);
++        built.words.clear();
++        built.words.extend_from_slice(&self.words);
++        built.bytes.clear();
++        built.records.clear();
++        built.found.clear();
++        built.prior = false;
++        built.layout = 0;
++        built.count = self.count;
++        built.part = part;
++        built.list = list_id;
++        built.live = live;
++        built.heap = heap;
++        built.writes = writes;
++        built.counts = now;
++        built.made = true;
++    }
++}
++
++/// Most persistent tables [`shared_tables`] keeps before it is emptied.
++const SHARED_TABLES_MOST: usize = 4096;
++
++type SharedTableMap = std::collections::HashMap<(usize, u64, u32), std::sync::Arc<SharedTable>>;
++
++fn shared_tables() -> &'static std::sync::RwLock<SharedTableMap> {
++    static CACHE: std::sync::LazyLock<std::sync::RwLock<SharedTableMap>> =
++        std::sync::LazyLock::new(Default::default);
++    &CACHE
++}
++
+ impl SlotTable {
+     fn forget(&mut self) {
+         self.table = 0;
+@@ -1940,7 +2071,7 @@ const LASTS_SHIFT: u32 = 27;
+ /// an open lock the list must note, `crate::bufobj::opened`); while the
+ /// list stands (a copy whose card buffer is the layer's, held by the list;
+ /// a constant view's place; the null slot).
+-#[derive(Clone, Copy, PartialEq, Eq)]
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ #[repr(u32)]
+ enum Lasts {
+     Counts = 0,
+@@ -10776,7 +10907,36 @@ impl State {
+         let in_heap = entries_in(heap, table);
+         let title = |k: u32| (k < in_heap).then_some(first + k);
+         let handle = |k: u32| table + u64::from(k) * 32;
+-        if !stands {
++        let persistent_idx = match described {
++            Described::Persistent(i) => Some(i),
++            _ => None,
++        };
++        // A persistent table another list built from the same words
++        // (`LARP_SHARED_TABLES`): its words are taken where they still name
++        // the same staged slots for this list. The cache's read lock is held
++        // only for the lookup.
++        let shared = match persistent_idx {
++            Some(i) if !stands && !stores && staged_here && crate::perf_flags::opt_shared_tables() => {
++                let cache = shared_tables().read().unwrap_or_else(|e| e.into_inner());
++                cache.get(&(heap_key, table, i)).filter(|s| s.matches(writes, now.moved, in_heap)).cloned()
++            }
++            _ => None,
++        };
++        let shared_hit = if let Some(shared) = shared
++            && self.shared_words_stand(&shared, host, title, handle)
++        {
++            shared.apply_to(built, writes, self.part, list.id(), self.live.serial(), heap_key, now);
++            let Some(place) = self.put(list, heap_key, host, &built.words) else {
++                built.made = false;
++                return None;
++            };
++            (built.chunk, built.offset) = place;
++            tablefill::add(N::Found, 1);
++            true
++        } else {
++            false
++        };
++        if !stands && !shared_hit {
+             // Built from the list of the fill before at this root slot
+             // ([`Built`]), where that list would stand now but for the new
+             // fill: it stood when this fill was bound, in the same part of
+@@ -10929,6 +11089,21 @@ impl State {
+             tablefill::add(if matches!(described, Described::Persistent(_)) { N::BuiltPersistent } else { N::BuiltTransient }, 1);
+             tablefill::add(N::Entries, built.entries.len() as u64);
+             tablefill::add(N::Bytes, built.bytes.len() as u64);
++            if let Some(i) = persistent_idx
++                && staged_here
++                && crate::perf_flags::opt_shared_tables()
++                && tablefill::writes(i) == writes
++                && crate::descriptor::stage::moved() == now.moved
++                && let Some(shared) = SharedTable::from_built(built, writes, now.moved, in_heap, host.title_null())
++            {
++                let mut cache = shared_tables().write().unwrap_or_else(|e| e.into_inner());
++                // Tables whose memory went away leave their keys: bounded
++                // by emptying it whole (each is built again at a miss).
++                if cache.len() >= SHARED_TABLES_MOST && !cache.contains_key(&(heap_key, table, i)) {
++                    cache.clear();
++                }
++                cache.insert((heap_key, table, i), std::sync::Arc::new(shared));
++            }
+             if !from_before {
+                 return Some(());
+             }
+@@ -11116,6 +11291,45 @@ impl State {
+         }
+     }
+ 
++    /// Whether the words of `shared`, built by another list, name for this
++    /// state the slots they named for that one: every word but the null
++    /// slot is the staged slot `stage::find` gives now, under this state's
++    /// own `live`, for the entry's record. Only such a look makes the slot
++    /// stand while this state is live (`stage`'s module notes, "The order
++    /// of lists"): a set that ends or a view let go as idle gives its slots
++    /// back uncounted by `stage::moved`, once the list that named them has
++    /// ended, so `SharedTable::matches` alone does not keep them. Each slot
++    /// found is noted as named, as a take of it would be ([`Seen`]).
++    fn shared_words_stand(
++        &mut self,
++        shared: &SharedTable,
++        host: &crate::descriptor::host::HostHeap,
++        title: impl Fn(u32) -> Option<u32>,
++        handle: impl Fn(u32) -> u64,
++    ) -> bool {
++        use crate::descriptor::stage;
++        let title_null = host.title_null();
++        for &e in &shared.entries {
++            let k = e & crate::tablefill::INDEX;
++            let Some(&word) = shared.words.get(k as usize) else {
++                return false;
++            };
++            if word == title_null {
++                continue;
++            }
++            let found = title(k)
++                .and_then(|_| crate::descriptor::staged_record(handle(k)))
++                .and_then(|r| stage::find_named(&r, &self.live));
++            if found.is_none_or(|taken| pack_table_word(taken.index(), host) != word) {
++                return false;
++            }
++            if let Some(n) = stage::numbered(table_word_slot(word)) {
++                self.seen.named.set(n);
++            }
++        }
++        true
++    }
++
+     /// The memory of a list's entry made readable for a stage that reads
+     /// it, at a bind after the one that took its slot: `word` is the list's
+     /// word for the record at `handle`, an entry its layout names as `kind`,
+@@ -18238,3 +18452,95 @@ mod fast_bind_idle_tests {
+         );
+     }
+ }
++
++#[cfg(test)]
++mod shared_table_tests {
++    use super::{Built, Counts, Lasts, OWED, Own, SharedTable, LASTS_SHIFT};
++
++    #[test]
++    fn duplicate_slots_and_shader_stores_stay_local() {
++        let mut built = sample_built();
++        built.has_dups = true;
++        assert!(SharedTable::from_built(&built, 1, 2, 1, TITLE_NULL).is_none());
++        built.has_dups = false;
++        built.shader_stores = true;
++        assert!(SharedTable::from_built(&built, 1, 2, 1, TITLE_NULL).is_none());
++    }
++
++    const TITLE_NULL: u32 = 999;
++
++    fn sample_built() -> Built {
++        let mut built = Built::default();
++        built.made = true;
++        built.count = 3;
++        built.words = vec![42, TITLE_NULL, 77];
++        built.at = vec![1, 2, 3];
++        built.entries = vec![
++            0 | (Own::None as u32) << super::OWN_SHIFT | (Lasts::List as u32) << LASTS_SHIFT,
++            1 | (Own::None as u32) << super::OWN_SHIFT | (Lasts::List as u32) << LASTS_SHIFT,
++            2 | (Own::None as u32) << super::OWN_SHIFT | (Lasts::List as u32) << LASTS_SHIFT,
++        ];
++        built
++    }
++
++    #[test]
++    fn shared_table_rejects_per_list_owned_or_bytes_entries() {
++        let mut with_view = sample_built();
++        with_view.entries[0] = (Own::View as u32) << super::OWN_SHIFT;
++        assert!(SharedTable::from_built(&with_view, 1, 2, 3, TITLE_NULL).is_none());
++
++        let mut with_refused = sample_built();
++        with_refused.entries[0] = (Own::Refused as u32) << super::OWN_SHIFT;
++        assert!(SharedTable::from_built(&with_refused, 1, 2, 3, TITLE_NULL).is_none());
++
++        let mut with_bytes = sample_built();
++        with_bytes.bytes.push(0);
++        assert!(SharedTable::from_built(&with_bytes, 1, 2, 3, TITLE_NULL).is_none());
++    }
++
++    #[test]
++    fn shared_table_refuses_a_null_word_in_the_heap() {
++        // Slot 1 is in the heap (3 entries) and null: its constant or view
++        // was not there at this build, and may be at another list's.
++        assert!(SharedTable::from_built(&sample_built(), 1, 2, 3, TITLE_NULL).is_none());
++        assert!(SharedTable::from_built(&sample_built(), 1, 2, 2, TITLE_NULL).is_none());
++        // Past the heap, the null stays while `in_heap` does.
++        assert!(SharedTable::from_built(&sample_built(), 1, 2, 1, TITLE_NULL).is_some());
++    }
++
++    #[test]
++    fn shared_table_marks_non_null_entries_owed_and_validates_generations() {
++        let built = sample_built();
++        // In the heap: slot 0 only; the null of slot 1 is past it.
++        let shared = SharedTable::from_built(&built, 10, 20, 1, TITLE_NULL)
++            .expect("pure staged/null built table should be shareable");
++
++        assert_eq!(shared.owed, 2);
++        assert_eq!(shared.owing, vec![0b101]);
++        assert!(shared.entries[0] & OWED != 0);
++        assert_eq!(Lasts::of(shared.entries[0]), Lasts::Counts);
++        assert_eq!(shared.entries[1] & OWED, 0);
++        assert_eq!(Lasts::of(shared.entries[1]), Lasts::List);
++        assert!(shared.entries[2] & OWED != 0);
++
++        assert!(shared.matches(10, 20, 1));
++        assert!(!shared.matches(11, 20, 1));
++        assert!(!shared.matches(10, 21, 1));
++        assert!(!shared.matches(10, 20, 2));
++
++        let mut target = Built::default();
++        target.has_lasts = u8::MAX;
++        target.packed_shift = Some(true);
++        let now = Counts { moved: 20, buffers: 1, textures: 2, placed: 0, objects: 3 };
++        shared.apply_to(&mut target, 10, 5, 6, 7, 8, now);
++        assert!(target.made);
++        assert_eq!(target.has_lasts, 0);
++        assert_eq!(target.packed_shift, None);
++        assert_eq!(target.words, vec![42, TITLE_NULL, 77]);
++        assert_eq!(target.owed, 2);
++        assert!(target.owes(0));
++        assert!(!target.owes(1));
++        assert!(target.owes(2));
++        assert_eq!((target.part, target.list, target.live, target.heap, target.writes), (5, 6, 7, 8, 10));
++    }
++}
+diff --git a/crates/larp-gpu/src/perf_flags.rs b/crates/larp-gpu/src/perf_flags.rs
+index 47cdbbebf59c604183fef270f7e15cb92f862917..e5b98acd2e089acec45486291b1a37978d2f4981 100644
+--- a/crates/larp-gpu/src/perf_flags.rs
++++ b/crates/larp-gpu/src/perf_flags.rs
+@@ -260,11 +260,43 @@ fn record_priority_text(mode: u8) -> Option<&'static str> {
+     }
+ }
+ 
++/// Experimental 3B inter-list cache for immutable persistent descriptor tables
++/// (`LARP_SHARED_TABLES=1` / `on` enables; default OFF until RX 9070 XT A/B
++/// confirms zero visual corruption, after which this flag will be promoted to
++/// default ON or removed).
++#[inline]
++pub(crate) fn opt_shared_tables() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = flag_opt_in(std::env::var_os("LARP_SHARED_TABLES").as_deref());
++        tracing::info!(on, "perf: inter-list shared persistent table cache (LARP_SHARED_TABLES)");
++        on
++    })
++}
++
++fn flag_opt_in(value: Option<&std::ffi::OsStr>) -> bool {
++    value
++        .and_then(|v| v.to_str())
++        .map(str::trim)
++        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true"))
++}
++
+ #[cfg(test)]
+ mod tests {
+-    use super::flag_on;
++    use super::{flag_on, flag_opt_in};
+     use std::ffi::OsStr;
+ 
++    #[test]
++    fn opt_in_defaults_off_and_honors_enable_values() {
++        assert!(!flag_opt_in(None));
++        assert!(!flag_opt_in(Some(OsStr::new("0"))));
++        assert!(!flag_opt_in(Some(OsStr::new("off"))));
++        assert!(!flag_opt_in(Some(OsStr::new(""))));
++        for v in ["1", "on", "ON", "true", " 1 ", "\ton\r\n"] {
++            assert!(flag_opt_in(Some(OsStr::new(v))), "{v:?} should enable opt-in flag");
++        }
++    }
++
+     #[test]
+     fn unset_or_other_values_leave_the_optimization_on() {
+         assert!(flag_on(None));
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
+index 5d9c9189e6ed1de63c60120a460cc8963b4329a1..5b29db56eefa9f65872177b0b6fbb158850486d4 100644
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
+@@ -231,6 +231,8 @@ const RUNTIME_ONLY: &[&str] = &[
+     "LARP_CONSTANTS_ANY_ROW",
+     "LARP_DIRTY_UPLOAD",
+     "LARP_FAST_BIND_DIRTY",
++    // Sharing changes only how recording threads obtain table words.
++    "LARP_SHARED_TABLES",
+     "LARP_SINGLE_WORD_TABLE",
+     // Only which submissions of the two host queues wait for each other.
+     "LARP_NARROW_RT_ORDER",
+@@ -2729,6 +2731,7 @@ mod tests {
+         assert!(RUNTIME_ONLY.contains(&"LARP_COALESCE_COPY_SUBMIT"));
+         assert!(!affects_blobs(OsStr::new("LARP_COALESCE_COPY_SUBMIT")));
+         assert!(RUNTIME_ONLY.contains(&"LARP_FAST_BIND_DIRTY"));
++        assert!(!affects_blobs(OsStr::new("LARP_SHARED_TABLES")));
+         assert!(RUNTIME_ONLY.contains(&"LARP_SINGLE_WORD_TABLE"));
+         assert!(!affects_blobs(OsStr::new("LARP_FAST_BIND_DIRTY")));
+         assert!(RUNTIME_ONLY.contains(&"LARP_NARROW_RT_ORDER"));
+diff --git a/docs/environment-variables.md b/docs/environment-variables.md
+index 0301b31a154bf398f214e17faa085d01b4af45ea..5fc3f3d74ac977bb845f4d77cdc65130d8c9f5c0 100644
+--- a/docs/environment-variables.md
++++ b/docs/environment-variables.md
+@@ -641,6 +641,7 @@ The F10 unit tests set `LARP_TEST_F10_CONTROLS_CHILD` to the parent test process
+ | `LARP_TEST_WARP_THREADS_CHILD` | set by the test itself | unset | **Tests only** (`crates/larp-gpu/src/warp_turns_test.rs`). Marks a child process for the WARP shader test or the hardware submission test. A normal build does not read it. |
+ | `LARP_SKIP_REPEATED_TARGETS` | `1`/`on`/`true`/`yes` to enable; `0`/`off`/`false`/`no`, unset, empty, or an unknown value keeps it off (the latter with a warning; takes effect on restart) | off | Experimental: leaves out a bind of render targets that names the same views of the same textures as the last bind on the list. Recorded as before: the first bind after a reset or after a pass of the layer's, one with a texture whose host copy is new, and, with ray reconstruction on, each bind that has the shape of its G-buffer pass. A build with diagnostics reports the binds recorded and left out per frame. Becomes the default, or is removed, after those counts and an in-game comparison. Runtime-only; no shader identity change. |
+ | `LARP_VIEW_AGE` | `0`/`off`, `1`/`on` | on under Wine, off on Windows | Temporary A/B switch (to be removed once validated): a streamed texture's host view is made ahead, and its slot waits until every submission started before the view was made has finished, so no list on the card reads a view younger than itself (NVIDIA on Linux: Xid 109 / Xid 31 hangs). An off word only counts such slot writes in the log (`view age` line); an on word turns the hold on outside Wine. |
++| `LARP_SHARED_TABLES` | `1`, `on`, `true` | off | A read-only persistent table without duplicate slots can be reused by other lists while its words still name the same staged slots for them (checked per word), instead of each list building it again. Experimental: kept off until an A/B (same route, flag on vs off: ms/frame at a high draw count, frame time p99, Debug Layer clean) shows a gain on NVIDIA and AMD; removed otherwise. |
+ | `LARP_OPT_DRAW_BIND` | `1`/`on`/`true`/`yes` to enable; `0`/`off`/`false`/`no`, unset, empty, or an unknown value keeps it off (the latter with a warning; takes effect on restart) | `1` ([`LARP_FAST_DEFAULTS`](#performance-options-on-by-default)); without it `0` (off) | Opt-in hot draw/descriptor bind fast paths adapted from `Androtim--MiniVI` (`c021cd18`): batches per-list dynamic slot returns under one `SHADER_HEAPS` lock, caches `CheckFeatureSupport` typed-UAV support in a lock-free table without poisoning on early `None`, skips count-invalidation rescans when no resolved entry depends on the changed count, and skips `State::stand` owed-bit loops when stage reads are disjoint from owed slots. |
+ | `LARP_SOUND_PACERS` | `1` to `16` | `3` for any such thread and `3` more for one that works under 5 % of the time | How many of the game's threads that sleep 1 and 2 ms over and over may join the `"Pro Audio"` class (see `LARP_SOUND_THREADS`), in the order they ask. A number is for any thread that works under 30 % of the time; the default keeps places for the clocks of the game's sound, which hardly work, so that job workers do not take them. A thread that ends gives its place back. `play.log` names each thread with its name, start routine (as an offset in the game's image), priority and whether it got a place (`class`). Runtime-only. For finding out which threads need one; to be removed once that is known. |
+ | `LARP_SOUND_THREADS` | `0`/`off` to disable (`1` enables, takes effect on restart) | on | Registers the XMA decoder workers (unless `LARP_XMA_PRIORITY` is set), guest audio packet feeders (`ADVANCE_XMA_READ`), and the low-CPU `1..=2 ms` sleep pacers that get a place (`LARP_SOUND_PACERS`) in Windows' `"Pro Audio"` MMCSS class via dynamically loaded `avrt.dll`. Each thread releases its registration on exit. Cache impact: NONE. |
