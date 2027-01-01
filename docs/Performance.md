@@ -1495,3 +1495,15 @@ frames over 35 ms rose in both orders (12 to 17 pooled), those over
 40 ms rose from four to five and excess rose from 70.662 to 73.733 ms.
 Neither paired 122-second peak improved. Keep experimental. Restored
 and verified the control source, settings and both private executables.
+
+### Phase 58 dispatch coverage
+
+[Matched results and replay](../patches/experiments/recorder-main/larpcity-d1bc260a/README.md).
+Apply the diagnostic-only compat-coverage/integration.patch after the bridge
+on 37d02b915fc2eb1c081316e7e3cf0f0e89c7a506 to get
+6c99f79bc1aa764b295ea144d056fef08517ae42. It exposes just the existing
+phase counters at info level in a release build. With the switch enabled,
+35 reports totaled zero reuse hits and 1,737,902 fallbacks. The coverage
+pass generated its own manifest and is excluded from scoring. Do not
+credit the short-pair tail gains to binding reuse. Baseline source, both
+private executables and user.env restored and verified.
