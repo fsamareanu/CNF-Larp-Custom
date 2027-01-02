@@ -1,0 +1,137 @@
+diff --git a/crates/larp-gpu/src/bvh.rs b/crates/larp-gpu/src/bvh.rs
+index 9f37f067d229316422596112ee4c07c74693cf30..4772a886ad00bdec70aa36261e84cdf91e027262 100644
+--- a/crates/larp-gpu/src/bvh.rs
++++ b/crates/larp-gpu/src/bvh.rs
+@@ -103,9 +103,9 @@ fn with_packed_index_scratch<T>(len: usize, read: impl FnOnce(&mut [u8]) -> T) -
+ pub(crate) fn packed_indices(ib: u64) -> u64 {
+     // A piece's address is not memory: its system copy is read
+     // (`crate::pieces`).
+-    let ib = crate::pieces::readable(ib, 12, crate::pieces::Reader::PackedIndices);
++    let (ib, piece) = crate::pieces::readable_piece(ib, 12, crate::pieces::Reader::PackedIndices);
+     use crate::handoff::packed::Part;
+-    let header_read = |src, dst: &mut [u8]| crate::host::read_packed(src, dst, Part::Header);
++    let header_read = |src, dst: &mut [u8]| crate::host::read_packed(src, dst, Part::Header, piece);
+     let Some(header) = read_via::<[u8; 8]>(ib, header_read) else {
+         return 0;
+     };
+@@ -115,7 +115,7 @@ pub(crate) fn packed_indices(ib: u64) -> u64 {
+     let blocks = u64::from(d0 & 0x1FFFF);
+     let records_bytes = (blocks * 16) as usize;
+     if let Some(result) = with_packed_index_scratch(records_bytes, |records| {
+-        if records.is_empty() || crate::host::read_packed((ib + 12) as *const u8, records, Part::Blocks) {
++        if records.is_empty() || crate::host::read_packed((ib + 12) as *const u8, records, Part::Blocks, piece) {
+             packed_indices_len(d0, d1, records)
+         } else {
+             // The records could not be read: the furthest placement falls back
+@@ -132,7 +132,7 @@ pub(crate) fn packed_indices(ib: u64) -> u64 {
+     #[cfg(feature = "diagnostics")]
+     PACKED_INDEX_SCRATCH_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+     let mut records = vec![0u8; records_bytes];
+-    if records.is_empty() || crate::host::read_packed((ib + 12) as *const u8, &mut records, Part::Blocks) {
++    if records.is_empty() || crate::host::read_packed((ib + 12) as *const u8, &mut records, Part::Blocks, piece) {
+         packed_indices_len(d0, d1, &records)
+     } else {
+         packed_indices_len(d0, d1, &[])
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 02685e979b0e52db2f2f4fd13d57ea6260919146..59f0e17032a1ca83d41b35179ec791f2996dc594 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -31851,9 +31851,21 @@ pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
+ 
+ /// Use the same checks and fallback as read_into. Time only this reader's kernel calls.
+ #[track_caller]
+-pub(crate) fn read_packed(src: *const u8, dst: &mut [u8], part: crate::handoff::packed::Part) -> bool {
++pub(crate) fn read_packed(
++    src: *const u8,
++    dst: &mut [u8],
++    part: crate::handoff::packed::Part,
++    piece: Option<crate::pieces::PieceRead>,
++) -> bool {
+     part.read(|| {
+         read_into_via(src, dst, |src, dst| {
++            if let Some(piece) = piece
++                && let Some(ok) = piece.copy_indices(src as usize, dst)
++            {
++                #[cfg(feature = "diagnostics")]
++                crate::regions::read_any(src as usize, dst.len());
++                return ok;
++            }
+             read_title_via(src, dst, |src, dst, len| part.kernel(|| read_through_kernel(src, dst, len)))
+         })
+     })
+diff --git a/crates/larp-gpu/src/pieces.rs b/crates/larp-gpu/src/pieces.rs
+index aac54768563e31c4d390a8edd22c1ee446df055a..c3483d261529c917745d5d16d859e211bcd9ba40 100644
+--- a/crates/larp-gpu/src/pieces.rs
++++ b/crates/larp-gpu/src/pieces.rs
+@@ -1780,6 +1780,30 @@ impl PieceRead {
+     /// [`released`] under its own lock before returning even a single slot.
+     /// The copy must not take the pager lock or wait for a mapping change.
+     pub(crate) fn with_source<T>(self, from: usize, len: usize, copy: impl FnOnce() -> Option<T>) -> Option<T> {
++        self.while_live(from, len, |_| copy()).flatten()
++    }
++
++    /// Only a piece made from the streaming arena has a lease. Keep the lock
++    /// hold bounded and take the mapping guard first, as for rectangle reads.
++    /// None selects the ordinary reader. Never retry a stale identity against
++    /// the same address, which may already refer to somebody else's data.
++    pub(crate) fn copy_indices(self, from: usize, dst: &mut [u8]) -> Option<bool> {
++        if dst.len() > 4096 {
++            return None;
++        }
++        let _mapped = crate::watch::title_memory_reading_now(from, dst.len())?;
++        self.while_live(from, dst.len(), |written| {
++            if written {
++                return None;
++            }
++            // The mapping and piece remain held. The destination belongs to
++            // the builder (its header or scratch), disjoint from the arena.
++            Some(crate::safecopy::copy_known(from as *const u8, dst.as_mut_ptr(), dst.len()))
++        })
++        .unwrap_or(Some(false))
++    }
++
++    fn while_live<T>(self, from: usize, len: usize, copy: impl FnOnce(bool) -> T) -> Option<T> {
+         let g = state();
+         let p = g.as_ref()?.pieces.get(&self.base)?;
+         // The aligned GPU allocation can extend past the actual system copy.
+@@ -1790,9 +1814,9 @@ impl PieceRead {
+         if matches!(self.reader, Reader::Constants) && p.written {
+             return None;
+         }
+-        let result = copy();
++        let result = copy(p.written);
+         drop(g);
+-        result
++        Some(result)
+     }
+ }
+ 
+@@ -3212,6 +3236,28 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn packed_indices_check_owner_bounds_and_writes_before_copying() {
++        let bytes = [0x53; 4112];
++        let range = PieceRange::new();
++        range.place(&bytes);
++        let (from, piece) = readable_piece(ADDRESS + 16, 12, Reader::PackedIndices);
++        let piece = piece.expect("live piece");
++        let from = from as usize;
++        let mut out = [0; 4096];
++        assert_eq!(piece.copy_indices(from, &mut out), Some(true));
++        assert_eq!(out, [0x53; 4096]);
++        assert_eq!(piece.copy_indices(from + 1, &mut out), Some(false));
++        assert_eq!(piece.copy_indices(from, &mut [0; 4097]), None);
++        state().as_mut().unwrap().pieces.get_mut(&ADDRESS).unwrap().written = true;
++        assert_eq!(piece.copy_indices(from, &mut out[..8]), None);
++        released(from, 1);
++        range.place(&bytes);
++        out.fill(0);
++        assert_eq!(piece.copy_indices(from, &mut out[..8]), Some(false));
++        assert_eq!(out, [0; 4096]);
++    }
++
+     #[test]
+     fn deferred_rect_read_holds_release_lock_through_copy_and_rejects_padding() {
+         let bytes = [0x11; 64];
