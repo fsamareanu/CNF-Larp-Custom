@@ -2320,3 +2320,38 @@ The slowest five seconds rose from 45.88 to 46.64 FPS.
 Both full index replays, locked optimized build and 29 focused picks
 tests passed. Three manual benchmarks were ignored by the suite and
 span_counts_cost ran separately. Full release validation remains pending.
+
+## Direct graphics heap uploads on the inline range baseline
+
+Same 84E5B4BC2D8C executable prefix, 83,652-entry seed, 4K DLSS
+Performance, FG off, 60 FPS cap and presentation recording. A comparison
+uses the previous spanPair300 control. B reverses the running order.
+Only the pilot enables the existing LARP_FEED_DIRECT=auto switch.
+The heapfeed log confirmed mapped card memory. No translation change.
+Use the same four reset-relative windows and long-only interval above.
+
+| Metric | Control A | Direct A | Direct B | Control B |
+|---|---:|---:|---:|---:|
+| Entry ms |622.6|592.3|689.6|555.9|
+| Inclusive >35/40/50 ms |3/2/1|6/2/2|32/22/17|7/3/2|
+| Inclusive 0.01% FPS |19.10|18.47|2.49|6.41|
+| Gameplay >35/40/50 ms |2/1/0|2/1/1|28/20/16|3/2/1|
+| Gameplay FPS |56.96|56.27|55.79|56.50|
+| Gameplay 1% FPS |40.22|39.28|25.59|37.94|
+| Gameplay 0.1% FPS |32.77|30.73|7.48|22.59|
+| Gameplay 0.01% FPS |26.17|22.49|2.49|6.78|
+| Gameplay P95/P99 ms |21.33/22.92|21.83/23.35|21.97/24.79|21.67/23.25|
+| Gameplay worst ms |40.639|53.122|431.994|251.548|
+| In band % |44.68|44.28|44.58|44.27|
+
+Keep automatic direct heap uploads out of the baseline. Both short
+0.01% comparisons improved (26.79 to 28.78 and 22.99 to 24.80 FPS),
+but both long comparisons regressed. All 16 gameplay frames above
+50 ms in direct B ended between 226.08 and 230.40 s. Inspect that
+section with submission and scheduler evidence. Direct A frame 7999
+and control B frame 14688 spent 46.718 and 225.966 ms respectively
+inside ExecuteCommandLists. Relative to the preceding same-thread
+marker, only 1,135,371 and 2,976,132 cycles accrued. This suggests a
+wait or descheduling. Presentation markers alone cannot name the
+dependency. The direct B worst frame spent 426.467 ms outside timed
+calls and should be investigated separately.
