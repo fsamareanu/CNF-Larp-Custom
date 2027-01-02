@@ -1,0 +1,151 @@
+diff --git a/crates/larp-gpu/src/mips.rs b/crates/larp-gpu/src/mips.rs
+index 8f8fceaf2b2d5788f816551c47782f07ee75650e..d55ec6676227432751aec3f35064d1f7febd994a 100644
+--- a/crates/larp-gpu/src/mips.rs
++++ b/crates/larp-gpu/src/mips.rs
+@@ -569,7 +569,10 @@ impl ReadPool {
+     const PAGE: usize = 64 << 10;
+ 
+     fn zeroed(&self, len: usize, nearby: bool) -> Box<[u8]> {
++        let clock = crate::handoff::MipClock::start();
++        let mut searched = false;
+         let reused = self.0.try_lock().ok().and_then(|mut pool| {
++            searched = true;
+             let mut best = None;
+             let mut slack = Self::PAGE;
+             for (i, block) in pool.iter().enumerate().rev() {
+@@ -587,14 +590,21 @@ impl ReadPool {
+             }
+             Some(pool.swap_remove(best?))
+         });
+-        if let Some(mut bytes) = reused {
++        // Timestamp only after releasing the pool. Never publish under its lock.
++        let split = clock.as_ref().map(|_| std::time::Instant::now());
++        let hit = reused.is_some();
++        let bytes = if let Some(mut bytes) = reused {
+             // A short write must leave zeros. The tail is private until a
+             // later read takes the block and clears its own requested range.
+             bytes[..len].fill(0);
+             bytes
+         } else {
+             vec![0; len].into_boxed_slice()
++        };
++        if let (Some(clock), Some(split)) = (clock, split) {
++            clock.finish(len, split, searched, hit);
+         }
++        bytes
+     }
+ 
+     fn recycle(&self, bytes: Box<[u8]>, pressure: crate::commit_pressure::CommitPressure) {
+@@ -738,11 +748,7 @@ impl Memory {
+     }
+ 
+     fn from_pool(pool: &ReadPool, len: usize, nearby: bool) -> Arc<Memory> {
+-        let start = crate::handoff::recording("mip").then(std::time::Instant::now);
+         let allocation = Box::into_raw(pool.zeroed(len, nearby));
+-        if let Some(start) = start {
+-            crate::handoff::mark("mip", len as u64, 0, start.elapsed().as_micros() as u64);
+-        }
+         Arc::new(Memory { allocation, len })
+     }
+ 
+diff --git a/crates/larp-recorder/src/handoff.rs b/crates/larp-recorder/src/handoff.rs
+index 7419aebde6fa515c7de232ab9aef0e33589d77d4..4e9c69403a7ffafa063f2fad785aebc3b7811257 100644
+--- a/crates/larp-recorder/src/handoff.rs
++++ b/crates/larp-recorder/src/handoff.rs
+@@ -98,6 +98,7 @@ fn selected(kind: &str, bits: usize) -> bool {
+         "reset" | "closed" | "commands" => 5,
+         "bind" => return bits & ((1 << 5) | (1 << 12) | (1 << 14)) != 0,
+         "bindpeak" => return bits & (1 << 14) != 0,
++        "mipfresh" | "mipreuse" | "mipbusy" => 6,
+         "mip" | "ready" | "retire" | "pressure" => 6,
+         "pick" | "resolve" | "mirrorpeak" | "heap" | "publish" => 7,
+         "pso" | "blob" | "compile" | "psomake" | "psowait" | "psodeclare" | "psofirst" => 8,
+@@ -630,22 +631,60 @@ pub(crate) fn lock_event(at: Instant, kind: &'static str, id: u32, wait: u64, ho
+     }
+ }
+ 
+-fn record_at(start: Instant, at: Instant, kind: &'static str, a: u64, b: u64, c: u64) {
+-    let Some(elapsed) = in_window(start, at) else {
+-        return;
+-    };
+-    let Some(bank) = BANK.get() else { return };
++fn thread_cycles() -> Option<u64> {
+     use windows_sys::Win32::System::{
+-        Threading::{GetCurrentThread, GetCurrentThreadId},
++        Threading::GetCurrentThread,
+         WindowsProgramming::QueryThreadCycleTime,
+     };
+     let mut cycles = 0;
+     // SAFETY: the current thread's pseudo-handle stays valid throughout.
+-    // The cycle count is a work indicator, never a duration in ms.
+-    let tid = unsafe {
+-        QueryThreadCycleTime(GetCurrentThread(), &mut cycles);
+-        GetCurrentThreadId()
++    let ok = unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut cycles) };
++    (ok != 0).then_some(cycles)
++}
++
++/// Same-thread acquisition. Report the prefix clear or zeroed allocation
++/// as one operation. An allocator can defer physical page commitment.
++pub struct MipClock {
++    start: Instant,
++    cycles: Option<u64>,
++}
++
++impl MipClock {
++    pub fn start() -> Option<Self> {
++        recording("mip").then(|| Self { cycles: thread_cycles(), start: Instant::now() })
++    }
++
++    fn path(searched: bool, hit: bool) -> &'static str {
++        match (searched, hit) {
++            (_, true) => "mipreuse",
++            (true, false) => "mipfresh",
++            (false, false) => "mipbusy",
++        }
++    }
++
++    pub fn finish(self, len: usize, split: Instant, searched: bool, hit: bool) {
++        let end = Instant::now();
++        let cycles = self.cycles.and_then(|before| thread_cycles()?.checked_sub(before));
++        let total = end.duration_since(self.start);
++        mark_at(end, "mip", len as u64, cycles.unwrap_or(0), total.as_micros() as u64);
++        mark_at(
++            end,
++            Self::path(searched, hit),
++            len as u64,
++            split.duration_since(self.start).as_nanos() as u64,
++            end.duration_since(split).as_nanos() as u64,
++        );
++    }
++}
++
++fn record_at(start: Instant, at: Instant, kind: &'static str, a: u64, b: u64, c: u64) {
++    let Some(elapsed) = in_window(start, at) else {
++        return;
+     };
++    let Some(bank) = BANK.get() else { return };
++    let cycles = thread_cycles().unwrap_or(0);
++    // SAFETY: the thread ID query takes no arguments and has no preconditions.
++    let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+ 
+     bank.put(Event {
+         at: elapsed.as_micros() as u64,
+@@ -774,6 +813,17 @@ mod tests {
+         }
+         assert!(!selected("dispatchprobe", parse("indirect").unwrap()));
+     }
++    #[test]
++    fn mip_paths_distinguish_unavailable_pool_from_miss() {
++        assert_eq!(MipClock::path(false, false), "mipbusy");
++        assert_eq!(MipClock::path(true, false), "mipfresh");
++        assert_eq!(MipClock::path(true, true), "mipreuse");
++        for kind in ["mipreuse", "mipfresh", "mipbusy"] {
++            assert!(selected(kind, parse("memory").unwrap()));
++            assert!(!selected(kind, parse("storage").unwrap()));
++        }
++    }
++
+     #[test]
+     fn mip_request_steps_belong_to_storage() {
+         for kind in ["mipreg", "mipissue", "mipjob"] {

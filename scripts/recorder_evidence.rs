@@ -202,7 +202,12 @@ fn describe(f: &Frame, e: Event) -> String {
             ms(a),
             ms(f.hi - e.at)
         ),
+        "mip" if b != 0 => format!("{a} bytes · {:.3} ms · {b} thread cycles", ms(c)),
         "mip" => format!("{a} bytes · {:.3} ms", ms(c)),
+        "mipfresh" | "mipreuse" | "mipbusy" => {
+            let path = super::recorder_mips::path(e.kind).unwrap();
+            format!("{a} bytes · lookup {b} ns · {path} {c} ns")
+        }
         "texalias" | "texcommit" | "texpiece" => super::recorder_textures::describe(e),
         "jobgate" => format!("Batch {a}, part {b}: eligible to start {c} µs"),
         "jobentry" => format!("Batch {a}, part {b}: worker entry to start {c} µs"),
@@ -258,7 +263,7 @@ fn page(
         if e.kind == "phase" {
             index.entry(("stage", e.b)).or_default().push(i);
         }
-        if e.kind == "mip" {
+        if matches!(e.kind, "mip" | "mipfresh" | "mipreuse" | "mipbusy") {
             index.entry(("size", e.a)).or_default().push(i);
         }
         for kind in ["thread", "list", "ticket", "site", "handle"] {

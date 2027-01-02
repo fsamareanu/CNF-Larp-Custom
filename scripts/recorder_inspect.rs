@@ -95,10 +95,13 @@ const METRICS: &[&str] = &[
     "lockwait",
     "lockwake",
     "mip",
+    "mipbusy",
+    "mipfresh",
     "mipissue",
     "mipjob",
     "miplock",
     "mipreg",
+    "mipreuse",
     "mipsowner",
     "mirrorpeak",
     "mutex",
@@ -746,7 +749,9 @@ fn measure(prev: Event, ret: Event, events: &[Event]) -> Frame {
             "execute" => f.lists += e.a,
             "finished" => f.jobs.push(e),
             "bind" => f.binds.add(e),
-            "mipreg" | "mipissue" | "mipjob" => f.mip_steps.add(e),
+            "mipreg" | "mipissue" | "mipjob" | "mipfresh" | "mipreuse" | "mipbusy" => {
+                f.mip_steps.add(e)
+            }
             "mirrorpeak" => f.mirrors.push(e),
             "quiet" => f.quiet.push(e),
             "quietstate" => f.quiet_states.push(e),
