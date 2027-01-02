@@ -2541,3 +2541,50 @@ The mip event measures ReadPool::zeroed as a whole. It cannot distinguish
 a pool miss, heap work, clearing, or time off CPU. Separate these on
 slow requests before changing pool capacity. No draw history changes
 adopted. No dropped events, failed warm binds or logged errors.
+
+### Read allocation and commit screen
+
+Use the optional recorder acquisition patch on the wake baseline for
+the 116–126 s diagnostic only. Keep the 1588-key seed. Same groups as
+wakeDiag119. Original allocator versus MIMALLOC_PAGE_COMMIT_ON_DEMAND=0
+in the isolated user.env. Verbose allocator output confirmed zero on
+the diagnostic arm only. The baseline preserves LarpCity's
+[on-demand policy](https://git.larpcity.xyz/larpcity/larp/src/commit/01d42d501e2310af5358f2f4069841a8da525b05/apps/larp/src/main.rs).
+No tuning applied to the live launcher.
+
+|Diagnostic including cuts|Default|Commit full pages|
+|---|---:|---:|
+|Events lost|0|0|
+|Fresh / reuse / lock unavailable|7887/1936/0|7933/1861/0|
+|Fresh allocation total ms|39.040|31.207|
+|Reuse clear total ms|1.822|2.323|
+|FPS|46.85|47.47|
+|P95 / P99 ms|29.25/36.68|27.96/32.00|
+|Frames >35/40/50 ms|6/2/1|1/1/1|
+
+In mipClockSeed119 frame 8365 the title waited 19.278 ms on handle 5160.
+Thread 32500 signaled 8 us before return. It recorded 787 requests,
+0.0447 ms lookup, 0.6418 ms fresh and 0.1126 ms reused. A sample between
+requests resolved to _mi_os_commit_ex on this worker. A sample does not
+establish the length or allocation responsible. Frame boundaries can split
+a residency job. No evidence of pool lock contention in either window.
+
+Switch back to the unmodified wake benchmark executable, presentation
+and psouse only. Order eager then control. Same transition masks as above.
+
+|140 s warm|Default|Commit full pages|
+|---|---:|---:|
+|Entry ms|656.9|673.2|
+|Raw >35/40/50 ms|3/1/1|6/4/1|
+|Gameplay >35/40/50 ms|0/0/0|3/2/0|
+|FPS|58.17|57.87|
+|54–60 FPS %|82.48|80.96|
+|1% / 0.1% / 0.01% lows|40.52/30.68/28.79|38.75/27.82/20.39|
+|P95 / P99 ms|19.29/22.42|19.83/22.93|
+|Worst gameplay ms|34.736|49.041|
+|Last allocator commit MB|1705|1855|
+
+Reject for the workload. No reversed confirmation warranted. The pilot
+logged an indirect execution drop warning. No logged errors, failed warm
+binds, recorder losses or obvious persistent corruption in screenshots.
+The diagnostics remain available separately. No shader changes.
