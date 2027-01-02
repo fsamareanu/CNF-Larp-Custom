@@ -2500,3 +2500,44 @@ regressed. The 300 s on run's two worst ended at 4.183 and 119.505 s.
 No logged errors or failed binds. Indirect execution drop warnings
 persisted in three runs. No obvious persistent corruption in screenshots.
 21 targeted frame and manifest tests passed. No full suite for this pilot.
+
+### Isolating pipeline waits from texture read stalls
+
+On the bounded wake baseline compare wakeDiag119 and wakeRevisit119.
+These are diagnostic windows from 116 to 126 seconds, including cuts.
+Use the same executable, warm manifest and restored seed. For the second
+run only, carry over drawn-pipelines.txt from the first. Never seed a
+scored arm with its competitor's output. Set LARP_HANDOFF_DELAY_MS=116000
+and LARP_HANDOFF_SECONDS=10. Use recorder groups presentation, storage,
+wakes, submission, shaders, bindphases, psouse, rtprep, rtbuild, memory,
+mutexes, locks, runnable, recording, descriptors, pipelinebind,
+dispatchsample, listlinks, cpu, scheduler, indirect and packedreads.
+
+|Returned-to-returned intervals|Original history|Learned history|
+|---|---:|---:|
+|Draw keys|1588|1598|
+|Recorded events / lost|7881894 / 0|7880272 / 0|
+|In-window psomake / psowait|5 / 2|0 / 0|
+|Intervals|474|470|
+|FPS|47.43|47.11|
+|P95 / P99 ms|28.204 / 36.107|27.720 / 36.478|
+|Frames over 35 / 40 / 50 ms|5 / 2 / 1|6 / 2 / 1|
+|Worst ms including cut|68.528|67.062|
+
+All five psomake key hashes matched the ten additions using the same
+FNV-1a as record_pending. At +8.596 s a 7.503 ms psowait on worker
+49680 overlapped a 9.396 ms title wait. Its matching semaphore 5176
+was signaled 7 us before return. This was outside the original 119.505 s
+incident, which did not recur. Do not infer that a five-second maximum
+explains any particular frame.
+
+On the original history thread 34840 had 0.840 and 4.583 ms acquisitions
+of 16 KiB inside a 14.507 ms title wait. It signaled semaphore 5172
+11 us before return. On revisit thread 8732 had 0.529 and 7.938 ms
+acquisitions of 28 KiB inside a 20.894 ms title wait. It signaled
+semaphore 5180 7 us before return. Use timestamps across the return
+boundary, since the producer still carries the preceding frame number.
+The mip event measures ReadPool::zeroed as a whole. It cannot distinguish
+a pool miss, heap work, clearing, or time off CPU. Separate these on
+slow requests before changing pool capacity. No draw history changes
+adopted. No dropped events, failed warm binds or logged errors.
