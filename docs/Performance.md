@@ -2355,3 +2355,37 @@ marker, only 11,054,843 and 2,976,132 cycles accrued. This suggests a
 wait or descheduling. Presentation markers alone cannot name the
 dependency. The direct B worst frame spent 426.467 ms outside timed
 calls and should be investigated separately.
+
+### RecorderMain background processing on the inline binding baseline
+
+Use LARP_D3D12_BACKGROUND=1 in the private comparison profile. This
+supersedes the earlier disabled setting on this baseline only. Leave
+LARP_BACKGROUND_QUIET unset. No executable, shader or live changes.
+Use presentation,psouse for replication. Both arms used executable
+84E5B4BC2D8CA56DD252DE684EE017950AF1348D4ED7E508BFE9943F7408F99D
+and the same cache seed with their own warm manifests (off 947977d9a9356577,
+on c3d6c10e97d8a4b8). Both made 83,652 pipelines. Exclude the initial
+manifest creation pass. Run order was on/off then off/on.
+
+| Metric | 140 off | 140 on | 300 off | 300 on |
+|---|---:|---:|---:|---:|
+| Initial window peak ms |664.8|594.6|546.5|633.3|
+| Full >35/40/50 ms from 3 s |9/3/1|7/2/1|5/1/1|5/2/2|
+| Full 0.01% low FPS |18.36|16.02|19.65|12.64|
+| Worst cut ms |54.475|62.408|62.431|101.713|
+| Gameplay >35/40/50 ms |7/2/0|3/0/0|3/0/0|2/0/0|
+| Gameplay FPS |58.74|58.86|56.88|56.66|
+| 1% low |36.47|39.79|40.04|40.20|
+| 0.1% low |27.41|29.81|32.39|32.27|
+| 0.01% low |23.78|25.79|26.08|27.94|
+| P95/P99 ms |19.33/24.17|19.47/22.65|21.48/23.02|21.39/23.07|
+| In band % |47.27|47.28|43.83|43.86|
+| Pipeline binds at least 1 ms, 3–7 s |125|28|123|32|
+
+Gameplay uses the four confirmed cuts aligned to each run and the
+additional 277.45–277.85 s window on long runs. The 0.01% tail contains
+one or two frames. Both pairs improved that gameplay low by over 7%
+and reduced early slow binds by over 73%. The full-route tail worsened
+at transitions in both pairs. Keep that cost visible. No failed binds or
+logged errors. Both long runs reported a dropped indirect execution.
+No obvious corruption in sampled screenshots. The frame-band goal is open.
