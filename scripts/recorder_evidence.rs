@@ -19,6 +19,7 @@ impl Frame {
             "mip lock wait" => "mipsowner",
             "descriptor resolution" => "pick",
             "publication" => "publish",
+            "Host before DXGI" => "host",
             "DXGI" | "pacing" => "dxgi",
             "unknown" => return label.into(),
             other => other,

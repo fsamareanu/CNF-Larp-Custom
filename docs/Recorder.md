@@ -665,6 +665,12 @@ context identity before any upscaler recovery. A dispatch can be skipped later.
 No image data is collected. Ordinary dispatches establish coverage. An old
 capture without view rows cannot establish the absence of cuts.
 
+Host before DXGI measures time between matching host and DXGI markers after
+subtracting timed work on that thread. The internal operation is unmeasured.
+A Present wrapper may finish after its frame returns. The inspector keeps
+the original completion timestamp and ranks only the overlap with each frame.
+This works on saved captures without new flags or a new game build.
+
 Compile scripts/recorder_inspect.rs with rustc --edition 2024 -O. Pass the
 matching play.log as input with the original capture folder available.
 Use --skip-ms 0 to include startup. The HTML timeline and JSON transitions
