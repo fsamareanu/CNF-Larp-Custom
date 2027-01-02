@@ -1,0 +1,84 @@
+diff --git a/crates/larp-gpu/src/frame.rs b/crates/larp-gpu/src/frame.rs
+index a5b951d391ce763435904caa8b3c2204af1d7ee6..a8a6fade58d10ead1d539e070c29c1090b07fcdf 100644
+--- a/crates/larp-gpu/src/frame.rs
++++ b/crates/larp-gpu/src/frame.rs
+@@ -261,6 +261,26 @@ fn even_ended(ended: Option<Instant>, now: Instant, interval: Duration) -> Insta
+     }
+ }
+ 
++/// Keep the tick grid for small timer errors. After a late frame avoid
++/// paying the entire delay back as a short frame. Never wait here.
++fn wake_anchor(ended: Option<Instant>, now: Instant, interval: Duration, bounded: bool) -> Instant {
++    let scheduled = even_ended(ended, now, interval);
++    if bounded && now.saturating_duration_since(scheduled) > Duration::from_micros(100) {
++        now - Duration::from_micros(100)
++    } else {
++        scheduled
++    }
++}
++
++fn bounded_recovery() -> bool {
++    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ENABLED.get_or_init(|| {
++        larp_core::switch::asked("LARP_FRAME_WAKE_ANCHOR") == Some(true)
++            && larp_core::switch::asked("LARP_EVEN_PACING") == Some(true)
++    }) && CAP.load(Ordering::Relaxed) != 0
++        && !crate::antilag::fg_enabled()
++}
++
+ fn ended() -> std::sync::MutexGuard<'static, [Option<Instant>; KINDS]> {
+     ENDED.lock().unwrap_or_else(|e| e.into_inner())
+ }
+@@ -499,8 +519,9 @@ pub(crate) extern "system" fn wait(
+         if blocking {
+             // Kept without even pacing too: frame generation may start
+             // before the next wait.
++            let bounded = bounded_recovery();
+             let ended = &mut ended()[slot(kind)];
+-            *ended = Some(even_ended(*ended, Instant::now(), pacing.interval));
++            *ended = Some(wake_anchor(*ended, Instant::now(), pacing.interval, bounded));
+         }
+         S_OK
+     };
+@@ -735,6 +756,21 @@ mod tests {
+         assert_eq!(taken(9, ms(5), 8, Some(ms(3))), (9, ms(3)));
+     }
+ 
++    #[test]
++    fn bounded_recovery_preserves_small_oversleeps_and_limits_catch_up() {
++        let start = Instant::now();
++        let due = start + THIRTIETH;
++        let early = due - Duration::from_micros(50);
++        let late = due + Duration::from_millis(1);
++        assert_eq!(wake_anchor(None, due, THIRTIETH, true), due);
++        assert_eq!(wake_anchor(Some(start), early, THIRTIETH, true), early);
++        assert_eq!(wake_anchor(Some(start), due + Duration::from_micros(70), THIRTIETH, true), due);
++        assert_eq!(wake_anchor(Some(start), late, THIRTIETH, false), due);
++        let anchor = wake_anchor(Some(start), late, THIRTIETH, true);
++        assert_eq!(even_wait(Some(anchor), late, THIRTIETH), THIRTIETH - Duration::from_micros(100));
++        assert_eq!(wake_anchor(Some(start), due + ON_TIME, THIRTIETH, true), due + ON_TIME);
++    }
++
+     #[test]
+     fn a_wait_counts_as_ended_on_its_time_or_when_it_was_over() {
+         let ended = Instant::now();
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
+index aadbff42e6f6311e45185ae4b6d04932e22513d5..da8a47b81367252cf8f024b2577224804159fa1f 100644
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
+@@ -408,6 +408,7 @@ const RUNTIME_ONLY: &[&str] = &[
+     "LARP_ANTILAG2",
+     "LARP_SWAP_BUFFERS",
+     "LARP_EVEN_PACING",
++    "LARP_FRAME_WAKE_ANCHOR",
+     // Whether the driver's sleep runs before a game tick (`reflex`
+     // `sleep_enabled`): when the CPU starts a frame, read nowhere else.
+     "LARP_REFLEX_SLEEP",
+@@ -2290,6 +2291,7 @@ mod tests {
+             ("LARP_LISTS_IN_AIR", "256"),
+             ("LARP_LISTS_IN_AIR", "512"),
+             ("LARP_EVEN_PACING", "1"),
++            ("LARP_FRAME_WAKE_ANCHOR", "1"),
+             ("LARP_SWEEP_SETTLE", "1"),
+             ("LARP_INLINE_SMALL_COPIES", "1"),
+             ("LARP_UMA_SINGLE_COPY", "1"),

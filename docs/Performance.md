@@ -2462,3 +2462,41 @@ slightly lower and P99 slightly higher in both runs. On B's one gameplay
 spike was at 141.808 s. The strict band remains below target. Both on
 runs had one indirect execution drop warning, no logged errors, no failed
 binds and no obvious persistent corruption in sampled images.
+
+### Bounded catch-up after a late frame
+
+RecorderMain benchmark only. Apply after the inline span pair. Use
+-WakeControl to replay its parent. This is a local change to frame.rs,
+related to [upstream even pacing](https://git.larpcity.xyz/larpcity/larp/commit/918fca6007e6900fd152d8e9045f880b134d701a).
+LARP_FRAME_WAKE_ANCHOR=1 limits catch-up to 100 microseconds when
+LARP_EVEN_PACING=1, a cap is active and frame generation is off. Leave
+unset or use 0 for existing behavior. The existing late reset still applies.
+No additional waits, shader or pipeline changes. The switch is runtime-only.
+The new executable needed its own manifest. Discard the seed run and
+use the same 83,675-entry manifest for both switch values. Revisit if
+upstream changes its pacing clock.
+
+Same 4K DLSS Performance M, 60 FPS, FG off. Recorder groups presentation
+and psouse. Short order on then off, long order off then on. From 3 s,
+exclude 70 ms before through 130 ms after each of four view resets near
+15.8, 120.8, 125.2 and 127 s, plus 277.45–277.85 s on long runs.
+Raw counts include transitions. Entry measured separately.
+
+|Metric|140 off|140 on|300 off|300 on|
+|---|---:|---:|---:|---:|
+|Entry ms|668.9|653.6|626.3|663.9|
+|Raw >35/40/50 ms|7/4/3|7/5/1|9/4/1|6/3/2|
+|Gameplay >35/40/50 ms|2/1/0|3/2/0|6/2/0|3/2/1|
+|FPS|58.52|58.09|56.50|56.06|
+|54–60 FPS %|49.30|82.21|45.81|68.36|
+|1% low|38.67|39.10|39.03|39.01|
+|0.1% low|30.50|28.58|29.40|29.39|
+|0.01% low|24.93|22.42|22.86|18.97|
+|P95/P99 ms|19.91/22.96|19.44/22.53|21.40/23.16|21.46/23.35|
+|Worst ms|40.115|44.597|45.615|56.865|
+
+Keep for cadence by request. The worst one or two gameplay intervals
+regressed. The 300 s on run's two worst ended at 4.183 and 119.505 s.
+No logged errors or failed binds. Indirect execution drop warnings
+persisted in three runs. No obvious persistent corruption in screenshots.
+21 targeted frame and manifest tests passed. No full suite for this pilot.
