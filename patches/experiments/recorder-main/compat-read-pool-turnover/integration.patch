@@ -1,0 +1,53 @@
+diff --git a/crates/larp-gpu/src/mips.rs b/crates/larp-gpu/src/mips.rs
+index 8f8fceaf2b2d5788f816551c47782f07ee75650e..cf6dfb9767d68c011627ec061fb1effb57fd4d24 100644
+--- a/crates/larp-gpu/src/mips.rs
++++ b/crates/larp-gpu/src/mips.rs
+@@ -605,6 +605,15 @@ impl ReadPool {
+             drop(idle);
+         } else if pool.len() < Self::SLOTS && bytes.len() <= Self::LIMIT - pool.iter().map(|b| b.len()).sum::<usize>() {
+             pool.push(bytes);
++        } else if pool.len() == Self::SLOTS
++            && bytes.len() <= Self::LIMIT - pool[1..].iter().map(|b| b.len()).sum::<usize>()
++        {
++            // A full pool can otherwise retain an obsolete set of sizes indefinitely.
++            // Rotate only on replacement. Hits use swap_remove, so this is not FIFO.
++            let old = std::mem::replace(&mut pool[0], bytes);
++            pool.rotate_left(1);
++            drop(pool);
++            drop(old);
+         } else {
+             drop(pool);
+             drop(bytes);
+@@ -6587,6 +6596,32 @@ mod upload_image_tests {
+         assert_eq!(pool.zeroed(len, true).len(), len);
+     }
+ 
++    #[test]
++    fn read_pool_accepts_new_sizes_at_capacity_and_respects_the_byte_limit() {
++        use crate::commit_pressure::CommitPressure::{Normal, Tight};
++        let pool = ReadPool::default();
++        for _ in 0..ReadPool::SLOTS {
++            pool.recycle(vec![0; 4096].into_boxed_slice(), Normal);
++        }
++        let size = 704 << 10;
++        let fresh = vec![0xBC; size].into_boxed_slice();
++        let address = fresh.as_ptr();
++        pool.recycle(fresh, Normal);
++        assert_eq!(pool.0.lock().unwrap().len(), ReadPool::SLOTS);
++        let reused = pool.zeroed(size, true);
++        assert_eq!(pool.0.lock().unwrap().len(), ReadPool::SLOTS - 1);
++        assert_eq!(reused.as_ptr(), address);
++        assert!(reused.iter().all(|&b| b == 0));
++        pool.recycle(reused, Normal);
++        pool.recycle(vec![0; ReadPool::LIMIT].into_boxed_slice(), Normal);
++        let blocks = pool.0.lock().unwrap();
++        assert_eq!(blocks.len(), ReadPool::SLOTS);
++        assert_eq!(blocks.iter().map(|b| b.len()).sum::<usize>(), size + 4096 * (ReadPool::SLOTS - 1));
++        drop(blocks);
++        pool.recycle(vec![0; size].into_boxed_slice(), Tight);
++        assert!(pool.0.lock().unwrap().is_empty());
++    }
++
+     #[test]
+     fn read_pool_reuses_exact_sizes_clears_short_write_gaps_and_yields_to_pressure() {
+         use crate::commit_pressure::CommitPressure::{Normal, Tight};
