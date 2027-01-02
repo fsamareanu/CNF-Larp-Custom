@@ -2100,3 +2100,56 @@ worker spent 17.783 ms across eight slow graphics pipeline binds before
 signaling. The graphics queue showed an 18.603 ms gap. At the next
 burst the final sender waited 6.325 ms for a worker preparing ray-tracing
 builds. The following GPU lists took 8.980 and 5.731 ms. Times overlap.
+
+### Five-worker native compute with recording priority
+
+Use [the isolated comparison profile](../configuration/recorder-main-benchmark.env)
+with presentation events alone when scoring. Add LARP_SUBRENDER_WORKERS=5,
+LARP_ASYNC_COMPUTE=1 and LARP_OPT_RECORD_PRIORITY=1 together to the
+mesh history control above. Remove these three lines to reproduce the
+previous benchmark. Five workers leave room for the title's compute
+contexts. The priority switch raises title command-list recording threads
+to HIGHEST. Keep dynamic scheduling on. No changes to live defaults,
+render quality, frame cap, code, shader or pipeline identity.
+
+The 121.1–125 s native passes had about 47 timed submission calls per
+frame, 5.87 and 6.22 ms in total, compared with 19 and 4.13 ms on
+eight-worker control B. Adding LARP_SUBMIT_AHEAD=1 reduced the native
+call total to 2.20 ms but disabled inline prefixes and left a 35.99 FPS
+1% low and 22.67 FPS 0.01% low. Leave it off. A separate GPU timing
+capture with that worker saw 36.56 ms of title waits in a 41.05 ms
+interval. It was not scored against the presentation-only runs.
+
+The two short priority passes had four gameplay frames above 35 ms each,
+0 and 1 above 40 ms, 36.23/38.20 FPS 1% lows and 25.21/23.74 FPS
+0.01% lows with the same cut alignment as the preceding section.
+
+The five-minute repeats below use the preceding eight-worker recordings
+as historical controls, not a fresh interleaved quartet. Both priority
+passes used an identical executable and settings hash. All loaded the
+83,655-entry warm manifest. Score 3–300 s. For aligned rows only, use the
+same first-cut rule as above and keep [277.45,277.85) fixed. No other
+resets are excluded. Each 0.01% low uses the slowest two intervals.
+
+| Five minutes | Control A | Control B | Priority A | Priority B |
+|---|---:|---:|---:|---:|
+| Entry ms |525.1|564.5|588.2|626.7|
+| Cut marker seconds |120.905|120.864|120.876|120.797|
+| All >35/40/50 ms |7/2/2|6/4/1|2/1/1|2/1/1|
+| Fixed >35/40/50 ms |5/0/0|4/2/0|1/0/0|2/1/1|
+| Fixed 0.01% low |26.36|23.84|28.64|20.51|
+| Aligned >35/40/50 ms |5/0/0|4/2/0|1/0/0|1/0/0|
+| Aligned average FPS |56.70|56.22|56.93|56.50|
+| Aligned 1% / 0.1% / 0.01% |40.01/30.27/26.36|39.93/31.20/23.84|39.90/32.73/28.64|39.53/31.88/28.89|
+| Aligned P95 / P99 ms |21.54/22.97|21.93/23.22|21.42/22.97|21.78/23.22|
+| Aligned worst ms |39.177|42.078|37.295|35.071|
+| Aligned in band % |45.96|45.33|44.49|44.18|
+
+Keep this as the isolated hitch baseline. The aligned count fell from
+nine to two, and the all-frame count from thirteen to four. Priority B's
+62.44 ms interval ended at 120.808 s, before the old fixed cut. Entry
+and band share regressed, and both 1% lows fell slightly below 40.
+These goals remain open. Both logged queue warnings before DLSS, including
+unmet memory waits. A logged one indirect execution drop near the cut.
+No logged errors, dropped recorder events or obvious corruption in the
+30-second image samples. The samples cannot rule out brief artifacts.
