@@ -2200,3 +2200,63 @@ This screen cannot attribute the burst to residency. Do not promote.
 Both warm runs had a dropped indirect warning and no logged errors.
 The slowest contiguous five seconds of the two full baseline runs ended
 at 230.414 and 210.263 seconds (46.48 and 45.37 FPS after exclusions).
+
+### RecorderMain packed index lease and matched control
+
+The [bounded reader](../patches/experiments/recorder-main/compat-packed-lease/integration.patch)
+is a standalone experiment on 81baf38f2925fa128433fd68f7bcae50f70000f4.
+Apply with git apply after the mesh history step. Its SHA-256 is
+9930BF9D9214D074286A03C2AD39ED7013B2BD461639626C0C18C0EAE1CA7198.
+The resulting tree is ea545bf609f1c1f45d8510cbe893065472813095.
+Adapted from [the earlier lease](../patches/prod/de28c58fcacf14a6a1acd98688f34eb3ef2049f7/01-live-piece.patch)
+based on [#6285](https://github.com/larpcity/larp/pull/6285).
+The historical discussion was unavailable (HTTP 451). Upstream
+[c510659d9](https://git.larpcity.xyz/larpcity/larp/commit/c510659d9)
+covers uploads. Here the header and both packed-record paths use the
+piece identity, including the fallback when scratch is borrowed. Keep
+the newer constant-buffer write check. Hold mapping before piece state,
+bound the copy to 4096 bytes, and reject stale owners under the lease.
+No new unsafe block, shader change or runtime switch. Prime a new
+pipeline manifest for the changed source identity.
+
+In two diagnostic windows from 116.5 to 124.5 seconds, the baseline
+made 111372 kernel calls for 111372 reads and the pilot made six for
+111054 reads. No failed reads or lost events. Inclusive worker totals
+were 58.703 and 16.693 ms. Kernel time is nested. This does not imply
+42 ms off a single frame. During the baseline's 9.787 ms title wait
+at 117.83 s, the last matching signaling worker spent 5.869 ms in
+bind stage setup. Samples there included dropping a held set and
+adding a span. The packed reads target a different path.
+
+For the following presentation-only results use the preceding confirmed
+cuts and the additional visually verified exterior-to-interior cut near
+15.8 s. For each of the four reset times omit only intervals ending in
+[reset - 0.070, reset + 0.130) seconds. Add [277.45,277.85) on long
+runs. Retain all other resets. Full counts start at 3 s.
+
+| Warm route | Control 140 | Lease 140 | Lease 300 | Control 300 |
+|---|---:|---:|---:|---:|
+| Reset 1 s |15.751744|15.799370|15.764776|15.766436|
+| Reset 2 s |120.796047|120.856307|120.799841|120.819958|
+| Reset 3 s |125.187026|125.249968|125.206980|125.209568|
+| Reset 4 s |126.998258|127.069586|127.024108|127.043343|
+| Entry ms |616.0|614.6|626.5|597.1|
+| Full >35/40/50 ms |4/1/1|4/2/1|5/2/1|2/2/1|
+| Full 0.01% FPS |15.35|16.29|19.11|20.31|
+| Gameplay >35/40/50 ms |1/0/0|1/0/0|3/1/0|0/0/0|
+| Gameplay FPS |58.84|58.85|56.57|56.55|
+| Gameplay 1% / 0.1% / 0.01% |38.53/31.93/26.23|39.25/31.31/25.89|38.88/31.02/25.59|38.78/31.52/29.53|
+| Gameplay P95 / P99 ms |19.28/23.35|19.24/22.64|21.69/23.43|21.68/23.52|
+| Gameplay worst ms |38.128|38.618|41.398|34.081|
+| In band % |47.25|47.34|44.58|44.22|
+
+Control 140 is the earlier restored run. Both long runs used the same
+warm seed with build-specific manifests (83653 vs 83655 entries).
+Both logged a dropped indirect execution warning, no errors and zero
+failed startup binds. Sampled images showed no obvious corruption.
+Keep the reader available for combinations. Both 0.01% comparisons
+favored control. The long pilot's 41.398 ms frame ended at 4.532 s,
+outside the packed read diagnostic. No causal attribution from that pair.
+Replay, locked release, four packed-index and 26 piece tests passed
+(one shared test, two ignored piece tests). Full suite deferred for
+this experimental change.
