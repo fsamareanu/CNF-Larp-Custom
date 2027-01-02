@@ -13,6 +13,15 @@ struct Stat {
 #[derive(Default)]
 pub(super) struct Steps(BTreeMap<(u64, &'static str), Stat>);
 
+pub(super) fn path(kind: &str) -> Option<&'static str> {
+    match kind {
+        "mipfresh" => Some("Fresh zeroed allocation after miss"),
+        "mipbusy" => Some("Fresh zeroed allocation after unavailable lock"),
+        "mipreuse" => Some("Clear reused prefix"),
+        _ => None,
+    }
+}
+
 impl Steps {
     pub(super) fn add(&mut self, e: Event) {
         let mut push = |stage, ns| {
@@ -36,7 +45,12 @@ impl Steps {
                 push("File lookup", e.a);
                 push("Synchronous read call", e.b);
             }
-            _ => {}
+            kind => {
+                if let Some(label) = path(kind) {
+                    push("Read pool lookup", e.b);
+                    push(label, e.c);
+                }
+            }
         }
     }
 }
@@ -45,7 +59,7 @@ pub(super) fn show(out: &mut impl Write, f: &Frame) -> io::Result<()> {
     if f.mip_steps.0.is_empty() {
         return Ok(());
     }
-    write!(out, "<h3>Mip read requests</h3><p>Wall time by completion marker. Threads may overlap. Read calls exclude later storage completion. Job loads include nested requests. A completed job may span several frames.</p><table><tr><th>Thread</th><th>Stage</th><th>Calls</th><th>Total ms</th><th>Peak ms</th></tr>")?;
+    write!(out, "<h3>Mip read requests</h3><p>Wall time by completion marker. Threads may overlap. Read calls exclude later storage completion. Job loads include nested requests. A completed job may span several frames. Lookup and clear or allocation are parts of the mip total. Cycles indicate work, not time spent waiting.</p><table><tr><th>Thread</th><th>Stage</th><th>Calls</th><th>Total ms</th><th>Peak ms</th></tr>")?;
     for (&(tid, stage), row) in &f.mip_steps.0 {
         write!(out, "<tr><td>{}</td><td>{stage}</td><td>{}</td><td>{:.4}</td><td>{:.4}</td></tr>",
             f.object("thread", tid), row.count, row.sum as f64 / 1e6, row.peak as f64 / 1e6)?;
@@ -63,6 +77,26 @@ pub(super) fn json(out: &mut impl Write, f: &Frame) -> io::Result<()> {
             row.count, row.sum, row.peak)?;
     }
     write!(out, "]")
+}
+
+#[test]
+fn acquisition_paths_use_nanoseconds_and_do_not_duplicate_legacy_totals() {
+    let mut f = Frame::default();
+    for kind in ["mip", "mipfresh", "mipbusy", "mipreuse"] {
+        f.mip_steps.add(Event { tid: 7, kind, a: 4096, b: 300, c: 4200, ..Event::default() });
+    }
+    let lookup = &f.mip_steps.0[&(7, "Read pool lookup")];
+    assert_eq!((lookup.count, lookup.sum), (3, 900));
+    let mut html = Vec::new();
+    let mut data = Vec::new();
+    show(&mut html, &f).unwrap();
+    json(&mut data, &f).unwrap();
+    for kind in ["mipfresh", "mipbusy", "mipreuse"] {
+        let label = path(kind).unwrap();
+        assert!(String::from_utf8_lossy(&html).contains(label));
+        assert!(String::from_utf8_lossy(&data).contains(label));
+        assert_eq!(f.mip_steps.0[&(7, label)].peak, 4200);
+    }
 }
 
 #[test]

@@ -1022,3 +1022,41 @@ and startup duration. An absent marker yields JSON null, distinct from zero.
 Use --frame ID to include a frame below the automatic threshold.
 Startup preparation records a private unsubmitted list. It does not prove
 that the driver finished all work needed at gameplay time.
+
+### Mip buffer acquisition
+
+Apply [compat-mip-acquisition](../patches/recorder/first/compat-01d42d5/compat-mip-acquisition/integration.patch)
+after compat-mip-jobs on c968e776b663ef0ee37a5a32140ff19e3e2394e6 for
+119f0b0c889090958cb27568762dcaf3039dcdc4. Alternatively apply it once on
+the benchmark tree efd307f0a0abc3c82cbbba3a6ebcab5b978ae270 for
+fea58536e0936df291a10cbf4e3e316fba61368d. No shader changes. Verify the
+warm manifest after changing binaries. Patch SHA-256
+CD1ECE4C3DEC99FB3AF7B63144D244AC55F3CE8852105E602358FCF4E70C78D9.
+
+In the isolated Series X user.env beside options.ini, for example:
+
+~~~ini
+LARP_HANDOFF_CAPTURE=./capture/raw/handoff.csv
+LARP_HANDOFF_DELAY_MS=116000
+LARP_HANDOFF_SECONDS=10
+LARP_RECORDER_FEATURES=memory,storage,presentation,wakes
+~~~
+
+The capture remains opt-in. An omitted selector or all enables every group.
+Memory adds one detail event per acquisition alongside the existing mip
+total. The timestamp and thread identify the completion. Check the unique
+run directory in play.log and the complete row for drops. Compare like
+selectors. Cycle queries and extra events have overhead.
+
+* mip A is requested bytes, B is calling thread cycle delta (zero means
+  unavailable, including older captures), C is total wall microseconds.
+* mipfresh, mipbusy and mipreuse store requested bytes, lookup nanoseconds,
+  and operation nanoseconds. Reuse clears only the requested prefix. Fresh
+  means no fitting buffer. Busy means the nonblocking lock was unavailable.
+  Both allocation paths request zeroed memory. Physical page commitment
+  can be deferred. These paths do not isolate kernel zeroing.
+* Inspect Mip read requests or mip_read_steps in report.json and follow the
+  thread to its size and cycle evidence. Lookup and operation overlap the
+  parent mip duration. Never add them to it. Thread cycles are a work
+  counter, not scheduled time. Use scheduler evidence to identify a switch
+  or a wake. Keep waits crossing a Present boundary intact.
