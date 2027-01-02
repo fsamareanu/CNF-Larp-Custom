@@ -2260,3 +2260,63 @@ outside the packed read diagnostic. No causal attribution from that pair.
 Replay, locked release, four packed-index and 26 piece tests passed
 (one shared test, two ignored piece tests). Full suite deferred for
 this experimental change.
+
+
+### RecorderMain inline pairs of buffer views
+
+Default isolated replay now includes [the local span patch](../patches/prod/ffcb504b0155aac0acd6d0ecbe1d73218b160da4/compat-inline-span-pair/integration.patch).
+Use scripts/Apply-RecorderMainBenchmark.ps1 -SpanPairControl to stop at
+81baf38f2925fa128433fd68f7bcae50f70000f4. Earlier controls keep their
+original trees. The patch produces 3cc683e7b50043a35b94721d375c1344a76bab0e.
+Keep the existing benchmark environment. There is no new switch.
+A change to draw.rs needs a new pipeline manifest.
+
+The 117.85 s binding samples above included adding ranges. This follow-up
+to [the heap pass](https://git.larpcity.xyz/larpcity/larp/commit/dec845b42497ad45a6bc388917202ee25e62c4c8)
+keeps exact counts for two ranges without allocating trees. Merge equal
+endpoints on promotion to a third range. No change to locks, pointer
+lifetimes, submission order, shader output or held set identity. No new
+unsafe code. Unlike the earlier whole-reference experiment, every span
+always has exact bounds.
+
+Run cargo test --release --locked -p larp-gpu --lib span_counts_cost --
+--ignored --nocapture as one command. Four alternating pairs, median
+of medians for 6400 owners with two distinct views, 1.953 to 0.286 ms.
+For twelve views one arm was slower in one pair and faster in three.
+This synthetic saving cannot be subtracted from gameplay frames.
+
+Warm 4K DLSS Performance, FG off, 60 FPS cap, presentation markers only.
+Use the four reset-relative intervals and long-only cut described above.
+Order was pilot A, control A, control B, pilot B, pilot long, control long.
+The two builds loaded manifests of 83652 and 83655 entries and each made
+83652 pipelines with zero failed startup binds. No logged errors or obvious
+corruption in sampled screenshots. Both short controls and the long control
+reported a dropped indirect execution warning.
+
+| Metric | Control A | Pilot A | Control B | Pilot B | Control 300 | Pilot 300 |
+|---|---:|---:|---:|---:|---:|---:|
+| Reset 1 s |15.767087|15.804724|15.784811|15.755020|15.760796|15.804191|
+| Reset 2 s |120.799088|120.837255|120.834586|120.790937|120.812831|120.843069|
+| Reset 3 s |125.191038|125.243724|125.224809|125.174946|125.195140|125.230956|
+| Reset 4 s |127.022198|127.066781|127.046344|127.003094|127.033601|127.053078|
+| Entry ms |626.3|577.5|602.4|659.8|615.9|622.6|
+| Inclusive >35/40/50 ms |7/3/1|6/3/1|8/6/2|7/3/1|3/2/1|3/2/1|
+| Inclusive 0.01% FPS |17.88|17.06|14.88|15.93|18.03|19.10|
+| Gameplay >35/40/50 ms |3/1/0|1/1/0|4/3/1|5/2/0|1/0/0|2/1/0|
+| Gameplay FPS |58.80|58.68|58.75|58.82|56.59|56.96|
+| Gameplay 1% FPS |37.49|37.79|36.40|38.25|39.61|40.22|
+| Gameplay 0.1% FPS |28.93|29.53|27.17|27.17|32.15|32.77|
+| Gameplay 0.01% FPS |21.82|22.68|19.39|21.06|27.27|26.17|
+| Gameplay P95/P99 ms |19.32/23.37|19.72/23.50|19.52/23.94|19.29/22.82|21.57/23.24|21.33/22.92|
+| Gameplay worst ms |45.840|44.084|51.568|47.481|39.545|40.639|
+| In band % |48.20|47.45|47.39|47.43|44.62|44.68|
+
+Keep for further comparisons under the 2% rule. The short 0.01% lows
+rose 3.9% and 8.6%, but the long low fell 4.0%. That statistic uses
+one frame per short run and two per long run. The 1% low rose in every
+comparison. No confirmed >35 ms improvement across pairs. The long
+pilot still had 40.639 ms at 4.605 s and 35.779 ms at 122.268 s.
+The slowest five seconds rose from 45.88 to 46.64 FPS.
+Both full index replays, locked optimized build and 29 focused picks
+tests passed. Three manual benchmarks were ignored by the suite and
+span_counts_cost ran separately. Full release validation remains pending.

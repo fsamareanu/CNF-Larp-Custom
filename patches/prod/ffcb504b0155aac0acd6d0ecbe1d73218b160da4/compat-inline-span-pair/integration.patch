@@ -1,0 +1,153 @@
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index 1afe8dae31671c0d31926a07fa4e8bf536f1ee74..098aa450bd39b26b7ecb7b9e5d1a0f7743d4bb53 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -3650,13 +3650,22 @@ impl<T> Default for Picks<T> {
+     }
+ }
+ 
+-/// Until a second distinct view arrives the cached bounds are the only
+-/// endpoints. Keep their multiplicity without allocating two trees.
++/// Two distinct ranges fit in the space already used by the endpoint trees.
++/// Count pairs until promotion: the outer bounds alone lose inner endpoints.
++struct CountedView {
++    from: u64,
++    to: u64,
++    count: u32,
++}
++
++type EndCounts = std::collections::BTreeMap<u64, u32>;
++
+ enum SpanCounts {
+     Same(u32),
++    Pair([CountedView; 2]),
+     Distinct {
+-        starts: std::collections::BTreeMap<u64, u32>,
+-        ends: std::collections::BTreeMap<u64, u32>,
++        starts: EndCounts,
++        ends: EndCounts,
+     },
+ }
+ 
+@@ -3690,19 +3699,39 @@ impl<T> Span<T> {
+                 *n += 1;
+                 return;
+             }
+-            self.counts = SpanCounts::Distinct {
+-                starts: [(self.min_from, *n)].into(),
+-                ends: [(self.max_to, *n)].into(),
+-            };
+-        }
+-        if let SpanCounts::Distinct { starts, ends } = &mut self.counts {
+-            *starts.entry(from).or_default() += 1;
+-            *ends.entry(to).or_default() += 1;
++            self.counts = SpanCounts::Pair([
++                CountedView { from: self.min_from, to: self.max_to, count: *n },
++                CountedView { from, to, count: 1 },
++            ]);
++        } else {
++            if let SpanCounts::Pair(pair) = &mut self.counts {
++                if let Some(view) = pair.iter_mut().find(|v| (v.from, v.to) == (from, to)) {
++                    view.count += 1;
++                    return;
++                }
++                let (starts, ends) = Self::pair_ends(pair);
++                self.counts = SpanCounts::Distinct { starts, ends };
++            }
++            if let SpanCounts::Distinct { starts, ends } = &mut self.counts {
++                *starts.entry(from).or_default() += 1;
++                *ends.entry(to).or_default() += 1;
++            }
+         }
+         self.min_from = self.min_from.min(from);
+         self.max_to = self.max_to.max(to);
+     }
+ 
++    /// Different ranges may share an endpoint. Sum its counts on promotion.
++    fn pair_ends(pair: &[CountedView; 2]) -> (EndCounts, EndCounts) {
++        let mut starts = EndCounts::new();
++        let mut ends = EndCounts::new();
++        for view in pair {
++            *starts.entry(view.from).or_default() += view.count;
++            *ends.entry(view.to).or_default() += view.count;
++        }
++        (starts, ends)
++    }
++
+     /// Whether the last view left. Only look up a new bound when the
+     /// outermost goes. Keep promoted trees until the span leaves the map.
+     fn remove(&mut self, from: u64, to: u64) -> bool {
+@@ -3712,6 +3741,18 @@ impl<T> Span<T> {
+                 *n -= 1;
+                 return *n == 0;
+             }
++            SpanCounts::Pair(pair) => {
++                let i = usize::from((pair[0].from, pair[0].to) != (from, to));
++                debug_assert_eq!((pair[i].from, pair[i].to), (from, to));
++                pair[i].count -= 1;
++                if pair[i].count == 0 {
++                    let other = &pair[1 - i];
++                    self.min_from = other.from;
++                    self.max_to = other.to;
++                    self.counts = SpanCounts::Same(other.count);
++                }
++                return false;
++            }
+             SpanCounts::Distinct { starts, ends } => (starts, ends),
+         };
+         if Self::uncount(starts, from)
+@@ -17229,6 +17270,10 @@ mod picks_tests {
+             .map(|span| {
+                 let (from, to) = match &span.counts {
+                     super::SpanCounts::Same(n) => (vec![(span.min_from, *n)], vec![(span.max_to, *n)]),
++                    super::SpanCounts::Pair(pair) => {
++                        let (starts, last) = super::Span::<u32>::pair_ends(pair);
++                        (ends(&starts), ends(&last))
++                    }
+                     super::SpanCounts::Distinct { starts, ends: last } => (ends(starts), ends(last)),
+                 };
+                 (*span.shadow, (from, to, span.min_from, span.max_to))
+@@ -17292,6 +17337,35 @@ mod picks_tests {
+         assert!(spans.is_empty());
+     }
+ 
++    #[test]
++    fn span_counts_promote_shared_ends_and_shrink_inline_pairs() {
++        use super::{SpanCounts, Spans, join_span, leave_span};
++
++        let owner = Arc::new(1u32);
++        let key = Arc::as_ptr(&owner) as usize;
++        let mut spans = Spans::default();
++        let a = (owner.clone(), 8, 24);
++        let b = (owner.clone(), 12, 24);
++        let c = (owner.clone(), 8, 16);
++        for view in [&a, &b, &b, &a] {
++            join_span(&mut spans, view);
++        }
++        assert!(matches!(spans[&key].counts, SpanCounts::Pair(_)));
++        leave_span(&mut spans, &b);
++        leave_span(&mut spans, &b);
++        assert!(matches!(spans[&key].counts, SpanCounts::Same(2)));
++        join_span(&mut spans, &b);
++        join_span(&mut spans, &c);
++        assert!(matches!(spans[&key].counts, SpanCounts::Distinct { .. }));
++        leave_span(&mut spans, &a);
++        leave_span(&mut spans, &a);
++        assert_eq!(spans[&key].covers(), (8, 24));
++        leave_span(&mut spans, &b);
++        assert_eq!(spans[&key].covers(), (8, 16));
++        leave_span(&mut spans, &c);
++        assert!(spans.is_empty());
++    }
++
+     // cargo test --release -p larp-gpu --lib span_counts_cost -- --ignored --nocapture
+     #[test]
+     #[ignore]
+@@ -17450,6 +17524,7 @@ mod picks_tests {
+                 .filter_map(|span| {
+                     let (from, to) = match &span.counts {
+                         super::SpanCounts::Same(_) => span.covers(),
++                        super::SpanCounts::Pair([a, b]) => (a.from.min(b.from), a.to.max(b.to)),
+                         super::SpanCounts::Distinct { starts, ends } => (*starts.keys().next()?, *ends.keys().next_back()?),
+                     };
+                     Some((span.shadow.clone(), from, to))

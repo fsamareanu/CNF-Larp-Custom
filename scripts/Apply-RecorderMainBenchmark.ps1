@@ -11,6 +11,7 @@ param(
     [switch]$MaterialControl,
     [switch]$SchedulerControl,
     [switch]$MeshHistoryControl,
+    [switch]$SpanPairControl,
     [switch]$IndexOnly
 )
 # Use a disposable checkout. Verification uses a separate index and never writes source files.
@@ -112,6 +113,7 @@ if (!$NeighborControl -and !$SparseControl -and !$MeshControl -and !$LargeReads)
                 $steps += $baseline.'recorder-main-scheduler'
                 if (!$MeshHistoryControl) {
                     $steps += $baseline.'recorder-main-mesh-history'
+                    if (!$SpanPairControl) { $steps += $baseline.'recorder-main-inline-span-pair' }
                 }
             }
         }
