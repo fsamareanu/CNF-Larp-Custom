@@ -2053,3 +2053,50 @@ the burst near 125.3 s, the peak fell from 48.379 to 42.078 ms.
 Including cuts, the 0.01% low rose from 14.42 to 19.59 in B.
 Both pilot runs cleared the gameplay FPS and low thresholds, but
 entry was slower in both and the frame-band target remains unmet.
+
+### Native async compute and recording workers on mesh history
+
+Use the preceding mesh history tree, 83,655-entry warm manifest, 1,588-key
+draw history and presentation markers. The [recording worker plan](https://git.larpcity.xyz/larpcity/larp/src/commit/01d42d501e2310af5358f2f4069841a8da525b05/apps/larp/src/subrender.rs)
+disables title async compute above five recording workers. For Native set
+LARP_SUBRENDER_WORKERS=5 and LARP_ASYNC_COMPUTE=1 in private user.env.
+For Sync use five and 0. Control uses the default eight with async disabled.
+No cache or shader change. The native setting leaves the title switch alone.
+These presentation captures do not quantify concurrent GPU execution.
+
+Warm 3–140 s, 4K DLSS Performance, 60 FPS cap, FG off. Order A control,
+A native, Sync, B native, B control, with other experiments between the
+first two. The known car-to-poolside cut moved earlier with five workers.
+Report all intervals, the original fixed exclusion [120.85,121.05), and a
+secondary comparison excluding [reset - 70 ms, reset + 130 ms) for the
+unique view reset in [120,121) only. All other resets and early gameplay
+hitches count. One interval determines each 0.01% low.
+
+| Metric | Control A | Native A | Sync | Native B | Control B |
+|---|---:|---:|---:|---:|---:|
+| Entry ms |505.7|595.5|651.1|590.9|498.9|
+| Cut marker seconds |120.923|120.803|120.784|120.825|120.941|
+| All >35/40/50 ms |7/2/1|3/1/1|8/4/2|6/2/1|6/3/1|
+| Fixed >35/40/50 ms |6/1/0|3/1/1|8/4/2|6/2/1|4/2/0|
+| Fixed 0.01% low |22.40|17.47|16.33|16.54|22.84|
+| Aligned >35/40/50 ms |6/1/0|2/0/0|7/3/1|5/1/0|4/2/0|
+| Aligned FPS |58.81|58.66|58.49|58.62|58.79|
+| Aligned 1% / 0.1% / 0.01% |39.06/27.83/22.40|37.47/30.10/25.66|36.29/25.69/17.74|35.78/27.24/21.33|39.09/28.70/22.84|
+| Aligned P95 / P99 ms |19.34/22.35|19.73/23.54|20.02/24.30|19.72/24.76|19.47/22.51|
+| Aligned worst ms |44.645|38.965|56.354|46.884|43.790|
+| Aligned in band % |49.27|47.21|48.21|46.83|48.89|
+| 125–128 s >35 ms |4|0|3|1|3|
+
+The target burst improved in both orders. Over the full gameplay window
+Native B had one more long frame than Control B. Both native passes lost
+1% low and worsened P99. Keep eight as control and retain native async
+for combination testing. Native A logged a dropped indirect execution
+warning. No errors, dropped capture events or obvious visual corruption
+in the sampled images. Settings restored.
+
+In a separate six-second diagnostic on the control, a title wait of
+18.544 ms ended after its sender waited for two workers. The second
+worker spent 17.783 ms across eight slow graphics pipeline binds before
+signaling. The graphics queue showed an 18.603 ms gap. At the next
+burst the final sender waited 6.325 ms for a worker preparing ray-tracing
+builds. The following GPU lists took 8.980 and 5.731 ms. Times overlap.
