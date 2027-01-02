@@ -2153,3 +2153,50 @@ These goals remain open. Both logged queue warnings before DLSS, including
 unmet memory waits. A logged one indirect execution drop near the cut.
 No logged errors, dropped recorder events or obvious corruption in the
 30-second image samples. The samples cannot rule out brief artifacts.
+
+### Additional verified cuts and material-run screen
+
+The historical results above retain their original exclusions. Independent
+screenshots place visible edits at the second and third camera resets in
+the sequence around 121, 125 and 127 seconds. For this route use the
+three actual reset timestamps below, in seconds after DLSS. For each,
+pass [timestamp minus 0.070, timestamp plus 0.130) to route_score as
+described in Multiple confirmed transitions. Append [277.45,277.85)
+only for the 300-second runs. Keep the full result. Do not infer a
+transition from a slow frame or automatically exclude other camera resets.
+
+| Warm run | Material pilot | Restored baseline | Baseline A | Baseline B |
+|---|---:|---:|---:|---:|
+| Route seconds |3–140|3–140|3–300|3–300|
+| First reset |120.799665|120.796047|120.876032|120.797451|
+| Second reset |125.220516|125.187026|125.259735|125.190297|
+| Third reset |127.031826|126.998258|127.084077|127.007402|
+| Entry ms |621.1|616.0|588.2|626.7|
+| Full >35/40/50 ms |16/11/10|4/1/1|2/1/1|2/1/1|
+| Full 0.01% low FPS |9.06|15.35|18.39|20.51|
+| Gameplay >35/40/50 ms |14/9/9|1/0/0|0/0/0|1/0/0|
+| Gameplay FPS |58.34|58.83|56.95|56.52|
+| Gameplay 1% / 0.1% / 0.01% |28.76/11.08/9.06|38.32/31.28/26.23|40.28/33.47/30.81|39.77/32.24/28.89|
+| Gameplay P95 / P99 ms |19.61/24.70|19.29/23.38|21.41/22.93|21.78/23.21|
+| Gameplay worst ms |110.357|38.128|32.532|35.071|
+| Gameplay in band % |46.68|47.26|44.52|44.20|
+
+The [isolated material-run experiment](../patches/experiments/recorder-main/compat-material-runs/integration.patch)
+applies to 81baf38f2925fa128433fd68f7bcae50f70000f4 and reproduces
+867b01bb6fabdc6ecf3c3b663c8061c6e72a8e6e. No production replay change.
+It adds up to 160 startup hints for runs of at least four recipes with
+the same mesh and pixel, at most 16 pixel uses and four consecutive
+actual draws within 32 recipes. Card and commit limits remain in effect.
+No new flags or in-frame work. The pipeline source fingerprint requires
+its own warm manifest. Replay, six focused tests and locked release build
+passed. No full regression suite for this rejected experiment.
+
+The diagnostic saw no repeat of the previous 10.388 ms wait on the
+target key. Another key took 16.124 ms. The presentation-only warm
+pilot primed 6,135 graphics pipelines versus 5,992 on the restored build.
+Nine consecutive frames took 70–110 ms before the second cut. The log
+reported just 1.0 ms waiting for pipelines in that reporting window.
+This screen cannot attribute the burst to residency. Do not promote.
+Both warm runs had a dropped indirect warning and no logged errors.
+The slowest contiguous five seconds of the two full baseline runs ended
+at 230.414 and 210.263 seconds (46.48 and 45.37 FPS after exclusions).

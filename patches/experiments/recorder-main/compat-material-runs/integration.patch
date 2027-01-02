@@ -1,0 +1,91 @@
+diff --git a/crates/larp-gpu/src/pipeline/created/sparse.rs b/crates/larp-gpu/src/pipeline/created/sparse.rs
+index 8a78eb0e0e87ab280b1ca2798a9184936cc4c5f0..37c49633996cbfb373177cbf4734c95f9eb728f0 100644
+--- a/crates/larp-gpu/src/pipeline/created/sparse.rs
++++ b/crates/larp-gpu/src/pipeline/created/sparse.rs
+@@ -87,6 +87,7 @@ fn select(recipes: &[Recipe], limit: usize) -> Vec<bool> {
+     }
+     extend_mesh(recipes, &frequency, &mut hints, 1024);
+     extend_familiar_mesh(recipes, &frequency, &mut hints, 320);
++    extend_material_runs(recipes, &frequency, &mut hints, 160);
+     hints
+ }
+ 
+@@ -183,10 +184,78 @@ fn extend_familiar_mesh(
+     }
+ }
+ 
++// A run of states for one material near a group of consecutive real
++// draws can be used even when neither shader has been drawn before.
++// Only the startup catalog is scanned. Hints never count as draws.
++fn extend_material_runs(
++    recipes: &[Recipe],
++    frequency: &HashMap<u64, usize>,
++    hints: &mut [bool],
++    budget: usize,
++) {
++    const RUN: usize = 4;
++    const NEAR: usize = RADIUS / 2;
++    let mut left = budget;
++    for (start, group) in recipes.windows(RUN).enumerate() {
++        if left == 0 {
++            break;
++        }
++        let (Some(mesh), Some(pixel)) = (group[0].mesh, group[0].pixel) else {
++            continue;
++        };
++        if frequency[&pixel] > 16
++            || !group.iter().all(|r| r.mesh == Some(mesh) && r.pixel == Some(pixel))
++        {
++            continue;
++        }
++        for i in start..start + RUN {
++            if hints[i] || recipes[i].drawn {
++                continue;
++            }
++            let near = &recipes[i.saturating_sub(NEAR)..recipes.len().min(i + NEAR + 1)];
++            if near.windows(RUN).any(|window| window.iter().all(|r| r.drawn)) {
++                hints[i] = true;
++                left -= 1;
++                if left == 0 {
++                    return;
++                }
++            }
++        }
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn material_runs_require_four_real_draws_and_matching_shader_pairs() {
++        let mut rows: Vec<_> = (0..80).map(|_| row(false, false, None)).collect();
++        for recipe in &mut rows[..5] {
++            recipe.mesh = Some(7);
++            recipe.pixel = Some(9);
++        }
++        for recipe in &mut rows[29..33] {
++            recipe.drawn = true;
++        }
++        let predict = |rows: &[Recipe], uses, budget| {
++            let mut hints = vec![false; rows.len()];
++            extend_material_runs(rows, &HashMap::from([(9, uses)]), &mut hints, budget);
++            hints
++        };
++        assert_eq!(predict(&rows, 5, 2)[..5], [true, true, false, false, false]);
++        assert_eq!(predict(&rows, 5, 5)[..5], [true; 5]);
++        assert!(!predict(&rows, 17, 5).contains(&true));
++        assert!(!predict(&rows, 5, 0).contains(&true));
++        rows[2].mesh = None;
++        assert!(!predict(&rows, 5, 5).contains(&true));
++        rows[2].mesh = Some(7);
++        rows[29].drawn = false;
++        assert!(!predict(&rows, 5, 5).contains(&true));
++        rows[33].drawn = true;
++        assert_eq!(predict(&rows, 5, 5)[..5], [false, true, true, true, true]);
++    }
++
+     #[test]
+     fn familiar_mesh_needs_a_real_state_anchor_and_has_a_separate_budget() {
+         let mut rows: Vec<_> = (0..100).map(|_| row(false, false, None)).collect();
