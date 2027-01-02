@@ -2351,7 +2351,7 @@ but both long comparisons regressed. All 16 gameplay frames above
 section with submission and scheduler evidence. Direct A frame 7999
 and control B frame 14688 spent 46.718 and 225.966 ms respectively
 inside ExecuteCommandLists. Relative to the preceding same-thread
-marker, only 1,135,371 and 2,976,132 cycles accrued. This suggests a
+marker, only 11,054,843 and 2,976,132 cycles accrued. This suggests a
 wait or descheduling. Presentation markers alone cannot name the
 dependency. The direct B worst frame spent 426.467 ms outside timed
 calls and should be investigated separately.
