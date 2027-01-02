@@ -2389,3 +2389,35 @@ and reduced early slow binds by over 73%. The full-route tail worsened
 at transitions in both pairs. Keep that cost visible. No failed binds or
 logged errors. Both long runs reported a dropped indirect execution.
 No obvious corruption in sampled screenshots. The frame-band goal is open.
+
+### Large-read reserve under limited available RAM
+
+Private inline-binding baseline 3cc683e7b50043a35b94721d375c1344a76bab0e
+with background work enabled. The pinned recorder-main-large-reads patch
+from configuration/production.json applied unchanged to that tree, yielding
+5810e32241c2a2d679c815cf8299eb6f732f00df. Release replay, two reserve
+tests and the manifest test passed. Both captures used the same 83,679-entry
+manifest. Neither lost events. This was a diagnostic, not a scoring pair.
+
+| Seconds 7–14 after initialization | Control | Reserve pilot |
+|---|---:|---:|
+| Physical memory available, 28 samples each (MiB) |580–887|292–791|
+| Eligible read sizes |599|602|
+| Ready slots used |0|0|
+| Longest frame ms |27.786|37.300|
+| Total acquisition time in seconds 12–14 (ms) |16.512|24.369|
+
+The worker requires 2 GiB available RAM. Zero ready hits and all samples
+below that threshold mean there is no measured reserve benefit to score.
+Preserve the guard. A 2 MiB acquisition on the signaling worker lasted
+4.166 ms in the pilot, with 3.58 million thread cycles between adjacent
+markers. The wall time includes any blocking or preemption. It cannot all
+be attributed to clearing memory. Buffer times sum rounded microseconds
+across workers and do not represent serial frame cost. Pilot startup also
+reported an unmet memory wait and a held submission before pipeline warmup
+finished. No logged errors or failed binds. Restored the control.
+
+The preceding copy-linger probe (upstream #1598) used the same warm manifest
+on both five-minute runs. Boat FPS over seconds 195–251 fell from 51.60 to
+51.19, frames over 20 ms rose from 1,214 to 1,284 and gameplay 0.01% low
+fell from 27.94 to 26.43. Keep the default on this NVIDIA system.
