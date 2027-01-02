@@ -2421,3 +2421,44 @@ The preceding copy-linger probe (upstream #1598) used the same warm manifest
 on both five-minute runs. Boat FPS over seconds 195–251 fell from 51.60 to
 51.19, frames over 20 ms rose from 1,214 to 1,284 and gameplay 0.01% low
 fell from 27.94 to 26.43. Keep the default on this NVIDIA system.
+
+### RecorderMain even pacing with generation off
+
+In the isolated comparison profile use LARP_EVEN_PACING=1. The existing
+[frame clock](https://git.larpcity.xyz/larpcity/larp/src/commit/01d42d501e2310af5358f2f4069841a8da525b05/crates/larp-gpu/src/frame.rs)
+waits a full interval after a late tick instead of immediately catching up.
+Leave LARP_FRAME_RATE=60, Reflex on, frame generation off, 4K DLSS Performance M.
+No new code, spin, cache invalidation or live override. Remove the line
+for control. Recheck the default when rebasing.
+
+The short screen improved the strict band from 47.28 to 48.34% and reduced
+gameplay frames over 35 ms from three to two. The single worst gameplay
+interval rose from 38.771 to 41.220 ms. Use the longer test to decide.
+
+Five-minute order below. Off A is the earlier poolControl300 run. The
+last three runs were consecutive. All four launch logs differ in listed
+LARP variables only by this setting. Each loaded 83,679 entries from the
+same manifest. Use presentation,psouse. Count from 3 s to 300 s, separate
+the four view resets near 15.8, 120.8, 125.2, 127.0 s by [-70,+130) ms
+and the established 277.45–277.85 s window. Include cuts in the all row.
+The 0.01% low uses the two slowest gameplay intervals in each run.
+
+| Metric | Off A | On A | Off B | On B |
+|---|---:|---:|---:|---:|
+| Entry ms |662.5|613.9|652.6|647.0|
+| All >35/40/50 ms |5/1/1|5/2/2|8/5/1|5/2/1|
+| Gameplay >35/40/50 ms |1/0/0|0/0/0|5/2/0|1/0/0|
+| FPS |56.92|56.49|56.99|56.89|
+| 1% low |41.04|39.90|40.23|40.51|
+| 0.1% low |33.10|31.92|30.35|32.89|
+| 0.01% low |28.28|29.18|22.33|28.37|
+| P95/P99 ms |21.20/22.76|21.46/23.08|21.30/22.80|21.29/22.92|
+| Worst ms |35.908|34.475|48.869|35.566|
+| 54–60 FPS band % |44.17|46.21|42.97|45.93|
+
+Keep for the gameplay tail and band gains in both long comparisons.
+Small event counts mean the magnitude is uncertain. Averages were
+slightly lower and P99 slightly higher in both runs. On B's one gameplay
+spike was at 141.808 s. The strict band remains below target. Both on
+runs had one indirect execution drop warning, no logged errors, no failed
+binds and no obvious persistent corruption in sampled images.
