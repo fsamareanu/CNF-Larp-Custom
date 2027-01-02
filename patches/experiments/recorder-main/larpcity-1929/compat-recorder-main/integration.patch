@@ -1,0 +1,1081 @@
+diff --git a/apps/larp/src/safe_mode.rs b/apps/larp/src/safe_mode.rs
+index 7953ece615f11665cd720e9f82bc4a5f9cb20dc6..798f4c9889171c377e7c3b4b65784795a049c61c 100644
+--- a/apps/larp/src/safe_mode.rs
++++ b/apps/larp/src/safe_mode.rs
+@@ -1339,6 +1339,11 @@ pub fn plan(safe: bool, strict: bool, cache_dir: &Path, given: Given) -> Plan {
+             value: "0".to_owned(),
+             why: "keep the ordinary ray reconstruction hit snapshot cache policy",
+         },
++        Override {
++            var: "LARP_LIGHTING_GATES",
++            value: "0".to_owned(),
++            why: "leave lighting and material choices in their original blocks",
++        },
+         Override {
+             var: "LARP_WATER_DISTURBER_ORDER",
+             value: "0".to_owned(),
+@@ -1541,6 +1546,17 @@ mod tests {
+         std::env::temp_dir().join("larp-safe-mode-cache")
+     }
+ 
++    #[test]
++    fn safe_mode_turns_off_lighting_gates() {
++        let key = "LARP_LIGHTING_GATES";
++        assert_eq!(value(&plan(false, false, &cache(), Given::default()), key), None);
++        for (safe, strict) in [(true, false), (true, true), (false, true)] {
++            let p = plan(safe, strict, &cache(), Given::default());
++            assert_eq!(value(&p, key), Some("0"));
++            assert_eq!(value(&p.from_previous_crash(false), key), Some("0"));
++        }
++    }
++
+     #[test]
+     fn safe_mode_skips_split_lighting_and_mirror_hooks() {
+         let var = "LARP_REA_SCHED";
+diff --git a/crates/larp-shader/src/emit/bitcode/opt.rs b/crates/larp-shader/src/emit/bitcode/opt.rs
+index 4deea07f09dcbcb85b43eb96edddd495e321173b..6e3888b538ca729a2b65eeb6aeef0e72bdea9e84 100644
+--- a/crates/larp-shader/src/emit/bitcode/opt.rs
++++ b/crates/larp-shader/src/emit/bitcode/opt.rs
+@@ -68,6 +68,7 @@ mod d2;
+ mod count_test;
+ mod even_meetings;
+ mod guarded_facts;
++mod lighting_gates;
+ mod meetings;
+ mod road;
+ mod zero_tests;
+diff --git a/crates/larp-shader/src/emit/bitcode/opt/lighting_gates.rs b/crates/larp-shader/src/emit/bitcode/opt/lighting_gates.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..bd10d01d7dd74cbd91c3572089c18450704fafb1
+--- /dev/null
++++ b/crates/larp-shader/src/emit/bitcode/opt/lighting_gates.rs
+@@ -0,0 +1,953 @@
++//! Speculative material/lighting branch gating and wave fast-skip.
++//!
++//! When a block has a run of `Select` instructions on the same condition and
++//! one arm depends exclusively on a heavy, side-effect-free cone (texture or
++//! buffer reads, ALU, FMad, etc.) with no external users, this pass moves that
++//! private cone into a structured branch arm:
++//!
++//! - If the condition is proven wave-uniform in the block that is split
++//!   (`WaveUniform::is_u`; where it was computed says nothing of a block that
++//!   lanes reach after different rounds of a loop), it emits a
++//!   plain structured `CondBr(cond, arm, join)` with PHI merges — zero extra
++//!   wave instructions.
++//! - If the condition is per-lane and `LARP_WAVE_FAST_SKIP` is enabled (and
++//!   the stage is not a pixel shader, unless `LARP_PIXEL_WAVE_SKIP=1`), it
++//!   emits `dx.op.waveAnyTrue(113, pred)`, `CondBr(any, arm, join)`, and keeps
++//!   the exact per-lane `Select` inside `arm` so mixed waves remain bit-exact.
++//!
++//! Hard fences block motion across stores, atomics, barriers, wave ops,
++//! screen-space derivatives (`dx.op.unary.f32` opcodes `83..=86`), and unknown
++//! calls. A program whose control flow is irreducible gets no gate.
++
++use std::collections::{HashMap, HashSet};
++use std::sync::OnceLock;
++
++use super::super::{Attr, Bin, Module, Op, Term, TypeDef, V};
++use super::{Effect, for_each_operand, successors};
++
++/// Weighted cost thresholds for hoisting a private dependency cone into a branch.
++const UNIFORM_MIN_COST: u32 = 16;
++const UNIFORM_MIN_PURE_INSTS: usize = 10;
++const WAVE_SKIP_MIN_COST: u32 = 24;
++const WAVE_SKIP_MIN_PURE_INSTS: usize = 18;
++const MAX_GROUP_SELECTS: usize = 16;
++const MAX_SCAN_BACK: usize = 192;
++const MAX_GATES_PER_SHADER: usize = 16;
++const MAX_BLOCKS_FOR_GATING: usize = 2048;
++
++struct Gate {
++    condition: V,
++    take_true: bool,
++    /// True when `condition` is per-lane and requires `dx.op.waveAnyTrue` + in-arm `Select`.
++    dynamic_uniform: bool,
++    start: usize,
++    end: usize,
++    moved: Vec<u32>,
++}
++
++struct ConeStats {
++    cost: u32,
++    tex_ops: u32,
++    mem_ops: u32,
++    insts: usize,
++}
++
++pub(crate) fn lighting_gates_enabled() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| larp_core::switch::asked("LARP_LIGHTING_GATES").unwrap_or(false))
++}
++
++pub(crate) fn wave_fast_skip_enabled() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| larp_core::switch::asked("LARP_WAVE_FAST_SKIP").unwrap_or(false))
++}
++
++pub(crate) fn loop_lighting_gates_enabled() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| larp_core::switch::asked("LARP_LOOP_LIGHTING_GATES").unwrap_or(false))
++}
++
++pub(crate) fn pixel_wave_skip_enabled() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| larp_core::switch::asked("LARP_PIXEL_WAVE_SKIP").unwrap_or(false))
++}
++
++#[cfg(test)]
++thread_local! {
++    /// For tests on this thread: gates are asked for, with votes and in loops
++    /// or not, whatever the four switches say.
++    static TEST_GATES: std::cell::Cell<Option<(bool, bool)>> = const { std::cell::Cell::new(None) };
++}
++
++impl Module {
++    /// Applies uniform lighting/material branch gating when opted in via
++    /// `LARP_LIGHTING_GATES=1` (independent of `GUARDED` / bit 512) and
++    /// optional per-lane `waveAnyTrue` fast-skipping (`LARP_WAVE_FAST_SKIP=1`).
++    /// Returns `true` if any gate was inserted.
++    pub(crate) fn guard_material_work(&mut self, pixel_stage: bool) -> bool {
++        #[cfg(test)]
++        if let Some((votes, loops)) = TEST_GATES.get() {
++            return self.guard_material_work_with(pixel_stage, true, votes, loops);
++        }
++        if !lighting_gates_enabled()
++            || self.blocks.is_empty()
++            || self.blocks.len() > MAX_BLOCKS_FOR_GATING
++        {
++            return false;
++        }
++        if pixel_stage && !pixel_wave_skip_enabled() {
++            return false;
++        }
++        // `dx.op.waveAnyTrue` excludes pixel helper lanes, which can corrupt
++        // downstream screen-space derivatives or quad ops; disallow dynamic
++        // wave skipping in pixel stages until helper-independent demand is proven.
++        let allow_wave_skip = wave_fast_skip_enabled() && !pixel_stage;
++        let allow_loops = loop_lighting_gates_enabled();
++        self.guard_material_work_with(pixel_stage, true, allow_wave_skip, allow_loops)
++    }
++
++    pub(crate) fn guard_material_work_with(
++        &mut self,
++        pixel_stage: bool,
++        allow_uniform: bool,
++        allow_wave_skip: bool,
++        allow_loops: bool,
++    ) -> bool {
++        let allow_wave_skip = allow_wave_skip && !pixel_stage;
++        if (!allow_uniform && !allow_wave_skip)
++            || self.blocks.is_empty()
++            || self.blocks.len() > MAX_BLOCKS_FOR_GATING
++        {
++            return false;
++        }
++        let orig_blocks = self.blocks.len();
++        // Snapshot loop membership before mutating the CFG, and for each block
++        // the conditions of its selects that are one value for the wave there.
++        let (in_loop, uniform_in): (Vec<bool>, HashSet<(usize, u32)>) = {
++            // A cycle with more than one way in is no natural loop, and nothing
++            // tells which blocks are in it: such a program gets no gate, asked
++            // for by a vote or not.
++            let Some(facts) = self.wave_uniform() else {
++                return false;
++            };
++            let mut in_loop = vec![false; orig_blocks];
++            for l in &facts.loops {
++                for (b, &member) in l.iter().enumerate() {
++                    in_loop[b] |= member;
++                }
++            }
++            let mut uniform_in = HashSet::new();
++            for (b, block) in self.blocks.iter().enumerate().filter(|_| allow_uniform) {
++                for &id in &block.body {
++                    // Asked of the block that would branch: lanes that left a
++                    // loop in different rounds each bring the value of their
++                    // last one.
++                    if let Op::Select(cond @ V::Inst(c), ..) = self.insts[id as usize].op
++                        && facts.is_u(cond, b)
++                    {
++                        uniform_in.insert((b, c));
++                    }
++                }
++            }
++            (in_loop, uniform_in)
++        };
++        let effects = self.effects();
++        let mut uses = vec![0usize; self.insts.len()];
++        for block in &self.blocks {
++            for &id in block.phis.iter().chain(&block.body) {
++                for_each_operand(&self.insts[id as usize].op, |v| {
++                    if let V::Inst(i) = v {
++                        uses[i as usize] += 1;
++                    }
++                });
++            }
++            if let Some(Term::CondBr(V::Inst(i), ..)) = block.term {
++                uses[i as usize] += 1;
++            }
++        }
++
++        let mut remaining = MAX_GATES_PER_SHADER;
++        let mut changed = false;
++        for b in 0..orig_blocks {
++            if remaining == 0 {
++                break;
++            }
++            if (!allow_loops && in_loop[b]) || self.blocks[b].term.is_none() {
++                continue;
++            }
++            let body = &self.blocks[b].body;
++            let mut best: Option<(u32, Gate)> = None;
++            let mut start = 0;
++            while start < body.len() {
++                let Op::Select(cond @ V::Inst(cond_id), _, _) = self.insts[body[start] as usize].op else {
++                    start += 1;
++                    continue;
++                };
++                let mut end = start + 1;
++                while end < body.len()
++                    && end - start < MAX_GROUP_SELECTS
++                    && matches!(self.insts[body[end] as usize].op, Op::Select(c, ..) if c == cond)
++                {
++                    end += 1;
++                }
++                let types_ok = body[start..end].iter().all(|&id| {
++                    matches!(
++                        self.types[self.insts[id as usize].ty.0 as usize],
++                        TypeDef::Int(32) | TypeDef::Int(1) | TypeDef::Float
++                    )
++                });
++                if types_ok {
++                    let is_uniform = uniform_in.contains(&(b, cond_id));
++                    if is_uniform || allow_wave_skip {
++                        let dynamic_uniform = !is_uniform;
++                        for take_true in [true, false] {
++                            if let Some((moved, stats)) = self.private_material_arm(
++                                body,
++                                start,
++                                end,
++                                take_true,
++                                dynamic_uniform,
++                                &uses,
++                                &effects,
++                            ) && best.as_ref().is_none_or(|(c, _)| stats.cost > *c)
++                            {
++                                best = Some((
++                                    stats.cost,
++                                    Gate {
++                                        condition: cond,
++                                        take_true,
++                                        dynamic_uniform,
++                                        start,
++                                        end,
++                                        moved,
++                                    },
++                                ));
++                            }
++                        }
++                    }
++                }
++                start = end;
++            }
++            if let Some((_, gate)) = best {
++                self.split_material_arm(b, gate);
++                remaining -= 1;
++                changed = true;
++            }
++        }
++        changed
++    }
++
++    #[cfg(test)]
++    fn call_args_by_name<'a>(&'a self, v: V, name: &str) -> Option<&'a [V]> {
++        let V::Inst(id) = v else { return None };
++        let Op::Call(f, args) = &self.insts.get(id as usize)?.op else {
++            return None;
++        };
++        (self.funcs[*f as usize].name == name).then_some(args.as_slice())
++    }
++
++    /// Returns `(cost, is_tex, is_mem)` if `id` is a side-effect-free,
++    /// derivative-free, wave-independent operation safe to move into a
++    /// guarded branch arm. Returns `None` for any disallowed operation.
++    fn safe_speculative_op(&self, id: u32, effects: &[Effect]) -> Option<(u32, bool, bool)> {
++        if matches!(self.class(effects, id), Effect::Writes | Effect::Lanes) {
++            return None;
++        }
++        match &self.insts[id as usize].op {
++            Op::Bin(Bin::SDiv | Bin::UDiv | Bin::URem, ..) => Some((2, false, false)),
++            Op::Bin(..) | Op::Cast(..) | Op::Cmp(..) | Op::Extract(..) | Op::Select(..) => {
++                Some((1, false, false))
++            }
++            Op::Call(f, args) => {
++                let name = self.funcs[*f as usize].name.as_str();
++                if name.starts_with("dx.op.textureLoad.")
++                    || name.starts_with("dx.op.sampleLevel.")
++                    || name.starts_with("dx.op.sampleCmpLevelZero.")
++                    || name.starts_with("dx.op.textureGather.")
++                    || name.starts_with("dx.op.textureGatherCmp.")
++                {
++                    return Some((10, true, true));
++                }
++                if name.starts_with("dx.op.rawBufferLoad.") || name.starts_with("dx.op.bufferLoad.") {
++                    return Some((4, false, true));
++                }
++                if name.starts_with("dx.op.cbufferLoadLegacy.")
++                    || name.starts_with("dx.op.cbufferLoad.")
++                {
++                    return Some((2, false, true));
++                }
++                if matches!(
++                    name,
++                    "dx.op.createHandleFromBinding"
++                        | "dx.op.createHandleFromHeap"
++                        | "dx.op.annotateHandle"
++                        | "dx.op.getDimensions"
++                ) {
++                    return Some((1, false, false));
++                }
++                if matches!(
++                    name,
++                    "dx.op.dot2.f32"
++                        | "dx.op.dot3.f32"
++                        | "dx.op.dot4.f32"
++                        | "dx.op.tertiary.f32"
++                ) {
++                    return Some((2, false, false));
++                }
++                if name == "dx.op.unary.f32" {
++                    let code = args.first().and_then(|&v| self.int_k(v)).map(|(_, k)| k);
++                    // DXIL unary.f32 opcodes 83..=86 are screen-space derivatives
++                    // (DerivCoarseX/Y, DerivFineX/Y); never hoist across control flow.
++                    if matches!(code, Some(83..=86)) {
++                        return None;
++                    }
++                    let cost = if matches!(code, Some(12..=25)) { 2 } else { 1 };
++                    return Some((cost, false, false));
++                }
++                if matches!(
++                    name,
++                    "dx.op.binary.f32"
++                        | "dx.op.unary.i32"
++                        | "dx.op.binary.i32"
++                        | "dx.op.tertiary.i32"
++                        | "dx.op.unaryBits.i32"
++                        | "dx.op.isSpecialFloat.f32"
++                        | "dx.op.legacyF16ToF32"
++                        | "dx.op.legacyF32ToF16"
++                        | "dx.op.makeDouble"
++                        | "dx.op.splitDouble"
++                ) {
++                    return Some((1, false, false));
++                }
++                None
++            }
++            _ => None,
++        }
++    }
++
++    #[allow(clippy::too_many_arguments)]
++    fn private_material_arm(
++        &self,
++        body: &[u32],
++        start: usize,
++        end: usize,
++        take_true: bool,
++        dynamic_uniform: bool,
++        uses: &[usize],
++        effects: &[Effect],
++    ) -> Option<(Vec<u32>, ConeStats)> {
++        let mut needed: HashMap<u32, usize> = HashMap::new();
++        for &id in &body[start..end] {
++            let Op::Select(_, t, f) = self.insts[id as usize].op else {
++                return None;
++            };
++            // All results become parallel PHIs at the join. A later select in this
++            // group cannot consume an earlier result in the same group.
++            if [t, f]
++                .iter()
++                .any(|v| matches!(v, V::Inst(i) if body[start..end].contains(i)))
++            {
++                return None;
++            }
++            let chosen = if take_true { t } else { f };
++            if let V::Inst(src) = chosen {
++                *needed.entry(src).or_default() += 1;
++            }
++        }
++        if needed.is_empty() {
++            return None;
++        }
++        let mut moved = Vec::new();
++        let mut cost = 0u32;
++        let mut tex_ops = 0u32;
++        let mut mem_ops = 0u32;
++        for &id in body[..start].iter().rev().take(MAX_SCAN_BACK) {
++            let Some((op_cost, is_tex, is_mem)) = self.safe_speculative_op(id, effects) else {
++                // Hard fence: never move loads or expressions across stores,
++                // barriers, wave ops, derivatives, or unknown calls.
++                break;
++            };
++            // Only move instructions whose EVERY user in the entire function is
++            // already inside this private arm (external uses pin the def in `b`).
++            if needed.get(&id) != Some(&uses[id as usize]) {
++                continue;
++            }
++            moved.push(id);
++            cost = cost.saturating_add(op_cost);
++            tex_ops += u32::from(is_tex);
++            mem_ops += u32::from(is_mem);
++            for_each_operand(&self.insts[id as usize].op, |v| {
++                if let V::Inst(src) = v {
++                    *needed.entry(src).or_default() += 1;
++                }
++            });
++        }
++        let stats = ConeStats {
++            cost,
++            tex_ops,
++            mem_ops,
++            insts: moved.len(),
++        };
++        let worthwhile = if dynamic_uniform {
++            stats.cost >= WAVE_SKIP_MIN_COST
++                && (stats.tex_ops >= 1
++                    || stats.mem_ops >= 3
++                    || stats.insts >= WAVE_SKIP_MIN_PURE_INSTS)
++        } else {
++            stats.cost >= UNIFORM_MIN_COST
++                && (stats.mem_ops >= 1 || stats.insts >= UNIFORM_MIN_PURE_INSTS)
++        };
++        if !worthwhile {
++            return None;
++        }
++        moved.reverse();
++        Some((moved, stats))
++    }
++
++    fn split_material_arm(&mut self, b: usize, gate: Gate) {
++        let arm = self.new_block();
++        let join = self.new_block();
++        let mut body = std::mem::take(&mut self.blocks[b].body);
++        self.blocks[join].body = body.split_off(gate.end);
++        let selects = body.split_off(gate.start);
++        let mut moving = gate.moved.iter().copied().peekable();
++        body.retain(|id| moving.next_if_eq(id).is_none());
++        self.blocks[b].body = body;
++        self.blocks[arm].body = gate.moved;
++
++        // Retarget outgoing edges of `b` (including self-loops `b -> b`) so PHIs
++        // in successors receive incoming edges from `join`.
++        let term = self.blocks[b].term.take();
++        for &succ in successors(term).iter() {
++            for &phi in &self.blocks[succ].phis {
++                if let Op::Phi(ref mut incoming) = self.insts[phi as usize].op {
++                    for (_, pred) in incoming {
++                        if *pred == b {
++                            *pred = join;
++                        }
++                    }
++                }
++            }
++        }
++        self.blocks[join].term = term;
++        self.blocks[arm].term = Some(Term::Br(join));
++
++        if gate.dynamic_uniform {
++            // Emit `pred = take_true ? cond : !cond`, `any = waveAnyTrue(pred)`,
++            // `CondBr(any, arm, join)`. Inside `arm`, keep exact per-lane
++            // `Select(cond, t, f)` so inactive lanes in a mixed wave still
++            // produce `bypass` identically.
++            let i1_ty = self.int(1);
++            let i32_ty = self.int(32);
++            let vote_pred = if gate.take_true {
++                gate.condition
++            } else {
++                let true_v = self.bool(true);
++                let not_id = self.insts.len() as u32;
++                self.insts.push(super::super::Inst {
++                    ty: i1_ty,
++                    op: Op::Bin(Bin::Xor, gate.condition, true_v),
++                });
++                self.blocks[b].body.push(not_id);
++                V::Inst(not_id)
++            };
++            let sig = self.func_ty(i1_ty, vec![i32_ty, i1_ty]);
++            self.ptr(sig);
++            let V::Func(f_any) =
++                self.function("dx.op.waveAnyTrue", sig, Some(Attr::NoUnwind), false)
++            else {
++                unreachable!()
++            };
++            let op_any = self.i32(113);
++            let any_id = self.insts.len() as u32;
++            self.insts.push(super::super::Inst {
++                ty: i1_ty,
++                op: Op::Call(f_any, vec![op_any, vote_pred]),
++            });
++            self.blocks[b].body.push(any_id);
++            self.blocks[b].term = Some(Term::CondBr(V::Inst(any_id), arm, join));
++
++            for &id in &selects {
++                let ty = self.insts[id as usize].ty;
++                let Op::Select(cond, t, f) = self.insts[id as usize].op else {
++                    unreachable!()
++                };
++                let bypass = if gate.take_true { f } else { t };
++                let arm_sel_id = self.insts.len() as u32;
++                self.insts.push(super::super::Inst {
++                    ty,
++                    op: Op::Select(cond, t, f),
++                });
++                self.blocks[arm].body.push(arm_sel_id);
++                self.insts[id as usize].op = Op::Phi(vec![(V::Inst(arm_sel_id), arm), (bypass, b)]);
++            }
++        } else {
++            let (yes, no) = if gate.take_true { (arm, join) } else { (join, arm) };
++            self.blocks[b].term = Some(Term::CondBr(gate.condition, yes, no));
++            for &id in &selects {
++                let Op::Select(_, t, f) = self.insts[id as usize].op else {
++                    unreachable!()
++                };
++                let (taken, bypass) = if gate.take_true { (t, f) } else { (f, t) };
++                self.insts[id as usize].op = Op::Phi(vec![(taken, arm), (bypass, b)]);
++            }
++        }
++        self.blocks[join].phis = selects;
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::emit::bitcode::{Cast, Inst, pred};
++
++    #[test]
++    fn wave_fast_skip_emits_wave_any_true_and_preserves_mixed_lane_select() {
++        let mut s = crate::emit::shader::Shader::new(false);
++        let b = s.entry;
++        let ptr_c = s.m.global("gc", s.t.i32, 3);
++        let ptr_x = s.m.global("gx", s.t.f32, 3);
++        let ptr_o0 = s.m.global("go0", s.t.f32, 3);
++        let ptr_o1 = s.m.global("go1", s.t.f32, 3);
++        let lane = s.op(b, "waveGetLaneIndex", Attr::ReadNone, s.t.i32, 111, &[]);
++        let c_val = s.m.load(b, ptr_c);
++        let x = s.m.load(b, ptr_x);
++        let sum_lane = s.m.bin(b, Bin::Add, c_val, lane);
++        let zero_i = s.m.i32(0);
++        let cond = s.m.cmp(b, pred::NE, sum_lane, zero_i);
++        // Build an expensive private RGB cone (18 pure ALU + FMad ops) feeding two selects.
++        let one = s.m.f32(1.0f32.to_bits());
++        let mut acc = x;
++        for _ in 0..16 {
++            acc = s.op(b, "tertiary.f32", Attr::ReadNone, s.t.f32, 46, &[acc, x, one]);
++        }
++        let r0 = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 24, &[acc]);
++        let r1 = s.m.bin(b, Bin::Mul, acc, one);
++        let zero_f = s.m.f32(0.0f32.to_bits());
++        let sel0 = s.m.select(b, cond, r0, zero_f);
++        let sel1 = s.m.select(b, cond, r1, zero_f);
++        s.m.store(b, ptr_o0, sel0);
++        s.m.store(b, ptr_o1, sel1);
++        s.m.terminate(b, Term::Ret);
++
++        let before_blocks = s.m.blocks.len();
++        assert!(s.m.guard_material_work_with(false, false, true, true));
++        assert_eq!(s.m.blocks.len(), before_blocks + 2, "expected arm + join blocks");
++        let any_calls: usize = s.m.blocks[b]
++            .body
++            .iter()
++            .filter(|&&id| s.m.call_args_by_name(V::Inst(id), "dx.op.waveAnyTrue").is_some())
++            .count();
++        assert_eq!(any_calls, 1, "per-lane gate must emit dx.op.waveAnyTrue");
++        // Verify arm still executes per-lane Select(cond, t, f) for both results.
++        let arm = before_blocks;
++        let arm_selects = s.m.blocks[arm]
++            .body
++            .iter()
++            .filter(|&&id| matches!(s.m.insts[id as usize].op, Op::Select(c, _, _) if c == cond))
++            .count();
++        assert_eq!(arm_selects, 2, "arm must preserve per-lane selects for mixed waves");
++        // Join block has both PHIs merging arm select and bypass zero.
++        let join = before_blocks + 1;
++        assert_eq!(s.m.blocks[join].phis.len(), 2);
++    }
++
++    #[test]
++    fn uniform_gate_emits_plain_branch_without_wave_any_true() {
++        let mut s = crate::emit::shader::Shader::new(false);
++        let b = s.entry;
++        let ptr_x = s.m.global("ux", s.t.f32, 3);
++        let ptr_o = s.m.global("uo", s.t.f32, 3);
++        s.threads = Some([1, 1, 1]);
++        s.user_data = 1;
++        let ud = s.user_data_handle();
++        let cbuf_ret = s.m.named_struct("dx.types.CBufRet.i32", vec![s.t.i32; 4]);
++        let zero_i = s.m.i32(0);
++        let cbuf_v = s.op(b, "cbufferLoadLegacy.i32", Attr::ReadOnly, cbuf_ret, 59, &[ud, zero_i]);
++        let cbuf = s.m.extract(b, cbuf_v, 0);
++        let cond = s.m.cmp(b, pred::NE, cbuf, zero_i);
++        let x = s.m.load(b, ptr_x);
++        let one = s.m.f32(1.0f32.to_bits());
++        let mut acc = x;
++        for _ in 0..12 {
++            acc = s.op(b, "tertiary.f32", Attr::ReadNone, s.t.f32, 46, &[acc, x, one]);
++        }
++        let zero_f = s.m.f32(0.0f32.to_bits());
++        let sel = s.m.select(b, cond, acc, zero_f);
++        s.m.store(b, ptr_o, sel);
++        s.m.terminate(b, Term::Ret);
++
++        let before = s.m.blocks.len();
++        assert!(s.m.guard_material_work_with(false, true, false, false));
++        assert_eq!(s.m.blocks.len(), before + 2, "uniform condition should split without waveAnyTrue");
++        assert!(
++            matches!(s.m.blocks[b].term, Some(Term::CondBr(c, _, _)) if c == cond),
++            "uniform gate must branch directly on the uniform condition"
++        );
++    }
++
++    /// `cond ? heavy : 0` at the end of `b`, stored: `heavy` is 18 operations
++    /// of its own on the float `x`.
++    fn heavy_select(s: &mut crate::emit::shader::Shader, b: usize, cond: V, x: V) {
++        let one = s.m.f32(1.0f32.to_bits());
++        let mut acc = x;
++        for _ in 0..18 {
++            acc = s.op(b, "tertiary.f32", Attr::ReadNone, s.t.f32, 46, &[acc, x, one]);
++        }
++        let zero = s.m.f32(0.0f32.to_bits());
++        let sel = s.m.select(b, cond, acc, zero);
++        let out = s.m.global("heavy_out", s.t.f32, 3);
++        s.m.store(b, out, sel);
++    }
++
++    /// A loop that serves one lane's number a round, and behind it a select on
++    /// what the last round asked of that number. `apart`: each lane leaves in
++    /// the round that served its own; else all leave together. The block
++    /// behind the loop, and the select's condition, which is computed in it.
++    fn select_behind_a_loop(apart: bool) -> (crate::emit::shader::Shader, usize, V) {
++        let mut s = crate::emit::shader::Shader::new(false);
++        let entry = s.entry;
++        let (head, behind) = (s.m.new_block(), s.m.new_block());
++        let ptr = s.m.global("loop_x", s.t.f32, 3);
++        let x = s.m.load(entry, ptr);
++        let lane = s.op(entry, "waveGetLaneIndex", Attr::ReadNone, s.t.i32, 111, &[]);
++        let (zero, four) = (s.m.i32(0), s.m.i32(4));
++        s.m.terminate(entry, Term::Br(head));
++        let served = s.op(head, "waveReadLaneFirst.i32", Attr::NoUnwind, s.t.i32, 118, &[lane]);
++        let cond = s.m.cmp(head, pred::NE, served, zero);
++        let leave = s.m.cmp(head, pred::EQ, served, if apart { lane } else { four });
++        s.m.terminate(head, Term::CondBr(leave, behind, head));
++        heavy_select(&mut s, behind, cond, x);
++        s.m.terminate(behind, Term::Ret);
++        (s, behind, cond)
++    }
++
++    /// The condition is one value for the lanes of a round, where it is
++    /// computed. Behind the loop each lane has that of its own last round: a
++    /// plain branch there would send the lanes of a wave both ways.
++    #[test]
++    fn a_condition_out_of_a_loop_that_lanes_leave_apart_is_no_uniform_one() {
++        for pixel in [false, true] {
++            let (mut s, ..) = select_behind_a_loop(true);
++            let before = s.m.blocks.len();
++            assert!(!s.m.guard_material_work_with(pixel, true, false, false), "pixel stage: {pixel}");
++            assert_eq!(s.m.blocks.len(), before);
++        }
++        // Where votes are allowed, the lanes are asked.
++        let (mut s, behind, _) = select_behind_a_loop(true);
++        assert!(s.m.guard_material_work_with(false, true, true, false));
++        let Some(Term::CondBr(any, ..)) = s.m.blocks[behind].term else { panic!("a branch") };
++        assert!(s.m.call_args_by_name(any, "dx.op.waveAnyTrue").is_some());
++        // Out of a loop that all lanes leave together it is one value still.
++        let (mut s, behind, cond) = select_behind_a_loop(false);
++        assert!(s.m.guard_material_work_with(false, true, false, false));
++        assert!(matches!(s.m.blocks[behind].term, Some(Term::CondBr(c, ..)) if c == cond));
++    }
++
++    /// Two blocks that branch to each other, each also reached from the entry:
++    /// a cycle that is no natural loop, so the blocks in it are not known as a
++    /// loop's. `back`: the second one goes back to the first, else it does not
++    /// and there is no cycle.
++    #[test]
++    fn a_cycle_with_two_ways_in_gets_no_gate() {
++        let program = |back: bool| {
++            let mut s = crate::emit::shader::Shader::new(false);
++            let entry = s.entry;
++            let (first, second, end) = (s.m.new_block(), s.m.new_block(), s.m.new_block());
++            let ptr = s.m.global("cycle_x", s.t.f32, 3);
++            let x = s.m.load(entry, ptr);
++            let lane = s.op(entry, "waveGetLaneIndex", Attr::ReadNone, s.t.i32, 111, &[]);
++            let zero = s.m.i32(0);
++            let cond = s.m.cmp(entry, pred::NE, lane, zero);
++            s.m.terminate(entry, Term::CondBr(cond, first, second));
++            s.m.terminate(first, Term::Br(second));
++            heavy_select(&mut s, second, cond, x);
++            let served = s.op(second, "waveReadLaneFirst.i32", Attr::NoUnwind, s.t.i32, 118, &[lane]);
++            let again = s.m.cmp(second, pred::NE, served, lane);
++            s.m.terminate(second, Term::CondBr(again, if back { first } else { end }, end));
++            s.m.terminate(end, Term::Ret);
++            s
++        };
++        assert!(program(true).m.wave_uniform().is_none(), "the cycle is irreducible");
++        for loops in [false, true] {
++            let mut s = program(true);
++            let before = s.m.blocks.len();
++            assert!(!s.m.guard_material_work_with(false, true, true, loops), "loops allowed: {loops}");
++            assert_eq!(s.m.blocks.len(), before);
++            // The same select where nothing goes round.
++            assert!(program(false).m.guard_material_work_with(false, true, true, loops));
++        }
++    }
++
++    #[test]
++    fn inverted_polarity_wave_fast_skip_emits_xor_and_wave_any_true() {
++        let mut s = crate::emit::shader::Shader::new(false);
++        let b = s.entry;
++        let ptr_x = s.m.global("ix", s.t.f32, 3);
++        let ptr_o = s.m.global("io", s.t.f32, 3);
++        let lane = s.op(b, "waveGetLaneIndex", Attr::ReadNone, s.t.i32, 111, &[]);
++        let zero_i = s.m.i32(0);
++        let cond = s.m.cmp(b, pred::EQ, lane, zero_i);
++        let x = s.m.load(b, ptr_x);
++        let one = s.m.f32(1.0f32.to_bits());
++        let mut acc = x;
++        for _ in 0..18 {
++            acc = s.op(b, "tertiary.f32", Attr::ReadNone, s.t.f32, 46, &[acc, x, one]);
++        }
++        let zero_f = s.m.f32(0.0f32.to_bits());
++        // Heavy cone is on the FALSE arm (`take_true == false`).
++        let sel = s.m.select(b, cond, zero_f, acc);
++        s.m.store(b, ptr_o, sel);
++        s.m.terminate(b, Term::Ret);
++
++        let before = s.m.blocks.len();
++        assert!(s.m.guard_material_work_with(false, false, true, true));
++        assert_eq!(s.m.blocks.len(), before + 2);
++        let has_not = s.m.blocks[b]
++            .body
++            .iter()
++            .any(|&id| matches!(s.m.insts[id as usize].op, Op::Bin(Bin::Xor, c, _) if c == cond));
++        assert!(has_not, "false-arm wave skip must negate cond before waveAnyTrue");
++    }
++
++    #[test]
++    fn loop_lighting_gate_retargets_self_loop_phis_cleanly() {
++        let mut s = crate::emit::shader::Shader::new(false);
++        let entry = s.entry;
++        let loop_b = s.m.new_block();
++        let exit_b = s.m.new_block();
++        let ptr_x = s.m.global("lx", s.t.f32, 3);
++        let ptr_o = s.m.global("lo", s.t.f32, 3);
++        let x = s.m.load(entry, ptr_x);
++        let zero_i = s.m.i32(0);
++        let one_i = s.m.i32(1);
++        let four_i = s.m.i32(4);
++        s.m.terminate(entry, Term::Br(loop_b));
++
++        let iv_id = s.m.insts.len() as u32;
++        s.m.insts.push(Inst { ty: s.t.i32, op: Op::Phi(vec![(zero_i, entry)]) });
++        s.m.blocks[loop_b].phis.push(iv_id);
++        let iv = V::Inst(iv_id);
++        let lane = s.op(loop_b, "waveGetLaneIndex", Attr::ReadNone, s.t.i32, 111, &[]);
++        let cond = s.m.cmp(loop_b, pred::NE, lane, iv);
++        let one_f = s.m.f32(1.0f32.to_bits());
++        let mut acc = x;
++        for _ in 0..18 {
++            acc = s.op(loop_b, "tertiary.f32", Attr::ReadNone, s.t.f32, 46, &[acc, x, one_f]);
++        }
++        let zero_f = s.m.f32(0.0f32.to_bits());
++        let sel = s.m.select(loop_b, cond, acc, zero_f);
++        s.m.store(loop_b, ptr_o, sel);
++        let next_iv = s.m.bin(loop_b, Bin::Add, iv, one_i);
++        let keep = s.m.cmp(loop_b, pred::IULT, next_iv, four_i);
++        if let Op::Phi(ref mut inc) = s.m.insts[iv_id as usize].op {
++            inc.push((next_iv, loop_b));
++        }
++        s.m.terminate(loop_b, Term::CondBr(keep, loop_b, exit_b));
++        s.m.terminate(exit_b, Term::Ret);
++
++        let before = s.m.blocks.len();
++        assert!(s.m.guard_material_work_with(false, false, true, true));
++        assert_eq!(s.m.blocks.len(), before + 2, "loop block must split when allow_loops=true");
++        let join = before + 1;
++        // Self-loop backedge PHI in `loop_b` must now name `join` instead of `loop_b`.
++        let Op::Phi(ref inc) = s.m.insts[iv_id as usize].op else { unreachable!() };
++        assert!(inc.contains(&(zero_i, entry)));
++        assert!(inc.contains(&(next_iv, join)));
++        assert!(!inc.iter().any(|&(_, p)| p == loop_b));
++    }
++
++    #[test]
++    fn side_effect_fence_blocks_moving_across_store() {
++        let mut s = crate::emit::shader::Shader::new(false);
++        let b = s.entry;
++        let ptr_x = s.m.global("fx", s.t.f32, 3);
++        let ptr_side = s.m.global("fside", s.t.f32, 3);
++        let ptr_o = s.m.global("fo", s.t.f32, 3);
++        let lane = s.op(b, "waveGetLaneIndex", Attr::ReadNone, s.t.i32, 111, &[]);
++        let zero_i = s.m.i32(0);
++        let cond = s.m.cmp(b, pred::NE, lane, zero_i);
++        let x = s.m.load(b, ptr_x);
++        let one = s.m.f32(1.0f32.to_bits());
++        let mut acc = x;
++        for _ in 0..18 {
++            acc = s.op(b, "tertiary.f32", Attr::ReadNone, s.t.f32, 46, &[acc, x, one]);
++        }
++        // Intervening store acts as a hard fence between `acc` and `sel`.
++        s.m.store(b, ptr_side, one);
++        let zero_f = s.m.f32(0.0f32.to_bits());
++        let sel = s.m.select(b, cond, acc, zero_f);
++        s.m.store(b, ptr_o, sel);
++        s.m.terminate(b, Term::Ret);
++
++        let before = s.m.blocks.len();
++        assert!(!s.m.guard_material_work_with(false, false, true, true));
++        assert_eq!(s.m.blocks.len(), before, "store fence must block speculative motion");
++    }
++
++    #[test]
++    fn pixel_stage_disallows_dynamic_wave_any_true_skip() {
++        let mut s = crate::emit::shader::Shader::new(false);
++        let b = s.entry;
++        let ptr_x = s.m.global("px", s.t.f32, 3);
++        let ptr_o = s.m.global("po", s.t.f32, 3);
++        let lane = s.op(b, "waveGetLaneIndex", Attr::ReadNone, s.t.i32, 111, &[]);
++        let zero_i = s.m.i32(0);
++        let cond = s.m.cmp(b, pred::NE, lane, zero_i);
++        let x = s.m.load(b, ptr_x);
++        let one = s.m.f32(1.0f32.to_bits());
++        let mut acc = x;
++        for _ in 0..18 {
++            acc = s.op(b, "tertiary.f32", Attr::ReadNone, s.t.f32, 46, &[acc, x, one]);
++        }
++        let zero_f = s.m.f32(0.0f32.to_bits());
++        let sel = s.m.select(b, cond, acc, zero_f);
++        s.m.store(b, ptr_o, sel);
++        s.m.terminate(b, Term::Ret);
++
++        let before = s.m.blocks.len();
++        assert!(!s.m.guard_material_work_with(true, false, true, true));
++        assert_eq!(s.m.blocks.len(), before, "pixel stage must never emit dynamic waveAnyTrue skip");
++    }
++
++    #[test]
++    fn derivative_opcode_blocks_hoisting_into_gate() {
++        let mut s = crate::emit::shader::Shader::new(false);
++        let b = s.entry;
++        let ptr_x = s.m.global("dx", s.t.f32, 3);
++        let ptr_o = s.m.global("do", s.t.f32, 3);
++        let lane = s.op(b, "waveGetLaneIndex", Attr::ReadNone, s.t.i32, 111, &[]);
++        let zero_i = s.m.i32(0);
++        let cond = s.m.cmp(b, pred::NE, lane, zero_i);
++        let x = s.m.load(b, ptr_x);
++        let one = s.m.f32(1.0f32.to_bits());
++        let mut acc = x;
++        for _ in 0..18 {
++            acc = s.op(b, "tertiary.f32", Attr::ReadNone, s.t.f32, 46, &[acc, x, one]);
++        }
++        // DXIL opcode 83 = DerivCoarseX; must act as a hard non-movable op.
++        let ddx = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 83, &[acc]);
++        let zero_f = s.m.f32(0.0f32.to_bits());
++        let sel = s.m.select(b, cond, ddx, zero_f);
++        s.m.store(b, ptr_o, sel);
++        s.m.terminate(b, Term::Ret);
++
++        let before = s.m.blocks.len();
++        assert!(!s.m.guard_material_work_with(false, false, true, true));
++        assert_eq!(s.m.blocks.len(), before, "derivative opcodes 83..=86 must never move into a gate");
++    }
++
++    /// What a program for [`finished`] is made of.
++    #[derive(Clone, Copy, Debug)]
++    struct Form {
++        pixel: bool,
++        /// The condition differs from lane to lane (else a constant tells it).
++        lanes: bool,
++        /// The heavy side is the select's second one.
++        inverted: bool,
++        /// The select lies in a loop of one block.
++        looped: bool,
++    }
++
++    /// A whole program with one heavy select, through `finish` as `emit` does:
++    /// its container and its listing.
++    fn finished(form: Form) -> (Vec<u8>, String) {
++        let mut s = crate::emit::shader::Shader::new(form.pixel);
++        s.user_data = 2;
++        let ud = s.user_data_handle();
++        let (entry, i32t, f32t) = (s.entry, s.t.i32, s.t.f32);
++        let (zero, one, four) = (s.m.i32(0), s.m.i32(1), s.m.i32(4));
++        let (zero_f, one_f) = (s.m.f32(0.0f32.to_bits()), s.m.f32(1.0f32.to_bits()));
++        let constants = s.m.named_struct("dx.types.CBufRet.i32", vec![i32t; 4]);
++        let row = s.op(entry, "cbufferLoadLegacy.i32", Attr::ReadOnly, constants, 59, &[ud, zero]);
++        let bits = s.m.extract(entry, row, 0);
++        let x = s.m.cast(entry, Cast::Bitcast, bits, f32t);
++        let told = if form.lanes {
++            s.op(entry, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[])
++        } else {
++            s.m.extract(entry, row, 1)
++        };
++        let cond = s.m.cmp(entry, pred::NE, told, zero);
++        let (at, end) = if form.looped { (s.m.new_block(), s.m.new_block()) } else { (entry, entry) };
++        let mut rounds = None;
++        if form.looped {
++            s.m.terminate(entry, Term::Br(at));
++            rounds = Some((s.m.phi(at, i32t), s.m.phi(at, f32t)));
++        }
++        let mut acc = rounds.map_or(x, |(_, sum)| sum);
++        for _ in 0..18 {
++            acc = s.op(at, "tertiary.f32", Attr::ReadNone, f32t, 46, &[acc, x, one_f]);
++        }
++        let (yes, no) = if form.inverted { (zero_f, acc) } else { (acc, zero_f) };
++        let sel = s.m.select(at, cond, yes, no);
++        if let Some((round, sum)) = rounds {
++            let next = s.m.bin(at, Bin::Add, round, one);
++            let more = s.m.cmp(at, pred::IULT, next, four);
++            s.m.set_phi(round, vec![(zero, entry), (next, at)]);
++            s.m.set_phi(sum, vec![(x, entry), (sel, at)]);
++            s.m.terminate(at, Term::CondBr(more, at, end));
++        }
++        if form.pixel {
++            s.outputs.push(crate::emit::container::SigElement {
++                name: "SV_Target".into(),
++                index: 0,
++                kind: 16,
++                comp: 9,
++                interp: 0,
++                row: Some(0),
++                col: 0,
++                cols: 4,
++                usage: 15,
++                half: false,
++            });
++            for c in 0..4 {
++                let col = s.m.i8(c);
++                s.op(end, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &[zero, zero, col, sel]);
++            }
++        } else {
++            s.threads = Some([64, 1, 1]);
++            let out = s.heap_handle(end, zero, false, false, (11 | 0x1000, 0));
++            let (undef, undef_f, mask) = (s.m.undef(i32t), s.m.undef(f32t), s.m.i8(1));
++            let store = [out, zero, undef, sel, undef_f, undef_f, undef_f, mask, four];
++            s.op(end, "rawBufferStore.f32", Attr::NoUnwind, s.t.void, 140, &store);
++        }
++        s.m.terminate(end, Term::Ret);
++        let dxil = s.finish();
++        (dxil, crate::emit::shader::LISTING.with_borrow(Clone::clone))
++    }
++
++    /// Programs with each kind of gate go through the clean-up, the pass and
++    /// the container's writer, and DXC's validator takes them: the blocks and
++    /// joins the pass makes, the vote, and the flag that says a program asks
++    /// other lanes. (Without a `dxil.dll` only the gates are checked, and
++    /// stderr says so; one that `LARP_DXIL` names has to load.)
++    #[test]
++    fn gated_programs_pass_dxil_validation() {
++        use crate::emit::validator::Validator;
++        let plain = Form { pixel: false, lanes: false, inverted: false, looped: false };
++        let forms = [
++            plain,
++            Form { inverted: true, ..plain },
++            Form { looped: true, ..plain },
++            Form { pixel: true, ..plain },
++            Form { pixel: true, looped: true, ..plain },
++            Form { lanes: true, ..plain },
++            Form { lanes: true, inverted: true, ..plain },
++            Form { lanes: true, looped: true, ..plain },
++            Form { lanes: true, inverted: true, looped: true, ..plain },
++        ];
++        let mut validator = Validator::default_path()
++            .map(|path| Validator::load(Some(&path)).expect("the validator that was found loads"));
++        let branches = |listing: &str| listing.matches("CondBr(").count();
++        let votes = |listing: &str| listing.matches("[Int(113), ").count();
++        for form in forms {
++            let (_, without) = finished(form);
++            let (mut dxil, with) = crate::scope::with_cell(&TEST_GATES, Some((true, true)), || finished(form));
++            assert_eq!(branches(&with), branches(&without) + 1, "{form:?}: one gate\n{with}");
++            assert_eq!((votes(&without), votes(&with)), (0, usize::from(form.lanes)), "{form:?}: votes\n{with}");
++            if let Some(v) = &mut validator {
++                v.validate(&mut dxil).unwrap_or_else(|e| panic!("{form:?}: {e}\n{with}"));
++            }
++        }
++    }
++}
+diff --git a/crates/larp-shader/src/emit/shader.rs b/crates/larp-shader/src/emit/shader.rs
+index 8fc13539d26aa549a8400f334cad9f7e5ec5f017..a659bf982939cde6aa8da013792b99d39a69ec90 100644
+--- a/crates/larp-shader/src/emit/shader.rs
++++ b/crates/larp-shader/src/emit/shader.rs
+@@ -1105,6 +1105,9 @@ impl Shader {
+         );
+         if passes != 0 {
+             self.m.optimise_shader(passes, self.mesh.is_some(), super::shader_d2());
++            if (self.threads.is_some() || self.pixel) && self.mesh.is_none() {
++                self.m.guard_material_work(self.pixel);
++            }
+             let used = self.m.usage();
+             for (flag, used) in [
+                 (flags::WAVE_OPS, used.wave_ops),
+@@ -1119,6 +1122,9 @@ impl Shader {
+                     self.flags &= !flag;
+                 }
+             }
++            if used.wave_ops {
++                self.flags |= flags::WAVE_OPS;
++            }
+             if used.native_16bit {
+                 self.flags |= flags::MIN_PRECISION | flags::NATIVE_16BIT;
+             }
+diff --git a/crates/larp-shader/src/lib.rs b/crates/larp-shader/src/lib.rs
+index b7d1fe84930c82811445e163ec18cfabe365166a..8aa25cadebae8e840cc94bbeda1fa38549258777 100644
+--- a/crates/larp-shader/src/lib.rs
++++ b/crates/larp-shader/src/lib.rs
+@@ -94,6 +94,7 @@ pub fn sources() -> &'static [&'static str] {
+         include_str!("emit/bitcode/opt/count_test.rs"),
+         include_str!("emit/bitcode/opt/even_meetings.rs"),
+         include_str!("emit/bitcode/opt/guarded_facts.rs"),
++        include_str!("emit/bitcode/opt/lighting_gates.rs"),
+         include_str!("emit/bitcode/opt/meetings.rs"),
+         include_str!("emit/bitcode/opt/road.rs"),
+         include_str!("emit/bitcode/opt/zero_tests.rs"),
+@@ -210,14 +211,17 @@ pub const SWITCHES: &[&str] = &[
+     "LARP_KILLS_GO_ON",
+     "LARP_LEGACY_MUL_ONE_COMPARE",
+     "LARP_LAMP_CONTACT_SHADOWS",
++    "LARP_LIGHTING_GATES",
+     "LARP_LOD_DITHER",
+     "LARP_LOOP_EXIT",
+     "LARP_LOOP_FOLD",
++    "LARP_LOOP_LIGHTING_GATES",
+     "LARP_LOOP_REPORT",
+     "LARP_LOW_LIGHT_HISTORY",
+     "LARP_MESH_EDGE_FLAGS",
+     "LARP_MESH_FOLD",
+     "LARP_MESH_OUTPUTS_ONCE",
++    "LARP_PIXEL_WAVE_SKIP",
+     "LARP_PLAIN_WAVE_COUNTER",
+     "LARP_PROMOTE_SRVS",
+     "LARP_PS_KEEP_WATERFALL",
+@@ -234,5 +238,6 @@ pub const SWITCHES: &[&str] = &[
+     "LARP_USER_DATA_DENSE",
+     "LARP_USER_TABLE_WORDS",
+     "LARP_W32_BARRIER_OPT",
++    "LARP_WAVE_FAST_SKIP",
+     "LARP_WIDE_JOINS_ANY_GROUP",
+ ];
+diff --git a/docs/environment-variables.md b/docs/environment-variables.md
+index e83fcfb421a8b7a84ed7db5630be71dd9d848f93..e751e26f512745b49a2a81af572caeaee71f0f52 100644
+--- a/docs/environment-variables.md
++++ b/docs/environment-variables.md
+@@ -576,6 +576,10 @@ The F10 unit tests set `LARP_TEST_F10_CONTROLS_CHILD` to the parent test process
+ | `LARP_COHERENT_VIEWS` | on or off word (`1`, `on`, `true`, `yes` / `0`, `off`, `false`, `no`); empty or another value keeps the default, the latter with a warning | on for AMD GPUs, off otherwise | Shader translation: marks UAV heap handles globally coherent in compute shaders that write UAVs, run `s_barrier`, and read UAVs. Fixes AMD RDNA WGP cross-CU L0 cache staleness (e.g. deformed NPC mouths in `0aa7934094794dbf`, #1119). Part of the shader cache key (its effective value, so a cache made on one vendor is not used on another). |
+ | `LARP_BVH_FENCES` | on or off word (`1`, `on`, `true`, `yes` / `0`, `off`, `false`, `no`); empty or another value keeps the default, the latter with a warning | on for AMD GPUs, off otherwise | Shader translation: the ray tracing structure builder's atomic operations are followed by a device memory fence. Part of the shader cache key. |
+ | `LARP_W32_BARRIER_OPT` | on or off word (`1`, `on`, `true`, `yes` / `0`, `off`, `false`, `no`); empty or another value keeps the default, the latter with a warning | off | Shader translation, on GPUs whose widest waves are 32 lanes (NVIDIA): leaves out group barriers of compute programs that order nothing, within one block of code: one its neighbour covers, one between two stretches that only read group memory, one after the program's last access. The results are the same; the lighting passes may take less GPU time. No effect where the widest waves are 64 lanes. Part of the shader cache key and the warm manifest by its effective value. To be turned on by default, or removed, once its gain is measured. |
++| `LARP_LIGHTING_GATES` | on or off word (`1`, `on`, `true`, `yes` / `0`, `off`, `false`, `no`); empty or another value keeps the default, the latter with a warning | off | Opt-in: enables structured material/lighting branch gating for heavy private cones feeding `Select` groups on a wave-uniform condition. Needs no bit of its own in `LARP_SHADER_OPT` (not `512`, `GUARDED`), but the clean-up it follows: no effect with `LARP_SHADER_OPT=0`, nor with a mask that asks for no pass over the module, that is only `32` and `1024`, which are the lowering's. A program whose control flow has a cycle with more than one way in gets no gate. Full shader cache impact via `larp_shader::sources()`. To be made default or removed once paired hardware runs are collected. |
++| `LARP_WAVE_FAST_SKIP` | on or off word (`1`, `on`, `true`, `yes` / `0`, `off`, `false`, `no`); empty or another value keeps the default, the latter with a warning | off | Opt-in (requires `LARP_LIGHTING_GATES=1`): lets lighting/material gating emit `dx.op.waveAnyTrue` fast-skip branches around per-lane heavy private cones in non-pixel stages, keeping exact per-lane `Select` instructions inside the arm for mixed waves. Full shader cache impact via `larp_shader::sources()`. |
++| `LARP_LOOP_LIGHTING_GATES` | on or off word (`1`, `on`, `true`, `yes` / `0`, `off`, `false`, `no`); empty or another value keeps the default, the latter with a warning | off | Opt-in (requires `LARP_LIGHTING_GATES=1`): allows lighting/material branch gating inside natural loop bodies, retargeting self-loop backedge PHIs to the split join block. Full shader cache impact via `larp_shader::sources()`. |
++| `LARP_PIXEL_WAVE_SKIP` | on or off word (`1`, `on`, `true`, `yes` / `0`, `off`, `false`, `no`); empty or another value keeps the default, the latter with a warning | off | Opt-in (requires `LARP_LIGHTING_GATES=1`): permits uniform lighting/material branch gating in pixel shaders; dynamic `dx.op.waveAnyTrue` skipping stays disabled in pixel stages to preserve helper-lane derivatives. Full shader cache impact via `larp_shader::sources()`. |
+ | `LARP_PLAIN_WAVE_COUNTER` | on or off word (`1`, `on`, `true`, `yes` / `0`, `off`, `false`, `no`); empty or another value keeps the default, the latter with a warning | on for AMD GPUs outside Wine, off otherwise | Shader translation: a program of 64-lane console waves that runs in host waves of 32 numbers those waves with a counter in group memory. On, the counter is zeroed and advanced without a branch; off, only one lane does each, behind a branch at the top of the program, which made AMD's Windows driver remove the device on an RX 9070 XT. The picture is the same. Part of the shader cache key by its effective value. To be removed once a driver without the fault is common. |
+ | `LARP_SOUND_RAYS` | on or off word (`1`, `on`, `true`, `yes` / `0`, `off`, `false`, `no`); empty or another value keeps the default, the latter with a warning | on | Shader translation, programs whose rays the layer traces with the card: a ray whose origin or direction is infinite or no number, whose direction is zero, or whose ends are no numbers meets nothing and is not given to the card. A ray without an end (an infinite far end) is traced. Safe Mode forces the check on. Off, only a ray with something that is no number, or with its ends the wrong way round, is left out. Part of the shader cache key of those programs. To be removed once the default has shipped without a report. |
+ | `LARP_ROW_GROUPS` | on or off word (`1`, `on`, `true`, `yes` / `0`, `off`, `false`, `no`); empty or another value keeps the default, the latter with a warning | on for AMD GPUs outside Wine, off otherwise | Shader translation: a compute program whose group has rows (8x8) is declared with the same threads in one row. AMD's compiler hands out the threads of a group with rows in blocks of 2x2, the console row by row. Every thread computes with the same numbers in both forms. Only for programs that do not see which threads run together: no wave or quad operation, no derivative, no write of group memory, no atomic operation that gives an order. Part of the shader cache key by its effective value. To be removed, with the change always on, once a release has shipped with it. |
