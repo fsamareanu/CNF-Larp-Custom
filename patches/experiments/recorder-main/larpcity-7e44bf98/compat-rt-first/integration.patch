@@ -1,0 +1,232 @@
+diff --git a/apps/larp/src/subrender/schedule.rs b/apps/larp/src/subrender/schedule.rs
+index 3463e3c2d4000c1be39824eab40173231f920b01..325457399f7cf7bcef4d699f90a5a39c24f9e1fd 100644
+--- a/apps/larp/src/subrender/schedule.rs
++++ b/apps/larp/src/subrender/schedule.rs
+@@ -54,9 +54,11 @@ static IMAGE: AtomicUsize = AtomicUsize::new(0);
+ static WORKERS: AtomicUsize = AtomicUsize::new(super::BUILT);
+ 
+ pub(super) fn activate(base: usize, workers: usize) {
++    let rt_first = larp_core::switch::asked("LARP_REA_RT_FIRST") == Some(true);
++    state().rt_first = rt_first;
+     WORKERS.store(workers, Ordering::Relaxed);
+     IMAGE.store(base, Ordering::Relaxed);
+-    tracing::info!("recording threads: dynamic scheduling and lighting/water splits enabled");
++    tracing::info!(rt_first, "recording threads: dynamic scheduling and lighting/water splits enabled");
+ }
+ 
+ fn image() -> usize {
+@@ -677,6 +679,7 @@ static TELEMETRY: Telemetry = Telemetry::new();
+ 
+ struct State {
+     frame: Frame,
++    rt_first: bool,
+     timings: [u32; BUCKETS + 6],
+     pops: usize,
+     promoted: usize,
+@@ -691,6 +694,7 @@ impl Default for State {
+     fn default() -> Self {
+         Self {
+             frame: Frame::default(),
++            rt_first: false,
+             timings: [0; BUCKETS + 6],
+             pops: 0,
+             promoted: 0,
+@@ -932,6 +936,22 @@ impl State {
+         }
+     }
+ 
++    // Phase 78 builds the ray-tracing structures on this build (RenderPhases).
++    // Give it the first rank only for a batch without a render-order snapshot.
++    // Keep the ordinary heavy threshold since a rank bypasses it in promote.
++    // All readiness, reservation and ordering checks still run there.
++    fn batch_job(&self, mut job: Job, phase_id: u32) -> Job {
++        if self.rt_first
++            && phase_id == 78
++            && job.part == Part::Whole
++            && job.us >= HEAVY_US
++            && self.frame.render_order.is_empty()
++        {
++            job.render_rank = Some(0);
++        }
++        job
++    }
++
+     fn reorder_with(
+         &mut self,
+         ring: &mut Ring<'_>,
+@@ -1016,14 +1036,45 @@ impl State {
+             if unreserved_skips > 0 {
+                 telemetry.record_unreserved_skips(unreserved_skips);
+             }
++            let plan = |wave: &mut [Job], out: &mut [usize; MAX_HOISTED]| {
++                prioritize(
++                    wave,
++                    available_slots,
++                    lookahead,
++                    &self.hoisted[..self.hoisted_len],
++                    &mut out[..MAX_HOISTED - self.hoisted_len],
++                )
++            };
++            // Compare against the same batch with the normal time estimates.
++            // A build already first under that policy saves no queue places.
++            #[cfg(feature = "diagnostics")]
++            let baseline = if self.rt_first && self.frame.render_order.is_empty()
++                && let Some(build) = jobs.iter().find(|j| j.render_rank.is_some())
++            {
++                let mut copy = [Job::default(); CAP];
++                let wave = &mut copy[..jobs.len()];
++                wave.copy_from_slice(jobs);
++                for j in wave.iter_mut() {
++                    j.render_rank = None;
++                }
++                plan(wave, &mut [0; MAX_HOISTED]);
++                wave.iter().position(|j| j.task == build.task).map(|i| (build.task, i))
++            } else {
++                None
++            };
+             let mut added = [0usize; MAX_HOISTED];
+-            let result = prioritize(
+-                jobs,
+-                available_slots,
+-                lookahead,
+-                &self.hoisted[..self.hoisted_len],
+-                &mut added[..MAX_HOISTED - self.hoisted_len],
+-            );
++            let result = plan(jobs, &mut added);
++            #[cfg(feature = "diagnostics")]
++            if let Some((task, usual)) = baseline
++                && let Some(now) = jobs.iter().position(|j| j.task == task)
++            {
++                tracing::trace!(
++                    usual,
++                    now,
++                    places_saved = usual.saturating_sub(now),
++                    "recording threads: ray-tracing build position in the worker queue"
++                );
++            }
+             if !result.rotated {
+                 return (false, self.generation);
+             }
+diff --git a/apps/larp/src/subrender/schedule/patches.rs b/apps/larp/src/subrender/schedule/patches.rs
+index dc73ebc3d06c38f487b02abef73bb75c69257027..88560a617282f5ccde02101489fa4f5400f13852 100644
+--- a/apps/larp/src/subrender/schedule/patches.rs
++++ b/apps/larp/src/subrender/schedule/patches.rs
+@@ -794,7 +794,8 @@ unsafe fn reorder(batch: bool, stale: (bool, u64)) -> (bool, u64) {
+                 // Acquire pairs with the title's semaphore release.
+                 let ready = phase.dep == 0
+                     || (*(phase.dep as *const AtomicI32)).load(Ordering::Acquire) < 0;
+-                s.job(task, addr, phase, base, task_budget(task), ready)
++                let job = s.job(task, addr, phase, base, task_budget(task), ready);
++                if batch { s.batch_job(job, phase.id) } else { job }
+             })
+         })
+     }
+diff --git a/apps/larp/src/subrender/schedule/tests.rs b/apps/larp/src/subrender/schedule/tests.rs
+index 11ca497c81b7764035a7c251267748ff4a745de0..9ab1016d3dbe86e7fa9ca470a05697542f76f46c 100644
+--- a/apps/larp/src/subrender/schedule/tests.rs
++++ b/apps/larp/src/subrender/schedule/tests.rs
+@@ -92,6 +92,72 @@ fn order(jobs: &[Job]) -> Vec<usize> {
+     jobs.iter().map(|j| j.task).collect()
+ }
+ 
++#[test]
++fn prioritizing_the_structure_build_preserves_batch_guards_and_submission_ranks() {
++    let mut state = State::default();
++    let plan = |s: &State, mut wave: Vec<Job>, id| {
++        wave[2] = s.batch_job(wave[2], id);
++        let mut out = [0; 1];
++        prioritize(&mut wave, 1, CAP, &[], &mut out);
++        order(&wave)
++    };
++    let wave = jobs(&[50, 9_000, 4_000]);
++    assert_eq!(plan(&state, wave.clone(), 78), [2, 1, 3]);
++    state.rt_first = true;
++    assert_eq!(plan(&state, wave.clone(), 78), [3, 1, 2]);
++    assert_eq!(plan(&state, wave.clone(), 77), [2, 1, 3]);
++    assert_eq!(plan(&state, jobs(&[50, 9_000, HEAVY_US - 1]), 78), [2, 1, 3]);
++
++    let mut guarded = wave.clone();
++    guarded[2].reserved_left = 0;
++    assert_eq!(plan(&state, guarded, 78), [2, 1, 3]);
++    let mut guarded = wave.clone();
++    guarded[2].ready = false;
++    assert_eq!(plan(&state, guarded, 78), [2, 1, 3]);
++    let mut guarded = wave.clone();
++    guarded[1].go_flag = true;
++    assert_eq!(plan(&state, guarded, 78), [1, 2, 3]);
++    let mut guarded = wave.clone();
++    guarded[1].task = 0;
++    assert_eq!(plan(&state, guarded, 78), [1, 0, 3]);
++    let mut guarded = wave.clone();
++    guarded[2].part = Part::WaterA;
++    assert_eq!(plan(&state, guarded, 78), [2, 1, 3]);
++
++    state.frame.render_order = vec![2, 3, 1];
++    let mut ranked = wave;
++    ranked[1].render_rank = Some(0);
++    ranked[2].render_rank = Some(1);
++    assert_eq!(state.batch_job(ranked[2], 78).render_rank, Some(1));
++    assert_eq!(plan(&state, ranked, 78), [2, 1, 3]);
++}
++
++#[test]
++fn a_late_structure_build_uses_a_promotion_slot_only_with_enough_pages() {
++    let run = |enabled, unreserved| {
++        let mut state = State { rt_first: enabled, ..State::default() };
++        let mut entries = [0; CAP];
++        let mut weights = [50; 34];
++        weights[1..4].fill(9_000);
++        weights[33] = 4_000;
++        let jobs = jobs(&weights);
++        for j in &jobs {
++            entries[j.task] = j.task;
++        }
++        let mut ring = Ring { entries: &mut entries, read: 0, count: 34, write: 34 };
++        let room = Headroom { unreserved, ..HEALTHY };
++        state.reorder_with(&mut ring, 5, true, room, &Telemetry::new(), |s, task| {
++            s.batch_job(jobs[task - 1], if task == 34 { 78 } else { 77 })
++        });
++        assert_eq!(state.hoisted_len, 3);
++        assert_eq!(&ring.entries[1..4], &state.hoisted[..3]);
++        (ring.entries[1], ring.entries[34])
++    };
++    assert_eq!(run(false, 100), (2, 34));
++    assert_eq!(run(true, 100), (34, 33));
++    assert_eq!(run(true, 5), (2, 34));
++}
++
+ #[test]
+ fn early_prefix_uses_render_order_only_among_eligible_jobs() {
+     let mut state = State::default();
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
+index aadbff42e6f6311e45185ae4b6d04932e22513d5..c9d58b20f2b26635471c9314904a1b354b2c1bf8 100644
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
+@@ -569,6 +569,7 @@ const RUNTIME_ONLY: &[&str] = &[
+     "LARP_DSTORAGE_JOIN_READS",
+     "LARP_DSTORAGE_READ_PRIORITY",
+     "LARP_REA_SCHED",
++    "LARP_REA_RT_FIRST",
+     "LARP_ARCHIVE_CACHE",
+     // The events the title's own jobs wait on.
+     "LARP_WAIT_EVENTS",
+@@ -2564,6 +2565,7 @@ mod tests {
+         let base = with(None);
+         for name in [
+             "LARP_REA_SCHED",
++            "LARP_REA_RT_FIRST",
+             "LARP_ASYNC_COMPUTE",
+             "LARP_ONE_QUEUE",
+             "LARP_NATIVE_COMPUTE_QUEUE",
+diff --git a/docs/environment-variables.md b/docs/environment-variables.md
+index e83fcfb421a8b7a84ed7db5630be71dd9d848f93..0501f2a988126b838b4bbb9230ef5daa373067c0 100644
+--- a/docs/environment-variables.md
++++ b/docs/environment-variables.md
+@@ -319,6 +319,7 @@ The F10 unit tests set `LARP_TEST_F10_CONTROLS_CHILD` to the parent test process
+ | `LARP_SUBRENDER_WORKERS` | `5` to `8` or `auto` | highest supported count | `5` keeps the original arrays and allows native async compute. `auto` counts physical cores in the preferred class and L3 domain(s) within process affinity. On symmetric multi-CCD CPUs, `LARP_CORES=ccd` counts the selected CCD or, if affinity excludes it, the available cores on equally sized CCDs. Up to six cores use five threads, seven use seven, eight or more use eight, capped by the build. Unknown topology keeps the build maximum. An explicit supported count overrides topology. Invalid counts warn and keep five. |
+ | `LARP_ASYNC_COMPUTE` | `0` or `1` | native at five, off above five | On supported builds, `0` disables the title's async compute switch even at five threads. `1` leaves it unchanged at five. Added threads always require async off due to context slot limits. Diagnostic override to isolate native vs disabled async compute at five threads. |
+ | `LARP_MERGE_TITLE_LISTS` | `0`, `1` | off | Runtime-only (`Cache: NONE`). With `LARP_DEFER_LISTS=1`, late submission, and no list length cutting (any nonzero effective `LARP_LIST_CUT`, including platform defaults such as non-Xe-HPG Intel, disables merging), buffer up to 4096 words per DIRECT list and replay up to eight adjacent guests per worker job. Supports draws, dispatches, bindings, clears, enhanced barriers, buffer/texture copies, uploads, indirect execution and non-wait bottom-of-pipe writes, while skipping empty/state-only lists without splitting merge runs. Texture scope edges (`SyncBefore=NONE`, `LayoutBefore=UNDEFINED`, `SyncAfter=NONE`), incoming depth reads, hudless captures, charged indirect budgets and wait-targeted value/timestamp writes bound groups. Repeats, queries, external commands, value waits, ray reconstruction and twinned scratch stay separate. Remove if captures show no repeatable frame-time gain; consider default only after clean Windows NVIDIA, AMD and Proton comparisons. |
++| `LARP_REA_RT_FIRST` | `0`, `1` | `0` (off) | With `LARP_REA_SCHED=1`, prefer a ready, heavy ray-tracing structure build when recording a batch. A render-order snapshot from `LARP_EARLY_PREFIX_SUBMIT` takes precedence. Keeps submission order. A diagnostics trace compares its worker queue position with the ordinary schedule. May delay other heavy phases. Remove if alternating runs show no reduction in recording waits and frame time or if stutter increases. |
+ | `LARP_REA_SCHED` | `1` to enable | off | Experimental with 5 to 8 recording threads on the supported retail build. Schedules heavy ready tasks first using recent recording times and splits parallel lighting into four parts and water into two. The mirror resolve receives both lighting constants and filter weights. Safe Mode disables this scheduler. Keep off pending hardware A/B runs checking rendering, hangs and frame rates. Remove the experiment if there is no repeatable gain. |
+ | `LARP_MESH_FOLD` | `1`, `on` | off | Experimental opt-in: a wider form of the mesh fold. Intel and NVIDIA already fold 64-128-lane mesh shaders with constant output counts into 32-lane passes by default. This switch also folds those whose counts the shader computes or shares through group-shared memory, on any wave32 host; wave64 hosts ignore it. Set before launch. Other nonempty values are ignored with a warning. The switch is part of the shader cache key. Keep it off until an in-game NVIDIA A/B confirms correct rendering, no hangs and a repeatable frame-time gain; then make it the default or remove it. |
+ | `LARP_PIPELINE_HOLD_PRIORITY` | `below`, `normal` | `below` | Priority of the compilation workers while the game is held at its menu. `normal` competes with everything else running on the PC for the whole first compilation, for a gain of about 3% in the one measured pair of runs; after the hold the workers are always below normal. |
