@@ -19,7 +19,7 @@ Verified replay and release build, no full regression suite for this probe.
 
 | Metric | Earlier control 140 | Pilot 140 | Pilot 300 A | Fresh control 300 | Pilot 300 B |
 |---|---:|---:|---:|---:|---:|
-| Initial peak ms |594.6|606.8|636.5|664.8|595.2|
+| Initial peak ms |594.6|606.8|636.5|662.5|595.2|
 | Full >35/40/50 ms |7/2/1|3/2/1|5/2/1|5/1/1|5/1/1|
 | Full 0.01% low FPS |16.02|14.35|17.64|20.56|20.37|
 | Gameplay >35/40/50 ms |3/0/0|0/0/0|1/1/0|1/0/0|2/0/0|
