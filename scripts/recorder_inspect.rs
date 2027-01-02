@@ -809,6 +809,20 @@ fn measure(prev: Event, ret: Event, events: &[Event]) -> Frame {
     }
     f.timeline = Timeline::from_events(prev, ret, events, &spans);
     f.title = partition(prev.at, ret.at, &spans);
+    // Keep nested calls exclusive. The markers locate the remaining wall time
+    // within presentation, but cannot tell us what blocked inside the host.
+    if let Some(phase) = f.timeline.evidence.get("Host to DXGI")
+        && let Some(&gap) = phase.exclusive.get("unknown")
+        && events.iter().filter(|e| e.tid == ret.tid
+            && matches!(e.kind, "present" | "host" | "dxgi")).all(|e| e.frame == ret.frame)
+        && let Some(rest) = f.title.get_mut("unknown")
+    {
+        *rest -= gap;
+        if *rest == 0 {
+            f.title.remove("unknown");
+        }
+        f.title.insert("Host before DXGI", gap);
+    }
     if prev.tid == ret.tid && events.iter().any(|e| e.kind == "site") {
         f.chain = follow_waits(&f, events);
     }
@@ -925,6 +939,19 @@ impl Stream {
             } else if self.prev.is_some() && e.kind != "other" {
                 if self.current.len() >= 1_000_000 {
                     return Err("too many events without a Present return".into());
+                }
+                // The Present wrapper logs completion just after the return marker.
+                // Match the completed frame and keep only its overlap for ranking.
+                // The next frame still owns the tail of the original event.
+                if e.kind == "call" && e.b == 3
+                    && let Some(last) = self.rows.last_mut()
+                    && last.tid == e.tid && last.id == e.frame && last.before.is_some()
+                {
+                    let start = e.at.saturating_sub(e.a).max(last.lo);
+                    let overlap = last.hi.saturating_sub(start);
+                    if overlap > 0 && last.longest_call.is_none_or(|c| c.a < overlap) {
+                        last.longest_call = Some(Event { a: overlap, ..e });
+                    }
                 }
                 self.current.push(e);
             }
@@ -1184,6 +1211,9 @@ fn lead(f: &Frame) -> String {
 
 fn primary_span(f: &Frame) -> String {
     let (k, d) = ranked(f)[0];
+    if k == "Host before DXGI" {
+        return format!("{:.3} ms elapsed in host presentation before the DXGI marker outside nested calls. The inner operation was not measured.", ms(d));
+    }
     if k == "wait" {
         let mut text = format!("Thread {} spent {:.2} ms waiting.", f.tid, ms(d));
         let explanation = f.audit.summary();
@@ -1859,6 +1889,34 @@ fn render(
 mod tests {
     use super::*;
     #[test]
+    fn present_completion_across_flushes_preserves_exclusive_time() {
+        let end = Event { tid: 1, frame: 7, at: 20100, kind: "returned", ..Default::default() };
+        let mut items = vec![
+            Event { at: 100, frame: 6, ..end },
+            Event { at: 2100, kind: "present", ..end },
+            Event { at: 2100, kind: "host", ..end },
+            Event { at: 10000, kind: "wait", a: 3000, ..end },
+            Event { at: 18100, kind: "dxgi", ..end },
+            end,
+        ];
+        let mut stream = Stream::default();
+        stream.flush(&mut items, end.at).unwrap();
+        let call = Event { at: 20134, kind: "call", a: 18034, b: 3, ..end };
+        items.extend([Event { tid: 2, ..call }, Event { frame: 8, ..call }]);
+        stream.flush(&mut items, call.at).unwrap();
+        assert!(stream.rows[0].longest_call.is_none());
+        items.extend([call, Event { at: 40100, frame: 8, ..end }]);
+        stream.flush(&mut items, u64::MAX).unwrap();
+        let f = &stream.rows[0];
+        assert_eq!(f.longest_call.unwrap().a, 18000);
+        assert_eq!(f.part("Host before DXGI"), 13000);
+        assert_eq!(f.part("wait"), 3000);
+        assert_eq!(f.part("unknown"), 2000);
+        assert_eq!(f.title.values().sum::<u64>(), f.us());
+        assert_eq!(stream.rows[1].part("call"), 34);
+    }
+
+    #[test]
     fn timeline_separates_wall_time_from_exclusive_time() {
         let prev = Event { tid: 1, ..Default::default() };
         let ret = Event { at: 57000, ..prev };
@@ -1874,7 +1932,8 @@ mod tests {
         assert_eq!(f.timeline.phases.iter().map(|x| x.1).sum::<u64>(), f.us());
         assert_eq!(f.timeline.longest_gap, Some((1, 5000)));
         assert_eq!(f.timeline.longest(), Some(("First Execute to Present", 30000)));
-        assert_eq!(f.part("unknown"), 56600);
+        assert_eq!(f.part("unknown"), 56100);
+        assert_eq!(f.part("Host before DXGI"), 500);
         events[1].at = 2000;
         let peer = measure(prev, ret, &events);
         assert!(diagnosis(&f, Some(&peer)).contains("No slowdown"));

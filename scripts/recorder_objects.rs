@@ -174,7 +174,7 @@ const TERMS: &[(&str, &str, &str)] = &[
 ];
 pub(super) fn term(s: &'static str) -> String {
     let key = match s {
-        "DXGI" | "present" | "dxgi" | "pacing" | "reflex" | "cap" => "presentation",
+        "Host before DXGI" | "DXGI" | "present" | "dxgi" | "pacing" | "reflex" | "cap" => "presentation",
         "sleep" => "scheduler",
         "mip" | "mip allocation" | "mipfresh" | "mipreuse" | "mipbusy" | "texalias" | "texcommit" | "texpiece" => "memory",
         "read" | "unpack" | "landing" | "mipreg" | "mipissue" | "mipjob" => "storage",
